@@ -4076,6 +4076,7 @@ struct FaultHookState {
     publish_dir_batch_faults: VecDeque<(FaultMode, VolumeClientError)>,
     fault_decider: Option<FaultDecider>,
     extra_open_session_revoked: Vec<HeldLease>,
+    on_before_acquire_file: Option<Box<dyn FnOnce() + Send>>,
     on_after_acquire_file: Option<Box<dyn FnOnce(LeaseEpoch) + Send>>,
     on_after_acquire_dir: Option<Box<dyn FnOnce(DirLeaseEpoch) + Send>>,
     on_before_getattr: Option<Box<dyn FnOnce() + Send>>,
@@ -4141,6 +4142,7 @@ impl VolumeTransport for FaultHookTransport {
     ) -> Result<VolumeResponse, VolumeClientError> {
         let mut before_publish_hook: Option<Box<dyn FnOnce() + Send>> = None;
         let mut before_publish_dir_batch_hook: Option<Box<dyn FnOnce() + Send>> = None;
+        let mut before_acquire_file_hook: Option<Box<dyn FnOnce() + Send>> = None;
         let mut before_release_file_hook: Option<Box<dyn FnOnce() + Send>> = None;
         let mut before_release_dir_hook: Option<Box<dyn FnOnce() + Send>> = None;
         let mut before_getattr_hook: Option<Box<dyn FnOnce() + Send>> = None;
@@ -4148,6 +4150,9 @@ impl VolumeTransport for FaultHookTransport {
         {
             let mut st = self.state.lock().unwrap();
             match envelope.request {
+                VolumeRequest::AcquireLease { .. } => {
+                    before_acquire_file_hook = st.on_before_acquire_file.take();
+                }
                 VolumeRequest::ReleaseLease { .. } => {
                     before_release_file_hook = st.on_before_release_file.take();
                 }
@@ -4167,6 +4172,9 @@ impl VolumeTransport for FaultHookTransport {
             }
         }
 
+        if let Some(hook) = before_acquire_file_hook {
+            hook();
+        }
         if let Some(hook) = before_publish_hook {
             hook();
         }
@@ -9707,4 +9715,802 @@ fn acquire_blob_io_or_not_leader_after_apply_records_possible_orphan() {
         assert_eq!(mount_a.debug_possible_orphan_count(), 0);
         assert!(!mount_a.may_hold_any_lease());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Exit sync_mount() with deferred / waiting / transport-pushed recalls (#1723)
+// ---------------------------------------------------------------------------
+
+const SYNC_RECALL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct SyncTestLatch {
+    ready: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl SyncTestLatch {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ready: Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn signal(&self) {
+        let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+        *ready = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self, what: &str) {
+        let deadline = std::time::Instant::now() + SYNC_RECALL_WAIT_TIMEOUT;
+        let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+        while !*ready {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                panic!("timed out after {SYNC_RECALL_WAIT_TIMEOUT:?} waiting for {what}");
+            }
+            let (guard, res) = self
+                .cv
+                .wait_timeout(ready, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            ready = guard;
+            if res.timed_out() && !*ready {
+                panic!("timed out after {SYNC_RECALL_WAIT_TIMEOUT:?} waiting for {what}");
+            }
+        }
+    }
+}
+
+struct SignalOnDrop(Arc<SyncTestLatch>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        self.0.signal();
+    }
+}
+
+/// Helper: open `inode` for `EXCLUSIVE_WRITE` on `mount_a` while a hook pauses after the server
+/// grants the lease, contends from `mount_b` to queue `FileRecall`, and runs one
+/// `poll_and_handle_recalls(true)` on another thread so the recall is deferred behind the
+/// in-flight acquire and `File(inode)` stays in `waiting_recalls` once `open` returns.
+fn open_with_deferred_file_recall(
+    srv: &Arc<MockVolumeServer>,
+    transport_a: &Arc<FaultHookTransport>,
+    mount_a: &Arc<
+        SharedVolumeMount<Arc<FaultHookTransport>, Arc<MockBlobStore>, Arc<MockBlobStore>>,
+    >,
+    mount_b: &Arc<SharedVolumeMount<Arc<MockVolumeServer>, Arc<MockBlobStore>, Arc<MockBlobStore>>>,
+    job_a: JobId,
+    inode: InodeId,
+) -> (rvisor_warden_volume::OpenHandle, LeaseEpoch) {
+    let entered = SyncTestLatch::new();
+    let release = SyncTestLatch::new();
+    let entered_hook = Arc::clone(&entered);
+    let release_hook = Arc::clone(&release);
+    let mount_b_hook = Arc::clone(mount_b);
+
+    transport_a.state.lock().unwrap().on_after_acquire_file = Some(Box::new(move |_epoch| {
+        assert_eq!(
+            mount_b_hook.open(inode, OpenFlags::EXCLUSIVE_WRITE),
+            Err(VolumeClientError::LeasePendingRecall {
+                inode,
+                holder_job_id: job_a,
+            })
+        );
+        entered_hook.signal();
+        release_hook.wait("poll thread to defer FileRecall behind in-flight acquire");
+    }));
+
+    let _release_guard = SignalOnDrop(Arc::clone(&release));
+    let (res_tx, res_rx) = std::sync::mpsc::channel();
+    let mount_a_open = Arc::clone(mount_a);
+    let entered_abort = Arc::clone(&entered);
+    let open_thread = thread::spawn(move || {
+        let _entered_guard = SignalOnDrop(entered_abort);
+        let res = mount_a_open.open(inode, OpenFlags::EXCLUSIVE_WRITE);
+        let _ = res_tx.send(res);
+    });
+
+    entered.wait("mount_a.open to enter on_after_acquire_file hook");
+    let poll_outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert!(
+        poll_outcomes.is_empty(),
+        "FileRecall during in-flight acquire must be deferred, got: {poll_outcomes:?}"
+    );
+    assert!(
+        mount_a.debug_recall_state_counts().2 >= 1 && mount_a.debug_recall_state_counts().3 >= 1,
+        "deferred FileRecall must populate waiting_recalls and deferred_recalls: {:?}",
+        mount_a.debug_recall_state_counts()
+    );
+
+    release.signal();
+    let open_res = res_rx
+        .recv_timeout(SYNC_RECALL_WAIT_TIMEOUT)
+        .expect("timed out waiting for mount_a.open thread result");
+    open_thread.join().expect("mount_a.open thread panicked");
+    let handle = open_res.expect("mount_a.open must succeed");
+    let (mode, epoch) = mount_a
+        .file_lease(inode)
+        .expect("mount_a must hold newly acquired file lease");
+    assert_eq!(mode, LeaseMode::Exclusive);
+    assert_eq!(srv.file_lease_epoch(inode, job_a), Some(epoch));
+    (handle, epoch)
+}
+
+#[test]
+fn sync_mount_handles_waiting_file_recall_and_publishes_unleased_dirty_inode() {
+    // Review sequence A: unleased dirty inode; an acquire for it is held in flight by the hook;
+    // a file recall for that inode is delivered by one `poll_and_handle_recalls(true)` on another
+    // thread (so it is deferred and the target is waiting); the acquire ends without a lease; no
+    // further poll runs. `sync_mount()` must clear the waiting recall, publish the dirty data,
+    // and leave nothing waiting or deferred.
+    let srv = MockVolumeServer::new(330);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(330, job_a, PlacementEpoch(1)),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(330, job_b, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount_b
+        .create(ROOT_INODE, "seq_a_unleased_dirty.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Write dirty bytes under an exclusive lease, then revoke on the service so `close()` fails
+    // with `StaleLeaseEpoch`, leaving the inode unleased (`lease == None`) with dirty pages kept.
+    let h1 = mount_a
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, e1) = mount_a.file_lease(file.inode).unwrap();
+    mount_a.write(h1, 0, b"seq-a-dirty-payload").unwrap();
+    srv.force_revoke_file_lease(file.inode, job_a);
+    assert!(
+        mount_a
+            .close(h1)
+            .expect_err("close after revocation must fail with StaleLeaseEpoch")
+            .is_stale_lease_epoch()
+    );
+    assert!(mount_a.file_lease(file.inode).is_none());
+
+    // Queue a file recall for the old epoch on the service.
+    srv.queue_recall(
+        job_a,
+        RecallNotice::FileRecall {
+            volume_id: 330,
+            inode: file.inode,
+            epoch: e1,
+            reason: RecallReason::ExclusiveConflict,
+        },
+    );
+
+    // Hold a fresh acquire for `file.inode` in flight on another thread, run one
+    // `poll_and_handle_recalls(true)` while it is in flight so the recall is deferred and
+    // `File(file.inode)` is inserted into `waiting_recalls`, then end the acquire without a lease.
+    let entered = SyncTestLatch::new();
+    let release = SyncTestLatch::new();
+    let entered_hook = Arc::clone(&entered);
+    let release_hook = Arc::clone(&release);
+    {
+        let mut st = transport_a.state.lock().unwrap();
+        st.on_before_acquire_file = Some(Box::new(move || {
+            entered_hook.signal();
+            release_hook.wait("poll thread to defer FileRecall during sequence A acquire");
+        }));
+        st.acquire_file_faults.push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::LeasePendingRecall {
+                inode: file.inode,
+                holder_job_id: job_b,
+            },
+        ));
+    }
+
+    let _release_guard = SignalOnDrop(Arc::clone(&release));
+    let (res_tx, res_rx) = std::sync::mpsc::channel();
+    let mount_a_open = Arc::clone(&mount_a);
+    let entered_abort = Arc::clone(&entered);
+    let acquire_thread = thread::spawn(move || {
+        let _entered_guard = SignalOnDrop(entered_abort);
+        let res = mount_a_open.open(file.inode, OpenFlags::EXCLUSIVE_WRITE);
+        let _ = res_tx.send(res);
+    });
+
+    entered.wait("sequence A acquire to enter hook");
+    let poll_outcomes = mount_a.poll_and_handle_recalls(true).unwrap();
+    assert!(
+        poll_outcomes.is_empty(),
+        "FileRecall during in-flight acquire must be deferred"
+    );
+    assert_eq!(
+        mount_a.debug_recall_state_counts(),
+        (1, 0, 1, 1, 0),
+        "expected 1 in-flight acquire, 1 waiting recall, 1 deferred recall"
+    );
+
+    release.signal();
+    let acquire_res = res_rx
+        .recv_timeout(SYNC_RECALL_WAIT_TIMEOUT)
+        .expect("timed out waiting for sequence A acquire thread");
+    acquire_thread
+        .join()
+        .expect("sequence A acquire thread panicked");
+    assert_eq!(
+        acquire_res,
+        Err(VolumeClientError::LeasePendingRecall {
+            inode: file.inode,
+            holder_job_id: job_b,
+        })
+    );
+
+    // Acquire ended without a lease; no further poll runs before exit `sync_mount()`.
+    assert!(mount_a.file_lease(file.inode).is_none());
+    assert_eq!(mount_a.debug_recall_state_counts(), (0, 0, 1, 1, 0));
+
+    let poll_count_before = srv.count_poll_recalls_for_job(job_a);
+    assert_eq!(
+        mount_a
+            .sync_mount()
+            .expect("sync_mount must clear waiting recall and publish unleased dirty inode"),
+        0
+    );
+    assert_eq!(
+        srv.count_poll_recalls_for_job(job_a),
+        poll_count_before,
+        "sync_mount must not send PollRecalls"
+    );
+    assert_eq!(
+        mount_a.debug_recall_state_counts(),
+        (0, 0, 0, 0, 0),
+        "nothing may remain waiting, deferred, or pending after sync_mount"
+    );
+    assert!(mount_a.file_lease(file.inode).is_none());
+    assert!(!srv.has_file_lease(file.inode, job_a));
+
+    let hb = mount_b.open(file.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(
+        mount_b.read(hb, 0, 64).unwrap(),
+        b"seq-a-dirty-payload",
+        "service must hold the published bytes"
+    );
+    mount_b.close(hb).unwrap();
+}
+
+#[test]
+fn sync_mount_releases_lease_for_waiting_file_recall_with_dirty_data() {
+    // Review sequence B (dirty case): waiting recall on an inode holding an exclusive lease with
+    // dirty data. `sync_mount()` must publish the dirty bytes, send `ReleaseLease` for that epoch,
+    // clear the local lease, and let another mount open the file for write at once.
+    let srv = MockVolumeServer::new(331);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(331, job_a, PlacementEpoch(1)).with_max_reconnect_retries(0),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(331, job_b, PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    let f_dirty = mount_b
+        .create(ROOT_INODE, "seq_b_dirty.txt", 0o644, 0, 0)
+        .unwrap();
+    let (h_dirty, e_dirty) = open_with_deferred_file_recall(
+        &srv,
+        &transport_a,
+        &mount_a,
+        &mount_b,
+        job_a,
+        f_dirty.inode,
+    );
+    mount_a.write(h_dirty, 0, b"seq-b-dirty-bytes").unwrap();
+    // Simulate a transient close publish failure leaving the inode idle with dirty data and lease.
+    transport_a.state.lock().unwrap().fault_decider = Some(Box::new(|req| {
+        if matches!(req, VolumeRequest::Publish { .. }) {
+            Some((
+                FaultMode::BeforeApply,
+                VolumeClientError::Disconnected("transient close outage".into()),
+            ))
+        } else {
+            None
+        }
+    }));
+    assert!(matches!(
+        mount_a.close(h_dirty),
+        Err(VolumeClientError::Disconnected(_))
+    ));
+    transport_a.state.lock().unwrap().fault_decider = None;
+    assert_eq!(
+        mount_a.file_lease(f_dirty.inode),
+        Some((LeaseMode::Exclusive, e_dirty))
+    );
+    assert_eq!(mount_a.debug_recall_state_counts(), (0, 0, 1, 1, 0));
+
+    let log_start = srv.rpc_log().len();
+    let poll_count_before = srv.count_poll_recalls_for_job(job_a);
+    assert_eq!(mount_a.sync_mount().unwrap(), 0);
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), poll_count_before);
+    assert!(
+        srv.rpc_log()[log_start..].iter().any(|r| matches!(
+            r.request,
+            VolumeRequest::ReleaseLease { inode, epoch }
+                if inode == f_dirty.inode && epoch == e_dirty
+        )),
+        "sync_mount must send ReleaseLease for the deferred recall epoch (dirty case)"
+    );
+    assert!(mount_a.file_lease(f_dirty.inode).is_none());
+    assert!(!srv.has_file_lease(f_dirty.inode, job_a));
+    assert_eq!(mount_a.debug_recall_state_counts(), (0, 0, 0, 0, 0));
+
+    let hb_dirty = mount_b
+        .open(f_dirty.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .expect("mount_b must open dirty-recalled file for write at once after sync_mount");
+    assert_eq!(mount_b.read(hb_dirty, 0, 64).unwrap(), b"seq-b-dirty-bytes");
+    mount_b.close(hb_dirty).unwrap();
+}
+
+#[test]
+fn sync_mount_releases_lease_for_waiting_file_recall_after_close_publish() {
+    // Review sequence B (already-published case): waiting recall on an inode whose dirty data was
+    // already published by `close()` while skipping the idle release due to `waiting_recalls`.
+    let srv = MockVolumeServer::new(335);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(335, job_a, PlacementEpoch(1)),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(335, job_b, PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    let f_clean = mount_b
+        .create(ROOT_INODE, "seq_b_clean.txt", 0o644, 0, 0)
+        .unwrap();
+    let (h_clean, e_clean) = open_with_deferred_file_recall(
+        &srv,
+        &transport_a,
+        &mount_a,
+        &mount_b,
+        job_a,
+        f_clean.inode,
+    );
+    mount_a
+        .write(h_clean, 0, b"seq-b-published-on-close")
+        .unwrap();
+    // `close()` publishes using `e_clean`, then skips idle release because `waiting_recalls` is set.
+    mount_a.close(h_clean).unwrap();
+    assert_eq!(
+        mount_a.file_lease(f_clean.inode),
+        Some((LeaseMode::Exclusive, e_clean)),
+        "close must have skipped idle release while recall was waiting"
+    );
+    assert_eq!(mount_a.debug_recall_state_counts(), (0, 0, 1, 1, 0));
+
+    let log_start = srv.rpc_log().len();
+    let poll_count_before = srv.count_poll_recalls_for_job(job_a);
+    assert_eq!(mount_a.sync_mount().unwrap(), 0);
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), poll_count_before);
+    assert!(
+        srv.rpc_log()[log_start..].iter().any(|r| matches!(
+            r.request,
+            VolumeRequest::ReleaseLease { inode, epoch }
+                if inode == f_clean.inode && epoch == e_clean
+        )),
+        "sync_mount must send ReleaseLease for the deferred recall epoch (already-published case)"
+    );
+    assert!(mount_a.file_lease(f_clean.inode).is_none());
+    assert!(!srv.has_file_lease(f_clean.inode, job_a));
+    assert_eq!(mount_a.debug_recall_state_counts(), (0, 0, 0, 0, 0));
+
+    let hb_clean = mount_b
+        .open(f_clean.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .expect("mount_b must open clean-recalled file for write at once after sync_mount");
+    assert_eq!(
+        mount_b.read(hb_clean, 0, 64).unwrap(),
+        b"seq-b-published-on-close"
+    );
+    mount_b.close(hb_clean).unwrap();
+}
+
+#[test]
+fn sync_mount_handles_deferred_dir_recall_flushes_batch_and_counts_ops() {
+    let srv = MockVolumeServer::new(332);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(332, job_a, PlacementEpoch(1)),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(332, job_b, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let dir1 = mount_b
+        .mkdir(ROOT_INODE, "sync_recall_d1", 0o755, 0, 0)
+        .unwrap();
+    let dir2 = mount_b
+        .mkdir(ROOT_INODE, "sync_recall_d2", 0o755, 0, 0)
+        .unwrap();
+
+    let d1 = mount_a.acquire_dir_lease(dir1.inode).unwrap();
+    mount_a
+        .create(dir1.inode, "batched_a.txt", 0o644, 0, 0)
+        .unwrap();
+    mount_a
+        .create(dir1.inode, "batched_b.txt", 0o644, 0, 0)
+        .unwrap();
+    mount_a
+        .mkdir(dir1.inode, "batched_sub", 0o755, 0, 0)
+        .unwrap();
+    assert_eq!(mount_a.pending_dir_ops(dir1.inode), 3);
+
+    // Mount B contends on dir1, queuing DirRecall(dir1, d1) on the service.
+    assert_eq!(
+        mount_b.lookup(dir1.inode, "batched_a.txt"),
+        Err(VolumeClientError::DirLeasePendingRecall {
+            dir_inode: dir1.inode,
+            holder_job_id: job_a,
+        })
+    );
+
+    // Defer DirRecall(dir1, d1) behind an in-flight acquire_dir_lease(dir2) on another thread.
+    let entered = SyncTestLatch::new();
+    let release = SyncTestLatch::new();
+    let entered_hook = Arc::clone(&entered);
+    let release_hook = Arc::clone(&release);
+    transport_a.state.lock().unwrap().on_after_acquire_dir = Some(Box::new(move |_| {
+        entered_hook.signal();
+        release_hook.wait("poll thread to defer DirRecall behind acquire_dir_lease(dir2)");
+    }));
+
+    let _release_guard = SignalOnDrop(Arc::clone(&release));
+    let (res_tx, res_rx) = std::sync::mpsc::channel();
+    let mount_a_acq = Arc::clone(&mount_a);
+    let dir2_ino = dir2.inode;
+    let entered_abort = Arc::clone(&entered);
+    let acq_thread = thread::spawn(move || {
+        let _entered_guard = SignalOnDrop(entered_abort);
+        let res = mount_a_acq.acquire_dir_lease(dir2_ino);
+        let _ = res_tx.send(res);
+    });
+
+    entered.wait("acquire_dir_lease(dir2) to enter hook");
+    assert!(mount_a.poll_and_handle_recalls(true).unwrap().is_empty());
+    assert_eq!(mount_a.debug_recall_state_counts(), (1, 0, 1, 1, 0));
+
+    release.signal();
+    let d2 = res_rx
+        .recv_timeout(SYNC_RECALL_WAIT_TIMEOUT)
+        .expect("timed out waiting for acquire_dir_lease(dir2)")
+        .expect("acquire_dir_lease(dir2) must succeed");
+    acq_thread
+        .join()
+        .expect("acquire_dir_lease(dir2) thread panicked");
+    assert_eq!(mount_a.debug_recall_state_counts(), (0, 0, 1, 1, 0));
+    assert_eq!(mount_a.dir_lease(dir1.inode), Some(d1));
+
+    let log_start = srv.rpc_log().len();
+    let poll_count_before = srv.count_poll_recalls_for_job(job_a);
+    let applied = mount_a
+        .sync_mount()
+        .expect("sync_mount must flush deferred DirRecall batch and release lease");
+    assert_eq!(
+        applied, 3,
+        "sync_mount return value must count the 3 ops flushed by the deferred directory recall"
+    );
+    assert_eq!(srv.count_poll_recalls_for_job(job_a), poll_count_before);
+    assert!(
+        srv.rpc_log()[log_start..].iter().any(|r| matches!(
+            r.request,
+            VolumeRequest::ReleaseDirLease { dir_inode, epoch }
+                if dir_inode == dir1.inode && epoch == d1
+        )),
+        "sync_mount must send ReleaseDirLease for the deferred DirRecall"
+    );
+    assert!(mount_a.dir_lease(dir1.inode).is_none());
+    assert!(!srv.has_dir_lease(dir1.inode, job_a));
+    assert_eq!(mount_a.debug_recall_state_counts(), (0, 0, 0, 0, 0));
+    assert!(mount_b.lookup(dir1.inode, "batched_a.txt").is_ok());
+    assert!(mount_b.lookup(dir1.inode, "batched_b.txt").is_ok());
+    assert!(mount_b.lookup(dir1.inode, "batched_sub").is_ok());
+
+    mount_a.handle_dir_recall(dir2.inode, d2).unwrap();
+}
+
+#[test]
+fn sync_mount_short_circuits_on_unreachable_deferred_recall_and_recovers() {
+    let srv = MockVolumeServer::new(333);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(333, job_a, PlacementEpoch(1)).with_max_reconnect_retries(0),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(333, job_b, PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+
+    // Two files with deferred FileRecalls + one standalone dirty file + one pending dir batch.
+    let f1 = mount_b
+        .create(ROOT_INODE, "unreach_f1.txt", 0o644, 0, 0)
+        .unwrap();
+    let f3 = mount_b
+        .create(ROOT_INODE, "unreach_f3.txt", 0o644, 0, 0)
+        .unwrap();
+    let f2 = mount_b
+        .create(ROOT_INODE, "unreach_f2.txt", 0o644, 0, 0)
+        .unwrap();
+    let dir1 = mount_b
+        .mkdir(ROOT_INODE, "unreach_dir", 0o755, 0, 0)
+        .unwrap();
+
+    let (h1, e1) =
+        open_with_deferred_file_recall(&srv, &transport_a, &mount_a, &mount_b, job_a, f1.inode);
+    mount_a.write(h1, 0, b"deferred-dirty-1").unwrap();
+
+    // Queue a second recall for f3 through the transport's push buffer so sync_mount sees two
+    // local recalls (one deferred, one pushed) and must abort after the first transport failure
+    // while preserving the second recall for recovery.
+    let h3 = mount_a.open(f3.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, e3) = mount_a.file_lease(f3.inode).unwrap();
+    mount_a.write(h3, 0, b"deferred-dirty-3").unwrap();
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .pushed_recalls
+        .push(RecallNotice::FileRecall {
+            volume_id: 333,
+            inode: f3.inode,
+            epoch: e3,
+            reason: RecallReason::ExclusiveConflict,
+        });
+
+    let h2 = mount_a.open(f2.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount_a.write(h2, 0, b"standalone-dirty-2").unwrap();
+
+    let d1 = mount_a.acquire_dir_lease(dir1.inode).unwrap();
+    mount_a
+        .create(dir1.inode, "batched_in_dir.txt", 0o644, 0, 0)
+        .unwrap();
+
+    // Service becomes unreachable; close all three file handles so they remain idle & dirty.
+    let unreachable = Arc::new(AtomicBool::new(true));
+    let failed_reqs: Arc<Mutex<Vec<VolumeRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let unreachable_hook = Arc::clone(&unreachable);
+    let failed_reqs_hook = Arc::clone(&failed_reqs);
+    transport_a.state.lock().unwrap().fault_decider = Some(Box::new(move |req| {
+        if unreachable_hook.load(Ordering::Acquire) {
+            failed_reqs_hook.lock().unwrap().push(req.clone());
+            return Some((
+                FaultMode::BeforeApply,
+                VolumeClientError::Disconnected("service unreachable".into()),
+            ));
+        }
+        None
+    }));
+
+    assert!(matches!(
+        mount_a.close(h1),
+        Err(VolumeClientError::Disconnected(_))
+    ));
+    assert!(matches!(
+        mount_a.close(h3),
+        Err(VolumeClientError::Disconnected(_))
+    ));
+    assert!(matches!(
+        mount_a.close(h2),
+        Err(VolumeClientError::Disconnected(_))
+    ));
+    failed_reqs.lock().unwrap().clear();
+
+    // First sync_mount() while service is unreachable: must make ONE failed attempt (for f1's
+    // deferred recall), skip the second deferred recall and both walks, and report all 3 dirty
+    // inodes and 1 batched dir op still unpublished.
+    let err = mount_a
+        .sync_mount()
+        .expect_err("sync_mount must fail while service is unreachable");
+    let attempted = failed_reqs.lock().unwrap().clone();
+    assert_eq!(
+        attempted.len(),
+        1,
+        "sync_mount must stop after one transport-wide failure in the recall stage and skip the walks, attempted: {attempted:?}"
+    );
+    assert!(
+        matches!(attempted[0], VolumeRequest::Publish { inode, .. } if inode == f1.inode),
+        "expected the single failed attempt to be the deferred recall publish for f1, got: {attempted:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("3 dirty inode(s) still unpublished")
+            && msg.contains("1 batched dir op(s) still unpublished"),
+        "expected error to report all 3 dirty inodes and 1 batched dir op, got: {msg}"
+    );
+
+    // Service recovers; second sync_mount() must succeed, publish everything, and release leases.
+    unreachable.store(false, Ordering::Release);
+    let log_start = srv.rpc_log().len();
+    assert_eq!(
+        mount_a
+            .sync_mount()
+            .expect("second sync_mount must succeed once service returns"),
+        1
+    );
+    assert!(
+        srv.rpc_log()[log_start..].iter().any(|r| matches!(
+            r.request,
+            VolumeRequest::ReleaseLease { inode, epoch } if inode == f1.inode && epoch == e1
+        )),
+        "recovery sync_mount must release f1's recalled lease"
+    );
+    assert!(
+        srv.rpc_log()[log_start..].iter().any(|r| matches!(
+            r.request,
+            VolumeRequest::ReleaseLease { inode, epoch } if inode == f3.inode && epoch == e3
+        )),
+        "recovery sync_mount must release f3's recalled lease"
+    );
+    assert!(mount_a.file_lease(f1.inode).is_none());
+    assert!(mount_a.file_lease(f2.inode).is_none());
+    assert!(mount_a.file_lease(f3.inode).is_none());
+    assert_eq!(mount_a.debug_recall_state_counts(), (0, 0, 0, 0, 0));
+
+    let hb1 = mount_b
+        .open(f1.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .expect("mount_b must open f1 for write immediately after recovery sync_mount");
+    assert_eq!(mount_b.read(hb1, 0, 64).unwrap(), b"deferred-dirty-1");
+    mount_b.close(hb1).unwrap();
+
+    let hb3 = mount_b
+        .open(f3.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .expect("mount_b must open f3 for write immediately after recovery sync_mount");
+    assert_eq!(mount_b.read(hb3, 0, 64).unwrap(), b"deferred-dirty-3");
+    mount_b.close(hb3).unwrap();
+
+    let hb2 = mount_b.open(f2.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(hb2, 0, 64).unwrap(), b"standalone-dirty-2");
+    mount_b.close(hb2).unwrap();
+
+    mount_a.handle_dir_recall(dir1.inode, d1).unwrap();
+    assert!(mount_b.lookup(dir1.inode, "batched_in_dir.txt").is_ok());
+}
+
+#[test]
+fn sync_mount_handles_transport_pushed_recall_without_polling() {
+    let srv = MockVolumeServer::new(334);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let job_a = JobId::new(0, 1);
+    let job_b = JobId::new(0, 2);
+
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(334, job_a, PlacementEpoch(1)),
+        Arc::clone(&transport_a),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(334, job_b, PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let file = mount_b
+        .create(ROOT_INODE, "pushed_recall.txt", 0o644, 0, 0)
+        .unwrap();
+    let h = mount_a
+        .open(file.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let (_, epoch) = mount_a.file_lease(file.inode).unwrap();
+    mount_a.write(h, 0, b"pushed-recall-payload").unwrap();
+
+    // Deliver recall through the transport's push buffer without ever calling poll_and_handle_recalls.
+    transport_a
+        .state
+        .lock()
+        .unwrap()
+        .pushed_recalls
+        .push(RecallNotice::FileRecall {
+            volume_id: 334,
+            inode: file.inode,
+            epoch,
+            reason: RecallReason::ExclusiveConflict,
+        });
+
+    let log_start = srv.rpc_log().len();
+    assert_eq!(mount_a.sync_mount().unwrap(), 0);
+    assert_eq!(
+        srv.count_poll_recalls_for_job(job_a),
+        0,
+        "sync_mount must not send PollRecalls"
+    );
+    assert!(
+        srv.rpc_log()[log_start..].iter().any(|r| matches!(
+            r.request,
+            VolumeRequest::ReleaseLease { inode, epoch: ep } if inode == file.inode && ep == epoch
+        )),
+        "sync_mount must handle transport-pushed recall and release the lease"
+    );
+    assert!(mount_a.file_lease(file.inode).is_none());
+    assert!(!srv.has_file_lease(file.inode, job_a));
+
+    let hb = mount_b.open(file.inode, OpenFlags::EXCLUSIVE_WRITE).expect(
+        "mount_b must open file for write at once after pushed recall handled by sync_mount",
+    );
+    assert_eq!(mount_b.read(hb, 0, 64).unwrap(), b"pushed-recall-payload");
+    mount_b.close(hb).unwrap();
+    mount_a.close(h).unwrap();
 }
