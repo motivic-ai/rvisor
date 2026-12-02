@@ -1456,6 +1456,42 @@ fn execve_pin_refusal_after_sibling_exit_terminates_group() {
     }
 }
 
+#[test]
+fn execve_pin_refusal_keeps_a_process_whose_other_thread_left_before_the_exec() {
+    for arch in ARCHES {
+        let (mut env, mut parent) = Env::new(arch);
+        env.put_file(&parent, b"/prog", &proc_model_fixture(arch));
+        let fd = env.open(&parent, b"/prog", OpenFlags::CLOEXEC) as u32;
+        ret(env.clone(&mut parent, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0));
+        let mut child = env.take_spawned();
+        let page = env.mmap(child.address_space, PAGE, MAP_PRIVATE);
+        env.write(child.address_space, page, b"/prog\0");
+        let flags = CLONE_FILES | CLONE_THREAD | CLONE_VM | CLONE_SIGHAND;
+        ret(env.clone(&mut child, flags, page + 0x800, 0, 0, 0));
+        env.exit(env.take_spawned(), TaskExit::Exited(0));
+
+        let shared = parent.files.as_ref().unwrap();
+        let pinned = shared
+            .get_and_pin(&env.thread, env.vfs.file_table(), fd)
+            .unwrap();
+        env.vfs.file_table().set_external_pins_for_test(
+            &env.thread.pin(),
+            pinned.handle(),
+            (1 << 31) - 1,
+        );
+        let result = env.sys(&mut child, "execve", [page, 0, 0, 0, 0, 0]);
+        env.vfs
+            .file_table()
+            .set_external_pins_for_test(&env.thread.pin(), pinned.handle(), 2);
+        env.vfs.unpin_file(&env.thread, pinned);
+
+        assert_eq!(result, SyscallOutcome::Error(Errno::EMFILE));
+        assert!(!env.tasks.is_group_exiting(child.thread_group));
+        env.exit(child, TaskExit::GroupExited(0));
+        env.teardown(parent);
+    }
+}
+
 /// A forked child, a thread and an exec'd image all map the one `vvar` page and the
 /// vDSO image, and `execve` announces the vDSO in the new image's auxv.
 #[test]
