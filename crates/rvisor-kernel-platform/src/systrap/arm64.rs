@@ -5317,8 +5317,7 @@ impl StubProcess {
                 .slots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            debug_assert!(table.slots.is_empty() && table.by_vcpu.is_empty());
-            table.slots.push(Arc::clone(&slot));
+            debug_assert!(table.slots.len() == 1 && table.by_vcpu.is_empty());
             table.by_vcpu.insert(vcpu, 0);
             drop(table);
             self.slot0_unadopted.store(false, Ordering::Release);
@@ -5342,12 +5341,11 @@ impl StubProcess {
             table.slots.len() as u32
         };
         let slot = self.spawn_slot_locked(&mut mm, index, true)?;
-        let mut table = self
-            .slots
+        self.slots
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        table.slots.push(Arc::clone(&slot));
-        table.by_vcpu.insert(vcpu, index);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_vcpu
+            .insert(vcpu, index);
         Ok(slot)
     }
 
@@ -5473,6 +5471,13 @@ impl StubProcess {
             notif_mu: Mutex::new(()),
             backoff: SpinBackoff::default(),
         });
+        // In the table before the wait, so that a teardown from here on kills this vCPU
+        // process and waits for it before the stub. The caller adds it to `by_vcpu` or `free`.
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .slots
+            .push(Arc::clone(&slot));
         self.wait_for_state_inner(
             self.slot_hdr(index),
             STATE_STUB_READY,
@@ -5484,7 +5489,8 @@ impl StubProcess {
 
     /// Ask the kernel whether `tid` is a vCPU process of this stub that is not a slot yet:
     /// its own thread group, a child of the stub (only the spawner clones), and still alive
-    /// after `/proc` was read, so the pidfd and the `/proc` entry name the same process.
+    /// after `/proc` was read, so the pidfd and the `/proc` entry name the same process; and
+    /// the stub still unreaped after that, so its pid named the stub when `/proc` was read.
     fn verify_vcpu_process(&self, tid: i32) -> Option<OwnedFd> {
         let pidfd = try_pidfd_open(tid)?;
         let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
@@ -5498,7 +5504,8 @@ impl StubProcess {
         let ours = field("Tgid:") == Some(tid)
             && field("PPid:") == Some(self.pid)
             && self.slot_by_tid(tid).is_none()
-            && !pidfd_exited(&pidfd);
+            && !pidfd_exited(&pidfd)
+            && !self.poll_stub_exited();
         ours.then_some(pidfd)
     }
 
@@ -5551,9 +5558,9 @@ impl StubProcess {
     }
 
     /// Non-blocking adoption of a pipelined slot 0 whose spawner ack has already landed.
-    /// Returns `true` once slot 0 is in `self.slots` (or already gone / `clone` failed);
-    /// returns `false` if slot 0's clone is still in flight so the caller falls back to
-    /// synchronous [`Self::terminate_and_reap`].
+    /// Returns `true` once slot 0 is in `self.slots` (or its `clone` failed); returns `false`
+    /// if the clone is still in flight or slot 0 has already died, so that the caller falls
+    /// back to synchronous [`Self::terminate_and_reap`].
     fn try_adopt_completed_slot0_nonblock(&self, mm: &mut MmInner) -> bool {
         let shm = self.shm();
         // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
@@ -5635,7 +5642,7 @@ impl StubProcess {
         // SAFETY: Sealed stub code wrote `spawn_ret` before Release-storing `spawn_ack_seq`;
         // no guest code has ever run while `slot0_unadopted` was set.
         let ret = unsafe { core::ptr::read_volatile(&raw const (*shm).spawn_ret) };
-        self.verify_vcpu_process(i32::try_from(ret).ok()?)
+        self.verify_vcpu_process(i32::try_from(ret).ok().filter(|&t| t > 0)?)
     }
 
     /// `SIGKILL` every vCPU process, unmap everything below the stub window
@@ -7018,14 +7025,13 @@ impl SeccompTrapPlatform {
 
             // Adopt pending slot 0 so Green always sees `slot0_pending == false`.
             if mm.slot0_pending {
-                let slot = stub.adopt_kicked_locked(SLOT0_SPAWN_SEQ, 0, false)?;
+                stub.adopt_kicked_locked(SLOT0_SPAWN_SEQ, 0, false)?;
                 mm.slot0_pending = false;
                 let mut table = stub
                     .slots
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                debug_assert!(table.slots.is_empty());
-                table.slots.push(slot);
+                debug_assert!(table.slots.len() == 1);
                 table.free.push(0);
                 drop(table);
                 stub.slot0_unadopted.store(false, Ordering::Release);
@@ -7711,8 +7717,9 @@ impl Platform for SeccompTrapPlatform {
 
         // Fast path: if no concurrent `run()` still holds `stub` and slot 0 is not still
         // being cloned, kill the vCPU processes, synchronously unmap all guest memory
-        // (flushing TLBs across all CPUs), send `SIGKILL` to the stub, and leave `wait4`
-        // reaping to a later sweep. Otherwise fall back to synchronous reap.
+        // (flushing TLBs across all CPUs), wait until the vCPU processes have exited, send
+        // `SIGKILL` to the stub, and leave `wait4` reaping to a later sweep. Otherwise fall
+        // back to synchronous reap.
         match Arc::try_unwrap(stub) {
             Ok(stub) if stub.revoke_guest_memory_and_kill() => {
                 #[cfg(test)]
@@ -10438,14 +10445,14 @@ mod tests {
     }
 
     #[test]
-    fn slot_reap_nonblocking_destroy_many_cycles_zero_orphans() {
+    fn slot_reap_fast_destroy_many_cycles_zero_orphans() {
         use crate::host::LinuxHost;
         use rvisor_kernel_arch::Arch;
         use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
         use rvisor_kernel_core::{ExtentRun, Host};
 
         run_in_subreaper_child(
-            "systrap::arm64::tests::slot_reap_nonblocking_destroy_many_cycles_zero_orphans",
+            "systrap::arm64::tests::slot_reap_fast_destroy_many_cycles_zero_orphans",
             "RVISOR_SYSTRAP_ARM64_SLOT_REAP_T1",
             Duration::from_secs(120),
             || {
@@ -10510,14 +10517,14 @@ mod tests {
     }
 
     #[test]
-    fn slot_reap_multi_vcpu_nonblocking_destroy_zero_orphans() {
+    fn slot_reap_multi_vcpu_fast_destroy_zero_orphans() {
         use crate::host::LinuxHost;
         use rvisor_kernel_arch::Arch;
         use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
         use rvisor_kernel_core::{ExtentRun, Host};
 
         run_in_subreaper_child(
-            "systrap::arm64::tests::slot_reap_multi_vcpu_nonblocking_destroy_zero_orphans",
+            "systrap::arm64::tests::slot_reap_multi_vcpu_fast_destroy_zero_orphans",
             "RVISOR_SYSTRAP_ARM64_SLOT_REAP_T2",
             Duration::from_secs(120),
             || {
@@ -10925,8 +10932,8 @@ mod tests {
                     s0.tid,
                     s1.tid
                 );
-                assert_pid_fully_reaped(s0.tid);
-                assert_pid_fully_reaped(s1.tid);
+                wait_proc_gone(s0.tid, Duration::from_secs(5));
+                wait_proc_gone(s1.tid, Duration::from_secs(5));
                 assert_echild_after_drop();
                 host.release_region(code_reg.id).expect("release");
             },
