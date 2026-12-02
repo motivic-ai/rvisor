@@ -2889,6 +2889,15 @@ impl HomeNetworkApi {
         }
         id
     }
+
+    fn lookup_alias(&self, network: u64, alias: &str) -> RawHttpResp {
+        self.request(
+            Self::ADMIN,
+            "GET",
+            &format!("/v1/internal/aliases?network_id={network}&alias={alias}"),
+            "",
+        )
+    }
 }
 
 #[test]
@@ -2930,6 +2939,33 @@ fn home_network_alias_defaults_and_ownership() {
         assert_eq!(named.status, 200, "{}", named.body);
         assert_eq!(extract_json_u64(&named.body, "network_id"), Some(mesh));
     }
+}
+
+#[test]
+fn tenant_cannot_bind_a_mesh_alias_for_its_own_job() {
+    let h = HomeNetworkApi::new();
+    let job = h.job(&h.owner, None);
+    let mesh = rvisor_protocol::MESH_ID_BIT | 42;
+    let alias = "/v1/aliases/web";
+    let body = format!(r#"{{"job_id":"{job}","network_id":{mesh}}}"#);
+
+    assert_eq!(
+        h.request(&h.owner, "PUT", alias, &body).status,
+        403,
+        "a tenant cannot bind a mesh alias for its own job"
+    );
+    assert_eq!(h.lookup_alias(mesh, "web").status, 404);
+    assert_eq!(h.request(&h.owner, "GET", alias, "").status, 404);
+    assert_eq!(
+        h.request(HomeNetworkApi::ADMIN, "PUT", alias, &body).status,
+        200
+    );
+    let resolved = h.lookup_alias(mesh, "web");
+    assert_eq!(resolved.status, 200);
+    assert_eq!(
+        extract_json_str(&resolved.body, "job_id"),
+        Some(job.to_string())
+    );
 }
 
 #[test]
@@ -3166,6 +3202,68 @@ fn mesh_aliases_keep_one_owner_until_the_last_name_is_removed() {
     assert_eq!(
         h.api.aliases().lookup_by_network_owner(mesh, "db"),
         Some((20, second))
+    );
+}
+
+#[test]
+fn mesh_sibling_survives_delete_and_rebinding_the_last_name_releases_the_mesh() {
+    let h = HomeNetworkApi::new();
+    let db = h.job(&h.owner, None);
+    let web = h.job(&h.owner, None);
+    let other = h.job(&h.other, None);
+    let mesh = rvisor_protocol::MESH_ID_BIT | 42;
+    let home = web.private_network_id().unwrap();
+    let bind = |name, job, network| {
+        h.request(
+            HomeNetworkApi::ADMIN,
+            "PUT",
+            &format!("/v1/aliases/{name}"),
+            &format!(r#"{{"job_id":"{job}","network_id":{network}}}"#),
+        )
+        .status
+    };
+
+    assert_eq!(bind("db", db, mesh), 200);
+    assert_eq!(bind("web", web, mesh), 200);
+    assert_eq!(
+        h.request(&h.owner, "DELETE", "/v1/aliases/db", "").status,
+        200
+    );
+    let sibling = h.lookup_alias(mesh, "web");
+    assert_eq!(
+        sibling.status, 200,
+        "deleting one mesh alias must leave its sibling resolvable"
+    );
+    assert_eq!(
+        extract_json_str(&sibling.body, "job_id"),
+        Some(web.to_string())
+    );
+    assert_eq!(
+        bind("other", other, mesh),
+        403,
+        "a remaining alias keeps the mesh owned"
+    );
+
+    assert_eq!(bind("db", db, mesh), 200);
+    assert_eq!(bind("db", db, db.private_network_id().unwrap()), 200);
+    let sibling = h.lookup_alias(mesh, "web");
+    assert_eq!(
+        extract_json_str(&sibling.body, "job_id"),
+        Some(web.to_string()),
+        "rebinding one mesh alias must leave its sibling resolvable"
+    );
+    assert_eq!(bind("web", web, home), 200);
+    assert_eq!(
+        bind("other", other, mesh),
+        200,
+        "rebinding the last alias must release the mesh for another tenant"
+    );
+    assert_eq!(h.lookup_alias(mesh, "web").status, 404);
+    let rebound = h.lookup_alias(home, "web");
+    assert_eq!(rebound.status, 200);
+    assert_eq!(
+        extract_json_str(&rebound.body, "job_id"),
+        Some(web.to_string())
     );
 }
 

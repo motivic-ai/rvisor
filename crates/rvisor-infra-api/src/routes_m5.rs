@@ -2779,6 +2779,75 @@ mod tests {
     }
 
     #[test]
+    fn pool_retry_rechecks_inherited_replica_ownership() {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let owned = seed_job(&log, 10, 1);
+        let foreign = seed_job(&log, 20, 2);
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let srv = ApiServer::start(
+            ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+                .with_ingress(dir.clone()),
+        )
+        .unwrap();
+        let tenant = AuthIdentity::Tenant(10);
+        let route = |body: &str| {
+            handle_ingress_upsert_route(
+                &json_req("POST", "/v1/ingress/routes", body),
+                tenant,
+                srv.test_state(),
+            )
+        };
+        let seed = route(&format!(
+            r#"{{"hostname":"pool.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"pool","replicas":[{{"job_id":"{owned}","endpoint":"[fd00::1]:80"}}]}}}}"#
+        ));
+        assert_eq!(seed.status, 201);
+        let mut admin_pool = dir.service_pool(10, "pool").0.unwrap();
+        let IngressTarget::ReplicaPool { replicas, .. } = &mut admin_pool else {
+            panic!("expected the seeded pool");
+        };
+        replicas.push(ReplicaEndpoint {
+            job_id: foreign,
+            endpoint: "[fd00::2]:80".into(),
+            state: ReplicaState::Ready,
+            reported_load_score: 0,
+        });
+        let update = admin_pool.clone();
+        let admin_dir = dir.clone();
+        let _guard = HookGuard::set(move |attempt| {
+            if attempt == 0 {
+                admin_dir
+                    .upsert_route(
+                        10,
+                        true,
+                        "pool.apps.rvisor.local",
+                        ExposureMode::SharedProxy,
+                        update.clone(),
+                        None,
+                    )
+                    .unwrap();
+            }
+        });
+        let resp = route(
+            r#"{"hostname":"tenant.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"pool","drain_timeout_ms":321}}"#,
+        );
+        assert_eq!(
+            resp.status, 404,
+            "a pool retry must refuse an inherited foreign replica"
+        );
+        let body = String::from_utf8(resp.body).unwrap();
+        assert!(body.contains("sandbox in inherited `replicas` not found"));
+        assert!(
+            !body.contains(&foreign.to_string()),
+            "the retry must redact the inherited job ID"
+        );
+        assert!(matches!(
+            dir.lookup("tenant.apps.rvisor.local"),
+            IngressLookupOutcome::NotFound { .. }
+        ));
+        assert_eq!(dir.service_pool(10, "pool").0, Some(admin_pool));
+    }
+
+    #[test]
     fn handle_ingress_upsert_route_retries_on_concurrent_pool_change_and_rechecks_b3() {
         let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
         let job1 = seed_job(&log, 10, 1);
