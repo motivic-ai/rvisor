@@ -1,9 +1,11 @@
 //! `GET /v1/internal/locations/<job_id>`: where a placed job runs, for the switches and the
 //! edge that send traffic to it. Answered from the job's create and placement records and the
-//! worker's registration. Read with the ingress signer token or the admin key.
+//! worker's registration. Read with the ingress signer token or the admin key; a scoped router
+//! token reads only a job of its own tenant that its own service's pool lists.
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
+use crate::router_tokens::{RouterTokenScope, router_scope_forbidden};
 use crate::routes::{ApiState, backend_unavailable_response, parse_job_id};
 
 pub(crate) const LOCATIONS_PREFIX: &str = "/v1/internal/locations/";
@@ -12,7 +14,18 @@ pub(crate) fn handle_internal_location(
     req: &HttpRequest,
     raw_job_id: &str,
     state: &ApiState,
+    scope: Option<&RouterTokenScope>,
 ) -> HttpResponse {
+    // One answer for every job outside the scope, whether or not it exists.
+    if let Some(scope) = scope
+        && !parse_job_id(raw_job_id).is_ok_and(|job_id| {
+            state
+                .ingress
+                .pool_has_replica(scope.tenant_id, &scope.service_id, job_id)
+        })
+    {
+        return router_scope_forbidden(None);
+    }
     if req.method != "GET" && req.method != "HEAD" {
         return HttpResponse::error(
             true,
@@ -31,6 +44,15 @@ pub(crate) fn handle_internal_location(
         Ok(read) => read,
         Err(err) => return backend_unavailable_response(&err, true),
     };
+    // A pool can list a job that is not its tenant's; the job's own record decides.
+    if let Some(scope) = scope
+        && status
+            .create_request
+            .as_ref()
+            .is_none_or(|create| create.tenant_id != scope.tenant_id)
+    {
+        return router_scope_forbidden(None);
+    }
     // The log holds a placement only while the job is on a worker: an exit and a resume clear it.
     let (Some(create), Some(placement)) = (status.create_request, status.placement) else {
         return HttpResponse::error(

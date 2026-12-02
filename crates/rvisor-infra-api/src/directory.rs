@@ -1392,6 +1392,27 @@ impl IngressDirectory {
         }
     }
 
+    /// Whether a routable route of `tenant_id` lists `job_id` as a replica of `service_id`'s pool.
+    pub(crate) fn pool_has_replica(
+        &self,
+        tenant_id: TenantId,
+        service_id: &str,
+        job_id: JobId,
+    ) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.service_hosts.get(service_id).is_some_and(|hosts| {
+            hosts.iter().filter_map(|h| guard.routes.get(h)).any(|r| {
+                r.tenant_id == tenant_id
+                    && is_route_routable(r, &guard)
+                    && matches!(
+                        &r.target,
+                        IngressTarget::ReplicaPool { service_id: sid, replicas, .. }
+                            if sid == service_id && replicas.iter().any(|rep| rep.job_id == job_id)
+                    )
+            })
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn upsert_route_replacing_inner(
         &self,
