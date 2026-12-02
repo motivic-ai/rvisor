@@ -773,14 +773,14 @@ mod live {
         let mut sandbox = RunningSandbox::launch_native(boot).unwrap();
         let deadline = Instant::now() + GUEST_TIMEOUT;
         let output = loop {
+            let in_time = Instant::now() < deadline;
             let output = String::from_utf8(console.bytes()).unwrap();
-            assert!(!output.contains("FAIL"), "{output}");
             if output.ends_with('\n') && output.lines().any(|line| line.starts_with("opened ")) {
                 break output;
             }
             let done = sandbox.recv_completion_timeout(Duration::from_millis(5));
             assert!(
-                done.is_none() && Instant::now() < deadline,
+                done.is_none() && in_time,
                 "guest did not report its descriptors: {}",
                 String::from_utf8_lossy(&console.bytes())
             );

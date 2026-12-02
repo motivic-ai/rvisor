@@ -1187,13 +1187,11 @@ impl ProcContext {
         }
     }
 
-    /// File table of process `pid`: the registered live table, else the provider's.
+    /// File table of process `pid`: the provider's, else the one its leader runs with.
     fn fd_table(&self, pid: u32) -> Option<Arc<FdTable>> {
-        self.vfs
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .and_then(|vfs| vfs.proc_files(pid))
-            .or_else(|| self.proc_info(pid).fd_table)
+        self.proc_info(pid)
+            .fd_table
+            .or_else(|| self.vfs.as_ref()?.upgrade()?.proc_files(pid))
     }
 
     /// Open file description behind `fd` of process `pid`.

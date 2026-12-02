@@ -2984,39 +2984,43 @@ impl FsSnapshotGuard {
             let Some(fds) = self.init_fds(&vfs, &thread) else {
                 return Some("the sandbox filesystem is gone");
             };
-            let cur_fds = fd_state(&fds);
-            if cur_fds != self.base_fds {
-                // Exempt open FDs mounted on `/run/rvisor`: they are captured into
-                // `SnapshotManifest::guestfs_state` alongside `/run/rvisor/signal`
-                // registrations, active `/run/rvisor/hold` records, and pending transaction
-                // state, and restored at their exact original FD numbers on resume/clone (#659).
-                //
-                // When capturing `SnapshotParts::GPU`, also exempt open FDs referring to the
-                // specific registered GPU device nodes installed in `/dev` for this sandbox.
-                let gpu_kind = if allow_gpu_dev_fds && self.devfs_mount.is_valid() {
-                    self.gpu_file_kind.map(FileKind::raw)
-                } else {
-                    None
-                };
-                let allowed = (self.guestfs_mount.is_valid() || gpu_kind.is_some()) && {
-                    let pin = thread.pin();
-                    let filtered: Vec<_> = cur_fds
-                        .into_iter()
-                        .filter(|&(_, file, _)| {
-                            vfs.file_table().meta_lockfree(&pin, file).is_none_or(|m| {
-                                let is_guestfs =
-                                    self.guestfs_mount.is_valid() && m.mount == self.guestfs_mount;
-                                let is_gpu_dev = gpu_kind.is_some_and(|kind| {
-                                    m.mount == self.devfs_mount && m.kind == kind
-                                });
-                                !(is_guestfs || is_gpu_dev)
+            // The boot table can still be another process's after init's `execve` copied it.
+            let boot = self.fds.upgrade().filter(|boot| !Arc::ptr_eq(boot, &fds));
+            for fds in boot.iter().chain([&fds]) {
+                let cur_fds = fd_state(fds);
+                if cur_fds != self.base_fds {
+                    // Exempt open FDs mounted on `/run/rvisor`: they are captured into
+                    // `SnapshotManifest::guestfs_state` alongside `/run/rvisor/signal`
+                    // registrations, active `/run/rvisor/hold` records, and pending transaction
+                    // state, and restored at their exact original FD numbers on resume/clone (#659).
+                    //
+                    // When capturing `SnapshotParts::GPU`, also exempt open FDs referring to the
+                    // specific registered GPU device nodes installed in `/dev` for this sandbox.
+                    let gpu_kind = if allow_gpu_dev_fds && self.devfs_mount.is_valid() {
+                        self.gpu_file_kind.map(FileKind::raw)
+                    } else {
+                        None
+                    };
+                    let allowed = (self.guestfs_mount.is_valid() || gpu_kind.is_some()) && {
+                        let pin = thread.pin();
+                        let filtered: Vec<_> = cur_fds
+                            .into_iter()
+                            .filter(|&(_, file, _)| {
+                                vfs.file_table().meta_lockfree(&pin, file).is_none_or(|m| {
+                                    let is_guestfs = self.guestfs_mount.is_valid()
+                                        && m.mount == self.guestfs_mount;
+                                    let is_gpu_dev = gpu_kind.is_some_and(|kind| {
+                                        m.mount == self.devfs_mount && m.kind == kind
+                                    });
+                                    !(is_guestfs || is_gpu_dev)
+                                })
                             })
-                        })
-                        .collect();
-                    filtered == self.base_fds
-                };
-                if !allowed {
-                    return Some("guest changed its open fds");
+                            .collect();
+                        filtered == self.base_fds
+                    };
+                    if !allowed {
+                        return Some("guest changed its open fds");
+                    }
                 }
             }
             if vfs.fs_contexts().snapshot(self.fs_ctx).ok() != self.base_ctx {
@@ -4156,6 +4160,19 @@ mod tests {
             "{err}"
         );
         fs.vfs().close(&thread, &active, fd).unwrap();
+        guard.check_for_parts(SnapshotParts::MEMORY).unwrap();
+
+        // The boot table, as a process that still shares it would change it.
+        let fd = fs
+            .fd_table()
+            .dup_from(&thread, fs.vfs().file_table(), 1, 0, false)
+            .unwrap();
+        let err = guard.check_for_parts(SnapshotParts::MEMORY).unwrap_err();
+        assert!(
+            err.to_string().contains("guest changed its open fds"),
+            "{err}"
+        );
+        fs.vfs().close(&thread, fs.fd_table(), fd).unwrap();
         guard.check_for_parts(SnapshotParts::MEMORY).unwrap();
         fs.vfs().close_all_fds(&thread, &active);
         fs.teardown(&thread);

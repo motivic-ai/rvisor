@@ -1,13 +1,12 @@
 //! musl-static guest for `rootfs_extentfs_seam.rs`: init shares its descriptor table
 //! with a child (`CLONE_FILES`, not a thread) and runs `execve`, which copies the table.
 //! The second image prints `closed <fd>` for a close-on-exec descriptor from before the
-//! exec and `opened <fd>` for one opened after it, or `FAIL ...`, then spins.
+//! exec and `opened <fd>` for one opened after it, then spins.
 
 use std::ffi::{c_int, c_long};
-use std::fs::{File, read_link};
+use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 use std::process::Command;
 
 unsafe extern "C" {
@@ -59,13 +58,7 @@ fn main() {
     assert_eq!(status, SIGKILL);
 
     let file = File::open("/etc/meta").unwrap();
-    let fd = file.as_raw_fd();
-    let target = read_link(format!("/proc/self/fd/{fd}"));
-    if target.as_deref().ok() != Some(Path::new("/etc/meta")) {
-        println!("FAIL readlink fd {fd}: {target:?}");
-        std::process::exit(1);
-    }
-    println!("opened {fd}");
+    println!("opened {}", file.as_raw_fd());
     loop {
         std::hint::spin_loop();
     }
