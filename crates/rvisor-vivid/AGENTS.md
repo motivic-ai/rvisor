@@ -55,7 +55,7 @@ The transport, queue, console and block behaviours need neither KVM nor a guest 
 cargo xtask test rvisor-vivid acceptance_v0
 ```
 
-The per-job monitor binary (`rvisor-vivid-monitor`, x86-64 Linux; `src/monitor.rs` and `src/bin/rvisor-vivid-monitor.rs`) speaks the `rvisor-warden-control` protocol for the first lifecycle slice (start, ready, terminate, lease fence, exit) and is tested black-box by `tests/monitor.rs`.
+The per-job monitor binary (`rvisor-vivid-monitor`, x86-64 Linux; `src/monitor.rs` and `src/bin/rvisor-vivid-monitor.rs`) speaks the `rvisor-warden-control` protocol for the first lifecycle slice (start, ready, terminate, lease fence, exit) and is tested black-box by `tests/monitor.rs`. Run it with `--probe` alone to print one line, `kvm=<0|1> userfaultfd=<0|1> arch=x86_64`: `kvm=1` means the monitor created and dropped a machine, and `userfaultfd=1` means it opened a kernel-mode userfaultfd. Further keys may follow these three, and readers ignore keys they do not know.
 
 The acceptance names include what a hostile guest may try: malformed and concurrently rewritten queues, a driver that ignores the transport's state machine, unbounded output, corrupt saved state, a fatal exit. Fill in every test body in `tests/acceptance_v0.rs` against your API, do not drop or weaken any required behaviour, remove `#[ignore]` once passing, and run `cargo xtask check`. Tests that need `/dev/kvm` or the guest fixture print the reason and return when it is absent; they never fail for a missing host feature and never pass silently on a host that has it.
 
