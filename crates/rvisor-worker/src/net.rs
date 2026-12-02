@@ -12,15 +12,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
+use rvisor_protocol::{JobId, MAX_MESH_MEMBERSHIPS, PlacementEpoch, TenantId, WorkerId};
 use rvisor_ring::DEFAULT_SPIN_ITERS;
 use rvisor_worker_switch::{
     AliasDirectory, DedicatedIngressIp, DnsError, EgressBlock, EgressPolicy, HostSocketUplink,
     HostUplinkConfig, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr, LocationLookup,
-    MonotonicClock, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort, StandbySwitch,
-    Switch, SwitchConfig, SwitchError, SwitchUpgradeError, SystemUpstreamResolver, TunnelTransport,
-    UdpTunnelTransport, UpgradeCommitSummary, UpgradePrepareSummary, UpstreamResolver,
-    decode_and_compile, derive_subkey,
+    MeshSet, MonotonicClock, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort,
+    StandbySwitch, Switch, SwitchConfig, SwitchError, SwitchUpgradeError, SystemUpstreamResolver,
+    TunnelTransport, UdpTunnelTransport, UpgradeCommitSummary, UpgradePrepareSummary,
+    UpstreamResolver, decode_and_compile, derive_subkey,
 };
 
 const NIC_HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -335,11 +335,17 @@ impl WorkerNet {
 
     /// Register `job_id` and send its NIC to the warden (process `warden_pid`) listening on
     /// `nic_socket`. Must run before the start message, which is when the warden takes the NIC.
+    ///
+    /// The job's home network is its own ([`JobId::private_network_id`]): it reaches another
+    /// sandbox only through a mesh both are in (`mesh_ids`, zero for an unused slot), within
+    /// one tenant and `environment_id`.
     #[allow(clippy::too_many_arguments)]
     pub fn attach(
         &self,
         job_id: JobId,
         tenant_id: Option<TenantId>,
+        environment_id: u32,
+        mesh_ids: [u64; MAX_MESH_MEMBERSHIPS],
         epoch: PlacementEpoch,
         lease_deadline: Instant,
         nic_socket: &Path,
@@ -347,6 +353,12 @@ impl WorkerNet {
         net_policy: Option<&[u8]>,
     ) -> Result<(), String> {
         let egress_policy = self.select_egress_policy(net_policy)?;
+        let network_id = job_id
+            .private_network_id()
+            .ok_or_else(|| format!("job {job_id} has no private network id"))?;
+        let used_mesh_ids: Vec<u64> = mesh_ids.into_iter().filter(|&id| id != 0).collect();
+        let meshes =
+            MeshSet::new(&used_mesh_ids).map_err(|e| format!("invalid mesh memberships: {e}"))?;
         let block = self.take_block()?;
         let tenant_id = self.tenant_of(tenant_id);
         let registered = (|| {
@@ -369,7 +381,7 @@ impl WorkerNet {
                 .register_sandbox(SandboxRegistration {
                     job_id,
                     tenant_id,
-                    network_id: tenant_id,
+                    network_id,
                     epoch,
                     lease_deadline_ms: self.clock.ms_at(lease_deadline),
                     egress_blocks: block.into_iter().collect(),
@@ -380,6 +392,13 @@ impl WorkerNet {
                     imported_state: None,
                 })
                 .map_err(|e| format!("register sandbox on switch: {e}"))?;
+            if let Err(e) = self
+                .switch
+                .set_mesh_memberships(job_id, environment_id, meshes)
+            {
+                self.switch.close_and_unregister_sandbox(job_id);
+                return Err(format!("set mesh memberships on switch: {e}"));
+            }
             Ok(())
         })();
         match registered {
@@ -531,6 +550,11 @@ impl StandbyWorkerNet {
             switch_sock,
             DEFAULT_SPIN_ITERS,
         )?;
+        for (job_id, network_id) in standby.prepared_home_networks() {
+            if job_id.private_network_id() != Some(network_id) {
+                return Err(SwitchUpgradeError::HomeNetworkMismatch { job_id, network_id });
+            }
+        }
         Ok(Self {
             standby,
             clock,
@@ -723,6 +747,8 @@ mod tests {
             .attach(
                 JobId::new(1, 1),
                 None,
+                0,
+                [0; 4],
                 PlacementEpoch(1),
                 lease,
                 &path,
@@ -744,6 +770,8 @@ mod tests {
         net.attach(
             JobId::new(1, 2),
             None,
+            0,
+            [0; 4],
             PlacementEpoch(1),
             lease,
             &path,
@@ -792,6 +820,8 @@ mod tests {
             .attach(
                 job,
                 None,
+                0,
+                [0; 4],
                 PlacementEpoch(1),
                 lease,
                 &path,
@@ -837,6 +867,88 @@ mod tests {
     }
 
     #[test]
+    fn each_job_is_registered_on_its_own_network_with_its_environment_and_meshes() {
+        let tmp = temp_dir("private-net");
+        let lease = Instant::now() + Duration::from_secs(60);
+        let me = std::process::id();
+        let cfg = NetConfig {
+            egress_blocks: (0..3)
+                .map(|i| ("203.0.113.7".parse().unwrap(), 1024 + 64 * i, 64))
+                .collect(),
+            ..NetConfig::default()
+        };
+        let net = WorkerNet::start(&cfg, 1, 0, [13; 32]).unwrap();
+        let mesh = rvisor_protocol::MESH_ID_BIT | 5;
+
+        let alone = JobId::new(1, 20);
+        let member = JobId::new(1, 21);
+        let mut wardens = Vec::new();
+        for (job, environment_id, mesh_ids) in [(alone, 0, [0; 4]), (member, 3, [mesh, 0, 0, 0])] {
+            let path = tmp.0.join(format!("w-{}.nic", job.sequence));
+            let listener = UnixListener::bind(&path).unwrap();
+            net.attach(
+                job,
+                Some(9),
+                environment_id,
+                mesh_ids,
+                PlacementEpoch(1),
+                lease,
+                &path,
+                me,
+                None,
+            )
+            .unwrap();
+            let (warden, _) = listener.accept().unwrap();
+            wardens.push(WardenShmNicHandle::attach_from_peer_default(&warden).unwrap());
+        }
+
+        let switch = net.switch();
+        for job in [alone, member] {
+            let state = switch.export_sandbox_state(job).unwrap();
+            assert_eq!(state.tenant_id, 9);
+            assert_eq!(Some(state.network_id), job.private_network_id());
+        }
+        assert_eq!(switch.environment_id(alone), Some(0));
+        assert_eq!(switch.mesh_memberships(alone), Some(MeshSet::EMPTY));
+        assert_eq!(switch.environment_id(member), Some(3));
+        assert_eq!(
+            switch.mesh_memberships(member),
+            Some(MeshSet::new(&[mesh]).unwrap())
+        );
+
+        // Refused before anything is taken: a job id with no network id, a mesh id that is
+        // not one.
+        let blocks = net.free_egress_block_count();
+        assert_eq!(blocks, 1);
+        let path = tmp.0.join("refused.nic");
+        for (job, mesh_ids, expected) in [
+            (JobId::new(1, 1 << 47), [0; 4], "no private network id"),
+            (JobId::new(1, 22), [5, 0, 0, 0], "invalid mesh memberships"),
+        ] {
+            let err = net
+                .attach(
+                    job,
+                    Some(9),
+                    0,
+                    mesh_ids,
+                    PlacementEpoch(1),
+                    lease,
+                    &path,
+                    me,
+                    None,
+                )
+                .unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
+        assert_eq!(net.free_egress_block_count(), blocks);
+        assert_eq!(net.attached_sandbox_count(), 2);
+
+        net.detach(alone);
+        net.detach(member);
+        net.stop();
+    }
+
+    #[test]
     fn attach_without_policy_keeps_worker_default() {
         let tmp = temp_dir("policy-none");
         let lease = Instant::now() + Duration::from_secs(60);
@@ -860,8 +972,18 @@ mod tests {
             let path = tmp.0.join(format!("w-{i}.nic"));
             let listener = UnixListener::bind(&path).unwrap();
             let job = JobId::new(1, 10 + i as u64);
-            net.attach(job, None, PlacementEpoch(1), lease, &path, me, None)
-                .unwrap();
+            net.attach(
+                job,
+                None,
+                0,
+                [0; 4],
+                PlacementEpoch(1),
+                lease,
+                &path,
+                me,
+                None,
+            )
+            .unwrap();
             let (warden, _) = listener.accept().unwrap();
             let _handle = WardenShmNicHandle::attach_from_peer_default(&warden).unwrap();
 
@@ -916,8 +1038,18 @@ mod tests {
         let lease = Instant::now() + Duration::from_secs(60);
         let me = std::process::id();
         let job = JobId::new(1, 20);
-        net.attach(job, None, PlacementEpoch(1), lease, &path, me, Some(&bytes))
-            .unwrap();
+        net.attach(
+            job,
+            None,
+            0,
+            [0; 4],
+            PlacementEpoch(1),
+            lease,
+            &path,
+            me,
+            Some(&bytes),
+        )
+        .unwrap();
         let (warden, _) = listener.accept().unwrap();
         let mut nic = WardenShmNicHandle::attach_from_peer_default(&warden).unwrap();
 
@@ -983,8 +1115,18 @@ mod tests {
         let lease = Instant::now() + Duration::from_secs(60);
         let me = std::process::id();
         let job = JobId::new(1, 30);
-        net.attach(job, None, PlacementEpoch(1), lease, &path, me, Some(&bytes))
-            .unwrap();
+        net.attach(
+            job,
+            None,
+            0,
+            [0; 4],
+            PlacementEpoch(1),
+            lease,
+            &path,
+            me,
+            Some(&bytes),
+        )
+        .unwrap();
         let (warden, _) = listener.accept().unwrap();
         let _handle = WardenShmNicHandle::attach_from_peer_default(&warden).unwrap();
 
@@ -1023,6 +1165,8 @@ mod tests {
                 .attach(
                     JobId::new(1, 40 + i as u64),
                     None,
+                    0,
+                    [0; 4],
                     PlacementEpoch(1),
                     lease,
                     &path,

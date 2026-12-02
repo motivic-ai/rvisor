@@ -242,6 +242,11 @@ impl Drop for MissingWatch {
     }
 }
 
+/// Opens and closes the kernel-mode userfaultfd used to watch missing guest memory.
+pub fn probe_userfaultfd() -> Result<(), PlatformError> {
+    open_uffd().map(drop)
+}
+
 fn open_uffd() -> Result<OwnedFd, PlatformError> {
     let flags = crate::sys::O_CLOEXEC | crate::sys::O_NONBLOCK;
     let raw = match crate::sys::userfaultfd(flags) {

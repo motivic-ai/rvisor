@@ -42,6 +42,7 @@ fn create_req(req_id: RequestId, manifest: Digest) -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -80,6 +81,7 @@ fn resume_req(
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -102,7 +104,9 @@ fn place_and_stop(
         placed_at_unix_ms: 0,
     };
     log.append_placement(term, placement).unwrap();
-    log.record_manifest_owner(term, job_id, manifest).unwrap();
+    let incarnation = log.job(job_id).unwrap().incarnation;
+    log.record_manifest_owner(term, job_id, manifest, incarnation)
+        .unwrap();
     let stop_exit = ExitRecord {
         record_version: RECORD_VERSION,
         job_id,
@@ -343,7 +347,7 @@ fn a_resume_of_a_terminal_job_is_refused_whatever_the_request_says() {
             .job_id;
         place(&mut log, term, job_id, 1);
         if version >= SHARD_SM_VERSION_V2 {
-            log.record_manifest_owner(term, job_id, m1).unwrap();
+            log.record_manifest_owner(term, job_id, m1, 1).unwrap();
         }
         log.append_exit(term, exit_record(job_id, 1, reason))
             .unwrap();
@@ -466,7 +470,10 @@ fn remote_log_client_exposes_incarnation_and_preserves_precondition_error() {
         )
         .unwrap()
         .unwrap();
-    client.record_manifest_owner(job_id, m1).unwrap().unwrap();
+    client
+        .record_manifest_owner(job_id, m1, 1)
+        .unwrap()
+        .unwrap();
     client
         .append_exit(
             term,

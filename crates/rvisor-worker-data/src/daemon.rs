@@ -1067,17 +1067,12 @@ fn accept_unix_loop(
 
                         // Daemon creates the sealed `RingPair` with daemon-enforced size quotas
                         // and passes the client half's 6 fds over `SCM_RIGHTS`.
-                        let Ok(mut endpoint) =
-                            RingPair::send_to_peer(&stream, conn_shared.config.ring_config)
-                        else {
+                        let mut ring_config = conn_shared.config.ring_config;
+                        ring_config.req.spin = conn_shared.config.ring_spin_policy;
+                        ring_config.resp.spin = conn_shared.config.ring_spin_policy;
+                        let Ok(endpoint) = RingPair::send_to_peer(&stream, ring_config) else {
                             return;
                         };
-                        endpoint
-                            .tx_mut()
-                            .set_spin_policy(conn_shared.config.ring_spin_policy);
-                        endpoint
-                            .rx_mut()
-                            .set_spin_policy(conn_shared.config.ring_spin_policy);
                         // Clear handshake timeouts and immediately drop the duplicate Unix socket
                         // FD (RingEndpoint already owns its companion clone) so sessions never
                         // leak an extra FD.

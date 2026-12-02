@@ -47,8 +47,8 @@ use rvisor_ring::{
     NIC_FLAG_CONTROL_ENDPOINT, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS, NIC_FLAG_GSO,
     NIC_FLAG_RX_CSUM, NIC_FLAG_TX_CSUM, NIC_FRAME_META_LEN, NIC_FRAME_META_VERSION,
     NIC_MAX_GSO_PAYLOAD_LEN, NicFrameMeta, PeerCred, RingConfig, RingConsumer, RingEndpoint,
-    RingError, RingPair, RingPairConfig, RingProducer, StandbyRingConsumer, StandbyRingProducer,
-    peer_cred, recv_all_fds, send_all_fds,
+    RingError, RingPair, RingPairConfig, RingProducer, SpinPolicy, StandbyRingConsumer,
+    StandbyRingProducer, peer_cred, recv_all_fds, send_all_fds,
 };
 
 use crate::nic::{
@@ -1044,13 +1044,13 @@ impl SharedMemNicPort {
             handover.rx_shm_fd,
             handover.rx_wake_rx_fd,
             handover.rx_wake_tx_fd,
-            spin_iters,
+            SpinPolicy::Iters(spin_iters),
         )?;
         let from_warden = RingConsumer::attach_standby(
             handover.tx_shm_fd,
             handover.tx_wake_rx_fd,
             handover.tx_wake_tx_fd,
-            spin_iters,
+            SpinPolicy::Iters(spin_iters),
         )?;
         if to_warden.capacity() != meta.rx_capacity
             || to_warden.max_msg_len() != meta.rx_max_msg_len
@@ -1849,7 +1849,7 @@ impl WardenShmNicHandle {
     /// Attach to a switch-created shared-memory NIC ring pair over Unix domain socket `sock` with
     /// custom adaptive `spin_iters`.
     pub fn attach_from_peer(sock: impl AsFd, spin_iters: u32) -> Result<Self, ShmNicError> {
-        let ep = RingPair::attach_from_peer(sock, spin_iters)?;
+        let ep = RingPair::attach_from_peer(sock, SpinPolicy::Iters(spin_iters))?;
         if (ep.tx().max_msg_len() as usize) < VirtNicFrameHeader::WIRE_LEN
             || (ep.rx().max_msg_len() as usize) < VirtNicFrameHeader::WIRE_LEN
         {
@@ -2134,13 +2134,13 @@ impl WardenShmNicHandle {
             fds.tx_shm_fd,
             fds.tx_wake_rx_fd,
             fds.tx_wake_tx_fd,
-            spin_iters,
+            SpinPolicy::Iters(spin_iters),
         )?;
         let rx = RingConsumer::attach_standby(
             fds.rx_shm_fd,
             fds.rx_wake_rx_fd,
             fds.rx_wake_tx_fd,
-            spin_iters,
+            SpinPolicy::Iters(spin_iters),
         )?;
         Ok(StandbyWardenShmNic {
             tx,

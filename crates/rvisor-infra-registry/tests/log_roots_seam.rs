@@ -87,6 +87,7 @@ fn cold_boot_create_req(
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -466,7 +467,7 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
         .unwrap()
         .expect("place job1");
     log_client
-        .record_manifest_owner(job1, stop_manifest.digest)
+        .record_manifest_owner(job1, stop_manifest.digest, 1)
         .unwrap()
         .expect("record stop_manifest owner");
     log_client
@@ -506,7 +507,7 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
         .unwrap()
         .expect("place job2");
     log_client
-        .record_manifest_owner(job2, fork_manifest.digest)
+        .record_manifest_owner(job2, fork_manifest.digest, 1)
         .unwrap()
         .expect("record fork_manifest owner");
     log_client
@@ -655,7 +656,7 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
     let (protected_manifest, _, protected_page) =
         put_snapshot_closure(&store, b"protected-during-outage", b"OUTAGE");
     log_client
-        .record_manifest_owner(job1, protected_manifest.digest)
+        .record_manifest_owner(job1, protected_manifest.digest, 1)
         .unwrap()
         .expect("re-record owner");
     log_server.shutdown();
@@ -726,7 +727,7 @@ fn real_registry_binary_protects_stopped_and_owned_snapshots_over_log_addr() {
         .unwrap()
         .expect("place job1");
     log_client
-        .record_manifest_owner(job1, stop_manifest.digest)
+        .record_manifest_owner(job1, stop_manifest.digest, 1)
         .unwrap()
         .expect("record stop_manifest");
     log_client
@@ -765,7 +766,7 @@ fn real_registry_binary_protects_stopped_and_owned_snapshots_over_log_addr() {
         .unwrap()
         .expect("place job2");
     log_client
-        .record_manifest_owner(job2, fork_manifest.digest)
+        .record_manifest_owner(job2, fork_manifest.digest, 1)
         .unwrap()
         .expect("record fork_manifest");
     log_client
@@ -988,6 +989,7 @@ fn image_build_create_req(spec_id: Option<BlobId>, req_seq: u64, now_ms: u64) ->
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -1019,6 +1021,7 @@ fn image_build_resume_req(job_id: JobId, req_seq: u64, now_ms: u64) -> JobCreate
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 

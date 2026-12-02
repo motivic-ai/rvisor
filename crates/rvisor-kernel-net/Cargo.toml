@@ -26,3 +26,7 @@ harness = false
 [[bench]]
 name = "tls_split"
 harness = false
+
+[[bench]]
+name = "unix_gc"
+harness = false

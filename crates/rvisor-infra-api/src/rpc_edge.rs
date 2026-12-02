@@ -43,7 +43,7 @@ use rvisor_rpc::edge::{
 };
 use rvisor_rpc::{RequestContext, RpcError, RpcHandler, ServerStream, StatusCode};
 
-use crate::directory::{DirectoryError, normalize_dns_label};
+use crate::directory::{DirectoryError, normalize_dns_label, private_network_id};
 use crate::http::trim_ascii_ows;
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
@@ -233,6 +233,7 @@ impl ApiRpcHandler {
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         if req.mode == CreateMode::Resume {
             let target = resume_target(&self.state, auth, req.job_id)
@@ -348,14 +349,10 @@ impl ApiRpcHandler {
         if !outcome.deduplicated
             && let Some(ref alias) = normalized_name
         {
+            let home = private_network_id(outcome.job_id).map_err(map_directory_error_rpc)?;
             self.state
                 .aliases
-                .set(
-                    effective_tenant_id,
-                    effective_tenant_id,
-                    alias,
-                    outcome.job_id,
-                )
+                .set(effective_tenant_id, home, alias, outcome.job_id)
                 .map_err(map_directory_error_rpc)?;
         }
 
@@ -1231,7 +1228,7 @@ fn sandbox_record_from_query(status: &JobQueryStatus, name: String) -> SandboxRe
         exit_code: status.exit.map_or(0, |e| e.exit_code),
         exit_count: status.exit_count,
         name,
-        last_snapshot: status.last_snapshot.unwrap_or_default(),
+        last_snapshot: status.current_snapshot().unwrap_or_default(),
     }
 }
 

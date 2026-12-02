@@ -45,6 +45,7 @@
 mod cpuid;
 pub mod machine;
 mod machine_state;
+mod machine_view;
 mod uapi;
 
 pub use machine::{
@@ -4997,6 +4998,29 @@ mod tests {
 
     use super::*;
 
+    /// Keeps `SIGCHLD` blocked on this thread. The spawner threads of the ptrace and systrap
+    /// backends hold every signal blocked, so the exit of one of their stub children can leave
+    /// a `SIGCHLD` pending for the process, and that interrupts a `KVM_RUN` on a thread that has
+    /// it open. A test whose run has to reach its exit undisturbed holds this.
+    struct SigchldBlocked(u64);
+
+    impl SigchldBlocked {
+        fn new() -> Self {
+            use rvisor_kernel_abi::signal::{SIG_BLOCK, SIGCHLD};
+            let mut old = 0;
+            crate::sys::rt_sigprocmask(SIG_BLOCK, Some(&(1 << (SIGCHLD - 1))), Some(&mut old))
+                .expect("block SIGCHLD");
+            Self(old)
+        }
+    }
+
+    impl Drop for SigchldBlocked {
+        fn drop(&mut self) {
+            use rvisor_kernel_abi::signal::SIG_SETMASK;
+            let _ = crate::sys::rt_sigprocmask(SIG_SETMASK, Some(&self.0), None);
+        }
+    }
+
     #[test]
     fn dirty_ring_unknown_reports_all_dirty_logged_slots_and_clears_on_disable() {
         let host = LinuxHost::new();
@@ -5716,6 +5740,7 @@ mod tests {
 
     #[test]
     fn lstar_stub_error_exit_repairs_kernel_gs_base() {
+        let _sigchld = SigchldBlocked::new();
         let host = LinuxHost::new();
         let kvm = match KvmPlatform::with_registry(host.registry()) {
             Ok(p) => p,
@@ -5963,6 +5988,8 @@ mod tests {
     fn reset_vcpu_clears_debugregs_events_caches_scratch_and_unsettled_msr() {
         use rvisor_kernel_arch::Arch;
         use uapi::KVM_GET_DEBUGREGS;
+
+        let _sigchld = SigchldBlocked::new();
 
         let host = crate::host::LinuxHost::new();
         let kvm = match KvmPlatform::with_registry(host.registry()) {

@@ -2837,7 +2837,6 @@ fn m6_demo_5_ingress_tls_split_sni_proxy_and_proxy_v2() {
         SniTarget {
             job_id,
             backend_addr: term_addr,
-            network_id: 1,
         },
     );
     sni_dir.insert(
@@ -2845,7 +2844,6 @@ fn m6_demo_5_ingress_tls_split_sni_proxy_and_proxy_v2() {
         SniTarget {
             job_id,
             backend_addr: pass_addr,
-            network_id: 1,
         },
     );
 

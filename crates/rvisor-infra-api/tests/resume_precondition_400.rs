@@ -166,7 +166,9 @@ impl Stack {
 
     fn place_and_stop(&self, job_id: JobId, epoch: u64, manifest: Digest) {
         self.place(job_id, epoch);
-        self.shared.record_manifest_owner(job_id, manifest).unwrap();
+        self.shared
+            .record_manifest_owner(job_id, manifest, 1)
+            .unwrap();
         self.exit(job_id, epoch, ExitReason::Moved);
     }
 
@@ -376,7 +378,9 @@ fn stale_delayed_resume_against_older_incarnation_returns_409_and_does_not_roll_
                     },
                 )
                 .unwrap();
-            shared_for_hook.record_manifest_owner(job_id, m2).unwrap();
+            shared_for_hook
+                .record_manifest_owner(job_id, m2, 2)
+                .unwrap();
             shared_for_hook
                 .append_exit(
                     LeaderTerm(1),
