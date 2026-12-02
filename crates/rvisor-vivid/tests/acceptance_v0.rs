@@ -4160,6 +4160,177 @@ mod x86_64_machine_tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    // Walks the guest's four-level page tables at `cr3` for `vaddr`: the physical address if
+    // every level is present, and each entry it read.
+    fn diag_walk(machine: &X86_64Machine, cr3: u64, vaddr: u64) -> (Option<u64>, String) {
+        const ADDR: u64 = 0x000f_ffff_ffff_f000;
+        let mut table = cr3 & ADDR;
+        let mut seen = Vec::new();
+        for level in (0..4u64).rev() {
+            let idx = (vaddr >> (12 + 9 * level)) & 0x1ff;
+            let mut raw = [0u8; 8];
+            if machine
+                .read_guest_memory(GuestAddress(table + idx * 8), &mut raw)
+                .is_err()
+            {
+                seen.push(format!("L{level}[{idx:#x}]@{table:#x}=unreadable"));
+                return (None, seen.join(" "));
+            }
+            let entry = u64::from_le_bytes(raw);
+            seen.push(format!("L{level}[{idx:#x}]@{table:#x}={entry:#x}"));
+            if entry & 1 == 0 {
+                return (None, seen.join(" "));
+            }
+            if (1..3).contains(&level) && entry & 0x80 != 0 {
+                let mask = (1u64 << (12 + 9 * level)) - 1;
+                return (
+                    Some((entry & ADDR & !mask) | (vaddr & mask)),
+                    seen.join(" "),
+                );
+            }
+            table = entry & ADDR;
+        }
+        (Some(table | (vaddr & 0xfff)), seen.join(" "))
+    }
+
+    // Reads guest virtual memory through the guest's page tables, a page at a time.
+    fn diag_read_virt(machine: &X86_64Machine, cr3: u64, vaddr: u64, out: &mut [u8]) -> bool {
+        let mut done = 0usize;
+        while done < out.len() {
+            let at = vaddr + done as u64;
+            let take = (0x1000 - (at & 0xfff) as usize).min(out.len() - done);
+            let Some(phys) = diag_walk(machine, cr3, at).0 else {
+                return false;
+            };
+            if machine
+                .read_guest_memory(GuestAddress(phys), &mut out[done..done + take])
+                .is_err()
+            {
+                return false;
+            }
+            done += take;
+        }
+        true
+    }
+
+    // What of the host decides how KVM runs a guest here.
+    fn diag_print_host() {
+        const FLAGS: [&str; 22] = [
+            "vmx",
+            "ept",
+            "vpid",
+            "unrestricted_guest",
+            "ept_ad",
+            "ept_1gb",
+            "flexpriority",
+            "shadow_vmcs",
+            "smep",
+            "smap",
+            "umip",
+            "fsgsbase",
+            "pku",
+            "ospke",
+            "la57",
+            "pdpe1gb",
+            "pcid",
+            "invpcid",
+            "xsaves",
+            "erms",
+            "fsrm",
+            "hypervisor",
+        ];
+        let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        for key in [
+            "vendor_id",
+            "cpu family",
+            "model\t",
+            "model name",
+            "stepping",
+            "microcode",
+        ] {
+            if let Some(line) = cpuinfo.lines().find(|l| l.starts_with(key)) {
+                eprintln!("=== DIAG host {}", line.replace('\t', " "));
+            }
+        }
+        for key in ["flags", "vmx flags", "bugs"] {
+            let Some(line) = cpuinfo
+                .lines()
+                .find(|l| l.split(':').next().is_some_and(|k| k.trim() == key))
+            else {
+                eprintln!("=== DIAG host {key}: no such line");
+                continue;
+            };
+            let words: Vec<&str> = line
+                .split(':')
+                .nth(1)
+                .unwrap_or("")
+                .split_whitespace()
+                .collect();
+            if key == "flags" {
+                let have: Vec<&str> = FLAGS
+                    .iter()
+                    .copied()
+                    .filter(|f| words.contains(f))
+                    .collect();
+                let lack: Vec<&str> = FLAGS
+                    .iter()
+                    .copied()
+                    .filter(|f| !words.contains(f))
+                    .collect();
+                eprintln!("=== DIAG host flags have={have:?} lack={lack:?}");
+            } else {
+                eprintln!("=== DIAG host {key}: {}", words.join(" "));
+            }
+        }
+        for (dir, names) in [
+            (
+                "/sys/module/kvm_intel/parameters",
+                &[
+                    "ept",
+                    "unrestricted_guest",
+                    "vpid",
+                    "nested",
+                    "flexpriority",
+                    "eptad",
+                    "enable_shadow_vmcs",
+                    "emulate_invalid_guest_state",
+                    "fasteoi",
+                    "enable_apicv",
+                    "pml",
+                ][..],
+            ),
+            (
+                "/sys/module/kvm_amd/parameters",
+                &["npt", "nested", "avic"][..],
+            ),
+            (
+                "/sys/module/kvm/parameters",
+                &[
+                    "tdp_mmu",
+                    "ignore_msrs",
+                    "enable_vmware_backdoor",
+                    "eager_page_split",
+                ][..],
+            ),
+        ] {
+            let values: Vec<String> = names
+                .iter()
+                .filter_map(|n| {
+                    fs::read_to_string(format!("{dir}/{n}"))
+                        .ok()
+                        .map(|v| format!("{n}={}", v.trim()))
+                })
+                .collect();
+            eprintln!("=== DIAG host {dir}: {}", values.join(" "));
+        }
+        eprintln!(
+            "=== DIAG host version: {}",
+            fs::read_to_string("/proc/version")
+                .unwrap_or_default()
+                .trim()
+        );
+    }
+
     fn diag_print_state(
         machine: &X86_64Machine,
         vmlinux: &[u8],
@@ -4203,8 +4374,13 @@ mod x86_64_machine_tests {
         for v in 0..vcpus {
             let base = 6 + 9 * v;
             let (regs, sregs, lapic) = (secs[base + 1], secs[base + 2], secs[base + 5]);
+            if sample > 0 && d(secs[base], 0) == 1 {
+                // Never started; the first sample showed it.
+                continue;
+            }
             let rip = q(regs, 128);
             let rsp = q(regs, 48);
+            let (cr2, cr3) = (q(sregs, 232), q(sregs, 240));
             let gprs: Vec<String> = (0..16).map(|i| format!("{:x}", q(regs, i * 8))).collect();
             eprintln!(
                 "=== DIAG {tag} sample {sample} vcpu {v}: mp_state={} rip={rip:#x}{} rsp={rsp:#x} \
@@ -4225,12 +4401,35 @@ mod x86_64_machine_tests {
                 "    gprs(rax,rbx,rcx,rdx,rsi,rdi,rsp,rbp,r8..r15)={}",
                 gprs.join(",")
             );
+            eprintln!(
+                "    fs_base={:#x} gs_base={:#x} tr_base={:#x} gdt={:#x} idt={:#x} ss={:#x}",
+                q(sregs, 72),
+                q(sregs, 96),
+                q(sregs, 144),
+                q(sregs, 192),
+                q(sregs, 208),
+                u16::from_le_bytes(sregs[132..134].try_into().unwrap()),
+            );
+            for (name, addr) in [
+                ("cr2", cr2),
+                ("rsp", rsp),
+                ("rip", rip),
+                ("gs", q(sregs, 96)),
+            ] {
+                let (phys, seen) = diag_walk(machine, cr3, addr);
+                eprintln!("    walk {name}={addr:#x} -> {phys:x?}: {seen}");
+            }
+            let mut at_cr2 = [0u8; 64];
+            if diag_read_virt(machine, cr3, cr2 & !0x3f, &mut at_cr2) {
+                eprintln!("    at cr2&~63: {}", diag_hex(&at_cr2));
+            }
             let mut code = [0u8; 24];
-            let code_ok = diag_phys(rip).is_some_and(|phys| {
-                machine
-                    .read_guest_memory(GuestAddress(phys), &mut code)
-                    .is_ok()
-            });
+            let code_ok = diag_read_virt(machine, cr3, rip, &mut code)
+                || diag_phys(rip).is_some_and(|phys| {
+                    machine
+                        .read_guest_memory(GuestAddress(phys), &mut code)
+                        .is_ok()
+                });
             eprintln!(
                 "    code={}",
                 if code_ok {
@@ -4265,25 +4464,21 @@ mod x86_64_machine_tests {
                 diag_hex(secs[base + 6]),
                 diag_hex(&sregs[280..312])
             );
-            if let Some(phys) = diag_phys(rsp) {
-                let mut stack = [0u8; 8 * 40];
-                if machine
-                    .read_guest_memory(GuestAddress(phys), &mut stack)
-                    .is_ok()
-                {
-                    let frames: Vec<String> = stack
-                        .as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|c| u64::from_le_bytes(*c))
-                        .map(|w| format!("{w:x}{}", diag_symbol(vmlinux, w)))
-                        .collect();
-                    eprintln!("    stack={}", frames.join(" "));
-                } else {
-                    eprintln!("    stack=unreadable");
-                }
+            // To the end of the stack's page, at most 64 words: a read across the guard page
+            // below an exception stack would fail as a whole.
+            let words = ((0x1000 - (rsp & 0xfff)) / 8).min(64) as usize;
+            let mut stack = vec![0u8; 8 * words];
+            if diag_read_virt(machine, cr3, rsp, &mut stack) {
+                let frames: Vec<String> = stack
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| u64::from_le_bytes(*c))
+                    .map(|w| format!("{w:x}{}", diag_symbol(vmlinux, w)))
+                    .collect();
+                eprintln!("    stack={}", frames.join(" "));
             } else {
-                eprintln!("    stack=not in the image or the direct map");
+                eprintln!("    stack=unreadable through the guest's page tables");
             }
             if sample == 0 {
                 let msrs = secs[base + 8];
@@ -4296,7 +4491,7 @@ mod x86_64_machine_tests {
     }
 
     fn diag_sample_vcpus(machine: &mut X86_64Machine, vmlinux: &[u8], tag: &str) {
-        for sample in 0..6 {
+        for sample in 0..4 {
             if let Err(err) = machine.pause() {
                 eprintln!("=== DIAG {tag} sample {sample}: pause failed: {err:?}");
                 return;
@@ -4325,12 +4520,21 @@ mod x86_64_machine_tests {
             0xffff_ffff_8100_0000u64,
             diag_symbol(&vmlinux, 0xffff_ffff_8100_0000)
         );
-        let variants: [(u8, &str); 5] = [
+        diag_print_host();
+        // The boot stops where the kernel turns on SMEP, SMAP, UMIP and FSGSBASE, and the page
+        // it then faults on holds what it shares with KVM: one variant without each.
+        let variants: [(u8, &str); 11] = [
             (4, ""),
             (1, ""),
-            (4, "nosmp"),
-            (4, "idle=poll"),
-            (4, "clearcpuid=xsaves"),
+            (1, "clearcpuid=umip"),
+            (1, "clearcpuid=smap"),
+            (1, "clearcpuid=smep"),
+            (1, "clearcpuid=fsgsbase"),
+            (1, "clearcpuid=smap,smep,umip,fsgsbase"),
+            (1, "nopv"),
+            (1, "no-kvmapf no-steal-acc"),
+            (1, "mitigations=off"),
+            (1, "clearcpuid=smap,smep,umip,fsgsbase nopv mitigations=off"),
         ];
         let mut failed = Vec::new();
         for (idx, (vcpus, extra)) in variants.iter().enumerate() {
@@ -4367,7 +4571,9 @@ mod x86_64_machine_tests {
                 thread::sleep(Duration::from_millis(120));
                 diag_sample_vcpus(&mut machine, &vmlinux, &tag);
             }
-            let saw_ready = machine.wait_console(b"VIVID-FIXTURE-READY", t0 + BOOT_DEADLINE);
+            // A boot takes well under a second where it works.
+            let saw_ready =
+                machine.wait_console(b"VIVID-FIXTURE-READY", t0 + Duration::from_secs(10));
             let exit = machine.wait_exit(Instant::now() + Duration::from_secs(5));
             let counters = machine.exit_counters();
             let ok = saw_ready && exit == Some(MachineExit::Reset);
