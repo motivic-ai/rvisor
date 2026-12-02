@@ -1963,12 +1963,13 @@ impl<S: StateMachine> RaftActor<S> {
                 .transport_commit_index
                 .max(self.core.applied_index())
                 .max(self.core.snapshot_index());
-            // Only the newest: an older one may lack a peer that a later committed one added.
-            let newest = (through + 1..=self.core.commit_index())
+            // Only the newest that decodes: an older one may lack a peer that a later committed
+            // one added.
+            let newest = (through..self.core.commit_index())
                 .rev()
-                .filter_map(|index| self.core.entry_at(index))
-                .find(|entry| entry.kind == EntryKind::ConfChange)
-                .and_then(|entry| ClusterConfig::decode(&entry.payload).ok());
+                .filter_map(|previous| self.core.entry_at(previous + 1))
+                .filter(|entry| entry.kind == EntryKind::ConfChange)
+                .find_map(|entry| ClusterConfig::decode(&entry.payload).ok());
             if let Some(cfg) = newest {
                 self.unregister_removed_peers(&cfg);
             }

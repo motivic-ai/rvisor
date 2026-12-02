@@ -294,6 +294,39 @@ fn raft_stop_keeps_a_voter_an_older_committed_configuration_lacks() {
 }
 
 #[test]
+fn raft_stop_undecodable_configuration_does_not_hide_a_removal() {
+    let mut group = Group::new();
+    let removed = group
+        .actor
+        .core
+        .config()
+        .apply_change(&ConfChange::RemoveVoter { node_id: 1 })
+        .unwrap();
+    group.pass([append(
+        0,
+        vec![
+            entry(1, EntryKind::Normal, vec![1]),
+            entry(2, EntryKind::ConfChange, removed.encode()),
+            entry(3, EntryKind::ConfChange, vec![]),
+        ],
+        3,
+    )]);
+    assert_eq!(group.node.commit_index(), 3);
+    assert_eq!(group.actor.fatal_error, None);
+    let registered = group.actor.transport.registered_peer_ids();
+    assert!(!registered.contains(&1), "{registered:?}");
+}
+
+#[test]
+fn raft_stop_kept_by_a_snapshot_at_the_last_index() {
+    let mut group = Group::new();
+    group.pass([group.snapshot(u64::MAX, vec![1])]);
+    assert_eq!(group.actor.fatal_error, None);
+    assert_eq!(group.node.stopped_at(), Some(1));
+    assert_eq!(group.node.applied_index(), 0);
+}
+
+#[test]
 fn raft_stop_begins_only_in_apply() {
     let mut group = Group::new();
     group.actor.sm.stop_at_noop = Some(1);
