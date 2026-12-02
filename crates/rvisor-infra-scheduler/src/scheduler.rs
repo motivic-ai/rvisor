@@ -1438,7 +1438,8 @@ impl SchedulerState {
                 worker_id,
                 attempt,
                 epoch,
-                0,
+                // Keep the unset marker for an invalid id from outside log admission.
+                cand.job_id.private_network_id().unwrap_or(0),
                 0,
                 unix_now_ms(),
             );
