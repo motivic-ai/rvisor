@@ -3208,6 +3208,23 @@ mod tests {
     }
 
     #[test]
+    fn relay_tampered_frame_from_a_known_sender_leaves_its_window() {
+        let mut tx = relay_router(1);
+        let mut rx = relay_router(2);
+        assert!(relayed(&mut rx, &relay_frame(&mut tx)));
+        let held_back = relay_frame(&mut tx);
+        let ahead = (0..300).map(|_| relay_frame(&mut tx)).last().unwrap();
+        let mut bad = ahead.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            rx.handle_inter_region_frame(&bad, Instant::now()),
+            InterRegionAction::Dropped(DropReason::HairpinAuthFailed)
+        );
+        assert!(relayed(&mut rx, &held_back));
+        assert!(relayed(&mut rx, &ahead));
+    }
+
+    #[test]
     fn relay_sequence_limit_rotates_identity_and_subkey() {
         let mut tx = relay_router(1);
         let mut rx = relay_router(2);

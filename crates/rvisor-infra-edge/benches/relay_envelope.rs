@@ -1,5 +1,15 @@
 #![forbid(unsafe_code)]
 
+//! What the per-sender subkey costs the inter-region relay: sealing and opening one frame
+//! under the regional key with the former 16-byte prefix ("flat", written out here) against
+//! the per-sender subkey with the 26-byte prefix, the derivation alone and with a first open,
+//! and `EdgeRouter::handle_inter_region_frame` for a known sender and for a sender's first
+//! frame. One thread, no sockets, trials interleaved.
+//!
+//! ```sh
+//! cargo bench -p rvisor-infra-edge --bench relay_envelope
+//! ```
+
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
