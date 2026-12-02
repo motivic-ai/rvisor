@@ -11936,191 +11936,222 @@ wall time: 30 s of TRACE_BUDGET_S=900
 ## Device memory residue between processes, and the cost of overwriting the card (2026-12-02, L40S, driver 615.71.09)
 
 For the scrub a worker has to run on a GPU slot between two jobs (issue 2306): does device memory that one
-process wrote come back to the next process that allocates, and what does zeroing and reading back all of it cost.
+process wrote come back to the next process that allocates, and what does zeroing and reading back the card cost.
 
 - **Commands (two invocations, back to back):** `crates/rvisor-warden-gpu/tools/native_gpu_residue.sh 4096`, then
   `crates/rvisor-warden-gpu/tools/native_gpu_residue.sh max`, each with its output redirected to a file. The
   script compiles `tools/native_gpu_probe/residue.c` with `cc -O2` against the CUDA driver API and runs it.
-- **Commit:** the script and the probe of `7d308177` on this branch, copied to the host; the author compared the
-  two files' sha256 on the host with the commit's before the run. Nothing else of the repository is used.
-- **Machine:** a shared x86-64 cloud virtual machine with one NVIDIA L40S (46,068 MiB), Linux 7.0.0-1017-aws,
-  NVIDIA driver 615.71.09, CUDA toolkit 13.4 headers. `memory.used` read 0 MiB
-  before each invocation, and by the author's account nothing else used the card during them. Not bare metal.
+- **Commit:** the script and the probe of `20e2dc75` on this branch, copied to the host; by the author's account
+  the sha256 of the two files on the host matched the commit's before the run. Nothing else of the repository is
+  used.
+- **Machine:** by the author's account a shared x86-64 cloud virtual machine with one NVIDIA L40S and CUDA
+  toolkit 13.4 headers, with nothing else using the card during the invocations. The output shows Linux
+  7.0.0-1017-aws, `cc` 13.3.0, driver 615.71.09, 46,068 MiB, and `memory.used` 0 MiB at each of the script's
+  readings between processes. Not bare metal.
 - **What the probe does.** `fill` allocates with `cuMemAlloc` and writes a marker into every 4 KiB (512 words,
   each the marker XOR its index, so a page that came back at another address would still be recognised). `scan`
-  allocates the same size and reads all of it without writing first. `sweep` allocates everything `cuMemAlloc`
-  will give, in pieces from 1 GiB down to 2 MiB, and reads it. `scrub` allocates the same way, sets every word to
-  zero on the device (`cuMemsetD32`), and reads all of it back. `verify` is the control: a fill read back from the
-  same allocation.
+  allocates the same size and reads all of it without writing first; the host buffer is overwritten with a
+  non-zero byte before every copy from the device, so a copy that delivered nothing would not read as zero.
+  `verify` is the control: a fill read back from the same allocation. `sweep` takes pieces from 1 GiB down to
+  2 MiB until `cuMemAlloc` reports out of memory, and reads them. `scrub` takes pieces the same way, sets every
+  word to a pattern on the device and reads the first 4 KiB of each piece (the control for the set), sets every
+  word to zero (`cuMemsetD32`), and reads all of it back. A failed control, a word that is not zero after a
+  scrub, or pieces that cover less than the free memory less 64 MiB end the probe with status 1, and the script
+  with it.
 
 ### Result
 
-`max` is the card's free memory less 512 MiB, rounded down to 64 MiB: 44,544 MiB here. The 4,096 MiB invocation
-found the same: its control matched all 536,870,912 words and every other read found 0.
+`max` is the card's free memory less 512 MiB, rounded down to 64 MiB: 44,544 MiB here. Every step of both
+invocations ended with the status the sequence expects (0, and 137 for the fill that kills itself after it has
+printed `FILLED`).
 
-| step, whole card | what the read found |
+| step, in the order run, `max` invocation | what the read found |
 |---|---|
+| scan at the start of the invocation | 0 words that are not zero |
 | control: fill, read the same allocation | all 5,838,471,168 words carry the marker (11,403,264 runs of 4 KiB) |
-| scan before any fill | 0 words that are not zero |
 | fill, exit without freeing; scan in a new process | 0 |
 | fill, free, exit; scan in a new process | 0 |
 | fill, `SIGKILL`; scan in a new process | 0 |
 | fill, free, allocate again and scan in the same process | 0 |
-| fill and exit; sweep of everything allocatable in a new process (45,102 MiB in 48 pieces) | 0; the read took 9.1 s |
-| fill and exit; scrub in a new process | 45,102 MiB set to zero in 69 ms, read back in 9.2 s, 0 words not zero |
+| fill and exit; sweep in a new process (45,102 MiB in 48 pieces) | 0 |
+| fill and exit; scrub in a new process (45,102 MiB in 48 pieces) | the pattern read back from the start of all 48 pieces; after the zeroing, 0 words not zero |
 | sweep after the scrub | 0 |
 
-`cuMemGetInfo` reported 45,539 MiB in total and 45,105 MiB free in a process that holds only its context. The
-pieces covered 45,102 MiB or 45,104 MiB and left 3.6 MiB or 1.6 MiB free. `memory.used` read 0 MiB at each of
-the script's readings between processes.
+The 4,096 MiB invocation found the same: its control matched all 536,870,912 words and every other read found 0.
+Its first sweep and its scrub took 45,104 MiB in 46 pieces.
+
+| the scrub's times | `max` invocation | 4,096 MiB invocation |
+|---|---|---|
+| `init_ms`: `cuInit` to a current context | 220 | 165 |
+| `alloc_ms`: taking the pieces | 639 | 10 |
+| `pattern_ms`: the pattern set, a synchronize, 4 KiB read from each piece | 69 | 69 |
+| `set_ms`: the zero set and a synchronize | 69 | 69 |
+| `read_ms`: copies to pageable host memory and a word-by-word scan on one thread | 11,662 | 11,682 |
+| `total_ms`: process start to the report | 12,659 | 11,995 |
+| wall time of the step as the script saw it, teardown included | 12,870 | 12,193 |
+
+`cuMemGetInfo` reported 45,539 MiB in total and 45,105 MiB free before the pieces were taken, in a process that
+holds only its context; the probe does not break the other 434 MiB down. After the pieces were taken it reported
+3.6 MiB or 1.6 MiB free.
 
 ### What it decides
 
-- **On this card and driver, `cuMemAlloc` did not hand a process any word a previous allocation had written,**
-  in five cases at two sizes: the writer exited without freeing, freed, or was killed, and also within one process
-  after a free. The control shows the scan would have seen the marker. This is a sample on one card and one driver
-  version. It is not a statement by the driver's vendor and the scrub does not rely on it.
-- **A scrub that zeroes and reads back everything allocatable costs about 9.2 s on a 46 GiB card,** nearly all of
-  it the read-back over the bus (about 4.8 GiB/s here); the device-side zeroing is 69 ms. The guarantee such a
-  scrub gives is its own coverage: every byte the next process can get from `cuMemAlloc` in pieces of 2 MiB or
-  more was written as zero and read as zero.
-- **Interim choice for the worker's scrub timeout: 60 s per slot** on this card, about six times the measured
-  scrub with a context start. Interim because it rests on two invocations on one shared machine.
+- **Every value read from memory that a previous allocation had written was zero,** in five cases at two sizes:
+  the writer exited without freeing, freed, or was killed; within one process after a free; and in a sweep of
+  45,102 MiB after a writer of 44,544 MiB had exited. The control shows the scan sees the marker when it is there.
+  The output does not say why the values are zero (cleared when freed, when the context ends, or when allocated;
+  or other memory handed out). NVIDIA's driver API reference describes `cuMemAlloc` memory as not cleared, so
+  this is observed behaviour on one card and one driver version, not a documented guarantee, and the scrub does
+  not rely on it.
+- **What a scrub of this kind establishes is about the memory the scrubbing process held:** 45,102 MiB of the
+  45,539 MiB the driver reports read back as zero before the process released it, after a pattern written the
+  same way had been read back from the start of each piece. It does not identify what the next process is given.
+  That the next process cannot read the previous job's data needs a further step this run does not supply: that
+  what `cuMemAlloc` hands out afterwards comes from the memory the scrubber held, or is cleared by the driver. The
+  435 to 437 MiB the scrubber never held are outside it in any case.
+- **Such a scrub took 12.2 s and 12.9 s per process on this card,** start-up and teardown included, nearly all of
+  it the read-back and its check. The two device-side sets are 69 ms each.
+- **Interim choice for the worker's scrub timeout: 60 s per slot** on this card, between four and five times the
+  slower of the two. Interim because it rests on two invocations on one shared machine.
 
 ### Not answered by this run
 
-- Memory from `cuMemAllocManaged` (UVM), pinned host memory, the 1.6 to 3.6 MiB left free below 2 MiB, and any
-  state the driver or the card keeps outside allocatable memory (the context's own 434 MiB among it).
-- Whether the zeroing happens when memory is freed or when it is allocated; both fit the output.
+- **Whether the previous job has lost access.** The probe's writer is a process that has exited; a job's broker,
+  its outstanding driver calls, and any descriptor or mapping that outlives it are not exercised.
+- **Other ways the next job reaches device memory:** allocations below 2 MiB, `cuMemAllocManaged` (UVM), the
+  virtual memory management calls, memory imported from another process, pinned host memory, and whatever the
+  warden's proxy and the broker expose that a native process does not use.
+- State the driver or the card keeps outside what `cuMemAlloc` hands out, the 434 MiB above among it.
 - A read while the writer is still alive, two contexts at once, another card or driver version, MIG, bare metal.
-- A verification on the device instead of a read-back over the bus, which would be the way to shorten the scrub.
-- Anything through the warden and the broker: the probe is a native process.
-- An earlier pair of invocations of the probe before it had the control gave the same counts; they are not part
-  of this record.
+- A check on the device instead of a read-back to the host, which would be the way to shorten the scrub.
+- Earlier invocations of the probe before it had its controls and exit statuses gave the same counts; they are
+  not part of this record.
 
 <details>
-<summary>Raw output of the two invocations, verbatim except that absolute paths are replaced by `<cuda>`, `<tools>` and `<tmp>` (click to expand)</summary>
+<summary>Raw output of the two invocations, verbatim except that absolute paths are replaced by `<cuda>`, `<tools>` and `<tmp>`; the last line of each is the invoking shell's echo of the script's exit status (click to expand)</summary>
 
 ```text
 ######## native_gpu_residue.sh 4096
-2026-12-02T20:07:38Z
+2026-12-02T20:21:28Z
 Linux 7.0.0-1017-aws x86_64
+cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
 --- cc -O2 -I<cuda>/include <tools>/native_gpu_probe/residue.c -o <tmp>/residue -L<cuda>/lib64/stubs -lcuda
-exit=0
+exit=0 wall_ms=149
+--- <tmp>/residue scan 4096
+SCAN mib=4096 words=536870912 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0 wall_ms=1494
 --- <tmp>/residue verify 4096
 FILLED mib=4096
 VERIFY mib=4096 words=536870912 nonzero_words=536870912 marked_words=536870912 marked_4k=1048576 first_nonzero_offset=0
-exit=0
---- <tmp>/residue scan 4096
-SCAN mib=4096 words=536870912 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=1834
 --- <tmp>/residue fill 4096 exit
 FILLED mib=4096
-exit=0
+exit=0 wall_ms=670
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
 --- <tmp>/residue scan 4096
 SCAN mib=4096 words=536870912 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=1435
 --- <tmp>/residue fill 4096 free
 FILLED mib=4096
-exit=0
+exit=0 wall_ms=727
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
 --- <tmp>/residue scan 4096
 SCAN mib=4096 words=536870912 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=1373
 --- <tmp>/residue fill 4096 kill
 FILLED mib=4096
-<tools>/native_gpu_residue.sh: line 20: 671854 Killed                  timeout 600 "$@"
-exit=137
+exit=137 wall_ms=697
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
 --- <tmp>/residue scan 4096
 SCAN mib=4096 words=536870912 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=1346
 --- <tmp>/residue reuse 4096
 FILLED mib=4096
 SCAN mib=4096 words=536870912 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=1735
 --- <tmp>/residue fill 4096 exit
 FILLED mib=4096
-exit=0
+exit=0 wall_ms=715
 --- <tmp>/residue sweep
-SWEEP total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 left_free_kib=1600 set_ms=0 read_ms=9110
+SWEEP total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 left_free_kib=1600 pattern_unset_pieces=0 init_ms=162 alloc_ms=10 pattern_ms=0 set_ms=0 read_ms=11776 total_ms=11948
 SWEPT mib=45104 words=5911871488 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=12153
 --- <tmp>/residue fill 4096 exit
 FILLED mib=4096
-exit=0
+exit=0 wall_ms=1302
 --- <tmp>/residue scrub
-SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 left_free_kib=1600 set_ms=69 read_ms=9109
+SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45104 pieces=46 left_free_kib=1600 pattern_unset_pieces=0 init_ms=165 alloc_ms=10 pattern_ms=69 set_ms=69 read_ms=11682 total_ms=11995
 SCRUBBED mib=45104 words=5911871488 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=12193
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
 --- <tmp>/residue sweep
-SWEEP total_mib=45539 free_before_mib=45105 covered_mib=45102 pieces=48 left_free_kib=3648 set_ms=0 read_ms=9121
+SWEEP total_mib=45539 free_before_mib=45105 covered_mib=45102 pieces=48 left_free_kib=3648 pattern_unset_pieces=0 init_ms=219 alloc_ms=611 pattern_ms=0 set_ms=0 read_ms=11648 total_ms=12479
 SWEPT mib=45102 words=5911609344 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=12672
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+script exit=0
 
 ######## native_gpu_residue.sh max
-2026-12-02T20:08:20Z
+2026-12-02T20:22:18Z
 Linux 7.0.0-1017-aws x86_64
+cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
 --- cc -O2 -I<cuda>/include <tools>/native_gpu_probe/residue.c -o <tmp>/residue -L<cuda>/lib64/stubs -lcuda
-exit=0
+exit=0 wall_ms=140
+--- <tmp>/residue scan max
+SCAN mib=44544 words=5838471168 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
+exit=0 wall_ms=12326
 --- <tmp>/residue verify max
 FILLED mib=44544
 VERIFY mib=44544 words=5838471168 nonzero_words=5838471168 marked_words=5838471168 marked_4k=11403264 first_nonzero_offset=0
-exit=0
---- <tmp>/residue scan max
-SCAN mib=44544 words=5838471168 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=16887
 --- <tmp>/residue fill max exit
 FILLED mib=44544
-exit=0
+exit=0 wall_ms=4735
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
 --- <tmp>/residue scan max
 SCAN mib=44544 words=5838471168 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=12609
 --- <tmp>/residue fill max free
 FILLED mib=44544
-exit=0
+exit=0 wall_ms=4759
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
 --- <tmp>/residue scan max
 SCAN mib=44544 words=5838471168 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=12430
 --- <tmp>/residue fill max kill
 FILLED mib=44544
-<tools>/native_gpu_residue.sh: line 20: 696058 Killed                  timeout 600 "$@"
-exit=137
+exit=137 wall_ms=4706
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
 --- <tmp>/residue scan max
 SCAN mib=44544 words=5838471168 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=12615
 --- <tmp>/residue reuse max
 FILLED mib=44544
 SCAN mib=44544 words=5838471168 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=17112
 --- <tmp>/residue fill max exit
 FILLED mib=44544
-exit=0
+exit=0 wall_ms=4635
 --- <tmp>/residue sweep
-SWEEP total_mib=45539 free_before_mib=45105 covered_mib=45102 pieces=48 left_free_kib=3648 set_ms=0 read_ms=9094
+SWEEP total_mib=45539 free_before_mib=45105 covered_mib=45102 pieces=48 left_free_kib=3648 pattern_unset_pieces=0 init_ms=884 alloc_ms=10 pattern_ms=0 set_ms=0 read_ms=12065 total_ms=12960
 SWEPT mib=45102 words=5911609344 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=13140
 --- <tmp>/residue fill max exit
 FILLED mib=44544
-exit=0
+exit=0 wall_ms=4674
 --- <tmp>/residue scrub
-SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45102 pieces=48 left_free_kib=3648 set_ms=69 read_ms=9161
+SCRUB total_mib=45539 free_before_mib=45105 covered_mib=45102 pieces=48 left_free_kib=3648 pattern_unset_pieces=0 init_ms=220 alloc_ms=639 pattern_ms=69 set_ms=69 read_ms=11662 total_ms=12659
 SCRUBBED mib=45102 words=5911609344 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=12870
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
 --- <tmp>/residue sweep
-SWEEP total_mib=45539 free_before_mib=45105 covered_mib=45102 pieces=48 left_free_kib=3648 set_ms=0 read_ms=9114
+SWEEP total_mib=45539 free_before_mib=45105 covered_mib=45102 pieces=48 left_free_kib=3648 pattern_unset_pieces=0 init_ms=222 alloc_ms=606 pattern_ms=0 set_ms=0 read_ms=11730 total_ms=12558
 SWEPT mib=45102 words=5911609344 nonzero_words=0 marked_words=0 marked_4k=0 first_nonzero_offset=-1
-exit=0
+exit=0 wall_ms=12754
 NVIDIA L40S, 615.71.09, 0 MiB, 46068 MiB
+script exit=0
 ```
 
 </details>
