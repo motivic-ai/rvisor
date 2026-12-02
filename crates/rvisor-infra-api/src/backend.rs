@@ -361,16 +361,19 @@ impl LogBackend {
         &self,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Result<(), String>, BackendError> {
         self.slow
             .time("record_manifest_owner", || match &self.inner {
                 LogBackendInner::Remote(pool) => {
-                    pool.execute(|c| c.record_manifest_owner(job_id, manifest))
+                    pool.execute(|c| c.record_manifest_owner(job_id, manifest, capture_incarnation))
                 }
                 LogBackendInner::Embedded(shared) => Ok(shared
-                    .record_manifest_owner(job_id, manifest)
+                    .record_manifest_owner(job_id, manifest, capture_incarnation)
                     .map_err(|e| e.to_string())),
-                LogBackendInner::Multi(ms) => ms.record_manifest_owner(job_id, manifest),
+                LogBackendInner::Multi(ms) => {
+                    ms.record_manifest_owner(job_id, manifest, capture_incarnation)
+                }
             })
     }
 
@@ -623,7 +626,7 @@ mod tests {
                 let _ = backend.append_exit(record);
             }),
             ("record_manifest_owner", &|| {
-                let _ = backend.record_manifest_owner(job_id, [7; 32]);
+                let _ = backend.record_manifest_owner(job_id, [7; 32], 1);
             }),
             ("remove_manifest_owner", &|| {
                 let _ = backend.remove_manifest_owner(1, [7; 32]);

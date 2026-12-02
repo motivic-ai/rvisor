@@ -1133,13 +1133,14 @@ impl ShardHandle {
         &self,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Result<(), String>, BackendError> {
         match &self.client {
-            ShardClientKind::Remote(r) => {
-                r.execute_with_failover(|c| c.record_manifest_owner(job_id, manifest))
-            }
+            ShardClientKind::Remote(r) => r.execute_with_failover(|c| {
+                c.record_manifest_owner(job_id, manifest, capture_incarnation)
+            }),
             ShardClientKind::Embedded(s) => Ok(s
-                .record_manifest_owner(job_id, manifest)
+                .record_manifest_owner(job_id, manifest, capture_incarnation)
                 .map_err(|e| e.to_string())),
         }
     }
@@ -1433,12 +1434,13 @@ impl MultiShardBackend {
         &self,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Result<(), String>, BackendError> {
         let handle = self
             .shards
             .get(&job_id.shard)
             .ok_or_else(|| BackendError::new(format!("unknown shard {}", job_id.shard)))?;
-        handle.record_manifest_owner(job_id, manifest)
+        handle.record_manifest_owner(job_id, manifest, capture_incarnation)
     }
 
     /// Whether any shard records `manifest` as a snapshot of one of `tenant_id`'s jobs.
