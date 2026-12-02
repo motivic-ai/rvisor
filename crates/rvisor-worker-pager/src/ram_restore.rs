@@ -19,7 +19,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io;
 use std::ops::Bound;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -1417,8 +1417,8 @@ impl PlanBuilder {
         };
         match self.files.entry(key) {
             Entry::Occupied(kept) => {
-                let _ = kept.get().try_lock_shared();
-                Arc::clone(kept.get())
+                let lock = kept.get().try_lock_shared();
+                kept_or_later(kept.get(), file, lock)
             }
             Entry::Vacant(slot) => Arc::clone(slot.insert(Arc::new(file))),
         }
@@ -1490,6 +1490,16 @@ impl PlanBuilder {
             len,
         });
         self.last_resident_key = file_key;
+    }
+}
+
+/// `kept` serves the piece unless it could not be locked for a reason other than an exclusive
+/// holder; then `later` stays open for the piece with whatever lock it has. An exclusive holder
+/// means `later` has no shared lock to lose.
+fn kept_or_later(kept: &Arc<File>, later: File, lock: Result<(), TryLockError>) -> Arc<File> {
+    match lock {
+        Ok(()) | Err(TryLockError::WouldBlock) => Arc::clone(kept),
+        Err(TryLockError::Error(_)) => Arc::new(later),
     }
 }
 
@@ -2961,6 +2971,24 @@ mod tests {
         plan.apply_resident(&region).unwrap();
         let expected = [1, 2, 1, 3].map(|seed| pattern_bytes(page, seed)).concat();
         assert_eq!(region.image(), expected);
+    }
+
+    #[test]
+    fn a_later_answer_stays_open_when_the_kept_descriptor_cannot_be_locked() {
+        let dir = TempDir::new("kept-or-later");
+        let path = dir.0.join("cache-file");
+        fs::write(&path, b"x").unwrap();
+        let kept = Arc::new(File::open(&path).unwrap());
+        let later = || File::open(&path).unwrap();
+        let failed = TryLockError::Error(io::Error::from(io::ErrorKind::OutOfMemory));
+
+        assert!(Arc::ptr_eq(&kept_or_later(&kept, later(), Ok(())), &kept));
+        let blocked = kept_or_later(&kept, later(), Err(TryLockError::WouldBlock));
+        assert!(Arc::ptr_eq(&blocked, &kept));
+        assert!(!Arc::ptr_eq(
+            &kept_or_later(&kept, later(), Err(failed)),
+            &kept
+        ));
     }
 
     #[test]
