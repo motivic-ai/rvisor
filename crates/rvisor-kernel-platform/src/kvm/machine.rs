@@ -444,8 +444,6 @@ pub enum MachineMismatch {
         saved: u32,
         host: u32,
     },
-    /// The distinct `MIDR_EL1` and `REVIDR_EL1` values of the host's online cores.
-    CoreKinds,
 }
 
 impl core::fmt::Display for MachineMismatch {
@@ -493,7 +491,6 @@ impl core::fmt::Display for MachineMismatch {
                 saved,
                 host,
             } => write!(f, "{register}: saved {saved:#x}, host {host:#x}"),
-            Self::CoreKinds => write!(f, "saved core kinds differ from host"),
         }
     }
 }
