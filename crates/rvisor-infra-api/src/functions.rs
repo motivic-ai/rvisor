@@ -49,7 +49,7 @@
 //!     replica list is already at `MAX_ENCODED_REPLICAS_PER_REVISION`), where there is nowhere
 //!     to record the stop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
@@ -64,7 +64,7 @@ use rvisor_protocol::{
 };
 
 use crate::function_store::{
-    FUNCTION_CACHE_AGE_HEADER, FunctionBackingError, FunctionStoreBacking,
+    EntryCodecError, FUNCTION_CACHE_AGE_HEADER, FunctionBackingError, FunctionStoreBacking,
     MAX_ENCODED_REPLICAS_PER_REVISION, MAX_ENCODED_STRING_LEN, MAX_FUNCTION_CAS_RETRIES,
     MemoryFunctionBacking, decode_entry, encode_entry, function_store_key,
     parse_function_store_key,
@@ -331,7 +331,7 @@ pub enum FunctionPoolError {
     Unavailable(String),
     /// Compare-and-set retries were exhausted under concurrent writes.
     Conflict(String),
-    /// Internal encoding or invariant failure (non-retryable `500`).
+    /// Internal encoding, decoding, or invariant failure (non-retryable `500`).
     Internal(String),
 }
 
@@ -433,6 +433,10 @@ type FunctionOpLockMap = BTreeMap<(TenantId, String), Weak<Mutex<()>>>;
 
 struct FunctionCache {
     entries: BTreeMap<(TenantId, String), FunctionPoolEntry>,
+    undecodable: BTreeMap<(TenantId, String), String>,
+    logged_undecodable: BTreeSet<(TenantId, String)>,
+    #[cfg(test)]
+    undecodable_log_lines: usize,
     write_epoch: u64,
     key_epochs: BTreeMap<(TenantId, String), u64>,
     last_full_sync_epoch: u64,
@@ -444,6 +448,10 @@ impl FunctionCache {
     fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            undecodable: BTreeMap::new(),
+            logged_undecodable: BTreeSet::new(),
+            #[cfg(test)]
+            undecodable_log_lines: 0,
             write_epoch: 0,
             key_epochs: BTreeMap::new(),
             last_full_sync_epoch: 0,
@@ -463,6 +471,8 @@ impl FunctionCache {
         self.write_epoch = self.write_epoch.saturating_add(1);
         let epoch = self.write_epoch;
         self.key_epochs.insert(key.clone(), epoch);
+        self.undecodable.remove(&key);
+        self.logged_undecodable.remove(&key);
         match entry {
             Some(e) => {
                 self.entries.insert(key, e.clone());
@@ -472,6 +482,24 @@ impl FunctionCache {
             }
         }
     }
+
+    fn record_undecodable_locked(&mut self, key: (TenantId, String), raw_key: &str, cause: String) {
+        self.entries.remove(&key);
+        self.undecodable.insert(key.clone(), cause.clone());
+        if self.logged_undecodable.insert(key) {
+            eprintln!("rvisor-infra-api: skipping undecodable function store key `{raw_key}`: {cause}");
+            #[cfg(test)]
+            {
+                self.undecodable_log_lines += 1;
+            }
+        }
+    }
+}
+
+enum CachedEntryLookup {
+    Found(Box<FunctionPoolEntry>),
+    Missing,
+    Undecodable(String),
 }
 
 /// Per-revision in-process queue depth state: the last autoscaler sample, the API's own
@@ -561,19 +589,37 @@ enum CasModifyAction<T, E> {
     Abort(E),
 }
 
-fn decode_loaded_entry(raw: Vec<u8>) -> Result<LoadedEntry, String> {
-    let entry = decode_entry(&raw).map_err(|err| format!("corrupt function entry: {err}"))?;
+fn format_undecodable_entry_error(raw_key: &str, err: &EntryCodecError) -> String {
+    format!(
+        "function store key `{raw_key}` cannot be decoded ({err}); the function store must be recreated"
+    )
+}
+
+fn decode_loaded_entry(raw_key: &str, raw: Vec<u8>) -> Result<LoadedEntry, String> {
+    let entry =
+        decode_entry(&raw).map_err(|err| format_undecodable_entry_error(raw_key, &err))?;
     Ok(LoadedEntry { entry, raw })
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum SyncMode {
+    /// Initial load at startup: fail on any reachable undecodable entry.
+    Initial,
+    /// Periodic or manual sync after startup: skip undecodable entries (logging once per key)
+    /// while loading every other entry.
+    Refresh,
 }
 
 fn sync_cache_from_backing(
     backing: &dyn FunctionStoreBacking,
     cache: &RwLock<FunctionCache>,
-) -> Option<Vec<(TenantId, String)>> {
+    mode: SyncMode,
+) -> Result<Option<Vec<(TenantId, String)>>, String> {
     let start_epoch = cache.read().unwrap_or_else(|e| e.into_inner()).write_epoch;
     match backing.load_all() {
         Ok(items) => {
             let mut loaded = BTreeMap::new();
+            let mut bad_entries: BTreeMap<(TenantId, String), (String, String)> = BTreeMap::new();
             for (raw_key, raw_bytes) in items {
                 let Some((tid, name)) = parse_function_store_key(&raw_key) else {
                     continue;
@@ -582,10 +628,12 @@ fn sync_cache_from_backing(
                     Ok(entry) => {
                         loaded.insert((tid, name), entry);
                     }
-                    Err(_) => {
-                        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
-                        guard.degraded = true;
-                        return None;
+                    Err(err) => {
+                        let cause = format_undecodable_entry_error(&raw_key, &err);
+                        if mode == SyncMode::Initial {
+                            return Err(cause);
+                        }
+                        bad_entries.insert((tid, name), (raw_key, cause));
                     }
                 }
             }
@@ -597,6 +645,7 @@ fn sync_cache_from_backing(
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in newer_keys {
+                bad_entries.remove(&k);
                 match guard.entries.get(&k).cloned() {
                     Some(local_entry) => {
                         loaded.insert(k, local_entry);
@@ -611,6 +660,24 @@ fn sync_cache_from_backing(
                 .filter(|(_, entry)| entry.has_unresolved_intents())
                 .map(|(k, _)| k.clone())
                 .collect();
+            for (key, (raw_key, cause)) in &bad_entries {
+                if guard.logged_undecodable.insert(key.clone()) {
+                    eprintln!(
+                        "rvisor-infra-api: skipping undecodable function store key `{raw_key}`: {cause}"
+                    );
+                    #[cfg(test)]
+                    {
+                        guard.undecodable_log_lines += 1;
+                    }
+                }
+            }
+            guard
+                .logged_undecodable
+                .retain(|k| bad_entries.contains_key(k));
+            guard.undecodable = bad_entries
+                .into_iter()
+                .map(|(k, (_, cause))| (k, cause))
+                .collect();
             guard.write_epoch = guard.write_epoch.saturating_add(1);
             let sync_epoch = guard.write_epoch;
             guard.entries = loaded;
@@ -618,12 +685,12 @@ fn sync_cache_from_backing(
             guard.key_epochs.retain(|_, epoch| *epoch > start_epoch);
             guard.last_sync_ok = Instant::now();
             guard.degraded = false;
-            Some(pending_keys)
+            Ok(Some(pending_keys))
         }
         Err(_) => {
             let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
             guard.degraded = true;
-            None
+            Ok(None)
         }
     }
 }
@@ -830,12 +897,16 @@ impl FunctionPoolStore {
     }
 
     /// Construct a store backed by `backing`, optionally polling `load_all` on `poll_interval`.
-    pub(crate) fn with_backing(
+    ///
+    /// Returns `Err` if `backing` is reachable at startup and holds an entry that cannot be
+    /// decoded (for example an incompatible older version). When `backing` is unreachable,
+    /// startup succeeds with a degraded cache as before.
+    pub(crate) fn try_with_backing(
         backing: Arc<dyn FunctionStoreBacking>,
         poll_interval: Option<Duration>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let cache = Arc::new(RwLock::new(FunctionCache::new()));
-        let _ = sync_cache_from_backing(backing.as_ref(), &cache);
+        let _ = sync_cache_from_backing(backing.as_ref(), &cache, SyncMode::Initial)?;
 
         let store = Self {
             backing,
@@ -852,7 +923,15 @@ impl FunctionPoolStore {
         if let Some(interval) = poll_interval {
             store.start_poll_loop(None, interval);
         }
-        store
+        Ok(store)
+    }
+
+    /// Construct a store backed by `backing`, optionally polling `load_all` on `poll_interval`.
+    pub(crate) fn with_backing(
+        backing: Arc<dyn FunctionStoreBacking>,
+        poll_interval: Option<Duration>,
+    ) -> Self {
+        Self::try_with_backing(backing, poll_interval).expect("initial function store load failed")
     }
 
     /// Start the background cache refresh and intent-resolution loop on `interval`.
@@ -880,7 +959,8 @@ impl FunctionPoolStore {
                         break;
                     }
                     drop(stopped);
-                    if let Some(pending_keys) = sync_cache_from_backing(backing.as_ref(), &cache)
+                    if let Ok(Some(pending_keys)) =
+                        sync_cache_from_backing(backing.as_ref(), &cache, SyncMode::Refresh)
                         && let Some(api_state) = state.as_ref().and_then(Weak::upgrade)
                     {
                         for (tenant_id, name) in pending_keys {
@@ -924,7 +1004,19 @@ impl FunctionPoolStore {
     /// Refresh the in-process cache from the backing immediately.
     #[cfg(test)]
     pub(crate) fn poll_now(&self) -> bool {
-        sync_cache_from_backing(self.backing.as_ref(), &self.cache).is_some()
+        matches!(
+            sync_cache_from_backing(self.backing.as_ref(), &self.cache, SyncMode::Refresh),
+            Ok(Some(_))
+        )
+    }
+
+    /// Number of undecodable-key log lines emitted by this store (test helper).
+    #[cfg(test)]
+    pub(crate) fn undecodable_log_count(&self) -> usize {
+        self.cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .undecodable_log_lines
     }
 
     /// Cache age in milliseconds when the backing store is unreachable/degraded, else `None`.
@@ -964,6 +1056,11 @@ impl FunctionPoolStore {
         guard.degraded = true;
     }
 
+    fn record_undecodable(&self, tenant_id: TenantId, name: &str, raw_key: &str, cause: String) {
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.record_undecodable_locked((tenant_id, name.to_owned()), raw_key, cause);
+    }
+
     fn load_entry_fresh(
         &self,
         tenant_id: TenantId,
@@ -972,11 +1069,16 @@ impl FunctionPoolStore {
         let read_epoch = self.cache_key_epoch(tenant_id, name);
         let raw_key = function_store_key(tenant_id, name);
         match self.backing.get(&raw_key) {
-            Ok(Some(raw)) => {
-                let loaded = decode_loaded_entry(raw).map_err(FunctionPoolError::Unavailable)?;
-                self.cache_apply_if_unmodified(tenant_id, name, read_epoch, Some(&loaded.entry));
-                Ok(Some(loaded))
-            }
+            Ok(Some(raw)) => match decode_loaded_entry(&raw_key, raw) {
+                Ok(loaded) => {
+                    self.cache_apply_if_unmodified(tenant_id, name, read_epoch, Some(&loaded.entry));
+                    Ok(Some(loaded))
+                }
+                Err(msg) => {
+                    self.record_undecodable(tenant_id, name, &raw_key, msg.clone());
+                    Err(FunctionPoolError::Internal(msg))
+                }
+            },
             Ok(None) => {
                 self.cache_apply_if_unmodified(tenant_id, name, read_epoch, None);
                 Ok(None)
@@ -1014,10 +1116,13 @@ impl FunctionPoolStore {
             }
             Err(FunctionBackingError::CasMismatch { current }) => {
                 let decoded = match current {
-                    Some(raw) => Some(decode_loaded_entry(raw).map_err(|msg| {
-                        self.mark_degraded();
-                        CasEntryError::Unavailable(msg)
-                    })?),
+                    Some(raw) => match decode_loaded_entry(&raw_key, raw) {
+                        Ok(loaded) => Some(loaded),
+                        Err(msg) => {
+                            self.record_undecodable(tenant_id, name, &raw_key, msg.clone());
+                            return Err(CasEntryError::Encode(msg));
+                        }
+                    },
                     None => None,
                 };
                 self.cache_apply_if_unmodified(
@@ -1294,20 +1399,30 @@ impl FunctionPoolStore {
 
     /// Look up one function pool owned by `tenant_id`.
     pub fn get(&self, tenant_id: TenantId, name: &str) -> Option<FunctionPoolRecord> {
-        self.get_entry_cached(tenant_id, name).0.map(|e| e.current)
+        match self.get_entry_cached(tenant_id, name).0 {
+            CachedEntryLookup::Found(e) => Some(e.current),
+            CachedEntryLookup::Missing | CachedEntryLookup::Undecodable(_) => None,
+        }
     }
 
     fn get_entry_cached(
         &self,
         tenant_id: TenantId,
         name: &str,
-    ) -> (Option<FunctionPoolEntry>, Option<u64>) {
+    ) -> (CachedEntryLookup, Option<u64>) {
         let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
         let age = guard
             .degraded
             .then(|| guard.last_sync_ok.elapsed().as_millis() as u64);
-        let entry = guard.entries.get(&(tenant_id, name.to_owned())).cloned();
-        (entry, age)
+        let key = (tenant_id, name.to_owned());
+        let lookup = if let Some(entry) = guard.entries.get(&key) {
+            CachedEntryLookup::Found(Box::new(entry.clone()))
+        } else if let Some(cause) = guard.undecodable.get(&key) {
+            CachedEntryLookup::Undecodable(cause.clone())
+        } else {
+            CachedEntryLookup::Missing
+        };
+        (lookup, age)
     }
 
     /// Return all retained revisions for `(tenant_id, name)` sorted ascending by revision number.
@@ -3382,10 +3497,11 @@ fn handle_get_function(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    let (entry_opt, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
-    let resp = match entry_opt {
-        Some(entry) => HttpResponse::json(200, "OK", &entry_to_json(&entry)),
-        None => not_found("function pool not found"),
+    let (lookup, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
+    let resp = match lookup {
+        CachedEntryLookup::Found(entry) => HttpResponse::json(200, "OK", &entry_to_json(&entry)),
+        CachedEntryLookup::Missing => not_found("function pool not found"),
+        CachedEntryLookup::Undecodable(cause) => return internal_error_response(&cause),
     };
     attach_cache_age(resp, cache_age_ms)
 }
@@ -3400,9 +3516,13 @@ fn handle_get_function_status(
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    let (entry_opt, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
-    let Some(mut entry) = entry_opt else {
-        return attach_cache_age(not_found("function pool not found"), cache_age_ms);
+    let (lookup, cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
+    let mut entry = match lookup {
+        CachedEntryLookup::Found(entry) => *entry,
+        CachedEntryLookup::Missing => {
+            return attach_cache_age(not_found("function pool not found"), cache_age_ms);
+        }
+        CachedEntryLookup::Undecodable(cause) => return internal_error_response(&cause),
     };
 
     if cache_age_ms.is_none() && entry.has_unresolved_intents() {
@@ -7165,5 +7285,183 @@ mod tests {
         assert_eq!(rev1.get("rejected").and_then(JsonValue::as_u64), Some(16));
         assert_eq!(rev2.get("accepted").and_then(JsonValue::as_u64), Some(0));
         assert_eq!(rev2.get("rejected").and_then(JsonValue::as_u64), Some(3));
+    }
+
+    #[test]
+    fn later_sync_skips_undecodable_v1_entry_logs_once_loads_others_and_answers_non_retryable_error() {
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let backing = Arc::new(MemoryFunctionBacking::new());
+        let state = make_test_api_state(log, backing.clone());
+
+        // Create one valid function first.
+        let create_good = format!(
+            r#"{{"name":"good-fn","spec_digest":"{TEST_SPEC_HEX}","queue_object_id":961}}"#
+        );
+        assert_eq!(
+            dispatch_functions(
+                &test_http_req("POST", "/v1/functions", None, &create_good),
+                AuthIdentity::Tenant(1),
+                &state,
+            )
+            .status,
+            201
+        );
+
+        // Inject a forged v1 entry alongside a second valid v2 entry directly into the backing.
+        let good_raw = backing.get("1/good-fn").unwrap().unwrap();
+        let mut v1_raw = good_raw.clone();
+        v1_raw[4..6].copy_from_slice(&1u16.to_le_bytes());
+        backing
+            .cas("1/bad-v1-fn", None, Some(&v1_raw))
+            .expect("insert v1 entry");
+
+        let mut good2_entry = decode_entry(&good_raw).unwrap();
+        good2_entry.current.name = "good-fn-2".to_owned();
+        good2_entry.current.queue_object_id = 962;
+        good2_entry
+            .revisions
+            .get_mut(&1)
+            .unwrap()
+            .meta
+            .queue_object_id = 962;
+        let good2_raw = encode_entry(&good2_entry).unwrap();
+        backing
+            .cas("1/good-fn-2", None, Some(&good2_raw))
+            .expect("insert second v2 entry");
+
+        // Poll multiple times: sync must succeed (not degraded), skip the v1 key, log once, and load others.
+        for _ in 0..3 {
+            assert!(
+                state.functions.poll_now(),
+                "later sync with an undecodable entry must still succeed for other entries"
+            );
+        }
+        assert_eq!(
+            state.functions.undecodable_log_count(),
+            1,
+            "undecodable entry must be logged once per key, not once per sync"
+        );
+        assert!(
+            state.functions.stale_cache_age_ms().is_none(),
+            "reachable store with an undecodable entry must not degrade the cache"
+        );
+
+        // Other entries load and serve 200 without cache-age header.
+        let get_good2 = dispatch_functions(
+            &test_http_req("GET", "/v1/functions/good-fn-2", None, ""),
+            AuthIdentity::Tenant(1),
+            &state,
+        );
+        assert_eq!(get_good2.status, 200);
+        assert!(
+            !get_good2
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(FUNCTION_CACHE_AGE_HEADER)),
+            "healthy cache must not attach cache-age header"
+        );
+
+        // Every request for the undecodable function answers a non-retryable 500 naming the cause
+        // (not 503 function_store_unavailable, no Retry-After header).
+        let responses = [
+            (
+                "GET",
+                dispatch_functions(
+                    &test_http_req("GET", "/v1/functions/bad-v1-fn", None, ""),
+                    AuthIdentity::Tenant(1),
+                    &state,
+                ),
+            ),
+            (
+                "GET /status",
+                dispatch_functions(
+                    &test_http_req("GET", "/v1/functions/bad-v1-fn/status", None, ""),
+                    AuthIdentity::Tenant(1),
+                    &state,
+                ),
+            ),
+            (
+                "POST /admissions",
+                dispatch_functions(
+                    &test_http_req(
+                        "POST",
+                        "/v1/functions/bad-v1-fn/admissions",
+                        None,
+                        r#"{"count":1}"#,
+                    ),
+                    AuthIdentity::Tenant(1),
+                    &state,
+                ),
+            ),
+            (
+                "PATCH",
+                dispatch_functions(
+                    &test_http_req(
+                        "PATCH",
+                        "/v1/functions/bad-v1-fn",
+                        None,
+                        r#"{"min_replicas":1}"#,
+                    ),
+                    AuthIdentity::Tenant(1),
+                    &state,
+                ),
+            ),
+            (
+                "POST /scale",
+                handle_internal_scale_function(
+                    &test_http_req(
+                        "POST",
+                        "/v1/internal/functions/scale",
+                        None,
+                        r#"{"tenant_id":1,"name":"bad-v1-fn","revision":1,"desired_replicas":0,"sample":{"queued":0,"in_flight":0,"oldest_queued_age_ms":0,"sampled_at_unix_ms":100}}"#,
+                    ),
+                    &state,
+                ),
+            ),
+        ];
+        for (label, resp) in responses {
+            let body = String::from_utf8_lossy(&resp.body);
+            assert_eq!(
+                resp.status, 500,
+                "{label} on undecodable v1 entry must return non-retryable 500, got {}: {body}",
+                resp.status
+            );
+            assert!(
+                !resp
+                    .extra_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("retry-after")),
+                "{label} must not attach Retry-After on non-retryable decode error"
+            );
+            assert!(
+                !body.contains("function_store_unavailable"),
+                "{label} must not report function_store_unavailable: {body}"
+            );
+            assert!(
+                body.contains("1/bad-v1-fn"),
+                "{label} must name undecodable key `1/bad-v1-fn`: {body}"
+            );
+            assert!(
+                body.contains("version 1"),
+                "{label} must name version found (1): {body}"
+            );
+        }
+        assert!(state.functions.poll_now());
+        assert_eq!(
+            state.functions.undecodable_log_count(),
+            1,
+            "repeated requests and syncs must keep a single log line per undecodable key"
+        );
+
+        // Cross-tenant lookup still returns 404 (no existence oracle).
+        let other_tenant = dispatch_functions(
+            &test_http_req("GET", "/v1/functions/bad-v1-fn", None, ""),
+            AuthIdentity::Tenant(2),
+            &state,
+        );
+        assert_eq!(other_tenant.status, 404);
     }
 }

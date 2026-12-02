@@ -512,7 +512,7 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
     let version = r.read_u16()?;
     if version != FUNCTION_ENTRY_VERSION {
         return Err(EntryCodecError(format!(
-            "unsupported function entry version {version}"
+            "unsupported function entry version {version} (expected {FUNCTION_ENTRY_VERSION})"
         )));
     }
     let generation = r.read_u64()?;
@@ -1842,5 +1842,54 @@ mod tests {
         }
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn api_start_fails_on_version_1_entry_in_data_store() {
+        let dir = TempDirGuard::new("start-v1");
+        let (handle, addr) = start_test_data_server(
+            &dir.0,
+            rvisor_infra_data::ListenEndpoint::Tcp("127.0.0.1:0".to_owned()),
+        );
+        let backing = DataFunctionBacking::new(vec![addr.clone()]);
+        let mut v1_bytes = encode_entry(&sample_entry()).unwrap();
+        v1_bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+        backing
+            .cas("1/legacy-fn", None, Some(&v1_bytes))
+            .expect("seed v1 entry");
+
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let cfg = crate::ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::ApiBackend::EmbeddedLog(log),
+        )
+        .with_data_addrs(vec![addr]);
+
+        let res = crate::ApiServer::start(cfg);
+        handle.shutdown();
+
+        let err = match res {
+            Ok(srv) => {
+                drop(srv);
+                panic!("ApiServer::start must fail when store contains a version-1 entry");
+            }
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("1/legacy-fn"),
+            "startup error must name key `1/legacy-fn`: {msg}"
+        );
+        assert!(
+            msg.contains("version 1"),
+            "startup error must name version found (1): {msg}"
+        );
+        assert!(
+            msg.to_ascii_lowercase().contains("recreate"),
+            "startup error must state the store must be recreated: {msg}"
+        );
     }
 }

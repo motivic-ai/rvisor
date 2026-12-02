@@ -648,7 +648,13 @@ impl ApiServer {
             Arc::new(FunctionPoolStore::default())
         } else {
             let backing = Arc::new(function_store::DataFunctionBacking::new(config.data_addrs));
-            Arc::new(FunctionPoolStore::with_backing(backing, None))
+            match FunctionPoolStore::try_with_backing(backing, None) {
+                Ok(store) => Arc::new(store),
+                Err(msg) => {
+                    backend.shutdown();
+                    return Err(io::Error::new(ErrorKind::InvalidData, msg));
+                }
+            }
         };
 
         let state = Arc::new(ApiState {
