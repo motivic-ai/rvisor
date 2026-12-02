@@ -1792,11 +1792,21 @@ impl ReplicaWakeup for NoopReplicaWakeup {
     }
 }
 
+/// Default upper bound on a cold-start hold when no periodic load reporter is running
+/// (the single wake post's demand entry at the control plane lives at most 60 s).
+pub const DEFAULT_MAX_COLD_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default upper bound on a cold-start hold when a periodic [`crate::load_report::LoadReporter`]
+/// is running and refreshes demand every period.
+pub const DEFAULT_MAX_COLD_START_TIMEOUT_WITH_REPORTER: Duration = Duration::from_secs(600);
+
 /// Bounds and timeouts protecting the proxy against DoS while holding scale-from-zero bytes.
 #[derive(Clone, Debug)]
 pub struct ScaleFromZeroConfig {
     pub cold_start_timeout: Duration,
-    /// A demand entry at the control plane lives at most 60 s; the ceiling rises when the edge refreshes demand (#1375).
+    /// Upper bound on how long a request may be held waiting for a cold start. Defaults to 60 s
+    /// without a periodic load reporter ([`DEFAULT_MAX_COLD_START_TIMEOUT`]) and 600 s with one
+    /// ([`ScaleFromZeroConfig::with_load_reporter`], [`DEFAULT_MAX_COLD_START_TIMEOUT_WITH_REPORTER`]).
     pub max_cold_start_timeout: Duration,
     pub max_held_connections_per_service: usize,
     pub max_held_per_service_cap: usize,
@@ -1805,11 +1815,22 @@ pub struct ScaleFromZeroConfig {
     pub max_in_flight_demand_updates: usize,
 }
 
+impl ScaleFromZeroConfig {
+    /// Default configuration when a periodic [`crate::load_report::LoadReporter`] is running to
+    /// refresh demand while requests are held (`max_cold_start_timeout` = 600 s).
+    pub fn with_load_reporter() -> Self {
+        Self {
+            max_cold_start_timeout: DEFAULT_MAX_COLD_START_TIMEOUT_WITH_REPORTER,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for ScaleFromZeroConfig {
     fn default() -> Self {
         Self {
             cold_start_timeout: Duration::from_secs(5),
-            max_cold_start_timeout: Duration::from_secs(60),
+            max_cold_start_timeout: DEFAULT_MAX_COLD_START_TIMEOUT,
             max_held_connections_per_service: 128,
             max_held_per_service_cap: 1024,
             max_held_connections_global: 4096,
@@ -1971,6 +1992,12 @@ impl ScaleFromZeroCoordinator {
             global_held_conns: st.global_held_conns,
             global_held_bytes: st.global_held_bytes,
         }
+    }
+
+    /// Return the number of requests currently held for `service_id`.
+    pub fn held_count(&self, service_id: &str) -> usize {
+        let st = self.inner.state.lock().unwrap();
+        st.services.get(service_id).map_or(0, |s| s.held)
     }
 
     pub fn demand_update_failures(&self) -> u64 {
@@ -4536,6 +4563,10 @@ mod tests {
     fn scale_from_zero_per_service_hold_settings_sync() {
         let default_cfg = ScaleFromZeroConfig::default();
         assert_eq!(default_cfg.max_cold_start_timeout, Duration::from_secs(60));
+        assert_eq!(
+            ScaleFromZeroConfig::with_load_reporter().max_cold_start_timeout,
+            Duration::from_secs(600)
+        );
         assert_eq!(default_cfg.max_held_per_service_cap, 1024);
         assert_eq!(default_cfg.max_held_connections_global, 4096);
 

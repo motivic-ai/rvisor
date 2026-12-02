@@ -9,7 +9,8 @@ use std::time::Instant;
 
 use rvisor_kernel_core::{Host, PlatformError};
 use rvisor_kernel_platform::{
-    BackingRegistry, EventFd, GuestRam, Kvm, LinuxHost, MachineArch, VcpuFd, VmExit,
+    BackingRegistry, EventFd, GuestRam, Kvm, LinuxHost, Machine as KvmMachine, MachineArch, VcpuFd,
+    VmExit, dirty_page_bytes,
 };
 
 use crate::block::{Block, BlockBackend, VIRTIO_BLK_F_RO};
@@ -25,25 +26,27 @@ use crate::serial::Serial8250;
 const CONSOLE_DRAIN_CHUNK: usize = 4096;
 const CONSOLE_DRAIN_MAX_PASSES: usize = 512;
 
-// Upper bound on split-access exits KVM can produce while finishing one
-// in-progress x86-64 instruction inside `VcpuFd::settle`.
+// Upper bound on exits KVM can produce while finishing one in-progress
+// instruction inside `VcpuFd::settle`.
 const MAX_SETTLE_EXITS: usize = 512;
 
 /// Fatal vCPU exit or platform error that ended a Vivid [`Machine`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FatalExit {
-    /// A vCPU exit the machine does not continue from: a system event other than reset, a
-    /// failed entry, a KVM internal error, `Halt` or `DirtyRingFull`.
+    /// A vCPU exit the machine does not continue from: an unhandled system event, a failed
+    /// entry, a KVM internal error, `Halt`, or `DirtyRingFull`.
     VmExit(VmExit),
-    /// Platform error returned by `VcpuFd::run` or `VcpuFd::complete_read`.
+    /// Platform error returned while running, settling, or answering an exit on a vCPU.
     Platform(PlatformError),
 }
 
 /// Final outcome of a Vivid [`Machine`] run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MachineExit {
-    /// The guest triggered a reset (keyboard controller `0xfe` write to port `0x64` or KVM reset).
+    /// The guest triggered a reset (x86-64 keyboard controller `0xfe` write or KVM system reset).
     Reset,
+    /// The guest powered off cleanly (KVM system shutdown, e.g. arm64 PSCI `SYSTEM_OFF`).
+    PowerOff,
     /// The caller stopped the machine before any guest-driven end occurred.
     Stopped,
     /// A vCPU encountered a fatal exit or platform error.
@@ -80,7 +83,7 @@ pub struct ConsoleConfig {
 pub struct MachineConfig {
     /// Total guest RAM in bytes.
     pub ram_bytes: u64,
-    /// Number of vCPUs (`1..=MAX_VCPUS`).
+    /// Number of vCPUs (`1..=MAX_VCPUS` for the target architecture).
     pub vcpus: u8,
     /// Extra kernel command-line arguments appended after the machine's own arguments.
     pub extra_cmdline: String,
@@ -108,13 +111,50 @@ impl Interrupt for IrqFdInterrupt {
     }
 }
 
-struct MmioDeviceSlot {
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BuiltRootDisk {
+    pub sectors: u64,
+    pub read_only: bool,
+    pub queue_size: u16,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BuiltConfig {
+    pub ram_bytes: u64,
+    pub vcpus: u8,
+    pub console_output_capacity: usize,
+    pub console_input_capacity: usize,
+    pub console_input_queue_size: u16,
+    pub root_disk: Option<BuiltRootDisk>,
+}
+
+pub(crate) struct MmioDeviceSlot {
     base: u64,
     end: u64,
     transport: Mutex<MmioTransport>,
     irq: IrqFdInterrupt,
     notify: EventFd,
     console_handle: Option<ConsoleHandle>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl MmioDeviceSlot {
+    #[inline]
+    pub(crate) fn transport(&self) -> &Mutex<MmioTransport> {
+        &self.transport
+    }
+
+    #[inline]
+    pub(crate) fn signal_irq(&self) {
+        let _ = self.irq.fd.signal();
+    }
+
+    #[inline]
+    pub(crate) fn signal_notify(&self) {
+        let _ = self.notify.signal();
+    }
 }
 
 #[repr(u8)]
@@ -169,6 +209,12 @@ impl RunControl {
 
     fn is_paused(&self) -> bool {
         lock_unpoison(&self.lock).lifecycle == Lifecycle::Paused
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn is_fully_parked(&self) -> bool {
+        let st = lock_unpoison(&self.lock);
+        st.lifecycle == Lifecycle::Paused && st.parked == st.total_threads
     }
 
     fn begin_pause(&self) -> BeginPause {
@@ -287,10 +333,14 @@ mod private {
     use crate::output::ConsoleOutput;
     use crate::serial::Serial8250;
 
+    #[cfg(target_arch = "x86_64")]
+    use super::BuiltConfig;
     use super::{MachineExit, MmioDeviceSlot, RunControl};
 
     pub struct SharedState<A: MachineArch> {
         pub(super) cmdline: String,
+        #[cfg(target_arch = "x86_64")]
+        pub(super) built_config: BuiltConfig,
         pub(super) control: RunControl,
         pub(super) mmio_exits: AtomicU64,
         pub(super) queue_notify_exits: AtomicU64,
@@ -361,6 +411,29 @@ mod private {
 pub(crate) use private::{BootParams, ExitAction, SharedState, VividArch};
 
 impl<A: MachineArch> SharedState<A> {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn is_fully_parked(&self) -> bool {
+        self.control.is_fully_parked()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn devices(&self) -> &[MmioDeviceSlot] {
+        &self.devices
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn mem(&self) -> &GuestMemory {
+        &self.mem
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn built_config(&self) -> &BuiltConfig {
+        &self.built_config
+    }
+
     fn request_end(&self, outcome: MachineExit) {
         if self.control.request_end(outcome) {
             for kicker in &self.kickers {
@@ -670,12 +743,217 @@ fn vcpu_loop<A: VividArch>(shared: Arc<SharedState<A>>, vcpu_idx: usize) {
     }
 }
 
+pub(crate) struct UnbootedMachine<A: private::VividArch> {
+    #[cfg(target_arch = "x86_64")]
+    built_config: BuiltConfig,
+    output_cap: usize,
+    devices: Vec<MmioDeviceSlot>,
+    machine: KvmMachine<A>,
+    mem: GuestMemory,
+    mmio_specs: Vec<(u64, u32)>,
+    has_root_disk: bool,
+    root_read_only: bool,
+}
+
+pub(crate) fn build_unbooted<A: private::VividArch>(
+    config: MachineConfig,
+    console_dev: Console,
+    console_handle: ConsoleHandle,
+    regions: &[(GuestAddress, u64)],
+    machine: KvmMachine<A>,
+    mapped_pieces: Option<&[crate::ram_image::RegionPiece<'_>]>,
+) -> Result<UnbootedMachine<A>, Error> {
+    #[cfg(target_arch = "x86_64")]
+    let built_config = BuiltConfig {
+        ram_bytes: config.ram_bytes,
+        vcpus: config.vcpus,
+        console_output_capacity: config.console.output_capacity,
+        console_input_capacity: config.console.input_capacity,
+        console_input_queue_size: config.console.input_queue_size,
+        root_disk: config.root_disk.as_ref().map(|blk| BuiltRootDisk {
+            sectors: blk.capacity_sectors(),
+            read_only: blk.is_read_only(),
+            queue_size: blk.queue_size(),
+        }),
+    };
+
+    let registry = Arc::new(BackingRegistry::new());
+    let host = LinuxHost::with_registry(Arc::clone(&registry));
+    let mut mem_regions = Vec::with_capacity(regions.len());
+    for (slot_idx, &(base, len)) in regions.iter().enumerate() {
+        let slot = u32::try_from(slot_idx).map_err(|_| Error::RamSizeOverflow {
+            bytes: config.ram_bytes,
+        })?;
+        let ram = match mapped_pieces {
+            None => {
+                let len_usize = usize::try_from(len).map_err(|_| Error::RamSizeOverflow {
+                    bytes: config.ram_bytes,
+                })?;
+                let region = host.alloc_backing(len_usize).map_err(Error::Host)?;
+                let ram_res = GuestRam::map(&registry, region.id);
+                let _ = host.release_region(region.id);
+                ram_res.map_err(Error::Platform)?
+            }
+            Some(pieces) => {
+                let ram = GuestRam::reserve(len).map_err(Error::Platform)?;
+                for piece in pieces.iter().filter(|p| p.region_index == slot_idx) {
+                    ram.map_piece(
+                        piece.region_offset,
+                        piece.file,
+                        piece.file_offset,
+                        piece.len,
+                    )
+                    .map_err(Error::Platform)?;
+                }
+                ram
+            }
+        };
+        let ram = Arc::new(ram);
+        machine
+            .vm
+            .set_ram(slot, base.raw(), &ram, false)
+            .map_err(Error::Platform)?;
+        mem_regions.push((base, ram));
+    }
+
+    let mem = GuestMemory::new(mem_regions)?;
+
+    let mut devices = Vec::with_capacity(2);
+    let mut mmio_specs: Vec<(u64, u32)> = Vec::with_capacity(2);
+
+    let console_base = A::virtio_mmio_addr(0)
+        .ok_or(Error::Device(
+            "no virtio-mmio address available for console",
+        ))?
+        .raw();
+    let console_end = console_base
+        .checked_add(A::VIRTIO_MMIO_SIZE)
+        .ok_or(Error::Device("virtio-mmio console window overflow"))?;
+    let console_irq_line = A::virtio_irq_line(&machine.irqchip, 0)
+        .ok_or(Error::Device("no IRQ line available for console"))?;
+    let console_irq_fd = EventFd::new().map_err(Error::Platform)?;
+    machine
+        .vm
+        .irqfd(console_irq_line, console_irq_fd.as_fd())
+        .map_err(Error::Platform)?;
+    let console_notify_fd = EventFd::new().map_err(Error::Platform)?;
+    let console_notify_addr = console_base
+        .checked_add(REG_QUEUE_NOTIFY)
+        .ok_or(Error::Device("virtio-mmio console notify address overflow"))?;
+    machine
+        .vm
+        .ioeventfd(console_notify_addr, 4, console_notify_fd.as_fd())
+        .map_err(Error::Platform)?;
+    let console_transport = MmioTransport::new(Box::new(console_dev))?;
+    devices.push(MmioDeviceSlot {
+        base: console_base,
+        end: console_end,
+        transport: Mutex::new(console_transport),
+        irq: IrqFdInterrupt { fd: console_irq_fd },
+        notify: console_notify_fd,
+        console_handle: Some(console_handle),
+    });
+    mmio_specs.push((console_base, console_irq_line));
+
+    let (has_root_disk, root_read_only) = if let Some(block_dev) = config.root_disk {
+        let ro = (block_dev.features() & VIRTIO_BLK_F_RO) != 0;
+        let blk_base = A::virtio_mmio_addr(1)
+            .ok_or(Error::Device("no virtio-mmio address available for block"))?
+            .raw();
+        let blk_end = blk_base
+            .checked_add(A::VIRTIO_MMIO_SIZE)
+            .ok_or(Error::Device("virtio-mmio block window overflow"))?;
+        let blk_irq_line = A::virtio_irq_line(&machine.irqchip, 1)
+            .ok_or(Error::Device("no IRQ line available for block"))?;
+        let blk_irq_fd = EventFd::new().map_err(Error::Platform)?;
+        machine
+            .vm
+            .irqfd(blk_irq_line, blk_irq_fd.as_fd())
+            .map_err(Error::Platform)?;
+        let blk_notify_fd = EventFd::new().map_err(Error::Platform)?;
+        let blk_notify_addr = blk_base
+            .checked_add(REG_QUEUE_NOTIFY)
+            .ok_or(Error::Device("virtio-mmio block notify address overflow"))?;
+        machine
+            .vm
+            .ioeventfd(blk_notify_addr, 4, blk_notify_fd.as_fd())
+            .map_err(Error::Platform)?;
+        let blk_transport = MmioTransport::new(Box::new(block_dev))?;
+        devices.push(MmioDeviceSlot {
+            base: blk_base,
+            end: blk_end,
+            transport: Mutex::new(blk_transport),
+            irq: IrqFdInterrupt { fd: blk_irq_fd },
+            notify: blk_notify_fd,
+            console_handle: None,
+        });
+        mmio_specs.push((blk_base, blk_irq_line));
+        (true, ro)
+    } else {
+        (false, false)
+    };
+
+    let output_cap = if config.output_capacity == 0 {
+        DEFAULT_OUTPUT_CAPACITY
+    } else {
+        config.output_capacity
+    };
+
+    Ok(UnbootedMachine {
+        #[cfg(target_arch = "x86_64")]
+        built_config,
+        output_cap,
+        devices,
+        machine,
+        mem,
+        mmio_specs,
+        has_root_disk,
+        root_read_only,
+    })
+}
+
+pub(crate) fn finish_shared<A: private::VividArch>(
+    unbooted: UnbootedMachine<A>,
+    cmdline: String,
+) -> Arc<SharedState<A>> {
+    let kickers = unbooted.machine.vcpus.iter().map(|v| v.kicker()).collect();
+    let total_threads = unbooted.devices.len() + unbooted.machine.vcpus.len();
+    Arc::new(SharedState {
+        cmdline,
+        #[cfg(target_arch = "x86_64")]
+        built_config: unbooted.built_config,
+        control: RunControl::new(total_threads),
+        mmio_exits: AtomicU64::new(0),
+        queue_notify_exits: AtomicU64::new(0),
+        console_output: ConsoleOutput::new(unbooted.output_cap),
+        serial_output: ConsoleOutput::new(unbooted.output_cap),
+        serial: Mutex::new(Serial8250::new()),
+        devices: unbooted.devices,
+        kickers,
+        machine: unbooted.machine,
+        mem: unbooted.mem,
+    })
+}
+
 /// A validated, loaded Vivid machine whose vCPUs have not yet been started.
 pub struct PreparedMachine<A: private::VividArch> {
     shared: Arc<SharedState<A>>,
 }
 
 impl<A: private::VividArch> PreparedMachine<A> {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn from_shared(shared: Arc<SharedState<A>>) -> Self {
+        Self { shared }
+    }
+
+    /// Populates host page-table entries for `[image_offset, image_offset + len)`
+    /// in raw guest RAM image order for read access ahead of starting the machine.
+    pub fn populate_ram(&self, image_offset: u64, len: u64) -> Result<(), Error> {
+        self.shared
+            .mem
+            .populate_image_range(image_offset, len, dirty_page_bytes())
+    }
+
     /// Spawns one host thread per device and one per vCPU, and starts executing the guest.
     pub fn start(self) -> Result<Machine<A>, Error> {
         let dev_count = self.shared.devices.len();
@@ -715,12 +993,18 @@ pub struct Machine<A: private::VividArch> {
 }
 
 impl<A: private::VividArch> Machine<A> {
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn shared(&self) -> &SharedState<A> {
+        &self.shared
+    }
+
     /// Allocates guest RAM, creates the KVM machine, loads `kernel_image`, wires devices and
-    /// interrupts, writes Linux direct-boot tables, and configures the boot vCPU state.
+    /// interrupts, writes Linux direct-boot data, and configures the boot vCPU state.
     ///
     /// Fails with [`Error`] before any vCPU runs.
     pub fn build<R>(
-        config: MachineConfig,
+        mut config: MachineConfig,
         kernel_image: &mut R,
     ) -> Result<PreparedMachine<A>, Error>
     where
@@ -735,146 +1019,33 @@ impl<A: private::VividArch> Machine<A> {
             config.console.input_capacity,
             config.console.input_queue_size,
         )?;
+        let ram_bytes = config.ram_bytes;
+        let vcpus = config.vcpus;
+        let extra_cmdline = core::mem::take(&mut config.extra_cmdline);
 
         let kvm = Kvm::open().map_err(Error::Platform)?;
-        let machine = A::build_kvm(&kvm, config.vcpus).map_err(Error::Platform)?;
+        let machine = A::build_kvm(&kvm, vcpus).map_err(Error::Platform)?;
+        let unbooted =
+            build_unbooted(config, console_dev, console_handle, &regions, machine, None)?;
 
-        let registry = Arc::new(BackingRegistry::new());
-        let host = LinuxHost::with_registry(Arc::clone(&registry));
-        let mut mem_regions = Vec::with_capacity(regions.len());
-        for (slot_idx, &(base, len)) in regions.iter().enumerate() {
-            let slot = u32::try_from(slot_idx).map_err(|_| Error::RamSizeOverflow {
-                bytes: config.ram_bytes,
-            })?;
-            let len_usize = usize::try_from(len).map_err(|_| Error::RamSizeOverflow {
-                bytes: config.ram_bytes,
-            })?;
-            let region = host.alloc_backing(len_usize).map_err(Error::Host)?;
-            let ram_res = GuestRam::map(&registry, region.id);
-            let _ = host.release_region(region.id);
-            let ram = Arc::new(ram_res.map_err(Error::Platform)?);
-            machine
-                .vm
-                .set_ram(slot, base.raw(), &ram, false)
-                .map_err(Error::Platform)?;
-            mem_regions.push((base, ram));
-        }
-
-        let mem = GuestMemory::new(mem_regions)?;
-        let kernel = A::load_kernel(&mem, kernel_image)?;
-
-        let mut devices = Vec::with_capacity(2);
-        let mut mmio_specs: Vec<(u64, u32)> = Vec::with_capacity(2);
-
-        let console_base = A::virtio_mmio_addr(0)
-            .ok_or(Error::Device(
-                "no virtio-mmio address available for console",
-            ))?
-            .raw();
-        let console_end = console_base
-            .checked_add(A::VIRTIO_MMIO_SIZE)
-            .ok_or(Error::Device("virtio-mmio console window overflow"))?;
-        let console_irq_line = A::virtio_irq_line(&machine.irqchip, 0)
-            .ok_or(Error::Device("no IRQ line available for console"))?;
-        let console_irq_fd = EventFd::new().map_err(Error::Platform)?;
-        machine
-            .vm
-            .irqfd(console_irq_line, console_irq_fd.as_fd())
-            .map_err(Error::Platform)?;
-        let console_notify_fd = EventFd::new().map_err(Error::Platform)?;
-        let console_notify_addr = console_base
-            .checked_add(REG_QUEUE_NOTIFY)
-            .ok_or(Error::Device("virtio-mmio console notify address overflow"))?;
-        machine
-            .vm
-            .ioeventfd(console_notify_addr, 4, console_notify_fd.as_fd())
-            .map_err(Error::Platform)?;
-        let console_transport = MmioTransport::new(Box::new(console_dev))?;
-        devices.push(MmioDeviceSlot {
-            base: console_base,
-            end: console_end,
-            transport: Mutex::new(console_transport),
-            irq: IrqFdInterrupt { fd: console_irq_fd },
-            notify: console_notify_fd,
-            console_handle: Some(console_handle),
-        });
-        mmio_specs.push((console_base, console_irq_line));
-
-        let (has_root_disk, root_read_only) = if let Some(block_dev) = config.root_disk {
-            let ro = (block_dev.features() & VIRTIO_BLK_F_RO) != 0;
-            let blk_base = A::virtio_mmio_addr(1)
-                .ok_or(Error::Device("no virtio-mmio address available for block"))?
-                .raw();
-            let blk_end = blk_base
-                .checked_add(A::VIRTIO_MMIO_SIZE)
-                .ok_or(Error::Device("virtio-mmio block window overflow"))?;
-            let blk_irq_line = A::virtio_irq_line(&machine.irqchip, 1)
-                .ok_or(Error::Device("no IRQ line available for block"))?;
-            let blk_irq_fd = EventFd::new().map_err(Error::Platform)?;
-            machine
-                .vm
-                .irqfd(blk_irq_line, blk_irq_fd.as_fd())
-                .map_err(Error::Platform)?;
-            let blk_notify_fd = EventFd::new().map_err(Error::Platform)?;
-            let blk_notify_addr = blk_base
-                .checked_add(REG_QUEUE_NOTIFY)
-                .ok_or(Error::Device("virtio-mmio block notify address overflow"))?;
-            machine
-                .vm
-                .ioeventfd(blk_notify_addr, 4, blk_notify_fd.as_fd())
-                .map_err(Error::Platform)?;
-            let blk_transport = MmioTransport::new(Box::new(block_dev))?;
-            devices.push(MmioDeviceSlot {
-                base: blk_base,
-                end: blk_end,
-                transport: Mutex::new(blk_transport),
-                irq: IrqFdInterrupt { fd: blk_irq_fd },
-                notify: blk_notify_fd,
-                console_handle: None,
-            });
-            mmio_specs.push((blk_base, blk_irq_line));
-            (true, ro)
-        } else {
-            (false, false)
-        };
-
+        let kernel = A::load_kernel(&unbooted.mem, kernel_image)?;
         let cmdline = A::boot(
-            &machine,
-            &mem,
+            &unbooted.machine,
+            &unbooted.mem,
             kernel,
             &BootParams {
-                ram_bytes: config.ram_bytes,
-                vcpus: config.vcpus,
-                has_root_disk,
-                root_read_only,
-                mmio_devices: &mmio_specs,
-                extra_cmdline: &config.extra_cmdline,
+                ram_bytes,
+                vcpus,
+                has_root_disk: unbooted.has_root_disk,
+                root_read_only: unbooted.root_read_only,
+                mmio_devices: &unbooted.mmio_specs,
+                extra_cmdline: &extra_cmdline,
             },
         )?;
 
-        let output_cap = if config.output_capacity == 0 {
-            DEFAULT_OUTPUT_CAPACITY
-        } else {
-            config.output_capacity
-        };
-        let kickers = machine.vcpus.iter().map(|v| v.kicker()).collect();
-        let total_threads = devices.len() + machine.vcpus.len();
-
-        let shared = Arc::new(SharedState {
-            cmdline,
-            control: RunControl::new(total_threads),
-            mmio_exits: AtomicU64::new(0),
-            queue_notify_exits: AtomicU64::new(0),
-            console_output: ConsoleOutput::new(output_cap),
-            serial_output: ConsoleOutput::new(output_cap),
-            serial: Mutex::new(Serial8250::new()),
-            devices,
-            kickers,
-            machine,
-            mem,
-        });
-
-        Ok(PreparedMachine { shared })
+        Ok(PreparedMachine {
+            shared: finish_shared(unbooted, cmdline),
+        })
     }
 
     /// Builds and starts a Vivid machine.
@@ -885,7 +1056,8 @@ impl<A: private::VividArch> Machine<A> {
         Self::build(config, kernel_image)?.start()
     }
 
-    /// Returns the composed kernel command line written into guest memory.
+    /// Returns the kernel command line `build` wrote into guest memory. Empty on a restored
+    /// machine, whose command line is whatever the saved RAM holds.
     #[inline]
     pub fn cmdline(&self) -> &str {
         &self.shared.cmdline
@@ -917,7 +1089,7 @@ impl<A: private::VividArch> Machine<A> {
         self.shared.console_output.wait_for(needle, deadline)
     }
 
-    /// Waits until `needle` appears on the 8250 serial port (`ttyS0`) or `deadline` passes.
+    /// Waits until `needle` appears on the 8250 serial UART or `deadline` passes.
     pub fn wait_serial(&self, needle: &[u8], deadline: Instant) -> bool {
         self.shared.serial_output.wait_for(needle, deadline)
     }

@@ -1502,15 +1502,17 @@ impl SchedulerShared {
         let mut batches: Vec<WorkerBatch> = Vec::new();
         let mut updated_workers: HashSet<WorkerId> = HashSet::new();
 
-        for dispatch in dispatches {
-            let attempt = dispatch.placement_record.attempt;
-            let epoch = dispatch.placement_record.epoch;
-
-            // Pre-commit re-validation: verify under state mutex that this dispatch is
-            // still the active committing placement and the target worker's lease is live.
-            let pre_valid = {
-                let mut state = self.lock_state();
-                let now = Instant::now();
+        // Pre-commit re-validation: verify under one state lock pass that each dispatch is
+        // still the active committing placement and the target worker's lease is live.
+        let mut valid_dispatches: Vec<DispatchItem> = Vec::with_capacity(dispatches.len());
+        let mut rollback_summaries: Vec<WorkerSummary> = Vec::new();
+        {
+            let mut state = self.lock_state();
+            let now = Instant::now();
+            let mut any_rolled_back = false;
+            for dispatch in dispatches {
+                let attempt = dispatch.placement_record.attempt;
+                let epoch = dispatch.placement_record.epoch;
                 let ok = !state.shutdown
                     && state.jobs.get(&dispatch.job_id).is_some_and(|j| {
                         j.active_placement.as_ref().is_some_and(|a| {
@@ -1526,8 +1528,10 @@ impl SchedulerShared {
                             && !w.draining
                             && now < w.lease_expires_at
                     });
-                if !ok {
-                    let summary = rollback_failed_commit_locked(
+                if ok {
+                    valid_dispatches.push(dispatch);
+                } else {
+                    if let Some(s) = rollback_failed_commit_locked(
                         &mut state,
                         dispatch.job_id,
                         dispatch.worker_id,
@@ -1535,28 +1539,40 @@ impl SchedulerShared {
                         attempt,
                         epoch,
                         RollbackAction::RestoreWithoutBackoff,
-                    );
-                    self.commit_cv.notify_all();
-                    if !state.shutdown {
-                        self.placement_cv.notify_all();
+                    ) {
+                        rollback_summaries.push(s);
                     }
-                    drop(state);
-                    if let Some(s) = summary {
-                        let _ = self.log.register_worker(s);
-                    }
-                    false
-                } else {
-                    true
+                    any_rolled_back = true;
                 }
-            };
-            if !pre_valid {
-                continue;
             }
+            if any_rolled_back {
+                self.commit_cv.notify_all();
+                if !state.shutdown {
+                    self.placement_cv.notify_all();
+                }
+            }
+        }
+        for s in rollback_summaries {
+            let _ = self.log.register_worker(s);
+        }
+        if valid_dispatches.is_empty() {
+            return;
+        }
 
-            match self
-                .log
-                .append_placement(dispatch.leader_term, dispatch.placement_record)
-            {
+        let placement_inputs: Vec<(LeaderTerm, PlacementRecord)> = valid_dispatches
+            .iter()
+            .map(|d| (d.leader_term, d.placement_record))
+            .collect();
+        let mut placement_results = self.log.append_placements(placement_inputs).into_iter();
+
+        for dispatch in valid_dispatches {
+            let append_res = placement_results.next().unwrap_or_else(|| {
+                PlacementAppendResult::Error("missing placement append result".into())
+            });
+            let attempt = dispatch.placement_record.attempt;
+            let epoch = dispatch.placement_record.epoch;
+
+            match append_res {
                 PlacementAppendResult::Committed(outcome) => {
                     stage_trace::emit("placed", dispatch.job_id);
                     let should_send = {
@@ -4995,5 +5011,205 @@ mod tests {
         cfg.tunnel_key = Some([0u8; 32]);
         let err = cfg.validate().expect_err("all-zero tunnel_key must fail");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn execute_dispatches_rolls_back_missing_tail_results() {
+        use rvisor_protocol::{HostArch, PROTOCOL_VERSION};
+
+        let run_case = |max_results: usize| {
+            let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+            let mut job_ids = Vec::new();
+            for i in 1u8..=3 {
+                let req = JobCreateRequest {
+                    request_id: [i; 16],
+                    cpu_millis: 500,
+                    memory_mib: 256,
+                    ..sample_create_request(JobKind::Sandbox)
+                };
+                let outcome = log
+                    .append_create(Some(LeaderTerm(1)), req, 100)
+                    .expect("append_create");
+                job_ids.push((outcome.job_id, outcome.log_index, req));
+            }
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
+            let addr = listener.local_addr().expect("local_addr");
+            let client = TcpStream::connect(addr).expect("connect loopback");
+            let (_server, _) = listener.accept().expect("accept loopback");
+            let (outbound, writer_handle) =
+                WorkerOutbound::spawn(client, PROTOCOL_VERSION).expect("spawn outbound");
+
+            let worker_id: WorkerId = 1;
+            let lease_term = LeaseTerm(1);
+            let now = Instant::now();
+            let lease_expires_at = now + Duration::from_secs(60);
+            let probe = HostProbe {
+                arch: HostArch::Arm64,
+                total_cpu_millis: 4000,
+                total_memory_mib: 4096,
+                reclaimable: false,
+                reclaim_notice_ms: 0,
+                gpu_count: 0,
+                has_kvm: false,
+                kernel_major: 6,
+                kernel_minor: 10,
+                page_size_bytes: 4096,
+                user_va_bits: 48,
+                cpu_feature_fingerprint: [0x22; 32],
+                warden_build_digest: [0x11; 32],
+                gpu_classes: Vec::new(),
+            };
+
+            let mut state = SchedulerState::new(0, LeaderTerm(1));
+            let row = WorkerRow::from_probe(
+                worker_id,
+                lease_term,
+                DEFAULT_JOIN_SHAPE_CLASS,
+                WorkerLocality::default(),
+                &probe,
+            );
+            state
+                .worker_table
+                .upsert(row, WorkerHostMeta::from_probe(&probe, lease_expires_at));
+            state.reservations.advance_lease_term(worker_id, lease_term);
+            state.extend_session_lease(worker_id, lease_term, lease_expires_at);
+            state.workers.insert(
+                worker_id,
+                WorkerEntry {
+                    worker_id,
+                    identity: "w1".into(),
+                    listen_addr: addr.to_string(),
+                    probe,
+                    shape_class: DEFAULT_JOIN_SHAPE_CLASS,
+                    locality: WorkerLocality::default(),
+                    lease_term,
+                    lease_expires_at,
+                    draining: false,
+                    outbound: Arc::clone(&outbound),
+                },
+            );
+
+            for &(job_id, create_log_index, request) in &job_ids {
+                state.jobs.insert(
+                    job_id,
+                    TrackedJob {
+                        create_log_index,
+                        request,
+                        next_attempt: 1,
+                        next_epoch: PlacementEpoch(1),
+                        excluded_workers: HashMap::new(),
+                        all_excluded_since: None,
+                        last_committed_placement: None,
+                        phase: JobPhase::Pending,
+                        queued: false,
+                        exiting: false,
+                        retry_after: None,
+                        consecutive_failures: 0,
+                        active_placement: None,
+                        batch_promote_at: None,
+                    },
+                );
+                state.enqueue_pending_back(job_id);
+            }
+
+            let plugin_host =
+                PluginHost::with_builtin_spread(PluginHostConfig::default()).expect("plugin host");
+            let shared = SchedulerShared {
+                lease_duration_ms: 60_000,
+                fence_margin_ms: 5_000,
+                telemetry_interval_ms: 1_000,
+                max_connections: 16,
+                tunnel_key: [0x55; 32],
+                log: LogHandle::ShortPlacementBatch {
+                    inner: log,
+                    max_results,
+                },
+                plugin_host,
+                state: Mutex::new(state),
+                placement_cv: Condvar::new(),
+                commit_cv: Condvar::new(),
+                stop: AtomicBool::new(false),
+                next_worker_id: AtomicU64::new(2),
+                next_lease_term: AtomicU64::new(2),
+                next_corr_id: AtomicU64::new(1),
+                next_sock_id: AtomicU64::new(1),
+                unsupported_kind_refusals: AtomicU64::new(0),
+                membership_shard_count: AtomicU16::new(1),
+                open_sockets: Mutex::new(HashMap::new()),
+                active_connections: Arc::new((Mutex::new(0usize), Condvar::new())),
+            };
+
+            let (dispatches, _, _) = {
+                let mut guard = shared.lock_state();
+                guard.prepare_dispatches(
+                    &shared.plugin_host,
+                    &shared.unsupported_kind_refusals,
+                    1,
+                    now,
+                )
+            };
+            assert_eq!(dispatches.len(), 3);
+            let ordered_ids: Vec<JobId> = dispatches.iter().map(|d| d.job_id).collect();
+
+            // Pre-check: all 3 dispatches reserved capacity and are committing.
+            {
+                let guard = shared.lock_state();
+                assert_eq!(
+                    guard
+                        .reservations
+                        .apply_to_capacity(worker_id, 4000, 4096, 0),
+                    (2500, 3328, 3)
+                );
+                for &jid in &ordered_ids {
+                    let active = guard.jobs[&jid].active_placement.as_ref().unwrap();
+                    assert!(active.committing);
+                }
+            }
+
+            shared.execute_dispatches(dispatches);
+
+            {
+                let guard = shared.lock_state();
+                let committed = max_results.min(ordered_ids.len());
+                let expected_cpu = 4000 - (committed as u32) * 500;
+                let expected_mem = 4096 - (committed as u32) * 256;
+                assert_eq!(
+                    guard
+                        .reservations
+                        .apply_to_capacity(worker_id, 4000, 4096, 0),
+                    (expected_cpu, expected_mem, committed as u32),
+                    "missing results must release reserved worker capacity (max_results={max_results})"
+                );
+
+                for (idx, &jid) in ordered_ids.iter().enumerate() {
+                    let job = &guard.jobs[&jid];
+                    if idx < committed {
+                        assert_eq!(job.phase, JobPhase::Placed);
+                        let active = job
+                            .active_placement
+                            .as_ref()
+                            .expect("committed job keeps active placement");
+                        assert!(!active.committing);
+                    } else {
+                        assert_eq!(job.phase, JobPhase::Pending);
+                        assert!(
+                            job.active_placement.is_none(),
+                            "rolled-back job {jid:?} must not remain committing"
+                        );
+                        assert!(job.queued);
+                        assert_eq!(job.consecutive_failures, 1);
+                        assert!(job.retry_after.is_some());
+                    }
+                }
+            }
+
+            outbound.shutdown();
+            writer_handle.join().expect("join outbound writer");
+        };
+
+        // Empty result vector (0 of 3) and truncated result vector (1 of 3).
+        run_case(0);
+        run_case(1);
     }
 }

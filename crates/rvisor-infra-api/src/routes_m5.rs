@@ -13,8 +13,8 @@ use crate::cursor::{
 use crate::directory::{
     BalancingPolicy, CertificateMetadata, CustomDomainRecord, DirectoryError, DomainKind,
     DomainOwnership, ExposureMode, IngressLookupOutcome, IngressLookupRecord, IngressRouteRecord,
-    IngressTarget, IngressTlsMode, PLATFORM_WILDCARD_TENANT_ID, PrivateKeyBytes, ReplicaEndpoint,
-    ReplicaState,
+    IngressTarget, IngressTlsMode, PLATFORM_WILDCARD_TENANT_ID, PatchUpsertOutcome,
+    PrivateKeyBytes, ReplicaEndpoint, ReplicaPoolPatch, ReplicaState,
 };
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue, parse_json};
@@ -902,10 +902,7 @@ fn handle_put_alias(
         Ok(o) => o,
         Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
     };
-    let Some(job_id_str) = get_non_null(&obj, "job_id")
-        .or_else(|| get_non_null(&obj, "sandbox_id"))
-        .and_then(JsonValue::as_str)
-    else {
+    let Some(job_id_str) = get_non_null(&obj, "job_id").and_then(JsonValue::as_str) else {
         return HttpResponse::error(
             true,
             400,
@@ -1422,6 +1419,19 @@ fn handle_ingress_lookup_acme(host: &str, token: &str, state: &ApiState) -> Http
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
+/// Bounded compare-and-set retries when a tenant's replica-pool patch loses a race to a
+/// concurrent update of the same service between B3 validation and the directory write lock.
+const MAX_INGRESS_POOL_CAS_RETRIES: usize = 8;
+
+#[cfg(test)]
+type BeforePatchUpsertHook = Box<dyn FnMut(usize)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_PATCH_UPSERT_HOOK: std::cell::RefCell<Option<BeforePatchUpsertHook>> =
+        std::cell::RefCell::new(None);
+}
+
 fn handle_ingress_upsert_route(
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -1469,30 +1479,47 @@ fn handle_ingress_upsert_route(
         None => ExposureMode::SharedProxy,
     };
     let cert_id = get_non_null(&obj, "cert_id").and_then(JsonValue::as_u64);
-    let target = match parse_ingress_target_json(&obj, tenant_id) {
+    let parsed_target = match parse_ingress_target_json(&obj, tenant_id) {
         Ok(t) => t,
         Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
     };
 
-    // B3: Fail-closed target ownership & network validation for tenant callers.
-    if let AuthIdentity::Tenant(auth_tid) = auth {
-        match &target {
-            IngressTarget::SingleJob {
-                job_id, network_id, ..
-            } => {
+    match parsed_target {
+        ParsedIngressTarget::SingleJob(target) => {
+            // B3: Fail-closed target ownership & network validation for tenant callers.
+            if let AuthIdentity::Tenant(auth_tid) = auth {
+                let IngressTarget::SingleJob {
+                    job_id, network_id, ..
+                } = &target
+                else {
+                    unreachable!()
+                };
                 if let Err(resp) =
                     verify_tenant_job_and_network(state, auth_tid, *job_id, *network_id)
                 {
                     return resp;
                 }
             }
-            IngressTarget::ReplicaPool {
-                tenant_id: pool_tid,
-                network_id,
-                replicas,
-                ..
-            } => {
-                if *pool_tid != auth_tid {
+            match state.ingress.upsert_route_replacing(
+                tenant_id,
+                is_admin,
+                host,
+                exposure_mode,
+                target,
+                cert_id,
+            ) {
+                Ok((rec, replaced)) => {
+                    if let Some(old) = replaced {
+                        drop_tokens_if_service_gone(state, &old);
+                    }
+                    HttpResponse::json(201, "Created", &ingress_route_to_json(&rec))
+                }
+                Err(err) => map_directory_error(&err),
+            }
+        }
+        ParsedIngressTarget::ReplicaPool(patch) => {
+            if let AuthIdentity::Tenant(auth_tid) = auth {
+                if patch.tenant_id != auth_tid {
                     return HttpResponse::error(
                         true,
                         403,
@@ -1501,44 +1528,109 @@ fn handle_ingress_upsert_route(
                         "replica_pool target tenant_id does not match authenticated tenant",
                     );
                 }
-                if replicas.is_empty() {
-                    if *network_id != auth_tid {
-                        return HttpResponse::error(
-                            true,
-                            403,
-                            "Forbidden",
-                            "forbidden",
-                            "network_id does not match tenant's owned network",
-                        );
-                    }
-                } else {
-                    for rep in replicas {
-                        if let Err(resp) =
-                            verify_tenant_job_and_network(state, auth_tid, rep.job_id, *network_id)
-                        {
-                            return resp;
+                let redact_job_id = patch.replicas.is_none();
+                for attempt in 0..=MAX_INGRESS_POOL_CAS_RETRIES {
+                    // B3: Unconditionally resolve and validate the full effective pool state
+                    // (both supplied and inherited fields), then commit guarded by the observed
+                    // pool version token so nothing can slip between check and write.
+                    let (existing, pool_version) =
+                        state.ingress.service_pool(auth_tid, &patch.service_id);
+                    let IngressTarget::ReplicaPool {
+                        network_id: resolved_net,
+                        replicas: resolved_reps,
+                        ..
+                    } = patch.clone().resolve(existing.as_ref())
+                    else {
+                        unreachable!()
+                    };
+                    if resolved_reps.is_empty() {
+                        if resolved_net != auth_tid {
+                            return HttpResponse::error(
+                                true,
+                                403,
+                                "Forbidden",
+                                "forbidden",
+                                "network_id does not match tenant's owned network",
+                            );
+                        }
+                    } else {
+                        for rep in &resolved_reps {
+                            if let Err(resp) = verify_tenant_job_and_network_inner(
+                                state,
+                                auth_tid,
+                                rep.job_id,
+                                resolved_net,
+                                redact_job_id,
+                            ) {
+                                return resp;
+                            }
                         }
                     }
+
+                    #[cfg(test)]
+                    BEFORE_PATCH_UPSERT_HOOK.with(|slot| {
+                        if let Some(hook) = slot.borrow_mut().as_mut() {
+                            hook(attempt);
+                        }
+                    });
+
+                    match state.ingress.upsert_route_patch_replacing(
+                        tenant_id,
+                        is_admin,
+                        host,
+                        exposure_mode,
+                        patch.clone(),
+                        cert_id,
+                        Some(pool_version),
+                    ) {
+                        Ok(PatchUpsertOutcome::Committed(rec, replaced)) => {
+                            if let Some(old) = replaced {
+                                drop_tokens_if_service_gone(state, &old);
+                            }
+                            return HttpResponse::json(
+                                201,
+                                "Created",
+                                &ingress_route_to_json(&rec),
+                            );
+                        }
+                        Ok(PatchUpsertOutcome::StalePoolVersion) => {
+                            if attempt == MAX_INGRESS_POOL_CAS_RETRIES {
+                                return HttpResponse::error(
+                                    true,
+                                    503,
+                                    "Service Unavailable",
+                                    "ingress_pool_conflict",
+                                    "service pool changed concurrently; retry request",
+                                )
+                                .with_header("Retry-After", "1");
+                            }
+                            continue;
+                        }
+                        Err(err) => return map_directory_error(&err),
+                    }
+                }
+                unreachable!()
+            } else {
+                match state.ingress.upsert_route_patch_replacing(
+                    tenant_id,
+                    is_admin,
+                    host,
+                    exposure_mode,
+                    patch,
+                    cert_id,
+                    None,
+                ) {
+                    Ok(PatchUpsertOutcome::Committed(rec, replaced)) => {
+                        if let Some(old) = replaced {
+                            drop_tokens_if_service_gone(state, &old);
+                        }
+                        HttpResponse::json(201, "Created", &ingress_route_to_json(&rec))
+                    }
+                    Ok(PatchUpsertOutcome::StalePoolVersion) => unreachable!(),
+                    Err(err) => map_directory_error(&err),
                 }
             }
         }
-    }
-
-    match state.ingress.upsert_route_replacing(
-        tenant_id,
-        is_admin,
-        host,
-        exposure_mode,
-        target,
-        cert_id,
-    ) {
-        Ok((rec, replaced)) => {
-            if let Some(old) = replaced {
-                drop_tokens_if_service_gone(state, &old);
-            }
-            HttpResponse::json(201, "Created", &ingress_route_to_json(&rec))
-        }
-        Err(err) => map_directory_error(&err),
     }
 }
 
@@ -1567,6 +1659,16 @@ fn verify_tenant_job_and_network(
     job_id: JobId,
     network_id: u64,
 ) -> Result<(), HttpResponse> {
+    verify_tenant_job_and_network_inner(state, auth_tid, job_id, network_id, false)
+}
+
+fn verify_tenant_job_and_network_inner(
+    state: &ApiState,
+    auth_tid: TenantId,
+    job_id: JobId,
+    network_id: u64,
+    redact_job_id: bool,
+) -> Result<(), HttpResponse> {
     let status = state
         .backend
         .query_job(job_id)
@@ -1576,6 +1678,15 @@ fn verify_tenant_job_and_network(
             .create_request
             .is_none_or(|r| r.tenant_id != auth_tid)
     {
+        if redact_job_id {
+            return Err(HttpResponse::error(
+                true,
+                403,
+                "Forbidden",
+                "forbidden",
+                "inherited `replicas` contains a sandbox not owned by tenant",
+            ));
+        }
         return Err(HttpResponse::error(
             true,
             404,
@@ -2004,10 +2115,15 @@ fn parse_tier_quota_json(val: &JsonValue, defaults: TierQuota) -> Result<TierQuo
     })
 }
 
+enum ParsedIngressTarget {
+    SingleJob(IngressTarget),
+    ReplicaPool(ReplicaPoolPatch),
+}
+
 fn parse_ingress_target_json(
     root: &JsonObject,
     tenant_id: TenantId,
-) -> Result<IngressTarget, String> {
+) -> Result<ParsedIngressTarget, String> {
     let target_obj = match get_non_null(root, "target") {
         Some(v) => v
             .as_object()
@@ -2021,8 +2137,10 @@ fn parse_ingress_target_json(
         .trim()
         .to_ascii_lowercase();
     let auth_mode = match get_non_null(target_obj, "auth_mode") {
-        Some(v) => ServiceAuthMode::parse(v.as_str().ok_or("`auth_mode` must be a string")?)?,
-        None => ServiceAuthMode::default(),
+        Some(v) => Some(ServiceAuthMode::parse(
+            v.as_str().ok_or("`auth_mode` must be a string")?,
+        )?),
+        None => None,
     };
 
     match kind.as_str() {
@@ -2042,35 +2160,51 @@ fn parse_ingress_target_json(
                 Some(s) => IngressTlsMode::parse(s)?,
                 None => IngressTlsMode::Terminate,
             };
-            Ok(IngressTarget::SingleJob {
+            Ok(ParsedIngressTarget::SingleJob(IngressTarget::SingleJob {
                 job_id,
                 network_id,
                 port,
                 tls_mode,
-                auth_mode,
-            })
+                auth_mode: auth_mode.unwrap_or_default(),
+            }))
         }
         "replica_pool" | "replica-pool" => {
             let service_id = get_non_null(target_obj, "service_id")
                 .and_then(JsonValue::as_str)
                 .ok_or_else(|| "`target.service_id` is required for replica_pool".to_owned())?
+                .trim()
                 .to_owned();
-            let pool_tid = get_non_null(target_obj, "tenant_id")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(tenant_id);
-            let network_id = get_non_null(target_obj, "network_id")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(pool_tid);
-            let balancing_policy =
-                parse_balancing_policy(get_non_null(target_obj, "balancing_policy"))?;
-            let scale_from_zero = get_non_null(target_obj, "scale_from_zero")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
-            let drain_timeout_ms = match get_non_null(target_obj, "drain_timeout_ms") {
-                Some(v) => parse_json_u32(v, "drain_timeout_ms")?,
-                None => 10_000,
+            let pool_tid = match get_non_null(target_obj, "tenant_id") {
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| "`tenant_id` must be an unsigned integer".to_owned())?,
+                None => tenant_id,
             };
-            let hold_timeout_ms = match get_non_null(target_obj, "hold_timeout_ms") {
+            let network_id = match get_non_null(target_obj, "network_id") {
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| "`network_id` must be an unsigned integer".to_owned())?,
+                ),
+                None => None,
+            };
+            let balancing_policy = match get_non_null(target_obj, "balancing_policy") {
+                Some(v) => Some(parse_balancing_policy(Some(v))?),
+                None => None,
+            };
+            let scale_from_zero = match get_non_null(target_obj, "scale_from_zero") {
+                Some(v) => Some(
+                    v.as_bool()
+                        .ok_or_else(|| "`scale_from_zero` must be a boolean".to_owned())?,
+                ),
+                None => None,
+            };
+            let drain_timeout_ms = match get_non_null(target_obj, "drain_timeout_ms") {
+                Some(v) => Some(parse_json_u32(v, "drain_timeout_ms")?),
+                None => None,
+            };
+            let hold_timeout_ms = match target_obj.get("hold_timeout_ms") {
+                None => None,
+                Some(JsonValue::Null) => Some(None),
                 Some(v) => {
                     let ms = v.as_u64().ok_or_else(|| {
                         "`hold_timeout_ms` must be a positive unsigned integer".to_owned()
@@ -2078,54 +2212,62 @@ fn parse_ingress_target_json(
                     if ms == 0 {
                         return Err("`hold_timeout_ms` must be greater than zero".to_owned());
                     }
-                    Some(ms)
+                    Some(Some(ms))
                 }
-                None => None,
             };
-            let max_held = match get_non_null(target_obj, "max_held") {
+            let max_held = match target_obj.get("max_held") {
+                None => None,
+                Some(JsonValue::Null) => Some(None),
                 Some(v) => {
                     let n = parse_json_u32(v, "max_held")?;
                     if n == 0 {
                         return Err("`max_held` must be greater than zero".to_owned());
                     }
-                    Some(n)
+                    Some(Some(n))
                 }
-                None => None,
             };
-            let mut replicas = Vec::new();
-            if let Some(arr) = get_non_null(target_obj, "replicas") {
-                let items = arr
-                    .as_array()
-                    .ok_or_else(|| "`replicas` must be a JSON array".to_owned())?;
-                for item in items {
-                    let robj = item
-                        .as_object()
-                        .ok_or_else(|| "replica entry must be a JSON object".to_owned())?;
-                    let job_id_str = get_non_null(robj, "job_id")
-                        .and_then(JsonValue::as_str)
-                        .ok_or_else(|| "replica `job_id` is required".to_owned())?;
-                    let job_id = parse_job_id(job_id_str)?;
-                    let endpoint = get_non_null(robj, "endpoint")
-                        .and_then(JsonValue::as_str)
-                        .ok_or_else(|| "replica `endpoint` is required".to_owned())?
-                        .to_owned();
-                    let state = match get_non_null(robj, "state").and_then(JsonValue::as_str) {
-                        Some(s) => ReplicaState::parse(s)?,
-                        None => ReplicaState::Ready,
-                    };
-                    let reported_load_score = match get_non_null(robj, "reported_load_score") {
-                        Some(v) => parse_json_u32(v, "reported_load_score")?,
-                        None => 0,
-                    };
-                    replicas.push(ReplicaEndpoint {
-                        job_id,
-                        endpoint,
-                        state,
-                        reported_load_score,
-                    });
+            let replicas = match get_non_null(target_obj, "replicas") {
+                None => None,
+                Some(arr) => {
+                    let items = arr
+                        .as_array()
+                        .ok_or_else(|| "`replicas` must be a JSON array".to_owned())?;
+                    let mut parsed = Vec::with_capacity(items.len());
+                    for item in items {
+                        let robj = item
+                            .as_object()
+                            .ok_or_else(|| "replica entry must be a JSON object".to_owned())?;
+                        let job_id_str =
+                            get_non_null(robj, "job_id")
+                                .and_then(JsonValue::as_str)
+                                .ok_or_else(|| "replica `job_id` is required".to_owned())?;
+                        let job_id = parse_job_id(job_id_str)?;
+                        let endpoint = get_non_null(robj, "endpoint")
+                            .and_then(JsonValue::as_str)
+                            .ok_or_else(|| "replica `endpoint` is required".to_owned())?
+                            .to_owned();
+                        let state =
+                            match get_non_null(robj, "state") {
+                                Some(v) => ReplicaState::parse(v.as_str().ok_or_else(|| {
+                                    "replica `state` must be a string".to_owned()
+                                })?)?,
+                                None => ReplicaState::Ready,
+                            };
+                        let reported_load_score = match get_non_null(robj, "reported_load_score") {
+                            Some(v) => parse_json_u32(v, "reported_load_score")?,
+                            None => 0,
+                        };
+                        parsed.push(ReplicaEndpoint {
+                            job_id,
+                            endpoint,
+                            state,
+                            reported_load_score,
+                        });
+                    }
+                    Some(parsed)
                 }
-            }
-            Ok(IngressTarget::ReplicaPool {
+            };
+            Ok(ParsedIngressTarget::ReplicaPool(ReplicaPoolPatch {
                 service_id,
                 tenant_id: pool_tid,
                 network_id,
@@ -2136,7 +2278,7 @@ fn parse_ingress_target_json(
                 max_held,
                 replicas,
                 auth_mode,
-            })
+            }))
         }
         other => Err(format!(
             "invalid target kind `{other}`: expected `single_job` or `replica_pool`"
@@ -2161,13 +2303,16 @@ fn parse_balancing_policy(val: Option<&JsonValue>) -> Result<BalancingPolicy, St
     if let Some(obj) = v.as_object() {
         let kind = get_non_null(obj, "kind")
             .and_then(JsonValue::as_str)
-            .unwrap_or("")
+            .ok_or_else(|| "`balancing_policy.kind` must be a string".to_owned())?
             .to_ascii_lowercase();
         if kind == "bounded_consistent_hash" {
-            let key = get_non_null(obj, "key")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("default")
-                .to_owned();
+            let key = match get_non_null(obj, "key") {
+                Some(k) => k
+                    .as_str()
+                    .ok_or_else(|| "`balancing_policy.key` must be a string".to_owned())?
+                    .to_owned(),
+                None => "default".to_owned(),
+            };
             let load_bound = match get_non_null(obj, "load_bound") {
                 Some(b) => parse_json_u32(b, "load_bound")?,
                 None => 125,
@@ -2560,5 +2705,315 @@ fn map_directory_error(err: &DirectoryError) -> HttpResponse {
             "internal_error",
             &err.to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rvisor_infra_log::{ShardLog, SharedShardLog};
+    use rvisor_protocol::{
+        AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, HashAlgorithm, JobCreateRequest,
+        JobKind, JobRuntime, JobTier, LeaderTerm, PreemptionOutcome, RECORD_VERSION,
+    };
+
+    use super::*;
+    use crate::{ApiBackend, ApiConfig, ApiServer, IngressDirectory};
+
+    struct HookGuard;
+
+    impl HookGuard {
+        fn set<F: FnMut(usize) + 'static>(f: F) -> Self {
+            BEFORE_PATCH_UPSERT_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(f));
+            });
+            Self
+        }
+    }
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            BEFORE_PATCH_UPSERT_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    fn json_req(method: &str, path: &str, body: &str) -> HttpRequest {
+        HttpRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query: None,
+            headers: vec![
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("Accept".to_owned(), "application/json".to_owned()),
+            ],
+            body: body.as_bytes().to_vec(),
+            keep_alive: false,
+        }
+    }
+
+    fn seed_job(log: &SharedShardLog, tenant_id: TenantId, req_byte: u8) -> JobId {
+        let req = JobCreateRequest {
+            record_version: RECORD_VERSION,
+            blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
+            shape_class: 0,
+            tenant_id,
+            request_id: [req_byte; 16],
+            manifest_digest: [0u8; 32],
+            spec_digest: [req_byte; 32],
+            cpu_millis: 1000,
+            memory_mib: 512,
+            deadline_unix_ms: u64::MAX,
+            flags: CreateFlags::new(
+                CreateMode::Create,
+                JobTier::OnDemand,
+                PreemptionOutcome::Move,
+                false,
+            ),
+            policy_id: 0,
+            affinity_hint: AffinityHint::default(),
+            job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
+        };
+        log.append_create(Some(LeaderTerm(1)), req, now_unix_ms())
+            .unwrap()
+            .job_id
+    }
+
+    #[test]
+    fn handle_ingress_upsert_route_retries_on_concurrent_pool_change_and_rechecks_b3() {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let job1 = seed_job(&log, 10, 1);
+        let job2 = seed_job(&log, 10, 2);
+
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let srv = ApiServer::start(
+            ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+                .with_ingress(dir.clone()),
+        )
+        .expect("start api");
+        let state = srv.test_state();
+
+        // 1. First-write race: service does not exist when tenant reads; admin inserts it with
+        //    foreign network_id=77 before the write lock. Handler retries, re-runs B3, and refuses.
+        {
+            let dir_hook = dir.clone();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_hook = Arc::clone(&attempts);
+            let _guard = HookGuard::set(move |attempt| {
+                attempts_hook.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    dir_hook
+                        .upsert_route(
+                            10,
+                            true,
+                            "race-first-a.apps.rvisor.local",
+                            ExposureMode::SharedProxy,
+                            IngressTarget::ReplicaPool {
+                                service_id: "svc-race-first".to_owned(),
+                                tenant_id: 10,
+                                network_id: 77,
+                                balancing_policy: BalancingPolicy::RoundRobin,
+                                scale_from_zero: false,
+                                drain_timeout_ms: 10_000,
+                                hold_timeout_ms: None,
+                                max_held: None,
+                                replicas: vec![],
+                                auth_mode: ServiceAuthMode::BearerToken,
+                            },
+                            None,
+                        )
+                        .unwrap();
+                }
+            });
+            let req = json_req(
+                "POST",
+                "/v1/ingress/routes",
+                r#"{"hostname":"race-first-b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-race-first"}}"#,
+            );
+            let resp = handle_ingress_upsert_route(&req, AuthIdentity::Tenant(10), state);
+            assert_eq!(
+                resp.status,
+                403,
+                "body={}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                dir.lookup("race-first-b.apps.rvisor.local"),
+                IngressLookupOutcome::NotFound { .. }
+            ));
+        }
+
+        // 2. Concurrent valid update: between read and write, another valid update adds job2 and
+        //    changes drain_timeout_ms. Handler retries once, re-validates both jobs, and commits.
+        dir.upsert_route(
+            10,
+            false,
+            "race-ok-a.apps.rvisor.local",
+            ExposureMode::SharedProxy,
+            IngressTarget::ReplicaPool {
+                service_id: "svc-race-ok".to_owned(),
+                tenant_id: 10,
+                network_id: 10,
+                balancing_policy: BalancingPolicy::RoundRobin,
+                scale_from_zero: false,
+                drain_timeout_ms: 10_000,
+                hold_timeout_ms: None,
+                max_held: None,
+                replicas: vec![ReplicaEndpoint {
+                    job_id: job1,
+                    endpoint: "127.0.0.1:19801".to_owned(),
+                    state: ReplicaState::Ready,
+                    reported_load_score: 0,
+                }],
+                auth_mode: ServiceAuthMode::BearerToken,
+            },
+            None,
+        )
+        .unwrap();
+        {
+            let dir_hook = dir.clone();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_hook = Arc::clone(&attempts);
+            let _guard = HookGuard::set(move |attempt| {
+                attempts_hook.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    dir_hook
+                        .upsert_route(
+                            10,
+                            false,
+                            "race-ok-a.apps.rvisor.local",
+                            ExposureMode::SharedProxy,
+                            IngressTarget::ReplicaPool {
+                                service_id: "svc-race-ok".to_owned(),
+                                tenant_id: 10,
+                                network_id: 10,
+                                balancing_policy: BalancingPolicy::LeastInFlight,
+                                scale_from_zero: true,
+                                drain_timeout_ms: 4321,
+                                hold_timeout_ms: None,
+                                max_held: None,
+                                replicas: vec![
+                                    ReplicaEndpoint {
+                                        job_id: job1,
+                                        endpoint: "127.0.0.1:19801".to_owned(),
+                                        state: ReplicaState::Ready,
+                                        reported_load_score: 0,
+                                    },
+                                    ReplicaEndpoint {
+                                        job_id: job2,
+                                        endpoint: "127.0.0.1:19802".to_owned(),
+                                        state: ReplicaState::Ready,
+                                        reported_load_score: 0,
+                                    },
+                                ],
+                                auth_mode: ServiceAuthMode::Public,
+                            },
+                            None,
+                        )
+                        .unwrap();
+                }
+            });
+            let req = json_req(
+                "POST",
+                "/v1/ingress/routes",
+                r#"{"hostname":"race-ok-b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-race-ok"}}"#,
+            );
+            let resp = handle_ingress_upsert_route(&req, AuthIdentity::Tenant(10), state);
+            assert_eq!(
+                resp.status,
+                201,
+                "body={}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            let IngressLookupOutcome::Resolved(rec_b) = dir.lookup("race-ok-b.apps.rvisor.local")
+            else {
+                panic!("expected race-ok-b to resolve");
+            };
+            if let IngressTarget::ReplicaPool {
+                drain_timeout_ms,
+                replicas,
+                auth_mode,
+                ..
+            } = rec_b.target
+            {
+                assert_eq!(drain_timeout_ms, 4321);
+                assert_eq!(replicas.len(), 2);
+                assert_eq!(auth_mode, ServiceAuthMode::Public);
+            } else {
+                panic!("expected ReplicaPool");
+            }
+        }
+
+        // 3. Exhausted retries: every attempt loses the race -> 503 with Retry-After, nothing written.
+        {
+            let dir_hook = dir.clone();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_hook = Arc::clone(&attempts);
+            let _guard = HookGuard::set(move |attempt| {
+                attempts_hook.fetch_add(1, Ordering::SeqCst);
+                dir_hook
+                    .upsert_route(
+                        10,
+                        false,
+                        "race-exhaust-a.apps.rvisor.local",
+                        ExposureMode::SharedProxy,
+                        IngressTarget::ReplicaPool {
+                            service_id: "svc-race-exhaust".to_owned(),
+                            tenant_id: 10,
+                            network_id: 10,
+                            balancing_policy: BalancingPolicy::RoundRobin,
+                            scale_from_zero: false,
+                            drain_timeout_ms: 10_000 + u32::try_from(attempt).unwrap(),
+                            hold_timeout_ms: None,
+                            max_held: None,
+                            replicas: vec![],
+                            auth_mode: ServiceAuthMode::BearerToken,
+                        },
+                        None,
+                    )
+                    .unwrap();
+            });
+            let req = json_req(
+                "POST",
+                "/v1/ingress/routes",
+                r#"{"hostname":"race-exhaust-b.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-race-exhaust"}}"#,
+            );
+            let resp = handle_ingress_upsert_route(&req, AuthIdentity::Tenant(10), state);
+            assert_eq!(
+                resp.status,
+                503,
+                "body={}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert!(
+                String::from_utf8_lossy(&resp.body).contains("ingress_pool_conflict"),
+                "body={}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            assert!(
+                resp.extra_headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("retry-after") && v == "1"),
+                "expected Retry-After header: {:?}",
+                resp.extra_headers
+            );
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                MAX_INGRESS_POOL_CAS_RETRIES + 1
+            );
+            assert!(matches!(
+                dir.lookup("race-exhaust-b.apps.rvisor.local"),
+                IngressLookupOutcome::NotFound { .. }
+            ));
+        }
     }
 }

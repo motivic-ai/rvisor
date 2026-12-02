@@ -229,6 +229,45 @@ jobs:
           out=$(timeout 30 sudo chroot "target/fixtures/$dir/ubuntu-rootfs" /bin/bash -c '. /etc/os-release; echo "$VERSION_ID"')
           test "$out" = 24.04
 
+      - name: Restore the Vivid guest fixture cache
+        id: vivid-cache
+        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target/fixtures/x86_64-vivid
+          key: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs') }}-${{ hashFiles('crates/xtask/src/main.rs') }}
+          restore-keys: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs') }}-
+
+      - name: Build the x86_64 Vivid guest fixture
+        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.vivid-cache.outputs.cache-hit }}" != "true" ]; then
+            # Something has to be built: the kernel's and the root filesystem's host tools.
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+              gcc make flex bison bc xz-utils e2fsprogs libelf-dev
+          fi
+          cargo xtask fixtures --arch x86_64 --vivid
+          ls -lah target/fixtures/x86_64-vivid
+
+      - name: Let the runner's user open /dev/kvm
+        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.tests != 'none')
+        run: |
+          # A test that needs KVM skips, and so passes, when it cannot open the device. The runner
+          # is single-use and its user already has sudo.
+          if [ -e /dev/kvm ] && ! { [ -r /dev/kvm ] && [ -w /dev/kvm ]; }; then
+            sudo chmod a+rw /dev/kvm || true
+          fi
+          if [ ! -e /dev/kvm ]; then
+            echo "/dev/kvm: absent"
+          elif [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            echo "/dev/kvm: readable and writable by $(id -un)"
+          else
+            echo "/dev/kvm: present, not readable and writable by $(id -un) ($(ls -ld /dev/kvm))"
+          fi
+
       - name: Run default workspace tests (main stays green)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
         timeout-minutes: 20
@@ -273,6 +312,29 @@ jobs:
       - name: Run join scoreboard (main pushes only; avoids --release rebuild on PRs/queue)
         if: (github.ref == 'refs/heads/main' || inputs.main_steps == true) && steps.plan.outputs.stack != 'false'
         run: cargo xtask bench join
+
+      - name: Vivid tests that boot Linux must have booted it, not skipped
+        if: steps.shards.outputs.covered != 'true' && (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if ! { [ -r /dev/kvm ] && [ -w /dev/kvm ]; }; then
+            echo "No usable /dev/kvm on this runner: the Vivid tests that need it skipped."
+            exit 0
+          fi
+          # The step above hides a passing test's output, and a Vivid test that finds no KVM or
+          # no fixture passes. Run the three that boot the fixture again and read what they say.
+          cargo nextest run --workspace --no-capture --no-tests=fail \
+            -E 'package(rvisor-vivid) & test(/^(linux_|every_configured_vcpu)/)' 2>&1 | tee "$RUNNER_TEMP/vivid-boot.log"
+          if grep -q "skipping Vivid" "$RUNNER_TEMP/vivid-boot.log"; then
+            echo "::error::A Vivid boot test skipped on a runner that has /dev/kvm and the fixture."
+            exit 1
+          fi
+          ran=$(grep -c '^test result: ok\. 1 passed;' "$RUNNER_TEMP/vivid-boot.log" || true)
+          if [ "$ran" -ne 3 ]; then
+            echo "::error::Expected the three Vivid boot tests, and $ran ran. Change the filter and the count with the tests."
+            exit 1
+          fi
 
       - name: Build local stack binaries once (debug profile)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false')

@@ -2,7 +2,8 @@
 //! `rvisor-blob` spilling, group-commit WAL replay, Raft regional replication, and cross-region
 //! CRDT sync / global home-region forwarding.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -33,8 +34,9 @@ use crate::log::{DataLog, LocalWalDataLog};
 use crate::proto::{
     BinReader, BinWriter, Consistency, CounterDeltaSlot, CreateOrOpenReq, CreateOrOpenResp,
     DATA_PROTO_VERSION, DictDeltaEntry, FLAG_CANCEL, FLAG_DURABLE, FLAG_STALE_OK, FrameHeader,
-    LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_SINGLE_ITEM_PAYLOAD_LEN,
-    OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode, negotiate_data_version,
+    LockMode, MAX_BLOB_ROOTS_PAGE, MAX_DATA_FRAME_LEN, MAX_OBJECT_SCAN_EXAMINED,
+    MAX_OBJECT_SCAN_LIMIT, MAX_SINGLE_ITEM_PAYLOAD_LEN, OBJ_FLAG_SINGLE_READER, ObjectKind, Opcode,
+    negotiate_data_version,
 };
 use crate::queue::{FrozenQueue, QueueObject};
 use crate::raft_log::{DataRaftStateMachine, RaftDataLog};
@@ -227,7 +229,7 @@ impl Default for DataServiceConfig {
 
 enum PrimitiveBody {
     Ring(RingObject),
-    Queue(QueueObject),
+    Queue(Box<QueueObject>),
     Dict(DictObject),
     Counter(CounterObject),
     Lock(LockObject),
@@ -540,7 +542,37 @@ impl ObjectEntry {
 struct CatalogState {
     next_object_id: u64,
     by_id: HashMap<u64, Arc<ObjectEntry>, FastBuildHasher>,
-    by_name: HashMap<(String, String), u64, FastBuildHasher>,
+    /// Named objects grouped by namespace, each namespace ordered ascending by name.
+    /// Sole owner of the name index (zero-allocation open lookups and ordered `ObjectScan` pages).
+    by_name: HashMap<String, BTreeMap<String, u64>, FastBuildHasher>,
+}
+
+impl CatalogState {
+    #[inline]
+    fn get_by_name(&self, namespace: &str, name: &str) -> Option<u64> {
+        self.by_name.get(namespace)?.get(name).copied()
+    }
+
+    #[inline]
+    fn insert_by_name(&mut self, namespace: &str, name: String, object_id: u64) {
+        if let Some(ns_map) = self.by_name.get_mut(namespace) {
+            ns_map.insert(name, object_id);
+        } else {
+            let mut ns_map = BTreeMap::new();
+            ns_map.insert(name, object_id);
+            self.by_name.insert(namespace.to_owned(), ns_map);
+        }
+    }
+
+    #[inline]
+    fn remove_by_name(&mut self, namespace: &str, name: &str) {
+        if let Some(ns_map) = self.by_name.get_mut(namespace) {
+            ns_map.remove(name);
+            if ns_map.is_empty() {
+                self.by_name.remove(namespace);
+            }
+        }
+    }
 }
 
 struct RaftCompactionTracker {
@@ -890,7 +922,23 @@ impl DataService {
             | Opcode::CreateOrOpenObject
             | Opcode::DeleteObject
             | Opcode::SyncDictDelta
-            | Opcode::SyncCounterDelta => return true,
+            | Opcode::SyncCounterDelta
+            // These write the WAL whatever the flags, or pass over the whole catalog.
+            | Opcode::SessionOpenFenced
+            | Opcode::CloseSession
+            | Opcode::ListObjects
+            // A page may build an index and read spilled bodies from the blob store.
+            | Opcode::QueuePeek
+            | Opcode::DictScan => return true,
+            // Their payloads do not start with an object id.
+            Opcode::Hello
+            | Opcode::Ping
+            | Opcode::OpenSession
+            | Opcode::HeartbeatSession
+            | Opcode::OpenObject
+            | Opcode::ObjectScan
+            | Opcode::CancelStream
+            | Opcode::BlobRoots => return false,
             _ => {}
         }
         // Check Global remote-region forwarding or durable-default object writes ONLY when those
@@ -913,11 +961,7 @@ impl DataService {
             let stale_ok = (flags & FLAG_STALE_OK) != 0;
             let is_cacheable_read = matches!(
                 opcode,
-                Opcode::DictGet
-                    | Opcode::DictKeys
-                    | Opcode::DictScan
-                    | Opcode::DictLen
-                    | Opcode::CounterGet
+                Opcode::DictGet | Opcode::DictKeys | Opcode::DictLen | Opcode::CounterGet
             );
             if !(stale_ok && is_cacheable_read) {
                 return true;
@@ -1189,6 +1233,9 @@ impl DataService {
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
                 for oid in expired_standalone {
                     if let Some(entry) = cat.by_id.remove(&oid) {
+                        if !entry.meta.ephemeral {
+                            cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
+                        }
                         removed.push(entry);
                     }
                 }
@@ -1999,6 +2046,8 @@ impl DataService {
             Opcode::CancelStream => self.handle_cancel_stream(conn_id, &req_payload, out),
             Opcode::BlobRoots => authorize_blob_roots(caller)
                 .and_then(|()| self.handle_blob_roots(&req_payload, out)),
+            Opcode::OpenObject => self.handle_open_object(caller, &req_payload, out),
+            Opcode::ObjectScan => self.handle_object_scan(caller, &req_payload, out),
 
             Opcode::RingFetch => {
                 self.handle_ring_fetch(conn_id, caller, flags, stream_id, &req_payload, out)
@@ -2020,6 +2069,7 @@ impl DataService {
             }
             Opcode::QueueNack => self.handle_queue_nack(caller, flags, &req_payload, out),
             Opcode::QueueStatsV2 => self.handle_queue_stats(caller, flags, &req_payload, out),
+            Opcode::QueuePeek => self.handle_queue_peek(caller, flags, &req_payload, out),
 
             Opcode::DictGet => self.handle_dict_get(caller, flags, stale_ok, &req_payload, out),
             Opcode::DictPut => self.handle_dict_put(caller, flags, durable_flag, &req_payload, out),
@@ -3039,6 +3089,9 @@ impl DataService {
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
                 for oid in ephemeral_oids {
                     if let Some(entry) = cat.by_id.remove(&oid) {
+                        if !entry.meta.ephemeral {
+                            cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
+                        }
                         removed.push(entry);
                     }
                 }
@@ -3155,6 +3208,9 @@ impl DataService {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
             for oid in ephemeral_oids {
                 if let Some(entry) = cat.by_id.remove(&oid) {
+                    if !entry.meta.ephemeral {
+                        cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
+                    }
                     removed.push(entry);
                 }
             }
@@ -3219,7 +3275,7 @@ impl DataService {
         // Fast check for existing named object.
         if !ephemeral {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(&existing_id) = cat.by_name.get(&(req.namespace.clone(), req.name.clone()))
+            if let Some(existing_id) = cat.get_by_name(&req.namespace, &req.name)
                 && let Some(entry) = cat.by_id.get(&existing_id)
             {
                 if entry.meta.kind != req.kind {
@@ -3292,8 +3348,7 @@ impl DataService {
         let (entry, created) = {
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
             if !ephemeral
-                && let Some(&existing_id) =
-                    cat.by_name.get(&(req.namespace.clone(), req.name.clone()))
+                && let Some(existing_id) = cat.get_by_name(&req.namespace, &req.name)
                 && let Some(existing) = cat.by_id.get(&existing_id)
             {
                 if existing.meta.kind != req.kind {
@@ -3358,8 +3413,7 @@ impl DataService {
             let entry = Arc::new(ObjectEntry::new(meta, req.clone(), false, body));
             cat.by_id.insert(object_id, Arc::clone(&entry));
             if !ephemeral {
-                cat.by_name
-                    .insert((req.namespace.clone(), req.name.clone()), object_id);
+                cat.insert_by_name(&req.namespace, req.name.clone(), object_id);
             }
             (entry, true)
         };
@@ -3377,13 +3431,10 @@ impl DataService {
             {
                 cat.by_id.remove(&entry.meta.object_id);
                 if !entry.meta.ephemeral
-                    && cat
-                        .by_name
-                        .get(&(entry.meta.namespace.clone(), entry.meta.name.clone()))
-                        == Some(&entry.meta.object_id)
+                    && cat.get_by_name(&entry.meta.namespace, &entry.meta.name)
+                        == Some(entry.meta.object_id)
                 {
-                    cat.by_name
-                        .remove(&(entry.meta.namespace.clone(), entry.meta.name.clone()));
+                    cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
                 }
                 if entry.meta.ephemeral && entry.meta.session_id != 0 {
                     self.sessions
@@ -3452,8 +3503,7 @@ impl DataService {
             {
                 let e = cat.by_id.remove(&object_id).unwrap();
                 if !e.meta.ephemeral {
-                    cat.by_name
-                        .remove(&(e.meta.namespace.clone(), e.meta.name.clone()));
+                    cat.remove_by_name(&e.meta.namespace, &e.meta.name);
                 } else if e.meta.session_id != 0 {
                     self.sessions
                         .lock()
@@ -3552,6 +3602,207 @@ impl DataService {
             written += 1;
         }
         out.patch_u32(count_pos, written);
+        Ok(())
+    }
+
+    fn handle_open_object(
+        &self,
+        caller: Caller,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let namespace = r.read_str_slice()?;
+        let name = r.read_str_slice()?;
+        let kind_raw = r.read_u8()?;
+        r.finish()?;
+
+        authorize(caller, namespace, Opcode::OpenObject)?;
+
+        if name.is_empty() {
+            return Err(DataError::InvalidArgument(
+                "object name must not be empty".into(),
+            ));
+        }
+        let expected_kind = if kind_raw == 0 {
+            None
+        } else {
+            Some(ObjectKind::from_u8(kind_raw).ok_or_else(|| {
+                DataError::InvalidArgument(format!("unknown object kind {kind_raw}"))
+            })?)
+        };
+
+        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        let Some(object_id) = cat.get_by_name(namespace, name) else {
+            return Err(DataError::NotFound(format!(
+                "object '{namespace}/{name}' not found"
+            )));
+        };
+        let Some(entry) = cat.by_id.get(&object_id) else {
+            return Err(DataError::NotFound(format!(
+                "object '{namespace}/{name}' not found"
+            )));
+        };
+        if let Some(expected) = expected_kind
+            && entry.meta.kind != expected
+        {
+            return Err(DataError::KindMismatch(format!(
+                "object '{namespace}/{name}' has kind {:?}, requested {expected:?}",
+                entry.meta.kind
+            )));
+        }
+        let (read_token, write_token) = match &entry.body {
+            PrimitiveBody::Future(f) => {
+                let (read_token, write_token) = f.tokens();
+                let may_write = authorize_reserved_write(
+                    caller,
+                    entry.meta.reserved_namespace,
+                    Opcode::OpenObject,
+                )
+                .is_ok();
+                (read_token, if may_write { write_token } else { 0 })
+            }
+            _ => (0, 0),
+        };
+        CreateOrOpenResp {
+            object_id: entry.meta.object_id,
+            created: false,
+            kind: entry.meta.kind,
+            consistency: entry.meta.consistency,
+            read_token,
+            write_token,
+        }
+        .encode(out);
+        Ok(())
+    }
+
+    fn handle_object_scan(
+        &self,
+        caller: Caller,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let namespace = r.read_str_slice()?;
+        let kind_filter = r.read_u8()?;
+        let name_prefix = r.read_str_slice()?;
+        let after_name = r.read_opt_str_slice()?;
+        let limit_raw = r.read_u32()?;
+        r.finish()?;
+
+        if namespace.is_empty() {
+            return Err(DataError::InvalidArgument(
+                "namespace must not be empty".into(),
+            ));
+        }
+        authorize(caller, namespace, Opcode::ObjectScan)?;
+
+        let filter_kind = if kind_filter == 0 {
+            None
+        } else {
+            Some(ObjectKind::from_u8(kind_filter).ok_or_else(|| {
+                DataError::InvalidArgument(format!("invalid kind_filter {kind_filter}"))
+            })?)
+        };
+        let limit = if limit_raw == 0 {
+            MAX_OBJECT_SCAN_LIMIT as usize
+        } else {
+            (limit_raw as usize).min(MAX_OBJECT_SCAN_LIMIT as usize)
+        };
+        let max_frame = MAX_DATA_FRAME_LEN as usize;
+
+        let (selected, cursor, done) = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            let Some(ns_map) = cat.by_name.get(namespace) else {
+                out.write_u8(1);
+                out.write_str("");
+                out.write_u32(0);
+                return Ok(());
+            };
+
+            let start_bound: Bound<&str> = match after_name {
+                Some(after) if after >= name_prefix => Bound::Excluded(after),
+                _ => Bound::Included(name_prefix),
+            };
+
+            let mut selected: Vec<Arc<ObjectEntry>> = Vec::with_capacity(limit.min(ns_map.len()));
+            let mut examined = 0usize;
+            let mut wire_rows_bytes = 0usize;
+            let mut last_examined: Option<&str> = None;
+            let mut stopped_early = false;
+            let mut prefix_exhausted = false;
+
+            let mut iter = ns_map.range::<str, _>((start_bound, Bound::Unbounded));
+            for (name, &object_id) in &mut iter {
+                if !name.starts_with(name_prefix) {
+                    prefix_exhausted = true;
+                    break;
+                }
+                let Some(entry) = cat.by_id.get(&object_id) else {
+                    continue;
+                };
+                let matches_kind = filter_kind.is_none_or(|k| entry.meta.kind == k);
+                let next_rows_bytes = if matches_kind {
+                    wire_rows_bytes.saturating_add(22usize.saturating_add(name.len()))
+                } else {
+                    wire_rows_bytes
+                };
+                let total_wire = 9usize
+                    .saturating_add(name.len())
+                    .saturating_add(next_rows_bytes);
+                if total_wire > max_frame {
+                    if examined == 0 {
+                        return Err(DataError::InvalidFrame(format!(
+                            "object name ({} bytes) exceeds max frame size",
+                            name.len()
+                        )));
+                    }
+                    stopped_early = true;
+                    break;
+                }
+
+                examined += 1;
+                last_examined = Some(name.as_str());
+                if matches_kind {
+                    wire_rows_bytes = next_rows_bytes;
+                    selected.push(Arc::clone(entry));
+                }
+                if selected.len() >= limit || examined >= MAX_OBJECT_SCAN_EXAMINED {
+                    break;
+                }
+            }
+
+            let done = if stopped_early {
+                false
+            } else if prefix_exhausted {
+                true
+            } else {
+                !iter.next().is_some_and(|(n, _)| n.starts_with(name_prefix))
+            };
+            let cursor = last_examined.unwrap_or("").to_owned();
+            (selected, cursor, done)
+        };
+
+        let mut now_ms: Option<u64> = None;
+        out.write_u8(u8::from(done));
+        out.write_str(&cursor);
+        out.write_u32(selected.len() as u32);
+        for entry in &selected {
+            let count = match &entry.body {
+                PrimitiveBody::Dict(d) => d.len(),
+                PrimitiveBody::Queue(q) => {
+                    let now = *now_ms.get_or_insert_with(|| self.clock.now_ms());
+                    q.live_count_readonly(now)
+                }
+                PrimitiveBody::Ring(r) => r.stats().len,
+                PrimitiveBody::Counter(_) | PrimitiveBody::Lock(_) | PrimitiveBody::Future(_) => 0,
+            };
+            out.write_u64(entry.meta.object_id);
+            out.write_u8(entry.meta.kind as u8);
+            out.write_u8(entry.meta.consistency as u8);
+            out.write_str(&entry.meta.name);
+            out.write_u64(count);
+        }
         Ok(())
     }
 
@@ -4217,6 +4468,40 @@ impl DataService {
         out.write_opt_u64(st.oldest_queued_age.map(|age| age.as_millis() as u64));
         out.write_u64(st.total_expired);
         Ok(())
+    }
+
+    fn handle_queue_peek(
+        &self,
+        caller: Caller,
+        flags: u16,
+        payload: &[u8],
+        out: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let mut r = BinReader::new(payload);
+        let object_id = r.read_u64()?;
+        let after_seq = r.read_opt_u64()?;
+        let limit = r.read_u32()?;
+        let preview_bytes = r.read_u32()?;
+        r.finish()?;
+
+        let entry =
+            self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueuePeek)?;
+        if entry.is_remote_global(&self.cfg.region_name) {
+            let resp = self.forward_object_op(&entry, Opcode::QueuePeek, flags, payload)?;
+            out.write_raw(&resp);
+            return Ok(());
+        }
+        let PrimitiveBody::Queue(ref queue) = entry.body else {
+            unreachable!();
+        };
+        queue.peek_into_writer(
+            after_seq,
+            limit,
+            preview_bytes,
+            self.clock.now_ms(),
+            &self.spiller,
+            out,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -5935,7 +6220,8 @@ impl DataService {
         let object_count = r.read_checked_count(16)?;
 
         let mut by_id = HashMap::with_capacity_and_hasher(object_count, FastBuildHasher::new());
-        let mut by_name = HashMap::with_capacity_and_hasher(object_count, FastBuildHasher::new());
+        let mut by_name: HashMap<String, BTreeMap<String, u64>, FastBuildHasher> =
+            HashMap::with_hasher(FastBuildHasher::new());
         let mut any_durable_default = false;
 
         for _ in 0..object_count {
@@ -6007,7 +6293,13 @@ impl DataService {
             };
             let entry = Arc::new(ObjectEntry::new(meta, req.clone(), true, body));
             if !ephemeral {
-                by_name.insert((req.namespace, req.name), object_id);
+                if let Some(ns_map) = by_name.get_mut(&req.namespace) {
+                    ns_map.insert(req.name, object_id);
+                } else {
+                    let mut ns_map = BTreeMap::new();
+                    ns_map.insert(req.name, object_id);
+                    by_name.insert(req.namespace, ns_map);
+                }
             }
             by_id.insert(object_id, entry);
         }
@@ -6132,7 +6424,7 @@ impl DataService {
                 let entry = Arc::new(ObjectEntry::new(meta, req.clone(), true, body));
                 cat.by_id.insert(object_id, entry);
                 if !ephemeral {
-                    cat.by_name.insert((req.namespace, req.name), object_id);
+                    cat.insert_by_name(&req.namespace, req.name, object_id);
                 }
             }
             WAL_CMD_SESSION_OPEN => {
@@ -6187,8 +6479,7 @@ impl DataService {
                     return Ok(());
                 };
                 if !entry.meta.ephemeral {
-                    cat.by_name
-                        .remove(&(entry.meta.namespace.clone(), entry.meta.name.clone()));
+                    cat.remove_by_name(&entry.meta.namespace, &entry.meta.name);
                 } else if entry.meta.session_id != 0 {
                     self.sessions
                         .lock()
@@ -6571,11 +6862,11 @@ fn build_primitive_body(
         ))),
         ObjectKind::Queue => {
             let single_reader = (req.obj_flags & OBJ_FLAG_SINGLE_READER) != 0;
-            Ok(PrimitiveBody::Queue(QueueObject::new(
+            Ok(PrimitiveBody::Queue(Box::new(QueueObject::new(
                 single_reader,
                 req.ttl_ms,
                 req.capacity,
-            )))
+            ))))
         }
         ObjectKind::Dict => Ok(PrimitiveBody::Dict(DictObject::new(
             req.consistency,
@@ -6653,10 +6944,13 @@ const fn is_replicated_read_opcode(opcode: Opcode) -> bool {
     matches!(
         opcode,
         Opcode::ListObjects
+            | Opcode::OpenObject
+            | Opcode::ObjectScan
             | Opcode::RingFetch
             | Opcode::RingSeek
             | Opcode::RingStats
             | Opcode::QueueStatsV2
+            | Opcode::QueuePeek
             | Opcode::DictGet
             | Opcode::DictKeys
             | Opcode::DictScan
@@ -7746,5 +8040,46 @@ mod tests {
         assert_eq!(r.read_u64().unwrap(), 1);
         assert_eq!(r.read_bytes_slice().unwrap(), b"e1");
         r.finish().unwrap();
+    }
+
+    #[test]
+    fn delete_object_removes_entry_from_by_name() {
+        let svc = DataService::in_memory();
+
+        let a_id = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Dict, "ns-rm", "a"))
+            .unwrap()
+            .object_id;
+        let b_id = svc
+            .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Dict, "ns-rm", "b"))
+            .unwrap()
+            .object_id;
+
+        let mut out = BinWriter::with_capacity(64);
+        let mut del_a = BinWriter::with_capacity(8);
+        del_a.write_u64(a_id);
+        svc.dispatch_frame_for_conn(1, Opcode::DeleteObject, 0, 1, del_a.into_vec(), &mut out)
+            .0
+            .unwrap();
+        {
+            let cat = svc.catalog.read().unwrap();
+            assert_eq!(cat.get_by_name("ns-rm", "a"), None);
+            assert_eq!(cat.get_by_name("ns-rm", "b"), Some(b_id));
+        }
+
+        let mut del_b = BinWriter::with_capacity(8);
+        del_b.write_u64(b_id);
+        out.clear();
+        svc.dispatch_frame_for_conn(1, Opcode::DeleteObject, 0, 2, del_b.into_vec(), &mut out)
+            .0
+            .unwrap();
+        {
+            let cat = svc.catalog.read().unwrap();
+            assert_eq!(cat.get_by_name("ns-rm", "b"), None);
+            assert!(
+                !cat.by_name.contains_key("ns-rm"),
+                "empty namespace map must be removed on last delete"
+            );
+        }
     }
 }

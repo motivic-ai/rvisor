@@ -171,7 +171,8 @@ fn run_mock_warden(sock: &Path, journal: &Path) {
                     Err(_) => "timeout-no-frame",
                 };
                 if let Some(ref path) = extra_bytes_file {
-                    let _ = fs::write(path, status);
+                    let tmp = format!("{path}.tmp");
+                    let _ = fs::write(&tmp, status).and_then(|()| fs::rename(&tmp, path));
                 }
                 continue;
             }

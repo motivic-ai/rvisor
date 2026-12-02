@@ -4,8 +4,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::device::{Interrupt, VirtioDevice};
 use crate::error::Error;
+#[cfg(target_arch = "x86_64")]
+use crate::mem::GuestAddress;
 use crate::mem::GuestMemory;
 use crate::queue::Queue;
+#[cfg(target_arch = "x86_64")]
+use crate::queue::QueueState;
 
 /// Virtio MMIO magic value (`"virt"` in little-endian).
 pub const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
@@ -140,6 +144,158 @@ pub struct MmioTransport {
     activated: bool,
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MmioTransportState {
+    pub device_type: u32,
+    pub status: u32,
+    pub device_features_sel: u32,
+    pub driver_features_sel: u32,
+    pub driver_features: u64,
+    pub unsupported_driver_features: bool,
+    pub queue_sel: u32,
+    pub interrupt_status: u32,
+    pub config_generation: u32,
+    pub queues: Vec<QueueState>,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn validate_transport_header(
+    device_type: u32,
+    offered_features: u64,
+    config_generation: u32,
+    queue_count: usize,
+    state: &MmioTransportState,
+) -> Result<(bool, bool, bool), Error> {
+    if state.device_type != device_type {
+        return Err(Error::SnapshotMalformed("virtio device type mismatch"));
+    }
+    if state.config_generation != config_generation {
+        return Err(Error::SnapshotMalformed(
+            "virtio config generation mismatch",
+        ));
+    }
+    if (state.status & !(VALID_DRIVER_STATUS_BITS | STATUS_DEVICE_NEEDS_RESET)) != 0 {
+        return Err(Error::SnapshotMalformed("unknown virtio status bits"));
+    }
+    if (state.interrupt_status & !INTERRUPT_MASK) != 0 {
+        return Err(Error::SnapshotMalformed(
+            "unknown virtio interrupt status bits",
+        ));
+    }
+    if state.queues.len() != queue_count {
+        return Err(Error::SnapshotMalformed("virtio queue count mismatch"));
+    }
+
+    let halted = (state.status & (STATUS_FAILED | STATUS_DEVICE_NEEDS_RESET)) != 0;
+    let failed = (state.status & STATUS_FAILED) != 0;
+    let needs_reset = (state.status & STATUS_DEVICE_NEEDS_RESET) != 0;
+    let driver_ok = (state.status & STATUS_DRIVER_OK) != 0;
+    let features_ok = (state.status & STATUS_FEATURES_OK) != 0;
+    let driver = (state.status & STATUS_DRIVER) != 0;
+    let ack = (state.status & STATUS_ACKNOWLEDGE) != 0;
+    let any_ready = state.queues.iter().any(|q| q.ready);
+
+    // Status bits are only ever added in order and survive a halt, so these hold halted or not.
+    if driver_ok && !(ack && driver && features_ok) {
+        return Err(Error::SnapshotMalformed(
+            "DRIVER_OK without prerequisite status bits",
+        ));
+    }
+    if features_ok && !(ack && driver) {
+        return Err(Error::SnapshotMalformed(
+            "FEATURES_OK without prerequisite status bits",
+        ));
+    }
+    if driver && !ack {
+        return Err(Error::SnapshotMalformed("DRIVER without ACKNOWLEDGE"));
+    }
+    if needs_reset && !driver_ok {
+        return Err(Error::SnapshotMalformed(
+            "DEVICE_NEEDS_RESET without DRIVER_OK",
+        ));
+    }
+    if failed && needs_reset {
+        return Err(Error::SnapshotMalformed(
+            "FAILED and DEVICE_NEEDS_RESET are mutually exclusive",
+        ));
+    }
+    if !driver
+        && (state.driver_features != 0
+            || state.unsupported_driver_features
+            || state.driver_features_sel != 0)
+    {
+        return Err(Error::SnapshotMalformed("driver features without DRIVER"));
+    }
+    if features_ok {
+        let accepted_version_1 = (state.driver_features & VIRTIO_F_VERSION_1) != 0;
+        let only_offered =
+            !state.unsupported_driver_features && (state.driver_features & !offered_features) == 0;
+        if !accepted_version_1 || !only_offered {
+            return Err(Error::SnapshotMalformed(
+                "FEATURES_OK with unoffered or non-v1 driver features",
+            ));
+        }
+    }
+    if any_ready && !features_ok {
+        return Err(Error::SnapshotMalformed(
+            "ready virtqueue without FEATURES_OK",
+        ));
+    }
+    let any_queue_configured = state.queues.iter().any(|q| {
+        q.configured_size != 0
+            || q.desc_table.raw() != 0
+            || q.avail_ring.raw() != 0
+            || q.used_ring.raw() != 0
+    });
+    if any_queue_configured && !features_ok {
+        return Err(Error::SnapshotMalformed(
+            "virtqueue configured without FEATURES_OK",
+        ));
+    }
+    if driver_ok && queue_count != 0 && !any_ready {
+        return Err(Error::SnapshotMalformed("DRIVER_OK with no ready queue"));
+    }
+    let queue_used = state
+        .queues
+        .iter()
+        .any(|q| q.faulted || q.next_avail != 0 || q.next_used != 0);
+    if !driver_ok && (state.interrupt_status != 0 || queue_used) {
+        return Err(Error::SnapshotMalformed(
+            "device activity without DRIVER_OK",
+        ));
+    }
+
+    Ok((halted, needs_reset, !halted && driver_ok))
+}
+
+fn offered_transport_features(device_features: u64) -> u64 {
+    (device_features & !UNSUPPORTED_TRANSPORT_FEATURES) | VIRTIO_F_VERSION_1
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn validate_transport_state_against_regions(
+    device_type: u32,
+    device_features: u64,
+    config_generation: u32,
+    queue_max_sizes: &[u16],
+    state: &MmioTransportState,
+    regions: &[(GuestAddress, u64)],
+) -> Result<(), Error> {
+    let offered = offered_transport_features(device_features);
+    let (halted, needs_reset, _) = validate_transport_header(
+        device_type,
+        offered,
+        config_generation,
+        queue_max_sizes.len(),
+        state,
+    )?;
+    for (&max_size, &q_state) in queue_max_sizes.iter().zip(&state.queues) {
+        Queue::validate_state_against_regions(max_size, q_state, regions, halted, needs_reset)?;
+    }
+    Ok(())
+}
+
 impl MmioTransport {
     /// Creates a new MMIO transport for `device`.
     ///
@@ -208,8 +364,90 @@ impl MmioTransport {
         self.activated
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn snapshot(&self) -> Result<MmioTransportState, Error> {
+        let halted = self.is_halted();
+        // A halted device never finishes a chain it holds; the driver's reset drops it.
+        if !halted && self.device.has_in_flight() {
+            return Err(Error::SnapshotMalformed(
+                "virtio device has in-flight chain",
+            ));
+        }
+        let mut queues = Vec::with_capacity(self.queues.len());
+        for q in &self.queues {
+            let qs = q.snapshot();
+            if !qs.ready {
+                if qs.faulted || qs.next_avail != 0 || qs.next_used != 0 {
+                    return Err(Error::SnapshotMalformed(
+                        "unready virtqueue has non-zero state",
+                    ));
+                }
+            } else {
+                let in_flight = q.in_flight();
+                if !halted && in_flight != 0 {
+                    return Err(Error::SnapshotMalformed(
+                        "virtqueue has in-flight chain during save",
+                    ));
+                }
+                if in_flight > q.size() {
+                    return Err(Error::SnapshotMalformed(
+                        "virtqueue in-flight count exceeds size",
+                    ));
+                }
+            }
+            queues.push(qs);
+        }
+        Ok(MmioTransportState {
+            device_type: self.device.device_type(),
+            status: self.status,
+            device_features_sel: self.device_features_sel,
+            driver_features_sel: self.driver_features_sel,
+            driver_features: self.driver_features,
+            unsupported_driver_features: self.unsupported_driver_features,
+            queue_sel: self.queue_sel,
+            interrupt_status: self.interrupt_status.load(Ordering::Acquire),
+            config_generation: self.device.config_generation(),
+            queues,
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn restore(
+        &mut self,
+        state: &MmioTransportState,
+        mem: &GuestMemory,
+    ) -> Result<(), Error> {
+        let (halted, needs_reset, activated) = validate_transport_header(
+            self.device.device_type(),
+            self.offered_features(),
+            self.device.config_generation(),
+            self.queues.len(),
+            state,
+        )?;
+        let mut restored_queues = Vec::with_capacity(self.queues.len());
+        for (q, &q_state) in self.queues.iter().zip(&state.queues) {
+            let mut next = Queue::new(q.max_size())?;
+            next.restore(q_state, mem, halted, needs_reset)?;
+            restored_queues.push(next);
+        }
+        if activated {
+            self.device.activate(state.driver_features)?;
+        }
+        self.queues = restored_queues;
+        self.status = state.status;
+        self.device_features_sel = state.device_features_sel;
+        self.driver_features_sel = state.driver_features_sel;
+        self.driver_features = state.driver_features;
+        self.unsupported_driver_features = state.unsupported_driver_features;
+        self.queue_sel = state.queue_sel;
+        self.interrupt_status
+            .store(state.interrupt_status, Ordering::Release);
+        self.activated = activated;
+        Ok(())
+    }
+
     fn offered_features(&self) -> u64 {
-        (self.device.features() & !UNSUPPORTED_TRANSPORT_FEATURES) | VIRTIO_F_VERSION_1
+        offered_transport_features(self.device.features())
     }
 
     fn selected_queue(&self) -> Option<&Queue> {
@@ -1315,6 +1553,232 @@ mod tests {
                     t.read(off, &mut buf[..width]);
                 }
             }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn drive_to_driver_ok(t: &mut MmioTransport, mem: &GuestMemory, irq: &dyn Interrupt) {
+        const NEGOTIATING: u32 = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+        write_u32(t, REG_STATUS, STATUS_ACKNOWLEDGE, mem, irq);
+        write_u32(t, REG_STATUS, NEGOTIATING, mem, irq);
+        write_u32(t, REG_DRIVER_FEATURES_SEL, 1, mem, irq);
+        write_u32(t, REG_DRIVER_FEATURES, 1, mem, irq);
+        write_u32(t, REG_STATUS, NEGOTIATING | STATUS_FEATURES_OK, mem, irq);
+        write_u32(t, REG_QUEUE_SEL, 0, mem, irq);
+        write_u32(t, REG_QUEUE_NUM, 16, mem, irq);
+        let ring = |page: u64| (RAM_BASE + page * 0x1000) as u32;
+        write_u32(t, REG_QUEUE_DESC_LOW, ring(1), mem, irq);
+        write_u32(t, REG_QUEUE_DRIVER_LOW, ring(2), mem, irq);
+        write_u32(t, REG_QUEUE_DEVICE_LOW, ring(3), mem, irq);
+        write_u32(t, REG_QUEUE_READY, 1, mem, irq);
+        write_u32(
+            t,
+            REG_STATUS,
+            NEGOTIATING | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            mem,
+            irq,
+        );
+        assert!(t.is_active());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn snapshot_of_a_halted_device_ignores_the_chain_it_holds() {
+        struct HoldingDevice {
+            max_sizes: [u16; 1],
+            holding: bool,
+        }
+
+        impl VirtioDevice for HoldingDevice {
+            fn device_type(&self) -> u32 {
+                0x2c
+            }
+
+            fn features(&self) -> u64 {
+                0
+            }
+
+            fn queue_max_sizes(&self) -> &[u16] {
+                &self.max_sizes
+            }
+
+            fn read_config(&self, _offset: u64, data: &mut [u8]) {
+                data.fill(0);
+            }
+
+            fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
+
+            fn activate(&mut self, _features: u64) -> Result<(), Error> {
+                Ok(())
+            }
+
+            fn queue_notify(
+                &mut self,
+                _queue: usize,
+                _queues: &mut [Queue],
+                _mem: &GuestMemory,
+                _irq: &dyn Interrupt,
+            ) -> Result<bool, Error> {
+                self.holding = true;
+                Ok(false)
+            }
+
+            fn has_in_flight(&self) -> bool {
+                self.holding
+            }
+
+            fn reset(&mut self) {
+                self.holding = false;
+            }
+        }
+
+        let new_transport = || {
+            MmioTransport::new(Box::new(HoldingDevice {
+                max_sizes: [16],
+                holding: false,
+            }))
+            .expect("new")
+        };
+        let mem = make_mem();
+        let irq = NoopIrq::new();
+        let mut t = new_transport();
+        drive_to_driver_ok(&mut t, &mem, &irq);
+        write_u32(&mut t, REG_QUEUE_NOTIFY, 0, &mem, &irq);
+
+        assert_eq!(
+            t.snapshot(),
+            Err(Error::SnapshotMalformed(
+                "virtio device has in-flight chain"
+            ))
+        );
+
+        write_u32(&mut t, REG_STATUS, STATUS_FAILED, &mem, &irq);
+        let state = t.snapshot().expect("a halted device saves");
+        assert_ne!(state.status & STATUS_FAILED, 0);
+
+        let mut restored = new_transport();
+        restored.restore(&state, &mem).expect("restore");
+        assert!(!restored.is_active());
+        assert_eq!(restored.status(), state.status);
+        assert!(!restored.device().has_in_flight());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn restore_refuses_transport_states_no_driver_can_reach() {
+        const NEGOTIATED: u32 = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK;
+        type Change = fn(&mut MmioTransportState);
+
+        fn unready(state: &mut MmioTransportState) {
+            for q in &mut state.queues {
+                q.configured_size = 0;
+                q.ready = false;
+                q.faulted = false;
+                q.desc_table = GuestAddress(0);
+                q.avail_ring = GuestAddress(0);
+                q.used_ring = GuestAddress(0);
+                q.next_avail = 0;
+                q.next_used = 0;
+            }
+        }
+
+        let new_transport =
+            || MmioTransport::new(Box::new(FuzzDevice::new(vec![16]))).expect("new");
+        let mem = make_mem();
+        let irq = NoopIrq::new();
+        let mut t = new_transport();
+        drive_to_driver_ok(&mut t, &mem, &irq);
+        let base = t.snapshot().expect("snapshot");
+
+        let reachable: [(&str, Change); 4] = [
+            ("active", |_| {}),
+            ("failed while active", |s| s.status |= STATUS_FAILED),
+            ("needs reset", |s| s.status |= STATUS_DEVICE_NEEDS_RESET),
+            ("failed before DRIVER", |s| {
+                unready(s);
+                s.driver_features = 0;
+                s.driver_features_sel = 0;
+                s.status = STATUS_ACKNOWLEDGE | STATUS_FAILED;
+            }),
+        ];
+        for (name, change) in reachable {
+            let mut state = base.clone();
+            change(&mut state);
+            assert_eq!(new_transport().restore(&state, &mem), Ok(()), "{name}");
+        }
+
+        let unreachable: [(&str, Change); 13] = [
+            ("ready queue before FEATURES_OK", |s| {
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+            }),
+            ("failed with status bits out of order", |s| {
+                s.status = STATUS_FAILED | STATUS_DRIVER_OK;
+            }),
+            ("needs reset without DRIVER_OK", |s| {
+                s.status = NEGOTIATED | STATUS_DEVICE_NEEDS_RESET;
+            }),
+            ("failed and needs reset together", |s| {
+                s.status |= STATUS_FAILED | STATUS_DEVICE_NEEDS_RESET;
+            }),
+            ("failed with a feature never offered", |s| {
+                s.status |= STATUS_FAILED;
+                s.driver_features |= 1 << 40;
+            }),
+            ("interrupt pending on a reset device", |s| {
+                unready(s);
+                s.driver_features = 0;
+                s.driver_features_sel = 0;
+                s.status = 0;
+                s.interrupt_status = INTERRUPT_VRING;
+            }),
+            ("ring indices moved before DRIVER_OK", |s| {
+                s.status = NEGOTIATED;
+                for q in &mut s.queues {
+                    q.next_avail = 5;
+                    q.next_used = 5;
+                }
+            }),
+            ("features written before DRIVER", |s| {
+                unready(s);
+                s.driver_features_sel = 0;
+                s.status = STATUS_ACKNOWLEDGE;
+            }),
+            ("feature selector written before DRIVER", |s| {
+                unready(s);
+                s.driver_features = 0;
+                s.status = 0;
+            }),
+            ("unready queue size before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].configured_size = 16;
+            }),
+            ("unready queue desc_table before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].desc_table = GuestAddress(RAM_BASE + 0x1000);
+            }),
+            ("unready queue avail_ring before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].avail_ring = GuestAddress(RAM_BASE + 0x2000);
+            }),
+            ("unready queue used_ring before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].used_ring = GuestAddress(RAM_BASE + 0x3000);
+            }),
+        ];
+        for (name, change) in unreachable {
+            let mut state = base.clone();
+            change(&mut state);
+            assert!(
+                matches!(
+                    new_transport().restore(&state, &mem),
+                    Err(Error::SnapshotMalformed(_))
+                ),
+                "{name}"
+            );
         }
     }
 }

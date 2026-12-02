@@ -1821,6 +1821,19 @@ mod tests {
     }
 
     #[test]
+    fn dict_scan_index_idle_period_is_not_shortened_by_a_tick_one_period_behind() {
+        let spiller = test_spiller();
+        let dict = DictObject::new(Consistency::Regional, 1);
+        dict.put_batch(vec![(b"k".to_vec(), inline(b"v"))], 100);
+        scan_page(&dict, b"", None, 10, 0, 100_000, &spiller);
+
+        // Exactly one idle period behind the last scan: not a clock step, nothing is rewound.
+        assert!(!dict.drop_index_if_idle(40_000, 60_000));
+        assert!(!dict.drop_index_if_idle(159_999, 60_000));
+        assert!(dict.drop_index_if_idle(160_000, 60_000));
+    }
+
+    #[test]
     fn dict_scan_restore_snapshot_drops_a_warm_index() {
         let spiller = test_spiller();
         let source = DictObject::new(Consistency::Regional, 1);

@@ -189,6 +189,27 @@ pub unsafe fn munmap(addr: usize, len: usize) -> Result<(), i32> {
     decode_ret(unsafe { syscall2(SYS_MUNMAP, addr, len) }).map(|_| ())
 }
 
+/// Move the `len`-byte mapping at `old_addr` onto `new_addr` via `mremap(2)`
+/// (`MREMAP_MAYMOVE | MREMAP_FIXED`), replacing whatever is mapped there.
+///
+/// # Safety
+/// Caller must own both ranges and hold no Rust reference into either.
+pub unsafe fn mremap_fixed(old_addr: usize, len: usize, new_addr: usize) -> Result<usize, i32> {
+    const MREMAP_MAYMOVE: usize = 1;
+    const MREMAP_FIXED: usize = 2;
+    decode_ret(unsafe {
+        syscall6(
+            SYS_MREMAP,
+            old_addr,
+            len,
+            len,
+            MREMAP_MAYMOVE | MREMAP_FIXED,
+            new_addr,
+            0,
+        )
+    })
+}
+
 /// Change memory protection via `mprotect(2)`.
 ///
 /// # Safety

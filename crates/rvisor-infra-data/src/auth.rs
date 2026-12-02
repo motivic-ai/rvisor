@@ -137,9 +137,12 @@ pub const fn is_read_opcode(opcode: Opcode) -> bool {
     match opcode {
         // Pure read opcodes
         Opcode::ListObjects
+        | Opcode::OpenObject
+        | Opcode::ObjectScan
         | Opcode::RingFetch
         | Opcode::RingStats
         | Opcode::QueueStatsV2
+        | Opcode::QueuePeek
         | Opcode::DictGet
         | Opcode::DictKeys
         | Opcode::DictScan
@@ -294,6 +297,8 @@ mod tests {
             (Opcode::CancelStream, false),
             (Opcode::BlobRoots, false),
             (Opcode::SessionOpenFenced, false),
+            (Opcode::OpenObject, true),
+            (Opcode::ObjectScan, true),
             // Ring (0x01xx)
             (Opcode::RingAppend, false),
             (Opcode::RingFetch, true),
@@ -305,6 +310,7 @@ mod tests {
             (Opcode::QueueAck, false),
             (Opcode::QueueNack, false),
             (Opcode::QueueStatsV2, true),
+            (Opcode::QueuePeek, true),
             // Dict (0x03xx)
             (Opcode::DictGet, true),
             (Opcode::DictPut, false),
