@@ -819,13 +819,91 @@ fn the_acks_of_one_batch_are_one_entry_of_the_outbound_queue() {
     writer.join().unwrap();
 }
 
-#[test]
-fn queued_exit_reports_past_the_cap_are_a_second_log_write() {
-    let n = MAX_EXIT_BATCH as u16 + 1;
-    with_placed_jobs(n, |peer, join, log, jobs, release| {
+/// The log writes that `exits` exit reports cause, with `replies` terminate replies queued
+/// after the first of them.
+fn syncs_of_a_burst(exits: u16, replies: u64) -> u64 {
+    let mut syncs = 0;
+    with_placed_jobs(exits, |peer, join, log, jobs, release| {
         for (corr, &job_id) in (10..).zip(jobs) {
             exit_report(peer, corr, job_id, join, join.worker_id);
+            if corr == 10 {
+                (0..replies).for_each(|_| report(peer, 2));
+            }
         }
+        renew(peer, join);
+        accepted(peer);
+        let before = log.wal_sync_count();
+        release();
+        for (corr, &job_id) in (10..).zip(jobs) {
+            exit_ack(peer, corr, job_id);
+        }
+        syncs = log.wal_sync_count() - before;
+    });
+    syncs
+}
+
+#[test]
+fn the_frames_in_hand_past_the_cap_are_a_second_log_write() {
+    let cap = MAX_EXIT_BATCH as u16;
+    assert_eq!(syncs_of_a_burst(cap, 0), 1);
+    assert_eq!(syncs_of_a_burst(cap + 1, 0), 2);
+    // Terminate replies set aside count: the cap bounds how long an exit stays in hand.
+    assert_eq!(syncs_of_a_burst(2, u64::from(cap) - 2), 1);
+    assert_eq!(syncs_of_a_burst(2, u64::from(cap) - 1), 2);
+}
+
+/// The reviewer's probe of #2488: a terminate reply whose delivery blocks must not hold back
+/// an exit read before it.
+#[test]
+fn an_exit_is_recorded_before_a_terminate_reply_read_after_it_is_delivered() {
+    let dir = TempDir::new();
+    let (log, shared) = durable(&dir);
+    with_held_session(&shared, |peer, join, release| {
+        let job_id = placed_jobs(&log, join.worker_id, 1)[0];
+        let second = ReplySlot::new();
+        shared
+            .lock_state()
+            .pending_terminates
+            .insert((join.worker_id, join.lease_term, 2), second.clone());
+        let undelivered = second.state.lock().unwrap();
+        exit_report(peer, 10, job_id, join, join.worker_id);
+        report(peer, 2);
+        renew(peer, join);
+        accepted(peer);
+        release();
+        exit_ack(peer, 10, job_id);
+        assert!(log.query_job(job_id).exit.is_some());
+        assert!(undelivered.value.is_none());
+        drop(undelivered);
+        let reply = second.wait_until(Instant::now() + LIMIT, &shared.stop);
+        assert_eq!(reply, Some(RESPONSE));
+    });
+}
+
+#[test]
+fn an_admission_or_a_ready_event_is_handled_after_the_exits_read_before_it() {
+    with_placed_jobs(3, |peer, join, log, jobs, release| {
+        let other = JobId::new(9, 9);
+        let admitted = WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
+            request_id: [0; 16],
+            job_id: other,
+            attempt: Attempt(1),
+            decision: AdmitDecision::Admitted,
+        });
+        let ready = WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+            request_id: [0; 16],
+            job_id: other,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            outcome: ReadyOutcome::Ready {
+                control_endpoint: String::new(),
+            },
+        });
+        exit_report(peer, 10, jobs[0], join, join.worker_id);
+        write_worker_frame(peer, &admitted, 2).unwrap();
+        exit_report(peer, 11, jobs[1], join, join.worker_id);
+        write_worker_frame(peer, &ready, 3).unwrap();
+        exit_report(peer, 12, jobs[2], join, join.worker_id);
         renew(peer, join);
         accepted(peer);
         let syncs = log.wal_sync_count();
@@ -833,72 +911,8 @@ fn queued_exit_reports_past_the_cap_are_a_second_log_write() {
         for (corr, &job_id) in (10..).zip(jobs) {
             exit_ack(peer, corr, job_id);
         }
-        assert_eq!(log.wal_sync_count() - syncs, 2);
+        assert_eq!(log.wal_sync_count() - syncs, 3);
     });
-}
-
-#[test]
-fn only_a_frame_that_cannot_touch_a_held_exits_job_is_handled_before_the_commit() {
-    let held = JobId::new(1, 1);
-    let other = JobId::new(1, 2);
-    let exits = [(10, exited(held, LeaseTerm(1), 7))];
-    let admit = |job_id, decision| {
-        WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
-            request_id: [0; 16],
-            job_id,
-            attempt: Attempt(1),
-            decision,
-        })
-    };
-    let ready = |job_id, outcome| {
-        WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
-            request_id: [0; 16],
-            job_id,
-            attempt: Attempt(1),
-            epoch: PlacementEpoch(1),
-            outcome,
-        })
-    };
-    let terminate = |job_id| {
-        WorkerMessage::TerminateResponse(TerminateResponse {
-            job_id,
-            status: TerminateStatus::Delivered,
-        })
-    };
-    let cancel = |status| {
-        WorkerMessage::CancelResponse(CancelResponse {
-            request_id: [0; 16],
-            attempt: Attempt(1),
-            status,
-        })
-    };
-    let up = || ReadyOutcome::Ready {
-        control_endpoint: String::new(),
-    };
-    let down = ReadyOutcome::Failed {
-        code: -1,
-        message: String::new(),
-    };
-    for msg in [
-        admit(other, AdmitDecision::Admitted),
-        ready(other, up()),
-        terminate(other),
-    ] {
-        assert!(keeps_exits_in_hand(&msg, &exits), "{msg:?}");
-    }
-    for msg in [
-        admit(held, AdmitDecision::Admitted),
-        ready(held, up()),
-        terminate(held),
-        admit(other, AdmitDecision::Refused(RefusalReason::NoCapacity)),
-        admit(other, AdmitDecision::Refused(RefusalReason::Tombstoned)),
-        ready(other, down),
-        cancel(CancelStatus::Cancelled),
-        cancel(CancelStatus::Running),
-        cancel(CancelStatus::Exited),
-    ] {
-        assert!(!keeps_exits_in_hand(&msg, &exits), "{msg:?}");
-    }
 }
 
 /// A worker that reports an attempt's exit and then refuses the same attempt: the exit is

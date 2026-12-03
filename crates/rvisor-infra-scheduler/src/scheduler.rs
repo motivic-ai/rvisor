@@ -77,7 +77,8 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// Maximum number of [`SpawnItem`]s packed into a single [`SpawnBatch`] frame
 /// so large backlogs never exceed [`rvisor_protocol::MAX_FRAME_PAYLOAD_LEN`].
 pub const MAX_SPAWN_BATCH_ITEMS: usize = 1024;
-/// The most of a worker's queued exit reports committed in one write to the log.
+/// The most frames a session thread takes in hand before a commit: the exit reports of one
+/// write to the log, and the terminate replies set aside between them.
 const MAX_EXIT_BATCH: usize = if cfg!(test) { 8 } else { 1024 };
 
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
@@ -3413,29 +3414,6 @@ fn next_session_frame(
     Some((hdr.correlation_id, msg))
 }
 
-/// Whether `msg` may be handled while `exits` wait for their commit: an admission, a ready
-/// event or a terminate reply, of a job none of them names. Those change nothing an exit of
-/// another job depends on. A refusal or a failed start can end or re-place a job, a cancel
-/// reply lets its caller re-place one, and anything else speaks of the worker as a whole: the
-/// exits read before such a frame are recorded before it is handled.
-fn keeps_exits_in_hand(msg: &WorkerMessage, exits: &[(u64, ExitReport)]) -> bool {
-    let job_id = match msg {
-        WorkerMessage::SpawnAdmitReply(reply) if reply.decision == AdmitDecision::Admitted => {
-            reply.job_id
-        }
-        WorkerMessage::SpawnReadyEvent(event)
-            if matches!(event.outcome, ReadyOutcome::Ready { .. }) =>
-        {
-            event.job_id
-        }
-        WorkerMessage::TerminateResponse(reply) => reply.job_id,
-        _ => return false,
-    };
-    exits
-        .iter()
-        .all(|(_, report)| report.record.job_id != job_id)
-}
-
 /// What one worker's reader has waited for room in a full session backlog since the last
 /// renewal it read: a steadily full backlog slows the reader to the session thread's pace
 /// without any one hand-off being slow.
@@ -3655,32 +3633,44 @@ fn handle_worker_connection(
             .name("rvisor-sched-session".into())
             .spawn(move || {
                 // Exit reports in hand go to the log in one write: when nothing more is queued,
-                // when there are `MAX_EXIT_BATCH` of them, or before a frame they may not wait
-                // past (`keeps_exits_in_hand`). Only then does this thread sleep.
+                // when `MAX_EXIT_BATCH` frames are in hand, or before any other frame is handled.
+                // No handler runs while an exit is in hand: a terminate reply read meanwhile is
+                // set aside and delivered after the commit. Only then does this thread sleep.
                 let mut exits = Vec::new();
+                let mut replies = Vec::new();
                 loop {
-                    let commit = |exits: &mut Vec<_>| {
+                    let commit = |exits: &mut Vec<_>, replies: &mut Vec<_>| {
                         handle_exit_reports(&shared, worker_id, &outbound, std::mem::take(exits));
+                        for (corr, msg) in replies.drain(..) {
+                            handle_worker_message(
+                                &shared, worker_id, lease_term, &outbound, corr, msg,
+                            );
+                        }
                     };
                     let Some((corr, msg)) = next_session_frame(&rx, &backlog, exits.is_empty())
                     else {
                         if exits.is_empty() {
                             break;
                         }
-                        commit(&mut exits);
+                        commit(&mut exits, &mut replies);
                         continue;
                     };
-                    if let WorkerMessage::ExitReport(report) = msg {
-                        exits.push((corr, report));
-                        if exits.len() == MAX_EXIT_BATCH {
-                            commit(&mut exits);
+                    match msg {
+                        WorkerMessage::ExitReport(report) => exits.push((corr, report)),
+                        WorkerMessage::TerminateResponse(_) if !exits.is_empty() => {
+                            replies.push((corr, msg));
                         }
-                        continue;
+                        msg => {
+                            commit(&mut exits, &mut replies);
+                            handle_worker_message(
+                                &shared, worker_id, lease_term, &outbound, corr, msg,
+                            );
+                            continue;
+                        }
                     }
-                    if !keeps_exits_in_hand(&msg, &exits) {
-                        commit(&mut exits);
+                    if exits.len() + replies.len() >= MAX_EXIT_BATCH {
+                        commit(&mut exits, &mut replies);
                     }
-                    handle_worker_message(&shared, worker_id, lease_term, &outbound, corr, msg);
                 }
             })
     };
