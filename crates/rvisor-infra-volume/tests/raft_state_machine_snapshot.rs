@@ -1604,15 +1604,15 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
 }
 
 #[test]
-fn snapshot_legacy_versions_refused_and_v4_validates_session_volume_and_tenant() {
+fn snapshot_legacy_versions_refused_and_v5_validates_session_volume_and_tenant() {
     assert_eq!(
-        VOLUME_RAFT_SNAPSHOT_VERSION, 4,
-        "RVVR snapshot version must be 4"
+        VOLUME_RAFT_SNAPSHOT_VERSION, 5,
+        "RVVR snapshot version must be 5"
     );
 
-    // 1. Valid CRC32C v1 and v2 RVVR snapshots must be refused cleanly on restore_from_bytes,
+    // 1. Valid CRC32C v1..v4 RVVR snapshots must be refused cleanly on restore_from_bytes,
     //    StateMachine::restore_snapshot (InstallSnapshot path), and RaftNode::spawn.
-    for legacy_ver in [1u16, 2u16, 3u16] {
+    for legacy_ver in [1u16, 2u16, 3u16, 4u16] {
         let legacy_snap = build_empty_legacy_rvvr_snapshot(legacy_ver, 5, 1);
         let mut sm = VolumeRaftStateMachine::new();
         let err = sm
@@ -1703,7 +1703,10 @@ fn snapshot_legacy_versions_refused_and_v4_validates_session_volume_and_tenant()
     let snap_v4 = node
         .query_state(|sm| sm.encode_snapshot().unwrap())
         .unwrap();
-    assert_eq!(u16::from_le_bytes([snap_v4[4], snap_v4[5]]), 4);
+    assert_eq!(
+        u16::from_le_bytes([snap_v4[4], snap_v4[5]]),
+        VOLUME_RAFT_SNAPSHOT_VERSION
+    );
 
     // Clean round-trip succeeds and preserves client_instance.
     let mut restored = VolumeRaftStateMachine::new();
@@ -2597,8 +2600,14 @@ fn three_node_raft_reopen_preserves_applied_seqs_across_dropped_reply_and_snapsh
         )
         .unwrap()
     {
-        VolumeResponse::Attr { attr } => attr,
-        other => panic!("expected Attr, got {other:?}"),
+        VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
+            assert_eq!(replaced_inode, None);
+            attr
+        }
+        other => panic!("expected Renamed, got {other:?}"),
     };
     assert_eq!(renamed.inode, created.inode);
     drop(c2);
@@ -2635,12 +2644,13 @@ fn three_node_raft_reopen_preserves_applied_seqs_across_dropped_reply_and_snapsh
             },
         )
         .unwrap(),
-        VolumeResponse::Attr {
-            attr: renamed.clone()
+        VolumeResponse::Renamed {
+            attr: renamed.clone(),
+            replaced_inode: None,
         }
     );
 
-    assert!(matches!(
+    assert_eq!(
         c3.call(
             sid3,
             3,
@@ -2651,8 +2661,10 @@ fn three_node_raft_reopen_preserves_applied_seqs_across_dropped_reply_and_snapsh
             },
         )
         .unwrap(),
-        VolumeResponse::Unit
-    ));
+        VolumeResponse::Unlinked {
+            deleted_inode: created.inode,
+        }
+    );
     drop(c3);
 
     // Wait for both followers to apply all entries and verify identical client_instance and
@@ -2758,7 +2770,9 @@ fn three_node_raft_reopen_preserves_applied_seqs_across_dropped_reply_and_snapsh
                 },
             })
             .unwrap(),
-        VolumeResponse::Unit,
+        VolumeResponse::Unlinked {
+            deleted_inode: created.inode,
+        },
         "replayed Unlink after snapshot + InstallSnapshot + reopen must succeed from preserved applied_seqs"
     );
     let _ = follower_b_id;

@@ -4523,7 +4523,9 @@ fn apply_volume_mutation(
             vol.remove_dir_lease(child_ino);
             vol.mark_dirty_inode(*parent);
             vol.mark_dirty_inode(child_ino);
-            Ok(VolumeResponse::Unit)
+            Ok(VolumeResponse::Unlinked {
+                deleted_inode: child_ino,
+            })
         }
         VolumeRequest::Rename {
             old_parent,
@@ -4563,7 +4565,10 @@ fn apply_volume_mutation(
                     .ok_or_else(|| VolumeError::NotFound(format!("inode {src_ino}")))?
                     .attr
                     .clone();
-                return Ok(VolumeResponse::Attr { attr });
+                return Ok(VolumeResponse::Renamed {
+                    attr,
+                    replaced_inode: None,
+                });
             }
 
             let src_kind = vol
@@ -4653,7 +4658,10 @@ fn apply_volume_mutation(
             vol.mark_dirty_inode(*old_parent);
             vol.mark_dirty_inode(*new_parent);
             vol.mark_dirty_inode(src_ino);
-            Ok(VolumeResponse::Attr { attr })
+            Ok(VolumeResponse::Renamed {
+                attr,
+                replaced_inode: dst_existing,
+            })
         }
         VolumeRequest::Setattr {
             inode,
@@ -5550,7 +5558,7 @@ fn apply_volume_mutation(
 pub const VOLUME_RAFT_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVR";
 
 /// Current wire version for [`VOLUME_RAFT_SNAPSHOT_MAGIC`] state-machine snapshots.
-pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 4;
+pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 5;
 
 const SNAPSHOT_MIN_BYTES: usize = 4 + 2 + 8 + 8 + 4;
 const MAX_SNAPSHOT_SYNC_RETRIES: usize = 8;
@@ -7280,8 +7288,14 @@ mod tests {
         )
         .unwrap();
         match resp {
-            VolumeResponse::Attr { attr } => assert_eq!(attr, created),
-            other => panic!("expected Attr on same-inode no-op rename, got {other:?}"),
+            VolumeResponse::Renamed {
+                attr,
+                replaced_inode,
+            } => {
+                assert_eq!(attr, created);
+                assert_eq!(replaced_inode, None);
+            }
+            other => panic!("expected Renamed on same-inode no-op rename, got {other:?}"),
         }
     }
 }

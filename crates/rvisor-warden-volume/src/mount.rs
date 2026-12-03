@@ -699,25 +699,13 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             LocalLookupResult::Miss => {}
         }
 
-        let resp = match self.rpc(VolumeRequest::Lookup {
+        let resp = self.rpc(VolumeRequest::Lookup {
             parent,
             name: name.to_owned(),
-        }) {
-            Ok(resp) => resp,
-            Err(err @ VolumeClientError::NotFound(_)) => {
-                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                cache.dentry_inodes.remove(&(parent, name.to_owned()));
-                return Err(err);
-            }
-            Err(err) => return Err(err),
-        };
+        })?;
         match resp {
             VolumeResponse::Attr { attr } => {
-                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                cache
-                    .dentry_inodes
-                    .insert((parent, name.to_owned()), attr.inode);
-                Self::update_cached_attr_only_locked(&mut cache, &attr);
+                self.update_cached_attr_only(&attr);
                 Ok(attr)
             }
             _ => Err(VolumeClientError::UnexpectedResponse("Attr")),
@@ -733,20 +721,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
 
         let resp = self.rpc(VolumeRequest::Readdir { dir })?;
         match resp {
-            VolumeResponse::Readdir { entries } => {
-                let merged = self.dir_leases.merge_readdir(dir, entries);
-                {
-                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                    for entry in &merged {
-                        if entry.name != "." && entry.name != ".." {
-                            cache
-                                .dentry_inodes
-                                .insert((dir, entry.name.clone()), entry.inode);
-                        }
-                    }
-                }
-                Ok(merged)
-            }
+            VolumeResponse::Readdir { entries } => Ok(self.dir_leases.merge_readdir(dir, entries)),
             _ => Err(VolumeClientError::UnexpectedResponse("Readdir")),
         }
     }
@@ -924,9 +899,6 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     if attr.kind != FileKind::Directory {
                         entry.created_under_dir_lease = Some(root_dir);
                     }
-                    cache
-                        .dentry_inodes
-                        .insert((parent, name.to_owned()), attr.inode);
                     cache.inodes.insert(attr.inode, entry);
                 },
             );
@@ -994,9 +966,6 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             VolumeResponse::Attr { attr } => {
                 let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 cache
-                    .dentry_inodes
-                    .insert((parent, name.to_owned()), attr.inode);
-                cache
                     .inodes
                     .insert(attr.inode, InodeCacheEntry::new(attr.clone(), Vec::new()));
                 Ok(attr)
@@ -1021,12 +990,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     unlinked_local_inode,
                     hit_batch_cap,
                 } => {
-                    {
+                    if let Some(ino) = unlinked_local_inode {
                         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                        let cached_ino = cache.dentry_inodes.remove(&(parent, name.to_owned()));
-                        if let Some(ino) = unlinked_local_inode.or(cached_ino)
-                            && let Some(entry) = cache.inodes.get_mut(&ino)
-                        {
+                        if let Some(entry) = cache.inodes.get_mut(&ino) {
                             let was_unpublished = entry.created_under_dir_lease.is_some();
                             entry.created_under_dir_lease = None;
                             entry.unlinked = true;
@@ -1062,17 +1028,11 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             is_dir,
         })?;
         match resp {
-            VolumeResponse::Unit => {
-                let removed_ino = {
-                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                    cache.dentry_inodes.remove(&(parent, name.to_owned()))
-                };
-                if let Some(ino) = removed_ino {
-                    self.evict_deleted_inode(ino);
-                }
+            VolumeResponse::Unlinked { deleted_inode } => {
+                self.evict_deleted_inode(deleted_inode);
                 Ok(())
             }
-            _ => Err(VolumeClientError::UnexpectedResponse("Unit")),
+            _ => Err(VolumeClientError::UnexpectedResponse("Unlinked")),
         }
     }
 
@@ -1112,30 +1072,18 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             new_parent,
             new_name: new_name.to_owned(),
         })?;
-        let attr = match resp {
-            VolumeResponse::Attr { attr } => attr,
-            _ => return Err(VolumeClientError::UnexpectedResponse("Attr")),
+        let (attr, replaced_inode) = match resp {
+            VolumeResponse::Renamed {
+                attr,
+                replaced_inode,
+            } => (attr, replaced_inode),
+            _ => return Err(VolumeClientError::UnexpectedResponse("Renamed")),
         };
 
-        let replaced_from_dir_lease = self
-            .dir_leases
+        self.dir_leases
             .record_rename_completed(old_parent, old_name, new_parent, new_name, &attr);
-        let replaced_ino = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if old_parent != new_parent || old_name != new_name {
-                cache
-                    .dentry_inodes
-                    .remove(&(old_parent, old_name.to_owned()));
-            }
-            let prev_dst = cache
-                .dentry_inodes
-                .insert((new_parent, new_name.to_owned()), attr.inode);
-            Self::update_cached_attr_only_locked(&mut cache, &attr);
-            prev_dst
-                .or(replaced_from_dir_lease)
-                .filter(|&ino| ino != attr.inode)
-        };
-        if let Some(dst_ino) = replaced_ino {
+        self.update_cached_attr_only(&attr);
+        if let Some(dst_ino) = replaced_inode.filter(|&ino| ino != attr.inode) {
             self.evict_deleted_inode(dst_ino);
         }
         Ok(attr)
@@ -3350,7 +3298,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         }
     }
 
-    fn update_cached_attr_only_locked(cache: &mut VolumeCacheState, attr: &InodeAttr) {
+    fn update_cached_attr_only(&self, attr: &InodeAttr) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache
             .inodes
             .entry(attr.inode)

@@ -755,10 +755,6 @@ pub struct VolumeCacheState {
     pub inodes: HashMap<InodeId, InodeCacheEntry>,
     pub handles: HashMap<OpenHandle, OpenFileEntry>,
     pub next_handle: OpenHandle,
-    /// Last-observed `(parent, name) -> child_inode` mapping so `unlink` and `rename`
-    /// can identify and evict a locally cached/leased destination inode after the service
-    /// deletes it.
-    pub dentry_inodes: HashMap<(InodeId, String), InodeId>,
 }
 
 impl VolumeCacheState {
@@ -767,7 +763,6 @@ impl VolumeCacheState {
             inodes: HashMap::new(),
             handles: HashMap::new(),
             next_handle: 1,
-            dentry_inodes: HashMap::new(),
         }
     }
 

@@ -890,7 +890,11 @@ impl MockVolumeServer {
                 }
                 st.inodes.get_mut(&parent).unwrap().children.remove(&name);
                 st.inodes.remove(&child_ino);
-                Ok(VolumeResponse::Unit)
+                st.file_leases.remove(&child_ino);
+                st.dir_leases.remove(&child_ino);
+                Ok(VolumeResponse::Unlinked {
+                    deleted_inode: child_ino,
+                })
             }
             VolumeRequest::Rename {
                 old_parent,
@@ -951,20 +955,23 @@ impl MockVolumeServer {
                     .unwrap()
                     .children
                     .remove(&old_name);
-                if let Some(replaced) = st
+                let replaced = st
                     .inodes
                     .get_mut(&new_parent)
                     .unwrap()
                     .children
                     .insert(new_name, moved_ino)
-                    && replaced != moved_ino
-                {
-                    st.inodes.remove(&replaced);
+                    .filter(|&r| r != moved_ino);
+                if let Some(replaced_ino) = replaced {
+                    st.inodes.remove(&replaced_ino);
+                    st.file_leases.remove(&replaced_ino);
+                    st.dir_leases.remove(&replaced_ino);
                 }
                 let node = st.inodes.get_mut(&moved_ino).unwrap();
                 node.attr.parent = new_parent;
-                Ok(VolumeResponse::Attr {
+                Ok(VolumeResponse::Renamed {
                     attr: node.attr.clone(),
+                    replaced_inode: replaced,
                 })
             }
             VolumeRequest::Truncate {
@@ -2942,8 +2949,8 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
         VolumeFrameHeader, VolumeMessage, WireVolumeError, negotiate_volume_version,
     };
 
-    assert_eq!(MIN_VOLUME_PROTO_VERSION, 4);
-    assert_eq!(VOLUME_PROTO_VERSION, 4);
+    assert_eq!(MIN_VOLUME_PROTO_VERSION, 5);
+    assert_eq!(VOLUME_PROTO_VERSION, 5);
     assert_eq!(
         negotiate_volume_version(MIN_VOLUME_PROTO_VERSION, VOLUME_PROTO_VERSION),
         Some(VOLUME_PROTO_VERSION)
@@ -2951,7 +2958,8 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
     assert_eq!(negotiate_volume_version(1, 1), None);
     assert_eq!(negotiate_volume_version(2, 2), None);
     assert_eq!(negotiate_volume_version(3, 3), None);
-    assert_eq!(negotiate_volume_version(5, 2), None);
+    assert_eq!(negotiate_volume_version(4, 4), None);
+    assert_eq!(negotiate_volume_version(6, 2), None);
     assert_eq!(negotiate_volume_version(99, 100), None);
 
     let blob_id = BlobId::new(
@@ -3109,6 +3117,23 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
                 mode: LeaseMode::Exclusive,
                 epoch: 9,
             }],
+        })),
+        VolumeMessage::Response(Ok(VolumeResponse::Unlinked { deleted_inode: 42 })),
+        VolumeMessage::Response(Ok(VolumeResponse::Renamed {
+            attr: InodeAttr {
+                inode: 10,
+                parent: ROOT_INODE,
+                kind: FileKind::Regular,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                size: 16,
+                nlink: 1,
+                mtime_unix_ms: 1000,
+                atime_unix_ms: 1000,
+                symlink_target: None,
+            },
+            replaced_inode: Some(20),
         })),
         VolumeMessage::Response(Err(WireVolumeError {
             code: rvisor_warden_volume::wire_code::STALE_LEASE_EPOCH,
@@ -15461,5 +15486,194 @@ fn unlink_evicts_unreferenced_inode_and_lease_while_preserving_open_handle() {
         assert_eq!(mount.dirty_bytes(f.inode), 0);
         assert!(mount.file_lease(f.inode).is_none());
         assert!(!mount.may_hold_any_lease());
+    }
+}
+
+#[test]
+fn concurrent_mount_rename_and_unlink_evicts_only_server_deleted_inode() {
+    // (a) Open write handle with dirty data on `"foo"` (ino A):
+    //     mount_b renames `"foo"` -> `"bar"` and creates a new `"foo"` (ino B).
+    //     mount_a renames `"src"` -> `"foo"` (replacing ino B) and then unlinks `"foo"` (deleting
+    //     `"src"`). mount_a must NOT mark ino A unlinked or discard its dirty writes, and MUST
+    //     evict the actually deleted inodes (ino B and `"src"`).
+    {
+        let srv = MockVolumeServer::new(477);
+        let blobs = MockBlobStore::new();
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(477, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(477, JobId::new(2, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let foo_a = mount_a.create(ROOT_INODE, "foo", 0o644, 0, 0).unwrap();
+        let h_a = mount_a
+            .open(foo_a.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap();
+        mount_a.write(h_a, 0, b"live-data-at-bar").unwrap();
+
+        // mount_b moves `"foo"` (foo_a) to `"bar"` and creates a brand-new `"foo"` (foo_b).
+        let moved_bar = mount_b
+            .rename(ROOT_INODE, "foo", ROOT_INODE, "bar")
+            .unwrap();
+        assert_eq!(moved_bar.inode, foo_a.inode);
+        let foo_b = mount_b.create(ROOT_INODE, "foo", 0o644, 0, 0).unwrap();
+        assert_ne!(foo_b.inode, foo_a.inode);
+
+        // Cache foo_b on mount_a too so we also verify foo_b gets evicted when replaced.
+        let looked_up_b = mount_a.lookup(ROOT_INODE, "foo").unwrap();
+        assert_eq!(looked_up_b.inode, foo_b.inode);
+        assert!(mount_a.cached_attr(foo_b.inode).is_some());
+
+        // mount_a creates `"src"` and renames `"src"` -> `"foo"`, replacing foo_b on the service.
+        let src_a = mount_a.create(ROOT_INODE, "src", 0o644, 0, 0).unwrap();
+        let renamed_src = mount_a
+            .rename(ROOT_INODE, "src", ROOT_INODE, "foo")
+            .unwrap();
+        assert_eq!(renamed_src.inode, src_a.inode);
+
+        assert!(
+            mount_a.cached_attr(foo_b.inode).is_none(),
+            "replaced inode foo_b must be evicted"
+        );
+        assert!(matches!(
+            mount_a.getattr(foo_b.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+        assert!(
+            mount_a.file_lease(foo_a.inode).is_some(),
+            "live renamed inode foo_a must keep its file lease"
+        );
+        assert!(
+            mount_a.dirty_bytes(foo_a.inode) > 0,
+            "live renamed inode foo_a must keep its dirty data"
+        );
+
+        // mount_a unlinks `"foo"` (now src_a).
+        mount_a.unlink(ROOT_INODE, "foo", false).unwrap();
+        assert!(
+            mount_a.cached_attr(src_a.inode).is_none(),
+            "unlinked inode src_a must be evicted"
+        );
+        assert!(matches!(
+            mount_a.getattr(src_a.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+        assert!(
+            mount_a.file_lease(foo_a.inode).is_some(),
+            "live renamed inode foo_a must still hold its file lease after unlink of new foo"
+        );
+
+        // Closing h_a must publish foo_a's dirty writes, visible to mount_b at `"bar"`.
+        mount_a.close(h_a).unwrap();
+        let bar_attr = mount_b.lookup(ROOT_INODE, "bar").unwrap();
+        assert_eq!(bar_attr.inode, foo_a.inode);
+        let h_b = mount_b.open(bar_attr.inode, OpenFlags::READ).unwrap();
+        assert_eq!(
+            mount_b.read(h_b, 0, 64).unwrap(),
+            b"live-data-at-bar",
+            "dirty writes on foo_a must be published and readable at bar"
+        );
+        mount_b.close(h_b).unwrap();
+    }
+
+    // (b) Cached file lease with no open handle (after a failed close) on `"foo2"` (ino A):
+    //     mount_b renames `"foo2"` -> `"bar2"` and creates a new `"foo2"` (ino B).
+    //     mount_a unlinks `"foo2"` (deleting ino B). mount_a must keep its live lease and dirty
+    //     data for ino A so a subsequent flush publishes them to `"bar2"`.
+    {
+        let srv = MockVolumeServer::new(478);
+        let blobs = MockBlobStore::new();
+        let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(478, JobId::new(1, 1), PlacementEpoch(1))
+                .with_max_reconnect_retries(0),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(478, JobId::new(2, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let foo2_a = mount_a.create(ROOT_INODE, "foo2", 0o644, 0, 0).unwrap();
+        let h_a = mount_a
+            .open(foo2_a.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap();
+        mount_a.write(h_a, 0, b"deferred-flush-at-bar2").unwrap();
+
+        let fail_publish = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_publish);
+        transport_a.state.lock().unwrap().fault_decider = Some(Box::new(move |req| {
+            if fail_flag.load(Ordering::Acquire) && matches!(req, VolumeRequest::Publish { .. }) {
+                return Some((
+                    FaultMode::BeforeApply,
+                    VolumeClientError::Disconnected("publish failed".into()),
+                ));
+            }
+            None
+        }));
+        assert!(matches!(
+            mount_a.close(h_a),
+            Err(VolumeClientError::Disconnected(_))
+        ));
+        fail_publish.store(false, Ordering::Release);
+
+        assert!(mount_a.file_lease(foo2_a.inode).is_some());
+        assert!(mount_a.may_hold_any_lease());
+
+        mount_b
+            .rename(ROOT_INODE, "foo2", ROOT_INODE, "bar2")
+            .unwrap();
+        let foo2_b = mount_b.create(ROOT_INODE, "foo2", 0o644, 0, 0).unwrap();
+        assert_ne!(foo2_b.inode, foo2_a.inode);
+
+        mount_a.unlink(ROOT_INODE, "foo2", false).unwrap();
+
+        assert!(
+            mount_a.cached_attr(foo2_a.inode).is_some(),
+            "live renamed inode foo2_a must remain cached"
+        );
+        assert!(
+            mount_a.file_lease(foo2_a.inode).is_some(),
+            "live renamed inode foo2_a must keep its active lease"
+        );
+        assert!(
+            mount_a.may_hold_any_lease(),
+            "session must keep tracking foo2_a's live lease"
+        );
+        assert!(
+            mount_a
+                .export_mount_state()
+                .held_file_leases
+                .iter()
+                .any(|l| l.inode == foo2_a.inode),
+            "held_file_leases must still include foo2_a"
+        );
+
+        mount_a.flush_all_and_release_idle().unwrap();
+
+        let bar2_attr = mount_b.lookup(ROOT_INODE, "bar2").unwrap();
+        assert_eq!(bar2_attr.inode, foo2_a.inode);
+        let h_b = mount_b.open(bar2_attr.inode, OpenFlags::READ).unwrap();
+        assert_eq!(
+            mount_b.read(h_b, 0, 64).unwrap(),
+            b"deferred-flush-at-bar2",
+            "deferred dirty writes on foo2_a must be published and readable at bar2"
+        );
+        mount_b.close(h_b).unwrap();
     }
 }
