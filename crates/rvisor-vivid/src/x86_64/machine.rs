@@ -159,6 +159,14 @@ impl VividArch for X86_64 {
             .ok_or(Error::Platform(PlatformError::InvalidArgument))
     }
 
+    fn restore_accesses(
+        config: &(Self::VmConfig, Vec<Self::VcpuConfig>),
+        view: &[u8],
+        state: &[u8],
+    ) -> Result<Vec<(u64, u64)>, PlatformError> {
+        X86_64::restore_guest_ranges(config, view, state)
+    }
+
     fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
         ram_regions(ram_bytes)
     }

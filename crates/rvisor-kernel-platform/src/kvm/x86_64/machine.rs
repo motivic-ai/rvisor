@@ -32,10 +32,10 @@ const CR0_ET: u64 = 1 << 4;
 const CR0_NE: u64 = 1 << 5;
 const CR0_WP: u64 = 1 << 16;
 const CR0_AM: u64 = 1 << 18;
-const CR0_PG: u64 = 1 << 31;
-const CR4_PAE: u64 = 1 << 5;
+pub(super) const CR0_PG: u64 = 1 << 31;
+pub(super) const CR4_PAE: u64 = 1 << 5;
 const EFER_LME: u64 = 1 << 8;
-const EFER_LMA: u64 = 1 << 10;
+pub(super) const EFER_LMA: u64 = 1 << 10;
 
 const LONG_MODE_CS_SELECTOR: u16 = 0x10;
 const LONG_MODE_DATA_SELECTOR: u16 = 0x18;
