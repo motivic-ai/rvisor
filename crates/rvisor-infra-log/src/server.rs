@@ -1666,7 +1666,8 @@ impl SharedShardLog {
             | ControlMessage::RecordManifestOwnerReply { .. }
             | ControlMessage::ManifestOwnedReply { .. }
             | ControlMessage::ShardCapabilitiesReply { .. }
-            | ControlMessage::RemoveManifestOwnerReply { .. } => {
+            | ControlMessage::RemoveManifestOwnerReply { .. }
+            | ControlMessage::Error { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",
                 )));
@@ -1918,38 +1919,23 @@ impl ReplicatedLogService {
                 }
                 .to_string()
             }
+            RaftError::StaleLeaderTerm { expected, actual } => LogError::StaleLeaderTerm {
+                current: actual,
+                got: expected,
+            }
+            .to_string(),
             other => other.to_string(),
         }
     }
 
     fn read_shard_log<T: Send + 'static>(
         &self,
-        f: impl Fn(&ShardLog) -> T + Send + Sync + 'static,
+        f: impl FnOnce(&ShardLog) -> T + Send + 'static,
     ) -> Result<T, RaftError> {
-        if self.inner.replicated.is_leader() {
-            let f = Arc::new(f);
-            let f_lin = Arc::clone(&f);
-            match self
-                .inner
-                .replicated
-                .node()
-                .linearizable_query(move |sm| f_lin(sm.shard_log()))
-            {
-                Ok(v) => return Ok(v),
-                Err(RaftError::NotLeader { .. }) => {
-                    return self
-                        .inner
-                        .replicated
-                        .node()
-                        .query_state(move |sm| f(sm.shard_log()));
-                }
-                Err(err) => return Err(err),
-            }
-        }
         self.inner
             .replicated
             .node()
-            .query_state(move |sm| f(sm.shard_log()))
+            .linearizable_query(move |sm| f(sm.shard_log()))
     }
 
     fn handle_control_message(&self, msg: ControlMessage) -> Result<ControlMessage, RpcError> {
@@ -1974,28 +1960,11 @@ impl ReplicatedLogService {
                 request,
                 now_unix_ms,
             } => {
-                if let Some(expected) = leader_term
-                    && self.inner.replicated.is_leader()
-                {
-                    let actual = self.inner.replicated.leader_term();
-                    if actual != expected {
-                        return Ok(ControlMessage::AppendCreateReply {
-                            outcome: None,
-                            error: Some(
-                                LogError::StaleLeaderTerm {
-                                    current: actual,
-                                    got: expected,
-                                }
-                                .to_string(),
-                            ),
-                        });
-                    }
-                }
-                match self
-                    .inner
-                    .replicated
-                    .append_creates(now_unix_ms, vec![request])
-                {
+                match self.inner.replicated.append_creates_in_term(
+                    leader_term,
+                    now_unix_ms,
+                    vec![request],
+                ) {
                     Ok(batch) => match batch.items.into_iter().next() {
                         Some(CreateBatchItem::Created(job_id)) => {
                             let log_index = self
@@ -2056,71 +2025,41 @@ impl ReplicatedLogService {
             ControlMessage::AppendPlacement {
                 leader_term,
                 record,
-            } => {
-                if self.inner.replicated.is_leader() {
-                    let actual = self.inner.replicated.leader_term();
-                    if actual != leader_term {
-                        return Ok(ControlMessage::AppendPlacementReply {
-                            outcome: None,
-                            error: Some(
-                                LogError::StaleLeaderTerm {
-                                    current: actual,
-                                    got: leader_term,
-                                }
-                                .to_string(),
-                            ),
-                        });
-                    }
-                }
-                match self.inner.replicated.append_placement(record) {
-                    Ok(outcome) => ControlMessage::AppendPlacementReply {
-                        outcome: Some(outcome),
-                        error: None,
-                    },
-                    Err(err) => ControlMessage::AppendPlacementReply {
-                        outcome: None,
-                        error: Some(self.format_raft_error(err)),
-                    },
-                }
-            }
+            } => match self
+                .inner
+                .replicated
+                .append_placement_in_term(Some(leader_term), record)
+            {
+                Ok(outcome) => ControlMessage::AppendPlacementReply {
+                    outcome: Some(outcome),
+                    error: None,
+                },
+                Err(err) => ControlMessage::AppendPlacementReply {
+                    outcome: None,
+                    error: Some(self.format_raft_error(err)),
+                },
+            },
             ControlMessage::AppendExit {
                 leader_term,
                 record,
                 result,
-            } => {
-                if self.inner.replicated.is_leader() {
-                    let actual = self.inner.replicated.leader_term();
-                    if actual != leader_term {
-                        return Ok(ControlMessage::AppendExitReply {
-                            outcome: None,
-                            error: Some(
-                                LogError::StaleLeaderTerm {
-                                    current: actual,
-                                    got: leader_term,
-                                }
-                                .to_string(),
-                            ),
-                        });
+            } => match self.inner.replicated.append_exit_with_result_in_term(
+                Some(leader_term),
+                record,
+                result,
+            ) {
+                Ok(outcome) => {
+                    self.inner.ready_cv.notify_all();
+                    ControlMessage::AppendExitReply {
+                        outcome: Some(outcome),
+                        error: None,
                     }
                 }
-                match self
-                    .inner
-                    .replicated
-                    .append_exit_with_result(record, result)
-                {
-                    Ok(outcome) => {
-                        self.inner.ready_cv.notify_all();
-                        ControlMessage::AppendExitReply {
-                            outcome: Some(outcome),
-                            error: None,
-                        }
-                    }
-                    Err(err) => ControlMessage::AppendExitReply {
-                        outcome: None,
-                        error: Some(self.format_raft_error(err)),
-                    },
-                }
-            }
+                Err(err) => ControlMessage::AppendExitReply {
+                    outcome: None,
+                    error: Some(self.format_raft_error(err)),
+                },
+            },
             ControlMessage::PollPendingCreates {
                 after_log_index,
                 wait_ms,
@@ -2132,11 +2071,16 @@ impl ReplicatedLogService {
                     Instant::now().checked_add(Duration::from_millis(clamped_wait_ms))
                 };
                 loop {
-                    let (items, cursor) = self
-                        .read_shard_log(move |log| {
-                            collect_pending_creates(log, after_log_index, MAX_POLL_PENDING_BATCH)
-                        })
-                        .unwrap_or_else(|_| (Vec::new(), after_log_index));
+                    let (items, cursor) = match self.read_shard_log(move |log| {
+                        collect_pending_creates(log, after_log_index, MAX_POLL_PENDING_BATCH)
+                    }) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return Ok(ControlMessage::Error {
+                                message: self.format_raft_error(err),
+                            });
+                        }
+                    };
                     if !items.is_empty() || self.is_shutdown() {
                         break ControlMessage::PollPendingCreatesReply {
                             log_index: cursor,
@@ -2223,27 +2167,16 @@ impl ReplicatedLogService {
                 };
                 let st = loop {
                     let readiness_snapshot = self.lock_ephemeral().readiness.clone();
-                    let (status, done) = self
-                        .read_shard_log(move |log| {
-                            snapshot_ready_status_with_readiness(log, &readiness_snapshot, job_id)
-                        })
-                        .unwrap_or_else(|_| {
-                            (
-                                JobReadyStatus {
-                                    found: false,
-                                    job_id,
-                                    state: JobState::Pending,
-                                    placement: None,
-                                    ready: false,
-                                    control_endpoint: String::new(),
-                                    failed_code: 0,
-                                    failed_message: String::new(),
-                                    exit: None,
-                                    exit_count: 0,
-                                },
-                                true,
-                            )
-                        });
+                    let (status, done) = match self.read_shard_log(move |log| {
+                        snapshot_ready_status_with_readiness(log, &readiness_snapshot, job_id)
+                    }) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return Ok(ControlMessage::Error {
+                                message: self.format_raft_error(err),
+                            });
+                        }
+                    };
                     if done || self.is_shutdown() {
                         break status;
                     }
@@ -2282,61 +2215,50 @@ impl ReplicatedLogService {
             }
             ControlMessage::QueryJob { job_id } => {
                 let readiness_snapshot = self.lock_ephemeral().readiness.clone();
-                let st = self
-                    .read_shard_log(move |log| {
-                        let (status, _) =
-                            snapshot_ready_status_with_readiness(log, &readiness_snapshot, job_id);
-                        let (
-                            create_request,
-                            last_snapshot,
-                            last_snapshot_incarnation,
-                            incarnation,
-                            result,
-                        ) = match log.job(job_id) {
-                            Some(e) => (
-                                Some(e.create_request),
-                                e.last_snapshot,
-                                e.last_snapshot_incarnation,
-                                e.incarnation,
-                                e.result,
-                            ),
-                            None => (None, None, 0, 0, None),
-                        };
-                        JobQueryStatus {
-                            found: status.found,
-                            job_id: status.job_id,
-                            state: status.state,
-                            create_request,
-                            placement: status.placement,
-                            ready: status.ready,
-                            control_endpoint: status.control_endpoint,
-                            failed_code: status.failed_code,
-                            failed_message: status.failed_message,
-                            exit: status.exit,
-                            exit_count: status.exit_count,
-                            last_snapshot,
-                            last_snapshot_incarnation,
-                            incarnation,
-                            result,
-                        }
-                    })
-                    .unwrap_or(JobQueryStatus {
-                        found: false,
-                        job_id,
-                        state: JobState::Pending,
-                        create_request: None,
-                        placement: None,
-                        ready: false,
-                        control_endpoint: String::new(),
-                        failed_code: 0,
-                        failed_message: String::new(),
-                        exit: None,
-                        exit_count: 0,
-                        last_snapshot: None,
-                        last_snapshot_incarnation: 0,
-                        incarnation: 0,
-                        result: None,
-                    });
+                let st = match self.read_shard_log(move |log| {
+                    let (status, _) =
+                        snapshot_ready_status_with_readiness(log, &readiness_snapshot, job_id);
+                    let (
+                        create_request,
+                        last_snapshot,
+                        last_snapshot_incarnation,
+                        incarnation,
+                        result,
+                    ) = match log.job(job_id) {
+                        Some(e) => (
+                            Some(e.create_request),
+                            e.last_snapshot,
+                            e.last_snapshot_incarnation,
+                            e.incarnation,
+                            e.result,
+                        ),
+                        None => (None, None, 0, 0, None),
+                    };
+                    JobQueryStatus {
+                        found: status.found,
+                        job_id: status.job_id,
+                        state: status.state,
+                        create_request,
+                        placement: status.placement,
+                        ready: status.ready,
+                        control_endpoint: status.control_endpoint,
+                        failed_code: status.failed_code,
+                        failed_message: status.failed_message,
+                        exit: status.exit,
+                        exit_count: status.exit_count,
+                        last_snapshot,
+                        last_snapshot_incarnation,
+                        incarnation,
+                        result,
+                    }
+                }) {
+                    Ok(st) => st,
+                    Err(err) => {
+                        return Ok(ControlMessage::Error {
+                            message: self.format_raft_error(err),
+                        });
+                    }
+                };
                 ControlMessage::QueryJobReply {
                     found: st.found,
                     job_id: st.job_id,
@@ -2357,40 +2279,41 @@ impl ReplicatedLogService {
             }
             ControlMessage::ListJobs => {
                 let readiness_snapshot = self.lock_ephemeral().readiness.clone();
-                let jobs = self
-                    .read_shard_log(move |log| {
-                        let mut summaries = Vec::with_capacity(log.job_count());
-                        for entry in log.jobs() {
-                            let (state, control_endpoint) =
-                                effective_state_and_endpoint_with_readiness(
-                                    &readiness_snapshot,
-                                    entry,
-                                );
-                            let (worker_id, attempt, epoch) =
-                                if let Some(p) = entry.current_placement {
-                                    (p.worker_id, p.attempt, p.epoch)
-                                } else if let Some(e) = entry.last_exit {
-                                    (e.worker_id, e.attempt, e.epoch)
-                                } else {
-                                    (0, Attempt(0), PlacementEpoch(0))
-                                };
-                            summaries.push(JobSummary {
-                                job_id: entry.job_id,
-                                tenant_id: entry.create_request.tenant_id,
-                                runtime: entry.create_request.runtime,
-                                state,
-                                worker_id,
-                                attempt,
-                                epoch,
-                                control_endpoint,
-                                exit_code: entry.last_exit.map(|e| e.exit_code),
-                                exit_reason: entry.last_exit.map(|e| e.reason),
-                            });
-                        }
-                        summaries.sort_unstable_by_key(|s| s.job_id);
-                        summaries
-                    })
-                    .unwrap_or_default();
+                let jobs = match self.read_shard_log(move |log| {
+                    let mut summaries = Vec::with_capacity(log.job_count());
+                    for entry in log.jobs() {
+                        let (state, control_endpoint) =
+                            effective_state_and_endpoint_with_readiness(&readiness_snapshot, entry);
+                        let (worker_id, attempt, epoch) = if let Some(p) = entry.current_placement {
+                            (p.worker_id, p.attempt, p.epoch)
+                        } else if let Some(e) = entry.last_exit {
+                            (e.worker_id, e.attempt, e.epoch)
+                        } else {
+                            (0, Attempt(0), PlacementEpoch(0))
+                        };
+                        summaries.push(JobSummary {
+                            job_id: entry.job_id,
+                            tenant_id: entry.create_request.tenant_id,
+                            runtime: entry.create_request.runtime,
+                            state,
+                            worker_id,
+                            attempt,
+                            epoch,
+                            control_endpoint,
+                            exit_code: entry.last_exit.map(|e| e.exit_code),
+                            exit_reason: entry.last_exit.map(|e| e.reason),
+                        });
+                    }
+                    summaries.sort_unstable_by_key(|s| s.job_id);
+                    summaries
+                }) {
+                    Ok(jobs) => jobs,
+                    Err(err) => {
+                        return Ok(ControlMessage::Error {
+                            message: self.format_raft_error(err),
+                        });
+                    }
+                };
                 ControlMessage::ListJobsReply { jobs }
             }
             ControlMessage::RegisterWorker { worker } => {
@@ -2410,15 +2333,20 @@ impl ReplicatedLogService {
                 ControlMessage::ListWorkersReply { workers }
             }
             ControlMessage::LiveJobRoots => {
-                let roots = self
-                    .read_shard_log(|log| {
-                        let mut roots = log.live_job_roots();
-                        roots.sort_unstable_by_key(|r| {
-                            (r.job_id, r.manifest_blob, r.spec_blob, r.result_blob)
+                let roots = match self.read_shard_log(|log| {
+                    let mut roots = log.live_job_roots();
+                    roots.sort_unstable_by_key(|r| {
+                        (r.job_id, r.manifest_blob, r.spec_blob, r.result_blob)
+                    });
+                    roots
+                }) {
+                    Ok(roots) => roots,
+                    Err(err) => {
+                        return Ok(ControlMessage::Error {
+                            message: self.format_raft_error(err),
                         });
-                        roots
-                    })
-                    .unwrap_or_default();
+                    }
+                };
                 ControlMessage::LiveJobRootsReply { roots }
             }
             ControlMessage::RecordManifestOwner {
@@ -2437,9 +2365,16 @@ impl ReplicatedLogService {
                 tenant_id,
                 manifest,
             } => {
-                let owned = self
+                let owned = match self
                     .read_shard_log(move |log| log.manifest_owned(tenant_id, &manifest))
-                    .unwrap_or(false);
+                {
+                    Ok(owned) => owned,
+                    Err(err) => {
+                        return Ok(ControlMessage::Error {
+                            message: self.format_raft_error(err),
+                        });
+                    }
+                };
                 ControlMessage::ManifestOwnedReply { owned }
             }
             ControlMessage::GetShardCapabilities => {
@@ -2480,7 +2415,8 @@ impl ReplicatedLogService {
             | ControlMessage::RecordManifestOwnerReply { .. }
             | ControlMessage::ManifestOwnedReply { .. }
             | ControlMessage::ShardCapabilitiesReply { .. }
-            | ControlMessage::RemoveManifestOwnerReply { .. } => {
+            | ControlMessage::RemoveManifestOwnerReply { .. }
+            | ControlMessage::Error { .. } => {
                 return Err(RpcError::Wire(WireError::InvalidField(
                     "unexpected_control_request",
                 )));
@@ -3083,9 +3019,16 @@ impl LogClient {
         res
     }
 
+    fn check_error_reply(reply: ControlMessage) -> Result<ControlMessage, RpcError> {
+        match reply {
+            ControlMessage::Error { message } => Err(RpcError::Io(io::Error::other(message))),
+            other => Ok(other),
+        }
+    }
+
     /// Ping the log server and return `(shard_id, leader_term, log_index)`.
     pub fn ping(&mut self) -> Result<(ShardId, LeaderTerm, u64), RpcError> {
-        match self.round_trip(&ControlMessage::Ping)? {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::Ping)?)? {
             ControlMessage::Pong {
                 shard_id,
                 leader_term,
@@ -3103,11 +3046,11 @@ impl LogClient {
         request: JobCreateRequest,
         now_unix_ms: u64,
     ) -> Result<Result<CreateOutcome, String>, RpcError> {
-        match self.round_trip(&ControlMessage::AppendCreate {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::AppendCreate {
             leader_term,
             request,
             now_unix_ms,
-        })? {
+        })?)? {
             ControlMessage::AppendCreateReply {
                 outcome: Some(out),
                 error: None,
@@ -3128,10 +3071,10 @@ impl LogClient {
         leader_term: LeaderTerm,
         record: PlacementRecord,
     ) -> Result<Result<PlacementOutcome, String>, RpcError> {
-        match self.round_trip(&ControlMessage::AppendPlacement {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::AppendPlacement {
             leader_term,
             record,
-        })? {
+        })?)? {
             ControlMessage::AppendPlacementReply {
                 outcome: Some(out),
                 error: None,
@@ -3163,11 +3106,11 @@ impl LogClient {
         record: ExitRecord,
         result: Option<BlobId>,
     ) -> Result<Result<ExitOutcome, String>, RpcError> {
-        match self.round_trip(&ControlMessage::AppendExit {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::AppendExit {
             leader_term,
             record,
             result,
-        })? {
+        })?)? {
             ControlMessage::AppendExitReply {
                 outcome: Some(out),
                 error: None,
@@ -3186,13 +3129,13 @@ impl LogClient {
         after_log_index: u64,
         wait_ms: u64,
     ) -> Result<PendingCreatesBatch, RpcError> {
-        match self.round_trip_with_extra_wait(
+        match Self::check_error_reply(self.round_trip_with_extra_wait(
             &ControlMessage::PollPendingCreates {
                 after_log_index,
                 wait_ms,
             },
             wait_ms,
-        )? {
+        )?)? {
             ControlMessage::PollPendingCreatesReply {
                 log_index,
                 leader_term,
@@ -3210,7 +3153,7 @@ impl LogClient {
 
     /// Report ephemeral readiness or spawn failure for a job placement.
     pub fn report_ready(&mut self, report: ReadyReport) -> Result<(), RpcError> {
-        match self.round_trip(&ControlMessage::ReportReady {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::ReportReady {
             job_id: report.job_id,
             attempt: report.attempt,
             epoch: report.epoch,
@@ -3218,7 +3161,7 @@ impl LogClient {
             control_endpoint: report.control_endpoint,
             error_code: report.error_code,
             error_message: report.error_message,
-        })? {
+        })?)? {
             ControlMessage::Ack => Ok(()),
             _ => Err(RpcError::Wire(WireError::InvalidField(
                 "report_ready_reply",
@@ -3228,9 +3171,12 @@ impl LogClient {
 
     /// Wait up to `wait_ms` milliseconds for `job_id` to become ready, fail, or exit.
     pub fn wait_ready(&mut self, job_id: JobId, wait_ms: u64) -> Result<JobReadyStatus, RpcError> {
-        match self
-            .round_trip_with_extra_wait(&ControlMessage::WaitReady { job_id, wait_ms }, wait_ms)?
-        {
+        match Self::check_error_reply(
+            self.round_trip_with_extra_wait(
+                &ControlMessage::WaitReady { job_id, wait_ms },
+                wait_ms,
+            )?,
+        )? {
             ControlMessage::WaitReadyReply {
                 found,
                 job_id,
@@ -3260,7 +3206,7 @@ impl LogClient {
 
     /// Query full status and create request for `job_id`.
     pub fn query_job(&mut self, job_id: JobId) -> Result<JobQueryStatus, RpcError> {
-        match self.round_trip(&ControlMessage::QueryJob { job_id })? {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::QueryJob { job_id })?)? {
             ControlMessage::QueryJobReply {
                 found,
                 job_id,
@@ -3300,7 +3246,7 @@ impl LogClient {
 
     /// List all jobs tracked in this shard.
     pub fn list_jobs(&mut self) -> Result<Vec<JobSummary>, RpcError> {
-        match self.round_trip(&ControlMessage::ListJobs)? {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::ListJobs)?)? {
             ControlMessage::ListJobsReply { jobs } => Ok(jobs),
             _ => Err(RpcError::Wire(WireError::InvalidField("list_jobs_reply"))),
         }
@@ -3308,7 +3254,8 @@ impl LogClient {
 
     /// Register or update a worker in the server's ephemeral worker directory.
     pub fn register_worker(&mut self, worker: WorkerSummary) -> Result<(), RpcError> {
-        match self.round_trip(&ControlMessage::RegisterWorker { worker })? {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::RegisterWorker { worker })?)?
+        {
             ControlMessage::Ack => Ok(()),
             _ => Err(RpcError::Wire(WireError::InvalidField(
                 "register_worker_reply",
@@ -3318,7 +3265,9 @@ impl LogClient {
 
     /// Unregister a worker from the server's ephemeral worker directory.
     pub fn unregister_worker(&mut self, worker_id: WorkerId) -> Result<(), RpcError> {
-        match self.round_trip(&ControlMessage::UnregisterWorker { worker_id })? {
+        match Self::check_error_reply(
+            self.round_trip(&ControlMessage::UnregisterWorker { worker_id })?,
+        )? {
             ControlMessage::Ack => Ok(()),
             _ => Err(RpcError::Wire(WireError::InvalidField(
                 "unregister_worker_reply",
@@ -3328,7 +3277,7 @@ impl LogClient {
 
     /// List all workers currently registered in the server's worker directory.
     pub fn list_workers(&mut self) -> Result<Vec<WorkerSummary>, RpcError> {
-        match self.round_trip(&ControlMessage::ListWorkers)? {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::ListWorkers)?)? {
             ControlMessage::ListWorkersReply { workers } => Ok(workers),
             _ => Err(RpcError::Wire(WireError::InvalidField(
                 "list_workers_reply",
@@ -3338,7 +3287,7 @@ impl LogClient {
 
     /// Query manifest/spec blob roots for every live job (for registry GC mark).
     pub fn live_job_roots(&mut self) -> Result<Vec<LiveJobRoot>, RpcError> {
-        match self.round_trip(&ControlMessage::LiveJobRoots)? {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::LiveJobRoots)?)? {
             ControlMessage::LiveJobRootsReply { roots } => Ok(roots),
             _ => Err(RpcError::Wire(WireError::InvalidField(
                 "live_job_roots_reply",
@@ -3353,11 +3302,11 @@ impl LogClient {
         manifest: Digest,
         capture_incarnation: u64,
     ) -> Result<Result<(), String>, RpcError> {
-        match self.round_trip(&ControlMessage::RecordManifestOwner {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::RecordManifestOwner {
             job_id,
             manifest,
             capture_incarnation,
-        })? {
+        })?)? {
             ControlMessage::RecordManifestOwnerReply { error } => Ok(error.map_or(Ok(()), Err)),
             _ => Err(RpcError::Wire(WireError::InvalidField(
                 "record_manifest_owner_reply",
@@ -3371,10 +3320,10 @@ impl LogClient {
         tenant_id: TenantId,
         manifest: Digest,
     ) -> Result<bool, RpcError> {
-        match self.round_trip(&ControlMessage::ManifestOwned {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::ManifestOwned {
             tenant_id,
             manifest,
-        })? {
+        })?)? {
             ControlMessage::ManifestOwnedReply { owned } => Ok(owned),
             _ => Err(RpcError::Wire(WireError::InvalidField(
                 "manifest_owned_reply",
@@ -3384,7 +3333,7 @@ impl LogClient {
 
     /// Query the shard server's supported and effective state-machine versions.
     pub fn get_shard_capabilities(&mut self) -> Result<ShardCapabilities, RpcError> {
-        match self.round_trip(&ControlMessage::GetShardCapabilities)? {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::GetShardCapabilities)?)? {
             ControlMessage::ShardCapabilitiesReply {
                 supported_version,
                 effective_version,
@@ -3406,10 +3355,10 @@ impl LogClient {
         tenant_id: TenantId,
         manifest: Digest,
     ) -> Result<Result<bool, String>, RpcError> {
-        match self.round_trip(&ControlMessage::RemoveManifestOwner {
+        match Self::check_error_reply(self.round_trip(&ControlMessage::RemoveManifestOwner {
             tenant_id,
             manifest,
-        })? {
+        })?)? {
             ControlMessage::RemoveManifestOwnerReply {
                 removed,
                 error: None,
@@ -5638,5 +5587,467 @@ mod group_commit_tests {
                 "no line for {op}: {captured:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod replicated_service_tests {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use rvisor_protocol::{
+        AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason, ExitRecord,
+        HashAlgorithm, JobCreateRequest, JobId, JobKind, JobRuntime, JobTier, LeaderTerm,
+        PlacementEpoch, PlacementRecord, PreemptionOutcome, RECORD_VERSION,
+    };
+
+    use super::*;
+    use crate::raft::{ClusterConfig, NodeId, RaftConfig, ReplicatedShardLog, WalDurability};
+
+    static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rvisor-log-repl-svc-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_create(seed: u8) -> JobCreateRequest {
+        let mut req_id = [0u8; 16];
+        req_id[0] = seed;
+        req_id[15] = seed.wrapping_mul(17).wrapping_add(3);
+        JobCreateRequest {
+            record_version: RECORD_VERSION,
+            blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
+            shape_class: 1,
+            tenant_id: 42,
+            request_id: req_id,
+            manifest_digest: [0x11; 32],
+            spec_digest: [0x22; 32],
+            cpu_millis: 500,
+            memory_mib: 256,
+            deadline_unix_ms: 1_900_000_000_000,
+            flags: CreateFlags::new(
+                CreateMode::Create,
+                JobTier::OnDemand,
+                PreemptionOutcome::Stop,
+                false,
+            ),
+            policy_id: 0,
+            affinity_hint: AffinityHint::default(),
+            job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
+        }
+    }
+
+    struct TestCluster {
+        _dir: TempDir,
+        nodes: Vec<Arc<ReplicatedShardLog>>,
+        servers: Vec<LogServer>,
+        rpc_addrs: Vec<SocketAddr>,
+    }
+
+    impl TestCluster {
+        fn start(label: &str, op_timeout: Duration) -> Self {
+            let dir = TempDir::new(label);
+            let mut bound_raft = Vec::with_capacity(3);
+            let mut peers = Vec::with_capacity(3);
+            for i in 0..3u64 {
+                let id = i + 1;
+                let b = ReplicatedShardLog::bind_ephemeral().expect("bind raft ephemeral");
+                peers.push((id, b.addr));
+                bound_raft.push(b);
+            }
+            let initial_cluster = ClusterConfig::voters_only(peers);
+
+            // Reserve 3 distinct loopback RPC addresses first so peer_rpc_addrs is populated.
+            let rpc_listeners: Vec<TcpListener> = (0..3)
+                .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind rpc probe"))
+                .collect();
+            let rpc_addrs: Vec<SocketAddr> = rpc_listeners
+                .iter()
+                .map(|l| l.local_addr().expect("local_addr"))
+                .collect();
+            drop(rpc_listeners);
+
+            let mut peer_rpc_addrs: HashMap<NodeId, SocketAddr> = HashMap::new();
+            for (i, addr) in rpc_addrs.iter().enumerate() {
+                peer_rpc_addrs.insert((i as u64) + 1, *addr);
+            }
+
+            let mut nodes = Vec::with_capacity(3);
+            let mut servers = Vec::with_capacity(3);
+            for (i, b) in bound_raft.into_iter().enumerate() {
+                let id = (i as u64) + 1;
+                let mut cfg = RaftConfig::new(
+                    id,
+                    initial_cluster.clone(),
+                    WalDurability::WriteOnly,
+                    Some(dir.0.join(format!("node-{id}"))),
+                );
+                cfg.default_timeout = op_timeout;
+                let node = Arc::new(
+                    ReplicatedShardLog::spawn(3, cfg, Some(b)).expect("spawn replicated shard"),
+                );
+                let server = LogServer::bind_replicated(
+                    rpc_addrs[i],
+                    Arc::clone(&node),
+                    peer_rpc_addrs.clone(),
+                )
+                .expect("bind replicated log server");
+                nodes.push(node);
+                servers.push(server);
+            }
+
+            Self {
+                _dir: dir,
+                nodes,
+                servers,
+                rpc_addrs,
+            }
+        }
+
+        fn wait_leader(&self, timeout: Duration) -> usize {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if let Some(idx) = self.nodes.iter().position(|n| n.is_leader()) {
+                    // Wait until at least one follower also learns the leader_id for hint checks.
+                    let leader_id = (idx as u64) + 1;
+                    let follower_knows = self
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != idx)
+                        .all(|(_, n)| n.leader_id() == Some(leader_id));
+                    if follower_knows {
+                        return idx;
+                    }
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            panic!("timed out waiting for Raft leader election");
+        }
+    }
+
+    impl Drop for TestCluster {
+        fn drop(&mut self) {
+            self.servers.clear();
+            for n in &self.nodes {
+                n.shutdown();
+            }
+        }
+    }
+
+    #[test]
+    fn replicated_follower_rejects_all_linearizable_read_rpcs_with_not_leader() {
+        let cluster = TestCluster::start("follower-reads", Duration::from_secs(2));
+        let leader_idx = cluster.wait_leader(Duration::from_secs(5));
+        let follower_idx = (leader_idx + 1) % 3;
+
+        let mut leader_client =
+            LogClient::connect(cluster.rpc_addrs[leader_idx], Duration::from_secs(2))
+                .expect("connect leader");
+        let created = leader_client
+            .append_create(None, make_create(1), 1_700_000_000_000)
+            .expect("append_create rpc")
+            .expect("append_create committed");
+        let manifest = [0xAB; 32];
+        leader_client
+            .record_manifest_owner(created.job_id, manifest, 0)
+            .expect("record_manifest_owner rpc")
+            .expect("record_manifest_owner committed");
+
+        // Confirm the leader sees the job, live roots, and manifest ownership.
+        assert!(
+            leader_client
+                .query_job(created.job_id)
+                .expect("leader query_job")
+                .found
+        );
+        assert_eq!(
+            leader_client.list_jobs().expect("leader list_jobs").len(),
+            1
+        );
+        assert!(
+            !leader_client
+                .live_job_roots()
+                .expect("leader live_job_roots")
+                .is_empty()
+        );
+        assert!(
+            leader_client
+                .manifest_owned(42, manifest)
+                .expect("leader manifest_owned")
+        );
+
+        // Wait until the follower has applied the committed entries locally so any
+        // accidental fallback to local `query_state` would return stale `Ok(...)` data!
+        let leader_applied = cluster.nodes[leader_idx].applied_index();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while cluster.nodes[follower_idx].applied_index() < leader_applied
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cluster.nodes[follower_idx].applied_index() >= leader_applied,
+            "follower must have applied committed entries before testing follower read rejection"
+        );
+
+        let expected_hint = format!("leader_rpc={}", cluster.rpc_addrs[leader_idx]);
+        let mut follower_client =
+            LogClient::connect(cluster.rpc_addrs[follower_idx], Duration::from_secs(2))
+                .expect("connect follower");
+
+        let assert_not_leader = |op: &str, res: Result<(), RpcError>| {
+            let err = res
+                .expect_err(&format!(
+                    "{op} on follower must return Err(NotLeader), never Ok(...)"
+                ))
+                .to_string();
+            assert!(
+                err.contains("not leader"),
+                "{op} error must mention not leader, got: {err}"
+            );
+            assert!(
+                err.contains(&expected_hint),
+                "{op} error must contain {expected_hint}, got: {err}"
+            );
+        };
+
+        assert_not_leader(
+            "query_job",
+            follower_client.query_job(created.job_id).map(|_| ()),
+        );
+        assert_not_leader("list_jobs", follower_client.list_jobs().map(|_| ()));
+        assert_not_leader(
+            "live_job_roots",
+            follower_client.live_job_roots().map(|_| ()),
+        );
+        assert_not_leader(
+            "manifest_owned",
+            follower_client.manifest_owned(42, manifest).map(|_| ()),
+        );
+        assert_not_leader(
+            "poll_pending_creates",
+            follower_client.poll_pending_creates(0, 50).map(|_| ()),
+        );
+        assert_not_leader(
+            "wait_ready",
+            follower_client.wait_ready(created.job_id, 50).map(|_| ()),
+        );
+    }
+
+    #[test]
+    fn replicated_stopped_and_partitioned_nodes_never_swallow_read_errors() {
+        let cluster = TestCluster::start("stopped-partitioned", Duration::from_millis(350));
+        let leader_idx = cluster.wait_leader(Duration::from_secs(5));
+        let follower_idx = (leader_idx + 1) % 3;
+
+        let mut leader_client =
+            LogClient::connect(cluster.rpc_addrs[leader_idx], Duration::from_secs(3))
+                .expect("connect leader");
+        let created = leader_client
+            .append_create(None, make_create(2), 1_700_000_000_000)
+            .expect("append_create rpc")
+            .expect("append_create committed");
+        let manifest = [0xCD; 32];
+        leader_client
+            .record_manifest_owner(created.job_id, manifest, 0)
+            .expect("record_manifest_owner rpc")
+            .expect("record_manifest_owner committed");
+
+        // 1. Partition the leader from the quorum: linearizable reads must fail with an
+        //    error rather than returning `found: false` or empty `LiveJobRoots`!
+        cluster.nodes[leader_idx].set_partitioned(true);
+        assert!(
+            leader_client.query_job(created.job_id).is_err(),
+            "partitioned leader must fail query_job instead of returning found: false"
+        );
+        assert!(
+            leader_client.list_jobs().is_err(),
+            "partitioned leader must fail list_jobs instead of returning empty vec"
+        );
+        assert!(
+            leader_client.live_job_roots().is_err(),
+            "partitioned leader must fail live_job_roots instead of returning empty vec"
+        );
+        assert!(
+            leader_client.manifest_owned(42, manifest).is_err(),
+            "partitioned leader must fail manifest_owned instead of returning false"
+        );
+        assert!(
+            leader_client.poll_pending_creates(0, 0).is_err(),
+            "partitioned leader must fail poll_pending_creates instead of returning empty batch"
+        );
+        assert!(
+            leader_client.wait_ready(created.job_id, 0).is_err(),
+            "partitioned leader must fail wait_ready instead of returning found: false"
+        );
+
+        // 2. Shut down the follower's Raft node while its RPC server is still bound:
+        //    every read RPC must return Err(NodeStopped) instead of a fabricated empty reply!
+        cluster.nodes[follower_idx].shutdown();
+        let mut stopped_client =
+            LogClient::connect(cluster.rpc_addrs[follower_idx], Duration::from_secs(2))
+                .expect("connect stopped node rpc");
+        for (op, res) in [
+            (
+                "query_job",
+                stopped_client.query_job(created.job_id).map(|_| ()),
+            ),
+            ("list_jobs", stopped_client.list_jobs().map(|_| ())),
+            (
+                "live_job_roots",
+                stopped_client.live_job_roots().map(|_| ()),
+            ),
+            (
+                "manifest_owned",
+                stopped_client.manifest_owned(42, manifest).map(|_| ()),
+            ),
+            (
+                "poll_pending_creates",
+                stopped_client.poll_pending_creates(0, 0).map(|_| ()),
+            ),
+            (
+                "wait_ready",
+                stopped_client.wait_ready(created.job_id, 0).map(|_| ()),
+            ),
+        ] {
+            let err = res
+                .expect_err(&format!(
+                    "{op} on stopped node must return an error, never a fabricated empty reply"
+                ))
+                .to_string();
+            assert!(
+                err.contains("stopped") || err.contains("not leader"),
+                "{op} on stopped node returned unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn replicated_wait_ready_returns_error_when_leadership_lost() {
+        let cluster = TestCluster::start("wait-ready-loss", Duration::from_millis(300));
+        let leader_idx = cluster.wait_leader(Duration::from_secs(5));
+
+        let mut leader_client =
+            LogClient::connect(cluster.rpc_addrs[leader_idx], Duration::from_secs(2))
+                .expect("connect leader");
+        let created = leader_client
+            .append_create(None, make_create(3), 1_700_000_000_000)
+            .expect("append_create rpc")
+            .expect("append_create committed");
+        drop(leader_client);
+
+        let leader_addr = cluster.rpc_addrs[leader_idx];
+        let job_id = created.job_id;
+        let waiter = thread::spawn(move || {
+            let mut client =
+                LogClient::connect(leader_addr, Duration::from_secs(3)).expect("connect waiter");
+            client.wait_ready(job_id, 5_000)
+        });
+
+        // Give the waiter a moment to enter the WaitReady poll loop, then shut down the leader.
+        thread::sleep(Duration::from_millis(80));
+        cluster.nodes[leader_idx].shutdown();
+
+        let res = waiter.join().expect("waiter thread panicked");
+        assert!(
+            res.is_err(),
+            "wait_ready must return Err when leadership/node is lost while waiting, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn replicated_expected_term_fencing_rejects_stale_writes() {
+        let cluster = TestCluster::start("expected-term", Duration::from_secs(2));
+        let leader_idx = cluster.wait_leader(Duration::from_secs(5));
+
+        let mut leader_client =
+            LogClient::connect(cluster.rpc_addrs[leader_idx], Duration::from_secs(2))
+                .expect("connect leader");
+        let (_, current_term, _) = leader_client.ping().expect("ping leader");
+        let stale_term = LeaderTerm(current_term.0 + 99);
+
+        let create_err = leader_client
+            .append_create(Some(stale_term), make_create(4), 1_700_000_000_000)
+            .expect("append_create rpc")
+            .expect_err("stale leader_term on append_create must be rejected");
+        assert!(
+            create_err.contains("stale leader term"),
+            "unexpected create error: {create_err}"
+        );
+
+        let created = leader_client
+            .append_create(Some(current_term), make_create(4), 1_700_000_000_000)
+            .expect("append_create rpc")
+            .expect("append_create with current term must commit");
+
+        let placement = PlacementRecord::assigned(
+            created.job_id,
+            1,
+            Attempt(1),
+            PlacementEpoch(1),
+            1,
+            1,
+            1_000,
+        );
+        let placement_err = leader_client
+            .append_placement(stale_term, placement)
+            .expect("append_placement rpc")
+            .expect_err("stale leader_term on append_placement must be rejected");
+        assert!(
+            placement_err.contains("stale leader term"),
+            "unexpected placement error: {placement_err}"
+        );
+
+        let exit = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id: created.job_id,
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            exit_code: 0,
+            reason: ExitReason::Exited,
+            exited_at_unix_ms: 1_700_000_001_000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        };
+        let exit_err = leader_client
+            .append_exit(stale_term, exit)
+            .expect("append_exit rpc")
+            .expect_err("stale leader_term on append_exit must be rejected");
+        assert!(
+            exit_err.contains("stale leader term"),
+            "unexpected exit error: {exit_err}"
+        );
     }
 }

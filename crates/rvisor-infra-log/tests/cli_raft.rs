@@ -387,12 +387,53 @@ fn cli_raft_three_process_leader_kill_failover() {
         committed_jobs.push((req, out.job_id));
     }
 
-    // Verify term on leader before kill.
+    // Verify term on leader before kill, and verify that linearizable read RPCs
+    // sent to a follower return NotLeader + leader_rpc rather than stale/empty data.
     let mut leader_client =
         LogClient::connect(rpc_addrs[leader_idx], Duration::from_secs(2)).expect("connect leader");
     let (shard_id, term_before_kill, _) = leader_client.ping().expect("ping leader");
     assert_eq!(shard_id, 2);
     assert!(term_before_kill >= LeaderTerm(1));
+    let expected_hint = format!("leader_rpc={}", rpc_addrs[leader_idx]);
+    let mut follower_client = LogClient::connect(rpc_addrs[follower_idx], Duration::from_secs(2))
+        .expect("connect follower");
+    let assert_not_leader = |op: &str, res: Result<(), rvisor_infra_log::rpc::RpcError>| {
+        let err = res
+            .expect_err(&format!(
+                "{op} on follower must return an error, never a fabricated reply"
+            ))
+            .to_string();
+        assert!(
+            err.contains("not leader"),
+            "{op} on follower must report not leader, got: {err}"
+        );
+        assert!(
+            err.contains(&expected_hint),
+            "{op} on follower must include {expected_hint}, got: {err}"
+        );
+    };
+    assert_not_leader(
+        "query_job",
+        follower_client.query_job(first_out.job_id).map(|_| ()),
+    );
+    assert_not_leader("list_jobs", follower_client.list_jobs().map(|_| ()));
+    assert_not_leader(
+        "live_job_roots",
+        follower_client.live_job_roots().map(|_| ()),
+    );
+    assert_not_leader(
+        "manifest_owned",
+        follower_client.manifest_owned(42, [0x11; 32]).map(|_| ()),
+    );
+    assert_not_leader(
+        "poll_pending_creates",
+        follower_client.poll_pending_creates(0, 50).map(|_| ()),
+    );
+    assert_not_leader(
+        "wait_ready",
+        follower_client.wait_ready(first_out.job_id, 50).map(|_| ()),
+    );
+    drop(follower_client);
     drop(leader_client);
 
     // SIGKILL the current leader process!
@@ -593,8 +634,27 @@ fn cli_raft_three_process_mtls_rotation_and_leader_kill() {
     )
     .expect("build API connector");
 
-    // A same-shard Log peer connector to verify the Raft peer listener's leaf SVID directly
-    // (and prove API SVIDs are rejected on the Raft peer port).
+    // Prove API SVIDs are rejected on the Raft peer port (`LogPeerRole::raft_peers_only()`).
+    match api_connector.connect_with_server_name(raft_addrs[0], DEFAULT_RAFT_TLS_SERVER_NAME) {
+        Err(_) => {}
+        Ok((mut stream, _)) => {
+            let _ = stream
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream
+                .get_ref()
+                .set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.write_all(b"RVCP");
+            let mut reply = [0u8; 4];
+            let res = stream.read_exact(&mut reply);
+            assert!(
+                res.is_err(),
+                "API SVID must be rejected by Raft peer listener, but read succeeded: {reply:?}"
+            );
+        }
+    }
+
+    // A same-shard Log peer connector to verify the Raft peer listener's leaf SVID directly.
     let probe_log_leaf = issue_leaf(&auth, &SvidRole::log(REGION, "shard-5", "probe-0"), now);
     let probe_log_resolver =
         Arc::new(RotatingSvidStore::new(&probe_log_leaf).expect("probe log resolver"));
