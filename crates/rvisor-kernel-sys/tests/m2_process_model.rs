@@ -1335,6 +1335,97 @@ fn fd_owner_peer_exit_closes_displaced_pipe_writer() {
 }
 
 #[test]
+fn exec_drops_the_queued_pipe_right_with_the_cloexec_sockets() {
+    use rvisor_kernel_fs::{OpenFileTarget, VfsSnapshot};
+    use rvisor_kernel_net::abi::{AF_UNIX, MsgFlags, PeerCredentials, SOCK_DGRAM};
+    use rvisor_kernel_net::addr::JobId;
+    use rvisor_kernel_net::sockabi::SOCK_CLOEXEC;
+    use rvisor_kernel_net::vfs_seam::{NetSubsystem, SendMsgControl};
+
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        env.put_file(&init, b"/prog", &proc_model_fixture(arch));
+        let net = NetSubsystem::new_default(JobId::new(1, 1));
+        net.register_with_vfs(&env.vfs);
+        let files = Arc::clone(init.files.as_ref().unwrap());
+        let (r, w) = env.vfs.create_pipe(&env.thread, &files, 0).unwrap();
+        let (tx, _) = net
+            .socketpair(
+                &env.vfs,
+                &env.thread,
+                &files,
+                AF_UNIX as i32,
+                SOCK_DGRAM | SOCK_CLOEXEC,
+                0,
+            )
+            .unwrap();
+        let right = files
+            .list_open_fds()
+            .into_iter()
+            .find(|&(fd, _)| fd == r)
+            .unwrap()
+            .1;
+        assert_eq!(
+            net.sendmsg(
+                &env.vfs,
+                &env.thread,
+                &files,
+                tx,
+                b"x",
+                None,
+                &SendMsgControl {
+                    rights_fds: vec![r as i32],
+                    ..Default::default()
+                },
+                MsgFlags::EMPTY,
+                PeerCredentials::new(1, 0, 0)
+            ),
+            Ok(1)
+        );
+
+        let inflight = |env: &Env| {
+            env.vfs
+                .file_table()
+                .pin_counts(&env.thread.pin(), right)
+                .unwrap()
+                .inflight_count
+        };
+        let pid = ret(env.clone(&mut init, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0));
+        env.exit(env.take_spawned(), TaskExit::Exited(0));
+        assert_eq!(ret(env.sys(&mut init, "wait4", [pid, 0, 0, 0, 0, 0])), pid);
+        assert_eq!(inflight(&env), 1);
+        assert_eq!(
+            env.execveat(&mut init, AT_FDCWD, b"/prog", &[b"/prog"], 0),
+            SyscallOutcome::NoWriteReturn
+        );
+        assert_eq!(net.unix().live_count(), 0);
+        assert_eq!(inflight(&env), 0);
+        let active = env.kernel().task_fd_table(init.owner.handle()).unwrap();
+        let snap = VfsSnapshot::capture(
+            &env.vfs,
+            &env.thread,
+            &[(1, init.fs_ctx.unwrap())],
+            &[(1, &active)],
+        )
+        .unwrap();
+        assert_eq!(
+            snap.fd_tables[0]
+                .entries
+                .iter()
+                .map(|e| e.fd)
+                .collect::<Vec<_>>(),
+            [r, w]
+        );
+        assert!(
+            snap.open_files
+                .iter()
+                .all(|f| matches!(f.target, OpenFileTarget::Pipe { .. }))
+        );
+        env.teardown(init);
+    }
+}
+
+#[test]
 fn fd_owner_reader_across_last_exit_observes_eof() {
     for arch in ARCHES {
         let (mut env, mut init) = Env::new(arch);
