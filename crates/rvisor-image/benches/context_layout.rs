@@ -66,6 +66,7 @@ struct Counts {
     sidecar: u64,
     sidecar_hits: u64,
     sidecar_bytes: u64,
+    sidecar_put_bytes: u64,
     head: u64,
     get: u64,
     range: u64,
@@ -123,6 +124,15 @@ impl BlobStore for Store {
     }
     fn list(&self, _: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
         unreachable!("no store listing in workload")
+    }
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        let len = manifest.encode().len() as u64;
+        self.record(|c| {
+            c.put += 1;
+            c.put_bytes += len;
+            c.sidecar_put_bytes += len;
+        });
+        self.inner.store_leaf_manifest(id, manifest)
     }
 }
 
@@ -460,7 +470,10 @@ fn upload(
         panic!("missing after upload")
     };
     assert_eq!(c.put_bytes, store_put_bytes);
-    assert_eq!(before.put_bytes, sent.store_put_bytes);
+    assert_eq!(
+        before.put_bytes,
+        sent.store_put_bytes + before.sidecar_put_bytes
+    );
     let total = Counts {
         head: before.head + c.head,
         get: before.get + c.get,
