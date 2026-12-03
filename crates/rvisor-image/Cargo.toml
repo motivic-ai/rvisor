@@ -37,3 +37,7 @@ harness = false
 [[bench]]
 name = "context_layout"
 harness = false
+
+[[bench]]
+name = "ingest_memory"
+harness = false
