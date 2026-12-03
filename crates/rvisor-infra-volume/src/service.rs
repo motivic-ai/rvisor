@@ -24,11 +24,11 @@ use crate::proto::{
     InodeAttr, InodeId, LeaseEpoch, LeaseMode, LockKind, LockResult, MAX_GC_ROOTS_PAGE, ROOT_INODE,
     RecallNotice, RecallReason, SessionId, SnapshotId, VolumeConfig, VolumeGcRoots, VolumeId,
     VolumeRequest, VolumeRequestEnvelope, VolumeResponse, decode_extent, decode_extent_backing,
-    decode_extent_delta, decode_held_lease, decode_inode_attr, decode_recall_notice,
-    decode_request, decode_response, decode_volume_config, encode_extent, encode_extent_backing,
-    encode_extent_delta, encode_held_lease, encode_inode_attr, encode_recall_notice,
-    encode_request, encode_response, encode_volume_config, validate_extent_wire_limits,
-    validate_response_wire_limits, validate_wire_len, validate_wire_str,
+    decode_extent_delta, decode_held_lease, decode_inode_attr, decode_request, decode_response,
+    decode_volume_config, encode_extent, encode_extent_backing, encode_extent_delta,
+    encode_held_lease, encode_inode_attr, encode_request, encode_response, encode_volume_config,
+    validate_extent_wire_limits, validate_response_wire_limits, validate_wire_len,
+    validate_wire_str,
 };
 use crate::tree::{CowVolumeTree, TreeInode, VolumeTreeSnapshot, shard_for_inode};
 
@@ -437,7 +437,6 @@ struct ServiceState {
     fenced_sessions: BTreeSet<SessionId>,
     pauses: BTreeMap<JobId, PauseState>,
     leader_grace_until_ms: u64,
-    recall_queues: BTreeMap<(VolumeId, JobId), Vec<RecallNotice>>,
     /// Recall-only min-heap keyed by conservative lower-bound deadline (`deadline_ms <= effective_deadline`).
     /// Keeps `tick_timeouts_locked()` O(1) on the uncontended RPC hot path (empty heap) and O(k log R)
     /// when `k` recalls expire, without touching non-recalled leases.
@@ -563,14 +562,42 @@ impl ServiceState {
             .max(MIN_RECALL_HEAP_COMPACT_THRESHOLD);
     }
 
-    fn push_recall(&mut self, volume_id: VolumeId, target_job: JobId, notice: RecallNotice) {
-        let queue = self
-            .recall_queues
-            .entry((volume_id, target_job))
-            .or_default();
-        if !queue.contains(&notice) {
-            queue.push(notice);
+    /// Collect a deterministic [`RecallNotice`] for every currently held file lease and directory
+    /// lease of `(volume_id, job_id)` that has a pending recall.
+    ///
+    /// Because this is a pure read of active lease state rather than a destructive pop, repeated
+    /// `PollRecalls` calls return the same notices until each lease is released, downgraded, or
+    /// revoked.
+    fn pending_recalls(&self, volume_id: VolumeId, job_id: JobId) -> Vec<RecallNotice> {
+        let Some(vol) = self.volumes.get(&volume_id) else {
+            return Vec::new();
+        };
+        let mut notices = Vec::new();
+        for (&inode, holders) in &vol.file_leases {
+            if let Some(lease) = holders.get(&job_id)
+                && let Some(recall) = &lease.recall
+            {
+                notices.push(RecallNotice::FileRecall {
+                    volume_id,
+                    inode,
+                    epoch: lease.epoch,
+                    reason: recall.reason,
+                });
+            }
         }
+        for (&dir_inode, dl) in &vol.dir_leases {
+            if dl.job_id == job_id
+                && let Some(recall) = &dl.recall
+            {
+                notices.push(RecallNotice::DirRecall {
+                    volume_id,
+                    dir_inode,
+                    epoch: dl.epoch,
+                    reason: recall.reason,
+                });
+            }
+        }
+        notices
     }
 
     fn resolve_session(&self, session_id: SessionId) -> Result<(VolumeId, JobId), VolumeError> {
@@ -2075,15 +2102,12 @@ impl VolumeService {
         }
     }
 
-    /// Drain pending [`RecallNotice`] events queued for `(volume_id, job_id)` from local in-memory
-    /// state (no Raft read fencing; use [`Self::execute`] with [`VolumeRequest::PollRecalls`] for
-    /// linearizable replicated reads).
+    /// Return pending [`RecallNotice`] events for every lease of `(volume_id, job_id)` with a
+    /// pending recall from local in-memory state (idempotent; no Raft read fencing; use
+    /// [`Self::execute`] with [`VolumeRequest::PollRecalls`] for linearizable replicated reads).
     pub fn poll_recalls(&self, volume_id: VolumeId, job_id: JobId) -> Vec<RecallNotice> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .recall_queues
-            .remove(&(volume_id, job_id))
-            .unwrap_or_default()
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_recalls(volume_id, job_id)
     }
 
     /// Return the current committed root [`BlobId`] for retained snapshot `snapshot_id` from local
@@ -2334,10 +2358,7 @@ impl VolumeService {
                         )));
                     }
                 }
-                let notices = guard
-                    .recall_queues
-                    .remove(&(volume_id, job_id))
-                    .unwrap_or_default();
+                let notices = guard.pending_recalls(volume_id, job_id);
                 Ok(VolumeResponse::Recalls { notices })
             }
             VolumeRequest::ImportBucketPrefix {
@@ -4039,7 +4060,6 @@ fn apply_log_command(
             issued_at_ms,
             silence_deadline_ms,
         } => {
-            let mut notices = Vec::new();
             let mut scheduled = Vec::new();
             if let Some(vol) = state.volumes.get_mut(&volume_id)
                 && let Some(leases) = vol.file_leases.get_mut(&inode)
@@ -4069,23 +4089,11 @@ fn apply_log_command(
                                 epoch: lease.epoch,
                             },
                         ));
-                        notices.push((
-                            target_job,
-                            RecallNotice::FileRecall {
-                                volume_id,
-                                inode,
-                                epoch: lease.epoch,
-                                reason,
-                            },
-                        ));
                     }
                 }
             }
             for (deadline_ms, target) in scheduled {
                 state.schedule_recall_expiry(deadline_ms, volume_id, target);
-            }
-            for (target_job, notice) in notices {
-                state.push_recall(volume_id, target_job, notice);
             }
             Ok(VolumeResponse::Unit)
         }
@@ -4113,27 +4121,16 @@ fn apply_log_command(
                     state.leader_grace_until_ms,
                 );
                 dl.recall = Some(recall);
-                Some((
-                    dl.job_id,
-                    eff_deadline,
-                    dl.epoch,
-                    RecallNotice::DirRecall {
-                        volume_id,
-                        dir_inode,
-                        epoch: dl.epoch,
-                        reason,
-                    },
-                ))
+                Some((eff_deadline, dl.epoch))
             } else {
                 None
             };
-            if let Some((target_job, eff_deadline, epoch, n)) = issued {
+            if let Some((eff_deadline, epoch)) = issued {
                 state.schedule_recall_expiry(
                     eff_deadline,
                     volume_id,
                     RecallExpiryTarget::Dir { dir_inode, epoch },
                 );
-                state.push_recall(volume_id, target_job, n);
             }
             Ok(VolumeResponse::Unit)
         }
@@ -4142,7 +4139,6 @@ fn apply_log_command(
             issued_at_ms,
             silence_deadline_ms,
         } => {
-            let mut notices = Vec::new();
             let mut scheduled = Vec::new();
             if let Some(vol) = state.volumes.get_mut(&volume_id) {
                 vol.quiescing = true;
@@ -4170,15 +4166,6 @@ fn apply_log_command(
                                     epoch: lease.epoch,
                                 },
                             ));
-                            notices.push((
-                                job_id,
-                                RecallNotice::FileRecall {
-                                    volume_id,
-                                    inode,
-                                    epoch: lease.epoch,
-                                    reason: RecallReason::SnapshotQuiesce,
-                                },
-                            ));
                         }
                     }
                 }
@@ -4204,23 +4191,11 @@ fn apply_log_command(
                                 epoch: dl.epoch,
                             },
                         ));
-                        notices.push((
-                            dl.job_id,
-                            RecallNotice::DirRecall {
-                                volume_id,
-                                dir_inode,
-                                epoch: dl.epoch,
-                                reason: RecallReason::SnapshotQuiesce,
-                            },
-                        ));
                     }
                 }
             }
             for (deadline_ms, target) in scheduled {
                 state.schedule_recall_expiry(deadline_ms, volume_id, target);
-            }
-            for (target_job, notice) in notices {
-                state.push_recall(volume_id, target_job, notice);
             }
             Ok(VolumeResponse::Unit)
         }
@@ -4626,7 +4601,9 @@ fn apply_volume_mutation(
 
             if let Some(op) = vol.inodes.get_mut(old_parent) {
                 op.entries.remove(old_name);
-                if src_kind == FileKind::Directory && old_parent != new_parent {
+                if src_kind == FileKind::Directory
+                    && (old_parent != new_parent || dst_existing.is_some())
+                {
                     op.attr.nlink = op.attr.nlink.saturating_sub(1);
                 }
                 op.attr.mtime_unix_ms = now_ms;
@@ -5550,7 +5527,7 @@ fn apply_volume_mutation(
 pub const VOLUME_RAFT_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVR";
 
 /// Current wire version for [`VOLUME_RAFT_SNAPSHOT_MAGIC`] state-machine snapshots.
-pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 4;
+pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 5;
 
 const SNAPSHOT_MIN_BYTES: usize = 4 + 2 + 8 + 8 + 4;
 const MAX_SNAPSHOT_SYNC_RETRIES: usize = 8;
@@ -5823,16 +5800,6 @@ fn encode_service_snapshot(
         w.put_job_id(job_id);
         w.put_u64(pause.until_unix_ms);
         w.put_u64(pause.announced_epoch.0);
-    }
-
-    w.put_len(state.recall_queues.len())?;
-    for (&(vol_id, job_id), notices) in &state.recall_queues {
-        w.put_u64(vol_id);
-        w.put_job_id(job_id);
-        w.put_len(notices.len())?;
-        for notice in notices {
-            encode_recall_notice(&mut w, notice);
-        }
     }
 
     let mut bytes = w.into_vec();
@@ -6199,26 +6166,6 @@ fn decode_service_snapshot(bytes: &[u8]) -> Result<(u64, LeaderTerm, ServiceStat
         );
     }
 
-    let recall_q_count = r.get_len(JobId::WIRE_LEN + 12)?;
-    for _ in 0..recall_q_count {
-        let vol_id = r.get_u64()?;
-        let job_id = r.get_job_id()?;
-        let n = r.get_len(1)?;
-        let mut notices = Vec::with_capacity(n);
-        for _ in 0..n {
-            notices.push(decode_recall_notice(&mut r)?);
-        }
-        if state
-            .recall_queues
-            .insert((vol_id, job_id), notices)
-            .is_some()
-        {
-            return Err(VolumeError::CorruptLog(format!(
-                "volume snapshot has duplicate recall queue for volume {vol_id} job {job_id:?}"
-            )));
-        }
-    }
-
     r.finish()?;
     state.recall_heap_compact_at =
         MIN_RECALL_HEAP_COMPACT_THRESHOLD.max(state.recall_heap.len().saturating_mul(2));
@@ -6300,10 +6247,6 @@ impl FrozenVolumeSnapshot {
         }
         validate_wire_len(s.fenced_sessions.len())?;
         validate_wire_len(s.pauses.len())?;
-        validate_wire_len(s.recall_queues.len())?;
-        for notices in s.recall_queues.values() {
-            validate_wire_len(notices.len())?;
-        }
         Ok(())
     }
 
