@@ -1222,6 +1222,68 @@ fn tcp_udp_ioctl_fcntl_and_proc_net_on_both_arm64_and_x86_64() {
 // ============================================================================
 
 #[test]
+fn snapshot_refuses_queued_pipe_until_last_close_collects_socket_cycle() {
+    use rvisor_kernel_fs::{FileKind, VfsSnapshot, VfsSnapshotError};
+    use rvisor_kernel_net::vfs_seam::SendMsgControl;
+
+    let env = SocketTestEnv::new(ArchKind::X86_64, 1);
+    let (r, _) = env.vfs.create_pipe(&env.thread, &env.fds, 0).unwrap();
+    let (fd, pipe) = env.fds.list_open_fds()[0];
+    assert_eq!(fd, r);
+    let (tx, rx) = env
+        .net
+        .socketpair(
+            &env.vfs,
+            &env.thread,
+            &env.fds,
+            AF_UNIX as i32,
+            SOCK_DGRAM,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        env.net.sendmsg(
+            &env.vfs,
+            &env.thread,
+            &env.fds,
+            tx,
+            b"x",
+            None,
+            &SendMsgControl {
+                rights_fds: vec![rx as i32, r as i32],
+                ..Default::default()
+            },
+            MsgFlags::EMPTY,
+            PeerCredentials::new(1, 0, 0),
+        ),
+        Ok(1)
+    );
+    env.vfs.close(&env.thread, &env.fds, tx).unwrap();
+    let inflight = || {
+        env.vfs
+            .file_table()
+            .pin_counts(&env.thread.pin(), pipe)
+            .unwrap()
+            .inflight_count
+    };
+    let capture =
+        || VfsSnapshot::capture(&env.vfs, &env.thread, &[(1, env.fs_ctx)], &[(1, &env.fds)]);
+    assert_eq!(inflight(), 1);
+    assert_eq!(
+        capture().unwrap_err(),
+        VfsSnapshotError::UnsupportedFileKind {
+            kind: FileKind::PIPE,
+            fd: Some(r),
+            detail: "open file description is in flight via SCM_RIGHTS".into(),
+        }
+    );
+    env.vfs.close(&env.thread, &env.fds, rx).unwrap();
+    assert_eq!(inflight(), 0);
+    assert_eq!(capture().unwrap().pipes.len(), 1);
+    env.teardown();
+}
+
+#[test]
 fn unix_socketpair_sendmsg_recvmsg_scm_rights_and_credentials() {
     let mut env = SocketTestEnv::new(ArchKind::X86_64, 210);
 

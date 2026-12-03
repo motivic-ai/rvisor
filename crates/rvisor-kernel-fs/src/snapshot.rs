@@ -574,6 +574,13 @@ impl VfsSnapshot {
                     };
 
                     let kind = FileKind::from_raw(meta.kind);
+                    if inflight_count != 0 {
+                        return Err(VfsSnapshotError::UnsupportedFileKind {
+                            kind,
+                            fd: Some(fd),
+                            detail: "open file description is in flight via SCM_RIGHTS".to_owned(),
+                        });
+                    }
                     let target = match kind {
                         FileKind::EXTENT_FILE | FileKind::DIRECTORY | FileKind::SYMLINK
                             if image_root && meta.mount == vfs.mounts().root_mount() =>
@@ -835,14 +842,6 @@ impl VfsSnapshot {
                             OpenFileTarget::PtySlave { pty_idx, origin }
                         }
                         other => {
-                            if inflight_count != 0 {
-                                return Err(VfsSnapshotError::UnsupportedFileKind {
-                                    kind: other,
-                                    fd: Some(fd),
-                                    detail: "open file description is in flight via SCM_RIGHTS"
-                                        .to_owned(),
-                                });
-                            }
                             if status_flags.contains(OpenFlags::PATH) {
                                 return Err(VfsSnapshotError::UnsupportedFileKind {
                                     kind: other,

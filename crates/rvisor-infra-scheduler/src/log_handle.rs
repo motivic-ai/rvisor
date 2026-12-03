@@ -8,7 +8,7 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::diagnostics::Diagnostics;
 use rvisor_infra_log::rpc::{RpcError, WorkerSummary};
@@ -183,6 +183,54 @@ pub struct PlacedJobSnapshot {
 pub struct LogHandle {
     inner: LogHandleInner,
     slow: SlowWriteTimer,
+}
+
+pub enum ExitWrite<'a> {
+    Embedded {
+        pending: rvisor_infra_log::server::PendingExit<'a>,
+        timer: &'a SlowWriteTimer,
+        submit_time: Duration,
+    },
+    Answer(ExitAppendResult),
+}
+
+impl ExitWrite<'_> {
+    pub fn wait(self) -> ExitAppendResult {
+        match self {
+            Self::Embedded {
+                pending,
+                timer,
+                submit_time,
+            } => {
+                let start = Instant::now();
+                let answer = LogHandle::map_embedded_exit_result(pending.wait());
+                let now = Instant::now();
+                timer.record("append_exit", submit_time + (now - start), now);
+                answer
+            }
+            Self::Answer(answer) => answer,
+        }
+    }
+
+    /// Each take times its embedded waits together, excluding scheduler work between them.
+    pub fn waiter(count: usize) -> impl FnMut(Self) -> ExitAppendResult {
+        let mut remaining = count;
+        let mut elapsed = Duration::ZERO;
+        move |write| match write {
+            Self::Embedded { pending, timer, .. } if count > 1 => {
+                let start = Instant::now();
+                let answer = LogHandle::map_embedded_exit_result(pending.wait());
+                let now = Instant::now();
+                elapsed += now - start;
+                remaining -= 1;
+                if remaining == 0 {
+                    timer.record("append_exits", elapsed, now);
+                }
+                answer
+            }
+            write => write.wait(),
+        }
+    }
 }
 
 enum LogHandleInner {
@@ -364,51 +412,44 @@ impl LogHandle {
         }
     }
 
-    /// Commit an [`ExitRecord`] under strict `leader_term` fencing.
-    pub fn append_exit(&self, leader_term: LeaderTerm, record: ExitRecord) -> ExitAppendResult {
-        self.append_exit_with_result(leader_term, record, None)
-    }
-
-    /// Commit an [`ExitRecord`] together with an optional result blob under strict `leader_term`
-    /// fencing.
-    pub fn append_exit_with_result(
+    pub fn submit_exit(
         &self,
         leader_term: LeaderTerm,
         record: ExitRecord,
         result: Option<BlobId>,
-    ) -> ExitAppendResult {
-        self.slow.time("append_exit", || match &self.inner {
-            LogHandleInner::Embedded(log) => Self::map_embedded_exit_result(
-                log.append_exit_with_result(leader_term, record, result),
-            ),
-            #[cfg(test)]
-            LogHandleInner::ShortPlacementBatch { inner, .. } => Self::map_embedded_exit_result(
-                inner.append_exit_with_result(leader_term, record, result),
-            ),
-            LogHandleInner::Remote(remote) => {
-                match remote.with_client(&remote.ops_client, |c| {
-                    c.append_exit_with_result(leader_term, record, result)
-                }) {
-                    Ok(Ok(ExitOutcome::Recorded {
-                        record,
-                        exit_count,
-                        log_index,
-                    })) => ExitAppendResult::Recorded {
-                        record,
-                        exit_count,
-                        log_index,
-                    },
-                    Ok(Ok(ExitOutcome::Deduplicated { record, exit_count })) => {
-                        ExitAppendResult::Deduplicated { record, exit_count }
-                    }
-                    Ok(Ok(ExitOutcome::NonTerminalMoved { record })) => {
-                        ExitAppendResult::NonTerminalMoved { record }
-                    }
-                    Ok(Err(msg)) => classify_remote_exit_error(msg),
-                    Err(err) => ExitAppendResult::Error(err.to_string()),
+    ) -> ExitWrite<'_> {
+        match &self.inner {
+            LogHandleInner::Embedded(log) => {
+                let start = Instant::now();
+                let pending = log.submit_exit(leader_term, record, result);
+                ExitWrite::Embedded {
+                    pending,
+                    timer: &self.slow,
+                    submit_time: start.elapsed(),
                 }
             }
-        })
+            #[cfg(test)]
+            LogHandleInner::ShortPlacementBatch { inner, .. } => {
+                ExitWrite::Answer(self.slow.time("append_exit", || {
+                    Self::map_embedded_exit_result(inner.append_exit_with_result(
+                        leader_term,
+                        record,
+                        result,
+                    ))
+                }))
+            }
+            LogHandleInner::Remote(remote) => {
+                ExitWrite::Answer(self.slow.time("append_exit", || {
+                    match remote.with_client(&remote.ops_client, |c| {
+                        c.append_exit_with_result(leader_term, record, result)
+                    }) {
+                        Ok(Ok(outcome)) => Self::map_embedded_exit_result(Ok(outcome)),
+                        Ok(Err(msg)) => classify_remote_exit_error(msg),
+                        Err(err) => ExitAppendResult::Error(err.to_string()),
+                    }
+                }))
+            }
+        }
     }
 
     fn map_embedded_exit_result(res: Result<ExitOutcome, LogError>) -> ExitAppendResult {
@@ -639,26 +680,30 @@ mod tests {
                     sink_lines.lock().unwrap().push(line.to_owned())
                 }));
         let job_id = JobId::new(0, 1);
-        let calls: [(&str, &dyn Fn()); 5] = [
+        let exit = |job_id| ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Exited,
+            worker_id: 7,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 1,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        };
+        let calls: [(&str, &dyn Fn()); 6] = [
             ("append_placements", &|| {
                 let record =
                     PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 0, 0, 1);
                 let _ = handle.append_placements(vec![(LeaderTerm(1), record)]);
             }),
             ("append_exit", &|| {
-                let record = ExitRecord {
-                    record_version: RECORD_VERSION,
-                    job_id,
-                    reason: ExitReason::Exited,
-                    worker_id: 7,
-                    epoch: PlacementEpoch(1),
-                    attempt: Attempt(1),
-                    exit_code: 0,
-                    exited_at_unix_ms: 1,
-                    cpu_usec_total: 0,
-                    mem_byte_ms_total: 0,
-                };
-                let _ = handle.append_exit(LeaderTerm(1), record);
+                let _ = handle.submit_exit(LeaderTerm(1), exit(job_id), None).wait();
+            }),
+            ("append_exits", &|| {
+                let exits = [(); 2].map(|()| handle.submit_exit(LeaderTerm(1), exit(job_id), None));
+                let _ = exits.map(ExitWrite::waiter(2));
             }),
             ("report_ready", &|| {
                 let report = ReadyReport {

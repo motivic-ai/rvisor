@@ -229,16 +229,14 @@ pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
     runtime.as_str()
 }
 
-/// Parse [`JobRuntime`] from its wire string.
+/// Parse [`JobRuntime`] from its wire string (`"rvisor"`, `"bare"`, or `"vivid"`).
 pub fn parse_job_runtime(s: &str) -> Result<JobRuntime> {
     match s.trim().to_ascii_lowercase().as_str() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
-        "vivid" => Err(Error::InvalidInput(
-            "runtime `vivid` is reserved and not yet implemented".to_owned(),
-        )),
+        "vivid" => Ok(JobRuntime::Vivid),
         other => Err(Error::InvalidInput(format!(
-            "invalid runtime `{other}`: expected `rvisor` or `bare`"
+            "invalid runtime `{other}`: expected `rvisor`, `bare`, or `vivid`"
         ))),
     }
 }
@@ -487,6 +485,8 @@ pub fn attach_ticket_response_from_json(val: &JsonValue) -> Result<AttachTicketR
 pub struct CreateSandboxRequest {
     pub request_id: Option<RequestId>,
     pub mode: CreateMode,
+    /// Isolation runtime (`rvisor`, `bare`, or `vivid`). `vivid` runs a VM with no network in this
+    /// slice and is refused by APIs that do not enable Vivid yet.
     pub runtime: Option<JobRuntime>,
     pub job_id: Option<JobId>,
     pub manifest_digest: Option<Digest>,
@@ -552,6 +552,10 @@ impl CreateSandboxRequest {
         self
     }
 
+    /// Set the isolation runtime (`rvisor`, `bare`, or `vivid`).
+    ///
+    /// `JobRuntime::Vivid` runs a VM with no network in this slice and is refused by APIs that do
+    /// not enable Vivid yet.
     pub fn with_runtime(mut self, runtime: JobRuntime) -> Self {
         self.runtime = Some(runtime);
         self
@@ -1027,6 +1031,7 @@ impl SandboxExit {
 pub struct SandboxInfo {
     pub job_id: JobId,
     pub state: String,
+    /// Isolation runtime (`rvisor`, `bare`, or `vivid`), if reported by the server.
     pub runtime: Option<JobRuntime>,
     pub worker_id: Option<WorkerId>,
     pub attempt: Option<Attempt>,
