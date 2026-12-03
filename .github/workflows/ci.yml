@@ -478,14 +478,14 @@ jobs:
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false')
         run: |
           set -euo pipefail
-          bins=(rvisor rvisor-infra-scheduler rvisor-infra-api rvisor-bench rvisor-infra-data rvisor-worker rvisor-warden rvisor-warden-gpuio)
+          bins=(rvisor rvisor-infra-scheduler rvisor-infra-api rvisor-bench rvisor-infra-data rvisor-infra-edge rvisor-worker rvisor-warden rvisor-warden-gpuio)
           missing=()
           for b in "${bins[@]}"; do
             if [ ! -x "target/debug/$b" ]; then
               missing+=("$b")
             fi
           done
-          # When Step 15 compiled --workspace tests, Cargo already built all 8 stack
+          # When Step 15 compiled --workspace tests, Cargo already built all 9 stack
           # binaries (every crate has integration tests). Running a non-workspace
           # `cargo build --bin ...` here rebuilds `ring` + 27 crates (28-43s) and
           # invalidates Step 15's workspace test artifacts, forcing Step 20 to
@@ -493,8 +493,15 @@ jobs:
           if [ "${{ steps.plan.outputs.tests }}" = "--workspace" ] && [ "${#missing[@]}" -eq 0 ]; then
             echo "Reusing all ${#bins[@]} local stack binaries built during --workspace test compilation"
           else
-            cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench --bin rvisor-infra-data --bin rvisor-worker --bin rvisor-warden --bin rvisor-warden-gpuio
+            cargo build --bin rvisor --bin rvisor-infra-scheduler --bin rvisor-infra-api --bin rvisor-bench --bin rvisor-infra-data --bin rvisor-infra-edge --bin rvisor-worker --bin rvisor-warden --bin rvisor-warden-gpuio
           fi
+
+      - name: Require the local stack's edge test to run
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false')
+        timeout-minutes: 10
+        env:
+          RVISOR_REQUIRE_LOCAL_EDGE: "1"
+        run: cargo nextest run -p rvisor --test local_edge --no-capture --no-tests=fail
 
       - name: Run GPU E2E (scripted driver & broker)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.gpu != 'false')

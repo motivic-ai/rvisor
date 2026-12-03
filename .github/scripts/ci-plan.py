@@ -51,7 +51,7 @@ EVERYTHING = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", ".gi
 GPU_E2E = ("e2e/run_gpu_e2e.py", "e2e/test_gpu_e2e.py")
 PYTHON = ("python/", "e2e/")
 RUNS = {
-    "rvisor": {"rvisor-bench", "rvisor-infra-api", "rvisor-infra-data", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
+    "rvisor": {"rvisor-bench", "rvisor-infra-api", "rvisor-infra-data", "rvisor-infra-edge", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
     "rvisor-bench": {"rvisor-infra-scheduler", "rvisor-warden-gpuio"},
     "rvisor-conformance": {"rvisor-infra-api", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
     "rvisor-infra-api": {"rvisor-infra-data", "rvisor-infra-scheduler", "rvisor-warden", "rvisor-worker"},
