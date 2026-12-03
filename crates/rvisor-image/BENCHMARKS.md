@@ -14397,7 +14397,7 @@ cargo bench -p rvisor-image --bench context_layout -- --scale 0.002 --full-zero
 - **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
 - **Machine:** `x86_64`, AMD Ryzen 9 9950X3D (32 logical CPUs), 78 GiB RAM
 - **OS / Kernel:** Ubuntu 24.04 on WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`)
-- **Storage (#2097):** generated trees and `LocalDirStore` under `/tmp` on the host filesystem. Host page residency was not sampled.
+- **Storage (#2097):** generated trees, `LocalDirStore`, and pager caches under `/dev/shm` (`tmpfs`, selected by `benches/context_layout.rs` whenever `/dev/shm` is a directory). Host page residency was not sampled.
 - **Load & runtime:** full run completed in `1,375.467 s` (`22m 55s`), exit `0`; 1-minute load average `43.51` at start and `8.08` at end (shared build host with concurrent compilation). **No wall or CPU time is taken from this run.** The raw rows carry those columns and they are excluded from the comparison; what follows is deterministic request and byte counters only (all 3 repetitions agreed in every counter column across all `512` upload/reader cells and all `1,152` pager cells, `0` disagreements).
 
 ### Group Distribution (`--groups`, full trees)
