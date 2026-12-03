@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use rvisor_protocol::{ShapeClassId, WorkerId};
+use rvisor_protocol::{ShapeClassId, WorkerId, format_worker_id};
 
 use crate::cloud::{CloudDriver, CloudEvent, CloudInstance, CloudInstanceId};
 use crate::drain::{
@@ -286,7 +286,8 @@ impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
                     let Some(source) = sources.get(&worker_id) else {
                         outcomes.push(CloudEventOutcome::Ignored {
                             description: format!(
-                                "rebalance for worker {worker_id} ({}) absent from sources",
+                                "rebalance for worker {} ({}) absent from sources",
+                                format_worker_id(worker_id),
                                 rec.instance_id.as_str()
                             ),
                         });
@@ -316,7 +317,8 @@ impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
                     let Some(source) = sources.get(&worker_id) else {
                         outcomes.push(CloudEventOutcome::Ignored {
                             description: format!(
-                                "reclaim notice for worker {worker_id} ({}) absent from sources",
+                                "reclaim notice for worker {} ({}) absent from sources",
+                                format_worker_id(worker_id),
                                 notice.instance_id.as_str()
                             ),
                         });
@@ -358,7 +360,8 @@ impl<P: ScalePolicy, D: CloudDriver> AutoscalerHost<P, D> {
                     let Some(source) = sources.get(&wid) else {
                         outcomes.push(CloudEventOutcome::Ignored {
                             description: format!(
-                                "termination for worker {wid} ({}) absent from sources",
+                                "termination for worker {} ({}) absent from sources",
+                                format_worker_id(wid),
                                 instance_id.as_str()
                             ),
                         });
