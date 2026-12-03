@@ -262,6 +262,7 @@ impl Server {
             ),
             Proto::Rvrp | Proto::RvrpWorker | Proto::RvrpWorkerFetch | Proto::RvrpInlineFetch => {
                 let handler = DataRpcHandler::new(svc)
+                    .expect("start serving for rvrp")
                     .durable_on_worker(proto == Proto::RvrpWorker)
                     .worker_ring_fetch(proto == Proto::RvrpWorkerFetch)
                     .inline_ring_fetch(proto == Proto::RvrpInlineFetch);

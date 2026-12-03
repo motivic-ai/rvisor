@@ -1741,6 +1741,8 @@ pub struct DataService {
     inflight_streams: Mutex<HashMap<(u64, u64), Arc<AtomicBool>, FastBuildHasher>>,
     /// Fast-path hint indicating whether any object with `durable_default == true` exists.
     any_durable_default: AtomicBool,
+    /// Set once `start_serving` finishes local recovery (always `true` on replicated logs).
+    serving_ready: AtomicBool,
     shutdown: AtomicBool,
 }
 
@@ -1769,6 +1771,7 @@ impl DataService {
             cfg.peer_tls_server_name.clone(),
         );
         let initial_snap_index = log.compaction_status().map_or(0, |(_, snap, _)| snap);
+        let is_replicated = log.is_replicated();
 
         let svc = Self {
             cfg,
@@ -1779,7 +1782,7 @@ impl DataService {
             before_blocking_burst_gate: OnceLock::new(),
             #[cfg(test)]
             dispatched_add_streams: OnceLock::new(),
-            local_recovery: Mutex::new((!log.is_replicated()).then(LocalRecovery::default)),
+            local_recovery: Mutex::new((!is_replicated).then(LocalRecovery::default)),
             log,
             actor_stop: None,
             spiller,
@@ -1811,6 +1814,7 @@ impl DataService {
             }),
             inflight_streams: Mutex::new(HashMap::with_hasher(FastBuildHasher::new())),
             any_durable_default: AtomicBool::new(false),
+            serving_ready: AtomicBool::new(is_replicated),
             shutdown: AtomicBool::new(false),
         };
 
@@ -1844,15 +1848,25 @@ impl DataService {
             .local_recovery
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(base) = recovery.as_ref() {
-            for &id in &base.unattached {
+        if let Some(base) = recovery.as_mut() {
+            while let Some(&id) = base.unattached.iter().next() {
                 if let Ok(entry) = self.lookup_object_unchecked(id) {
                     self.delete_local_session_object(&entry)?;
                 }
+                base.unattached.remove(&id);
             }
             *recovery = None;
         }
+        self.serving_ready.store(true, Ordering::Release);
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn not_serving_error(&self) -> DataError {
+        DataError::InternalError(
+            "service is not serving; call DataService::start_serving first".into(),
+        )
     }
 
     /// Construct a [`DataService`] bound directly onto a [`RaftDataLog`].
@@ -2130,13 +2144,16 @@ impl DataService {
 
     /// Construct an in-memory single-node [`DataService`] (convenient for unit tests).
     pub fn in_memory() -> Self {
-        Self::open(
+        let svc = Self::open(
             DataServiceConfig::default(),
             Arc::new(LocalWalDataLog::in_memory()),
             Arc::new(MemoryStore::new()),
             Arc::new(SystemClock::new()),
         )
-        .expect("in-memory DataService init cannot fail")
+        .expect("in-memory DataService init cannot fail");
+        svc.start_serving()
+            .expect("in-memory DataService start_serving cannot fail");
+        svc
     }
 
     pub fn config(&self) -> &DataServiceConfig {
@@ -3779,6 +3796,9 @@ impl DataService {
             BlobSpiller,
         ) -> Result<AsyncRingWaiter, E>,
     {
+        if !self.serving_ready.load(Ordering::Acquire) {
+            return Ok(Err(self.not_serving_error()));
+        }
         // Opening the serving service has already initialized the node's shared stop handle.
         // A stopped fetch goes through dispatch so a handoff can run on the connection worker.
         if self.log.is_replicated()
@@ -3891,7 +3911,7 @@ impl DataService {
     }
 
     /// Primary wire request dispatcher (default `conn_id = 0` for direct in-process callers).
-    /// When serving without `DataServer` or `DataRpcServer`, call [`DataService::start_serving`] first.
+    /// Refuses requests on a local log until [`DataService::start_serving`] succeeds.
     pub fn dispatch_frame(
         &self,
         opcode: Opcode,
@@ -3904,7 +3924,7 @@ impl DataService {
     }
 
     /// Connection-scoped wire request dispatcher isolating `inflight_streams` by `(conn_id, stream_id)`.
-    /// When serving without `DataServer` or `DataRpcServer`, call [`DataService::start_serving`] first.
+    /// Refuses requests on a local log until [`DataService::start_serving`] succeeds.
     pub fn dispatch_frame_for_conn(
         &self,
         conn_id: u64,
@@ -3926,7 +3946,7 @@ impl DataService {
     }
 
     /// Connection-scoped wire request dispatcher carrying the connection's verified [`Caller`].
-    /// When serving without `DataServer` or `DataRpcServer`, call [`DataService::start_serving`] first.
+    /// Refuses requests on a local log until [`DataService::start_serving`] succeeds.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_frame_for_caller(
         &self,
@@ -3938,6 +3958,10 @@ impl DataService {
         req_payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
+        if !self.serving_ready.load(Ordering::Acquire) {
+            out.clear();
+            return (Err(self.not_serving_error()), req_payload);
+        }
         let _caller = JobCallerGuard::enter(caller);
         #[cfg(test)]
         if opcode == Opcode::CounterAdd
@@ -4322,6 +4346,12 @@ impl DataService {
         out_results.clear();
         let n = frames.len();
         if n == 0 {
+            return;
+        }
+        if !self.serving_ready.load(Ordering::Acquire) {
+            for frame in frames.drain(..) {
+                out_results.push((frame.hdr, Err(self.not_serving_error())));
+            }
             return;
         }
         if self.shutdown.load(Ordering::Relaxed) {
@@ -11656,6 +11686,7 @@ mod tests {
             Arc::new(PausingClock(pause, Mutex::new(go))),
         )
         .unwrap();
+        svc.start_serving().unwrap();
         let oid = svc
             .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
             .unwrap()
@@ -11798,6 +11829,31 @@ mod tests {
         snap[end..].copy_from_slice(&crc.to_le_bytes());
         assert!(
             matches!(svc.restore_snapshot(&snap), Err(DataError::InvalidFrame(s)) if s.contains("unsupported data snapshot version"))
+        );
+    }
+
+    #[test]
+    fn dispatch_durable_burst_refused_before_start_serving() {
+        let svc = DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap();
+        let mut add = BinWriter::with_capacity(16);
+        add.write_u64(1);
+        add.write_i64(1);
+        let payload = add.into_vec();
+        let hdr = FrameHeader::request(Opcode::CounterAdd, FLAG_DURABLE, 1, payload.len() as u32);
+        let mut frames = vec![BufferedBurstFrame { hdr, payload }];
+        let mut results = Vec::new();
+        svc.dispatch_durable_burst(0, Caller::None, &mut frames, &mut results);
+        assert_eq!(results.len(), 1);
+        assert!(
+            matches!(results[0].1, Err(DataError::InternalError(_))),
+            "dispatch_durable_burst before start_serving must be refused, got: {:?}",
+            results[0].1
         );
     }
 }
