@@ -7,11 +7,17 @@
 //! - `--nvidia-driver <version>`: driver version of an ABI profile (`abi`), e.g. `580.196.11`.
 //! - `--nvidia-gpu <spec>`, repeatable, in guest order (`nvidia0`, `nvidia1`, ...):
 //!   `minor=<host minor>,id=<RM gpu id>,uuid=GPU-<uuid>,pci=<dddd:bb:ss.f>[,pci-id=<vvvv:dddd>][,vram=<bytes>][,model=<name>][,guest-uuid=GPU-<uuid>][,guest-pci=<dddd:bb:ss.f>][,mig=<gi>:<ci>[:<uuid>]]`;
-//!   at start the driver's card table must list each (minor, id, pci, and pci-id when given).
+//!   the driver's card table must list each (minor, id, pci, and pci-id when given).
 //! - `--nvidia-dev-dir <dir>`: where the broker finds the host nodes (default `/dev`).
 //! - `--nvidia-driver-layer <dir>`: optional absolute directory containing host-matching
 //!   NVIDIA userspace libraries and tools to validate or stage read-only into the guest.
 //! - `--dxg-adapter <high:low>`, repeatable: a WSL2 `/dev/dxg` adapter LUID, hex.
+//!
+//! Before creating guest nodes the broker opens every assigned card, then the warden checks
+//! the card table and each RM id's driver UUID against `uuid=`. The broker keeps each card
+//! open for the lifetime of the guest devices. In the 615.71.09 driver source, an open card
+//! delays removal and its minor is freed only when removal completes. This is source evidence
+//! only. External GPUs falling off the bus, other drivers and MIG slice identity are unverified.
 
 use std::path::{Path, PathBuf};
 
