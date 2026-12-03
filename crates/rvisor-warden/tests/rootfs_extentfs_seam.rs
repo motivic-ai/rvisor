@@ -881,6 +881,68 @@ mod live {
     }
 
     #[test]
+    fn restore_closes_unused_fd_table() {
+        use rvisor_kernel_fs::VfsSnapshot;
+
+        let tmp = TempDir::new("unused-fd-table");
+        let elf = fs::read(build_guest(&tmp.0, "tests/guests/rebind_listener.rs")).unwrap();
+        let (store, source) = ingest_tree(&tmp, &[("bin/probe", &elf)], "/");
+        let boot = resolve_image_boot(
+            &store,
+            &source.reader().image_id(),
+            vec!["/bin/probe".into()],
+            &[],
+        )
+        .unwrap();
+        let console = Console::capture();
+        let mut original = RunningSandbox::launch_native(boot).unwrap();
+        let deadline = Instant::now() + GUEST_TIMEOUT;
+        while !console.bytes().ends_with(b"LISTENING\n") {
+            assert!(Instant::now() < deadline, "guest did not bind listener");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let arch = if cfg!(target_arch = "aarch64") {
+            HostArch::Arm64
+        } else {
+            HostArch::X86_64
+        };
+        let mut manifest = original
+            .snapshot_live(&store, CaptureOptions::durable_full(JobId::new(2, 1), arch))
+            .unwrap()
+            .manifest;
+        original.send_sigkill().unwrap();
+        original.recv_completion_timeout(GUEST_TIMEOUT).unwrap();
+
+        let root = manifest
+            .fs_roots
+            .iter_mut()
+            .find(|r| r.fs_kind == "vfs_rvfs0001")
+            .unwrap();
+        let mut vfs = VfsSnapshot::decode(&store.get_verified(&root.root_blob).unwrap()).unwrap();
+        assert_eq!(vfs.fd_tables.len(), 1);
+        let mut unused = vfs.fd_tables[0].clone();
+        unused.table_id += 1;
+        vfs.fd_tables.push(unused);
+        root.root_blob = store.put_data(&vfs.encode()).unwrap().0;
+        let id = manifest.commit(store.as_ref()).unwrap().0;
+        let (mut restored, _) = RunningSandbox::restore_native(
+            &store,
+            &id,
+            rvisor_warden_snapshot::RestoreOptions::resume(1),
+        )
+        .unwrap();
+        let done = restored
+            .recv_completion_timeout(GUEST_TIMEOUT)
+            .expect("restored guest exit");
+        assert_eq!(
+            done.result.unwrap(),
+            TaskExit::GroupExited(0),
+            "{}",
+            String::from_utf8_lossy(&console.bytes())
+        );
+    }
+
+    #[test]
     fn restored_image_preserves_open_file_and_memory() {
         run_image_checkpoint(false);
     }
