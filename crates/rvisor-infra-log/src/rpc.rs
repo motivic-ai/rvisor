@@ -335,6 +335,12 @@ pub enum ControlMessage {
         removed: bool,
         error: Option<String>,
     },
+    /// Server-side error reply (for example `NotLeader` with a `leader_rpc=<addr>` hint,
+    /// `NodeStopped`, or linearizable-read timeout) for RPCs whose normal reply variant has
+    /// no inline error field.
+    Error {
+        message: String,
+    },
 }
 
 impl ControlMessage {
@@ -370,6 +376,7 @@ impl ControlMessage {
     const MSG_SHARD_CAPABILITIES_REPLY: u16 = 30;
     const MSG_REMOVE_MANIFEST_OWNER: u16 = 31;
     const MSG_REMOVE_MANIFEST_OWNER_REPLY: u16 = 32;
+    const MSG_ERROR: u16 = 33;
 
     /// Encode this message with a versioned [`ControlFrameHeader`] into a byte vector.
     ///
@@ -760,6 +767,10 @@ impl ControlMessage {
                 payload.push(u8::from(*removed));
                 put_opt_str(&mut payload, error.as_deref())?;
                 Self::MSG_REMOVE_MANIFEST_OWNER_REPLY
+            }
+            Self::Error { message } => {
+                put_str(&mut payload, message)?;
+                Self::MSG_ERROR
             }
         };
 
@@ -1240,6 +1251,9 @@ impl ControlMessage {
                     "remove_manifest_owner_reply.error_present",
                     "remove_manifest_owner_reply.error",
                 )?,
+            },
+            Self::MSG_ERROR => Self::Error {
+                message: cur.get_str("error.message")?,
             },
             v => {
                 return Err(WireError::InvalidDiscriminant {
