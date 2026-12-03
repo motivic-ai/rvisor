@@ -26,7 +26,8 @@ impl TempDir {
             let name = format!("gpuio-commit-selftest-{}-{n}", std::process::id());
             let path = std::env::temp_dir().join(name);
             match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
+                // Absolute: the child runs in another directory.
+                Ok(()) => return Self(fs::canonicalize(&path).expect("resolve the directory")),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => panic!("create {}: {e}", path.display()),
             }

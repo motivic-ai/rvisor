@@ -35,10 +35,11 @@ impl Options {
         let mut raw = false;
         let mut self_test = false;
         let mut dir = None;
-        let mut args = std::env::args().skip(1);
+        let mut args = std::env::args_os().skip(1);
         while let Some(arg) = args.next() {
-            let mut value = || args.next().expect(USAGE);
-            match arg.as_str() {
+            let mut path = || args.next().expect(USAGE);
+            let mut value = || path().into_string().expect(USAGE);
+            match arg.to_str().expect(USAGE) {
                 "--rounds" => rounds = value().parse().expect(USAGE),
                 "--workers" => workers = value().parse().expect(USAGE),
                 "--k" => {
@@ -53,7 +54,7 @@ impl Options {
                         .map(|s| s.parse().expect(USAGE))
                         .collect()
                 }
-                "--dir" => dir = Some(PathBuf::from(value())),
+                "--dir" => dir = Some(PathBuf::from(path())),
                 "--raw" => raw = true,
                 "--self-test" => self_test = true,
                 "--help" | "-h" => {
