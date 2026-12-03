@@ -6327,3 +6327,415 @@ end 2026-12-02T21:58:58Z load 10.50 7.51 6.54
 ```
 
 </details>
+
+## `CommitActive` latency while the old epoch's ioctls finish (`commit_bench`, issue 2332)
+
+`CommitActive` waits for the running ioctls of the epoch it fences, up to `commit_drain_timeout`, and rejects the
+queued ones. This record says how long the standby's call takes on that path. It measures one mechanism; no
+alternative ran beside it, and nothing is chosen from it.
+
+### Environment & Reproduction
+
+- **Machine:** x86-64 AMD EPYC 7R13, a KVM guest with 32 virtual CPUs (2 threads per core) and 248 GiB of memory,
+  Linux `7.0.0-1017-aws`, shared with other work: the 1-minute load average was 15.27 before invocation 1 and
+  12.47 before invocation 2. No build or test of the author's ran during either.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--release`.
+- **Commit:** `171e843eb` (its tree, copied to the machine and compared file by file).
+- **Benchmark:** `examples/commit_bench`: one `BrokerServer` in the benchmark's process with 8 workers and an
+  executor that makes no driver call, an active and a standby `BrokerClient`, ioctls submitted through the ring.
+  No GPU is involved. Per round: the old active submits K ioctls; `min(K, 8)` of them are in the executor and the
+  rest are queued in the ring; the executors are released and each sleeps D; the standby calls `commit_active`.
+  The timed interval is that call, from just before it to just after it returns. `executor_remaining` is the
+  time from the same start to the last executor's return from its sleep. 8 rounds per case.
+- **Command**, twice, the second 11 seconds after the first. Both exited 0.
+
+```sh
+cargo run --release -p rvisor-warden-gpuio --example commit_bench -- --raw
+```
+
+### Measured Summary (µs)
+
+`p50` columns are the benchmark's own lines, one per invocation. The ranges are over the 16 rounds of both
+invocations, the last column per round (that round's commit latency less that round's `executor_remaining`).
+
+| case | running | queued, rejected | commit p50, run 1 | run 2 | commit min–max | `executor_remaining` p50, run 1 | run 2 | commit less remaining, min–max |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| idle | 0 | 0 | 147 | 118 | 104–173 | | | |
+| K=1, D=1 ms | 1 | 0 | 1,202 | 1,205 | 1,172–1,238 | 1,074 | 1,076 | 100–163 |
+| K=1, D=10 ms | 1 | 0 | 10,239 | 10,228 | 10,200–10,281 | 10,083 | 10,081 | 121–192 |
+| K=1, D=100 ms | 1 | 0 | 100,274 | 100,428 | 100,252–100,481 | 100,086 | 100,096 | 166–384 |
+| K=8, D=1 ms | 8 | 0 | 1,492 | 1,523 | 1,198–1,670 | 1,083 | 1,083 | 115–567 |
+| K=8, D=10 ms | 8 | 0 | 10,462 | 10,675 | 10,230–10,839 | 10,090 | 10,102 | 139–734 |
+| K=8, D=100 ms | 8 | 0 | 100,704 | 100,574 | 100,265–100,940 | 100,113 | 100,099 | 169–837 |
+| K=16, D=1 ms | 8 | 8 | 1,372 | 1,493 | 1,192–1,599 | 1,090 | 1,099 | 98–507 |
+| K=16, D=10 ms | 8 | 8 | 10,256 | 10,553 | 10,220–10,842 | 10,099 | 10,090 | 140–749 |
+| K=16, D=100 ms | 8 | 8 | 100,597 | 100,590 | 100,274–100,641 | 100,108 | 100,096 | 182–554 |
+
+- **Drain timeout** (`commit_drain_timeout` 200 ms, one running ioctl that sleeps 1 s): `CommitActive` returned
+  `CommitDrainTimeout` after 200,169 to 200,243 µs over the 16 rounds (p50 200,191 and 200,216). The same
+  standby's retry, made after the old ioctl had returned, took 194 to 384 µs (p50 313 and 301).
+- **Queued ioctls** (K=16): in every round the 8 queued ones returned `NotActive` and the 8 running ones
+  completed.
+
+### What it shows, and what it does not
+
+- An idle commit took 104 to 173 µs.
+- With running ioctls of the old epoch, the commit returned 98 to 837 µs after the last of them left the
+  executor: 100 to 384 µs in the rounds with 1 running ioctl, 98 to 837 µs in the rounds with 8. The ranges
+  overlap and 16 rounds per case on a shared machine do not separate them, so no cost per running ioctl and no
+  dependence on D is claimed.
+- The wait is bounded by the timeout to within 0.25 ms of the 200 ms configured here. The 2 s default was not
+  run.
+- Not measured: a real driver call in the executor, ioctls submitted over the socket instead of the ring, a
+  worker count other than 8, more than 8 rounds per case (the `p95` and `p99` the benchmark prints are its
+  maximum), another machine, arm64.
+
+<details>
+<summary>Raw output, invocation 1 (3 December 2026, 04:26:19 UTC, exit 0)</summary>
+
+```text
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/examples/commit_bench --raw`
+# idle workers=8 k=0 d_ms=0 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=2 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=3 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=4 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=5 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=6 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=7 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=8 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+commit_ok raw_us 146.954 169.424 144.183 172.894 129.683 151.254 132.564 119.633
+commit_ok d_ms=0 count=8 min_us=119.633 p50_us=146.954 p95_us=172.894 p99_us=172.894 max_us=172.894
+executor_remaining count=0
+last_old_return count=0
+# loaded workers=8 k=1 d_ms=1 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1110.728
+round=2 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1111.577
+round=3 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1133.029
+round=4 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1102.158
+round=5 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1110.108
+round=6 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1112.908
+round=7 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1113.658
+round=8 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1107.908
+commit_ok raw_us 1198.370 1189.889 1230.502 1194.640 1201.890 1212.051 1212.661 1172.149
+commit_ok d_ms=1 count=8 min_us=1172.149 p50_us=1201.890 p95_us=1230.502 p99_us=1230.502 max_us=1230.502
+executor_remaining raw_us 1070.737 1074.676 1097.398 1067.807 1072.887 1073.897 1075.327 1071.967
+executor_remaining d_ms=1 count=8 min_us=1067.807 p50_us=1073.897 p95_us=1097.398 p99_us=1097.398 max_us=1097.398
+last_old_return raw_us 1110.728 1111.577 1133.029 1102.158 1110.108 1112.908 1113.658 1107.908
+last_old_return d_ms=1 count=8 min_us=1102.158 p50_us=1111.577 p95_us=1133.029 p99_us=1133.029 max_us=1133.029
+# loaded workers=8 k=1 d_ms=10 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10127.694
+round=2 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10128.304
+round=3 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10135.704
+round=4 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10147.025
+round=5 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10129.094
+round=6 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10132.315
+round=7 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10130.224
+round=8 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10128.095
+commit_ok raw_us 10208.456 10227.146 10269.697 10280.698 10209.396 10270.488 10239.267 10222.137
+commit_ok d_ms=10 count=8 min_us=10208.456 p50_us=10239.267 p95_us=10280.698 p99_us=10280.698 max_us=10280.698
+executor_remaining raw_us 10082.673 10082.623 10085.503 10095.233 10075.803 10078.863 10084.043 10079.304
+executor_remaining d_ms=10 count=8 min_us=10075.803 p50_us=10082.673 p95_us=10095.233 p99_us=10095.233 max_us=10095.233
+last_old_return raw_us 10127.694 10128.304 10135.704 10147.025 10129.094 10132.315 10130.224 10128.095
+last_old_return d_ms=10 count=8 min_us=10127.694 p50_us=10130.224 p95_us=10147.025 p99_us=10147.025 max_us=10147.025
+# loaded workers=8 k=1 d_ms=100 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100142.903
+round=2 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100148.093
+round=3 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100124.683
+round=4 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100162.245
+round=5 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100133.624
+round=6 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100122.673
+round=7 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100148.003
+round=8 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100159.184
+commit_ok raw_us 100258.796 100280.587 100256.086 100280.848 100284.138 100251.837 100265.766 100273.977
+commit_ok d_ms=100 count=8 min_us=100251.837 p50_us=100273.977 p95_us=100284.138 p99_us=100284.138 max_us=100284.138
+executor_remaining raw_us 100087.882 100091.792 100080.182 100110.833 100086.053 100076.352 100085.352 100084.832
+executor_remaining d_ms=100 count=8 min_us=100076.352 p50_us=100086.053 p95_us=100110.833 p99_us=100110.833 max_us=100110.833
+last_old_return raw_us 100142.903 100148.093 100124.683 100162.245 100133.624 100122.673 100148.003 100159.184
+last_old_return d_ms=100 count=8 min_us=100122.673 p50_us=100148.003 p95_us=100162.245 p99_us=100162.245 max_us=100162.245
+# loaded workers=8 k=8 d_ms=1 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1138.789
+round=2 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1143.669
+round=3 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1137.239
+round=4 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1117.588
+round=5 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1124.528
+round=6 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1125.638
+round=7 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1114.958
+round=8 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1112.438
+commit_ok raw_us 1589.570 1550.509 1530.139 1366.574 1491.958 1197.840 1218.421 1488.698
+commit_ok d_ms=1 count=8 min_us=1197.840 p50_us=1491.958 p95_us=1589.570 p99_us=1589.570 max_us=1589.570
+executor_remaining raw_us 1077.047 1084.857 1091.078 1070.476 1082.567 1083.197 1075.167 1074.487
+executor_remaining d_ms=1 count=8 min_us=1070.476 p50_us=1082.567 p95_us=1091.078 p99_us=1091.078 max_us=1091.078
+last_old_return raw_us 1138.789 1143.669 1137.239 1117.588 1124.528 1125.638 1114.958 1112.438
+last_old_return d_ms=1 count=8 min_us=1112.438 p50_us=1125.638 p95_us=1143.669 p99_us=1143.669 max_us=1143.669
+# loaded workers=8 k=8 d_ms=10 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10120.454
+round=2 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10127.604
+round=3 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10155.404
+round=4 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10137.315
+round=5 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10137.174
+round=6 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10125.314
+round=7 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10152.785
+round=8 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10127.334
+commit_ok raw_us 10531.094 10604.847 10462.472 10368.671 10229.757 10448.702 10578.325 10399.291
+commit_ok d_ms=10 count=8 min_us=10229.757 p50_us=10462.472 p95_us=10604.847 p99_us=10604.847 max_us=10604.847
+executor_remaining raw_us 10076.693 10081.303 10081.953 10093.774 10090.724 10089.573 10091.803 10079.113
+executor_remaining d_ms=10 count=8 min_us=10076.693 p50_us=10089.573 p95_us=10093.774 p99_us=10093.774 max_us=10093.774
+last_old_return raw_us 10120.454 10127.604 10155.404 10137.315 10137.174 10125.314 10152.785 10127.334
+last_old_return d_ms=10 count=8 min_us=10120.454 p50_us=10137.174 p95_us=10155.404 p99_us=10155.404 max_us=10155.404
+# loaded workers=8 k=8 d_ms=100 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100141.933
+round=2 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100170.155
+round=3 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100203.125
+round=4 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100256.467
+round=5 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100144.843
+round=6 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100197.085
+round=7 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100157.504
+round=8 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100150.003
+commit_ok raw_us 100572.774 100707.038 100761.799 100460.502 100574.704 100939.514 100704.488 100453.701
+commit_ok d_ms=100 count=8 min_us=100453.701 p50_us=100704.488 p95_us=100939.514 p99_us=100939.514 max_us=100939.514
+executor_remaining raw_us 100099.382 100115.723 100113.482 100142.944 100085.732 100102.213 100117.273 100084.252
+executor_remaining d_ms=100 count=8 min_us=100084.252 p50_us=100113.482 p95_us=100142.944 p99_us=100142.944 max_us=100142.944
+last_old_return raw_us 100141.933 100170.155 100203.125 100256.467 100144.843 100197.085 100157.504 100150.003
+last_old_return d_ms=100 count=8 min_us=100141.933 p50_us=100170.155 p95_us=100256.467 p99_us=100256.467 max_us=100256.467
+# loaded workers=8 k=16 d_ms=1 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1148.138
+round=2 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1122.738
+round=3 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1121.128
+round=4 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1144.669
+round=5 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1126.628
+round=6 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1121.969
+round=7 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1130.009
+round=8 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1120.978
+commit_ok raw_us 1372.104 1491.288 1197.770 1375.384 1303.183 1239.272 1463.517 1222.460
+commit_ok d_ms=1 count=8 min_us=1197.770 p50_us=1372.104 p95_us=1491.288 p99_us=1491.288 max_us=1491.288
+executor_remaining raw_us 1084.577 1082.917 1085.847 1094.967 1088.597 1089.588 1095.858 1090.707
+executor_remaining d_ms=1 count=8 min_us=1082.917 p50_us=1089.588 p95_us=1095.858 p99_us=1095.858 max_us=1095.858
+last_old_return raw_us 1148.138 1122.738 1121.128 1144.669 1126.628 1121.969 1130.009 1120.978
+last_old_return d_ms=1 count=8 min_us=1120.978 p50_us=1126.628 p95_us=1148.138 p99_us=1148.138 max_us=1148.138
+# loaded workers=8 k=16 d_ms=10 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10145.975
+round=2 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10138.355
+round=3 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10147.275
+round=4 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10130.304
+round=5 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10135.604
+round=6 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10126.804
+round=7 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10144.115
+round=8 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10140.975
+commit_ok raw_us 10237.937 10480.603 10580.696 10246.517 10256.047 10627.107 10242.587 10245.758
+commit_ok d_ms=10 count=8 min_us=10237.937 p50_us=10256.047 p95_us=10627.107 p99_us=10627.107 max_us=10627.107
+executor_remaining raw_us 10092.864 10094.343 10102.754 10102.294 10099.453 10095.524 10099.424 10097.984
+executor_remaining d_ms=10 count=8 min_us=10092.864 p50_us=10099.424 p95_us=10102.754 p99_us=10102.754 max_us=10102.754
+last_old_return raw_us 10145.975 10138.355 10147.275 10130.304 10135.604 10126.804 10144.115 10140.975
+last_old_return d_ms=10 count=8 min_us=10126.804 p50_us=10140.975 p95_us=10147.275 p99_us=10147.275 max_us=10147.275
+# loaded workers=8 k=16 d_ms=100 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100131.193
+round=2 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100147.374
+round=3 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100162.654
+round=4 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100182.294
+round=5 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100157.944
+round=6 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100145.953
+round=7 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100137.083
+round=8 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100148.464
+commit_ok raw_us 100568.884 100532.613 100596.695 100620.335 100630.416 100494.812 100631.275 100306.988
+commit_ok d_ms=100 count=8 min_us=100306.988 p50_us=100596.695 p95_us=100631.275 p99_us=100631.275 max_us=100631.275
+executor_remaining raw_us 100107.633 100101.932 100110.693 100123.702 100109.183 100100.423 100105.602 100102.283
+executor_remaining d_ms=100 count=8 min_us=100100.423 p50_us=100107.633 p95_us=100123.702 p99_us=100123.702 max_us=100123.702
+last_old_return raw_us 100131.193 100147.374 100162.654 100182.294 100157.944 100145.953 100137.083 100148.464
+last_old_return d_ms=100 count=8 min_us=100131.193 p50_us=100148.464 p95_us=100182.294 p99_us=100182.294 max_us=100182.294
+# timeout workers=8 k=1 d_ms=1000 drain_timeout_ms=200 ioctl_path=ring
+round=1 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000233.637
+round=2 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000209.746
+round=3 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000183.236
+round=4 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000169.286
+round=5 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000206.926
+round=6 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000194.310
+round=7 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000155.591
+round=8 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000152.000
+commit_CommitDrainTimeout raw_us 200171.845 200216.186 200199.945 200168.925 200183.474 200194.214 200190.647 200189.686
+commit_CommitDrainTimeout d_ms=1000 count=8 min_us=200168.925 p50_us=200190.647 p95_us=200216.186 p99_us=200216.186 max_us=200216.186
+retry_ok raw_us 365.589 312.568 360.429 238.675 384.110 292.987 214.526 198.385
+retry_ok d_ms=0 count=8 min_us=198.385 p50_us=312.568 p95_us=384.110 p99_us=384.110 max_us=384.110
+executor_remaining raw_us 1000138.045 1000107.624 1000097.434 1000090.144 1000102.233 1000095.677 1000093.560 1000084.309
+executor_remaining d_ms=1000 count=8 min_us=1000084.309 p50_us=1000097.434 p95_us=1000138.045 p99_us=1000138.045 max_us=1000138.045
+last_old_return raw_us 1000233.637 1000209.746 1000183.236 1000169.286 1000206.926 1000194.310 1000155.591 1000152.000
+last_old_return d_ms=1000 count=8 min_us=1000152.000 p50_us=1000194.310 p95_us=1000233.637 p99_us=1000233.637 max_us=1000233.637
+```
+
+</details>
+
+<details>
+<summary>Raw output, invocation 2 (3 December 2026, 04:26:30 UTC, exit 0)</summary>
+
+```text
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running `target/release/examples/commit_bench --raw`
+# idle workers=8 k=0 d_ms=0 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=2 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=3 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=4 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=5 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=6 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=7 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+round=8 running=0 queued_rejected=0 old_by_id=[] last_old_us=n/a
+commit_ok raw_us 122.223 132.153 117.993 106.733 137.434 105.933 111.023 103.983
+commit_ok d_ms=0 count=8 min_us=103.983 p50_us=117.993 p95_us=137.434 p99_us=137.434 max_us=137.434
+executor_remaining count=0
+last_old_return count=0
+# loaded workers=8 k=1 d_ms=1 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1113.818
+round=2 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1110.828
+round=3 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1108.668
+round=4 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1116.208
+round=5 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1104.978
+round=6 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1112.438
+round=7 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1110.158
+round=8 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1115.508
+commit_ok raw_us 1203.830 1238.302 1199.750 1204.751 1184.600 1223.111 1198.880 1208.500
+commit_ok d_ms=1 count=8 min_us=1184.600 p50_us=1204.751 p95_us=1238.302 p99_us=1238.302 max_us=1238.302
+executor_remaining raw_us 1074.887 1075.528 1074.017 1073.347 1069.907 1075.947 1077.517 1076.937
+executor_remaining d_ms=1 count=8 min_us=1069.907 p50_us=1075.528 p95_us=1077.517 p99_us=1077.517 max_us=1077.517
+last_old_return raw_us 1113.818 1110.828 1108.668 1116.208 1104.978 1112.438 1110.158 1115.508
+last_old_return d_ms=1 count=8 min_us=1104.978 p50_us=1112.438 p95_us=1116.208 p99_us=1116.208 max_us=1116.208
+# loaded workers=8 k=1 d_ms=10 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10117.783
+round=2 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10132.934
+round=3 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10117.644
+round=4 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10124.004
+round=5 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10128.214
+round=6 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10127.904
+round=7 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10142.975
+round=8 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=10116.534
+commit_ok raw_us 10199.696 10205.476 10238.277 10217.886 10271.648 10228.237 10240.587 10202.076
+commit_ok d_ms=10 count=8 min_us=10199.696 p50_us=10228.237 p95_us=10271.648 p99_us=10271.648 max_us=10271.648
+executor_remaining raw_us 10079.133 10073.543 10080.643 10083.473 10079.153 10080.573 10080.623 10078.462
+executor_remaining d_ms=10 count=8 min_us=10073.543 p50_us=10080.573 p95_us=10083.473 p99_us=10083.473 max_us=10083.473
+last_old_return raw_us 10117.783 10132.934 10117.644 10124.004 10128.214 10127.904 10142.975 10116.534
+last_old_return d_ms=10 count=8 min_us=10116.534 p50_us=10127.904 p95_us=10142.975 p99_us=10142.975 max_us=10142.975
+# loaded workers=8 k=1 d_ms=100 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100126.323
+round=2 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100153.085
+round=3 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100156.255
+round=4 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100165.045
+round=5 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100197.005
+round=6 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100182.235
+round=7 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100168.435
+round=8 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=100168.954
+commit_ok raw_us 100304.198 100273.248 100355.210 100444.602 100480.863 100428.161 100400.831 100469.092
+commit_ok d_ms=100 count=8 min_us=100273.248 p50_us=100428.161 p95_us=100480.863 p99_us=100480.863 max_us=100480.863
+executor_remaining raw_us 100085.053 100107.703 100091.163 100099.733 100096.363 100095.973 100094.153 100097.313
+executor_remaining d_ms=100 count=8 min_us=100085.053 p50_us=100096.363 p95_us=100107.703 p99_us=100107.703 max_us=100107.703
+last_old_return raw_us 100126.323 100153.085 100156.255 100165.045 100197.005 100182.235 100168.435 100168.954
+last_old_return d_ms=100 count=8 min_us=100126.323 p50_us=100168.435 p95_us=100197.005 p99_us=100197.005 max_us=100197.005
+# loaded workers=8 k=8 d_ms=1 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1126.568
+round=2 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1123.938
+round=3 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1122.469
+round=4 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1112.468
+round=5 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1107.028
+round=6 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1124.488
+round=7 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1123.258
+round=8 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=1215.371
+commit_ok raw_us 1466.687 1581.309 1513.628 1343.843 1202.380 1523.148 1594.370 1669.773
+commit_ok d_ms=1 count=8 min_us=1202.380 p50_us=1523.148 p95_us=1669.773 p99_us=1669.773 max_us=1669.773
+executor_remaining raw_us 1088.057 1080.547 1081.717 1074.187 1078.917 1088.077 1083.407 1102.798
+executor_remaining d_ms=1 count=8 min_us=1074.187 p50_us=1083.407 p95_us=1102.798 p99_us=1102.798 max_us=1102.798
+last_old_return raw_us 1126.568 1123.938 1122.469 1112.468 1107.028 1124.488 1123.258 1215.371
+last_old_return d_ms=1 count=8 min_us=1107.028 p50_us=1123.938 p95_us=1215.371 p99_us=1215.371 max_us=1215.371
+# loaded workers=8 k=8 d_ms=10 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10198.747
+round=2 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10175.145
+round=3 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10184.886
+round=4 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10191.156
+round=5 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10131.134
+round=6 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10116.684
+round=7 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10158.055
+round=8 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=10131.284
+commit_ok raw_us 10681.468 10675.478 10784.641 10838.902 10607.116 10437.652 10590.655 10444.382
+commit_ok d_ms=10 count=8 min_us=10437.652 p50_us=10675.478 p95_us=10838.902 p99_us=10838.902 max_us=10838.902
+executor_remaining raw_us 10122.694 10115.234 10102.004 10105.304 10095.173 10077.153 10098.303 10077.273
+executor_remaining d_ms=10 count=8 min_us=10077.153 p50_us=10102.004 p95_us=10122.694 p99_us=10122.694 max_us=10122.694
+last_old_return raw_us 10198.747 10175.145 10184.886 10191.156 10131.134 10116.684 10158.055 10131.284
+last_old_return d_ms=10 count=8 min_us=10116.684 p50_us=10175.145 p95_us=10198.747 p99_us=10198.747 max_us=10198.747
+# loaded workers=8 k=8 d_ms=100 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100167.975
+round=2 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100161.535
+round=3 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100140.624
+round=4 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100127.024
+round=5 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100140.005
+round=6 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100156.355
+round=7 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100146.734
+round=8 running=8 queued_rejected=0 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed] last_old_us=100136.684
+commit_ok raw_us 100611.136 100647.157 100572.015 100265.117 100573.945 100634.127 100563.085 100539.634
+commit_ok d_ms=100 count=8 min_us=100265.117 p50_us=100573.945 p95_us=100647.157 p99_us=100647.157 max_us=100647.157
+executor_remaining raw_us 100085.023 100103.233 100102.263 100095.663 100097.784 100099.163 100094.823 100110.353
+executor_remaining d_ms=100 count=8 min_us=100085.023 p50_us=100099.163 p95_us=100110.353 p99_us=100110.353 max_us=100110.353
+last_old_return raw_us 100167.975 100161.535 100140.624 100127.024 100140.005 100156.355 100146.734 100136.684
+last_old_return d_ms=100 count=8 min_us=100127.024 p50_us=100146.734 p95_us=100167.975 p99_us=100167.975 max_us=100167.975
+# loaded workers=8 k=16 d_ms=1 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1214.741
+round=2 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1120.638
+round=3 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1156.329
+round=4 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1150.779
+round=5 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1160.849
+round=6 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1124.528
+round=7 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1146.149
+round=8 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=1147.579
+commit_ok raw_us 1462.237 1492.637 1598.851 1535.248 1252.942 1192.450 1472.147 1511.158
+commit_ok d_ms=1 count=8 min_us=1192.450 p50_us=1492.637 p95_us=1598.851 p99_us=1598.851 max_us=1598.851
+executor_remaining raw_us 1164.909 1082.727 1091.668 1098.517 1092.407 1094.808 1098.918 1106.238
+executor_remaining d_ms=1 count=8 min_us=1082.727 p50_us=1098.517 p95_us=1164.909 p99_us=1164.909 max_us=1164.909
+last_old_return raw_us 1214.741 1120.638 1156.329 1150.779 1160.849 1124.528 1146.149 1147.579
+last_old_return d_ms=1 count=8 min_us=1120.638 p50_us=1150.779 p95_us=1214.741 p99_us=1214.741 max_us=1214.741
+# loaded workers=8 k=16 d_ms=10 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10139.915
+round=2 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10136.925
+round=3 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10129.144
+round=4 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10128.424
+round=5 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10119.284
+round=6 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10122.324
+round=7 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10157.325
+round=8 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=10141.925
+commit_ok raw_us 10549.115 10552.955 10653.767 10232.807 10296.449 10220.377 10842.042 10817.962
+commit_ok d_ms=10 count=8 min_us=10220.377 p50_us=10552.955 p95_us=10842.042 p99_us=10842.042 max_us=10842.042
+executor_remaining raw_us 10098.194 10090.414 10088.093 10083.093 10080.454 10080.203 10093.444 10094.864
+executor_remaining d_ms=10 count=8 min_us=10080.203 p50_us=10090.414 p95_us=10098.194 p99_us=10098.194 max_us=10098.194
+last_old_return raw_us 10139.915 10136.925 10129.144 10128.424 10119.284 10122.324 10157.325 10141.925
+last_old_return d_ms=10 count=8 min_us=10119.284 p50_us=10136.925 p95_us=10157.325 p99_us=10157.325 max_us=10157.325
+# loaded workers=8 k=16 d_ms=100 drain_timeout_ms=2000 ioctl_path=ring
+round=1 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100144.004
+round=2 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100130.144
+round=3 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100142.694
+round=4 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100135.404
+round=5 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100161.765
+round=6 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100152.584
+round=7 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100127.064
+round=8 running=8 queued_rejected=8 old_by_id=[completed,completed,completed,completed,completed,completed,completed,completed,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive,NotActive] last_old_us=100153.114
+commit_ok raw_us 100538.914 100641.457 100552.524 100502.333 100625.537 100273.877 100590.415 100612.516
+commit_ok d_ms=100 count=8 min_us=100273.877 p50_us=100590.415 p95_us=100641.457 p99_us=100641.457 max_us=100641.457
+executor_remaining raw_us 100097.753 100087.523 100100.803 100082.192 100102.874 100091.833 100077.642 100095.983
+executor_remaining d_ms=100 count=8 min_us=100077.642 p50_us=100095.983 p95_us=100102.874 p99_us=100102.874 max_us=100102.874
+last_old_return raw_us 100144.004 100130.144 100142.694 100135.404 100161.765 100152.584 100127.064 100153.114
+last_old_return d_ms=100 count=8 min_us=100127.064 p50_us=100144.004 p95_us=100161.765 p99_us=100161.765 max_us=100161.765
+# timeout workers=8 k=1 d_ms=1000 drain_timeout_ms=200 ioctl_path=ring
+round=1 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000206.863
+round=2 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000192.062
+round=3 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000163.611
+round=4 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000208.733
+round=5 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000199.552
+round=6 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000191.272
+round=7 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000169.192
+round=8 running=1 queued_rejected=0 old_by_id=[completed] last_old_us=1000200.212
+commit_CommitDrainTimeout raw_us 200178.546 200226.268 200185.636 200172.206 200216.347 200243.138 200223.407 200190.766
+commit_CommitDrainTimeout d_ms=1000 count=8 min_us=200172.206 p50_us=200216.347 p95_us=200243.138 p99_us=200243.138 max_us=200243.138
+retry_ok raw_us 300.647 301.377 216.985 370.249 318.198 216.456 193.535 219.755
+retry_ok d_ms=0 count=8 min_us=193.535 p50_us=300.647 p95_us=370.249 p99_us=370.249 max_us=370.249
+executor_remaining raw_us 1000110.180 1000101.010 1000094.440 1000101.530 1000096.439 1000104.160 1000100.020 1000105.060
+executor_remaining d_ms=1000 count=8 min_us=1000094.440 p50_us=1000101.530 p95_us=1000110.180 p99_us=1000110.180 max_us=1000110.180
+last_old_return raw_us 1000206.863 1000192.062 1000163.611 1000208.733 1000199.552 1000191.272 1000169.192 1000200.212
+last_old_return d_ms=1000 count=8 min_us=1000163.611 p50_us=1000199.552 p95_us=1000208.733 p99_us=1000208.733 max_us=1000208.733
+```
+
+</details>
