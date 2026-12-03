@@ -3562,6 +3562,7 @@ fn resolve_revision_spec_digest(rev: &FunctionRevision) -> Result<Digest, HttpRe
 fn compose_inline_spec(
     obj: &JsonObject,
     auth: AuthIdentity,
+    tenant_id: u64,
     state: &ApiState,
 ) -> Result<Option<(ComposedSpec, String)>, HttpResponse> {
     let (argv, env) = (get_non_null(obj, "argv"), get_non_null(obj, "env"));
@@ -3602,7 +3603,9 @@ fn compose_inline_spec(
         tty: false,
     };
     let spec = specs
-        .compose(inline, !matches!(auth, AuthIdentity::Tenant(_)))
+        .compose(inline, !matches!(auth, AuthIdentity::Tenant(_)), |id| {
+            state.image_builds.tenant_owns_built_image(tenant_id, id)
+        })
         .map_err(|err| compose_error_response(err, true))?;
     let digest = encode_hex(&spec.id.digest);
     Ok(Some((spec, digest)))
@@ -3752,7 +3755,7 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         };
         rec.spec_digest = Some(s.to_owned());
     }
-    let inline_spec = match compose_inline_spec(&obj, auth, state) {
+    let inline_spec = match compose_inline_spec(&obj, auth, tenant_id, state) {
         Ok(Some((spec, digest))) => {
             rec.spec_digest = Some(digest);
             Some(spec)
@@ -4078,7 +4081,7 @@ fn handle_patch_function(
             return bad_request("`spec_digest` must be a string or null");
         }
     }
-    let inline_spec = match compose_inline_spec(&obj, auth, state) {
+    let inline_spec = match compose_inline_spec(&obj, auth, tenant_id, state) {
         Ok(Some((spec, digest))) => {
             patch.spec_digest = Some(Some(digest));
             Some(spec)
