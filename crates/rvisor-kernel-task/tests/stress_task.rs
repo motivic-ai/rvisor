@@ -1182,16 +1182,14 @@ fn stress_ignored_group_signal_sent_while_a_sibling_exits_is_discarded() {
             .clone_thread(tg, SigSet::EMPTY, &main_thread, TaskHandleSet::default())
             .unwrap();
         let start = Barrier::new(2);
-        let gone = AtomicBool::new(false);
         thread::scope(|s| {
-            s.spawn(|| {
+            let exiter = s.spawn(|| {
                 let reg = domain.register();
                 start.wait();
                 let _ = tasks.exit_task(t1.owner, 0, &reg);
-                gone.store(true, Ordering::Release);
             });
             start.wait();
-            while !gone.load(Ordering::Acquire) {
+            while !exiter.is_finished() {
                 let queued = tasks
                     .queue_group_signal(tg, SIGWINCH, SigInfo::default(), &main_thread)
                     .unwrap();

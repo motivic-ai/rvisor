@@ -1,0 +1,5 @@
+Resume as the ROLE lead. The owner has lifted the pause of 2026-12-03 and moved the project to another computer. You are a new session: the checkpoint files are your memory of the work.
+
+Read first, in this order: AGENTS.md at the repository root, docs/checkpoints/2026-12-03-README.md, docs/checkpoints/2026-12-03-orchestrator.md ("State at the cut" and "Who waits on whom"), then docs/checkpoints/2026-12-03-ROLE.md and the roadmap and swath documents it points to. They describe 3 December; GitHub and origin/main are newer, so sweep issues addressed to your swath, reviews on your pull requests, the merge queue and main's runs before you push or post.
+
+Probe the delegate command once before launching anything through it. Move each -wip branch's content onto its real branch as a proper commit and delete the -wip branch. Results that existed only on the previous hosts are gone: produce again what a decision needs. Then carry on with the "Next steps" of your checkpoint file, under the owner's standing instructions.

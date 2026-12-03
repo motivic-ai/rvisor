@@ -32,8 +32,8 @@ pub use core::{
     Role, Snapshot,
 };
 pub use node::{
-    BoundRaftNode, CommitReceipt, NoopStateMachine, RaftConfig, RaftNode, ReplicatedLog,
-    StateMachine,
+    BoundRaftNode, CommitReceipt, NoopStateMachine, PendingProposal, RaftConfig, RaftNode,
+    ReplicatedLog, StateMachine,
 };
 pub use shard::{
     CreateBatchItem, CreateBatchOutcome, ReplicatedShardLog, ShardCommand, ShardStateMachine,

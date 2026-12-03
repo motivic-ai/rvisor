@@ -417,7 +417,7 @@ fn a_server_that_sends_no_heartbeats_is_never_declared_dead_for_being_quiet() {
 }
 
 #[test]
-fn create_with_console_reads_the_job_id_and_buffered_first_output() {
+fn create_interactive_sandbox_reads_the_job_id_and_buffered_first_output() {
     let (client, server) = serve_once(|head, mut stream| {
         assert!(
             head.starts_with("POST /v1/sandboxes?stream_shell=1&offset=3&kill_on_close=1 HTTP/1.1")
@@ -427,7 +427,7 @@ fn create_with_console_reads_the_job_id_and_buffered_first_output() {
         stream.write_all(&resp).unwrap();
     });
     let (id, session) = client
-        .create_with_console(
+        .create_interactive_sandbox(
             &rvisor_sdk::CreateSandboxRequest::new(),
             &AttachOptions {
                 offset: 3,
@@ -445,7 +445,7 @@ fn create_with_console_reads_the_job_id_and_buffered_first_output() {
 }
 
 #[test]
-fn create_with_console_accepts_the_existing_job_from_a_plain_server() {
+fn create_interactive_sandbox_accepts_the_existing_job_from_a_plain_server() {
     let (client, server) = serve_once(|_, mut stream| {
         let json = r#"{"job_id":"job-001g000000000019","state":"running"}"#;
         write!(
@@ -456,7 +456,7 @@ fn create_with_console_accepts_the_existing_job_from_a_plain_server() {
         .unwrap();
     });
     let (id, session) = client
-        .create_with_console(
+        .create_interactive_sandbox(
             &rvisor_sdk::CreateSandboxRequest::new(),
             &AttachOptions::default(),
         )
