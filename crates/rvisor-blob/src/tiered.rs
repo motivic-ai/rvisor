@@ -280,6 +280,10 @@ impl BlobStore for MemoryStore {
         out.sort_by_key(|(id, _)| *id);
         Ok(out)
     }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        self.put_leaf_manifest(id, manifest)
+    }
 }
 
 /// Configuration for a single tier inside a [`TieredStore`].
@@ -723,5 +727,47 @@ impl BlobStore for TieredStore {
             .into_iter()
             .map(|(id, (_, meta))| (id, meta))
             .collect())
+    }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        manifest.verify_id(id)?;
+
+        let mut durable_successes = 0usize;
+        let mut durable_errors: Vec<String> = Vec::new();
+        for tier in self.tiers.iter().filter(|t| t.durable) {
+            match tier.store.store_leaf_manifest(id, manifest) {
+                Ok(()) => durable_successes += 1,
+                Err(err) => durable_errors.push(format!("{}: {err}", tier.name)),
+            }
+        }
+        if durable_successes < self.min_durable_writes {
+            return Err(BlobError::DurabilityNotMet(format!(
+                "store_leaf_manifest succeeded on {durable_successes}/{} required durable tiers; errors: [{}]",
+                self.min_durable_writes,
+                durable_errors.join("; ")
+            )));
+        }
+
+        let mut cache_succeeded = false;
+        let mut last_cache_err: Option<BlobError> = None;
+        for tier in self
+            .tiers
+            .iter()
+            .rev()
+            .filter(|t| !t.durable && t.write_through)
+        {
+            match tier.store.store_leaf_manifest(id, manifest) {
+                Ok(()) => cache_succeeded = true,
+                Err(err) => last_cache_err = Some(err),
+            }
+        }
+
+        if durable_successes > 0 || cache_succeeded {
+            return Ok(());
+        }
+        if let Some(err) = last_cache_err {
+            return Err(err);
+        }
+        Ok(())
     }
 }

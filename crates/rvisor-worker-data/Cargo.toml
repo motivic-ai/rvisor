@@ -14,6 +14,7 @@ rvisor-lease = { workspace = true }
 rvisor-infra-svid = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
+rustix = { workspace = true }
 
 [dev-dependencies]
 # tests include rvisor-warden-data's source via #[path]; these are its guest-file deps.
