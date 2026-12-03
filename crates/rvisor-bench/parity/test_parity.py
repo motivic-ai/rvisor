@@ -59,6 +59,7 @@ from modal_adapter import (
 from shared_memory_adapter import (
     FAULT_CLIENT_FATAL,
     FAULT_DROP_ACKED_QUEUE_ITEM,
+    FAULT_FUTURE_LOSE_WAKE,
     FAULT_REJECT_GET,
     FAULT_STALE_DICT_VALUE,
     FAULT_STUCK_CALL,
@@ -1802,6 +1803,159 @@ class DriverEndToEndTests(unittest.TestCase):
             ["--cleanup-namespace", "ns-x", "--adapter", "memory-shared"]
         )
         self.assertEqual(rc_cln, 2)
+
+    _FUTURE = ["--adapter", "memory-shared", "--workload", "future_wakeup"]
+
+    def test_future_wakeup_delivers_to_every_waiter_at_1_8_64(self) -> None:
+        out_dir = Path(tempfile.mkdtemp(prefix="rvp-out-future-"))
+        try:
+            rc, stdout, stderr = self._run_driver_cli(
+                [*self._FUTURE, "--out", str(out_dir)], timeout_s=90.0
+            )
+            self.assertEqual(rc, 0, f"stderr:\n{stderr}")
+            row = self._parse_result_line(stdout)
+            fields = ("waiter_counts", "successful_wakeups", "timeouts", "errors", "violations")
+            self.assertEqual([row[k] for k in fields], ["1,8,64", "73", "0", "0", "0"])
+            fanout = [ln.split()[1] for ln in stdout.splitlines() if ln.startswith("FANOUT ")]
+            self.assertEqual(fanout, ["waiters=1", "waiters=8", "waiters=64"])
+
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            rows = summary["workloads"]["future_wakeup"]["metrics"]["by_waiter_count"]
+            for count in (1, 8, 64):
+                self.assertEqual(rows[str(count)]["successful_wakeups"], count)
+                self.assertEqual(rows[str(count)]["resolve_to_wake_ms"]["count"], count)
+
+            # One history per process, each client in one file, the command and placement in each.
+            histories = sorted(out_dir.glob("client-*.jsonl"))
+            self.assertEqual(len(histories), 65)
+            clients: list[str] = []
+            starts: dict[str, dict[str, list[int]]] = {}
+            for path in histories:
+                meta, *records = (
+                    json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines()
+                )
+                self.assertEqual(meta["extra"]["command"][:1], ["driver.py"])
+                self.assertEqual(meta["extra"]["placement"], summary["driver"]["placement"])
+                self.assertIn("64 waiter processes", meta["extra"]["placement"])
+                in_file = {rec["client"] for rec in records}
+                self.assertEqual(len(in_file), 1, path.name)
+                clients.extend(in_file)
+                for rec in records:
+                    if rec["type"] == "start":
+                        ops = starts.setdefault(rec["key"], {})
+                        ops.setdefault(rec["op"], []).append(rec["start_ns"])
+            self.assertEqual(len(set(clients)), 65)
+            # The resolve is sent only after every waiter of the round has started its wait.
+            self.assertEqual(sorted(len(ops["wait"]) for ops in starts.values()), [1, 8, 64])
+            for key, ops in starts.items():
+                self.assertEqual(len(ops["resolve"]), 1, key)
+                self.assertLess(max(ops["wait"]), ops["resolve"][0], key)
+        finally:
+            shutil.rmtree(out_dir, ignore_errors=True)
+
+    def test_future_wakeup_rounds_and_a_lost_wake(self) -> None:
+        rc, stdout, stderr = self._run_driver_cli(
+            [*self._FUTURE, "--waiter-counts", "2,3", "--rounds", "2"]
+        )
+        self.assertEqual(rc, 0, f"stderr:\n{stderr}")
+        row = self._parse_result_line(stdout)
+        self.assertEqual(
+            (row["rounds"], row["successful_wakeups"], row["violations"]), ("2", "10", "0")
+        )
+
+        rc_f, stdout_f, stderr_f = self._run_driver_cli(
+            [
+                *self._FUTURE,
+                "--waiter-counts", "2",
+                "--future-wait-timeout", "0.3",
+                "--shared-fault", FAULT_FUTURE_LOSE_WAKE,
+            ]
+        )
+        self.assertEqual(rc_f, 1, f"stderr:\n{stderr_f}")
+        row_f = self._parse_result_line(stdout_f)
+        self.assertEqual((row_f["successful_wakeups"], row_f["timeouts"]), ("0", "2"))
+        self.assertEqual(row_f["violations"], "2")
+        self.assertIn("future_missed_wake", stderr_f)
+
+    def test_future_wakeup_incomplete_runs_print_no_result(self) -> None:
+        # A waiter and then the resolver fail outright.
+        rc, stdout, stderr = self._run_driver_cli(
+            [*self._FUTURE, "--waiter-counts", "1", "--shared-fault", FAULT_CLIENT_FATAL]
+        )
+        self.assertEqual(rc, 3)
+        self.assertIn("injected fatal error", stderr)
+        self.assertNotIn("RESULT", stdout)
+
+        # The resolver's call never returns: the round's deadline ends the run.
+        started = time.monotonic()
+        rc_s, stdout_s, stderr_s = self._run_driver_cli(
+            [
+                *self._FUTURE,
+                "--waiter-counts", "1",
+                "--future-wait-timeout", "0.3",
+                "--timeout", "0.2",
+                "--hard-timeout-margin", "0.5",
+                "--shared-fault", FAULT_STUCK_CALL,
+            ]
+        )
+        self.assertEqual(rc_s, 3)
+        self.assertIn("did not answer", stderr_s)
+        self.assertNotIn("RESULT", stdout_s)
+        self.assertLess(time.monotonic() - started, 15.0)
+
+        # A history file that is gone is reported before any result is read.
+        out_dir = Path(tempfile.mkdtemp(prefix="rvp-out-future-"))
+        victim = out_dir / "client-1.jsonl"
+
+        def remove_once_written() -> None:
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                try:
+                    victim.unlink()
+                    return
+                except FileNotFoundError:
+                    time.sleep(0.01)
+
+        remover = threading.Thread(target=remove_once_written)
+        remover.start()
+        try:
+            rc_m, stdout_m, stderr_m = self._run_driver_cli(
+                [
+                    *self._FUTURE,
+                    "--waiter-counts", "1",
+                    "--future-wait-timeout", "1.0",
+                    "--shared-fault", FAULT_FUTURE_LOSE_WAKE,
+                    "--out", str(out_dir),
+                ]
+            )
+        finally:
+            remover.join()
+            shutil.rmtree(out_dir, ignore_errors=True)
+        self.assertEqual(rc_m, 3)
+        self.assertIn("incomplete collection: missing history file(s) ['client-1.jsonl']", stderr_m)
+        self.assertNotIn("RESULT", stdout_m)
+
+    def test_future_wakeup_refuses_what_it_cannot_run(self) -> None:
+        rc, _out, err = self._run_driver_cli(["--adapter", "modal", "--workload", "future_wakeup"])
+        self.assertEqual(rc, 2)
+        self.assertIn("no modal column", err)
+        for bad in (["--kill-client", "0"], ["--rounds", "0"], ["--waiter-counts", "0"]):
+            rc_b, _out_b, _err_b = self._run_driver_cli([*self._FUTURE, *bad])
+            self.assertEqual(rc_b, 2, bad)
+
+    def test_waits_short_names_the_waiter_count_with_missing_waits(self) -> None:
+        rows = {
+            "1": {"successful_wakeups": 1, "timeouts": 0, "errors": 0},
+            "8": {"successful_wakeups": 6, "timeouts": 1, "errors": 1},
+        }
+        self.assertIsNone(driver._waits_short(rows, {1: 1, 8: 8}))
+        self.assertEqual(
+            driver._waits_short(rows, {1: 1, 8: 16}),
+            "8 of 16 waits at 8 waiter(s) are in the histories",
+        )
+        self.assertEqual(
+            driver._waits_short({}, {1: 1}), "0 of 1 waits at 1 waiter(s) are in the histories"
+        )
 
 
 if __name__ == "__main__":

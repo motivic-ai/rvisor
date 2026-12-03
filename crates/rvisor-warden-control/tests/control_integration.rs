@@ -148,6 +148,7 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
         request: received,
         client_id,
         correlation_id,
+        ..
     }) = server.recv_command_timeout(Duration::from_secs(2)).unwrap()
     else {
         panic!("expected exec command");
@@ -172,6 +173,184 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
         recv_msg(&mut observer),
         (72, WardenControlMessage::Status(WardenStatus::Running))
     );
+}
+
+fn start_running(server: &WardenControlServer) -> UnixStream {
+    let mut client = connect_client(server.socket_path());
+    let start = sample_start(30_000);
+    write_frame(&mut client, 1, &WardenControlMessage::StartColdBoot(start)).unwrap();
+    assert_eq!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::StartColdBoot(start))
+    );
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut client), (1, WardenControlMessage::Ready));
+    client
+}
+
+fn exec_message() -> WardenControlMessage {
+    WardenControlMessage::Exec(rvisor_protocol::WardenExec {
+        argv: vec!["/bin/true".into()],
+        env: vec![],
+        workdir: None,
+        timeout_ms: 1000,
+    })
+}
+
+fn snapshot_message() -> WardenControlMessage {
+    WardenControlMessage::Snapshot(rvisor_protocol::WardenSnapshot {
+        epoch: PlacementEpoch(3),
+        mode: rvisor_protocol::SnapshotMode::Stop,
+        parts: rvisor_protocol::SnapshotParts::FS_AND_MEMORY,
+    })
+}
+
+fn expect_running(client: &mut UnixStream) {
+    write_frame(client, 99, &WardenControlMessage::QueryStatus).unwrap();
+    assert_eq!(
+        recv_msg(client),
+        (99, WardenControlMessage::Status(WardenStatus::Running))
+    );
+}
+
+fn expect_error(client: &mut UnixStream, corr_id: u64, expected: i32) {
+    let (id, msg) = recv_msg(client);
+    assert_eq!(id, corr_id);
+    assert!(
+        matches!(msg, WardenControlMessage::Error { code, .. } if code == expected),
+        "{msg:?}"
+    );
+}
+
+#[test]
+fn admission_exec_timestamp_precedes_receive() {
+    let tmp = TempDir::new("rvisor-exec-time");
+    let server = WardenControlServer::bind(tmp.0.join("control")).unwrap();
+    let mut client = start_running(&server);
+    let before_send = Instant::now();
+    write_frame(&mut client, 2, &exec_message()).unwrap();
+    expect_running(&mut client);
+    let before_receive = Instant::now();
+    let Some(ControlCommand::Exec { admitted_at, .. }) = server.try_recv_command().unwrap() else {
+        panic!("expected queued exec");
+    };
+    assert!((before_send..=before_receive).contains(&admitted_at));
+}
+
+#[test]
+fn admission_close_preserves_queued_work_and_lifecycle() {
+    let tmp = TempDir::new("rvisor-close-admission");
+    let server = WardenControlServer::bind(tmp.0.join("control")).unwrap();
+    server.close_admission();
+    let mut client = start_running(&server);
+    write_frame(&mut client, 2, &exec_message()).unwrap();
+    expect_running(&mut client);
+    server.handle().close_admission();
+    server.close_admission();
+    for (id, msg) in [(3, exec_message()), (4, snapshot_message())] {
+        write_frame(&mut client, id, &msg).unwrap();
+        expect_error(&mut client, id, error_codes::INVALID_STATE);
+    }
+    assert!(matches!(
+        server.try_recv_command().unwrap(),
+        Some(ControlCommand::Exec {
+            correlation_id: 2,
+            ..
+        })
+    ));
+    assert_eq!(server.try_recv_command().unwrap(), None);
+    assert_eq!(server.status(), WardenStatus::Running);
+    assert_eq!(server.exit_record(), None);
+    expect_running(&mut client);
+    let term = WardenTerminate { grace_ms: 1 };
+    write_frame(&mut client, 5, &WardenControlMessage::Terminate(term)).unwrap();
+    assert_eq!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::Terminate(term))
+    );
+    let exit = sample_exit(0, ExitReason::Exited);
+    server.notify_exited(exit).unwrap();
+    assert_eq!(
+        recv_msg(&mut client),
+        (5, WardenControlMessage::Exited(exit))
+    );
+    server.close_admission();
+    assert_eq!(server.exit_record(), Some(exit));
+}
+
+#[test]
+fn admission_limit_is_shared_and_released_on_receive() {
+    let tmp = TempDir::new("rvisor-admission-limit");
+    let server = WardenControlServer::bind_with_config(
+        tmp.0.join("control"),
+        WardenControlConfig {
+            max_pending_commands: 2,
+            ..WardenControlConfig::default()
+        },
+    )
+    .unwrap();
+    let mut client = start_running(&server);
+    let mut peer = connect_client(server.socket_path());
+    write_frame(&mut client, 2, &exec_message()).unwrap();
+    write_frame(&mut client, 3, &exec_message()).unwrap();
+    expect_running(&mut client);
+    write_frame(&mut peer, 4, &exec_message()).unwrap();
+    expect_error(&mut peer, 4, error_codes::COMMAND_QUEUE_FULL);
+    let term = WardenTerminate { grace_ms: 0 };
+    write_frame(&mut peer, 5, &WardenControlMessage::Terminate(term)).unwrap();
+    expect_running(&mut peer);
+
+    assert!(matches!(
+        server.recv_command().unwrap(),
+        ControlCommand::Exec {
+            correlation_id: 2,
+            ..
+        }
+    ));
+    write_frame(&mut client, 6, &exec_message()).unwrap();
+    expect_running(&mut client);
+    write_frame(&mut peer, 7, &snapshot_message()).unwrap();
+    expect_error(&mut peer, 7, error_codes::COMMAND_QUEUE_FULL);
+
+    assert!(matches!(
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+        Some(ControlCommand::Exec {
+            correlation_id: 3,
+            ..
+        })
+    ));
+    assert_eq!(
+        server.try_recv_command().unwrap(),
+        Some(ControlCommand::Terminate(term))
+    );
+    write_frame(&mut peer, 8, &snapshot_message()).unwrap();
+    write_frame(&mut peer, 9, &exec_message()).unwrap();
+    expect_error(&mut peer, 9, error_codes::COMMAND_QUEUE_FULL);
+    assert!(matches!(
+        server.try_recv_command().unwrap(),
+        Some(ControlCommand::Exec {
+            correlation_id: 6,
+            ..
+        })
+    ));
+    assert!(matches!(
+        server.try_recv_command().unwrap(),
+        Some(ControlCommand::Snapshot {
+            correlation_id: 8,
+            ..
+        })
+    ));
+    write_frame(&mut client, 10, &exec_message()).unwrap();
+    write_frame(&mut client, 11, &exec_message()).unwrap();
+    expect_running(&mut client);
+    server.shutdown();
+    assert!(matches!(
+        server.try_recv_command().unwrap(),
+        Some(ControlCommand::Exec {
+            correlation_id: 10,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -543,6 +722,7 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
         frame_read_timeout: Duration::from_millis(120),
         write_timeout: Duration::from_secs(2),
         max_clients: 16,
+        ..WardenControlConfig::default()
     };
     let server = WardenControlServer::bind_with_config(&sock_path, cfg).unwrap();
 
