@@ -88,6 +88,11 @@ The broker's descriptor table, its transient mappings and the poll arms and latc
 its descriptors belong to the broker, not to a connection. Callers (the warden's teardown, the
 blue-green handover) rely on these rules; a change to one of them is a change to that contract.
 
+- A warden must drain its socket replies. A reply goes out at once unless the warden's socket is
+  full; one that the broker has not written in full within `reply_send_timeout` (2 s by default) of
+  starting to write it ends that warden's connection. A reply queued behind others to the same
+  warden waits for them first. A missing or partial reply gives the warden no assurance that the
+  request had no effect or is safe to retry.
 - The end of a connection, however it ends (`Detach`, a closed or shut-down socket, a crash,
   `BrokerClient::abandon`), drops that connection's transport, clears its role and, when it is the
   registered one, its poll notifier. An active one also has its ring revoked, its unclaimed ring
