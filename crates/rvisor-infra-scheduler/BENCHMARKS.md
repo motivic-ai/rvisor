@@ -535,66 +535,68 @@ What it measures: 2,000 jobs are created, admitted and ready on one worker sessi
 cargo bench -p rvisor-infra-scheduler --bench exit_drain
 ```
 
-### Run: head `a2503ba2` against `main` at `93791cf5`
+### Run: head `1b31f0c7` against `main` at `93791cf5`
 
-- **Head:** `a2503ba2` (this change on `main` at `93791cf5`). **Base:** `main` at `93791cf5` with `benches/exit_drain.rs` and its `[[bench]]` entry taken from the head and nothing else, since the bench is new. So the two sides are two source trees, not one commit; both can be rebuilt from the two revisions named.
+- **Head:** `1b31f0c7` (this change on `main` at `93791cf5`). **Base:** `main` at `93791cf5` with `benches/exit_drain.rs` and its `[[bench]]` entry taken from the head and nothing else, since the bench is new. So the two sides are two source trees, not one commit; both can be rebuilt from the two revisions named.
 - **Order:** base, head, head, base, back to back, each leg one invocation of the command in its own build directory. Each leg exited 0.
 - **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, the `bench` profile.
-- **Machine:** x86-64 Linux 7.0.0 (Ubuntu 24.04.5), a KVM guest on an Intel Xeon 6975P-C, 96 online cores, the temporary directory on ext4; a shared host. The load average at the start of each leg is in the output. Other leads' work ran throughout, and one delegate of the control lead was running tests and rebuilding one crate on the host during these legs.
+- **Machine:** x86-64 Linux 7.0.0 (Ubuntu 24.04.5), a KVM guest on an Intel Xeon 6975P-C, 96 online cores, the temporary directory on ext4; a shared host. The load average at the start of each leg is in the output. Other leads' work ran throughout, and the load was higher than at the earlier sittings. No build or test started by the control lead ran during the legs; one of its delegates, a reviewer, had started work on the host eight minutes before the first leg, and two other `cargo` processes were running under the same account when it began.
 
 ### Raw output
 
 ```text
-=== base, load average: 12.50 14.66 19.49 at 04:32:39Z
+=== base, load average: 21.57 19.35 18.08 at 05:43:51Z
 exit_drain: 2000 exit reports in one burst, 3 trials
-trial 1 exit reports back to back      acknowledged in   6699.3 ms (     299 exits/s) wal_syncs=2000
-trial 1 a terminate reply before each  acknowledged in   6295.2 ms (     318 exits/s) wal_syncs=2000
-trial 2 exit reports back to back      acknowledged in   6243.4 ms (     320 exits/s) wal_syncs=2000
-trial 2 a terminate reply before each  acknowledged in   6420.0 ms (     312 exits/s) wal_syncs=2000
-trial 3 exit reports back to back      acknowledged in   7261.9 ms (     275 exits/s) wal_syncs=2000
-trial 3 a terminate reply before each  acknowledged in   7118.2 ms (     281 exits/s) wal_syncs=2000
-=== head, load average: 13.08 13.98 18.80 at 04:34:09Z
+trial 1 exit reports back to back      acknowledged in   6115.7 ms (     327 exits/s) wal_syncs=2000
+trial 1 a terminate reply before each  acknowledged in   5703.9 ms (     351 exits/s) wal_syncs=2000
+trial 2 exit reports back to back      acknowledged in   5725.2 ms (     349 exits/s) wal_syncs=2000
+trial 2 a terminate reply before each  acknowledged in   6064.5 ms (     330 exits/s) wal_syncs=2000
+trial 3 exit reports back to back      acknowledged in   6348.7 ms (     315 exits/s) wal_syncs=2000
+trial 3 a terminate reply before each  acknowledged in   6067.8 ms (     330 exits/s) wal_syncs=2000
+=== head, load average: 23.28 20.64 18.65 at 05:45:09Z
 exit_drain: 2000 exit reports in one burst, 3 trials
-trial 1 exit reports back to back      acknowledged in     23.0 ms (   86769 exits/s) wal_syncs=3
-trial 1 a terminate reply before each  acknowledged in     27.4 ms (   73114 exits/s) wal_syncs=5
-trial 2 exit reports back to back      acknowledged in     22.4 ms (   89310 exits/s) wal_syncs=3
-trial 2 a terminate reply before each  acknowledged in     31.7 ms (   63189 exits/s) wal_syncs=5
-trial 3 exit reports back to back      acknowledged in     23.1 ms (   86622 exits/s) wal_syncs=3
-trial 3 a terminate reply before each  acknowledged in     36.7 ms (   54455 exits/s) wal_syncs=5
-=== head, load average: 11.70 13.47 18.37 at 04:34:57Z
+trial 1 exit reports back to back      acknowledged in     25.9 ms (   77223 exits/s) wal_syncs=3
+trial 1 a terminate reply before each  acknowledged in     31.1 ms (   64274 exits/s) wal_syncs=5
+trial 2 exit reports back to back      acknowledged in     22.7 ms (   87935 exits/s) wal_syncs=3
+trial 2 a terminate reply before each  acknowledged in     29.4 ms (   68032 exits/s) wal_syncs=5
+trial 3 exit reports back to back      acknowledged in     22.2 ms (   90145 exits/s) wal_syncs=3
+trial 3 a terminate reply before each  acknowledged in     27.8 ms (   71988 exits/s) wal_syncs=5
+=== head, load average: 26.22 21.82 19.14 at 05:45:54Z
 exit_drain: 2000 exit reports in one burst, 3 trials
-trial 1 exit reports back to back      acknowledged in     23.5 ms (   85015 exits/s) wal_syncs=3
-trial 1 a terminate reply before each  acknowledged in     27.5 ms (   72692 exits/s) wal_syncs=5
-trial 2 exit reports back to back      acknowledged in     20.4 ms (   98184 exits/s) wal_syncs=3
-trial 2 a terminate reply before each  acknowledged in     31.6 ms (   63389 exits/s) wal_syncs=5
-trial 3 exit reports back to back      acknowledged in     41.6 ms (   48027 exits/s) wal_syncs=3
-trial 3 a terminate reply before each  acknowledged in     30.3 ms (   65932 exits/s) wal_syncs=5
-=== base, load average: 13.62 13.69 18.21 at 04:35:41Z
+trial 1 exit reports back to back      acknowledged in     23.5 ms (   85020 exits/s) wal_syncs=3
+trial 1 a terminate reply before each  acknowledged in     36.6 ms (   54669 exits/s) wal_syncs=5
+trial 2 exit reports back to back      acknowledged in     22.8 ms (   87704 exits/s) wal_syncs=3
+trial 2 a terminate reply before each  acknowledged in     29.1 ms (   68626 exits/s) wal_syncs=5
+trial 3 exit reports back to back      acknowledged in     24.0 ms (   83182 exits/s) wal_syncs=3
+trial 3 a terminate reply before each  acknowledged in     29.2 ms (   68465 exits/s) wal_syncs=5
+=== base, load average: 34.36 24.42 20.14 at 05:46:37Z
 exit_drain: 2000 exit reports in one burst, 3 trials
-trial 1 exit reports back to back      acknowledged in   8664.5 ms (     231 exits/s) wal_syncs=2000
-trial 1 a terminate reply before each  acknowledged in   6468.6 ms (     309 exits/s) wal_syncs=2000
-trial 2 exit reports back to back      acknowledged in   6608.4 ms (     303 exits/s) wal_syncs=2000
-trial 2 a terminate reply before each  acknowledged in   6237.0 ms (     321 exits/s) wal_syncs=2000
-trial 3 exit reports back to back      acknowledged in   6632.6 ms (     302 exits/s) wal_syncs=2000
-trial 3 a terminate reply before each  acknowledged in   6043.7 ms (     331 exits/s) wal_syncs=2000
-=== end, load average: 15.72 14.77 18.22 at 04:37:08Z
+trial 1 exit reports back to back      acknowledged in   6533.1 ms (     306 exits/s) wal_syncs=2000
+trial 1 a terminate reply before each  acknowledged in   6193.0 ms (     323 exits/s) wal_syncs=2000
+trial 2 exit reports back to back      acknowledged in   6168.9 ms (     324 exits/s) wal_syncs=2000
+trial 2 a terminate reply before each  acknowledged in   6541.6 ms (     306 exits/s) wal_syncs=2000
+trial 3 exit reports back to back      acknowledged in   7004.2 ms (     286 exits/s) wal_syncs=2000
+trial 3 a terminate reply before each  acknowledged in   6403.8 ms (     312 exits/s) wal_syncs=2000
+=== end, load average: 33.21 26.42 21.22 at 05:48:01Z
 ```
 
 ### Summary
 
 | | base, back to back | base, replies between | head, back to back | head, replies between |
 |---|---|---|---|---|
-| time to the last ack, six trials | 6,243.4 to 8,664.5 ms | 6,043.7 to 7,118.2 ms | 20.4 to 41.6 ms | 27.4 to 36.7 ms |
+| time to the last ack, six trials | 5,725.2 to 7,004.2 ms | 5,703.9 to 6,541.6 ms | 22.2 to 25.9 ms | 27.8 to 36.6 ms |
 | WAL syncs a trial | 2,000 | 2,000 | 3 | 5 |
 
-Earlier sittings of the same four legs against the same kind of base, at earlier heads of this change:
+Earlier sittings of the same four legs against the same kind of base, at earlier heads of this change, which held exits in the scheduler and wrote them as one batch operation of the log:
 
-- At `4cab0701`, where a terminate reply of another job was handled while exits were in hand: base 6,191.9 to 7,149.4 ms and 6,091.8 to 6,617.4 ms with 2,000 syncs in every trial; head 21.6 to 93.6 ms and 20.5 to 26.5 ms, with 3 syncs in ten trials and 4 in two, in both arms.
-- Two sittings before that: base 5,519 to 9,450 ms with 2,000 syncs in every trial; head 16.5 to 161.2 ms with 3 syncs in every trial (the 161.2 ms trial is one in which the log reported a slow WAL batch of 143 ms).
+- At `a2503ba2`: base 6,243.4 to 8,664.5 ms and 6,043.7 to 7,118.2 ms with 2,000 syncs in every trial; head 20.4 to 41.6 ms with 3 syncs and 27.4 to 36.7 ms with 5.
+- At `4cab0701`, where a terminate reply of another job was handled while exits were in hand: base 6,191.9 to 7,149.4 ms and 6,091.8 to 6,617.4 ms; head 21.6 to 93.6 ms and 20.5 to 26.5 ms, with 3 syncs in ten trials and 4 in two, in both arms.
+- Two sittings before that: base 5,519 to 9,450 ms; head 16.5 to 161.2 ms with 3 syncs in every trial (the 161.2 ms trial is one in which the log reported a slow WAL batch of 143 ms).
 
 ### Decision
 
-- **The session thread commits the exit reports it finds queued in one append to the log** (`SharedShardLog::append_exits`), and runs no handler while an exit is in hand: a terminate reply read meanwhile is set aside and delivered after the commit, and any other frame is handled after the commit. On the base every new exit is a log write of its own, 2,000 syncs for the burst and about 300 exits acknowledged a second on this host. On the head the burst is a few writes. Back to back: the first exit read alone, then what has queued meanwhile, up to 1,024 at a time, which is three syncs here; an empty queue in the middle of the burst adds one, as two trials at `4cab0701` showed. With a terminate reply before each exit, the replies set aside count against the same 1,024, so one write carries up to 512 exits: five syncs here. The spread between trials and sittings is far smaller than the gap.
-- **The cap counts the frames in hand, not the exits,** because it is what bounds how long an exit waits for its commit. The price is the two extra syncs of the second arm against `4cab0701`, where the replies were handled and not counted; that round could hold an exit for as long as such frames kept coming (the second review of #2488), and this one cannot.
-- **A count of syncs is not a count of batches.** A group that adds at least one record is one sync; a group that adds none (repeats, reports for a placement that is no longer current, a source's `Moved` report that only marks a move) is none. Every exit of this bench adds a record.
-- **Not measured:** admissions or ready events between the exits (each such frame ends a batch, so a burst interleaved with them one for one is a write for each exit, as on the base); a worker that re-sends unacknowledged exits (a repeat of a recorded exit writes nothing to the log on either side); a remote log (`LogHandle` in remote mode appends a batch's exits one request each, as before); arm64; a host where a sync is much cheaper than here; a dashboard-load run, which is the devex lead's on #2198.
+- **The session thread puts each exit report in the embedded log's write queue when it reads it** (`SharedShardLog::submit_exit`) **and waits for the answers together**, in the order read. On the base every new exit is queued and waited for on its own: 2,000 syncs for the burst and about 300 exits acknowledged a second on this host. On the head the exits queued before a wait are written by whichever writer leads the next group, usually the session thread at its first wait, in one sync.
+- **Why the syncs are 3 and 5 here.** Back to back: the first exit is read alone and waited for, then what has queued meanwhile, up to 1,024 pending at a time. With a terminate reply before each exit, the replies set aside while an exit is pending count against the same 1,024, so one wait covers up to 512 exits. The count is what bounds how long an exit's ack and a set-aside reply wait.
+- **The number of syncs is the log's grouping, not something the scheduler promises.** Another writer can lead a group that holds some of a session's exits, and an empty queue in the middle of a burst ends a wait early (two trials at `4cab0701` showed four syncs). A group that adds no record (repeats, reports for a placement that is no longer current, a source's `Moved` report that only marks a move) is no sync. Every exit of this bench adds a record, and the bench has one session and no other writer.
+- **Against the earlier heads** the times and the sync counts are the same within the spread; what changed is where an exit waits. It is in the log's queue from the moment it is read, ahead of any group write another thread queues later, where the earlier heads held it in the scheduler (the three reviews of #2488 each found a way for something to overtake it there).
+- **Not measured:** admissions or ready events between the exits (each such frame ends a wait, so a burst interleaved with them one for one is a sync for each exit, as on the base); several sessions or other writers at once; a worker that re-sends unacknowledged exits (a repeat of a recorded exit writes nothing to the log on either side); a remote log (each exit is one request there, made when it is read); arm64; a host where a sync is much cheaper than here; a dashboard-load run, which is the devex lead's on #2198.

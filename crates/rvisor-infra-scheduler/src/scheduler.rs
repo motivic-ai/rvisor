@@ -3664,8 +3664,10 @@ fn handle_worker_connection(
                     if let Some(hook) = &shared.before_session_decode {
                         hook(corr);
                     }
-                    let msg = decode_worker_payload(&hdr, &payload)
-                        .expect("the reader decoded these bytes before it queued them");
+                    // The reader decoded these bytes before it queued them.
+                    let Ok(msg) = decode_worker_payload(&hdr, &payload) else {
+                        continue;
+                    };
                     drop(payload);
                     match msg {
                         WorkerMessage::ExitReport(report) => {
