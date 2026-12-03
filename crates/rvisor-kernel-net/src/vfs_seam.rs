@@ -814,12 +814,19 @@ impl NetSubsystem {
         self.unix.gc_counters()
     }
 
-    /// Run one full Unix domain socket `SCM_RIGHTS` cycle-collection pass now,
-    /// release the resulting hitlist and deliver deferred wakes before returning,
-    /// and return the [`GcStats`] from this pass.
+    /// Run one Unix domain socket `SCM_RIGHTS` cycle-collection pass and return its
+    /// [`GcStats`].
     ///
-    /// Intended for the warden's stop-the-world snapshot path (called inside the
-    /// stop, before VFS capture) as well as direct diagnostic or test invocation.
+    /// Only tests and the `unix_gc` benchmark call this method directly. Guest activity
+    /// reaches the same pass through `maybe_collect_for_candidate` when the last external pin
+    /// drops with rights still in flight or when a rights drain leaves a candidate.
+    ///
+    /// The warden does not call this pass during stop-the-world snapshot capture. File
+    /// operations run by the pass can send signals. For example, releasing the last reference
+    /// to a controlling terminal's master sends `SIGHUP` followed by `SIGCONT` to its
+    /// foreground process group, if set. A caller under a stop must account for the
+    /// possibility that `SIGCONT` ends a job-control stop before capture, as well as for the
+    /// locks below.
     ///
     /// # Caller Guarantees
     /// - `thread` must be registered with the same [`rvisor_kernel_table::QuiescenceDomain`]
@@ -832,14 +839,14 @@ impl NetSubsystem {
     ///   hold another lock only if the call can complete without waiting, directly or through
     ///   other threads, for the caller to release it.
     /// - May be called with guest tasks stopped or running:
-    ///   - Under a stop-the-world pause, one call is a fixpoint: every unreachable group
-    ///     (including groups reachable only from another unreachable group) has its
-    ///     rights-bearing messages moved to the hitlist and all resulting releases and
-    ///     peer wakes finish before returning.
+    ///   - Under a stop-the-world pause, one scan moves the rights-bearing messages of every
+    ///     unreachable group to the hitlist, including groups reachable only from another
+    ///     unreachable group. The outermost release drain completes the queued releases and
+    ///     their peer wakes.
     ///   - With guest tasks running, it never takes anything from a reachable socket. An
-    ///     `epoll` readiness check in progress on a member holds a poll pin, which is not
-    ///     a root: the group's rights-bearing messages are emptied all the same and that
-    ///     member is released when the check ends.
+    ///     `epoll` readiness check holds a poll pin. The scan still empties an unreachable
+    ///     group's rights-bearing messages, and a dead member with outstanding poll pins is
+    ///     released when the last poll pin drops.
     /// - If the calling thread is already draining releases, this pass delivers its
     ///   scan-generated peer wakes and leaves its queued releases and the wakes they trigger
     ///   to that thread's outermost drain.
