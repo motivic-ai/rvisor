@@ -16,7 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use rvisor_blob::{BlobId, EXTENT_PAGE_SIZE, ExtentSource, ExtentTree, LocalDirStore};
+use rvisor_blob::{
+    BlobClass, BlobId, BlobStore, DEFAULT_LEAF_SIZE, EXTENT_PAGE_SIZE, ExtentSource, ExtentTree,
+    LeafManifest, LocalDirStore,
+};
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_pager::{
     BaseDiskCache, BlobRangeSource, DiskTreeWriteOptions, JobDisk, LazyJobDisk, PagerBlobStore,
@@ -654,14 +657,18 @@ fn create_refuses_an_existing_path_and_the_upper_is_removed_on_drop_unless_kept(
     assert_eq!(page, [5; 4096]);
 }
 
-fn cold_pager_disk(
-    base: &Base,
+fn cold_pager_disk_for_tree(
+    backing: &Arc<LocalDirStore>,
+    tree: &ExtentTree,
     tmp: &TempDir,
+    fetch_unit_bytes: Option<usize>,
 ) -> (PagerDaemon, Arc<CountingStore>, LazyJobDisk<PagerClient>) {
-    let store = Arc::new(CountingStore::new(Arc::clone(&base.store)));
+    let store = Arc::new(CountingStore::new(Arc::clone(backing)));
     let mut cfg = PagerConfig::new(tmp.path().join("pager-cache"));
     cfg.boot_id_override = Some("test-boot".into());
-    cfg.fetch_unit_bytes = 64 * KIB as usize;
+    if let Some(unit) = fetch_unit_bytes {
+        cfg.fetch_unit_bytes = unit;
+    }
     let daemon = PagerDaemon::new(cfg, store.clone()).expect("start pager daemon");
     let sock = tmp.path().join("pager.sock");
     daemon.bind_unix(&sock).expect("bind unix");
@@ -671,9 +678,16 @@ fn cold_pager_disk(
         .expect("register sandbox");
 
     let client = PagerClient::connect_unix(job, &sock).expect("connect");
-    let disk = LazyJobDisk::create(base.tree.clone(), client, tmp.path().join("job.upper"))
+    let disk = LazyJobDisk::create(tree.clone(), client, tmp.path().join("job.upper"))
         .expect("create lazy disk");
     (daemon, store, disk)
+}
+
+fn cold_pager_disk(
+    base: &Base,
+    tmp: &TempDir,
+) -> (PagerDaemon, Arc<CountingStore>, LazyJobDisk<PagerClient>) {
+    cold_pager_disk_for_tree(&base.store, &base.tree, tmp, Some(64 * KIB as usize))
 }
 
 #[test]
@@ -771,4 +785,194 @@ fn a_cold_page_of_a_written_tree_costs_its_sidecar_and_one_unit_through_the_page
     let without = cold_store.reads();
     assert_eq!((without.sidecar, without.sidecar_bytes), (1, 0));
     assert_eq!((without.get, without.get_bytes), (1, 2 * MIB));
+}
+
+#[test]
+fn lazy_disk_capture_writes_verified_sidecars_for_new_delta_blobs() {
+    let tmp = TempDir::new("lazy-capture-sidecars");
+    let base = Base::patterned(&tmp);
+    let base_blobs: HashSet<BlobId> = base
+        .tree
+        .all_runs()
+        .into_iter()
+        .filter_map(|run| match run.source {
+            ExtentSource::Blob { blob_id, .. } => Some(blob_id),
+            _ => None,
+        })
+        .collect();
+    assert!(!base_blobs.is_empty());
+
+    // Remove base sidecars so only sidecars written by capture can exist afterwards.
+    fs::remove_dir_all(base.store.root().join("lm")).expect("remove base sidecars");
+
+    let disk = base.lazy(tmp.path().join("job.upper"));
+
+    // Clean capture writes no blobs and no sidecars.
+    let (clean_tree, clean_stats) = disk.capture(base.store.as_ref()).expect("clean capture");
+    assert_eq!(clean_tree.root_blob(), base.tree.root_blob());
+    assert_eq!(clean_stats.data_blobs_written, 0);
+    for id in &base_blobs {
+        assert_eq!(base.store.get_leaf_manifest_sidecar(id).unwrap(), None);
+    }
+
+    // Write 144 KiB across two regions (with 64 KiB blob_cap -> 3 new delta blobs) plus a zeroed
+    // page override.
+    let mut rng = Rng(0x51DE_CA25);
+    disk.write_at(MIB, &rng.bytes(96 * KIB as usize))
+        .expect("write region 1");
+    disk.write_at(5 * MIB, &rng.bytes(48 * KIB as usize))
+        .expect("write region 2");
+    disk.write_at(0, &[0u8; PAGE as usize])
+        .expect("write zero override");
+
+    let (cap1, stats1) = disk
+        .capture_with_options(
+            base.store.as_ref(),
+            DiskTreeWriteOptions {
+                blob_cap: 64 * KIB as usize,
+                window_bytes: 64 * KIB as usize,
+            },
+        )
+        .expect("capture_with_options");
+    assert_eq!(stats1.data_blobs_written, 3);
+
+    let mut seen = HashSet::new();
+    let mut new_blobs_cap1 = 0usize;
+    let mut reused_base_blobs = 0usize;
+    for run in cap1.all_runs() {
+        let ExtentSource::Blob { blob_id, .. } = run.source else {
+            continue;
+        };
+        if !seen.insert(blob_id) {
+            continue;
+        }
+        if base_blobs.contains(&blob_id) {
+            reused_base_blobs += 1;
+            assert_eq!(
+                base.store.get_leaf_manifest_sidecar(&blob_id).unwrap(),
+                None,
+                "capture must not rewrite sidecars for unchanged base blobs"
+            );
+        } else {
+            new_blobs_cap1 += 1;
+            let data = base.store.get(&blob_id).expect("read delta blob");
+            let (computed_id, expected_manifest) =
+                LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE)
+                    .expect("compute leaf manifest");
+            assert_eq!(computed_id, blob_id);
+            assert_eq!(
+                base.store.get_leaf_manifest_sidecar(&blob_id).unwrap(),
+                Some(expected_manifest),
+                "capture must store a verified leaf manifest sidecar for each new delta blob"
+            );
+        }
+    }
+    assert_eq!(new_blobs_cap1, stats1.data_blobs_written);
+    assert!(reused_base_blobs > 0);
+
+    // Default-options capture (`LazyJobDisk::capture`) also writes the sidecar for its new blob.
+    disk.write_at(6 * MIB, &rng.bytes(16 * KIB as usize))
+        .expect("write region 3");
+    let (cap2, stats2) = disk.capture(base.store.as_ref()).expect("default capture");
+    assert_eq!(stats2.data_blobs_written, 1);
+    let mut seen_cap2 = HashSet::new();
+    let mut new_blobs_cap2 = 0usize;
+    for run in cap2.all_runs() {
+        let ExtentSource::Blob { blob_id, .. } = run.source else {
+            continue;
+        };
+        if !seen_cap2.insert(blob_id) || base_blobs.contains(&blob_id) {
+            continue;
+        }
+        new_blobs_cap2 += 1;
+        let data = base.store.get(&blob_id).expect("read default delta blob");
+        let (computed_id, expected_manifest) =
+            LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE)
+                .expect("compute leaf manifest");
+        assert_eq!(computed_id, blob_id);
+        assert_eq!(
+            base.store.get_leaf_manifest_sidecar(&blob_id).unwrap(),
+            Some(expected_manifest),
+            "default capture must store a verified leaf manifest sidecar"
+        );
+    }
+    assert_eq!(new_blobs_cap2, stats2.data_blobs_written);
+}
+
+#[test]
+fn a_cold_page_of_a_captured_delta_costs_its_sidecar_and_one_unit_through_the_pager() {
+    let tmp = TempDir::new("delta-cold-pager");
+    let base = Base::new(&tmp, 8 * MIB, &[(0, 256 * KIB)], 256 * KIB as usize);
+    let writer_disk = base.lazy(tmp.path().join("writer.upper"));
+
+    let mut rng = Rng(0xD317_A001);
+    let delta_off = 2 * MIB;
+    let delta_len = 2 * MIB;
+    let delta_bytes = rng.bytes(delta_len as usize);
+    writer_disk
+        .write_at(delta_off, &delta_bytes)
+        .expect("write delta");
+    let (delta_tree, stats) = writer_disk
+        .capture(base.store.as_ref())
+        .expect("capture delta");
+    assert_eq!(stats.data_blobs_written, 1);
+    assert_eq!(stats.data_bytes_written, delta_len);
+
+    let page_in_delta = MIB + PAGE;
+    let at = delta_off + page_in_delta;
+    let expected_page = &delta_bytes[page_in_delta as usize..(page_in_delta + PAGE) as usize];
+    let expected_sidecar_bytes =
+        rvisor_blob::LEAF_MANIFEST_HEADER_LEN as u64 + (delta_len / (64 * KIB)) * 32;
+
+    // 64 KiB fetch unit: 0 whole-blob GETs, reads the sidecar, fetches only one 64 KiB unit.
+    let cold_64k = TempDir::new("delta-cold-64k");
+    let (_daemon_64k, store_64k, disk_64k) =
+        cold_pager_disk_for_tree(&base.store, &delta_tree, &cold_64k, Some(64 * KIB as usize));
+    assert_eq!(read(&disk_64k, at, PAGE), expected_page);
+    assert_eq!(disk_64k.stats().base_resolves, 1);
+    assert_eq!(
+        store_64k.reads(),
+        Reads {
+            sidecar: 1,
+            sidecar_bytes: expected_sidecar_bytes,
+            head: 1,
+            get: 0,
+            get_bytes: 0,
+            range: 1,
+            range_bytes: 64 * KIB,
+        }
+    );
+
+    // Default 8 MiB fetch unit: still 0 whole-blob GETs, reads the sidecar, fetches one range unit.
+    let cold_default = TempDir::new("delta-cold-default");
+    let (_daemon_default, store_default, disk_default) =
+        cold_pager_disk_for_tree(&base.store, &delta_tree, &cold_default, None);
+    assert_eq!(read(&disk_default, at, PAGE), expected_page);
+    assert_eq!(disk_default.stats().base_resolves, 1);
+    assert_eq!(
+        store_default.reads(),
+        Reads {
+            sidecar: 1,
+            sidecar_bytes: expected_sidecar_bytes,
+            head: 1,
+            get: 0,
+            get_bytes: 0,
+            range: 1,
+            range_bytes: delta_len,
+        }
+    );
+
+    // Control check: once the captured sidecars are removed, a cold read falls back to a whole GET.
+    fs::remove_dir_all(base.store.root().join("lm")).expect("remove sidecars");
+    let cold_no_lm = TempDir::new("delta-cold-no-sidecars");
+    let (_daemon_no_lm, store_no_lm, disk_no_lm) = cold_pager_disk_for_tree(
+        &base.store,
+        &delta_tree,
+        &cold_no_lm,
+        Some(64 * KIB as usize),
+    );
+    assert_eq!(read(&disk_no_lm, at, PAGE), expected_page);
+    let without = store_no_lm.reads();
+    assert_eq!((without.sidecar, without.sidecar_bytes), (1, 0));
+    assert_eq!((without.get, without.get_bytes), (1, delta_len));
 }
