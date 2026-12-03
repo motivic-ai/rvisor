@@ -6,7 +6,7 @@ use std::os::fd::RawFd;
 
 use rvisor_kernel_core::PlatformError;
 
-use super::super::machine::{Machine, VcpuFd, VcpuGuard};
+use super::super::machine::{Machine, MachineRestoreError, VcpuFd, VcpuGuard};
 use super::super::sys::{
     E2BIG, KVM_GET_MP_STATE, KVM_SET_DEVICE_ATTR, KVM_SET_MP_STATE, KvmDeviceAttr, KvmMpState,
     errno_to_platform_error, kvm_ioctl,
@@ -90,7 +90,7 @@ fn uapi_from_bytes<T: UapiPod>(bytes: &[u8]) -> Result<T, PlatformError> {
 #[repr(C, align(16))]
 struct AlignedRegBuf([u8; 256]);
 
-fn reg_size_bytes(id: u64) -> usize {
+pub(super) fn reg_size_bytes(id: u64) -> usize {
     let shift = ((id & KVM_REG_SIZE_MASK) >> KVM_REG_SIZE_SHIFT) as u32;
     1usize << shift
 }
@@ -110,7 +110,7 @@ fn is_allowed_reg_id(id: u64) -> bool {
     )
 }
 
-fn get_reg_list(vcpu_fd: RawFd) -> Result<Vec<u64>, PlatformError> {
+pub(super) fn get_reg_list(vcpu_fd: RawFd) -> Result<Vec<u64>, PlatformError> {
     let mut hdr = [0u64; 1];
     let count = match kvm_ioctl(vcpu_fd, KVM_GET_REG_LIST, hdr.as_mut_ptr() as c_long) {
         Ok(_) | Err(E2BIG) => usize::try_from(hdr[0]).map_err(|_| PlatformError::Unsupported)?,
@@ -126,7 +126,11 @@ fn get_reg_list(vcpu_fd: RawFd) -> Result<Vec<u64>, PlatformError> {
     Ok(buf[1..1 + actual].to_vec())
 }
 
-fn get_one_reg_bytes(vcpu_fd: RawFd, id: u64, size: usize) -> Result<Vec<u8>, PlatformError> {
+pub(super) fn get_one_reg_bytes(
+    vcpu_fd: RawFd,
+    id: u64,
+    size: usize,
+) -> Result<Vec<u8>, PlatformError> {
     if size <= 256 {
         let mut buf = AlignedRegBuf([0u8; 256]);
         let req = KvmOneReg {
@@ -185,7 +189,7 @@ fn set_one_reg_bytes(vcpu_fd: RawFd, id: u64, bytes: &[u8]) -> Result<(), Platfo
     }
 }
 
-fn get_one_reg_u64(vcpu_fd: RawFd, id: u64) -> Result<u64, PlatformError> {
+pub(super) fn get_one_reg_u64(vcpu_fd: RawFd, id: u64) -> Result<u64, PlatformError> {
     let mut val = 0u64;
     let req = KvmOneReg {
         id,
@@ -196,13 +200,13 @@ fn get_one_reg_u64(vcpu_fd: RawFd, id: u64) -> Result<u64, PlatformError> {
     Ok(val)
 }
 
-fn vgic_attr_mpidr(mpidr_el1: u64) -> u64 {
+pub(super) fn vgic_attr_mpidr(mpidr_el1: u64) -> u64 {
     let aff0_2 = mpidr_el1 & 0x00ff_ffff;
     let aff3 = (mpidr_el1 >> 32) & 0xff;
     (aff3 << 56) | (aff0_2 << 32)
 }
 
-fn get_device_attr_u32(fd: RawFd, group: u32, attr: u64) -> Result<u32, PlatformError> {
+pub(super) fn get_device_attr_u32(fd: RawFd, group: u32, attr: u64) -> Result<u32, PlatformError> {
     let mut val = 0u32;
     let req = KvmDeviceAttr {
         flags: 0,
@@ -227,7 +231,7 @@ fn set_device_attr_u32(fd: RawFd, group: u32, attr: u64, val: u32) -> Result<(),
     Ok(())
 }
 
-fn get_device_attr_u64(fd: RawFd, group: u32, attr: u64) -> Result<u64, PlatformError> {
+pub(super) fn get_device_attr_u64(fd: RawFd, group: u32, attr: u64) -> Result<u64, PlatformError> {
     let mut val = 0u64;
     let req = KvmDeviceAttr {
         flags: 0,
@@ -843,17 +847,17 @@ fn save_locked(
     Ok(())
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(super) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
-    fn read_exact(&mut self, n: usize) -> Result<&'a [u8], PlatformError> {
+    pub(super) fn read_exact(&mut self, n: usize) -> Result<&'a [u8], PlatformError> {
         let end = self
             .pos
             .checked_add(n)
@@ -866,7 +870,7 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    fn read_u32(&mut self) -> Result<u32, PlatformError> {
+    pub(super) fn read_u32(&mut self) -> Result<u32, PlatformError> {
         let b = self.read_exact(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
@@ -888,7 +892,7 @@ impl<'a> Reader<'a> {
         uapi_from_bytes(sec)
     }
 
-    fn finish(self) -> Result<(), PlatformError> {
+    pub(super) fn finish(self) -> Result<(), PlatformError> {
         if self.pos != self.buf.len() {
             return Err(PlatformError::InvalidArgument);
         }
@@ -1345,8 +1349,10 @@ fn write_gic_line_levels(
     Ok(())
 }
 
-/// An error after the blob has been validated leaves the machine partly restored; discard it.
-pub(super) fn restore(m: &Machine<Arm64>, state: &[u8]) -> Result<(), PlatformError> {
+fn checked_restore_state<'a>(
+    m: &'a Machine<Arm64>,
+    state: &[u8],
+) -> Result<(Vec<VcpuGuard<'a>>, DecodedState), PlatformError> {
     let mut guards = Vec::with_capacity(m.vcpus.len());
     for vcpu in &m.vcpus {
         guards.push(vcpu.lock()?);
@@ -1360,12 +1366,25 @@ pub(super) fn restore(m: &Machine<Arm64>, state: &[u8]) -> Result<(), PlatformEr
 
     let decoded = decode_state(state, &m.config)?;
 
-    let mut mpidr_attrs = Vec::with_capacity(guards.len());
     for (guard, vcpu_state) in guards.iter().zip(&decoded.vcpus) {
         let dest_ids = get_reg_list(guard.as_raw_fd())?;
         if !vcpu_state.regs.iter().map(|r| r.id).eq(dest_ids) {
             return Err(PlatformError::InvalidArgument);
         }
+    }
+    Ok((guards, decoded))
+}
+
+pub(super) fn prepare_restore(m: &Machine<Arm64>, state: &[u8]) -> Result<(), MachineRestoreError> {
+    drop(checked_restore_state(m, state)?);
+    Ok(())
+}
+
+/// An error after the blob has been validated leaves the machine partly restored; discard it.
+pub(super) fn restore(m: &Machine<Arm64>, state: &[u8]) -> Result<(), PlatformError> {
+    let (guards, decoded) = checked_restore_state(m, state)?;
+    let mut mpidr_attrs = Vec::with_capacity(guards.len());
+    for guard in &guards {
         let mpidr = get_one_reg_u64(guard.as_raw_fd(), KVM_REG_ARM64_SYSREG_MPIDR_EL1)?;
         mpidr_attrs.push(vgic_attr_mpidr(mpidr));
     }

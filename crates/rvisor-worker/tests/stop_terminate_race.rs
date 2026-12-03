@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_blob::{BlobStore, ENVELOPE_VERSION, IndexEnvelope, IndexKind, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, DrainRequest, ExitReason, ExitRecord,
-    FrameHeader, HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm,
+    FrameHeader, HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
     PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, SnapshotMode, SnapshotParts,
     SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
     TerminateRequest, TerminateStatus, WorkerMessage,
@@ -357,6 +357,7 @@ fn spawn_job(cp_stream: &mut TcpStream, lease_term: LeaseTerm, job_id: JobId) {
             epoch: PlacementEpoch(1),
             tenant_id: 1,
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             source: SpawnSource::ColdBoot {
                 spec: BlobId::new(
                     BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -861,11 +862,15 @@ fn stop_whose_warden_ended_while_the_commit_is_published(
         data_socket: None,
         data_worker_socket: None,
         data_namespace_prefix: None,
+        gpu_scrub_command: None,
+        gpu_scrub_timeout_ms: 60_000,
+        gpu_every_job: false,
         gpu_broker_cgroup_parent: None,
         gpu_broker_uid: None,
         gpu_broker_gid: None,
         nvidia_driver_layer: None,
         net: None,
+        vivid: None,
         spec_validator: None,
         snapshot_committed_hook: Some(hook as Arc<dyn SnapshotCommittedHook>),
         job_lifecycle_hooks: Vec::new(),

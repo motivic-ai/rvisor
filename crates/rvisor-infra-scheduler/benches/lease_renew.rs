@@ -100,6 +100,7 @@ fn create(tag: u64) -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -129,6 +130,8 @@ fn run(arm: Arm, trial: usize) -> (Vec<Duration>, Duration) {
             total_memory_mib: 1 << 30,
             total_cpu_millis: 1 << 30,
             has_kvm: false,
+            vivid: false,
+            vivid_partial_restore: false,
             reclaimable: false,
             reclaim_notice_ms: 0,
             gpu_count: 0,

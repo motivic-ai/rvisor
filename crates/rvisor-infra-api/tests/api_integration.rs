@@ -528,13 +528,18 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         resume_old_form.body
     );
 
+    // A stop: the only exit a resume comes back from. Its manifest is recorded as the
+    // tenant's through another job, so the stopped job's own view does not change.
+    shared_log
+        .record_manifest_owner(JobId::new(0, 1), [0xA1; 32], 1)
+        .expect("record a manifest the tenant owns");
     shared_log
         .append_exit(
             LeaderTerm(3),
             ExitRecord {
                 record_version: RECORD_VERSION,
                 job_id: JobId::new(0, 3),
-                reason: ExitReason::Exited,
+                reason: ExitReason::Moved,
                 worker_id: 7,
                 epoch: PlacementEpoch(1),
                 attempt: Attempt(1),
@@ -548,7 +553,8 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
 
     let resume_req_id = "202122232425262728292a2b2c2d2e2f";
     let resume_body = format!(
-        r#"{{"request_id":"{resume_req_id}","mode":"resume","job_id":"job-0000000000000003"}}"#
+        r#"{{"request_id":"{resume_req_id}","mode":"resume","job_id":"job-0000000000000003","manifest_digest":"{}"}}"#,
+        "a1".repeat(32)
     );
     let r_res1 = http_send(
         addr,

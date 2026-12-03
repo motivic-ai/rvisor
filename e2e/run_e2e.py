@@ -1386,12 +1386,18 @@ def run_m3_tier(
 
     def case_stop_snapshot_and_resume() -> str:
         sb = rvisor.Sandbox(image=guest, wait_ready=wait_ready)
-        resumed: rvisor.Sandbox | None = None
+        job_id = sb.id
+
+        def same_job(what: str, got: str) -> None:
+            if got != job_id:
+                raise AssertionError(f"{what} changed job_id: {got} != {job_id}")
+
         try:
             snap = sb.pause()
             if not snap.snapshot_id or not snap.manifest_digest:
                 raise AssertionError(f"invalid stop snapshot: {snap}")
             status = sb.status()
+            same_job("status", sb.id)
             if status.state != "stopped":
                 raise AssertionError(
                     f"expected state='stopped' after stop snapshot, got {status.state!r}"
@@ -1402,22 +1408,150 @@ def run_m3_tier(
                 )
             if sb.resume(wait_ready=True) is not sb or sb.state == "stopped":
                 raise AssertionError(f"handle failed to resume in place: {sb!r}")
+            same_job("resume by handle", sb.id)
             sb.pause()
-            resumed = rvisor.Sandbox.resume(sb.id)
-            if resumed.id != sb.id:
-                raise AssertionError(f"resume changed job_id: {resumed.id} != {sb.id}")
-            return (
-                f"stopped={sb.id} (last_snapshot={snap.manifest_digest[:12]}...) "
-                f"-> resumed={resumed.id} (state={resumed.state})"
-            )
+            with rvisor.Client(os.environ.get("RVISOR_RPC_URL") or None) as client:
+                resumed = rvisor.Sandbox.resume(job_id, client=client, wait_ready=True)
+                same_job("resume by id", resumed.id)
+                if resumed.state != "running":
+                    raise AssertionError(f"resumed sandbox {resumed.id} is {resumed.state}")
+                return (
+                    f"stopped={job_id} (last_snapshot={snap.manifest_digest[:12]}...) "
+                    f"-> resumed={resumed.id} (state={resumed.state})"
+                )
         finally:
-            if resumed is not None:
-                resumed.terminate()
-            else:
+            with rvisor.Client() as cleanup:
+                cleanup.terminate_sandbox(job_id)
+
+    def case_terminate_is_final() -> str:
+        """A terminated job is not started again under its id, by id or by handle (#2122),
+        whether or not it was snapshotted while it ran. Such a snapshot starts a new job."""
+        # Ids as create returned them: a handle's own id follows whatever a later read answers.
+        started: list[str] = []
+        client = rvisor.Client()
+        expected_over = "rvrp" if os.environ.get("RVISOR_RPC_URL", "").strip() else "http"
+
+        def create(image: rvisor.Image | rvisor.Snapshot | None, ready: bool | None) -> rvisor.Sandbox:
+            request_id = rvisor.generate_request_id()
+            try:
+                sb = rvisor.Sandbox(image=image, request_id=request_id, wait_ready=ready)
+            except Exception as create_error:
                 try:
-                    sb.terminate()
-                except Exception:
-                    pass
+                    started.append(rvisor.Sandbox(image=image, request_id=request_id, wait_ready=False).id)
+                except Exception as recovery_error:
+                    raise AssertionError(
+                        f"create {request_id} failed: {create_error}; recovery failed: {recovery_error}"
+                    ) from recovery_error
+                raise
+            started.append(sb.id)
+            return sb
+
+        def terminate(job_id: str) -> rvisor.SandboxInfo:
+            try:
+                client.terminate_sandbox(job_id, grace_ms=0)
+                final = client.wait_for_exit(job_id, timeout=10.0)
+            except Exception as exc:
+                raise AssertionError(f"could not terminate {job_id}: {exc}") from exc
+            if final.job_id != job_id or final.state != "exited" or final.exit is None:
+                raise AssertionError(f"expected {job_id} to have exited, got {final}")
+            return final
+
+        def lifecycle(info: rvisor.SandboxInfo) -> dict[str, object]:
+            return {
+                "job_id": info.job_id,
+                "state": info.state,
+                "exit": info.exit,
+                "worker_id": info.worker_id,
+                "attempt": info.attempt,
+                "epoch": info.epoch,
+                "last_snapshot": info.last_snapshot,
+            }
+
+        def refused(sb: rvisor.Sandbox, snapshotted: bool) -> list[str]:
+            job_id = sb.id
+            final = terminate(job_id)
+            before = lifecycle(final)
+            if (final.last_snapshot is not None) != snapshotted:
+                raise AssertionError(f"last_snapshot of a job snapshotted={snapshotted}: {final}")
+            ways = [
+                ("by id", lambda: rvisor.Sandbox.resume(job_id, wait_ready=wait_ready)),
+                ("by handle", lambda: sb.resume(wait_ready=wait_ready)),
+            ]
+            if snapshotted:
+                ways.append((
+                    "with its snapshot",
+                    lambda: rvisor.Sandbox.resume(
+                        job_id, manifest_digest=final.last_snapshot, wait_ready=wait_ready
+                    ),
+                ))
+            refusals = []
+            for how, resume in ways:
+                try:
+                    resumed = resume()
+                except rvisor.ApiError as exc:
+                    over = "rvrp" if exc.message.startswith("rvrp:") else "http"
+                    code = "failed_precondition" if expected_over == "rvrp" else "resume_conflict"
+                    if (over, exc.status, exc.code) != (expected_over, 409, code):
+                        raise AssertionError(
+                            f"resume {how} of {job_id}: expected 409/{code} over {expected_over}, "
+                            f"got {exc.status}/{exc.code} over {over}"
+                        ) from exc
+                    refusals.append(f"{exc.status}/{exc.code} {over}")
+                else:
+                    started.append(resumed.id)
+                    raise AssertionError(
+                        f"a terminated job (snapshotted={snapshotted}) was resumed {how}: "
+                        f"asked for {job_id}, got {resumed.id} in state {resumed.state}"
+                    )
+                after = lifecycle(client.get_sandbox(job_id))
+                for field, value in before.items():
+                    if after[field] != value:
+                        raise AssertionError(
+                            f"refused resume {how} changed {job_id} {field}: {value!r} -> {after[field]!r}"
+                        )
+            if len(refusals) != (3 if snapshotted else 2):
+                raise AssertionError(f"incomplete resume coverage for {job_id}: {refusals}")
+            return refusals
+
+        case_error = None
+        try:
+            plain = create(guest, wait_ready)
+            refusals = refused(plain, snapshotted=False)
+
+            kept = create(guest, wait_ready)
+            snap = kept.snapshot(mode=rvisor.SnapshotMode.FORK)
+            refusals += refused(kept, snapshotted=True)
+            clone = create(snap, True)
+            if clone.id in (plain.id, kept.id):
+                raise AssertionError(f"a clone of a terminated job's snapshot took its id: {clone.id}")
+            if clone.state != "running":
+                raise AssertionError(f"expected clone {clone.id} to be running, got {clone.state}")
+
+            # Terminating a paused sandbox ends it too: what was resumable no longer is.
+            paused = create(guest, wait_ready)
+            paused.pause()
+            refusals += refused(paused, snapshotted=True)
+            return (
+                f"terminated={plain.id},{kept.id},{paused.id}: {len(refusals)} resumes refused "
+                f"({', '.join(sorted(set(refusals)))}); "
+                f"the snapshot of {kept.id} starts {clone.id}"
+            )
+        except Exception as exc:
+            case_error = exc
+            raise
+        finally:
+            errors = []
+            for job_id in dict.fromkeys(started):
+                try:
+                    terminate(job_id)
+                except Exception as exc:
+                    errors.append(str(exc))
+            client.close()
+            if errors:
+                message = "cleanup failed: " + "; ".join(errors)
+                if case_error is not None:
+                    message = f"{type(case_error).__name__}: {case_error}; {message}"
+                raise AssertionError(message)
 
     def case_delete_snapshot_lifecycle() -> str:
         with rvisor.Sandbox(image=guest, wait_ready=wait_ready) as sb:
@@ -1441,6 +1575,7 @@ def run_m3_tier(
         ("snapshot_and_create_from_snapshot", case_snapshot_and_create_from_snapshot),
         ("fork_sandbox", case_fork_sandbox),
         ("stop_snapshot_and_resume", case_stop_snapshot_and_resume),
+        ("terminate_is_final", case_terminate_is_final),
         ("delete_snapshot_lifecycle", case_delete_snapshot_lifecycle),
     ]:
         results.append(_run_case("m3", name, fn, strict=strict))

@@ -64,6 +64,7 @@ fn create_record_fixed_256_bytes_and_flags() {
         environment_id: 17,
         mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 2, 0, 0],
         attribution_id: [0xCD; 16],
+        origin_request_id: [0; 16],
     };
 
     let bytes = req.encode().unwrap();
@@ -184,7 +185,7 @@ fn create_record_fixed_256_bytes_and_flags() {
     ));
 
     // Reserved bytes must be zero.
-    for idx in [147usize, 151, 172, 175, 224, 255] {
+    for idx in [147usize, 151, 172, 175, 240, 255] {
         let mut dirty = rbytes;
         dirty[idx] = 1;
         assert_eq!(
@@ -224,6 +225,7 @@ fn bare_runtime_requires_terminate_preemption_outcome() {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
 
     // Bare + Terminate round-trips cleanly across tiers.
@@ -306,6 +308,7 @@ fn compute_request(
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -401,7 +404,7 @@ fn batch_tier_carries_a_wall_clock_start_deadline_at_bytes_152_to_160() {
     );
 
     // The bytes around the field stay reserved.
-    for i in [147usize, 151, 172, 175, 224, 255] {
+    for i in [147usize, 151, 172, 175, 240, 255] {
         let mut b = bytes;
         b[i] = 1;
         assert_eq!(
@@ -532,12 +535,12 @@ fn placement_and_exit_records_fixed_64_bytes() {
     assert_eq!(ExitRecord::decode(&e_bytes).unwrap(), e);
 }
 
-/// Default frames use `PROTOCOL_VERSION` (5); older versions 1..=4 are refused.
+/// Default frames use `PROTOCOL_VERSION` (6); older versions 1..=5 are refused.
 #[test]
-fn default_frames_use_protocol_version_5_and_refuse_older() {
+fn default_frames_use_protocol_version_6_and_refuse_older() {
     assert_eq!(DEFAULT_FRAME_VERSION, PROTOCOL_VERSION);
-    assert_eq!(PROTOCOL_VERSION, 5);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 5);
+    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 6);
 
     let terminate = WorkerMessage::TerminateRequest(TerminateRequest {
         leader_term: LeaderTerm(1),
@@ -553,7 +556,7 @@ fn default_frames_use_protocol_version_5_and_refuse_older() {
             .encode_frame_with_version(PROTOCOL_VERSION, 7)
             .unwrap()
     );
-    assert_eq!(FrameHeader::decode_worker(&frame).unwrap().version, 5);
+    assert_eq!(FrameHeader::decode_worker(&frame).unwrap().version, 6);
 
     let ready = WardenControlMessage::Ready;
     let frame = ready.encode_frame(7).unwrap();
@@ -563,7 +566,7 @@ fn default_frames_use_protocol_version_5_and_refuse_older() {
             .encode_frame_with_version(PROTOCOL_VERSION, 7)
             .unwrap()
     );
-    assert_eq!(FrameHeader::decode(&frame).unwrap().version, 5);
+    assert_eq!(FrameHeader::decode(&frame).unwrap().version, 6);
 }
 
 #[test]
@@ -580,6 +583,7 @@ fn spawn_source_bare_has_its_own_wire_tag() {
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Bare,
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
         tenant_id: 0,
@@ -638,6 +642,7 @@ fn spawn_source_image_build_has_its_own_wire_tag() {
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
         tenant_id: 7,
@@ -787,6 +792,7 @@ fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
         tenant_id: 0x0123_4567_89AB_CDEF,
@@ -879,6 +885,8 @@ fn worker_and_warden_messages_roundtrip() {
                 total_memory_mib: 16384,
                 total_cpu_millis: 8000,
                 has_kvm: false,
+                vivid: false,
+                vivid_partial_restore: false,
                 reclaimable: true,
                 reclaim_notice_ms: 120_000,
                 gpu_count: 0,
@@ -912,6 +920,7 @@ fn worker_and_warden_messages_roundtrip() {
                         spec: BlobId::new(idx_tag, [0xAA; 32]),
                     },
                     mode: SpawnMode::Clone,
+                    runtime: JobRuntime::Rvisor,
                     limits: JobLimits {
                         cpu_millis: 1000,
                         memory_mib: 256,
@@ -931,6 +940,7 @@ fn worker_and_warden_messages_roundtrip() {
                         spec: BlobId::ZERO,
                     },
                     mode: SpawnMode::Resume,
+                    runtime: JobRuntime::Rvisor,
                     limits: JobLimits {
                         cpu_millis: 2000,
                         memory_mib: 1024,
@@ -949,6 +959,7 @@ fn worker_and_warden_messages_roundtrip() {
                         spec: BlobId::new(idx_tag, [0xDD; 32]),
                     },
                     mode: SpawnMode::Clone,
+                    runtime: JobRuntime::Bare,
                     limits: JobLimits {
                         cpu_millis: 500,
                         memory_mib: 128,
@@ -967,6 +978,7 @@ fn worker_and_warden_messages_roundtrip() {
                         spec: BlobId::new(idx_tag, [0xEE; 32]),
                     },
                     mode: SpawnMode::Clone,
+                    runtime: JobRuntime::Rvisor,
                     limits: JobLimits {
                         cpu_millis: 500,
                         memory_mib: 128,
@@ -1225,6 +1237,7 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     assert!(matches!(
         bad_tag_req.encode(),
@@ -1233,23 +1246,25 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
 }
 
 #[test]
-fn protocol_v5_messages_round_trip_and_older_versions_are_refused() {
+fn protocol_v6_messages_round_trip_and_older_versions_are_refused() {
     use rvisor_protocol::{
         LeaseRenewRequest, LeaseRenewResponse, ShardWatermark, SnapshotRequest, SnapshotResponse,
         SnapshotStatus, TelemetryBatch,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 5);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 5);
-    assert_eq!(negotiate_protocol_version(1, 5), Some(5));
-    assert_eq!(negotiate_protocol_version(5, 5), Some(5));
+    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 6);
+    assert_eq!(negotiate_protocol_version(1, 6), Some(6));
+    assert_eq!(negotiate_protocol_version(6, 6), Some(6));
+    assert_eq!(negotiate_protocol_version(1, 5), None);
+    assert_eq!(negotiate_protocol_version(5, 5), None);
     assert_eq!(negotiate_protocol_version(1, 4), None);
     assert_eq!(negotiate_protocol_version(1, 1), None);
     assert_eq!(negotiate_protocol_version(1, 2), None);
     assert_eq!(negotiate_protocol_version(2, 3), None);
     assert_eq!(negotiate_protocol_version(4, 4), None);
 
-    let v5_worker_msgs = [
+    let current_worker_msgs = [
         WorkerMessage::TelemetryBatch(TelemetryBatch {
             worker_id: 42,
             lease_term: LeaseTerm(7),
@@ -1318,11 +1333,11 @@ fn protocol_v5_messages_round_trip_and_older_versions_are_refused() {
         }),
     ];
 
-    for (i, msg) in v5_worker_msgs.iter().enumerate() {
+    for (i, msg) in current_worker_msgs.iter().enumerate() {
         let frame = msg
             .encode_frame_with_version(PROTOCOL_VERSION, 500 + i as u64)
-            .expect("encode v5 worker message");
-        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode v5 worker message");
+            .expect("encode worker message");
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode worker message");
         assert_eq!(hdr.version, PROTOCOL_VERSION);
         assert_eq!(hdr.correlation_id, 500 + i as u64);
         assert_eq!(&decoded, msg);
@@ -1378,9 +1393,9 @@ fn protocol_v5_messages_round_trip_and_older_versions_are_refused() {
     {
         let frame = msg
             .encode_frame_with_version(PROTOCOL_VERSION, 900 + i as u64)
-            .expect("encode v5 warden message");
+            .expect("encode warden message");
         let (hdr, decoded) =
-            WardenControlMessage::decode_frame(&frame).expect("decode v5 warden message");
+            WardenControlMessage::decode_frame(&frame).expect("decode warden message");
         assert_eq!(hdr.version, PROTOCOL_VERSION);
         assert_eq!(&decoded, msg);
         for old_ver in 1u16..PROTOCOL_VERSION {
@@ -2268,11 +2283,11 @@ fn create_flags_sensitive_bit_and_reserved_bits() {
         assert_eq!(decoded.flags.is_sensitive(), is_sensitive);
     }
 
-    // Reserved bits 4..=7 and 20..=31 must still be rejected on validate(), encode(), and decode().
+    // Reserved bits 5..=7 and 20..=31 must still be rejected on validate(), encode(), and decode().
     let valid_wire = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0)
         .encode()
         .unwrap();
-    for bit in (4u32..=7).chain(20u32..=31) {
+    for bit in (5u32..=7).chain(20u32..=31) {
         let bad_flags = CreateFlags(sensitive.raw() | (1u32 << bit));
         assert_eq!(
             bad_flags.validate(),
@@ -2296,6 +2311,88 @@ fn create_flags_sensitive_bit_and_reserved_bits() {
             "decode must reject reserved bit {bit}"
         );
     }
+}
+
+#[test]
+fn create_flags_claims_manifest_is_bit_4_of_a_create_that_names_a_manifest() {
+    let base = CreateFlags::new(
+        CreateMode::Create,
+        JobTier::Spot,
+        PreemptionOutcome::Stop,
+        false,
+    );
+    assert!(!base.claims_manifest());
+    let claims = base.with_claims_manifest(true);
+    assert_eq!(claims.raw(), base.raw() | (1 << 4));
+    assert!(claims.claims_manifest());
+    assert_eq!(claims.validate(), Ok(()));
+    assert_eq!(
+        (claims.tier(), claims.preemption_outcome()),
+        (Ok(JobTier::Spot), Ok(PreemptionOutcome::Stop))
+    );
+    assert_eq!(claims.with_claims_manifest(false), base);
+
+    let mut req = compute_request(JobKind::Sandbox, JobTier::Spot, 0);
+    req.flags = claims;
+    let wire = req.encode().unwrap();
+    assert_eq!(wire[112] & 0x10, 0x10);
+    let decoded = JobCreateRequest::decode(&wire).unwrap();
+    assert_eq!(decoded, req);
+    assert!(decoded.flags.claims_manifest());
+
+    // A claim needs a manifest to claim.
+    let no_manifest = WireError::InvalidField(
+        "create_flags.claims_manifest on a create requires a non-zero manifest_digest",
+    );
+    req.manifest_digest = [0; 32];
+    assert_eq!(req.encode(), Err(no_manifest.clone()));
+    let mut bare_wire = wire;
+    bare_wire[32..64].fill(0);
+    assert_eq!(JobCreateRequest::decode(&bare_wire), Err(no_manifest));
+
+    // The record a job holds after a resume keeps the bit and the request of the create that
+    // made the job, so it still says how the job was made. It claims nothing, so it needs no
+    // manifest for the bit's sake.
+    let resume = CreateFlags::new(
+        CreateMode::Resume,
+        JobTier::Spot,
+        PreemptionOutcome::Stop,
+        false,
+    )
+    .with_claims_manifest(true);
+    assert_eq!(resume.validate(), Ok(()));
+    for manifest in [[0xA7; 32], [0; 32]] {
+        let resumed = JobCreateRequest {
+            flags: resume,
+            job_id: JobId::new(0, 7),
+            manifest_digest: manifest,
+            origin_request_id: [0xC4; 16],
+            ..req
+        };
+        let wire = resumed.encode().unwrap();
+        assert_eq!(wire[224..240], [0xC4; 16]);
+        let decoded = JobCreateRequest::decode(&wire).unwrap();
+        assert_eq!(decoded, resumed);
+        assert!(decoded.flags.claims_manifest());
+        assert_eq!(decoded.creating_request_id(), [0xC4; 16]);
+        // What follows it is still reserved.
+        let mut past = wire;
+        past[240] = 1;
+        assert_eq!(
+            JobCreateRequest::decode(&past),
+            Err(WireError::NonZeroReserved("create_record.reserved"))
+        );
+    }
+
+    // A create is its own origin and names no other.
+    req.manifest_digest = [0xA7; 32];
+    assert_eq!(req.creating_request_id(), req.request_id);
+    let named = WireError::InvalidField("origin_request_id must be zero for CreateMode::Create");
+    let mut create_wire = req.encode().unwrap();
+    req.origin_request_id = [0xC4; 16];
+    assert_eq!(req.encode(), Err(named.clone()));
+    create_wire[224..240].fill(0xC4);
+    assert_eq!(JobCreateRequest::decode(&create_wire), Err(named));
 }
 
 #[test]
@@ -2445,6 +2542,7 @@ fn all_three_records_reject_every_truncation_trailing_bytes_and_every_reserved_b
         environment_id: 42,
         mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 9, 0, 0],
         attribution_id: [0x77; 16],
+        origin_request_id: [0; 16],
     };
     let create_wire = create.encode().unwrap();
     for len in 0..JobCreateRequest::WIRE_LEN {
@@ -2466,7 +2564,7 @@ fn all_three_records_reject_every_truncation_trailing_bytes_and_every_reserved_b
             "create trailing {extra}"
         );
     }
-    for idx in (147..152).chain(172..176).chain(224..256) {
+    for idx in (147..152).chain(172..176).chain(240..256) {
         let mut dirty = create_wire;
         dirty[idx] = 0x80;
         assert_eq!(
@@ -2590,8 +2688,7 @@ fn golden_bytes_for_fully_populated_v2_records() {
             PreemptionOutcome::Stop,
             true,
         )
-        .with_sensitive(true)
-        .with_resume_require_stopped(true),
+        .with_sensitive(true),
         policy_id: 0x1122_3344,
         affinity_hint: AffinityHint {
             worker_id: 0x0102_0304_0506_0708,
@@ -2613,6 +2710,7 @@ fn golden_bytes_for_fully_populated_v2_records() {
             0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD,
             0xAE, 0xAF,
         ],
+        origin_request_id: [0; 16],
     };
     let expected_create: [u8; 256] = [
         // 0..16: version(2), blob_tag(1), kind(1), shape_class(4), tenant_id(8)
@@ -2628,7 +2726,7 @@ fn golden_bytes_for_fully_populated_v2_records() {
         0x5E, 0x5F, // 96..112: cpu_millis(4), memory_mib(4), deadline_unix_ms(8)
         0xD0, 0x07, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0xE6, 0xD5, 0xC4, 0xB3, 0xA2, 0x01, 0x00,
         0x00, // 112..120: flags(4), policy_id(4)
-        0x0F, 0x02, 0x01, 0x00, 0x44, 0x33, 0x22, 0x11, // 120..136: affinity_hint(16)
+        0x07, 0x02, 0x01, 0x00, 0x44, 0x33, 0x22, 0x11, // 120..136: affinity_hint(16)
         0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x0D, 0x0C, 0x0B, 0x0A, 0x0F, 0x0E, 0x01,
         0x00, // 136..152: job_id(10), runtime(1), reserved(5)
         0x02, 0x01, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -2640,7 +2738,7 @@ fn golden_bytes_for_fully_populated_v2_records() {
         0x80, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x80, // 208..224: attribution_id(16)
         0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE,
-        0xAF, // 224..256: reserved(32)
+        0xAF, // 224..256: origin_request_id(16), reserved(16)
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00,
@@ -2712,6 +2810,8 @@ fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
         total_memory_mib: 16384,
         total_cpu_millis: 8000,
         has_kvm: true,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable: false,
         reclaim_notice_ms: 0,
         gpu_count: u16::try_from(gpu_classes.len()).unwrap(),
@@ -2831,15 +2931,15 @@ fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
 }
 
 #[test]
-fn worker_protocol_refuses_versions_1_through_4_at_header_decode_for_every_message_type() {
-    assert_eq!(PROTOCOL_VERSION, 5);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 5);
+fn worker_protocol_refuses_versions_1_through_5_at_header_decode_for_every_message_type() {
+    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 6);
 
     // Every WorkerMessage tag (1..=26) and WardenControlMessage tag (100..=116)
-    // must be refused by FrameHeader::decode / decode_worker at versions 0..=4 and 6
+    // must be refused by FrameHeader::decode / decode_worker at versions 0..=5 and 7
     // BEFORE any payload bytes are inspected.
     let all_msg_types: Vec<u16> = (1..=26).chain(100..=116).collect();
-    for version in [0u16, 1, 2, 3, 4, 6] {
+    for version in [0u16, 1, 2, 3, 4, 5, 7] {
         for &msg_type in &all_msg_types {
             let hdr = FrameHeader {
                 version,

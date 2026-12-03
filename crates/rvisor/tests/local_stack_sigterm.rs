@@ -13,7 +13,6 @@ mod unix_tests {
     use std::fs;
     use std::io::{BufRead, BufReader};
     use std::net::{SocketAddr, TcpStream};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,11 +124,16 @@ mod unix_tests {
         assert!(status.success(), "kill {sig} {pid} failed: {status}");
     }
 
+    /// Written by a child: a file this process wrote can still be open for writing in another
+    /// test's forked child when it is executed, which fails with `ETXTBSY`.
     fn write_executable(path: &Path, content: &str) {
-        fs::write(path, content).expect("write mock executable");
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
+        let status = Command::new("sh")
+            .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+            .arg(path)
+            .arg(content)
+            .status()
+            .expect("run sh");
+        assert!(status.success(), "write {}", path.display());
     }
 
     /// Create self-contained Python mock daemons in `bin_dir` that mimic the CLI
@@ -385,6 +389,10 @@ while True:
                 "real",
                 "--worker",
                 "null",
+                "--workers",
+                "2",
+                "--log-dir",
+                tmp.path().to_str().unwrap(),
                 "--bin-dir",
                 bin_dir.to_str().unwrap(),
                 "--addr-file",
@@ -418,9 +426,32 @@ while True:
             guard.track_pid(pid);
         }
         assert!(
-            matches!(child_pids.len(), 3 | 4),
-            "expected 3 or 4 direct children (scheduler, api, null-worker[, rvisor-infra-data]), found {child_pids:?}"
+            matches!(child_pids.len(), 4 | 5),
+            "expected 4 or 5 direct children (scheduler, api, two null workers[, rvisor-infra-data]), found {child_pids:?}"
         );
+
+        // A worker installs its handlers before it prints its join line; the supervisor's logs
+        // are written by threads that can trail the children.
+        let worker_log = |idx: usize, marker: &str, within: Duration| {
+            let path = tmp
+                .path()
+                .join(format!("rvisor-bench-null-worker-{idx}.err"));
+            let deadline = Instant::now() + within;
+            loop {
+                let log = fs::read_to_string(&path).unwrap_or_default();
+                if log.contains(marker) {
+                    return log;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "worker {idx} has no {marker:?} within {within:?}: {log}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        for idx in 0..2 {
+            worker_log(idx, " join lease_term=", Duration::from_secs(5));
+        }
 
         send_signal(rvisor_pid, "-TERM");
         let exit_deadline = Instant::now() + Duration::from_secs(5);
@@ -446,6 +477,16 @@ while True:
                 !pid_is_alive(pid),
                 "LEAKED real daemon pid={pid} after SIGTERM to rvisor local up"
             );
+        }
+        for idx in 0..2 {
+            let log = worker_log(idx, " frames ", Duration::from_secs(2));
+            for marker in [" exit path=sigterm ", " frames "] {
+                assert_eq!(
+                    log.lines().filter(|line| line.contains(marker)).count(),
+                    1,
+                    "worker {idx} missing or duplicate {marker:?}: {log}"
+                );
+            }
         }
         assert!(
             TcpStream::connect_timeout(&bound_addr, Duration::from_millis(200)).is_err(),

@@ -79,6 +79,7 @@ pub(crate) enum WalPayload {
         tenant_id: TenantId,
         manifest: Digest,
         job_id: JobId,
+        capture_incarnation: u64,
     },
     /// Kind 6. Removes `(tenant_id, manifest)` from `manifest_owners` and clears `last_snapshot`
     /// on any job of `tenant_id` pointing at `manifest`.
@@ -624,13 +625,16 @@ fn encode_wal_frame(
             tenant_id,
             manifest,
             job_id,
+            capture_incarnation,
         } => {
             out[body_start + 8] = WAL_KIND_MANIFEST_OWNER;
             out[payload_start..payload_start + 8].copy_from_slice(&tenant_id.to_le_bytes());
             out[payload_start + 8..payload_start + 40].copy_from_slice(manifest);
             out[payload_start + 40..payload_start + 40 + JobId::WIRE_LEN]
                 .copy_from_slice(&job_id.to_le_bytes());
-            40 + JobId::WIRE_LEN
+            let end = payload_start + 40 + JobId::WIRE_LEN;
+            out[end..end + 8].copy_from_slice(&capture_incarnation.to_le_bytes());
+            48 + JobId::WIRE_LEN
         }
         WalPayload::RemoveManifestOwner {
             tenant_id,
@@ -745,7 +749,7 @@ fn decode_wal_body(body: &[u8]) -> Result<WalRecord, LogError> {
             WalPayload::TermAdvance(term)
         }
         WAL_KIND_MANIFEST_OWNER => {
-            if payload_bytes.len() != 40 + JobId::WIRE_LEN {
+            if payload_bytes.len() != 48 + JobId::WIRE_LEN {
                 return Err(LogError::Corruption(format!(
                     "WAL manifest owner payload length mismatch: got {}",
                     payload_bytes.len()
@@ -754,7 +758,12 @@ fn decode_wal_body(body: &[u8]) -> Result<WalRecord, LogError> {
             WalPayload::ManifestOwner {
                 tenant_id: u64::from_le_bytes(payload_bytes[..8].try_into().unwrap()),
                 manifest: payload_bytes[8..40].try_into().unwrap(),
-                job_id: JobId::from_le_bytes(payload_bytes[40..].try_into().unwrap()),
+                job_id: JobId::from_le_bytes(
+                    payload_bytes[40..40 + JobId::WIRE_LEN].try_into().unwrap(),
+                ),
+                capture_incarnation: u64::from_le_bytes(
+                    payload_bytes[40 + JobId::WIRE_LEN..].try_into().unwrap(),
+                ),
             }
         }
         WAL_KIND_REMOVE_MANIFEST_OWNER => {
@@ -1376,16 +1385,21 @@ mod tests {
                 tenant_id: 42,
                 manifest: [0xCD; 32],
                 job_id: JobId::new(3, 7),
+                capture_incarnation: 0x123456789abcdef0,
             },
         };
         let with_job_len = encode_wal_frame(&with_job, &mut frame).unwrap();
         assert_eq!(
             with_job_len,
-            WAL_FRAME_PREFIX_LEN + WAL_BODY_HEADER_LEN + 40 + JobId::WIRE_LEN
+            WAL_FRAME_PREFIX_LEN + WAL_BODY_HEADER_LEN + 48 + JobId::WIRE_LEN
         );
         let decoded_with_job =
             decode_wal_body(&frame[WAL_FRAME_PREFIX_LEN..with_job_len]).expect("decode with job");
         assert_eq!(decoded_with_job, with_job);
+        assert!(matches!(
+            decode_wal_body(&frame[WAL_FRAME_PREFIX_LEN..with_job_len - 8]),
+            Err(LogError::Corruption(_))
+        ));
 
         let removed = WalRecord {
             log_index: 3,
@@ -1536,6 +1550,7 @@ mod tests {
                 MESH_ID_BIT | 4,
             ],
             attribution_id: [0xEE; 16],
+            origin_request_id: [0; 16],
         };
         let rec = WalRecord {
             log_index: 1,

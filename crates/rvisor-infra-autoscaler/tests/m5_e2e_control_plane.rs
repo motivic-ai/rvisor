@@ -955,6 +955,8 @@ fn make_probe(reclaimable: bool, cpu_millis: u32, mem_mib: u32, build_byte: u8) 
         total_memory_mib: mem_mib,
         total_cpu_millis: cpu_millis,
         has_kvm: true,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable,
         reclaim_notice_ms: if reclaimable { 120_000 } else { 0 },
         gpu_count: 0,
@@ -1009,6 +1011,7 @@ fn make_placement_req(seq: u64, tier: JobTier, cpu: u32, mem: u32) -> BatchPlace
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     BatchPlacementRequest::new(JobId::new(0, seq), req)
 }
@@ -1051,6 +1054,7 @@ fn find_request_id_for_shard(
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         if route_shard(&probe_req, 2) == target_shard {
             let hex: String = rid.iter().map(|b| format!("{b:02x}")).collect();

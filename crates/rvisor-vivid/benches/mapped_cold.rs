@@ -299,7 +299,7 @@ mod bench {
         let image = open(&image_path, false);
         let resolve_image = {
             let (armed, held_pages) = (Arc::clone(&armed), Arc::clone(&held_pages));
-            move |memory: &MappedMemory<'_>, offset: u64, _: u64| {
+            move |memory: &MappedMemory, offset: u64, _: u64| {
                 if armed.load(Ordering::Acquire) {
                     held_pages.fetch_add(1, Ordering::AcqRel);
                     thread::sleep(EXEC_PAGE_DELAY);
@@ -315,7 +315,7 @@ mod bench {
         let (disk_cold, pmem_cold) = (Arc::<ColdUnits>::default(), Arc::<ColdUnits>::default());
         let resolve_cold = {
             let cold = Arc::clone(&pmem_cold);
-            move |memory: &MappedMemory<'_>, offset: u64, _: u64| {
+            move |memory: &MappedMemory, offset: u64, _: u64| {
                 cold.wait_if_first(offset);
                 memory.fill(offset, &[0u8; PAGE as usize])
             }
@@ -326,6 +326,7 @@ mod bench {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus,
+                initrd: None,
                 extra_cmdline: String::from("init=/sbin/vivid-init"),
                 console: ConsoleConfig {
                     output_capacity: 1024 * 1024,
@@ -350,10 +351,14 @@ mod bench {
                     mapped: vec![
                         Mapped::Lazy(LazyMapped {
                             len: image_len,
+                            missing: None,
+                            prepare: None,
                             resolve: Box::new(resolve_image),
                         }),
                         Mapped::Lazy(LazyMapped {
                             len: COLD_DEVICE_BYTES,
+                            missing: None,
+                            prepare: None,
                             resolve: Box::new(resolve_cold),
                         }),
                     ],

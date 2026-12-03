@@ -132,6 +132,8 @@ fn probe(reclaimable: bool) -> HostProbe {
         total_memory_mib: 8192,
         total_cpu_millis: 4000,
         has_kvm: false,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable,
         reclaim_notice_ms: if reclaimable { 30_000 } else { 0 },
         gpu_count: 0,
@@ -199,6 +201,7 @@ fn create(
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     log.append_create(None, req, now).expect("create").job_id
 }

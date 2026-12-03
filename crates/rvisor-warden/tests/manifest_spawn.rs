@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
-    HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm,
-    PlacementEpoch, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts, SnapshotRequest,
-    SnapshotResponse, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    TerminateRequest, WardenControlMessage, WardenSnapshot, WardenStartColdBoot,
+    HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse,
+    LeaseTerm, PlacementEpoch, ReadyOutcome, RefusalReason, SnapshotMode, SnapshotParts,
+    SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnSource, TerminateRequest, WardenControlMessage, WardenSnapshot, WardenStartColdBoot,
     WardenStartFromManifest, WardenStatus, WardenTerminate, WorkerMessage,
 };
 use rvisor_warden_snapshot::SnapshotManifest;
@@ -830,6 +830,7 @@ fn item(
         epoch,
         source,
         mode,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 100,
             memory_mib: 64,
@@ -890,9 +891,13 @@ fn worker_config(
         gpu_broker_gid: None,
         nvidia_driver_layer: None,
         net: None,
+        vivid: None,
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,
+        gpu_scrub_command: None,
+        gpu_scrub_timeout_ms: 60_000,
+        gpu_every_job: false,
     }
 }
 

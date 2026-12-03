@@ -46,6 +46,8 @@ fn make_gpu_probe(gpu_count: u16, gpu_classes: Vec<GpuSlotClass>) -> HostProbe {
         total_memory_mib: 65_536,
         total_cpu_millis: 16_000,
         has_kvm: true,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable: false,
         reclaim_notice_ms: 0,
         gpu_count,
@@ -128,6 +130,7 @@ fn sample_job_request() -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -461,6 +464,8 @@ fn gpu_worker_ledger(
     sensitive_numa_isolated: bool,
 ) -> WorkerCapacityLedger {
     WorkerCapacityLedger::new(WorkerHardwareProfile {
+        vivid: false,
+        vivid_partial_restore: false,
         worker_id,
         arch: HostArch::X86_64,
         cpu_caps: cpu_caps::X86_AVX512_AI,

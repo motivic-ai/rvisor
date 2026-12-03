@@ -944,6 +944,7 @@ fn pre_sink_write_sends_ready_then_guest_ready_once() {
         data_namespace: None,
         guest_cgroup: None,
         gpus: None,
+        gpu_resume_stall_ms: 180_000,
         export_root: None,
         export_root_from_job_dir: false,
         export_blob_dir: None,
@@ -1054,7 +1055,7 @@ fn stalled_client_does_not_block_guest_ready_or_terminate() {
         }
     }
 
-    let t0 = Instant::now();
+    let t_ready = Instant::now();
     stdin.write_all(b"go\n").expect("unblock guest");
     stdin.flush().expect("flush stdin");
     stdout.wait_line("wrote-ready");
@@ -1063,6 +1064,13 @@ fn stalled_client_does_not_block_guest_ready_or_terminate() {
         read_frame(&mut healthy),
         (0, WardenControlMessage::GuestReady)
     );
+    let ready_elapsed = t_ready.elapsed();
+    assert!(
+        ready_elapsed < Duration::from_millis(750),
+        "GuestReady on healthy client took {ready_elapsed:?} (default write timeout is 2s)"
+    );
+
+    let t_term = Instant::now();
     send_frame(
         &mut healthy,
         2,
@@ -1075,10 +1083,10 @@ fn stalled_client_does_not_block_guest_ready_or_terminate() {
     };
     assert_eq!(rec.reason, ExitReason::Killed);
     assert_eq!(rec.exit_code, SIGKILL);
-    let elapsed = t0.elapsed();
+    let term_elapsed = t_term.elapsed();
     assert!(
-        elapsed < Duration::from_millis(1_000),
-        "GuestReady + Terminate->Exited took {elapsed:?} (default write timeout is 2s)"
+        term_elapsed < Duration::from_millis(1_500),
+        "Terminate->Exited on healthy client took {term_elapsed:?} (default write timeout is 2s)"
     );
     assert_eq!(
         ExitJournal::read_file(layout.exit_journal_path()).expect("read exit journal"),

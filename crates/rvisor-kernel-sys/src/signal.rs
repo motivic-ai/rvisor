@@ -26,6 +26,7 @@ use rvisor_kernel_mm::MmError;
 use rvisor_kernel_table::{Handle, PrivateOwner, RegisteredThread};
 use rvisor_kernel_task::{
     DefaultSignalAction, RESTART_FLAG_ACTIVE, RestartRecord, SignalDisposition, TaskTables,
+    group_exit_wstatus, wcoredump, wexitstatus, wifsignaled, wtermsig,
 };
 
 use crate::arch_regs::{load_x86_64_general_regs, load_x86_64_regs, store_x86_64_regs};
@@ -35,33 +36,25 @@ use crate::{GuestMm, RestartKind, SyscallCtx, SyscallOutcome, TaskExit};
 /// during `rt_sigreturn` to prevent DoS allocations from a hostile sigframe.
 const MAX_X86_64_FPSTATE_SIZE: usize = 16 * 1024;
 
-/// High-bit tag in `TaskTables::initiate_group_exit`'s `i32` status distinguishing
-/// fatal-signal group termination from normal `exit_group(0..=255)`.
-const GROUP_EXIT_SIGNAL_FLAG: i32 = 1 << 16;
-const GROUP_EXIT_COREDUMP_FLAG: i32 = 1 << 17;
+pub(crate) use rvisor_kernel_task::group_exit_signaled as encode_signal_exit_status;
 
-/// Encode a fatal-signal termination into `TaskTables::initiate_group_exit`'s
-/// `i32` status without colliding with normal `exit_group(0..=255)`.
+/// The [`TaskExit`] a dead group's Linux `wstatus` stands for.
 #[inline]
-pub(crate) const fn encode_signal_exit_status(signo: i32, core_dump: bool) -> i32 {
-    let mut raw = GROUP_EXIT_SIGNAL_FLAG | (signo & 0xFF);
-    if core_dump {
-        raw |= GROUP_EXIT_COREDUMP_FLAG;
+pub(crate) const fn decode_wait_status(wstatus: i32) -> TaskExit {
+    if wifsignaled(wstatus) {
+        TaskExit::Signaled {
+            signo: wtermsig(wstatus),
+            core_dump: wcoredump(wstatus),
+        }
+    } else {
+        TaskExit::GroupExited(wexitstatus(wstatus))
     }
-    raw
 }
 
 /// Decode a stored `TaskTables::thread_group_exit_status` value back into [`TaskExit`].
 #[inline]
 pub(crate) const fn decode_group_exit_status(raw: i32) -> TaskExit {
-    if (raw & GROUP_EXIT_SIGNAL_FLAG) != 0 {
-        TaskExit::Signaled {
-            signo: raw & 0xFF,
-            core_dump: (raw & GROUP_EXIT_COREDUMP_FLAG) != 0,
-        }
-    } else {
-        TaskExit::GroupExited(raw & 0xFF)
-    }
+    decode_wait_status(group_exit_wstatus(raw))
 }
 
 /// Returns `true` if `rec` is active and matches both the syscall number and

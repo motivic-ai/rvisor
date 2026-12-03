@@ -604,6 +604,48 @@ fn m3_vfs_snapshot_multi_process_fs_context_and_shared_ofd() {
     vfs.unpin_fs_context(&thread, ctx_b);
 }
 
+/// An eventfd or an epoll instance has one open file description, whose release destroys
+/// it: a snapshot in which two descriptions name the same one is refused. One description
+/// in two descriptor slots is the ordinary `dup` and is accepted.
+#[test]
+fn m3_vfs_snapshot_refuses_two_descriptions_of_one_eventfd_or_epoll() {
+    let (vfs, thread, ctx) = new_vfs_with_root_tmpfs();
+    let fds = FdTable::with_default_limit();
+    vfs.create_eventfd(&thread, &fds, 7, EFD_NONBLOCK).unwrap();
+    vfs.epoll_create1(&thread, &fds, 0).unwrap();
+    let snap = VfsSnapshot::capture(&vfs, &thread, &[(1, ctx)], &[(1, &fds)]).unwrap();
+
+    let second_slot = |snap: &mut VfsSnapshot, ofd_id: u32| {
+        let mut slot = snap.fd_tables[0].entries[0].clone();
+        slot.fd = 100;
+        slot.ofd_id = ofd_id;
+        snap.fd_tables[0].entries.push(slot);
+    };
+    let check = |name: &str, is_kind: fn(&OpenFileTarget) -> bool| {
+        let ofd_id = snap
+            .open_files
+            .iter()
+            .position(|ofd| is_kind(&ofd.target))
+            .unwrap();
+
+        let mut duped = snap.clone();
+        second_slot(&mut duped, ofd_id as u32);
+        VfsSnapshot::decode(&duped.encode()).unwrap();
+
+        let mut twice = snap.clone();
+        twice.open_files.push(snap.open_files[ofd_id].clone());
+        second_slot(&mut twice, snap.open_files.len() as u32);
+        match VfsSnapshot::decode(&twice.encode()) {
+            Err(VfsSnapshotError::Corrupt(msg)) => {
+                assert!(msg.contains(&format!("duplicate {name} OFD")), "{msg}")
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    };
+    check("eventfd", |t| matches!(t, OpenFileTarget::EventFd { .. }));
+    check("epoll", |t| matches!(t, OpenFileTarget::Epoll { .. }));
+}
+
 // ---------------------------------------------------------------------------
 // Test 4: IPC round-trip (anonymous pipe, named FIFO, EventFd, Epoll)
 // ---------------------------------------------------------------------------
