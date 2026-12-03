@@ -186,6 +186,7 @@ fn leadership_transfer_budget(remaining: Option<Duration>) -> Duration {
 struct TlsPeerIdentityConfig {
     trust_domain: Option<String>,
     expected_shard: Option<String>,
+    operation_frames: Option<Arc<AtomicU64>>,
 }
 
 /// Pipelined binary `RVDT` v2 server exposing a [`DataService`] over TCP or Unix domain sockets.
@@ -286,10 +287,15 @@ impl DataServer {
         trust_domain: impl Into<String>,
         expected_shard: impl Into<String>,
     ) -> Self {
-        self.tls_peer_identity = TlsPeerIdentityConfig {
-            trust_domain: Some(trust_domain.into()),
-            expected_shard: Some(expected_shard.into()),
-        };
+        self.tls_peer_identity.trust_domain = Some(trust_domain.into());
+        self.tls_peer_identity.expected_shard = Some(expected_shard.into());
+        self
+    }
+
+    /// Count non-ping request frames received from authenticated data peers.
+    #[doc(hidden)]
+    pub fn with_peer_operation_counter(mut self, count: Arc<AtomicU64>) -> Self {
+        self.tls_peer_identity.operation_frames = Some(count);
         self
     }
 
@@ -987,6 +993,10 @@ fn handle_connection(
         (stream, Caller::None, String::new())
     };
 
+    let peer_frames = tls_peer_identity
+        .operation_frames
+        .as_deref()
+        .filter(|_| caller == Caller::DataNode);
     let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(ACTIVE_WRITE_TIMEOUT));
 
@@ -1018,6 +1028,11 @@ fn handle_connection(
         };
 
         let raw = RawFrameHeader::decode(&hdr_bytes);
+        if let Some(count) = peer_frames
+            && raw.opcode != Opcode::Ping as u16
+        {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
         if let Err(err) = raw.check_framing() {
             // Magic mismatch or payload_len > 16 MiB: reject BEFORE allocating payload buffer!
             let _ =
@@ -1197,6 +1212,9 @@ fn handle_connection(
                     burst_frames.push(next_frame);
                 }
 
+                if let Some(count) = peer_frames {
+                    count.fetch_add((burst_frames.len() - 1) as u64, Ordering::Relaxed);
+                }
                 service.dispatch_durable_burst(
                     conn_id,
                     caller,
