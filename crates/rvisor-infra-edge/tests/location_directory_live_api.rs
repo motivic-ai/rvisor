@@ -411,13 +411,22 @@ fn scoped_bearer_token_is_sent_when_a_signer_token_is_also_configured() {
     let placed = f.place(77, 42);
     f.api.write_pool("svc-a", &[]);
     let token = f.api.router_token("svc-a");
-    let client = ApiClientConfig::new(f.api.addr)
-        .with_bearer_token(token.as_str())
-        .with_ingress_signer_token(SIGNER);
-    let dir = f.directory_with_client(client);
+    let both = || {
+        let client = ApiClientConfig::new(f.api.addr)
+            .with_bearer_token(token.as_str())
+            .with_ingress_signer_token(SIGNER);
+        f.directory_with_client(client)
+    };
+    let dir = both();
     f.expect_lookup(&dir, LookupResult::NotFound);
     assert_eq!(dir.stats().fetches_failed, 1);
-    f.expect_lookup(&f.signer_directory(SIGNER), LookupResult::Found(placed));
+    f.expect_lookup(
+        &f.signer_directory(SIGNER),
+        LookupResult::Found(placed.clone()),
+    );
+
+    f.api.write_pool("svc-a", &[f.job]);
+    f.expect_lookup(&both(), LookupResult::Found(placed));
 }
 
 #[test]
