@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::fd::BorrowedFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -776,6 +776,7 @@ struct SwitchState {
     hold_queue: HoldQueue,
     edge_ingress_peers: EdgeIngressPeers,
     stats: SwitchStats,
+    next_token: usize,
     tokens: HashMap<Token, JobId>,
     /// Sandboxes registered since the event loop last looked; their TX rings are not armed yet.
     kicked: HashSet<JobId>,
@@ -856,7 +857,6 @@ pub struct Switch {
     registry: Registry,
     waker: Waker,
     stop: AtomicBool,
-    next_token: AtomicUsize,
     tunnel_polled: bool,
     tunnel_tx: Mutex<TunnelTxRun>,
     tunnel_rx_buf: Mutex<Vec<u8>>,
@@ -917,6 +917,7 @@ impl Switch {
                 hold_queue: HoldQueue::new(hold_limits),
                 edge_ingress_peers: EdgeIngressPeers::default(),
                 stats: SwitchStats::default(),
+                next_token: FIRST_SANDBOX_TOKEN,
                 tokens: HashMap::new(),
                 kicked: HashSet::new(),
                 polled: HashSet::new(),
@@ -928,7 +929,6 @@ impl Switch {
             registry,
             waker,
             stop: AtomicBool::new(false),
-            next_token: AtomicUsize::new(FIRST_SANDBOX_TOKEN),
             tunnel_polled: tunnel_fd.is_none(),
             tunnel_tx: Mutex::new(TunnelTxRun::default()),
             tunnel_rx_buf: Mutex::new(vec![0u8; 65_536]),
@@ -1189,7 +1189,7 @@ impl Switch {
             scheduled: false,
         };
 
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
         if st.sandboxes.contains_key(&reg.job_id) {
             return Err(SwitchError::SandboxAlreadyRegistered(reg.job_id));
         }
@@ -1198,7 +1198,8 @@ impl Switch {
                 "sandbox has a prepared move-in; attach it with attach_moved_sandbox",
             ));
         }
-        self.insert_sandbox(st, sb, None)?;
+        let token = self.register_tx_wake_fd(&mut st, sb.nic.as_ref())?;
+        self.insert_sandbox(st, sb, token, None);
         Ok(ipv6)
     }
 
@@ -1266,24 +1267,34 @@ impl Switch {
             .map(|sb| sb.mesh_names.as_slice(sb.mesh_ids.len()).to_vec())
     }
 
-    /// Insert `sb`, hand its TX wake fd to the event loop, and record its `job_id` as settled so
+    fn register_tx_wake_fd(
+        &self,
+        st: &mut SwitchState,
+        nic: &dyn NicPort,
+    ) -> Result<Option<Token>, SwitchError> {
+        let Some(fd) = nic.tx_wake_fd() else {
+            return Ok(None);
+        };
+        let token = Token(st.next_token);
+        self.registry
+            .register(&mut SourceFd(&fd), token, Interest::READABLE)
+            .map_err(SwitchError::Io)?;
+        st.next_token = st.next_token.wrapping_add(1);
+        Ok(Some(token))
+    }
+
+    /// Insert `sb`, record its registered TX wake token, and mark its `job_id` as settled so
     /// any frames already held for it are delivered via the local path on the next pass.
     fn insert_sandbox(
         &self,
         mut st: std::sync::MutexGuard<'_, SwitchState>,
         mut sb: LocalSandbox,
+        token: Option<Token>,
         authorized_source: Option<SocketAddr>,
-    ) -> Result<(), SwitchError> {
+    ) {
         let id = sb.job_id;
-        if st.sandboxes.contains_key(&id) {
-            return Err(SwitchError::SandboxAlreadyRegistered(id));
-        }
-        if let Some(fd) = sb.nic.tx_wake_fd() {
-            let token = Token(self.next_token.fetch_add(1, Ordering::Relaxed));
-            self.registry
-                .register(&mut SourceFd(&fd), token, Interest::READABLE)
-                .map_err(SwitchError::Io)?;
-            sb.token = Some(token);
+        sb.token = token;
+        if let Some(token) = token {
             st.tokens.insert(token, id);
             st.kicked.insert(id);
         } else {
@@ -1306,7 +1317,6 @@ impl Switch {
         drop(st);
         self.on_location_settled(id);
         let _ = self.waker.wake();
-        Ok(())
     }
 
     fn remove_sandbox(&self, st: &mut SwitchState, id: JobId) -> Option<LocalSandbox> {
@@ -1746,6 +1756,7 @@ impl Switch {
             ));
         }
 
+        let token = self.register_tx_wake_fd(&mut st, reg.nic.as_ref())?;
         let pending = st.pending_move_in.remove(&job_id).unwrap();
         let buffered_vec: Vec<NicFrame> = pending.buffered.into_iter().collect();
 
@@ -1783,7 +1794,7 @@ impl Switch {
             token: None,
             scheduled: false,
         };
-        self.insert_sandbox(st, sb, pending.authorized_source)?;
+        self.insert_sandbox(st, sb, token, pending.authorized_source);
 
         Ok(MoveInSummary {
             sandbox_ipv6: ipv6,

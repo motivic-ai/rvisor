@@ -2056,13 +2056,14 @@ fn move_twice(
     edge: &EdgePeer,
     clock: &Arc<ManualClock>,
     job: JobId,
+    spawn: impl Fn(SwitchConfig, Arc<ManualClock>) -> Switch,
 ) -> (Switch, Switch, Switch, WardenNicHandle) {
     let switch = |worker, grace| {
         let mut cfg = SwitchConfig::new(worker, REGION, INTER_KEY, POLICY_KEY);
         cfg.tunnel_crypto = tunnel_crypto();
         cfg.authenticated_edges.insert(edge.addr);
         cfg.straggler_grace_ms = grace;
-        spawn_switch_with_config(cfg, Arc::clone(clock))
+        spawn(cfg, Arc::clone(clock))
     };
     // Keep A forwarding long enough to send the same straggler after B's grant expires.
     let a = switch(1, 30);
@@ -2123,7 +2124,7 @@ fn second_move_forwards_stragglers_only_during_original_grace() {
         let edge = EdgePeer::bind();
         let clock = Arc::new(ManualClock::new(100));
         let job = JobId::new(1, 27);
-        let (a, b, c, warden) = move_twice(&edge, &clock, job);
+        let (a, b, c, warden) = move_twice(&edge, &clock, job, spawn_switch_with_config);
 
         let packet = build_ipv4_tcp_packet(
             Ipv4Addr::new(198, 51, 100, 1),
@@ -2201,7 +2202,7 @@ fn failed_registration_preserves_straggler_forwarding() {
     let clock = Arc::new(ManualClock::new(100));
     let job = JobId::new(1, 33);
     let other = JobId::new(1, 34);
-    let (a, b, c, warden) = move_twice(&edge, &clock, job);
+    let (a, b, c, warden) = move_twice(&edge, &clock, job, spawn_switch_with_config);
     clock.set_ms(109);
 
     let (port, _owner) = SharedMemNicPort::pair().unwrap();
@@ -2275,6 +2276,109 @@ fn failed_registration_preserves_straggler_forwarding() {
     send(&b, epoch, b"after close");
     wait_for_rx(&b, 3);
     assert_eq!(b.stats().move_out_stragglers_forwarded, 2, "after close");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_attach_keeps_pending_move_in() {
+    use rvisor_worker_switch::{SharedMemNicPort, SwitchError};
+
+    let edge = EdgePeer::bind();
+    let source_a = EdgePeer::bind();
+    let source_c = EdgePeer::bind();
+    let clock = Arc::new(ManualClock::new(100));
+    let job = JobId::new(1, 35);
+    let other = JobId::new(1, 36);
+    // Keep a handle to A's and C's tunnel sockets to send from each worker at epoch 4.
+    let (a, b, c, _warden_c) = move_twice(&edge, &clock, job, |cfg, clock| {
+        let peer = match cfg.worker_id {
+            1 => &source_a,
+            3 => &source_c,
+            _ => return spawn_switch_with_config(cfg, clock),
+        };
+        let transport = UdpTunnelTransport::from_socket(peer.sock.try_clone().unwrap()).unwrap();
+        switch_on_transport(cfg, clock, Arc::new(transport))
+    });
+    let epoch = PlacementEpoch(4);
+    b.prepare_move_in(
+        job,
+        epoch,
+        55,
+        0,
+        MeshSet::EMPTY,
+        Some(c.local_tunnel_addr()),
+    )
+    .unwrap();
+    c.begin_move_out(job, 0, b.worker_id(), b.local_tunnel_addr(), REGION, epoch)
+        .unwrap();
+    let send = |source: &EdgePeer, body: &[u8]| {
+        let received = b.stats().tunnel_rx_datagrams;
+        source.send_frame(
+            b.local_tunnel_addr(),
+            job,
+            55,
+            epoch,
+            TunnelFlags::CONTROL_ENDPOINT,
+            body,
+        );
+        wait_for_rx(&b, received + 1);
+    };
+    send(&source_c, b"first");
+    assert_eq!(b.stats().move_in_buffered_frames, 1);
+
+    let (port, mut other_warden) = SharedMemNicPort::pair().unwrap();
+    let nic: Arc<dyn NicPort> = Arc::new(port);
+    b.register_sandbox(moved_registration(other, epoch, Arc::clone(&nic)))
+        .unwrap();
+    let before = b.stats();
+    let err = b
+        .attach_moved_sandbox(moved_registration(job, epoch, nic))
+        .unwrap_err();
+    assert!(
+        matches!(&err, SwitchError::Io(e) if e.raw_os_error() == Some(nix::libc::EEXIST)),
+        "{err}"
+    );
+    assert_eq!(other_warden.rx_recv_batch(&mut Vec::new(), 1).unwrap(), 0);
+    assert_eq!(b.stats(), before);
+    assert_eq!(b.attached_sandbox_metadata(), vec![(other, vec![])]);
+
+    let reject_a = || {
+        let before = b.stats();
+        send(&source_a, b"former source");
+        assert_eq!(
+            b.stats(),
+            SwitchStats {
+                tunnel_rx_datagrams: before.tunnel_rx_datagrams + 1,
+                unauthenticated_control_drops: before.unauthenticated_control_drops + 1,
+                ..before
+            }
+        );
+        assert_eq!(c.poll_tunnel_rx(), 0);
+        assert_eq!(a.poll_tunnel_rx(), 0);
+    };
+    reject_a();
+    send(&source_c, b"second");
+    assert_eq!(b.stats().move_in_buffered_frames, 2);
+
+    let (port, mut warden) = SharedMemNicPort::pair().unwrap();
+    let summary = b
+        .attach_moved_sandbox(moved_registration(job, epoch, Arc::new(port)))
+        .unwrap();
+    assert_eq!(summary.delivered_buffered_frames, 2);
+    assert_eq!(
+        b.stats().move_in_delivered_frames,
+        before.move_in_delivered_frames + 2
+    );
+    let mut frames = Vec::new();
+    assert_eq!(warden.rx_recv_batch(&mut frames, 3).unwrap(), 2);
+    for (frame, payload) in frames.iter().zip([b"first".as_slice(), b"second"]) {
+        assert_eq!(frame.header.flags, NicFrameFlags::CONTROL_ENDPOINT);
+        assert_eq!(frame.payload, payload);
+    }
+    reject_a();
+    assert_eq!(warden.rx_recv_batch(&mut frames, 1).unwrap(), 0);
+    b.close_and_unregister_sandbox(job).unwrap();
+    reject_a();
 }
 
 #[test]
