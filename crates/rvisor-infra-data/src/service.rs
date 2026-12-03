@@ -41,7 +41,7 @@ use crate::proto::{
     negotiate_data_version,
 };
 use crate::queue::{FrozenQueue, QueueObject};
-use crate::raft_log::{DataRaftStateMachine, RaftDataLog};
+use crate::raft_log::{DataRaftStateMachine, RaftDataLog, Stopped};
 use crate::replication::{DEFAULT_BLACKOUT_FAILURE_THRESHOLD, RegionHealth, RemoteRegionPool};
 use crate::ring::{AsyncRingWaiter, FrozenRing, MAX_LONG_POLL_WAIT_MS, RingObject};
 use crate::util::{
@@ -87,6 +87,10 @@ thread_local! {
     /// Whether the request running on this thread is already backed by the log: it handed an
     /// entry to `DataLog::append`, or confirmed leadership itself.
     static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the request submitted a log entry that succeeded or ended with an unknown outcome.
+    static PROPOSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the handler already checked member stop state at its own commit/delivery point.
+    static COMPLETION_CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// When the by-name read on this thread was dispatched: its wait for a publisher keeps to
     /// one proposal timeout from here, the read's barrier included.
     static READ_STARTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
@@ -120,6 +124,8 @@ impl DispatchFrame {
     fn reset() {
         ADMITTED_TERM.set(0);
         CONFIRMED.set(false);
+        PROPOSED.set(false);
+        COMPLETION_CHECKED.set(false);
         OBSERVED.set(false);
         FORWARDED.set(false);
         UNLOGGED_EFFECT.set(false);
@@ -1591,6 +1597,28 @@ pub struct GrantRefusals {
     pub fenced: u64,
 }
 
+#[derive(Debug)]
+pub(crate) enum WalApplyError {
+    Decode(DataError),
+    Rejected(DataError),
+    Storage(DataError),
+}
+
+impl From<DataError> for WalApplyError {
+    fn from(err: DataError) -> Self {
+        // The reader (including CreateOrOpenReq) uses both variants for malformed fields.
+        // Decoding an inline StoredValue can also write it to the local blob store.
+        match err {
+            DataError::InvalidFrame(_) | DataError::InvalidArgument(_) => Self::Decode(err),
+            other => Self::Storage(other),
+        }
+    }
+}
+
+pub(crate) fn wal_decode_message(index: u64, err: &DataError) -> String {
+    format!("cannot decode WAL index {index}: {err}")
+}
+
 #[derive(Default)]
 struct LocalRecovery {
     /// The restored snapshot's index, then the last record replayed in order after it.
@@ -1609,6 +1637,8 @@ pub struct DataService {
     #[cfg(test)]
     dispatched_add_streams: OnceLock<Mutex<Vec<u64>>>,
     log: Arc<dyn DataLog>,
+    /// Only the Raft actor's private service has a local stop latch.
+    pub(crate) actor_stop: Option<Arc<OnceLock<Stopped>>>,
     spiller: BlobSpiller,
     clock: Arc<dyn Clock>,
     catalog: RwLock<CatalogState>,
@@ -1659,6 +1689,8 @@ impl Drop for DataService {
 impl DataService {
     /// Open or initialize a [`DataService`], restoring any compacted state snapshot and replaying
     /// all committed tail records from `log`.
+    /// For a node running [`DataRaftStateMachine`], bind its log with [`RaftDataLog::from_node`].
+    /// The generic adapter cannot report a stopped state machine.
     pub fn open(
         cfg: DataServiceConfig,
         log: Arc<dyn DataLog>,
@@ -1685,6 +1717,7 @@ impl DataService {
             dispatched_add_streams: OnceLock::new(),
             local_recovery: Mutex::new((!log.is_replicated()).then(LocalRecovery::default)),
             log,
+            actor_stop: None,
             spiller,
             clock,
             catalog: RwLock::new(CatalogState {
@@ -1761,6 +1794,8 @@ impl DataService {
     /// Construct a [`DataService`] bound directly onto a [`RaftDataLog`].
     ///
     /// `RaftDataLog` handles quorum consensus and `InstallSnapshot` transfer natively.
+    /// For a node running [`DataRaftStateMachine`], bind its log with [`RaftDataLog::from_node`].
+    /// The generic adapter cannot report a stopped state machine.
     pub fn with_raft_log<L: ReplicatedLog + ?Sized + 'static>(
         cfg: DataServiceConfig,
         raft_log: Arc<RaftDataLog<L>>,
@@ -1783,8 +1818,10 @@ impl DataService {
         Self::with_raft_log(cfg, raft_log, blob_store, clock)
     }
 
-    /// Construct a service without a state snapshot provider for replicated-log tests.
-    /// The server binary always installs a snapshot provider.
+    /// Construct a [`DataService`] backed by any generic [`ReplicatedLog`] implementation.
+    /// For a node running [`DataRaftStateMachine`], bind its log with [`RaftDataLog::from_node`].
+    /// The generic adapter has no state snapshot provider and cannot report a stopped state
+    /// machine; the server binary always installs a snapshot provider via `from_node`.
     pub fn from_replicated_log<L: ReplicatedLog + ?Sized + 'static>(
         cfg: DataServiceConfig,
         log: Arc<L>,
@@ -1916,7 +1953,30 @@ impl DataService {
             if entry.index <= max_applied {
                 continue;
             }
-            self.apply_wal_command(&entry.payload, base.as_mut().map(|b| &mut b.unattached))?;
+            match self.apply_wal_command(
+                &entry.payload,
+                None,
+                base.as_mut().map(|b| &mut b.unattached),
+            ) {
+                Ok(()) | Err(WalApplyError::Rejected(_)) => {}
+                Err(WalApplyError::Decode(err)) => {
+                    if let Some(base) = base {
+                        base.replayed_through = max_applied;
+                    }
+                    *applied_guard = max_applied;
+                    return Err(DataError::InvalidFrame(wal_decode_message(
+                        entry.index,
+                        &err,
+                    )));
+                }
+                Err(WalApplyError::Storage(err)) => {
+                    if let Some(base) = base {
+                        base.replayed_through = max_applied;
+                    }
+                    *applied_guard = max_applied;
+                    return Err(err);
+                }
+            }
             max_applied = entry.index;
         }
         if let Some(base) = base {
@@ -1935,6 +1995,7 @@ impl DataService {
         if !self.log.is_replicated() {
             return Ok(0);
         }
+        self.log.check_leader()?;
         let term = self.log.leader_term().0;
         if term != 0 && self.synced_leader_term.load(Ordering::Acquire) == term {
             return Ok(term);
@@ -2876,10 +2937,16 @@ impl DataService {
     fn commit_wal_bytes(&self, wal_payload: &[u8]) -> Result<u64, DataError> {
         let idx = self.order_job_write(|| {
             CONFIRMED.set(true);
-            self.timed_commit(|| match ADMITTED_TERM.get() {
+            let res = self.timed_commit(|| match ADMITTED_TERM.get() {
                 0 => self.log.append(wal_payload),
                 term => self.log.append_for_term(wal_payload, LeaderTerm(term)),
-            })
+            });
+            match &res {
+                Ok(_) => PROPOSED.set(true),
+                Err(err) if err.outcome_unknown() => PROPOSED.set(true),
+                Err(_) => {}
+            }
+            res
         })?;
         if self.log.is_replicated() {
             let mut applied = self.applied_index.lock().unwrap_or_else(|e| e.into_inner());
@@ -3083,7 +3150,13 @@ impl DataService {
             });
             // The log's own answer: a refusal is definite and a timeout is not, with or
             // without a barrier.
-            let (index, sync_tok) = submit_res.inspect_err(|_| CONFIRMED.set(true))?;
+            let (index, sync_tok) = submit_res.inspect_err(|err| {
+                CONFIRMED.set(true);
+                if err.outcome_unknown() {
+                    PROPOSED.set(true);
+                }
+            })?;
+            PROPOSED.set(true);
             // A log that committed inside the enqueue reports the index here and none from
             // the wait.
             if sync_tok == 0 && index > 0 {
@@ -3615,7 +3688,11 @@ impl DataService {
             BlobSpiller,
         ) -> Result<AsyncRingWaiter, E>,
     {
-        if self.log.is_replicated() && (flags & FLAG_STALE_OK) == 0 {
+        // Opening the serving service has already initialized the node's shared stop handle.
+        // A stopped fetch goes through dispatch so a handoff can run on the connection worker.
+        if self.log.is_replicated()
+            && ((flags & FLAG_STALE_OK) == 0 || self.log.check_state().is_err())
+        {
             return Ok(Ok(TryRingFetch::FallbackToWorker));
         }
         let mut r = BinReader::new(payload);
@@ -3676,7 +3753,15 @@ impl DataService {
                 )
             },
         ) {
-            Ok(Ok(true)) => Ok(Ok(TryRingFetch::Ready)),
+            Ok(Ok(true)) => {
+                if self.log.is_replicated()
+                    && let Err(stop) = self.log.check_state()
+                {
+                    out.clear();
+                    return Ok(Err(stop));
+                }
+                Ok(Ok(TryRingFetch::Ready))
+            }
             Ok(Ok(false)) => {
                 self.reaper.register_local(&entry);
                 Ok(Ok(TryRingFetch::Parked))
@@ -3694,6 +3779,19 @@ impl DataService {
             .keys()
             .filter(|&&(_, sid)| sid == stream_id)
             .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_counts_for_test(&self, object_id: u64) -> (u64, u64) {
+        let entry = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            cat.by_id.get(&object_id).cloned().expect("queue exists")
+        };
+        let PrimitiveBody::Queue(ref q) = entry.body else {
+            panic!("object {object_id} is not a queue");
+        };
+        let st = q.stats(self.clock.now_ms());
+        (st.queued, st.in_flight)
     }
 
     /// Cancel an in-flight stream on default connection `0` (for direct `dispatch_frame` callers).
@@ -3793,25 +3891,56 @@ impl DataService {
                 };
                 return (Err(err), payload);
             }
+            // Only requests that assert synchronized data state are refused on a stopped member;
+            // member-local/control requests (BlobRoots, Ping, Hello, CancelStream, GrantPresent)
+            // answer as before.
+            if is_replicated_read_opcode(opcode)
+                && let Err(stop) = self.log.check_state()
+            {
+                out.clear();
+                let err = match res {
+                    Err(err) if err.outcome_unknown() => err,
+                    _ if UNLOGGED_EFFECT.get() => {
+                        DataError::Timeout(format!("request may have taken effect: {stop}"))
+                    }
+                    _ => stop,
+                };
+                return (Err(err), payload);
+            }
             return (res, payload);
         }
 
-        let (res, payload) =
+        let (mut res, payload) =
             self.dispatch_frame_inner(conn_id, caller, opcode, flags, stream_id, req_payload, out);
         let term = ADMITTED_TERM.replace(0);
         let bind_term = !FORWARDED.get() && (res.is_err() || OBSERVED.get());
         if !CONFIRMED.get()
             && !matches!(
                 res,
-                Err(DataError::NotLeader { .. } | DataError::Draining(_) | DataError::Timeout(_))
+                Err(DataError::NotLeader { .. } | DataError::Draining(_))
             )
+            && !res.as_ref().is_err_and(DataError::outcome_unknown)
             && let Err(err) = self.confirm_local_answer(
                 if bind_term { term } else { 0 },
                 &res,
-                UNLOGGED_EFFECT.get(),
+                PROPOSED.get() || UNLOGGED_EFFECT.get(),
             )
         {
             out.clear();
+            res = Err(err);
+        }
+        if !COMPLETION_CHECKED.get()
+            && let Err(stop) = self.log.check_state()
+        {
+            out.clear();
+            let may_have_effect = PROPOSED.get() || UNLOGGED_EFFECT.get();
+            let err = match res {
+                Err(err) if err.outcome_unknown() => err,
+                _ if may_have_effect => {
+                    DataError::Timeout(format!("request may have committed: {stop}"))
+                }
+                _ => stop,
+            };
             return (Err(err), payload);
         }
         (res, payload)
@@ -3852,6 +3981,7 @@ impl DataService {
         // In Raft mode every mutation is proposed; a leader-local write would be lost on failover.
         let durable_flag = (flags & FLAG_DURABLE) != 0 || self.log.is_replicated();
         let stale_ok = (flags & FLAG_STALE_OK) != 0 && opcode != Opcode::CancelStream;
+        let mut follower_read = false;
         if matches!(
             opcode,
             Opcode::ListObjects
@@ -3892,6 +4022,7 @@ impl DataService {
                     if let Err(err) = self.sync_from_log_as_follower() {
                         return (Err(err), req_payload);
                     }
+                    follower_read = true;
                 } else {
                     // Refused even if an election has made this member the leader since it
                     // looked: nothing above synchronized it for that term.
@@ -3941,7 +4072,9 @@ impl DataService {
             Opcode::BlobRoots => authorize_blob_roots(caller)
                 .and_then(|()| self.handle_blob_roots(&req_payload, out)),
             Opcode::OpenObject => self.handle_open_object(caller, &req_payload, out),
-            Opcode::ObjectScan => self.handle_object_scan(caller, stale_ok, &req_payload, out),
+            Opcode::ObjectScan => {
+                self.handle_object_scan(caller, stale_ok, follower_read, &req_payload, out)
+            }
             Opcode::GrantPresent => Err(DataError::InvalidArgument(
                 "GrantPresent is answered by the connection that receives it".into(),
             )),
@@ -3973,8 +4106,12 @@ impl DataService {
                 self.handle_queue_ack(caller, flags, durable_flag, &req_payload, out)
             }
             Opcode::QueueNack => self.handle_queue_nack(caller, flags, &req_payload, out),
-            Opcode::QueueStats => self.handle_queue_stats(caller, flags, &req_payload, out),
-            Opcode::QueuePeek => self.handle_queue_peek(caller, flags, &req_payload, out),
+            Opcode::QueueStats => {
+                self.handle_queue_stats(caller, flags, follower_read, &req_payload, out)
+            }
+            Opcode::QueuePeek => {
+                self.handle_queue_peek(caller, flags, follower_read, &req_payload, out)
+            }
 
             Opcode::DictGet => self.handle_dict_get(caller, flags, stale_ok, &req_payload, out),
             Opcode::DictPut => self.handle_dict_put(caller, flags, durable_flag, &req_payload, out),
@@ -4617,35 +4754,41 @@ impl DataService {
                             let PrimitiveBody::Queue(ref queue) = entry.body else {
                                 unreachable!();
                             };
-                            let (first_seq, expire_at_ms) = queue.reserve_put(
+                            match queue.try_reserve_put(
                                 stored.len() as u64,
                                 max_wait_ms,
                                 self.clock.now_ms(),
-                            );
-                            let mut w = BinWriter::with_capacity(48 + stored.len() * 32);
-                            w.write_u8(WAL_CMD_QUEUE_PUT_V2);
-                            w.write_u64(object_id);
-                            w.write_u64(first_seq);
-                            w.write_u64(expire_at_ms);
-                            w.write_u32(stored.len() as u32);
-                            let mut enc_err = None;
-                            for v in &stored {
-                                if let Err(e) = self.spiller.encode_wal_value(v, inline, &mut w) {
-                                    enc_err = Some(e);
-                                    break;
+                            ) {
+                                Err(e) => Err(e),
+                                Ok((first_seq, expire_at_ms)) => {
+                                    let mut w = BinWriter::with_capacity(48 + stored.len() * 32);
+                                    w.write_u8(WAL_CMD_QUEUE_PUT_V2);
+                                    w.write_u64(object_id);
+                                    w.write_u64(first_seq);
+                                    w.write_u64(expire_at_ms);
+                                    w.write_u32(stored.len() as u32);
+                                    let mut enc_err = None;
+                                    for v in &stored {
+                                        if let Err(e) =
+                                            self.spiller.encode_wal_value(v, inline, &mut w)
+                                        {
+                                            enc_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                    match enc_err {
+                                        Some(e) => Err(e),
+                                        None => Ok((
+                                            w.into_vec(),
+                                            ApplyTask::QueuePut {
+                                                slot_idx: item.slot_idx,
+                                                first_seq,
+                                                expire_at_ms,
+                                                stored,
+                                            },
+                                        )),
+                                    }
                                 }
-                            }
-                            match enc_err {
-                                Some(e) => Err(e),
-                                None => Ok((
-                                    w.into_vec(),
-                                    ApplyTask::QueuePut {
-                                        slot_idx: item.slot_idx,
-                                        first_seq,
-                                        expire_at_ms,
-                                        stored,
-                                    },
-                                )),
                             }
                         }
                     };
@@ -4935,9 +5078,15 @@ impl DataService {
         let mut rewritten = req_payload.to_vec();
         rewritten[0..8].copy_from_slice(&remote_id.to_le_bytes());
         FORWARDED.set(true);
-        let (_hdr, resp) =
+        let res =
             self.remote_regions
-                .forward_raw(&entry.meta.home_region, opcode, flags, &rewritten)?;
+                .forward_raw(&entry.meta.home_region, opcode, flags, &rewritten);
+        if is_replicated_mutating_opcode(opcode)
+            && (res.is_ok() || res.as_ref().is_err_and(DataError::outcome_unknown))
+        {
+            PROPOSED.set(true);
+        }
+        let (_hdr, resp) = res?;
         Ok(resp)
     }
 
@@ -5573,13 +5722,18 @@ impl DataService {
                 });
             }
             let object_id = cat.next_object_id;
+            let Some(next_object_id) = object_id.checked_add(1) else {
+                return Err(DataError::InvalidArgument(
+                    "object ID space exhausted".into(),
+                ));
+            };
             if ephemeral && req.session_id != 0 {
                 self.sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .attach_ephemeral(req.session_id, object_id, now_ms)?;
             }
-            cat.next_object_id += 1;
+            cat.next_object_id = next_object_id;
 
             let standalone_expires_at_ms = if ephemeral && req.session_id == 0 {
                 let ttl = if req.ttl_ms == 0 {
@@ -5977,6 +6131,7 @@ impl DataService {
         &self,
         caller: Caller<'_>,
         stale_ok: bool,
+        follower_read: bool,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -6132,8 +6287,9 @@ impl DataService {
             let count = match &entry.body {
                 PrimitiveBody::Dict(d) => d.len(),
                 PrimitiveBody::Queue(q) => {
-                    let now = *now_ms.get_or_insert_with(|| self.clock.now_ms());
-                    q.live_count_readonly(now)
+                    let eval_clock = (!follower_read)
+                        .then(|| *now_ms.get_or_insert_with(|| self.clock.now_ms()));
+                    q.live_count_readonly(eval_clock)
                 }
                 PrimitiveBody::Ring(r) => r.stats().len,
                 PrimitiveBody::Counter(_) | PrimitiveBody::Lock(_) | PrimitiveBody::Future(_) => 0,
@@ -6512,8 +6668,14 @@ impl DataService {
                 if let Err(err) = self.ensure_object_logged(&entry) {
                     return (Err(err), recycled);
                 }
-                let (first_seq, expire_at_ms) =
-                    queue.reserve_put(stored.len() as u64, max_wait_ms, self.clock.now_ms());
+                let (first_seq, expire_at_ms) = match queue.try_reserve_put(
+                    stored.len() as u64,
+                    max_wait_ms,
+                    self.clock.now_ms(),
+                ) {
+                    Ok(v) => v,
+                    Err(err) => return (Err(err), recycled),
+                };
                 let inline = self.inline_wal_values();
                 let est_bytes: usize = stored
                     .iter()
@@ -6577,10 +6739,13 @@ impl DataService {
                 Err(err) => return (Err(err), recycled),
             }
         } else {
+            let had_items = !stored.is_empty();
+            let resp = match queue.try_put_batch(stored, max_wait_ms, self.clock.as_ref()) {
+                Ok(resp) => resp,
+                Err(err) => return (Err(err), recycled),
+            };
             // Even an empty put can reap expired waiting messages.
             UNLOGGED_EFFECT.set(true);
-            let had_items = !stored.is_empty();
-            let resp = queue.put_batch(stored, max_wait_ms, self.clock.as_ref());
             if max_wait_ms > 0 && had_items {
                 self.reaper.register_leader(&entry);
             }
@@ -6782,12 +6947,24 @@ impl DataService {
             self.reaper.register_leader(&entry);
         }
         // A delivery from a deposed leader must not hide the message until visibility timeout.
+        // Its confirmation also serves as the completion stop check so a stopped member gives the
+        // newly hidden messages back rather than answering Timeout.
         if self.log.is_replicated() && !delivery_ids.is_empty() {
             if let Err(err) = self.confirm_local_answer(ADMITTED_TERM.get(), &Ok(()), *swept) {
                 queue.give_back_refused(&delivery_ids, self.clock.now_ms());
                 return Err(err);
             }
+            if let Err(stop) = self.log.check_state() {
+                queue.give_back_refused(&delivery_ids, self.clock.now_ms());
+                COMPLETION_CHECKED.set(true);
+                return Err(if *swept {
+                    DataError::Timeout(format!("request may have swept expired entries: {stop}"))
+                } else {
+                    stop
+                });
+            }
             CONFIRMED.set(true);
+            COMPLETION_CHECKED.set(true);
         }
         Ok(())
     }
@@ -6918,6 +7095,7 @@ impl DataService {
         &self,
         caller: Caller<'_>,
         flags: u16,
+        follower_read: bool,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -6936,7 +7114,12 @@ impl DataService {
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
-        let st = queue.stats(self.clock.now_ms());
+        let now_ms = self.clock.now_ms();
+        let st = if follower_read {
+            queue.stats_readonly(now_ms)
+        } else {
+            queue.stats(now_ms)
+        };
         out.write_u64(st.queued);
         out.write_u64(st.in_flight);
         out.write_u64(st.total_enqueued);
@@ -6952,6 +7135,7 @@ impl DataService {
         &self,
         caller: Caller<'_>,
         flags: u16,
+        follower_read: bool,
         payload: &[u8],
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -6978,6 +7162,7 @@ impl DataService {
             limit,
             preview_bytes,
             self.clock.now_ms(),
+            !follower_read,
             &self.spiller,
             out,
         );
@@ -8285,7 +8470,12 @@ impl DataService {
                     w.write_str(subscriber_id);
                     w.write_u64(delivery_id);
                     self.commit_wal_bytes(w.as_slice())?;
-                    fut.commit_subscriber(subscriber_id.to_owned(), delivery_id);
+                    if let Err(err) = fut.commit_subscriber(subscriber_id.to_owned(), delivery_id) {
+                        // Exhausted subscriber ID: deterministic post-commit rejection with no
+                        // registration effect.
+                        PROPOSED.set(false);
+                        return Err(err);
+                    }
                     (delivery_id, false)
                 }
             }
@@ -8606,6 +8796,13 @@ impl DataService {
         total
     }
 
+    fn check_snapshot_state(&self) -> Result<(), DataError> {
+        match &self.actor_stop {
+            Some(stopped) => stopped.get().map_or(Ok(()), |stop| Err(stop.error.clone())),
+            None => self.log.check_state(),
+        }
+    }
+
     /// Capture a point-in-time frozen snapshot of the full durable catalog, all logged primitive
     /// bodies, and the session table with O(1) `Arc::clone` payload handles.
     ///
@@ -8617,6 +8814,17 @@ impl DataService {
     /// backing [`BlobStore`] retaining those blobs until [`FrozenDataSnapshot::encode`] finishes
     /// (guaranteed for `DataRaftStateMachine`'s private non-GC `MemoryStore`).
     pub fn capture_frozen_snapshot(
+        &self,
+        last_applied_index: u64,
+        last_applied_term: LeaderTerm,
+    ) -> Result<FrozenDataSnapshot, DataError> {
+        self.check_snapshot_state()?;
+        let snap = self.capture_snapshot_state(last_applied_index, last_applied_term)?;
+        self.check_snapshot_state()?;
+        Ok(snap)
+    }
+
+    pub(crate) fn capture_snapshot_state(
         &self,
         last_applied_index: u64,
         last_applied_term: LeaderTerm,
@@ -8764,6 +8972,7 @@ impl DataService {
     /// request that holds an entry from before the restore writes into an object the catalog
     /// no longer has.
     pub fn restore_snapshot(&self, bytes: &[u8]) -> Result<(u64, LeaderTerm), DataError> {
+        self.check_snapshot_state()?;
         let mut ready = self.fences_ready.write().unwrap_or_else(|e| e.into_inner());
         let mut recovery = self
             .local_recovery
@@ -8967,6 +9176,7 @@ impl DataService {
             }
         }
         r.finish()?;
+        self.check_snapshot_state()?;
 
         let cells = self.grant_fences.lock().unwrap_or_else(|e| e.into_inner());
         let orders: Vec<_> = cells
@@ -9011,8 +9221,9 @@ impl DataService {
     pub(crate) fn apply_wal_command(
         &self,
         bytes: &[u8],
+        new_term: Option<LeaderTerm>,
         unattached: Option<&mut HashSet<u64>>,
-    ) -> Result<(), DataError> {
+    ) -> Result<(), WalApplyError> {
         let mut r = BinReader::new(bytes);
         let mut cmd = r.read_u8()?;
         let mut expired = Vec::new();
@@ -9024,9 +9235,9 @@ impl DataService {
             }
             cmd = r.read_u8()?;
             if !matches!(cmd, WAL_CMD_QUEUE_PUT_V2 | WAL_CMD_QUEUE_ACK_SEQS) {
-                return Err(DataError::InvalidFrame(
+                return Err(WalApplyError::Decode(DataError::InvalidFrame(
                     "expected put or removal in queue expiry record".into(),
-                ));
+                )));
             }
         }
         let header = r;
@@ -9049,7 +9260,7 @@ impl DataService {
                     header.read_u64().unwrap_or_default()
                 )
             },
-            || self.apply_wal_body(cmd, r, &expired, unattached),
+            || self.apply_wal_body(cmd, r, &expired, new_term, unattached),
         )
     }
 
@@ -9058,8 +9269,16 @@ impl DataService {
         cmd: u8,
         mut r: BinReader<'_>,
         expired: &[u64],
+        new_term: Option<LeaderTerm>,
         unattached: Option<&mut HashSet<u64>>,
-    ) -> Result<(), DataError> {
+    ) -> Result<(), WalApplyError> {
+        let finish = |r: BinReader<'_>| {
+            r.finish()?;
+            if let Some(term) = new_term {
+                self.on_leader_term_change(term);
+            }
+            Ok::<(), DataError>(())
+        };
         match cmd {
             WAL_CMD_CREATE_OBJECT => {
                 let object_id = r.read_u64()?;
@@ -9071,15 +9290,19 @@ impl DataService {
                 } else {
                     Some(r.read_u64()?)
                 };
-                r.finish()?;
+                finish(r)?;
+                let Some(next_object_id) = object_id.checked_add(1) else {
+                    return Err(WalApplyError::Rejected(DataError::InvalidArgument(
+                        "object ID has no successor".into(),
+                    )));
+                };
 
-                let body = build_primitive_body(&req, self.cfg.region_id, read_token, write_token)?;
+                let body = build_primitive_body(&req, self.cfg.region_id, read_token, write_token)
+                    .map_err(WalApplyError::Rejected)?;
                 let ephemeral = req.name.is_empty();
                 let session_id = if ephemeral { req.session_id } else { 0 };
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
-                if object_id >= cat.next_object_id {
-                    cat.next_object_id = object_id + 1;
-                }
+                cat.next_object_id = cat.next_object_id.max(next_object_id);
                 if cat.by_id.contains_key(&object_id) {
                     return Ok(());
                 }
@@ -9135,7 +9358,7 @@ impl DataService {
                 let ttl_ms = r.read_u64()?;
                 let expires_at_ms = r.read_u64()?;
                 let label = r.read_string()?;
-                r.finish()?;
+                finish(r)?;
                 self.sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -9145,7 +9368,7 @@ impl DataService {
                 let session_id = r.read_u64()?;
                 let ttl_ms = r.read_u64()?;
                 let expires_at_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 self.sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -9153,7 +9376,7 @@ impl DataService {
             }
             WAL_CMD_SESSION_CLOSE => {
                 let session_id = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 self.remove_session_objects(session_id);
             }
             WAL_CMD_SESSION_OPEN_FENCED => {
@@ -9167,7 +9390,7 @@ impl DataService {
                     epoch: r.read_u64()?,
                 };
                 let now_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 let cell = self.fence_cell(JobId::new(job_shard, job_seq));
                 let _order = cell.order.write().unwrap_or_else(|e| e.into_inner());
                 self.apply_session_open_fenced(
@@ -9185,14 +9408,14 @@ impl DataService {
                     epoch: r.read_u64()?,
                 };
                 let now_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 let cell = self.fence_cell(job_id);
                 let _order = cell.order.write().unwrap_or_else(|e| e.into_inner());
                 self.apply_fence_raise(&cell, job_id, fence, now_ms);
             }
             WAL_CMD_DELETE_OBJECT => {
                 let object_id = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Some(unattached) = unattached {
                     unattached.remove(&object_id);
                 }
@@ -9218,7 +9441,7 @@ impl DataService {
                 for _ in 0..count {
                     items.push(self.spiller.decode_wal_value(&mut r)?);
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Ring(ref ring) = entry.body
                 {
@@ -9234,7 +9457,7 @@ impl DataService {
                         let bytes = r.read_bytes_slice()?;
                         items.push(self.spiller.store_slice(bytes)?);
                     }
-                    r.finish()?;
+                    finish(r)?;
                 } else {
                     let threshold = self.spiller.threshold();
                     let mut slices = Vec::with_capacity(count);
@@ -9248,7 +9471,7 @@ impl DataService {
                         total_bytes = total_bytes.saturating_add(bytes.len());
                         slices.push(bytes);
                     }
-                    r.finish()?;
+                    finish(r)?;
                     if all_inline && total_bytes <= u32::MAX as usize {
                         let mut packed = Vec::with_capacity(total_bytes);
                         let mut spans = Vec::with_capacity(count);
@@ -9286,7 +9509,12 @@ impl DataService {
                 for _ in 0..count {
                     items.push(self.spiller.decode_wal_value(&mut r)?);
                 }
-                r.finish()?;
+                finish(r)?;
+                if first_seq.checked_add(count as u64).is_none() {
+                    return Err(WalApplyError::Rejected(DataError::InvalidArgument(
+                        "queue sequence range overflows".into(),
+                    )));
+                }
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
@@ -9310,7 +9538,7 @@ impl DataService {
                 for _ in 0..count {
                     seqs.push(r.read_u64()?);
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
@@ -9327,7 +9555,7 @@ impl DataService {
                 for _ in 0..count {
                     seqs.push(r.read_u64()?);
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
                 {
@@ -9347,7 +9575,7 @@ impl DataService {
                     let v = self.spiller.decode_wal_value(&mut r)?;
                     pairs.push((k, v));
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
@@ -9362,7 +9590,7 @@ impl DataService {
                 for _ in 0..count {
                     keys.push(r.read_bytes_vec()?);
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
@@ -9372,7 +9600,7 @@ impl DataService {
             WAL_CMD_DICT_CLEAR => {
                 let object_id = r.read_u64()?;
                 let now_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
@@ -9399,11 +9627,12 @@ impl DataService {
                         value,
                     });
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
-                    let _ = d.merge_delta(deltas, &self.spiller);
+                    d.merge_delta(deltas, &self.spiller)
+                        .map_err(WalApplyError::Storage)?;
                 }
             }
             WAL_CMD_DICT_TX => {
@@ -9423,11 +9652,12 @@ impl DataService {
                         other => {
                             return Err(DataError::InvalidFrame(format!(
                                 "invalid WAL_CMD_DICT_TX op {other}"
-                            )));
+                            ))
+                            .into());
                         }
                     }
                 }
-                r.finish()?;
+                finish(r)?;
                 // Apply atomically with a SINGLE version bump!
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
@@ -9438,7 +9668,7 @@ impl DataService {
             WAL_CMD_COUNTER_SET => {
                 let object_id = r.read_u64()?;
                 let value = r.read_i64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Counter(ref c) = entry.body
                 {
@@ -9448,7 +9678,7 @@ impl DataService {
             WAL_CMD_COUNTER_ADD => {
                 let object_id = r.read_u64()?;
                 let delta = r.read_i64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Counter(ref c) = entry.body
                 {
@@ -9469,7 +9699,7 @@ impl DataService {
                         neg,
                     });
                 }
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Counter(ref c) = entry.body
                 {
@@ -9485,7 +9715,7 @@ impl DataService {
                 })?;
                 let ttl_ms = r.read_u64()?;
                 let now_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                     && let Ok(resp) = l.replay_grant(holder_id, mode, ttl_ms, now_ms)
@@ -9505,7 +9735,7 @@ impl DataService {
                 let fencing_token = r.read_u64()?;
                 let ttl_ms = r.read_u64()?;
                 let now_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                     && l.replay_renew(holder_id, fencing_token, ttl_ms, now_ms)
@@ -9519,7 +9749,7 @@ impl DataService {
                 let holder_id = r.read_str_slice()?;
                 let fencing_token = r.read_u64()?;
                 let now_ms = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
                 {
@@ -9542,7 +9772,7 @@ impl DataService {
                 let is_error = r.read_bool_u8("is_error")?;
                 let error_code = r.read_u32()?;
                 let payload = self.spiller.decode_wal_value(&mut r)?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
@@ -9553,17 +9783,18 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let subscriber_id = r.read_string()?;
                 let delivery_id = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
-                    f.replay_subscriber(subscriber_id, delivery_id);
+                    f.replay_subscriber(subscriber_id, delivery_id)
+                        .map_err(WalApplyError::Rejected)?;
                 }
             }
             WAL_CMD_FUTURE_ACK => {
                 let object_id = r.read_u64()?;
                 let delivery_id = r.read_u64()?;
-                r.finish()?;
+                finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
@@ -9571,9 +9802,9 @@ impl DataService {
                 }
             }
             other => {
-                return Err(DataError::InvalidFrame(format!(
-                    "unknown WAL command tag {other}"
-                )));
+                return Err(
+                    DataError::InvalidFrame(format!("unknown WAL command tag {other}")).into(),
+                );
             }
         }
         Ok(())
@@ -10877,7 +11108,7 @@ mod tests {
             req.write_u32(limit);
             let mut out = BinWriter::new();
             CHECK_SCAN_HOLDS.set(true);
-            svc.handle_object_scan(Caller::None, true, req.as_slice(), &mut out)
+            svc.handle_object_scan(Caller::None, true, false, req.as_slice(), &mut out)
                 .unwrap();
             CHECK_SCAN_HOLDS.set(false);
             let mut r = BinReader::new(out.as_slice());
@@ -11255,7 +11486,7 @@ mod tests {
                 for value in [job.sequence, 1, 2, 100] {
                     w.write_u64(value);
                 }
-                svc.apply_wal_command(w.as_slice(), None).unwrap();
+                svc.apply_wal_command(w.as_slice(), None, None).unwrap();
                 let _ = applied.send(());
             });
             BEFORE_SAMPLE.set(Some(Box::new(move || {
@@ -11429,7 +11660,7 @@ mod tests {
         wal.write_u64(7);
         wal.write_u64(9);
         wal.write_u64(100);
-        assert!(svc.apply_wal_command(wal.as_slice(), None).is_err());
+        assert!(svc.apply_wal_command(wal.as_slice(), None, None).is_err());
         let mut raise = BinWriter::new();
         raise.write_u8(WAL_CMD_FENCE_RAISE);
         raise.write_u16(1);
@@ -11438,12 +11669,13 @@ mod tests {
         }
         for n in 0..raise.as_slice().len() {
             assert!(
-                svc.apply_wal_command(&raise.as_slice()[..n], None).is_err(),
+                svc.apply_wal_command(&raise.as_slice()[..n], None, None)
+                    .is_err(),
                 "prefix {n}"
             );
         }
         raise.write_u8(0);
-        assert!(svc.apply_wal_command(raise.as_slice(), None).is_err());
+        assert!(svc.apply_wal_command(raise.as_slice(), None, None).is_err());
         assert_eq!(svc.highest_fence(job), None);
         let mut snap = svc.encode_snapshot(0, LeaderTerm(1)).unwrap();
         snap[4..6].copy_from_slice(&3u16.to_le_bytes());

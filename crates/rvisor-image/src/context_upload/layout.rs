@@ -19,6 +19,7 @@ pub enum ContextLayout {
     Directory,
     DigestPrefix,
     HybridDirectory,
+    HybridFloor { floor: u32 },
 }
 
 /// A receiver's memo belongs to one store, one layout, and one set of ingest options.
@@ -42,7 +43,10 @@ impl<'a, S: BlobStore + ?Sized> LayoutReceiver<'a, S> {
     pub fn commit(&mut self, entries: &[ContextEntry]) -> Result<CommitResult, ContextUploadError> {
         let memo = matches!(
             self.layout,
-            ContextLayout::Directory | ContextLayout::DigestPrefix | ContextLayout::HybridDirectory
+            ContextLayout::Directory
+                | ContextLayout::DigestPrefix
+                | ContextLayout::HybridDirectory
+                | ContextLayout::HybridFloor { .. }
         )
         .then_some(&self.memo);
         commit_impl(self.store, entries, self.opts, self.layout, memo)
@@ -125,6 +129,38 @@ pub(super) fn manifest_digest(entries: &BTreeMap<String, PreparedEntry>) -> Dige
         }
     }
     hash.finalize().into()
+}
+
+/// Directories that keep a group of their own under the subtree floor.
+pub struct FloorGroups {
+    roots: HashSet<String>,
+}
+
+impl FloorGroups {
+    pub fn new<'a>(small_files: impl Iterator<Item = (&'a str, u64)>, floor: u32) -> Self {
+        let mut bytes = BTreeMap::<&str, u64>::new();
+        for (path, size) in small_files {
+            *bytes.entry(split_parent_name(path).0).or_default() += size;
+        }
+        let mut roots = HashSet::new();
+        // A parent sorts before every descendant, including when it has no files of its own.
+        while let Some((dir, size)) = bytes.pop_last() {
+            if size >= u64::from(floor) || dir.is_empty() {
+                roots.insert(dir.to_owned());
+            } else {
+                *bytes.entry(split_parent_name(dir).0).or_default() += size;
+            }
+        }
+        Self { roots }
+    }
+
+    pub fn directory<'a>(&self, path: &'a str) -> &'a str {
+        let mut dir = split_parent_name(path).0;
+        while !dir.is_empty() && !self.roots.contains(dir) {
+            dir = split_parent_name(dir).0;
+        }
+        dir
+    }
 }
 
 #[derive(Ord, PartialOrd, Eq, PartialEq)]
@@ -246,6 +282,19 @@ impl ContextLayout {
         if self == Self::Packed {
             return Ok(());
         }
+        let floor_groups = if let Self::HybridFloor { floor } = self {
+            let small_files = entries.iter().filter_map(|(path, entry)| match entry.kind {
+                PreparedKind::File(FileContent::DataBlob { size, .. })
+                    if size > 0 && size <= opts.pack_limit() as u64 =>
+                {
+                    Some((path.as_str(), size))
+                }
+                _ => None,
+            });
+            Some(FloorGroups::new(small_files, floor))
+        } else {
+            None
+        };
         let mut groups = BTreeMap::<Group<'_>, Vec<SmallFile<'_>>>::new();
         for (path, entry) in entries {
             let PreparedKind::File(content) = &mut entry.kind else {
@@ -263,7 +312,7 @@ impl ContextLayout {
                         "file {path:?} exceeds direct extent length"
                     ))
                 })?),
-                (Self::HybridDirectory, Ok(len)) if !small => Some(len),
+                (Self::HybridDirectory | Self::HybridFloor { .. }, Ok(len)) if !small => Some(len),
                 _ => None,
             };
             if let Some(len) = direct {
@@ -280,6 +329,8 @@ impl ContextLayout {
             } else if small && size > 0 {
                 let group = if self == Self::DigestPrefix {
                     Group::Prefix(blob_id.digest[0])
+                } else if let Some(floor_groups) = &floor_groups {
+                    Group::Directory(floor_groups.directory(path))
                 } else {
                     Group::Directory(split_parent_name(path).0)
                 };

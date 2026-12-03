@@ -300,6 +300,7 @@ impl BlobSpiller {
             }
             1 => {
                 let tag = BlobTag(r.read_u8()?);
+                tag.algorithm()?;
                 let mut digest = [0u8; 32];
                 for b in &mut digest {
                     *b = r.read_u8()?;
