@@ -46,3 +46,7 @@ harness = false
 [[bench]]
 name = "mapped_cold"
 harness = false
+
+[[bench]]
+name = "root_layouts"
+harness = false
