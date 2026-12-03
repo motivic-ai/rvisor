@@ -12,7 +12,7 @@ use std::time::UNIX_EPOCH;
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 
 use rvisor_protocol::{BlobClass, BlobId, BlobTag, HashAlgorithm};
 
@@ -324,10 +324,29 @@ impl LocalDirStore {
         Ok(self.root.join(key))
     }
 
-    /// Open the stored blob file for `id` read-only.
+    /// Open the stored blob file for `id` read-only. The store writes regular files only:
+    /// anything else at the path is an error that names the key, and the open does not wait
+    /// for a FIFO's writer.
     pub fn open_file(&self, id: &BlobId) -> Result<File, BlobError> {
-        let path = self.blob_path(id)?;
-        File::open(&path).map_err(|e| map_not_found(e, *id))
+        let key = format_key(id)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let file = options
+            .open(self.root.join(&key))
+            .map_err(|err| match err.kind() {
+                ErrorKind::NotFound => BlobError::NotFound(*id),
+                // A socket, for one, cannot be opened at all.
+                kind => BlobError::Io(io::Error::new(kind, format!("blob {key}: {err}"))),
+            })?;
+        if !file.metadata()?.is_file() {
+            return Err(BlobError::Io(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("blob {key} is not a regular file"),
+            )));
+        }
+        Ok(file)
     }
 
     /// Store a verified [`LeafManifest`] sidecar under `<root>/lm/` atomically.
@@ -469,8 +488,9 @@ impl BlobStore for LocalDirStore {
     }
 
     fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
-        let path = self.blob_path(id)?;
-        fs::read(&path).map_err(|e| map_not_found(e, *id))
+        let mut data = Vec::new();
+        io::Read::read_to_end(&mut self.open_file(id)?, &mut data)?;
+        Ok(data)
     }
 
     fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
@@ -665,14 +685,6 @@ fn read_exact_at_offset(mut file: &File, buf: &mut [u8], offset: u64) -> io::Res
     file.read_exact(buf)
 }
 
-fn map_not_found(err: io::Error, id: BlobId) -> BlobError {
-    if err.kind() == ErrorKind::NotFound {
-        BlobError::NotFound(id)
-    } else {
-        BlobError::Io(err)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -711,6 +723,74 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_blob_path_that_is_not_a_regular_file_is_refused_without_waiting() {
+        let dir = TempDir::new("kind");
+        let store = Arc::new(LocalDirStore::open(&dir.0).unwrap());
+        let data = b"a blob";
+        let id = hash_data(data);
+        store.put(&id, data).unwrap();
+        let path = store.blob_path(&id).unwrap();
+        let key = format_key(&id).unwrap();
+        let names_key = |res: Result<(), BlobError>, kind: ErrorKind| {
+            matches!(res, Err(BlobError::Io(err))
+                if err.to_string().contains(&key) && err.kind() == kind)
+        };
+
+        fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader = {
+            let store = Arc::clone(&store);
+            thread::spawn(move || {
+                let got = [
+                    store.get(&id).map(drop),
+                    store.get_range(&id, 0, 1).map(drop),
+                    store.get_range_into(&id, 0, &mut [0]),
+                    store.open_file(&id).map(drop),
+                ];
+                let _ = done_tx.send(());
+                got
+            })
+        };
+        // A reader that panicked hangs up and is joined below; one held in an open is left
+        // behind when the assertion fails.
+        let waited = matches!(
+            done_rx.recv_timeout(Duration::from_secs(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        assert!(!waited, "a read waited on a FIFO");
+        let got = reader.join().unwrap();
+        assert!(
+            got.into_iter()
+                .all(|res| names_key(res, ErrorKind::InvalidInput))
+        );
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(names_key(store.get(&id).map(drop), ErrorKind::InvalidInput));
+
+        // A socket cannot be opened; the error is the system's, with the key. It is bound
+        // under a short name, since a socket's path has a small limit.
+        fs::remove_dir(&path).unwrap();
+        let short = dir.0.join("s");
+        let _socket = std::os::unix::net::UnixListener::bind(&short).unwrap();
+        fs::rename(&short, &path).unwrap();
+        let system = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap_err()
+            .kind();
+        assert!(names_key(store.get(&id).map(drop), system));
+        assert!(names_key(store.get_range(&id, 0, 1).map(drop), system));
     }
 
     #[test]
