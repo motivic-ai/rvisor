@@ -247,8 +247,7 @@ pub struct SwitchConfig {
     pub default_edge_addr: Option<SocketAddr>,
     /// Edge to send a reply to when no peer was learned for its edge-ingress address.
     pub edge_ingress_reply_addr: Option<SocketAddr>,
-    /// Peer socket addresses authenticated as edge nodes permitted to send `CONTROL_ENDPOINT`
-    /// and `EDGE_INGRESS` frames.
+    /// Exact tunnel addresses of edge nodes permitted to send edge-only data frames.
     pub authenticated_edges: HashSet<SocketAddr>,
     /// Hand consecutive tunnel `Data` datagrams to one destination to the transport together
     /// ([`TunnelTransport::send_segments`]: one `UDP_SEGMENT` send on `UdpTunnelTransport`).
@@ -523,6 +522,10 @@ pub struct SwitchStats {
     pub control_endpoint_delivered: u64,
     pub control_prefix_drops: u64,
     pub unauthenticated_control_drops: u64,
+    pub unauthenticated_dedicated_ingress_drops: u64,
+    pub unauthenticated_egress_return_drops: u64,
+    /// Data carrying an edge-ingress source address without the tunnel flag.
+    pub unflagged_edge_ingress_source_drops: u64,
     pub edge_ingress_delivered: u64,
     pub edge_ingress_unauthenticated_drops: u64,
     pub edge_ingress_invalid_drops: u64,
@@ -579,7 +582,15 @@ pub struct SwitchStats {
 // Internal Switch State
 // ============================================================================
 
+#[derive(PartialEq)]
+enum EdgeSender {
+    ListedEdge,
+    MigrationSource,
+}
+
 struct LocalSandbox {
+    /// Authorized previous worker and exclusive deadline on this switch's clock.
+    migration_source: Option<(SocketAddr, u64)>,
     job_id: JobId,
     /// Monotonic per-switch registration generation, assigned on every `insert_sandbox` so
     /// held frames from an earlier registration are never delivered to a re-registered job.
@@ -1152,6 +1163,7 @@ impl Switch {
         }
 
         let sb = LocalSandbox {
+            migration_source: None,
             job_id: reg.job_id,
             registration_gen: 0,
             tenant_id: reg.tenant_id,
@@ -1489,7 +1501,7 @@ impl Switch {
         let now = self.clock.now_ms();
 
         // Remove sandbox and extract its unconsumed RX frames + policy state under lock.
-        let (drained, exported_state, network_id) = {
+        let (drained, exported_state, network_id, sandbox_ipv6) = {
             let mut st = self.state.lock().unwrap();
             let current_epoch = st
                 .sandboxes
@@ -1552,7 +1564,7 @@ impl Switch {
             );
             st.stats.move_out_drained_frames += drained.len() as u64;
 
-            (drained, exported, net_id)
+            (drained, exported, net_id, sb.ipv6)
         };
 
         // Forward all drained frames to target switch stamped with `new_epoch`.
@@ -1566,6 +1578,12 @@ impl Switch {
                 .contains(NicFrameFlags::DEDICATED_INGRESS)
             {
                 tunnel_flags = TunnelFlags::DEDICATED_INGRESS;
+            } else if let Some(ip) = frame.payload.first_chunk::<40>()
+                && ip[0] >> 4 == 6
+                && ip[8..14] == self.config.address_config.edge_ingress_prefix
+                && ip[24..40] == sandbox_ipv6.octets()
+            {
+                tunnel_flags = TunnelFlags::EDGE_INGRESS;
             }
 
             let segments = if frame.header.flags.is_gso() || frame.header.gso_mss > 0 {
@@ -1731,6 +1749,9 @@ impl Switch {
         st.stats.move_in_delivered_frames += delivered as u64;
 
         let sb = LocalSandbox {
+            migration_source: pending
+                .authorized_source
+                .map(|addr| (addr, now.saturating_add(self.config.straggler_grace_ms))),
             job_id,
             registration_gen: 0,
             tenant_id: reg.tenant_id,
@@ -3282,6 +3303,41 @@ impl Switch {
         (received, drained)
     }
 
+    fn edge_sender(
+        &self,
+        st: &mut SwitchState,
+        header: &TunnelHeader,
+        peer_addr: SocketAddr,
+        now: u64,
+    ) -> Option<EdgeSender> {
+        if self.config.authenticated_edges.contains(&peer_addr) {
+            return Some(EdgeSender::ListedEdge);
+        }
+        let pending_source = st
+            .pending_move_in
+            .get(&header.job_id)
+            .and_then(|p| p.authorized_source);
+        if pending_source == Some(peer_addr)
+            || st
+                .sandboxes
+                .get(&header.job_id)
+                .and_then(|sb| sb.migration_source)
+                .is_some_and(|(source, until)| source == peer_addr && now < until)
+        {
+            return Some(EdgeSender::MigrationSource);
+        }
+        if header.flags.contains(TunnelFlags::EDGE_INGRESS) {
+            st.stats.edge_ingress_unauthenticated_drops += 1;
+        } else if header.flags.contains(TunnelFlags::CONTROL_ENDPOINT) {
+            st.stats.unauthenticated_control_drops += 1;
+        } else if header.flags.contains(TunnelFlags::DEDICATED_INGRESS) {
+            st.stats.unauthenticated_dedicated_ingress_drops += 1;
+        } else {
+            st.stats.unauthenticated_egress_return_drops += 1;
+        }
+        None
+    }
+
     /// Decode and deliver one inbound tunnel datagram.
     ///
     /// For mesh traffic, tenant and environment equality are checked at the source;
@@ -3343,64 +3399,7 @@ impl Switch {
         let is_egress_return = header.flags.contains(TunnelFlags::EGRESS_RETURN);
         let is_edge_ingress = header.flags.contains(TunnelFlags::EDGE_INGRESS);
 
-        // 2. Edge-ingress traffic is accepted ONLY from authenticated edges with an IPv6
-        // inner packet from the edge-ingress prefix to `dst_id`'s own private address.
-        let edge_ingress_src = if is_edge_ingress {
-            if !self.config.authenticated_edges.contains(&peer_addr) {
-                self.state
-                    .lock()
-                    .unwrap()
-                    .stats
-                    .edge_ingress_unauthenticated_drops += 1;
-                return;
-            }
-            if is_control
-                || is_dedicated_ingress
-                || is_egress_return
-                || header.flags.contains(TunnelFlags::HAIRPIN_RETURN)
-                || header.flags.contains(TunnelFlags::ENCRYPTED)
-                || header.msg_type != TunnelMessageType::Data
-                || header.src_region_id != self.config.region_id
-                || header.dst_region_id != self.config.region_id
-            {
-                self.state.lock().unwrap().stats.edge_ingress_invalid_drops += 1;
-                return;
-            }
-            let expected_dst = self.config.address_config.sandbox_ipv6(dst_id);
-            match parse_ip_packet(&payload).map(|p| (p.src_ip, p.dst_ip)) {
-                Some((IpAddr::V6(src_v6), IpAddr::V6(dst_v6)))
-                    if dst_v6 == expected_dst
-                        && self.config.address_config.is_edge_ingress_ipv6(src_v6) =>
-                {
-                    Some(src_v6)
-                }
-                _ => {
-                    self.state.lock().unwrap().stats.edge_ingress_invalid_drops += 1;
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-
-        // 3. Control-endpoint traffic is accepted ONLY from authenticated edges
-        // (or from the authorized migrating source switch into a PendingMoveIn slot).
-        if is_control && !self.config.authenticated_edges.contains(&peer_addr) {
-            let authorized_migrating_source = {
-                let st = self.state.lock().unwrap();
-                st.pending_move_in
-                    .get(&dst_id)
-                    .is_some_and(|p| p.authorized_source == Some(peer_addr))
-            };
-            if !authorized_migrating_source {
-                self.state
-                    .lock()
-                    .unwrap()
-                    .stats
-                    .unauthenticated_control_drops += 1;
-                return;
-            }
-        }
+        let edge_only = is_edge_ingress || is_control || is_dedicated_ingress || is_egress_return;
 
         // Determine action under switch lock.
         enum RxAction {
@@ -3426,16 +3425,64 @@ impl Switch {
         let action = {
             let mut st = self.state.lock().unwrap();
 
+            let sender = if edge_only {
+                let Some(sender) = self.edge_sender(&mut st, &header, peer_addr, now) else {
+                    return;
+                };
+                Some(sender)
+            } else {
+                None
+            };
+
+            let direct_edge_src = if is_edge_ingress {
+                if is_control
+                    || is_dedicated_ingress
+                    || is_egress_return
+                    || header.flags.contains(TunnelFlags::HAIRPIN_RETURN)
+                    || header.flags.contains(TunnelFlags::ENCRYPTED)
+                    || header.msg_type != TunnelMessageType::Data
+                    || header.src_region_id != self.config.region_id
+                    || header.dst_region_id != self.config.region_id
+                {
+                    st.stats.edge_ingress_invalid_drops += 1;
+                    return;
+                }
+                let expected_dst = self.config.address_config.sandbox_ipv6(dst_id);
+                match parse_ip_packet(&payload).map(|p| (p.src_ip, p.dst_ip)) {
+                    Some((IpAddr::V6(src_v6), IpAddr::V6(dst_v6)))
+                        if dst_v6 == expected_dst
+                            && self.config.address_config.is_edge_ingress_ipv6(src_v6) =>
+                    {
+                        (sender == Some(EdgeSender::ListedEdge)).then_some(src_v6)
+                    }
+                    _ => {
+                        st.stats.edge_ingress_invalid_drops += 1;
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            // Only delivery and move-in buffering require the edge-ingress flag.
+            // Inspect the fixed IPv6 header without parsing the transport header for GRO.
+            let unflagged_edge_source = || {
+                !is_edge_ingress
+                    && payload.first_chunk::<40>().is_some_and(|ip| {
+                        ip[0] >> 4 == 6
+                            && ip[8..14] == self.config.address_config.edge_ingress_prefix
+                    })
+            };
+
             // Case A: Local registered destination sandbox.
             if let Some(sb) = st.sandboxes.get_mut(&dst_id) {
-                // Monotonic placement epoch check.
-                if header.epoch < sb.epoch {
+                if unflagged_edge_source() {
+                    st.stats.unflagged_edge_ingress_source_drops += 1;
+                    RxAction::Handled
+                } else if header.epoch < sb.epoch {
                     st.stats.stale_epoch_drops += 1;
                     RxAction::Handled
-                } else if !is_control
-                    && !is_dedicated_ingress
-                    && !is_egress_return
-                    && !is_edge_ingress
+                } else if !edge_only
                     && header.network_id != sb.network_id
                     && !sb.mesh_ids.contains(header.network_id)
                 {
@@ -3471,9 +3518,11 @@ impl Switch {
                     };
                     let has_pending_gro = sb.gro.pending_flows() > 0;
                     st.stats.gro_frames_delivered += delivered as u64;
-                    if let Some(edge_src) = edge_ingress_src {
-                        st.edge_ingress_peers.record(edge_src, peer_addr);
+                    if is_edge_ingress {
                         st.stats.edge_ingress_delivered += 1;
+                    }
+                    if let Some(edge_src) = direct_edge_src {
+                        st.edge_ingress_peers.record(edge_src, peer_addr);
                     }
                     if has_pending_gro && !gro_touched.contains(&dst_id) {
                         gro_touched.push(dst_id);
@@ -3485,12 +3534,11 @@ impl Switch {
             // Destination re-validates mesh membership only; the tunnel header carries no
             // environment field (checked at the source switch).
             else if let Some(pending) = st.pending_move_in.get_mut(&dst_id) {
-                if header.epoch < pending.expected_epoch {
+                if unflagged_edge_source() {
+                    st.stats.unflagged_edge_ingress_source_drops += 1;
+                } else if header.epoch < pending.expected_epoch {
                     st.stats.stale_epoch_drops += 1;
-                } else if !is_control
-                    && !is_dedicated_ingress
-                    && !is_egress_return
-                    && !is_edge_ingress
+                } else if !edge_only
                     && header.network_id != pending.network_id
                     && !pending.mesh_ids.contains(header.network_id)
                 {
@@ -3509,7 +3557,7 @@ impl Switch {
                     };
                     pending.buffered.push_back(frame);
                     st.stats.move_in_buffered_frames += 1;
-                    if let Some(edge_src) = edge_ingress_src {
+                    if let Some(edge_src) = direct_edge_src {
                         st.edge_ingress_peers.record(edge_src, peer_addr);
                     }
                 }
