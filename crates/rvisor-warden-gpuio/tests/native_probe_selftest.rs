@@ -60,6 +60,7 @@ fn native_gpu_probe_script_parses() {
         "native_gpu_residue.sh",
         "native_gpu_scrub.sh",
         "native_gpu_scrub_check.sh",
+        "native_gpu_scrub_worker.sh",
     ] {
         let script = format!(
             "{}/../rvisor-warden-gpu/tools/{name}",
