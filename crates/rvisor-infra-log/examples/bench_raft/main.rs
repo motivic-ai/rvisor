@@ -115,6 +115,7 @@ fn make_packed_create_batch(
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         out.extend_from_slice(&req.encode().expect("encode create"));
     }

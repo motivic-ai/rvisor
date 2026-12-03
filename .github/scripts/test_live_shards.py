@@ -136,7 +136,7 @@ class LiveShards(unittest.TestCase):
                 self.assertEqual(done.returncode,expected_status)
                 self.assertEqual(out.read_text().strip(),expected_output)
         vivid = "matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'"
-        native_boot_steps = {
+        native_steps = {
             "Restore the Vivid guest fixture cache",
             "Build the x86_64 Vivid guest fixture",
             "Vivid tests that boot Linux must have booted it, not skipped",
@@ -144,12 +144,21 @@ class LiveShards(unittest.TestCase):
         steps = s[s.index("      - name: Configure low-memory"):].split("      - name: ")[1:]
         conditions = {step.splitlines()[0]: next(line.strip() for line in step.splitlines()
                       if line.startswith("        if:")) for step in steps}
-        for name in native_boot_steps:
+        for name in native_steps:
             self.assertEqual(conditions[name], "if: " + vivid)
+        edge = "steps.plan.outputs.edge == 'true'"
+        edge_step = "Require both edge network-namespace tests to run"
+        self.assertEqual(conditions[edge_step], "if: " + edge)
+        self.assertIn('          RVISOR_REQUIRE_EDGE_NETNS: "1"\n', next(x for x in steps if x.startswith(edge_step)))
+        native_steps.add(edge_step)
         for name in ("Install cargo-nextest", "Configure low-memory host linker (ld.lld)"):
             self.assertIn(" || (" + vivid + ")", conditions[name])
+            self.assertIn(" || " + edge, conditions[name])
+        el2 = "arm64 KVM and Vivid tests in an emulated-EL2 guest"
+        self.assertEqual(conditions[el2], "if: " + vivid.replace(" && ", " && github.ref != 'refs/heads/main' && "))
+        native_steps.add(el2)
         for name, pred in conditions.items():
-            if name not in native_boot_steps:
+            if name not in native_steps:
                 self.assertTrue("inputs.main_steps" in pred or "steps.shards.outputs.covered != 'true'" in pred, pred)
 
     def test_measured_guests_only_receive_local_workflow_and_public_revision(self):

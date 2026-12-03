@@ -39,6 +39,8 @@ fn base_constraints() -> JobPlacementConstraints {
 
 fn make_worker_profile(worker_id: WorkerId) -> WorkerHardwareProfile {
     WorkerHardwareProfile {
+        vivid: false,
+        vivid_partial_restore: false,
         worker_id,
         arch: HostArch::X86_64,
         cpu_caps: cpu_caps::X86_BASELINE,

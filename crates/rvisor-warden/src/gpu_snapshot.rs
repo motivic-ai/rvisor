@@ -37,7 +37,7 @@ use rvisor_warden_gpu::snapshot::{
 use rvisor_warden_snapshot::{GpuSnapshotMeta, SnapshotError, SnapshotManifest, SnapshotParts};
 
 use crate::error::WardenError;
-use crate::exec::GuestExecutor;
+use crate::exec::{ECANCELED, ExecWatch, GuestExecutor};
 
 // ---------------------------------------------------------------------------
 // Canonical GpuSnapshotMeta::config_flags layout
@@ -857,12 +857,12 @@ pub fn validate_control_snapshot_request(
 /// Lock timeout passed to `rvisor-gpu-checkpoint quiesce --timeout-ms <N>`.
 pub const GPU_CHECKPOINT_QUIESCE_TIMEOUT_MS: u64 = 15_000;
 
-/// Overall executor deadline for a guest `rvisor-gpu-checkpoint` invocation.
-/// Larger than [`GPU_CHECKPOINT_QUIESCE_TIMEOUT_MS`] so the helper can unlock
-/// and exit cleanly with code 3 before the executor kills it. `resume` after a
-/// start from a manifest pages the checkpoint back in from the snapshot, which
-/// took 84 s for 4 GiB of device memory on an L40S.
+/// Fixed deadline for quiesce and for resume after capture, when memory is resident.
+/// Allows the helper to unlock and exit after its shorter quiesce lock timeout.
 pub const GPU_CHECKPOINT_EXEC_TIMEOUT_MS: u64 = 180_000;
+
+/// Longest a manifest resume may go without bringing a page in from the snapshot.
+pub const GPU_RESUME_STALL_TIMEOUT_MS: u64 = 180_000;
 
 const MAX_HELPER_STDOUT_BYTES: usize = 256;
 
@@ -1037,6 +1037,11 @@ pub fn classify_helper_result(step: &str, result: &WardenExecResult) -> Result<(
                     ),
                     needs_rollback: false,
                 })
+            } else if *code == -ECANCELED.raw() {
+                Err(HelperError {
+                    message: format!("GPU {step} cancelled ({message})"),
+                    needs_rollback: true,
+                })
             } else if *code == -Errno::ETIMEDOUT.raw() {
                 Err(HelperError {
                     message: format!("GPU {step} failed: checkpoint helper timed out ({message})"),
@@ -1079,6 +1084,24 @@ pub(crate) fn run_gpu_checkpoint_resume(
         workdir: None,
         timeout_ms: GPU_CHECKPOINT_EXEC_TIMEOUT_MS,
     });
+    classify_helper_result("resume", &result).map_err(|err| err.message)
+}
+
+pub(crate) fn run_gpu_checkpoint_resume_watched(
+    executor: &GuestExecutor,
+    remapping: &DeviceRemapping,
+    watch: &ExecWatch<'_>,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let result = executor.exec_watched(
+        WardenExec {
+            argv: build_resume_argv(Some(remapping)),
+            env: Vec::new(),
+            workdir: None,
+            timeout_ms,
+        },
+        watch,
+    );
     classify_helper_result("resume", &result).map_err(|err| err.message)
 }
 
@@ -1543,6 +1566,17 @@ mod tests {
             "{}",
             err_missing.message
         );
+
+        let cancelled = classify_helper_result(
+            "resume",
+            &WardenExecResult::Failed {
+                code: -ECANCELED.raw(),
+                message: "test".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(cancelled.message, "GPU resume cancelled (test)");
+        assert!(cancelled.needs_rollback);
 
         let err_timeout = classify_helper_result(
             "quiesce",

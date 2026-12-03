@@ -573,6 +573,7 @@ pub struct DataRpcHandler {
 }
 
 impl DataRpcHandler {
+    /// When serving without `DataServer` or `DataRpcServer`, call [`DataService::start_serving`] first.
     pub fn new(service: Arc<DataService>) -> Self {
         Self {
             service,
@@ -858,6 +859,7 @@ impl DataRpcServer {
         max_connections: usize,
     ) -> Result<Self, DataError> {
         let service = Arc::clone(&handler.service);
+        service.start_serving()?;
         let workers = Arc::clone(&handler.workers);
         let handler: Arc<dyn RpcHandler> = Arc::new(handler);
         let mut cfg = RvrpServerConfig {
@@ -919,6 +921,7 @@ impl DataRpcServer {
         if let Some(h) = self.reaper.take() {
             let _ = h.join();
         }
+        self.service.discard_final_applies();
     }
 }
 

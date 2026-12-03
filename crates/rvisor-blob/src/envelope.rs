@@ -50,6 +50,7 @@ pub enum IndexKind {
     VolumeTreeNode = 6,
     WorkingSetList = 7,
     BuildIndex = 8,
+    VividSnapshot = 9,
 }
 
 impl IndexKind {
@@ -64,6 +65,7 @@ impl IndexKind {
             6 => Ok(Self::VolumeTreeNode),
             7 => Ok(Self::WorkingSetList),
             8 => Ok(Self::BuildIndex),
+            9 => Ok(Self::VividSnapshot),
             other => Err(BlobError::InvalidDiscriminant {
                 field: "index_envelope.kind",
                 value: other as u64,

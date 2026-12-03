@@ -43,6 +43,18 @@ variants = [
 ]
 
 [[enum]]
+name = "SandboxExitReason"
+repr = "u8"
+variants = [
+  { name = "None", value = 0 },
+  { name = "Exited", value = 1 },
+  { name = "Signaled", value = 2 },
+  { name = "Moved", value = 3 },
+  { name = "Killed", value = 4 },
+  { name = "Failed", value = 5 },
+]
+
+[[enum]]
 name = "RestoreMode"
 repr = "u8"
 variants = [
@@ -107,8 +119,9 @@ fields = [
   { name = "exit_code", ty = "i32" },
   { name = "exit_count", ty = "u64" },
   { name = "name", ty = "string" },
-  # The job's last stop snapshot; all zero when it has none.
+  # The last snapshot in the job's current incarnation, or all zero if absent or unknown.
   { name = "last_snapshot", ty = "bytes32" },
+  { name = "exit_reason", ty = "SandboxExitReason" },
 ]
 
 [[message]]
@@ -141,12 +154,12 @@ fields = [
 ]
 
 # A sandbox from a snapshot manifest. `Resume` keeps `job_shard:job_seq` (the job must be
-# stopped or exited) and the job's tier and limits; `Clone` gets a new job id and ignores it.
+# stopped) and the job's tier and limits; `Clone` gets a new job id and ignores it.
 [[message]]
 name = "RestoreSandboxRequest"
 fields = [
   { name = "request_id", ty = "bytes16" },
-  { name = "manifest_digest", ty = "bytes32" },
+  { name = "manifest_digest", ty = "bytes32" }, # A zero digest resumes from the job's last snapshot. A clone requires a nonzero digest.
   { name = "mode", ty = "RestoreMode" },
   { name = "job_shard", ty = "u16" },
   { name = "job_seq", ty = "u64" },
@@ -156,6 +169,13 @@ fields = [
   { name = "cpu_millis", ty = "u32" },
   { name = "memory_mib", ty = "u32" },
   { name = "name", ty = "string" },
+]
+
+[[message]]
+name = "RestoreSandboxResponse"
+fields = [
+  { name = "deduplicated", ty = "bool" },
+  { name = "sandbox", ty = "SandboxRecord" }, # If the API cannot read the job after accepting the restore, this record holds the accepted request and what a readiness wait observed, and last_snapshot is all zero whatever snapshot is recorded.
 ]
 
 # `Fork` keeps the sandbox running; `Stop` stops it once the snapshot commits.
@@ -233,7 +253,7 @@ kind = "bidi_stream"
 id = 6
 name = "RestoreSandbox"
 request = "RestoreSandboxRequest"
-response = "CreateSandboxResponse"
+response = "RestoreSandboxResponse"
 kind = "unary"
 
 [[method]]

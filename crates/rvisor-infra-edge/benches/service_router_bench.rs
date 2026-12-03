@@ -808,7 +808,6 @@ async fn bench_scale_from_zero_50ms(
         let pool = Arc::new(ServicePool::new(
             format!("bench-s0-{s_idx}"),
             1,
-            1,
             BalancingPolicy::LeastInFlight,
             true,
         ));
@@ -907,7 +906,6 @@ async fn run_one_trial(
     let router_pool = Arc::new(ServicePool::new(
         "bench-svc-router".into(),
         1,
-        1,
         BalancingPolicy::LeastInFlight,
         false,
     ));
@@ -935,7 +933,6 @@ async fn run_one_trial(
     let edge_pool = dir.register_service(ServiceSpec {
         service_id: "bench-pt".into(),
         tenant_id: 1,
-        network_id: 1,
         exposure: ExposureMode::SharedProxy,
         wildcard_hostname: Some(BENCH_SNI_HOST.into()),
         public_ipv6: None,
@@ -2396,7 +2393,6 @@ fn run_remote_signer_bench() -> Result<(), Box<dyn std::error::Error>> {
             let local_pool = Arc::new(ServicePool::new(
                 "bench-remote-signer-local".into(),
                 1,
-                1,
                 BalancingPolicy::LeastInFlight,
                 false,
             ));
@@ -2486,7 +2482,6 @@ fn run_remote_signer_bench() -> Result<(), Box<dyn std::error::Error>> {
 
                 let remote_pool = Arc::new(ServicePool::new(
                     format!("bench-remote-signer-w{workers}"),
-                    1,
                     1,
                     BalancingPolicy::LeastInFlight,
                     false,

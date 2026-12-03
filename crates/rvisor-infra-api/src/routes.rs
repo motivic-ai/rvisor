@@ -1080,6 +1080,18 @@ impl RoutedCreateError {
     }
 }
 
+pub(crate) fn served_job_policy(
+    state: &ApiState,
+    flags: CreateFlags,
+) -> Result<(JobTier, PreemptionOutcome), &'static str> {
+    match (flags.tier(), flags.preemption_outcome()) {
+        (Ok(tier), Ok(outcome)) if tier != JobTier::Batch || state.enable_batch_tier => {
+            Ok((tier, outcome))
+        }
+        _ => Err("the resumed job's tier or preemption outcome is not served by this API"),
+    }
+}
+
 fn ensure_batch_tier_enabled(
     state: &ApiState,
     tier: JobTier,
@@ -1243,7 +1255,8 @@ const FORK_FIELDS: [&str; 7] = [
 
 /// `POST /v1/sandboxes/<id>/fork`: a new sandbox from a fork snapshot of a running one, in one
 /// request. It is a clone create in the parent's tenant and runtime whose manifest
-/// `create_sandbox` takes from the parent right before the append.
+/// `create_sandbox` takes from the parent right before the append. The body is a JSON object or
+/// empty: the `key=value` lines a create also takes are refused as invalid JSON.
 fn handle_fork(
     id_str: &str,
     req: &HttpRequest,
@@ -1309,10 +1322,19 @@ fn handle_fork(
     create_sandbox(&create, auth, state, wants_json, Some(parent))
 }
 
-/// A create, and with `fork_of` a fork of that job. A fork takes its snapshot after everything
-/// that can refuse the create, the child's create record is the commit point, and the request
-/// that commits it records the manifest's owner. A retry never records an owner: it returns
-/// the child, and a snapshot the tenant deleted in between stays deleted.
+/// Whether the job whose latest record is `record` is the child the fork `request_id` made: its
+/// create claimed its manifest, and was that request. A request that resumed the child, or made
+/// any other job, is not it.
+fn made_by_fork(record: &JobCreateRequest, request_id: RequestId) -> bool {
+    record.flags.claims_manifest() && record.creating_request_id() == request_id
+}
+
+/// A create, and with `fork_of` a fork of that job. A fork takes its snapshot after every check
+/// made before the append, and the child's create record makes the manifest the tenant's as
+/// the log applies it (`CreateFlags::claims_manifest`). A retry is deduplicated and applies
+/// nothing: it returns the child, and a snapshot the tenant deleted in between stays deleted.
+/// A request id the log finds on another job is a conflict only then, after a snapshot that
+/// nobody comes to own.
 fn create_sandbox(
     req: &HttpRequest,
     auth: AuthIdentity,
@@ -1457,8 +1479,6 @@ fn create_sandbox(
     };
 
     let raw_request_id = parsed.request_id.unwrap_or_else(generate_request_id);
-    let mut fork_manifest = [0u8; 32];
-
     let mut job_req = JobCreateRequest {
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -1481,6 +1501,7 @@ fn create_sandbox(
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     if let Some(ref constraints) = parsed.scheduling_constraints
         && let Err(msg) = apply_constraints_selective(
@@ -1493,23 +1514,10 @@ fn create_sandbox(
         return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
     }
     if let Some(t) = resumed {
-        if let Err(refusal) = t.resumable() {
-            return not_resumable_response(refusal, wants_json);
-        }
-        if t.stopped && job_req.manifest_digest == [0u8; 32] {
-            if let Some(last_snap) = t.last_snapshot {
-                job_req.manifest_digest = last_snap;
-            } else {
-                return HttpResponse::error(
-                    wants_json,
-                    400,
-                    "Bad Request",
-                    "invalid_request",
-                    "manifest_digest is required to resume a stopped sandbox with no current snapshot",
-                );
-            }
-        }
-        job_req = t.apply(job_req);
+        job_req = match t.apply(job_req) {
+            Ok(req) => req,
+            Err(refusal) => return not_resumable_response(refusal, wants_json),
+        };
     }
     match manifest_allowed(state, &job_req) {
         Ok(true) => {}
@@ -1525,30 +1533,20 @@ fn create_sandbox(
         Err(err) => return backend_unavailable_response(&err, wants_json),
     }
     let effective_tenant_id = job_req.tenant_id;
-    let (Ok(tier), Ok(preemption)) = (job_req.flags.tier(), job_req.flags.preemption_outcome())
-    else {
-        return HttpResponse::error(
-            wants_json,
-            501,
-            "Not Implemented",
-            "unsupported_tier",
-            "the resumed job's tier or preemption outcome is not served by this API",
-        );
-    };
-    match tier {
-        JobTier::OnDemand | JobTier::Spot => {}
-        JobTier::Batch if state.enable_batch_tier => {}
-        JobTier::Batch => {
+    let (tier, preemption) = match served_job_policy(state, job_req.flags) {
+        Ok(policy) => policy,
+        Err(msg) => {
             return HttpResponse::error(
                 wants_json,
                 501,
                 "Not Implemented",
                 "unsupported_tier",
-                "the resumed job's tier or preemption outcome is not served by this API",
+                msg,
             );
         }
-    }
+    };
 
+    let mut fork_request_id = None;
     let submitted = match submit_routed_create(
         state,
         auth,
@@ -1559,8 +1557,11 @@ fn create_sandbox(
         parsed.spec_digest,
         |target_shard, log_request_id, reservation, job_req, requested_spec_digest| {
             if let Some(parent) = fork_of {
+                fork_request_id = Some(log_request_id);
                 // A front that remembers the child names its manifest again and pauses nothing.
-                fork_manifest = match state.tenants.known_request_job(
+                // Only the request that took the snapshot claims it, so a retry the log does
+                // not deduplicate cannot give a deleted snapshot back.
+                job_req.manifest_digest = match state.tenants.known_request_job(
                     target_shard,
                     effective_tenant_id,
                     log_request_id,
@@ -1571,15 +1572,17 @@ fn create_sandbox(
                         .query_job(child)
                         .map_err(|err| backend_unavailable_response(&err, wants_json))?
                         .create_request
-                        .map_or([0u8; 32], |r| r.manifest_digest),
+                        .filter(|r| made_by_fork(r, log_request_id))
+                        .map(|r| r.manifest_digest)
+                        .ok_or_else(|| request_id_conflict(wants_json))?,
                     None => {
+                        job_req.flags = job_req.flags.with_claims_manifest(true);
                         snapshot_job(parent, SnapshotMode::Fork, auth, state, false)
                             .map_err(|err| snapshot_error_response(parent, err, wants_json))?
                             .manifest
                             .digest
                     }
                 };
-                job_req.manifest_digest = fork_manifest;
             }
             if let Some(specs) = specs {
                 let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
@@ -1628,23 +1631,16 @@ fn create_sandbox(
     };
     let (outcome, verified_dedup_status) = (submitted.outcome, submitted.verified_dedup_status);
 
-    if let Some(parent) = fork_of {
-        if outcome.deduplicated {
-            // A retry. The child exists, and whether its manifest is still owned is not this
-            // request's to change: the tenant may have deleted the snapshot since.
-            let forked = verified_dedup_status
-                .as_ref()
-                .and_then(|q| q.create_request)
-                .is_some_and(|r| r.manifest_digest != [0u8; 32]);
-            if !forked {
-                return request_id_conflict(wants_json);
-            }
-        } else if let Err(err) = state
-            .backend
-            .record_manifest_owner(parent, fork_manifest)
-            .and_then(|recorded| recorded.map_err(BackendError::new))
-        {
-            return backend_unavailable_response(&err, wants_json);
+    if let Some(fork_request_id) = fork_request_id
+        && outcome.deduplicated
+    {
+        // A retry applies nothing, so a snapshot the tenant deleted since stays deleted.
+        let forked = verified_dedup_status
+            .as_ref()
+            .and_then(|q| q.create_request)
+            .is_some_and(|r| made_by_fork(&r, fork_request_id));
+        if !forked {
+            return request_id_conflict(wants_json);
         }
     }
 
@@ -2316,8 +2312,8 @@ pub(crate) fn execute_snapshot(
     snapshot_job(job_id, mode, auth, state, true)
 }
 
-/// `record_owner` is false only for a fork, which records the owner itself once the child that
-/// uses the manifest is committed (see `create_sandbox`).
+/// `record_owner` is false only for a fork, whose child's create record claims the manifest
+/// (see `create_sandbox`).
 fn snapshot_job(
     job_id: JobId,
     mode: SnapshotMode,
@@ -2436,7 +2432,7 @@ fn snapshot_job(
     if record_owner {
         state
             .backend
-            .record_manifest_owner(job_id, resp.manifest.digest)
+            .record_manifest_owner(job_id, resp.manifest.digest, q.incarnation)
             .and_then(|recorded| recorded.map_err(BackendError::new))
             .map_err(SnapshotOpError::BackendUnavailable)?;
     }
@@ -3402,38 +3398,20 @@ pub(crate) enum WorkerLookupError {
     NotFound(String),
 }
 
-/// The registered worker hosting `placement`, with a non-empty `listen_addr`.
+/// The worker hosting `placement`, among the registrations of the job's shard, with a non-empty
+/// `listen_addr`. A worker id is assigned by a shard's scheduler, so the same number elsewhere
+/// is another worker.
 pub(crate) fn resolve_worker(
     job_id: JobId,
     placement: &PlacementRecord,
     state: &ApiState,
 ) -> Result<WorkerSummary, WorkerLookupError> {
-    let shard_workers = state
+    let worker = state
         .backend
         .list_workers_for_shard(job_id.shard)
-        .map_err(WorkerLookupError::Backend)?;
-
-    let worker = shard_workers
+        .map_err(WorkerLookupError::Backend)?
         .into_iter()
-        .find(|w| w.worker_id == placement.worker_id)
-        .or_else(|| {
-            state
-                .backend
-                .list_workers()
-                .ok()?
-                .into_iter()
-                .find(|w| w.worker_id == placement.worker_id)
-        })
-        .or_else(|| {
-            state
-                .membership
-                .as_ref()?
-                .list_membership_workers()
-                .ok()?
-                .into_iter()
-                .find(|w| w.worker_id == placement.worker_id)
-                .map(|w| w.to_worker_summary())
-        });
+        .find(|w| w.worker_id == placement.worker_id);
 
     let Some(worker) = worker else {
         return Err(WorkerLookupError::NotFound(format!(
@@ -3452,13 +3430,6 @@ pub(crate) fn resolve_worker(
     Ok(worker)
 }
 
-const RESUME_FLAG: CreateFlags = CreateFlags::new(
-    CreateMode::Resume,
-    JobTier::OnDemand,
-    PreemptionOutcome::Move,
-    false,
-);
-
 /// The job a resume names, as the log has it.
 pub(crate) struct ResumeTarget {
     prev: JobCreateRequest,
@@ -3467,16 +3438,16 @@ pub(crate) struct ResumeTarget {
     /// report it).
     incarnation: u64,
     /// Its last exit is a stop: only a snapshot manifest brings its state back.
-    pub(crate) stopped: bool,
+    stopped: bool,
     /// The manifest the job's current incarnation recorded, if any: what a resume of a stopped
     /// job defaults to. An earlier incarnation's manifest is never a default.
-    pub(crate) last_snapshot: Option<Digest>,
+    last_snapshot: Option<Digest>,
 }
 
 /// Why a job cannot be resumed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NotResumable {
-    /// Its runtime keeps no snapshot: the request is wrong.
+    /// The job has no snapshot to resume from.
     NoSnapshot(&'static str),
     /// Its runtime is reserved and nothing runs it yet, as on create.
     UnsupportedRuntime(&'static str),
@@ -3511,17 +3482,20 @@ fn not_resumable_response(refusal: NotResumable, wants_json: bool) -> HttpRespon
 }
 
 impl ResumeTarget {
-    pub(crate) const fn resumable(&self) -> Result<(), NotResumable> {
-        runtime_resumable(self.prev.runtime)
-    }
-
     /// A resume keeps the job's owner, kind, tier and limits, and asks the scheduler for the
     /// worker it last ran on first (then that worker's AZ, then its region).
-    pub(crate) fn apply(&self, req: JobCreateRequest) -> JobCreateRequest {
+    pub(crate) fn apply(
+        &self,
+        mut req: JobCreateRequest,
+    ) -> Result<JobCreateRequest, NotResumable> {
         let prev = self.prev;
-        let flags = CreateFlags(prev.flags.raw() | RESUME_FLAG.raw())
-            .with_resume_require_stopped(self.stopped && self.incarnation > 0);
-        JobCreateRequest {
+        runtime_resumable(prev.runtime)?;
+        if self.stopped && req.manifest_digest == [0; 32] {
+            req.manifest_digest = self.last_snapshot.ok_or(NotResumable::NoSnapshot(
+                "manifest_digest is required to resume a stopped sandbox with no current snapshot",
+            ))?;
+        }
+        Ok(JobCreateRequest {
             kind: prev.kind,
             shape_class: prev.shape_class,
             tenant_id: prev.tenant_id,
@@ -3532,7 +3506,7 @@ impl ResumeTarget {
             },
             cpu_millis: prev.cpu_millis,
             memory_mib: prev.memory_mib,
-            flags,
+            flags: prev.flags.for_resume(),
             policy_id: prev.policy_id,
             affinity_hint: AffinityHint {
                 worker_id: self.remembered_worker,
@@ -3541,7 +3515,7 @@ impl ResumeTarget {
             batch_start_deadline_unix_ms: prev.batch_start_deadline_unix_ms,
             expected_incarnation: self.incarnation,
             ..req
-        }
+        })
     }
 }
 

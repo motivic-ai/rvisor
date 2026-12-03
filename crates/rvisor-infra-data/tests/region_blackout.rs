@@ -635,10 +635,11 @@ fn regional_crdt_blackout_partition_and_recovery_convergence() {
         3,
     );
 
-    assert_eq!(
-        east_svc.remote_region_health("us-west"),
-        Some(RegionHealth::Healthy)
-    );
+    // East's reaper may probe west before west has bound its socket, and is then `Degraded`
+    // until its next pass.
+    wait_until(Duration::from_secs(5), "east sees west healthy", || {
+        east_svc.remote_region_health("us-west") == Some(RegionHealth::Healthy)
+    });
     assert_eq!(
         west_svc.remote_region_health("us-east"),
         Some(RegionHealth::Healthy)
@@ -1590,7 +1591,11 @@ mod undecodable {
         let cluster = RaftCluster::start_3node("review-old-wal", 2_000_000);
         let leader = cluster.wait_for_leader(Duration::from_secs(10));
         let local = &cluster.replicas[&leader];
-        let index = local.raft.propose(fenced_open()).unwrap().index;
+        let index = match local.raft.propose(fenced_open()) {
+            Ok(r) => r.index,
+            Err(rvisor_infra_log::raft::RaftError::StateMachineStopped(idx)) => idx,
+            Err(err) => panic!("unexpected propose error: {err:?}"),
+        };
         check_open(local.raft_log.clone(), index);
     }
 
@@ -1633,9 +1638,11 @@ mod undecodable {
                 )
                 .unwrap(),
             );
-            wait_until(Duration::from_secs(8), "elect restarted voter", || {
-                node.is_leader() && node.read_index().is_ok()
-            });
+            wait_until(
+                Duration::from_secs(8),
+                "restarted voter stops at bad record",
+                || node.stopped_at() == Some(index),
+            );
             check_open(Arc::new(RaftDataLog::from_node(node.clone())), index);
             assert_eq!(node.snapshot_index(), 0);
             node.shutdown();

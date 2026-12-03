@@ -747,6 +747,7 @@ impl Worker {
             inherit_warden_stdout: std::env::var_os("RVISOR_M6_DEMO1_GUEST_STDOUT").is_some(),
             peer_key_file: None,
             net,
+            vivid: None,
             spec_validator: None,
             snapshot_committed_hook: None,
             cgroup_root: None,
@@ -761,6 +762,9 @@ impl Worker {
             job_lifecycle_hooks: Vec::new(),
             gpu_broker_manager: None,
             gpu_scrub_adapter: None,
+            gpu_scrub_command: None,
+            gpu_scrub_timeout_ms: 60_000,
+            gpu_every_job: false,
         };
         let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
         let cp = ControlPlane::accept(&listener);

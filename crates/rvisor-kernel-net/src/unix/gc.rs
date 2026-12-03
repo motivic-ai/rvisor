@@ -337,9 +337,10 @@ impl UnixTable {
     ///   rights-bearing messages emptied onto the hitlist if it is garbage, and its
     ///   description reaches zero references by ordinary counting once the poll pin drops.
     ///
-    /// The caller MUST execute `deferred` strictly after this method returns (with zero
-    /// locks held) so `release_inflight_file_descs` drops the hitlist's in-flight counts
-    /// and ordinary `finish_release` tears down every unreachable socket.
+    /// The caller MUST execute `deferred` strictly after this method returns (after dropping
+    /// the scan's locks, subject to the caller's lock preconditions) so
+    /// `release_inflight_file_descs` drops the hitlist's in-flight counts and ordinary
+    /// `finish_release` tears down every unreachable socket.
     pub fn collect_garbage_vfs<F>(&self, pin_counts: F, deferred: &mut DeferredActions) -> GcStats
     where
         F: Fn(u32, u32) -> Option<(u32, u32, bool)>,

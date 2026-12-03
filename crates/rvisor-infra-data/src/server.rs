@@ -209,6 +209,7 @@ pub struct DataServer {
 impl DataServer {
     /// Bind a listener on `endpoint` backed by `service`.
     pub fn bind(endpoint: ListenEndpoint, service: Arc<DataService>) -> Result<Self, DataError> {
+        service.start_serving()?;
         match endpoint {
             ListenEndpoint::Tcp(addr_str) => {
                 let listener = TcpListener::bind(&addr_str)?;
@@ -399,6 +400,7 @@ impl DataServer {
         if let Some(reaper) = reaper {
             let _ = reaper.join();
         }
+        self.service.discard_final_applies();
         res
     }
 

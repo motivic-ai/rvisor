@@ -158,6 +158,46 @@ fn local_smoke_sim_and_strict_g1_succeed() {
 }
 
 #[test]
+fn local_smoke_sim_creates_a_missing_tmpdir() {
+    let tmp = TempDir::new("missing-tmpdir");
+    let missing = tmp.path().join("missing");
+    let out = Command::new(rvisor_bin())
+        .args(["local", "smoke", "--mode", "sim", "--json"])
+        .env("TMPDIR", &missing)
+        .output()
+        .expect("run rvisor local smoke sim");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(missing.is_dir());
+}
+
+#[test]
+fn a_refused_atomic_write_leaves_the_file_that_was_in_its_way() {
+    let tmp = TempDir::new("atomic");
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(r#": > "$1/.marker.tmp.$$.0" && exec "$0" local up --mode sim --env-file "$1/marker" --exit-on-stdin-eof"#)
+        .arg(rvisor_bin())
+        .arg(tmp.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run rvisor local up sim");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("File exists"),
+        "{out:?}"
+    );
+    let left: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].starts_with(".marker.tmp."), "{left:?}");
+}
+
+#[test]
 fn local_up_sim_and_full_cli_lifecycle() {
     let tmp = TempDir::new("local-up");
     let addr_file = tmp.path().join("api.addr");
@@ -639,8 +679,6 @@ fn sim_head_healthz_keep_alive_and_cli_resume_and_usage_exit_codes() {
 #[cfg(unix)]
 #[test]
 fn local_up_prints_and_writes_rvisor_data_url_when_data_bin_available() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = TempDir::new("local-up-data");
     let bin_dir = tmp.path().join("bin");
     let addr_file = tmp.path().join("api.addr");
@@ -659,10 +697,14 @@ fn local_up_prints_and_writes_rvisor_data_url_when_data_bin_available() {
           shift\n\
         done\n\
         exec python3 -c \"import socket, sys, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(4); h, p = s.getsockname(); open(sys.argv[1], 'w').write(f'{h}:{p}\\n'); time.sleep(60)\" \"$addr_file\"\n";
-    fs::write(&fake_data, script).expect("write fake rvisor-infra-data");
-    let mut perms = fs::metadata(&fake_data).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_data, perms).expect("chmod fake rvisor-infra-data");
+    // Written by a child, so no other test's forked child holds it open for writing (`ETXTBSY`).
+    let wrote = Command::new("sh")
+        .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+        .arg(&fake_data)
+        .arg(script)
+        .status()
+        .expect("run sh");
+    assert!(wrote.success(), "write fake rvisor-infra-data");
 
     let mut stack = ChildGuard::new(
         Command::new(rvisor_bin())

@@ -97,7 +97,15 @@ pub struct JournalStore {
     dir: PathBuf,
     file_path: PathBuf,
     tmp_seq: AtomicU64,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for JournalStore {
+    /// On drop the store calls `unlock`. A forked child can retain a duplicate until close,
+    /// successful exec or exit. If the call succeeds, the duplicate cannot keep this lock held.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
 }
 
 impl JournalStore {
@@ -128,7 +136,7 @@ impl JournalStore {
             dir,
             file_path,
             tmp_seq: AtomicU64::new(0),
-            _lock: lock,
+            lock,
         })
     }
 
@@ -567,8 +575,12 @@ mod tests {
             )
         );
 
+        // Keep a duplicate live across the drop and reopen, as a forked child could. The reopen
+        // checks that the drop released the lock while the duplicate was still open.
+        let copy = first.lock.try_clone().unwrap();
         drop(first);
-        JournalStore::open(tmp.0.clone()).expect("the lock is released with the store");
+        JournalStore::open(tmp.0.clone()).unwrap();
+        drop(copy);
     }
 
     #[test]

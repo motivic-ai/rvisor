@@ -824,7 +824,7 @@ fn run_arm3_alias_directory() {
 
     let mut seq = 1u64;
     for tid in 1..=ALIAS_TENANTS {
-        let net_id = 10_000 + tid;
+        let net_id = rvisor_protocol::MESH_ID_BIT | tid;
         for j in 0..per_tenant {
             let alias = format!("svc-{j:03}");
             let job_id = JobId::new((tid % 4) as u16, seq);

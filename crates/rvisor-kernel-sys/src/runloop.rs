@@ -449,7 +449,10 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
     // fault retries once and succeeds, while a genuine permission fault
     // immediately faults again at the same `(pc, page_va)` and delivers `SIGSEGV`.
     let mut imprecise_accerr_retry: Option<(u64, u64)> = None;
-    let mut unshared_fd_table: Option<Arc<FdTable>> = None;
+    let mut fd_table = services
+        .kernel
+        .and_then(|k| k.task_fd_table(owner.handle()))
+        .or_else(|| services.fd_table.cloned());
 
     // Bind `/proc/self` to this task's TGID for the lifetime of its run loop.
     let _proc_tgid_guard = tasks
@@ -700,7 +703,7 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                         fp_restored: false,
                         fp_xstate: None,
                         vfs: services.vfs,
-                        fd_table: unshared_fd_table.as_ref().or(services.fd_table),
+                        fd_table: fd_table.as_ref(),
                         fs_ctx: services.fs_ctx,
                         net: services.net,
                         kernel: services.kernel,
@@ -719,14 +722,9 @@ pub fn run_task_loop_with_services<H: RunLoopHooks>(
                     (outcome, ctx.fp_restored, ctx.fp_xstate, did_exec)
                 };
                 if did_exec {
-                    let next = services
+                    fd_table = services
                         .kernel
-                        .and_then(|k| k.get_unshared_files(owner.handle()));
-                    let old = core::mem::replace(&mut unshared_fd_table, next);
-                    if let (Some(vfs), Some(table)) = (services.vfs, old.and_then(Arc::into_inner))
-                    {
-                        vfs.close_all_fds(thread, &table);
-                    }
+                        .and_then(|k| k.task_fd_table(owner.handle()));
                 }
 
                 hooks.on_syscall_exit(nr, outcome);
@@ -1256,11 +1254,10 @@ fn wait_while_stopped(
     {
         return Ok((owner, None));
     }
-    match tasks.enter_group_stop(thread_group, signo, !is_ptrace, thread) {
+    match tasks.enter_task_group_stop(thread_group, owner.handle(), signo, !is_ptrace, thread) {
         GroupStop::Cancelled => return Ok((owner, None)),
         GroupStop::Joined => {}
         GroupStop::Started => {
-            tasks.stop_other_threads(thread_group, owner.handle());
             if let Some(k) = kernel {
                 k.group_stop_started(thread_group);
             }
