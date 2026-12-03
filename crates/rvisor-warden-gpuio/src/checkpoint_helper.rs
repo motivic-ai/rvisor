@@ -38,6 +38,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::panic::{self, UnwindSafe};
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", test))]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
