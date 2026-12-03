@@ -25,6 +25,8 @@ mod exec;
 mod function_store;
 pub mod functions;
 mod http;
+pub mod image_build_contexts;
+pub mod image_builds;
 pub mod internal_ingress;
 mod json;
 mod locations;
@@ -73,6 +75,16 @@ pub use functions::{
     MAX_FUNCTION_MAX_QUEUED, MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS,
     QueueSample, validate_function_name,
 };
+pub use image_build_contexts::{
+    CONTEXT_UPLOAD_DEADLINE, ContextUploadLimits, DEFAULT_MAX_CONTEXT_BYTES,
+    DEFAULT_MAX_CONTEXT_ENTRIES, MAX_CONCURRENT_CONTEXT_UPLOADS,
+};
+pub use image_builds::{
+    DEFAULT_BUILD_CPU_MILLIS, DEFAULT_BUILD_DEADLINE_OFFSET_MS, DEFAULT_BUILD_MEMORY_MIB,
+    DEFAULT_BUILD_TIER, DEFAULT_CONTEXT_GRACE, ImageBuildStore, ImageBuildStoreError,
+    MAX_BUILD_NAME_LEN, MAX_BUILD_NAMES_PER_TENANT, MAX_BUILT_IMAGES_PER_TENANT,
+    MAX_CONTEXTS_PER_TENANT, MAX_TRACKED_NAMED_JOBS_PER_TENANT,
+};
 pub use internal_ingress::{
     DEFAULT_INGRESS_SIGN_BURST, DEFAULT_INGRESS_SIGN_RATE_PER_SEC, DEFAULT_MAX_VERSION_WAITERS,
     DEFAULT_WAKEUP_TIMEOUT_MS, DefaultIngressWakeupHandler, INGRESS_VERSION_PATH,
@@ -107,7 +119,7 @@ pub use service_auth::{
 };
 pub use spec::{
     MAX_IMAGE_ALIAS_LEN, MAX_INLINE_SPEC_BYTES, MAX_INLINE_SPEC_STRINGS, SpecStore,
-    parse_blob_id_hex, parse_image_alias,
+    format_blob_id_hex, parse_blob_id_hex, parse_image_alias,
 };
 pub use tenancy::{
     ApiKeyMetadata, AuthIdentity, IssuedApiKey, QuotaDenial, QuotaReservation, ShardUsage,
@@ -175,6 +187,15 @@ pub struct ApiConfig {
     pub cron_triggers: CronTriggerStore,
     /// Tenant-isolated workflow definitions and durable step-state run store (Step 4).
     pub workflows: WorkflowStore,
+    /// In-memory tenant-scoped image build context ownership, named cache, and built image store.
+    pub image_builds: ImageBuildStore,
+    /// Streaming byte and entry budgets enforced on `POST /v1/image-builds/contexts`.
+    pub context_upload_limits: ContextUploadLimits,
+    /// Overall deadline for a single streaming context upload (default [`CONTEXT_UPLOAD_DEADLINE`]).
+    pub context_upload_deadline: Duration,
+    /// Maximum concurrently streaming `POST /v1/image-builds/contexts` uploads
+    /// (default [`MAX_CONCURRENT_CONTEXT_UPLOADS`], 8).
+    pub max_concurrent_context_uploads: usize,
     /// Optional pluggable scale-from-zero wakeup handler for `POST /v1/internal/ingress/wakeup`.
     pub ingress_wakeup_handler: Option<Arc<dyn IngressWakeupHandler>>,
     /// Optional pluggable remote TLS 1.3 signer for `POST /v1/internal/ingress/sign`.
@@ -272,6 +293,13 @@ impl fmt::Debug for ApiConfig {
             )
             .field("ingress_sign_rate_limit", &self.ingress_sign_rate_limit)
             .field("membership", &self.membership)
+            .field("image_builds", &self.image_builds)
+            .field("context_upload_limits", &self.context_upload_limits)
+            .field("context_upload_deadline", &self.context_upload_deadline)
+            .field(
+                "max_concurrent_context_uploads",
+                &self.max_concurrent_context_uploads,
+            )
             .field(
                 "spec_store",
                 &self.spec_store.as_ref().map(SpecStore::image_alias_count),
@@ -318,6 +346,10 @@ impl ApiConfig {
             router_tokens: RouterTokenStore::new(),
             cron_triggers: CronTriggerStore::new(),
             workflows: WorkflowStore::new(),
+            image_builds: ImageBuildStore::new(),
+            context_upload_limits: ContextUploadLimits::default(),
+            context_upload_deadline: CONTEXT_UPLOAD_DEADLINE,
+            max_concurrent_context_uploads: MAX_CONCURRENT_CONTEXT_UPLOADS,
             ingress_wakeup_handler: None,
             ingress_remote_signer: None,
             ingress_sign_rate_limit: IngressSignRateLimit::default(),
@@ -478,6 +510,43 @@ impl ApiConfig {
         self
     }
 
+    /// Supply a pre-populated [`ImageBuildStore`].
+    pub fn with_image_builds(mut self, image_builds: ImageBuildStore) -> Self {
+        self.image_builds = image_builds;
+        self
+    }
+
+    /// Override the unreferenced context expiry grace on [`Self::image_builds`].
+    pub fn with_image_build_context_grace(mut self, grace: Duration) -> Self {
+        self.image_builds = self.image_builds.with_context_grace(grace);
+        self
+    }
+
+    /// Override the streaming byte and entry budgets on `POST /v1/image-builds/contexts`.
+    pub fn with_context_upload_limits(
+        mut self,
+        max_uncompressed_bytes: u64,
+        max_entries: usize,
+    ) -> Self {
+        self.context_upload_limits = ContextUploadLimits {
+            max_uncompressed_bytes,
+            max_entries,
+        };
+        self
+    }
+
+    /// Override the overall deadline for a single streaming context upload.
+    pub fn with_context_upload_deadline(mut self, deadline: Duration) -> Self {
+        self.context_upload_deadline = deadline;
+        self
+    }
+
+    /// Override the maximum number of concurrently streaming context uploads.
+    pub fn with_max_concurrent_context_uploads(mut self, max_uploads: usize) -> Self {
+        self.max_concurrent_context_uploads = max_uploads;
+        self
+    }
+
     /// Override the maximum concurrent HTTP client connections.
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.max(1);
@@ -623,6 +692,7 @@ impl ApiServer {
         let active_clients = Arc::new((Mutex::new(0usize), Condvar::new()));
         let max_connections = config.max_connections.max(1);
         let request_read_timeout = config.request_read_timeout;
+        let context_upload_deadline = config.context_upload_deadline;
         let admin_key = match normalize_api_key(config.api_key)
             .map(|k| AdminKeyHash::from_plaintext(&k))
             .transpose()
@@ -670,6 +740,11 @@ impl ApiServer {
             router_tokens: config.router_tokens,
             functions,
             workflows: config.workflows,
+            image_builds: config.image_builds,
+            context_upload_limits: config.context_upload_limits,
+            context_upload_slots: image_build_contexts::ContextUploadSlots::new(
+                config.max_concurrent_context_uploads,
+            ),
             ingress_wakeup_handler: config.ingress_wakeup_handler,
             wake_demand: WakeDemandTracker::new(),
             version_waiters: VersionWaiterSlots::new(effective_max_version_waiters(
@@ -777,7 +852,16 @@ impl ApiServer {
                                             stream,
                                             &client_stop,
                                             request_read_timeout,
+                                            context_upload_deadline,
                                             |req| dispatch_request(req, &client_state),
+                                            image_build_contexts::is_context_upload_route,
+                                            |req, body| {
+                                                image_build_contexts::handle_upload_context(
+                                                    req,
+                                                    body,
+                                                    &client_state,
+                                                )
+                                            },
                                         )
                                     {
                                         console::relay(*upgrade, stream, buffered, &client_state);
@@ -843,6 +927,11 @@ impl ApiServer {
         &self.state.tenants
     }
 
+    /// Access the server's live [`ImageBuildStore`].
+    pub fn image_builds(&self) -> &ImageBuildStore {
+        &self.state.image_builds
+    }
+
     /// Access the server's live [`TenantAliasDirectory`].
     pub fn aliases(&self) -> &TenantAliasDirectory {
         &self.state.aliases
@@ -891,6 +980,11 @@ impl ApiServer {
     /// Return the number of currently parked `GET /v1/internal/ingress/version` waiters.
     pub fn parked_version_waiters(&self) -> usize {
         self.state.version_waiters.active()
+    }
+
+    /// Return the number of currently active streaming `POST /v1/image-builds/contexts` uploads.
+    pub fn active_context_uploads(&self) -> usize {
+        self.state.context_upload_slots.active()
     }
 
     /// Block until the accept loop terminates (used by the standalone CLI binary).

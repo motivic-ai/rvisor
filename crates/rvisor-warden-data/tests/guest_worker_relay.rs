@@ -1871,10 +1871,10 @@ fn worker_relay_data_file_recovers_open_guest_fd_across_daemon_restart() {
         7,
         &encode_ring_append_payload(ring_id, &[b"during-outage"]),
     );
-    let status = hdr.validate(true).unwrap().status;
-    assert!(
-        status == StatusCode::InternalError || status == StatusCode::Timeout,
-        "expected clean error frame during outage, got {status:?}"
+    assert_eq!(
+        hdr.validate(true).unwrap().status,
+        StatusCode::InternalError,
+        "the daemon closed its rings before the request: it was never handed over"
     );
     assert_eq!(
         sbx.file.open_count(),

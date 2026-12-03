@@ -26,7 +26,7 @@ use rvisor_protocol::{
     LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PlacementEpoch, PlacementRecord,
     RECORD_VERSION, ReadyOutcome, RefusalReason, RequestId, SPAWN_BARE_PROTOCOL_VERSION,
     ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
-    SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage,
+    SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage, format_worker_id,
     negotiate_protocol_version,
 };
 
@@ -2699,8 +2699,10 @@ impl SchedulerServer {
                     let rec = placement_exit(job_id, a, reason);
                     let msg = (reason == ExitReason::Failed).then(|| {
                         format!(
-                            "worker {worker_id} rejoined under lease {} without job {}",
-                            lease_term.0, job_id
+                            "worker {} rejoined under lease {} without job {}",
+                            format_worker_id(worker_id),
+                            lease_term.0,
+                            job_id
                         )
                     });
                     job.exiting = true;
@@ -3980,7 +3982,8 @@ fn arm_departure_sweep(
         .spawn(sweep)
     {
         shared.diagnostics.send(format!(
-            "rvisor-infra-scheduler: cannot arm departure sweep for worker {worker_id}: {err}"
+            "rvisor-infra-scheduler: cannot arm departure sweep for worker {}: {err}",
+            format_worker_id(worker_id)
         ));
     }
 }
@@ -4125,7 +4128,8 @@ fn apply_telemetry_internal(
                         let msg = (reason == ExitReason::Failed).then(|| {
                             format!(
                                 "worker {} rejoined under lease {} with zero active jobs",
-                                batch.worker_id, batch.lease_term.0
+                                format_worker_id(batch.worker_id),
+                                batch.lease_term.0
                             )
                         });
                         job.exiting = true;
@@ -4404,7 +4408,10 @@ fn handle_spawn_admit_reply(
     }
 
     if let Some((flight, rec, reason)) = refused_for_good {
-        let msg = format!("worker {worker_id} refused the spawn: {reason:?}");
+        let msg = format!(
+            "worker {} refused the spawn: {reason:?}",
+            format_worker_id(worker_id)
+        );
         commit_exit(flight, rec, Some(msg), false);
         return;
     }
@@ -4726,7 +4733,8 @@ fn exit_to_commit(
         if kind == JobKind::ImageBuild || runtime == JobRuntime::Vivid {
             shared.diagnostics.send(format!(
                 "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for non-checkpointable job {} from worker {}",
-                rec.job_id, rec.worker_id
+                rec.job_id,
+                format_worker_id(rec.worker_id)
             ));
             rec.reason = ExitReason::Failed;
             rec.exit_code = -1;
@@ -5100,8 +5108,12 @@ fn finish_departed_placements(
                 } else {
                     ExitReason::Failed
                 };
-                let msg = (reason == ExitReason::Failed)
-                    .then(|| format!("worker {worker_id} departed before the spawn finished"));
+                let msg = (reason == ExitReason::Failed).then(|| {
+                    format!(
+                        "worker {} departed before the spawn finished",
+                        format_worker_id(worker_id)
+                    )
+                });
                 out.push((placement_exit(job_id, a, reason), msg));
                 job.exiting = true;
             }

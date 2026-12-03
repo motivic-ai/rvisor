@@ -3844,6 +3844,7 @@ impl Switch {
                 let shm_nic = sb.nic.as_shm_nic().map(|_| Arc::clone(&sb.nic));
                 UpgradeSandboxSnapshot {
                     job_id: sb.job_id,
+                    registration_gen: sb.registration_gen,
                     tenant_id: sb.tenant_id,
                     environment_id: sb.environment_id,
                     network_id: sb.network_id,
@@ -3901,6 +3902,7 @@ impl Switch {
             };
             deltas.push(UpgradeSandboxCommitDelta {
                 job_id: sb.job_id,
+                registration_gen: sb.registration_gen,
                 environment_id: sb.environment_id,
                 mesh_ids: sb.mesh_ids,
                 mesh_names: sb.mesh_names,
@@ -3982,6 +3984,7 @@ impl EgressReturn for Switch {
 
 pub(crate) struct UpgradeSandboxSnapshot {
     pub(crate) job_id: JobId,
+    pub(crate) registration_gen: u64,
     pub(crate) tenant_id: TenantId,
     pub(crate) environment_id: u32,
     pub(crate) network_id: u64,
@@ -4004,6 +4007,7 @@ pub(crate) struct UpgradePrepareSnapshot {
 
 pub(crate) struct UpgradeSandboxCommitDelta {
     pub(crate) job_id: JobId,
+    pub(crate) registration_gen: u64,
     pub(crate) environment_id: u32,
     pub(crate) mesh_ids: MeshSet,
     pub(crate) mesh_names: MeshNames,

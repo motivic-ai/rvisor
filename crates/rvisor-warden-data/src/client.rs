@@ -97,6 +97,7 @@ pub struct WardenDataClient {
     endpoint: RingEndpoint,
     negotiated_version: u16,
     hello_done: bool,
+    answer_pending: bool,
     worker_max_msg_len: u32,
     next_req_id: u64,
     timeout: Option<Duration>,
@@ -186,6 +187,7 @@ impl WardenDataClient {
             endpoint,
             negotiated_version: WORKER_DATA_PROTO_VERSION,
             hello_done: false,
+            answer_pending: false,
             worker_max_msg_len: 0,
             next_req_id: 1,
             timeout,
@@ -249,7 +251,7 @@ impl WardenDataClient {
                 WireReader::new(&self.rx_buf[20..]).expect_eof()?;
                 Ok(())
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to Ping"
             ))),
@@ -287,7 +289,7 @@ impl WardenDataClient {
                     capacity,
                 })
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to RingCreateOrOpen"
             ))),
@@ -331,7 +333,7 @@ impl WardenDataClient {
                     tail_seq,
                 })
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to RingAppendBatch"
             ))),
@@ -373,6 +375,21 @@ impl WardenDataClient {
         reader_id: u64,
         max_items: u32,
         max_bytes: u32,
+        on_item: F,
+    ) -> Result<RingFetchMeta, WardenDataError>
+    where
+        F: FnMut(u64, &[u8]),
+    {
+        self.ring_fetch_from(ring_id, reader_id, u64::MAX, max_items, max_bytes, on_item)
+    }
+
+    pub(crate) fn ring_fetch_from<F>(
+        &mut self,
+        ring_id: u64,
+        reader_id: u64,
+        from_seq: u64,
+        max_items: u32,
+        max_bytes: u32,
         mut on_item: F,
     ) -> Result<RingFetchMeta, WardenDataError>
     where
@@ -385,6 +402,7 @@ impl WardenDataClient {
             req_id,
             ring_id,
             reader_id,
+            from_seq,
             max_items,
             max_bytes,
         )?;
@@ -410,8 +428,8 @@ impl WardenDataClient {
                     count,
                 })
             }
-            OP_RING_LAGGED => Err(decode_ring_lagged_body(&self.rx_buf[20..])?),
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_RING_LAGGED => Err(self.refusal(decode_ring_lagged_body(&self.rx_buf[20..]))),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to RingFetch"
             ))),
@@ -449,8 +467,8 @@ impl WardenDataClient {
                     tail_seq,
                 })
             }
-            OP_RING_LAGGED => Err(decode_ring_lagged_body(&self.rx_buf[20..])?),
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_RING_LAGGED => Err(self.refusal(decode_ring_lagged_body(&self.rx_buf[20..]))),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to RingSeek"
             ))),
@@ -484,7 +502,7 @@ impl WardenDataClient {
                 self.queue_names.insert(queue_id, name.to_owned());
                 Ok(QueueHandleInfo { queue_id, depth })
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to QueueCreateOrOpen"
             ))),
@@ -528,7 +546,7 @@ impl WardenDataClient {
                     depth,
                 })
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to QueuePutBatch"
             ))),
@@ -600,7 +618,7 @@ impl WardenDataClient {
                 }
                 Ok(items)
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to QueueGet"
             ))),
@@ -632,7 +650,7 @@ impl WardenDataClient {
                 }
                 Ok(count)
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to QueueAck"
             ))),
@@ -664,7 +682,7 @@ impl WardenDataClient {
                 }
                 Ok(count)
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to QueueNack"
             ))),
@@ -701,7 +719,7 @@ impl WardenDataClient {
                 r.expect_eof()?;
                 Ok(bytes)
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to UpstreamRelay"
             ))),
@@ -816,15 +834,28 @@ impl WardenDataClient {
                 self.hello_done = true;
                 Ok(())
             }
-            OP_ERROR => Err(decode_error_body(&self.rx_buf[20..])?),
+            OP_ERROR => Err(self.refusal(decode_error_body(&self.rx_buf[20..]))),
             other => Err(WardenDataError::Protocol(format!(
                 "unexpected response opcode 0x{other:02x} to Hello"
             ))),
         }
     }
 
+    /// After a call returned an error: whether its request reached the ring and the daemon's
+    /// answer to it was not read. The daemon may then have carried the request out.
+    pub fn answer_lost(&self) -> bool {
+        self.answer_pending
+    }
+
+    /// The daemon answered that it refused or failed the request.
+    fn refusal(&mut self, decoded: Result<WardenDataError, WardenDataError>) -> WardenDataError {
+        self.answer_pending = decoded.is_err();
+        decoded.unwrap_or_else(|undecodable| undecodable)
+    }
+
     #[inline]
     fn alloc_req_id(&mut self) -> u64 {
+        self.answer_pending = false;
         let id = self.next_req_id;
         self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
         id
@@ -842,6 +873,7 @@ impl WardenDataClient {
             });
         }
         self.endpoint.send_blocking(&self.tx_buf, self.timeout)?;
+        self.answer_pending = true;
         self.endpoint
             .recv_blocking(&mut self.rx_buf, self.timeout)?;
         let (hdr, _body) = decode_frame_header(&self.rx_buf)?;
@@ -865,7 +897,7 @@ impl WardenDataClient {
                 max: self.negotiated_version,
             });
         }
-        if hdr.req_id != expected_req_id && hdr.op_code != OP_ERROR {
+        if hdr.req_id != expected_req_id {
             return Err(WardenDataError::Protocol(format!(
                 "RVDR req_id mismatch: expected {expected_req_id}, got {}",
                 hdr.req_id

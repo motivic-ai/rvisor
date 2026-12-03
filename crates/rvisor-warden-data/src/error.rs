@@ -8,8 +8,8 @@ use rvisor_ring::RingError;
 
 use super::proto::{
     MIN_WORKER_DATA_PROTO_VERSION, STATUS_DELIVERY_NOT_FOUND, STATUS_INTERNAL,
-    STATUS_INVALID_REQUEST, STATUS_MESSAGE_TOO_LARGE, STATUS_NOT_FOUND, STATUS_PROTOCOL,
-    STATUS_QUEUE_FULL, STATUS_UNAUTHORIZED, STATUS_UNSUPPORTED_VERSION,
+    STATUS_INVALID_REQUEST, STATUS_MESSAGE_TOO_LARGE, STATUS_NOT_FOUND, STATUS_OUTCOME_UNKNOWN,
+    STATUS_PROTOCOL, STATUS_QUEUE_FULL, STATUS_UNAUTHORIZED, STATUS_UNSUPPORTED_VERSION,
     STATUS_UPSTREAM_UNAVAILABLE, WORKER_DATA_PROTO_VERSION,
 };
 
@@ -31,6 +31,8 @@ pub enum WardenDataError {
     Unauthorized(String),
     /// Daemon has no upstream data relay backend configured.
     UpstreamUnavailable(String),
+    /// A mutation may have taken effect locally or upstream, and its result cannot be delivered.
+    UpstreamOutcomeUnknown(String),
     /// Daemon reported an internal error.
     RemoteInternal(String),
     /// Ring consumer cursor fell behind the ring's bounded retention window.
@@ -109,6 +111,7 @@ impl WardenDataError {
                 Self::MessageTooLarge { len, max }
             }
             STATUS_INTERNAL => Self::RemoteInternal(message),
+            STATUS_OUTCOME_UNKNOWN => Self::UpstreamOutcomeUnknown(message),
             _ => Self::RemoteError { code, message },
         }
     }
@@ -158,6 +161,9 @@ impl fmt::Display for WardenDataError {
             Self::Unauthorized(msg) => write!(f, "warden-data unauthorized: {msg}"),
             Self::UpstreamUnavailable(msg) => {
                 write!(f, "warden-data upstream relay unavailable: {msg}")
+            }
+            Self::UpstreamOutcomeUnknown(msg) => {
+                write!(f, "warden-data upstream relay outcome unknown: {msg}")
             }
             Self::RemoteInternal(msg) => write!(f, "worker-data internal error: {msg}"),
             Self::RingLagged {
