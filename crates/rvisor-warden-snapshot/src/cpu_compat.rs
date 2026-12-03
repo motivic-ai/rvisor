@@ -16,7 +16,8 @@
 //! (`guest_pac_keys_disabled() == true`), because PAC signatures depend on
 //! per-process keys that cannot be migrated across processes.
 
-use rvisor_kernel_arch::{arm64, x86_64};
+use rvisor_kernel_arch::{FpStateLayout, arm64, x86_64};
+use rvisor_kernel_task::FpExtState;
 use rvisor_protocol::HostArch;
 
 use crate::error::SnapshotError;
@@ -304,6 +305,50 @@ pub fn validate_restore_cpu_compat(
     host: &GuestCpuFeatures,
 ) -> Result<(), SnapshotError> {
     recorded.is_compatible_with_host(host)
+}
+
+/// Validate that a restoring platform's [`FpStateLayout`] can accept a task's
+/// captured [`FpExtState`] (extended x86-64 XSAVE state beyond 512 bytes).
+///
+/// Refuses restore when:
+/// - `fp_ext.feature_mask` has bits not covered by `dst_fp.feature_mask` (e.g.
+///   restoring an AVX-512 snapshot onto an AVX-only host),
+/// - `XSTATE_BV` in the XSAVE header (`fp_ext.tail[0..8]`) has bits not covered
+///   by `dst_fp.feature_mask`, or
+/// - `512 + fp_ext.tail.len() > dst_fp.size`.
+pub fn validate_fp_ext_compat(
+    fp_ext: &FpExtState,
+    dst_fp: FpStateLayout,
+) -> Result<(), SnapshotError> {
+    if fp_ext.feature_mask != 0
+        && (dst_fp.feature_mask & fp_ext.feature_mask) != fp_ext.feature_mask
+    {
+        return Err(SnapshotError::IncompatibleGuestCpu(format!(
+            "destination fp_state.feature_mask {:#x} does not cover captured extended FP feature_mask {:#x} (missing bits {:#x})",
+            dst_fp.feature_mask,
+            fp_ext.feature_mask,
+            fp_ext.feature_mask & !dst_fp.feature_mask
+        )));
+    }
+    if fp_ext.tail.len() >= 8 {
+        let xstate_bv = read_u64_le(&fp_ext.tail, 0);
+        if xstate_bv != 0 && (dst_fp.feature_mask & xstate_bv) != xstate_bv {
+            return Err(SnapshotError::IncompatibleGuestCpu(format!(
+                "destination fp_state.feature_mask {:#x} does not cover captured XSTATE_BV {:#x} (missing bits {:#x})",
+                dst_fp.feature_mask,
+                xstate_bv,
+                xstate_bv & !dst_fp.feature_mask
+            )));
+        }
+    }
+    let required_size = x86_64::FpState::FXSAVE_SIZE.saturating_add(fp_ext.tail.len());
+    if required_size > dst_fp.size as usize {
+        return Err(SnapshotError::IncompatibleGuestCpu(format!(
+            "destination fp_state.size {} is smaller than captured extended FP image size {required_size}",
+            dst_fp.size
+        )));
+    }
+    Ok(())
 }
 
 /// Enforce the arm64 Pointer Authentication (PAC) snapshot capture policy.

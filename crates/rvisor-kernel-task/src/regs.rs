@@ -158,3 +158,23 @@ pub const fn combine_regs(general: TaskGeneralRegs, fp: TaskFpState) -> (Regs, F
 pub const fn split_regs(regs: Regs, fp: FpState) -> (TaskGeneralRegs, TaskFpState) {
     (TaskGeneralRegs::from_arch(regs), TaskFpState::from_arch(fp))
 }
+
+/// Maximum allowed byte length of an extended FP/XSAVE tail (`bytes 512..size`)
+/// carried in [`FpExtState`] and snapshot encodings (64 KiB covers AVX, AVX-512,
+/// and future XSAVE components while bounding untrusted snapshot allocations).
+pub const MAX_FP_EXT_TAIL_BYTES: usize = 65_536;
+
+/// Extended architecture-specific floating-point state beyond the 528-byte
+/// [`TaskFpState`] column (on x86-64: standard-format XSAVE bytes `512..size`
+/// plus the `XCR0` `feature_mask` under which the image was captured).
+///
+/// Stored out-of-line in `TaskTables`' per-task side map so arm64 and
+/// FXSAVE-only hosts pay 0 bytes per task while [`TaskFpState`] remains 528 bytes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FpExtState {
+    /// `PlatformCaps::fp_state.feature_mask` (`XCR0`) under which `tail` was captured.
+    pub feature_mask: u64,
+    /// Raw extended FP state bytes starting at offset 512 of the standard-format
+    /// XSAVE image (header at `0..64`, followed by extended components).
+    pub tail: Vec<u8>,
+}

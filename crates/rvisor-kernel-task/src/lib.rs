@@ -94,7 +94,9 @@ pub use process::{
     wifcontinued, wifexited, wifsignaled, wifstopped, wstatus_exited, wstatus_signaled,
     wstatus_stopped, wstopsig, wtermsig,
 };
-pub use regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
+pub use regs::{
+    FpExtState, MAX_FP_EXT_TAIL_BYTES, TaskFpState, TaskGeneralRegs, combine_regs, split_regs,
+};
 pub use resources::{
     GroupResources, NR_OPEN_HARD_MAX, NR_OPEN_MAX, RLIM_INFINITY, RLIM_NLIMITS, RLIMIT_AS,
     RLIMIT_CORE, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_LOCKS, RLIMIT_MEMLOCK,

@@ -118,7 +118,7 @@ fn test1_multiprocess_fork_tree_zombies_pgid_sid_subreaper() {
     assert_eq!(snap.thread_groups.len(), 4);
     assert_eq!(snap.tasks.len(), 3);
 
-    // Round-trip through RVPT0002 binary codec.
+    // Round-trip through RVPT0003 binary codec.
     let bytes = snap.encode();
     assert_eq!(&bytes[..8], &TASK_TREE_SNAPSHOT_MAGIC);
     let decoded = TaskTreeSnapshot::decode(&bytes).unwrap();
@@ -1509,4 +1509,147 @@ fn test7_deep_chain_linear_validation_and_raised_max_rt_pending() {
         chain.validate(),
         Err(TaskTreeSnapshotError::Validation(_))
     ));
+}
+
+#[test]
+fn fp_ext_state_fork_clone_exit_and_rvpt0003_codec() {
+    use rvisor_kernel_task::{FpExtState, MAX_FP_EXT_TAIL_BYTES};
+
+    // TaskFpState MUST remain 528 bytes (zero column bloat on arm64 / FXSAVE-only hosts).
+    assert_eq!(core::mem::size_of::<TaskFpState>(), 528);
+
+    let domain = Arc::new(QuiescenceDomain::new());
+    let thread = domain.register();
+    let tables = TaskTables::new(Arc::clone(&domain)).unwrap();
+
+    let mut init = tables
+        .spawn_init_process(&thread, TaskHandleSet::default())
+        .unwrap();
+    // Fresh task occupies 0 entries in the out-of-line fp_ext map.
+    assert_eq!(tables.fp_ext_entry_count(), 0);
+    assert_eq!(tables.fp_ext_state(&init.owner), None);
+
+    // Install AVX-512 extended state (2688 - 512 = 2176 byte tail, XCR0 = 0xe7).
+    let mut avx512_tail = vec![0u8; 2176];
+    avx512_tail[0..8].copy_from_slice(&0xe7u64.to_le_bytes()); // XSTATE_BV
+    for (i, b) in avx512_tail[64..].iter_mut().enumerate() {
+        *b = ((i * 37 + 11) & 0xff) as u8;
+    }
+    let init_ext = FpExtState {
+        feature_mask: 0xe7,
+        tail: avx512_tail,
+    };
+    tables.set_fp_ext_state(&mut init.owner, Some(init_ext.clone()));
+    assert_eq!(tables.fp_ext_entry_count(), 1);
+    assert_eq!(tables.fp_ext_state(&init.owner), Some(init_ext.clone()));
+
+    // `fork_process` copies fp_ext_state to the child.
+    let mut forked = tables
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    assert_eq!(tables.fp_ext_entry_count(), 2);
+    assert_eq!(tables.fp_ext_state(&forked.owner), Some(init_ext.clone()));
+
+    // `clone_thread_with_options` copies fp_ext_state to the cloned thread.
+    let mut cloned = tables
+        .clone_thread_with_options(&init.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    assert_eq!(tables.fp_ext_entry_count(), 3);
+    assert_eq!(tables.fp_ext_state(&cloned.owner), Some(init_ext.clone()));
+
+    // Give the forked child a distinct AVX-only tail (832 - 512 = 320 bytes, XCR0 = 0x7),
+    // and clear the cloned thread's fp_ext (simulating execve / clean state).
+    let mut avx_tail = vec![0u8; 320];
+    avx_tail[0..8].copy_from_slice(&0x7u64.to_le_bytes());
+    for (i, b) in avx_tail[64..].iter_mut().enumerate() {
+        *b = ((i * 19 + 3) & 0xff) as u8;
+    }
+    let child_ext = FpExtState {
+        feature_mask: 0x7,
+        tail: avx_tail,
+    };
+    tables.set_fp_ext_state(&mut forked.owner, Some(child_ext.clone()));
+    tables.clear_fp_ext_state(&mut cloned.owner);
+    assert_eq!(tables.fp_ext_entry_count(), 2);
+    assert_eq!(tables.fp_ext_state(&cloned.owner), None);
+
+    // Capture RVPT0003 snapshot, encode/decode, and restore into fresh TaskTables.
+    let owners = [
+        (init.task, &init.owner),
+        (forked.task, &forked.owner),
+        (cloned.task, &cloned.owner),
+    ];
+    let snap = tables
+        .capture_task_tree_snapshot(&thread, &owners, |_, h| TaskResourceIds::from_handle_set(h))
+        .unwrap();
+    let bytes = snap.encode();
+    assert_eq!(&bytes[..8], b"RVPT0003");
+
+    let decoded = TaskTreeSnapshot::decode(&bytes).unwrap();
+    assert_eq!(decoded, snap);
+
+    let restored = TaskTables::restore_task_tree_snapshot(
+        Arc::clone(&domain),
+        TableConfig::small(),
+        &thread,
+        &decoded,
+        |_, _| TaskHandleSet::default(),
+    )
+    .unwrap();
+    assert_eq!(restored.tables.fp_ext_entry_count(), 2);
+    assert_eq!(
+        restored.tables.fp_ext_state(&restored.tasks[&init.tid].1),
+        Some(init_ext)
+    );
+    assert_eq!(
+        restored.tables.fp_ext_state(&restored.tasks[&forked.tid].1),
+        Some(child_ext)
+    );
+    assert_eq!(
+        restored.tables.fp_ext_state(&restored.tasks[&cloned.tid].1),
+        None
+    );
+
+    // Reject legacy RVPT0002 magic.
+    let mut legacy = bytes.clone();
+    legacy[..8].copy_from_slice(b"RVPT0002");
+    assert_eq!(
+        TaskTreeSnapshot::decode(&legacy),
+        Err(TaskTreeSnapshotError::InvalidMagic)
+    );
+
+    // Reject truncated RVPT0003 payload.
+    assert_eq!(
+        TaskTreeSnapshot::decode(&bytes[..bytes.len() - 5]),
+        Err(TaskTreeSnapshotError::Truncated)
+    );
+
+    // Reject empty fp_ext tail when Some.
+    let mut bad_empty = snap.clone();
+    bad_empty.tasks[0].fp_ext = Some(FpExtState {
+        feature_mask: 0x7,
+        tail: Vec::new(),
+    });
+    assert!(matches!(
+        bad_empty.validate(),
+        Err(TaskTreeSnapshotError::Validation(_))
+    ));
+
+    // Reject oversized fp_ext tail (> MAX_FP_EXT_TAIL_BYTES).
+    let mut bad_big = snap.clone();
+    bad_big.tasks[0].fp_ext = Some(FpExtState {
+        feature_mask: 0xe7,
+        tail: vec![0xaa; MAX_FP_EXT_TAIL_BYTES + 1],
+    });
+    assert!(matches!(
+        bad_big.validate(),
+        Err(TaskTreeSnapshotError::BoundExceeded { .. })
+    ));
+
+    // Task exit/teardown removes fp_ext entries (zero leak!).
+    let _ = tables.exit_task(cloned.owner, 0, &thread);
+    let _ = tables.exit_task(forked.owner, 0, &thread);
+    assert_eq!(tables.fp_ext_entry_count(), 1);
+    let _ = tables.exit_task(init.owner, 0, &thread);
+    assert_eq!(tables.fp_ext_entry_count(), 0);
 }

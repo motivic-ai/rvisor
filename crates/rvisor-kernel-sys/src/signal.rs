@@ -460,6 +460,7 @@ fn deliver_caught_x86_64(
     let _ = restart.take();
     commit_restart_record(tasks, owner, restart_commit);
     store_x86_64_regs(tasks, owner, built.handler_regs, built.handler_fp);
+    tasks.clear_fp_ext_state(owner);
     finish_handler_mask_update(tasks, owner, sig, had_saved_sigmask);
 
     Some(SignalDeliveryResult::DeliveredHandler {
@@ -844,11 +845,17 @@ fn handle_rt_sigreturn_x86_64(ctx: &mut SyscallCtx<'_>) -> SyscallOutcome {
     ctx.fp_restored = true;
     let fp_layout = ctx.mm.fp_layout();
     if fp_layout.size as usize > X86_64FpState::FXSAVE_SIZE {
-        ctx.fp_xstate = Some(xsave_image_from_sigframe(
-            fp_buf.as_deref(),
-            &restored.fp,
-            fp_layout,
-        ));
+        let img = xsave_image_from_sigframe(fp_buf.as_deref(), &restored.fp, fp_layout);
+        ctx.tasks.set_fp_ext_state(
+            ctx.owner,
+            Some(rvisor_kernel_task::FpExtState {
+                feature_mask: fp_layout.feature_mask,
+                tail: img[X86_64FpState::FXSAVE_SIZE..].to_vec(),
+            }),
+        );
+        ctx.fp_xstate = Some(img);
+    } else {
+        ctx.tasks.clear_fp_ext_state(ctx.owner);
     }
     ctx.tasks.set_blocked_mask(ctx.owner, restored.sigmask);
 

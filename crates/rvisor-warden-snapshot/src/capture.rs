@@ -1808,6 +1808,7 @@ impl SnapshotEngine {
                     address_space_object_id: as_oid,
                     general_regs: *input.tasks.general_regs_claimed(&claim),
                     fp_state: *input.tasks.fp_state_claimed(&claim),
+                    fp_ext: input.tasks.fp_ext_state_claimed(&claim),
                     restart_record: *input.tasks.restart_record_claimed(&claim),
                     private_state: *input.tasks.private_state_claimed(&claim),
                     process,
