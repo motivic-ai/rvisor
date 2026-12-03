@@ -30,7 +30,9 @@ use rvisor_kernel_core::kind::{FileDescription, Task, ThreadGroup, WaitEntry, Wa
 use rvisor_kernel_table::{
     DeferredList, GlobalLock, Handle, PrivateOwner, RegisteredThread, held_lock_count,
 };
-use rvisor_kernel_task::{Deadline, DeferredAction, TaskTables, WaitKind, WaitResult, WakeKind};
+use rvisor_kernel_task::{
+    Deadline, DeferredAction, EpollWakeDrainer, TaskTables, WaitKind, WaitResult, WakeKind,
+};
 
 use crate::abi::{PollEvents, Stat};
 use crate::fd_table::FdTable;
@@ -296,10 +298,25 @@ pub fn poll_fds(
     let mut seen_listener_files: HashSet<Handle<FileDescription>> = HashSet::new();
     for fh in slot_files.iter().flatten().copied() {
         let mut wqs = Vec::new();
+        let mut wq_err = None;
         let _ = vfs.with_pinned_file_ops(thread, fh, |ops, ctx| {
-            wqs = ops.wait_queues(ctx);
+            if ctx.kind == FileKind::SIGNALFD {
+                match vfs
+                    .signalfd_store()
+                    .wait_queue_for(ctx.backend_id, caller, thread)
+                {
+                    Ok(Some(wq)) => wqs.push(wq),
+                    Ok(None) => {}
+                    Err(e) => wq_err = Some(e),
+                }
+            } else {
+                wqs = ops.wait_queues(ctx);
+            }
             Ok(())
         });
+        if let Some(e) = wq_err {
+            return Err(e);
+        }
         if !wqs.is_empty() {
             for q in wqs {
                 if seen_queues.insert(q) {
@@ -1150,10 +1167,26 @@ impl EpollRegistry {
 
         // 3. Attach to target's wait queues (or `ReadinessListener`) strictly OUTSIDE `EpollReady`!
         let mut wqs = Vec::new();
+        let mut wq_err = None;
         let _ = vfs.with_pinned_file_ops(thread, target_file, |ops, ctx| {
-            wqs = ops.wait_queues(ctx);
+            if ctx.kind == FileKind::SIGNALFD {
+                match vfs
+                    .signalfd_store()
+                    .wait_queue_for(ctx.backend_id, caller, thread)
+                {
+                    Ok(Some(wq)) => wqs.push(wq),
+                    Ok(None) => {}
+                    Err(e) => wq_err = Some(e),
+                }
+            } else {
+                wqs = ops.wait_queues(ctx);
+            }
             Ok(())
         });
+        if let Some(e) = wq_err {
+            self.rollback_interest(ep, fd, target_file, key, target_epoll_id);
+            return Err(e);
+        }
 
         let mut attached_wq: Vec<(Handle<WaitQueue>, Handle<WaitEntry>)> = Vec::new();
         let mut attached_listener: Option<ListenerCleanup> = None;
@@ -1721,6 +1754,12 @@ impl EpollRegistry {
         }
 
         self.tasks.wait_table().destroy_queue(ep.wq, thread);
+    }
+}
+
+impl EpollWakeDrainer for EpollRegistry {
+    fn drain_deferred(&self, thread: &RegisteredThread, deferred: &mut DeferredList) {
+        EpollRegistry::drain_deferred(self, thread, deferred);
     }
 }
 
