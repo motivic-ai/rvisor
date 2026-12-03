@@ -2802,7 +2802,7 @@ fn session_expiry_and_supersession_retire_ephemeral_entries() {
     log.entered.store(false, Ordering::Release);
     log.release.store(false, Ordering::Release);
     let job_a = JobId::new(1, 41);
-    let (sid_f1, _) = c.session_open_fenced(60_000, job_a, 1).unwrap();
+    let (sid_f1, _) = c.session_open_fenced(60_000, job_a, 1, 1).unwrap();
     let oid_f1 = c
         .create_or_open(&CreateOrOpenReq::ephemeral(
             ObjectKind::Dict,
@@ -2813,7 +2813,7 @@ fn session_expiry_and_supersession_retire_ephemeral_entries() {
         .object_id;
     let put_f1 = prepared_dict_put(&server, oid_f1);
     wait_for(&log.entered);
-    let (_sid_f2, _) = c.session_open_fenced(60_000, job_a, 2).unwrap();
+    let (_sid_f2, _) = c.session_open_fenced(60_000, job_a, 1, 2).unwrap();
     let end_f1 = log.last_index();
     log.release.store(true, Ordering::Release);
     assert!(matches!(join(put_f1), Err(DataError::NotFound(_))));
@@ -2827,7 +2827,7 @@ fn session_expiry_and_supersession_retire_ephemeral_entries() {
     log.entered.store(false, Ordering::Release);
     log.release.store(false, Ordering::Release);
     let job_b = JobId::new(1, 42);
-    let (sid_r1, _) = c.session_open_fenced(60_000, job_b, 1).unwrap();
+    let (sid_r1, _) = c.session_open_fenced(60_000, job_b, 1, 1).unwrap();
     let oid_r1 = c
         .create_or_open(&CreateOrOpenReq::ephemeral(
             ObjectKind::Dict,
@@ -2845,7 +2845,8 @@ fn session_expiry_and_supersession_retire_ephemeral_entries() {
     open_fenced_wal.write_u64(100_000);
     open_fenced_wal.write_u16(job_b.shard);
     open_fenced_wal.write_u64(job_b.sequence);
-    open_fenced_wal.write_u64(2);
+    open_fenced_wal.write_u64(1); // incarnation
+    open_fenced_wal.write_u64(2); // epoch
     open_fenced_wal.write_u64(11_000);
     let superseded_idx = log.append(open_fenced_wal.as_slice()).unwrap();
     assert_eq!(recover(&server), superseded_idx);

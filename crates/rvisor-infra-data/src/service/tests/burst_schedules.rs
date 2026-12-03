@@ -440,13 +440,13 @@ fn revoke_during_prefix(max: Option<i64>, initial: i64) {
     }
 
     let job = JobId::new(0, 1);
-    let (sid, _) = node.client.session_open_fenced(60_000, job, 1).unwrap();
+    let (sid, _) = node.client.session_open_fenced(60_000, job, 1, 1).unwrap();
     let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "sync", sid);
     req.consistency = Consistency::Global;
     let a = node.client.create_or_open(&req).unwrap().object_id;
     let mut other = fixture_client(&node.srv);
     let revoke = at_gate(node.srv.service(), b, move || {
-        other.session_open_fenced(60_000, job, 2)?;
+        other.session_open_fenced(60_000, job, 1, 2)?;
         Ok::<_, DataError>(other.counter_get(a, false).map_err(|e| e.status_code()))
     });
     let replies = node.pipelined_counter_adds([(b, 1), (a, 1), (a, 1)].into_iter());
@@ -601,7 +601,7 @@ fn reset_and_revoke(prefixed: bool) {
     let mut node = start_timed(&dir.0);
     let x = node.counter;
     let job = JobId::new(0, 1);
-    let (sid, _) = node.client.session_open_fenced(60_000, job, 1).unwrap();
+    let (sid, _) = node.client.session_open_fenced(60_000, job, 1, 1).unwrap();
     let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "sync", sid);
     req.consistency = Consistency::Global;
     let y = node.client.create_or_open(&req).unwrap().object_id;
@@ -630,7 +630,7 @@ fn reset_and_revoke(prefixed: bool) {
             } else {
                 (first_gate, true)
             };
-            other.session_open_fenced(60_000, job, 2)?;
+            other.session_open_fenced(60_000, job, 1, 2)?;
             Ok::<_, DataError>((
                 reset,
                 entered,
@@ -771,7 +771,7 @@ fn revoke_before_add(initially_bounded: bool) {
     let mut node = start(&dir.0);
     let b = node.counter;
     let job = JobId::new(0, 1);
-    let (sid, _) = node.client.session_open_fenced(60_000, job, 1).unwrap();
+    let (sid, _) = node.client.session_open_fenced(60_000, job, 1, 1).unwrap();
     let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "sync", sid);
     req.consistency = Consistency::Global;
     req.max_val = initially_bounded.then_some(3);
@@ -782,7 +782,7 @@ fn revoke_before_add(initially_bounded: bool) {
         if !initially_bounded {
             other.counter_set(a, i64::MAX - 1, false)?;
         }
-        other.session_open_fenced(60_000, job, 2)?;
+        other.session_open_fenced(60_000, job, 1, 2)?;
         Ok::<_, DataError>(other.counter_get(a, false).map_err(|e| e.status_code()))
     });
     let streams = (!initially_bounded).then(|| {
@@ -1049,7 +1049,7 @@ fn lost_headroom_add_times_out_under_a_transient_merge_returns_on_reopen() {
     let mut node = start(&dir.0);
     let p = node.counter;
     let job = JobId::new(0, 1);
-    let (sid, _) = node.client.session_open_fenced(60_000, job, 1).unwrap();
+    let (sid, _) = node.client.session_open_fenced(60_000, job, 1, 1).unwrap();
     let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "sync", sid);
     req.consistency = Consistency::Global;
     let y = node.client.create_or_open(&req).unwrap().object_id;
@@ -1085,7 +1085,7 @@ fn lost_headroom_add_times_out_under_a_transient_merge_returns_on_reopen() {
                 if opcode == WAL_CMD_COUNTER_ADD
                     && let Some(mut client) = other.lock().unwrap().take()
                 {
-                    client.session_open_fenced(60_000, job, 2).unwrap();
+                    client.session_open_fenced(60_000, job, 1, 2).unwrap();
                     assert_eq!(
                         client.counter_get(y, false).unwrap_err().status_code(),
                         StatusCode::NotFound

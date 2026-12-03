@@ -498,7 +498,7 @@ impl fmt::Display for GpuBrokerError {
                 write!(f, "failed to persist gpuio broker state: {err}")
             }
             Self::CleanupFailed { job_id, detail } => {
-                write!(f, "gpuio broker cleanup failed for {job_id:?}: {detail}")
+                write!(f, "gpuio broker cleanup failed for {job_id}: {detail}")
             }
         }
     }

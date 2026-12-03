@@ -45,6 +45,7 @@ fn sample_manifest(registry: &MachineRegistry) -> AmiManifest {
             ("vm.max_map_count".to_owned(), "1048576".to_owned()),
         ],
         registry_digest: registry.registry_digest(),
+        host_features: Default::default(),
     }
 }
 
