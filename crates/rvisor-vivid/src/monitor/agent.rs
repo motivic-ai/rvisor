@@ -85,6 +85,18 @@ impl<'scope, 'env> Answers<'scope, 'env> {
         );
     }
 
+    pub fn refuse_exec(&self, dest: Destination) {
+        self.send(dest.client_id, move |control| {
+            super::refuse_exec(control, dest.client_id, dest.correlation_id)
+        });
+    }
+
+    pub fn refuse_snapshot(&self, dest: Destination) {
+        self.send(dest.client_id, move |control| {
+            super::refuse_snapshot(control, dest.client_id, dest.correlation_id)
+        });
+    }
+
     /// Returns once every answer sent so far is written, or after `wait`: a client that does
     /// not read cannot hold what follows for the server's write timeout.
     pub fn flush(&self, wait: Duration) {
@@ -270,5 +282,81 @@ impl Agent {
         for (pending, _) in self.queue {
             answers.fail(pending.dest, reason);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::super::tests::TestDir;
+    use super::*;
+
+    const LIVENESS: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn a_write_that_cannot_finish_holds_up_only_its_own_clients_later_answers() {
+        let dir = TestDir::new("answers");
+        let server = WardenControlServer::bind(dir.0.join("control.sock")).unwrap();
+        thread::scope(|scope| {
+            let answers = Answers::new(scope, &server);
+            let queued = |client: u64| {
+                lock_unpoison(&answers.lanes.0)
+                    .get(&client)
+                    .map(VecDeque::len)
+            };
+            let (wrote, written) = mpsc::channel();
+            let (entered, in_write) = mpsc::channel();
+            // Dropped when this closure unwinds, so a failed assertion below still lets the
+            // scope join the writer.
+            let (release, held) = mpsc::channel::<()>();
+            let stalled = wrote.clone();
+            answers.send(1, move |_| {
+                entered.send(()).unwrap();
+                let _ = held.recv_timeout(LIVENESS);
+                let _ = stalled.send("stalled");
+            });
+            in_write.recv_timeout(LIVENESS).unwrap();
+
+            // Client 1's writer is in a write and stays there. What the supervisor owes that
+            // client meanwhile is queued behind it, and the supervisor is not held.
+            let dest = Destination {
+                client_id: 1,
+                correlation_id: 7,
+            };
+            answers.refuse_snapshot(dest);
+            answers.refuse_exec(dest);
+            answers.fail(dest, "machine ended");
+            for later in ["second", "third"] {
+                let wrote = wrote.clone();
+                answers.send(1, move |_| {
+                    let _ = wrote.send(later);
+                });
+            }
+            assert_eq!(queued(1), Some(5));
+
+            let other = wrote.clone();
+            answers.send(2, move |_| {
+                let _ = other.send("another client");
+            });
+            assert_eq!(written.recv_timeout(LIVENESS), Ok("another client"));
+
+            // The wait for answers ends at its bound, not when this client's are written.
+            answers.flush(Duration::from_millis(20));
+            assert_eq!(queued(1), Some(5));
+
+            release.send(()).unwrap();
+            for answer in ["stalled", "second", "third"] {
+                assert_eq!(written.recv_timeout(LIVENESS), Ok(answer));
+            }
+            answers.flush(LIVENESS);
+            assert_eq!(queued(1), None);
+
+            answers.send(1, move |_| {
+                let _ = wrote.send("after the lane emptied");
+            });
+            assert_eq!(written.recv_timeout(LIVENESS), Ok("after the lane emptied"));
+        });
+        server.shutdown();
     }
 }

@@ -331,20 +331,17 @@ fn supervise<'scope>(
                     } else if config.agent_timeout.is_some() {
                         answers.fail(dest, "guest agent disconnected");
                     } else {
-                        answers.send(client_id, move |control| {
-                            refuse_exec(control, client_id, correlation_id)
-                        });
+                        answers.refuse_exec(dest);
                     }
                 }
                 Ok(Some(ControlCommand::Snapshot {
                     client_id,
                     correlation_id,
                     ..
-                })) => {
-                    answers.send(client_id, move |control| {
-                        refuse_snapshot(control, client_id, correlation_id)
-                    });
-                }
+                })) => answers.refuse_snapshot(Destination {
+                    client_id,
+                    correlation_id,
+                }),
                 Ok(Some(ControlCommand::ConsoleResize { .. })) | Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(_) => {
@@ -466,27 +463,24 @@ fn fail_commands(
                 correlation_id,
                 ..
             } => {
+                let dest = Destination {
+                    client_id,
+                    correlation_id,
+                };
                 if agent {
-                    let dest = Destination {
-                        client_id,
-                        correlation_id,
-                    };
                     answers.fail(dest, "machine ended");
                 } else {
-                    answers.send(client_id, move |control| {
-                        refuse_exec(control, client_id, correlation_id)
-                    });
+                    answers.refuse_exec(dest);
                 }
             }
             ControlCommand::Snapshot {
                 client_id,
                 correlation_id,
                 ..
-            } => {
-                answers.send(client_id, move |control| {
-                    refuse_snapshot(control, client_id, correlation_id)
-                });
-            }
+            } => answers.refuse_snapshot(Destination {
+                client_id,
+                correlation_id,
+            }),
             _ => {}
         }
     }
@@ -747,11 +741,40 @@ fn now_unix_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use rvisor_kernel_core::PlatformError;
 
     use crate::machine::FatalExit;
 
     use super::*;
+
+    /// A directory this test made, removed with it.
+    pub(super) struct TestDir(pub PathBuf);
+
+    impl TestDir {
+        pub fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let dir = std::env::temp_dir().join(format!(
+                    "rvisor-vivid-{tag}-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => panic!("create {}: {err}", dir.display()),
+                }
+            }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn overlay_words_precede_the_callers_cmdline() {
@@ -796,21 +819,7 @@ mod tests {
 
     #[test]
     fn one_file_as_lower_and_upper_fails_before_opening_the_kernel() {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        struct Dir(PathBuf);
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-vivid-one-file-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        // The guard removes only a directory this test made.
-        fs::create_dir(&dir).unwrap();
-        let dir = &Dir(dir).0;
+        let dir = &TestDir::new("one-file").0;
         let lower = dir.join("lower");
         fs::write(&lower, [0u8; 512]).unwrap();
         fs::hard_link(&lower, dir.join("link")).unwrap();
