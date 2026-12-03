@@ -888,8 +888,8 @@ fn cli_mtls_embedded_log_rejects_worker_svid_on_rvsc_and_enforces_role_separatio
     assert_eq!(magic, FRAME_MAGIC);
     let (_, reply) = read_worker_frame_after_magic(&mut rvsp_stream, magic).expect("decode reply");
     assert!(
-        matches!(reply, WorkerMessage::JoinAccept(_)),
-        "expected JoinAccept, got {reply:?}"
+        matches!(reply, WorkerMessage::JoinResponse(_)),
+        "expected JoinResponse, got {reply:?}"
     );
     drop(rvsp_stream);
     drop(sched_proc);
