@@ -1031,6 +1031,117 @@ fn open_does_not_wait_for_a_publisher_that_takes_the_gate_after_it_looked() {
     assert_eq!(open(svc, "pending", None).unwrap(), 1);
 }
 
+/// The read starts waiting on a committed, unmarked creation; the entry is then marked while
+/// its gate stays held, as by a later writer of the object.
+fn read_past_a_later_gate_holder<T: Send + 'static>(
+    read: impl FnOnce(&DataService) -> Result<T, DataError> + Send + 'static,
+) -> T {
+    let (_nodes, _leader, svc) = publisher_cluster();
+    let (server, _) = serve_without_reaper(svc);
+    let svc = server.service();
+    let writer = svc.clone();
+    let (reached, marked) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let publishing = Paused::at(&AFTER_CREATE_COMMIT, move || {
+        AFTER_CREATE_MARKED.set(Some(Box::new(move || {
+            let _ = reached.send(());
+            let _ = held.recv_timeout(WAIT);
+        })));
+        writer.create_or_open_internal(named(ObjectKind::Counter, "published"))
+    });
+    let reader = svc.clone();
+    let (seen, waits_on) = mpsc::channel();
+    let task = thread::spawn(move || {
+        READ_WAIT.set(Some(seen));
+        read(&reader)
+    });
+    let waited = waits_on.recv_timeout(WAIT);
+    let _ = publishing.release.send(());
+    let marked = marked.recv_timeout(WAIT);
+    let prompt = finishes_within(&task, READ_BUDGET / 2);
+    let _ = release.send(());
+    let published = publishing.finish();
+    let reply = task.join().unwrap();
+    assert!(waited.is_ok(), "the read did not wait for the publisher");
+    assert!(marked.is_ok(), "the publisher did not mark its entry");
+    assert!(prompt, "the read waited at the gate of a published object");
+    published.unwrap();
+    reply.unwrap()
+}
+
+#[test]
+fn open_answers_a_published_object_whose_gate_a_writer_holds() {
+    assert_eq!(
+        read_past_a_later_gate_holder(|svc| open(svc, "published", None)),
+        1
+    );
+}
+
+#[test]
+fn list_answers_a_published_object_whose_gate_a_writer_holds() {
+    let page = read_past_a_later_gate_holder(|svc| Listing::List.read(svc, None, 10));
+    assert_eq!(page.names, ["published"]);
+}
+
+#[test]
+fn scan_answers_a_published_object_whose_gate_a_writer_holds() {
+    let page = read_past_a_later_gate_holder(|svc| Listing::Scan.read(svc, None, 10));
+    assert_eq!(page.names, ["published"]);
+}
+
+#[test]
+fn granted_create_or_open_counts_its_wait_from_dispatch() {
+    let (nodes, leader, svc) = publisher_cluster();
+    let (server, _) = serve_without_reaper(svc);
+    let svc = server.service();
+    let (_follower, mut observer) =
+        follower(nodes.iter().find(|n| !Arc::ptr_eq(n, &leader)).unwrap());
+    let publishing = publisher(
+        svc,
+        &AFTER_CREATE_COMMIT,
+        named(ObjectKind::Counter, "next"),
+    );
+    assert!(wait_for(|| nodes.iter().all(|n| n.applied_index() == 2)));
+    let id = observer
+        .open_object_with_flags(NS, "next", None, FLAG_STALE_OK)
+        .unwrap()
+        .object_id;
+    // The request spends three quarters of its budget before it can look the name up.
+    let catalog = svc.catalog.write().unwrap();
+    let reader = svc.clone();
+    let task = thread::spawn(move || {
+        let mut req = BinWriter::new();
+        named(ObjectKind::Counter, "next").encode(&mut req);
+        let start = Instant::now();
+        let reply = reader
+            .dispatch_frame_for_caller(
+                0,
+                Caller::Job(&grant_for(id)),
+                Opcode::CreateOrOpenObject,
+                0,
+                1,
+                req.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0;
+        (reply, start.elapsed())
+    });
+    thread::sleep(READ_BUDGET * 3 / 4);
+    drop(catalog);
+    let prompt = finishes_within(&task, READ_BUDGET);
+    let published = publishing.finish();
+    let (reply, elapsed) = task.join().unwrap();
+    assert_eq!(published.unwrap().object_id, id);
+    assert!(
+        prompt && elapsed >= READ_BUDGET && elapsed < READ_BUDGET * 5 / 4,
+        "{elapsed:?} {reply:?}"
+    );
+    assert!(
+        matches!(reply, Err(DataError::Timeout(ref msg)) if msg == "an object's creation is still being logged"),
+        "{reply:?}"
+    );
+}
+
 #[test]
 fn granted_create_or_open_gets_a_fresh_publication_budget() {
     let (nodes, leader, svc) = publisher_cluster();
@@ -1221,7 +1332,7 @@ fn ordinary_publication(service: DataService) {
             svc.log().is_replicated(),
             began.elapsed()
         );
-        assert!(!errors.iter().any(|e| matches!(e, DataError::Timeout(_))));
+        assert!(errors.is_empty(), "{errors:?}");
         for r in stats {
             assert_eq!((r.timeouts, r.missing), (0, 0));
         }
