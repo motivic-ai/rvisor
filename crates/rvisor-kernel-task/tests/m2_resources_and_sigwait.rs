@@ -536,6 +536,15 @@ type Left = (bool, bool, bool);
 fn continue_held_after_its_report(
     between: impl FnOnce(&TaskTables, &SpawnedTask, &mut SpawnedTask, &mut RegisteredThread),
 ) -> Left {
+    held_after_its_report(false, between)
+}
+
+/// The same; with `from_tracer` the child is a tracee and the `SIGCONT` is the one its
+/// tracer supplies with `PTRACE_CONT`.
+fn held_after_its_report(
+    from_tracer: bool,
+    between: impl FnOnce(&TaskTables, &SpawnedTask, &mut SpawnedTask, &mut RegisteredThread),
+) -> Left {
     struct HoldAtSigchld {
         armed: AtomicBool,
         held: mpsc::SyncSender<()>,
@@ -566,7 +575,11 @@ fn continue_held_after_its_report(
         .fork_process(&parent.owner, ForkOptions::default(), &thread)
         .unwrap();
     let tg = child.thread_group;
+    let tracer = parent.thread_group;
     tasks.set_blocked_mask(&mut child.owner, SigSet::of(SIGCONT));
+    if from_tracer {
+        tasks.ptrace_traceme(tg).unwrap();
+    }
     tasks.notify_group_stopped(tg, SIGSTOP, &thread);
     tasks.set_blocked_mask(&mut parent.owner, SigSet::of(SIGCHLD));
     assert!(wait_status(&tasks, &parent, &child, WUNTRACED, &mut thread).is_some_and(wifstopped));
@@ -582,9 +595,15 @@ fn continue_held_after_its_report(
     std::thread::scope(|s| {
         let sender = s.spawn(|| {
             let sender = domain.register();
-            tasks
-                .queue_group_signal(tg, SIGCONT, SigInfo::default(), &sender)
-                .unwrap();
+            if from_tracer {
+                tasks
+                    .ptrace_cont(tracer, tg, SIGCONT, false, &sender)
+                    .unwrap();
+            } else {
+                tasks
+                    .queue_group_signal(tg, SIGCONT, SigInfo::default(), &sender)
+                    .unwrap();
+            }
         });
         is_held.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
@@ -750,6 +769,21 @@ fn job_control_stop_signal_from_the_tracer_keeps_the_delayed_sigcont() {
     };
     assert_eq!(resumed_with_tstp(false), (true, false, false));
     assert_eq!(resumed_with_tstp(true), (true, false, false));
+}
+
+/// A `SIGCONT` the tracer supplies on resume is queued whatever stop signal was generated
+/// while the tracer reported the continue, as on `main`. Schedule from the kernel lead's
+/// reviewer.
+#[test]
+fn job_control_sigcont_from_the_tracer_is_queued_after_a_later_stop_signal() {
+    let left = held_after_its_report(true, |tasks, _, child, thread| {
+        let mask = SigSet::of(SIGCONT).union(SigSet::of(SIGTSTP));
+        tasks.set_blocked_mask(&mut child.owner, mask);
+        let tstp =
+            tasks.queue_group_signal(child.thread_group, SIGTSTP, SigInfo::default(), thread);
+        assert_eq!(tstp, Ok(true));
+    });
+    assert_eq!(left, (true, false, false));
 }
 
 /// The parent can collect the continue, and has its `SIGCHLD`, before a thread of the

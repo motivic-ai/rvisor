@@ -2442,7 +2442,8 @@ impl TaskTables {
     }
 
     /// The signal a tracer supplies when it resumes `tg`: sent as any group signal, but
-    /// not counted as a stop signal generated for the group.
+    /// a stop signal is not counted as generated for the group, and a `SIGCONT` is queued
+    /// whatever stop signal was generated while its continue was reported.
     pub(crate) fn queue_tracer_signal(
         &self,
         tg: Handle<ThreadGroup>,
@@ -2497,8 +2498,9 @@ impl TaskTables {
             }
             self.report_group_continued(tg, thread);
             tg_guard = self.signal_guard(tg, task)?;
-            // A stop signal generated since the stop ended has discarded this `SIGCONT`.
-            discarded_since = self.stop_generation(tg) != stops_before;
+            // A stop signal generated since the stop ended has discarded this `SIGCONT`,
+            // unless a tracer supplied it.
+            discarded_since = !from_tracer && self.stop_generation(tg) != stops_before;
         }
         let queued = if discarded_since {
             drop(tg_guard);
