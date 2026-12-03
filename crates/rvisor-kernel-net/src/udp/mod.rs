@@ -194,6 +194,7 @@ pub enum UdpDeliverOutcome {
 #[derive(Copy, Clone, Debug)]
 pub struct UdpProcEntry {
     pub id: UdpSocketId,
+    pub inode: u64,
     pub ip_version: u8,
     pub local_ip: IpAddrBytes,
     pub local_port: u16,
@@ -244,6 +245,7 @@ pub struct UdpTable {
     err_queues: Vec<VecDeque<UdpQueuedError>>,
     sockopts: Vec<SocketOptions>,
     mcast_groups: Vec<Vec<[u8; 4]>>,
+    inodes: Vec<u64>,
     bind_seq: Vec<u64>,
     last_rx_timestamp_us: Vec<Option<u64>>,
     next_bind_seq: u64,
@@ -266,6 +268,7 @@ impl UdpTable {
             err_queues: Vec::with_capacity(c),
             sockopts: Vec::with_capacity(c),
             mcast_groups: Vec::with_capacity(c),
+            inodes: Vec::with_capacity(c),
             bind_seq: Vec::with_capacity(c),
             last_rx_timestamp_us: Vec::with_capacity(c),
             next_bind_seq: 1,
@@ -323,6 +326,7 @@ impl UdpTable {
             self.err_queues.push(VecDeque::new());
             self.sockopts.push(SocketOptions::default());
             self.mcast_groups.push(Vec::new());
+            self.inodes.push(0);
             self.bind_seq.push(0);
             self.last_rx_timestamp_us.push(None);
             slot
@@ -360,6 +364,7 @@ impl UdpTable {
         self.rx_queues[idx].clear();
         self.err_queues[idx].clear();
         self.mcast_groups[idx].clear();
+        self.inodes[idx] = 0;
         self.bind_seq[idx] = 0;
         self.last_rx_timestamp_us[idx] = None;
         self.sockopts[idx] = SocketOptions {
@@ -1244,11 +1249,18 @@ impl UdpTable {
         self.rx_queues[idx].clear();
         self.err_queues[idx].clear();
         self.mcast_groups[idx].clear();
+        self.inodes[idx] = 0;
         UdpRow::default().encode(self.rows.row_bytes_mut(idx));
         self.write_gen(idx, id.generation.wrapping_add(1));
         self.free_list.push(id.index);
         self.live_count = self.live_count.saturating_sub(1);
         Ok(())
+    }
+
+    pub fn set_inode(&mut self, id: UdpSocketId, inode: u64) {
+        if self.is_live(id) {
+            self.inodes[id.index as usize] = inode;
+        }
     }
 
     pub fn collect_proc_entries(&self) -> Vec<UdpProcEntry> {
@@ -1259,14 +1271,26 @@ impl UdpTable {
                 continue;
             }
             let row = UdpRow::decode(self.rows.row_bytes(idx));
+            if (row.flags & UDP_FLAG_BOUND) == 0 || row.local_port == 0 {
+                continue;
+            }
+            let connected = (row.flags & UDP_FLAG_CONNECTED) != 0;
+            let remote_ip = if connected {
+                row.remote_addr()
+            } else if row.local_ip_ver == 4 {
+                IpAddrBytes::UNSPEC_V4
+            } else {
+                IpAddrBytes::UNSPEC_V6
+            };
             out.push(UdpProcEntry {
                 id: UdpSocketId::new(idx as u32, slot_gen),
+                inode: self.inodes[idx],
                 ip_version: row.local_ip_ver,
                 local_ip: row.local_addr(),
                 local_port: row.local_port,
-                remote_ip: row.remote_addr(),
-                remote_port: row.remote_port,
-                connected: (row.flags & UDP_FLAG_CONNECTED) != 0,
+                remote_ip,
+                remote_port: if connected { row.remote_port } else { 0 },
+                connected,
                 rx_queue: row.rx_bytes,
             });
         }
@@ -1328,6 +1352,7 @@ impl UdpTable {
         let bind_seq: Vec<u64> = (0..n).map(|i| (i as u64) + 1).collect();
         let next_bind_seq = (n as u64) + 1;
         let mcast_groups = vec![Vec::new(); n];
+        let inodes = vec![0; n];
         let last_rx_timestamp_us = vec![None; n];
 
         Ok(Self {
@@ -1337,6 +1362,7 @@ impl UdpTable {
             err_queues,
             sockopts,
             mcast_groups,
+            inodes,
             bind_seq,
             last_rx_timestamp_us,
             next_bind_seq,

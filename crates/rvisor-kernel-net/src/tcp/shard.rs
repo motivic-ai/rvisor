@@ -284,6 +284,8 @@ struct AuxConnState {
     est_bdp: u32,
     /// RFC 9406 HyStart++ state (allocated only while in slow start when enabled).
     hystart: Option<Box<HyStartState>>,
+    /// VFS socket inode (`FileDescription` handle) exposed in `/proc/net/tcp{,6}` (`0` = unset).
+    inode: u64,
 }
 
 /// Snapshot of out-of-order receive segments for a single slot `(seq, payload, has_fin)`.
@@ -323,6 +325,7 @@ pub struct ShardSnapshot {
 #[derive(Copy, Clone, Debug)]
 pub struct TcpProcEntry {
     pub handle: ConnHandle,
+    pub inode: u64,
     pub ip_version: u8,
     pub local_ip: IpAddrBytes,
     pub local_port: u16,
@@ -4881,6 +4884,13 @@ impl TcpShard {
         count
     }
 
+    /// Record the VFS socket inode (`FileDescription` handle) for `/proc/net/tcp{,6}`.
+    pub fn set_inode(&mut self, h: ConnHandle, inode: u64) {
+        if self.is_handle_live(h) {
+            self.aux[h.index as usize].inode = inode;
+        }
+    }
+
     /// Collect `/proc/net/tcp` & `/proc/net/tcp6` rows for all live connections in this shard.
     pub fn collect_proc_entries(&self, out: &mut Vec<TcpProcEntry>) {
         for idx in 0..(self.next_slot as usize) {
@@ -4897,6 +4907,7 @@ impl TcpShard {
             let warm = SackCubicRackRow::decode(self.sack_cubic_rack.row_bytes(idx));
             out.push(TcpProcEntry {
                 handle: ConnHandle::new(self.shard_id, idx as u32, slot_gen),
+                inode: self.aux[idx].inode,
                 ip_version: tuple.ip_version,
                 local_ip: tuple.local_addr(),
                 local_port: tuple.local_port,
