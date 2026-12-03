@@ -717,3 +717,80 @@ pub fn host_page_size() -> usize {
         found
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn fork() -> c_int;
+        fn _exit(status: c_int) -> !;
+        fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+        fn pipe(fds: *mut c_int) -> c_int;
+        fn read(fd: c_int, buf: *mut core::ffi::c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const core::ffi::c_void, count: usize) -> isize;
+    }
+
+    fn raw_gettid() -> i32 {
+        // SAFETY: `SYS_GETTID` takes no arguments and cannot fail.
+        unsafe { syscall0(SYS_GETTID) as i32 }
+    }
+
+    #[test]
+    fn gettid_matches_raw_syscall_across_threads_and_fork() {
+        let main_raw = raw_gettid();
+        assert_eq!(gettid(), main_raw);
+        assert_eq!(gettid(), main_raw);
+
+        let worker_match = std::thread::spawn(|| {
+            let raw = raw_gettid();
+            let first = gettid();
+            let second = gettid();
+            assert_eq!(first, raw);
+            assert_eq!(second, raw);
+            raw
+        })
+        .join()
+        .expect("worker thread");
+        assert_ne!(worker_match, main_raw);
+        assert_eq!(gettid(), main_raw);
+
+        // Prime TLS cache on this thread, then verify a `fork()` child invalidates it.
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array.
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: Child only uses async-signal-safe `gettid` (atomic load + raw syscall), `write`, and `_exit`.
+        let pid = unsafe { fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let _ = close(fds[0]);
+            let cached = gettid();
+            let raw = raw_gettid();
+            let mut payload = [0u8; 8];
+            payload[0..4].copy_from_slice(&cached.to_le_bytes());
+            payload[4..8].copy_from_slice(&raw.to_le_bytes());
+            let _ = unsafe { write(fds[1], payload.as_ptr().cast(), payload.len()) };
+            let _ = close(fds[1]);
+            unsafe { _exit(0) };
+        }
+        let _ = close(fds[1]);
+        let mut buf = [0u8; 8];
+        let mut got = 0usize;
+        while got < buf.len() {
+            let n = unsafe { read(fds[0], buf[got..].as_mut_ptr().cast(), buf.len() - got) };
+            assert!(n > 0, "short read from fork child");
+            got += n as usize;
+        }
+        let _ = close(fds[0]);
+        let mut status: c_int = 0;
+        let waited = unsafe { waitpid(pid, &raw mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(wifexited(status) && ((status >> 8) & 0xff) == 0);
+
+        let child_cached = i32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let child_raw = i32::from_le_bytes(buf[4..8].try_into().unwrap());
+        assert_eq!(child_cached, child_raw);
+        assert_ne!(child_cached, main_raw);
+        assert_eq!(gettid(), main_raw);
+    }
+}

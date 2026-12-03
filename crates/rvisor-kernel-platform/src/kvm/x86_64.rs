@@ -2790,8 +2790,9 @@ impl KvmPlatform {
         copy_segments_from_exec(regs, exec);
         let res = self.exception_exit(exec, vec, err_code, kvm_sregs, regs);
         if res.is_ok() {
-            exec.at_ring0_exc =
-                self.has_sync_regs && kvm_sregs.cs.selector == KERNEL_CS_SEL && kvm_sregs.cs.dpl == 0;
+            exec.at_ring0_exc = self.has_sync_regs
+                && kvm_sregs.cs.selector == KERNEL_CS_SEL
+                && kvm_sregs.cs.dpl == 0;
         }
         res
     }
@@ -6244,5 +6245,142 @@ mod tests {
         kvm.destroy_address_space(space_b).expect("destroy_space_b");
         kvm.destroy_address_space(space_a).expect("destroy_space_a");
         host.release_region(backing.id).expect("release backing");
+    }
+
+    #[test]
+    fn pf_exit_uses_ring0_iret_fast_path_for_demand_and_cow_faults() {
+        use rvisor_kernel_arch::Arch;
+
+        let _sigchld = SigchldBlocked::new();
+
+        let host = crate::host::LinuxHost::new();
+        let kvm = match KvmPlatform::with_registry(host.registry()) {
+            Ok(k) => k,
+            Err(PlatformError::Unsupported) => {
+                eprintln!("skipping KVM unit test: /dev/kvm unavailable");
+                return;
+            }
+            Err(e) => panic!("unexpected KvmPlatform::with_registry error: {e:?}"),
+        };
+        let space = kvm.new_address_space().expect("new_address_space");
+        let vcpu_id = kvm.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+
+        let code_backing = host
+            .alloc_backing(PAGE_SIZE_USIZE)
+            .expect("alloc code backing");
+        let data_backing = host
+            .alloc_backing(PAGE_SIZE_USIZE)
+            .expect("alloc data backing");
+        let code_va = 0x0000_0000_0040_0000u64;
+        let data_va = 0x0000_0000_0060_0000u64;
+        let sentinel = 0x1122_3344_5566_7788u64;
+
+        // mov [rdi], rbx; mov eax, 60; syscall
+        let code: [u8; 10] = [0x48, 0x89, 0x1f, 0xb8, 60, 0, 0, 0, 0x0f, 0x05];
+        // SAFETY: `code_backing.base` is a fresh writable page of `PAGE_SIZE_USIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), code_backing.base as *mut u8, code.len());
+        }
+        kvm.map(
+            space,
+            GuestRange::new(code_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_backing.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+
+        let mut regs =
+            rvisor_kernel_arch::x86_64::X86_64::init_user_regs(code_va, 0x0000_0000_0050_0000);
+        regs.rdi = data_va;
+        regs.rbx = sentinel;
+
+        // 1. Unmapped write faults -> sets `at_ring0_exc` when `has_sync_regs` is active.
+        assert_eq!(
+            kvm.run(vcpu_id, space, &mut regs)
+                .expect("first demand fault"),
+            Exit::Fault {
+                addr: data_va,
+                access: Access::WRITE,
+            }
+        );
+        let vcpu = kvm.lookup_vcpu(vcpu_id).expect("lookup vcpu");
+        {
+            let exec = vcpu
+                .exec
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(exec.at_ring0_exc, kvm.has_sync_regs);
+            assert!(!exec.at_sysret_stub);
+        }
+
+        // 2. Map data_va READ-only (does not bump tlb_gen) -> resumes via `pop rax; iretq`
+        //    without `KVM_SYNC_X86_SREGS`, then faults again with WRITE.
+        kvm.map(
+            space,
+            GuestRange::new(data_va, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: data_backing.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ,
+        )
+        .expect("map data RO");
+        assert_eq!(
+            kvm.run(vcpu_id, space, &mut regs)
+                .expect("second RO write fault"),
+            Exit::Fault {
+                addr: data_va,
+                access: Access::WRITE,
+            }
+        );
+        let gen_before_protect = {
+            let exec = vcpu
+                .exec
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(exec.at_ring0_exc, kvm.has_sync_regs);
+            exec.loaded_tlb_gen
+        };
+
+        // 3. Upgrade data_va to READ|WRITE (bumps tlb_gen) -> resumes via `TLB_FLUSH_STUB_VA`
+        //    without `KVM_SYNC_X86_SREGS`, stores `sentinel`, and reaches `syscall`.
+        kvm.protect(
+            space,
+            GuestRange::new(data_va, PAGE_SIZE),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("protect data RW");
+        assert_eq!(
+            kvm.run(vcpu_id, space, &mut regs)
+                .expect("post-COW syscall"),
+            Exit::Syscall
+        );
+        assert_eq!(regs.orig_rax, 60);
+        {
+            let exec = vcpu
+                .exec
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(exec.at_sysret_stub);
+            assert!(!exec.at_ring0_exc);
+            assert!(exec.loaded_tlb_gen > gen_before_protect);
+        }
+
+        // SAFETY: `data_backing.base` is a valid readable page of `PAGE_SIZE_USIZE` bytes.
+        let got = unsafe { core::ptr::read_unaligned(data_backing.base as *const u64) };
+        assert_eq!(got, sentinel);
+
+        drop(vcpu);
+        kvm.destroy_vcpu(vcpu_id).expect("destroy_vcpu");
+        kvm.destroy_address_space(space).expect("destroy_space");
+        host.release_region(data_backing.id)
+            .expect("release data backing");
+        host.release_region(code_backing.id)
+            .expect("release code backing");
     }
 }
