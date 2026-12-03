@@ -21,13 +21,13 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
+        // Absolute, links unresolved, before anything exists: the child runs in another directory.
+        let root = std::path::absolute(std::env::temp_dir()).expect("an absolute temporary root");
         loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let name = format!("gpuio-commit-selftest-{}-{n}", std::process::id());
-            let path = std::env::temp_dir().join(name);
+            let path = root.join(format!("gpuio-commit-selftest-{}-{n}", std::process::id()));
             match fs::create_dir(&path) {
-                // Absolute: the child runs in another directory.
-                Ok(()) => return Self(fs::canonicalize(&path).expect("resolve the directory")),
+                Ok(()) => return Self(path),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => panic!("create {}: {e}", path.display()),
             }
