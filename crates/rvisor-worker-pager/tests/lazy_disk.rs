@@ -3,6 +3,10 @@
 //! [`LazyJobDisk`]: a job disk whose base is read on first touch, against a local store, against
 //! [`JobDisk`] as the reference, and through a real [`PagerDaemon`].
 
+#[path = "support/counting_store.rs"]
+mod counting_store;
+use counting_store::{CountingStore, Reads};
+
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -12,15 +16,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use rvisor_blob::{
-    BlobClass, BlobId, BlobStore, DEFAULT_LEAF_SIZE, EXTENT_PAGE_SIZE, ExtentSource, ExtentTree,
-    LeafManifest, LocalDirStore,
-};
+use rvisor_blob::{BlobId, EXTENT_PAGE_SIZE, ExtentSource, ExtentTree, LocalDirStore};
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_pager::{
-    BaseDiskCache, BlobRangeSource, DiskTreeWriteOptions, JobDisk, LazyJobDisk, PagerBlobStore,
-    PagerClient, PagerConfig, PagerDaemon, PagerError, ResolvedRange, SPAN_CACHE_BLOBS,
-    SandboxRegistration, write_disk_tree,
+    BaseDiskCache, BlobRangeSource, DiskTreeWriteOptions, JobDisk, LazyJobDisk, PagerClient,
+    PagerConfig, PagerDaemon, PagerError, ResolvedRange, SPAN_CACHE_BLOBS, SandboxRegistration,
+    write_disk_tree,
 };
 
 const PAGE: u64 = EXTENT_PAGE_SIZE;
@@ -653,28 +654,20 @@ fn create_refuses_an_existing_path_and_the_upper_is_removed_on_drop_unless_kept(
     assert_eq!(page, [5; 4096]);
 }
 
-#[test]
-fn a_lazy_disk_reads_its_base_through_the_pager_daemon_and_matches_a_materialised_copy() {
-    let tmp = TempDir::new("daemon");
-    let base = Base::patterned(&tmp);
-    let mut seen = HashSet::new();
-    for run in base.tree.all_runs() {
-        if let ExtentSource::Blob { blob_id, .. } = run.source
-            && seen.insert(blob_id)
-        {
-            let data = base.store.get(&blob_id).expect("read data blob");
-            let (_, manifest) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE)
-                .expect("leaf manifest");
-            base.store
-                .put_leaf_manifest_sidecar(&blob_id, &manifest)
-                .expect("put sidecar");
-        }
-    }
-
+fn cold_pager_disk(
+    base: &Base,
+    tmp: &TempDir,
+) -> (
+    PagerDaemon,
+    Arc<CountingStore>,
+    LazyJobDisk<PagerClient>,
+    PagerClient,
+) {
+    let store = Arc::new(CountingStore::new(Arc::clone(&base.store)));
     let mut cfg = PagerConfig::new(tmp.path().join("pager-cache"));
     cfg.boot_id_override = Some("test-boot".into());
-    let daemon = PagerDaemon::new(cfg, Arc::clone(&base.store) as Arc<dyn PagerBlobStore>)
-        .expect("start pager daemon");
+    cfg.fetch_unit_bytes = 64 * KIB as usize;
+    let daemon = PagerDaemon::new(cfg, store.clone()).expect("start pager daemon");
     let sock = tmp.path().join("pager.sock");
     daemon.bind_unix(&sock).expect("bind unix");
     let job = JobId::new(101, 1);
@@ -682,9 +675,40 @@ fn a_lazy_disk_reads_its_base_through_the_pager_daemon_and_matches_a_materialise
         .register_sandbox(SandboxRegistration::new(job, 9, PlacementEpoch(1)))
         .expect("register sandbox");
 
-    // The control path first: the base materialised and copied, then one write.
+    let client = PagerClient::connect_unix(job, &sock).expect("connect");
+    let disk = LazyJobDisk::create(base.tree.clone(), client, tmp.path().join("job.upper"))
+        .expect("create lazy disk");
+    (
+        daemon,
+        store,
+        disk,
+        PagerClient::connect_unix(job, &sock).expect("connect"),
+    )
+}
+
+#[test]
+fn a_lazy_disk_reads_its_base_through_the_pager_daemon_and_matches_a_materialised_copy() {
+    let tmp = TempDir::new("daemon");
+    let base = Base::new(
+        &tmp,
+        8 * MIB,
+        &[
+            (0, 2 * MIB),
+            (4 * MIB - PAGE, 200 * KIB),
+            (8 * MIB - PAGE, PAGE),
+        ],
+        2 * MIB as usize,
+    );
+    let (_daemon, store, disk, mut source) = cold_pager_disk(&base, &tmp);
+
+    let at = MIB + PAGE;
+    let page = &base.bytes[at as usize..(at + PAGE) as usize];
+    assert_eq!(read(&disk, at, PAGE), page);
+    assert_eq!(disk.stats().base_resolves, 1);
+    let with_sidecar = store.reads();
+
+    // Materialise the same tree through the pager for the copy.
     let copied = {
-        let mut source = PagerClient::connect_unix(job, &sock).expect("connect");
         let cache = BaseDiskCache::new(tmp.path().join("bases"));
         let base_file = cache
             .ensure(base.tree.root_blob(), &base.tree, &mut source)
@@ -698,18 +722,6 @@ fn a_lazy_disk_reads_its_base_through_the_pager_daemon_and_matches_a_materialise
     let mut want = vec![0u8; 8 * MIB as usize];
     copied.read_at(0, &mut want).expect("read the copy");
 
-    let client = PagerClient::connect_unix(job, &sock).expect("connect");
-    let disk = LazyJobDisk::create(base.tree.clone(), client, tmp.path().join("job.upper"))
-        .expect("create lazy disk");
-
-    // One page first: one blob is asked for.
-    let at = 4 * MIB;
-    assert_eq!(
-        read(&disk, at, PAGE),
-        base.bytes[at as usize..(at + PAGE) as usize]
-    );
-    assert_eq!(disk.stats().base_resolves, 1);
-
     assert!(read(&disk, 0, 8 * MIB) == base.bytes);
     disk.write_at(4 * MIB + 100, &[0x42; 5000]).expect("write");
     assert!(read(&disk, 0, 8 * MIB) == want);
@@ -719,4 +731,34 @@ fn a_lazy_disk_reads_its_base_through_the_pager_daemon_and_matches_a_materialise
     assert_eq!(lazy_tree.root_blob(), copied_tree.root_blob());
     // The lazy disk holds what it wrote; the copy holds the base's data as well.
     assert!(allocated_bytes(disk.path()) < allocated_bytes(copied.path()));
+
+    // Resolve the same page with an empty worker cache after removing the writer's sidecars.
+    let lm_dir = base.store.root().join("lm");
+    if lm_dir.exists() {
+        fs::remove_dir_all(lm_dir).unwrap();
+    }
+    let cold = TempDir::new("no-sidecars");
+    let (_cold_daemon, cold_store, cold_disk, _client) = cold_pager_disk(&base, &cold);
+    assert_eq!(read(&cold_disk, at, PAGE), page);
+    let without_sidecar = cold_store.reads();
+    assert_eq!(
+        (without_sidecar.sidecar, without_sidecar.sidecar_bytes),
+        (1, 0)
+    );
+    assert_eq!(
+        (without_sidecar.get, without_sidecar.get_bytes),
+        (1, 2 * MIB)
+    );
+    assert_eq!(
+        with_sidecar,
+        Reads {
+            sidecar: 1,
+            sidecar_bytes: rvisor_blob::LEAF_MANIFEST_HEADER_LEN as u64
+                + (2 * MIB / (64 * KIB)) * 32,
+            head: 1,
+            range: 1,
+            range_bytes: 64 * KIB,
+            ..Default::default()
+        }
+    );
 }

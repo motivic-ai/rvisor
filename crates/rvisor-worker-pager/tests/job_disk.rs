@@ -14,13 +14,13 @@ use std::thread;
 
 use rvisor_blob::{
     BlobClass, BlobId, BlobStore, DEFAULT_LEAF_SIZE, EXTENT_PAGE_SIZE, ExtentSource, ExtentTree,
-    LeafManifest, LocalDirStore,
+    LeafManifest, LocalDirStore, MemoryStore,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_pager::{
     BaseDiskCache, BlobRangeSource, DiskTreeWriteOptions, JobDisk, PagerBlobStore, PagerClient,
-    PagerConfig, PagerDaemon, PagerError, ResolvedRange, SandboxRegistration, materialize,
-    write_disk_tree,
+    PagerConfig, PagerDaemon, PagerError, PlainBlobStore, ResolvedRange, SandboxRegistration,
+    materialize, write_disk_tree,
 };
 
 struct TempDir {
@@ -63,7 +63,11 @@ fn non_zero_pattern(len: usize, seed: u8) -> Vec<u8> {
     out
 }
 
-fn attach_leaf_manifests(store: &dyn PagerBlobStore, tree: &ExtentTree) {
+fn expected_leaf_manifests(
+    store: &dyn BlobStore,
+    tree: &ExtentTree,
+) -> Vec<(BlobId, LeafManifest)> {
+    let mut expected = Vec::new();
     let mut seen = HashSet::new();
     for run in tree.all_runs() {
         if let ExtentSource::Blob { blob_id, .. } = run.source
@@ -74,11 +78,10 @@ fn attach_leaf_manifests(store: &dyn PagerBlobStore, tree: &ExtentTree) {
                 LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE)
                     .expect("compute leaf manifest");
             assert_eq!(computed_id, blob_id);
-            store
-                .put_leaf_manifest_sidecar(&blob_id, &manifest)
-                .expect("put sidecar");
+            expected.push((blob_id, manifest));
         }
     }
+    expected
 }
 
 fn setup_daemon(tmp: &TempDir) -> (Arc<LocalDirStore>, PagerDaemon, PathBuf, JobId) {
@@ -240,6 +243,34 @@ fn build_patterned_sparse_file(path: &Path) -> (File, Vec<u8>, u64) {
     (f, expected, nonzero_bytes)
 }
 
+#[test]
+fn rewriting_a_tree_from_a_store_without_sidecars_backfills_the_manifests_in_memory() {
+    let tmp = TempDir::new("backfill");
+    let (image, expected, _) = build_patterned_sparse_file(&tmp.path().join("disk"));
+    let options = DiskTreeWriteOptions {
+        blob_cap: 64 * 1024,
+        ..Default::default()
+    };
+    let plain = PlainBlobStore(MemoryStore::new());
+    let (original, _) = write_disk_tree(&plain, &image, options).unwrap();
+    let loaded = ExtentTree::load(&plain, original.root_blob(), expected.len() as u64).unwrap();
+    assert_eq!(
+        loaded.read_bytes(&plain, 0, expected.len()).unwrap(),
+        expected
+    );
+
+    let (rewritten, _) = write_disk_tree(&plain.0, &image, options).unwrap();
+    assert_eq!(rewritten, original);
+    for (id, manifest) in expected_leaf_manifests(&plain.0, &rewritten) {
+        // MemoryStore derives a missing sidecar from the blob. Make that fallback fail.
+        plain.0.put(&id, &[]).unwrap();
+        assert_eq!(
+            plain.0.get_leaf_manifest_sidecar(&id).unwrap(),
+            Some(manifest)
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. Round trip through real PagerDaemon, sparse allocation, zero blobs, window invariance
 // ---------------------------------------------------------------------------
@@ -281,7 +312,12 @@ fn job_disk_round_trip_sparse_through_real_daemon_and_window_invariance() {
         stats_a.zero_data_bytes_skipped
     );
 
-    attach_leaf_manifests(backing.as_ref(), &tree_a);
+    for (id, manifest) in expected_leaf_manifests(backing.as_ref(), &tree_a) {
+        assert_eq!(
+            backing.get_leaf_manifest_sidecar(&id).unwrap(),
+            Some(manifest)
+        );
+    }
 
     // Materialise through the real PagerDaemon + PagerClient.
     let mut client = PagerClient::connect_unix(job, &sock_path).expect("connect pager");
