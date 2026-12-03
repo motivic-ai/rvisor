@@ -257,6 +257,10 @@ def _coerce_tier(tier: JobTier | str) -> str:
 
 def _coerce_runtime(runtime: JobRuntime | str) -> str:
     if isinstance(runtime, JobRuntime):
+        if runtime not in (JobRuntime.RVISOR, JobRuntime.BARE):
+            raise ValueError(
+                f"unsupported workflow runtime {runtime.value!r} (expected `rvisor` or `bare`)"
+            )
         return runtime.value
     if not isinstance(runtime, str):
         raise ValueError(f"invalid runtime {runtime!r}")
