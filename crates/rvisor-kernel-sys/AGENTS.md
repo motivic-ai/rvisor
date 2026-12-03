@@ -163,9 +163,9 @@ cargo xtask test rvisor-kernel-sys acceptance_r7d
   - `SIGCHLD` with `SIG_DFL` is discarded, not queued.
   - A thread exiting after `exit_group` reports the group's status, not its own.
 - A task that starts after init's death exits as `SIGKILL` at once; `kill_all` may have missed it.
+- Descriptor tables: `Kernel` records which table each task uses and how many tasks use each (`adopt_task_files`, `release_task_files`). A table's descriptors are closed when its last task releases it, never by dropping an `Arc`, so a reader (`task_fd_table`, `/proc/<pid>/fd`) may hold a table that is being drained and cannot keep it open. `execve` copies a table another task still uses, after the de-thread, and releases the displaced one at the exec. A task is counted from `Kernel::spawn`, before it runs; every path that gives up a task before it runs goes through `finish_task` or `release_task_files`.
 - Live snapshot refuses a sandbox with more than one task, and restore refuses a manifest with more than one task. Multi-process snapshot is M3 work.
 - Not done:
-  - `unshare_files` before exec's `close_on_exec`: a table shared via `CLONE_FILES` without `CLONE_THREAD` loses its `O_CLOEXEC` descriptors in the other process too.
   - `__WCLONE` returns `EINVAL`.
   - `waitid` requires `WEXITED`.
 - arm64 `SeccompTrapPlatform` runs one vCPU per address space at a time with no preemption (#298), so a spinning thread starves its siblings there. x86-64 got one stub thread per vCPU in #323.

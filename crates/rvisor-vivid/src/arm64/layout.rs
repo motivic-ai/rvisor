@@ -51,6 +51,9 @@ pub const RAM_ALIGN: u64 = 2 * 1024 * 1024; // Documentation/arch/arm64/booting.
 /// Exclusive upper physical address limit for guest RAM (40-bit IPA space, 1 TiB).
 pub const IPA_LIMIT: u64 = 1u64 << 40; // chosen here
 
+const INITRD_WINDOW_SIZE: u64 = 32 << 30; // Documentation/arch/arm64/booting.rst
+const INITRD_ALIGN: u64 = 64 << 10; // largest arm64 guest page size
+
 /// Maximum kernel command line buffer size in bytes, including terminating NUL.
 pub const CMDLINE_MAX_SIZE: usize = 2048; // arch/arm64/include/uapi/asm/setup.h (COMMAND_LINE_SIZE)
 
@@ -130,9 +133,62 @@ pub fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
     Ok(vec![(RAM_BASE, ram_bytes)])
 }
 
+/// Highest aligned address in the kernel's initrd window at or above `floor`.
+pub(super) fn initrd_address(ram_bytes: u64, floor: u64, size: u64) -> Result<GuestAddress, Error> {
+    let available = ram_bytes.min(INITRD_WINDOW_SIZE);
+    let offset = available.checked_sub(size).ok_or(Error::InitrdTooLarge)?;
+    let start = RAM_BASE.raw() + (offset & !(INITRD_ALIGN - 1));
+    if start < floor {
+        return Err(Error::InitrdTooLarge);
+    }
+    Ok(GuestAddress(start))
+}
+
+/// Where guest physical memory that is not RAM starts: the first 1 GiB boundary at or above the
+/// end of RAM, or `None` when that boundary is not below [`IPA_LIMIT`].
+pub fn device_memory_start(ram_bytes: u64) -> Option<GuestAddress> {
+    const GIB: u64 = 1 << 30;
+    let &(base, len) = ram_regions(ram_bytes).ok()?.last()?;
+    let start = base.raw().checked_add(len)?.checked_next_multiple_of(GIB)?;
+    (start < IPA_LIMIT).then_some(GuestAddress(start))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initrd_at_highest_aligned_address_in_minimum_ram() {
+        assert_eq!(
+            initrd_address(MIN_RAM_BYTES, RAM_BASE.raw(), 123),
+            Ok(GuestAddress(0x43ff_0000))
+        );
+    }
+
+    #[test]
+    fn initrd_can_start_exactly_at_floor() {
+        let floor = RAM_BASE.raw() + MIN_RAM_BYTES - INITRD_ALIGN;
+        assert_eq!(
+            initrd_address(MIN_RAM_BYTES, floor, INITRD_ALIGN),
+            Ok(GuestAddress(floor))
+        );
+        assert_eq!(
+            initrd_address(MIN_RAM_BYTES, floor, INITRD_ALIGN + 1),
+            Err(Error::InitrdTooLarge)
+        );
+    }
+
+    #[test]
+    fn initrd_stays_within_kernel_window_in_large_ram() {
+        assert_eq!(
+            initrd_address(u64::MAX, RAM_BASE.raw(), 1),
+            Ok(GuestAddress(RAM_BASE.raw() + (32 << 30) - INITRD_ALIGN))
+        );
+        assert_eq!(
+            initrd_address(u64::MAX, 0, u64::MAX),
+            Err(Error::InitrdTooLarge)
+        );
+    }
 
     #[test]
     fn max_vcpus_fills_redistributor_window() {
@@ -162,6 +218,29 @@ mod tests {
             ram_regions(max_ram).expect("max"),
             vec![(RAM_BASE, max_ram)]
         );
+    }
+
+    #[test]
+    fn device_memory_starts_at_a_gib_boundary_above_ram_and_below_the_ipa_limit() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(
+            device_memory_start(MIN_RAM_BYTES),
+            Some(GuestAddress(2 * GIB))
+        );
+        assert_eq!(device_memory_start(GIB), Some(GuestAddress(2 * GIB)));
+        assert_eq!(
+            device_memory_start(GIB + RAM_ALIGN),
+            Some(GuestAddress(3 * GIB))
+        );
+        // RAM that ends in the last 1 GiB below the limit leaves no boundary under it.
+        let max_ram = IPA_LIMIT - RAM_BASE.raw();
+        assert_eq!(
+            device_memory_start(max_ram - GIB),
+            Some(GuestAddress(IPA_LIMIT - GIB))
+        );
+        assert_eq!(device_memory_start(max_ram - GIB + RAM_ALIGN), None);
+        assert_eq!(device_memory_start(max_ram), None);
+        assert_eq!(device_memory_start(0), None);
     }
 
     #[test]

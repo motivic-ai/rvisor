@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { jobIdText, workerIdText } from './jobIdText';
 import { dashInstrumentation, resetFirstPainted, schedulePaintStamp } from './metrics';
 import { FLASH_DURATION_MS, SandboxStore } from './store';
 import type { RawSandbox, SandboxSummary } from './types';
@@ -12,16 +13,17 @@ function makeSyntheticRows(count: number, shards = 4): RawSandbox[] {
     const shard = i % shards;
     const seq = Math.floor(i / shards) + 1;
     const state = STATES[(i * 7 + shard) % STATES.length];
-    const workerId = state === 'pending' ? null : (i % 16) + 1;
+    const workerNumber = (i % 16) + 1;
+    const workerId = state === 'pending' ? null : workerIdText(workerNumber);
     rows.push({
-      job_id: `${shard}:${seq}`,
+      job_id: jobIdText(shard, seq),
       state,
       runtime: i % 20 === 0 ? 'bare' : 'rvisor',
       tenant_id: (i % 4) + 1,
       worker_id: workerId,
       attempt: state === 'pending' ? null : 1,
       epoch: state === 'pending' ? null : 1,
-      control_endpoint: state === 'running' ? `127.0.0.1:${4100 + (workerId ?? 1)}` : '',
+      control_endpoint: state === 'running' ? `127.0.0.1:${4100 + workerNumber}` : '',
       exit:
         state === 'exited' || state === 'stopped'
           ? {
@@ -69,53 +71,53 @@ describe('SandboxStore', () => {
     store.subscribe(notifications);
 
     const initial: RawSandbox[] = [
-      { job_id: '0:1', state: 'running', runtime: 'rvisor', tenant_id: 1, worker_id: 1, attempt: 1, epoch: 1, control_endpoint: '127.0.0.1:4101' },
-      { job_id: '0:2', state: 'pending', runtime: 'rvisor', tenant_id: 2 },
-      { job_id: '0:3', state: 'placed', runtime: 'bare', tenant_id: 1, worker_id: 2, attempt: 1, epoch: 1 },
+      { job_id: 'job-0000000000000001', state: 'running', runtime: 'rvisor', tenant_id: 1, worker_id: workerIdText(1), attempt: 1, epoch: 1, control_endpoint: '127.0.0.1:4101' },
+      { job_id: 'job-0000000000000002', state: 'pending', runtime: 'rvisor', tenant_id: 2 },
+      { job_id: 'job-0000000000000003', state: 'placed', runtime: 'bare', tenant_id: 1, worker_id: workerIdText(2), attempt: 1, epoch: 1 },
     ];
 
     const diff1 = store.applySnapshot(initial, makeSummary(initial));
-    expect(diff1).toEqual({ addedIds: ['0:1', '0:2', '0:3'], changedCount: 0, removedCount: 0 });
+    expect(diff1).toEqual({ addedIds: ['job-0000000000000001', 'job-0000000000000002', 'job-0000000000000003'], changedCount: 0, removedCount: 0 });
     expect(notifications).toHaveBeenCalledTimes(1);
 
-    const ref01 = store.get('0:1');
-    const ref02 = store.get('0:2');
-    const ref03 = store.get('0:3');
+    const ref01 = store.get('job-0000000000000001');
+    const ref02 = store.get('job-0000000000000002');
+    const ref03 = store.get('job-0000000000000003');
     expect(ref01).not.toBeNull();
     expect(ref02).not.toBeNull();
     expect(ref03).not.toBeNull();
 
     // Poll 2:
-    // - 0:1 unchanged -> must keep exact object reference
-    // - 0:2 transitions pending -> placed -> new object + flashing
-    // - 0:3 removed
-    // - 0:4 added
+    // - job-0000000000000001 unchanged -> must keep exact object reference
+    // - job-0000000000000002 transitions pending -> placed -> new object + flashing
+    // - job-0000000000000003 removed
+    // - job-0000000000000004 added
     const next: RawSandbox[] = [
-      { job_id: '0:1', state: 'running', runtime: 'rvisor', tenant_id: 1, worker_id: 1, attempt: 1, epoch: 1, control_endpoint: '127.0.0.1:4101' },
-      { job_id: '0:2', state: 'placed', runtime: 'rvisor', tenant_id: 2, worker_id: 3, attempt: 1, epoch: 1 },
-      { job_id: '0:4', state: 'running', runtime: 'rvisor', tenant_id: 3, worker_id: 4, attempt: 1, epoch: 1, control_endpoint: '127.0.0.1:4104' },
+      { job_id: 'job-0000000000000001', state: 'running', runtime: 'rvisor', tenant_id: 1, worker_id: workerIdText(1), attempt: 1, epoch: 1, control_endpoint: '127.0.0.1:4101' },
+      { job_id: 'job-0000000000000002', state: 'placed', runtime: 'rvisor', tenant_id: 2, worker_id: workerIdText(3), attempt: 1, epoch: 1 },
+      { job_id: 'job-0000000000000004', state: 'running', runtime: 'rvisor', tenant_id: 3, worker_id: workerIdText(4), attempt: 1, epoch: 1, control_endpoint: '127.0.0.1:4104' },
     ];
 
     const diff2 = store.applySnapshot(next, makeSummary(next));
-    expect(diff2).toEqual({ addedIds: ['0:4'], changedCount: 1, removedCount: 1 });
+    expect(diff2).toEqual({ addedIds: ['job-0000000000000004'], changedCount: 1, removedCount: 1 });
     expect(notifications).toHaveBeenCalledTimes(2);
     expect(store.size()).toBe(3);
 
     // Unchanged row preserves exact identity.
-    expect(store.get('0:1')).toBe(ref01);
+    expect(store.get('job-0000000000000001')).toBe(ref01);
     // Changed row gets a new record with updated state.
-    const next02 = store.get('0:2');
+    const next02 = store.get('job-0000000000000002');
     expect(next02).not.toBe(ref02);
     expect(next02?.state).toBe('placed');
     // Removed row is gone; added row exists.
-    expect(store.get('0:3')).toBeNull();
-    expect(store.get('0:4')?.state).toBe('running');
+    expect(store.get('job-0000000000000003')).toBeNull();
+    expect(store.get('job-0000000000000004')?.state).toBe('running');
 
     // Only state-changed row flashes.
     const snapAfterPoll2 = store.getSnapshot();
-    expect(snapAfterPoll2.flashingIds.has('0:2')).toBe(true);
-    expect(snapAfterPoll2.flashingIds.has('0:1')).toBe(false);
-    expect(snapAfterPoll2.flashingIds.has('0:4')).toBe(false);
+    expect(snapAfterPoll2.flashingIds.has('job-0000000000000002')).toBe(true);
+    expect(snapAfterPoll2.flashingIds.has('job-0000000000000001')).toBe(false);
+    expect(snapAfterPoll2.flashingIds.has('job-0000000000000004')).toBe(false);
 
     // Shared timer clears the flash without changing `visibleItems` array reference.
     const itemsRef = snapAfterPoll2.visibleItems;
@@ -132,18 +134,17 @@ describe('SandboxStore', () => {
     const rows = makeSyntheticRows(4000, 4).reverse();
     store.applySnapshot(rows, makeSummary(rows, 4));
 
-    // 1. Default id:asc — numeric (shard, seq) order (0:2 before 0:10, shard 0 before shard 1).
+    // 1. Default id:asc — (shard, sequence) order (sequence 2 before 10, shard 0 before shard 1).
     let items = store.getSnapshot().visibleItems;
     expect(items.length).toBe(4000);
-    expect(items[0].job_id).toBe('0:1');
-    expect(items[1].job_id).toBe('0:2');
-    expect(items[9].job_id).toBe('0:10');
-    expect(items[1000].job_id).toBe('1:1');
+    expect(items[0].job_id).toBe('job-0000000000000001');
+    expect(items[1].job_id).toBe('job-0000000000000002');
+    expect(items[9].job_id).toBe('job-000000000000000a');
+    expect(items[1000].job_id).toBe('job-000g000000000001');
     for (let i = 1; i < items.length; i++) {
       const prev = items[i - 1];
       const cur = items[i];
-      const cmp = prev._shard - cur._shard || prev._seq - cur._seq;
-      expect(cmp).toBeLessThan(0);
+      expect(prev.job_id < cur.job_id).toBe(true);
     }
 
     // 2. id:desc
@@ -151,13 +152,12 @@ describe('SandboxStore', () => {
     await waitForFilterDone(store);
     items = store.getSnapshot().visibleItems;
     expect(items.length).toBe(4000);
-    expect(items[0].job_id).toBe('3:1000');
-    expect(items[items.length - 1].job_id).toBe('0:1');
+    expect(items[0].job_id).toBe('job-001g0000000000z8');
+    expect(items[items.length - 1].job_id).toBe('job-0000000000000001');
     for (let i = 1; i < items.length; i++) {
       const prev = items[i - 1];
       const cur = items[i];
-      const cmp = prev._shard - cur._shard || prev._seq - cur._seq;
-      expect(cmp).toBeGreaterThan(0);
+      expect(prev.job_id > cur.job_id).toBe(true);
     }
 
     // 3. state:asc (exited < pending < placed < running < stopped, tie-broken by id:asc)
@@ -169,9 +169,7 @@ describe('SandboxStore', () => {
       const prev = items[i - 1];
       const cur = items[i];
       const cmp =
-        prev._stateRank - cur._stateRank ||
-        prev._shard - cur._shard ||
-        prev._seq - cur._seq;
+        prev._stateRank - cur._stateRank || (prev.job_id < cur.job_id ? -1 : 1);
       expect(cmp).toBeLessThan(0);
     }
 
@@ -184,25 +182,23 @@ describe('SandboxStore', () => {
       const prev = items[i - 1];
       const cur = items[i];
       const cmp =
-        cur._stateRank - prev._stateRank ||
-        prev._shard - cur._shard ||
-        prev._seq - cur._seq;
+        cur._stateRank - prev._stateRank || (prev.job_id < cur.job_id ? -1 : 1);
       expect(cmp).toBeLessThan(0);
     }
 
     // 5. State toggle subset + substring query on id
-    store.setFilter({ q: '2:42', states: new Set(['running', 'pending']), sort: 'id:asc' });
+    store.setFilter({ q: '00001a', states: new Set(['running', 'pending']), sort: 'id:asc' });
     await waitForFilterDone(store);
     items = store.getSnapshot().visibleItems;
     const expected = rows.filter(
       (r) =>
         (r.state === 'running' || r.state === 'pending') &&
-        (r.job_id.toLowerCase().includes('2:42') || (r.state ?? '').toLowerCase().includes('2:42')),
+        (r.job_id.toLowerCase().includes('00001a') || (r.state ?? '').toLowerCase().includes('00001a')),
     );
     expect(items.length).toBe(expected.length);
     for (const item of items) {
       expect(['running', 'pending']).toContain(item.state);
-      expect(item.job_id).toContain('2:42');
+      expect(item.job_id).toContain('00001a');
     }
 
     // 6. Query matching state name (case-insensitive)
@@ -245,7 +241,7 @@ describe('SandboxStore', () => {
         const rows: RawSandbox[] = [];
         for (let i = 0; i < 100; i++) {
           rows.push({
-            job_id: `0:${base + i + 1}`,
+            job_id: jobIdText(0, base + i + 1),
             state: 'running',
             runtime: 'rvisor',
             tenant_id: 1,
@@ -266,7 +262,7 @@ describe('SandboxStore', () => {
         const rows: RawSandbox[] = [];
         for (let i = 0; i < count; i++) {
           rows.push({
-            job_id: `0:${base + i + 1}`,
+            job_id: jobIdText(0, base + i + 1),
             state: 'running',
             runtime: 'rvisor',
             tenant_id: 1,

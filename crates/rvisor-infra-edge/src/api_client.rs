@@ -37,6 +37,7 @@ use crate::proxy_tier::{
     IngressResolveError, ReplicaHealth, ReplicaWakeup, ResolvedService, ScaleFromZeroCoordinator,
     ServicePool, WakeDemand, WakeupError, is_valid_acme_token, normalize_hostname,
 };
+use crate::router::SandboxLocation;
 use crate::service_router::{
     HashedServiceAuth, HashedServiceToken, ServiceAuthConfig, ServiceAuthSnapshot,
 };
@@ -232,7 +233,6 @@ pub struct ApiReplicaEntry {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApiSingleJobTarget {
     pub job_id: JobId,
-    pub network_id: u64,
     pub port: u16,
     pub tls_mode: ApiTlsMode,
     /// Optional direct backend `SocketAddr` when supplied by the API or test fixture.
@@ -244,7 +244,6 @@ pub struct ApiSingleJobTarget {
 pub struct ApiReplicaPoolTarget {
     pub service_id: String,
     pub tenant_id: TenantId,
-    pub network_id: u64,
     pub balancing_policy: BalancingPolicy,
     pub scale_from_zero: bool,
     pub drain_timeout_ms: u64,
@@ -264,10 +263,7 @@ impl ApiIngressTarget {
     fn service_id(&self) -> Cow<'_, str> {
         match self {
             Self::ReplicaPool(target) => Cow::Borrowed(&target.service_id),
-            Self::SingleJob(target) => Cow::Owned(format!(
-                "job:{}:{}",
-                target.job_id.shard, target.job_id.sequence
-            )),
+            Self::SingleJob(target) => Cow::Owned(format!("job:{}", target.job_id)),
         }
     }
 }
@@ -401,7 +397,7 @@ struct DirectoryCacheState {
     /// Keys of `pools_by_service` whose pool is a `SingleJob` route's, not a replica pool's.
     single_job_services: HashSet<String>,
     /// Highest `directory_version` applied to each service's live pool (`ReplicaPool` keyed by
-    /// `service_id`, `SingleJob` keyed by `job:<shard>:<sequence>`). Cleared when `directory_epoch`
+    /// `service_id`, `SingleJob` keyed by `job:<job_id>`). Cleared when `directory_epoch`
     /// changes.
     applied_version_by_service: HashMap<String, u64>,
     /// Reverse index `service_id -> known normalized hostnames` for targeted invalidation.
@@ -878,19 +874,16 @@ impl ApiIngressDirectory {
                 .and_then(CachedLookupEntry::directory_version)
                 .is_some_and(|v| v > lookup.directory_version);
 
-            let (service_id, tenant_id, network_id, policy, scale_from_zero) = match &lookup.target
-            {
+            let (service_id, tenant_id, policy, scale_from_zero) = match &lookup.target {
                 ApiIngressTarget::ReplicaPool(t) => (
                     t.service_id.clone(),
                     t.tenant_id,
-                    t.network_id,
                     t.balancing_policy.clone(),
                     t.scale_from_zero,
                 ),
-                ApiIngressTarget::SingleJob(t) => (
+                ApiIngressTarget::SingleJob(_) => (
                     lookup.target.service_id().into_owned(),
                     lookup.tenant_id,
-                    t.network_id,
                     BalancingPolicy::RoundRobin,
                     false,
                 ),
@@ -940,7 +933,6 @@ impl ApiIngressDirectory {
                         None => Arc::new(ServicePool::new(
                             service_id.clone(),
                             tenant_id,
-                            network_id,
                             policy,
                             scale_from_zero,
                         )),
@@ -948,7 +940,6 @@ impl ApiIngressDirectory {
                     ResolvedService {
                         service_id,
                         tenant_id,
-                        network_id,
                         exposure: lookup.exposure_mode,
                         matched_hostname: lookup.hostname.clone(),
                         is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
@@ -971,7 +962,6 @@ impl ApiIngressDirectory {
                         let pool = Arc::new(ServicePool::new(
                             service_id.clone(),
                             tenant_id,
-                            network_id,
                             policy,
                             scale_from_zero,
                         ));
@@ -1001,7 +991,6 @@ impl ApiIngressDirectory {
                 let resolved = ResolvedService {
                     service_id,
                     tenant_id,
-                    network_id,
                     exposure: lookup.exposure_mode,
                     matched_hostname: lookup.hostname.clone(),
                     is_custom_domain: lookup.domain_kind == ApiDomainKind::Custom,
@@ -2182,7 +2171,7 @@ fn parse_service_auth_snapshot(
     })
 }
 
-fn decode_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
+pub(crate) fn decode_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
     let digits = hex.as_bytes();
     if digits.len() != 2 * N {
         return None;
@@ -3086,7 +3075,6 @@ fn parse_ingress_lookup(
     let target = match required_str(target_obj, "kind")? {
         "single_job" => {
             let job_id = parse_job_id(required_str(target_obj, "job_id")?)?;
-            let network_id = required_u64(target_obj, "network_id")?;
             let port_u64 = required_u64(target_obj, "port")?;
             let port = u16::try_from(port_u64).map_err(|_| {
                 ApiClientError::InvalidResponse(format!("single_job port out of range: {port_u64}"))
@@ -3110,7 +3098,6 @@ fn parse_ingress_lookup(
             };
             ApiIngressTarget::SingleJob(ApiSingleJobTarget {
                 job_id,
-                network_id,
                 port,
                 tls_mode,
                 endpoint,
@@ -3119,7 +3106,6 @@ fn parse_ingress_lookup(
         "replica_pool" => {
             let service_id = required_str(target_obj, "service_id")?.to_owned();
             let pool_tenant_id = optional_u64(target_obj, "tenant_id")?.unwrap_or(tenant_id);
-            let network_id = required_u64(target_obj, "network_id")?;
             let balancing_policy = parse_balancing_policy(
                 target_obj.get("balancing_policy").ok_or_else(|| {
                     ApiClientError::InvalidResponse("missing `balancing_policy` field".into())
@@ -3191,7 +3177,6 @@ fn parse_ingress_lookup(
             ApiIngressTarget::ReplicaPool(ApiReplicaPoolTarget {
                 service_id,
                 tenant_id: pool_tenant_id,
-                network_id,
                 balancing_policy,
                 scale_from_zero,
                 drain_timeout_ms,
@@ -3219,6 +3204,27 @@ fn parse_ingress_lookup(
         cert_tenant_id,
         ownership_state,
         target,
+    })
+}
+
+fn parse_location(job_id: JobId, body: &[u8]) -> Result<SandboxLocation, ApiClientError> {
+    let value = json::parse_bytes(body)?;
+    let obj = value.as_object().ok_or_else(|| {
+        ApiClientError::InvalidResponse("location response must be an object".into())
+    })?;
+    let worker_addr = required_str(obj, "tunnel_addr")?
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| !addr.ip().is_unspecified() && addr.port() != 0)
+        .ok_or_else(|| ApiClientError::InvalidResponse("invalid tunnel_addr".into()))?;
+    Ok(SandboxLocation {
+        job_id,
+        worker_addr,
+        worker_id: required_u64(obj, "worker_id")?,
+        region_id: u16::try_from(required_u64(obj, "region_id")?)
+            .map_err(|_| ApiClientError::InvalidResponse("region_id exceeds u16".into()))?,
+        epoch: rvisor_protocol::PlacementEpoch(required_u64(obj, "epoch")?),
+        network_id: required_u64(obj, "network_id")?,
     })
 }
 
@@ -3342,25 +3348,11 @@ fn parse_balancing_policy(
     }
 }
 
-/// Parse `"<shard>:<sequence>"` into [`JobId`].
+/// Parse a job id from an API response, with the codec's refusal as
+/// [`ApiClientError::InvalidResponse`].
 pub fn parse_job_id(raw: &str) -> Result<JobId, ApiClientError> {
-    let Some((shard_str, seq_str)) = raw.split_once(':') else {
-        return Err(ApiClientError::InvalidResponse(format!(
-            "invalid job_id `{raw}` (expected `<shard>:<sequence>`)"
-        )));
-    };
-    if seq_str.contains(':') {
-        return Err(ApiClientError::InvalidResponse(format!(
-            "invalid job_id `{raw}` (unexpected extra `:`)"
-        )));
-    }
-    let shard: u16 = shard_str
-        .parse()
-        .map_err(|_| ApiClientError::InvalidResponse(format!("invalid job_id shard `{raw}`")))?;
-    let sequence: u64 = seq_str
-        .parse()
-        .map_err(|_| ApiClientError::InvalidResponse(format!("invalid job_id sequence `{raw}`")))?;
-    Ok(JobId::new(shard, sequence))
+    raw.parse::<JobId>()
+        .map_err(|err| ApiClientError::InvalidResponse(format!("invalid job_id: {err}")))
 }
 
 fn required_str<'a>(
@@ -3448,6 +3440,30 @@ pub(crate) struct HttpApiClient {
 impl HttpApiClient {
     pub(crate) fn new(config: ApiClientConfig) -> Self {
         Self { config }
+    }
+
+    pub(crate) fn fetch_location(
+        &self,
+        job_id: JobId,
+        register_stream: impl FnOnce(&TcpStream) -> bool,
+    ) -> Result<Option<SandboxLocation>, ApiClientError> {
+        let resp = self.request_abortable(
+            "GET",
+            &format!("/v1/internal/locations/{job_id}"),
+            None,
+            self.config
+                .bearer_token
+                .as_deref()
+                .or(self.config.signer_token.as_deref()),
+            self.config.io_timeout,
+            register_stream,
+            || (),
+        )?;
+        match resp.status {
+            200 => parse_location(job_id, &resp.body).map(Some),
+            404 => Ok(None),
+            status => Err(api_error(status, "location_lookup".into(), None)),
+        }
     }
 
     fn build_request_head(
@@ -4037,6 +4053,7 @@ pub(crate) mod json {
     pub(crate) enum JsonNumber {
         Uint(u64),
         Int(i64),
+        /// Any other literal, an integer outside both ranges included; infinite beyond `f64`.
         Float(f64),
     }
 
@@ -4324,6 +4341,9 @@ pub(crate) mod json {
                 .bytes
                 .get(self.pos..self.pos + 4)
                 .ok_or_else(|| self.err("truncated \\uXXXX escape"))?;
+            if !slice.iter().all(u8::is_ascii_hexdigit) {
+                return Err(self.err("invalid hex in \\uXXXX escape"));
+            }
             let hex =
                 std::str::from_utf8(slice).map_err(|_| self.err("non-ASCII \\uXXXX escape"))?;
             let v = u16::from_str_radix(hex, 16)
@@ -4384,18 +4404,20 @@ pub(crate) mod json {
 
             let raw = std::str::from_utf8(&self.bytes[start..self.pos])
                 .map_err(|_| self.err("invalid UTF-8 in number"))?;
-            if is_float {
-                let f: f64 = raw.parse().map_err(|_| self.err("invalid float"))?;
-                if !f.is_finite() {
-                    return Err(self.err("non-finite JSON float"));
-                }
-                Ok(JsonNumber::Float(f))
+            // Range is the accessor's business, so a number no caller reads cannot fail a body.
+            let exact = if is_float {
+                None
             } else if negative {
-                let i: i64 = raw.parse().map_err(|_| self.err("i64 overflow"))?;
-                Ok(JsonNumber::Int(i))
+                raw.parse().ok().map(JsonNumber::Int)
             } else {
-                let u: u64 = raw.parse().map_err(|_| self.err("u64 overflow"))?;
-                Ok(JsonNumber::Uint(u))
+                raw.parse().ok().map(JsonNumber::Uint)
+            };
+            match exact {
+                Some(number) => Ok(number),
+                None => raw
+                    .parse()
+                    .map(JsonNumber::Float)
+                    .map_err(|_| self.err("invalid float")),
             }
         }
     }
@@ -4464,6 +4486,146 @@ pub(crate) mod json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn location_body(change: &str, replacement: Option<&str>) -> String {
+        let fields = [
+            ("worker_id", "18446744073709551615"),
+            ("tunnel_addr", r#""10.0.0.7:7000""#),
+            ("region_id", "65535"),
+            ("epoch", "18446744073709551615"),
+            ("network_id", "18446744073709551615"),
+        ];
+        let fields = fields
+            .into_iter()
+            .filter_map(|(name, original)| {
+                let value = if name == change {
+                    replacement?
+                } else {
+                    original
+                };
+                Some(format!(r#""{name}":{value}"#))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{{fields}}}")
+    }
+
+    #[test]
+    fn location_requires_each_field_with_its_wire_type_and_range() {
+        let id = JobId::new(3, 4);
+        for key in [
+            "worker_id",
+            "region_id",
+            "epoch",
+            "network_id",
+            "tunnel_addr",
+        ] {
+            for bad in [None, Some("null"), Some("false")] {
+                assert!(
+                    parse_location(id, location_body(key, bad).as_bytes()).is_err(),
+                    "{key}: {bad:?}"
+                );
+            }
+        }
+        for key in ["worker_id", "region_id", "epoch", "network_id"] {
+            for bad in [
+                r#""42""#,
+                "-1",
+                "1.5",
+                "1e1",
+                "18446744073709551616",
+                "1e999",
+            ] {
+                assert!(
+                    parse_location(id, location_body(key, Some(bad)).as_bytes()).is_err(),
+                    "{key}: {bad}"
+                );
+            }
+        }
+        assert!(parse_location(id, location_body("region_id", Some("65536")).as_bytes()).is_err());
+        let loc = parse_location(id, location_body("", None).as_bytes()).unwrap();
+        assert_eq!(loc.worker_id, u64::MAX);
+        assert_eq!(loc.region_id, u16::MAX);
+        assert_eq!(loc.epoch.0, u64::MAX);
+        assert_eq!(loc.network_id, u64::MAX);
+    }
+
+    #[test]
+    fn location_requires_a_concrete_socket_address() {
+        let id = JobId::new(3, 4);
+        for (address, valid) in [
+            ("10.0.0.7:7000", true),
+            ("[2001:db8::7]:65535", true),
+            ("0.0.0.0:1", false),
+            ("[::]:7", false),
+            ("[::1]:0", false),
+            ("10.0.0.1:0", false),
+            ("10.0.0.1:65536", false),
+            ("10.0.0.1", false),
+            ("2001:db8::1:80", false),
+            ("example.org:7000", false),
+        ] {
+            let body = location_body("tunnel_addr", Some(&format!(r#""{address}""#)));
+            assert_eq!(
+                parse_location(id, body.as_bytes()).is_ok(),
+                valid,
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn location_ignores_unused_fields_and_uses_the_requested_id() {
+        let id = JobId::new(3, 4);
+        let base = location_body("", None);
+        let loc = parse_location(id, base.as_bytes()).unwrap();
+        let extra = r#""job_id":18446744073709551616,"mesh_ids":{"x":[1,2,3,4,5]},"tenant_id":"100","environment_id":null,"extra":[1.5,-9223372036854775809,1e999,-1e999]"#;
+        let body = format!("{},{extra}}}", base.trim_end_matches('}'));
+        assert_eq!(parse_location(id, body.as_bytes()).unwrap(), loc);
+        assert_eq!(loc.job_id, id);
+    }
+
+    #[test]
+    fn location_rejects_non_objects_and_unreadable_json() {
+        for body in [
+            b"null".as_slice(),
+            b"42",
+            br#""location""#,
+            b"[]",
+            b"true",
+            b"{",
+            &[0xff],
+        ] {
+            assert!(parse_location(JobId::new(3, 4), body).is_err());
+        }
+        let base = location_body("", None);
+        for unread in [r#""\u+041""#, r#""\u00g1""#, "01", "1e", "+1", "nul"] {
+            let body = format!(r#"{},"unread":{unread}}}"#, base.trim_end_matches('}'));
+            assert!(
+                parse_location(JobId::new(3, 4), body.as_bytes()).is_err(),
+                "{unread}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_envelope_is_read_beside_a_number_out_of_range() {
+        let stamped = br#"{"error":"domain_revoked","extra":1e400,"directory_version":7,"directory_epoch":"0123456789abcdef"}"#;
+        assert_eq!(
+            parse_error_envelope(stamped).unwrap(),
+            (
+                "domain_revoked".to_owned(),
+                Some((0x0123_4567_89ab_cdef, 7))
+            )
+        );
+        assert_eq!(
+            parse_error_envelope(br#"{"error":1e400}"#).unwrap(),
+            ("unknown_error".to_owned(), None)
+        );
+        let bad_stamp =
+            br#"{"error":"x","directory_version":1e400,"directory_epoch":"0123456789abcdef"}"#;
+        assert!(parse_error_envelope(bad_stamp).is_err());
+    }
 
     #[test]
     fn base64_rfc4648_vectors_and_strict_rejection() {
@@ -4541,11 +4703,19 @@ mod tests {
 
     #[test]
     fn job_id_parsing_and_debug_redaction() {
-        assert_eq!(parse_job_id("1:42").unwrap(), JobId::new(1, 42));
-        assert_eq!(parse_job_id("65535:0").unwrap(), JobId::new(65535, 0));
+        assert_eq!(
+            parse_job_id("job-000g00000000001a").unwrap(),
+            JobId::new(1, 42)
+        );
+        assert_eq!(
+            parse_job_id("job-zzzg000000000000").unwrap(),
+            JobId::new(65535, 0)
+        );
         assert!(parse_job_id("1").is_err());
-        assert!(parse_job_id("1:2:3").is_err());
-        assert!(parse_job_id("70000:1").is_err());
+        assert!(matches!(
+            parse_job_id("1:42"),
+            Err(ApiClientError::InvalidResponse(msg)) if msg.starts_with("invalid job_id: ")
+        ));
 
         let cfg = ApiClientConfig::new("127.0.0.1:8080".parse().unwrap())
             .with_bearer_token("super-secret-bearer")
@@ -4570,6 +4740,36 @@ mod tests {
     const TEST_EPOCH_HEX: &str = "0123456789abcdef";
     const TEST_EPOCH: u64 = 0x0123_4567_89ab_cdef;
     const TEST_EPOCH_2: u64 = 0xfedc_ba98_7654_3210;
+
+    #[test]
+    fn parses_single_job_without_network_id() {
+        let body = br#"{
+            "routable": true,
+            "hostname": "job.apps.rvisor.local",
+            "directory_epoch": "0123456789abcdef",
+            "directory_version": 7,
+            "tenant_id": 42,
+            "domain_kind": "platform_wildcard",
+            "exposure_mode": "shared_proxy",
+            "ownership_state": "platform_wildcard",
+            "target": {
+                "kind": "single_job",
+                "job_id": "job-000g00000000000a",
+                "port": 8080,
+                "tls_mode": "terminate"
+            }
+        }"#;
+        let parsed = parse_ingress_lookup(body, 30_000, 30_000, DEFAULT_DATA_PREFIX_48).unwrap();
+        assert_eq!(
+            parsed.target,
+            ApiIngressTarget::SingleJob(ApiSingleJobTarget {
+                job_id: JobId::new(1, 10),
+                port: 8080,
+                tls_mode: ApiTlsMode::Terminate,
+                endpoint: None,
+            })
+        );
+    }
 
     #[test]
     fn parses_rvisor_infra_api_routes_m5_replica_ready_payload() {
@@ -4598,13 +4798,13 @@ mod tests {
                 "drain_timeout_ms": 5000,
                 "replicas": [
                     {
-                        "job_id": "1:10",
+                        "job_id": "job-000g00000000000a",
                         "endpoint": "127.0.0.1:8080",
                         "state": "ready",
                         "reported_load_score": 150
                     },
                     {
-                        "job_id": "1:11",
+                        "job_id": "job-000g00000000000b",
                         "endpoint": "127.0.0.1:8081",
                         "state": "draining",
                         "reported_load_score": 900
@@ -4644,7 +4844,6 @@ mod tests {
                 "kind": "replica_pool",
                 "service_id": "svc-bch",
                 "tenant_id": 10,
-                "network_id": 10,
                 "balancing_policy": {
                     "kind": "bounded_consistent_hash",
                     "key": "default",
@@ -4779,7 +4978,6 @@ mod tests {
                         "kind": "replica_pool",
                         "service_id": "svc-hold",
                         "tenant_id": 10,
-                        "network_id": 10,
                         "balancing_policy": "least_in_flight",
                         "scale_from_zero": true,
                         "drain_timeout_ms": 5000,
@@ -4882,7 +5080,7 @@ mod tests {
         // 200 (the old blocking response) is invalid.
         let blocking_200 = HttpResponse {
             status: 200,
-            body: br#"{"ready":true,"endpoint":"127.0.0.1:8080","job_id":"1:1","directory_epoch":"0123456789abcdef","directory_version":43}"#
+            body: br#"{"ready":true,"endpoint":"127.0.0.1:8080","job_id":"job-000g000000000001","directory_epoch":"0123456789abcdef","directory_version":43}"#
                 .to_vec(),
             retry_after_secs: None,
         };
@@ -4976,7 +5174,6 @@ mod tests {
         directory_version: u64,
         service_id: &'a str,
         tenant_id: u64,
-        network_id: u64,
         policy: BalancingPolicy,
         scale_from_zero: bool,
         hold_timeout_ms: Option<u64>,
@@ -4999,7 +5196,6 @@ mod tests {
             target: ApiIngressTarget::ReplicaPool(ApiReplicaPoolTarget {
                 service_id: spec.service_id.to_owned(),
                 tenant_id: spec.tenant_id,
-                network_id: spec.network_id,
                 balancing_policy: spec.policy,
                 scale_from_zero: spec.scale_from_zero,
                 drain_timeout_ms: 5_000,
@@ -5028,7 +5224,6 @@ mod tests {
             let pool = Arc::new(ServicePool::new(
                 id.into(),
                 7,
-                10,
                 BalancingPolicy::RoundRobin,
                 false,
             ));
@@ -5050,7 +5245,6 @@ mod tests {
         let empty_pool = Arc::new(ServicePool::new(
             "   ".into(),
             7,
-            10,
             BalancingPolicy::RoundRobin,
             false,
         ));
@@ -5062,7 +5256,6 @@ mod tests {
         let pool = Arc::new(ServicePool::new(
             "svc-adopt".into(),
             7,
-            10,
             BalancingPolicy::RoundRobin,
             false,
         ));
@@ -5078,7 +5271,6 @@ mod tests {
         let dup = Arc::new(ServicePool::new(
             "svc-adopt".into(),
             7,
-            10,
             BalancingPolicy::RoundRobin,
             false,
         ));
@@ -5095,7 +5287,6 @@ mod tests {
             directory_version: 1,
             service_id: "svc-adopt",
             tenant_id: 7,
-            network_id: 10,
             policy: BalancingPolicy::LeastInFlight,
             scale_from_zero: true,
             hold_timeout_ms: Some(2_500),
@@ -5123,7 +5314,6 @@ mod tests {
             directory_version: 2,
             service_id: "svc-adopt",
             tenant_id: 7,
-            network_id: 10,
             policy: BalancingPolicy::RoundRobin,
             scale_from_zero: false,
             hold_timeout_ms: None,
@@ -5147,7 +5337,6 @@ mod tests {
             directory_version: 3,
             service_id: "svc-other",
             tenant_id: 7,
-            network_id: 10,
             policy: BalancingPolicy::RoundRobin,
             scale_from_zero: false,
             hold_timeout_ms: None,
@@ -5159,7 +5348,6 @@ mod tests {
         let late_pool = Arc::new(ServicePool::new(
             "svc-other".into(),
             7,
-            10,
             BalancingPolicy::RoundRobin,
             false,
         ));
@@ -5184,7 +5372,6 @@ mod tests {
         let pool = Arc::new(ServicePool::new(
             "svc-guard".into(),
             7,
-            10,
             BalancingPolicy::RoundRobin,
             false,
         ));
@@ -5198,7 +5385,6 @@ mod tests {
             directory_version: 10,
             service_id: "svc-guard",
             tenant_id: 99,
-            network_id: 10,
             policy: BalancingPolicy::LeastInFlight,
             scale_from_zero: true,
             hold_timeout_ms: Some(1_234),
@@ -5230,7 +5416,6 @@ mod tests {
             directory_version: 5,
             service_id: "svc-guard",
             tenant_id: 7,
-            network_id: 20,
             policy: BalancingPolicy::LeastInFlight,
             scale_from_zero: false,
             hold_timeout_ms: None,
@@ -5241,7 +5426,6 @@ mod tests {
             .apply_lookup_to_cache("good.apps.rvisor.local", good)
             .expect("matching lookup applies");
         assert!(Arc::ptr_eq(&pool, &resolved.pool));
-        assert_eq!(resolved.network_id, 20);
         assert_eq!(pool.eligible_replicas(), vec![(JobId::new(1, 1), ep_good)]);
         assert_eq!(dir.directory_restarts_observed(), 0);
 
@@ -5251,7 +5435,6 @@ mod tests {
             directory_version: 20,
             service_id: "svc-guard",
             tenant_id: 7,
-            network_id: 20,
             policy: BalancingPolicy::LeastInFlight,
             scale_from_zero: false,
             hold_timeout_ms: None,
@@ -5271,7 +5454,6 @@ mod tests {
             directory_version: 15,
             service_id: "svc-guard",
             tenant_id: 99,
-            network_id: 20,
             policy: BalancingPolicy::RoundRobin,
             scale_from_zero: true,
             hold_timeout_ms: Some(999),
@@ -5322,7 +5504,6 @@ mod tests {
             directory_version: 2,
             service_id: "svc-guard",
             tenant_id: 99,
-            network_id: 20,
             policy: BalancingPolicy::RoundRobin,
             scale_from_zero: true,
             hold_timeout_ms: Some(777),

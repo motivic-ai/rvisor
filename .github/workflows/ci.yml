@@ -162,7 +162,7 @@ jobs:
           exit 1
 
       - name: Configure low-memory host linker (ld.lld)
-        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.check != 'false') || (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.check != 'false') || (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false') || steps.plan.outputs.edge == 'true'
         run: |
           set -euo pipefail
           source .github/scripts/ci-linker.sh
@@ -177,7 +177,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
-        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none') || (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none') || (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false') || steps.plan.outputs.edge == 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: nextest
@@ -235,8 +235,13 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: target/fixtures/x86_64-vivid
-          key: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs') }}-${{ hashFiles('crates/xtask/src/main.rs') }}
-          restore-keys: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'crates/xtask/src/vivid_fixture.rs') }}-
+          key: >-
+            vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'fixtures/vivid/root_attributes.rs', 'crates/xtask/src/vivid_fixture.rs') }}-${{ hashFiles(
+            'crates/xtask/src/main.rs', 'crates/xtask/src/newc.rs',
+            'crates/rvisor-guest/src/**', 'crates/rvisor-guest/Cargo.toml',
+            'crates/rvisor-protocol/src/**', 'crates/rvisor-protocol/Cargo.toml',
+            'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          restore-keys: vivid-fixture-${{ matrix.arch }}-${{ hashFiles('fixtures/vivid/x86_64.config', 'fixtures/vivid/root_attributes.rs', 'crates/xtask/src/vivid_fixture.rs') }}-
 
       - name: Build the x86_64 Vivid guest fixture
         if: matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'
@@ -249,7 +254,7 @@ jobs:
             sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
               gcc make flex bison bc xz-utils e2fsprogs libelf-dev
           fi
-          cargo xtask fixtures --arch x86_64 --vivid
+          cargo xtask fixtures --arch x86_64 --vivid --vivid-agent built --vivid-initrd
           ls -lah target/fixtures/x86_64-vivid
 
       - name: Let the runner's user open /dev/kvm
@@ -268,6 +273,15 @@ jobs:
           else
             echo "/dev/kvm: present, not readable and writable by $(id -un) ($(ls -ld /dev/kvm))"
           fi
+          # The same for memory a test watches for first touches: a Vivid test that needs
+          # kernel-mode userfaultfd skips, and so passes, when the runner's user may not have it.
+          sudo sysctl -w vm.unprivileged_userfaultfd=1 || true
+          echo "vm.unprivileged_userfaultfd: $(cat /proc/sys/vm/unprivileged_userfaultfd 2> /dev/null || echo absent)"
+
+      - name: Tracked files still match the index
+        # A restored runner once read source files as zeros minutes after the checkout (#2472).
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
+        run: python3 .github/scripts/verify-tree.py --drop
 
       - name: Run default workspace tests (main stays green)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
@@ -314,9 +328,31 @@ jobs:
         if: (github.ref == 'refs/heads/main' || inputs.main_steps == true) && steps.plan.outputs.stack != 'false'
         run: cargo xtask bench join
 
+      - name: Require both edge network-namespace tests to run
+        if: steps.plan.outputs.edge == 'true'
+        timeout-minutes: 10
+        env:
+          RVISOR_REQUIRE_EDGE_NETNS: "1"
+          RUST_TEST_THREADS: "2"
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/edge-netns.log"
+          cargo nextest run -p rvisor-infra-edge --test live_service_router_sandbox_member --no-capture --no-tests=fail \
+            -E 'test(/^linux_e2e::/)' 2>&1 | tee "$log"
+          if grep -Eq '(^| \.\.\. )SKIP ' "$log"; then
+            echo "::error::An edge network-namespace test skipped."
+            exit 1
+          fi
+          grep -Exq 'RAN live_service_router_sandbox_member: reqs=[0-9]+ conns=[0-9]+ sw_in=[0-9]+ sw_reply=[0-9]+ edge_in=[0-9]+ edge_reply=[0-9]+ egress_pkts=[0-9]+' "$log"
+          grep -Fxq 'RAN service_router_binary_routes_sandbox_port_via_tun' "$log"
+
       - name: Vivid tests that boot Linux must have booted it, not skipped
         if: matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'
         timeout-minutes: 5
+        env:
+          # With one test thread the harness prints a test's name before its output, so neither
+          # the pass line nor the confirmation line would be a line of its own.
+          RUST_TEST_THREADS: "2"
         run: |
           set -euo pipefail
           if ! { [ -r /dev/kvm ] && [ -w /dev/kvm ]; }; then
@@ -324,11 +360,12 @@ jobs:
             exit 0
           fi
           # The step above hides a passing test's output, and a Vivid test that finds no KVM or
-          # no fixture passes. Rerun the boot tests with output so a skipped guest is visible.
+          # no fixture passes, as does a partial-restore test that finds no kernel-mode userfaultfd.
+          # Rerun those tests with output so a skipped one is visible.
           cargo nextest run -p rvisor-vivid --no-capture --no-tests=fail \
-            -E 'package(rvisor-vivid) & test(/^(linux_|every_configured_vcpu)/)' 2>&1 | tee "$RUNNER_TEMP/vivid-boot.log"
-          if grep -q "skipping Vivid" "$RUNNER_TEMP/vivid-boot.log"; then
-            echo "::error::A Vivid boot test skipped on a runner that has /dev/kvm and the fixture."
+            -E 'package(rvisor-vivid) & (test(/^(linux_|every_configured_vcpu|restore_partial_)/) | binary(=guest_agent))' 2>&1 | tee "$RUNNER_TEMP/vivid-boot.log"
+          if grep -Eq "skipping (Vivid|restore_partial|guest agent test)" "$RUNNER_TEMP/vivid-boot.log"; then
+            echo "::error::A Vivid test skipped on a runner that has /dev/kvm and the fixture."
             exit 1
           fi
           for test in \
@@ -336,13 +373,121 @@ jobs:
             linux_boots_to_user_space_with_its_root_on_virtio_block \
             linux_console_input_runs_shell_commands_and_reboots \
             linux_guest_has_overlayfs_and_erofs \
-            linux_root_is_writable_on_plain_and_quota_images
+            linux_root_is_writable_on_plain_and_quota_images \
+            guest_agent_serves_on_the_second_console \
+            pid_one_serves_with_kernel_supplied_arguments \
+            pid_one_mounts_its_root_and_reaps_orphans \
+            pid_one_reports_the_failed_mount_and_halts \
+            guest_agent_switches_from_initrd_to_overlay_root
           do
             if ! grep -Fxq "test $test ... ok" "$RUNNER_TEMP/vivid-boot.log"; then
               echo "::error::Missing passing Vivid boot test $test"
               exit 1
             fi
           done
+          if ! grep -Fxq 'cpio /init served from the overlay root; lower exec and ext4 write verified' "$RUNNER_TEMP/vivid-boot.log"; then
+            echo "::error::Missing cpio overlay-root boot confirmation"
+            exit 1
+          fi
+
+      - name: arm64 KVM and Vivid tests in an emulated-EL2 guest
+        # The arm64 runners have no /dev/kvm, so there these tests compile and skip (#2082). Not
+        # on pushes to main to begin with.
+        if: matrix.arch == 'x86_64' && github.ref != 'refs/heads/main' && steps.plan.outputs.vivid != 'false'
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            qemu-system-arm cpio gcc-aarch64-linux-gnu gcc make flex bison bc xz-utils e2fsprogs clang llvm
+          # The Vivid tests' dependencies include `ring`, which compiles C: the cross build needs
+          # a C compiler for the guest's target.
+          export CC_aarch64_unknown_linux_musl=clang AR_aarch64_unknown_linux_musl=llvm-ar
+          cargo xtask fixtures --vivid --arch arm64 --vivid-agent built --vivid-initrd
+          EL2_TIMEOUT=300 EL2_DENY='skipping ' bash crates/rvisor-kernel-platform/tests/arm64_el2.sh 2>&1 | tee "$RUNNER_TEMP/el2-kvm.log"
+          if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/el2-kvm.log"; then
+            echo "::error::No arm64 KVM test ran in the emulated guest."
+            exit 1
+          fi
+          vivid=(
+            every_configured_vcpu_comes_online_tiny_guest
+            linux_boots_to_user_space_with_its_root_on_virtio_block
+            every_configured_vcpu_comes_online_in_the_guest
+            linux_console_input_runs_shell_commands_poweroff_and_reboot
+            linux_root_is_writable_on_plain_and_quota_images
+            linux_guest_honours_file_capabilities_and_acls_on_ext4
+            linux_guest_has_overlayfs_and_erofs
+            linux_guest_reads_and_writes_extra_disks_by_name
+            linux_overlay_of_a_lower_disk_and_an_upper_disk
+            linux_guest_maps_a_file_as_persistent_memory
+            linux_guest_uses_lazily_supplied_mapped_memory
+            lazy_mapped_resolver_failure_ends_the_machine
+            mapped_memory_is_supplied_ahead_of_the_guest
+            mapped_file_length_is_checked_and_memory_only_read_is_not_saved
+            snapshot_and_restore_keep_mapped_memory
+            snapshot_and_restore_keep_extra_disks
+            linux_machine_with_every_virtio_slot_in_use_runs_and_is_restored
+            pause_stops_every_vcpu_and_device_and_resume_continues
+            snapshot_and_restore_keep_guest_memory_and_an_open_file_offset
+            restore_partial_mixed_image_matches_eager_restore
+            restore_partial_save_ram_matches_eager_twin_byte_for_byte
+            restore_partial_failing_resolver_ends_machine_without_hanging
+            restore_partial_whole_image_missing_linux_guest
+            linux_agent_channel_is_a_second_console_carrying_bytes_both_ways
+            linux_guest_runs_init_from_an_initial_ram_disk
+            linux_guest_runs_init_from_an_initial_ram_disk_before_its_root_disk
+            linux_guest_boots_root_disk_when_initial_ram_disk_has_no_init
+            linux::probe_reports_host_capabilities
+            linux::probe_says_kvm_0_when_it_runs_out_of_descriptors
+            linux::monitor_start_to_ready
+            linux::monitor_terminate_writes_journal_before_exited_and_answers_second_client
+            linux::monitor_guest_self_exit_via_reboot
+            linux::monitor_boots_the_init_of_its_initial_ram_disk
+            linux::monitor_boots_with_a_lower_and_an_upper_disk
+            linux::monitor_refuses_an_overlay_disk_it_cannot_open
+            linux::monitor_refuses_an_initial_ram_disk_it_cannot_load
+            linux::monitor_start_failure_missing_kernel_and_unreadable_root_disk
+            linux::monitor_refuses_unsupported_commands_without_ending_machine
+            linux::monitor_cli_bad_invocations_exit_2_without_socket
+            linux::monitor_survives_worker_disconnect_and_reconnect
+            linux::monitor_lease_fence_expiry_ends_machine
+            linux::monitor_renewed_lease_outlives_its_first_deadline
+            linux::monitor_terminate_while_idle_ends_the_process_without_a_journal
+            linux_agent::the_agent_banner_quoted_in_another_argument_is_not_the_agent
+            linux_agent::a_client_that_stops_reading_holds_up_no_other
+            linux_agent::execs_in_order_on_the_requesting_connection
+            linux_agent::guest_timeout_then_another_exec
+            linux_agent::an_exec_that_expires_in_the_queue_never_runs
+            linux_agent::guest_reboot_fails_running_and_queued_exec
+            linux_agent::an_exec_admitted_behind_terminate_is_failed_before_exited
+            linux_agent::terminate_and_lease_fence_while_waiting_for_hello
+            linux_agent::guest_reboots_before_hello
+            linux_agent::no_hello_within_the_timeout_fails_the_start
+            guest_agent_serves_on_the_second_console
+            pid_one_serves_with_kernel_supplied_arguments
+            pid_one_mounts_its_root_and_reaps_orphans
+            pid_one_reports_the_failed_mount_and_halts
+            guest_agent_switches_from_initrd_to_overlay_root
+          )
+          # The monitor's tests start the monitor, which is no test binary: the harness copies it
+          # into the guest through this link, after its own build has made it.
+          ln -sf "$PWD/target/aarch64-unknown-linux-musl/debug/rvisor-vivid-monitor" target/fixtures/arm64-vivid/rvisor-vivid-monitor
+          EL2_PACKAGE=rvisor-vivid EL2_FILES=target/fixtures/arm64-vivid \
+            EL2_GUEST_ENV='RVISOR_VIVID_FIXTURE=/files RVISOR_VIVID_MONITOR=/files/rvisor-vivid-monitor RVISOR_VIVID_BUSYBOX=/bin/busybox' \
+            EL2_MEM_MIB=2048 EL2_TIMEOUT=900 EL2_REQUIRE="${vivid[*]}" \
+            bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --bin rvisor-vivid-monitor --test acceptance_v0_arm64 --test monitor --test guest_agent 2>&1 | tee "$RUNNER_TEMP/el2-vivid.log"
+          # Five skips are expected in this guest: the loader's test wants the x86-64 kernel, and
+          # four of the monitor's agent tests use debugfs, which the guest does not have. Any
+          # other is a test that did not run.
+          if grep -F 'skipping' "$RUNNER_TEMP/el2-vivid.log" | grep -v -F \
+              -e 'test loader::tests::loads_fixture_vmlinux_if_present ... skipping fixture vmlinux test: no x86-64' \
+              -e 'test linux_agent::host_deadline_then_a_late_reply_and_another_exec ... skipping Vivid monitor test: no debugfs' \
+              -e 'test linux_agent::terminate_fails_running_and_queued_exec ... skipping Vivid monitor test: no debugfs' \
+              -e 'test linux_agent::a_banner_without_an_agent_is_not_ready_and_an_early_exec_is_refused ... skipping Vivid monitor test: no debugfs' \
+              -e 'test linux_agent::overlay_monitors_share_only_the_lower ... skipping Vivid monitor test: no debugfs'; then
+            echo "::error::An arm64 Vivid test skipped in the emulated guest."
+            exit 1
+          fi
 
       - name: Build local stack binaries once (debug profile)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false' || steps.plan.outputs.warden != 'false')
@@ -421,7 +566,7 @@ jobs:
             RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor-infra-api) & binary(create_inline_spec_real_worker)'
             RVISOR_REQUIRE_REAL_WORKER=1 timeout 300 cargo nextest run --workspace --no-tests=fail --no-capture --status-level pass -E 'package(rvisor-infra-data) & binary(bare_supervised_raft)'
           fi
-          PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote --remote-iters 3
+          PYTHONDONTWRITEBYTECODE=1 timeout 300 python3 e2e/run_e2e.py --local-stack --local-mode real --worker real --tier g1,remote,m3 --remote-iters 3
 
       - name: Run Gate G1 Package I1 end-to-end suite (Linux live warden)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.warden != 'false')
@@ -549,3 +694,7 @@ jobs:
           wait "$pid" 2>/dev/null || true
           echo "$bin did not exit after SIGTERM within timeout" >&2
           exit 1
+
+      - name: At the end of the job, tracked files still match the index
+        if: always() && steps.shards.outputs.covered != 'true'
+        run: python3 .github/scripts/verify-tree.py --drop

@@ -8,7 +8,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -459,6 +459,118 @@ fn posix_conflict_matrix_between_two_processes() {
         );
         assert_eq!(b.lk(fb, F_SETLK, RD, 0, 10), OK);
         assert_eq!(a.lk(fa, F_SETLK, WR, 0, 0), err(Errno::EAGAIN));
+    }
+}
+
+#[test]
+fn posix_locks_survive_at_external_pin_limit() {
+    const MAX: u32 = (1 << 31) - 1;
+    for arch in ARCHES {
+        let sb = Sandbox::new();
+        let (mut a, mut b) = (sb.process(arch), sb.process(arch));
+        let fa = a.open("/f", O_RDWR);
+        let fb = b.open("/f", O_RDWR);
+        assert_eq!(a.lk(fa, F_SETLK, WR, 0, 10), OK);
+
+        let pinned = a
+            .fds
+            .get_and_pin(&a.thread, a.vfs.file_table(), fa as u32)
+            .unwrap();
+        let file = pinned.handle();
+        a.vfs
+            .file_table()
+            .set_external_pins_for_test(&a.thread.pin(), file, MAX - 1);
+        let second = a.lk(fa, F_SETLK, WR, 20, 10);
+        let first_conflict = b.lk(fb, F_SETLK, WR, 0, 10);
+        a.vfs
+            .file_table()
+            .set_external_pins_for_test(&a.thread.pin(), file, MAX);
+        let refused = a.lk(fa, F_SETLK, WR, 40, 10);
+        a.vfs
+            .file_table()
+            .set_external_pins_for_test(&a.thread.pin(), file, 2);
+        a.vfs.unpin_file(&a.thread, pinned);
+
+        assert_eq!((second, first_conflict), (OK, err(Errno::EAGAIN)));
+        assert_eq!(refused, err(Errno::EMFILE));
+        assert_eq!(b.lk(fb, F_SETLK, WR, 0, 10), err(Errno::EAGAIN));
+        assert_eq!(b.lk(fb, F_SETLK, WR, 20, 10), err(Errno::EAGAIN));
+        assert_eq!(b.lk(fb, F_SETLK, WR, 40, 10), OK);
+    }
+}
+
+/// Spin until `at` holds `want`; `false` if it holds `u64::MAX` (the other side gave up).
+fn spin_until(at: &AtomicU64, want: u64) -> bool {
+    let began = Instant::now();
+    let mut spins = 0u32;
+    loop {
+        match at.load(Ordering::Acquire) {
+            v if v == want => return true,
+            u64::MAX => return false,
+            _ => {}
+        }
+        spins += 1;
+        if spins.is_multiple_of(256) {
+            assert!(began.elapsed() < Duration::from_secs(20), "peer stalled");
+            thread::yield_now();
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Releases the other side's `spin_until` when this side panics.
+struct GiveUp<'a>(&'a AtomicU64);
+
+impl Drop for GiveUp<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(u64::MAX, Ordering::Release);
+        }
+    }
+}
+
+#[test]
+fn posix_lock_racing_a_close_of_its_fd_does_not_outlive_the_close() {
+    const ROUNDS: u64 = 5_000;
+    for arch in ARCHES {
+        let sb = Sandbox::new();
+        let (mut a, mut closer, mut b) = (sb.process(arch), sb.process(arch), sb.process(arch));
+        closer.fds = Arc::clone(&a.fds);
+        let fb = b.open("/f", O_RDWR);
+        let (opened, closed, fd_now) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        thread::scope(|s| {
+            s.spawn(|| {
+                let _give_up = GiveUp(&closed);
+                for round in 1..=ROUNDS {
+                    if !spin_until(&opened, round) {
+                        return;
+                    }
+                    closer.close(fd_now.load(Ordering::Acquire));
+                    closed.store(round, Ordering::Release);
+                }
+            });
+            let _give_up = GiveUp(&opened);
+            for round in 1..=ROUNDS {
+                let fd = a.open("/f", O_RDWR);
+                fd_now.store(fd, Ordering::Release);
+                opened.store(round, Ordering::Release);
+                for _ in 0..round % 64 {
+                    core::hint::spin_loop();
+                }
+                let got = a.lk(fd, F_SETLK, WR, 0, 10);
+                assert!(
+                    got == OK || got == err(Errno::EBADF),
+                    "round {round}: {got:?}"
+                );
+                assert!(spin_until(&closed, round), "round {round}: closer gave up");
+                assert_eq!(
+                    b.lk(fb, F_SETLK, WR, 0, 10),
+                    OK,
+                    "round {round}: the lock ({got:?}) outlived the close of its descriptor"
+                );
+                assert_eq!(b.lk(fb, F_SETLK, UN, 0, 10), OK);
+            }
+        });
     }
 }
 

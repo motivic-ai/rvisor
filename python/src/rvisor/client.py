@@ -100,6 +100,7 @@ from .types import (
     validate_request_id,
     validate_snapshot_manifest_digest,
 )
+from .ids import format_job_id
 from .workflows import WorkflowsMixin
 
 _UNSET: Any = object()
@@ -592,7 +593,12 @@ class Client(WorkflowsMixin):
         disk_mib: int | None = None,
         sensitive: bool | None = None,
     ) -> SandboxInfo:
-        """Create, clone, or resume a sandbox via `POST /v1/sandboxes` or `RVRP`."""
+        """Create, clone, or resume a sandbox via `POST /v1/sandboxes` or `RVRP`.
+
+        If a resume or clone over RVRP is accepted and the API then cannot read the sandbox, the
+        returned info holds what the readiness wait observed (pending without a wait) and its
+        `last_snapshot` is `None` even if one exists; `get_sandbox` gives the current value.
+        """
         req_id = validate_request_id(request_id) if request_id else generate_request_id()
         mode_enum = CreateMode.coerce(mode)
         runtime_enum: JobRuntime | None = None
@@ -719,12 +725,10 @@ class Client(WorkflowsMixin):
                 name=name,
             )
 
-        # RVRP RestoreSandbox handles clone and resume when manifest_digest is set and no HTTP-only fields are present.
         if (
             self._rpc is not None
             and mode_enum in (CreateMode.CLONE, CreateMode.RESUME)
             and runtime_enum in (None, JobRuntime.RVISOR)
-            and manifest_digest is not None
             and spec_digest is None
             and image_digest is None
             and image is None
@@ -739,10 +743,12 @@ class Client(WorkflowsMixin):
             )
         ):
             validated_jid = validate_job_id(job_id) if job_id is not None else None
-            if mode_enum == CreateMode.CLONE or (validated_jid is not None and validated_jid != "0:0"):
+            if mode_enum == CreateMode.CLONE or (validated_jid is not None and validated_jid != format_job_id(0, 0)):
                 return self._rpc.restore_sandbox(
                     request_id=req_id,
-                    manifest_digest=validate_digest(manifest_digest, "manifest_digest"),
+                    manifest_digest=(
+                        validate_digest(manifest_digest, "manifest_digest") if manifest_digest is not None else None
+                    ),
                     mode=mode_enum,
                     job_id=validated_jid,
                     tier=tier_enum,
@@ -839,7 +845,7 @@ class Client(WorkflowsMixin):
         )
 
     def get_sandbox(self, job_id: str) -> SandboxInfo:
-        """Inspect a sandbox via `GET /v1/sandboxes/<shard>:<sequence>`."""
+        """Inspect a sandbox via `GET /v1/sandboxes/<job_id>`."""
         jid = validate_job_id(job_id)
         if self._rpc is not None:
             return self._rpc.get_sandbox(jid)

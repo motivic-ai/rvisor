@@ -7,6 +7,7 @@ pub mod create;
 pub mod cutover;
 pub mod drain;
 pub mod gpu;
+pub mod gpu_parity;
 pub mod gpu_snapshot;
 pub mod join;
 pub mod loadgen;
@@ -34,9 +35,10 @@ pub use drain::{DrainConfig, DrainReport, DrainWorkerKind, GpuDrainSummary, run_
 pub use gpu::{
     GpuBenchConfig, GpuScoreboardReport, GpuWorkload, compare_gpu_reports, run_gpu_scoreboard,
 };
+pub use gpu_parity::{GpuParityConfig, GpuParityReport, run_gpu_parity_scoreboard};
 pub use gpu_snapshot::{
     GpuSnapshotComparison, GpuSnapshotConfig, GpuSnapshotReport, HostGpuProbe,
-    LiveSnapshotResumeRow, PercentileSummary, ProbedNvidiaGpu, UuidRemapCloneRow,
+    LiveSnapshotResumeRow, PercentileSummary, ProbedNvidiaGpu, StopRestoreRow, UuidRemapCloneRow,
     UvmPreLockRefusalResult, ZeroCheckpointHandoverResult, compare_gpu_snapshot_reports,
     probe_host_gpu_prerequisites, run_gpu_snapshot_scoreboard,
 };

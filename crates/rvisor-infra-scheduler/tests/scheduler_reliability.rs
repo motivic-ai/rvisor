@@ -70,6 +70,8 @@ fn default_probe(cpu_millis: u32, mem_mib: u32) -> HostProbe {
         reclaim_notice_ms: 0,
         gpu_count: 0,
         has_kvm: false,
+        vivid: false,
+        vivid_partial_restore: false,
         kernel_major: 6,
         kernel_minor: 10,
         page_size_bytes: 4096,
@@ -109,6 +111,7 @@ fn make_create(request_id: [u8; 16], cpu_millis: u32, memory_mib: u32) -> JobCre
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 

@@ -15,7 +15,7 @@ pub mod gc;
 pub mod snapshot;
 pub mod types;
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
@@ -32,7 +32,7 @@ use crate::unix::types::{
     UnixSockType,
 };
 
-pub use gc::GcStats;
+pub use gc::{GcStats, UnixGcCounters};
 pub use snapshot::{
     UnixConnStateSnapshot, UnixEndpointSnapshot, UnixMessageSnapshot, UnixSlotSnapshot,
     UnixTableSnapshot,
@@ -185,6 +185,15 @@ pub struct UnixTable {
     pub(crate) path_hook: Option<Arc<dyn UnixPathHook>>,
     /// Next 20-bit candidate for Linux `unix_autobind` (`\0xxxxx`, 5 lowercase hex digits).
     pub(crate) autobind_next: AtomicU32,
+    /// Cumulative number of full GC collection scans executed.
+    pub(crate) gc_runs: AtomicU64,
+    /// Cumulative number of unreachable endpoints reclaimed by GC.
+    pub(crate) gc_collected: AtomicU64,
+    /// Drains that stopped starting follow-up collections at their bound.
+    pub(crate) gc_drain_limit_hits: AtomicU64,
+    /// Monotonic generation bumped whenever an `SCM_RIGHTS` edge is queued,
+    /// popped by non-peek `recvmsg`, or dropped via `release_inflight_file_descs`.
+    pub(crate) gc_graph_gen: AtomicU64,
 }
 
 impl Default for UnixTable {
@@ -205,6 +214,10 @@ impl UnixTable {
             path_ns: Mutex::new(BTreeMap::new()),
             path_hook: None,
             autobind_next: AtomicU32::new(1),
+            gc_runs: AtomicU64::new(0),
+            gc_collected: AtomicU64::new(0),
+            gc_drain_limit_hits: AtomicU64::new(0),
+            gc_graph_gen: AtomicU64::new(0),
         }
     }
 
@@ -249,6 +262,94 @@ impl UnixTable {
             }
         }
         count
+    }
+
+    /// Cumulative cycle-collector counters (collections run and endpoints collected).
+    pub fn gc_counters(&self) -> UnixGcCounters {
+        UnixGcCounters {
+            collections_run: self.gc_runs.load(Ordering::Relaxed),
+            endpoints_collected: self.gc_collected.load(Ordering::Relaxed),
+            drain_pass_limit_hits: self.gc_drain_limit_hits.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Count one drain that reached its bound on follow-up collections.
+    pub(crate) fn note_gc_drain_limit_hit(&self) {
+        self.gc_drain_limit_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record the backing `FileDescription` `(index, generation)` on a live endpoint.
+    ///
+    /// Called by the VFS seam when installing a newly created Unix socket and by
+    /// restore paths after creating the `FileDescription` for a restored endpoint so
+    /// the VFS `SCM_RIGHTS` cycle collector tracks it.
+    pub fn set_file_desc(&self, id: EndpointId, file_desc: (u32, u32)) {
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        if let Ok(arc) = self.slot_arc(id.index) {
+            let mut guard = arc.lock().expect("slot lock poisoned");
+            if let Ok(ep) = guard.live_mut(id) {
+                ep.file_desc = Some(file_desc);
+            }
+        }
+    }
+
+    /// Increment the GC edge-graph generation.
+    #[inline]
+    pub(crate) fn bump_gc_graph_gen(&self) {
+        self.gc_graph_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Cheap check for whether candidate endpoint `id` should trigger a VFS cycle
+    /// collection:
+    /// 1. `id` must hold at least one outgoing `SCM_RIGHTS` edge — either in its own
+    ///    `recv_queue`, or in the `recv_queue` of an unaccepted connection waiting in
+    ///    its `accept_queue` (a listener with only empty/data-only embryos returns `false`).
+    /// 2. `id`'s `gc_rescue_stamp` must not equal `(latest_collection_id, current_graph_gen)`.
+    ///
+    /// Locks held: `gc_lock.read()`, and at most one `Slot` lock at a time (`Slot[id]` is
+    /// dropped before inspecting any embryo slot), strictly preserving `gc_lock < Slot[i]`.
+    pub(crate) fn should_collect_candidate(&self, id: EndpointId) -> bool {
+        let _gc = self.gc_lock.read().expect("gc_lock poisoned");
+        let Ok(arc) = self.slot_arc(id.index) else {
+            return false;
+        };
+        let (mut has_edges, stamp, accept_children) = {
+            let guard = arc.lock().expect("slot lock poisoned");
+            let Ok(ep) = guard.live_ref(id) else {
+                return false;
+            };
+            let has_recv_rights = ep.recv_queue.iter().any(|m| !m.rights.is_empty());
+            let children = if !has_recv_rights
+                && let UnixConnState::Listening { accept_queue, .. } = &ep.state
+                && !accept_queue.is_empty()
+            {
+                accept_queue.iter().copied().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (has_recv_rights, ep.gc_rescue_stamp, children)
+        };
+        if !has_edges {
+            for child_id in accept_children {
+                let Ok(child_arc) = self.slot_arc(child_id.index) else {
+                    continue;
+                };
+                let c_guard = child_arc.lock().expect("slot lock poisoned");
+                if c_guard.generation == child_id.generation
+                    && let Some(child_ep) = &c_guard.endpoint
+                    && child_ep.recv_queue.iter().any(|m| !m.rights.is_empty())
+                {
+                    has_edges = true;
+                    break;
+                }
+            }
+        }
+        if !has_edges {
+            return false;
+        }
+        let latest_id = self.gc_runs.load(Ordering::Acquire);
+        let current_gen = self.gc_graph_gen.load(Ordering::Acquire);
+        stamp != Some((latest_id, current_gen))
     }
 
     fn slot_arc(&self, index: u32) -> Result<Arc<Mutex<Slot>>, Errno> {
@@ -1171,6 +1272,7 @@ impl UnixTable {
         // Linux `unix_stream_sendmsg`: a 0-length send on `SOCK_STREAM` never allocates
         // an skb, so any attached `SCM_RIGHTS` FDs are discarded after validating peer state.
         let discard_zero_stream = sender_type == UnixSockType::Stream && data.is_empty();
+        let had_rights = !control.rights.is_empty();
         let wrong_type_err = if matches!(dest_addr, Some(UnixAddr::Abstract(_))) {
             net_errno::ECONNREFUSED
         } else {
@@ -1320,6 +1422,9 @@ impl UnixTable {
                         }
                     }
                 } else {
+                    if had_rights {
+                        self.bump_gc_graph_gen();
+                    }
                     deferred.push_wake(target_id.wait_token(), Readiness::IN);
                 }
                 Ok(n)
@@ -1362,6 +1467,36 @@ impl UnixTable {
         limit: RecvControlLimit,
         deferred: &mut DeferredActions,
     ) -> Result<RecvOutput, Errno> {
+        self.recvmsg_taking_rights(ep_id, out, flags, limit, deferred, |_, _| true)
+    }
+
+    /// Receive data and ancillary data (`SCM_RIGHTS`, `SCM_CREDENTIALS`) from a Unix socket,
+    /// calling `take_right(right, peek)` for each right about to be returned, while
+    /// `gc_lock.read()` is still held.
+    ///
+    /// The callback takes the receiver's reference: for `MSG_PEEK` it pins the description,
+    /// for a real receive it moves the in-flight reference to an external pin. Doing both
+    /// under the lock means a collection never runs between the queue being read and the
+    /// reference being taken, so it never sees a right that is in no queue and not yet held.
+    ///
+    /// For `MSG_PEEK` it runs with the receiver's `Slot` lock held, so no other receive can
+    /// take the message and drop the right first: it must not block or take a kernel lock.
+    /// For a real receive no `Slot` lock is held.
+    ///
+    /// A right for which the callback returns `false` is left out of `output.rights` and sets
+    /// `MsgFlags::CTRUNC`; a received one is then released as a truncated right is.
+    pub fn recvmsg_taking_rights<P>(
+        &self,
+        ep_id: EndpointId,
+        out: &mut [u8],
+        flags: MsgFlags,
+        limit: RecvControlLimit,
+        deferred: &mut DeferredActions,
+        mut take_right: P,
+    ) -> Result<RecvOutput, Errno>
+    where
+        P: FnMut(crate::abi::FdHandle, bool) -> bool,
+    {
         let _gc = self.gc_lock.read().expect("gc_lock poisoned");
         let arc = self.slot_arc(ep_id.index)?;
         let peek = flags.contains(MsgFlags::PEEK);
@@ -1369,6 +1504,7 @@ impl UnixTable {
         let mut transferred_unix: Vec<EndpointId> = Vec::new();
         let mut peeked_unix: Vec<EndpointId> = Vec::new();
         let mut dropped_unix: Vec<EndpointId> = Vec::new();
+        let mut removed_rights = false;
         let mut wake_peer: Option<EndpointId> = None;
         let mut lookup_peer_addr: Option<EndpointId> = None;
 
@@ -1416,9 +1552,10 @@ impl UnixTable {
                         out_flags |= MsgFlags::CTRUNC;
                     }
                     for &fd in front.rights.iter().take(limit.max_rights) {
-                        rights.push(fd);
-                        if let Some(u) = fd.unix_endpoint {
-                            peeked_unix.push(u);
+                        if take_right(fd, true) {
+                            rights.push(fd);
+                        } else {
+                            out_flags |= MsgFlags::CTRUNC;
                         }
                     }
                     (orig, copy, front.sender_addr.clone(), front.creds)
@@ -1429,15 +1566,15 @@ impl UnixTable {
                     out[..copy].copy_from_slice(&msg.unread_slice()[..copy]);
                     ep.recv_bytes -= orig;
 
+                    if !msg.rights.is_empty() {
+                        removed_rights = true;
+                    }
                     if msg.rights.len() > limit.max_rights {
                         out_flags |= MsgFlags::CTRUNC;
                     }
                     for (i, fd) in msg.rights.drain(..).enumerate() {
                         if i < limit.max_rights {
                             rights.push(fd);
-                            if let Some(u) = fd.unix_endpoint {
-                                transferred_unix.push(u);
-                            }
                         } else if let Some(u) = fd.unix_endpoint {
                             dropped_unix.push(u);
                         } else {
@@ -1505,9 +1642,10 @@ impl UnixTable {
                                     out_flags |= MsgFlags::CTRUNC;
                                 }
                                 for &fd in msg.rights.iter().take(limit.max_rights) {
-                                    rights.push(fd);
-                                    if let Some(u) = fd.unix_endpoint {
-                                        peeked_unix.push(u);
+                                    if take_right(fd, true) {
+                                        rights.push(fd);
+                                    } else {
+                                        out_flags |= MsgFlags::CTRUNC;
                                     }
                                 }
                             }
@@ -1536,15 +1674,13 @@ impl UnixTable {
                             src_addr = front.sender_addr.clone();
                             if !front.rights.is_empty() {
                                 had_rights = true;
+                                removed_rights = true;
                                 if front.rights.len() > limit.max_rights {
                                     out_flags |= MsgFlags::CTRUNC;
                                 }
                                 for (i, fd) in front.rights.drain(..).enumerate() {
                                     if i < limit.max_rights {
                                         rights.push(fd);
-                                        if let Some(u) = fd.unix_endpoint {
-                                            transferred_unix.push(u);
-                                        }
                                     } else if let Some(u) = fd.unix_endpoint {
                                         dropped_unix.push(u);
                                     } else {
@@ -1596,6 +1732,36 @@ impl UnixTable {
                 }
             }
         };
+
+        if peek {
+            peeked_unix.extend(output.rights.iter().filter_map(|fd| fd.unix_endpoint));
+        } else if !output.rights.is_empty() {
+            // Take the receiver's reference to each received right under `gc_lock.read()`,
+            // with no `Slot` lock held. The message is gone, so a refused right is dropped
+            // as a truncated one is.
+            let mut taken = Vec::with_capacity(output.rights.len());
+            for fd in output.rights.drain(..) {
+                if take_right(fd, false) {
+                    if let Some(u) = fd.unix_endpoint {
+                        transferred_unix.push(u);
+                    }
+                    taken.push(fd);
+                } else {
+                    output.flags |= MsgFlags::CTRUNC;
+                    match fd.unix_endpoint {
+                        Some(u) => dropped_unix.push(u),
+                        None => deferred.push_release_fd(fd),
+                    }
+                }
+            }
+            output.rights = taken;
+        }
+        if !peek && removed_rights {
+            // An edge left a queue: any rescue stamp that depended on it is stale. The
+            // references were taken above, still under the lock, so no collection can have
+            // stamped with this generation while a received right was in neither state.
+            self.bump_gc_graph_gen();
+        }
 
         if let Some(peer_id) = lookup_peer_addr
             && let Ok(p_arc) = self.slot_arc(peer_id.index)
@@ -2080,5 +2246,65 @@ fn enqueue_into_target(
         });
         target.recv_bytes += data.len();
         Ok(data.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::FdHandle;
+
+    #[test]
+    fn a_peek_takes_its_right_under_the_receivers_slot_lock_and_a_refused_one_stays_queued() {
+        let table = UnixTable::new();
+        let mut deferred = DeferredActions::new();
+        let creds = PeerCredentials::new(1, 0, 0);
+        let limit = RecvControlLimit { max_rights: 1 };
+        let right = FdHandle::foreign(7, 3);
+
+        for sock_type in [UnixSockType::Dgram, UnixSockType::Stream] {
+            let (a, b) = table.socketpair(sock_type, creds).unwrap();
+            let control = SendControl {
+                rights: vec![right],
+                creds: None,
+            };
+            table
+                .sendmsg(
+                    a,
+                    b"pk",
+                    None,
+                    control,
+                    MsgFlags::EMPTY,
+                    creds,
+                    &mut deferred,
+                )
+                .unwrap();
+            let slot = table.slot_arc(b.index).unwrap();
+            let mut buf = [0u8; 4];
+
+            let refused = table
+                .recvmsg_taking_rights(b, &mut buf, MsgFlags::PEEK, limit, &mut deferred, |_, _| {
+                    false
+                })
+                .unwrap();
+            assert!(refused.rights.is_empty(), "{sock_type:?}");
+            assert!(refused.flags.contains(MsgFlags::CTRUNC), "{sock_type:?}");
+            assert!(deferred.released_fds.is_empty(), "{sock_type:?}");
+
+            for (flags, slot_locked) in [(MsgFlags::PEEK, true), (MsgFlags::EMPTY, false)] {
+                let out = table
+                    .recvmsg_taking_rights(b, &mut buf, flags, limit, &mut deferred, |_, peek| {
+                        assert_eq!(peek, slot_locked);
+                        assert_eq!(slot.try_lock().is_err(), slot_locked, "{sock_type:?}");
+                        true
+                    })
+                    .unwrap();
+                assert_eq!(out.rights, vec![right], "{sock_type:?}");
+                assert!(!out.flags.contains(MsgFlags::CTRUNC), "{sock_type:?}");
+            }
+            table.close(a, &mut deferred).unwrap();
+            table.close(b, &mut deferred).unwrap();
+        }
+        assert_eq!(table.live_count(), 0);
     }
 }

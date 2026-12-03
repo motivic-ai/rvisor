@@ -37,6 +37,7 @@ fn make_create_request(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateReq
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -72,6 +73,7 @@ fn make_resume_request(
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -145,18 +147,24 @@ fn n1_resume_prevents_concurrent_duplicate_live_job() {
 
     // Resume while currently live -> rejected.
     let live_resume = make_resume_request([0x11; 16], sid, 10_000);
-    let err = log.append_create(term, live_resume, 2_000).unwrap_err();
-    assert!(
-        matches!(err, LogError::JobAlreadyLive(id) if id == sid),
-        "expected JobAlreadyLive, got: {err:?}"
-    );
+    for manifest_digest in [live_resume.manifest_digest, [0; 32]] {
+        let request = JobCreateRequest {
+            manifest_digest,
+            ..live_resume
+        };
+        let err = log.append_create(term, request, 2_000).unwrap_err();
+        assert!(
+            matches!(err, LogError::JobAlreadyLive(id) if id == sid),
+            "expected JobAlreadyLive, got: {err:?}"
+        );
+    }
     assert_eq!(log.job(sid).unwrap().state, JobState::Placed);
 
-    // Record a valid terminal exit for the current placement.
+    // Record a stop for the current placement: the exit a resume comes back from.
     let exit = ExitRecord {
         record_version: RECORD_VERSION,
         job_id: sid,
-        reason: ExitReason::Exited,
+        reason: ExitReason::Moved,
         worker_id: 101,
         epoch: PlacementEpoch(1),
         attempt: Attempt(1),

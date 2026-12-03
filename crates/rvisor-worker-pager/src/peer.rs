@@ -448,6 +448,11 @@ impl PeerRegistry {
             .retain(|_, entry| entry.owner_job != job_id);
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_transfers(&self) -> impl Drop + '_ {
+        self.entries.read().unwrap()
+    }
+
     /// Number of currently active peer transfers.
     pub fn len(&self) -> usize {
         self.entries.read().unwrap_or_else(|e| e.into_inner()).len()

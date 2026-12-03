@@ -8,6 +8,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
+libc = { workspace = true }
 lz4_flex = { workspace = true }
 ring = { workspace = true }
 rotary-sha256 = { workspace = true }

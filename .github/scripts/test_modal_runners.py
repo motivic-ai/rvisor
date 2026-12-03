@@ -95,6 +95,41 @@ class ModalPilot(unittest.TestCase):
         self.assertEqual(live.deliver.call_args.args[1:3],("passed","checked coverage"))
         self.assertEqual(api.call_count,4)  # the job at 0, 21 and 50 simulated seconds, then the runner
 
+    def test_reads_of_assigned_jobs_stay_inside_the_hourly_budget_however_many_run(self):
+        self.addCleanup(setattr, runners, "serving", 0)
+        for serving, interval in ((0, 20), (8, 20), (9, 22.5), (36, 90), (256, 640)):
+            runners.serving = serving
+            self.assertEqual(runners.assigned_read_interval(), interval)
+            if serving > 8:
+                self.assertEqual(serving * 3600 / interval, runners.ASSIGNED_READS_PER_HOUR)
+
+        def reads(serving, later=None):
+            # One job that GitHub shows running for 300 simulated seconds; from 100 s on serve() holds `later` jobs.
+            runners.serving = serving
+            sb, now, at = Mock(), [0.0], []
+            sb.poll.return_value = None
+            sb.exec.return_value.wait.return_value = 0
+
+            def api(path, *args, **kwargs):
+                if "/runners/" in path:
+                    return None
+                at.append(now[0])
+                if later is not None and now[0] >= 100:
+                    runners.serving = later
+                return {"status": "in_progress" if now[0] < 300 else "completed", "runner_id": 22}
+
+            with patch.object(runners, "register", return_value={"runner": {"id": 22}, "encoded_jit_config": "single"}), \
+                 patch.object(runners, "gh", api), patch.object(runners, "vm", return_value=sb), \
+                 patch.object(runners.modal.Image, "from_id"), patch("builtins.print"), \
+                 patch.multiple("time", sleep=lambda seconds: now.__setitem__(0, now[0] + seconds), monotonic=lambda: now[0]):
+                runners.provision("org/repo", None, {"arm64": "im-fs"}, self.jobs[0], "arm64", self.jobs[0]["labels"][0])
+            sb.terminate.assert_called_once()
+            return at
+
+        self.assertEqual(reads(8), [float(second) for second in range(0, 301, 20)])
+        self.assertEqual(reads(36), [0.0, 100.0, 200.0, 300.0])  # due at 90 s, seen by the 20-second loop
+        self.assertEqual(reads(36, later=8), [0.0] + [float(second) for second in range(100, 301, 20)])
+
     def decide(self, offers, held=0.0, limit=60, published=None, reattached=False, vm=None):
         # One job whose shard decision meets `offers`, seen `held` seconds after its assignment.
         sb, live, pool, now, nap = Mock(), Mock(), Mock(), [0.0], time.sleep
@@ -352,6 +387,7 @@ class ModalPilot(unittest.TestCase):
             self.assertEqual(in_flight, first)
 
     def setUp(self):
+        runners.serving = 0
         self.run = {"id": 11, "run_attempt": 2, "workflow_id": 9, "status": "queued", "event": "pull_request",
                     "head_sha": "current", "pull_requests": [{"number": 7}]}
         self.pr = {"head": {"sha": "current"}, "base": {"repo": {"full_name": "org/repo"}},
@@ -362,6 +398,7 @@ class ModalPilot(unittest.TestCase):
             "repos/org/repo/actions/variables/RVISOR_CI_PROVIDER": None,
             "repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100": {"jobs": self.jobs, "total_count": 1},
             "repos/org/repo/pulls/7": self.pr,
+            "repos/org/repo/actions/workflows/9/runs?per_page=100&page=1": {"workflow_runs": []},
         }
 
     def select(self):
@@ -436,6 +473,64 @@ class ModalPilot(unittest.TestCase):
             self.assertEqual(scan(),([],0))
             self.assertEqual(seen,{})
 
+    def test_a_waiting_run_that_only_the_plain_listing_holds_gets_its_runner(self):
+        self.addCleanup(setattr, runners, "serving", 0)
+        self.routes["repos/org/repo/actions/variables/RVISOR_CI_PROVIDER"] = {"value":"modal"}
+        self.routes["repos/org/repo/actions/workflows/ci.yml"] = {"id":9}
+        self.jobs.append({"id":82, "name":"Linux (x86_64)", "status":"queued", "labels":["rvisor-modal-11-2-x86_64"]})
+        self.routes["repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100"]["total_count"] = 2
+        prefix = "repos/org/repo/actions/workflows/9/runs?"
+        for status in runners.ACTIVE:
+            self.routes[prefix + f"status={status}&per_page=100&page=1"] = {"workflow_runs":[]}
+        ended = dict(self.run, id=12, status="completed")
+        held = dict(self.run, id=13, status="waiting")
+        self.routes[prefix + "per_page=100&page=1"] = {"workflow_runs":[ended, self.run, held] + [ended]*97}
+        api = Mock(side_effect=lambda path, **kw: self.routes[path])
+        future = Mock()
+        future.done.return_value = False
+        pool = Mock()
+        pool.__enter__ = Mock(return_value=pool)
+        pool.__exit__ = Mock(return_value=False)
+        pool.submit.return_value = future
+        args = Mock(repo="org/repo", run=None, heartbeat=False, restore="filesystem", max_runners=3, shards=False)
+        with patch.object(runners,"gh",api), patch.object(runners,"load_images",return_value=(1,{})), \
+             patch.object(runners,"refresh_images",return_value=(1,{})), patch.object(runners,"ThreadPoolExecutor",return_value=pool), \
+             patch("time.sleep",side_effect=[None, KeyboardInterrupt]), patch("builtins.print"):
+            with self.assertRaises(KeyboardInterrupt):
+                runners.serve(args, None)
+        self.assertEqual(sorted(call.args[4]["id"] for call in pool.submit.call_args_list), [81, 82])
+        self.assertEqual(runners.serving, 2)  # what the second scan found held
+        asked = [call.args[0] for call in api.call_args_list]
+        # Two scans: each asks the four listings once and, with a run to look at, the routing variable;
+        # the run's jobs are read in the first and kept.
+        self.assertEqual(sorted(path for path in asked if path.startswith(prefix)),
+                         sorted([prefix + f"status={status}&per_page=100&page=1" for status in runners.ACTIVE]*2
+                                + [prefix + "per_page=100&page=1"]*2))
+        self.assertEqual([path for path in asked if "/attempts/" in path],
+                         ["repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100"])
+        self.assertEqual(len(asked), 1 + 8 + 2 + 1)
+
+    def test_an_older_or_completed_attempt_on_the_plain_listing_leaves_the_listed_one_and_a_newer_active_one_replaces_it(self):
+        self.pr["labels"] = [{"name":"ci:modal"}]
+        prefix = "repos/org/repo/actions/workflows/9/runs?"
+        for status, runs in (("pending",[]),("queued",[self.run]),("in_progress",[])):
+            self.routes[prefix + f"status={status}&per_page=100&page=1"] = {"workflow_runs":runs}
+        self.routes[prefix + "per_page=100&page=1"] = {"workflow_runs":[
+            dict(self.run, run_attempt=1), dict(self.run, status="completed", run_attempt=3)]}
+        with patch.object(runners,"gh",side_effect=lambda path, **kw:self.routes[path]) as api:
+            jobs,_=runners.queued("org/repo",None,9)
+        self.assertEqual([j["id"] for j, _, _ in jobs],[81])
+        self.assertEqual([c.args[0] for c in api.call_args_list if "/attempts/" in c.args[0]],
+                         ["repos/org/repo/actions/runs/11/attempts/2/jobs?per_page=100"])
+        self.routes[prefix + "per_page=100&page=1"] = {"workflow_runs":[dict(self.run, status="in_progress", run_attempt=3)]}
+        rerun = dict(self.jobs[0], id=91, labels=["rvisor-modal-11-3-arm64"])
+        self.routes["repos/org/repo/actions/runs/11/attempts/3/jobs?per_page=100"] = {"jobs":[rerun], "total_count":1}
+        with patch.object(runners,"gh",side_effect=lambda path, **kw:self.routes[path]) as api:
+            jobs,_=runners.queued("org/repo",None,9)
+        self.assertEqual([j["id"] for j, _, _ in jobs],[91])
+        self.assertEqual([c.args[0] for c in api.call_args_list if "/attempts/" in c.args[0]],
+                         ["repos/org/repo/actions/runs/11/attempts/3/jobs?per_page=100"])
+
     def serve(self, scan, future=None, heartbeat=None, api=None):
         args = Mock(repo="org/repo", run=None, heartbeat=heartbeat is not None, restore="filesystem", max_runners=2, shards=False)
         args.images.stat.return_value.st_mtime_ns = 1
@@ -462,9 +557,10 @@ class ModalPilot(unittest.TestCase):
             future = Mock()
             future.done.return_value = True
             future.result.side_effect = [outcome]
-            seen_at_scan = []
+            seen_at_scan, held_at_scan = [], []
             def scan(repo, run, workflow_id, seen):
                 seen_at_scan.append(dict(seen))
+                held_at_scan.append(runners.serving)
                 if len(seen_at_scan) == 3:
                     raise KeyboardInterrupt
                 seen.update({"rvisor-modal-11-2": kept, "rvisor-modal-12-1": other})
@@ -472,6 +568,7 @@ class ModalPilot(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 self.serve(scan, future)
                 self.assertEqual(seen_at_scan[1], {"rvisor-modal-12-1": other})
+                self.assertEqual(held_at_scan, [0, 0, 0])  # counted after the finished runner was reaped
 
     def test_after_a_restart_running_jobs_are_reattached_before_queued_ones_take_the_slots(self):
         def offer(job_id, status):

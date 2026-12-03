@@ -305,6 +305,7 @@ pub enum ControlMessage {
     RecordManifestOwner {
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     },
     RecordManifestOwnerReply {
         error: Option<String>,
@@ -712,9 +713,14 @@ impl ControlMessage {
                 }
                 Self::MSG_LIVE_JOB_ROOTS_REPLY
             }
-            Self::RecordManifestOwner { job_id, manifest } => {
+            Self::RecordManifestOwner {
+                job_id,
+                manifest,
+                capture_incarnation,
+            } => {
                 payload.extend_from_slice(&job_id.to_le_bytes());
                 payload.extend_from_slice(manifest);
+                payload.extend_from_slice(&capture_incarnation.to_le_bytes());
                 Self::MSG_RECORD_MANIFEST_OWNER
             }
             Self::RecordManifestOwnerReply { error } => {
@@ -1204,6 +1210,7 @@ impl ControlMessage {
             Self::MSG_RECORD_MANIFEST_OWNER => Self::RecordManifestOwner {
                 job_id: JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?),
                 manifest: cur.get_array::<32>()?,
+                capture_incarnation: cur.get_u64()?,
             },
             Self::MSG_RECORD_MANIFEST_OWNER_REPLY => Self::RecordManifestOwnerReply {
                 error: cur.get_opt_str(

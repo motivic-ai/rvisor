@@ -885,8 +885,13 @@ impl MembershipWorkerBridge {
             != Some(rec.probe.gpu_count)
             || table.worker_gpu_classes(rec.worker_id) != rec.probe.gpu_classes;
 
+        let vivid_unchanged = existing_same_term_idx.is_some_and(|idx| {
+            let meta = table.host_meta[idx];
+            meta.vivid == rec.probe.vivid
+                && meta.vivid_partial_restore == rec.probe.vivid_partial_restore
+        });
         if is_same_term
-            && existing_same_term_idx.is_some()
+            && vivid_unchanged
             && !is_renewal
             && !became_draining
             && !row_changed
@@ -1679,6 +1684,8 @@ mod tests {
                 total_memory_mib: 16_384,
                 total_cpu_millis: 8_000,
                 has_kvm: true,
+                vivid: false,
+                vivid_partial_restore: false,
                 reclaimable,
                 reclaim_notice_ms: if reclaimable { 120_000 } else { 0 },
                 gpu_count: 0,
@@ -1751,6 +1758,34 @@ mod tests {
 
         fn notify_change(&self) {
             self.notifies.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn membership_snapshots_refresh_both_vivid_capabilities_without_a_lease_renewal() {
+        let mut bridge = MembershipWorkerBridge::default();
+        let mut table = WorkerTable::new();
+        let mut reservations = ReservationTracker::new(0);
+        let now = Instant::now();
+        let mut rec = sample_record(
+            1,
+            1,
+            false,
+            WorkerStatus::Active,
+            MembershipLocality::new("us-east-1", "us-east-1a", "vpc-alpha"),
+        );
+        rec.probe.has_kvm = true;
+        for (vivid, partial) in [(false, false), (true, false), (true, true), (false, false)] {
+            rec.probe.vivid = vivid;
+            rec.probe.vivid_partial_restore = partial;
+            bridge.apply_snapshot(
+                std::slice::from_ref(&rec),
+                &mut table,
+                &mut reservations,
+                now,
+            );
+            let meta = table.host_meta[table.index_of(1).unwrap()];
+            assert_eq!((meta.vivid, meta.vivid_partial_restore), (vivid, partial));
         }
     }
 
@@ -2138,6 +2173,8 @@ mod tests {
                 total_memory_mib: 8_192,
                 total_cpu_millis: 4_000,
                 has_kvm: true,
+                vivid: false,
+                vivid_partial_restore: false,
                 reclaimable: false,
                 reclaim_notice_ms: 0,
                 gpu_count: 0,

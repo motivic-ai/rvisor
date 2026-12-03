@@ -4,12 +4,13 @@ use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use rvisor_infra_svid::{
     AttachTicketClaims, AttachTicketIssuer, AttachTicketKeyPair, AttachTicketKind,
     AttachTicketVerifier, AttachTicketVerifyOptions, DataGrantError, DataGrantIssuer,
-    DataGrantKeyPair, DataGrantPublicKey, DataGrantVerifier, Ed25519KeyMaterial, TicketError,
-    base64url, parse_data_grant_key_file,
+    DataGrantKeyPair, DataGrantPublicKey, DataGrantVerifier, Ed25519KeyMaterial, SvidId, SvidRole,
+    TicketError, base64url, parse_data_grant_key_file,
 };
 use rvisor_protocol::{
     Attempt, DATA_GRANT_DOMAIN, DATA_GRANT_OP_BIT0, DATA_GRANT_OP_BIT1, DATA_GRANT_SIGNATURE_LEN,
-    DataGrant, DataGrantEntry, JobId, MAX_DATA_GRANT_LEN, PlacementEpoch,
+    DataGrant, DataGrantEntry, JobId, MAX_DATA_GRANT_HOLDER_LEN, MAX_DATA_GRANT_LEN,
+    PlacementEpoch, WireError,
 };
 
 const TICKET_DOMAIN: &[u8] = b"rvisor.attach-ticket.v1";
@@ -26,11 +27,78 @@ fn sample_grant(not_after_unix_ms: u64) -> DataGrant {
         ephemeral_kinds: (1 << 1) | (1 << 3),
         audience: "rvisor.test/data".into(),
         namespace: "tenant.alpha".into(),
+        holder: worker_identity("i-0abc1234def567890").to_spiffe_uri(),
         entries: vec![
             DataGrantEntry::new(11, 1, DATA_GRANT_OP_BIT0),
             DataGrantEntry::new(22, 3, DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1),
         ],
     }
+}
+
+fn worker_identity(id: &str) -> SvidId {
+    SvidId::from_role("rvisor.test", &SvidRole::worker("us-west-2", id)).unwrap()
+}
+
+/// The holder is the worker's identity as its certificate states it, trust domain included:
+/// what the data service compares, byte for byte, with the peer that presents the grant.
+#[test]
+fn a_grant_names_the_whole_identity_of_the_worker_it_was_issued_to() {
+    let issuer = DataGrantIssuer::new(DataGrantKeyPair::generate(1).unwrap());
+    let verifier = DataGrantVerifier::new([issuer.active_public_key()]);
+    let a = worker_identity("i-0abc1234def567890");
+    let b = worker_identity("i-0abc1234def567891");
+    let other_domain = SvidId::from_role(
+        "rvisor.other",
+        &SvidRole::worker("us-west-2", "i-0abc1234def567890"),
+    )
+    .unwrap();
+
+    let bytes = issuer.issue(&sample_grant(1_760_000_060_000)).unwrap();
+    let grant = verifier.verify(&bytes, 1_760_000_000_000).unwrap();
+    assert_eq!(
+        grant.holder,
+        "spiffe://rvisor.test/region/us-west-2/worker/i-0abc1234def567890"
+    );
+    assert_eq!(grant.holder, a.to_spiffe_uri());
+    assert_ne!(grant.holder, b.to_spiffe_uri());
+    assert_ne!(grant.holder, other_domain.to_spiffe_uri());
+    assert_eq!(SvidId::parse_spiffe_uri(&grant.holder).unwrap(), a);
+
+    // Changing the holder of an issued grant breaks its signature.
+    let at = bytes.len() - DATA_GRANT_SIGNATURE_LEN - 1 - 2 * 10 - 1;
+    assert_eq!(bytes[at], b'0');
+    let mut reheld = bytes.clone();
+    reheld[at] = b'1';
+    assert_eq!(
+        verifier.verify(&reheld, 1_760_000_000_000),
+        Err(DataGrantError::InvalidSignature)
+    );
+}
+
+/// The authority issues identities longer than a grant can carry; the issuer refuses to
+/// sign for one, and for a path without its trust domain.
+#[test]
+fn issuer_refuses_a_holder_that_does_not_fit_or_is_not_a_whole_identity() {
+    let issuer = DataGrantIssuer::new(DataGrantKeyPair::generate(1).unwrap());
+    let refused = Err(DataGrantError::Malformed(WireError::InvalidField(
+        "data_grant.holder",
+    )));
+
+    let prefix_len = worker_identity("w").to_spiffe_uri().len() - 1;
+    let longest = worker_identity(&"w".repeat(MAX_DATA_GRANT_HOLDER_LEN - prefix_len));
+    assert_eq!(longest.to_spiffe_uri().len(), MAX_DATA_GRANT_HOLDER_LEN);
+    let mut grant = sample_grant(1_760_000_060_000);
+    grant.holder = longest.to_spiffe_uri();
+    assert!(issuer.issue(&grant).is_ok());
+
+    let too_long = worker_identity(&"w".repeat(MAX_DATA_GRANT_HOLDER_LEN + 1 - prefix_len));
+    grant.holder = too_long.to_spiffe_uri();
+    assert_eq!(issuer.issue(&grant), refused);
+
+    grant.holder = worker_identity("i-0abc1234def567890").path;
+    assert_eq!(issuer.issue(&grant), refused);
+    grant.holder = String::new();
+    assert_eq!(issuer.issue(&grant), refused);
 }
 
 #[test]

@@ -302,6 +302,7 @@ fn make_image_build_item(seq: u64, spec: BlobId) -> SpawnItem {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ImageBuild { spec },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,
@@ -675,6 +676,7 @@ fn sandbox_job_exit_report_carries_zero_result() {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ColdBoot { spec: spec_id },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 64,
@@ -727,8 +729,8 @@ fn recovered_build_exit_without_result_file_downgrades_to_failed() {
         mem_byte_ms_total: 0,
     };
     ExitJournal::write_atomic(&exit_journal_path, &exit_rec).expect("write exit journal");
-    let store = JournalStore::open(journal_dir).expect("open worker journal");
-    store
+    JournalStore::open(journal_dir)
+        .expect("open worker journal")
         .save(&JournalData {
             highest_leader_term: LeaderTerm(1),
             tombstones: Vec::new(),
@@ -1103,6 +1105,7 @@ fn end_to_end_scheduler_and_worker_build_records_exit_with_result() {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     let job_id = log
         .append_create(None, req, now)

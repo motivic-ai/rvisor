@@ -1166,6 +1166,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("mmap did not reach registry");
         assert_eq!(proxy.passthrough().in_flight_tracker().in_flight_count(), 1);
+        assert_eq!(proxy.gate().active_mutator_count(), 1);
 
         let proxy_q = Arc::clone(&proxy);
         let quiesce_thread =
@@ -1212,7 +1213,14 @@ mod tests {
         drop(resumed_map);
         drop(in_flight_map);
 
+        struct OpenGateOnDrop<'a>(&'a NvidiaProxy<MockNvidiaBroker>);
+        impl Drop for OpenGateOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.open_gate();
+            }
+        }
         proxy.arm_gate_after_locks(true).unwrap();
+        let gate_guard = OpenGateOnDrop(&proxy);
         let q_gate = Arc::clone(&env.q);
         let vfs_gate = Arc::clone(&env.vfs);
         let fds_gate = Arc::clone(&env.fds);
@@ -1231,7 +1239,7 @@ mod tests {
             .in_flight_tracker()
             .wait_quiesced_drain(Duration::from_millis(200))
             .unwrap();
-        proxy.open_gate();
+        drop(gate_guard);
         drop(gated_thread.join().unwrap().unwrap());
 
         let handover = file

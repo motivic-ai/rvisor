@@ -432,8 +432,9 @@ fn epoch_fenced_session_supersedes_origin_lock_and_ephemeral_objects() {
     // Late SessionOpenFenced(epoch=1) is rejected with FencingTokenStale.
     let stale_open = cli.session_open_fenced(60_000, job, 1).unwrap_err();
     assert!(
-        matches!(stale_open, DataError::FencingTokenStale(_)),
-        "stale epoch=1 open must fail with FencingTokenStale, got {stale_open:?}"
+        matches!(&stale_open, DataError::FencingTokenStale(msg)
+            if msg == "job-000g00000000001a placement_epoch 1 < active epoch 2"),
+        "stale epoch=1 open must fail with FencingTokenStale and name the job, got {stale_open:?}"
     );
 
     // Unrelated job's session is still healthy.
@@ -634,10 +635,11 @@ fn regional_crdt_blackout_partition_and_recovery_convergence() {
         3,
     );
 
-    assert_eq!(
-        east_svc.remote_region_health("us-west"),
-        Some(RegionHealth::Healthy)
-    );
+    // East's reaper may probe west before west has bound its socket, and is then `Degraded`
+    // until its next pass.
+    wait_until(Duration::from_secs(5), "east sees west healthy", || {
+        east_svc.remote_region_health("us-west") == Some(RegionHealth::Healthy)
+    });
     assert_eq!(
         west_svc.remote_region_health("us-east"),
         Some(RegionHealth::Healthy)

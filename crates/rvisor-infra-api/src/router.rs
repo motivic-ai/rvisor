@@ -38,7 +38,10 @@ use rvisor_protocol::{
     ShardId, TenantId, WorkerId,
 };
 
-use crate::backend::BackendError;
+use crate::backend::{
+    BackendError, JobAndWorkers, check_shard, embedded_job_and_workers, read_job_and_workers,
+    read_workers_for_shard,
+};
 
 /// Default maximum pooled idle [`LogClient`] connections per shard replica.
 pub const MAX_POOLED_SHARD_CLIENTS: usize = 32;
@@ -434,6 +437,24 @@ impl ShardReplicas {
 
     fn replica_count(&self) -> usize {
         self.pools.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// A read from the first endpoint, refused unless it is still the only one afterwards: every
+    /// endpoint answers from its own state, so with several, configured or learned from a
+    /// redirect during the read, the answer can be older than one given before.
+    fn read_sole_endpoint<T>(
+        &self,
+        read: impl FnMut(&mut LogClient) -> Result<T, RpcError>,
+    ) -> Result<T, BackendError> {
+        let first = Arc::clone(&self.pools.lock().unwrap_or_else(|e| e.into_inner())[0]);
+        let out = first.execute(read)?;
+        if self.replica_count() > 1 {
+            return Err(BackendError::new(format!(
+                "shard {} has several log endpoints and none serves a linearizable read",
+                self.shard_id
+            )));
+        }
+        Ok(out)
     }
 
     fn rotate_leader(&self, failed_idx: usize) -> SocketAddr {
@@ -1115,13 +1136,14 @@ impl ShardHandle {
         &self,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Result<(), String>, BackendError> {
         match &self.client {
-            ShardClientKind::Remote(r) => {
-                r.execute_with_failover(|c| c.record_manifest_owner(job_id, manifest))
-            }
+            ShardClientKind::Remote(r) => r.execute_with_failover(|c| {
+                c.record_manifest_owner(job_id, manifest, capture_incarnation)
+            }),
             ShardClientKind::Embedded(s) => Ok(s
-                .record_manifest_owner(job_id, manifest)
+                .record_manifest_owner(job_id, manifest, capture_incarnation)
                 .map_err(|e| e.to_string())),
         }
     }
@@ -1175,7 +1197,19 @@ impl ShardHandle {
         }
     }
 
-    fn list_workers(&self) -> Result<Vec<WorkerSummary>, BackendError> {
+    fn list_workers(&self, shard_id: ShardId) -> Result<Vec<WorkerSummary>, BackendError> {
+        match &self.client {
+            ShardClientKind::Remote(r) => {
+                r.execute_with_failover(|c| read_workers_for_shard(c, shard_id))
+            }
+            ShardClientKind::Embedded(s) => {
+                check_shard(s.ping().0, shard_id).map_err(|e| BackendError::new(e.to_string()))?;
+                Ok(s.list_workers())
+            }
+        }
+    }
+
+    fn all_workers(&self) -> Result<Vec<WorkerSummary>, BackendError> {
         match &self.client {
             ShardClientKind::Remote(r) => r.execute_with_failover(LogClient::list_workers),
             ShardClientKind::Embedded(s) => Ok(s.list_workers()),
@@ -1330,8 +1364,8 @@ impl MultiShardBackend {
     ) -> CreateReply {
         let Some(handle) = self.shards.get(&shard_id) else {
             return Ok(Err(format!(
-                "job {}:{} not found",
-                shard_id, request.job_id.sequence
+                "job {} not found",
+                JobId::new(shard_id, request.job_id.sequence)
             )));
         };
         handle.batcher.submit(request, now_unix_ms)
@@ -1370,6 +1404,23 @@ impl MultiShardBackend {
         handle.query_job(job_id)
     }
 
+    /// The job and its shard's workers for the locations route, from the shard's one log.
+    /// Refused for a shard with several log endpoints until the log serves linearizable reads,
+    /// and for a shard that is not configured.
+    pub(crate) fn job_and_workers(&self, job_id: JobId) -> Result<JobAndWorkers, BackendError> {
+        let shard = job_id.shard;
+        let handle = self
+            .shards
+            .get(&shard)
+            .ok_or_else(|| BackendError::new(format!("unknown shard {shard}")))?;
+        match &handle.client {
+            ShardClientKind::Embedded(log) => embedded_job_and_workers(log, job_id),
+            ShardClientKind::Remote(replicas) => {
+                replicas.read_sole_endpoint(|c| read_job_and_workers(c, job_id))
+            }
+        }
+    }
+
     /// Commit an exit on `record.job_id.shard` under `term`.
     pub fn append_exit(
         &self,
@@ -1398,12 +1449,13 @@ impl MultiShardBackend {
         &self,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Result<(), String>, BackendError> {
         let handle = self
             .shards
             .get(&job_id.shard)
             .ok_or_else(|| BackendError::new(format!("unknown shard {}", job_id.shard)))?;
-        handle.record_manifest_owner(job_id, manifest)
+        handle.record_manifest_owner(job_id, manifest, capture_incarnation)
     }
 
     /// Whether any shard records `manifest` as a snapshot of one of `tenant_id`'s jobs.
@@ -1542,7 +1594,7 @@ impl MultiShardBackend {
             .shards
             .get(&shard_id)
             .ok_or_else(|| BackendError::new(format!("unknown shard {shard_id}")))?;
-        handle.list_workers()
+        handle.list_workers(shard_id)
     }
 
     /// Aggregate and deduplicate workers across all configured shards, preferring the
@@ -1550,7 +1602,7 @@ impl MultiShardBackend {
     pub fn list_workers(&self) -> Result<Vec<WorkerSummary>, BackendError> {
         let mut by_id: BTreeMap<WorkerId, WorkerSummary> = BTreeMap::new();
         for handle in self.shards.values() {
-            for w in handle.list_workers()? {
+            for w in handle.all_workers()? {
                 match by_id.get(&w.worker_id) {
                     Some(existing) if existing.lease_term > w.lease_term => {}
                     _ => {
@@ -1669,6 +1721,7 @@ mod tests {
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         }
     }
 
@@ -1744,7 +1797,9 @@ mod tests {
         assert!(is_transient_leader_error(
             "NotLeader: redirect=127.0.0.1:41234"
         ));
-        assert!(!is_transient_leader_error("job 0:1 not found"));
+        assert!(!is_transient_leader_error(
+            "job job-0000000000000001 not found"
+        ));
         assert!(!is_transient_leader_error(
             "request expired: now=2 > deadline=1"
         ));
@@ -1927,6 +1982,43 @@ mod tests {
         stop.store(true, Ordering::Release);
         backend.shutdown();
         let _ = srv.join();
+    }
+
+    #[test]
+    fn job_and_workers_is_refused_when_a_redirect_adds_an_endpoint_during_the_read() {
+        let shard: ShardId = 5;
+        let serve = || {
+            let log = SharedShardLog::new(ShardLog::in_memory(shard, LeaderTerm(1)));
+            LogServer::bind("127.0.0.1:0", log).unwrap()
+        };
+        let (first, second) = (serve(), serve());
+        let backend =
+            MultiShardBackend::from_remote(MultiShardConfig::new(vec![ShardEndpoint::single(
+                shard,
+                first.local_addr(),
+            )]))
+            .unwrap();
+        let job = JobId::new(shard, 1);
+        assert!(!backend.job_and_workers(job).unwrap().0.found);
+
+        let ShardClientKind::Remote(replicas) = &backend.shards[&shard].client else {
+            panic!("a remote shard");
+        };
+        let err = replicas
+            .read_sole_endpoint(|c| {
+                let read = read_job_and_workers(c, job);
+                replicas.redirect_to(second.local_addr());
+                read
+            })
+            .unwrap_err();
+        assert!(err.message.contains("several log endpoints"), "{err}");
+        let err = backend.job_and_workers(job).unwrap_err();
+        assert!(err.message.contains("several log endpoints"), "{err}");
+
+        // A redirect back to the first endpoint leaves both known.
+        replicas.redirect_to(first.local_addr());
+        let err = backend.job_and_workers(job).unwrap_err();
+        assert!(err.message.contains("several log endpoints"), "{err}");
     }
 
     #[test]
