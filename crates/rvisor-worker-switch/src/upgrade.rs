@@ -48,7 +48,9 @@ pub const SWITCH_UPGRADE_MAGIC: [u8; 4] = *b"RVSU";
 /// home network changed from its tenant's id to `JobId::private_network_id`: a switch that
 /// holds sandboxes registered under the old rule must not hand them to one that registers
 /// under the new, where a tenant's id can equal another job's own.
-pub const SWITCH_UPGRADE_VERSION: u16 = 9;
+///
+/// Version 10 adds each sandbox's registration generation to its prepare and commit records.
+pub const SWITCH_UPGRADE_VERSION: u16 = 10;
 
 const MSG_PHASE1_PREPARE: u8 = 1;
 const MSG_PHASE2_COMMIT: u8 = 2;
@@ -96,6 +98,8 @@ pub enum SwitchUpgradeError {
     UnsupportedVersion(u16),
     /// Phase 2 commit sandbox set did not match Phase 1 prepared descriptors.
     SandboxMismatch(JobId),
+    /// The sandbox was registered again between the prepare and the commit.
+    RegistrationSuperseded(JobId),
     /// A prepared sandbox is registered on a home network that is not its job's own.
     HomeNetworkMismatch { job_id: JobId, network_id: u64 },
 }
@@ -119,6 +123,11 @@ impl fmt::Display for SwitchUpgradeError {
             Self::SandboxMismatch(id) => write!(
                 f,
                 "switch upgrade commit sandbox {}-{} missing prepared handover state",
+                id.shard, id.sequence
+            ),
+            Self::RegistrationSuperseded(id) => write!(
+                f,
+                "switch upgrade commit sandbox {}-{} was registered again after the prepare",
                 id.shard, id.sequence
             ),
             Self::HomeNetworkMismatch { job_id, network_id } => write!(
@@ -786,6 +795,7 @@ fn open_envelope<'a>(
 
 struct PreparedSandboxMeta {
     job_id: JobId,
+    registration_gen: u64,
     tenant_id: TenantId,
     network_id: u64,
     epoch: PlacementEpoch,
@@ -809,6 +819,7 @@ struct PreparedSandbox {
 
 struct CommitDeltaEntry {
     job_id: JobId,
+    registration_gen: u64,
     environment_id: u32,
     mesh_ids: MeshSet,
     mesh_names: MeshNames,
@@ -927,6 +938,7 @@ impl Switch {
             }
 
             write_job_id(&mut body, sb.job_id);
+            body.extend_from_slice(&sb.registration_gen.to_le_bytes());
             body.extend_from_slice(&sb.tenant_id.to_le_bytes());
             body.extend_from_slice(&sb.environment_id.to_le_bytes());
             body.extend_from_slice(&sb.network_id.to_le_bytes());
@@ -1010,6 +1022,7 @@ impl Switch {
         let mut shm_port_count = 0usize;
         for sb in &snap.sandboxes {
             write_job_id(&mut body, sb.job_id);
+            body.extend_from_slice(&sb.registration_gen.to_le_bytes());
             body.extend_from_slice(&sb.environment_id.to_le_bytes());
             write_mesh_set(&mut body, sb.mesh_ids);
             write_mesh_names(&mut body, sb.mesh_ids, &sb.mesh_names)?;
@@ -1304,7 +1317,9 @@ impl StandbySwitch {
 
     /// Authenticate the commit and validate every final token before activating any port.
     /// Import each job independently. Even if every job is left out, return `Ok` with the
-    /// live switch and each omitted job's error. Their rings remain open.
+    /// live switch and each omitted job's error. Their rings remain open. A job registered
+    /// again on the active switch after the prepare fails the whole import with
+    /// [`SwitchUpgradeError::RegistrationSuperseded`].
     ///
     /// Pass this standby's [`Self::import_anchor`] taken before telling the active switch
     /// to commit. Using that pre-snapshot sample for every lease and allowance makes
@@ -1340,6 +1355,10 @@ impl StandbySwitch {
             let prepared = prepared_by_id
                 .remove(&delta.job_id)
                 .ok_or(SwitchUpgradeError::SandboxMismatch(delta.job_id))?;
+            // The prepared NIC and metadata belong to one registration only.
+            if prepared.meta.registration_gen != delta.registration_gen {
+                return Err(SwitchUpgradeError::RegistrationSuperseded(delta.job_id));
+            }
             let (port, cursors) = match (prepared.standby_port, delta.shm_cursors) {
                 (Some(port), Some(cursors)) => (port, cursors),
                 (None, None) => {
@@ -1428,6 +1447,7 @@ fn decode_prepare_body(
     let mut sandboxes = Vec::with_capacity(count);
     for _ in 0..count {
         let job_id = r.read_job_id()?;
+        let registration_gen = r.read_u64()?;
         let tenant_id = r.read_u64()?;
         let _environment_id = r.read_u32()?;
         let network_id = r.read_u64()?;
@@ -1502,6 +1522,7 @@ fn decode_prepare_body(
 
         sandboxes.push(PreparedSandboxMeta {
             job_id,
+            registration_gen,
             tenant_id,
             network_id,
             epoch,
@@ -1533,6 +1554,7 @@ fn decode_commit_body(body: &[u8]) -> Result<DecodedCommit, SwitchUpgradeError> 
     let mut sandboxes = Vec::with_capacity(count);
     for _ in 0..count {
         let job_id = r.read_job_id()?;
+        let registration_gen = r.read_u64()?;
         let environment_id = r.read_u32()?;
         let mesh_ids = read_mesh_set(&mut r)?;
         let mesh_names = read_mesh_names(&mut r, mesh_ids)?;
@@ -1553,6 +1575,7 @@ fn decode_commit_body(body: &[u8]) -> Result<DecodedCommit, SwitchUpgradeError> 
         };
         sandboxes.push(CommitDeltaEntry {
             job_id,
+            registration_gen,
             environment_id,
             mesh_ids,
             mesh_names,
@@ -1729,6 +1752,22 @@ mod tests {
 
         let err = open_envelope(&wire, MSG_PHASE1_PREPARE, &key).unwrap_err();
         assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(8)));
+    }
+
+    #[test]
+    fn open_envelope_rejects_version_9() {
+        let key = [0x44; 32];
+        let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN + HMAC_TAG_LEN);
+        wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+        wire.extend_from_slice(&9u16.to_le_bytes());
+        wire.push(MSG_PHASE2_COMMIT);
+        wire.push(0);
+        let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        let tag = hmac::sign(&hmac_key, &wire);
+        wire.extend_from_slice(tag.as_ref());
+
+        let err = open_envelope(&wire, MSG_PHASE2_COMMIT, &key).unwrap_err();
+        assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(9)));
     }
 
     #[test]

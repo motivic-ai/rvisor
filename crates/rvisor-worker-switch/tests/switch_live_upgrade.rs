@@ -1558,6 +1558,7 @@ fn upgrade_reader_rejects_malformed_mesh_sets_in_prepare_envelope() {
         body.extend_from_slice(&1u32.to_le_bytes()); // sandbox_count = 1
         body.extend_from_slice(&1u16.to_le_bytes()); // job_id.shard
         body.extend_from_slice(&1u64.to_le_bytes()); // job_id.sequence
+        body.extend_from_slice(&1u64.to_le_bytes()); // registration_gen
         body.extend_from_slice(&1u64.to_le_bytes()); // tenant_id
         body.extend_from_slice(&0u32.to_le_bytes()); // environment_id
         body.extend_from_slice(&network_id.to_le_bytes()); // network_id
@@ -1713,6 +1714,7 @@ fn upgrade_reader_rejects_malformed_mesh_sets_in_prepare_envelope() {
         commit_body.extend_from_slice(&1u32.to_le_bytes()); // sandbox_count = 1
         commit_body.extend_from_slice(&1u16.to_le_bytes()); // job_id.shard
         commit_body.extend_from_slice(&1u64.to_le_bytes()); // job_id.sequence
+        commit_body.extend_from_slice(&1u64.to_le_bytes()); // registration_gen
         commit_body.extend_from_slice(&0u32.to_le_bytes()); // environment_id
         commit_body.extend_from_slice(bad_meshes);
         let commit_wire = seal(2, &commit_body); // MSG_PHASE2_COMMIT
@@ -3753,6 +3755,7 @@ fn upgrade_rejects_malformed_mesh_names_and_old_switch_keeps_serving() {
         prep_body.extend_from_slice(&1u32.to_le_bytes()); // sandbox_count = 1
         prep_body.extend_from_slice(&job_a.shard.to_le_bytes());
         prep_body.extend_from_slice(&job_a.sequence.to_le_bytes());
+        prep_body.extend_from_slice(&1u64.to_le_bytes()); // registration_gen
         prep_body.extend_from_slice(&7u64.to_le_bytes()); // tenant_id
         prep_body.extend_from_slice(&1u32.to_le_bytes()); // environment_id
         prep_body.extend_from_slice(&10u64.to_le_bytes()); // network_id
@@ -3803,6 +3806,7 @@ fn upgrade_rejects_malformed_mesh_names_and_old_switch_keeps_serving() {
         commit_body.extend_from_slice(&1u32.to_le_bytes()); // sandbox_count = 1
         commit_body.extend_from_slice(&job_a.shard.to_le_bytes());
         commit_body.extend_from_slice(&job_a.sequence.to_le_bytes());
+        commit_body.extend_from_slice(&1u64.to_le_bytes()); // registration_gen
         commit_body.extend_from_slice(&1u32.to_le_bytes()); // environment_id
         commit_body.extend_from_slice(&two_mesh_ids);
         commit_body.extend_from_slice(bad_names);
@@ -3830,6 +3834,7 @@ fn upgrade_rejects_malformed_mesh_names_and_old_switch_keeps_serving() {
         prep_body.extend_from_slice(&1u32.to_le_bytes()); // sandbox_count = 1
         prep_body.extend_from_slice(&job_a.shard.to_le_bytes());
         prep_body.extend_from_slice(&job_a.sequence.to_le_bytes());
+        prep_body.extend_from_slice(&1u64.to_le_bytes()); // registration_gen
         prep_body.extend_from_slice(&7u64.to_le_bytes()); // tenant_id
         prep_body.extend_from_slice(&1u32.to_le_bytes()); // environment_id
         prep_body.extend_from_slice(&10u64.to_le_bytes()); // network_id
@@ -3894,6 +3899,7 @@ fn upgrade_rejects_malformed_mesh_names_and_old_switch_keeps_serving() {
         commit_body.extend_from_slice(&1u32.to_le_bytes()); // sandbox_count = 1
         commit_body.extend_from_slice(&job_a.shard.to_le_bytes());
         commit_body.extend_from_slice(&job_a.sequence.to_le_bytes());
+        commit_body.extend_from_slice(&1u64.to_le_bytes()); // registration_gen
         commit_body.extend_from_slice(&1u32.to_le_bytes()); // environment_id
         commit_body.extend_from_slice(&two_mesh_ids);
         commit_body.extend_from_slice(&[0u8, 0u8]); // 2 valid unnamed mesh_names entries
@@ -3966,12 +3972,23 @@ impl TwoJobUpgrade {
     const IDS: [JobId; 2] = [JobId::new(1, 1), JobId::new(1, 2)];
 
     fn register(active: &Switch, job_id: JobId, network_id: u64, nic: Arc<SharedMemNicPort>) {
+        Self::register_as(active, job_id, 7, network_id, PlacementEpoch(1), nic);
+    }
+
+    fn register_as(
+        active: &Switch,
+        job_id: JobId,
+        tenant_id: u64,
+        network_id: u64,
+        epoch: PlacementEpoch,
+        nic: Arc<SharedMemNicPort>,
+    ) {
         active
             .register_sandbox(SandboxRegistration {
                 job_id,
-                tenant_id: 7,
+                tenant_id,
                 network_id,
-                epoch: PlacementEpoch(1),
+                epoch,
                 lease_deadline_ms: 10_000,
                 egress_blocks: Vec::new(),
                 dedicated_ingress_ips: Vec::new(),
@@ -3988,6 +4005,16 @@ impl TwoJobUpgrade {
     }
 
     fn prepare_with_clock(
+        send_prepare: impl FnOnce(&Switch, &UnixStream),
+        standby_clock: Arc<dyn MonotonicClock>,
+    ) -> Self {
+        Self::prepare_after(|_, _| {}, send_prepare, standby_clock)
+    }
+
+    /// `setup` runs on the active switch before the prepare is sent. The standby refuses a
+    /// job that is registered again after it.
+    fn prepare_after(
+        setup: impl FnOnce(&Switch, &[(Arc<SharedMemNicPort>, WardenShmNicHandle); 2]),
         send_prepare: impl FnOnce(&Switch, &UnixStream),
         standby_clock: Arc<dyn MonotonicClock>,
     ) -> Self {
@@ -4010,6 +4037,7 @@ impl TwoJobUpgrade {
             Self::register(&active, id, 55, port.clone());
             (port, warden)
         });
+        setup(&active, &jobs);
         let (tx, rx) = handover_socket_pair();
         send_prepare(&active, &tx);
         let transport = make_udp_transport();
@@ -4039,20 +4067,19 @@ impl TwoJobUpgrade {
         }
     }
 
-    fn change_second_network(&self) {
-        let second = Self::IDS[1];
-        self.active.unregister_sandbox(second).unwrap();
-        Self::register(&self.active, second, 56, self.jobs[1].0.clone());
-    }
-
     // Moving away caches the destination. A later local registration shadows that entry.
-    fn cache_then_reregister(&self, index: usize, target: SocketAddr) {
+    fn cache_then_reregister(
+        active: &Switch,
+        jobs: &[(Arc<SharedMemNicPort>, WardenShmNicHandle); 2],
+        index: usize,
+        target: SocketAddr,
+    ) {
         let id = Self::IDS[index];
-        self.active
+        active
             .begin_move_out(id, 0, 2, target, 1, PlacementEpoch(2))
             .unwrap();
-        Self::register(&self.active, id, 55, self.jobs[index].0.clone());
-        assert!(self.active.cached_location(id).is_some());
+        Self::register(active, id, 55, jobs[index].0.clone());
+        assert!(active.cached_location(id).is_some());
     }
 
     fn hand_off(
@@ -4097,16 +4124,59 @@ fn assert_wardens_can_send(wardens: &mut [WardenShmNicHandle; 2]) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Changed {
+    Nic,
+    Network,
+    TenantAndEpoch,
+}
+
 #[test]
-fn final_token_mismatch_keeps_both_jobs_rings_open() {
-    use rvisor_worker_switch::{StateTokenError, SwitchError};
+fn registration_superseded_by_another_nic_fails_import_with_rings_open() {
+    check_superseded_registration(Changed::Nic);
+}
+
+#[test]
+fn registration_superseded_on_another_network_fails_import_with_rings_open() {
+    check_superseded_registration(Changed::Network);
+}
+
+#[test]
+fn registration_superseded_by_tenant_and_epoch_fails_import_with_rings_open() {
+    check_superseded_registration(Changed::TenantAndEpoch);
+}
+
+// The second job is registered again between prepare and commit. Its prepared NIC and
+// metadata are stale, so the import fails before any port is activated.
+fn check_superseded_registration(change: Changed) {
     use std::io::Read;
 
     let upgrade = TwoJobUpgrade::prepare(send_prepare);
-    upgrade.change_second_network();
+    let second = TwoJobUpgrade::IDS[1];
+    let prepared_nic = upgrade.jobs[1].0.clone();
+    upgrade.active.unregister_sandbox(second).unwrap();
+    let mut other_warden = None;
+    match change {
+        Changed::Nic => {
+            let (port, warden) = SharedMemNicPort::pair().unwrap();
+            other_warden = Some(warden);
+            TwoJobUpgrade::register(&upgrade.active, second, 55, Arc::new(port));
+        }
+        Changed::Network => {
+            TwoJobUpgrade::register(&upgrade.active, second, 56, prepared_nic);
+        }
+        Changed::TenantAndEpoch => TwoJobUpgrade::register_as(
+            &upgrade.active,
+            second,
+            8,
+            55,
+            PlacementEpoch(2),
+            prepared_nic,
+        ),
+    }
 
     // Activation clears the consumer's waiting bit. An armed TX notification surviving the
-    // rejection distinguishes checking every token first from activating and then detaching.
+    // rejection distinguishes checking every job first from activating and then detaching.
     let first = &upgrade.jobs[0].0;
     let (fds, _) = first.try_clone_handover_fds().unwrap();
     let mut wake = std::fs::File::from(fds.tx_wake_rx_fd);
@@ -4114,15 +4184,14 @@ fn final_token_mismatch_keeps_both_jobs_rings_open() {
 
     let (err, mut wardens) = upgrade.commit();
     assert!(
-        matches!(
-            err,
-            SwitchUpgradeError::Switch(SwitchError::InvalidStateToken(
-                StateTokenError::IdentityMismatch
-            ))
-        ),
+        matches!(err, SwitchUpgradeError::RegistrationSuperseded(job) if job == second),
         "{err:?}"
     );
     assert_wardens_can_send(&mut wardens);
+    if let Some(mut warden) = other_warden {
+        assert!(!warden.is_closed(), "the replacement NIC saw a closed ring");
+        warden.tx_send(&NicFrame::new_ip(vec![0x45; 20])).unwrap();
+    }
     assert!(
         wake.read(&mut [0; 8])
             .expect("first job's TX wake must remain armed")
@@ -4324,10 +4393,16 @@ fn assert_cursor_error(job: &rvisor_worker_switch::LeftOutJob, id: JobId) {
 }
 
 fn check_one_bad_cursor(omitted: usize) {
-    let upgrade = TwoJobUpgrade::prepare(send_prepare);
     let destination = make_udp_transport();
-    upgrade.cache_then_reregister(omitted, destination.local_addr());
-    upgrade.cache_then_reregister(1 - omitted, destination.local_addr());
+    let target = destination.local_addr();
+    let upgrade = TwoJobUpgrade::prepare_after(
+        |active, jobs| {
+            TwoJobUpgrade::cache_then_reregister(active, jobs, omitted, target);
+            TwoJobUpgrade::cache_then_reregister(active, jobs, 1 - omitted, target);
+        },
+        send_prepare,
+        Arc::new(ManualClock::new(0)),
+    );
     let ring = corrupt_tx_head(&upgrade.jobs[omitted].0);
     let (standby, anchor, rx, mut wardens) = upgrade.hand_off();
     let imported = standby.commit_from_peer(&rx, anchor).unwrap();
@@ -4552,8 +4627,12 @@ fn check_location_install_panic(omit_second: bool) {
     // the imported entry's TTL by looking it up on each side of its expiry.
     let destination = make_udp_transport();
     let prepare = |clock: Arc<dyn MonotonicClock>| {
-        let upgrade = TwoJobUpgrade::prepare_with_clock(send_prepare, clock);
-        upgrade.cache_then_reregister(0, destination.local_addr());
+        let target = destination.local_addr();
+        let upgrade = TwoJobUpgrade::prepare_after(
+            |active, jobs| TwoJobUpgrade::cache_then_reregister(active, jobs, 0, target),
+            send_prepare,
+            clock,
+        );
         let ring = omit_second.then(|| corrupt_tx_head(&upgrade.jobs[1].0));
         (upgrade, ring)
     };
