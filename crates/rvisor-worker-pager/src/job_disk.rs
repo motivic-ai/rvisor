@@ -36,10 +36,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rustix::fs::{SeekFrom, seek};
 use rustix::io::Errno;
 use rvisor_blob::{
-    BlobId, BlobStore, DEFAULT_BLOB_CAP, EXTENT_PAGE_SIZE, ExtentRun, ExtentSource, ExtentTree,
-    ExtentWriteStats,
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, DEFAULT_BLOB_CAP, DEFAULT_LEAF_SIZE,
+    EXTENT_PAGE_SIZE, ExtentRun, ExtentSource, ExtentTree, ExtentWriteStats, IndexEnvelope,
+    LeafManifest,
 };
 
+use crate::cache::PagerBlobStore;
 use crate::error::PagerError;
 use crate::presence::format_blob_filename;
 use crate::ram_restore::BlobRangeSource;
@@ -248,6 +250,45 @@ fn is_seek_hole_unsupported(err: Errno) -> bool {
     )
 }
 
+struct DiskTreeStore<'a, S: ?Sized>(&'a S);
+
+impl<S: PagerBlobStore + ?Sized> BlobStore for DiskTreeStore<'_, S> {
+    fn put_data(&self, data: &[u8]) -> Result<(BlobId, BlobMeta), BlobError> {
+        let (id, manifest) = LeafManifest::compute(BlobClass::Data, data, DEFAULT_LEAF_SIZE)?;
+        let meta = self.0.put(&id, data)?;
+        self.0.put_leaf_manifest_sidecar(&id, &manifest)?;
+        Ok((id, meta))
+    }
+
+    fn put_index(&self, env: &IndexEnvelope) -> Result<(BlobId, BlobMeta), BlobError> {
+        self.0.put_index(env)
+    }
+
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.0.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.0.get(id)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        self.0.get_range(id, offset, len)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.0.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, version: Option<&str>) -> Result<bool, BlobError> {
+        self.0.delete(id, version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.0.list(class)
+    }
+}
+
 /// Stream a disk image `file` into an [`ExtentTree`] stored in `store`.
 ///
 /// - The file's byte length MUST be a multiple of 4 KiB (`EXTENT_PAGE_SIZE`); any other length is
@@ -257,11 +298,12 @@ fn is_seek_hole_unsupported(err: Errno) -> bool {
 /// - Scanning holes via `SEEK_DATA`/`SEEK_HOLE` moves `file`'s descriptor seek position.
 /// - Unallocated filesystem holes reported by `SEEK_DATA`/`SEEK_HOLE` are skipped without reading,
 ///   and all-zero 4 KiB pages inside allocated data ranges are omitted so zero runs store nothing.
+/// - Each data put also writes its leaf manifest when the store supports sidecars.
 /// - Memory usage is bounded by `options.window_bytes + blob_cap` regardless of disk size.
 /// - The resulting blobs and root [`BlobId`] depend only on the disk's logical bytes and
 ///   `options.blob_cap`, never on `options.window_bytes` or whether zero pages were stored as
 ///   holes vs allocated zeros.
-pub fn write_disk_tree<S: BlobStore + ?Sized>(
+pub fn write_disk_tree<S: PagerBlobStore + ?Sized>(
     store: &S,
     file: &File,
     options: DiskTreeWriteOptions,
@@ -270,7 +312,8 @@ pub fn write_disk_tree<S: BlobStore + ?Sized>(
     let total_size = file.metadata()?.len();
     validate_disk_len(total_size, "disk image")?;
 
-    let mut writer = ExtentTree::writer(store, total_size, options.blob_cap)?;
+    let store = DiskTreeStore(store);
+    let mut writer = ExtentTree::writer(&store, total_size, options.blob_cap)?;
     let mut buf: Vec<u8> = Vec::new();
     let mut cursor: u64 = 0;
     let mut hole_bytes_skipped: u64 = 0;
