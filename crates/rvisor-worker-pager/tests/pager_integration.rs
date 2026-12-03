@@ -2826,6 +2826,155 @@ fn review_fixes_rvfb_magic_raw_blob_truncated_framed_and_peer_disconnect() {
     assert_eq!(read_at_exact(&res2.file, 0, nested.len()), nested);
 }
 
+struct FramedProbeStore {
+    inner: MemoryStore,
+    sidecar: Option<LeafManifest>,
+    /// Longest reply to a range read that starts at 0.
+    header_limit: usize,
+    header_reads: AtomicU64,
+}
+
+impl BlobStore for FramedProbeStore {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.inner.put(id, data)
+    }
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(id)
+    }
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        if offset == 0 {
+            self.header_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut bytes = self.inner.get_range(id, offset, len)?;
+        if offset == 0 {
+            bytes.truncate(self.header_limit);
+        }
+        Ok(bytes)
+    }
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(id)
+    }
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+}
+
+impl PagerBlobStore for FramedProbeStore {
+    fn get_leaf_manifest_sidecar(&self, _id: &BlobId) -> Result<Option<LeafManifest>, BlobError> {
+        Ok(self.sidecar.clone())
+    }
+}
+
+/// Resolve all of `id` through a fresh daemon over `store` in `mode`.
+fn resolve_framed(
+    tmp: &TempDir,
+    case: &str,
+    store: Arc<FramedProbeStore>,
+    mode: VerifyMode,
+    id: BlobId,
+    len: usize,
+) -> Result<Vec<u8>, PagerError> {
+    let mut cfg = PagerConfig::new(tmp.path().join(case));
+    cfg.verify_mode = mode;
+    let daemon = PagerDaemon::new(cfg, store as Arc<dyn PagerBlobStore>).unwrap();
+    let job = JobId::new(14, 1);
+    daemon
+        .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+        .unwrap();
+    let (c_ep, s_ep) = RingPair::create(default_pager_ring_config()).unwrap();
+    daemon.attach_session(job, s_ep).unwrap();
+    let mut client = PagerClient::connect_endpoint(job, c_ep).unwrap();
+    let res = client.resolve_blob(id, 0, len as u64)?;
+    assert_eq!(res.total_len, len as u64);
+    Ok(read_at_exact(&res.file, 0, len))
+}
+
+#[test]
+fn framed_blob_whose_manifest_ends_past_the_probe_resolves_in_every_verify_mode() {
+    let tmp = TempDir::new("framed-probe");
+    // With 4 KiB leaves, 256 put the end of the embedded manifest past the 8 KiB probe; 160 put
+    // the end of the header past it and the manifest inside it.
+    for (leaves, header_reads) in [(256usize, 3), (160, 2)] {
+        let plain = deterministic_bytes(leaves * 4096, leaves as u8);
+        let (id, manifest, framed) =
+            encode_framed(BlobClass::Data, &plain, 4096, Codec::Lz4).unwrap();
+        assert_ne!(framed.len(), plain.len());
+        for sidecar in [None, Some(manifest)] {
+            for (m, mode) in [VerifyMode::Eager, VerifyMode::Lazy, VerifyMode::SkipTrusted]
+                .into_iter()
+                .enumerate()
+            {
+                let store = Arc::new(FramedProbeStore {
+                    inner: MemoryStore::new(),
+                    sidecar: sidecar.clone(),
+                    header_limit: usize::MAX,
+                    header_reads: AtomicU64::new(0),
+                });
+                store.put(&id, &framed).unwrap();
+                let case = format!("{leaves}-{}-{m}", sidecar.is_some());
+                let got = resolve_framed(&tmp, &case, Arc::clone(&store), mode, id, plain.len())
+                    .unwrap_or_else(|err| panic!("{case}: {err:?}"));
+                assert!(got == plain, "{case}: the raw bytes");
+                assert_eq!(
+                    store.header_reads.load(Ordering::Relaxed),
+                    header_reads,
+                    "{case}: range reads from offset 0"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn framed_header_read_stops_at_the_stored_length_and_at_a_short_reply() {
+    let tmp = TempDir::new("framed-bound");
+    let plain = deterministic_bytes(256 * 4096, 0x71);
+    let (id, _, framed) = encode_framed(BlobClass::Data, &plain, 4096, Codec::Lz4).unwrap();
+
+    // The stored blob ends inside the manifest its prefix announces: nothing past the probe.
+    let cut = Arc::new(FramedProbeStore {
+        inner: MemoryStore::new(),
+        sidecar: None,
+        header_limit: usize::MAX,
+        header_reads: AtomicU64::new(0),
+    });
+    cut.put(&id, &framed[..8200]).unwrap();
+    let err = resolve_framed(
+        &tmp,
+        "cut",
+        Arc::clone(&cut),
+        VerifyMode::Eager,
+        id,
+        plain.len(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PagerError::VerificationFailed(_)), "{err:?}");
+    assert_eq!(cut.header_reads.load(Ordering::Relaxed), 1);
+
+    // The store never returns more than the probe's length from offset 0: one more read, no loop.
+    let short = Arc::new(FramedProbeStore {
+        inner: MemoryStore::new(),
+        sidecar: None,
+        header_limit: 8192,
+        header_reads: AtomicU64::new(0),
+    });
+    short.put(&id, &framed).unwrap();
+    let err = resolve_framed(
+        &tmp,
+        "short",
+        Arc::clone(&short),
+        VerifyMode::Eager,
+        id,
+        plain.len(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PagerError::VerificationFailed(_)), "{err:?}");
+    assert_eq!(short.header_reads.load(Ordering::Relaxed), 2);
+}
+
 #[test]
 fn pager_client_applies_spin_budget_on_connect_and_reconnect() {
     let expected = (

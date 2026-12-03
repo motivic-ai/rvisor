@@ -2362,7 +2362,8 @@ wait
             return;
         };
         vm.ready();
-        // One write: the server admits the Exec while the supervisor is stopping the machine.
+        // One write: the server either admits the Exec before `close_admission` (so it fails
+        // before `Exited`) or refuses it with `INVALID_STATE` once admission is closed.
         let mut frames = Msg::Terminate(WardenTerminate { grace_ms: 0 })
             .encode_frame(99)
             .unwrap();
@@ -2376,7 +2377,7 @@ wait
         vm.client.write_all(&frames).unwrap();
         let (hdr, msg) = recv_msg(&mut vm.client, CONTROL_TIMEOUT);
         if matches!(msg, Msg::Exited(_)) {
-            // The server's reader fell behind the whole stop and refused the Exec itself.
+            // The server's reader fell behind `close_admission` and `notify_exited` wrote first.
             let (late, refusal) = recv_msg(&mut vm.client, CONTROL_TIMEOUT);
             let Msg::Error { code, .. } = refusal else {
                 panic!("an admitted exec was answered after Exited: {refusal:?}")
@@ -2387,10 +2388,16 @@ wait
             return;
         }
         assert_eq!(hdr.correlation_id, 5, "{msg:?}");
-        assert!(
-            matches!(msg, Msg::ExecResult(ResultMsg::Failed { code: -5, .. })),
-            "{msg:?}"
-        );
+        match msg {
+            Msg::ExecResult(ResultMsg::Failed { code: -5, .. }) => {}
+            Msg::Error {
+                code: error_codes::INVALID_STATE,
+                ..
+            } => {
+                eprintln!("exec behind terminate was refused after close_admission");
+            }
+            other => panic!("unexpected reply for exec behind terminate: {other:?}"),
+        }
         vm.exited(99, ExitReason::Killed);
     }
 

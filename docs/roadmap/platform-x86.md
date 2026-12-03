@@ -1,8 +1,8 @@
 # platform-x86 Handover Roadmap
 
-Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via `[contract]` PR) and `rvisor-kernel-platform` (`LinuxHost`, `BackingRegistry`, `PtracePlatform`, `SeccompTrapPlatform`, `KvmPlatform`, x86-64 vDSO, x86-64 `cpu.rs`). All local Linux measurements below ran on AMD Ryzen 9 9950X3D (16C/32T, 80 GiB RAM), Ubuntu 24.04 x86-64 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested AMD-V `/dev/kvm`, `CPUID(7,0).ECX PKU=0 OSPKE=0`, `rustc 1.100.0`, `runsc version release-20261123.2; spec: 1.2.1`).
+Owns the x86-64 side of `rvisor-kernel-arch` (shared contract crate; changes via `[contract]` PR), `rvisor-kernel-platform` (`LinuxHost`, `BackingRegistry`, `PtracePlatform`, `SeccompTrapPlatform`, `KvmPlatform`, x86-64 vDSO, x86-64 `cpu.rs`, and the cross-ISA KVM machine interface `src/kvm/`), and `rvisor-vivid` (x86-64 VMM core, virtio-mmio transport/devices, Linux direct boot, save/restore, and `rvisor-vivid-monitor`).
 
-Last updated at `main` = `9781c6f9` (2026-12-01, after the roadmap scrum on `#1362`; work stretch opened by `#1363`). The numbers in "State on `main`" predate that and are unchanged.
+Last updated at `origin/main` = `2256b4771` (2026-12-03, following the 2026-12-03 checkpoint; see [`docs/checkpoints/2026-12-03-platform-x86.md`](../checkpoints/2026-12-03-platform-x86.md)). Earlier warden scoreboard measurements below ran on AMD Ryzen 9 9950X3D (16C/32T, 80 GiB RAM), Ubuntu 24.04 x86-64 under WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`, nested AMD-V `/dev/kvm`, `CPUID(7,0).ECX PKU=0 OSPKE=0`, `rustc 1.100.0`, `runsc version release-20261123.2; spec: 1.2.1`); Vivid benchmark records from 1–3 December ran on a shared nested-KVM x86-64 cloud VM (Linux 7.0) as recorded in `crates/rvisor-vivid/BENCHMARKS.md`.
 
 ## State on `main`
 
@@ -32,26 +32,33 @@ Last updated at `main` = `9781c6f9` (2026-12-01, after the roadmap scrum on `#13
 - **x86-64 `host_cpu_features()`, `CpuFeatures::guest_view()`, and `x86_64_host_info()` / `x86_64_ami_cpu_caps_mask()` (PRs #625 `c1dc854a`, #1042 `841bde1db`):** Probes host CPUID/XCR0 features, computes guest-visible feature masks (`docs/designs/x86-64-cpu-baseline.md`; wired into `rvisor-warden/src/cpu_snapshot.rs` by kernel `#1083`), and exposes `x86_64_host_info()` / `x86_64_ami_cpu_caps_mask()` wired into `rvisor-worker` `Hello` / Machine Registry by control `#1186` (closing `#1129`).
 - **x86-64 ELF64 vDSO + seqlock `vvar` + warden wiring & follow-ups (K5, PRs #141, #188, #297 `a6ec20b55`, #325, #1050 `a5a18e845`):** 4 KiB ELF64 vDSO (`__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`, `__vdso_clock_getres`), shared `VvarData`/`VvarUpdater`, wired into `rvisor-warden` (`#297`, closes `#291`), with bracketed clock sampling, 500 ms minimum tracking interval, recent-interval slew clamping, and doc fixes (`#1050`, closes `#437`, `#438`, `#439`, `#444`).
 - **Post-Phase-2 3-column end-to-end scoreboards (`cfc91f48`, recorded in `BENCHMARKS.md`):** `rvisor systrap` vs `runsc --platform=systrap` (3-run medians): start-up `20.98` vs `38.74 ms` (`1.85×`), libc-shaped `getpid` `236.51` vs `432.47 ns` (`1.83×`), host PSS `6.49` vs `49.68 MiB` (`7.6×`), snapshot `11.00` vs `13.26 ms` (stw `0.19 ms`), lazy restore `2.79` vs `34.46 ms` (`12.4×`), loopback TCP 64 B RTT `13.90` vs `94.14 µs` (`6.8×`), `busybox sh -c true` `22.82` vs `35.23 ms`, 3,000-file tree `169.75` vs `380.96 ms`.
-- **Repo hygiene & cross-arch build:** Proved by `cargo xtask check` (exit 0) and `cargo clippy --target aarch64-unknown-linux-musl -p rvisor-kernel-platform --all-targets -- -D warnings` (exit 0; native arm64 runtime execution **not verified** locally, covered by `CI/Linux (arm64)`).
+- **Cross-ISA KVM machine interface (`rvisor-kernel-platform/src/kvm/`, shared with `platform-arm64`, settled on `#7`):** Mechanics split and owned handles (`#1393`, `#1428`); `Machine`, `VcpuFd`, `VmExit`, `MachineArch` with x86-64 implementation (`#1450`); settle, save, restore and state blob (`#1481`); dirty tracking over guest and device writes (`#1504`); 64-bit boot state (`#1565`); machine view, TSC frequency in state and view digest in the 44-byte version-3+ header (`#2168`, `#2297`); CPUID hypervisor bit (`#1988`). `GuestRam`: word-wide copy (`#1795`), restore from private file mapping (`#1852`), missing ranges via kernel-mode `userfaultfd` (`#1891`, `#1970`, `#1997`).
+- **`rvisor-vivid` V0 machine core & `rvisor-vivid-monitor` (`#![forbid(unsafe_code)]`, design `docs/designs/vivid-machine.md` `#1406`):**
+  - Crate and brief (`[contract]` `#1432`); split virtqueues and virtio-mmio transport (`#1490`); console and block (`#1512`, `#1749`, `#1785`); ELF64 direct boot and boot tables (`#1610`); machine loop, device threads, pause/resume (`#1678`, `#1685`, `#1722`); live Linux save and restore (`#1783`, `#1854`, `#1880`); partly resident restore and `restore_touched_ranges` (`#1958`, `#2408`); lossless guest-agent channel on second console `hvc1` (`#1954`, `#1998`); extra disks (`#2013`); `virtio-pmem` mapped memory (file-backed, lazy userfaultfd, saved, supplied ahead and by range: `#2038`, `#2051`, `#2056`, `#2105`, `#2132`); refused-page `MachineExit::DeviceError` (`#2141`, `#2151`); uncompressed cpio initial RAM disk (`#2173`); RAM and devices bounded by guest physical address width (`#2381`).
+  - Monitor binary `rvisor-vivid-monitor` speaking `rvisor-warden-control` (`#1967`), `--probe` (`#2163`), overlay disk flags (`#2469`, `platform-arm64`), and `--agent` exec serving (`#2489`, `#2532`).
+  - Contract, fixture, CI: `JobRuntime::Vivid = 2` reserved (`#1923`, `#1968`); `cargo xtask fixtures --vivid` (`#1462`, `#1535`, `#2003`, `#2134`); CI no-skip Vivid guest boot and partial-restore checks (`#2080`, `#2099`).
+  - Benchmarks in `crates/rvisor-vivid/BENCHMARKS.md`: `console_probe`, `restore_ram` (`#1894`), `mapped_cold`, `mapped_ahead` (`#2068`–`#2207`), `restore_partial` (`#2360`, `#2483`), and `root_layouts` (`#2509`, `#2531`, `#2568`, `#2605`).
+- **Additional warden backend improvements (1–3 Dec):** `Platform::reset_vcpu` on KVM and systrap, `Unsupported` on ptrace (`#1830`); KVM ring-3 segment readback (`#1769`); signal-blocked `KVM_RESET_DIRTY_RINGS` (`#1561`); systrap destroy fast path and pre-booted stub pool (`#1560`, `#1712`, `#1483`); FP ownership fixes (`#1731`, `#1745`, `#1766`); 64 MiB chunked `unmap`/`protect` and dead-stub fast fail (`#1964`, `#2063`); KVM timing leaf for cold wardens (`#1355`); `x86_64_microarch_level` (`#1394`).
+- **Repo hygiene & cross-arch build:** Proved by `cargo xtask check` (exit 0) and `CC_aarch64_unknown_linux_musl=clang AR_aarch64_unknown_linux_musl=llvm-ar cargo clippy --target aarch64-unknown-linux-musl -p rvisor-kernel-platform -p rvisor-vivid --all-targets -- -D warnings` (exit 0; native arm64 runtime execution covered by `CI/Linux (arm64)` and emulated-EL2 CI).
 
 ## Next Steps
 
-The scrum on `#1362` gave this swath the Vivid machine core, virtio transport, console and block. Item 1 below is that work. Its parts 1a to 1e land in that order, each as its own pull request or two. Items 2 to 4 are independent of it.
+Roadmap items 1a–1e from 1 December have landed except the Firecracker comparison bench, x86-64 power-off, and the ignored agent-exec acceptance test (devex). Remaining work in priority order:
 
-1. **Vivid machine core (x86-64 first):**
-   - **1a. Split `kvm/x86_64.rs`, behaviour-neutral (`#1393`, merged `cc622837`).** ISA-neutral KVM UAPI, `kvm_ioctl` and the dirty ring move to `kvm/sys.rs` and `kvm/dirty_ring.rs` (compiled on arm64 too); x86-64 UAPI and CPUID helpers move to `kvm/x86_64/`. Proof: unchanged pass counts for `acceptance_kvm_x86_64`, `x86_64_m11_readiness` and `xsave_fp_state` on a host with `/dev/kvm`.
-   - **1b. Owned handles (`#1428`, open).** `Kvm`, `Vm` and `RunPage` in `kvm/vm.rs`, crate-private, with `KvmPlatform` moved onto them. Proof: unchanged tests plus back-to-back `trap_cost` KVM rows.
-   - **1c. Cross-ISA machine interface, two pull requests.** `VcpuFd`, `VmExit`, `Machine` and the `MachineArch` trait as settled on `#7`: the ISA owns the order of VM, vCPU and interrupt-controller creation (`build`) and of save and restore (`flush_to_guest_ram`, `save`, `restore`). The configuration `build` took is plain data that `Machine` keeps; `restore` runs once, on a freshly built machine, and refuses one built from a different configuration. First: `build`, exits, `irqfd` and `ioeventfd` on x86-64 with the in-kernel interrupt controller, tested in this crate with a hand-written guest payload. Second: `flush_to_guest_ram`, `save`, `restore` and the configuration encoding, with a round-trip test. Both need the platform-arm64 lead's signed review.
-   - **1d. Machine loop, virtio-mmio transport, console, block, Linux direct boot** in the new crate `rvisor-vivid`, which carries `#![forbid(unsafe_code)]` (owner approval on `#1381`). Proof: stock Linux kernel to guest exec, a committed bench in `rvisor-vivid` with a Firecracker column on the same host, and a resume test that keeps a value in RAM and a file offset. The guest kernel and root filesystem come from `cargo xtask fixtures --vivid`, which this swath writes and devex reviews (`#1388`); design in `docs/designs/vivid-machine.md` (`#1406`).
-   - **1e. `JobRuntime::Vivid` `[contract]` pull request**, after the boot-to-exec proof is on `main`. Control reviews the wire change; devex renames the Python `vm` placeholder in it.
-   - Joins: network's virtio-net on `NicPort` after the transport passes a frame loopback test; devex's agent over a second virtio console (`#1365`); gpu's passthrough device needs a host with both KVM and a GPU, which does not exist yet.
-   - Windows and UEFI are a later proposal, after the Linux boot proof.
-2. **amd64 build-variant predicate (`#1394`, open):** `x86_64_microarch_level(&CpuFeatures)` in `cpu.rs`, for control's image-build placement hook (`linux/amd64` `variant` `v1`..`v4`).
-3. **Extended FP state (`#1382`):** kernel takes the storage, after `#1351` and `#1352`. This swath owes the tests: AVX and AVX-512 state surviving a mid-stream snapshot and `fork` on all three backends.
-4. **Hardware-gated x86-64 milestones (`#261`):**
-   - **Second nested-Intel run:** the test half passed at `97205658` on a nested Intel host with Linux 7.0 (results on `#261`). The bench half is owed, three runs each on a quiet host, recorded in `BENCHMARKS.md`.
-   - **Bare-metal KVM run:** settle K2 Arrangement (a) vs (b) (`docs/designs/k2-ring0-kvm.md`), bare-metal `WRPKRU` reference numbers, and whether KVM becomes the default backend on bare-metal hosts. No bare-metal host exists yet.
-   - **Production K2 (warden in KVM guest ring 0):** depends on the bare-metal KVM measurement.
+1. **In-flight & immediate obligations:**
+   - **`#2542` (`rvisor-warden-control` + `rvisor-vivid`):** Optional `send_buffer_size` on `WardenControlConfig`, fixed socket send budget in `rvisor-vivid-monitor`, and required stall check in `linux_agent::a_client_that_stops_reading_holds_up_no_other` (kernel sign-off on `rvisor-warden-control`).
+   - **`#2561` / `#1971` (Vivid root layouts & lazy fetch):** Add `--arms` and the three `LazyJobDisk` arms (`lazy-64k`, `lazy-8m`, `lazy-8m-prefetch`) to `benches/root_layouts.rs` for storage's fetch-policy sittings; fold the orchestrator's recovered second-host `#1971` transcript into `BENCHMARKS.md` and fix the `#2605` tmpfs caption; run `files-2000000` `enumerate` + `verify` sittings and record them.
+   - **`#2530` adoption (after kernel's `#2604` merges):** Use `ControlCommand::Exec::admitted_at`, call `close_admission` before shutdown drains, and handle `COMMAND_QUEUE_FULL` in `rvisor-vivid-monitor`.
+2. **Remaining Vivid V0 items & promised follow-ups:**
+   - **x86-64 guest power-off (`docs/designs/vivid-machine.md` section 7):** Decide power-off mechanism and un-ignore `guest_reset_and_power_off_are_reported_distinctly` in `tests/acceptance_v0.rs`.
+   - **Firecracker comparison benchmark** in `crates/rvisor-vivid/benches/` (and paired end-to-end benchmark with devex once a Vivid job runs end-to-end, `#1363`).
+   - **Follow-ups from earlier threads:** 256 KiB arm and "runs handed over" column in `mapped_ahead` (`#2057`), PMU CPUID policy and machine-check MSRs (`#1481`), page-cache residency verification in `restore_ram` and `mapped_cold` (`#2097`), and hosted Intel CI boot diagnosis once devex runs `platform-x86/boot-diag-hv` (`#1938`).
+3. **Extended FP state (`#1382`):** Once kernel names its branch for task-table / snapshot extended XSAVE storage, add the x86-64 tests verifying AVX and AVX-512 state survive mid-stream snapshot and `fork` on all three warden backends.
+4. **Remaining `#1483` items:** Ptrace stub pool, `gettid` caching, and x86-64 backends for batched `protect` once kernel proposes the contract.
+5. **Hardware-gated x86-64 milestones (`#261`):**
+   - **Bench re-baseline / nested-Intel bench half:** Run `trap_cost`, `systrap_mt`, `kvm_dirty_log`, `dirty_pages`, `live_handover`, `k3_patch_and_k4`, and `cargo xtask bench runtime` (3 runs each, recorded in `BENCHMARKS.md`).
+   - **Bare-metal KVM run:** Settle K2 Arrangement (a) vs (b) (`docs/designs/k2-ring0-kvm.md`), bare-metal `WRPKRU` reference numbers, and whether KVM becomes the default backend on bare-metal hosts. No bare-metal host exists yet.
+   - **Production K2 (warden in KVM guest ring 0):** Depends on the bare-metal KVM measurement.
 
 ## Decisions
 
@@ -114,14 +121,24 @@ The scrum on `#1362` gave this swath the Vivid machine core, virtio transport, c
 - **Run real guests under CPU scarcity:** Static glibc guests under `target/release/rvisor-warden --run <elf> -- <args>` with `taskset -c 0` and `taskset -c 0-1` catch XSAVE, fork-cost, and spin-contention bugs that idle micro-benchmarks hide.
 - **Pre-check before opening PRs:** Full 16-XMM save/restore + 16-byte stack alignment + `cld` + `CS.CPL == 3` guard before `swapgs` in Ring-0 handlers; validate guest pointer alignment and 4-level `PTE_USER` / `!PDE_PS` / `CANONICAL_USER_MAX`; never create Rust `&[u8]`/`&mut` references into shared guest/stub memory (use `addr_of!`/`addr_of_mut!` and volatile/atomic ops).
 
+### Vivid & cross-arch traps
+- **Fixture without the guest agent stops the suite:** With `RVISOR_VIVID_FIXTURE` set, `tests/guest_agent.rs` panics on a fixture built without `--vivid-agent built` and `--vivid-initrd`, preventing later test binaries from running. Rebuild after any change to `fixtures/vivid/` or `crates/xtask/src/vivid_fixture.rs`.
+- **Whole-library `rvisor-kernel-platform` runs interrupt KVM tests (`#2231`, `#2262`):** Stub children from ptrace/systrap tests leave `SIGCHLD` for any thread, causing `KVM_RUN` to return early. Run KVM tests isolated or via nextest (process per test).
+- **Signal during `KVM_RESET_DIRTY_RINGS` (`#1561`):** Leaves harvested entries unreset on Linux 7.0; keep signals blocked around the ioctl.
+- **arm64 cross-lint of `rvisor-vivid`:** Since `#2495`, dev-dependencies pull `ring` into arm64 test builds; cross-linting from x86-64 requires `CC_aarch64_unknown_linux_musl=clang AR_aarch64_unknown_linux_musl=llvm-ar` (or `llvm-ar-18`).
+- **Hosted Intel CI runners differ (`#1909`, `#1938`):** A vCPU on unwalkable page tables returns `VmExit::InternalError(3)` immediately rather than running until kicked; Linux boot under Vivid on hosted Intel runners remains under investigation (`#1938`).
+- **Benchmark preparation can shift measurements (`#2207`):** Touching a writable image before `remount,ro` dirties directory atimes and changes fetch counts; only inspect after read-only mount.
+
 ## Asked of others
 
 ### Waiting on other swaths and the orchestrator
 
-- **kernel:** extended FP state in task tables, `fork` and snapshot manifests (`#1382`).
-- **platform-arm64:** signed review of the two machine-interface pull requests (part 1c) against the shape settled on `#7`.
-- **devex:** review of the `crates/xtask` part of the Vivid fixture pull request, one `ci-plan.py` output when the first test needs the fixture, and the guest agent able to run as PID 1 (`#1388`, `#1365`).
-- **orchestrator:** a bare-metal x86-64 KVM host when one exists (`#261`).
+- **devex (`#1938`):** One more run of `platform-x86/boot-diag-hv` on an Intel host of the hosted x86-64 CI runner; closing `#1737` (both platform-x86 changes `#1785` and `#1795` are on `main`).
+- **kernel (`#1382`, `#2542`, `#2604`):** Extended FP state in task tables, `fork`, and snapshot manifests (`#1382`); sign-off on `rvisor-warden-control` for `#2542`; merge of `#2604` (`#2530`).
+- **storage (`#1788`, `#2561`):** Prefetch scheduling overlap on Vivid restore (`#1788`); blob-store fetch-policy sittings once the lazy `root_layouts` arms land (`#2561`).
+- **control (`#2156`, `#1994`):** Advertising the Vivid machine view and matching at placement (`#2156`); updated head on `#1994` after requested CLI test fix.
+- **data (`#2133`):** Updated head for third look after accepted Raft fence-raise finding.
+- **orchestrator (`#261`):** Bare-metal x86-64 KVM host when available.
 
 ### Answered or done recently
 
