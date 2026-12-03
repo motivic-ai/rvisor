@@ -842,6 +842,8 @@ pub struct DrainReport {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SniProxyMetrics {
     pub connections_accepted: u64,
+    pub connections_registration_failed: u64,
+    pub connections_handler_start_failed: u64,
     pub connections_routed: u64,
     pub connections_sni_parse_failed: u64,
     pub connections_unknown_sni: u64,
@@ -884,6 +886,15 @@ pub struct SniProxyServer {
 impl SniProxyServer {
     /// Bind `config.listen_addr` (`127.0.0.1:0` in tests) and spawn the SNI proxy accept loop.
     pub fn start(config: SniProxyConfig, directory: Arc<dyn SniDirectory>) -> io::Result<Self> {
+        Self::start_with_spawn(config, directory, SniConnection::spawn)
+    }
+
+    /// `spawn` returns an error only when no handler was started.
+    fn start_with_spawn(
+        config: SniProxyConfig,
+        directory: Arc<dyn SniDirectory>,
+        mut spawn: impl FnMut(SniConnection) -> io::Result<JoinHandle<()>> + Send + 'static,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(config.listen_addr)?;
         let listen_addr = listener.local_addr()?;
 
@@ -918,32 +929,46 @@ impl SniProxyServer {
                                 let mut m = shared_bg.metrics.lock().unwrap();
                                 m.connections_accepted += 1;
                             }
-                            if let Ok(client_clone) = stream.try_clone() {
-                                let mut reg = shared_bg.active.lock().unwrap();
-                                reg.conns.insert(
-                                    conn_id,
-                                    ActiveConnHandle {
-                                        client: client_clone,
-                                        backend: None,
-                                    },
-                                );
+                            // Drain needs its own handle before the handler can start.
+                            let Ok(client_clone) = stream.try_clone() else {
+                                shared_bg
+                                    .metrics
+                                    .lock()
+                                    .unwrap()
+                                    .connections_registration_failed += 1;
+                                continue;
+                            };
+                            shared_bg.active.lock().unwrap().conns.insert(
+                                conn_id,
+                                ActiveConnHandle {
+                                    client: client_clone,
+                                    backend: None,
+                                },
+                            );
+                            if spawn(SniConnection {
+                                conn_id,
+                                client: stream,
+                                client_addr,
+                                local_addr: listen_addr,
+                                config: config.clone(),
+                                directory: Arc::clone(&directory),
+                                shared: Arc::clone(&shared_bg),
+                            })
+                            .is_err()
+                            {
+                                shared_bg
+                                    .metrics
+                                    .lock()
+                                    .unwrap()
+                                    .connections_handler_start_failed += 1;
+                                // A starter that failed may still hold a handle to the socket.
+                                let removed =
+                                    shared_bg.active.lock().unwrap().conns.remove(&conn_id);
+                                if let Some(handle) = removed {
+                                    let _ = handle.client.shutdown(Shutdown::Both);
+                                }
+                                shared_bg.active_cv.notify_all();
                             }
-                            let cfg = config.clone();
-                            let dir = Arc::clone(&directory);
-                            let st = Arc::clone(&shared_bg);
-                            let _ = thread::Builder::new()
-                                .name(format!("rvisor-sni-conn-{conn_id}"))
-                                .spawn(move || {
-                                    handle_sni_connection(
-                                        conn_id,
-                                        stream,
-                                        client_addr,
-                                        listen_addr,
-                                        cfg,
-                                        dir,
-                                        st,
-                                    );
-                                });
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => {
@@ -1080,15 +1105,34 @@ impl Drop for ConnGuard {
     }
 }
 
-fn handle_sni_connection(
+struct SniConnection {
     conn_id: u64,
-    mut client: TcpStream,
+    client: TcpStream,
     client_addr: SocketAddr,
     local_addr: SocketAddr,
     config: SniProxyConfig,
     directory: Arc<dyn SniDirectory>,
     shared: Arc<ProxySharedState>,
-) {
+}
+
+impl SniConnection {
+    fn spawn(self) -> io::Result<JoinHandle<()>> {
+        thread::Builder::new()
+            .name(format!("rvisor-sni-conn-{}", self.conn_id))
+            .spawn(move || handle_sni_connection(self))
+    }
+}
+
+fn handle_sni_connection(conn: SniConnection) {
+    let SniConnection {
+        conn_id,
+        mut client,
+        client_addr,
+        local_addr,
+        config,
+        directory,
+        shared,
+    } = conn;
     let _guard = ConnGuard {
         conn_id,
         shared: Arc::clone(&shared),
@@ -1280,7 +1324,140 @@ pub fn forward_raw_tcp_to_peer(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
+
+    /// Bounds a hang only; no assertion depends on anything finishing sooner.
+    const HANG: Duration = Duration::from_secs(60);
+
+    /// Fails the first connection's start and keeps its stream open until the accept loop ends.
+    /// Later handlers start as in production; `done` hears whether each returned without
+    /// panicking.
+    fn fail_first_handler(
+        done: mpsc::Sender<bool>,
+    ) -> impl FnMut(SniConnection) -> io::Result<JoinHandle<()>> + Send + 'static {
+        let mut held = Vec::new();
+        move |conn| {
+            if conn.conn_id == 1 {
+                held.push(conn.client);
+                return Err(io::Error::other("injected handler start failure"));
+            }
+            // The watcher starts first, so that an error here still means no handler started.
+            let (give, take) = mpsc::channel::<JoinHandle<()>>();
+            let done = done.clone();
+            let watcher = thread::Builder::new().spawn(move || {
+                if let Ok(handler) = take.recv() {
+                    let _ = done.send(handler.join().is_ok());
+                }
+            })?;
+            let _ = give.send(conn.spawn()?);
+            Ok(watcher)
+        }
+    }
+
+    fn assert_client_closed(mut client: TcpStream) {
+        client.set_read_timeout(Some(HANG)).unwrap();
+        let read = client.read(&mut [0]).map_err(|e| e.kind());
+        assert!(
+            matches!(read, Ok(0) | Err(io::ErrorKind::ConnectionReset)),
+            "{read:?}"
+        );
+    }
+
+    fn accept_before_hang(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + HANG;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(HANG)).unwrap();
+                    return stream;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "the proxy never connected");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn handler_start_failure_closes_client_and_leaves_nothing_to_drain() {
+        let mut proxy = SniProxyServer::start_with_spawn(
+            SniProxyConfig::default(),
+            Arc::new(InMemorySniDirectory::default()),
+            fail_first_handler(mpsc::channel().0),
+        )
+        .unwrap();
+        // The accept loop counts and unregisters before it shuts the socket down.
+        assert_client_closed(TcpStream::connect(proxy.local_addr()).unwrap());
+        assert_eq!(proxy.active_connections(), 0);
+        assert_eq!(
+            proxy.metrics(),
+            SniProxyMetrics {
+                connections_accepted: 1,
+                connections_handler_start_failed: 1,
+                ..Default::default()
+            }
+        );
+        let report = proxy.begin_drain(HANG);
+        assert_eq!((report.drained_gracefully, report.forcibly_reset), (0, 0));
+    }
+
+    #[test]
+    fn next_connection_routes_after_handler_start_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let directory = Arc::new(InMemorySniDirectory::default());
+        directory.insert(
+            "app.example",
+            SniTarget {
+                job_id: JobId::new(1, 1),
+                backend_addr: listener.local_addr().unwrap(),
+            },
+        );
+        let (done, handler_done) = mpsc::channel();
+        let mut proxy = SniProxyServer::start_with_spawn(
+            SniProxyConfig {
+                hello_read_timeout: HANG,
+                backend_connect_timeout: HANG,
+                ..Default::default()
+            },
+            directory,
+            fail_first_handler(done),
+        )
+        .unwrap();
+        assert_client_closed(TcpStream::connect(proxy.local_addr()).unwrap());
+
+        let mut client = TcpStream::connect(proxy.local_addr()).unwrap();
+        client.set_read_timeout(Some(HANG)).unwrap();
+        let hello = build_tls_client_hello("app.example", 0, 0);
+        client.write_all(&hello).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+
+        let mut backend = accept_before_hang(&listener);
+        let mut received = Vec::new();
+        backend.read_to_end(&mut received).unwrap();
+        let (header, len) = ProxyV2Header::decode(&received).unwrap();
+        assert_eq!(header.src_addr, Some(client.local_addr().unwrap()));
+        assert_eq!(&received[len..], hello);
+        assert_eq!(proxy.metrics().connections_routed, 1);
+        assert_eq!(proxy.active_connections(), 1);
+        backend.write_all(b"ok").unwrap();
+        drop(backend);
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"ok");
+
+        assert!(handler_done.recv_timeout(HANG).unwrap(), "handler panicked");
+        assert_eq!(proxy.active_connections(), 0);
+        let metrics = proxy.metrics();
+        assert_eq!(metrics.connections_accepted, 2);
+        assert_eq!(metrics.connections_handler_start_failed, 1);
+        assert_eq!(proxy.begin_drain(HANG).forcibly_reset, 0);
+    }
 
     #[test]
     fn incremental_sni_handles_pq_client_hello_byte_by_byte_and_multi_record() {
