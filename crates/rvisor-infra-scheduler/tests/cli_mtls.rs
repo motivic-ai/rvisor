@@ -814,7 +814,7 @@ fn cli_mtls_embedded_log_rejects_worker_svid_on_rvsc_and_enforces_role_separatio
     write_svid_pem_files(&sched_paths, &sched_leaf, &bundle).expect("write sched PEMs");
 
     // 1. CLI embedded-log mode (`--state-dir` + `--tls-*`): Worker SVID cannot speak RVSC.
-    let mut sched_proc = ChildGuard(
+    let sched_proc = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_rvisor-infra-scheduler"))
             .args([
                 "--listen",
@@ -842,7 +842,7 @@ fn cli_mtls_embedded_log_rejects_worker_svid_on_rvsc_and_enforces_role_separatio
     );
     let cli_addr = wait_for_addr_file(&addr_file, Duration::from_secs(10));
 
-    let worker_store = Arc::new(RotatingSvidStore::new(worker_leaf.clone()));
+    let worker_store = Arc::new(RotatingSvidStore::new(&worker_leaf).expect("worker resolver"));
     let worker_connector = WorkerMtlsConnector::new(
         TRUST_DOMAIN,
         REGION,
@@ -853,50 +853,30 @@ fn cli_mtls_embedded_log_rejects_worker_svid_on_rvsc_and_enforces_role_separatio
 
     // Worker sends RVSC ControlMessage::Ping — must be dropped with no reply.
     let (mut rvsc_stream, _) = worker_connector
-        .connect_scheduler(cli_addr)
+        .connect(cli_addr)
         .expect("worker TLS handshake to embedded-log scheduler");
     rvsc_stream
         .get_ref()
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    write_control_frame(&mut rvsc_stream, &ControlMessage::Ping, 1).expect("write RVSC Ping");
+    write_control_frame(&mut rvsc_stream, 1, &ControlMessage::Ping).expect("write RVSC Ping");
     let _ = rvsc_stream.flush();
     assert!(
-        !matches!(read_control_frame(&mut rvsc_stream), Ok(Some(_))),
+        read_control_frame(&mut rvsc_stream).is_err(),
         "Worker SVID must never receive an RVSC reply from embedded-log mTLS scheduler"
     );
 
     // Same Worker SVID speaking RVSP still joins cleanly.
     let (mut rvsp_stream, _) = worker_connector
-        .connect_scheduler(cli_addr)
+        .connect(cli_addr)
         .expect("worker TLS handshake for RVSP");
     rvsp_stream
         .get_ref()
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let join_frame = WorkerMessage::JoinRequest(JoinRequest {
-        min_protocol_version: DEFAULT_FRAME_VERSION,
-        max_protocol_version: DEFAULT_FRAME_VERSION,
-        identity: "worker-emb".to_owned(),
-        listen_addr: "127.0.0.1:19999".to_owned(),
-        tunnel_addr: String::new(),
-        probe: HostProbe {
-            arch: HostArch::X86_64,
-            has_kvm: true,
-            vivid: false,
-            vivid_partial_restore: false,
-            cpu_millis_total: 4_000,
-            memory_mib_total: 8_192,
-            gpu_count: 0,
-            gpu_model: String::new(),
-            gpu_classes: Vec::new(),
-            cpu_fingerprint: [0x11; 32],
-            reclaimable: false,
-            shape_class: 0,
-        },
-    })
-    .encode_frame_with_version(DEFAULT_FRAME_VERSION, 1)
-    .expect("encode JoinRequest");
+    let join_frame = make_join_request("worker-emb")
+        .encode_frame(1)
+        .expect("encode JoinRequest");
     rvsp_stream
         .write_all(&join_frame)
         .expect("write JoinRequest");
@@ -917,22 +897,18 @@ fn cli_mtls_embedded_log_rejects_worker_svid_on_rvsc_and_enforces_role_separatio
     // 2. Embedded-log mTLS listener allowing both Worker and Api roles:
     //    Api SVID may speak RVSC, but must be rejected on RVSP; Worker SVID may speak RVSP,
     //    but must be rejected on RVSC.
-    let sched_store = Arc::new(RotatingSvidStore::new(sched_leaf));
+    let sched_store = Arc::new(RotatingSvidStore::new(&sched_leaf).expect("sched resolver"));
     let mtls_cfg =
         SchedulerMtlsConfig::new(TRUST_DOMAIN, REGION, sched_store, auth.trust_bundle_store())
             .expect("scheduler mtls cfg")
             .with_additional_role(SvidRoleKind::Api);
-    let server = SchedulerServer::start(
-        SchedulerConfig::new(
-            "127.0.0.1:0".parse().unwrap(),
-            SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1))),
-        )
-        .with_mtls(mtls_cfg),
-    )
-    .expect("start embedded-log mTLS scheduler with Api role");
+    let mut srv_cfg = SchedulerConfig::embedded("127.0.0.1:0", tmp.path().join("dual-state"));
+    srv_cfg.mtls = Some(mtls_cfg);
+    let server =
+        SchedulerServer::start(srv_cfg).expect("start embedded-log mTLS scheduler with Api role");
     let srv_addr = server.local_addr();
 
-    let api_store = Arc::new(RotatingSvidStore::new(api_leaf));
+    let api_store = Arc::new(RotatingSvidStore::new(&api_leaf).expect("api resolver"));
     let api_as_worker_connector = WorkerMtlsConnector::new(
         TRUST_DOMAIN,
         REGION,
@@ -943,7 +919,7 @@ fn cli_mtls_embedded_log_rejects_worker_svid_on_rvsc_and_enforces_role_separatio
 
     // Api SVID sending RVSP JoinRequest must be dropped with no reply.
     let (mut api_rvsp, _) = api_as_worker_connector
-        .connect_scheduler(srv_addr)
+        .connect(srv_addr)
         .expect("api TLS handshake for RVSP probe");
     api_rvsp
         .get_ref()
@@ -961,32 +937,32 @@ fn cli_mtls_embedded_log_rejects_worker_svid_on_rvsc_and_enforces_role_separatio
 
     // Same Api SVID sending RVSC ControlMessage::Ping succeeds.
     let (mut api_rvsc, _) = api_as_worker_connector
-        .connect_scheduler(srv_addr)
+        .connect(srv_addr)
         .expect("api TLS handshake for RVSC");
     api_rvsc
         .get_ref()
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    write_control_frame(&mut api_rvsc, &ControlMessage::Ping, 2).expect("write RVSC Ping");
+    write_control_frame(&mut api_rvsc, 2, &ControlMessage::Ping).expect("write RVSC Ping");
     api_rvsc.flush().expect("flush RVSC Ping");
-    let pong = read_control_frame(&mut api_rvsc).expect("read RVSC Pong");
+    let (_, pong) = read_control_frame(&mut api_rvsc).expect("read RVSC Pong");
     assert!(
-        matches!(pong, Some((_, ControlMessage::Pong))),
+        matches!(pong, ControlMessage::Pong { .. }),
         "expected RVSC Pong for Api SVID, got {pong:?}"
     );
 
     // Worker SVID sending RVSC on the same dual-role listener is still rejected.
     let (mut worker_rvsc, _) = worker_connector
-        .connect_scheduler(srv_addr)
+        .connect(srv_addr)
         .expect("worker TLS handshake on dual-role listener");
     worker_rvsc
         .get_ref()
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    write_control_frame(&mut worker_rvsc, &ControlMessage::Ping, 3).expect("write RVSC Ping");
+    write_control_frame(&mut worker_rvsc, 3, &ControlMessage::Ping).expect("write RVSC Ping");
     let _ = worker_rvsc.flush();
     assert!(
-        !matches!(read_control_frame(&mut worker_rvsc), Ok(Some(_))),
+        read_control_frame(&mut worker_rvsc).is_err(),
         "Worker SVID must be rejected on RVSC even when Api role is enabled"
     );
 
