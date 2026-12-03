@@ -41,9 +41,9 @@ Last full pass at `origin/main` `2256b477` (2026-12-03; post-pause resume, `#263
 
 | PR / issue | What | State | Next |
 |---|---|---|---|
-| `#2581` (`devex/ci-local-edge`) | CI: require `local_edge_routes_to_sandbox` (`RVISOR_REQUIRE_LOCAL_EDGE=1`) and run `rvisor` tests on edge changes (`Part of #2367`) | Draft; merged with `main` (4 `.github/` files); CI and independent review in progress | Verify `RAN` lines in both CI job logs, mark ready, `/trunk merge`, close `#2367` |
-| `#2616` (`devex/parity-future-wakeup`) | Parity driver `future_wakeup` multi-process mode + test-only future adapter (`Part of #2486`) | Clean commit on `main`; 50 parity unit tests pass on macOS; Linux loopback `rvisor-infra-data` runs in progress | Open draft PR, post PR + two notes on `#2616`, independent review, queue when green |
-| `#2071` (`devex/function-deploy`) | Python SDK deployed Function + replica + inline-spec support in `functions.rs` (`#1384`, prereq for `#1932`) | Draft; merges cleanly with `main`; waiting on control's review of `functions.rs` and inline-spec disposition | Merge `main`, push, re-verify CI, follow up with control on `#2071`/`#1384` |
+| `#2581` (`devex/ci-local-edge`) | CI: require `local_edge_routes_to_sandbox` (`RVISOR_REQUIRE_LOCAL_EDGE=1`) and run `rvisor` tests on edge changes (`Part of #2367`) | Draft; merged with `main` (4 `.github/` files); pass-2 independent review approved at `235e0b9d`; CI running | Verify `RAN` lines in both CI job logs, mark ready, `/trunk merge`, close `#2367` |
+| `#2644` (`devex/parity-future-wakeup`) | Parity driver `future_wakeup` multi-process mode + test-only future adapter (`Part of #2486`, `Closes #2616`) | Ready, approved, CI green, queued in Trunk Merge Queue (`/trunk merge` posted at `bd577cf4`); 50 unit tests + 4 live loopback `rvisor-infra-data` trials passed on Linux x86-64; notes posted on `#2616` | Watch Trunk merge and verify covering `main` CI run |
+| `#2071` (`devex/function-deploy`) | Python SDK deployed Function + replica + inline-spec support in `functions.rs` (`#1384`, prereq for `#1932`) | Draft; merged with `main` (`61217ad1`); control approved the `SpecStore` disposition and requested two changes in `functions.rs` + tests in `create_inline_spec.rs` | Address control's two `functions.rs` findings + tests, get independent review of Python/e2e files and control's re-read, then hand off to orchestrator for queue |
 | `#1672` (`devex/sdk-tunnels`) | SDKs and CLI sandbox tunnels | Draft, conflicting; previously approved by devex reviewer | Held for control's `#1616` and owner approval of `#1478`; rebase when route is on `main` |
 | `#1646` (`devex/dashboard-metrics-charts`) | Dashboard measured CPU and memory charts | Draft, conflicting; previously approved by devex reviewer | Held for control's metrics route (`#1543`); rebase when route is on `main` |
 
@@ -51,7 +51,7 @@ Last full pass at `origin/main` `2256b477` (2026-12-03; post-pause resume, `#263
 
 ## Work after the `#1362` scrum (remaining)
 
-1. **Drain open PRs & baselines:** Land `#2581` (close `#2367`), `#2616` (`Part of #2486`), and unblock `#2071` (with control). Re-establish local Linux x86-64 baselines on the new build host before recording new numbers.
+1. **Drain open PRs & baselines:** Land `#2581` (close `#2367`), `#2644` (`Part of #2486`, `Closes #2616`), and finish control's two requested fixes on `#2071` (`#1384`). Re-establish local Linux x86-64 baselines on the new build host before recording new numbers.
 2. **SDK compute and data parity (`#1384`, `#1932`, `#1874`, `#2485`):** Chain after `#2071`: two-step deployed Workflow runner as Function replicas (`#1932`), then Server deploy (`#1557`). Publish the first matched paired Dict/Queue comparison against Modal (`#1874`). Add named Queue partition flags/adapter once data's port lands (`#2485`).
 3. **Runtime, scheduler, & build-context performance (`#2198`, `#1581`, `#1848`, `#2097`):** Run the four-leg `res-100k` null-worker grid once control names an approved head of `#2488` (`#2198`); rerun the two-machine build-context upload record (`#1581`); measure per-test CI cost ranking and filtered-plan sharding (`#1848`). Verify page residency or tmpfs for any warm-read benchmark (`#2097`).
 4. **Vivid first slice (`#1919`, `#1388`, `#1737`, `#2149`):** Scope and land `runtime="vivid"` in SDK/CLI against control's `#2241`, add the end-to-end Vivid test (create, exec, terminate, snapshot, restore, resume vs clone), and run the paired lifecycle benchmark once the worker/API slice is on `main`.
@@ -82,7 +82,7 @@ Last full pass at `origin/main` `2256b477` (2026-12-03; post-pause resume, `#263
 - **Bare-metal non-nested KVM comparison (`Ptrace` vs `SeccompTrap` vs `KVM` vs `runsc`):** Waiting on bare-metal x86-64/arm64 KVM hardware (`#261`).
 - **Image build submit body (`#1366`), job-scoped tunnel route shape (`#1478`), Vivid overlay init location (`#2149`), and `#2472` vendor report:** Waiting on owner decisions.
 - **Compact varint option in `rvrpc-codegen`:** Settle with `ListSandboxes(1000)` WAN measurement under load.
-- **Dashboard performance targets (`#1364`):** Provisional pending browser pass and cursor routes.
+- **Dashboard performance targets (provisional targets from closed `#1364`):** Pending browser pass and cursor routes.
 
 ---
 
@@ -95,7 +95,7 @@ Last full pass at `origin/main` `2256b477` (2026-12-03; post-pause resume, `#263
 - **Conflicting or late CI runs:** Conflicting PRs get no CI run; `workflow_dispatch` does not satisfy required checks. Close and reopen if a head is left without a run.
 - **One `CARGO_TARGET_DIR` per checkout:** Never share `CARGO_TARGET_DIR` across worktrees; rebuild binaries after rebase/merge before running tests that spawn them; remove idle `target/` dirs to protect shared disk.
 - **Python & process hygiene:** Always set `PYTHONDONTWRITEBYTECODE=1`, stage by explicit path (never directories), wrap servers/E2E in `timeout` with process-group cleanup (`start_new_session=True` + `killpg`), never use `pkill`/`killall`, no fixed `/tmp` paths or fixed ports.
-- **Host & measurement limits (WSL2 x86-64 dev host):** `/dev/kvm` is nested; no native `/dev/nvidia*`; no local arm64. Never mix architectures or compare numbers across different hosts/days; always run ≥3 back-to-back trials and report min–max spread. Scrub hostnames, usernames, and local paths from committed raw outputs.
+- **Host & measurement limits:** On WSL2 or nested-KVM x86-64 Linux build hosts, `/dev/kvm` is nested, there is no native `/dev/nvidia*`, and there is no local arm64; macOS has 16 KiB pages and no Linux KVM. Never mix architectures or compare numbers across different hosts/days; always run ≥3 back-to-back trials and report min–max spread. Scrub hostnames, usernames, and local paths from committed raw outputs.
 - **Recurring review findings (pre-check):** `rvisor-rpc` `GOAWAY`/`FRAME_OPEN` SeqCst pairing and connection poisoning; SDK/CLI/Python reject `"general"` tier, no replay without `Idempotency-Key`, redact secrets/tickets in `Debug`/`__repr__`, validate path segments and hex digests client-side, preserve `to_dict()`/`from_dict()` parity, clean up ephemeral sandboxes on error, never silently ignore CLI flags.
 
 ---
@@ -103,7 +103,7 @@ Last full pass at `origin/main` `2256b477` (2026-12-03; post-pause resume, `#263
 ## Asked of others & Hardware
 
 ### Open cross-swath asks
-- **`#1384` / `#2071` (`control`):** Review of `crates/rvisor-infra-api/src/functions.rs` inline-spec composition and disposition on `POST`/`PATCH /v1/functions`.
+- **`#1384` / `#2071` (`control`):** Control approved the `SpecStore` disposition and requested two fixes in `crates/rvisor-infra-api/src/functions.rs`; devex is addressing them for control's quick re-read.
 - **`#1366` (`storage`, `control`):** Build-context upload and build-submit routes.
 - **`#1543`, `#1478` (`control`):** Sandbox metrics route (unblocks `#1646`); job-scoped tunnel route `#1616` (unblocks `#1672`).
 - **`#2198` (`control`):** Approved head of `#2488` for the four-leg `res-100k` null-worker grid.
