@@ -340,8 +340,15 @@ fn recv_worker_msg(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
 }
 
 fn accept_and_join(listener: &TcpListener) -> TcpStream {
+    accept_and_join_until(listener, Instant::now() + Duration::from_secs(10), 30_000)
+}
+
+fn accept_and_join_until(
+    listener: &TcpListener,
+    deadline: Instant,
+    lease_duration_ms: u64,
+) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
     let mut stream = loop {
         match listener.accept() {
             Ok((s, _)) => break s,
@@ -353,7 +360,7 @@ fn accept_and_join(listener: &TcpListener) -> TcpStream {
     };
     stream.set_nonblocking(false).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))
         .unwrap();
     let (hdr, msg) = recv_worker_msg(&mut stream);
     assert!(matches!(msg, WorkerMessage::JoinRequest(_)));
@@ -362,7 +369,7 @@ fn accept_and_join(listener: &TcpListener) -> TcpStream {
         &WorkerMessage::JoinResponse(JoinResponse {
             worker_id: 7,
             lease_term: LeaseTerm(1),
-            lease_duration_ms: 30_000,
+            lease_duration_ms,
             fence_margin_ms: 5_000,
             telemetry_interval_ms: 60_000,
             tunnel_key: [0u8; 32],
@@ -1446,7 +1453,10 @@ struct ChildGuard(std::process::Child);
 #[cfg(target_os = "linux")]
 impl ChildGuard {
     fn reap(&mut self) -> std::process::ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        self.reap_until(Instant::now() + Duration::from_secs(4))
+    }
+
+    fn reap_until(&mut self, deadline: Instant) -> std::process::ExitStatus {
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
                 return status;
@@ -1466,7 +1476,7 @@ impl Drop for ChildGuard {
 }
 
 #[cfg(target_os = "linux")]
-fn assert_refused(cp: &mut TcpStream) {
+fn send_gpu_spawn(cp: &mut TcpStream) {
     send_worker_msg(
         cp,
         &WorkerMessage::SpawnBatch(SpawnBatch {
@@ -1476,11 +1486,78 @@ fn assert_refused(cp: &mut TcpStream) {
         }),
         10,
     );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_refused(cp: &mut TcpStream) {
+    send_gpu_spawn(cp);
     let (_, reply) = recv_worker_msg(cp);
     assert!(
         matches!(reply, WorkerMessage::SpawnAdmitReply(ref r) if r.decision == AdmitDecision::Refused(rvisor_protocol::RefusalReason::NoCapacity)),
         "{reply:?}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_disconnect_while_reading_the_driver_report() {
+    use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let dir = TempDir::new("gpu-report");
+    let root = dir.path();
+    let sysfs = root.join("sysfs");
+    setup_synthetic_nvidia_sysfs(&sysfs);
+    fs::create_dir(root.join("blobs")).unwrap();
+    let version = sysfs.join("proc/driver/nvidia/version");
+    let contents = fs::read(&version).unwrap();
+    fs::remove_file(&version).unwrap();
+    let fifo = || mkfifoat(CWD, &version, Mode::RUSR | Mode::WUSR).unwrap();
+    let writer = || {
+        loop {
+            match open(&version, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+                Ok(fd) => return fs::File::from(fd),
+                Err(rustix::io::Errno::NXIO) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("waiting for inventory reader: {e}"),
+            }
+        }
+    };
+
+    fifo();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut worker = spawn_scrub_worker(root, &listener);
+    let mut cp = accept_and_join_until(&listener, deadline, 70_000);
+    let mut manager = writer();
+    // Replace the FIFO before letting the manager finish its own inventory read.
+    fs::remove_file(&version).unwrap();
+    fifo();
+    manager.write_all(&contents).unwrap();
+    drop(manager);
+    let report = writer();
+
+    send_gpu_spawn(&mut cp);
+    let (mut refused, mut renewed) = (false, false);
+    while !refused || !renewed {
+        cp.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))
+            .unwrap();
+        match recv_worker_msg(&mut cp).1 {
+            WorkerMessage::SpawnAdmitReply(r) => {
+                assert_eq!(
+                    r.decision,
+                    AdmitDecision::Refused(rvisor_protocol::RefusalReason::NoCapacity)
+                );
+                refused = true;
+            }
+            WorkerMessage::LeaseRenewRequest(_) => renewed = true,
+            WorkerMessage::TelemetryBatch(_) => {}
+            other => panic!("unexpected worker frame {other:?}"),
+        }
+    }
+    drop(cp);
+    assert!(worker.reap_until(deadline).success());
+    drop(report);
 }
 
 #[cfg(target_os = "linux")]
