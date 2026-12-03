@@ -2599,6 +2599,9 @@ impl VfsSnapshot {
         }
         let mut pty_master_counts = vec![0u32; self.ptys.len()];
         let mut pty_slave_counts = vec![0u32; self.ptys.len()];
+        // An eventfd or an epoll instance is destroyed by the release of its one description.
+        let mut eventfd_claimed = vec![false; self.eventfds.len()];
+        let mut epoll_claimed = vec![false; self.epolls.len()];
         for (i, ofd) in self.open_files.iter().enumerate() {
             match &ofd.target {
                 OpenFileTarget::MountInode {
@@ -2688,16 +2691,26 @@ impl VfsSnapshot {
                     }
                 }
                 OpenFileTarget::EventFd { eventfd_idx } => {
-                    if (*eventfd_idx as usize) >= self.eventfds.len() {
+                    let Some(claimed) = eventfd_claimed.get_mut(*eventfd_idx as usize) else {
                         return Err(VfsSnapshotError::Corrupt(format!(
                             "ofd {i} invalid eventfd_idx {eventfd_idx}"
+                        )));
+                    };
+                    if core::mem::replace(claimed, true) {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "duplicate eventfd OFD for eventfd_idx {eventfd_idx}"
                         )));
                     }
                 }
                 OpenFileTarget::Epoll { epoll_idx } => {
-                    if (*epoll_idx as usize) >= self.epolls.len() {
+                    let Some(claimed) = epoll_claimed.get_mut(*epoll_idx as usize) else {
                         return Err(VfsSnapshotError::Corrupt(format!(
                             "ofd {i} invalid epoll_idx {epoll_idx}"
+                        )));
+                    };
+                    if core::mem::replace(claimed, true) {
+                        return Err(VfsSnapshotError::Corrupt(format!(
+                            "duplicate epoll OFD for epoll_idx {epoll_idx}"
                         )));
                     }
                 }
