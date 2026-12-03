@@ -6,7 +6,8 @@
 mod common;
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
@@ -14,11 +15,12 @@ use rvisor_kernel_abi::signal::{
     SIGUSR2, SIGWINCH, SigInfo, SigSet,
 };
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
-use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
+use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
     ExitStatus, FUTEX_BITSET_MATCH_ANY, ForkOptions, FutexError, FutexKey, FutexMemError,
     GroupResources, GroupStop, GuestFutexMemory, RLIM_INFINITY, RLIMIT_NOFILE, RLIMIT_STACK,
-    RLimit, SignalFdNotifier, TaskHandleSet, TaskTables, ThreadCloneOptions,
+    RLimit, SignalFdNotifier, TaskHandleSet, TaskTables, ThreadCloneOptions, WCONTINUED, WNOHANG,
+    wifcontinued,
 };
 
 fn handles() -> TaskHandleSet {
@@ -457,7 +459,7 @@ fn job_control_opposite_senders_leave_only_the_later_signal() {
     let _host = common::test_host();
     let domain = QuiescenceDomain::new();
     let thread = domain.register();
-    let cont_pending = [true, false].map(|task_directed| {
+    let stop_and_cont_pending = [true, false].map(|task_directed| {
         let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
         let mut parent = tasks.spawn_init_process(&thread, handles()).unwrap();
         let mut child = tasks
@@ -477,7 +479,7 @@ fn job_control_opposite_senders_leave_only_the_later_signal() {
         });
         tasks.set_signalfd_notifier(Arc::downgrade(&notifier));
 
-        // The continue report sends a stop before the outer send returns.
+        // The continue report sends a stop before the outer send queues its signal.
         let info = SigInfo::default();
         if task_directed {
             tasks
@@ -488,20 +490,150 @@ fn job_control_opposite_senders_leave_only_the_later_signal() {
                 .queue_group_signal(tg, SIGCONT, info, &thread)
                 .unwrap();
         }
+        [
+            tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP),
+            tasks
+                .pending_signals(&child.owner, &thread)
+                .contains(SIGCONT),
+        ]
+    });
+    assert_eq!(
+        stop_and_cont_pending,
+        [[false, true]; 2],
+        "a stop sent before the continue was queued survived it"
+    );
+}
+
+/// The parent can collect the continue, and has its `SIGCHLD`, before a thread of the
+/// child can take the `SIGCONT`.
+#[test]
+fn job_control_continue_is_reported_before_the_signal_is_pending() {
+    struct AtSigchld {
+        tasks: Arc<TaskTables>,
+        child: (Handle<Task>, Handle<ThreadGroup>),
+        cont_pending: Mutex<Vec<bool>>,
+    }
+    impl SignalFdNotifier for AtSigchld {
+        fn on_signal_queued(
+            &self,
+            _: Handle<ThreadGroup>,
+            _: Option<Handle<Task>>,
+            signo: i32,
+            _: &RegisteredThread,
+        ) {
+            if signo == SIGCHLD {
+                let (task, tg) = self.child;
+                let pending = self.tasks.pending_signals_for_handles(task, tg);
+                self.cont_pending
+                    .lock()
+                    .unwrap()
+                    .push(pending.contains(SIGCONT));
+            }
+        }
+    }
+
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+    for task_directed in [true, false] {
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+        let mut parent = tasks.spawn_init_process(&thread, handles()).unwrap();
+        let mut child = tasks
+            .fork_process(&parent.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        let tg = child.thread_group;
+        tasks.notify_group_stopped(tg, SIGSTOP, &thread);
+        tasks.set_blocked_mask(&mut child.owner, SigSet::of(SIGCONT));
+        tasks.set_blocked_mask(&mut parent.owner, SigSet::of(SIGCHLD));
+        let at_sigchld = Arc::new(AtSigchld {
+            tasks: Arc::clone(&tasks),
+            child: (child.task, tg),
+            cont_pending: Mutex::new(Vec::new()),
+        });
+        let notifier: Arc<dyn SignalFdNotifier> = at_sigchld.clone();
+        tasks.set_signalfd_notifier(Arc::downgrade(&notifier));
+
+        let info = SigInfo::default();
+        if task_directed {
+            tasks
+                .queue_task_signal(child.task, SIGCONT, info, &thread)
+                .unwrap();
+        } else {
+            tasks
+                .queue_group_signal(tg, SIGCONT, info, &thread)
+                .unwrap();
+        }
+        assert_eq!(*at_sigchld.cont_pending.lock().unwrap(), [false]);
         assert!(
             tasks
+                .pending_signals(&child.owner, &thread)
+                .contains(SIGCONT)
+        );
+        let continued = tasks
+            .wait_for_child(
+                &parent.owner,
+                child.tgid as i32,
+                WCONTINUED | WNOHANG,
+                &mut thread,
+                &mut DeferredList::new(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(wifcontinued(continued.wstatus));
+    }
+}
+
+/// A `SIGCONT` sent once the stop is visible finds every sibling's `SIGSTOP` to discard,
+/// whatever the stopping thread is doing at that moment. From the kernel lead's reviewer.
+#[test]
+fn job_control_continue_racing_the_stop_leaves_no_sibling_stop() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let sibling = tasks
+        .clone_thread_with_options(&init.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let tg = init.thread_group;
+    for _ in 0..128 {
+        tasks
+            .queue_task_signal(init.task, SIGSTOP, SigInfo::default(), &thread)
+            .unwrap();
+        let stop = tasks
+            .dequeue_deliverable_signal(&init.owner, &thread)
+            .unwrap();
+        assert_eq!(stop.signo, SIGSTOP);
+        let ready = Barrier::new(2);
+        std::thread::scope(|s| {
+            let sender = s.spawn(|| {
+                let sender = domain.register();
+                ready.wait();
+                let began = Instant::now();
+                while !tasks.is_group_stopped(tg) {
+                    assert!(began.elapsed() < Duration::from_secs(10), "no stop");
+                    std::thread::yield_now();
+                }
+                tasks
+                    .queue_group_signal(tg, SIGCONT, SigInfo::default(), &sender)
+                    .unwrap();
+            });
+            ready.wait();
+            assert_eq!(
+                tasks.enter_task_group_stop(tg, init.task, SIGSTOP, true, &thread),
+                GroupStop::Started
+            );
+            sender.join().unwrap();
+        });
+        assert!(!tasks.is_group_stopped(tg));
+        assert!(
+            !tasks
                 .pending_signals(&sibling.owner, &thread)
                 .contains(SIGSTOP)
         );
-        tasks
-            .pending_signals(&child.owner, &thread)
-            .contains(SIGCONT)
-    });
-    assert_eq!(
-        cont_pending,
-        [false, false],
-        "blocked SIGCONT survived the later SIGSTOP"
-    );
+    }
 }
 
 /// Only the first stop of a group reports, and only once every thread stopped.

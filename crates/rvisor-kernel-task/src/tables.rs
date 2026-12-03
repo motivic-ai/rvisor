@@ -2458,31 +2458,44 @@ impl TaskTables {
             Ok(None)
         };
 
+        let job_control = force_was_blocked.is_none() && is_job_control_signal(signo);
         let mut discarded = Vec::new();
-        let mut tg_guard = self
-            .tg_signal_lock
-            .write(&self.thread_groups, tg)
-            .ok_or(Errno::ESRCH)?;
-        if let Some(task) = task
-            && self.task_tg_owner.owner_of(&self.tasks, task) != Some(tg)
-        {
-            return Err(Errno::ESRCH);
-        }
-        let continued = is_job_control_signal(signo)
-            && self.prepare_job_control_signal(&mut tg_guard, signo, thread, &mut discarded);
-        let queued = item_draft
-            .map_err(|_| Errno::ENOMEM)
-            .and_then(|draft| match task {
-                Some(task) => {
-                    self.queue_task_signal_locked(tg_guard, task, signo, draft, force_was_blocked)
+        let queued = loop {
+            let mut tg_guard = self
+                .tg_signal_lock
+                .write(&self.thread_groups, tg)
+                .ok_or(Errno::ESRCH)?;
+            if let Some(task) = task
+                && self.task_tg_owner.owner_of(&self.tasks, task) != Some(tg)
+            {
+                return Err(Errno::ESRCH);
+            }
+            let continued = job_control
+                && self.prepare_job_control_signal(&mut tg_guard, signo, thread, &mut discarded);
+            if continued {
+                // The parent learns of the continue before a thread can take the signal.
+                drop(tg_guard);
+                for item in discarded.drain(..) {
+                    let _ = self.signal_items.free(thread, item);
                 }
-                None => self.queue_group_signal_locked(tg_guard, signo, draft),
-            });
+                self.report_group_continued(tg, thread);
+                continue;
+            }
+            break item_draft
+                .map_err(|_| Errno::ENOMEM)
+                .and_then(|draft| match task {
+                    Some(task) => self.queue_task_signal_locked(
+                        tg_guard,
+                        task,
+                        signo,
+                        draft,
+                        force_was_blocked,
+                    ),
+                    None => self.queue_group_signal_locked(tg_guard, signo, draft),
+                });
+        };
         for item in discarded {
             let _ = self.signal_items.free(thread, item);
-        }
-        if continued {
-            self.report_group_continued(tg, thread);
         }
         if queued == Ok(true) {
             self.notify_signalfd(tg, task, signo, thread);
@@ -2729,8 +2742,10 @@ impl TaskTables {
         Ok(true)
     }
 
-    /// Cancel opposite pending signals before publishing the new one under the same lock.
-    /// Returns whether the parent needs a continue report after unlocking.
+    /// Linux `prepare_signal` for a job-control signal, on the guard that then queues it:
+    /// discards the opposite pending signals of the group and of every thread. `SIGCONT`
+    /// also ends a group stop and wakes every thread; `true` then, and the caller reports
+    /// the continue before it queues the signal.
     fn prepare_job_control_signal(
         &self,
         tg_guard: &mut RowWriteGuard<'_, ThreadGroup>,
