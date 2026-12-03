@@ -1,8 +1,10 @@
 //! Build context upload library: per-file digest upload (`missing`, `put_files`, `commit`),
 //! tar stream upload (`ingest_tar`), and committed context listing (`listing`).
 //!
-//! [`commit`] and [`ingest_tar`] produce the same canonical listing. Their data layouts can
-//! differ, giving the same tree different `RVIM` image IDs.
+//! A context ID identifies the stored `RVIM` representation. Uploading the same tree through
+//! the same transport with the same layout options reproduces its ID. [`commit`] and
+//! [`ingest_tar`] preserve the same logical tree, including each file's bytes and all metadata
+//! represented by the manifest. Their IDs can match or differ depending on the stored layout.
 //!
 //! # Canonical tree rules
 //!
@@ -466,7 +468,8 @@ impl<S: BlobStore> ContextReceiver<S> {
         &self.opts
     }
 
-    /// Commit a digest manifest with the same layout and validation as [`commit`].
+    /// Commit a digest manifest using the hybrid directory layout and validation of [`commit`].
+    /// An unchanged manifest can reuse its verified index.
     pub fn commit(&self, entries: &[ContextEntry]) -> Result<CommitResult, ContextUploadError> {
         commit_impl(
             &self.store,
@@ -481,8 +484,9 @@ impl<S: BlobStore> ContextReceiver<S> {
 /// Build and store a context `RVIM` image from an explicit manifest whose file contents are
 /// already stored as [`BlobClass::Data`] blobs in `store`.
 ///
-/// Each call rereads the small files to pack them by directory and rebuilds the index, even
-/// for an unchanged manifest. Files above the pack threshold reference their uploads directly.
+/// The hybrid directory layout packs small files by parent directory and references each
+/// upload above the pack threshold (64 KiB by default) as one extent. Each call rereads the
+/// small files and rebuilds the index, even for an unchanged manifest.
 /// Keep a [`ContextReceiver`] across requests to reuse previous commits.
 ///
 /// If any referenced file digest is missing from `store`, returns [`CommitResult::Missing`]
@@ -639,6 +643,8 @@ fn commit_impl<S: BlobStore + ?Sized>(
 }
 
 /// Build and store a context `RVIM` image from an already-decompressed tar stream.
+/// Tar ingest packs small files in path order and reads larger files in chunks bounded by
+/// [`IngestOptions::blob_cap`] (8 MiB by default), writing one extent per chunk.
 pub fn ingest_tar<S: BlobStore + ?Sized>(
     store: &S,
     tar_reader: impl Read,

@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rvisor_blob::{
-    BlobId, BlobStore, ColdBootSpec, IndexEnvelope, IndexKind, LocalDirStore, hash_data,
-    hex_decode_32, hex_encode,
+    BlobId, BlobStore, ColdBootSpec, IndexEnvelope, IndexKind, LocalDirStore, MemoryStore,
+    hash_data, hex_decode_32, hex_encode,
 };
 use rvisor_image::context_upload::{
     CommitResult, ContextEntry, ContextEntryKind, ContextUploadError, ContextUploadOptions, commit,
@@ -21,7 +21,10 @@ use rvisor_image::format::{
     ImageConfig, ImageDirent, ImageIndex, ImageInode, ImageInodeId, InodeKind, MAX_NAME_LEN,
     MAX_PATH_LEN,
 };
-use rvisor_image::{ImageReader, IngestOptions, ingest_build_context, ingest_rootfs_tar};
+use rvisor_image::{
+    BuildOptions, BuildPlan, CopySourceFs, Dockerfile, ImageReader, IngestOptions, StepParent,
+    compute_step_cache_key, ingest_build_context, ingest_rootfs_tar,
+};
 
 struct TempDir(PathBuf);
 
@@ -525,6 +528,84 @@ fn generated_tree_matches_across_tar_digest_and_listing() {
         tar_res.store_put_bytes,
         expected_total_files + tar_index_bytes
     );
+}
+
+#[test]
+fn copy_step_keys_match_through_the_tar_chunk_cap_and_repeat_per_transport() {
+    let opts = ContextUploadOptions {
+        ingest: IngestOptions::default()
+            .with_small_file_threshold(4)
+            .with_blob_cap(16),
+        ..Default::default()
+    };
+    let files = [
+        ("small", b"pack".as_slice()),
+        ("at-cap", &[0x11; 16]),
+        ("large", &[0x22; 17]),
+    ];
+    let tar = build_tar(&files.map(|(path, data)| TarSpec::File {
+        path,
+        mode: 0o644,
+        mtime: 1,
+        pax_mtime: None,
+        data,
+    }));
+    let manifest = files.map(|(path, data)| ContextEntry {
+        path: path.into(),
+        mode: 0o644,
+        mtime: 1,
+        kind: ContextEntryKind::File {
+            size: data.len() as u64,
+            digest: hash_data(data).digest,
+        },
+    });
+    let store = MemoryStore::new();
+    let frames = frame_files(&files.map(|(_, data)| data));
+    put_files(&store, frames.as_slice(), &opts).unwrap();
+
+    let build_opts = BuildOptions::default();
+    let steps = files.map(|(path, _)| {
+        let dockerfile = Dockerfile::parse(&format!("FROM scratch\nCOPY {path} /out\n")).unwrap();
+        BuildPlan::compile(&dockerfile, &build_opts).unwrap().stages[0].steps[0].clone()
+    });
+    let keys = |id| {
+        let reader = ImageReader::load(&store, &id).unwrap();
+        steps.each_ref().map(|step| {
+            compute_step_cache_key(
+                &StepParent::Scratch,
+                &build_opts.target_platform,
+                step,
+                Some(CopySourceFs {
+                    reader: &reader,
+                    store: &store,
+                }),
+            )
+            .unwrap()
+        })
+    };
+    let tar_keys = || {
+        keys(
+            ingest_tar(&store, tar.as_slice(), &opts)
+                .unwrap()
+                .context_id,
+        )
+    };
+    let digest_keys = || {
+        let CommitResult::Committed { context_id, .. } = commit(&store, &manifest, &opts).unwrap()
+        else {
+            panic!("expected committed manifest");
+        };
+        keys(context_id)
+    };
+    let tar_first = tar_keys();
+    let digest_first = digest_keys();
+    let [tar_small, tar_at_cap, tar_large] = tar_first;
+    let [digest_small, digest_at_cap, digest_large] = digest_first;
+    assert_eq!(tar_small, digest_small);
+    assert_eq!(tar_at_cap, digest_at_cap);
+    assert_ne!(tar_large, digest_large);
+    assert_eq!(tar_keys(), tar_first);
+    assert_eq!(digest_keys(), digest_first);
 }
 
 #[test]

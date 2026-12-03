@@ -3417,7 +3417,7 @@ phase=job_capture seconds=0.081 cpu_seconds=0.08 peak_rss_kib=1072640 device_rea
 
 ## Build-context commit layouts and the cost of reading the resulting RVIM (#1804)
 
-The digest transport uploads missing files under their per-file content ids. This comparison varies the receiver’s commit layout. The HTTP receiver uses H-dir for digest commits. Tar ingest retains its path-order packing. The two-machine transport baseline is in [the context upload record](../rvisor-bench/BENCHMARKS.md#build-context-upload-one-tar-stream-against-per-file-digests-client-and-receiver-on-two-machines-context_uploadrunpy).
+The digest transport uploads missing files under their per-file content ids. This comparison varies the receiver’s commit layout. The HTTP receiver uses H-dir for digest commits. Tar ingest retains its path-order packing. Each transport reproduces its context ID for a given tree and layout options. Both preserve the file bytes and manifest metadata even when their RVIM IDs differ. The two-machine transport baseline is in [the context upload record](../rvisor-bench/BENCHMARKS.md#build-context-upload-one-tar-stream-against-per-file-digests-client-and-receiver-on-two-machines-context_uploadrunpy).
 
 ### What can reference an upload
 
