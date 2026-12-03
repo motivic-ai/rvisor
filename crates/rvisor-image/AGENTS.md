@@ -57,19 +57,29 @@ as empty `0755 root:root` directories and leaves one the image has, of any kind,
 upper has real `upper` and `work`. A change to what a lower holds for the same image moves the
 version in `ROOT_LOWER_KEY_DOMAIN`.
 
-A worker keeps lowers in one directory through `ensure_root_lower`, which names a lower
-`<hex of root_lower_key>.erofs` and returns its path and the file open. The worker hard-links
-the path into the job's directory and gives the monitor that name (`rvisor-worker` forbids
-`unsafe` and cannot pass a descriptor), so removing the cache's name cannot fail a job that has
-its link. A hard link needs the two directories on one file system. Nothing evicts yet. Once something
-does, a link that fails with `NotFound` means: call again. A build holds `<key>.lock`, which
-stays, removes the temporary files a crash left for its key, and syncs the file before the rename, so a name found after a crash is a whole lower; the
-rename is not synced, and a lower built just before a crash can be gone. A regular file found
-under the name is used when its superblock has the key's UUID and gives the file's length; any
-other file, a link or a FIFO is built over, and a directory is an error. Later damage to a
-lower's contents is not detected. A directory filled by `build_root_lower`, which does not sync,
-is emptied once before this function takes it over. Clear the whole directory only while no
-worker runs, and do not write in it or delete single files from it.
+A worker keeps lowers in one directory through `ensure_root_lower` (unbounded) or
+`ensure_root_lower_with_options` (taking `RootLowerCacheOptions { max_bytes }`), which names a
+lower `<hex of root_lower_key>.erofs` and returns its path and the file open. The worker
+hard-links the path into the job's directory and gives the monitor that name (`rvisor-worker`
+forbids `unsafe` and cannot pass a descriptor), so removing the cache's name cannot fail a job
+that has its link. A hard link needs the two directories on one file system. If a hard link fails
+with `NotFound` after an eviction, call `ensure_root_lower*` again. Every hand-out (hit or build)
+refreshes the lower's mtime (`futimens`, which works for the owner even on a mode-`0444` file);
+cache hits do not scan the directory. A build holds `<key>.lock`, which stays, removes the
+temporary files a crash left for its key, and syncs the file before the rename, so a name found
+after a crash is a whole lower; the rename is not synced, and a lower built just before a crash
+can be gone. After releasing its key lock, a build sweeps abandoned crash temporaries
+(`.<other_key>.erofs.tmp-*`) for other keys whose lock can be acquired with `try_lock` (leaving
+live builds alone), and when `max_bytes` is `Some(budget)` evicts the least recently handed-out
+unpinned lowers (`nlink == 1`, ordered by `(mtime, key)`, never evicting the newly built lower or
+any key whose lock is held) until total `<key>.erofs` bytes are at or below `budget` or no
+evictable lowers remain. `evict_root_lowers(cache_dir, max_bytes)` runs the same sweep and
+eviction pass on demand and returns `EvictRootLowersStats`. A regular file found under the name is
+used when its superblock has the key's UUID and gives the file's length; any other file, a link or
+a FIFO is built over, and a directory is an error. Later damage to a lower's contents is not
+detected. A directory filled by `build_root_lower`, which does not sync, is emptied once before
+this function takes it over. Clear the whole directory only while no worker runs, and do not write
+in it or delete single files from it.
 
 What the format asks that a listing does not show:
 
