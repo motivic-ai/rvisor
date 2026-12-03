@@ -889,6 +889,7 @@ impl SniProxyServer {
         Self::start_with_spawn(config, directory, SniConnection::spawn)
     }
 
+    /// `spawn` returns an error only when no handler was started.
     fn start_with_spawn(
         config: SniProxyConfig,
         directory: Arc<dyn SniDirectory>,
@@ -960,8 +961,12 @@ impl SniProxyServer {
                                     .lock()
                                     .unwrap()
                                     .connections_handler_start_failed += 1;
-                                // The failed start dropped the handler's handle; this drops the last.
-                                shared_bg.active.lock().unwrap().conns.remove(&conn_id);
+                                // A starter that failed may still hold a handle to the socket.
+                                let removed =
+                                    shared_bg.active.lock().unwrap().conns.remove(&conn_id);
+                                if let Some(handle) = removed {
+                                    let _ = handle.client.shutdown(Shutdown::Both);
+                                }
                                 shared_bg.active_cv.notify_all();
                             }
                         }
@@ -1323,11 +1328,17 @@ mod tests {
 
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-    fn fail_first_handler(conn: SniConnection) -> io::Result<JoinHandle<()>> {
-        if conn.conn_id == 1 {
-            return Err(io::Error::other("injected handler start failure"));
+    /// Fails the first connection's start and keeps its stream open until the accept loop ends.
+    fn fail_first_handler()
+    -> impl FnMut(SniConnection) -> io::Result<JoinHandle<()>> + Send + 'static {
+        let mut held = Vec::new();
+        move |conn| {
+            if conn.conn_id == 1 {
+                held.push(conn.client);
+                return Err(io::Error::other("injected handler start failure"));
+            }
+            conn.spawn()
         }
-        conn.spawn()
     }
 
     fn assert_client_closed(mut client: TcpStream) {
@@ -1343,7 +1354,10 @@ mod tests {
     fn wait_until(mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + IO_TIMEOUT;
         while !ready() {
-            assert!(Instant::now() < deadline, "timed out waiting for proxy");
+            if Instant::now() >= deadline {
+                assert!(ready(), "timed out waiting for proxy");
+                return;
+            }
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -1353,7 +1367,7 @@ mod tests {
         let mut proxy = SniProxyServer::start_with_spawn(
             SniProxyConfig::default(),
             Arc::new(InMemorySniDirectory::default()),
-            fail_first_handler,
+            fail_first_handler(),
         )
         .unwrap();
         assert_client_closed(TcpStream::connect(proxy.local_addr()).unwrap());
@@ -1384,7 +1398,7 @@ mod tests {
         let mut proxy = SniProxyServer::start_with_spawn(
             SniProxyConfig::default(),
             directory,
-            fail_first_handler,
+            fail_first_handler(),
         )
         .unwrap();
         assert_client_closed(TcpStream::connect(proxy.local_addr()).unwrap());
@@ -1394,8 +1408,6 @@ mod tests {
         let hello = build_tls_client_hello("app.example", 0, 0);
         client.write_all(&hello).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
-        wait_until(|| proxy.metrics().connections_routed == 1);
-        assert_eq!(proxy.active_connections(), 1);
 
         let (mut backend, _) = listener.accept().unwrap();
         backend.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
@@ -1404,6 +1416,8 @@ mod tests {
         let (header, len) = ProxyV2Header::decode(&received).unwrap();
         assert_eq!(header.src_addr, Some(client.local_addr().unwrap()));
         assert_eq!(&received[len..], hello);
+        assert_eq!(proxy.metrics().connections_routed, 1);
+        assert_eq!(proxy.active_connections(), 1);
         backend.write_all(b"ok").unwrap();
         drop(backend);
         let mut reply = Vec::new();
