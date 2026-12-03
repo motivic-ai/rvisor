@@ -60,6 +60,7 @@ fn native_gpu_probe_script_parses() {
         "native_gpu_residue.sh",
         "native_gpu_scrub.sh",
         "native_gpu_scrub_check.sh",
+        "native_gpu_scrub_worker.sh",
     ] {
         let script = format!(
             "{}/../rvisor-warden-gpu/tools/{name}",
@@ -71,6 +72,29 @@ fn native_gpu_probe_script_parses() {
             .expect("spawn bash -n");
         assert!(status.success(), "bash -n {script}: {status}");
     }
+}
+
+const PARSE_WORKER_PYTHON: &str = r#"
+import ast, sys
+text = open(sys.argv[1]).read().split("<<'PY'\n", 1)[1].rsplit("\nPY\n", 1)[0]
+inner = [node.value.value for node in ast.parse(text).body if isinstance(node, ast.Assign)
+         and getattr(node.targets[0], "id", "") in ("teardown", "term_worker")]
+assert len(inner) == 2, inner
+for source in inner:
+    ast.parse(source)
+"#;
+
+#[test]
+fn native_gpu_scrub_worker_python_parses() {
+    let script = format!(
+        "{}/../rvisor-warden-gpu/tools/native_gpu_scrub_worker.sh",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let status = Command::new("python3")
+        .args(["-I", "-c", PARSE_WORKER_PYTHON, &script])
+        .status()
+        .expect("spawn python3");
+    assert!(status.success(), "the Python in {script}: {status}");
 }
 
 const CARD: &str = "GPU-0123abcd-0123-abcd-0123-0123456789ab";
