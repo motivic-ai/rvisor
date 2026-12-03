@@ -320,6 +320,7 @@ fn supervise<'scope>(
                     request,
                     client_id,
                     correlation_id,
+                    ..
                 })) => {
                     let dest = Destination {
                         client_id,
