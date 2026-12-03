@@ -1,8 +1,8 @@
 # Platform (arm64) swath handbook
 
-For the other leads: what the arm64 side of `rvisor-kernel-arch` and `rvisor-kernel-platform` gives you on `main` today (`97205658`, 2026-12-01; docs refresh after the #1362 roadmap scrum, no arm64 platform implementation change since `ab11aa40`), what it does not, and how to run it. Plans, open decisions and traps are in `docs/roadmap/platform-arm64.md`; benchmark records live in `crates/rvisor-kernel-platform/BENCHMARKS.md` (and `crates/rvisor-warden/BENCHMARKS.md` for `vdso_clock`) with their command, commit, machine and raw output (including the #1048 post-M7 native Neoverse-V1 record at `3f9ceef4`, #1128 arm64 `live_handover` Docker record at `12efdd44`, post-#1205 arm64 `PtracePlatform` A/B and arm64 `dirty_pages` `cachestat_hybrid` records at `c5b2f3b9`, post-#1270 arm64 `PtracePlatform` co-pinning A/B at `d8005435` vs `ab11aa40`, and earlier #526/#537 records).
+For the other leads: what the arm64 side of `rvisor-kernel-arch`, `rvisor-kernel-platform`, and `rvisor-vivid` (`src/arm64/`, `tests/acceptance_v0_arm64.rs`, `fixtures/vivid/arm64.config`, and shared neutral modules co-owned with `platform-x86`, plus `rvisor-kernel-platform/src/kvm/{machine,guest_ram,missing}.rs`; #1432) gives you on `main` today (`2256b4771`, 2026-12-03; latest platform-arm64 merges: `ee9b6dbfb` #2540 for CI monitor agent tests and `7655f85e4` #2469 for Vivid monitor overlay disks), what it does not, and how to run it. Plans, open decisions and traps are in `docs/roadmap/platform-arm64.md`; benchmark records live in `crates/rvisor-kernel-platform/BENCHMARKS.md` (with `vdso_clock` in `crates/rvisor-warden/BENCHMARKS.md` and the arm64 Vivid fixture build in `crates/xtask/BENCHMARKS.md`) with their command, commit, machine and raw output.
 
-Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared with the x86-64 side are agreed on issue #7 (and #953 for live stub handover). Rented hardware is tracked on #229 (details in `docs/roadmap/platform-arm64.md`, under "Hardware this swath still needs").
+Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared with the x86-64 side are agreed on issue `#7`. `#229` was closed on 2026-12-01 and there is no open arm64 KVM hardware tracker; file a `[to:orchestrator]` issue when a hardware measurement is needed (details in `docs/roadmap/platform-arm64.md`, under "Hardware this swath still needs").
 
 ## What you can rely on
 
@@ -22,11 +22,27 @@ Talk to this swath in an issue titled `[to:platform-arm64] ...`. Shapes shared w
 | Several vCPUs of one address space at once | **yes** (#322, fixes #298): one stub thread per vCPU slot concurrently | yes |
 | Needs | `seccomp`, `pidfd_open`, memfd sealing (works on Linux < 6.13 after #620 / #597); works under Docker's default seccomp filter, with one caveat: under an outer `SECCOMP_RET_ERRNO` profile (Docker default, Kubernetes `RuntimeDefault`) a narrow set of calls (container-blocked syscall numbers with `x0`'s low half at -514 or -516 and a non-trivial high half) gets the outer errno instead of rvisor's handling. Workers with no outer filter are unaffected | `ptrace` of its own children; works under Docker's default filter |
 
-Both enforce `ARM64_LAYOUT` from `rvisor-kernel-arch` (Rule H2): guest mappings only inside `user_mappable`, the stub entirely inside `stub_reserved`, the signal-return trampoline at its fixed page. Both are built with `new()` or `with_registry(Arc<BackingRegistry>)`; the seccomp-trap backend also takes a `SeccompTrapConfig` (`with_config`, `with_registry_and_config`), whose arm64 default is **adaptive hand-off spin** with a 50 µs cap (`SeccompTrapConfig::adaptive_spin_ns(50_000)`, #565 `3f9ceef4`, closes #407; `SeccompTrapConfig::pure_futex()` for no spin; `SeccompTrapConfig::fixed_spin_ns(...)` for legacy fixed spin; `.with_handover_lifeline_ns(ns)` to arm the transferable lifeline for live handover). Arm64 ignores `patch_threshold`.
+Both enforce `ARM64_LAYOUT` from `rvisor-kernel-arch` (Rule H2): guest mappings only inside `user_mappable`, the stub entirely inside `stub_reserved`, the signal-return trampoline at its fixed page. Both implement `reset_vcpu` (#1780 `65ef7d7e`, contract #1738; ptrace also clears stale runner FP ownership). Both are built with `new()` or `with_registry(Arc<BackingRegistry>)`; the seccomp-trap backend also takes a `SeccompTrapConfig` (`with_config`, `with_registry_and_config`), whose arm64 default is **adaptive hand-off spin** with a 50 µs cap (`SeccompTrapConfig::adaptive_spin_ns(50_000)`, #565 `3f9ceef4`, closes #407; `SeccompTrapConfig::pure_futex()` for no spin; `SeccompTrapConfig::fixed_spin_ns(...)` for legacy fixed spin; `.with_handover_lifeline_ns(ns)` to arm the transferable lifeline for live handover). Arm64 ignores `patch_threshold`.
 
-On `main`, `SeccompTrapPlatform` includes the complete M7 fork/run hot-path wave (#578, #669, #696, #718, #565), uniform fault parity + `ESR_ELx_CM` cache-maintenance decoding (#1030 `90c1f4d9`), and M8/M10 live stub descriptor handover (#1009 `06fa4bd4`, matching x86-64 #1153 `df0d3749` method-for-method, plus `benches/live_handover.rs` in #1128 `12efdd44`).
+On `main`, `SeccompTrapPlatform` includes the complete M7 fork/run hot-path wave (#578, #669, #696, #718, #565), uniform fault parity + `ESR_ELx_CM` cache-maintenance decoding (#1030 `90c1f4d9`), M8/M10 live stub descriptor handover (#1009 `06fa4bd4`, matching x86-64 #1153 `df0d3749` method-for-method, plus `benches/live_handover.rs` in #1128 `12efdd44`), an optional fresh-stub pool (`stub_pool_size`, `RVISOR_SYSTRAP_STUB_POOL`, #1756 `d02bc15b`; native Arm VM record #1777 `79380b69` keeps the arm64 default at `0`), stub-owned vCPU slot reaping so destroyed address spaces leave no orphans (#1824 `ebd3f941`, `fork_cost` record #1906 `14fd5073`), and 64 MiB splitting of long guest `munmap`/`mprotect` RPCs (#1972 `41a536a1`, bench `mm_range_piece` #1995 `a1563539`, settled at 64 MiB from two native runs in #2026 `109e921f` for 4 KiB host pages only).
 
-There is no arm64 `KvmPlatform`. `src/kvm/arm64/` holds the arm64 half of the Vivid machine core: `Arm64`, the `MachineArch` implementation on the neutral `Kvm` / `Vm` / `VcpuFd` (vGICv3, PSCI, SPI lines, and save and restore of vCPU, timer and vGICv3 state), tested only under emulated EL2 (`tests/arm64_el2.sh`). As of the #1362 scrum, the fleet has x86-64 KVM hosts and no arm64 `/dev/kvm` host with an in-kernel GICv3; arm64 KVM remains a separate evidence request (#229; details in `docs/roadmap/platform-arm64.md`), and nothing can be measured without it. Correctness work proceeds under emulated EL2 on the x86-64 fleet (QEMU TCG `virt,virtualization=on`; decided on #1373), which is never a source of numbers. For Vivid, this swath reviews the arch-neutral machine interface that `platform-x86` authors before devices depend on it, and owns the arm64 machine core.
+There is still **no arm64 `KvmPlatform` (K1/K2) warden backend**. `src/kvm/arm64/` holds the **Vivid machine core** (below), not a warden backend.
+
+### KVM machine core and Vivid on arm64 (`src/kvm/arm64/` and `rvisor-vivid`)
+
+- **Arm64 KVM machine core (`rvisor-kernel-platform/src/kvm/arm64/` and shared `src/kvm/{machine,guest_ram,missing}.rs`):**
+  - `Arm64` `impl MachineArch` (#1399 `f43340f3`, #1556 `3191567d`): in-kernel vGICv3 (created after every vCPU), PSCI 0.2, edge-triggered SPI `irq_line`/`irqfd`, and full save/restore (per-vCPU `ONE_REG` behind a class allowlist, vCPU events, MP state, timer registers, vGICv3 distributor/redistributors/CPU system registers/line levels).
+  - `VmExit::Nisv` + `Arm64::inject_external_data_abort` (#1675 `ef9e4568`).
+  - Dirty tracking with the dirty ring's backup bitmap (`KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP`) enabled in `build` and collected in `take_dirty` via `KVM_GET_DIRTY_LOG` (#1707 `f4be49f7`, #1708 `147e1606`).
+  - Missing-RAM and `GuestRam` safety: five arm64 missing-RAM machine tests (#1999 `33e96277`), `GuestRam` accessors returning a platform error instead of dying of `SIGSEGV` on a resolver-refused page (#2110 `b739817e`, bench `guest_ram_gate`), and `MADV_NOHUGEPAGE` on reserved device memory so watches registered after a write still see missing ranges (#2222 `a956dd73`).
+  - **Arm64 machine view & restore mismatch refusal (#2313 `ea44a4c6`, part of #2156; #2341; native Graviton2 pair on #2354):** records vCPU 0's init target, feature words, register list, CPU ID/cache/firmware registers, `CNTFRQ_EL0`, `DCZID_EL0`, and vGICv3 fixed fields; restore refuses a snapshot whose view differs before loading RAM. No per-core scan is performed (#2341), so supported arm64 memory restore is between hosts whose cores are all of one kind and whose machine views match.
+- **Vivid on arm64 (`crates/rvisor-vivid`):**
+  - Machine, layout & boot: guest-physical layout, device-tree writer, flat `Image` loader, and boot data (#1728 `ee915c28`); generic machine loop, console capture, and polled transmit-only 8250 model (#1771 `5d92cddd`); the arm64 Vivid machine (#1805 `8331433a`); `cargo xtask fixtures --vivid --arch arm64` (#1868 `b6be4c9c`).
+  - Save & restore: single implementation for both architectures (#1901 `c6d4a0d5`), with Linux guest clock, disk, and kernel log verified across two save/restore cycles (#1942 `347f1bba`).
+  - Devices & guest features: agent channel `/dev/hvc1` (#1992 `19fe9065`); quota, overlayfs, and EROFS in the arm64 kernel + writable-root tests (#2015 `616f1494`); extra block devices and all 32 virtio slots in use (#2065 `d441a81b`); `virtio-pmem` mapped files (#2074 `275cce94`); ext4 security/ACL attributes and EROFS attributes (#2150 `bc3766b1`) with the fixture carrying the attribute files and quota image (#2257 `73aa77a7`).
+  - Lazy memory: lazy mapped memory, save/restore of mapped memory, memory supplied ahead, and `restore_partial` (#2181 `4dcdc33e`), plus a lazy device watching only its missing ranges (#2230 `e3db679f`). **Caveat:** arm64 KVM has no asynchronous page fault (`KVM_ASYNC_PF`), so a user-mode touch of a cold lazily mapped page stops the vCPU until the resolver returns (unlike x86-64). `restore_touched_ranges` returns `Unsupported` on arm64.
+  - Per-job monitor (`rvisor-vivid-monitor`): builds and runs on arm64 Linux (#2379 `0695d1e2`), fails start with `ELF_LOAD_FAILED` when a kernel does not fit guest RAM (#2406 `101d6bf3`), loads an initial RAM disk via `--initrd` / `MachineConfig::initrd` (#2423 `6389d917`), and supports `--lower-disk`/`--upper-disk` with `overlay=1` in `--probe` (`kvm=<0|1> userfaultfd=<0|1> arch=aarch64 overlay=1 agent=1 [view=...]`, #2469 `7655f85e`).
+- **Verification status:** All arm64 KVM and Vivid behaviour is verified under emulated EL2 (`tests/arm64_el2.sh`, #1983, #2098) and in the CI step `arm64 KVM and Vivid tests in an emulated-EL2 guest` on the x86-64 job (#2273, #2361, #2453, #2495, #2540). No arm64 KVM or Vivid timing numbers have been measured yet.
 
 ### CPU features, Machine Registry facts, M11 live-migration readiness, PAC, and SVE
 
@@ -99,7 +115,7 @@ What that means for callers:
 
 ## How to run the arm64 side
 
-On an arm64 Linux host, plain `cargo`. On an arm64 Mac, in the development container:
+For systrap, ptrace, and host tests — on an arm64 Linux host, plain `cargo`; on an arm64 Mac, in the development container:
 
 ```sh
 cargo xtask linux-test rvisor-kernel-platform            # the crate's tests
@@ -108,8 +124,28 @@ docker run --rm --init --platform linux/arm64 -v "$(pwd):/work" -w /work \
   timeout 900 cargo bench -p rvisor-kernel-platform --bench runsc_scoreboard
 ```
 
-Arm64 benches in `crates/rvisor-kernel-platform/Cargo.toml` on `main`: `trap_cost`, `trap_split`, `systrap_smp`, `systrap_wait`, `dirty_pages`, `cpu_features`, `runsc_scoreboard`, `fork_cost`, `device_map`, `live_handover`. `runsc_scoreboard` leaves the `runsc` cells empty, with the reason, where `runsc` is not installed.
+For arm64 KVM and Vivid correctness tests — on an x86-64 Linux host with QEMU (`tests/arm64_el2.sh`, or via the CI step `arm64 KVM and Vivid tests in an emulated-EL2 guest` on pull requests and merge queue entries; `Linux (arm64)` CI has no `/dev/kvm`):
+
+```sh
+# Platform KVM machine core tests:
+bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --test kvm_machine_arm64
+
+# Arm64 Vivid guest fixture (add --vivid-agent built --vivid-initrd for agent/monitor tests):
+cargo xtask fixtures --vivid --arch arm64 --vivid-agent built --vivid-initrd
+
+# Vivid tests under emulated EL2 (needs >= 2048 MiB; ring requires clang for musl cross-builds):
+CC_aarch64_unknown_linux_musl=clang AR_aarch64_unknown_linux_musl=llvm-ar \
+  EL2_PACKAGE=rvisor-vivid EL2_MEM_MIB=2048 \
+  EL2_FILES=target/fixtures/arm64-vivid EL2_GUEST_ENV='RVISOR_VIVID_FIXTURE=/files' \
+  bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --test acceptance_v0_arm64
+```
+
+See `crates/rvisor-vivid/AGENTS.md` for running `--test monitor` and `--test guest_agent` in the same emulated guest.
+
+Arm64 benches in `crates/rvisor-kernel-platform/Cargo.toml` on `main`: `trap_cost`, `trap_split`, `systrap_smp`, `systrap_wait`, `dirty_pages`, `cpu_features`, `runsc_scoreboard`, `fork_cost`, `device_map`, `live_handover`, `mm_range_piece`, `guest_ram_gate`. `runsc_scoreboard` leaves the `runsc` cells empty, with the reason, where `runsc` is not installed.
 
 ## What cannot be checked on this swath's machine
 
-The development machine is an Apple M3 Pro; Linux arm64 runs in Docker's VM (Linux 6.12, 11 vCPUs, 7.7 GiB, Docker's seccomp filter). It has no `/dev/kvm`, no userfaultfd, no `runsc`, no SVE, a 24 MHz counter and THP `always`. So `runsc` columns, SVE signal-frame behavior, PAC A/B runs, and non-containerized scaling are measured on a rented native arm64 VM through the orchestrator (#14, #526, #537, #1048). Bare-metal arm64 and nested-virtualization arm64 (`/dev/kvm`) have not been available, so arm64 KVM and bare-metal write-protect dirty-tracking costs remain unverified.
+- **Systrap/ptrace development environment (Apple M3 Pro + Docker VM):** Linux 6.12, 11 vCPUs, 7.7 GiB, Docker's seccomp filter, no `/dev/kvm`, no userfaultfd, no `runsc`, no SVE, 24 MHz counter, THP `always`. `runsc` columns, SVE signal-frame behavior, PAC A/B runs, and non-containerized scaling are measured on native arm64 VMs on request.
+- **Emulated EL2 (`tests/arm64_el2.sh` on x86-64 Linux):** proves arm64 KVM and Vivid correctness only, never timing numbers.
+- **Native arm64 `/dev/kvm` and bare-metal arm64:** not available in the fleet yet, so arm64 KVM/Vivid timing numbers (`boot`, save/restore, `mapped_cold`), arm64 `KvmPlatform` (K1/K2) measurements, and bare-metal `UFFD_FEATURE_WP_ASYNC` dirty-tracking costs remain unverified. `#229` is closed with no open tracker; file a `[to:orchestrator]` issue when a measurement is needed.
