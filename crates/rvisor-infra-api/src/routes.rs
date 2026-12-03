@@ -559,9 +559,10 @@ struct ParsedCreate {
     job_id: Option<JobId>,
     spec_digest: Digest,
     manifest_digest: Digest,
-    /// `image` is always kept; it names what to run only when `inline_given`.
+    /// `image` is always kept; it names what to run when `inline_given` (for `rvisor` when
+    /// `argv`, `env` or `tty` is present; for `vivid` whenever `image` is present).
     inline: InlineSpec,
-    /// `argv`, `env` or `tty` was present.
+    /// Inline spec composition is requested (`argv`/`env`/`tty` on `rvisor`, or `image` on `vivid`).
     inline_given: bool,
     tier: JobTier,
     within_ms: Option<Result<u64, String>>,
@@ -894,10 +895,10 @@ pub(crate) fn validate_sandbox_create<'a>(
                 }
                 "gpu" | "gpus" => "runtime `vivid` does not support gpu requests",
                 "volumes" | "volume_mounts" => "runtime `vivid` does not support volumes",
-                "spec" | "spec_digest" | "image" | "image_digest" | "argv" | "env" | "tty"
+                "spec" | "spec_digest" | "image_digest" | "argv" | "env" | "tty"
                 | "stream_shell" => {
                     return Err(format!(
-                        "runtime `vivid` boots the worker's configured image in this slice and does not take `{key}`"
+                        "runtime `vivid` selects its root only with `image` in this slice and does not take `{key}`"
                     ));
                 }
                 "manifest" | "snapshot_digest" | "preemption" => {
@@ -918,7 +919,7 @@ pub(crate) fn validate_sandbox_create<'a>(
                     }
                     continue;
                 }
-                "runtime" | "kind" | "request_id" | "tenant_id" | "mode" | "job_id"
+                "runtime" | "kind" | "request_id" | "tenant_id" | "mode" | "job_id" | "image"
                 | "manifest_digest" | "tier" | "within_ms" | "deadline_unix_ms"
                 | "preemption_outcome" | "cpu_millis" | "memory_mib" | "shape_class"
                 | "wait_ready" | "wait" | "wait_timeout_ms" | "sensitive" | "policy_id"
@@ -998,12 +999,16 @@ fn parse_create_json(body: &str, out: &mut ParsedCreate) -> Result<(), CreatePar
             .ok_or_else(|| "`manifest_digest` must be a 64-char hex string".to_owned())?;
         out.manifest_digest = parse_digest(s, "manifest_digest")?;
     }
-    // `image_digest` is accepted and ignored; so is `image` without `argv`, `env` or `tty`.
+    // `image_digest` is accepted and ignored; on `rvisor`, `image` without `argv`, `env` or `tty`
+    // is also ignored. On `vivid`, `image` selects the job's root image.
     if let Some(v) = get_non_null(obj, "image") {
         let s = v
             .as_str()
             .ok_or_else(|| "`image` must be a string".to_owned())?;
         out.inline.image = Some(s.to_owned());
+        if out.runtime == JobRuntime::Vivid {
+            out.inline_given = true;
+        }
     }
     if let Some(v) = get_non_null(obj, "argv") {
         out.inline.argv = parse_argv(v)?;
@@ -1159,9 +1164,15 @@ fn parse_create_kv(body: &str, out: &mut ParsedCreate) -> Result<(), CreateParse
     {
         out.manifest_digest = parse_digest(s, "manifest_digest")?;
     }
-    // `image_digest` is accepted and ignored; so is `image` without `argv`, `env` or `tty`.
+    // `image_digest` is accepted and ignored; on `rvisor`, `image` without `argv`, `env` or `tty`
+    // is also ignored. On `vivid`, `image` selects the job's root image.
     // `argv` and `env` take the JSON forms: `argv=["/bin/sh","-c","true"]`, `env={"K":"V"}`.
-    out.inline.image = kv.get("image").cloned();
+    if let Some(s) = kv.get("image") {
+        out.inline.image = Some(s.clone());
+        if out.runtime == JobRuntime::Vivid {
+            out.inline_given = true;
+        }
+    }
     if let Some(s) = kv.get("argv") {
         let v = parse_json(s).map_err(|e| format!("invalid `argv`: {e}"))?;
         out.inline.argv = parse_argv(&v)?;
@@ -1407,7 +1418,11 @@ where
                 let other_create = queried.create_request.is_some_and(|r| {
                     r.runtime != job_req.runtime
                         || (r.request_id == log_request_id
-                            && names_other_spec(r.spec_digest, requested_spec_digest))
+                            && spec_conflicts(
+                                job_req.runtime,
+                                r.spec_digest,
+                                requested_spec_digest,
+                            ))
                 });
                 if other_tenant || other_create {
                     return Err(RoutedCreateError::Response(request_id_conflict(wants_json)));
@@ -1682,12 +1697,17 @@ fn create_sandbox(
         (false, _) => None,
         (true, Some(specs)) => Some(specs),
         (true, None) => {
+            let msg = if parsed.runtime == JobRuntime::Vivid {
+                "this API has no blob store (`--blob-dir`): cannot resolve `image`"
+            } else {
+                "this API has no blob store (`--blob-dir`): create with `spec_digest`"
+            };
             return HttpResponse::error(
                 wants_json,
                 501,
                 "Not Implemented",
                 "inline_spec_unavailable",
-                "this API has no blob store (`--blob-dir`): create with `spec_digest`",
+                msg,
             );
         }
     };
@@ -1823,7 +1843,9 @@ fn create_sandbox(
                             .map_err(|err| backend_unavailable_response(&err, wants_json))?
                             .create_request
                             .map(|r| r.spec_digest);
-                        if recorded.is_some_and(|d| names_other_spec(d, parsed.spec_digest)) {
+                        if recorded
+                            .is_some_and(|d| spec_conflicts(job_req.runtime, d, parsed.spec_digest))
+                        {
                             return Err(request_id_conflict(wants_json));
                         }
                     }
@@ -1969,6 +1991,18 @@ fn create_sandbox(
 /// Both a recorded create and its retry name a spec, and not the same one.
 pub(crate) fn names_other_spec(recorded: Digest, requested: Digest) -> bool {
     recorded != [0u8; 32] && requested != [0u8; 32] && recorded != requested
+}
+
+/// Whether a deduplicated retry conflicts with the recorded spec digest.
+///
+/// For `vivid`, zero-spec (worker-configured image) and named-image creates select different roots,
+/// so any mismatch between `recorded` and `requested` is a conflict.
+fn spec_conflicts(runtime: JobRuntime, recorded: Digest, requested: Digest) -> bool {
+    if runtime == JobRuntime::Vivid {
+        recorded != requested
+    } else {
+        names_other_spec(recorded, requested)
+    }
 }
 
 pub(crate) fn request_id_conflict(wants_json: bool) -> HttpResponse {
