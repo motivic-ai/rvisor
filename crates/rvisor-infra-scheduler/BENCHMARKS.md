@@ -525,9 +525,16 @@ Source: [`benches/hook_chain.rs`](benches/hook_chain.rs). Measures:
   - Under 8 concurrent reader threads with live swaps every 2 ms, per-call `snapshot()` still sustains **9.18–10.11M evals/s** (and in batched scheduler passes, a single `snapshot()` is amortized across the entire batch, avoiding the shared `RwLock`/`Arc` cache-line contention measured here). No external lock-free pointer-swap crate (`arc-swap` / epoch reclamation) is warranted unless future per-item multi-core contention on a single `HookChainHandle` exceeds ~10M evals/s.
 - **Not measured on this host:** `arm64` Linux, bare-metal Linux (this host is `x86_64` WSL2), and multi-core scaling with a single `WasmHook` instance under lock contention (each `WasmHook` serializes its `wasmtime::Store` behind a `Mutex`; multi-threaded Wasm hook evaluation would clone/pool per-thread stores if needed).
 
-## Exit reports drained by one session thread (`benches/exit_drain.rs`, issue #2198)
+## Exit reports on one worker session (`benches/exit_drain.rs`, issue #2198)
 
-What it measures: 2,000 jobs are created, admitted and ready on one worker session of an in-process scheduler whose embedded log is durable (`SyncMode::Always`, in the system temporary directory). The worker's side then writes 2,000 `ExitReport` frames in one write and the bench times the last `ExitAck`, and counts the WAL syncs the log made meanwhile. Second arm: a `TerminateResponse` frame before every exit report, as when the jobs were terminated. Three trials of each arm per invocation. The bench sends each exit once: it does not model a worker's re-sends.
+What it measures: an in-process scheduler with a durable embedded log (`SyncMode::Always`, in the system temporary directory) and one synthetic worker session. The peer observes 2,000 spawn items and sends an admit and a ready event for each; the bench then sleeps one second and writes a pre-encoded burst of 2,000 `ExitReport` frames with one `write_all`. It polls until the peer has counted 2,000 `ExitAck` frames, and reports that time and the WAL syncs the log counted meanwhile. Second arm: a synthetic `TerminateResponse` frame, which no caller waits for, before every exit report. It has no scheduler-side readiness barrier, counts acks without checking their identities, and sends each exit once.
+
+Two modes of the same binary, chosen per scheduler with `SchedulerServer::set_serial_exits`:
+
+- **pipelined**: the session thread hands each submitted exit to the session's finisher thread and reads on.
+- **serial**: the session thread also waits, after every exit it hands over, until the finisher has finished it and enqueued its ack. The order of events per frame is `main`'s; the hand-over to a second thread is not, so this is not a timing of `main`'s binary.
+
+One invocation runs six trials; each trial runs both arms in both modes, and the mode that goes first alternates by trial.
 
 ### Command
 
@@ -535,68 +542,87 @@ What it measures: 2,000 jobs are created, admitted and ready on one worker sessi
 cargo bench -p rvisor-infra-scheduler --bench exit_drain
 ```
 
-### Run: head `1b31f0c7` against `main` at `93791cf5`
+### Run at `2f546ae4`
 
-- **Head:** `1b31f0c7` (this change on `main` at `93791cf5`). **Base:** `main` at `93791cf5` with `benches/exit_drain.rs` and its `[[bench]]` entry taken from the head and nothing else, since the bench is new. So the two sides are two source trees, not one commit; both can be rebuilt from the two revisions named.
-- **Order:** base, head, head, base, back to back, each leg one invocation of the command in its own build directory. Each leg exited 0.
+- **Commit:** `2f546ae4`. Both modes are that one binary.
+- **Sittings:** two invocations back to back, each exit 0.
 - **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, the `bench` profile.
-- **Machine:** x86-64 Linux 7.0.0 (Ubuntu 24.04.5), a KVM guest on an Intel Xeon 6975P-C, 96 online cores, the temporary directory on ext4; a shared host. The load average at the start of each leg is in the output. Other leads' work ran throughout, and the load was higher than at the earlier sittings. No build or test started by the control lead ran during the legs; one of its delegates, a reviewer, had started work on the host eight minutes before the first leg, and two other `cargo` processes were running under the same account when it began.
+- **Machine:** x86-64 Linux 7.0.0 (Ubuntu 24.04.5), a KVM guest on an Intel Xeon 6975P-C, 96 online cores, the temporary directory on ext4; a shared host. The load average at the start of each sitting is in the output. Builds and test runs of two other branches of the control lead, started by its delegates, and other leads' work ran on the host during both sittings.
 
 ### Raw output
 
 ```text
-=== base, load average: 21.57 19.35 18.08 at 05:43:51Z
-exit_drain: 2000 exit reports in one burst, 3 trials
-trial 1 exit reports back to back      acknowledged in   6115.7 ms (     327 exits/s) wal_syncs=2000
-trial 1 a terminate reply before each  acknowledged in   5703.9 ms (     351 exits/s) wal_syncs=2000
-trial 2 exit reports back to back      acknowledged in   5725.2 ms (     349 exits/s) wal_syncs=2000
-trial 2 a terminate reply before each  acknowledged in   6064.5 ms (     330 exits/s) wal_syncs=2000
-trial 3 exit reports back to back      acknowledged in   6348.7 ms (     315 exits/s) wal_syncs=2000
-trial 3 a terminate reply before each  acknowledged in   6067.8 ms (     330 exits/s) wal_syncs=2000
-=== head, load average: 23.28 20.64 18.65 at 05:45:09Z
-exit_drain: 2000 exit reports in one burst, 3 trials
-trial 1 exit reports back to back      acknowledged in     25.9 ms (   77223 exits/s) wal_syncs=3
-trial 1 a terminate reply before each  acknowledged in     31.1 ms (   64274 exits/s) wal_syncs=5
-trial 2 exit reports back to back      acknowledged in     22.7 ms (   87935 exits/s) wal_syncs=3
-trial 2 a terminate reply before each  acknowledged in     29.4 ms (   68032 exits/s) wal_syncs=5
-trial 3 exit reports back to back      acknowledged in     22.2 ms (   90145 exits/s) wal_syncs=3
-trial 3 a terminate reply before each  acknowledged in     27.8 ms (   71988 exits/s) wal_syncs=5
-=== head, load average: 26.22 21.82 19.14 at 05:45:54Z
-exit_drain: 2000 exit reports in one burst, 3 trials
-trial 1 exit reports back to back      acknowledged in     23.5 ms (   85020 exits/s) wal_syncs=3
-trial 1 a terminate reply before each  acknowledged in     36.6 ms (   54669 exits/s) wal_syncs=5
-trial 2 exit reports back to back      acknowledged in     22.8 ms (   87704 exits/s) wal_syncs=3
-trial 2 a terminate reply before each  acknowledged in     29.1 ms (   68626 exits/s) wal_syncs=5
-trial 3 exit reports back to back      acknowledged in     24.0 ms (   83182 exits/s) wal_syncs=3
-trial 3 a terminate reply before each  acknowledged in     29.2 ms (   68465 exits/s) wal_syncs=5
-=== base, load average: 34.36 24.42 20.14 at 05:46:37Z
-exit_drain: 2000 exit reports in one burst, 3 trials
-trial 1 exit reports back to back      acknowledged in   6533.1 ms (     306 exits/s) wal_syncs=2000
-trial 1 a terminate reply before each  acknowledged in   6193.0 ms (     323 exits/s) wal_syncs=2000
-trial 2 exit reports back to back      acknowledged in   6168.9 ms (     324 exits/s) wal_syncs=2000
-trial 2 a terminate reply before each  acknowledged in   6541.6 ms (     306 exits/s) wal_syncs=2000
-trial 3 exit reports back to back      acknowledged in   7004.2 ms (     286 exits/s) wal_syncs=2000
-trial 3 a terminate reply before each  acknowledged in   6403.8 ms (     312 exits/s) wal_syncs=2000
-=== end, load average: 33.21 26.42 21.22 at 05:48:01Z
+=== sitting 1, load average: 21.54 21.66 24.86 at 06:51:34Z
+exit_drain: 2000 exit reports in one burst, 6 trials
+trial 0 serial    exit reports back to back      acknowledged in   7067.4 ms wal_syncs=2000
+trial 0 pipelined exit reports back to back      acknowledged in     31.9 ms wal_syncs=4
+trial 0 serial    a terminate reply before each  acknowledged in   6904.2 ms wal_syncs=2000
+trial 0 pipelined a terminate reply before each  acknowledged in     42.4 ms wal_syncs=8
+trial 1 pipelined exit reports back to back      acknowledged in     25.5 ms wal_syncs=4
+trial 1 serial    exit reports back to back      acknowledged in   6755.8 ms wal_syncs=2000
+trial 1 pipelined a terminate reply before each  acknowledged in     26.3 ms wal_syncs=8
+trial 1 serial    a terminate reply before each  acknowledged in   7261.5 ms wal_syncs=2000
+trial 2 serial    exit reports back to back      acknowledged in   6990.3 ms wal_syncs=2000
+trial 2 pipelined exit reports back to back      acknowledged in     24.1 ms wal_syncs=4
+trial 2 serial    a terminate reply before each  acknowledged in   7348.5 ms wal_syncs=2000
+trial 2 pipelined a terminate reply before each  acknowledged in     46.2 ms wal_syncs=8
+trial 3 pipelined exit reports back to back      acknowledged in     27.3 ms wal_syncs=4
+trial 3 serial    exit reports back to back      acknowledged in   7331.5 ms wal_syncs=2000
+trial 3 pipelined a terminate reply before each  acknowledged in     41.6 ms wal_syncs=8
+trial 3 serial    a terminate reply before each  acknowledged in   6800.2 ms wal_syncs=2000
+trial 4 serial    exit reports back to back      acknowledged in   7220.2 ms wal_syncs=2000
+trial 4 pipelined exit reports back to back      acknowledged in     22.2 ms wal_syncs=4
+trial 4 serial    a terminate reply before each  acknowledged in   6895.9 ms wal_syncs=2000
+trial 4 pipelined a terminate reply before each  acknowledged in     41.5 ms wal_syncs=8
+trial 5 pipelined exit reports back to back      acknowledged in     24.8 ms wal_syncs=4
+trial 5 serial    exit reports back to back      acknowledged in   6929.7 ms wal_syncs=2000
+trial 5 pipelined a terminate reply before each  acknowledged in     44.1 ms wal_syncs=8
+trial 5 serial    a terminate reply before each  acknowledged in   6776.0 ms wal_syncs=2000
+=== sitting 2, load average: 14.02 19.81 23.48 at 06:56:11Z
+exit_drain: 2000 exit reports in one burst, 6 trials
+trial 0 serial    exit reports back to back      acknowledged in   7688.3 ms wal_syncs=2000
+trial 0 pipelined exit reports back to back      acknowledged in     28.9 ms wal_syncs=4
+trial 0 serial    a terminate reply before each  acknowledged in   7116.4 ms wal_syncs=2000
+trial 0 pipelined a terminate reply before each  acknowledged in     40.8 ms wal_syncs=8
+trial 1 pipelined exit reports back to back      acknowledged in     26.5 ms wal_syncs=4
+trial 1 serial    exit reports back to back      acknowledged in   7049.3 ms wal_syncs=2000
+trial 1 pipelined a terminate reply before each  acknowledged in     41.3 ms wal_syncs=8
+trial 1 serial    a terminate reply before each  acknowledged in   7505.6 ms wal_syncs=2000
+trial 2 serial    exit reports back to back      acknowledged in   7088.8 ms wal_syncs=2000
+trial 2 pipelined exit reports back to back      acknowledged in     27.0 ms wal_syncs=4
+trial 2 serial    a terminate reply before each  acknowledged in   7798.3 ms wal_syncs=2000
+trial 2 pipelined a terminate reply before each  acknowledged in     41.3 ms wal_syncs=8
+trial 3 pipelined exit reports back to back      acknowledged in     24.9 ms wal_syncs=4
+trial 3 serial    exit reports back to back      acknowledged in   7154.8 ms wal_syncs=2000
+trial 3 pipelined a terminate reply before each  acknowledged in     41.9 ms wal_syncs=8
+trial 3 serial    a terminate reply before each  acknowledged in   7451.9 ms wal_syncs=2000
+trial 4 serial    exit reports back to back      acknowledged in   6754.9 ms wal_syncs=2000
+trial 4 pipelined exit reports back to back      acknowledged in     26.4 ms wal_syncs=4
+trial 4 serial    a terminate reply before each  acknowledged in  13067.5 ms wal_syncs=2000
+trial 4 pipelined a terminate reply before each  acknowledged in     48.6 ms wal_syncs=8
+trial 5 pipelined exit reports back to back      acknowledged in     24.6 ms wal_syncs=4
+trial 5 serial    exit reports back to back      acknowledged in   6583.9 ms wal_syncs=2000
+trial 5 pipelined a terminate reply before each  acknowledged in     25.6 ms wal_syncs=8
+trial 5 serial    a terminate reply before each  acknowledged in   7924.0 ms wal_syncs=2000
+=== end, load average: 23.13 20.23 22.56 at 07:00:53Z
 ```
 
 ### Summary
 
-| | base, back to back | base, replies between | head, back to back | head, replies between |
-|---|---|---|---|---|
-| time to the last ack, six trials | 5,725.2 to 7,004.2 ms | 5,703.9 to 6,541.6 ms | 22.2 to 25.9 ms | 27.8 to 36.6 ms |
-| WAL syncs a trial | 2,000 | 2,000 | 3 | 5 |
+Twelve trials of each cell over the two sittings.
 
-Earlier sittings of the same four legs against the same kind of base, at earlier heads of this change, which held exits in the scheduler and wrote them as one batch operation of the log:
-
-- At `a2503ba2`: base 6,243.4 to 8,664.5 ms and 6,043.7 to 7,118.2 ms with 2,000 syncs in every trial; head 20.4 to 41.6 ms with 3 syncs and 27.4 to 36.7 ms with 5.
-- At `4cab0701`, where a terminate reply of another job was handled while exits were in hand: base 6,191.9 to 7,149.4 ms and 6,091.8 to 6,617.4 ms; head 21.6 to 93.6 ms and 20.5 to 26.5 ms, with 3 syncs in ten trials and 4 in two, in both arms.
-- Two sittings before that: base 5,519 to 9,450 ms; head 16.5 to 161.2 ms with 3 syncs in every trial (the 161.2 ms trial is one in which the log reported a slow WAL batch of 143 ms).
+| | serial | pipelined |
+|---|---|---|
+| exit reports back to back, time to the last ack | 6,583.9 to 7,688.3 ms | 22.2 to 31.9 ms |
+| exit reports back to back, WAL syncs a trial | 2,000 | 4 |
+| a terminate reply before each, time to the last ack | 6,776.0 to 13,067.5 ms | 25.6 to 48.6 ms |
+| a terminate reply before each, WAL syncs a trial | 2,000 | 8 |
 
 ### Decision
 
-- **The session thread puts each exit report in the embedded log's write queue when it reads it** (`SharedShardLog::submit_exit`) **and waits for the answers together**, in the order read. On the base every new exit is queued and waited for on its own: 2,000 syncs for the burst and about 300 exits acknowledged a second on this host. On the head the exits queued before a wait are written by whichever writer leads the next group, usually the session thread at its first wait, in one sync.
-- **Why the syncs are 3 and 5 here.** Back to back: the first exit is read alone and waited for, then what has queued meanwhile, up to 1,024 pending at a time. With a terminate reply before each exit, the replies set aside while an exit is pending count against the same 1,024, so one wait covers up to 512 exits. The count is what bounds how long an exit's ack and a set-aside reply wait.
-- **The number of syncs is the log's grouping, not something the scheduler promises.** Another writer can lead a group that holds some of a session's exits, and an empty queue in the middle of a burst ends a wait early (two trials at `4cab0701` showed four syncs). A group that adds no record (repeats, reports for a placement that is no longer current, a source's `Moved` report that only marks a move) is no sync. Every exit of this bench adds a record, and the bench has one session and no other writer.
-- **Against the earlier heads** the times and the sync counts are the same within the spread; what changed is where an exit waits. It is in the log's queue from the moment it is read, ahead of any group write another thread queues later, where the earlier heads held it in the scheduler (the three reviews of #2488 each found a way for something to overtake it there).
-- **Not measured:** admissions or ready events between the exits (each such frame ends a wait, so a burst interleaved with them one for one is a sync for each exit, as on the base); several sessions or other writers at once; a worker that re-sends unacknowledged exits (a repeat of a recorded exit writes nothing to the log on either side); a remote log (each exit is one request there, made when it is read); arm64; a host where a sync is much cheaper than here; a dashboard-load run, which is the devex lead's on #2198.
+- **Each worker session has a finisher thread that waits for the session's submitted exits**, and the session thread reads on while it waits. In these runs the serial mode counted one sync for each exit and the pipelined mode four syncs back to back and eight with a reply before each. The ranges of the two modes do not overlap in either arm.
+- **Why four and eight is not traced.** The bench does not record group sizes. A first exit taken alone followed by takes of what queued meanwhile, bounded by the 1,024 items a session may have handed over and unfinished (512 exits when a reply precedes each), would give such counts.
+- **The sync count is the log's grouping, not something the scheduler promises.** Each successful group that adds at least one WAL record costs one data sync on this log; a group that adds none costs none. A session's exits can span groups or share one with another writer. The timed workload sends fresh exits on one session and adds no competing group writer; the scheduler's background threads are running.
+- **The acks of a burst are one entry of the outbound queue.** In the first run of this bench at this design, before `WorkerOutbound::enqueue_all` joined a run of acks to the run before it, the pipelined arm with a reply before each exit ended one trial with 1,635 of 2,000 acks and the connection closed: each ack was an entry of its own, and the queue holds 256. The enqueue error was not instrumented in that run; `the_acks_of_one_batch_are_one_entry_of_the_outbound_queue` reproduces the overflow without the join.
+- **Earlier records of this section are superseded.** They compared two source trees (this change against `main` with the bench file copied in) at heads that put off the wait in the session thread; those numbers do not bear on this design and are in the history of #2488.
+- **Not measured:** admissions or ready events between the exits (the session thread waits for the finisher before each such frame, so with one writer and fresh exits an exit followed by one is a sync of its own); several sessions or competing writers; a worker that re-sends unacknowledged exits; terminate replies that a caller waits for; a remote log (each exit is one request there, made when the report is read); arm64; a host where a sync is much cheaper than here; a dashboard-load run, which is the devex lead's on #2198.
