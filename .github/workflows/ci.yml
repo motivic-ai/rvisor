@@ -278,6 +278,11 @@ jobs:
           sudo sysctl -w vm.unprivileged_userfaultfd=1 || true
           echo "vm.unprivileged_userfaultfd: $(cat /proc/sys/vm/unprivileged_userfaultfd 2> /dev/null || echo absent)"
 
+      - name: Tracked files still match the index
+        # A restored runner once read source files as zeros minutes after the checkout (#2472).
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
+        run: python3 .github/scripts/verify-tree.py --drop
+
       - name: Run default workspace tests (main stays green)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
         timeout-minutes: 20
@@ -674,3 +679,7 @@ jobs:
           wait "$pid" 2>/dev/null || true
           echo "$bin did not exit after SIGTERM within timeout" >&2
           exit 1
+
+      - name: At the end of the job, tracked files still match the index
+        if: always() && steps.shards.outputs.covered != 'true'
+        run: python3 .github/scripts/verify-tree.py --drop
