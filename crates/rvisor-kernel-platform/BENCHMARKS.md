@@ -24471,7 +24471,7 @@ Evaluates a small pool of pre-booted, never-used ptrace stub processes refilled 
 
 ### Environment
 
-- **Commit:** `8ff0bad661f947266c80c2f82be7f236d604be4e` (parent `4bc667245c20fb35c012cfc6213897dab1c64ef2`)
+- **Commit:** `8ff0bad661f947266c80c2f82be7f236d604be4e` (parent `1f02a0ce5b6eb174c9a681dddd1fb0ce532a92d9`)
 - **Machine:** AMD Ryzen 7 9700X 8-Core Processor, 15 online vCPUs, 47 GiB RAM; nested KVM virtual machine; idle host (1-minute `/proc/loadavg` `0.19`, `0.38`, `0.66` at Part 1 starts; see raw output), nothing pinned
 - **OS:** Ubuntu 22.04.5, Linux `6.8.0-59-generic` x86_64
 - **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`; `bench` profile (built ahead with `cargo build -p rvisor-kernel-platform --release --bench fork_cost`, then run three times back to back with the same binary)
