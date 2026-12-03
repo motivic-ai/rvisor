@@ -818,8 +818,12 @@ impl NetSubsystem {
     /// release the resulting hitlist and deliver deferred wakes before returning,
     /// and return the [`GcStats`] from this pass.
     ///
-    /// Intended for the warden's stop-the-world snapshot path (called inside the
-    /// stop, before VFS capture) as well as direct diagnostic or test invocation.
+    /// Called directly only by tests and a benchmark; guest activity reaches the same pass
+    /// through the release trigger. Nothing calls it under the warden's stop-the-world
+    /// snapshot: the releases it runs include hooks that send signals (the last release of
+    /// a controlling terminal's master sends `SIGHUP` and `SIGCONT` to the foreground
+    /// group), which changes task state inside the stop. A caller under a stop has to
+    /// account for that as well as for the locks below.
     ///
     /// # Caller Guarantees
     /// - `thread` must be registered with the same [`rvisor_kernel_table::QuiescenceDomain`]
