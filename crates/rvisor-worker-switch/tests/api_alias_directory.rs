@@ -6,10 +6,13 @@
 //! pending caps, eviction order, timeouts, prompt cancellation, and end-to-end `Switch` DNS
 //! resolution (`<alias>.<mesh>.mesh.rvisor.internal` and `<alias>.rvisor.internal`).
 
+mod support;
+
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,12 +20,14 @@ use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
 use rvisor_worker_switch::{
     AliasAnswer, AliasDirectory, AliasFetch, AliasFetchError, AliasRecord, AliasResolverConfig,
     ApiAliasClientConfig, ApiAliasFetch, DNS_TYPE_AAAA, DnsMessage, EgressPolicy,
-    InMemoryLocationDirectory, InMemoryNicPort, LocationEntry, LocationLookup, MESH_ID_BIT,
-    ManualClock, MeshMemberships, MeshSet, MockUpstreamResolver, MonotonicClock, NicFrame,
-    RCODE_NOERROR, RCODE_NXDOMAIN, RateLimits, ResolvingAliasDirectory, SandboxRegistration,
-    Switch, SwitchConfig, SystemMonotonicClock, TransportMeta, TunnelTransport, UdpTunnelTransport,
+    InMemoryLocationDirectory, InMemoryNicPort, LocationEntry, LocationFetch, LocationFetchError,
+    LocationLookup, LocationResolverConfig, MESH_ID_BIT, ManualClock, MeshMemberships, MeshSet,
+    MockUpstreamResolver, MonotonicClock, NicFrame, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_SERVFAIL,
+    RateLimits, ResolvingAliasDirectory, ResolvingLocationDirectory, SandboxRegistration, Switch,
+    SwitchConfig, SystemMonotonicClock, TransportMeta, TunnelTransport, UdpTunnelTransport,
     WardenNicHandle, build_dns_query, build_ipv6_udp_packet, intra_region_mac_key, parse_ip_packet,
 };
+use support::{TcpDnsClient, parse_single_aaaa_answer};
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const INTER_KEY: [u8; 32] = [0x4D; 32];
@@ -917,26 +922,32 @@ fn end_to_end_switch_dns_resolves_short_and_mesh_qualified_aliases_via_http() {
         },
     ));
 
-    let (resolved_tx, resolved_rx) = mpsc::channel::<(u64, String)>();
-    alias_dir.set_on_resolved(Box::new(move |net, alias| {
-        let _ = resolved_tx.send((net, alias.to_owned()));
-    }));
-
     let locations = Arc::new(InMemoryLocationDirectory::new());
     let transport = Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap());
     let local_addr = transport.local_addr();
     let mut cfg = SwitchConfig::new(1, 1, INTER_KEY, POLICY_KEY);
     cfg.tunnel_crypto.intra_region_key = Some(intra_region_mac_key(&INTER_KEY));
-    let sw = Switch::new(
-        cfg,
-        transport,
-        Arc::clone(&locations) as Arc<dyn LocationLookup>,
-        Arc::clone(&alias_dir) as Arc<dyn AliasDirectory>,
-        Arc::new(MockUpstreamResolver::new()),
-        Arc::new(SystemMonotonicClock::new()),
-        None,
-    )
-    .unwrap();
+    let sw = Arc::new(
+        Switch::new(
+            cfg,
+            transport,
+            Arc::clone(&locations) as Arc<dyn LocationLookup>,
+            Arc::clone(&alias_dir) as Arc<dyn AliasDirectory>,
+            Arc::new(MockUpstreamResolver::new()),
+            Arc::new(SystemMonotonicClock::new()),
+            None,
+        )
+        .unwrap(),
+    );
+
+    let (resolved_tx, resolved_rx) = mpsc::channel::<(u64, String)>();
+    let sw_weak = Arc::downgrade(&sw);
+    alias_dir.set_on_resolved(Box::new(move |net, alias| {
+        if let Some(sw) = sw_weak.upgrade() {
+            sw.on_alias_settled(net, alias);
+        }
+        let _ = resolved_tx.send((net, alias.to_owned()));
+    }));
 
     let register = |job: JobId,
                     net: u64,
@@ -994,8 +1005,8 @@ fn end_to_end_switch_dns_resolves_short_and_mesh_qualified_aliases_via_http() {
         prod_mesh_set,
     );
 
-    // 1. First query for `<alias>.<mesh>.mesh.rvisor.internal` misses cache (NXDOMAIN) and kicks off
-    //    async HTTP fetch; once `on_resolved` fires, the second query answers with `ip_mesh_target`.
+    // 1. Cold query for `<alias>.<mesh>.mesh.rvisor.internal` holds while HTTP fetch runs,
+    //    wakes on `Switch::on_alias_settled`, and answers `AAAA` on the VERY FIRST query (no retry).
     let first_mesh = query_dns_aaaa(
         &sw,
         &warden_asker,
@@ -1003,43 +1014,25 @@ fn end_to_end_switch_dns_resolves_short_and_mesh_qualified_aliases_via_http() {
         1,
         "db.prod.mesh.rvisor.internal",
     );
-    assert_eq!(first_mesh.rcode(), RCODE_NXDOMAIN);
+    assert_eq!(first_mesh.rcode(), RCODE_NOERROR);
+    assert_eq!(parse_single_aaaa_answer(&first_mesh), ip_mesh_target);
 
     let woke = resolved_rx
         .recv_timeout(WAIT_TIMEOUT)
         .expect("mesh alias resolved");
     assert_eq!(woke, (mesh_id, "db".to_owned()));
 
-    let second_mesh = query_dns_aaaa(
-        &sw,
-        &warden_asker,
-        ip_asker,
-        2,
-        "db.prod.mesh.rvisor.internal",
-    );
-    assert_eq!(second_mesh.rcode(), RCODE_NOERROR);
-    assert_eq!(second_mesh.answers.len(), 1);
-    assert_eq!(second_mesh.answers[0].rtype, DNS_TYPE_AAAA);
-    let got_mesh_ip =
-        Ipv6Addr::from(<[u8; 16]>::try_from(second_mesh.answers[0].rdata.as_slice()).unwrap());
-    assert_eq!(got_mesh_ip, ip_mesh_target);
+    // 2. Cold short alias `<alias>.rvisor.internal` holds across home_net + mesh_id fetches
+    //    and answers `AAAA` on the VERY FIRST query (no pre-warm, no retry).
+    let first_short = query_dns_aaaa(&sw, &warden_asker, ip_asker, 2, "web.rvisor.internal");
+    assert_eq!(first_short.rcode(), RCODE_NOERROR);
+    assert_eq!(parse_single_aaaa_answer(&first_short), ip_home_target);
 
-    // 2. Short alias `<alias>.rvisor.internal` resolves home-network alias `web` after async fetch.
-    let first_short = query_dns_aaaa(&sw, &warden_asker, ip_asker, 3, "web.rvisor.internal");
-    assert_eq!(first_short.rcode(), RCODE_NXDOMAIN);
-
-    // Short alias probes both home_net and mesh_id; wait until home_net/web resolves.
-    wait_until("home_net/web cached", || {
-        alias_dir.resolve_alias(tenant_id, env_id, home_net, "web") == Some(home_target)
-            && alias_dir.stats().pending == 0
-    });
-
-    let second_short = query_dns_aaaa(&sw, &warden_asker, ip_asker, 4, "web.rvisor.internal");
-    assert_eq!(second_short.rcode(), RCODE_NOERROR);
-    assert_eq!(second_short.answers.len(), 1);
-    let got_home_ip =
-        Ipv6Addr::from(<[u8; 16]>::try_from(second_short.answers[0].rdata.as_slice()).unwrap());
-    assert_eq!(got_home_ip, ip_home_target);
+    let st = sw.stats();
+    assert_eq!(sw.held_location_frame_count(), 0);
+    assert_eq!(st.location_held_frames, 2);
+    assert_eq!(st.location_hold_released, 2);
+    assert_eq!(st.location_hold_expired_drops, 0);
 
     // Confirm HTTP requests hit the expected endpoints with Bearer auth.
     let reqs = server.requests();
@@ -1058,4 +1051,1109 @@ fn end_to_end_switch_dns_resolves_short_and_mesh_qualified_aliases_via_http() {
 
     fetcher.cancel();
     alias_dir.stop();
+}
+
+// ===========================================================================
+// 9. Alias hold queue: two-hop cold chain, deadline preservation, absent/error,
+//    ambiguity, TCP SERVFAIL / hold-disabled, overflow, and unregister-during-checkout
+// ===========================================================================
+
+type AliasFetchRes = Result<Option<AliasRecord>, AliasFetchError>;
+type LocFetchRes = Result<Option<LocationEntry>, LocationFetchError>;
+
+#[derive(Clone, Debug)]
+struct AliasGate {
+    blocked: bool,
+    permits: usize,
+    response: AliasFetchRes,
+}
+
+impl Default for AliasGate {
+    fn default() -> Self {
+        Self {
+            blocked: false,
+            permits: 0,
+            response: Ok(None),
+        }
+    }
+}
+
+type AliasKey = (u64, String);
+
+struct GatedAliasState {
+    gates: HashMap<AliasKey, AliasGate>,
+    calls: Vec<AliasKey>,
+}
+
+struct GatedAliasFetch {
+    state: Mutex<GatedAliasState>,
+    cvar: Condvar,
+}
+
+impl GatedAliasFetch {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GatedAliasState {
+                gates: HashMap::new(),
+                calls: Vec::new(),
+            }),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn block(&self, net: u64, alias: &str) {
+        let mut st = self.state.lock().unwrap();
+        let g = st
+            .gates
+            .entry((net, alias.to_ascii_lowercase()))
+            .or_default();
+        g.blocked = true;
+        g.permits = 0;
+    }
+
+    fn release_once(&self, net: u64, alias: &str, response: AliasFetchRes) {
+        {
+            let mut st = self.state.lock().unwrap();
+            let g = st
+                .gates
+                .entry((net, alias.to_ascii_lowercase()))
+                .or_default();
+            g.blocked = true;
+            g.permits += 1;
+            g.response = response;
+        }
+        self.cvar.notify_all();
+    }
+
+    fn open(&self, net: u64, alias: &str, response: AliasFetchRes) {
+        {
+            let mut st = self.state.lock().unwrap();
+            let g = st
+                .gates
+                .entry((net, alias.to_ascii_lowercase()))
+                .or_default();
+            g.blocked = false;
+            g.permits = 0;
+            g.response = response;
+        }
+        self.cvar.notify_all();
+    }
+
+    fn release_all(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for g in st.gates.values_mut() {
+                g.blocked = false;
+            }
+        }
+        self.cvar.notify_all();
+    }
+
+    fn wait_entered(&self, net: u64, alias: &str, min_count: usize) {
+        let key = (net, alias.to_ascii_lowercase());
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        let mut st = self.state.lock().unwrap();
+        loop {
+            let count = st.calls.iter().filter(|k| **k == key).count();
+            if count >= min_count {
+                return;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for alias fetch {key:?}");
+            let (guard, _) = self.cvar.wait_timeout(st, rem).unwrap();
+            st = guard;
+        }
+    }
+}
+
+impl AliasFetch for GatedAliasFetch {
+    fn fetch(&self, network_id: u64, alias: &str) -> AliasFetchRes {
+        let key = (network_id, alias.to_ascii_lowercase());
+        let mut st = self.state.lock().unwrap();
+        st.calls.push(key.clone());
+        self.cvar.notify_all();
+        loop {
+            let blocked = match st.gates.get_mut(&key) {
+                Some(g) => {
+                    if !g.blocked {
+                        false
+                    } else if g.permits > 0 {
+                        g.permits -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                None => false,
+            };
+            if !blocked {
+                return st
+                    .gates
+                    .get(&key)
+                    .map(|g| g.response.clone())
+                    .unwrap_or(Ok(None));
+            }
+            st = self.cvar.wait(st).unwrap();
+        }
+    }
+}
+
+struct ReleaseAliasOnDrop(Arc<GatedAliasFetch>);
+impl Drop for ReleaseAliasOnDrop {
+    fn drop(&mut self) {
+        self.0.release_all();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LocGate {
+    blocked: bool,
+    permits: usize,
+    response: LocFetchRes,
+}
+
+impl Default for LocGate {
+    fn default() -> Self {
+        Self {
+            blocked: false,
+            permits: 0,
+            response: Ok(None),
+        }
+    }
+}
+
+struct GatedLocFetch {
+    state: Mutex<(HashMap<JobId, LocGate>, Vec<JobId>)>,
+    cvar: Condvar,
+}
+
+impl GatedLocFetch {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((HashMap::new(), Vec::new())),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn block(&self, id: JobId) {
+        let mut st = self.state.lock().unwrap();
+        let g = st.0.entry(id).or_default();
+        g.blocked = true;
+        g.permits = 0;
+    }
+
+    fn release_once(&self, id: JobId, response: LocFetchRes) {
+        {
+            let mut st = self.state.lock().unwrap();
+            let g = st.0.entry(id).or_default();
+            g.blocked = true;
+            g.permits += 1;
+            g.response = response;
+        }
+        self.cvar.notify_all();
+    }
+
+    fn release_all(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for g in st.0.values_mut() {
+                g.blocked = false;
+            }
+        }
+        self.cvar.notify_all();
+    }
+
+    fn wait_entered(&self, id: JobId, min_count: usize) {
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        let mut st = self.state.lock().unwrap();
+        loop {
+            let count = st.1.iter().filter(|k| **k == id).count();
+            if count >= min_count {
+                return;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for loc fetch {id:?}");
+            let (guard, _) = self.cvar.wait_timeout(st, rem).unwrap();
+            st = guard;
+        }
+    }
+}
+
+impl LocationFetch for GatedLocFetch {
+    fn fetch(&self, job_id: JobId) -> LocFetchRes {
+        let mut st = self.state.lock().unwrap();
+        st.1.push(job_id);
+        self.cvar.notify_all();
+        loop {
+            let blocked = match st.0.get_mut(&job_id) {
+                Some(g) => {
+                    if !g.blocked {
+                        false
+                    } else if g.permits > 0 {
+                        g.permits -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                None => false,
+            };
+            if !blocked {
+                return st
+                    .0
+                    .get(&job_id)
+                    .map(|g| g.response.clone())
+                    .unwrap_or(Ok(None));
+            }
+            st = self.cvar.wait(st).unwrap();
+        }
+    }
+}
+
+struct ReleaseLocOnDrop(Arc<GatedLocFetch>);
+impl Drop for ReleaseLocOnDrop {
+    fn drop(&mut self) {
+        self.0.release_all();
+    }
+}
+
+fn send_udp_dns(
+    sw: &Switch,
+    warden: &WardenNicHandle,
+    src_ip: Ipv6Addr,
+    src_port: u16,
+    txid: u16,
+    name: &str,
+) {
+    let dns_ip = sw.address_config().dns_ipv6;
+    let query = build_dns_query(txid, name, DNS_TYPE_AAAA);
+    let pkt = build_ipv6_udp_packet(src_ip, dns_ip, src_port, 53, &query);
+    warden.tx_send(NicFrame::new_ip(pkt)).expect("send udp dns");
+}
+
+fn try_recv_udp_dns(sw: &Switch, warden: &WardenNicHandle) -> Option<DnsMessage> {
+    let mut out = Vec::new();
+    if warden.rx_recv_batch(&mut out, 1) == 0 {
+        return None;
+    }
+    let frame = out.pop().unwrap();
+    let parsed = parse_ip_packet(&frame.payload).expect("valid IPv6 DNS reply");
+    assert_eq!(parsed.src_ip, IpAddr::V6(sw.address_config().dns_ipv6));
+    let TransportMeta::Udp {
+        src_port: 53,
+        payload_offset,
+        payload_len,
+        ..
+    } = parsed.transport
+    else {
+        panic!("expected UDP/53 reply");
+    };
+    Some(
+        DnsMessage::parse(&frame.payload[payload_offset..payload_offset + payload_len])
+            .expect("valid DNS wire reply"),
+    )
+}
+
+fn make_test_switch(
+    hold_ms: u64,
+    locations: Arc<dyn LocationLookup>,
+    aliases: Arc<dyn AliasDirectory>,
+    clock: Arc<dyn MonotonicClock>,
+) -> Arc<Switch> {
+    let mut cfg = SwitchConfig::new(1, 1, INTER_KEY, POLICY_KEY);
+    cfg.tunnel_crypto.intra_region_key = Some(intra_region_mac_key(&INTER_KEY));
+    cfg.location_hold_ms = hold_ms;
+    Arc::new(
+        Switch::new(
+            cfg,
+            Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap()),
+            locations,
+            aliases,
+            Arc::new(MockUpstreamResolver::new()),
+            clock,
+            None,
+        )
+        .unwrap(),
+    )
+}
+
+fn register_sb(
+    sw: &Switch,
+    job_id: JobId,
+    tenant_id: TenantId,
+    network_id: u64,
+) -> (Ipv6Addr, WardenNicHandle) {
+    let (port, warden) = InMemoryNicPort::pair(64);
+    let ip = sw
+        .register_sandbox(SandboxRegistration {
+            job_id,
+            tenant_id,
+            network_id,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: u64::MAX,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(port),
+            imported_state: None,
+        })
+        .unwrap();
+    (ip, warden)
+}
+
+#[test]
+fn alias_hold_two_hop_cold_chain_and_original_deadline_expiry() {
+    let clock = Arc::new(ManualClock::new(10_000));
+    let alias_fetch = GatedAliasFetch::new();
+    let loc_fetch = GatedLocFetch::new();
+
+    let alias_dir = Arc::new(ResolvingAliasDirectory::with_clock(
+        Arc::clone(&alias_fetch) as Arc<dyn AliasFetch>,
+        AliasResolverConfig {
+            workers: 2,
+            ..AliasResolverConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    ));
+    let loc_dir = Arc::new(ResolvingLocationDirectory::with_clock(
+        Arc::clone(&loc_fetch) as Arc<dyn LocationFetch>,
+        LocationResolverConfig {
+            workers: 2,
+            ..LocationResolverConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    ));
+    // Declared after `alias_dir`/`loc_dir` so on unwind gates open before directories join workers.
+    let _ag = ReleaseAliasOnDrop(Arc::clone(&alias_fetch));
+    let _lg = ReleaseLocOnDrop(Arc::clone(&loc_fetch));
+
+    let sw = make_test_switch(
+        500,
+        Arc::clone(&loc_dir) as Arc<dyn LocationLookup>,
+        Arc::clone(&alias_dir) as Arc<dyn AliasDirectory>,
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+
+    let (alias_tx, alias_rx) = mpsc::channel::<(u64, String)>();
+    let sw_weak_a = Arc::downgrade(&sw);
+    alias_dir.set_on_resolved(Box::new(move |net, alias| {
+        if let Some(s) = sw_weak_a.upgrade() {
+            s.on_alias_settled(net, alias);
+        }
+        let _ = alias_tx.send((net, alias.to_owned()));
+    }));
+    let (loc_tx, loc_rx) = mpsc::channel::<JobId>();
+    let sw_weak_l = Arc::downgrade(&sw);
+    loc_dir.set_on_resolved(Box::new(move |id| {
+        if let Some(s) = sw_weak_l.upgrade() {
+            s.on_location_settled(id);
+        }
+        let _ = loc_tx.send(id);
+    }));
+
+    let home_net = 100u64;
+    let mesh_id = MESH_ID_BIT | 0x4201;
+    let asker = JobId::new(1, 1);
+    let target_ok = JobId::new(1, 2);
+    let target_exp = JobId::new(1, 3);
+    let remote_addr: SocketAddr = "127.0.0.1:49999".parse().unwrap();
+
+    let (ip_asker, w_asker) = register_sb(&sw, asker, 7, home_net);
+    sw.set_mesh_memberships(
+        asker,
+        0,
+        MeshMemberships::named(&[(mesh_id, "prod")]).unwrap(),
+    )
+    .unwrap();
+
+    // Subtest A: Two-hop cold chain (cold alias -> HoldKey::Alias -> on_alias_settled ->
+    // cold location -> HoldKey::Location -> on_location_settled -> AAAA) on first query!
+    alias_fetch.block(mesh_id, "api");
+    loc_fetch.block(target_ok);
+
+    send_udp_dns(
+        &sw,
+        &w_asker,
+        ip_asker,
+        55_001,
+        10,
+        "api.prod.mesh.rvisor.internal",
+    );
+    assert_eq!(sw.poll_once(), 1);
+    assert_eq!(sw.held_location_frame_count(), 1);
+    assert!(try_recv_udp_dns(&sw, &w_asker).is_none());
+
+    // Hop 1: alias settles at t = 10_200 -> transitions to HoldKey::Location(target_ok).
+    alias_fetch.wait_entered(mesh_id, "api", 1);
+    clock.set_ms(10_200);
+    alias_fetch.release_once(
+        mesh_id,
+        "api",
+        Ok(Some(AliasRecord {
+            tenant_id: 7,
+            job_id: target_ok,
+        })),
+    );
+    assert_eq!(
+        alias_rx.recv_timeout(WAIT_TIMEOUT),
+        Ok((mesh_id, "api".to_owned()))
+    );
+    assert_eq!(sw.poll_once(), 1);
+    assert_eq!(
+        sw.held_location_frame_count(),
+        1,
+        "must rehold on cold location"
+    );
+    assert_eq!(
+        sw.stats().location_held_frames,
+        1,
+        "transition must not double-count held frames"
+    );
+    assert!(try_recv_udp_dns(&sw, &w_asker).is_none());
+
+    // Hop 2: location settles at t = 10_400 (before original deadline 10_500) -> delivers AAAA!
+    loc_fetch.wait_entered(target_ok, 1);
+    clock.set_ms(10_400);
+    loc_fetch.release_once(
+        target_ok,
+        Ok(Some(LocationEntry {
+            job_id: target_ok,
+            worker_id: 2,
+            worker_addr: remote_addr,
+            region_id: 1,
+            epoch: PlacementEpoch(1),
+            tenant_id: 7,
+            environment_id: 0,
+            network_id: 999,
+            mesh_ids: MeshSet::new(&[mesh_id]).unwrap(),
+        })),
+    );
+    assert_eq!(loc_rx.recv_timeout(WAIT_TIMEOUT), Ok(target_ok));
+    assert_eq!(sw.poll_once(), 1);
+    assert_eq!(sw.held_location_frame_count(), 0);
+    let reply = try_recv_udp_dns(&sw, &w_asker).expect("two-hop AAAA reply");
+    assert_eq!(reply.id, 10);
+    assert_eq!(reply.rcode(), RCODE_NOERROR);
+    assert_eq!(
+        parse_single_aaaa_answer(&reply),
+        sw.address_config().sandbox_ipv6(target_ok)
+    );
+    assert_eq!(sw.stats().location_hold_released, 1);
+
+    // Subtest B: Original deadline is preserved across Alias -> Location transition (NOT reset!).
+    clock.set_ms(20_000); // deadline = 20_500
+    alias_fetch.block(mesh_id, "slow");
+    loc_fetch.block(target_exp);
+
+    send_udp_dns(
+        &sw,
+        &w_asker,
+        ip_asker,
+        55_002,
+        11,
+        "slow.prod.mesh.rvisor.internal",
+    );
+    assert_eq!(sw.poll_once(), 1);
+    assert_eq!(sw.held_location_frame_count(), 1);
+
+    // Alias settles at t = 20_300 -> reholds on Location(target_exp) with ORIGINAL deadline 20_500!
+    alias_fetch.wait_entered(mesh_id, "slow", 1);
+    clock.set_ms(20_300);
+    alias_fetch.release_once(
+        mesh_id,
+        "slow",
+        Ok(Some(AliasRecord {
+            tenant_id: 7,
+            job_id: target_exp,
+        })),
+    );
+    assert_eq!(
+        alias_rx.recv_timeout(WAIT_TIMEOUT),
+        Ok((mesh_id, "slow".to_owned()))
+    );
+    assert_eq!(sw.poll_once(), 1);
+    assert_eq!(sw.held_location_frame_count(), 1);
+    loc_fetch.wait_entered(target_exp, 1);
+
+    // At t = 20_499, still held.
+    clock.set_ms(20_499);
+    assert_eq!(sw.poll_once(), 0);
+    assert_eq!(sw.held_location_frame_count(), 1);
+    assert!(try_recv_udp_dns(&sw, &w_asker).is_none());
+
+    // At t = 20_500 (original deadline, NOT 20_800!), expires with NXDOMAIN!
+    clock.set_ms(20_500);
+    assert_eq!(sw.poll_once(), 1);
+    assert_eq!(sw.held_location_frame_count(), 0);
+    let exp_reply = try_recv_udp_dns(&sw, &w_asker).expect("expired NXDOMAIN reply");
+    assert_eq!(exp_reply.id, 11);
+    assert_eq!(exp_reply.rcode(), RCODE_NXDOMAIN);
+    assert_eq!(sw.stats().location_hold_expired_drops, 1);
+
+    alias_fetch.release_all();
+    loc_fetch.release_all();
+    alias_dir.stop();
+    loc_dir.stop();
+}
+
+#[test]
+fn alias_hold_absent_and_error_release_promptly_before_deadline() {
+    let clock = Arc::new(ManualClock::new(10_000));
+    let alias_fetch = GatedAliasFetch::new();
+
+    let alias_dir = Arc::new(ResolvingAliasDirectory::with_clock(
+        Arc::clone(&alias_fetch) as Arc<dyn AliasFetch>,
+        AliasResolverConfig {
+            workers: 2,
+            ..AliasResolverConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    ));
+    let _ag = ReleaseAliasOnDrop(Arc::clone(&alias_fetch));
+    let sw = make_test_switch(
+        500,
+        Arc::new(InMemoryLocationDirectory::new()),
+        Arc::clone(&alias_dir) as Arc<dyn AliasDirectory>,
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let (tx, rx) = mpsc::channel();
+    let sw_weak = Arc::downgrade(&sw);
+    alias_dir.set_on_resolved(Box::new(move |net, alias| {
+        if let Some(s) = sw_weak.upgrade() {
+            s.on_alias_settled(net, alias);
+        }
+        let _ = tx.send((net, alias.to_owned()));
+    }));
+
+    let home_net = 100u64;
+    let asker = JobId::new(1, 10);
+    let (ip_asker, w_asker) = register_sb(&sw, asker, 1, home_net);
+
+    // 1. Settles to Ok(None) (404) at t = 10_000 (well before deadline 10_500).
+    alias_fetch.block(home_net, "missing");
+    send_udp_dns(
+        &sw,
+        &w_asker,
+        ip_asker,
+        56_001,
+        20,
+        "missing.rvisor.internal",
+    );
+    assert_eq!(sw.poll_once(), 1);
+    assert_eq!(sw.held_location_frame_count(), 1);
+    assert!(try_recv_udp_dns(&sw, &w_asker).is_none());
+
+    alias_fetch.wait_entered(home_net, "missing", 1);
+    alias_fetch.release_once(home_net, "missing", Ok(None));
+    assert_eq!(
+        rx.recv_timeout(WAIT_TIMEOUT),
+        Ok((home_net, "missing".to_owned()))
+    );
+    assert_eq!(sw.poll_once(), 1);
+    let r1 = try_recv_udp_dns(&sw, &w_asker).expect("404 NXDOMAIN");
+    assert_eq!(r1.id, 20);
+    assert_eq!(r1.rcode(), RCODE_NXDOMAIN);
+    assert_eq!(sw.stats().location_hold_expired_drops, 0);
+    assert_eq!(sw.stats().location_hold_released, 1);
+
+    // 2. Settles to Err(...) at t = 10_000 (well before deadline 10_500).
+    alias_fetch.block(home_net, "errored");
+    send_udp_dns(
+        &sw,
+        &w_asker,
+        ip_asker,
+        56_002,
+        21,
+        "errored.rvisor.internal",
+    );
+    assert_eq!(sw.poll_once(), 1);
+    assert_eq!(sw.held_location_frame_count(), 1);
+
+    alias_fetch.wait_entered(home_net, "errored", 1);
+    alias_fetch.release_once(home_net, "errored", Err(AliasFetchError::new("503")));
+    assert_eq!(
+        rx.recv_timeout(WAIT_TIMEOUT),
+        Ok((home_net, "errored".to_owned()))
+    );
+    assert_eq!(sw.poll_once(), 1);
+    let r2 = try_recv_udp_dns(&sw, &w_asker).expect("error NXDOMAIN");
+    assert_eq!(r2.id, 21);
+    assert_eq!(r2.rcode(), RCODE_NXDOMAIN);
+    assert_eq!(sw.stats().location_hold_expired_drops, 0);
+    assert_eq!(sw.stats().location_hold_released, 2);
+
+    alias_dir.stop();
+}
+
+#[test]
+fn alias_hold_short_alias_ambiguity_and_pending_interactions() {
+    let clock = Arc::new(ManualClock::new(10_000));
+    let alias_fetch = GatedAliasFetch::new();
+
+    let alias_dir = Arc::new(ResolvingAliasDirectory::with_clock(
+        Arc::clone(&alias_fetch) as Arc<dyn AliasFetch>,
+        AliasResolverConfig {
+            workers: 2,
+            ..AliasResolverConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    ));
+    let _ag = ReleaseAliasOnDrop(Arc::clone(&alias_fetch));
+    let locations = Arc::new(InMemoryLocationDirectory::new());
+    let sw = make_test_switch(
+        500,
+        Arc::clone(&locations) as Arc<dyn LocationLookup>,
+        Arc::clone(&alias_dir) as Arc<dyn AliasDirectory>,
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let (tx, rx) = mpsc::channel();
+    let sw_weak = Arc::downgrade(&sw);
+    alias_dir.set_on_resolved(Box::new(move |net, alias| {
+        if let Some(s) = sw_weak.upgrade() {
+            s.on_alias_settled(net, alias);
+        }
+        let _ = tx.send((net, alias.to_owned()));
+    }));
+
+    let home_net = 100u64;
+    let mesh_a = MESH_ID_BIT | 0x6001;
+    let mesh_b = MESH_ID_BIT | 0x6002;
+    let asker = JobId::new(1, 30);
+    let job_a = JobId::new(1, 31);
+    let job_b = JobId::new(1, 32);
+
+    let (ip_asker, w_asker) = register_sb(&sw, asker, 1, home_net);
+    sw.set_mesh_memberships(
+        asker,
+        0,
+        MeshMemberships::named(&[(mesh_a, "alpha"), (mesh_b, "beta")]).unwrap(),
+    )
+    .unwrap();
+    let (_ip_a, _wa) = register_sb(&sw, job_a, 1, 200);
+    sw.set_mesh_memberships(
+        job_a,
+        0,
+        MeshMemberships::named(&[(mesh_a, "alpha")]).unwrap(),
+    )
+    .unwrap();
+    let (_ip_b, _wb) = register_sb(&sw, job_b, 1, home_net);
+    sw.set_mesh_memberships(
+        job_b,
+        0,
+        MeshMemberships::named(&[(mesh_b, "beta")]).unwrap(),
+    )
+    .unwrap();
+
+    // Subcase 1: home is Pending, mesh_a is Found(job_a), mesh_b is Absent.
+    // Must HOLD until home settles -> home settles to Found(job_b != job_a) -> NXDOMAIN + ambiguous!
+    alias_dir.insert(
+        mesh_a,
+        "svc1",
+        AliasRecord {
+            tenant_id: 1,
+            job_id: job_a,
+        },
+    );
+    alias_fetch.open(mesh_b, "svc1", Ok(None));
+    alias_fetch.block(home_net, "svc1");
+    // Pre-populate negative cache for mesh_b so only home_net is pending.
+    assert_eq!(
+        alias_dir.resolve_alias_or_pending(1, 0, mesh_b, "svc1"),
+        AliasAnswer::Pending
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT_TIMEOUT),
+        Ok((mesh_b, "svc1".to_owned()))
+    );
+    sw.poll_once();
+
+    send_udp_dns(&sw, &w_asker, ip_asker, 57_001, 30, "svc1.rvisor.internal");
+    assert_eq!(sw.poll_once(), 1);
+    assert_eq!(
+        sw.held_location_frame_count(),
+        1,
+        "must hold while home_net is Pending even though mesh_a is Found"
+    );
+    assert!(try_recv_udp_dns(&sw, &w_asker).is_none());
+    assert_eq!(sw.stats().dns_ambiguous_alias, 0);
+
+    alias_fetch.wait_entered(home_net, "svc1", 1);
+    alias_fetch.release_once(
+        home_net,
+        "svc1",
+        Ok(Some(AliasRecord {
+            tenant_id: 1,
+            job_id: job_b,
+        })),
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT_TIMEOUT),
+        Ok((home_net, "svc1".to_owned()))
+    );
+    assert_eq!(sw.poll_once(), 1);
+    let r1 = try_recv_udp_dns(&sw, &w_asker).expect("ambiguous reply");
+    assert_eq!(r1.id, 30);
+    assert_eq!(r1.rcode(), RCODE_NXDOMAIN);
+    assert_eq!(sw.stats().dns_ambiguous_alias, 1);
+
+    // Subcase 2: home is Pending, mesh_a is Found(job_a), mesh_b is Absent.
+    // Home settles to Absent -> answers AAAA for job_a!
+    alias_dir.insert(
+        mesh_a,
+        "svc2",
+        AliasRecord {
+            tenant_id: 1,
+            job_id: job_a,
+        },
+    );
+    alias_fetch.open(mesh_b, "svc2", Ok(None));
+    assert_eq!(
+        alias_dir.resolve_alias_or_pending(1, 0, mesh_b, "svc2"),
+        AliasAnswer::Pending
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT_TIMEOUT),
+        Ok((mesh_b, "svc2".to_owned()))
+    );
+    sw.poll_once();
+
+    alias_fetch.block(home_net, "svc2");
+    send_udp_dns(&sw, &w_asker, ip_asker, 57_002, 31, "svc2.rvisor.internal");
+    assert_eq!(sw.poll_once(), 1);
+    assert_eq!(sw.held_location_frame_count(), 1);
+    assert!(try_recv_udp_dns(&sw, &w_asker).is_none());
+
+    alias_fetch.wait_entered(home_net, "svc2", 1);
+    alias_fetch.release_once(home_net, "svc2", Ok(None));
+    assert_eq!(
+        rx.recv_timeout(WAIT_TIMEOUT),
+        Ok((home_net, "svc2".to_owned()))
+    );
+    assert_eq!(sw.poll_once(), 1);
+    let r2 = try_recv_udp_dns(&sw, &w_asker).expect("AAAA for job_a");
+    assert_eq!(r2.id, 31);
+    assert_eq!(r2.rcode(), RCODE_NOERROR);
+    assert_eq!(
+        parse_single_aaaa_answer(&r2),
+        sw.address_config().sandbox_ipv6(job_a)
+    );
+    assert_eq!(sw.stats().dns_ambiguous_alias, 1);
+
+    // Subcase 3: Two meshes ALREADY resolve to job_a != job_b while home_net is Pending ->
+    // UDP immediately answers NXDOMAIN + dns_ambiguous_alias += 1 WITHOUT holding, and
+    // TCP immediately answers NXDOMAIN + dns_ambiguous_alias += 1 WITHOUT SERVFAIL!
+    alias_dir.insert(
+        mesh_a,
+        "svc3",
+        AliasRecord {
+            tenant_id: 1,
+            job_id: job_a,
+        },
+    );
+    alias_dir.insert(
+        mesh_b,
+        "svc3",
+        AliasRecord {
+            tenant_id: 1,
+            job_id: job_b,
+        },
+    );
+    alias_fetch.block(home_net, "svc3");
+
+    let held_before = sw.stats().location_held_frames;
+    send_udp_dns(&sw, &w_asker, ip_asker, 57_003, 32, "svc3.rvisor.internal");
+    assert_eq!(sw.poll_once(), 1);
+    assert_eq!(
+        sw.held_location_frame_count(),
+        0,
+        "already-decided ambiguity must NOT hold"
+    );
+    assert_eq!(sw.stats().location_held_frames, held_before);
+    let r3 = try_recv_udp_dns(&sw, &w_asker).expect("immediate ambiguous UDP NXDOMAIN");
+    assert_eq!(r3.id, 32);
+    assert_eq!(r3.rcode(), RCODE_NXDOMAIN);
+    assert_eq!(sw.stats().dns_ambiguous_alias, 2);
+
+    let mut tcp = TcpDnsClient::open(&sw, &w_asker, ip_asker, 57_004);
+    let (_, r3_tcp) = tcp.query_aaaa_wire(&sw, &w_asker, 33, "svc3.rvisor.internal");
+    assert_eq!(
+        r3_tcp.rcode(),
+        RCODE_NXDOMAIN,
+        "TCP must not overwrite already-decided ambiguity with SERVFAIL"
+    );
+    assert_eq!(sw.stats().dns_ambiguous_alias, 3);
+    assert_eq!(sw.stats().dns_pending_servfail, 0);
+    tcp.close(&sw, &w_asker);
+
+    alias_fetch.release_all();
+    alias_dir.stop();
+}
+
+#[test]
+fn alias_hold_tcp_servfail_and_disabled_hold_mode() {
+    let clock = Arc::new(ManualClock::new(10_000));
+    let alias_fetch = GatedAliasFetch::new();
+
+    let alias_dir = Arc::new(ResolvingAliasDirectory::with_clock(
+        Arc::clone(&alias_fetch) as Arc<dyn AliasFetch>,
+        AliasResolverConfig {
+            workers: 2,
+            ..AliasResolverConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    ));
+    let _ag = ReleaseAliasOnDrop(Arc::clone(&alias_fetch));
+
+    // 1. With location_hold_ms > 0: TCP DNS returns SERVFAIL while alias is Pending,
+    //    then AAAA once settled.
+    let sw_hold = make_test_switch(
+        500,
+        Arc::new(InMemoryLocationDirectory::new()),
+        Arc::clone(&alias_dir) as Arc<dyn AliasDirectory>,
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let (tx, rx) = mpsc::channel();
+    let sw_weak = Arc::downgrade(&sw_hold);
+    alias_dir.set_on_resolved(Box::new(move |net, alias| {
+        if let Some(s) = sw_weak.upgrade() {
+            s.on_alias_settled(net, alias);
+        }
+        let _ = tx.send((net, alias.to_owned()));
+    }));
+
+    let home_net = 100u64;
+    let asker = JobId::new(1, 40);
+    let target = JobId::new(1, 41);
+    let (ip_asker, w_asker) = register_sb(&sw_hold, asker, 1, home_net);
+    let (ip_target, _wt) = register_sb(&sw_hold, target, 1, home_net);
+
+    alias_fetch.block(home_net, "tcpdb");
+    let mut tcp = TcpDnsClient::open(&sw_hold, &w_asker, ip_asker, 58_001);
+    let (_, sf) = tcp.query_aaaa_wire(&sw_hold, &w_asker, 40, "tcpdb.rvisor.internal");
+    assert_eq!(sf.rcode(), RCODE_SERVFAIL);
+    assert_eq!(sw_hold.stats().dns_pending_servfail, 1);
+    assert_eq!(sw_hold.held_location_frame_count(), 0);
+
+    alias_fetch.wait_entered(home_net, "tcpdb", 1);
+    alias_fetch.release_once(
+        home_net,
+        "tcpdb",
+        Ok(Some(AliasRecord {
+            tenant_id: 1,
+            job_id: target,
+        })),
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT_TIMEOUT),
+        Ok((home_net, "tcpdb".to_owned()))
+    );
+
+    let (_, ok) = tcp.query_aaaa_wire(&sw_hold, &w_asker, 41, "tcpdb.rvisor.internal");
+    assert_eq!(ok.rcode(), RCODE_NOERROR);
+    assert_eq!(parse_single_aaaa_answer(&ok), ip_target);
+    assert_eq!(sw_hold.stats().dns_pending_servfail, 1);
+    tcp.close(&sw_hold, &w_asker);
+
+    // 2. With location_hold_ms == 0: both UDP and TCP treat Pending as Absent (NXDOMAIN, no SERVFAIL).
+    let sw_nohold = make_test_switch(
+        0,
+        Arc::new(InMemoryLocationDirectory::new()),
+        Arc::clone(&alias_dir) as Arc<dyn AliasDirectory>,
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+    );
+    let (ip_asker2, w_asker2) = register_sb(&sw_nohold, asker, 1, home_net);
+    alias_fetch.block(home_net, "cold-udp");
+    alias_fetch.block(home_net, "cold-tcp");
+
+    send_udp_dns(
+        &sw_nohold,
+        &w_asker2,
+        ip_asker2,
+        58_002,
+        42,
+        "cold-udp.rvisor.internal",
+    );
+    assert_eq!(sw_nohold.poll_once(), 1);
+    let udp_nx = try_recv_udp_dns(&sw_nohold, &w_asker2).expect("immediate UDP NXDOMAIN");
+    assert_eq!(udp_nx.rcode(), RCODE_NXDOMAIN);
+    assert_eq!(sw_nohold.held_location_frame_count(), 0);
+    assert_eq!(sw_nohold.stats().location_held_frames, 0);
+
+    let mut tcp2 = TcpDnsClient::open(&sw_nohold, &w_asker2, ip_asker2, 58_003);
+    let (_, tcp_nx) = tcp2.query_aaaa_wire(&sw_nohold, &w_asker2, 43, "cold-tcp.rvisor.internal");
+    assert_eq!(
+        tcp_nx.rcode(),
+        RCODE_NXDOMAIN,
+        "location_hold_ms == 0 must return NXDOMAIN, not SERVFAIL"
+    );
+    assert_eq!(sw_nohold.stats().dns_pending_servfail, 0);
+    tcp2.close(&sw_nohold, &w_asker2);
+
+    alias_fetch.release_all();
+    alias_dir.stop();
+}
+
+#[test]
+fn alias_hold_settled_waiters_overflow_and_unregister_reregister_during_checkout() {
+    // Subtest A: Overflowing settled_waiters (> 1024 distinct wakes) still releases held alias queries!
+    {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let alias_fetch = GatedAliasFetch::new();
+        let _ag = ReleaseAliasOnDrop(Arc::clone(&alias_fetch));
+        let alias_dir = Arc::new(ResolvingAliasDirectory::with_clock(
+            Arc::clone(&alias_fetch) as Arc<dyn AliasFetch>,
+            AliasResolverConfig {
+                workers: 1,
+                ..AliasResolverConfig::default()
+            },
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        ));
+        let mut cfg = SwitchConfig::new(1, 1, INTER_KEY, POLICY_KEY);
+        cfg.tunnel_crypto.intra_region_key = Some(intra_region_mac_key(&INTER_KEY));
+        cfg.location_hold_ms = 500;
+        cfg.location_hold_frames_total = 64; // settled_waiters cap = max(64, 1024) = 1024
+        let sw = Arc::new(
+            Switch::new(
+                cfg,
+                Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap()),
+                Arc::new(InMemoryLocationDirectory::new()),
+                Arc::clone(&alias_dir) as Arc<dyn AliasDirectory>,
+                Arc::new(MockUpstreamResolver::new()),
+                Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+                None,
+            )
+            .unwrap(),
+        );
+        let (tx, rx) = mpsc::channel();
+        let sw_weak = Arc::downgrade(&sw);
+        alias_dir.set_on_resolved(Box::new(move |net, alias| {
+            if let Some(s) = sw_weak.upgrade() {
+                s.on_alias_settled(net, alias);
+            }
+            let _ = tx.send((net, alias.to_owned()));
+        }));
+
+        let home_net = 100u64;
+        let asker = JobId::new(1, 50);
+        let target = JobId::new(1, 51);
+        let (ip_asker, w_asker) = register_sb(&sw, asker, 1, home_net);
+        let (ip_target, _wt) = register_sb(&sw, target, 1, home_net);
+
+        alias_fetch.block(home_net, "ovf");
+        send_udp_dns(&sw, &w_asker, ip_asker, 59_001, 50, "ovf.rvisor.internal");
+        assert_eq!(sw.poll_once(), 1);
+        assert_eq!(sw.held_location_frame_count(), 1);
+
+        // Overflow settled_waiters with > 1024 unrelated wakes BEFORE settling "ovf".
+        for i in 0..1_100u64 {
+            sw.on_alias_settled(999, &format!("noise-{i}"));
+        }
+        assert_eq!(sw.settled_location_count(), 1024);
+
+        alias_fetch.wait_entered(home_net, "ovf", 1);
+        alias_fetch.release_once(
+            home_net,
+            "ovf",
+            Ok(Some(AliasRecord {
+                tenant_id: 1,
+                job_id: target,
+            })),
+        );
+        assert_eq!(
+            rx.recv_timeout(WAIT_TIMEOUT),
+            Ok((home_net, "ovf".to_owned()))
+        );
+
+        assert_eq!(sw.poll_once(), 1);
+        assert_eq!(sw.held_location_frame_count(), 0);
+        let reply = try_recv_udp_dns(&sw, &w_asker).expect("overflow fallback AAAA");
+        assert_eq!(reply.id, 50);
+        assert_eq!(reply.rcode(), RCODE_NOERROR);
+        assert_eq!(parse_single_aaaa_answer(&reply), ip_target);
+        alias_dir.stop();
+    }
+
+    // Subtest B: Unregister + reregister of src_id DURING checked-out alias release lookup.
+    {
+        struct ReregisterOnSecondAliasLookup {
+            calls: AtomicUsize,
+            src_id: JobId,
+            target_id: JobId,
+            network_id: u64,
+            sw: OnceLock<Arc<Switch>>,
+            new_warden: Mutex<Option<WardenNicHandle>>,
+        }
+
+        impl AliasDirectory for ReregisterOnSecondAliasLookup {
+            fn resolve_alias(
+                &self,
+                _tenant_id: TenantId,
+                _environment_id: u32,
+                _network_id: u64,
+                _alias: &str,
+            ) -> Option<JobId> {
+                None
+            }
+
+            fn resolve_alias_or_pending(
+                &self,
+                _tenant_id: TenantId,
+                _environment_id: u32,
+                _network_id: u64,
+                _alias: &str,
+                _requester: JobId,
+            ) -> AliasAnswer {
+                let n = self.calls.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    AliasAnswer::Pending
+                } else {
+                    let sw = self.sw.get().unwrap();
+                    assert!(sw.unregister_sandbox(self.src_id).is_some());
+                    let (_, new_w) = register_sb(sw, self.src_id, 1, self.network_id);
+                    *self.new_warden.lock().unwrap() = Some(new_w);
+                    AliasAnswer::Found(self.target_id)
+                }
+            }
+        }
+
+        let clock = Arc::new(ManualClock::new(10_000));
+        let home_net = 100u64;
+        let asker = JobId::new(1, 60);
+        let target = JobId::new(1, 61);
+        let dir = Arc::new(ReregisterOnSecondAliasLookup {
+            calls: AtomicUsize::new(0),
+            src_id: asker,
+            target_id: target,
+            network_id: home_net,
+            sw: OnceLock::new(),
+            new_warden: Mutex::new(None),
+        });
+        let sw = make_test_switch(
+            500,
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::clone(&dir) as Arc<dyn AliasDirectory>,
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        );
+        let _ = dir.sw.set(Arc::clone(&sw));
+
+        let (ip_asker, old_w) = register_sb(&sw, asker, 1, home_net);
+        let (_ip_target, _wt) = register_sb(&sw, target, 1, home_net);
+
+        send_udp_dns(&sw, &old_w, ip_asker, 59_002, 60, "race.rvisor.internal");
+        assert_eq!(sw.poll_once(), 1);
+        assert_eq!(sw.held_location_frame_count(), 1);
+
+        // Settle alias: release lookup unregisters and re-registers asker mid-checkout.
+        sw.on_alias_settled(home_net, "RACE.");
+        assert_eq!(sw.poll_once(), 1);
+        assert_eq!(sw.held_location_frame_count(), 0);
+        assert_eq!(sw.stats().location_hold_unregister_drops, 1);
+        assert!(try_recv_udp_dns(&sw, &old_w).is_none());
+        let new_w = dir.new_warden.lock().unwrap().take().expect("reregistered");
+        assert!(
+            try_recv_udp_dns(&sw, &new_w).is_none(),
+            "old held query must never be delivered to re-registered sandbox"
+        );
+    }
 }

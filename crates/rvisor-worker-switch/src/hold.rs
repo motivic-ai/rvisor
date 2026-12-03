@@ -31,11 +31,18 @@ pub(crate) struct HoldLimits {
     pub max_bytes_total: usize,
 }
 
+/// Key identifying what a held frame is waiting on.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum HoldKey {
+    Location(JobId),
+    Alias { network_id: u64, alias: String },
+}
+
 /// Kind-specific metadata carried by a held frame.
 pub(crate) enum HeldPayload {
     /// Sandbox-to-sandbox IPv6 frame waiting on `dst_id`'s location.
     Data { dst_id: JobId },
-    /// Sandbox UDP/53 DNS query frame waiting on an internal-name candidate's location.
+    /// Sandbox UDP/53 DNS query frame waiting on an internal-name alias or candidate location.
     UdpDns {
         dns_server_ip: IpAddr,
         client_ip: IpAddr,
@@ -45,11 +52,11 @@ pub(crate) enum HeldPayload {
     },
 }
 
-/// One frame held while a location fetch is pending.
+/// One frame held while a location or alias fetch is pending.
 pub(crate) struct HeldItem {
     pub src_id: JobId,
     pub src_gen: u64,
-    pub waiting_on: JobId,
+    pub waiting_on: HoldKey,
     pub deadline_ms: u64,
     pub frame: NicFrame,
     pub payload: HeldPayload,
@@ -90,7 +97,7 @@ pub(crate) struct HoldQueue {
     slots: Vec<Option<HoldNode>>,
     free_list: Vec<usize>,
     fifo: ListEnds,
-    by_dst: HashMap<JobId, ListEnds>,
+    by_dst: HashMap<HoldKey, ListEnds>,
     by_src: HashMap<JobId, SrcBucket>,
     /// Frames currently linked in `by_dst` / `by_src` (not checked out).
     queued_frames: usize,
@@ -147,10 +154,10 @@ impl HoldQueue {
         )
     }
 
-    /// Return every destination `JobId` that currently has at least one queued item.
+    /// Return every wait key that currently has at least one queued item.
     /// Bounded by `limits.max_frames_total`.
-    pub(crate) fn waiting_destinations(&self) -> Vec<JobId> {
-        self.by_dst.keys().copied().collect()
+    pub(crate) fn waiting_destinations(&self) -> Vec<HoldKey> {
+        self.by_dst.keys().cloned().collect()
     }
 
     /// Try to enqueue a newly held frame, enforcing per-source and total frame/byte budgets
@@ -177,7 +184,7 @@ impl HoldQueue {
         }
 
         let src_id = item.src_id;
-        let waiting_on = item.waiting_on;
+        let waiting_on = item.waiting_on.clone();
         let deadline_ms = item.deadline_ms.min(u64::MAX - 1);
         item.deadline_ms = deadline_ms;
 
@@ -210,12 +217,12 @@ impl HoldQueue {
         true
     }
 
-    /// Check out the oldest arrival-ordered item waiting on `dst_id`. The node stays linked in
+    /// Check out the oldest arrival-ordered item waiting on `dst_key`. The node stays linked in
     /// `fifo` at its original deadline position and remains charged against per-source and total
     /// budgets until [`Self::finish_checked_out`] is called.
-    pub(crate) fn checkout_next_for_dst(&mut self, dst_id: JobId) -> Option<(usize, HeldItem)> {
-        let idx = self.by_dst.get(&dst_id)?.head?;
-        self.unlink_dst(idx, dst_id);
+    pub(crate) fn checkout_next_for_dst(&mut self, dst_key: &HoldKey) -> Option<(usize, HeldItem)> {
+        let idx = self.by_dst.get(dst_key)?.head?;
+        self.unlink_dst(idx, dst_key);
         let (item, bytes) = {
             let node = self.slots[idx]
                 .as_mut()
@@ -242,7 +249,7 @@ impl HoldQueue {
     /// moving to a different `waiting_on` ID (e.g. a second DNS alias candidate).
     pub(crate) fn rehold_checked_out(&mut self, idx: usize, item: HeldItem, prepend_dst: bool) {
         let src_id = item.src_id;
-        let waiting_on = item.waiting_on;
+        let waiting_on = item.waiting_on.clone();
         let bytes = item.frame.payload.len();
         {
             let node = self.slots[idx]
@@ -299,7 +306,7 @@ impl HoldQueue {
             .take()
             .expect("expired node must hold an item");
         let bytes = item.frame.payload.len();
-        self.unlink_dst(idx, item.waiting_on);
+        self.unlink_dst(idx, &item.waiting_on);
         self.unlink_src(idx, item.src_id, true, bytes);
         self.queued_frames -= 1;
         self.queued_bytes -= bytes;
@@ -335,7 +342,7 @@ impl HoldQueue {
                 (next, item.waiting_on, bytes)
             };
             self.unlink_fifo(idx);
-            self.unlink_dst(idx, waiting_on);
+            self.unlink_dst(idx, &waiting_on);
             self.queued_frames -= 1;
             self.queued_bytes -= bytes;
             self.slots[idx] = None;
@@ -400,8 +407,8 @@ impl HoldQueue {
         }
     }
 
-    fn link_dst_head(&mut self, idx: usize, dst_id: JobId) {
-        let old_head = self.by_dst.get(&dst_id).and_then(|l| l.head);
+    fn link_dst_head(&mut self, idx: usize, dst_key: HoldKey) {
+        let old_head = self.by_dst.get(&dst_key).and_then(|l| l.head);
         {
             let node = self.slots[idx].as_mut().expect("dst node occupied");
             node.dst_prev = None;
@@ -410,13 +417,13 @@ impl HoldQueue {
         match old_head {
             Some(h) => {
                 self.slots[h].as_mut().expect("dst head occupied").dst_prev = Some(idx);
-                if let Some(ends) = self.by_dst.get_mut(&dst_id) {
+                if let Some(ends) = self.by_dst.get_mut(&dst_key) {
                     ends.head = Some(idx);
                 }
             }
             None => {
                 self.by_dst.insert(
-                    dst_id,
+                    dst_key,
                     ListEnds {
                         head: Some(idx),
                         tail: Some(idx),
@@ -426,8 +433,8 @@ impl HoldQueue {
         }
     }
 
-    fn link_dst_tail(&mut self, idx: usize, dst_id: JobId) {
-        let old_tail = self.by_dst.get(&dst_id).and_then(|l| l.tail);
+    fn link_dst_tail(&mut self, idx: usize, dst_key: HoldKey) {
+        let old_tail = self.by_dst.get(&dst_key).and_then(|l| l.tail);
         {
             let node = self.slots[idx].as_mut().expect("dst node occupied");
             node.dst_prev = old_tail;
@@ -436,13 +443,13 @@ impl HoldQueue {
         match old_tail {
             Some(t) => {
                 self.slots[t].as_mut().expect("dst tail occupied").dst_next = Some(idx);
-                if let Some(ends) = self.by_dst.get_mut(&dst_id) {
+                if let Some(ends) = self.by_dst.get_mut(&dst_key) {
                     ends.tail = Some(idx);
                 }
             }
             None => {
                 self.by_dst.insert(
-                    dst_id,
+                    dst_key,
                     ListEnds {
                         head: Some(idx),
                         tail: Some(idx),
@@ -452,7 +459,7 @@ impl HoldQueue {
         }
     }
 
-    fn unlink_dst(&mut self, idx: usize, dst_id: JobId) {
+    fn unlink_dst(&mut self, idx: usize, dst_key: &HoldKey) {
         let (prev, next) = {
             let node = self.slots[idx].as_mut().expect("dst node occupied");
             (node.dst_prev.take(), node.dst_next.take())
@@ -462,7 +469,7 @@ impl HoldQueue {
                 self.slots[p].as_mut().expect("dst prev occupied").dst_next = next;
             }
             None => {
-                if let Some(ends) = self.by_dst.get_mut(&dst_id) {
+                if let Some(ends) = self.by_dst.get_mut(dst_key) {
                     ends.head = next;
                 }
             }
@@ -472,17 +479,17 @@ impl HoldQueue {
                 self.slots[n].as_mut().expect("dst next occupied").dst_prev = prev;
             }
             None => {
-                if let Some(ends) = self.by_dst.get_mut(&dst_id) {
+                if let Some(ends) = self.by_dst.get_mut(dst_key) {
                     ends.tail = prev;
                 }
             }
         }
         if self
             .by_dst
-            .get(&dst_id)
+            .get(dst_key)
             .is_some_and(|ends| ends.head.is_none())
         {
-            self.by_dst.remove(&dst_id);
+            self.by_dst.remove(dst_key);
         }
     }
 
@@ -566,7 +573,7 @@ mod tests {
         HeldItem {
             src_id,
             src_gen: 1,
-            waiting_on: dst_id,
+            waiting_on: HoldKey::Location(dst_id),
             deadline_ms,
             frame: NicFrame::new_ip(payload.to_vec()),
             payload: HeldPayload::Data { dst_id },
@@ -630,7 +637,7 @@ mod tests {
 
         // Verify by_dst lists cover all queued nodes exactly once.
         let mut dst_seen = HashSet::new();
-        for (&dst_id, ends) in &q.by_dst {
+        for (dst_key, ends) in &q.by_dst {
             assert!(ends.head.is_some() && ends.tail.is_some());
             let mut prev = None;
             let mut cur = ends.head;
@@ -638,7 +645,7 @@ mod tests {
                 assert!(dst_seen.insert(idx), "duplicate in by_dst at {idx}");
                 let node = q.slots[idx].as_ref().expect("dst slot occupied");
                 let item = node.item.as_ref().expect("dst slot must have item");
-                assert_eq!(item.waiting_on, dst_id);
+                assert_eq!(&item.waiting_on, dst_key);
                 assert_eq!(node.dst_prev, prev);
                 prev = Some(idx);
                 cur = node.dst_next;
@@ -697,7 +704,8 @@ mod tests {
 
         // Re-hold the head item for dst 10 with prepend_dst = true: FIFO deadline order and
         // dst 10 arrival order [a1, a2] must both stay intact!
-        let (idx_a1, item_a1) = q.checkout_next_for_dst(JobId::new(1, 10)).unwrap();
+        let dst10 = HoldKey::Location(JobId::new(1, 10));
+        let (idx_a1, item_a1) = q.checkout_next_for_dst(&dst10).unwrap();
         assert_eq!(item_a1.frame.payload, b"a1");
         assert_invariants(&q);
         q.rehold_checked_out(idx_a1, item_a1, true);
@@ -705,7 +713,7 @@ mod tests {
         assert_eq!(q.earliest_deadline_ms(), Some(1100));
 
         // Verify arrival order on dst 10 is still [a1, a2] on next checkout, and finalize a1.
-        let (idx1, item1) = q.checkout_next_for_dst(JobId::new(1, 10)).unwrap();
+        let (idx1, item1) = q.checkout_next_for_dst(&dst10).unwrap();
         assert_eq!(item1.frame.payload, b"a1");
         q.finish_checked_out(idx1);
         assert_invariants(&q);
@@ -751,7 +759,8 @@ mod tests {
         // Checking out an item keeps its per-sandbox and total frame/byte budget charged until
         // finish_checked_out, so pushing at either cap is still refused and reholding stays within
         // budget by construction.
-        let (idx_co, item_co) = q.checkout_next_for_dst(JobId::new(1, 10)).unwrap();
+        let dst10 = HoldKey::Location(JobId::new(1, 10));
+        let (idx_co, item_co) = q.checkout_next_for_dst(&dst10).unwrap();
         assert_eq!(item_co.src_id, JobId::new(1, 1));
         assert_invariants(&q);
         assert!(!q.push_new(make_item(1, 10, 1000, &[0u8; 0]))); // still at sb1 frame cap (2/2)
@@ -762,7 +771,7 @@ mod tests {
         // Checking out an item for sandbox 1 while removing all queued items for sandbox 1 drops
         // only the queued item, keeps the checked-out item's 6 bytes charged until finished, and
         // releases that budget on finish.
-        let (idx_co, _item_co) = q.checkout_next_for_dst(JobId::new(1, 10)).unwrap();
+        let (idx_co, _item_co) = q.checkout_next_for_dst(&dst10).unwrap();
         assert_eq!(q.remove_all_for_source(JobId::new(1, 1)), 1);
         assert_invariants(&q);
         // Sandbox 1 still has 1 checked-out frame (6 bytes), so a 5-byte push exceeds sb1's 10B cap,
@@ -778,5 +787,49 @@ mod tests {
         assert_eq!(q.remove_all_for_source(JobId::new(1, 1)), 1);
         assert!(q.push_new(make_item(3, 10, 1000, &[0u8; 10])));
         assert_invariants(&q);
+    }
+
+    #[test]
+    fn hold_queue_transitions_alias_to_location_preserving_deadline_and_fifo() {
+        let mut q = HoldQueue::new(HoldLimits {
+            hold_ms: 1000,
+            max_frames_per_sandbox: 4,
+            max_bytes_per_sandbox: 64,
+            max_frames_total: 8,
+            max_bytes_total: 128,
+        });
+        let alias_key = HoldKey::Alias {
+            network_id: 42,
+            alias: "db".to_owned(),
+        };
+        let loc_key = HoldKey::Location(JobId::new(1, 99));
+
+        assert!(q.push_new(HeldItem {
+            src_id: JobId::new(1, 1),
+            src_gen: 1,
+            waiting_on: alias_key.clone(),
+            deadline_ms: 1100,
+            frame: NicFrame::new_ip(b"q1".to_vec()),
+            payload: HeldPayload::Data {
+                dst_id: JobId::new(1, 99),
+            },
+        }));
+        assert!(q.push_new(make_item(2, 50, 1200, b"d2")));
+        assert_invariants(&q);
+
+        let (idx, mut item) = q.checkout_next_for_dst(&alias_key).unwrap();
+        assert_eq!(item.deadline_ms, 1100);
+        item.waiting_on = loc_key.clone();
+        q.rehold_checked_out(idx, item, false);
+        assert_invariants(&q);
+        assert_eq!(q.earliest_deadline_ms(), Some(1100));
+        assert!(q.checkout_next_for_dst(&alias_key).is_none());
+
+        let (idx2, item2) = q.checkout_next_for_dst(&loc_key).unwrap();
+        assert_eq!(item2.frame.payload, b"q1");
+        assert_eq!(item2.deadline_ms, 1100);
+        q.finish_checked_out(idx2);
+        assert_invariants(&q);
+        assert_eq!(q.earliest_deadline_ms(), Some(1200));
     }
 }
