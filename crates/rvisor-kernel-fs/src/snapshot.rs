@@ -1450,17 +1450,32 @@ impl VfsSnapshot {
         if self.mount_devs.is_empty() {
             return;
         }
-        let dev_by_path: HashMap<&str, u64> = self
-            .mount_devs
-            .iter()
-            .filter(|(_, dev)| *dev != 0)
-            .map(|(path, dev)| (path.as_str(), *dev))
-            .collect();
+        let mut dev_by_path: HashMap<&str, u64> = HashMap::with_capacity(self.mount_devs.len());
+        let mut claimed: HashSet<u64> = HashSet::with_capacity(self.mount_devs.len());
+        let mut max_dev = 0u64;
+        for (path, dev) in &self.mount_devs {
+            if *dev == 0 || *dev == u64::MAX {
+                continue;
+            }
+            dev_by_path.insert(path.as_str(), *dev);
+            claimed.insert(*dev);
+            max_dev = max_dev.max(*dev);
+        }
+        if max_dev != 0 {
+            FsId::reserve_at_least(FsId(max_dev));
+        }
         for m in vfs.mounts().list_mounts(thread) {
-            if let Some(&dev) = dev_by_path.get(m.mountpoint.as_str())
-                && let Some(fs) = vfs.mounts().get_fs_for_thread(thread, m.mount)
-            {
+            let Some(fs) = vfs.mounts().get_fs_for_thread(thread, m.mount) else {
+                continue;
+            };
+            if let Some(&dev) = dev_by_path.get(m.mountpoint.as_str()) {
                 fs.set_id(FsId(dev));
+            } else if claimed.contains(&fs.id().0) {
+                // Reassign any uncaptured live mount whose auto-assigned FsId collides
+                // with a restored mount's claimed FsId so every live mount keeps a unique st_dev.
+                let fresh = FsId::next();
+                fs.set_id(fresh);
+                claimed.insert(fresh.0);
             }
         }
     }
@@ -2914,6 +2929,36 @@ impl VfsSnapshot {
             }
         }
 
+        if self.mount_devs.len() > MAX_MOUNTS {
+            return Err(VfsSnapshotError::Corrupt(
+                "too many mount_devs entries".to_owned(),
+            ));
+        }
+        let mut seen_mount_dev_paths = HashSet::with_capacity(self.mount_devs.len());
+        let mut seen_mount_dev_ids = HashSet::with_capacity(self.mount_devs.len());
+        for (path, dev) in &self.mount_devs {
+            if path.is_empty() || !path.starts_with('/') || path.len() > MAX_PATH_LEN {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "invalid mount_devs mountpoint {path:?}"
+                )));
+            }
+            if *dev == 0 || *dev == u64::MAX {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "invalid mount_devs FsId {dev} for {path:?}"
+                )));
+            }
+            if !seen_mount_dev_paths.insert(path.as_str()) {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "duplicate mount_devs mountpoint {path:?}"
+                )));
+            }
+            if !seen_mount_dev_ids.insert(*dev) {
+                return Err(VfsSnapshotError::Corrupt(format!(
+                    "duplicate mount_devs FsId {dev}"
+                )));
+            }
+        }
+
         Ok(())
     }
 
@@ -2972,7 +3017,7 @@ impl VfsSnapshot {
 }
 
 // ---------------------------------------------------------------------------
-// Binary Wire Format Codec (`RVFS0001`, version 3)
+// Binary Wire Format Codec (`RVFS0001`, version 4)
 // ---------------------------------------------------------------------------
 
 struct Encoder {

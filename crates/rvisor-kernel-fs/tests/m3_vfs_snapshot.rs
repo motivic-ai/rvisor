@@ -2756,7 +2756,105 @@ fn m3_vfs_snapshot_preserves_fs_ids_across_restore() {
         st_dev_before.dev
     );
 
+    // Collision check: if an uncaptured mount receives an auto-assigned FsId matching a
+    // claimed mount_devs entry during restore, apply_mount_devs reassigns it so every live
+    // mount keeps a unique st_dev.
+    let q3 = QuiescenceDomain::new();
+    let vfs3 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q3)).unwrap())).unwrap();
+    let thread3 = q3.register();
+    let mut colliding = decoded.clone();
+    colliding.mount_devs.retain(|(p, _)| p != "/dev");
+    let dev_claimed = colliding
+        .mount_devs
+        .iter()
+        .find(|(p, _)| p == "/")
+        .unwrap()
+        .1;
+    let restored3 = colliding
+        .restore_with_post_root(&vfs3, &thread3, |vfs, thread| {
+            let root_ctx = vfs.create_root_fs_context(thread, 0)?;
+            let _ = vfs.mkdir(thread, root_ctx, b"/dev", 0o755);
+            let _ = vfs.mount_devfs(thread, root_ctx, b"/dev")?;
+            // Force /dev (uncaptured in `colliding.mount_devs`) to collide with `/`!
+            let dev_mount = vfs
+                .mounts()
+                .list_mounts(thread)
+                .into_iter()
+                .find(|m| m.mountpoint == "/dev")
+                .expect("/dev mount exists")
+                .mount;
+            vfs.mounts()
+                .get_fs_for_thread(thread, dev_mount)
+                .unwrap()
+                .set_id(rvisor_kernel_fs::FsId(dev_claimed));
+            vfs.unpin_fs_context(thread, root_ctx);
+            Ok(())
+        })
+        .unwrap();
+    let ctx3 = restored3.fs_contexts[&1];
+    let root3_dev = vfs3.stat(&thread3, ctx3, b"/").unwrap().dev;
+    let dev3_dev = vfs3.stat(&thread3, ctx3, b"/dev/zero").unwrap().dev;
+    assert_eq!(root3_dev, dev_claimed);
+    assert_ne!(
+        dev3_dev, root3_dev,
+        "uncaptured mount colliding with restored FsId must be reassigned a unique st_dev"
+    );
+
+    // Validation rejections for hostile mount_devs entries.
+    for (label, mutate) in [
+        (
+            "dev == 0",
+            Box::new(|s: &mut VfsSnapshot| s.mount_devs.push(("/zero".to_owned(), 0)))
+                as Box<dyn Fn(&mut VfsSnapshot)>,
+        ),
+        (
+            "dev == u64::MAX",
+            Box::new(|s: &mut VfsSnapshot| s.mount_devs.push(("/max".to_owned(), u64::MAX))),
+        ),
+        (
+            "relative mountpoint",
+            Box::new(|s: &mut VfsSnapshot| s.mount_devs.push(("rel".to_owned(), 999_991))),
+        ),
+        (
+            "empty mountpoint",
+            Box::new(|s: &mut VfsSnapshot| s.mount_devs.push((String::new(), 999_992))),
+        ),
+        (
+            "duplicate mountpoint",
+            Box::new(|s: &mut VfsSnapshot| s.mount_devs.push(("/".to_owned(), 999_993))),
+        ),
+        (
+            "duplicate FsId",
+            Box::new(move |s: &mut VfsSnapshot| {
+                s.mount_devs.push(("/dup-dev".to_owned(), dev_claimed));
+            }),
+        ),
+    ] {
+        let mut bad = decoded.clone();
+        mutate(&mut bad);
+        let q_bad = QuiescenceDomain::new();
+        let vfs_bad =
+            Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q_bad)).unwrap())).unwrap();
+        let t_bad = q_bad.register();
+        assert!(
+            matches!(
+                bad.restore(&vfs_bad, &t_bad),
+                Err(VfsSnapshotError::Corrupt(_))
+            ),
+            "expected Corrupt validation error on restore for {label}"
+        );
+        let bytes_bad = bad.encode();
+        assert!(
+            matches!(
+                VfsSnapshot::decode(&bytes_bad),
+                Err(VfsSnapshotError::Corrupt(_))
+            ),
+            "expected Corrupt validation error on decode for {label}"
+        );
+    }
+
     vfs1.close_all_fds(&thread1, &fds1);
     vfs1.unpin_fs_context(&thread1, ctx1);
     vfs2.unpin_fs_context(&thread2, ctx2);
+    vfs3.unpin_fs_context(&thread3, ctx3);
 }
