@@ -1844,7 +1844,7 @@ cargo bench -q -p rvisor-image --bench root_disk_control -- <corpus> --work <dir
 - **OS / Kernel:** Ubuntu 24.04.5 (`Linux 7.0.0-1017-aws x86_64`)
 - **Storage of the work directory, kept apart as #2097 asks:** a memory file system (`tmpfs`, `--work` under `/dev/shm`) for the "memory fs" runs; ext4 on a network block volume for the "volume" runs. Each phase line prints the bytes the benchmark's process read from and wrote to a block device during the phase.
 - **Order and load:** one script, back to back: three rounds of `files-1000`, `files-50000` and `payload` on the memory file system, two runs of `files-2000000` there, then on the volume two rounds of `files-1000` and `files-50000` and one run of `payload`. The second volume run of `payload` is a separate invocation of the same binary 74 seconds after the first ended. The host was shared; the 1-minute load average at the start of each run was between 4.10 and 20.22, highest during the volume runs, when tests of another branch of this crate also ran on the host at low priority.
-- **Not run:** `files-2000000` on the volume. That run keeps about 66 GB in its work directory and the shared host's disk had less than that to spare. Run since on a larger volume: "The Two-Million-File Corpus with Every File on One Network Volume" below.
+- **Not run:** `files-2000000` on the volume. That run keeps about 66 GB in its work directory and the shared host's disk had less than that to spare. Run since on another host's 800 GiB volume: "The Two-Million-File Corpus with Every File on One Network Volume" below.
 
 ### Summary (seconds unless a unit is given, every run)
 
@@ -1952,7 +1952,7 @@ Nothing is switched: no caller uses `build_root_lower` or `build_root_upper` out
 
 ### Not measured
 
-- `files-2000000` on the volume (see "Not run"). Run since on a larger volume: "The Two-Million-File Corpus with Every File on One Network Volume" below.
+- `files-2000000` on the volume (see "Not run"). Run since on another host's 800 GiB volume: "The Two-Million-File Corpus with Every File on One Network Volume" below.
 - A lower built by a tool to set beside this writer's: `mkfs.erofs --tar` of erofs-utils 1.7.1 refuses the corpus tar, which GNU tar reads. The next section has that row, with erofs-utils 1.9.4.
 - Anything in a guest, capture and restore of an upper that a job has written to, arm64, macOS.
 
@@ -2576,7 +2576,7 @@ Nothing is switched. The tool stays a comparator; no code of the crate runs it o
 
 ### Not measured
 
-- `payload` and `files-2000000` on a volume or a local disk (disk space on the shared host): of the two small corpora, `files-50000` on a volume decides nothing. `files-2000000` was run since on a larger volume: "The Two-Million-File Corpus with Every File on One Network Volume" below.
+- `payload` and `files-2000000` on a volume or a local disk (disk space on the shared host): of the two small corpora, `files-50000` on a volume decides nothing. `files-2000000` was run since on another host's 800 GiB volume: "The Two-Million-File Corpus with Every File on One Network Volume" below.
 - A tar to a lower by this crate with nothing between the two phases.
 - The branches for a host where `/usr/bin/time -f %M -o` does not run (`tool_peak_rss_kib=unavailable`) and without `fsck.erofs` in this option's phases; a fresh process that fails.
 - The tool with other options (`--sort=none`, which its source says writes file data once; its default, which inlines file tails; compression), and a guest mounting the tool's lower.
@@ -3417,23 +3417,25 @@ phase=job_capture seconds=0.081 cpu_seconds=0.08 peak_rss_kib=1072640 device_rea
 
 ## The Two-Million-File Corpus with Every File on One Network Volume, Two Runs (`root_disk_control --mkfs-erofs`, #1971)
 
-The sections on the shared lower and on `mkfs.erofs` above list `files-2000000` on a volume as not run, for lack of disk on the shared host; before them the control row's section ran it there three times and the native writer's once, without a lower. The orchestrator ran the whole benchmark for it twice on a larger volume and posted the command, the environment and the raw output of both invocations on #1971 (<https://github.com/motivic-ai/rvisor/issues/1971#issuecomment-7360456690>). This section carries that post into the record. The storage lead did not make or repeat the runs: the environment below is as the post states it, the raw output is the post's, and every figure in the tables and the reading is taken or computed from that raw output. The benchmark is the committed one, unchanged.
+The sections on the shared lower and on `mkfs.erofs` above list `files-2000000` on a volume as not run, for lack of free space on the shared host; before them the control row's section ran it there three times and the native writer's once, without a lower. The orchestrator ran the whole benchmark for it twice on another host, on an 800 GiB volume, and posted the command, the environment and the raw output of both invocations on #1971 (<https://github.com/motivic-ai/rvisor/issues/1971#issuecomment-7360456690>), and in a follow-up the host's size, the tools' version, the times and the load (<https://github.com/motivic-ai/rvisor/issues/1971#issuecomment-7365832538>). This section carries that post into the record. The storage lead did not make or repeat the runs: the environment below is as the two posts state it, the raw output is the post's, and every figure in the tables and the reading is taken or computed from that raw output. The benchmark is the committed one, unchanged.
 
 ### Command
 
 ```sh
-cargo bench --locked -p rvisor-image --bench root_disk_control -- files-2000000 --seed 1971 --jobs 2 --work <dir on the volume> --spool <the same dir> --mkfs-erofs <path to mkfs.erofs>
+cargo bench --locked -p rvisor-image --bench root_disk_control -- files-2000000 --seed 1971 --jobs 2 --work "$EBS_WORK" --spool "$EBS_WORK" --mkfs-erofs "$MKFS_EROFS"
 ```
+
+As posted: `$EBS_WORK` is a directory on the volume and `$MKFS_EROFS` the path of `mkfs.erofs`.
 
 ### Environment
 
 - **Commit:** `6c00284e` (`main`), both runs. The benchmark's file differs on the `main` this section is added to in two calls that pass a base file's size to `BaseDiskCache::path_for`.
 - **Toolchain & profile:** Rust 1.100.0, `bench` profile (optimized), `CARGO_BUILD_JOBS=4`
-- **Tools:** `mkfs.erofs` of erofs-utils 1.9.4 (the runs print `mkfs.erofs_(erofs-utils)_1.9.4`); `fsck.erofs` 1.9.4 first on `PATH`; `mke2fs` and `debugfs` from `/usr/sbin`, whose version the post does not give.
-- **Machine:** `x86_64`, Intel Xeon 6975P-C, shared cloud VM. The post does not give the vCPU count, the memory size or the load during the runs.
+- **Tools:** `mkfs.erofs` of erofs-utils 1.9.4 (the runs print `mkfs.erofs_(erofs-utils)_1.9.4`); `fsck.erofs` 1.9.4 first on `PATH`; `mke2fs` and `debugfs` from `/usr/sbin`, e2fsprogs 1.47.0 by the follow-up.
+- **Machine:** `x86_64`, Intel Xeon 6975P-C, shared host. By the follow-up: 96 online CPUs, one thread a core (96 more possible CPUs offline), and 743.8 GiB of RAM visible to Linux (779,947,432 KiB). It is not the host of the earlier sections.
 - **OS / Kernel:** Ubuntu 24.04.5 (`Linux 7.0.0-1017-aws`)
-- **Storage (#2097):** every file of a run on one ext4 file system on one network block volume (gp3: 800 GiB, 16,000 provisioned IOPS, 1,000 MiB/s): the tar, the store, the spool, both ext4 disks, both lowers, the cache directory, the jobs' copies and their uppers. The checkout, the build directory and erofs-utils were on the instance's local NVMe. The post says the runs used normal page-cache residency: nothing emptied the page cache before a run or between phases, so a phase that reads what an earlier phase wrote can be served from memory, and most were (the "bytes read from the device" rows). The bytes written are `write_bytes` of `/proc/self/io`, charged when a page is dirtied; what reached the volume, and when, was not measured.
-- **Order:** two invocations of the command, each from the corpus's generation on. The post does not say how far apart. Its supervisor, which polled every 8 seconds, saw them end after 872.0 and 888.0 seconds.
+- **Storage (#2097):** every file of a run on one ext4 file system on one network block volume (gp3: 800 GiB, 16,000 provisioned IOPS, 1,000 MiB/s): the tar, the store, the spool, both ext4 disks, both lowers, the cache directory, the jobs' copies and their uppers. The checkout, the build directory and erofs-utils were on the instance's local NVMe. The post says the runs used normal kernel page-cache residency, and the follow-up calls them warm page-cache runs: a phase that reads what an earlier phase wrote can be served from memory, and no run was made deliberately cold. Which pages of the store were resident when a phase began was not sampled. The "bytes read from the device" rows are what the benchmark's process and the children it waited for were accounted during the phase, across all files and devices. The bytes written are `write_bytes` of the same accounting, charged when a page is dirtied; what reached the volume, and when, was not measured.
+- **Order and load:** two invocations of the command, each from the corpus's generation on, one straight after the other on 2026-12-02: by the follow-up 21:46:09 to 22:00:41 UTC and 22:00:41 to 22:15:29 UTC. The post's supervisor, which polled every 8 seconds, saw them end after 872.0 and 888.0 seconds. The host was shared. The follow-up has its 1-minute load average from the host's archived `sar` data, sampled every ten minutes and host-wide (the benchmark and other work): 60.77 at 21:50 and 13.01 at 22:00, in run 1, and 10.72 at 22:10, the one sample in run 2.
 
 ### Summary (seconds unless a unit is given, both runs)
 
@@ -3496,25 +3498,25 @@ In both runs: the tar's SHA-256 `2862b6ce12640f6f66ea1223c6183d5b29e97c3f6c9997c
 
 Both invocations printed every phase through the second job's upper, `e2fsck=clean first_middle_last=match` for both ext4 disks and `fsck_erofs=clean` for both lowers; the post says both exited 0.
 
-- **These are runs with the store in the page cache.** In run 2 the native ext4 writer, the lower's writer and the fresh process read nothing from the device, and the tools' phase 2.1 MB. In run 1 they read 94.4 MB, 201.3 MB, 81.8 MB and 211.9 MB, of a store of 6.26 GB. No row here is a first read of the image from the volume.
+- **These are warm page-cache runs, and the store's residency was not sampled.** In run 2 the native ext4 writer, the lower's writer and the fresh process were accounted no read from a device, and the tools' phase 2.1 MB. In run 1 they were accounted 94.4 MB, 201.3 MB, 81.8 MB and 211.9 MB; the store is 6.26 GB. The counter says what a phase was accounted, not which pages were resident before it. No run was a deliberate first read of the image from the volume.
 - **From the ingested image, this crate's ext4 writer took 7.327 and 6.541 s where the tools took 618.974 and 642.756 s**, 84.5 and 98.3 times as long in the same run. Of the tools' time `debugfs` is 369.3 and 360.9 s, `mke2fs -d` 176.0 and 204.6 s and staging 43.4 and 49.9 s. The gap is two orders of magnitude and the two runs of either side are within 13% of each other.
 - **Between the two writers of this crate nothing is decided.** The lower took 7.455 and 6.227 s and the ext4 disk 7.327 and 6.541 s: the lower the slower by 0.128 s in run 1 and the quicker by 0.314 s in run 2.
 - **From the tar, this crate's two phases took less than the tool in both runs**: 26.229 and 24.426 s (ingest and then the lower) against 28.180 and 29.845 s, less by 1.951 and 5.419 s. The two runs of this crate's path are 1.803 s apart and the tool's 1.665 s, so the smaller gap is just above the spread, on two runs. The sum is of two phases that are not next to each other in a run, as in the section on `mkfs.erofs` above, and the two paths leave different things behind (that section, first paragraphs). The tool's CPU time is above its wall time in both runs (29.35 s in 28.180 s, 30.06 s in 29.845 s).
 - **The write bytes accounted to the tool's phase are again 1.985 times its lower's length**: 22,966,325,248 for 11,568,992,256. This crate's writer was accounted its lower's allocation, 11,586,859,008.
 - **Memory.** Ingest peaked at 2,315.1 and 2,317.8 MiB, the writer in a fresh process at 722.8 MiB in both runs, and the tool at 1,062.3 and 1,060.8 MiB. The peak of this crate's path from a tar is ingest's, about 2.2 times the tool's.
 - **The fresh process took 18.763 s in run 1 and 6.272 s in run 2**, with 6.20 and 6.18 s of CPU. In run 1 it read 81.8 MB from the device. The output does not say what the 12.6 s beyond its CPU time waited on.
-- **Laying a file down on a worker with an empty cache is mostly waiting, and nothing is decided between the two files.** The ext4 base took 27.089 and 24.022 s with 5.66 and 4.66 s of CPU; the lower took 25.173 and 31.566 s with 4.06 and 4.66 s. The lower is the quicker by 1.916 s in run 1 and the slower by 7.544 s in run 2.
+- **Laying a file down on a worker with an empty cache is mostly waiting, and nothing is decided between the two files.** The cache that is empty is the worker's directory of base files, not the page cache. The ext4 base took 27.089 and 24.022 s with 5.66 and 4.66 s of CPU; the lower took 25.173 and 31.566 s with 4.06 and 4.66 s. The lower is the quicker by 1.916 s in run 1 and the slower by 7.544 s in run 2.
 - **Per job: a copy of the disk took 4.5 to 13.4 s, an empty upper 2 to 5 ms.** The four copies took 10.181 and 13.438 s in run 1 and 4.495 and 4.619 s in run 2, each accounted 11,979,878,400 bytes written (`reflinked=false`: ext4 has no reflink), with 3.95 to 4.38 s of CPU; the output does not say why run 1's took two to three times as long. The four uppers took 0.003, 0.002, 0.002 and 0.005 s and allocate 1,220,608 bytes each. The smallest ratio between the two is about 900 (4.495 s against 0.005 s), far outside the spread of either.
 - **Two phases waited for something the output does not name.** Checking the native disk, straight after it was written, took 6.624 and 11.963 s with 1.49 and 1.69 s of CPU, where checking the tool-built disk took 1.259 and 1.268 s. Writing 1,024 pages to one job's copy took 0.089 s in run 1 and 6.128 s in run 2.
 
 ### What was decided
 
-Nothing is switched by these runs. They are the rows of the largest corpus on a volume that the sections on the shared lower and on `mkfs.erofs` did not have, for the comparison of #1971. The earlier volume runs of this corpus, in the two sections before those, were on another volume on another day and are not compared with these. On this volume, with the store in the page cache: the native ext4 writer in place of the tools is settled for this corpus as in the earlier records (two orders of magnitude, both runs); a job's part with a shared lower is an upper of 1.22 MB allocated written in milliseconds, in place of a copy of 11.98 GB that took seconds; between the two writers of this crate, and between laying down the base and laying down the lower, two runs decide nothing. From a tar this crate's path was the quicker in both runs by a gap just above the spread; a third run or a quieter host would be needed to call it settled, and it is not compared here with the memory-file-system runs, which were made at an earlier commit, before ingest changed (#2078), on another day.
+Nothing is switched by these runs. They are the rows of the largest corpus on a volume that the sections on the shared lower and on `mkfs.erofs` did not have, for the comparison of #1971. The earlier volume runs of this corpus, in the two sections before those, were other invocations at earlier commits on another host and are not compared with these. On this volume, in warm page-cache runs: the native ext4 writer in place of the tools is settled for this corpus as in the earlier records (two orders of magnitude, both runs); a job's part with a shared lower is an upper of 1.22 MB allocated written in milliseconds, in place of a copy of 11.98 GB that took seconds; between the two writers of this crate, and between laying down the base and laying down the lower, two runs decide nothing. From a tar this crate's path was the quicker in both runs by a gap just above the spread; a third run or a quieter host would be needed to call it settled, and it is not compared here with the memory-file-system runs, which were made at an earlier commit, before ingest changed (#2078), on another host.
 
 ### Not measured
 
-- Any phase with a page cache that does not hold the store: a first read from the volume, or a host under memory pressure.
-- What reached the volume and when; the host's load during the runs; a third run.
+- Which pages of the store were resident before a phase; a phase run deliberately cold: a first read from the volume, or a host under memory pressure.
+- What reached the volume and when; the host's load between the three ten-minute samples; a third run.
 - `payload` on this volume; a file system with reflink, where a job's copy could share the base's blocks.
 - Anything in a guest (the post says guest boot is measured separately on #1971); arm64; macOS.
 
