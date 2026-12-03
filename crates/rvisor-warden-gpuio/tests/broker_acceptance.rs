@@ -24,6 +24,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -2194,10 +2195,110 @@ fn gated_executor() -> (Arc<dyn IoctlExecutor>, mpsc::Receiver<()>, mpsc::Sender
     let gate = Mutex::new(gate);
     let exec = rvisor_warden_gpuio::FnExecutor(move |_: RawFd, _: u64, _: &mut [u8]| {
         entered.send(()).unwrap();
-        gate.lock().unwrap().recv().map_err(|_| libc::EPIPE)?;
+        gate.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| libc::ETIMEDOUT)?;
         Ok(0)
     });
     (Arc::new(exec), started, release)
+}
+
+const REPLY_WAIT: Duration = Duration::from_secs(10);
+
+fn raw_warden(sock: &Path, role: AttachRole) -> UnixStream {
+    use rvisor_warden_gpuio::{Request, Response};
+
+    let stream = UnixStream::connect(sock).unwrap();
+    stream.set_read_timeout(Some(REPLY_WAIT)).unwrap();
+    stream.set_write_timeout(Some(REPLY_WAIT)).unwrap();
+    let (reply, _) = raw_call(&stream, &Request::Attach { role }, PROTOCOL_VERSION, 1);
+    assert!(matches!(reply, Response::Attach(_)));
+    stream
+}
+
+fn send_socket_ioctl(stream: &UnixStream, fd: rvisor_warden_gpuio::BrokerFd, id: u64) {
+    use rvisor_warden_gpuio::{IoctlPatch, MAX_IOCTL_PATCHES, Request};
+
+    let (header, payload) = Request::Ioctl {
+        fd,
+        request: id,
+        arena_offset: 0,
+        arena_len: 0,
+        flags: 0,
+        patches: [IoctlPatch::NONE; MAX_IOCTL_PATCHES],
+    }
+    .encode(id)
+    .unwrap();
+    write_all_fd(stream.as_raw_fd(), &header.encode());
+    write_all_fd(stream.as_raw_fd(), &payload);
+}
+
+fn unread_ioctl_capacity() -> u64 {
+    use rvisor_warden_gpuio::{IoctlResult, Response};
+
+    let (mut writer, _reader) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let (hdr, payload) = Response::Ioctl(IoctlResult { ret: 0 })
+        .encode(0, 0)
+        .unwrap();
+    let frame = [hdr.encode().as_slice(), &payload].concat();
+    // Both sockets use Linux's default send buffer and one send per ioctl reply.
+    let deadline = Instant::now() + REPLY_WAIT;
+    for count in 0.. {
+        assert!(Instant::now() < deadline);
+        match writer.write(&frame) {
+            Ok(n) => assert_eq!(n, frame.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return count,
+            Err(e) => panic!("measuring ioctl reply capacity: {e}"),
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+#[ignore = "acceptance: issue 2421"]
+fn unread_ioctl_replies_do_not_starve_the_new_active() {
+    use rvisor_warden_gpuio::{Request, Response};
+
+    let dir = TempDir::new("unread-ioctls");
+    let sock = dir.join("broker.sock");
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = next_test_arena_base();
+    cfg.workers = 2;
+    let (exec, started, release) = gated_executor();
+    let server = BrokerServer::bind_with_executor(cfg, exec).unwrap();
+    let shutdown = server.shutdown_handle();
+    thread::scope(|scope| {
+        scope.spawn(move || server.run().unwrap());
+        struct Stop(rvisor_warden_gpuio::BrokerShutdownHandle);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.shutdown();
+            }
+        }
+        let _stop = Stop(shutdown);
+        let new = raw_warden(&sock, AttachRole::Standby);
+        let old = raw_warden(&sock, AttachRole::Active);
+        let open = Request::OpenDevice {
+            path: "/dev/null".into(),
+            flags: libc::O_RDONLY as u32,
+        };
+        let (Response::Fd(fd), _) = raw_call(&old, &open, PROTOCOL_VERSION, 2) else {
+            panic!("expected open descriptor");
+        };
+        for i in 0..unread_ioctl_capacity() + 2 {
+            send_socket_ioctl(&old, fd, i + 3);
+            started.recv_timeout(REPLY_WAIT).unwrap();
+            release.send(()).unwrap();
+        }
+        let (reply, _) = raw_call(&new, &Request::CommitActive, PROTOCOL_VERSION, 2);
+        assert!(matches!(reply, Response::Commit(_)));
+        send_socket_ioctl(&new, fd, 3);
+        assert_eq!(started.recv_timeout(REPLY_WAIT), Ok(()), "new active ioctl");
+        release.send(()).unwrap();
+        let _ = raw_recv_frame_with_fds(new.as_raw_fd());
+    });
 }
 
 #[test]
