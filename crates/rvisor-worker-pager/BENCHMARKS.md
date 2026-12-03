@@ -2382,9 +2382,9 @@ unit=8388608 peak_rss_of_the_process=215748 kB
 
 ## Disk-Tree Data Blobs Carry Their Leaf Manifests: the `lazy_disk` Cold Pager Counters Before and After (#2426)
 
-`write_disk_tree` now stores each data blob's leaf manifest beside it as a sidecar when the store keeps sidecars (`LocalDirStore`, `MemoryStore` and `S3Store` do; a store that leaves the trait's default in place stores nothing, and the tree and its root are the same either way). Before, a disk tree had sidecars only when its caller attached them afterwards, as this benchmark and the tests that read one through the pager did by hand. Without one the pager makes a whole GET of a blob on first touch, to derive and verify its manifest, before it fills the unit that was asked for. The tree measured here is `main` at `0e0728a07` plus this change and does not have #2503, which changes what follows that GET and not the GET.
+`write_disk_tree` now asks the store, after each data blob it puts, to keep the blob's leaf manifest beside it (`put_leaf_manifest_sidecar`). `LocalDirStore`, `MemoryStore` and `S3Store` keep it. A store that leaves the trait's default in place keeps nothing, and a cold pager over such a store still fetches the blob whole; the tree and its root are the same either way. Before, the disk writer never asked for a sidecar, and the local fixtures that read a tree through the pager, this benchmark among them, attached their own. Without one, a cold pager in its default verifying mode makes a whole GET of a raw blob such as these on first touch, to derive and verify its manifest, before it fills the unit that was asked for. The tree measured here is `main` at `0e0728a07` plus this change and does not have #2503, which changes what follows that GET and not the GET.
 
-The benchmark changed with the writer: it no longer attaches anything, so the pager reads the image as the writer left it; one image per disk is written once and read by the `store` arm and both `pager` arms; the pager runs at its default fetch unit (8 MiB, labelled `pager/8192KiB`) and at 64 KiB (`pager/64KiB`, cold rows only); and on the cold pager rows a counting wrapper between the pager and its store reports the upstream calls, as `cold_reads` lines. `first_page` is the count when the first 4 KiB page has been read, `all_data` when all of the disk's data has. A sidecar lookup that finds nothing counts as one call and no bytes.
+The benchmark changed with the writer: it no longer attaches anything, so the pager reads the image as the writer left it; one image per disk is written once and read by the `store` arm and both `pager` arms; the pager runs at its default fetch unit (8 MiB, labelled `pager/8192KiB`) and at 64 KiB (`pager/64KiB`, cold rows only); and on the cold pager rows a counting wrapper between the pager and its `LocalDirStore` reports the calls the pager made to the store and the payload bytes they returned, as `cold_reads` lines. `first_page` is the count when the first 4 KiB page has been read, `all_data` when all of the disk's data has. A HEAD returns metadata and no payload; a sidecar lookup that finds nothing counts as one call and no bytes.
 
 This record is about those counters. The millisecond rows are in the raw output, from one invocation per side, and nothing is concluded from them.
 
@@ -2402,10 +2402,10 @@ Run twice, back to back, in one build directory on one host: "after" on the tree
 - **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
 - **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
 - **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
-- **Store:** a `LocalDirStore` in the temporary directory, on ext4 (a network block volume). No network and no object store: a "call" here is a read of a local file, so the counters say what a remote store would be asked for and nothing about what that would cost.
+- **Store:** a `LocalDirStore` in the temporary directory, on ext4 (a network block volume). No remote object-store client: a "call" here is a read of a local file. The counters are the pager's calls to this store and say nothing of cost. Another store can answer the same calls differently: `S3Store`'s sidecar lookup, on a miss, itself fetches the whole object and returns the manifest it derives, so against it the "before" rows would not have this shape. That was not run.
 - **Host load:** 1-minute load average 11.41 at the start and 18.11 at the end of "after", 18.58 and 15.08 for "before"; the host is shared.
 
-### Summary (Upstream Calls of the Pager, Cold Worker)
+### Summary (The Pager's Calls to Its `LocalDirStore`, Cold Worker)
 
 Each cell is the same in all three fresh-worker repeats of its invocation. Bytes are payload bytes returned. "copied" materialises the whole image before its first page, so its `first_page` and `all_data` counts are equal, and equal to the lazy side's `all_data`; one row is shown.
 
@@ -2438,12 +2438,12 @@ Each cell is the same in all three fresh-worker repeats of its invocation. Bytes
 
 ### Reading
 
-- **At a 64 KiB unit the first page of a lazy disk no longer costs a whole blob.** On both disks: before, one whole GET of 8,388,608 bytes and two range reads of 73,728 bytes together (an 8,192-byte prefix read and the 65,536-byte unit), 8,462,336 bytes in all; after, a 4,120-byte sidecar and the one 65,536-byte unit, 69,656 bytes. The prefix read goes with the GET: a blob with a sidecar is not probed.
+- **At a 64 KiB unit the first page of a lazy disk no longer costs a whole blob.** On both disks: before, one whole GET of 8,388,608 bytes and two range reads of 73,728 bytes together (an 8,192-byte prefix read and the 65,536-byte unit), 8,462,336 bytes in all; after, a 4,120-byte sidecar and the one 65,536-byte unit, 69,656 bytes. The prefix read goes with the GET: with a sidecar whose raw length equals the stored length, as here, the blob is not probed.
 - **At the default 8 MiB unit the blob is fetched once instead of twice.** The first page costs 16,785,408 bytes before (8,388,608 by GET, 8,396,800 by range) and 8,392,728 after. The unit is the blob here, so the first page still costs one blob.
 - **Reading all of the data fetches it once.** For the 2 GiB disk's 38 blobs: before, 314,572,800 bytes by GET and 314,884,096 by range at either unit; after, 314,572,800 bytes by range and 154,512 of sidecars. Calls at the 64 KiB unit go from 4,952 to 4,876 and at the 8 MiB unit from 190 to 114.
 - **Unchanged:** one HEAD and one sidecar lookup per blob, before and after.
-- **What this decides:** the writer stores the sidecars, so a disk tree needs nothing attached afterwards to be read by the unit. This is alternative 2 of #2426 for disk trees.
-- **Not covered:** the blobs a capture adds (`JobDisk::capture` and `LazyJobDisk::capture` write through the delta writer, which stores no sidecar); index nodes (the benchmark hands the disk a decoded tree, so none is read through the pager); a store other than `LocalDirStore` (`S3Store` was not run); what the 64 KiB unit costs in time against a real store, where 4,800 requests replace 38.
+- **What this decides:** the disk writer asks for the sidecars, so on a store that keeps them a disk tree needs nothing attached afterwards to be read by the unit. This is alternative 2 of #2426 for disk trees.
+- **Not covered:** the blobs a capture adds (`JobDisk::capture` and `LazyJobDisk::capture` write through the delta writer, which does not ask for a sidecar; whether such a blob has one depends on the store); index nodes (the benchmark hands the disk a decoded tree, so none is read through the pager); a store other than `LocalDirStore` (`S3Store` was not run); what the 64 KiB unit costs in time against a remote store, where 4,800 range reads replace 38 (4,876 calls against 114).
 
 ### Raw Output ("after")
 
