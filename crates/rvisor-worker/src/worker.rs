@@ -10794,4 +10794,113 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         writer2.shutdown();
         flusher2.join().unwrap();
     }
+
+    #[test]
+    fn inbound_peer_authorized_enforces_mtls_spiffe_role_matrix() {
+        let tmp = TestTempDir::new("rvisor-worker-mtls-authz");
+        let shared = make_test_shared(
+            &tmp,
+            test_worker_state(30_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        );
+
+        let term_req = TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(0, 1),
+            epoch: PlacementEpoch(1),
+            grace_ms: 100,
+        };
+        let term = WorkerMessage::TerminateRequest(term_req);
+        let auth_term = WorkerMessage::AuthenticatedTerminateRequest(
+            rvisor_protocol::AuthenticatedTerminateRequest {
+                req: term_req,
+                auth: [0u8; 32],
+            },
+        );
+        let snap_req = SnapshotRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(0, 1),
+            epoch: PlacementEpoch(1),
+            mode: rvisor_protocol::SnapshotMode::Fork,
+            parts: rvisor_protocol::SnapshotParts::FILESYSTEM,
+        };
+        let snap = WorkerMessage::SnapshotRequest(snap_req);
+        let auth_snap = WorkerMessage::AuthenticatedSnapshotRequest(
+            rvisor_protocol::AuthenticatedSnapshotRequest {
+                req: snap_req,
+                auth: [0u8; 32],
+            },
+        );
+        let exec = WorkerMessage::ExecRequest(rvisor_protocol::WorkerExecRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(0, 1),
+            epoch: PlacementEpoch(1),
+            request_id: [0; 16],
+            issued_unix_ms: 1,
+            exec: rvisor_protocol::WardenExec {
+                argv: vec!["/bin/true".into()],
+                env: Vec::new(),
+                workdir: None,
+                timeout_ms: 1000,
+            },
+            auth: [0u8; 32],
+        });
+        let console_attach = WorkerMessage::ConsoleAttachRequest(ConsoleAttachRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(0, 1),
+            epoch: PlacementEpoch(1),
+            offset: 0,
+            auth: [0u8; 32],
+        });
+        let console_read = WorkerMessage::ConsoleReadRequest(ConsoleReadRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(0, 1),
+            epoch: PlacementEpoch(1),
+            offset: 0,
+            max_len: 64,
+            auth: [0u8; 32],
+        });
+
+        let control_msgs = [&term, &auth_term, &snap, &auth_snap, &exec];
+        let console_msgs = [&console_attach, &console_read];
+
+        for role in [SvidRoleKind::Api, SvidRoleKind::Scheduler] {
+            for msg in control_msgs.iter().chain(console_msgs.iter()) {
+                assert!(
+                    shared.inbound_peer_authorized(Peer::Mtls(role), None, msg),
+                    "{role:?} must be authorized for {msg:?}"
+                );
+            }
+        }
+        for msg in &console_msgs {
+            assert!(
+                shared.inbound_peer_authorized(Peer::Mtls(SvidRoleKind::Edge), None, msg),
+                "Edge must be authorized for {msg:?}"
+            );
+        }
+        for msg in &control_msgs {
+            assert!(
+                !shared.inbound_peer_authorized(Peer::Mtls(SvidRoleKind::Edge), None, msg),
+                "Edge must be denied {msg:?}"
+            );
+        }
+        for role in [
+            SvidRoleKind::Worker,
+            SvidRoleKind::Log,
+            SvidRoleKind::Autoscaler,
+        ] {
+            for msg in control_msgs.iter().chain(console_msgs.iter()) {
+                assert!(
+                    !shared.inbound_peer_authorized(Peer::Mtls(role), None, msg),
+                    "{role:?} must be denied {msg:?}"
+                );
+            }
+        }
+    }
 }

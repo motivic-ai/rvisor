@@ -7,6 +7,8 @@
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
@@ -354,7 +356,16 @@ impl UpgradeHandoverEndpoint {
             ));
         }
 
-        if std::fs::symlink_metadata(&path).is_ok() {
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "--upgrade-handover-sock `{}` already exists and is not a Unix domain socket",
+                        path.display()
+                    ),
+                ));
+            }
             match UnixStream::connect(&path) {
                 Ok(_) => {
                     return Err(io::Error::new(
@@ -545,9 +556,18 @@ pub(crate) fn relay_console_over_mtls(
         hub.release(console);
         return;
     };
-    let Ok((console_side, _)) = bridge_listener.accept() else {
+    let Ok(expected_peer) = tls_side_write.local_addr() else {
         hub.release(console);
         return;
+    };
+    let console_side = loop {
+        let Ok((stream, peer)) = bridge_listener.accept() else {
+            hub.release(console);
+            return;
+        };
+        if peer == expected_peer {
+            break stream;
+        }
     };
     let _ = tls_side_write.set_nodelay(true);
     let Ok(mut tls_side_read) = tls_side_write.try_clone() else {
@@ -555,11 +575,13 @@ pub(crate) fn relay_console_over_mtls(
         return;
     };
 
-    hub.attach(console, console_side, offset);
+    // Clear the inbound framing read timeout so idle console stdin does not
+    // disconnect a live streaming console session after 5 seconds.
+    let _ = mtls_reader.shared().raw_tcp().set_read_timeout(None);
 
     let shared_mtls: Arc<SharedMtlsStream<MtlsServerStream>> = Arc::clone(mtls_reader.shared());
     let tx_mtls = Arc::clone(&shared_mtls);
-    let tx_handle = thread::Builder::new()
+    let tx_handle = match thread::Builder::new()
         .name("console-mtls-tx".into())
         .spawn(move || {
             let mut buf = [0u8; 16 * 1024];
@@ -576,7 +598,17 @@ pub(crate) fn relay_console_over_mtls(
                 }
             }
             tx_mtls.shutdown();
-        });
+        }) {
+        Ok(h) => h,
+        Err(_) => {
+            let _ = tls_side_write.shutdown(Shutdown::Both);
+            shared_mtls.shutdown();
+            hub.release(console);
+            return;
+        }
+    };
+
+    hub.attach(console, console_side, offset);
 
     let mut rx_reader = mtls_reader;
     let mut buf = [0u8; 16 * 1024];
@@ -594,7 +626,5 @@ pub(crate) fn relay_console_over_mtls(
     }
     let _ = tls_side_write.shutdown(Shutdown::Both);
     shared_mtls.shutdown();
-    if let Ok(h) = tx_handle {
-        let _ = h.join();
-    }
+    let _ = tx_handle.join();
 }

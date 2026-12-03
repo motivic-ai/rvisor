@@ -512,6 +512,106 @@ fn live_log_scheduler_worker_mtls_and_sighup_rotation() {
         assert_eq!(observed, serial1, "expected initial leaf serial 1");
     }
 
+    // 6b. Verify per-RPC SPIFFE role enforcement on `--listen`:
+    //     - `Api` SVID is authorized for `ExecRequest` (reaches `exec::run` timestamp check -> errno -74).
+    //     - `Edge` SVID is permitted `ConsoleReadRequest`, but denied `ExecRequest` before
+    //       `exec::run` timestamp check (anti-oracle errno -3, never -74).
+    let stale_exec_req = WorkerMessage::ExecRequest(rvisor_protocol::WorkerExecRequest {
+        leader_term: LeaderTerm(1),
+        lease_term: LeaseTerm(1),
+        job_id: JobId::new(0, 4242),
+        epoch: PlacementEpoch(1),
+        request_id: [0x55; 16],
+        issued_unix_ms: 0,
+        exec: rvisor_protocol::WardenExec {
+            argv: vec!["/bin/true".into()],
+            env: Vec::new(),
+            workdir: None,
+            timeout_ms: 1_000,
+        },
+        auth: [0u8; 32],
+    });
+    {
+        let mut s = api_connector
+            .connect(worker_listen_addr, TRUST_DOMAIN)
+            .expect("API connects to worker --listen for ExecRequest authz check");
+        let _ = s.get_ref().set_read_timeout(Some(Duration::from_secs(2)));
+        write_worker_frame(&mut s, &stale_exec_req, 13).expect("write API ExecRequest");
+        s.flush().expect("flush API ExecRequest");
+        let (hdr, reply) = read_worker_frame(&mut s)
+            .expect("read API ExecResponse")
+            .expect("frame present");
+        assert_eq!(hdr.correlation_id, 13);
+        assert!(
+            matches!(
+                reply,
+                WorkerMessage::ExecResponse(ref r)
+                    if r.job_id == JobId::new(0, 4242)
+                        && matches!(
+                            r.result,
+                            rvisor_protocol::WardenExecResult::Failed { code: -74, .. }
+                        )
+            ),
+            "Api SVID must pass authorization and reach exec window check (-74), got {reply:?}"
+        );
+    }
+    let edge_leaf = issue_leaf(&auth, &SvidRole::edge(REGION, "edge-1"), now);
+    let edge_connector = build_client_connector(&edge_leaf, &bundle_store, SvidRoleKind::Worker);
+    {
+        let mut s = edge_connector
+            .connect(worker_listen_addr, TRUST_DOMAIN)
+            .expect("Edge connects to worker --listen over mTLS");
+        let _ = s.get_ref().set_read_timeout(Some(Duration::from_secs(2)));
+        let read_req = WorkerMessage::ConsoleReadRequest(rvisor_protocol::ConsoleReadRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(0, 4242),
+            epoch: PlacementEpoch(1),
+            offset: 0,
+            max_len: 64,
+            auth: [0u8; 32],
+        });
+        write_worker_frame(&mut s, &read_req, 14).expect("write ConsoleReadRequest");
+        s.flush().expect("flush ConsoleReadRequest");
+        let (hdr, reply) = read_worker_frame(&mut s)
+            .expect("read ConsoleReadResponse")
+            .expect("frame present");
+        assert_eq!(hdr.correlation_id, 14);
+        assert!(
+            matches!(
+                reply,
+                WorkerMessage::ConsoleReadResponse(ref r)
+                    if r.job_id == JobId::new(0, 4242)
+                        && r.status == rvisor_protocol::ConsoleStatus::NotFound
+            ),
+            "Edge must be permitted ConsoleReadRequest, got {reply:?}"
+        );
+    }
+    {
+        let mut s = edge_connector
+            .connect(worker_listen_addr, TRUST_DOMAIN)
+            .expect("Edge connects to worker --listen for denied ExecRequest");
+        let _ = s.get_ref().set_read_timeout(Some(Duration::from_secs(2)));
+        write_worker_frame(&mut s, &stale_exec_req, 15).expect("write Edge ExecRequest");
+        s.flush().expect("flush Edge ExecRequest");
+        let (hdr, reply) = read_worker_frame(&mut s)
+            .expect("read Edge ExecResponse")
+            .expect("frame present");
+        assert_eq!(hdr.correlation_id, 15);
+        assert!(
+            matches!(
+                reply,
+                WorkerMessage::ExecResponse(ref r)
+                    if r.job_id == JobId::new(0, 4242)
+                        && matches!(
+                            r.result,
+                            rvisor_protocol::WardenExecResult::Failed { code: -3, .. }
+                        )
+            ),
+            "Edge SVID must be denied ExecRequest before exec window check (-3), got {reply:?}"
+        );
+    }
+
     // 7. Overwrite worker leaf PEMs on disk with serial 2 and send `SIGHUP`.
     let worker_leaf2 = issue_leaf(&auth, &SvidRole::worker(REGION, "worker-1"), now + 1);
     let serial2 = leaf_serial(&worker_leaf2);
@@ -942,5 +1042,33 @@ fn cli_mtls_and_handover_fail_closed_negative_cases() {
     assert!(
         stderr.contains("--upgrade-handover-sock"),
         "expected handover socket error, got: {stderr}"
+    );
+
+    // 6. Existing regular file at --upgrade-handover-sock must fail closed without unlinking it.
+    let regular_file = tmp.path().join("do-not-delete.txt");
+    let sentinel = b"preserve-regular-file-contents";
+    fs::write(&regular_file, sentinel).unwrap();
+    let (_st, stderr) = run_expect_failure(
+        &[
+            "--control-plane",
+            "127.0.0.1:1",
+            "--listen",
+            "127.0.0.1:0",
+            "--blob-dir",
+            blob_str,
+            "--journal-dir",
+            journal_str,
+            "--upgrade-handover-sock",
+            regular_file.to_str().unwrap(),
+        ],
+        timeout,
+    );
+    assert!(
+        stderr.contains("not a Unix domain socket"),
+        "expected non-socket rejection error, got: {stderr}"
+    );
+    assert_eq!(
+        fs::read(&regular_file).expect("regular file must remain intact"),
+        sentinel
     );
 }
