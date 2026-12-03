@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1563,9 +1564,115 @@ fn a_drain_notice_resends_a_mutation_and_a_draining_frame_for_another_stream_doe
     }
 }
 
-fn spawn_recording_mtls_data_server(
+/// What the scripted upstream of the next test does to its first connection once it has answered
+/// one request on it.
+#[derive(Clone, Copy, Debug)]
+enum IdleFate {
+    Closed,
+    DrainNotice,
+}
+
+#[test]
+fn a_pooled_connection_the_upstream_gave_up_is_not_used_for_the_next_request() {
+    let job = JobId::new(0, 1);
+    let add = |stream_id| build_counter_add_frame(stream_id, 7, 1);
+    let opcode = Opcode::CounterAdd as u16;
+
+    for fate in [IdleFate::Closed, IdleFate::DrainNotice] {
+        let dir = TempTestDir::new("pooled-liveness");
+        let socket = dir.path().join("upstream.sock");
+        let listener = UnixListener::bind(&socket).expect("bind upstream");
+        let (settled_tx, settled_rx) = std::sync::mpsc::channel();
+
+        // A Unix socket: the peer sees a close or a write before the call that made it returns.
+        let upstream = thread::spawn(move || {
+            let answer_one = |stream: &mut std::os::unix::net::UnixStream| {
+                let mut hdr = [0u8; RVDT_HEADER_LEN];
+                stream.read_exact(&mut hdr).expect("request header");
+                let stream_id = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
+                let len = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
+                stream
+                    .read_exact(&mut vec![0u8; len])
+                    .expect("request body");
+                stream
+                    .write_all(&encode_mock_ok_reply(
+                        stream_id,
+                        opcode,
+                        &1i64.to_le_bytes(),
+                    ))
+                    .expect("answer");
+                stream_id
+            };
+            listener.set_nonblocking(true).unwrap();
+            let accept = || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "no connection from the relay");
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(err) => panic!("accept: {err}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+            };
+            let mut first = accept();
+            assert_eq!(answer_one(&mut first), 1);
+            let kept = match fate {
+                IdleFate::Closed => {
+                    drop(first);
+                    None
+                }
+                IdleFate::DrainNotice => {
+                    first
+                        .write_all(&encode_mock_draining_reply(0, Opcode::Ping as u16))
+                        .expect("drain notice");
+                    Some(first)
+                }
+            };
+            settled_tx.send(()).unwrap();
+
+            let mut second = accept();
+            assert_eq!(answer_one(&mut second), 2);
+            if let Some(mut kept) = kept {
+                kept.set_nonblocking(true).unwrap();
+                let read = kept.read(&mut [0u8; 1]);
+                assert!(
+                    !matches!(read, Ok(n) if n > 0),
+                    "the notified connection carried another request"
+                );
+            }
+        });
+
+        let relay = SocketDataUpstreamRelay::new_cluster(vec![UpstreamEndpoint::Unix(socket)])
+            .unwrap()
+            .with_io_timeout(Duration::from_secs(10));
+        let first = relay.forward(job, 7, &add(1));
+        let settled = settled_rx.recv_timeout(Duration::from_secs(10));
+        let reply = relay.forward(job, 7, &add(2));
+        upstream
+            .join()
+            .unwrap_or_else(|_| panic!("{fate:?}: peer failed; first={first:?} reply={reply:?}"));
+        settled.expect("peer settled the first connection");
+        assert_eq!(
+            first.as_ref().ok(),
+            Some(&encode_mock_ok_reply(1, opcode, &1i64.to_le_bytes())),
+            "{fate:?}: first={first:?}"
+        );
+        assert_eq!(
+            reply.as_ref().ok(),
+            Some(&encode_mock_ok_reply(2, opcode, &1i64.to_le_bytes())),
+            "{fate:?}: {reply:?}"
+        );
+    }
+}
+
+fn recording_mtls_server_config(
     authority: &TwoLoopAuthority,
-) -> (DataServerHandle, SocketAddr, ObservedClientCerts) {
+) -> (ServerConfig, ObservedClientCerts) {
     let server_role = SvidRole::log(REGION, DEFAULT_DATA_SVID_SHARD, "data-1");
     let leaf = issue_leaf(authority, TRUST_DOMAIN, &server_role);
     let resolver = Arc::new(RotatingSvidStore::new(&leaf).expect("server resolver"));
@@ -1589,7 +1696,13 @@ fn spawn_recording_mtls_data_server(
         .with_client_cert_verifier(verifier)
         .with_cert_resolver(resolver);
     cfg.send_tls13_tickets = 0;
+    (cfg, observed)
+}
 
+fn spawn_recording_mtls_data_server(
+    authority: &TwoLoopAuthority,
+) -> (DataServerHandle, SocketAddr, ObservedClientCerts) {
+    let (cfg, observed) = recording_mtls_server_config(authority);
     let svc = Arc::new(DataService::in_memory());
     let handle = DataServer::bind_tcp_tls("127.0.0.1:0", svc, Arc::new(cfg))
         .expect("bind_tcp_tls")
@@ -1624,6 +1737,101 @@ fn build_reloading_relay(
             .expect("with_tls_config"),
     );
     (relay, reloader)
+}
+
+/// A drain notice sent in the TLS record of the last answer is decrypted with it, so the socket
+/// of the pooled connection shows nothing: only rustls knows the connection was given up.
+#[test]
+fn a_tls_connection_whose_drain_notice_came_with_the_last_answer_is_not_reused() {
+    type Tls = rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>;
+    fn read_request(tls: &mut Tls) -> std::io::Result<u64> {
+        let mut hdr = [0u8; RVDT_HEADER_LEN];
+        tls.read_exact(&mut hdr)?;
+        let len = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
+        tls.read_exact(&mut vec![0u8; len])?;
+        Ok(u64::from_le_bytes(hdr[12..20].try_into().unwrap()))
+    }
+
+    let job = JobId::new(0, 1);
+    let opcode = Opcode::CounterAdd as u16;
+    let ok = move |stream_id| encode_mock_ok_reply(stream_id, opcode, &1i64.to_le_bytes());
+    let dir = TempTestDir::new("tls-buffered-drain");
+    let auth = new_authority(TRUST_DOMAIN);
+    let leaf = issue_leaf(&auth, TRUST_DOMAIN, &SvidRole::worker(REGION, "worker-a"));
+    let paths = pem_paths(dir.path(), "relay", TRUST_DOMAIN);
+    write_svid_pem_files(&paths, &leaf, &auth.trust_bundle_store().current()).expect("write leaf");
+
+    for notified in [true, false] {
+        let (cfg, handshakes) = recording_mtls_server_config(&auth);
+        let cfg = Arc::new(cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind peer");
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (settled_tx, settled_rx) = std::sync::mpsc::channel();
+
+        let peer = thread::spawn(move || {
+            let accept = || -> Tls {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let tcp = loop {
+                    match listener.accept() {
+                        Ok((tcp, _)) => break tcp,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "no connection from the relay");
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(err) => panic!("peer accept: {err}"),
+                    }
+                };
+                tcp.set_nonblocking(false).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                rustls::StreamOwned::new(
+                    rustls::ServerConnection::new(Arc::clone(&cfg)).unwrap(),
+                    tcp,
+                )
+            };
+            let mut first = accept();
+            assert_eq!(read_request(&mut first).expect("first request"), 1);
+            let mut flight = ok(1);
+            if notified {
+                flight.extend(encode_mock_draining_reply(0, Opcode::Ping as u16));
+            }
+            first.write_all(&flight).expect("answer");
+            first.flush().expect("flush");
+            settled_tx.send(()).unwrap();
+
+            if notified {
+                let mut second = accept();
+                assert_eq!(read_request(&mut second).expect("second request"), 2);
+                second.write_all(&ok(2)).expect("second answer");
+                second.flush().expect("flush");
+                let brief = Some(Duration::from_millis(100));
+                first.sock.set_read_timeout(brief).unwrap();
+                assert!(
+                    read_request(&mut first).is_err(),
+                    "the notified connection carried another request"
+                );
+            } else {
+                assert_eq!(read_request(&mut first).expect("reused connection"), 2);
+                first.write_all(&ok(2)).expect("second answer");
+                first.flush().expect("flush");
+            }
+        });
+
+        let (relay, _reloader) = build_reloading_relay(addr, &paths);
+        let first = relay.forward(job, 7, &build_counter_add_frame(1, 7, 1));
+        let settled = settled_rx.recv_timeout(Duration::from_secs(10));
+        let second = relay.forward(job, 7, &build_counter_add_frame(2, 7, 1));
+        peer.join()
+            .unwrap_or_else(|_| panic!("notified={notified}: peer failed; second={second:?}"));
+        settled.expect("peer answered the first request");
+        assert_eq!(first.ok(), Some(ok(1)), "notified={notified}");
+        assert_eq!(second.ok(), Some(ok(2)), "notified={notified}");
+        assert_eq!(
+            handshakes.lock().unwrap().len(),
+            if notified { 2 } else { 1 },
+            "notified={notified}"
+        );
+    }
 }
 
 struct ChildGuard {
