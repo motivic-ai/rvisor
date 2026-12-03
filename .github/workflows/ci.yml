@@ -162,7 +162,7 @@ jobs:
           exit 1
 
       - name: Configure low-memory host linker (ld.lld)
-        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.check != 'false') || (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.check != 'false') || (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false') || steps.plan.outputs.edge == 'true'
         run: |
           set -euo pipefail
           source .github/scripts/ci-linker.sh
@@ -177,7 +177,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
-        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none') || (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false')
+        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none') || (matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false') || steps.plan.outputs.edge == 'true'
         uses: taiki-e/install-action@v2
         with:
           tool: nextest
@@ -322,6 +322,24 @@ jobs:
       - name: Run join scoreboard (main pushes only; avoids --release rebuild on PRs/queue)
         if: (github.ref == 'refs/heads/main' || inputs.main_steps == true) && steps.plan.outputs.stack != 'false'
         run: cargo xtask bench join
+
+      - name: Require both edge network-namespace tests to run
+        if: steps.plan.outputs.edge == 'true'
+        timeout-minutes: 10
+        env:
+          RVISOR_REQUIRE_EDGE_NETNS: "1"
+          RUST_TEST_THREADS: "2"
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/edge-netns.log"
+          cargo nextest run -p rvisor-infra-edge --test live_service_router_sandbox_member --no-capture --no-tests=fail \
+            -E 'test(/^linux_e2e::/)' 2>&1 | tee "$log"
+          if grep -Eq '(^| \.\.\. )SKIP ' "$log"; then
+            echo "::error::An edge network-namespace test skipped."
+            exit 1
+          fi
+          grep -Exq 'RAN live_service_router_sandbox_member: reqs=[0-9]+ conns=[0-9]+ sw_in=[0-9]+ sw_reply=[0-9]+ edge_in=[0-9]+ edge_reply=[0-9]+ egress_pkts=[0-9]+' "$log"
+          grep -Fxq 'RAN service_router_binary_routes_sandbox_port_via_tun' "$log"
 
       - name: Vivid tests that boot Linux must have booted it, not skipped
         if: matrix.arch == 'x86_64' && steps.plan.outputs.vivid != 'false'
