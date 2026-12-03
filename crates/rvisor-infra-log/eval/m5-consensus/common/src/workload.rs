@@ -106,6 +106,7 @@ pub fn make_create_batch_with_ids(
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         let encoded = req.encode().expect("valid JobCreateRequest");
         buf.extend_from_slice(&encoded);

@@ -34,8 +34,7 @@ impl TempDir {
             "rvisor-image-ctx-http-{label}-{}-{id}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
+        fs::create_dir(&dir).expect("create temp dir");
         Self(dir)
     }
 
@@ -568,8 +567,10 @@ fn digest_and_tar_flows_match_with_headers_and_restart() {
         .to_owned();
     assert_eq!(ctx_digest.len(), 64);
 
-    // 7. Repeat commit writes 0 bytes and returns identical context id.
-    let r_commit2 = conn.request("POST", "/v1/contexts/commit", &[], &commit_body);
+    // 7. A repeat commit on a fresh connection reuses the context.
+    let r_commit2 = server
+        .connect()
+        .request("POST", "/v1/contexts/commit", &[], &commit_body);
     assert_eq!(r_commit2.status, 200);
     track_cpu(&r_commit2);
     assert_eq!(r_commit2.store_put_bytes(), 0);
@@ -578,13 +579,14 @@ fn digest_and_tar_flows_match_with_headers_and_restart() {
         Some(ctx_digest.as_str())
     );
 
-    // 8. Plain tar upload on the same server returns the exact same context id (0 new bytes).
+    // 8. Tar packs the two source directories together, writing a new pack and index.
     let tar_bytes = fixture.build_tar();
     let r_tar = conn.request("PUT", "/v1/contexts/tar", &[], &tar_bytes);
     assert_eq!(r_tar.status, 200);
     track_cpu(&r_tar);
-    assert_eq!(r_tar.store_put_bytes(), 0);
-    assert_eq!(r_tar.json().get_str("context"), Some(ctx_digest.as_str()));
+    assert!(r_tar.store_put_bytes() > 0);
+    let tar_id = r_tar.json().get_str("context").unwrap().to_owned();
+    assert_ne!(tar_id, ctx_digest);
 
     // 9. Zstd-compressed tar upload on the same server returns the exact same context id.
     let zstd_bytes = zstd::stream::encode_all(tar_bytes.as_slice(), 1).expect("zstd encode");
@@ -597,7 +599,7 @@ fn digest_and_tar_flows_match_with_headers_and_restart() {
     assert_eq!(r_zstd.status, 200);
     track_cpu(&r_zstd);
     assert_eq!(r_zstd.store_put_bytes(), 0);
-    assert_eq!(r_zstd.json().get_str("context"), Some(ctx_digest.as_str()));
+    assert_eq!(r_zstd.json().get_str("context"), Some(tar_id.as_str()));
 
     // 10. Listing returns all entries (including synthesized `assets` dir) sorted by path.
     let r_list = conn.request(
@@ -610,6 +612,9 @@ fn digest_and_tar_flows_match_with_headers_and_restart() {
     track_cpu(&r_list);
     assert_eq!(r_list.store_put_bytes(), 0);
     let listing_json = r_list.body.clone();
+    let tar_listing = conn.request("GET", &format!("/v1/contexts/{tar_id}/listing"), &[], &[]);
+    assert_eq!(tar_listing.status, 200);
+    assert_eq!(tar_listing.body, listing_json);
     let entries = r_list.json().get_array("entries").unwrap().to_vec();
     let paths: Vec<&str> = entries.iter().map(|e| e.get_str("path").unwrap()).collect();
     assert_eq!(
@@ -653,10 +658,7 @@ fn digest_and_tar_flows_match_with_headers_and_restart() {
     let r_fresh_tar = tar_conn.request("PUT", "/v1/contexts/tar", &[], &tar_bytes);
     assert_eq!(r_fresh_tar.status, 200);
     assert!(r_fresh_tar.store_put_bytes() > 0);
-    assert_eq!(
-        r_fresh_tar.json().get_str("context"),
-        Some(ctx_digest.as_str())
-    );
+    assert_eq!(r_fresh_tar.json().get_str("context"), Some(tar_id.as_str()));
 }
 
 #[test]
@@ -800,6 +802,36 @@ fn mid_stream_cutoff_leaves_server_healthy_and_commits_nothing_partial() {
     let ctx_hex = r_tar.json().get_str("context").unwrap().to_owned();
     let r_list = conn.request("GET", &format!("/v1/contexts/{ctx_hex}/listing"), &[], &[]);
     assert_eq!(r_list.status, 200);
+}
+
+#[test]
+fn tar_upload_returns_a_server_error_for_a_missing_spool() {
+    let dir = TempDir::new("missing-spool");
+    let spool = dir.path().join("private-spool");
+    let server = ServerGuard::spawn_with_env(dir.path(), &[("TMPDIR", spool.to_str().unwrap())]);
+
+    // Fill the default 256 MiB budget, then spill one byte. Compress as we write so
+    // the client only holds one file and the compressed request.
+    let mut tar = tar::Builder::new(zstd::Encoder::new(Vec::new(), 1).unwrap());
+    let file = vec![0; 64 * 1024];
+    for i in 0..=4096 {
+        let data = if i == 4096 { &file[..1] } else { &file[..] };
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_size(data.len() as u64);
+        tar.append_data(&mut header, i.to_string(), data).unwrap();
+    }
+    let compressed = tar.into_inner().unwrap().finish().unwrap();
+    let resp = server.connect().request(
+        "PUT",
+        "/v1/contexts/tar",
+        &[("Content-Encoding", "zstd")],
+        &compressed,
+    );
+    let body = String::from_utf8(resp.body).unwrap();
+    assert_eq!(resp.status, 500, "{body}");
+    assert!(!body.contains("private-spool"), "{body}");
 }
 
 #[test]

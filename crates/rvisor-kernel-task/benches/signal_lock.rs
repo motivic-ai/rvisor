@@ -11,8 +11,9 @@
 //!   loop to handle `execve` swaps, serializing all `CLONE_SIGHAND` sharers on
 //!   queue/dequeue/sigaction.
 //!
-//! Also measures the lock-free `has_deliverable_signal` syscall-exit fast path
-//! and `WaitTable` inline-task + deferred-epoll notify/drain throughput.
+//! Also measures the lock-free `has_deliverable_signal` syscall-exit fast path,
+//! `WaitTable` inline-task + deferred-epoll notify/drain throughput, and
+//! `set_blocked_mask` with and without a newly blocked bit.
 //!
 //! Run with:
 //! `cargo bench -p rvisor-kernel-task --bench signal_lock`
@@ -483,6 +484,26 @@ fn bench_wait_table_notify_drain(iters: usize, trials: usize) -> (f64, f64, f64)
     })
 }
 
+fn bench_set_blocked_mask(masks: [SigSet; 2], iters: usize, trials: usize) -> (f64, f64, f64) {
+    measure_trials(trials, || {
+        let domain = QuiescenceDomain::new();
+        let reg = domain.register();
+        let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+        let mut owner = tasks
+            .spawn_init_process(&reg, TaskHandleSet::default())
+            .unwrap()
+            .owner;
+
+        let t0 = Instant::now();
+        for i in 0..iters {
+            tasks.set_blocked_mask(&mut owner, black_box(masks[i & 1]));
+        }
+        let ns = (t0.elapsed().as_nanos() as f64) / (iters as f64);
+        let _ = tasks.exit_task(owner, 0, &reg);
+        ns
+    })
+}
+
 fn main() {
     BenchHost::init();
     let cpus = thread::available_parallelism()
@@ -596,4 +617,19 @@ fn main() {
         w_max,
         1_000.0 / w_med
     );
+
+    println!("\n=== BENCH 6: set_blocked_mask (1T, 0 pending, two masks alternating) ===");
+    for (name, masks) in [
+        (
+            "same mask twice (no bit newly blocked)",
+            [SigSet::of(SIGUSR1); 2],
+        ),
+        (
+            "block, unblock (every other call newly blocks)",
+            [SigSet::of(SIGUSR1), SigSet::EMPTY],
+        ),
+    ] {
+        let (med, min, max) = bench_set_blocked_mask(masks, 2_000_000, 5);
+        println!("{name:<48} | median {med:.2} ns/op [{min:.2} .. {max:.2}]");
+    }
 }

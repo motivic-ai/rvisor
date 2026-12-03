@@ -1268,7 +1268,7 @@ fn build_from_encoded_config(
 
 fn split_state_sections(blob: &[u8]) -> Vec<(usize, &[u8])> {
     assert!(blob.len() >= 8);
-    assert_eq!(&blob[0..8], b"RVVX0001");
+    assert_eq!(&blob[0..8], b"RVVX0002");
     let mut pos = 8usize;
     let mut out = Vec::new();
     while pos < blob.len() {
@@ -2319,7 +2319,7 @@ fn machine_x86_64_restore_refuses_malformed_state() {
 
         note("check wrong magic".into());
         let mut wrong_magic = state.clone();
-        wrong_magic[..8].copy_from_slice(b"RVVX0002");
+        wrong_magic[..8].copy_from_slice(b"RVVX0001");
         assert_eq!(
             X86_64::restore(&dest, &wrong_magic),
             Err(PlatformError::InvalidArgument)
@@ -2332,7 +2332,7 @@ fn machine_x86_64_restore_refuses_malformed_state() {
 
         note("check truncation at every section boundary and one byte in".into());
         let sections = split_state_sections(&state);
-        assert_eq!(sections.len(), 1 + 5 + 9);
+        assert_eq!(sections.len(), 1 + 5 + 9 + 1);
         for &(boundary, payload) in &sections {
             assert_eq!(
                 X86_64::restore(&dest, &state[..boundary]),

@@ -507,6 +507,11 @@ pub struct StagedRanges {
 /// shared parameter arena at a fixed address, creates transient extent mirrors
 /// for pinning ioctls, and latches edge-triggered poll readiness.
 pub trait BrokerTransport: Send + Sync {
+    /// Abandon the connection of a killed sandbox. The default does nothing.
+    /// The gpuio transport permanently closes its attached client and interrupts
+    /// outstanding control calls and ring ioctls.
+    fn abandon_broker(&self) {}
+
     /// Open a host device node inside the broker process.
     fn open_device(&self, path: &str, flags: u32) -> Result<BrokerFdId, PassthroughError>;
 
@@ -929,6 +934,7 @@ impl Drop for ArenaLease<'_> {
 /// Bitmask bits for [`InFlightTracker::fence_bits`].
 const LEASE_FENCE_BIT: u8 = 1 << 0;
 const UPGRADE_FENCE_BIT: u8 = 1 << 1;
+const ABANDONED_FENCE_BIT: u8 = 1 << 2;
 
 /// Tracks in-flight host driver ioctls and distinguishes:
 /// - **Quiesced snapshot drain**: waits for in-flight non-restartable ioctls to finish.
@@ -962,15 +968,14 @@ impl InFlightTracker {
         }
     }
 
-    /// Returns `true` if either a lease-deadline fence or an upgrade quiesce
-    /// fence is currently active.
+    /// Returns `true` if any fence is active.
     pub fn is_fenced(&self) -> bool {
         self.fence_bits.load(Ordering::Acquire) != 0
     }
 
-    /// Returns `true` if a lease-deadline fence is currently active.
+    /// Returns `true` if the lease is fenced or the sandbox was permanently abandoned.
     pub fn is_lease_fenced(&self) -> bool {
-        (self.fence_bits.load(Ordering::Acquire) & LEASE_FENCE_BIT) != 0
+        (self.fence_bits.load(Ordering::Acquire) & (LEASE_FENCE_BIT | ABANDONED_FENCE_BIT)) != 0
     }
 
     /// Returns `true` if an upgrade quiesce fence is currently active.
@@ -992,7 +997,11 @@ impl InFlightTracker {
     /// immediately, rejects subsequent ioctls, and wakes any thread waiting
     /// for drain (including snapshot or upgrade drains).
     pub fn trigger_lease_fence(&self) {
-        self.fence_bits.fetch_or(LEASE_FENCE_BIT, Ordering::Release);
+        self.trigger_fence(LEASE_FENCE_BIT);
+    }
+
+    fn trigger_fence(&self, bit: u8) {
+        self.fence_bits.fetch_or(bit, Ordering::Release);
         let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
     }
@@ -1183,6 +1192,12 @@ impl<B: BrokerTransport> PassthroughDevice<B> {
     /// Access the underlying broker transport.
     pub fn broker(&self) -> &B {
         &self.broker
+    }
+
+    /// Permanently fence in-flight tracking and abandon this device's broker connection.
+    pub fn abandon_broker(&self) {
+        self.in_flight.trigger_fence(ABANDONED_FENCE_BIT);
+        self.broker.abandon_broker();
     }
 
     /// Maximum parameter block length accepted by this device.

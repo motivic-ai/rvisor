@@ -20,7 +20,9 @@ use rvisor_blob::{
     ExternalRangeStore, LocalDirStore, S3Config, S3Store, Tier, TieredStore, hex_encode,
 };
 use rvisor_protocol::{BINARY_VERSION_TAG, JobId, PlacementEpoch, TenantId};
-use rvisor_ring::{DEFAULT_SPIN_ITERS, RingEndpoint, RingError, RingPair, RingPairConfig};
+use rvisor_ring::{
+    DEFAULT_SPIN_ITERS, RingEndpoint, RingError, RingPair, RingPairConfig, SpinPolicy,
+};
 
 use crate::cache::{
     CacheAccountingMode, CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore,
@@ -729,7 +731,9 @@ fn accept_unix_loop(
             .spawn(move || {
                 let _ = stream.set_read_timeout(Some(HANDSHAKE_SOCK_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(HANDSHAKE_SOCK_TIMEOUT));
-                let Ok(endpoint) = RingPair::attach_from_peer(&stream, DEFAULT_SPIN_ITERS) else {
+                let Ok(endpoint) =
+                    RingPair::attach_from_peer(&stream, SpinPolicy::Iters(DEFAULT_SPIN_ITERS))
+                else {
                     return;
                 };
                 // Clear socket timeout once RingPair is attached so blocking SCM_RIGHTS works cleanly.

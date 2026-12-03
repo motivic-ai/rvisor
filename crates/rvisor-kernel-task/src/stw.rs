@@ -39,6 +39,10 @@ use rvisor_kernel_table::{
 
 use crate::tables::TaskTables;
 
+#[cfg(test)]
+#[path = "../tests/stw/membership.rs"]
+mod membership;
+
 /// Maximum poll/re-kick slice in nanoseconds while waiting for tasks to park (2 ms).
 const STW_RECHECK_SLICE_NANOS: u64 = 2_000_000;
 /// Maximum single wait slice passed to `QuiescenceDomain::wait_all_parked` (1 hour)
@@ -135,6 +139,9 @@ impl StopTheWorldCoordinator {
     /// - If `timeout` expires before all tasks park (e.g. a long `WaitKind::Short`
     ///   wait), clears stop flags, resumes all already-parked tasks, and returns
     ///   `Err(StopWorldError::TimedOut)` without aborting the `Short` wait.
+    /// - A stop that succeeds saw no task created by a task during its scan. A thread that
+    ///   is not a task is not parked by this call: the caller keeps such threads from
+    ///   creating tasks during the stop and until the guard is dropped.
     pub fn stop_the_world<'a>(
         &'a self,
         tasks: &'a TaskTables,
@@ -232,7 +239,7 @@ impl StopTheWorldCoordinator {
         // 4. Wait until EVERY alive task has reached its safe point, no task is
         //    in WaitKind::Short, and zero tasks are mid-exit mutating tables.
         //    When `caller` is provided, Phase 2 then parks all non-task
-        //    `QuiescenceDomain` threads (now that zero tasks can enter
+        //    `QuiescenceDomain` threads (now that no sampled task can enter
         //    `WaitKind::Short`) and re-verifies that no new task was spawned
         //    before those service threads parked.
         let parked_tasks = loop {
@@ -240,7 +247,10 @@ impl StopTheWorldCoordinator {
             // `exiting_in_flight` so progress during the scan wakes immediately
             // without waiting out `STW_RECHECK_SLICE_NANOS`.
             let observed_seq = tasks.stw_progress_seq();
+            let created = tasks.tasks_created();
             let alive = tasks.alive_tasks();
+            #[cfg(test)]
+            membership::after_sample();
             let mut all_parked = true;
 
             for &task in &alive {
@@ -264,10 +274,13 @@ impl StopTheWorldCoordinator {
                 }
             }
 
-            if all_parked && tasks.exiting_in_flight() == 0 {
+            let sample_stopped = all_parked && tasks.exiting_in_flight() == 0;
+            if sample_stopped {
+                // A sampled parent can publish a child before we observe the parent parked.
+                let scan_was_quiet = tasks.tasks_created() == created;
                 if let Some(caller_thread) = caller {
-                    // Phase 2: all tasks are parked, so no new `WaitKind::Short`
-                    // wait can start. Now park all `QuiescenceDomain` threads
+                    // Phase 2: the sampled tasks are parked, so none of them can start
+                    // a `WaitKind::Short` wait. Now park all `QuiescenceDomain` threads
                     // (and notify `stw_cv` so tasks parked in Phase 1 enter
                     // `RegisteredThread::park_with` and publish `slot.parked`).
                     if !rollback.quiescence_parked {
@@ -276,52 +289,64 @@ impl StopTheWorldCoordinator {
                         tasks.notify_stw_progress();
                     }
 
-                    let mut all_threads_parked = false;
-                    loop {
+                    // A task created during the scan may be running unsampled, and only
+                    // Phase 1 kicks it; a service thread that creates tasks stops only
+                    // here. So after such a scan the threads get one slice to park.
+                    let all_threads_parked = loop {
                         let now_ns = host().monotonic_nanos();
                         let rem_ns = deadline_ns.saturating_sub(now_ns);
-                        let slice_ns = rem_ns.min(MAX_STW_WAIT_SLICE_NANOS);
+                        let slice_ns = rem_ns.min(if scan_was_quiet {
+                            MAX_STW_WAIT_SLICE_NANOS
+                        } else {
+                            STW_RECHECK_SLICE_NANOS
+                        });
                         if quiescence
                             .wait_all_parked(Some(caller_thread), Duration::from_nanos(slice_ns))
                         {
-                            all_threads_parked = true;
-                            break;
+                            break true;
                         }
-                        if host().monotonic_nanos() >= deadline_ns {
-                            break;
+                        if !scan_was_quiet || host().monotonic_nanos() >= deadline_ns {
+                            break false;
                         }
-                    }
-                    if !all_threads_parked {
-                        drop(rollback);
-                        drop(stw_guard);
-                        return Err(StopWorldError::TimedOut);
-                    }
-
-                    // Re-verify that no non-task thread spawned or began exiting
-                    // a task just before parking.
-                    let recheck_alive = tasks.alive_tasks();
-                    let still_all_parked = tasks.exiting_in_flight() == 0
-                        && recheck_alive.iter().all(|&task| {
-                            tasks.waiters().is_parked_for_stop(task)
+                    };
+                    if all_threads_parked {
+                        #[cfg(test)]
+                        membership::after_services_parked();
+                        // Re-verify that every live task was asked to stop and is
+                        // parked, that no exit is in flight, and that no thread
+                        // registered since the wait is still running: it can create a
+                        // task. The creation count is read last, when a thread that
+                        // created one has parked or gone.
+                        let created = tasks.tasks_created();
+                        let recheck_alive = tasks.alive_tasks();
+                        let still_all_parked = recheck_alive.iter().all(|&task| {
+                            tasks.is_task_stop_requested(task)
+                                && tasks.waiters().is_parked_for_stop(task)
                                 && tasks.ownership_state(task) == Some(OwnershipState::Parked)
                                 && !tasks.waiters().is_in_short_wait(task)
-                        });
-                    if still_all_parked {
-                        break recheck_alive;
-                    }
-                    // A non-task thread spawned a new task before parking: unpark
-                    // service threads so the new task cannot deadlock on a Short
-                    // wait while we loop back through Phase 1 to stop it.
-                    quiescence.unpark_all();
-                    rollback.quiescence_parked = false;
-                    if host().monotonic_nanos() >= deadline_ns {
+                        }) && tasks.exiting_in_flight() == 0
+                            && quiescence.wait_all_parked(Some(caller_thread), Duration::ZERO)
+                            && {
+                                #[cfg(test)]
+                                membership::before_final_count();
+                                tasks.tasks_created() == created
+                            };
+                        if still_all_parked {
+                            break recheck_alive;
+                        }
+                    } else if scan_was_quiet {
                         drop(rollback);
                         drop(stw_guard);
                         return Err(StopWorldError::TimedOut);
                     }
-                    continue;
+                    // A task that Phase 1 has not stopped exists or may exist: unpark
+                    // service threads so it cannot deadlock on a Short wait while we
+                    // loop back through Phase 1 to stop it.
+                    quiescence.unpark_all();
+                    rollback.quiescence_parked = false;
+                } else if scan_was_quiet {
+                    break alive;
                 }
-                break alive;
             }
 
             let now_ns = host().monotonic_nanos();
@@ -333,9 +358,11 @@ impl StopTheWorldCoordinator {
                 return Err(StopWorldError::TimedOut);
             }
 
-            let rem_ns = deadline_ns.saturating_sub(now_ns);
-            let slice = Duration::from_nanos(rem_ns.min(STW_RECHECK_SLICE_NANOS));
-            tasks.wait_stw_progress(observed_seq, slice);
+            if !sample_stopped {
+                let rem_ns = deadline_ns.saturating_sub(now_ns);
+                let slice = Duration::from_nanos(rem_ns.min(STW_RECHECK_SLICE_NANOS));
+                tasks.wait_stw_progress(observed_seq, slice);
+            }
         };
 
         let quiescence_parked = rollback.quiescence_parked;

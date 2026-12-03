@@ -271,9 +271,7 @@ impl GuestRam {
     /// registered in `registry`.
     pub fn map(registry: &BackingRegistry, region: RegionId) -> Result<Self, PlatformError> {
         let page_size = crate::sys::host_page_size();
-        let (dup_fd, len, fd_offset) = registry
-            .dup_shared_memfd(region)
-            .ok_or(PlatformError::InvalidArgument)?;
+        let (dup_fd, len, fd_offset) = registry.dup_shared_memfd(region)?;
         if len == 0 || !len.is_multiple_of(page_size) || !fd_offset.is_multiple_of(page_size as u64)
         {
             return Err(PlatformError::InvalidArgument);
@@ -345,6 +343,17 @@ impl GuestRam {
         }
 
         let base = alloc_anon_ram(len_usize)?;
+        // A huge page faulted in by one write would make its neighbours present, and a range
+        // watched afterwards would read as zeroes without its resolver being asked. `EINVAL`
+        // is a kernel built without transparent huge pages.
+        // SAFETY: `[base, base + len_usize)` was just mapped above.
+        let advised = unsafe { crate::sys::madvise(base, len_usize, crate::sys::MADV_NOHUGEPAGE) };
+        if let Err(errno) = advised
+            && errno != EINVAL
+        {
+            unmap_ram(base, len_usize);
+            return Err(errno_to_platform_error(errno));
+        }
         let num_pages = len_usize / page_size;
         let num_words = num_pages.div_ceil(64);
         let written: Box<[AtomicU64]> = (0..num_words).map(|_| AtomicU64::new(0)).collect();
@@ -1599,6 +1608,61 @@ mod tests {
         let path = dir.path().join(name);
         std::fs::write(&path, &data).expect("write pattern file");
         (path, data)
+    }
+
+    #[test]
+    fn a_write_to_reserved_memory_leaves_the_pages_around_it_missing() {
+        const MIB: u64 = 1 << 20;
+        let ps = crate::sys::host_page_size() as u64;
+        let ram = Arc::new(GuestRam::reserve(4 * MIB).expect("reserve"));
+
+        if std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists() {
+            let base = ram.mapping.base as usize;
+            let smaps = std::fs::read("/proc/self/smaps").expect("read smaps");
+            let smaps = String::from_utf8_lossy(&smaps);
+            let mut inside = false;
+            let mut flags = None;
+            for line in smaps.lines() {
+                if let Some(rest) = line.strip_prefix("VmFlags:") {
+                    if inside {
+                        flags = Some(rest);
+                        break;
+                    }
+                } else if let Some((start, end)) = line
+                    .split_whitespace()
+                    .next()
+                    .and_then(|range| range.split_once('-'))
+                    && let (Ok(start), Ok(end)) = (
+                        usize::from_str_radix(start, 16),
+                        usize::from_str_radix(end, 16),
+                    )
+                {
+                    inside = (start..end).contains(&base);
+                }
+            }
+            let flags = flags.expect("the reservation in smaps");
+            assert!(
+                flags.split_whitespace().any(|flag| flag == "nh"),
+                "VmFlags:{flags}"
+            );
+        }
+
+        ram.write(3 * MIB + ps + 100, b"placed").expect("write");
+        assert_eq!(ram.private_runs(), Ok(vec![(3 * MIB + ps, ps)]));
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&calls);
+        let supplier = Arc::clone(&ram);
+        let Some(watch) = try_watch_missing(&ram, &[(2 * MIB, MIB)], move |offset, len| {
+            seen.fetch_add(1, Ordering::AcqRel);
+            supplier.fill(offset, &vec![7u8; len as usize])
+        }) else {
+            return;
+        };
+        let mut byte = [0u8; 1];
+        ram.read(3 * MIB - ps, &mut byte).expect("read");
+        assert_eq!((byte[0], calls.load(Ordering::Acquire)), (7, 1));
+        watch.stop().expect("watch stop");
     }
 
     #[test]

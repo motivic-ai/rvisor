@@ -25,7 +25,7 @@ impl TempDir {
             "rvisor-image-cli-{label}-{}-{n}",
             std::process::id()
         ));
-        fs::create_dir_all(&path).expect("create temp dir");
+        fs::create_dir(&path).expect("create temp dir");
         Self(path)
     }
 
@@ -75,6 +75,147 @@ fn tree(root: &Path) {
     fs::set_permissions(root.join("bin/sh"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(root.join("etc/os-release"), b"NAME=test\n").unwrap();
     symlink("os-release", root.join("etc/link")).unwrap();
+}
+
+#[test]
+fn directory_import_rejects_a_blob_dir_under_the_source() {
+    let tmp = TempDir::new("overlap");
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a"), vec![0u8; 65_537]).unwrap();
+    let alias = tmp.path().join("alias");
+    symlink(&src, &alias).unwrap();
+
+    for (blobs, format) in [
+        (src.join("z"), Some("dir")),
+        (alias.join("z/nested"), None),
+        (tmp.path().join("missing/../src/z"), None),
+        (src.join("missing/../../external"), None),
+        (alias, None),
+    ] {
+        let mut args = vec![
+            "import",
+            src.to_str().unwrap(),
+            "--blob-dir",
+            blobs.to_str().unwrap(),
+        ];
+        if let Some(format) = format {
+            args.extend(["--format", format]);
+        }
+        args.extend(["--", "/a"]);
+        let out = run(&args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("--blob-dir") && stderr.contains("source"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_dir(&src).unwrap().count(), 1);
+        assert!(!tmp.path().join("missing").exists());
+    }
+}
+
+#[test]
+fn directory_import_rejects_a_symlinked_data_directory() {
+    reject_symlinked_store_directory("d");
+}
+
+#[test]
+fn directory_import_rejects_a_symlinked_index_directory() {
+    reject_symlinked_store_directory("i");
+}
+
+#[test]
+fn directory_import_rejects_a_symlinked_lock_directory() {
+    reject_symlinked_store_directory("locks");
+}
+
+fn reject_symlinked_store_directory(name: &str) {
+    let tmp = TempDir::new("store-symlink");
+    let src = tmp.path().join("src");
+    let target = src.join("z");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(src.join("a"), vec![0u8; 65_537]).unwrap();
+    fs::create_dir(&store).unwrap();
+    symlink(&target, store.join(name)).unwrap();
+
+    let out = run(&[
+        "import",
+        src.to_str().unwrap(),
+        "--blob-dir",
+        store.to_str().unwrap(),
+        "--",
+        "/a",
+    ]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("--blob-dir") && stderr.contains("source"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+}
+
+#[test]
+fn directory_import_accepts_a_source_beside_the_stores_write_directories() {
+    let tmp = TempDir::new("store-parent");
+    let store = tmp.path().join("store");
+    let src = store.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a"), b"x").unwrap();
+
+    let out = run(&[
+        "import",
+        src.to_str().unwrap(),
+        "--blob-dir",
+        store.to_str().unwrap(),
+        "--",
+        "/a",
+    ]);
+    let kv = key_values(&out);
+    let store = LocalDirStore::open(store).unwrap();
+    let reader = ImageReader::load(&store, &blob_id(&kv["image_id"])).unwrap();
+    assert_eq!(reader.inode_count(), 2);
+    assert!(reader.resolve_path("/a").unwrap().is_some());
+}
+
+/// A source named by a relative path may be deeper than an absolute path can say. The depth
+/// is sized for Linux's 4,096-byte limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn directory_import_reads_a_tree_too_deep_for_an_absolute_path() {
+    let tmp = TempDir::new("deep");
+    let deep = format!("src{}", format!("/{}", "d".repeat(254)).repeat(16));
+    let sh = |script: &str| {
+        let status = Command::new("sh")
+            .args(["-c", script, "sh", &deep])
+            .current_dir(tmp.path())
+            .status()
+            .expect("run sh");
+        assert!(status.success(), "{script}");
+    };
+    sh(r#"mkdir -p "$1""#);
+    sh(r#"printf x > "$1/a""#);
+    assert!(tmp.path().as_os_str().len() + deep.len() + 3 > 4096);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-image"))
+        .args(["import", "src", "--format", "dir", "--blob-dir", "store"])
+        .args(["--", "/a"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run rvisor-image");
+    let kv = key_values(&out);
+    let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
+    let reader = ImageReader::load(&store, &blob_id(&kv["image_id"])).unwrap();
+    assert_eq!(reader.inode_count(), 18);
+    assert!(
+        reader
+            .resolve_path(&format!("{}/a", &deep[3..]))
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]

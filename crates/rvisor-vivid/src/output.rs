@@ -59,6 +59,16 @@ impl OutputState {
         let slice = self.buf.make_contiguous();
         slice.windows(needle.len()).any(|w| w == needle)
     }
+
+    /// A line that has ended and whose first byte is still retained.
+    fn has_line(&mut self, line: &[u8]) -> bool {
+        let first_is_whole = self.total_written == self.buf.len() as u64;
+        let mut lines = self.buf.make_contiguous().split(|&b| b == b'\n');
+        lines.next_back();
+        lines
+            .enumerate()
+            .any(|(i, l)| (i > 0 || first_is_whole) && l.strip_suffix(b"\r").unwrap_or(l) == line)
+    }
 }
 
 /// Bounded, thread-safe capture buffer for bytes written by a guest console.
@@ -94,13 +104,20 @@ impl ConsoleOutput {
     /// Waits until `needle` appears in the captured output or `deadline` passes (or the machine
     /// finishes without producing it). Returns `true` if `needle` was observed.
     pub fn wait_for(&self, needle: &[u8], deadline: Instant) -> bool {
-        if needle.is_empty() {
-            return true;
-        }
+        self.wait(deadline, |state| state.contains(needle))
+    }
+
+    /// Like [`Self::wait_for`], for a whole line ended by `\n` or `\r\n`: text that only
+    /// quotes the line, such as the kernel's echo of its command line, does not count.
+    pub fn wait_for_line(&self, line: &[u8], deadline: Instant) -> bool {
+        self.wait(deadline, |state| state.has_line(line))
+    }
+
+    fn wait(&self, deadline: Instant, mut seen: impl FnMut(&mut OutputState) -> bool) -> bool {
         let (lock, cv) = &*self.inner;
         let mut state = lock_unpoison(lock);
         loop {
-            if state.contains(needle) {
+            if seen(&mut state) {
                 return true;
             }
             if state.closed {
@@ -116,7 +133,7 @@ impl ConsoleOutput {
                 .unwrap_or_else(PoisonError::into_inner);
             state = guard;
             if timeout.timed_out() {
-                return state.contains(needle);
+                return seen(&mut state);
             }
         }
     }
@@ -181,5 +198,26 @@ mod tests {
         out.notify_closed();
         assert!(!out.wait_for(b"MISSING", Instant::now() + Duration::from_secs(5)));
         assert!(out.wait_for(b"READY", Instant::now() + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_line_is_matched_whole_and_only_once_it_has_ended() {
+        let seen = |out: &ConsoleOutput| out.wait_for_line(b"serving", Instant::now());
+        let out = ConsoleOutput::new(64);
+        out.push(b"x=serving\r\n    serving\r\nserving");
+        assert!(!seen(&out));
+        out.push(b"2\r\nserving\r");
+        assert!(!seen(&out));
+        out.push(b"\n");
+        assert!(seen(&out));
+
+        let first = ConsoleOutput::new(64);
+        first.push(b"serving\n");
+        assert!(seen(&first));
+
+        let cut = ConsoleOutput::new(8);
+        cut.push(b"not serving\n");
+        assert_eq!(cut.snapshot(), b"serving\n");
+        assert!(!seen(&cut));
     }
 }

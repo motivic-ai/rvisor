@@ -443,6 +443,9 @@ impl Client {
     ///
     /// Automatically generates a fresh 16-byte `request_id` if none was set on `req`,
     /// sending it both in the JSON payload and as the `Idempotency-Key` header.
+    /// If a resume or clone over RVRP is accepted and the API then cannot read the sandbox, the
+    /// returned info holds what the readiness wait observed (pending without a wait) and its
+    /// `last_snapshot` is `None` even if one exists; [`Self::get_sandbox`] gives the current value.
     pub fn create_sandbox(&self, req: &CreateSandboxRequest) -> Result<SandboxInfo> {
         req.validate()?;
         let request_id = req.request_id.unwrap_or_else(generate_request_id);
@@ -491,8 +494,8 @@ impl Client {
                 }
                 .encode();
                 let raw = rpc.call(METHOD_RESTORE_SANDBOX, &body, "RestoreSandbox")?;
-                let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
-                return Ok(info_from_create(&resp, req.tier, preemption_outcome));
+                let resp = edge::RestoreSandboxResponse::decode(&raw).map_err(proto_error)?;
+                return Ok(info_from_record(&resp.sandbox));
             }
         }
         let idempotency_key = encode_hex(&request_id);
@@ -1634,12 +1637,10 @@ fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
         && req.constraints.is_none()
 }
 
-/// `RVRP` `RestoreSandbox` handles `clone` and `resume` requests that carry a `manifest_digest`
-/// and no HTTP-only fields (`runtime != rvisor`, `spec_digest`, `image_digest`, `image`,
-/// `shape_class`, `deadline_unix_ms`, `within_ms`, `argv`, `env`, `tty`, `constraints`).
+/// `RestoreSandbox` handles clones and resumes that use only RVRP fields.
 fn rpc_can_restore(req: &CreateSandboxRequest) -> bool {
     let valid_mode_and_id = match req.mode {
-        CreateMode::Clone => req.job_id.is_none(),
+        CreateMode::Clone => req.job_id.is_none() && req.manifest_digest.is_some(),
         CreateMode::Resume => req.job_id.is_some_and(|id| !id.is_zero()),
         CreateMode::Create => false,
     };
@@ -1647,7 +1648,6 @@ fn rpc_can_restore(req: &CreateSandboxRequest) -> bool {
         && req
             .runtime
             .is_none_or(|rt| rt == rvisor_protocol::JobRuntime::Rvisor)
-        && req.manifest_digest.is_some()
         && req.spec_digest.is_none()
         && req.image_digest.is_none()
         && req.image.is_none()

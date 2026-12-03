@@ -82,6 +82,7 @@ fn make_create(req_id: RequestId, deadline_unix_ms: u64) -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -725,6 +726,24 @@ fn route_shard_is_deterministic_and_pins_resumes() {
 }
 
 #[test]
+fn owner_rpc_requires_capture_incarnation() {
+    let msg = ControlMessage::RecordManifestOwner {
+        job_id: JobId::new(7, 2),
+        manifest: [0xAB; 32],
+        capture_incarnation: 0x1234_5678_9abc_def0,
+    };
+    let frame = msg.encode_frame(4).unwrap();
+    let (header, decoded) = ControlMessage::decode_frame(&frame).unwrap();
+    assert_eq!(decoded, msg);
+    let payload = &frame[ControlFrameHeader::WIRE_LEN..];
+    assert_eq!(&payload[42..], &0x1234_5678_9abc_def0u64.to_le_bytes());
+    assert!(matches!(
+        ControlMessage::decode_payload(header.msg_type, &payload[..42]),
+        Err(WireError::BufferTooShort { .. })
+    ));
+}
+
+#[test]
 fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
     let placement = PlacementRecord::assigned(
         JobId::new(2, 9),
@@ -1015,6 +1034,7 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
         ControlMessage::RecordManifestOwner {
             job_id: JobId::new(2, 9),
             manifest: [0xCC; 32],
+            capture_incarnation: 1,
         },
         ControlMessage::RecordManifestOwnerReply { error: None },
         ControlMessage::RecordManifestOwnerReply {
@@ -2492,30 +2512,33 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
     // The owner is the job's tenant; nothing is owned before a snapshot is recorded.
     assert!(!log.manifest_owned(99, &m1));
     let before = log.log_index();
-    assert!(log.record_manifest_owner(term, job_a, m1).unwrap());
-    assert!(!log.record_manifest_owner(term, job_a, m1).unwrap());
+    assert!(log.record_manifest_owner(term, job_a, m1, 1).unwrap());
+    assert!(!log.record_manifest_owner(term, job_a, m1, 1).unwrap());
     assert_eq!(log.log_index(), before + 1);
     assert!(log.manifest_owned(99, &m1));
     assert!(!log.manifest_owned(7, &m1));
     assert!(!log.manifest_owned(99, &m2));
 
     // The same content snapshotted by another tenant's job is owned by both, separately.
-    assert!(log.record_manifest_owner(term, job_b, m1).unwrap());
-    assert!(log.record_manifest_owner(term, job_b, m2).unwrap());
+    assert!(log.record_manifest_owner(term, job_b, m1, 1).unwrap());
+    assert!(log.record_manifest_owner(term, job_b, m2, 1).unwrap());
     assert!(log.manifest_owned(7, &m1) && log.manifest_owned(7, &m2));
     assert!(!log.manifest_owned(99, &m2));
 
     assert!(matches!(
-        log.record_manifest_owner(term, JobId::new(shard, 99), m1),
+        log.record_manifest_owner(term, JobId::new(shard, 99), m1, 1),
         Err(LogError::JobNotFound(_))
     ));
     assert!(matches!(
-        log.record_manifest_owner(term, JobId::new(shard + 1, 1), m1),
+        log.record_manifest_owner(term, JobId::new(shard + 1, 1), m1, 1),
         Err(LogError::WrongShard { .. })
     ));
-    assert!(log.record_manifest_owner(term, job_a, [0u8; 32]).is_err());
+    assert!(
+        log.record_manifest_owner(term, job_a, [0u8; 32], 1)
+            .is_err()
+    );
     assert!(matches!(
-        log.record_manifest_owner(LeaderTerm(0), job_a, m2),
+        log.record_manifest_owner(LeaderTerm(0), job_a, m2, 1),
         Err(LogError::StaleLeaderTerm { .. })
     ));
 
@@ -2544,7 +2567,7 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
         .unwrap();
     let plain_snap = plain.encode_snapshot().unwrap();
     plain
-        .record_manifest_owner(term, JobId::new(shard, 1), m1)
+        .record_manifest_owner(term, JobId::new(shard, 1), m1, 1)
         .unwrap();
     assert_eq!(
         plain.encode_snapshot().unwrap().len(),
@@ -2557,6 +2580,7 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
         .handle_control_message(ControlMessage::RecordManifestOwner {
             job_id: job_b,
             manifest: [0xA3; 32],
+            capture_incarnation: 1,
         })
         .unwrap();
     assert_eq!(
@@ -2581,10 +2605,140 @@ fn manifest_owner_is_the_snapshotted_jobs_tenant_across_wal_snapshot_and_rpc() {
             .handle_control_message(ControlMessage::RecordManifestOwner {
                 job_id: JobId::new(shard, 99),
                 manifest: m1,
+                capture_incarnation: 1,
             })
             .unwrap(),
         ControlMessage::RecordManifestOwnerReply { error: Some(_) }
     ));
+}
+
+#[test]
+fn a_create_that_claims_its_manifest_makes_it_the_tenants_in_the_same_record() {
+    let tmp = TempDir::new("rvisor-log-claims-manifest");
+    let (shard, term, m1) = (3u16, LeaderTerm(1), [0xB1; 32]);
+    let claim = |request_id: u8, tenant_id| JobCreateRequest {
+        tenant_id,
+        manifest_digest: m1,
+        flags: make_create([0; 16], 10_000)
+            .flags
+            .with_claims_manifest(true),
+        ..make_create([request_id; 16], 10_000)
+    };
+
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    let other = log
+        .append_create(term, make_create([0x60; 16], 10_000), 1_000)
+        .unwrap()
+        .job_id;
+    let before = log.log_index();
+    let child = log.append_create(term, claim(0x61, 99), 1_000).unwrap();
+    // One record, the create. The manifest is the child's tenant's and no job's last snapshot.
+    assert_eq!((child.deduplicated, log.log_index()), (false, before + 1));
+    assert!(log.manifest_owned(99, &m1) && !log.manifest_owned(7, &m1));
+    assert_eq!(log.job(other).unwrap().last_snapshot, None);
+    assert_eq!(log.job(child.job_id).unwrap().last_snapshot, None);
+
+    // The tenant deletes it. A retry of the create is deduplicated and gives it back to nobody.
+    assert!(log.remove_manifest_owner(term, 99, m1).unwrap());
+    let retry = log.append_create(term, claim(0x61, 99), 1_000).unwrap();
+    assert_eq!((retry.job_id, retry.deduplicated), (child.job_id, true));
+    assert!(!log.manifest_owned(99, &m1));
+
+    // A job's record is replaced by each resume, and the log carries over what the create
+    // settled, whatever the resume says of it: the bit, and the create's request id. A resume
+    // claims nothing, so the deleted manifest stays deleted.
+    let stop = |log: &mut ShardLog, job_id, epoch| {
+        let epoch = PlacementEpoch(epoch);
+        log.append_placement(
+            term,
+            PlacementRecord::assigned(job_id, 10, Attempt(1), epoch, 1, 1, 1_000),
+        )
+        .unwrap();
+        let stopped = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Moved,
+            worker_id: 10,
+            epoch,
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 1_000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        };
+        log.append_exit(term, stopped).unwrap();
+    };
+    let resume = |request_id: u8, job_id, claims| JobCreateRequest {
+        flags: make_resume([0; 16], job_id, 10_000)
+            .flags
+            .with_claims_manifest(claims),
+        job_id,
+        ..claim(request_id, 99)
+    };
+    // Mode, the bit, the record's own request, and the request of the create that made the job.
+    let made = |log: &ShardLog, job_id| {
+        let r = log.job(job_id).unwrap().create_request;
+        let (own, creating) = (r.request_id[0], r.creating_request_id()[0]);
+        (r.flags.mode(), r.flags.claims_manifest(), own, creating)
+    };
+    assert_eq!(
+        made(&log, child.job_id),
+        (CreateMode::Create, true, 0x61, 0x61)
+    );
+    stop(&mut log, other, 1);
+    stop(&mut log, child.job_id, 1);
+    // Each resume says the opposite of its job, and names the deleted manifest.
+    log.append_create(term, resume(0x65, other, true), 1_000)
+        .unwrap();
+    log.append_create(term, resume(0x66, child.job_id, false), 1_000)
+        .unwrap();
+    assert_eq!(made(&log, other), (CreateMode::Resume, false, 0x65, 0x60));
+    assert_eq!(
+        made(&log, child.job_id),
+        (CreateMode::Resume, true, 0x66, 0x61)
+    );
+    // A second resume carries the create's request again, not the first resume's.
+    stop(&mut log, child.job_id, 2);
+    log.append_create(term, resume(0x67, child.job_id, false), 1_000)
+        .unwrap();
+    let resumed_twice = (CreateMode::Resume, true, 0x67, 0x61);
+    assert_eq!(made(&log, child.job_id), resumed_twice);
+    assert!(!log.manifest_owned(99, &m1));
+    let retry = log.append_create(term, claim(0x61, 99), 1_000).unwrap();
+    assert_eq!((retry.job_id, retry.deduplicated), (child.job_id, true));
+
+    // Another tenant's create claims the same content. WAL replay, then a compaction snapshot,
+    // keep the deletion and the claim.
+    log.append_create(term, claim(0x62, 7), 1_000).unwrap();
+    let owners = |log: &ShardLog| [log.manifest_owned(99, &m1), log.manifest_owned(7, &m1)];
+    assert_eq!(owners(&log), [false, true]);
+    log.sync().unwrap();
+    drop(log);
+    let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(owners(&log), [false, true]);
+    assert_eq!(made(&log, child.job_id), resumed_twice);
+    log.compact(1_100).unwrap();
+    drop(log);
+    let log = ShardLog::open(&tmp.0, shard, term).unwrap();
+    assert_eq!(owners(&log), [false, true]);
+    assert_eq!(made(&log, child.job_id), resumed_twice);
+
+    // Through the server's batched append, as the API reaches it.
+    let shared = SharedShardLog::new(log);
+    let made = shared.append_create(None, claim(0x63, 5), 1_000).unwrap();
+    assert!(!made.deduplicated && shared.manifest_owned(5, &m1));
+
+    // The owner set is v2 state: a v1 shard refuses the create and writes nothing.
+    let mut v1 = ShardLog::in_memory_with_version(shard, term, SHARD_SM_VERSION_V1);
+    assert!(matches!(
+        v1.append_create(term, claim(0x64, 99), 1_000),
+        Err(LogError::UnsupportedCapability {
+            feature: "create_claims_manifest",
+            required: SHARD_SM_VERSION_V2,
+            effective: SHARD_SM_VERSION_V1,
+        })
+    ));
+    assert_eq!((v1.log_index(), v1.manifest_owned(99, &m1)), (0, false));
 }
 
 #[test]
@@ -2636,7 +2790,7 @@ fn shard_log_v1_gates_stop_and_manifest_owner_until_v2() {
     // At v1, record_manifest_owner is refused with UnsupportedCapability and mutates nothing.
     let manifest = [0xC1; 32];
     assert!(matches!(
-        log.record_manifest_owner(term, job_id, manifest),
+        log.record_manifest_owner(term, job_id, manifest, 1),
         Err(LogError::UnsupportedCapability {
             feature: "record_manifest_owner",
             required: SHARD_SM_VERSION_V2,
@@ -2655,7 +2809,10 @@ fn shard_log_v1_gates_stop_and_manifest_owner_until_v2() {
             effective_version: SHARD_SM_VERSION_V2,
         }
     );
-    assert!(log.record_manifest_owner(term, job_id, manifest).unwrap());
+    assert!(
+        log.record_manifest_owner(term, job_id, manifest, 1)
+            .unwrap()
+    );
     assert!(log.manifest_owned(99, &manifest));
     assert!(matches!(
         log.append_exit(term, moved).unwrap(),
@@ -2752,23 +2909,23 @@ fn record_manifest_owner_persists_last_snapshot_across_wal_and_snapshot() {
     assert_eq!(log.job(job2).unwrap().last_snapshot, None);
 
     // First record sets both manifest_owners and job1.last_snapshot.
-    assert!(log.record_manifest_owner(term, job1, m1).unwrap());
+    assert!(log.record_manifest_owner(term, job1, m1, 1).unwrap());
     assert_eq!(log.job(job1).unwrap().last_snapshot, Some(m1));
     assert!(log.manifest_owned(99, &m1));
 
     // Exact repeat is idempotent (returns false, does not advance log_index).
     let idx = log.log_index();
-    assert!(!log.record_manifest_owner(term, job1, m1).unwrap());
+    assert!(!log.record_manifest_owner(term, job1, m1, 1).unwrap());
     assert_eq!(log.log_index(), idx);
 
     // Second job of the SAME tenant recording the ALREADY-OWNED manifest m1 still updates
     // job2.last_snapshot durably and returns Ok(true).
-    assert!(log.record_manifest_owner(term, job2, m1).unwrap());
+    assert!(log.record_manifest_owner(term, job2, m1, 1).unwrap());
     assert_eq!(log.log_index(), idx + 1);
     assert_eq!(log.job(job2).unwrap().last_snapshot, Some(m1));
 
     // Updating job1 to a newer snapshot m2 updates last_snapshot while keeping m1 owned.
-    assert!(log.record_manifest_owner(term, job1, m2).unwrap());
+    assert!(log.record_manifest_owner(term, job1, m2, 1).unwrap());
     assert_eq!(log.job(job1).unwrap().last_snapshot, Some(m2));
     assert!(log.manifest_owned(99, &m1));
     assert!(log.manifest_owned(99, &m2));
@@ -2998,7 +3155,7 @@ fn live_job_roots_includes_stopped_jobs_and_owner_recorded_manifests() {
     .unwrap();
     let m_stop = [0x22; 32];
     assert!(
-        log.record_manifest_owner(term, stopped_job, m_stop)
+        log.record_manifest_owner(term, stopped_job, m_stop, 1)
             .unwrap()
     );
     log.append_exit(
@@ -3029,7 +3186,10 @@ fn live_job_roots_includes_stopped_jobs_and_owner_recorded_manifests() {
     )
     .unwrap();
     let m_fork = [0x33; 32];
-    assert!(log.record_manifest_owner(term, fork_job, m_fork).unwrap());
+    assert!(
+        log.record_manifest_owner(term, fork_job, m_fork, 1)
+            .unwrap()
+    );
     // Also owned by a second tenant to verify deduplication in sentinel rows.
     let mut other_tenant_req = make_create([0xA4; 16], 50_000);
     other_tenant_req.tenant_id = 777;
@@ -3044,7 +3204,10 @@ fn live_job_roots_includes_stopped_jobs_and_owner_recorded_manifests() {
         PlacementRecord::assigned(other_job, 12, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
     )
     .unwrap();
-    assert!(log.record_manifest_owner(term, other_job, m_fork).unwrap());
+    assert!(
+        log.record_manifest_owner(term, other_job, m_fork, 1)
+            .unwrap()
+    );
     // Exit both fork_job and other_job normally (not stopped).
     for (jid, wid) in [(fork_job, 11), (other_job, 12)] {
         log.append_exit(
@@ -3133,7 +3296,7 @@ fn remove_manifest_owner_clears_ownership_last_snapshot_and_roots_with_tenant_is
             PlacementRecord::assigned(jid, 1, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
         )
         .unwrap();
-        assert!(log.record_manifest_owner(term, jid, snap).unwrap());
+        assert!(log.record_manifest_owner(term, jid, snap, 1).unwrap());
         log.append_exit(
             term,
             ExitRecord {
@@ -3531,7 +3694,7 @@ fn append_exit_with_result_survives_wal_replay_snapshot_resume_and_live_job_root
         PlacementRecord::assigned(job2, 10, Attempt(1), PlacementEpoch(1), 1, 100, 1_000),
     )
     .unwrap();
-    assert!(log.record_manifest_owner(term, job2, m_stop).unwrap());
+    assert!(log.record_manifest_owner(term, job2, m_stop, 1).unwrap());
     log.append_exit_with_result(
         term,
         ExitRecord {
@@ -3789,6 +3952,102 @@ fn append_exit_with_result_rpc_round_trip_encoding_bounds_and_query_job_over_tcp
     server.shutdown();
 }
 
+fn place_and_stop(log: &mut ShardLog, job_id: JobId, manifest: Option<BlobId>) {
+    let term = log.leader_term();
+    let placement =
+        PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
+    log.append_placement(term, placement).unwrap();
+    let exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id,
+        worker_id: placement.worker_id,
+        epoch: placement.epoch,
+        attempt: placement.attempt,
+        reason: ExitReason::Moved,
+        exit_code: 0,
+        exited_at_unix_ms: 2_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+    assert!(matches!(
+        log.append_exit_with_result(term, exit, manifest).unwrap(),
+        ExitOutcome::Recorded { .. }
+    ));
+}
+
+#[test]
+fn a_late_owner_record_that_changes_nothing_is_not_written() {
+    let tmp = TempDir::new("rvisor-log-repeat-delayed-owner");
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::open(&tmp.0, 3, term).unwrap();
+    let create = make_create([1; 16], 50_000);
+    let tenant = create.tenant_id;
+    let stop = BlobId::new(create.blob_tag, [0xA1; 32]);
+    let job = log.append_create(term, create, 1_000).unwrap().job_id;
+    place_and_stop(&mut log, job, Some(stop));
+    let mut resume = make_resume([2; 16], job, 50_000);
+    resume.manifest_digest = stop.digest;
+    log.append_create(term, resume, 2_500).unwrap();
+
+    let wal_len = || fs::metadata(tmp.0.join("wal.log")).unwrap().len();
+    let pointer = |log: &ShardLog| {
+        let entry = log.job(job).unwrap();
+        (
+            entry.incarnation,
+            entry.last_snapshot,
+            entry.last_snapshot_incarnation,
+        )
+    };
+    let index = log.log_index();
+    let length = wal_len();
+    for _ in 0..2 {
+        assert!(
+            !log.record_manifest_owner(term, job, stop.digest, 1)
+                .unwrap()
+        );
+        assert_eq!(log.log_index(), index);
+        assert_eq!(wal_len(), length);
+        assert!(log.manifest_owned(tenant, &stop.digest));
+        assert_eq!(pointer(&log), (2, Some(stop.digest), 1));
+    }
+
+    let late = [0xA2; 32];
+    assert!(log.record_manifest_owner(term, job, late, 1).unwrap());
+    assert!(log.manifest_owned(tenant, &late));
+    assert_eq!(pointer(&log), (2, Some(stop.digest), 1));
+    assert_eq!(log.log_index(), index + 1);
+    let length = wal_len();
+    assert!(!log.record_manifest_owner(term, job, late, 1).unwrap());
+    assert_eq!(log.log_index(), index + 1);
+    assert_eq!(wal_len(), length);
+}
+
+#[test]
+fn a_zero_or_future_capture_incarnation_never_moves_the_pointer() {
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(3, term);
+    let create = make_create([1; 16], 50_000);
+    let tenant = create.tenant_id;
+    let job = log.append_create(term, create, 1_000).unwrap().job_id;
+    for (capture, digest) in [(0, [0xA0; 32]), (2, [0xA2; 32])] {
+        assert!(
+            log.record_manifest_owner(term, job, digest, capture)
+                .unwrap()
+        );
+        assert!(log.manifest_owned(tenant, &digest));
+        let entry = log.job(job).unwrap();
+        assert_eq!(entry.last_snapshot, None, "capture incarnation {capture}");
+        assert_eq!(entry.last_snapshot_incarnation, 0);
+    }
+    place_and_stop(&mut log, job, None);
+    log.append_create(term, make_resume([2; 16], job, 50_000), 2_500)
+        .unwrap();
+    let entry = log.job(job).unwrap();
+    assert_eq!(entry.incarnation, 2);
+    assert_eq!(entry.last_snapshot, None);
+    assert_eq!(entry.last_snapshot_incarnation, 0);
+}
+
 #[test]
 fn last_snapshot_incarnation_tracks_across_resume_wal_snapshot_and_rejects_malformed() {
     let tmp = TempDir::new("rvisor-log-last-snap-incarnation");
@@ -3814,7 +4073,7 @@ fn last_snapshot_incarnation_tracks_across_resume_wal_snapshot_and_rejects_malfo
         PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
     )
     .unwrap();
-    assert!(log.record_manifest_owner(term, job_id, m1).unwrap());
+    assert!(log.record_manifest_owner(term, job_id, m1, 1).unwrap());
     assert_eq!(snap_state(&log), (1, Some(m1), 1));
 
     log.append_exit(
@@ -3847,11 +4106,18 @@ fn last_snapshot_incarnation_tracks_across_resume_wal_snapshot_and_rejects_malfo
     log.append_create(term, resume1, 2_500).unwrap();
     assert_eq!(snap_state(&log), (2, Some(m1), 1));
 
+    let late = [0xCF; 32];
+    assert!(log.record_manifest_owner(term, job_id, late, 1).unwrap());
+    assert_eq!(snap_state(&log), (2, Some(m1), 1));
+    assert!(log.manifest_owned(99, &late));
+
     // WAL replay right after resume preserves (incarnation=2, last_snapshot=m1, tag=1).
     log.sync().unwrap();
     drop(log);
     let mut log = ShardLog::open(&tmp.0, shard, term).unwrap();
     assert_eq!(snap_state(&log), (2, Some(m1), 1));
+
+    assert!(log.manifest_owned(99, &late));
 
     // Shard snapshot/restore right after resume preserves tag < incarnation.
     let snap_after_resume = log.encode_snapshot().unwrap();
@@ -3864,7 +4130,7 @@ fn last_snapshot_incarnation_tracks_across_resume_wal_snapshot_and_rejects_malfo
         PlacementRecord::assigned(job_id, 10, Attempt(1), PlacementEpoch(2), 1, 1, 1_000),
     )
     .unwrap();
-    assert!(log.record_manifest_owner(term, job_id, m2).unwrap());
+    assert!(log.record_manifest_owner(term, job_id, m2, 2).unwrap());
     assert_eq!(snap_state(&log), (2, Some(m2), 2));
 
     // WAL replay of "create, snapshot, stop, resume, snapshot" matches live path.
@@ -3900,7 +4166,7 @@ fn last_snapshot_incarnation_tracks_across_resume_wal_snapshot_and_rejects_malfo
     resume2.job_id = job_id;
     resume2.manifest_digest = m2;
     log.append_create(term, resume2, 3_500).unwrap();
-    assert!(log.record_manifest_owner(term, job_id, m2).unwrap());
+    assert!(log.record_manifest_owner(term, job_id, m2, 3).unwrap());
     assert_eq!(snap_state(&log), (3, Some(m2), 3));
 
     // Reopen via WAL, then compact and reopen via snapshot.
@@ -4158,7 +4424,7 @@ fn sandbox_moved_exit_with_manifest_sets_owner_last_snapshot_and_exit_atomically
     )
     .unwrap();
     // Earlier live snapshot M1.
-    assert!(log.record_manifest_owner(term, job_id, m1).unwrap());
+    assert!(log.record_manifest_owner(term, job_id, m1, 1).unwrap());
 
     let base_exit = ExitRecord {
         record_version: RECORD_VERSION,
@@ -4589,11 +4855,14 @@ fn record_manifest_owner_after_exit_records_ownership_without_moving_last_snapsh
 
     // Worker-first order's follow-up record_manifest_owner(M2) is a no-op.
     let idx_after_exit = log.log_index();
-    assert!(!log.record_manifest_owner(term, job_id, m2.digest).unwrap());
+    assert!(
+        !log.record_manifest_owner(term, job_id, m2.digest, 1)
+            .unwrap()
+    );
     assert_eq!(log.log_index(), idx_after_exit);
 
     // Delayed record_manifest_owner(M1) records ownership of M1 without moving last_snapshot.
-    assert!(log.record_manifest_owner(term, job_id, m1).unwrap());
+    assert!(log.record_manifest_owner(term, job_id, m1, 1).unwrap());
     assert_eq!(log.log_index(), idx_after_exit + 1);
     assert!(log.manifest_owned(tenant_id, &m1));
     assert!(log.manifest_owned(tenant_id, &m2.digest));
@@ -4602,7 +4871,7 @@ fn record_manifest_owner_after_exit_records_ownership_without_moving_last_snapsh
     assert_eq!(entry.last_snapshot_incarnation, 1);
 
     // Repeating delayed record_manifest_owner(M1) is a no-op.
-    assert!(!log.record_manifest_owner(term, job_id, m1).unwrap());
+    assert!(!log.record_manifest_owner(term, job_id, m1, 1).unwrap());
     assert_eq!(log.log_index(), idx_after_exit + 1);
 
     // WAL replay agrees (does not move last_snapshot to M1).

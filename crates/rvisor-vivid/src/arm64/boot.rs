@@ -4,7 +4,7 @@ use crate::arm64::fdt::FdtWriter;
 use crate::arm64::layout::{
     CMDLINE_MAX_SIZE, GIC_DIST_ADDR, GIC_DIST_SIZE, GIC_REDIST_ADDR, GIC_REDIST_STRIDE, MAX_VCPUS,
     RAM_ALIGN, RAM_BASE, UART_ADDR, UART_SIZE, UART_SPI, VGIC_SPI_COUNT, VIRTIO_MMIO_BASE,
-    VIRTIO_MMIO_SIZE, VIRTIO_MMIO_WINDOW_END, ram_regions,
+    VIRTIO_MMIO_SIZE, VIRTIO_MMIO_WINDOW_END, initrd_address, ram_regions,
 };
 use crate::error::Error;
 use crate::loader::LoadedKernel;
@@ -43,6 +43,8 @@ pub struct BootConfig<'a> {
     pub mpidrs: &'a [u64],
     /// ASCII kernel command line without interior NUL bytes.
     pub cmdline: &'a str,
+    /// Optional initial RAM disk.
+    pub initrd: Option<&'a [u8]>,
     /// Physical bounds and entry point of the loaded kernel image.
     pub kernel: LoadedKernel,
     /// virtio-mmio devices as `(guest-physical base, SPI number)`.
@@ -99,7 +101,11 @@ fn validate_and_sort_virtio(
     Ok(sorted)
 }
 
-fn build_fdt(cfg: &BootConfig<'_>, virtio_sorted: &[(u64, u32)]) -> Result<Vec<u8>, Error> {
+fn build_fdt(
+    cfg: &BootConfig<'_>,
+    virtio_sorted: &[(u64, u32)],
+    initrd: Option<(u64, u64)>,
+) -> Result<Vec<u8>, Error> {
     let mut w = FdtWriter::new(DTB_MAX_SIZE);
 
     w.begin_node("")?;
@@ -111,6 +117,10 @@ fn build_fdt(cfg: &BootConfig<'_>, virtio_sorted: &[(u64, u32)]) -> Result<Vec<u
     // /chosen
     w.begin_node("chosen")?;
     w.prop_str("bootargs", cfg.cmdline)?;
+    if let Some((start, end)) = initrd {
+        w.prop_u64("linux,initrd-start", start)?;
+        w.prop_u64("linux,initrd-end", end)?;
+    }
     if cfg.serial {
         let stdout = format!("/serial@{:x}", UART_ADDR.raw());
         w.prop_str("stdout-path", &stdout)?;
@@ -303,12 +313,6 @@ pub fn write_boot_data(mem: &GuestMemory, cfg: &BootConfig<'_>) -> Result<BootEn
     }
 
     let virtio_sorted = validate_and_sort_virtio(cfg.virtio_devices, cfg.serial)?;
-    let dtb = build_fdt(cfg, &virtio_sorted)?;
-    let dtb_len = u64::try_from(dtb.len()).map_err(|_| Error::FdtTooLarge {
-        size: dtb.len(),
-        max: DTB_MAX_SIZE,
-    })?;
-
     let rem = k_end % DTB_ALIGN;
     let dtb_addr = if rem == 0 {
         k_end
@@ -320,6 +324,20 @@ pub fn write_boot_data(mem: &GuestMemory, cfg: &BootConfig<'_>) -> Result<BootEn
                 len: DTB_ALIGN - rem,
             })?
     };
+    let initrd = if let Some(bytes) = cfg.initrd.filter(|bytes| !bytes.is_empty()) {
+        let floor = dtb_addr + DTB_MAX_SIZE as u64;
+        let addr = initrd_address(cfg.ram_bytes, floor, bytes.len() as u64)?;
+        mem.check_range(addr, bytes.len() as u64)?;
+        Some((addr, bytes))
+    } else {
+        None
+    };
+    let initrd_range = initrd.map(|(addr, bytes)| (addr.raw(), addr.raw() + bytes.len() as u64));
+    let dtb = build_fdt(cfg, &virtio_sorted, initrd_range)?;
+    let dtb_len = u64::try_from(dtb.len()).map_err(|_| Error::FdtTooLarge {
+        size: dtb.len(),
+        max: DTB_MAX_SIZE,
+    })?;
     let dtb_end = dtb_addr
         .checked_add(dtb_len)
         .ok_or(Error::AddressOverflow {
@@ -334,6 +352,9 @@ pub fn write_boot_data(mem: &GuestMemory, cfg: &BootConfig<'_>) -> Result<BootEn
     }
 
     mem.check_range(GuestAddress(dtb_addr), dtb_len)?;
+    if let Some((addr, bytes)) = initrd {
+        mem.write(addr, bytes)?;
+    }
     mem.write(GuestAddress(dtb_addr), &dtb)?;
 
     Ok(BootEntry {
@@ -410,6 +431,7 @@ mod tests {
                 ram_bytes,
                 mpidrs: &[0],
                 cmdline: "console=ttyS0 reboot=k",
+                initrd: None,
                 kernel,
                 // Deliberately out of order.
                 virtio_devices: &[(d2, s2), (d0, s0), (d1, s1)],
@@ -434,6 +456,8 @@ mod tests {
         assert_eq!(root.prop_u32("interrupt-parent"), Some(GIC_PHANDLE));
 
         let chosen = root.child("chosen").expect("chosen");
+        assert_eq!(chosen.prop("linux,initrd-start"), None);
+        assert_eq!(chosen.prop("linux,initrd-end"), None);
         assert_eq!(chosen.prop_str("bootargs"), Some("console=ttyS0 reboot=k"));
         assert_eq!(chosen.prop_str("stdout-path"), Some("/serial@9000000"));
 
@@ -535,6 +559,77 @@ mod tests {
     }
 
     #[test]
+    fn initrd_bytes_and_chosen_range_above_four_gib() {
+        const BYTES: &[u8] = b"initial RAM disk";
+        let ram_bytes = 4u64 << 30;
+        let start = RAM_BASE.raw() + ram_bytes - 0x1_0000;
+        let mem = GuestMemory::new([
+            (RAM_BASE, alloc_ram(4 << 20)),
+            (GuestAddress(start), alloc_ram(0x1_0000)),
+        ])
+        .expect("GuestMemory::new");
+        let kernel = sample_kernel();
+        let entry = write_boot_data(
+            &mem,
+            &BootConfig {
+                ram_bytes,
+                mpidrs: &[0],
+                cmdline: "",
+                initrd: Some(BYTES),
+                kernel,
+                virtio_devices: &[],
+                serial: false,
+            },
+        )
+        .expect("write_boot_data");
+        assert!(entry.x0 >= kernel.end.raw());
+        assert!(start >= entry.x0 + DTB_MAX_SIZE as u64);
+        let fdt = read_dtb(&mem, entry.x0);
+        let chosen = fdt.root.child("chosen").expect("chosen");
+        assert_eq!(chosen.prop_u64("linux,initrd-start"), Some(start));
+        assert_eq!(
+            chosen.prop_u64("linux,initrd-end"),
+            Some(start + BYTES.len() as u64)
+        );
+        let mut got = [0; BYTES.len()];
+        mem.read(GuestAddress(start), &mut got)
+            .expect("read initrd");
+        assert_eq!(got.as_slice(), BYTES);
+    }
+
+    #[test]
+    fn only_an_empty_initrd_fits_when_the_dtb_reserves_the_end_of_ram() {
+        let dtb_slot = GuestAddress(RAM_BASE.raw() + MIN_RAM_BYTES - DTB_MAX_SIZE as u64);
+        let mem =
+            GuestMemory::new([(dtb_slot, alloc_ram(DTB_MAX_SIZE))]).expect("GuestMemory::new");
+        let sentinel = [0x5c; 0x1000];
+        mem.write(dtb_slot, &sentinel).expect("write sentinel");
+        let mut cfg = BootConfig {
+            ram_bytes: MIN_RAM_BYTES,
+            mpidrs: &[0],
+            cmdline: "",
+            initrd: Some(&[1]),
+            kernel: LoadedKernel {
+                end: dtb_slot,
+                ..sample_kernel()
+            },
+            virtio_devices: &[],
+            serial: false,
+        };
+        assert_eq!(write_boot_data(&mem, &cfg), Err(Error::InitrdTooLarge));
+        let mut got = [0; 0x1000];
+        mem.read(dtb_slot, &mut got).expect("read sentinel");
+        assert_eq!(got, sentinel);
+
+        cfg.initrd = Some(&[]);
+        let entry = write_boot_data(&mem, &cfg).expect("write_boot_data");
+        let fdt = read_dtb(&mem, entry.x0);
+        let chosen = fdt.root.child("chosen").expect("chosen");
+        assert_eq!(chosen.prop("linux,initrd-start"), None);
+        assert_eq!(chosen.prop("linux,initrd-end"), None);
+    }
+
+    #[test]
     fn multi_vcpu_with_aff1_and_aff3_no_serial_and_exact_2mib_placement() {
         let mem = make_ram(8 * 1024 * 1024);
         let ram_bytes = 5 * 1024 * 1024 * 1024u64; // > 4 GiB exercises high 32-bit size cell
@@ -553,6 +648,7 @@ mod tests {
                 ram_bytes,
                 mpidrs: &mpidrs,
                 cmdline: "console=hvc0",
+                initrd: None,
                 kernel,
                 // SPI 0 is allowed for virtio when serial is false.
                 virtio_devices: &[(d0, UART_SPI)],
@@ -640,6 +736,7 @@ mod tests {
                 ram_bytes: MIN_RAM_BYTES,
                 mpidrs: &mpidrs,
                 cmdline: &cmdline,
+                initrd: None,
                 kernel: sample_kernel(),
                 virtio_devices: &devices,
                 serial: true,
@@ -683,6 +780,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[],
                     cmdline: "",
+                    initrd: None,
                     kernel,
                     virtio_devices: &[],
                     serial: true,
@@ -700,6 +798,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &too_many_mpidrs,
                     cmdline: "",
+                    initrd: None,
                     kernel,
                     virtio_devices: &[],
                     serial: true,
@@ -718,6 +817,7 @@ mod tests {
                         ram_bytes: MIN_RAM_BYTES,
                         mpidrs: &[0, bad_mpidr],
                         cmdline: "",
+                        initrd: None,
                         kernel,
                         virtio_devices: &[],
                         serial: true,
@@ -736,6 +836,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0, 0x100, 0x100],
                     cmdline: "",
+                    initrd: None,
                     kernel,
                     virtio_devices: &[],
                     serial: true,
@@ -753,6 +854,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES - RAM_ALIGN,
                     mpidrs: &[0],
                     cmdline: "",
+                    initrd: None,
                     kernel,
                     virtio_devices: &[],
                     serial: true,
@@ -774,6 +876,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: &long_cmd,
+                    initrd: None,
                     kernel,
                     virtio_devices: &[],
                     serial: true,
@@ -793,6 +896,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: "console=ttyS0 \u{00e9}",
+                    initrd: None,
                     kernel,
                     virtio_devices: &[],
                     serial: true,
@@ -809,6 +913,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: "console=ttyS0\0rest",
+                    initrd: None,
                     kernel,
                     virtio_devices: &[],
                     serial: true,
@@ -826,6 +931,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: "",
+                    initrd: None,
                     kernel: LoadedKernel {
                         entry: RAM_BASE,
                         start: RAM_BASE,
@@ -850,6 +956,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: "",
+                    initrd: None,
                     kernel: LoadedKernel {
                         entry: GuestAddress(RAM_BASE.raw() - 0x1000),
                         start: GuestAddress(RAM_BASE.raw() - 0x1000),
@@ -879,6 +986,7 @@ mod tests {
                         ram_bytes: MIN_RAM_BYTES,
                         mpidrs: &[0],
                         cmdline: "",
+                        initrd: None,
                         kernel,
                         virtio_devices: &[(bad_addr, 1)],
                         serial: true,
@@ -899,6 +1007,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: "",
+                    initrd: None,
                     kernel,
                     virtio_devices: &[(d0, 1), (d0, 2)],
                     serial: true,
@@ -916,6 +1025,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: "",
+                    initrd: None,
                     kernel,
                     virtio_devices: &[(d0, VGIC_SPI_COUNT)],
                     serial: false,
@@ -934,6 +1044,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: "",
+                    initrd: None,
                     kernel,
                     virtio_devices: &[(d0, UART_SPI)],
                     serial: true,
@@ -950,6 +1061,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: "",
+                    initrd: None,
                     kernel,
                     virtio_devices: &[(d0, 5), (d1, 5)],
                     serial: true,
@@ -971,6 +1083,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: "",
+                    initrd: None,
                     kernel: LoadedKernel {
                         entry: GuestAddress(entry),
                         start: RAM_BASE,
@@ -1001,6 +1114,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: "",
+                    initrd: None,
                     kernel: ram_end_kernel,
                     virtio_devices: &[],
                     serial: true,
@@ -1019,6 +1133,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: "",
+                    initrd: None,
                     kernel,
                     virtio_devices: &[],
                     serial: true,
@@ -1036,6 +1151,7 @@ mod tests {
                     ram_bytes: MIN_RAM_BYTES,
                     mpidrs: &[0],
                     cmdline: &max_cmd,
+                    initrd: None,
                     kernel,
                     virtio_devices: &[],
                     serial: true,

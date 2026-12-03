@@ -24,8 +24,7 @@ fn base_resume_request() -> JobCreateRequest {
             JobTier::OnDemand,
             PreemptionOutcome::Stop,
             false,
-        )
-        .with_resume_require_stopped(true),
+        ),
         policy_id: 7,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::new(1, 9),
@@ -34,6 +33,7 @@ fn base_resume_request() -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -55,8 +55,9 @@ fn base_create_request() -> JobCreateRequest {
             CreateMode::Create,
             JobTier::OnDemand,
             PreemptionOutcome::Move,
-            false,
-        ),
+            true,
+        )
+        .with_sensitive(true),
         policy_id: 7,
         affinity_hint: AffinityHint::default(),
         job_id: JobId::ZERO,
@@ -65,13 +66,13 @@ fn base_create_request() -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
 #[test]
 fn resume_precondition_fields_round_trip_in_fixed_256_byte_layout() {
     let req = base_resume_request();
-    assert!(req.flags.resume_require_stopped());
     assert_eq!(req.validate(), Ok(()));
 
     let wire = req.encode().expect("valid resume precondition record");
@@ -82,21 +83,17 @@ fn resume_precondition_fields_round_trip_in_fixed_256_byte_layout() {
 
     let decoded = JobCreateRequest::decode(&wire).expect("decode resume precondition record");
     assert_eq!(decoded, req);
-    assert!(decoded.flags.resume_require_stopped());
     assert_eq!(decoded.expected_incarnation, 5);
 
-    // Clearing the flag and zeroing expected_incarnation yields legacy unconstrained resume.
     let mut legacy = req;
-    legacy.flags = legacy.flags.with_resume_require_stopped(false);
     legacy.expected_incarnation = 0;
-    assert!(!legacy.flags.resume_require_stopped());
     let legacy_wire = legacy.encode().unwrap();
     assert!(legacy_wire[160..256].iter().all(|&b| b == 0));
     assert_eq!(JobCreateRequest::decode(&legacy_wire).unwrap(), legacy);
 }
 
 #[test]
-fn create_mode_rejects_expected_incarnation_and_resume_require_stopped() {
+fn create_mode_rejects_expected_incarnation() {
     let mut req = base_create_request();
     req.expected_incarnation = 1;
     assert!(matches!(req.validate(), Err(WireError::InvalidField(_))));
@@ -108,31 +105,29 @@ fn create_mode_rejects_expected_incarnation_and_resume_require_stopped() {
         JobCreateRequest::decode(&wire),
         Err(WireError::InvalidField(_))
     ));
+}
 
-    let mut req_flag = base_create_request();
-    req_flag.flags = req_flag.flags.with_resume_require_stopped(true);
-    assert!(matches!(
-        req_flag.flags.validate(),
-        Err(WireError::InvalidField(_))
-    ));
-    assert!(matches!(
-        req_flag.validate(),
-        Err(WireError::InvalidField(_))
-    ));
-    assert!(matches!(req_flag.encode(), Err(WireError::InvalidField(_))));
-
-    let mut wire_flag = base_create_request().encode().unwrap();
-    wire_flag[112..116].copy_from_slice(&req_flag.flags.raw().to_le_bytes());
-    assert!(matches!(
-        JobCreateRequest::decode(&wire_flag),
-        Err(WireError::InvalidField(_))
-    ));
+#[test]
+fn bit_3_is_refused_and_a_resume_carries_the_other_flags() {
+    for req in [base_resume_request(), base_create_request()] {
+        let mut wire = req.encode().unwrap();
+        assert_eq!(wire[112] & 8, 0);
+        wire[112] |= 8;
+        assert_eq!(
+            JobCreateRequest::decode(&wire),
+            Err(WireError::NonZeroReserved("create_flags"))
+        );
+        for bit4 in [0, 16] {
+            let flags = req.flags.with_claims_manifest(bit4 != 0);
+            assert_eq!(flags.for_resume().raw(), req.flags.raw() | 1 | bit4);
+        }
+    }
 }
 
 #[test]
 fn trailing_reserved_bytes_must_remain_zero() {
     let wire = base_resume_request().encode().unwrap();
-    for idx in [172usize, 175, 224, 240, 255] {
+    for idx in [172usize, 175, 240, 255] {
         let mut dirty = wire;
         dirty[idx] = 0x01;
         assert_eq!(

@@ -450,7 +450,9 @@ fn job_disk_reads_writes_isolation_bounds_and_sparse_copy() {
     let base_file = cache
         .ensure(base_tree.root_blob(), &base_tree, &mut src)
         .expect("ensure base");
-    let base_path = cache.path_for(base_tree.root_blob()).expect("path_for");
+    let base_path = cache
+        .path_for(base_tree.root_blob(), base_tree.total_size())
+        .expect("path_for");
 
     let job_a_path = tmp.path().join("job-a.img");
     let job_b_path = tmp.path().join("job-b.img");
@@ -845,6 +847,39 @@ fn job_disk_materialized_base_is_read_only() {
     let _f = cache
         .ensure(tree.root_blob(), &tree, &mut src)
         .expect("ensure");
-    let cached_path = cache.path_for(tree.root_blob()).unwrap();
+    let cached_path = cache.path_for(tree.root_blob(), tree.total_size()).unwrap();
     assert_eq!(fs::metadata(&cached_path).unwrap().mode() & 0o777, 0o444);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Two disks with one root and different lengths share a cache
+// ---------------------------------------------------------------------------
+
+#[test]
+fn base_disk_cache_keeps_disks_of_one_root_and_different_lengths_apart() {
+    let tmp = TempDir::new("same-root");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
+    let trees: Vec<_> = [4096u64, 8192]
+        .into_iter()
+        .map(|len| {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(tmp.path().join(format!("zero-{len}.img")))
+                .unwrap();
+            file.set_len(len).unwrap();
+            write_disk_tree(&store, &file, DiskTreeWriteOptions::default())
+                .unwrap()
+                .0
+        })
+        .collect();
+    assert_eq!(trees[0].root_blob(), trees[1].root_blob());
+
+    let cache = BaseDiskCache::new(tmp.path().join("cache"));
+    let mut src = LocalDirRangeSource::new(&store);
+    for tree in trees.iter().chain(&trees) {
+        let base = cache.ensure(tree.root_blob(), tree, &mut src).unwrap();
+        assert_eq!(base.metadata().unwrap().len(), tree.total_size());
+    }
 }
