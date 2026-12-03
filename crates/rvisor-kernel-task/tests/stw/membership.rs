@@ -13,7 +13,7 @@ use crate::{StopTheWorldCoordinator, StopWorldError, TaskHandleSet, TaskTables};
 
 thread_local! {
     static AFTER_SAMPLE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
-    static AFTER_RECHECK_SAMPLE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    static BEFORE_FINAL_COUNT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static AFTER_SERVICES_PARKED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
@@ -23,8 +23,8 @@ pub(super) fn after_sample() {
     }
 }
 
-pub(super) fn after_recheck_sample() {
-    if let Some(f) = AFTER_RECHECK_SAMPLE.take() {
+pub(super) fn before_final_count() {
+    if let Some(f) = BEFORE_FINAL_COUNT.take() {
         f();
     }
 }
@@ -127,11 +127,12 @@ fn fork_after_sample(with_caller: bool) {
     }
 }
 
-/// A thread that registers after the service threads were found parked publishes a task
-/// while the stop checks its second sample, and is gone again before the check ends. The
-/// stop goes round again and returns the task.
+/// A thread that registers after the last look at the domain publishes a task and is gone
+/// again before the stop reads the creation count, which it reads last. The stop goes
+/// round again and returns the task. With the count read before the domain is asked, a
+/// thread already registered could do the same in between and the task would be missed.
 #[test]
-fn stw_membership_spawn_after_recheck_sample() {
+fn stw_membership_spawn_before_final_count() {
     common::test_host();
     let domain = QuiescenceDomain::new();
     let coord = domain.register();
@@ -165,7 +166,7 @@ fn stw_membership_spawn_after_recheck_sample() {
             let mut reg = domain.register();
             assert!(tasks.park_if_stop_requested(child.owner, &mut reg).1);
         });
-        AFTER_RECHECK_SAMPLE.set(Some(Box::new(move || {
+        BEFORE_FINAL_COUNT.set(Some(Box::new(move || {
             start.send(()).unwrap();
             was_created.recv_timeout(timeout).unwrap();
         })));

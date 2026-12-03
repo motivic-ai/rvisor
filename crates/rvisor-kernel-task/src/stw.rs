@@ -313,21 +313,24 @@ impl StopTheWorldCoordinator {
                         #[cfg(test)]
                         membership::after_services_parked();
                         // Re-verify that every live task was asked to stop and is
-                        // parked, that none was created or began exiting while this
-                        // sample was checked, and that no thread registered since the
-                        // wait is still running: it can create a task.
+                        // parked, that no exit is in flight, and that no thread
+                        // registered since the wait is still running: it can create a
+                        // task. The creation count is read last, when a thread that
+                        // created one has parked or gone.
                         let created = tasks.tasks_created();
                         let recheck_alive = tasks.alive_tasks();
-                        #[cfg(test)]
-                        membership::after_recheck_sample();
                         let still_all_parked = recheck_alive.iter().all(|&task| {
                             tasks.is_task_stop_requested(task)
                                 && tasks.waiters().is_parked_for_stop(task)
                                 && tasks.ownership_state(task) == Some(OwnershipState::Parked)
                                 && !tasks.waiters().is_in_short_wait(task)
                         }) && tasks.exiting_in_flight() == 0
-                            && tasks.tasks_created() == created
-                            && quiescence.wait_all_parked(Some(caller_thread), Duration::ZERO);
+                            && quiescence.wait_all_parked(Some(caller_thread), Duration::ZERO)
+                            && {
+                                #[cfg(test)]
+                                membership::before_final_count();
+                                tasks.tasks_created() == created
+                            };
                         if still_all_parked {
                             break recheck_alive;
                         }
