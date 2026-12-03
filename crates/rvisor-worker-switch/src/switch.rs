@@ -245,6 +245,8 @@ pub struct SwitchConfig {
     pub edge_addrs: HashMap<u16, SocketAddr>,
     /// Fallback edge address when a region has no dedicated mapping.
     pub default_edge_addr: Option<SocketAddr>,
+    /// Edge to send a reply to when no peer was learned for its edge-ingress address.
+    pub edge_ingress_reply_addr: Option<SocketAddr>,
     /// Peer socket addresses authenticated as edge nodes permitted to send `CONTROL_ENDPOINT`
     /// and `EDGE_INGRESS` frames.
     pub authenticated_edges: HashSet<SocketAddr>,
@@ -311,6 +313,23 @@ impl SwitchConfig {
             .then_some(EgressRefusal::ProtectedRange)
     }
 
+    pub(crate) fn validate_tunnel_addr(&self, local_addr: SocketAddr) -> Result<(), SwitchError> {
+        fn canonical(addr: SocketAddr) -> SocketAddr {
+            match addr.ip().to_canonical() {
+                IpAddr::V4(ip) => (ip, addr.port()).into(),
+                IpAddr::V6(_) => addr,
+            }
+        }
+
+        let local = canonical(local_addr);
+        for &edge in &self.authenticated_edges {
+            if canonical(edge) == local {
+                return Err(SwitchError::OwnTunnelEdge(edge));
+            }
+        }
+        Ok(())
+    }
+
     /// Construct a sensible default configuration for `worker_id` in `region_id`.
     pub fn new(
         worker_id: WorkerId,
@@ -341,6 +360,7 @@ impl SwitchConfig {
             idle_spin: Duration::ZERO,
             edge_addrs: HashMap::new(),
             default_edge_addr: None,
+            edge_ingress_reply_addr: None,
             authenticated_edges: HashSet::new(),
             tunnel_tx_gso: true,
             egress_denied: Vec::new(),
@@ -392,6 +412,7 @@ pub struct SandboxRegistration {
 #[derive(Debug)]
 pub enum SwitchError {
     InvalidConfig(&'static str),
+    OwnTunnelEdge(SocketAddr),
     SandboxAlreadyRegistered(JobId),
     SandboxNotFound(JobId),
     StaleEpoch {
@@ -409,6 +430,12 @@ impl core::fmt::Display for SwitchError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidConfig(msg) => write!(f, "invalid switch config: {msg}"),
+            Self::OwnTunnelEdge(addr) => {
+                write!(
+                    f,
+                    "--net-edge value `{addr}` matches the serving tunnel address"
+                )
+            }
             Self::SandboxAlreadyRegistered(id) => {
                 write!(f, "sandbox {}-{} already registered", id.shard, id.sequence)
             }
@@ -476,6 +503,8 @@ pub struct SwitchStats {
     pub gso_segments_emitted: u64,
     pub gro_frames_delivered: u64,
     pub egress_forwarded_datagrams: u64,
+    /// Allowed egress datagrams discarded without an uplink, outbound edge, or egress sink.
+    pub egress_no_route_drops: u64,
     /// Frames handed to the [`EgressUplink`].
     pub egress_uplink_frames: u64,
     /// Frames dropped because the attached [`EgressUplink`] was not running.
@@ -837,6 +866,7 @@ impl Switch {
             .address_config
             .validate()
             .map_err(SwitchError::InvalidConfig)?;
+        config.validate_tunnel_addr(transport.local_addr())?;
         let ttl = config.location_cache_ttl_ms;
         let hold_limits = HoldLimits {
             hold_ms: config.location_hold_ms,
@@ -2269,9 +2299,8 @@ impl Switch {
                 None => {
                     let configured = self
                         .config
-                        .edge_addrs
-                        .get(&self.config.region_id)
-                        .copied()
+                        .edge_ingress_reply_addr
+                        .or_else(|| self.config.edge_addrs.get(&self.config.region_id).copied())
                         .or(self.config.default_edge_addr)
                         .filter(|addr| self.config.authenticated_edges.contains(addr));
                     let Some(addr) = configured else {
@@ -3168,7 +3197,11 @@ impl Switch {
                         payload: seg,
                     });
                 }
-                self.state.lock().unwrap().stats.egress_forwarded_datagrams += 1;
+                let mut st = self.state.lock().unwrap();
+                st.stats.egress_forwarded_datagrams += 1;
+                if edge_addr.is_none() && self.egress_sink.is_none() {
+                    st.stats.egress_no_route_drops += 1;
+                }
             }
         }
     }
@@ -3325,8 +3358,10 @@ impl Switch {
                 || is_dedicated_ingress
                 || is_egress_return
                 || header.flags.contains(TunnelFlags::HAIRPIN_RETURN)
+                || header.flags.contains(TunnelFlags::ENCRYPTED)
                 || header.msg_type != TunnelMessageType::Data
                 || header.src_region_id != self.config.region_id
+                || header.dst_region_id != self.config.region_id
             {
                 self.state.lock().unwrap().stats.edge_ingress_invalid_drops += 1;
                 return;
@@ -3927,6 +3962,26 @@ mod tests {
     };
     use crate::nic::InMemoryNicPort;
     use crate::tunnel::UdpTunnelTransport;
+
+    #[test]
+    fn own_tunnel_edge_matches_mapped_ipv4_and_preserves_ipv6_zones() {
+        let mut cfg = SwitchConfig::new(1, 1, [0; 32], [0; 32]);
+        for (local, edge, own) in [
+            ("[::ffff:127.0.0.1]:42", "127.0.0.1:42", true),
+            ("127.0.0.1:42", "[::ffff:127.0.0.1]:42", true),
+            ("[::ffff:127.0.0.1]:42", "127.0.0.1:43", false),
+            ("[fe80::1%1]:42", "[fe80::1%2]:42", false),
+        ] {
+            let edge = edge.parse().unwrap();
+            cfg.authenticated_edges = HashSet::from([edge]);
+            let result = cfg.validate_tunnel_addr(local.parse().unwrap());
+            if own {
+                assert!(matches!(result, Err(SwitchError::OwnTunnelEdge(e)) if e == edge));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 
     struct CountingClock {
         now_ms: AtomicU64,

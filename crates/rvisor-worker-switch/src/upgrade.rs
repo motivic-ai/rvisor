@@ -1152,6 +1152,8 @@ impl StandbySwitch {
             }
         };
 
+        config.validate_tunnel_addr(transport.local_addr())?;
+
         let mut sandboxes = Vec::with_capacity(decoded.sandboxes.len());
         for meta in decoded.sandboxes {
             let standby_port = if meta.has_shm_nic {

@@ -4,6 +4,7 @@
 
 use std::env;
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -112,6 +113,16 @@ impl Personality {
                    --net-tenant <u64>            Tenant of sandboxes whose spawn names none (default: 0)\n\
                    --net-egress-block <ip:port:n> Egress port block for one sandbox (repeat for a pool)\n\
                    --net-tunnel-bind <ip:port>   UDP address for cross-host switch tunnel traffic (default: 127.0.0.1:0)\n\
+                   --net-edge <ip:port>          Trusted regional edge tunnel address (repeatable, requires --net).\n\
+                                                 On a reply cache miss, the worker attempts the first entry as given. Match the sender as the socket reports it\n\
+                                                 ([::ffff:a.b.c.d]:port for IPv4 on dual-stack IPv6). With the wrong form, ingress is dropped or never arrives,\n\
+                                                 and the reply may fail or arrive. Authenticated, decoded edge-ingress data from an unlisted sender is dropped\n\
+                                                 and counted as unlisted. A bad MAC counts as an authentication failure from any sender. Unreceived datagrams count nowhere.\n\
+                                                 Startup rejects missing or malformed entries, port 0, duplicates, and unspecified, multicast or limited broadcast\n\
+                                                 (255.255.255.255) addresses, including IPv4-mapped forms. Subnet-directed broadcasts cannot be identified and are accepted.\n\
+                                                 Link-local IPv6 requires a nonzero numeric zone. All other addresses require a zero or absent zone.\n\
+                                                 The worker rejects its own tunnel address, including the equivalent IPv4-mapped or plain IPv4 form.\n\
+                                                 When regional edges change, update the flags and restart every worker.\n\
                    --egress-uplink <none|host>   Internet egress uplink mode (default: none; requires --net)\n\
                    --egress-uplink-allow <cidr>  CIDR permitted by host uplink (repeatable; requires --egress-uplink host)\n\
                    --egress-uplink-deny <cidr>   CIDR denied by host uplink (repeatable; requires --egress-uplink host)\n\
@@ -690,6 +701,42 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                 })?;
                 net_tunnel_bind_set = true;
             }
+            "--net-edge" => {
+                let raw = next_val("--net-edge")?;
+                let addr: SocketAddr = raw.parse().map_err(|e| {
+                    format!("invalid --net-edge value `{raw}` (want <ip:port>): {e}")
+                })?;
+                let ip = addr.ip().to_canonical();
+                if ip.is_unspecified() || addr.port() == 0 {
+                    return Err(format!(
+                        "invalid --net-edge value `{raw}` (need a specified IP and nonzero port)"
+                    ));
+                }
+                if ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST) {
+                    return Err(format!(
+                        "invalid --net-edge value `{raw}` (need the unicast address of one edge)"
+                    ));
+                }
+                if let SocketAddr::V6(v6) = addr {
+                    match (v6.ip().is_unicast_link_local(), v6.scope_id()) {
+                        (true, 0) => {
+                            return Err(format!(
+                                "invalid --net-edge value `{raw}` (a link-local address needs its numeric zone, [fe80::x%N]:port)"
+                            ));
+                        }
+                        (false, 1..) => {
+                            return Err(format!(
+                                "invalid --net-edge value `{raw}` (a zone is only valid on a link-local address)"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                if net_config.edge_addrs.contains(&addr) {
+                    return Err(format!("duplicate --net-edge value `{raw}`"));
+                }
+                net_config.edge_addrs.push(addr);
+            }
             "--egress-uplink" => {
                 let raw = next_val("--egress-uplink")?;
                 net_config.egress_uplink = EgressUplinkMode::parse(&raw).ok_or_else(|| {
@@ -843,7 +890,7 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         journal_dir.ok_or_else(|| "missing required option --journal-dir <dir>".to_owned())?;
     if !net && (net_tunnel_bind_set || net_config != NetConfig::default()) {
         return Err(
-            "--net-tenant, --net-egress-block, --net-tunnel-bind, and --egress-uplink* need --net"
+            "--net-tenant, --net-egress-block, --net-tunnel-bind, --net-edge, and --egress-uplink* need --net"
                 .into(),
         );
     }
@@ -1204,20 +1251,153 @@ mod tests {
         assert!(!parse(&broker).unwrap().gpu_every_job);
     }
 
-    #[test]
-    fn parse_worker_net_flags() {
+    fn parse(extra: &[&str]) -> Result<Option<NetConfig>, String> {
         let base = [
             "--control-plane=127.0.0.1:7000",
             "--listen=127.0.0.1:0",
             "--blob-dir=/tmp/b",
             "--journal-dir=/tmp/j",
         ];
-        let parse = |extra: &[&str]| {
-            parse_args("rvisor-worker", base.iter().chain(extra)).map(|a| match a {
-                CliAction::RunWorker(cfg) => cfg.net,
-                other => panic!("{other:?}"),
-            })
-        };
+        parse_args("rvisor-worker", base.iter().chain(extra)).map(|a| match a {
+            CliAction::RunWorker(cfg) => cfg.net,
+            other => panic!("{other:?}"),
+        })
+    }
+
+    #[test]
+    fn net_edge_parses_one_or_more_addresses_in_order() {
+        let first = "[::1]:45002";
+        let second = "127.0.0.1:45001";
+        assert_eq!(
+            parse(&["--net", "--net-edge", first])
+                .unwrap()
+                .unwrap()
+                .edge_addrs,
+            [first.parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            parse(&["--net-edge=[::1]:45002", "--net", "--net-edge", second])
+                .unwrap()
+                .unwrap()
+                .edge_addrs,
+            [
+                first.parse::<SocketAddr>().unwrap(),
+                second.parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn net_edge_rejects_invalid_missing_and_duplicate_addresses() {
+        for bad in [
+            "",
+            "invalid",
+            "127.0.0.1",
+            "::1:45000",
+            "localhost:45000",
+            "127.0.0.1:65536",
+            "0.0.0.0:45000",
+            "[::]:45000",
+            "[::ffff:0.0.0.0]:45000",
+            "127.0.0.1:0",
+            "[::1]:0",
+        ] {
+            let err = parse(&["--net", "--net-edge", bad]).unwrap_err();
+            assert!(
+                err.contains("--net-edge") && err.contains(&format!("`{bad}`")),
+                "{err}"
+            );
+        }
+        let err = parse(&["--net", "--net-edge"]).unwrap_err();
+        assert!(err.contains("--net-edge"), "{err}");
+        let duplicate = "[0:0:0:0:0:0:0:1]:45000";
+        let err = parse(&["--net", "--net-edge=[::1]:45000", "--net-edge", duplicate]).unwrap_err();
+        assert!(
+            err.contains("--net-edge") && err.contains(duplicate),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn net_edge_rejects_multicast_and_broadcast() {
+        for raw in [
+            "239.255.73.19:45000",
+            "[ff02::1]:45000",
+            "[::ffff:239.255.73.19]:45000",
+            "255.255.255.255:45000",
+            "[::ffff:255.255.255.255]:45000",
+        ] {
+            let err = parse(&["--net", "--net-edge", raw]).unwrap_err();
+            assert_eq!(
+                err,
+                format!("invalid --net-edge value `{raw}` (need the unicast address of one edge)")
+            );
+        }
+    }
+
+    #[test]
+    fn net_edge_rejects_zones_outside_link_local() {
+        for raw in ["[::1%7]:45000", "[::ffff:127.0.0.1%7]:45000"] {
+            let err = parse(&["--net", "--net-edge", raw]).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "invalid --net-edge value `{raw}` (a zone is only valid on a link-local address)"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn net_edge_requires_and_preserves_link_local_zone() {
+        let raw = "[fe80::2]:45000";
+        let err = parse(&["--net", "--net-edge", raw]).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "invalid --net-edge value `{raw}` (a link-local address needs its numeric zone, [fe80::x%N]:port)"
+            )
+        );
+        let scoped = "[fe80::2%7]:45000";
+        let cfg = parse(&["--net", "--net-edge", scoped]).unwrap().unwrap();
+        assert_eq!(cfg.edge_addrs, [scoped.parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn net_edge_preserves_a_mapped_address() {
+        let mapped = "[::ffff:10.0.0.1]:45000";
+        assert_eq!(
+            parse(&["--net", "--net-edge", mapped])
+                .unwrap()
+                .unwrap()
+                .edge_addrs,
+            [mapped.parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn net_edge_accepts_the_tunnel_port_on_another_host() {
+        assert!(
+            parse(&[
+                "--net",
+                "--net-edge=10.0.0.1:45000",
+                "--net-tunnel-bind=10.0.0.2:45000",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn net_edge_requires_net() {
+        let err = parse(&["--net-edge=127.0.0.1:45000"]).unwrap_err();
+        assert!(
+            err.contains("--net-edge") && err.contains("need --net"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn parse_worker_net_flags() {
         assert_eq!(parse(&[]), Ok(None));
         assert_eq!(parse(&["--net"]), Ok(Some(NetConfig::default())));
         assert_eq!(
@@ -1290,19 +1470,6 @@ mod tests {
 
     #[test]
     fn parse_worker_egress_uplink_flags() {
-        let base = [
-            "--control-plane=127.0.0.1:7000",
-            "--listen=127.0.0.1:0",
-            "--blob-dir=/tmp/b",
-            "--journal-dir=/tmp/j",
-        ];
-        let parse = |extra: &[&str]| {
-            parse_args("rvisor-worker", base.iter().chain(extra)).map(|a| match a {
-                CliAction::RunWorker(cfg) => cfg.net,
-                other => panic!("{other:?}"),
-            })
-        };
-
         // `--egress-uplink host` with repeatable IPv4 + IPv6 allow/deny CIDRs.
         assert_eq!(
             parse(&[
