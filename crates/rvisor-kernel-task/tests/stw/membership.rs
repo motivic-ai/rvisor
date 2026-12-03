@@ -14,6 +14,7 @@ use crate::{StopTheWorldCoordinator, StopWorldError, TaskHandleSet, TaskTables};
 thread_local! {
     static AFTER_SAMPLE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static BEFORE_FINAL_COUNT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    static BEFORE_FINAL_DOMAIN_CHECK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static AFTER_SERVICES_PARKED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
@@ -25,6 +26,12 @@ pub(super) fn after_sample() {
 
 pub(super) fn before_final_count() {
     if let Some(f) = BEFORE_FINAL_COUNT.take() {
+        f();
+    }
+}
+
+pub(super) fn before_final_domain_check() {
+    if let Some(f) = BEFORE_FINAL_DOMAIN_CHECK.take() {
         f();
     }
 }
@@ -133,6 +140,18 @@ fn fork_after_sample(with_caller: bool) {
 /// thread already registered could do the same in between and the task would be missed.
 #[test]
 fn stw_membership_spawn_before_final_count() {
+    late_spawn(false);
+}
+
+/// The thread already registered: it registers once the service threads were found
+/// parked, and publishes its task and leaves as the stop turns to the domain for the
+/// last time. Only a count read after that look sees the task.
+#[test]
+fn stw_membership_registered_thread_spawns_before_final_domain_check() {
+    late_spawn(true);
+}
+
+fn late_spawn(registered_before: bool) {
     common::test_host();
     let domain = QuiescenceDomain::new();
     let coord = domain.register();
@@ -147,6 +166,8 @@ fn stw_membership_spawn_before_final_count() {
     let (created, was_created) = mpsc::channel();
     let (kick_parent, parent_kicked) = mpsc::channel();
     let (kick_late, late_kicked) = mpsc::channel();
+    let (register, registering) = mpsc::channel();
+    let (registered, was_registered) = mpsc::channel();
 
     thread::scope(|s| {
         let tasks = &tasks;
@@ -157,19 +178,38 @@ fn stw_membership_spawn_before_final_count() {
             assert!(tasks.park_if_stop_requested(parent.owner, &mut reg).1);
         });
         s.spawn(move || {
-            started.recv_timeout(timeout).unwrap();
+            let reg = if registered_before {
+                registering.recv_timeout(timeout).unwrap();
+                let reg = domain.register();
+                registered.send(()).unwrap();
+                started.recv_timeout(timeout).unwrap();
+                reg
+            } else {
+                started.recv_timeout(timeout).unwrap();
+                domain.register()
+            };
             let child = tasks
-                .spawn_exec_process(&domain.register(), TaskHandleSet::default())
+                .spawn_exec_process(&reg, TaskHandleSet::default())
                 .unwrap();
+            drop(reg);
             created.send(()).unwrap();
             late_kicked.recv_timeout(timeout).unwrap();
             let mut reg = domain.register();
             assert!(tasks.park_if_stop_requested(child.owner, &mut reg).1);
         });
-        BEFORE_FINAL_COUNT.set(Some(Box::new(move || {
+        let publish = Box::new(move || {
             start.send(()).unwrap();
             was_created.recv_timeout(timeout).unwrap();
-        })));
+        });
+        if registered_before {
+            AFTER_SERVICES_PARKED.set(Some(Box::new(move || {
+                register.send(()).unwrap();
+                was_registered.recv_timeout(timeout).unwrap();
+            })));
+            BEFORE_FINAL_DOMAIN_CHECK.set(Some(publish));
+        } else {
+            BEFORE_FINAL_COUNT.set(Some(publish));
+        }
         let guard = stw
             .stop_the_world_with_caller(tasks, domain, Some(&coord), timeout, move |task| {
                 let _ = if task == parent_task {

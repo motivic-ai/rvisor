@@ -325,7 +325,11 @@ impl StopTheWorldCoordinator {
                                 && tasks.ownership_state(task) == Some(OwnershipState::Parked)
                                 && !tasks.waiters().is_in_short_wait(task)
                         }) && tasks.exiting_in_flight() == 0
-                            && quiescence.wait_all_parked(Some(caller_thread), Duration::ZERO)
+                            && {
+                                #[cfg(test)]
+                                membership::before_final_domain_check();
+                                quiescence.wait_all_parked(Some(caller_thread), Duration::ZERO)
+                            }
                             && {
                                 #[cfg(test)]
                                 membership::before_final_count();
