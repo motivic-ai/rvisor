@@ -35,13 +35,13 @@ type Lanes = (
 /// Exec answers on their way to control clients. A control write waits up to the server's
 /// write timeout on a client that has stopped reading, so a thread for each client with
 /// answers pending writes them, in order.
-pub(super) struct Answers<'scope, 'env: 'scope> {
+pub(super) struct Answers<'scope, 'env> {
     scope: &'scope thread::Scope<'scope, 'env>,
     control: ControlHandle,
     lanes: Arc<Lanes>,
 }
 
-impl<'scope, 'env: 'scope> Answers<'scope, 'env> {
+impl<'scope, 'env> Answers<'scope, 'env> {
     pub fn new(scope: &'scope thread::Scope<'scope, 'env>, server: &WardenControlServer) -> Self {
         Self {
             scope,
