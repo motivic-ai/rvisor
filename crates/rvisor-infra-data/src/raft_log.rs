@@ -111,6 +111,36 @@ impl DataRaftStateMachine {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_blob_store_for_test(
+        blob_store: Arc<dyn rvisor_blob::BlobStore>,
+        blob_spill_threshold: usize,
+    ) -> Self {
+        let cfg = DataServiceConfig {
+            region_name: "local".into(),
+            region_id: 1,
+            blob_spill_threshold,
+            ..DataServiceConfig::default()
+        };
+        let mut state = DataService::open(
+            cfg,
+            Arc::new(LocalWalDataLog::in_memory()),
+            blob_store,
+            Arc::new(ManualClock::new(0)),
+        )
+        .expect("in-memory state machine DataService init cannot fail");
+        let stopped = Arc::default();
+        state.actor_stop = Some(Arc::clone(&stopped));
+        Self {
+            state,
+            last_applied_index: 0,
+            last_applied_term: LeaderTerm(0),
+            applied_bytes: Arc::new(AtomicU64::new(0)),
+            stopped,
+            truncate_record: None,
+        }
+    }
+
     /// Highest Raft log index applied to this state machine (`0` if empty).
     pub fn last_applied_index(&self) -> u64 {
         self.last_applied_index
