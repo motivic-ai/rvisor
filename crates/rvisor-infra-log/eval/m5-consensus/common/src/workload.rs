@@ -85,6 +85,8 @@ pub fn make_create_batch_with_ids(
         req_id[14..16].copy_from_slice(&0xA55Au16.to_le_bytes());
 
         let req = JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag,
             kind: JobKind::Sandbox,

@@ -1695,6 +1695,8 @@ mod tests {
         req_id[0] = req_byte;
         req_id[15] = req_byte.wrapping_mul(17);
         JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Default frames are framed at protocol version 6 (`DEFAULT_FRAME_VERSION == PROTOCOL_VERSION == 6`)
-//! and match `golden/default_frames_v6.txt` byte for byte; versions 1 through 5 are refused at
+//! Default frames are framed at protocol version 7 (`DEFAULT_FRAME_VERSION == PROTOCOL_VERSION == 7`)
+//! and match `golden/default_frames_v7.txt` byte for byte; versions 1 through 6 are refused at
 //! header decode before any payload is touched.
 
 use rvisor_protocol::{
@@ -17,7 +17,7 @@ use rvisor_protocol::{
     WorkerMessage, is_supported_version, negotiate_protocol_version,
 };
 
-const GOLDEN: &str = include_str!("golden/default_frames_v6.txt");
+const GOLDEN: &str = include_str!("golden/default_frames_v7.txt");
 
 fn join() -> JoinRequest {
     JoinRequest {
@@ -86,6 +86,8 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                 lease_term: LeaseTerm(5),
                 items: vec![
                     SpawnItem {
+                        gpu_count: 2,
+                        gpu_kind: rvisor_protocol::GpuKind::new("L40s").unwrap(),
                         request_id: [1; 16],
                         job_id,
                         attempt: Attempt(1),
@@ -105,6 +107,8 @@ fn worker_samples() -> Vec<(&'static str, WorkerMessage)> {
                         mesh_ids: [0; 4],
                     },
                     SpawnItem {
+                        gpu_count: 0,
+                        gpu_kind: rvisor_protocol::GpuKind::ANY,
                         request_id: [2; 16],
                         job_id: JobId::new(2, 101),
                         attempt: Attempt(2),
@@ -395,7 +399,7 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 #[test]
-fn default_frames_are_v6_and_byte_identical_to_the_golden_file() {
+fn default_frames_are_v7_and_byte_identical_to_the_golden_file() {
     let golden: Vec<&str> = GOLDEN.lines().filter(|l| !l.starts_with('#')).collect();
     assert_eq!(lines(), golden);
 
@@ -412,14 +416,14 @@ fn default_frames_are_v6_and_byte_identical_to_the_golden_file() {
 }
 
 #[test]
-fn older_versions_1_to_5_are_refused_for_every_golden_frame() {
-    assert_eq!(PROTOCOL_VERSION, 6);
-    assert_eq!(negotiate_protocol_version(1, 5), None);
+fn older_versions_1_to_6_are_refused_for_every_golden_frame() {
+    assert_eq!(PROTOCOL_VERSION, 7);
+    assert_eq!(negotiate_protocol_version(1, 6), None);
     assert_eq!(negotiate_protocol_version(5, 5), None);
-    assert_eq!(negotiate_protocol_version(1, 6), Some(6));
-    assert_eq!(negotiate_protocol_version(6, 6), Some(6));
+    assert_eq!(negotiate_protocol_version(1, 7), Some(7));
+    assert_eq!(negotiate_protocol_version(7, 7), Some(7));
 
-    for old_ver in 1u16..=5 {
+    for old_ver in 1u16..=6 {
         let err = WireError::UnsupportedVersion(old_ver);
         for (name, msg) in worker_samples() {
             assert_eq!(
@@ -468,10 +472,10 @@ fn older_versions_1_to_5_are_refused_for_every_golden_frame() {
     }
 }
 
-/// Both `FrameHeader::decode` and `FrameHeader::decode_worker` accept only `PROTOCOL_VERSION` (6)
+/// Both `FrameHeader::decode` and `FrameHeader::decode_worker` accept only `PROTOCOL_VERSION` (7)
 /// and refuse every other version before touching payload bytes.
 #[test]
-fn frame_header_accepts_only_protocol_version_6() {
+fn frame_header_accepts_only_protocol_version_7() {
     for version in 0..=PROTOCOL_VERSION + 1 {
         for msg_type in 0..=u16::MAX {
             let header = FrameHeader {

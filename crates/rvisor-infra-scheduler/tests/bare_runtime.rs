@@ -106,6 +106,8 @@ fn bare_create(seq: u8, tier: JobTier) -> JobCreateRequest {
 
 fn create(runtime: JobRuntime, seq: u8, tier: JobTier) -> JobCreateRequest {
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,

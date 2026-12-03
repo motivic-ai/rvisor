@@ -1,5 +1,8 @@
 # `rvisor-infra-scheduler` — Package N3
 
+The built-in `gpu` stage subtracts active GPU placements and earlier decisions in the batch from matching advertised slots. A reservation counts against every selector that could share a card with it.
+
+
 ## Goal
 
 Implement the `rvisor-infra-scheduler` host v0 (library + binary) for Gate G1:

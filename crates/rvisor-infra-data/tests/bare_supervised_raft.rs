@@ -342,6 +342,8 @@ impl BareRaftStack {
         let mut req_id = [0u8; 16];
         req_id[..8].copy_from_slice(&seq.to_le_bytes());
         SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: req_id,
             job_id: JobId::new(1, seq),
             attempt: Attempt(1),

@@ -149,7 +149,8 @@ fn dirty_start_scrubs_each_uuid_once() {
     let (a, _worker) = f.open(&slots, "boot", BOUND);
     f.pid();
     assert!(
-        a.acquire_clean_slots(JobId::new(1, 1), 1).is_err(),
+        a.acquire_clean_slots(JobId::new(1, 1), 1, &|_| true)
+            .is_err(),
         "leased a slot during scrub"
     );
     assert_eq!(a.slot_state(&slots[0]), Some(GpuLeaseState::Scrubbing));
@@ -181,7 +182,10 @@ fn exit_zero_without_the_cards_clean_line_stays_dirty() {
             "{control}: {reason}"
         );
         assert_eq!(f.calls(), [card(1).uuid.to_string()], "{control}");
-        assert!(a.acquire_clean_slots(JobId::new(1, 1), 1).is_err());
+        assert!(
+            a.acquire_clean_slots(JobId::new(1, 1), 1, &|_| true)
+                .is_err()
+        );
     }
 }
 
@@ -199,18 +203,22 @@ fn failed_exit_stays_dirty_until_the_next_start() {
         reason.contains("17") && reason.ends_with("bad� card"),
         "{reason}"
     );
-    until("the other card is clean", || a.clean_slot_count() == 1);
+    until("the other card is clean", || {
+        a.clean_slot_count(&|_| true) == 1
+    });
     fs::remove_file(f.0.join(format!("fail-{}", card(1).uuid))).unwrap();
 
     // A cleanup makes the thread scan again: the released card is scrubbed, the failed one is not.
     let job = JobId::new(1, 1);
-    assert_eq!(a.acquire_clean_slots(job, 1).unwrap(), [card(2)]);
+    assert_eq!(a.acquire_clean_slots(job, 1, &|_| true).unwrap(), [card(2)]);
     assert_eq!(
         a.on_job_cleanup(job, GpuCleanupReason::SandboxExited)
             .slots_marked_dirty,
         1
     );
-    until("released card clean again", || a.clean_slot_count() == 1);
+    until("released card clean again", || {
+        a.clean_slot_count(&|_| true) == 1
+    });
     assert_eq!(failure(&a, &card(1)), Some(reason));
     let uuids = [card(1), card(2), card(2)].map(|s| s.uuid.to_string());
     assert_eq!(f.calls(), uuids);
@@ -219,7 +227,7 @@ fn failed_exit_stays_dirty_until_the_next_start() {
     drop(a);
     let (a, _worker) = f.open(&slots, "boot", BOUND);
     until("the next start scrubs the failed card", || {
-        a.clean_slot_count() == 2
+        a.clean_slot_count(&|_| true) == 2
     });
     assert_eq!(f.calls().len(), 4);
 }
@@ -238,16 +246,19 @@ fn timeout_reaps_child_and_leaves_dirty() {
         !PathBuf::from(format!("/proc/{pid}")).exists(),
         "timed-out child still exists"
     );
-    assert!(a.acquire_clean_slots(JobId::new(1, 1), 1).is_err());
+    assert!(
+        a.acquire_clean_slots(JobId::new(1, 1), 1, &|_| true)
+            .is_err()
+    );
 }
 
 #[test]
 fn cleanup_rescrubs_before_reassignment() {
     let f = Fixture::new();
     let (a, _worker) = f.open(&[card(1)], "boot", BOUND);
-    until("initial clean mark", || a.clean_slot_count() == 1);
+    until("initial clean mark", || a.clean_slot_count(&|_| true) == 1);
     let job = JobId::new(1, 1);
-    assert_eq!(a.acquire_clean_slots(job, 1).unwrap(), [card(1)]);
+    assert_eq!(a.acquire_clean_slots(job, 1, &|_| true).unwrap(), [card(1)]);
     fs::write(f.0.join("block"), "").unwrap();
     assert_eq!(
         a.on_job_cleanup(job, GpuCleanupReason::SandboxExited)
@@ -255,20 +266,21 @@ fn cleanup_rescrubs_before_reassignment() {
         1
     );
     assert!(
-        a.acquire_clean_slots(JobId::new(1, 2), 1).is_err(),
+        a.acquire_clean_slots(JobId::new(1, 2), 1, &|_| true)
+            .is_err(),
         "leased immediately after cleanup"
     );
     until("post-cleanup command entered", || f.calls().len() == 2);
     assert_eq!(a.slot_state(&card(1)), Some(GpuLeaseState::Scrubbing));
     fs::remove_file(f.0.join("block")).unwrap();
-    until("released slot clean", || a.clean_slot_count() == 1);
+    until("released slot clean", || a.clean_slot_count(&|_| true) == 1);
 }
 
 #[test]
 fn clean_card_can_be_leased_while_another_scrubs() {
     let f = Fixture::new();
     let (a, worker) = f.open(&[card(1)], "boot", BOUND);
-    until("initial clean mark", || a.clean_slot_count() == 1);
+    until("initial clean mark", || a.clean_slot_count(&|_| true) == 1);
     drop(worker);
     fs::remove_file(f.0.join("pid")).unwrap();
     fs::write(f.0.join("block"), "").unwrap();
@@ -277,7 +289,7 @@ fn clean_card_can_be_leased_while_another_scrubs() {
     let (tx, rx) = mpsc::channel();
     thread::scope(|scope| {
         scope.spawn(|| {
-            let _ = tx.send(a.acquire_clean_slots(JobId::new(1, 1), 1));
+            let _ = tx.send(a.acquire_clean_slots(JobId::new(1, 1), 1, &|_| true));
         });
         let result = rx.recv_timeout(BOUND);
         fs::remove_file(f.0.join("block")).unwrap();
@@ -289,11 +301,11 @@ fn clean_card_can_be_leased_while_another_scrubs() {
 fn clean_mark_survives_only_same_boot() {
     let f = Fixture::new();
     let (a, worker) = f.open(&[card(1)], "boot", BOUND);
-    until("first clean mark", || a.clean_slot_count() == 1);
+    until("first clean mark", || a.clean_slot_count(&|_| true) == 1);
     drop(worker);
     drop(a);
     let (a, worker) = f.open(&[card(1), card(2)], "boot", BOUND);
-    until("new card clean", || a.clean_slot_count() == 2);
+    until("new card clean", || a.clean_slot_count(&|_| true) == 2);
     assert_eq!(
         f.calls(),
         [card(1).uuid.to_string(), card(2).uuid.to_string()]
@@ -303,9 +315,9 @@ fn clean_mark_survives_only_same_boot() {
     fs::write(f.0.join("block"), "").unwrap();
     let (a, _worker) = f.open(&[card(1)], "new-boot", BOUND);
     until("new boot scrub", || f.calls().len() == 3);
-    assert_eq!(a.clean_slot_count(), 0);
+    assert_eq!(a.clean_slot_count(&|_| true), 0);
     fs::remove_file(f.0.join("block")).unwrap();
-    until("new boot clean mark", || a.clean_slot_count() == 1);
+    until("new boot clean mark", || a.clean_slot_count(&|_| true) == 1);
 }
 
 #[test]
@@ -316,7 +328,7 @@ fn mig_slice_stays_dirty_without_running_command() {
     until("MIG diagnostic", || {
         failure(&a, &mig).is_some_and(|m| m.contains("cannot scrub a MIG slice"))
     });
-    assert_eq!(a.clean_slot_count(), 0);
+    assert_eq!(a.clean_slot_count(&|_| true), 0);
     assert!(f.calls().is_empty());
 }
 
@@ -340,7 +352,7 @@ fn signal_and_spawn_errors_keep_slot_dirty() {
     until("death by signal", || {
         failure(&a, &card(1)).is_some_and(|m| m.contains("signal") && m.ends_with("signal-detail"))
     });
-    assert_eq!(a.clean_slot_count(), 0);
+    assert_eq!(a.clean_slot_count(&|_| true), 0);
     drop(worker);
     fs::remove_file(f.0.join("scrub")).unwrap();
     let (a, _worker) = f.open(&[card(1)], "boot", BOUND);
@@ -348,7 +360,7 @@ fn signal_and_spawn_errors_keep_slot_dirty() {
         failure(&a, &card(1))
             .is_some_and(|m| m.contains("No such file") && m.contains("exit status: 1"))
     });
-    assert_eq!(a.clean_slot_count(), 0);
+    assert_eq!(a.clean_slot_count(&|_| true), 0);
 }
 
 #[test]
@@ -356,7 +368,7 @@ fn release_store_error_wakes_scrub_after_store_recovers() {
     let f = Fixture::new();
     let slots = [card(1), card(2)];
     let (a, _thread) = f.open(&slots, "boot", BOUND);
-    until("both marks", || a.clean_slot_count() == 2);
+    until("both marks", || a.clean_slot_count(&|_| true) == 2);
     let job = JobId::new(1, 1);
     let other = JobId::new(1, 2);
     a.assign_slots(job, &slots[..1]).unwrap();
@@ -370,10 +382,13 @@ fn release_store_error_wakes_scrub_after_store_recovers() {
     fs::remove_dir(mark).unwrap();
     fs::remove_file(f.0.join("block")).unwrap();
     until("released card scrubbed after store recovered", || {
-        a.clean_slot_count() == 2
+        a.clean_slot_count(&|_| true) == 2
     });
     assert_eq!(report.slots_marked_dirty, 1);
-    assert_eq!(a.acquire_clean_slots(job, 1).unwrap(), slots[..1]);
+    assert_eq!(
+        a.acquire_clean_slots(job, 1, &|_| true).unwrap(),
+        slots[..1]
+    );
 }
 
 #[test]
@@ -381,13 +396,16 @@ fn acquisition_rollback_wakes_scrub() {
     let f = Fixture::new();
     let slots = [card(1), card(2)];
     let (a, _thread) = f.open(&slots, "boot", BOUND);
-    until("both marks", || a.clean_slot_count() == 2);
+    until("both marks", || a.clean_slot_count(&|_| true) == 2);
     let mark = f.0.join("marks").join(slots[1].stable_filename());
     fs::remove_file(&mark).unwrap();
     fs::create_dir(&mark).unwrap();
-    assert!(a.acquire_clean_slots(JobId::new(1, 1), 2).is_err());
+    assert!(
+        a.acquire_clean_slots(JobId::new(1, 1), 2, &|_| true)
+            .is_err()
+    );
     until("rolled back card rescrubbed", || {
-        f.calls().len() == 3 && a.clean_slot_count() == 2
+        f.calls().len() == 3 && a.clean_slot_count(&|_| true) == 2
     });
     assert_eq!(f.calls().last().unwrap(), &slots[0].uuid.to_string());
 }
@@ -447,8 +465,8 @@ fn recovery_holds_direct_scrub_until_verified_cleanup() {
     }
     assert!(a.scrub_slot(&slot).unwrap().is_clean());
     a.recover(Err(io::Error::other("record scan failed")));
-    assert_eq!(a.clean_slot_count(), 0);
-    assert!(a.acquire_clean_slots(job, 1).is_err());
+    assert_eq!(a.clean_slot_count(&|_| true), 0);
+    assert!(a.acquire_clean_slots(job, 1, &|_| true).is_err());
     hook.adapter
         .on_job_cleanup(job, GpuCleanupReason::SandboxExited);
     assert!(a.assign_slots(job, &[slot]).is_err());
@@ -479,7 +497,7 @@ fn mark_directory_error_holds_even_after_directory_is_repaired() {
         assert!(a.scrub_slot(&slot).is_err());
     }
     assert!(a.dirty_slots().is_empty());
-    assert_eq!(a.clean_slot_count(), 0);
+    assert_eq!(a.clean_slot_count(&|_| true), 0);
 }
 
 #[test]
@@ -495,7 +513,8 @@ fn gpu_scrub_failed_cleanup_refuses_same_id_without_slots() {
     let job = JobId::new(1, 1);
     hook.on_job_cleanup(job, GpuCleanupReason::StartupFailed);
     for err in [
-        hook.acquire_clean_slots(job, 1).unwrap_err(),
+        hook.acquire_clean_slots(job, 1, rvisor_protocol::GpuKind::ANY)
+            .unwrap_err(),
         hook.on_job_assign(job, &[0]).unwrap_err(),
         hook.adopt_leased_slots(job, &[card(1)]).unwrap_err(),
     ] {
@@ -504,7 +523,10 @@ fn gpu_scrub_failed_cleanup_refuses_same_id_without_slots() {
             "{err}"
         );
     }
-    assert!(hook.acquire_clean_slots(JobId::new(1, 2), 2).is_ok());
+    assert!(
+        hook.acquire_clean_slots(JobId::new(1, 2), 2, rvisor_protocol::GpuKind::ANY)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -542,7 +564,7 @@ fn gpu_scrub_error_log_panic_holds_clean_card() {
     thread.join().expect("scan panic escaped catch_unwind");
     assert!(adapter.slot_state(&slots[0]).unwrap().is_clean());
     let err = adapter
-        .acquire_clean_slots(JobId::new(1, 1), 1)
+        .acquire_clean_slots(JobId::new(1, 1), 1, &|_| true)
         .unwrap_err();
     assert!(err.contains("scrub thread stopped unexpectedly"), "{err}");
 }
@@ -593,7 +615,11 @@ fn gpu_scrub_malformed_original_verdict_stays_dirty() {
             err.contains("without its clean line") && err.contains("exit status: 0"),
             "{body}: {err}"
         );
-        assert!(adapter.acquire_clean_slots(JobId::new(1, 1), 1).is_err());
+        assert!(
+            adapter
+                .acquire_clean_slots(JobId::new(1, 1), 1, &|_| true)
+                .is_err()
+        );
     }
 }
 

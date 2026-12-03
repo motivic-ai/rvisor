@@ -1796,6 +1796,8 @@ mod tests {
         request_id[0..2].copy_from_slice(&shard.to_le_bytes());
         request_id[2..10].copy_from_slice(&seq.to_le_bytes());
         JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag(0),
             kind: JobKind::Sandbox,

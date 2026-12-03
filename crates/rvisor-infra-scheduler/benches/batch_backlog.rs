@@ -151,6 +151,8 @@ fn request(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape_class: u32) -> Job
     request_id[..8].copy_from_slice(&seq.to_le_bytes());
     request_id[8] = tier as u8 + 1;
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,

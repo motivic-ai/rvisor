@@ -66,6 +66,8 @@ fn cold_boot_create_req(
     now_ms: u64,
 ) -> JobCreateRequest {
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: spec_id.tag,
         kind: JobKind::Sandbox,
@@ -968,6 +970,8 @@ fn put_build_receipt_graph(store: &LocalDirStore, label: &str) -> BuildReceiptGr
 
 fn image_build_create_req(spec_id: Option<BlobId>, req_seq: u64, now_ms: u64) -> JobCreateRequest {
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: spec_id.map_or(BlobTag(0), |id| id.tag),
         kind: JobKind::ImageBuild,
@@ -1000,6 +1004,8 @@ fn image_build_resume_req(
     now_ms: u64,
 ) -> JobCreateRequest {
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: manifest.tag,
         kind: JobKind::ImageBuild,

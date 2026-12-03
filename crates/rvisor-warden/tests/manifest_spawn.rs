@@ -824,6 +824,8 @@ fn item(
     mode: SpawnMode,
 ) -> SpawnItem {
     SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id: [request_byte; 16],
         job_id,
         attempt: Attempt(1),
@@ -897,7 +899,6 @@ fn worker_config(
         gpu_scrub_adapter: None,
         gpu_scrub_command: None,
         gpu_scrub_timeout_ms: 60_000,
-        gpu_every_job: false,
     }
 }
 

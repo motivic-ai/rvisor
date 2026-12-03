@@ -296,6 +296,8 @@ fn make_image_build_item(seq: u64, spec: BlobId) -> SpawnItem {
     let mut request_id = [0u8; 16];
     request_id[..8].copy_from_slice(&seq.to_le_bytes());
     SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id,
         job_id: JobId::new(1, seq),
         attempt: Attempt(1),
@@ -670,6 +672,8 @@ fn sandbox_job_exit_report_carries_zero_result() {
     let mut conn = stack.join(1, 30_000, 2_000);
 
     let item = SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id: [0x55; 16],
         job_id: JobId::new(1, 1),
         attempt: Attempt(1),
@@ -1079,6 +1083,8 @@ fn end_to_end_scheduler_and_worker_build_records_exit_with_result() {
 
     let now = now_unix_ms();
     let req = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: spec_id.tag,
         kind: JobKind::ImageBuild,

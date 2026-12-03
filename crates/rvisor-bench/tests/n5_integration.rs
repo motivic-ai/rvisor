@@ -94,6 +94,8 @@ fn read_frame(stream: &mut TcpStream) -> (FrameHeader, WorkerMessage) {
 
 fn make_item(req_byte: u8, seq: u64, attempt: u32, cpu_millis: u32, memory_mib: u32) -> SpawnItem {
     SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id: [req_byte; 16],
         job_id: JobId::new(0, seq),
         attempt: Attempt(attempt),
@@ -858,6 +860,8 @@ fn null_worker_handles_direct_terminate_on_listen_port() {
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
         items: vec![SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [0x33; 16],
             job_id,
             attempt: Attempt(1),

@@ -838,8 +838,6 @@ pub struct FreshLaunchSpec {
     pub prestarted: Option<PrestartedWarden>,
     /// The job's console, already bound to the pipes of `prestarted` if there is one.
     pub console: Option<Arc<Console>>,
-    /// Number of GPU slots requested for this sandbox (`0` for non-GPU sandboxes).
-    pub gpu_count: u16,
 }
 
 /// Spawn a dedicated supervisor thread for a newly admitted sandbox.
@@ -979,7 +977,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
         Vec::new()
     };
     // GPU jobs and data-scoped jobs must never use a pre-started warden from the idle pool.
-    if spec.gpu_count > 0 || !data_warden_args.is_empty() {
+    if spec.item.gpu_count > 0 || !data_warden_args.is_empty() {
         drop(spec.prestarted.take());
     }
     // Fence check #1: abort immediately before launching or handing off a pre-started warden
@@ -1014,15 +1012,15 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
     // exposure, and prepare the exact warden CLI GPU flags.
     let mut gpu_slots = None;
     let mut gpu_warden_args: Vec<String> = Vec::new();
-    if spec.gpu_count > 0
+    if spec.item.gpu_count > 0
         && runtime == JobRuntime::Rvisor
         && let Some(broker_mgr) = shared.gpu_broker()
     {
-        let slots = match shared
-            .hooks()
-            .gpu_cleanup
-            .acquire_clean_slots(spec.item.job_id, spec.gpu_count)
-        {
+        let slots = match shared.hooks().gpu_cleanup.acquire_clean_slots(
+            spec.item.job_id,
+            spec.item.gpu_count,
+            spec.item.gpu_kind,
+        ) {
             Ok(slots) => slots,
             Err(msg) => {
                 fail_startup(

@@ -232,6 +232,20 @@ pub fn filter_candidate(
         draining: u8::from(candidate.draining),
     };
     let ctx = StageContext {
+        free_gpus: if request.gpu_count == 0 {
+            0
+        } else if candidate.probe.gpu_classes.is_empty()
+            && request.gpu_kind == rvisor_protocol::GpuKind::ANY
+        {
+            candidate.probe.gpu_count
+        } else {
+            candidate
+                .probe
+                .gpu_classes
+                .iter()
+                .filter(|s| request.gpu_kind.matches(&s.model))
+                .fold(0u16, |n, s| n.saturating_add(s.count))
+        },
         worker: &row,
         arch: candidate.probe.arch,
         page_size_bytes: candidate.probe.page_size_bytes,
@@ -394,6 +408,8 @@ mod tests {
 
     fn base_request(tier: JobTier, cpu: u32, mem: u32) -> JobCreateRequest {
         JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,

@@ -214,6 +214,8 @@ fn make_spawn_item_with_epoch(
     memory_mib: u32,
 ) -> SpawnItem {
     SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id,
         job_id: JobId::new(1, seq),
         attempt: Attempt(attempt),

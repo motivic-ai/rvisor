@@ -61,7 +61,7 @@ use crate::net::WorkerNet;
 use crate::pager_hook::PagerLifecycleHook;
 use crate::peer_auth::{PeerKey, peer_authorized};
 use crate::pool::{WardenPool, WardenPoolConfig};
-use crate::probe::{ProbeOptions, default_identity, probe_host};
+use crate::probe::{ProbeOptions, default_identity, probe_with_gpus};
 use crate::supervisor::{
     FreshLaunchSpec, ReattachedWarden, RecoveryOutcome, SandboxControl, TerminateDelivery,
     probe_and_reattach_with_version, spawn_fresh_supervisor, spawn_reattached_supervisor,
@@ -269,7 +269,7 @@ pub fn warden_data_args(
 
 /// Wire protocol version used to frame `JoinRequest`.
 ///
-/// Always [`PROTOCOL_VERSION`] (5); every `JoinRequest` carries `tunnel_addr` and `gpu_classes`.
+/// Always [`PROTOCOL_VERSION`]; every `JoinRequest` carries `tunnel_addr` and `gpu_classes`.
 pub const fn join_request_frame_version(_probe: &HostProbe) -> u16 {
     PROTOCOL_VERSION
 }
@@ -805,7 +805,6 @@ pub struct WorkerShared {
     cgroup_hook: Option<Arc<CgroupV2Hook>>,
     job_series: JobSeriesStore,
     job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
-    gpu_every_job: bool,
     gpu_broker: Option<Arc<GpuBrokerManager>>,
     hooks: WorkerHooks,
     state: Mutex<WorkerState>,
@@ -1179,7 +1178,6 @@ impl WorkerShared {
             cgroup_hook: None,
             job_series: JobSeriesStore::new(false),
             job_lifecycle_hooks: Vec::new(),
-            gpu_every_job: false,
             gpu_broker: None,
             hooks: WorkerHooks::default_for_gpu_count(0),
             state: Mutex::new(state),
@@ -2200,11 +2198,26 @@ fn run_with(
 
     // 1. Fast host capability probe (off network/DNS).
     let probe_start = Instant::now();
-    let mut probe = probe_host(&ProbeOptions {
-        reclaimable: config.reclaimable,
-        reclaim_notice_ms: config.reclaim_notice_ms,
-        warden_bin: warden_bin.clone(),
-    });
+    let root = config
+        .gpu_broker_manager
+        .as_ref()
+        .map_or(Path::new("/"), |m| m.config().sysfs_root.as_path());
+    let inventory = host_gpu_inventory(root, &mut io::stderr());
+    let gpu_slots = inventory
+        .nvidia
+        .as_ref()
+        .map(|nv| nv.assignable_slots())
+        .unwrap_or_default();
+    let (count, classes) = advertised_gpus(&inventory, config.gpu_scrub_command.is_some());
+    let mut probe = probe_with_gpus(
+        &ProbeOptions {
+            reclaimable: config.reclaimable,
+            reclaim_notice_ms: config.reclaim_notice_ms,
+            warden_bin: warden_bin.clone(),
+        },
+        count,
+        classes,
+    );
     let tool_dirs: Vec<PathBuf> =
         env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
     let vivid = crate::vivid::advertise(config.vivid.clone(), &mut probe, &tool_dirs);
@@ -2250,7 +2263,7 @@ fn run_with(
         tunnel_addr,
         probe: probe.clone(),
     });
-    // Frame `JoinRequest` at `PROTOCOL_VERSION` (5); every join carries `tunnel_addr`
+    // Frame `JoinRequest` at `PROTOCOL_VERSION`; every join carries `tunnel_addr`
     // and `gpu_classes`.
     let join_frame_version = join_request_frame_version(&probe);
     write_worker_frame_with_version(&mut cp_stream, join_frame_version, &join_req, 1)?;
@@ -2487,14 +2500,21 @@ fn run_with(
             None
         };
         open_host_gpu_cleanup(
-            probe.gpu_count,
-            gpu_broker.as_ref().map(|m| m.config().sysfs_root.as_path()),
+            gpu_slots,
+            gpu_broker.is_some(),
             journal.dir().join("gpu-clean-marks"),
             command,
             recovery,
-            &mut io::stderr(),
         )?
     };
+    if let Some(nv) = inventory.nvidia {
+        gpu_cleanup.set_models(
+            nv.gpus
+                .into_iter()
+                .filter_map(|gpu| Some((gpu.uuid?, gpu.model)))
+                .collect(),
+        );
+    }
     if let Some(manager) = &gpu_broker {
         gpu_cleanup = gpu_cleanup.with_broker_cleaner(manager.clone());
     }
@@ -2523,7 +2543,6 @@ fn run_with(
         job_series: JobSeriesStore::new(cgroup_hook.is_some()),
         cgroup_hook,
         job_lifecycle_hooks,
-        gpu_every_job: config.gpu_every_job,
         gpu_broker,
         hooks,
         state: Mutex::new(worker_state),
@@ -2716,20 +2735,42 @@ fn reconcile_gpu_jobs(
     recovery.map(|()| recovered)
 }
 
-fn host_gpu_slots(root: &Path, log: &mut impl Write) -> Vec<rvisor_warden_gpu::scrub::GpuSlotKey> {
-    let nv = match rvisor_warden_gpu::inventory::host_gpu_inventory(root) {
-        Ok(inv) => inv.nvidia,
+fn advertised_gpus(
+    inventory: &rvisor_warden_gpu::inventory::HostGpuInventory,
+    enabled: bool,
+) -> (u16, Vec<rvisor_protocol::GpuSlotClass>) {
+    if !enabled {
+        return (0, Vec::new());
+    }
+    let classes = crate::probe::probe_gpu_classes_from_inventory(inventory);
+    let count = if classes.is_empty() {
+        inventory.nvidia.as_ref().map_or(0, |nv| {
+            u16::try_from(nv.assignable_slots().len()).unwrap_or(u16::MAX)
+        })
+    } else {
+        classes.iter().fold(0u16, |n, c| n.saturating_add(c.count))
+    };
+    (count, classes)
+}
+
+fn host_gpu_inventory(
+    root: &Path,
+    log: &mut impl Write,
+) -> rvisor_warden_gpu::inventory::HostGpuInventory {
+    let mut inv = match rvisor_warden_gpu::inventory::host_gpu_inventory(root) {
+        Ok(inv) => inv,
         Err(err) => {
             let _ = writeln!(
                 log,
                 "rvisor-worker: GPU inventory: {err}; no GPU job is served until the worker is restarted"
             );
-            None
+            return Default::default();
         }
     };
-    let Some(nv) = nv else {
-        return Vec::new();
+    let Some(nv) = &mut inv.nvidia else {
+        return inv;
     };
+    let _ = nv.populate_driver_details();
     let unreadable = nv
         .gpu_errors
         .iter()
@@ -2745,21 +2786,19 @@ fn host_gpu_slots(root: &Path, log: &mut impl Write) -> Vec<rvisor_warden_gpu::s
             "rvisor-worker: GPU inventory: card {card}: {error}; it serves no job until the worker is restarted"
         );
     }
-    nv.assignable_slots()
+    inv
 }
 
 fn open_host_gpu_cleanup(
-    gpu_count: u16,
-    broker_root: Option<&Path>,
+    slots: Vec<rvisor_warden_gpu::scrub::GpuSlotKey>,
+    broker_configured: bool,
     mark_dir: PathBuf,
     command: Option<CommandGpuScrubber>,
     recovery: io::Result<HashSet<JobId>>,
-    log: &mut impl Write,
 ) -> io::Result<(GpuCleanupHook, Option<crate::hooks::ScrubThread>)> {
-    if gpu_count == 0 && broker_root.is_none() {
+    if slots.is_empty() && !broker_configured {
         return Ok((GpuCleanupHook::default_for_gpu_count(0), None));
     }
-    let slots = host_gpu_slots(broker_root.unwrap_or(Path::new("/")), log);
     let stop = command.as_ref().map(|cmd| cmd.stop.clone());
     let adapter = Arc::new(match command {
         Some(cmd) => PersistedGpuScrubAdapter::open_for_worker(
@@ -3488,7 +3527,7 @@ fn admit_fresh_item(
     // An rvisor sandbox under a warden: the one kind with a pool, a console, a NIC, GPUs
     // and, so far, a snapshot.
     let warden = !self_supervised && !vivid;
-    let gpu_count = u16::from(warden && shared.gpu_every_job && shared.gpu_broker.is_some());
+    let gpu_count = item.gpu_count;
     let self_bin = if self_supervised && bare::SUPPORTED {
         env::current_exe().ok()
     } else {
@@ -3511,7 +3550,10 @@ fn admit_fresh_item(
         Some(RefusalReason::Draining)
     } else if let Err(reason) = spec_validation {
         Some(reason)
-    } else if bare != (item.runtime == JobRuntime::Bare) || (is_image_build && vivid) {
+    } else if bare != (item.runtime == JobRuntime::Bare)
+        || (is_image_build && vivid)
+        || (gpu_count > 0 && !warden)
+    {
         Some(RefusalReason::InvalidSpec)
     } else if (is_manifest && shared.negotiated_protocol_version < 2)
         || (self_supervised && self_bin.is_none())
@@ -3528,8 +3570,9 @@ fn admit_fresh_item(
     {
         Some(RefusalReason::Tombstoned)
     } else if (gpu_count > 0
-        && (shared.hooks.gpu_cleanup.cleanup_pending(item.job_id)
-            || shared.hooks.gpu_cleanup.clean_slot_count() < usize::from(gpu_count)))
+        && (shared.gpu_broker.is_none()
+            || shared.hooks.gpu_cleanup.cleanup_pending(item.job_id)
+            || shared.hooks.gpu_cleanup.clean_slot_count(item.gpu_kind) < usize::from(gpu_count)))
         || !state.can_fit(item.limits)
         || !state.exposure.can_admit(initial_exposure_bytes, outcome)
     {
@@ -3666,7 +3709,6 @@ fn admit_fresh_item(
         control,
         prestarted,
         console,
-        gpu_count,
     })))
 }
 
@@ -5404,7 +5446,6 @@ mod tests {
             cgroup_hook: None,
             job_series: JobSeriesStore::new(false),
             job_lifecycle_hooks: Vec::new(),
-            gpu_every_job: false,
             gpu_broker: None,
             hooks: WorkerHooks::default_for_gpu_count(0),
             state: Mutex::new(state),
@@ -6060,6 +6101,8 @@ mod tests {
         st.shutdown = true;
         let shared = make_test_shared(&tmp, st, Arc::new(LocalSnapshotBackend), None);
         let item = SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [0x55; 16],
             job_id: JobId::new(1, 5),
             attempt: Attempt(1),
@@ -6543,6 +6586,8 @@ mod tests {
 
         let spec = crate::supervisor::FreshLaunchSpec {
             item: SpawnItem {
+                gpu_count: 0,
+                gpu_kind: rvisor_protocol::GpuKind::ANY,
                 request_id: [0xAB; 16],
                 job_id,
                 attempt,
@@ -6574,7 +6619,6 @@ mod tests {
             control,
             prestarted: None,
             console: None,
-            gpu_count: 0,
         };
 
         let handle = crate::supervisor::spawn_fresh_supervisor(Arc::clone(&shared), spec).unwrap();
@@ -6596,6 +6640,8 @@ mod tests {
 
     fn vivid_item(job_id: JobId, source: SpawnSource) -> SpawnItem {
         SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [job_id.sequence as u8; 16],
             job_id,
             attempt: Attempt(1),
@@ -6688,7 +6734,11 @@ mod tests {
             };
             cp.set_read_timeout(Some(bound)).unwrap();
             let (hdr, msg) = read_worker_frame(&mut cp).unwrap().unwrap();
-            assert!(matches!(msg, WorkerMessage::JoinRequest(_)));
+            let WorkerMessage::JoinRequest(join) = msg else {
+                panic!("expected join")
+            };
+            assert_eq!(join.probe.gpu_count, 0);
+            assert!(join.probe.gpu_classes.is_empty());
             crate::wire::write_worker_frame(
                 &mut cp,
                 &WorkerMessage::JoinResponse(rvisor_protocol::JoinResponse {
@@ -6749,16 +6799,21 @@ mod tests {
         )
         .unwrap();
         let (hook, _) = open_host_gpu_cleanup(
-            1,
-            Some(&root),
+            host_gpu_inventory(&root, &mut io::sink())
+                .nvidia
+                .unwrap()
+                .assignable_slots(),
+            true,
             tmp.0.join("marks"),
             None,
             Ok(HashSet::new()),
-            &mut io::sink(),
         )
         .unwrap();
-        assert_eq!(hook.clean_slot_count(), 0);
-        assert!(hook.acquire_clean_slots(JobId::new(1, 1), 1).is_err());
+        assert_eq!(hook.clean_slot_count(rvisor_protocol::GpuKind::ANY), 0);
+        assert!(
+            hook.acquire_clean_slots(JobId::new(1, 1), 1, rvisor_protocol::GpuKind::ANY)
+                .is_err()
+        );
     }
 
     #[test]
@@ -6792,7 +6847,10 @@ mod tests {
         card(4, "GPU Excluded: Yes\n");
 
         let mut log = Vec::new();
-        let slots = host_gpu_slots(&root, &mut log);
+        let slots = host_gpu_inventory(&root, &mut log)
+            .nvidia
+            .unwrap()
+            .assignable_slots();
         assert_eq!(
             slots,
             [GpuSlotKey::whole_gpu(1, parse_gpu_uuid(uuid).unwrap())]
@@ -6816,12 +6874,14 @@ mod tests {
         let error = fs::read_to_string(&version).unwrap_err();
         let open = |log: &mut Vec<u8>| {
             open_host_gpu_cleanup(
-                1,
-                Some(&tmp.0),
+                host_gpu_inventory(&tmp.0, log)
+                    .nvidia
+                    .map(|nv| nv.assignable_slots())
+                    .unwrap_or_default(),
+                true,
                 tmp.0.join("marks"),
                 None,
                 Ok(HashSet::new()),
-                log,
             )
             .unwrap()
             .0
@@ -6834,11 +6894,17 @@ mod tests {
                 "rvisor-worker: GPU inventory: {error}; no GPU job is served until the worker is restarted\n"
             )
         );
-        assert_eq!(hook.clean_slot_count(), 0);
-        assert!(hook.acquire_clean_slots(JobId::new(1, 1), 1).is_err());
+        assert_eq!(hook.clean_slot_count(rvisor_protocol::GpuKind::ANY), 0);
+        assert!(
+            hook.acquire_clean_slots(JobId::new(1, 1), 1, rvisor_protocol::GpuKind::ANY)
+                .is_err()
+        );
         fs::remove_dir(version).unwrap();
         let mut log = Vec::new();
-        assert_eq!(open(&mut log).clean_slot_count(), 0);
+        assert_eq!(
+            open(&mut log).clean_slot_count(rvisor_protocol::GpuKind::ANY),
+            0
+        );
         assert!(log.is_empty());
     }
 
@@ -6876,7 +6942,7 @@ mod tests {
             .start_scrubbing(Arc::new(AtomicBool::new(false)))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
-        while adapter.clean_slot_count() != 0 {
+        while adapter.clean_slot_count(&|_| true) != 0 {
             assert!(
                 Instant::now() < deadline,
                 "scanner still reports the first clean slot"
@@ -6884,8 +6950,7 @@ mod tests {
             thread::yield_now();
         }
         let job = JobId::new(1, 1);
-        assert!(adapter.acquire_clean_slots(job, 1).is_err());
-        inner.gpu_every_job = true;
+        assert!(adapter.acquire_clean_slots(job, 1, &|_| true).is_err());
         inner.gpu_broker = Some(Arc::new(GpuBrokerManager::new(GpuBrokerConfig::new(
             tmp.0.join("cg"),
             tmp.0.join("state"),
@@ -6896,6 +6961,7 @@ mod tests {
         inner.hooks.gpu_cleanup = GpuCleanupHook::new(adapter);
         let mut item = vivid_item(job, VIVID_COLD_BOOT);
         item.runtime = JobRuntime::Rvisor;
+        item.gpu_count = 1;
         spawn_one(&shared, &writer, item);
         let (_, reply) = read_worker_frame(&mut replies).unwrap().unwrap();
         assert!(
@@ -6924,7 +6990,6 @@ mod tests {
             .unwrap(),
         );
         assert!(adapter.scrub_slot(&slot).unwrap().is_clean());
-        inner.gpu_every_job = true;
         inner.gpu_broker = Some(Arc::new(GpuBrokerManager::new(GpuBrokerConfig::new(
             tmp.0.join("cg"),
             tmp.0.join("state"),
@@ -6939,20 +7004,28 @@ mod tests {
         // Two cleanups of one job: it stays excluded until the last has ended.
         let cleanings = [hook.begin_cleanup(job), hook.begin_cleanup(job)];
         for cleaning in cleanings {
-            assert_eq!(hook.clean_slot_count(), 1);
+            assert_eq!(hook.clean_slot_count(rvisor_protocol::GpuKind::ANY), 1);
             let mut item = vivid_item(job, VIVID_COLD_BOOT);
             item.runtime = JobRuntime::Rvisor;
+            item.gpu_count = 1;
             spawn_one(&shared, &writer, item);
             let (_, reply) = read_worker_frame(&mut replies).unwrap().unwrap();
             assert!(
                 matches!(reply, WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Refused(RefusalReason::NoCapacity))
             );
-            assert!(hook.acquire_clean_slots(job, 1).is_err());
+            assert!(
+                hook.acquire_clean_slots(job, 1, rvisor_protocol::GpuKind::ANY)
+                    .is_err()
+            );
             drop(cleaning);
         }
         assert!(!hook.cleanup_pending(job));
         // Another job was never held back, and this one may lease again.
-        assert_eq!(hook.acquire_clean_slots(job, 1).unwrap(), [slot]);
+        assert_eq!(
+            hook.acquire_clean_slots(job, 1, rvisor_protocol::GpuKind::ANY)
+                .unwrap(),
+            [slot]
+        );
     }
 
     /// The two paths that end a job mark its GPU cleanup as under way before they give up the
@@ -8626,8 +8699,8 @@ exec sleep 20"#,
             slot: GpuSlotKey,
         }
         impl GpuScrubAdapter for SingleSlotAdapter {
-            fn clean_slot_count(&self) -> usize {
-                1
+            fn clean_slot_count(&self, eligible: &dyn Fn(&GpuSlotKey) -> bool) -> usize {
+                usize::from(eligible(&self.slot))
             }
             fn on_job_assign(&self, _job_id: JobId, _device_minors: &[u32]) -> Result<(), String> {
                 Ok(())
@@ -8636,7 +8709,9 @@ exec sleep 20"#,
                 &self,
                 _job_id: JobId,
                 count: u16,
+                eligible: &dyn Fn(&GpuSlotKey) -> bool,
             ) -> Result<Vec<GpuSlotKey>, String> {
+                assert!(eligible(&self.slot));
                 assert_eq!(count, 1);
                 Ok(vec![self.slot])
             }
@@ -8837,7 +8912,6 @@ exec sleep 20"#,
             Arc::clone(&cg_hook) as Arc<dyn JobLifecycleHook>,
             Arc::clone(&probe_hook) as Arc<dyn JobLifecycleHook>,
         ];
-        shared_inner.gpu_every_job = true;
         shared_inner.gpu_broker = Some(Arc::clone(&broker_mgr));
         shared_inner.hooks.gpu_cleanup = GpuCleanupHook::new(Arc::new(SingleSlotAdapter { slot }));
         let shared = Arc::new(shared_inner);
@@ -8889,6 +8963,8 @@ exec sleep 20"#,
         ));
 
         let item = SpawnItem {
+            gpu_count: 1,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [0x91; 16],
             job_id,
             tenant_id: 1,
@@ -8922,7 +8998,6 @@ exec sleep 20"#,
             warden_protocol_version: PROTOCOL_VERSION,
             max_warden_protocol_version: PROTOCOL_VERSION,
             prestarted: None,
-            gpu_count: 1,
             console: None,
             job_dir: None,
         };
