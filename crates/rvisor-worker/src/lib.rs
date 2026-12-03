@@ -106,6 +106,7 @@ pub use probe::{
     ProbeOptions, detect_gpu_classes, probe_gpu_classes_from_inventory,
     probe_gpu_classes_from_root, probe_host,
 };
+pub use supervisor::MAX_COLD_BOOT_SPEC_BYTES;
 pub use telemetry::{
     TelemetrySnapshotInput, WatermarkTracker, WorkerLocality, build_telemetry_batch,
 };

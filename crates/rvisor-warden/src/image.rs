@@ -54,6 +54,7 @@ pub struct SpecOptions {
 pub fn resolve_cold_boot_from_store(
     store: &Arc<dyn BlobStore>,
     spec_blob: &BlobId,
+    net_policy_enforced: bool,
 ) -> Result<(ResolvedColdBoot, SpecOptions), WardenError> {
     let spec = store.get_cold_boot_spec(spec_blob)?;
     let ColdBootOptions {
@@ -65,7 +66,7 @@ pub fn resolve_cold_boot_from_store(
     } = spec.options;
     let refused: Vec<&str> = [
         (user.is_some(), "user"),
-        (net_policy.is_some(), "net_policy"),
+        (!net_policy_enforced && net_policy.is_some(), "net_policy"),
         (!volume_mounts.is_empty(), "volume_mounts"),
     ]
     .into_iter()
@@ -402,7 +403,7 @@ mod tests {
         };
         let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
 
-        let (resolved, _) = resolve_cold_boot_from_store(&store, &spec_id).unwrap();
+        let (resolved, _) = resolve_cold_boot_from_store(&store, &spec_id, false).unwrap();
         assert_eq!(resolved.elf_bytes, elf_payload);
         assert_eq!(
             resolved.argv,
@@ -439,7 +440,7 @@ mod tests {
         let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
 
         let Err(WardenError::ImageResolve(message)) =
-            resolve_cold_boot_from_store(&store, &spec_id)
+            resolve_cold_boot_from_store(&store, &spec_id, false)
         else {
             panic!("a spec with options must be refused");
         };
@@ -447,6 +448,36 @@ mod tests {
             message.ends_with("cannot apply: user, net_policy, volume_mounts"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn refuses_net_policy_unless_enforced() {
+        let tmp = TempDir::new("net-policy");
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&tmp.0).unwrap());
+
+        let (elf_id, _) = store.put_data(b"\x7fELF-raw-payload").unwrap();
+        let spec = ColdBootSpec {
+            image: elf_id,
+            argv: vec!["/bin/spinloop".into()],
+            env: Vec::new(),
+            tty: false,
+            options: ColdBootOptions {
+                net_policy: Some(vec![1, 2, 3]),
+                ..Default::default()
+            },
+        };
+        let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
+
+        let Err(WardenError::ImageResolve(message)) =
+            resolve_cold_boot_from_store(&store, &spec_id, false)
+        else {
+            panic!("net_policy must be refused without --net-policy-enforced");
+        };
+        assert!(message.ends_with("cannot apply: net_policy"), "{message}");
+
+        let (resolved, _) = resolve_cold_boot_from_store(&store, &spec_id, true)
+            .expect("net_policy must resolve when --net-policy-enforced is set");
+        assert_eq!(resolved.argv, vec![b"/bin/spinloop".to_vec()]);
     }
 
     #[test]
@@ -480,7 +511,8 @@ mod tests {
             options: Default::default(),
         };
         let (spec_default_id, _) = store.put_cold_boot_spec(&spec_default).unwrap();
-        let (resolved_default, _) = resolve_cold_boot_from_store(&store, &spec_default_id).unwrap();
+        let (resolved_default, _) =
+            resolve_cold_boot_from_store(&store, &spec_default_id, false).unwrap();
         assert!(resolved_default.elf_bytes.is_empty());
         assert!(resolved_default.rootfs.is_some());
         assert!(resolved_default.tty);
@@ -507,7 +539,8 @@ mod tests {
             options: Default::default(),
         };
         let (spec_bare_id, _) = store.put_cold_boot_spec(&spec_bare).unwrap();
-        let (resolved_bare, _) = resolve_cold_boot_from_store(&store, &spec_bare_id).unwrap();
+        let (resolved_bare, _) =
+            resolve_cold_boot_from_store(&store, &spec_bare_id, false).unwrap();
         assert!(resolved_bare.rootfs.is_some());
         assert_eq!(resolved_bare.argv, vec![b"app".to_vec(), b"arg1".to_vec()]);
         assert_eq!(resolved_bare.execfn, b"/usr/bin/app".to_vec());
@@ -527,7 +560,8 @@ mod tests {
         let (spec_cwd_id, _) = store
             .put_cold_boot_spec(&spec_cwd(Some("/usr/bin")))
             .unwrap();
-        let (resolved_cwd, options) = resolve_cold_boot_from_store(&store, &spec_cwd_id).unwrap();
+        let (resolved_cwd, options) =
+            resolve_cold_boot_from_store(&store, &spec_cwd_id, false).unwrap();
         assert!(resolved_cwd.execfn.ends_with(b"app"));
         assert_eq!(
             options,
@@ -537,7 +571,7 @@ mod tests {
             }
         );
         let (spec_no_cwd_id, _) = store.put_cold_boot_spec(&spec_cwd(None)).unwrap();
-        assert!(resolve_cold_boot_from_store(&store, &spec_no_cwd_id).is_err());
+        assert!(resolve_cold_boot_from_store(&store, &spec_no_cwd_id, false).is_err());
 
         // 3. Nonexistent path inside image returns ImageResolve error.
         let spec_missing = ColdBootSpec {
@@ -548,7 +582,7 @@ mod tests {
             options: Default::default(),
         };
         let (spec_missing_id, _) = store.put_cold_boot_spec(&spec_missing).unwrap();
-        let err = resolve_cold_boot_from_store(&store, &spec_missing_id).unwrap_err();
+        let err = resolve_cold_boot_from_store(&store, &spec_missing_id, false).unwrap_err();
         assert!(matches!(err, WardenError::ImageResolve(_)));
 
         // 4. PATH scan skips non-directory entries (regular file in PATH), resolves
@@ -581,7 +615,7 @@ mod tests {
             options: Default::default(),
         };
         let (spec_rel_id, _) = store.put_cold_boot_spec(&spec_rel).unwrap();
-        let (resolved_rel, _) = resolve_cold_boot_from_store(&store, &spec_rel_id).unwrap();
+        let (resolved_rel, _) = resolve_cold_boot_from_store(&store, &spec_rel_id, false).unwrap();
         assert_eq!(resolved_rel.execfn, b"/usr/bin/app".to_vec());
         assert_eq!(
             resolved_rel.envp,
