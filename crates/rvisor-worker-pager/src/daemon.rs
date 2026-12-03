@@ -747,6 +747,39 @@ fn accept_unix_loop(
     }
 }
 
+struct SessionGuard<'a> {
+    shared: &'a DaemonShared,
+    job_id: JobId,
+    session_id: u64,
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        let shared = self.shared;
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut active = shared
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active.get(&self.job_id) != Some(&self.session_id) {
+                return;
+            }
+            active.remove(&self.job_id);
+        }
+
+        shared.peers.release_for_job(self.job_id);
+        // A registered sandbox may still hold descriptors, so keep its charge until unregister.
+        if shared.lookup_sandbox(self.job_id).is_ok() {
+            shared.cache.release_all_pins(self.job_id);
+        } else {
+            shared.cache.release_job(self.job_id);
+        }
+    }
+}
+
 fn serve_session(
     shared: Arc<DaemonShared>,
     bound_job_id: Option<JobId>,
@@ -880,13 +913,16 @@ fn serve_session(
     // Register this session's generation token so an old session closing never races with a
     // fast reconnect from the same `job_id`.
     let session_id = shared.next_session_id.fetch_add(1, Ordering::Relaxed);
-    {
-        shared
-            .active_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(job_id, session_id);
-    }
+    shared
+        .active_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(job_id, session_id);
+    let _session = SessionGuard {
+        shared: &shared,
+        job_id,
+        session_id,
+    };
 
     // Phase 2: Main request/response dispatch loop.
     loop {
@@ -955,32 +991,6 @@ fn serve_session(
     }
 
     endpoint.close();
-
-    // Phase 3: If the sandbox disconnected during normal operation (NOT during daemon shutdown /
-    // restart), release all pins held by `job_id` so unpinned cache files can be evicted. Its
-    // charge stays until the worker unregisters it, unless that already happened.
-    if !shared.shutdown.load(Ordering::Acquire) {
-        let should_release = {
-            let mut active = shared
-                .active_sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if active.get(&job_id) == Some(&session_id) {
-                active.remove(&job_id);
-                true
-            } else {
-                false
-            }
-        };
-        if should_release {
-            shared.peers.release_for_job(job_id);
-            if shared.lookup_sandbox(job_id).is_ok() {
-                shared.cache.release_all_pins(job_id);
-            } else {
-                shared.cache.release_job(job_id);
-            }
-        }
-    }
 }
 
 fn dispatch_request(
@@ -2169,6 +2179,112 @@ const _ERROR_CODE_CHECK: ErrorCode = ErrorCode::Internal;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::PagerClient;
+    use rvisor_blob::{BlobClass, BlobError, BlobMeta, BlobStore, MemoryStore};
+    use rvisor_ring::MemfdRegion;
+
+    struct PanicOnRead {
+        store: MemoryStore,
+        blob: BlobId,
+    }
+
+    impl BlobStore for PanicOnRead {
+        fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+            self.store.put(id, data)
+        }
+
+        fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+            assert_ne!(*id, self.blob, "injected blob read panic");
+            self.store.get(id)
+        }
+
+        fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+            assert_ne!(*id, self.blob, "injected blob read panic");
+            self.store.get_range(id, offset, len)
+        }
+
+        fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+            self.store.head(id)
+        }
+
+        fn delete(&self, id: &BlobId, version: Option<&str>) -> Result<bool, BlobError> {
+            self.store.delete(id, version)
+        }
+
+        fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+            self.store.list(class)
+        }
+    }
+
+    impl PagerBlobStore for PanicOnRead {}
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "rvisor-sess-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn session_panic_releases_job_resources() {
+        let dir = TempDir::new();
+        let store = MemoryStore::new();
+        let (healthy, _) = store.put_data(b"healthy").unwrap();
+        let (fault, _) = store.put_data(b"fault").unwrap();
+        let daemon = PagerDaemon::new(
+            PagerConfig::new(&dir.0),
+            Arc::new(PanicOnRead { store, blob: fault }),
+        )
+        .unwrap();
+        let job = JobId {
+            shard: 1,
+            sequence: 2,
+        };
+        daemon
+            .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+            .unwrap();
+        let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
+        let mut client = PagerClient::connect_unix(job, &socket)
+            .unwrap()
+            .with_timeout(Some(Duration::from_secs(5)));
+        client.resolve_blob(healthy, 0, 1).unwrap();
+        let fd = MemfdRegion::create("session-panic", 1).unwrap();
+        client.peer_serve("transfer", &fd, 1).unwrap();
+        assert_eq!(daemon.cache_stats().pinned_blobs, 1);
+        assert_eq!(daemon.peers().len(), 1);
+
+        let err = client.resolve_blob(fault, 0, 1).unwrap_err();
+        assert!(err.is_closed(), "expected closed session, got {err:?}");
+        assert_eq!(daemon.cache_stats().pinned_blobs, 0);
+        assert!(
+            !daemon
+                .shared
+                .active_sessions
+                .lock()
+                .unwrap()
+                .contains_key(&job)
+        );
+        assert!(daemon.peers().is_empty());
+
+        let mut replacement = PagerClient::connect_unix(job, &socket).unwrap();
+        replacement.resolve_blob(healthy, 0, 1).unwrap();
+        assert_eq!(daemon.cache_stats().pinned_blobs, 1);
+    }
 
     #[test]
     fn stats_round_trip_every_field() {
