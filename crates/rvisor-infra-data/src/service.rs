@@ -1138,7 +1138,8 @@ struct PendingBurstDrain<'a> {
 enum BurstPrepareResult {
     Pipelineable(PreparedBurstItem),
     /// Frame requires synchronous single-frame execution after flushing prior enqueued ops
-    /// (e.g. bounded counter, remote-global proxy, non-durable op, or empty no-op batch).
+    /// (e.g. bounded counter, remote-global proxy, non-durable op, empty no-op batch, or a
+    /// catalog lookup error behind pending work).
     FallbackSync(BufferedBurstFrame),
     /// Frame failed pure validation/lookup before touching any object state.
     ImmediateErr(FrameHeader, DataError),
@@ -4530,7 +4531,8 @@ impl DataService {
             shared_outputs.lock().unwrap_or_else(|e| e.into_inner())[slot_idx] = Some(outcome);
         };
         for (slot_idx, frame) in frames.drain(..).enumerate() {
-            let prepared = self.prepare_burst_frame(caller, slot_idx, frame);
+            let has_pending = !pending_run.is_empty() || !pending_drains.is_empty();
+            let prepared = self.prepare_burst_frame(caller, slot_idx, frame, has_pending);
             if pending_run.first().is_some_and(|first| match &prepared {
                 BurstPrepareResult::Pipelineable(item) => {
                     first.entry.meta.object_id != item.entry.meta.object_id
@@ -4589,6 +4591,7 @@ impl DataService {
         caller: Caller<'_>,
         slot_idx: usize,
         frame: BufferedBurstFrame,
+        has_pending: bool,
     ) -> BurstPrepareResult {
         let durable_flag = (frame.hdr.flags & FLAG_DURABLE) != 0;
         match frame.hdr.opcode {
@@ -4611,6 +4614,7 @@ impl DataService {
                     Opcode::CounterAdd,
                 ) {
                     Ok(e) => e,
+                    Err(_) if has_pending => return BurstPrepareResult::FallbackSync(frame),
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
                 let durable = durable_flag || entry.meta.durable_default;
@@ -4666,6 +4670,7 @@ impl DataService {
                     Opcode::DictPut,
                 ) {
                     Ok(e) => e,
+                    Err(_) if has_pending => return BurstPrepareResult::FallbackSync(frame),
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
                 let durable = durable_flag || entry.meta.durable_default;
@@ -4710,6 +4715,7 @@ impl DataService {
                     Opcode::DictDelete,
                 ) {
                     Ok(e) => e,
+                    Err(_) if has_pending => return BurstPrepareResult::FallbackSync(frame),
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
                 let durable = durable_flag || entry.meta.durable_default;
@@ -4746,6 +4752,7 @@ impl DataService {
                     Opcode::RingAppend,
                 ) {
                     Ok(e) => e,
+                    Err(_) if has_pending => return BurstPrepareResult::FallbackSync(frame),
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
                 let durable = durable_flag || entry.meta.durable_default;
@@ -4779,6 +4786,7 @@ impl DataService {
                     Opcode::QueuePut,
                 ) {
                     Ok(e) => e,
+                    Err(_) if has_pending => return BurstPrepareResult::FallbackSync(frame),
                     Err(err) => return BurstPrepareResult::ImmediateErr(frame.hdr, err),
                 };
                 let durable = durable_flag || entry.meta.durable_default;
