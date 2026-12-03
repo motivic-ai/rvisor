@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_protocol::JobId;
+
 pub const ADMIN: &str = "test-location-admin";
 
 struct TempDirGuard(PathBuf);
@@ -125,24 +127,24 @@ pub struct LiveApi {
 }
 
 impl LiveApi {
-    pub fn start(log: SocketAddr) -> Self {
+    pub fn start(log: SocketAddr, signer: Option<&str>) -> Self {
         let dir = TempDirGuard::new();
         let addr_file = dir.0.join("api.addr");
-        let mut child = ChildGuard(
-            Command::new(build_rvisor_infra_api())
-                .args([
-                    "--log",
-                    &log.to_string(),
-                    "--listen",
-                    "127.0.0.1:0",
-                    "--api-key",
-                    ADMIN,
-                    "--addr-file",
-                ])
-                .arg(&addr_file)
-                .spawn()
-                .expect("spawn rvisor-infra-api"),
-        );
+        let mut command = Command::new(build_rvisor_infra_api());
+        command.args([
+            "--log",
+            &log.to_string(),
+            "--listen",
+            "127.0.0.1:0",
+            "--api-key",
+            ADMIN,
+            "--addr-file",
+        ]);
+        command.arg(&addr_file);
+        if let Some(token) = signer {
+            command.args(["--ingress-signer-token", token]);
+        }
+        let mut child = ChildGuard(command.spawn().expect("spawn rvisor-infra-api"));
         let deadline = Instant::now() + Duration::from_secs(20);
         let addr = loop {
             if let Ok(contents) = fs::read_to_string(&addr_file) {
@@ -186,6 +188,33 @@ impl LiveApi {
         let (headers, body) = raw.split_once("\r\n\r\n").expect("HTTP response");
         let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
         (status, body.to_owned())
+    }
+
+    pub fn router_token(&self) -> String {
+        let (status, body) = self.request(
+            "POST",
+            "/v1/internal/services/svc-a/router-tokens",
+            Some(ADMIN),
+            r#"{"tenant_id":100}"#,
+        );
+        assert_eq!(status, 201, "{body}");
+        let (_, value) = body
+            .split_once(r#""token":""#)
+            .expect("issued router token");
+        json_string(value).unwrap()
+    }
+
+    pub fn write_pool(&self, service: &str, jobs: &[JobId]) {
+        let replicas = jobs
+            .iter()
+            .map(|job| format!(r#"{{"job_id":"{job}","endpoint":"127.0.0.1:8080"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = format!(
+            r#"{{"hostname":"{service}.apps.rvisor.local","tenant_id":100,"target":{{"kind":"replica_pool","service_id":"{service}","network_id":100,"replicas":[{replicas}]}}}}"#
+        );
+        let (status, body) = self.request("POST", "/v1/ingress/routes", Some(ADMIN), &body);
+        assert_eq!(status, 201, "{body}");
     }
 
     pub fn tenant_key(&self) -> String {
