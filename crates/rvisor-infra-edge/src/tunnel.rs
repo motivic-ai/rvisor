@@ -10,8 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use rvisor_protocol::{JobId, PlacementEpoch, WireError, WorkerId};
 
 use crate::crypto::{
-    CryptoError, RelaySubkey, aead_seal_in_place, chacha20_xor_in_place, hmac_sha256_parts,
-    verify_aead_tag, verify_hmac_sha256_parts,
+    CryptoError, RelaySubkey, aead_seal_in_place, chacha20_xor_in_place, hmac_sha256,
+    hmac_sha256_parts, verify_aead_tag, verify_hmac_sha256_parts,
 };
 
 /// Magic bytes identifying an rvisor dataplane UDP tunnel frame (`"RVTN"`).
@@ -44,6 +44,14 @@ pub const HAIRPIN_AEAD_OVERHEAD: usize = AEAD_ENVELOPE_OVERHEAD;
 
 /// Wire size of the intra-region HMAC-SHA256 authentication trailer.
 pub const HMAC_TRAILER_LEN: usize = 32;
+
+/// Domain label for the same-region tunnel MAC key.
+pub const INTRA_REGION_MAC_LABEL: &[u8] = b"rvisor intra-region tunnel mac";
+
+/// Derive the HMAC-SHA256 key for authenticating same-region tunnel frames.
+pub fn intra_region_mac_key(tunnel_key: &[u8; 32]) -> [u8; 32] {
+    hmac_sha256(tunnel_key, INTRA_REGION_MAC_LABEL)
+}
 
 /// Returns `true` if `version` is within `[N - 1, N]` (`1..=2`).
 #[inline]
@@ -778,6 +786,38 @@ pub(crate) fn open_relay_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intra_region_mac_key_fixed_vector() {
+        let tunnel_key = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            intra_region_mac_key(&tunnel_key),
+            [
+                0xbe, 0x8c, 0x3c, 0xbf, 0x86, 0x30, 0x33, 0xdb, 0x51, 0x64, 0x9b, 0x1f, 0xc8, 0x91,
+                0xa1, 0x36, 0x4b, 0x13, 0x57, 0x52, 0x27, 0x81, 0xd5, 0xf1, 0x67, 0xfb, 0x63, 0xf1,
+                0x9f, 0x45, 0xac, 0xfb
+            ]
+        );
+    }
+
+    #[test]
+    fn intra_region_mac_key_matches_switch_and_separates_primitives() {
+        for tunnel_key in [[0; 32], [0x42; 32], [0xff; 32]] {
+            let mac_key = intra_region_mac_key(&tunnel_key);
+            assert_eq!(
+                mac_key,
+                rvisor_worker_switch::intra_region_mac_key(&tunnel_key)
+            );
+            assert_ne!(mac_key, tunnel_key);
+            assert_ne!(
+                mac_key,
+                rvisor_worker_switch::derive_subkey(
+                    &tunnel_key,
+                    b"rvisor-worker switch policy tokens"
+                )
+            );
+        }
+    }
 
     #[test]
     fn tunnel_header_v1_v2_and_moved_roundtrip() {

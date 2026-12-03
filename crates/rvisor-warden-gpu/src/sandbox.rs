@@ -12,6 +12,17 @@
 //! - `--nvidia-driver-layer <dir>`: optional absolute directory containing host-matching
 //!   NVIDIA userspace libraries and tools to validate or stage read-only into the guest.
 //! - `--dxg-adapter <high:low>`, repeatable: a WSL2 `/dev/dxg` adapter LUID, hex.
+//!
+//! Before the guest's device files exist, the broker opens every assigned card's node and the
+//! warden checks, through the broker, the driver's card table and each RM id's UUID against
+//! `uuid=`. No warden closes those card descriptors: the broker holds them until its last
+//! warden has left, so across a handover too. In the 615.71.09 driver's source an open node
+//! delays the card's removal, and the minor is freed only when removal completes (read, not
+//! run; an external GPU that falls off the bus is the exception it names), so the minor stays
+//! on the checked card for as long as the guest can open it. This holds for a sandbox this
+//! code started: a warden that takes over one started before the check inherits no pin. Not
+//! checked: that `<dev_dir>/nvidia<minor>` is the driver's node for that minor, a MIG slice's
+//! own identity, other driver versions.
 
 use std::path::{Path, PathBuf};
 
@@ -408,7 +419,7 @@ pub fn parse_luid(s: &str) -> Result<WinLuid, String> {
 }
 
 #[cfg(target_os = "linux")]
-pub use install::InstalledSandboxGpus;
+pub use install::{InstalledSandboxGpus, standin_uuid_check};
 
 #[cfg(target_os = "linux")]
 mod install {
@@ -416,17 +427,20 @@ mod install {
 
     use rvisor_kernel_fs::{Filesystem, Vfs};
     use rvisor_kernel_table::RegisteredThread;
+    use rvisor_warden_gpuio::nv_query as rm;
 
     use super::{SandboxDevices, SandboxGpus};
-    use crate::abi::structs::NvIoctlCardInfo;
+    use crate::abi::structs::{NvIoctlCardInfo, Nvos54Parameters};
     use crate::broker_transport::GpuioBrokerTransport;
     use crate::chardev::{
         DeviceRegistry, NvidiaDeviceFile, install_dxg_device, install_nvidia_devices,
         install_nvidia_devices_mappable,
     };
     use crate::dxg::{DXG_DEVICE_PATH, DxgProxy, probe_host_adapters};
-    use crate::nvidia::{HostGpuConfig, NV_MAX_DEVICES, NvidiaProxy};
-    use crate::passthrough::{BrokerTransport, CapabilityMask, PassthroughFd};
+    use crate::nvidia::{GpuUuid, HostGpuConfig, NV_MAX_DEVICES, NvidiaProxy};
+    use crate::passthrough::{
+        BrokerFdId, BrokerTransport, CapabilityMask, PassthroughFd, StagedBlock,
+    };
 
     const O_RDWR: u32 = 2;
     const CARD_INFO_LEN: usize = NV_MAX_DEVICES * NvIoctlCardInfo::SIZE;
@@ -510,16 +524,11 @@ mod install {
     /// and, when given, PCI ids.
     fn check_card_table(
         transport: &GpuioBrokerTransport,
-        dev_dir: &str,
+        fd: BrokerFdId,
         gpus: &[HostGpuConfig],
     ) -> Result<(), String> {
-        let ctl = format!("{dev_dir}/nvidiactl");
-        let fd = transport
-            .open_device(&ctl, O_RDWR)
-            .map_err(|e| format!("does not open {ctl}: {e}"))?;
         let mut table = vec![0u8; CARD_INFO_LEN];
         let ret = transport.ioctl(fd, NV_ESC_CARD_INFO_IOWR, 0, &mut table);
-        let _ = transport.close_fd(fd);
         match ret {
             Ok(0) => {}
             Ok(r) => return Err(format!("NV_ESC_CARD_INFO returned {r}")),
@@ -565,6 +574,152 @@ mod install {
         Ok(())
     }
 
+    fn ioctl_result(ret: Result<i32, crate::passthrough::PassthroughError>) -> Result<(), String> {
+        match ret {
+            Ok(0) => Ok(()),
+            Ok(r) => Err(format!("ioctl returned {r}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn driver_uuid(
+        transport: &GpuioBrokerTransport,
+        fd: BrokerFdId,
+        client: u32,
+        gpu_id: u32,
+    ) -> Result<GpuUuid, String> {
+        let params = rm::encode_gpu_uuid_req(gpu_id, rm::UuidFormat::Binary);
+        let primary = rm::encode_nvos54_control(
+            client,
+            client,
+            rm::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID,
+            0,
+            params.len() as u32,
+        );
+        let cmd = rm::linux_iowr(rm::NV_IOCTL_MAGIC, rm::NV_ESC_RM_CONTROL, primary.len());
+        let mut block = StagedBlock::new(primary.to_vec());
+        let at = block.push(std::mem::offset_of!(Nvos54Parameters, params), &params);
+        ioctl_result(transport.ioctl_block(fd, cmd, &mut block))?;
+        let status = rm::decode_nvos54_status(block.bytes[..primary.len()].try_into().unwrap());
+        if status != 0 {
+            return Err(format!("RM_CONTROL status {status:#x}"));
+        }
+        let reply: &[u8; rm::GPU_UUID_PARAMS_SIZE] = block.bytes[at..].try_into().unwrap();
+        rm::decode_gpu_uuid_binary(reply)
+            .map(GpuUuid::from_bytes)
+            .ok_or_else(|| {
+                let len = u32::from_le_bytes([reply[264], reply[265], reply[266], reply[267]]);
+                format!("driver UUID of {len} bytes, not 16")
+            })
+    }
+
+    fn check_uuids(
+        transport: &GpuioBrokerTransport,
+        fd: BrokerFdId,
+        gpus: &[HostGpuConfig],
+    ) -> Result<(), String> {
+        let Some(first) = gpus.first() else {
+            return Ok(());
+        };
+        let error = |gpu: &HostGpuConfig, why: String| {
+            format!("minor {}: {why}, expected {}", gpu.host_minor, gpu.uuid)
+        };
+        let mut alloc = rm::encode_nvos64_alloc(0, 0, 0, rm::NV01_ROOT_CLIENT, 0, 0);
+        let cmd = rm::linux_iowr(rm::NV_IOCTL_MAGIC, rm::NV_ESC_RM_ALLOC, alloc.len());
+        ioctl_result(transport.ioctl(fd, cmd, 0, &mut alloc)).map_err(|e| error(first, e))?;
+        let (client, status) = rm::decode_nvos64_reply(&alloc);
+        if status != 0 || client == 0 {
+            return Err(error(
+                first,
+                format!("RM_ALLOC status {status:#x}, client {client:#x}"),
+            ));
+        }
+        let checked = gpus.iter().try_for_each(|gpu| {
+            let uuid =
+                driver_uuid(transport, fd, client, gpu.host_gpu_id).map_err(|e| error(gpu, e))?;
+            if uuid != gpu.uuid {
+                return Err(error(gpu, format!("driver UUID {uuid}")));
+            }
+            Ok(())
+        });
+        let mut free = rm::encode_nvos00_free(client, client, client);
+        let cmd = rm::linux_iowr(rm::NV_IOCTL_MAGIC, rm::NV_ESC_RM_FREE, free.len());
+        let freed = ioctl_result(transport.ioctl(fd, cmd, 0, &mut free));
+        checked?;
+        freed.map_err(|e| error(first, e))?;
+        let status = rm::decode_nvos00_status(&free);
+        if status != 0 {
+            return Err(error(first, format!("RM_FREE status {status:#x}")));
+        }
+        Ok(())
+    }
+
+    /// Has the broker open every assigned card's node, then checks the driver's card table
+    /// and each card's UUID. Nothing closes the card descriptors: the broker holds them until
+    /// its last warden has left and it shuts down.
+    fn check_cards(
+        transport: &GpuioBrokerTransport,
+        dev_dir: &str,
+        gpus: &[HostGpuConfig],
+    ) -> Result<(), String> {
+        let open = |path: String| {
+            transport
+                .open_device(&path, O_RDWR)
+                .map_err(|e| format!("does not open {path}: {e}"))
+        };
+        for gpu in gpus {
+            open(format!("{dev_dir}/nvidia{}", gpu.host_minor))?;
+        }
+        let fd = open(format!("{dev_dir}/nvidiactl"))?;
+        let checked =
+            check_card_table(transport, fd, gpus).and_then(|()| check_uuids(transport, fd, gpus));
+        let _ = transport.close_fd(fd);
+        checked
+    }
+
+    /// What a stand-in driver answers to the root-client calls of [`SandboxGpus::install`],
+    /// for tests whose broker runs a function in place of `ioctl(2)`: the allocation, the
+    /// UUID of `gpu_id` (`uuid` as the flag spells it) asked by that client, and its free.
+    /// Any other request is `ENOTTY`. The order of the calls is not checked.
+    pub fn standin_uuid_check(
+        request: u64,
+        block: &mut [u8],
+        gpu_id: u32,
+        uuid: &str,
+    ) -> Result<i32, i32> {
+        const ENOTTY: i32 = 25;
+        const CLIENT: u32 = 1;
+        let iowr = |nr, size| rm::linux_iowr(rm::NV_IOCTL_MAGIC, nr, size);
+        let at = rm::NVOS54_SIZE.next_multiple_of(64);
+        let control = rm::encode_nvos54_control(
+            CLIENT,
+            CLIENT,
+            rm::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID,
+            0,
+            rm::GPU_UUID_PARAMS_SIZE as u32,
+        );
+        if request == iowr(rm::NV_ESC_RM_ALLOC, rm::NVOS64_SIZE)
+            && block[..] == rm::encode_nvos64_alloc(0, 0, 0, rm::NV01_ROOT_CLIENT, 0, 0)
+        {
+            block[8..12].copy_from_slice(&CLIENT.to_le_bytes());
+        } else if request == iowr(rm::NV_ESC_RM_CONTROL, rm::NVOS54_SIZE)
+            && block.len() == at + rm::GPU_UUID_PARAMS_SIZE
+            && block[..16] == control[..16]
+            && block[16..24] != [0; 8]
+            && block[24..rm::NVOS54_SIZE] == control[24..]
+            && block[at..] == rm::encode_gpu_uuid_req(gpu_id, rm::UuidFormat::Binary)
+        {
+            let uuid = crate::inventory::parse_gpu_uuid(uuid).ok_or(ENOTTY)?;
+            block[at + 8..at + 24].copy_from_slice(uuid.as_bytes());
+            block[at + 264..].copy_from_slice(&16u32.to_le_bytes());
+        } else if request != iowr(rm::NV_ESC_RM_FREE, rm::NVOS00_SIZE)
+            || block[..] != rm::encode_nvos00_free(CLIENT, CLIENT, CLIENT)
+        {
+            return Err(ENOTTY);
+        }
+        Ok(0)
+    }
+
     impl SandboxGpus {
         /// Attach to the broker as the active warden, check that it opens every assigned
         /// node (or holds every assigned `/dev/dxg` adapter), then create the device files in
@@ -608,7 +763,7 @@ mod install {
                     gpus,
                     ..
                 } => {
-                    check_card_table(&transport, dev_dir, gpus)
+                    check_cards(&transport, dev_dir, gpus)
                         .map_err(|e| format!("GPU broker {broker}: {e}"))?;
                     let proxy = NvidiaProxy::with_driver_version_str(
                         transport,
