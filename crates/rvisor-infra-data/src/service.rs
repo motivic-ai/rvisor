@@ -5861,10 +5861,17 @@ impl DataService {
             })?;
             confirm_observation(home_answered)?;
             if entry.meta.kind != req.kind {
-                return Err(DataError::KindMismatch(format!(
+                let err = DataError::KindMismatch(format!(
                     "object '{}/{}' already exists with kind {:?}, requested {:?}",
                     req.namespace, req.name, entry.meta.kind, req.kind
-                )));
+                ));
+                return Err(if home_answered {
+                    DataError::Timeout(format!(
+                        "home answered CREATE before the local open failed: {err}"
+                    ))
+                } else {
+                    err
+                });
             }
             Ok((Arc::clone(entry), resp))
         };
@@ -5891,6 +5898,12 @@ impl DataService {
                     req.home_region, self.cfg.region_name
                 )));
             }
+            if ephemeral && req.session_id != 0 {
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .validate_active_session(req.session_id, now_ms)?;
+            }
             let mut fw = BinWriter::with_capacity(128);
             req.encode(&mut fw);
             let (_hdr, resp_bytes) = self.remote_regions.forward_raw(
@@ -5901,8 +5914,16 @@ impl DataService {
             )?;
             UNLOGGED_EFFECT.set(true);
             let mut rr = BinReader::new(&resp_bytes);
-            let remote_resp = CreateOrOpenResp::decode(&mut rr)?;
-            rr.finish()?;
+            let remote_resp = CreateOrOpenResp::decode(&mut rr).map_err(|err| {
+                DataError::Timeout(format!(
+                    "home answered CREATE with malformed response: {err}"
+                ))
+            })?;
+            rr.finish().map_err(|err| {
+                DataError::Timeout(format!(
+                    "home answered CREATE with malformed response: {err}"
+                ))
+            })?;
             (
                 Some(remote_resp.object_id),
                 Some((remote_resp.read_token, remote_resp.write_token)),
@@ -5925,7 +5946,16 @@ impl DataService {
             (0, 0)
         };
 
-        let body = build_primitive_body(&req, self.cfg.region_id, read_token, write_token)?;
+        let body = build_primitive_body(&req, self.cfg.region_id, read_token, write_token)
+            .map_err(|err| {
+                if is_remote_global {
+                    DataError::Timeout(format!(
+                        "home answered CREATE before local object construction failed: {err}"
+                    ))
+                } else {
+                    err
+                }
+            })?;
 
         // Insert into catalog under write lock (re-checking named race).
         let (entry, created) = {
@@ -5957,7 +5987,16 @@ impl DataService {
                 self.sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .attach_ephemeral(req.session_id, object_id, now_ms)?;
+                    .attach_ephemeral(req.session_id, object_id, now_ms)
+                    .map_err(|err| {
+                        if is_remote_global {
+                            DataError::Timeout(format!(
+                                "home answered CREATE before the local attachment failed: {err}"
+                            ))
+                        } else {
+                            err
+                        }
+                    })?;
             }
             cat.next_object_id = next_object_id;
 
@@ -6020,10 +6059,17 @@ impl DataService {
                     .wal_create_mu
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let err = if (logged || entry.create_append_timed_out.load(Ordering::Relaxed))
+                let err = if (logged
+                    || entry.create_append_timed_out.load(Ordering::Relaxed)
+                    || is_remote_global)
                     && !matches!(err, DataError::Timeout(_))
                 {
-                    DataError::Timeout(format!("object creation may already be logged: {err}"))
+                    let reason = if is_remote_global {
+                        "home answered CREATE before local logging failed"
+                    } else {
+                        "object creation may already be logged"
+                    };
+                    DataError::Timeout(format!("{reason}: {err}"))
                 } else {
                     err
                 };
