@@ -888,8 +888,8 @@ fn cli_mtls_embedded_log_rejects_worker_svid_on_rvsc_and_enforces_role_separatio
     assert_eq!(magic, FRAME_MAGIC);
     let (_, reply) = read_worker_frame_after_magic(&mut rvsp_stream, magic).expect("decode reply");
     assert!(
-        matches!(reply, WorkerMessage::JoinReply(_)),
-        "expected JoinReply, got {reply:?}"
+        matches!(reply, WorkerMessage::JoinAccept(_)),
+        "expected JoinAccept, got {reply:?}"
     );
     drop(rvsp_stream);
     drop(sched_proc);
@@ -900,7 +900,6 @@ fn cli_mtls_embedded_log_rejects_worker_svid_on_rvsc_and_enforces_role_separatio
     let sched_store = Arc::new(RotatingSvidStore::new(&sched_leaf).expect("sched resolver"));
     let mtls_cfg =
         SchedulerMtlsConfig::new(TRUST_DOMAIN, REGION, sched_store, auth.trust_bundle_store())
-            .expect("scheduler mtls cfg")
             .with_additional_role(SvidRoleKind::Api);
     let mut srv_cfg = SchedulerConfig::embedded("127.0.0.1:0", tmp.path().join("dual-state"));
     srv_cfg.mtls = Some(mtls_cfg);
