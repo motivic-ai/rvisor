@@ -50,7 +50,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobMeta, BlobSlice, BlobStore, BlobTag, DEFAULT_LEAF_SIZE,
-    Digest, HashAlgorithm, ROOT_DOMAIN_PREFIX, hash_data,
+    Digest, HashAlgorithm, LeafManifest, ROOT_DOMAIN_PREFIX, hash_data,
 };
 use sha2::{Digest as _, Sha256};
 use tar::{Archive, EntryType};
@@ -312,6 +312,10 @@ impl<S: BlobStore + ?Sized> BlobStore for CountingStore<'_, S> {
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
         self.inner.list(class)
     }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        self.inner.store_leaf_manifest(id, manifest)
+    }
 }
 
 /// Return those digests in `digests` for which `store` does not yet hold a [`BlobClass::Data`]
@@ -345,6 +349,9 @@ pub fn missing<S: BlobStore + ?Sized>(
 /// Stream length-prefixed files (`u32` little-endian length followed by that many bytes, repeated
 /// until EOF) into `store` as [`BlobClass::Data`] blobs keyed by the server-computed
 /// [`rvisor_blob::hash_data`] digest.
+///
+/// Uploads strictly larger than [`IngestOptions::blob_cap`] also persist a [`LeafManifest`]
+/// sidecar via [`BlobStore::store_leaf_manifest`] when supported by `store`.
 ///
 /// Holds at most one file in memory at a time. A truncated frame or exceeded limit returns an
 /// error immediately without storing the offending frame or reading anything after it.
@@ -422,8 +429,14 @@ pub fn put_files<S: BlobStore + ?Sized>(
             )));
         }
 
-        let id = hash_data(&buf);
-        counting.put(&id, &buf)?;
+        if buf.len() > opts.ingest.blob_cap {
+            let (id, manifest) = LeafManifest::compute(BlobClass::Data, &buf, DEFAULT_LEAF_SIZE)?;
+            counting.put(&id, &buf)?;
+            counting.store_leaf_manifest(&id, &manifest)?;
+        } else {
+            let id = hash_data(&buf);
+            counting.put(&id, &buf)?;
+        }
 
         stored += 1;
         bytes = next_total;

@@ -66,6 +66,7 @@ struct Counts {
     sidecar: u64,
     sidecar_hits: u64,
     sidecar_bytes: u64,
+    sidecar_put_bytes: u64,
     head: u64,
     get: u64,
     range: u64,
@@ -123,6 +124,15 @@ impl BlobStore for Store {
     }
     fn list(&self, _: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
         unreachable!("no store listing in workload")
+    }
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        let len = manifest.encode().len() as u64;
+        self.record(|c| {
+            c.put += 1;
+            c.put_bytes += len;
+            c.sidecar_put_bytes += len;
+        });
+        self.inner.store_leaf_manifest(id, manifest)
     }
 }
 
@@ -460,7 +470,10 @@ fn upload(
         panic!("missing after upload")
     };
     assert_eq!(c.put_bytes, store_put_bytes);
-    assert_eq!(before.put_bytes, sent.store_put_bytes);
+    assert_eq!(
+        before.put_bytes,
+        sent.store_put_bytes + before.sidecar_put_bytes
+    );
     let total = Counts {
         head: before.head + c.head,
         get: before.get + c.get,
@@ -540,7 +553,7 @@ fn read(tree: &Tree, op: &str, store: &Store, id: BlobId) -> Measurement {
 struct PagerWorkload<'a> {
     tree: &'a Tree,
     expected: Vec<Vec<u8>>,
-    operations: Vec<(&'static str, Vec<usize>)>,
+    operations: Vec<(&'static str, Vec<usize>, Option<usize>)>,
 }
 
 impl<'a> PagerWorkload<'a> {
@@ -565,13 +578,14 @@ impl<'a> PagerWorkload<'a> {
             .collect();
         let large = sorted.iter().copied().find(|&i| files[i].large);
         let mut operations = vec![
-            ("whole_path", sorted),
-            ("whole_shuffled", shuffled),
-            ("directory", directory),
-            ("one_small", vec![small]),
+            ("whole_path", sorted, None),
+            ("whole_shuffled", shuffled, None),
+            ("directory", directory, None),
+            ("one_small", vec![small], None),
         ];
         if let Some(i) = large {
-            operations.push(("one_large", vec![i]));
+            operations.push(("one_large", vec![i], None));
+            operations.push(("one_large_partial", vec![i], Some(4096)));
         }
         Self {
             tree,
@@ -590,7 +604,7 @@ impl<'a> PagerWorkload<'a> {
         results: &mut Results,
     ) {
         let (layout, tree, ms) = key;
-        for (op, files) in &self.operations {
+        for (op, files, prefix_len) in &self.operations {
             let dir = Temp::new(store.inner.root().parent().unwrap());
             let mut config = PagerConfig::new(dir.0.join("cache"));
             // Covers even 20,000 separate tiny files at the default rounded per-job charge.
@@ -617,9 +631,18 @@ impl<'a> PagerWorkload<'a> {
                 for &i in files {
                     let path = &self.tree.files[i].path;
                     let ino = reader.resolve_path(path).unwrap().unwrap();
-                    let bytes = reader.read_file(&pager, ino).unwrap();
-                    assert!(bytes == self.expected[i], "pager bytes differ for {path}");
-                    requested += self.expected[i].len() as u64;
+                    let (bytes, expected) = match *prefix_len {
+                        Some(len) => (
+                            reader.read_file_range(&pager, ino, 0, len).unwrap(),
+                            &self.expected[i][..len],
+                        ),
+                        None => (
+                            reader.read_file(&pager, ino).unwrap(),
+                            self.expected[i].as_slice(),
+                        ),
+                    };
+                    assert!(bytes == expected, "pager bytes differ for {path}");
+                    requested += expected.len() as u64;
                 }
                 let cpu = cpu_us() - cpu;
                 let wall = start.elapsed().as_micros() as u64;

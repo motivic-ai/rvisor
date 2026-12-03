@@ -30,6 +30,7 @@ use std::sync::{Arc, RwLock};
 use rvisor_protocol::{BlobClass, BlobId, JobId, PlacementEpoch, WorkerId};
 
 use crate::error::BlobError;
+use crate::hash::LeafManifest;
 use crate::split::{ExtentPacker, split_fixed};
 use crate::store::{BlobMeta, BlobStore, LocalDirStore};
 use crate::{DEFAULT_BLOB_CAP, IndexEnvelope, IndexKind};
@@ -2412,6 +2413,10 @@ impl BlobStore for FamilyOverlayStore {
             merged.insert(id, meta);
         }
         Ok(merged.into_iter().collect())
+    }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        self.family_store.store_leaf_manifest(id, manifest)
     }
 }
 

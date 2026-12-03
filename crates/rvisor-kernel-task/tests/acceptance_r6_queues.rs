@@ -548,3 +548,105 @@ fn r6_shared_handler_set_concurrent_sigaction_and_delivery() {
     assert!(!tasks.signal_handlers_table().is_live(sh1));
     assert!(!tasks.signal_handlers_table().is_live(new_sh2));
 }
+
+#[test]
+fn signal_handlers_signalfd_wq_lazy_alloc_and_pollfree_teardown() {
+    use rvisor_kernel_abi::epoll::EPOLLHUP;
+    use rvisor_kernel_task::{DeferredAction, WakeKind};
+
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+    let mut deferred = DeferredList::new();
+
+    // Spawn two thread groups sharing one SignalHandlers row (CLONE_SIGHAND).
+    let p1 = tasks
+        .spawn_init_process(&thread, TaskHandleSet::default())
+        .unwrap();
+    let p2 = tasks
+        .clone_process(
+            p1.thread_group,
+            true, // CLONE_SIGHAND
+            SigSet::EMPTY,
+            &thread,
+            TaskHandleSet::default(),
+        )
+        .unwrap();
+    let (tg1, owner1) = (p1.thread_group, p1.owner);
+    let (tg2, owner2) = (p2.thread_group, p2.owner);
+    let sh1 = tasks.thread_group_signal_handlers(tg1).unwrap();
+    assert_eq!(tasks.thread_group_signal_handlers(tg2), Some(sh1));
+    assert_eq!(tasks.signal_handlers_refcount(sh1), Some(2));
+
+    // Lazy allocation: normal processes without signalfd have no signalfd WaitQueue.
+    assert_eq!(tasks.signalfd_wait_queue_if_present(sh1), None);
+
+    let wq1 = tasks.ensure_signalfd_wait_queue(sh1, &thread).unwrap();
+    assert_eq!(tasks.signalfd_wait_queue_if_present(sh1), Some(wq1));
+    assert_eq!(
+        tasks
+            .ensure_task_signalfd_wait_queue(owner2.handle(), &thread)
+            .unwrap(),
+        wq1,
+        "CLONE_SIGHAND siblings must share one signalfd WaitQueue"
+    );
+
+    // Attach an epoll watch on sh1's signalfd queue.
+    let _we = tasks
+        .wait_table()
+        .attach(wq1, WakeKind::Epoll { target: 42, key: 7 }, 0, 0, &thread)
+        .unwrap();
+    assert_eq!(tasks.wait_table().queue_len(wq1), Some(1));
+
+    // execve on tg2 allocates a new SignalHandlers row; sh1 still has refcount 1 (tg1)
+    // so sh1's queue must remain live and must NOT emit pollfree yet.
+    let new_sh2 = tasks
+        .execve_reset_signal_handlers(tg2, &thread, &mut deferred)
+        .unwrap();
+    assert_ne!(new_sh2, sh1);
+    assert_eq!(tasks.signalfd_wait_queue_if_present(new_sh2), None);
+    let mut wakes = Vec::new();
+    tasks.drain_deferred_list(&mut deferred, &thread, |a| wakes.push(a));
+    assert!(wakes.is_empty());
+    assert_eq!(tasks.wait_table().queue_len(wq1), Some(1));
+
+    // Reaping tg1 drops sh1 refcount to 0 -> wake_up_pollfree (EPOLLHUP) + queue destroyed!
+    assert!(tasks.exit_task(owner1, 0, &thread));
+    assert!(
+        tasks
+            .reap_thread_group(tg1, &thread, &mut deferred)
+            .unwrap()
+    );
+    tasks.drain_deferred_list(&mut deferred, &thread, |a| wakes.push(a));
+    assert_eq!(wakes.len(), 1);
+    match wakes[0] {
+        DeferredAction::EpollWake {
+            target,
+            key,
+            events,
+            ..
+        } => {
+            assert_eq!(target, 42);
+            assert_eq!(key, 7);
+            assert_ne!(events & EPOLLHUP, 0);
+        }
+        other => panic!("expected EpollWake with EPOLLHUP, got {other:?}"),
+    }
+    assert_eq!(
+        tasks.wait_table().queue_len(wq1),
+        None,
+        "teardown must destroy sh1's signalfd WaitQueue"
+    );
+    assert!(!tasks.signal_handlers_table().is_live(sh1));
+
+    // Cleanup tg2.
+    assert!(tasks.exit_task(owner2, 0, &thread));
+    assert!(
+        tasks
+            .reap_thread_group(tg2, &thread, &mut deferred)
+            .unwrap()
+    );
+    tasks.drain_deferred_list(&mut deferred, &thread, |_| {});
+    assert!(!tasks.signal_handlers_table().is_live(new_sh2));
+}

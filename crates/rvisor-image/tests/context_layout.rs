@@ -1,15 +1,26 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, MemoryStore, hash_data};
+use rvisor_blob::{
+    BlobClass, BlobError, BlobId, BlobMeta, BlobStore, DEFAULT_LEAF_SIZE, LeafManifest,
+    LocalDirStore, MemoryStore, hash_data,
+};
 use rvisor_image::context_upload::layout::{ContextLayout, LayoutReceiver};
 use rvisor_image::context_upload::{
     CommitResult, ContextEntry, ContextEntryKind, ContextUploadError, ContextUploadOptions,
     listing, missing, put_files,
 };
 use rvisor_image::{ContextReceiver, ImageReader, commit_context};
+use rvisor_protocol::{JobId, PlacementEpoch};
+use rvisor_worker_pager::{
+    PagerBlobStore, PagerClient, PagerClientBlobStore, PagerConfig, PagerDaemon,
+    SandboxRegistration,
+};
 
 const LAYOUTS: [ContextLayout; 5] = [
     ContextLayout::Packed,
@@ -557,4 +568,171 @@ fn floor_keeps_complete_subtrees_and_rereads_only_the_edited_group() {
     for bytes in [b"aabbbb".as_slice(), b"eeeeee"] {
         assert!(reader.refs().contains(&hash_data(bytes)));
     }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rv-ctx-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct PagerTrackingStore {
+    inner: LocalDirStore,
+    data_gets: AtomicU64,
+    sidecar_hits: AtomicU64,
+}
+
+impl BlobStore for PagerTrackingStore {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        self.inner.put(id, data)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        if id.tag.class() == BlobClass::Data {
+            self.data_gets.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.get(id)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_range(id, offset, len)
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        self.inner.store_leaf_manifest(id, manifest)
+    }
+}
+
+impl PagerBlobStore for PagerTrackingStore {
+    fn get_leaf_manifest_sidecar(&self, id: &BlobId) -> Result<Option<LeafManifest>, BlobError> {
+        let manifest = self.inner.get_leaf_manifest_sidecar(id)?;
+        if manifest.is_some() {
+            self.sidecar_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(manifest)
+    }
+}
+
+#[test]
+fn put_files_writes_sidecar_only_above_blob_cap() {
+    let dir = TempDir::new("sc");
+    let store = LocalDirStore::open(dir.0.join("store")).unwrap();
+    let cap = 2 * DEFAULT_LEAF_SIZE as usize;
+    let opts = ContextUploadOptions {
+        ingest: rvisor_image::IngestOptions::default().with_blob_cap(cap),
+        ..Default::default()
+    };
+
+    let small = vec![0x11u8; cap - 1];
+    let exact = vec![0x22u8; cap];
+    let large: Vec<u8> = (0..(3 * DEFAULT_LEAF_SIZE as usize))
+        .map(|i| (i % 251) as u8)
+        .collect();
+
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&frame(&small));
+    stream.extend_from_slice(&frame(&exact));
+    stream.extend_from_slice(&frame(&large));
+
+    let res = put_files(&store, stream.as_slice(), &opts).unwrap();
+    let total = (small.len() + exact.len() + large.len()) as u64;
+    assert_eq!(res.stored, 3);
+    assert_eq!(res.bytes, total);
+    assert_eq!(res.store_put_bytes, total);
+
+    let small_id = hash_data(&small);
+    let exact_id = hash_data(&exact);
+    let large_id = hash_data(&large);
+
+    assert_eq!(
+        PagerBlobStore::get_leaf_manifest_sidecar(&store, &small_id).unwrap(),
+        None
+    );
+    assert_eq!(
+        PagerBlobStore::get_leaf_manifest_sidecar(&store, &exact_id).unwrap(),
+        None
+    );
+    let sidecar = PagerBlobStore::get_leaf_manifest_sidecar(&store, &large_id)
+        .unwrap()
+        .expect("upload strictly larger than blob_cap must persist a leaf-manifest sidecar");
+    sidecar.verify_id(&large_id).unwrap();
+    assert_eq!(sidecar.raw_len, large.len() as u64);
+    assert_eq!(sidecar.leaf_size, DEFAULT_LEAF_SIZE);
+    assert_eq!(sidecar.leaf_digests.len(), 3);
+}
+
+#[test]
+fn pager_partial_read_of_large_context_upload_uses_sidecar_without_full_get() {
+    let dir = TempDir::new("pg");
+    let store = Arc::new(PagerTrackingStore {
+        inner: LocalDirStore::open(dir.0.join("store")).unwrap(),
+        data_gets: AtomicU64::new(0),
+        sidecar_hits: AtomicU64::new(0),
+    });
+    let cap = 2 * DEFAULT_LEAF_SIZE as usize;
+    let opts = ContextUploadOptions {
+        ingest: rvisor_image::IngestOptions::default().with_blob_cap(cap),
+        ..Default::default()
+    };
+
+    let large: Vec<u8> = (0..(3 * DEFAULT_LEAF_SIZE as usize))
+        .map(|i| ((i * 31 + 7) % 256) as u8)
+        .collect();
+    put_files(store.as_ref(), frame(&large).as_slice(), &opts).unwrap();
+    let entries = [file("blobs/large.bin", &large)];
+    let (context_id, _) = committed(commit_context(store.as_ref(), &entries, &opts).unwrap());
+
+    // Reset counters after upload/commit so only the cold pager partial read is measured.
+    store.data_gets.store(0, Ordering::Relaxed);
+    store.sidecar_hits.store(0, Ordering::Relaxed);
+
+    let mut config = PagerConfig::new(dir.0.join("cache"));
+    config.fetch_unit_bytes = DEFAULT_LEAF_SIZE as usize;
+    let daemon = PagerDaemon::new(config, Arc::clone(&store) as Arc<dyn PagerBlobStore>).unwrap();
+    let job = JobId::new(1, 1);
+    daemon
+        .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+        .unwrap();
+    let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
+    let pager = PagerClientBlobStore::new(PagerClient::connect_unix(job, socket).unwrap());
+
+    let reader = ImageReader::load(&pager, &context_id).unwrap();
+    let ino = reader.resolve_path("blobs/large.bin").unwrap().unwrap();
+    let page = reader.read_file_range(&pager, ino, 0, 4096).unwrap();
+
+    assert_eq!(page, &large[..4096]);
+    assert!(
+        store.sidecar_hits.load(Ordering::Relaxed) >= 1,
+        "expected pager to use the leaf-manifest sidecar"
+    );
+    assert_eq!(
+        store.data_gets.load(Ordering::Relaxed),
+        0,
+        "expected zero whole-blob data gets when reading a 4 KiB range"
+    );
 }
