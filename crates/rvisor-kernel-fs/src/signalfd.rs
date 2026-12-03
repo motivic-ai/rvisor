@@ -325,10 +325,11 @@ impl SignalFdStore {
         let Some(sh) = sh.filter(|h| h.is_valid()) else {
             return Ok(None);
         };
-        self.tasks
-            .ensure_signalfd_wait_queue(sh, thread)
-            .map(Some)
-            .map_err(host_to_errno)
+        match self.tasks.ensure_signalfd_wait_queue(sh, thread) {
+            Ok(wq) => Ok(Some(wq)),
+            Err(rvisor_kernel_core::HostError::NotFound) => Ok(None),
+            Err(e) => Err(host_to_errno(e)),
+        }
     }
 
     /// Replace the signal mask of an existing `signalfd` and unconditionally wake

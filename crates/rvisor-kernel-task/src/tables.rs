@@ -2952,6 +2952,15 @@ impl TaskTables {
         wq.is_valid().then_some(wq)
     }
 
+    /// Sentinel stored in `sh_signalfd_wq` during [`Self::teardown_signal_handlers`].
+    ///
+    /// Live `WaitQueue` handles carry odd generations and unallocated cells hold
+    /// [`Handle::INVALID`] (`generation == 0`), so an even non-zero generation
+    /// (`!is_valid() && != Handle::INVALID`) permanently blocks a racing
+    /// [`Self::ensure_signalfd_wait_queue`] from publishing a newly allocated queue
+    /// onto a torn-down `SignalHandlers` row.
+    const SIGNALFD_WQ_CLOSED: Handle<WaitQueue> = Handle::from_raw_parts(0, 2);
+
     /// Return the per-[`SignalHandlers`] signalfd [`WaitQueue`], lazily allocating it on first use.
     pub fn ensure_signalfd_wait_queue(
         &self,
@@ -2966,12 +2975,19 @@ impl TaskTables {
         if existing.is_valid() {
             return Ok(existing);
         }
+        if existing == Self::SIGNALFD_WQ_CLOSED {
+            return Err(HostError::NotFound);
+        }
         let new_wq = self.wait_table.create_queue(thread)?;
         match cell.compare_exchange(Handle::INVALID, new_wq, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => Ok(new_wq),
             Err(winner) => {
                 let _ = self.wait_table.destroy_queue(new_wq, thread);
-                Ok(winner)
+                if winner.is_valid() {
+                    Ok(winner)
+                } else {
+                    Err(HostError::NotFound)
+                }
             }
         }
     }
@@ -2998,7 +3014,7 @@ impl TaskTables {
         let _ = self
             .wait_table
             .notify(wq, EPOLLIN | EPOLLRDNORM, thread, &mut deferred);
-        if !deferred.is_empty() && held_lock_count() == 0 {
+        if !deferred.is_empty() {
             self.drain_epoll_deferred(thread, &mut deferred);
         }
     }
@@ -3525,7 +3541,7 @@ impl TaskTables {
             .sh_signalfd_wq
             .get_guarded(&self.signal_handlers, sh)
             .map_or(Handle::INVALID, |cell| {
-                cell.swap(Handle::INVALID, Ordering::AcqRel)
+                cell.swap(Self::SIGNALFD_WQ_CLOSED, Ordering::AcqRel)
             });
         if wq.is_valid() {
             let mut wake_def = DeferredList::new();
@@ -3534,7 +3550,12 @@ impl TaskTables {
             // sleepers before the queue is destroyed.
             let _ = self.wait_table.notify(wq, EPOLLHUP, thread, &mut wake_def);
             let _ = self.wait_table.destroy_queue(wq, thread);
-            if !wake_def.is_empty() && held_lock_count() == 0 {
+            if !wake_def.is_empty() {
+                debug_assert_eq!(
+                    held_lock_count(),
+                    0,
+                    "signalfd pollfree wakes must be drained with zero kernel locks held"
+                );
                 let drainer = self
                     .epoll_drainer
                     .read()
@@ -3615,12 +3636,12 @@ mod tests {
         SIGUSR1, SIGUSR2, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet, SignalStack,
     };
     use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, with_scoped_host};
-    use rvisor_kernel_table::QuiescenceDomain;
+    use rvisor_kernel_table::{Handle, QuiescenceDomain};
 
     use super::{TaskHandleSet, TaskTables};
     use crate::process::ForkOptions;
     use crate::resources::{RLIMIT_NOFILE, RLimit};
-    use crate::signal::MINSIGSTKSZ_ARM64;
+    use crate::signal::{MINSIGSTKSZ_ARM64, SignalActionTable};
 
     #[repr(C, align(4096))]
     struct TestPage([AtomicU8; 4096]);
@@ -3938,6 +3959,82 @@ mod tests {
             assert_eq!(
                 tasks.capture_process_snapshot_state(&thread, init.task),
                 Err("the process has child processes it has not reaped")
+            );
+        });
+    }
+
+    #[test]
+    fn signalfd_wq_teardown_tombstone_prevents_concurrent_alloc_leak() {
+        assert!(!TaskTables::SIGNALFD_WQ_CLOSED.is_valid());
+        assert_ne!(TaskTables::SIGNALFD_WQ_CLOSED, Handle::INVALID);
+
+        static HOST: OnceLock<ScopedUnitHost> = OnceLock::new();
+        let host = HOST.get_or_init(ScopedUnitHost::new);
+        with_scoped_host(host, || {
+            let domain = QuiescenceDomain::new();
+            let thread = domain.register();
+            let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+            let baseline_queues = tasks.wait_table().queues_table().stats().live_rows;
+
+            // Deterministic check: once `teardown_signal_handlers` swaps the cell, a
+            // concurrent caller holding the cell (or re-entering before row reclamation)
+            // observes `SIGNALFD_WQ_CLOSED`, fails its `Handle::INVALID` CAS, and
+            // cannot publish a leaked `WaitQueue`.
+            let sh = tasks
+                .alloc_signal_handlers(SignalActionTable::default(), &thread)
+                .unwrap();
+            let cell = tasks
+                .sh_signalfd_wq
+                .get_guarded(&tasks.signal_handlers, sh)
+                .expect("fresh SignalHandlers cell");
+            tasks.teardown_signal_handlers(sh, &thread, &mut |_| {});
+            assert_eq!(cell.load(Ordering::Acquire), TaskTables::SIGNALFD_WQ_CLOSED);
+            let leaked_wq = tasks.wait_table().create_queue(&thread).unwrap();
+            assert_eq!(
+                cell.compare_exchange(
+                    Handle::INVALID,
+                    leaked_wq,
+                    Ordering::AcqRel,
+                    Ordering::Acquire
+                ),
+                Err(TaskTables::SIGNALFD_WQ_CLOSED)
+            );
+            assert!(tasks.wait_table().destroy_queue(leaked_wq, &thread));
+            assert_eq!(
+                tasks.ensure_signalfd_wait_queue(sh, &thread),
+                Err(HostError::NotFound)
+            );
+            assert_eq!(
+                tasks.wait_table().queues_table().stats().live_rows,
+                baseline_queues
+            );
+
+            // Multi-threaded race: hammer `ensure_signalfd_wait_queue` concurrently with
+            // `teardown_signal_handlers` across many rows and verify zero leaked queues.
+            for _ in 0..200 {
+                let sh = tasks
+                    .alloc_signal_handlers(SignalActionTable::default(), &thread)
+                    .unwrap();
+                let barrier = std::sync::Barrier::new(2);
+                std::thread::scope(|s| {
+                    let tasks_ref = &tasks;
+                    let domain_ref = &domain;
+                    let barrier_ref = &barrier;
+                    s.spawn(move || {
+                        with_scoped_host(host, || {
+                            let t2 = domain_ref.register();
+                            barrier_ref.wait();
+                            let _ = tasks_ref.ensure_signalfd_wait_queue(sh, &t2);
+                        });
+                    });
+                    barrier.wait();
+                    tasks.teardown_signal_handlers(sh, &thread, &mut |_| {});
+                });
+            }
+            assert_eq!(
+                tasks.wait_table().queues_table().stats().live_rows,
+                baseline_queues,
+                "concurrent ensure_signalfd_wait_queue vs teardown must never leak a WaitQueue"
             );
         });
     }
