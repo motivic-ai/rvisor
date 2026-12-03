@@ -803,14 +803,20 @@ mod tests {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-vivid-one-file-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
         // The guard removes only a directory this test made.
-        fs::create_dir(&dir).unwrap();
-        let dir = &Dir(dir).0;
+        let dir = loop {
+            let dir = std::env::temp_dir().join(format!(
+                "rvisor-vivid-one-file-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => break Dir(dir),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => panic!("create {}: {err}", dir.display()),
+            }
+        };
+        let dir = &dir.0;
         let lower = dir.join("lower");
         fs::write(&lower, [0u8; 512]).unwrap();
         fs::hard_link(&lower, dir.join("link")).unwrap();
