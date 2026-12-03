@@ -160,7 +160,11 @@ impl StateMachine for DataRaftStateMachine {
             payload
         };
         let new_term = (term > self.last_applied_term).then_some(term);
-        let response = match self.state.apply_wal_command(payload, new_term, None) {
+        let response = match self.state.apply_wal_command(
+            payload,
+            new_term,
+            crate::service::SessionReplayMode::Strict,
+        ) {
             Ok(()) => Vec::new(),
             Err(WalApplyError::Decode(err)) => {
                 let stop = self.stopped.get_or_init(|| {
@@ -531,9 +535,11 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
                 && let Some(entry) = entries.into_iter().find(|e| e.index == idx)
             {
                 let scratch = DataService::in_memory();
-                if let Err(WalApplyError::Decode(err)) =
-                    scratch.apply_wal_command(&entry.payload, None, None)
-                {
+                if let Err(WalApplyError::Decode(err)) = scratch.apply_wal_command(
+                    &entry.payload,
+                    None,
+                    crate::service::SessionReplayMode::Strict,
+                ) {
                     return DataError::Draining(wal_decode_message(idx, &err));
                 }
             }

@@ -122,6 +122,7 @@ pub(crate) struct ApiState {
     pub(crate) membership: Option<MembershipApiBridge>,
     pub(crate) spec_store: Option<SpecStore>,
     pub(crate) worker_rpc_timeout: Duration,
+    pub(crate) worker_mtls: Option<std::sync::Arc<crate::mtls::ApiMtlsConnector>>,
     pub(crate) terminate_wait_timeout: Duration,
     pub(crate) default_wait_timeout_ms: u64,
     pub(crate) enable_batch_tier: bool,
@@ -2658,6 +2659,7 @@ fn snapshot_job(
         req,
         SNAPSHOT_RPC_TIMEOUT,
         state.peer_key.as_ref(),
+        state.worker_mtls.as_deref(),
     )
     .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
     if resp.status != SnapshotStatus::Committed {
@@ -3637,6 +3639,7 @@ fn deliver_terminate_to_worker(
         term_req,
         rpc_timeout,
         state.peer_key.as_ref(),
+        state.worker_mtls.as_deref(),
     ) {
         Ok(reply) => match reply.status {
             TerminateStatus::Delivered => TerminateDeliveryOutcome::Done(Ok(TerminateOpSuccess {
