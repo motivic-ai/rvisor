@@ -706,6 +706,31 @@ fn parse_gpu_information(root: &Path, text: &str) -> io::Result<NvidiaGpu> {
 mod tests {
     use super::*;
 
+    /// A fresh directory under the system's temporary one, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            loop {
+                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("rvisor-inventory-unit-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => panic!("create {}: {e}", dir.display()),
+                }
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn inventory() -> (NvidiaHost, QueriedNvidiaGpu) {
         let uuid = GpuUuid([7; 16]);
         let query = QueriedNvidiaGpu {
@@ -823,15 +848,9 @@ mod tests {
         assert_eq!(host.record_driver_details(vec![query]), 0);
         assert!(host.assignable_slots().is_empty());
 
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-inventory-refresh-without-node-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        host.control.path = dir.join("nvidiactl");
-        let refreshed = host.populate_driver_details();
-        std::fs::remove_dir(&dir).unwrap();
-        assert_eq!(refreshed.unwrap(), 0);
+        let dir = TempDir::new();
+        host.control.path = dir.0.join("nvidiactl");
+        assert_eq!(host.populate_driver_details().unwrap(), 0);
         assert!(host.assignable_slots().is_empty());
     }
 }
