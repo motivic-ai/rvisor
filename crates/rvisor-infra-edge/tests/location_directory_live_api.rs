@@ -352,7 +352,7 @@ fn wrong_signer_token_fails_the_fetch() {
 fn scoped_router_token_resolves_only_while_its_listed_job_is_placed() {
     let f = Fixture::new();
     f.api.write_pool("svc-a", &[f.job]);
-    let token = f.api.router_token();
+    let token = f.api.router_token("svc-a");
     let dir = f.directory(Some(&token));
     let placed = f.place(77, 42);
     f.expect_lookup(&dir, LookupResult::Found(placed.clone()));
@@ -369,7 +369,7 @@ fn scoped_router_refuses_unlisted_other_service_and_foreign_tenant_jobs_identica
     let unlisted = f.job;
     let other_service = create(log, 100, 2);
     let foreign_tenant = create(log, 200, 3);
-    f.place(77, 42);
+    let placed = f.place(77, 42);
     for job in [other_service, foreign_tenant] {
         f.assign_job(
             job,
@@ -380,7 +380,7 @@ fn scoped_router_refuses_unlisted_other_service_and_foreign_tenant_jobs_identica
     }
     f.api.write_pool("svc-a", &[foreign_tenant]);
     f.api.write_pool("svc-b", &[other_service]);
-    let token = f.api.router_token();
+    let token = f.api.router_token("svc-a");
     let refused = f.location_response(Some(&token));
     assert_eq!(refused.0, 403, "{}", refused.1);
     let dir = f.directory(Some(&token));
@@ -392,13 +392,39 @@ fn scoped_router_refuses_unlisted_other_service_and_foreign_tenant_jobs_identica
     }
     assert_eq!(dir.stats().fetches_failed, 3);
     assert_eq!(dir.stats().hits, 0);
+
+    let other_token = f.api.router_token("svc-b");
+    f.expect_job_lookup(
+        other_service,
+        &f.directory(Some(&other_token)),
+        LookupResult::Found(SandboxLocation {
+            job_id: other_service,
+            network_id: other_service.private_network_id().unwrap(),
+            ..placed
+        }),
+    );
+}
+
+#[test]
+fn scoped_bearer_token_is_sent_when_a_signer_token_is_also_configured() {
+    let f = Fixture::with_signer(Some(SIGNER));
+    let placed = f.place(77, 42);
+    f.api.write_pool("svc-a", &[]);
+    let token = f.api.router_token("svc-a");
+    let client = ApiClientConfig::new(f.api.addr)
+        .with_bearer_token(token.as_str())
+        .with_ingress_signer_token(SIGNER);
+    let dir = f.directory_with_client(client);
+    f.expect_lookup(&dir, LookupResult::NotFound);
+    assert_eq!(dir.stats().fetches_failed, 1);
+    f.expect_lookup(&f.signer_directory(SIGNER), LookupResult::Found(placed));
 }
 
 #[test]
 fn scoped_router_refused_refresh_serves_the_cached_location_only_to_the_stale_limit() {
     let f = Fixture::new();
     f.api.write_pool("svc-a", &[f.job]);
-    let token = f.api.router_token();
+    let token = f.api.router_token("svc-a");
     let dir = f.directory(Some(&token));
     let placed = f.place(77, 42);
     f.expect_lookup(&dir, LookupResult::Found(placed.clone()));
@@ -413,9 +439,18 @@ fn scoped_router_refused_refresh_serves_the_cached_location_only_to_the_stale_li
         assert!(Instant::now() < deadline, "waiting for the refused refresh");
         thread::yield_now();
     }
-    assert_eq!(dir.lookup_location(f.job), LookupResult::Found(placed));
+    assert_eq!(
+        dir.lookup_location(f.job),
+        LookupResult::Found(placed.clone())
+    );
 
-    *f.now.lock().unwrap() += DEFAULT_MAX_STALE - REFRESH_AFTER;
+    let tick = Duration::from_nanos(1);
+    *f.now.lock().unwrap() += DEFAULT_MAX_STALE - REFRESH_AFTER - tick;
+    assert_eq!(
+        dir.lookup_location(f.job),
+        LookupResult::Found(placed.clone())
+    );
+    *f.now.lock().unwrap() += tick;
     f.expect_lookup(&dir, LookupResult::NotFound);
     assert_eq!(dir.lookup_location(f.job), LookupResult::NotFound);
 }

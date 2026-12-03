@@ -141,6 +141,7 @@ impl LiveApi {
             "--addr-file",
         ]);
         command.arg(&addr_file);
+        command.env_remove("RVISOR_INGRESS_SIGNER_TOKEN");
         if let Some(token) = signer {
             command.args(["--ingress-signer-token", token]);
         }
@@ -190,10 +191,10 @@ impl LiveApi {
         (status, body.to_owned())
     }
 
-    pub fn router_token(&self) -> String {
+    pub fn router_token(&self, service: &str) -> String {
         let (status, body) = self.request(
             "POST",
-            "/v1/internal/services/svc-a/router-tokens",
+            &format!("/v1/internal/services/{service}/router-tokens"),
             Some(ADMIN),
             r#"{"tenant_id":100}"#,
         );
