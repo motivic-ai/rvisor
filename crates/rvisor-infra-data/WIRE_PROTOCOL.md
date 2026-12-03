@@ -52,7 +52,7 @@ The outcome column says what a response with that status means for a mutating re
 | `12` | `Unauthorized` | `msg: str` | not applied | |
 | `13` | `CasMismatch` | `msg: str` | not applied | |
 | `14` | `BoundViolated` | `current_value: i64, min_val: opt_i64, max_val: opt_i64, msg: str` | not applied | |
-| `15` | `TxConflict` | `msg: str` | not applied | re-read and retry the transaction |
+| `15` | `TxConflict` | `msg: str` | not applied | re-read and retry the transaction, or retry the deferred counter delta |
 | `16` | `Timeout` | `msg: str` | **unknown** | read the object back before resending; never resend a non-idempotent request (`CounterAdd`, `RingAppend`, `QueuePut`, `LockAcquire`, ...) blindly |
 | `17` | `Cancelled` | `msg: str` | not applied | also a waiting `LockAcquire` whose lock was deleted, reaped or replaced meanwhile |
 | `18` | `NotLeader` | `leader_addr: str, msg: str` | not applied | resend to `leader_addr` (section 6) |
@@ -242,6 +242,9 @@ Requests refused after the WAL has failed (anything written once the server has 
   - **Locking / cost / memory:** the first `DictScan` on a dict without an index builds a derived ordered `BTreeSet<Box<[u8]>>` of its live keys: one pass under the read lock copies live keys into a contiguous buffer, sorting and `BTreeSet` construction run outside any lock while concurrent key-set mutations are buffered in a delta log, and a brief write lock replays that delta and installs the index (if a snapshot restore races the build, or more than 500,000 key-set changes arrive during it, the index is built under the write lock instead). Later pages perform a range read from `max(prefix, after_key)` stopping at the first key without `prefix` under the read lock, examining at most `limit + 1` keys (only live keys are indexed, so tombstones are never scanned); spilled preview range reads run after releasing the read lock. While the index exists, mutations that add or remove a live key update it under the write lock (overwriting an existing live key does not touch it), and the periodic reaper drops it after `60 s` without a `DictScan` (deallocating outside the write lock). A scan only moves the recorded scan time forward. If a tick finds the clock more than one idle period before the recorded time, the idle period counts from that tick; otherwise the index lives until the clock reaches the recorded time plus the idle period, which is at most two idle periods after the clock steps back and under three since the last scan. The index is node-local derived state (never in the WAL, snapshots, or Raft; followers build and drop their own under `FLAG_STALE_OK`). While live, it holds a second copy of each live key: `16 B` fat pointer per slot inside `BTreeSet` nodes (~`28–40 B` per key including B-tree node fill and internal nodes) plus the key's heap allocation (`aligned(key.len())`, e.g. ~`32 B` for a 24-byte key under glibc malloc), roughly `60–72 B` per 24-byte live key (~`60–72 MiB` per 1,000,000 live keys).
 
 ### Counter (`0x04xx`)
+
+On a local WAL, non-durable `CounterAdd`, `CounterSet` and `CounterCas` take the counter's durable gate, wait for its pending applies to finish, and hold the gate through the mutation. Their effects are unlogged.
+
 - `0x0401` `CounterAdd`:
   - Req: `object_id: u64, delta: i64`
   - Resp: `value: i64` (or `BoundViolated`)
@@ -290,6 +293,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x0702` `SyncCounterDelta`:
   - Req: `namespace: str, name: str, source_region_id: u32, slot_count: u32` + `slot_count * (region_id: u32, pos: u64, neg: u64)`
   - Resp: `merged_value: i64`
+  - After resolving the counter by name, an unlogged local merge returns `TxConflict` immediately if the counter's gate is busy or it has pending applies. Otherwise it holds the gate through the merge. A conflict leaves all tallies untouched and the sender retries the object's dirty generation in a later pass.
 - `0x0703`: reserved. It was `ReplicateLogBatch`, the hand-rolled regional replication RPC, removed in favour of Raft (section 6); servers now reject it as an unknown opcode with `InvalidFrame`.
 
 ## 6. Regional Replication (Raft)

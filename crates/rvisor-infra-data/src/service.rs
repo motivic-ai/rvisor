@@ -7255,6 +7255,8 @@ impl DataService {
                 })??
             }
         } else {
+            let _gate = self.durable_gate(&entry)?;
+            entry.pending_applies.wait_empty(self)?;
             counter.add(delta)?
         };
         out.write_i64(val);
@@ -7339,6 +7341,8 @@ impl DataService {
                 counter.set(value)
             })??
         } else {
+            let _gate = self.durable_gate(&entry)?;
+            entry.pending_applies.wait_empty(self)?;
             counter.set(value)?
         };
         out.write_i64(prev);
@@ -7408,6 +7412,8 @@ impl DataService {
                 }
             }
         } else {
+            let _gate = self.durable_gate(&entry)?;
+            entry.pending_applies.wait_empty(self)?;
             counter.cas(expected, new_value)?
         };
         out.write_u8(u8::from(resp.swapped));
@@ -8114,8 +8120,16 @@ impl DataService {
                 self.wait_replicated_read_applies(&entry, false)?;
                 counter.merge_delta(&slots)
             } else {
-                let _gate = self.durable_gate(&entry)?;
-                entry.pending_applies.wait_empty(self)?;
+                let busy = || DataError::TxConflict("counter has a write in flight".into());
+                let gate = match entry.durable_gate.try_lock() {
+                    Ok(gate) => gate,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
+                };
+                let _gate = self.durable_gate_with(&entry, || gate)?;
+                if entry.pending_applies.pending_count() != 0 {
+                    return Err(busy());
+                }
                 counter.merge_delta(&slots)
             };
         out.write_i64(merged_value);

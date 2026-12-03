@@ -130,6 +130,8 @@ impl CounterInner {
 
 /// Thread-safe counter supporting PN-Counter CRDT (`Regional`) and exact bounded CAS (`Global`).
 pub struct CounterObject {
+    #[cfg(test)]
+    pub(crate) before_mutation: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     inner: RwLock<CounterInner>,
 }
 
@@ -173,6 +175,8 @@ impl CounterObject {
             _ => 0,
         };
         Ok(Self {
+            #[cfg(test)]
+            before_mutation: std::sync::OnceLock::new(),
             inner: RwLock::new(CounterInner {
                 consistency,
                 region_id,
@@ -273,6 +277,10 @@ impl CounterObject {
     }
 
     pub fn add(&self, delta: i64) -> Result<i64, DataError> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_mutation.get() {
+            hook();
+        }
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let cur = g.current_value();
         let next = g.check_bounds(cur, i128::from(cur) + i128::from(delta))?;
@@ -288,6 +296,10 @@ impl CounterObject {
     }
 
     pub fn set(&self, value: i64) -> Result<(i64, i64), DataError> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_mutation.get() {
+            hook();
+        }
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let prev = g.current_value();
         let checked = g.check_bounds(prev, i128::from(value))?;
@@ -381,6 +393,10 @@ impl CounterObject {
 
     /// Component-wise max merge for PN-Counter CRDT (commutative, associative, idempotent).
     pub fn merge_delta(&self, slots: &[CounterDeltaSlot]) -> i64 {
+        #[cfg(test)]
+        if let Some(hook) = self.before_mutation.get() {
+            hook();
+        }
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         for s in slots {
             let entry = g.slots.entry(s.region_id).or_insert((0, 0));
