@@ -1233,6 +1233,16 @@ impl ObjectEntry {
 
     #[inline]
     fn retire_deleted(&self) {
+        self.retire_over_unconfirmed_delete(Retirement::Deleted);
+    }
+
+    #[inline]
+    fn retire_resynced(&self) {
+        self.retire_over_unconfirmed_delete(Retirement::Resynced);
+    }
+
+    #[inline]
+    fn retire_over_unconfirmed_delete(&self, target: Retirement) {
         let mut cur = self.retired.load(Ordering::Acquire);
         loop {
             if matches!(
@@ -1243,7 +1253,7 @@ impl ObjectEntry {
             }
             match self.retired.compare_exchange_weak(
                 cur,
-                Retirement::Deleted as u8,
+                target as u8,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -1887,7 +1897,7 @@ impl DataService {
         for entry in entries {
             let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
             if retire {
-                entry.retire_if_live(Retirement::Resynced);
+                entry.retire_resynced();
             }
             entry.pending_applies.wait_empty(self)?;
         }
