@@ -222,15 +222,10 @@ fn run_control_socket_inner<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    // Bound before the control socket, so a worker that reached the control socket can
-    // already connect here to hand over the NIC.
-    let nic = args
-        .nic_socket
-        .as_deref()
-        .map(NicSource::listen)
-        .transpose()?;
-    // Rule: Bind the listening Unix control socket BEFORE booting any guest.
-    // The warden NEVER connects out; the worker connects to it.
+    // Create the control-socket and exit-journal parent directories first (which also creates
+    // `--job-dir D` when `--job-dir D --export-root D/custom.id` is passed), then validate
+    // `--export-root` BEFORE binding `--nic-socket` or `--control-socket` so a missing or
+    // non-directory explicit export parent never leaves an orphan NIC socket behind.
     if let Some(parent) = args.control_socket.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -250,6 +245,15 @@ where
         }
         crate::rootfs::remove_stale_export_file(path)?;
     }
+    // Bound before the control socket, so a worker that reached the control socket can
+    // already connect here to hand over the NIC.
+    let nic = args
+        .nic_socket
+        .as_deref()
+        .map(NicSource::listen)
+        .transpose()?;
+    // Rule: Bind the listening Unix control socket BEFORE booting any guest.
+    // The warden NEVER connects out; the worker connects to it.
     let server = Arc::new(WardenControlServer::bind_with_config(
         &args.control_socket,
         control_config,
