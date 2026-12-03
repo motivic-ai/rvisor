@@ -47,7 +47,7 @@ pub const MAX_DICT_SCAN_PREVIEW_BYTES: u32 = 4096;
 /// larger limits are clamped to it).
 pub const MAX_OBJECT_SCAN_LIMIT: u32 = 200;
 
-/// Maximum number of names examined under the catalog lock by one `ObjectScan` page.
+/// Maximum number of names examined during one hold of the `ObjectScan` catalog lock.
 pub const MAX_OBJECT_SCAN_EXAMINED: usize = 4096;
 
 /// Maximum messages returned by a single `QueuePeek` response (`limit == 0` uses this value; larger
