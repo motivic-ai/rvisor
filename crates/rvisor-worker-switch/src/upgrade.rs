@@ -1262,9 +1262,9 @@ impl StandbySwitch {
             .map(|sb| (sb.meta.job_id, sb))
             .collect();
 
+        let now = self.clock.now_ms();
         // Consume each prepared entry once so duplicate commit IDs also fail before activation.
         let mut imports = Vec::with_capacity(commit.sandboxes.len());
-        let now = self.clock.now_ms();
         for delta in commit.sandboxes {
             let prepared = prepared_by_id
                 .remove(&delta.job_id)
