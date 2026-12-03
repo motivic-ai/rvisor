@@ -916,6 +916,65 @@ fn job_control_continue_racing_the_stop_leaves_no_sibling_stop() {
     }
 }
 
+/// Linux `do_signal_stop`: a thread of a group that is exiting neither starts a
+/// stop nor joins one, and the parent is told of none.
+#[test]
+fn group_exit_cancels_a_stop_dequeued_before_it() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let handler = KernelSigAction {
+        handler: 0x4000,
+        flags: 0,
+        restorer: 0,
+        mask: SigSet::EMPTY,
+    };
+    tasks
+        .sigaction(init.thread_group, SIGCHLD, Some(handler), &thread)
+        .unwrap();
+    for stopped_first in [false, true] {
+        let child = tasks
+            .fork_process(&init.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        let th = tasks
+            .clone_thread_with_options(&child.owner, ThreadCloneOptions::default(), &thread)
+            .unwrap();
+        let tg = child.thread_group;
+        tasks
+            .queue_group_signal(tg, SIGSTOP, SigInfo::default(), &thread)
+            .unwrap();
+        let sig = tasks
+            .dequeue_deliverable_signal(&child.owner, &thread)
+            .unwrap();
+        assert_eq!(sig.signo, SIGSTOP);
+        if stopped_first {
+            assert_eq!(
+                tasks.enter_task_group_stop(tg, child.task, SIGSTOP, true, &thread),
+                GroupStop::Started
+            );
+        }
+        tasks.initiate_group_exit(tg, 0);
+        let (task, joined) = if stopped_first {
+            (th.task, "joined")
+        } else {
+            (child.task, "started")
+        };
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, task, SIGSTOP, true, &thread),
+            GroupStop::Cancelled,
+            "an exiting group {joined} a stop"
+        );
+        assert!(
+            !tasks
+                .pending_signals(&init.owner, &thread)
+                .contains(SIGCHLD),
+            "a stop of an exiting group was reported"
+        );
+    }
+}
+
 /// Only the first stop of a group reports, and only once every thread stopped.
 #[test]
 fn group_stop_reports_once_when_every_thread_stopped() {
