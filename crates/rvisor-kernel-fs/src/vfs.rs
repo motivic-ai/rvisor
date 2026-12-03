@@ -12,7 +12,7 @@ use rvisor_kernel_core::kind::{Dentry, FileContent, FileDescription, FsContext, 
 use rvisor_kernel_core::{HostError, host};
 use rvisor_kernel_mm::VmaOrigin;
 use rvisor_kernel_table::{Handle, PrivateOwner, QuiescenceDomain, RegisteredThread, TableSet};
-use rvisor_kernel_task::{Deadline, SignalFdNotifier, TaskTables, WaitTable};
+use rvisor_kernel_task::{Deadline, EpollWakeDrainer, TaskTables, WaitTable};
 
 use crate::abi::{
     Dirent, MAXSYMLINKS, MountFlags, O_ACCMODE, O_APPEND, O_DIRECT, O_NONBLOCK, O_RDONLY, O_WRONLY,
@@ -146,7 +146,7 @@ impl Vfs {
         let signalfds = SignalFdStore::new(Arc::clone(&tasks), Arc::clone(&epoll));
         let ptys = PtyRegistry::new(Arc::clone(&tasks), Arc::clone(&epoll));
 
-        tasks.set_signalfd_notifier(Arc::downgrade(&signalfds) as Weak<dyn SignalFdNotifier>);
+        tasks.set_epoll_wake_drainer(Arc::downgrade(&epoll) as Weak<dyn EpollWakeDrainer>);
 
         let locks = FileLocks::new(Arc::clone(&tasks));
 
@@ -3087,7 +3087,7 @@ impl Vfs {
                 .task_meta(thread, task)
                 .ok_or(Errno::ESRCH)?
                 .thread_group;
-            let id = self.signalfds.create(thread, task, tg, mask)?;
+            let id = self.signalfds.create(task, tg, mask);
             let mut open_flags = OpenFlags::RDWR;
             if (flags & SFD_NONBLOCK) != 0 {
                 open_flags |= OpenFlags::NONBLOCK;
@@ -3098,7 +3098,7 @@ impl Vfs {
             match self.create_anon_fd(thread, fd_table, FileKind::SIGNALFD, open_flags, id, 0) {
                 Ok(new_fd) => Ok(new_fd),
                 Err(e) => {
-                    self.signalfds.destroy(id, thread);
+                    self.signalfds.destroy(id);
                     Err(e)
                 }
             }
