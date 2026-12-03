@@ -1049,6 +1049,7 @@ dependencies = [
 name = "rvisor-blob"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "lz4_flex",
  "ring",
  "rotary-sha256",
@@ -1435,6 +1436,7 @@ dependencies = [
  "rvisor-kernel-platform",
  "rvisor-protocol",
  "rvisor-warden-control",
+ "rvisor-worker-pager",
  "sha2 0.11.2",
 ]
 

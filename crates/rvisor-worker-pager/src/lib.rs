@@ -16,10 +16,12 @@ pub mod peer;
 pub mod presence;
 pub mod profile;
 pub mod proto;
+pub mod ram_capture;
 pub mod ram_restore;
 pub mod relay;
 pub mod store_adapter;
 pub mod upload;
+pub mod vivid_snapshot;
 pub mod workingset;
 
 pub use build_fetch::{
@@ -67,8 +69,8 @@ pub use proto::{
 };
 pub use ram_restore::{
     ApplyStats, BlobRangeSource, DEFAULT_RESOLVE_MAX_RETRY_DELAY, DEFAULT_RESOLVE_RETRY_DELAY,
-    DEFAULT_RESOLVE_RETRY_TIMEOUT, RamPiece, RamRegion, RamRestoreCounters, RamRestorePlan,
-    RamRestoreResolver, RamRestoreRetryPolicy,
+    DEFAULT_RESOLVE_RETRY_TIMEOUT, FetchedImageRanges, RamPiece, RamRegion, RamRestoreCounters,
+    RamRestorePlan, RamRestoreResolver, RamRestoreRetryPolicy, fetch_image_ranges,
 };
 pub use relay::{SocketVolumeRelayBackend, VolumeRelay, VolumeRelayBackend, VolumeRelayEndpoint};
 pub use store_adapter::{

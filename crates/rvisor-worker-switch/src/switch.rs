@@ -2238,6 +2238,21 @@ impl Switch {
         self.handle_external_egress(src_id, src_network, &parsed, frame, now);
     }
 
+    fn quotes_edge_request(packet: &[u8], edge_ip: Ipv6Addr, sandbox_ip: Ipv6Addr) -> bool {
+        // Use the wire payload length, even when the NIC frame carries trailing bytes.
+        let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+        let Some(quote) = packet.get(40 + 8..40 + payload_len) else {
+            return false;
+        };
+        quote.len() >= 40
+            && quote[0] >> 4 == 6
+            && quote[8..24] == edge_ip.octets()
+            && quote[24..40] == sandbox_ip.octets()
+            && !(quote.len() > 40
+                && quote[6] == IPPROTO_ICMPV6
+                && matches!(quote[40], 0..=127 | 137))
+    }
+
     fn handle_edge_ingress_reply(
         &self,
         src_id: JobId,
@@ -2263,8 +2278,10 @@ impl Switch {
                     return;
                 }
             }
-            TransportMeta::Icmp { icmp_type, .. }
-                if parsed.proto == IPPROTO_ICMPV6 && (1..=4).contains(&icmp_type) => {}
+            TransportMeta::Icmp {
+                icmp_type: 1..=4, ..
+            } if parsed.proto == IPPROTO_ICMPV6
+                && Self::quotes_edge_request(&frame.payload, dst_v6, src_ipv6) => {}
             _ => {
                 self.state
                     .lock()

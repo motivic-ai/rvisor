@@ -879,11 +879,15 @@ impl Worker {
             gpu_broker_gid: None,
             nvidia_driver_layer: None,
             net,
+            vivid: None,
             spec_validator: None,
             snapshot_committed_hook: None,
             job_lifecycle_hooks: Vec::new(),
             gpu_broker_manager: None,
             gpu_scrub_adapter: None,
+            gpu_scrub_command: None,
+            gpu_scrub_timeout_ms: 60_000,
+            gpu_every_job: false,
         };
         let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
         let cp = ControlPlane::accept(&listener);

@@ -10,6 +10,7 @@ RUN apt-get update \
         binutils \
         ca-certificates \
         curl \
+        e2fsprogs \
         file \
         musl-tools \
         procps \

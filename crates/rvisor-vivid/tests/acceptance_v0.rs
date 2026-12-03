@@ -3147,6 +3147,11 @@ mod x86_64_machine_tests {
 
     use super::{TempDir, encode_blk_hdr};
 
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/vivid/root_attributes.rs"
+    ));
+
     const BOOT_DEADLINE: Duration = Duration::from_secs(30);
     const RESET_DEADLINE: Duration = Duration::from_secs(30);
     const FAULT_DEADLINE: Duration = Duration::from_secs(10);
@@ -4380,9 +4385,9 @@ mod x86_64_machine_tests {
             .expect("segment outside RAM must fail before any vCPU runs");
             assert_eq!(
                 err,
-                Error::OutOfRange {
-                    addr: MIN_RAM_BYTES,
-                    len: 0x1000,
+                Error::KernelOutsideRam {
+                    kernel_start: MIN_RAM_BYTES,
+                    kernel_end: MIN_RAM_BYTES + 0x1000,
                 }
             );
         }
@@ -5775,23 +5780,12 @@ mod x86_64_machine_tests {
         text
     }
 
-    fn find_tune2fs() -> Option<PathBuf> {
-        if let Some(path) = std::env::var_os("RVISOR_VIVID_TUNE2FS") {
-            return Some(PathBuf::from(path));
-        }
-        ["/usr/sbin/tune2fs", "/sbin/tune2fs", "/usr/bin/tune2fs"]
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file())
-    }
-
     /// The read-only-compatible feature word of an ext4 image's superblock.
-    fn ext4_ro_compat_features(image: &Path) -> u32 {
+    fn ext4_ro_compat_features(image: &File) -> u32 {
         let mut word = [0u8; 4];
-        let mut file = File::open(image).expect("open ext4 image");
-        file.seek(SeekFrom::Start(1024 + 0x64))
-            .expect("seek to the superblock");
-        file.read_exact(&mut word).expect("read the feature word");
+        image
+            .read_exact_at(&mut word, 1024 + 0x64)
+            .expect("read the feature word");
         u32::from_le_bytes(word)
     }
 
@@ -5810,6 +5804,13 @@ mod x86_64_machine_tests {
             return;
         };
 
+        let quota_path = rootfs_path.with_file_name("rootfs-quota.ext4");
+        assert!(
+            quota_path.is_file(),
+            "missing {}: rebuild with `cargo xtask fixtures --vivid`",
+            quota_path.display()
+        );
+
         let check = |what: &str, text: &str| {
             for needle in ["WP-MOUNT=rw", "WP-DD=0", "WP-READ=wp-data-42"] {
                 assert!(
@@ -5823,27 +5824,8 @@ mod x86_64_machine_tests {
         let text = run_guest_script(&vmlinux_path, rootfs_file, "", SCRIPT, b"WP-DONE");
         check("plain image", &text);
 
-        let Some(tune2fs) = find_tune2fs() else {
-            eprintln!(
-                "skipping the quota half of the writable-root test: no tune2fs found \
-                 (set RVISOR_VIVID_TUNE2FS)"
-            );
-            return;
-        };
-        let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "writable-quota");
-        let image = tmp.path().join("rootfs.ext4");
-        let out = std::process::Command::new(&tune2fs)
-            .args(["-O", "quota,project"])
-            .arg(&image)
-            .output()
-            .expect("run tune2fs");
-        assert!(
-            out.status.success(),
-            "tune2fs -O quota,project failed: {}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let features = ext4_ro_compat_features(&image);
+        let (_tmp, rootfs_file) = copy_rootfs(&quota_path, "writable-quota");
+        let features = ext4_ro_compat_features(&rootfs_file);
         assert_eq!(
             features & (EXT4_RO_COMPAT_QUOTA | EXT4_RO_COMPAT_PROJECT),
             EXT4_RO_COMPAT_QUOTA | EXT4_RO_COMPAT_PROJECT,
@@ -5853,109 +5835,44 @@ mod x86_64_machine_tests {
         check("image with the quota and project features", &text);
     }
 
-    fn find_debugfs() -> Option<PathBuf> {
-        if let Some(path) = std::env::var_os("RVISOR_VIVID_DEBUGFS") {
-            return Some(PathBuf::from(path));
-        }
-        ["/usr/sbin/debugfs", "/sbin/debugfs", "/usr/bin/debugfs"]
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file())
-    }
-
     pub(super) fn run_linux_guest_honours_file_capabilities_and_acls_on_ext4() {
-        // Written into a copy of the root disk from the host: `/cap/sh`, the fixture's shell
-        // with a file capability (CAP_NET_RAW, permitted and effective), and two files only
-        // root may read by their mode, one with an ACL that lets user 1000 read it. A guest
-        // kernel built without ext4's security and ACL attributes ignores both: a program run
-        // from `/cap/sh` by user 1000 has no capability, and the ACL lets nobody in.
-        const CAP_NET_RAW: u64 = 1 << 13;
-        const SCRIPT: &str = "echo 'u:x:1000:1000::/:/bin/sh' >> /etc/passwd; \
-            echo 'while read k v; do [ \"$k\" = CapEff: ] && echo $v; done < /proc/self/status' \
-            > /probe.sh; \
-            echo \"XA-PLAIN=$(/bin/busybox su u -c '/bin/sh /probe.sh' 2>&1)\"; \
-            echo \"XA-CAP=$(/bin/busybox su u -c '/cap/sh /probe.sh' 2>&1)\"; \
-            echo \"XA-MODE=$(/bin/busybox su u -c 'cat /mode-file' 2>&1)\"; \
-            echo \"XA-ACL=$(/bin/busybox su u -c 'cat /acl-file' 2>&1)\"; \
-            echo \"XA-ROOT=$(cat /mode-file)\"; echo XA\"\"-DONE\n";
-
         if !kvm_available() {
             return;
         }
         let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
             return;
         };
-        let Some(debugfs) = find_debugfs() else {
-            eprintln!(
-                "skipping Vivid ext4 attribute test: no debugfs found (set RVISOR_VIVID_DEBUGFS)"
-            );
-            return;
-        };
-
-        let (tmp, rootfs_file) = copy_rootfs(&rootfs_path, "ext4-attributes");
-        let image = tmp.path().join("rootfs.ext4");
-        let at = |name: &str| tmp.path().join(name).display().to_string();
-        // `struct vfs_cap_data`, revision 2 with the effective bit: one capability permitted.
-        let mut capability = Vec::new();
-        for word in [0x0200_0001_u32, CAP_NET_RAW as u32, 0, 0, 0] {
-            capability.extend_from_slice(&word.to_le_bytes());
-        }
-        fs::write(at("capability"), capability).expect("write the capability");
-        // A POSIX ACL as `getxattr` gives it: version 2, then (tag, permissions, id). The
-        // owner reads and writes, user 1000 reads, the group and the others get nothing.
-        let mut acl = 2_u32.to_le_bytes().to_vec();
-        for (tag, perm, id) in [
-            (0x01_u16, 6_u16, u32::MAX),
-            (0x02, 4, 1000),
-            (0x04, 0, u32::MAX),
-            (0x10, 4, u32::MAX),
-            (0x20, 0, u32::MAX),
-        ] {
-            acl.extend_from_slice(&tag.to_le_bytes());
-            acl.extend_from_slice(&perm.to_le_bytes());
-            acl.extend_from_slice(&id.to_le_bytes());
-        }
-        fs::write(at("acl"), acl).expect("write the ACL");
-        fs::write(at("line"), "root-only-42\n").expect("write the line");
-        let requests = format!(
-            "dump /bin/busybox {shell}\nmkdir cap\nwrite {shell} cap/sh\n\
-             sif cap/sh mode 0100755\nsif cap/sh uid 0\nsif cap/sh gid 0\n\
-             ea_set -f {capability} cap/sh security.capability\n\
-             write {line} mode-file\nwrite {line} acl-file\n\
-             sif mode-file mode 0100600\nsif mode-file uid 0\nsif mode-file gid 0\n\
-             sif acl-file mode 0100640\nsif acl-file uid 0\nsif acl-file gid 0\n\
-             ea_set -f {acl} acl-file system.posix_acl_access\n",
-            shell = at("busybox"),
-            capability = at("capability"),
-            line = at("line"),
-            acl = at("acl"),
+        let (_tmp, rootfs_file) = copy_rootfs(&rootfs_path, "ext4-attributes");
+        let script = format!(
+            "echo 'u:x:{ACL_USER_ID}:{ACL_USER_ID}::/:/bin/sh' >> /etc/passwd; \
+                echo 'while read k v; do [ \"$k\" = CapEff: ] && echo $v; done < /proc/self/status' \
+                > /probe.sh; \
+                echo \"XA-PLAIN=$(/bin/busybox su u -c '/bin/sh /probe.sh' 2>&1)\"; \
+                echo \"XA-CAP=$(/bin/busybox su u -c '/cap/sh /probe.sh' 2>&1)\"; \
+                echo \"XA-MODE=$(/bin/busybox su u -c 'cat /mode-file' 2>&1)\"; \
+                echo \"XA-ACL=$(/bin/busybox su u -c 'cat /acl-file' 2>&1)\"; \
+                echo \"XA-ROOT=$(cat /mode-file)\"; \
+                echo \"XA-STAT=$(stat -c '%a %u %g' /acl-file)\"; \
+                echo \"XA-ID=$(/bin/busybox su u -c 'id -u' 2>&1):$(/bin/busybox su u -c 'id -G' 2>&1):\"; \
+                echo XA\"\"-DONE\n"
         );
-        fs::write(at("requests"), requests).expect("write the debugfs requests");
-        let out = std::process::Command::new(&debugfs)
-            .args(["-w", "-f", &at("requests")])
-            .arg(&image)
-            .output()
-            .expect("run debugfs");
-        let edits = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(out.status.success(), "debugfs failed:\n{edits}");
-
-        let text = run_guest_script(&vmlinux_path, rootfs_file, "", SCRIPT, b"XA-DONE");
+        let text = run_guest_script(&vmlinux_path, rootfs_file, "", &script, b"XA-DONE");
         for needle in [
-            // User 1000 has no capability of its own, and gets the file's from `/cap/sh`.
+            // The user has no capability of its own, and gets the file's from `/cap/sh`.
             String::from("XA-PLAIN=0000000000000000"),
             format!("XA-CAP={CAP_NET_RAW:016x}"),
-            // The mode keeps user 1000 out, and the ACL lets it in.
+            // The mode keeps the user out, and the ACL lets it in.
             String::from("XA-MODE=cat: can't open '/mode-file': Permission denied"),
-            String::from("XA-ACL=root-only-42"),
-            String::from("XA-ROOT=root-only-42"),
+            // By its mode and owner `/acl-file` is root's alone, as `/mode-file` is, and the user
+            // is in no group but its own.
+            String::from("XA-STAT=640 0 0"),
+            format!("XA-ID={ACL_USER_ID}:{ACL_USER_ID}:"),
+            format!("XA-ACL={ROOT_FILE_LINE}"),
+            format!("XA-ROOT={ROOT_FILE_LINE}"),
         ] {
             assert!(
                 text.contains(&needle),
-                "the guest did not print {needle}\n--- hvc0 ---\n{text}\n--- debugfs ---\n{edits}"
+                "the guest did not print {needle}\n--- hvc0 ---\n{text}"
             );
         }
     }
@@ -8740,6 +8657,128 @@ mod x86_64_machine_tests {
     }
 
     #[test]
+    fn mapped_device_limit_uses_the_built_and_saved_machine_views() {
+        use sha2::Digest;
+
+        if !kvm_available() {
+            return;
+        }
+        let elf = build_two_vcpu_spinner_elf(0x20_5000, 0x1_0000);
+        let config = |lens: &[u64], mut first_prepare: Option<MappedPrepare>| {
+            let mut cfg = spinner_config();
+            let device = |&len| {
+                Mapped::Lazy(LazyMapped {
+                    len,
+                    missing: Some(vec![]),
+                    prepare: first_prepare.take(),
+                    resolve: Box::new(|_, _, _| unreachable!()),
+                })
+            };
+            cfg.extra.mapped = lens.iter().map(device).collect();
+            cfg
+        };
+        let saved = |lens: &[u64]| {
+            let mut machine =
+                X86_64Machine::start(config(lens, None), &mut Cursor::new(&elf)).unwrap();
+            machine.pause().unwrap();
+            let state = machine.save_state().unwrap();
+            assert_eq!(machine.stop(), MachineExit::Stopped);
+            state
+        };
+        // The state with EAX[7:0] of its view's CPUID.80000008H replaced, and the header's digest;
+        // nothing when the view's extended range does not reach that leaf or lacks it.
+        let with_bits = |state: &[u8], bits: u8| {
+            let mut state = state.to_vec();
+            let (view, end) = snapshot_section_bounds(&state)[4];
+            let count = u32::from_le_bytes(state[view + 4..view + 8].try_into().unwrap()) as usize;
+            let entries = state[view + 8..view + 8 + count * 28]
+                .as_chunks_mut::<28>()
+                .0;
+            let word = |e: &[u8; 28], i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
+            let reaches = entries
+                .iter()
+                .any(|e| word(e, 0) == 0x8000_0000 && word(e, 12) >= 0x8000_0008);
+            let leaf = entries
+                .iter_mut()
+                .find(|e| word(e, 0) == 0x8000_0008)
+                .filter(|_| reaches)?;
+            leaf[12] = bits;
+            let digest = sha2::Sha256::digest([&state[..8], &state[view..end]].concat());
+            state[12..44].copy_from_slice(&digest);
+            assert_eq!(X86_64::gpa_bits(&state[view..end]), Ok(bits));
+            Some(state)
+        };
+        let restores = |state: &[u8], lens: &[u64]| {
+            [
+                X86_64Machine::restore_mapped(config(lens, None), state, &[]).err(),
+                X86_64Machine::restore_partial(config(lens, None), state, &[(0, 0)], |_| {
+                    Ok(|_, _| Ok(()))
+                })
+                .err(),
+            ]
+        };
+
+        let ram_only = saved(&[]);
+        let (view, end) = snapshot_section_bounds(&ram_only)[4];
+        let bits = X86_64::gpa_bits(&ram_only[view..end]).unwrap();
+        let limit = 1u64 << bits;
+        let start = device_memory_start(MIN_RAM_BYTES).unwrap().raw();
+        eprintln!("built Vivid machine maps {bits} guest physical address bits");
+        let refused = Some(Error::Device(
+            "a mapped file does not fit in the guest's address space",
+        ));
+
+        // Built view: the last of two devices crosses the limit, or the only one does when
+        // nothing fits above RAM. Either way the first device's prepare callback must never run.
+        let first_prepare: MappedPrepare = Box::new(|_| panic!("reserved the first device"));
+        let crossing = if start < limit {
+            vec![PMEM_ALIGN, limit - start]
+        } else {
+            vec![PMEM_ALIGN]
+        };
+        assert_eq!(
+            X86_64Machine::build(
+                config(&crossing, Some(first_prepare)),
+                &mut Cursor::new(&elf)
+            )
+            .err(),
+            refused,
+        );
+
+        // Saved view too narrow for RAM alone, with no device.
+        let Some(narrow) = with_bits(&ram_only, 24) else {
+            eprintln!(
+                "the built view's width cannot be narrowed by its CPUID: saved cases not run"
+            );
+            return;
+        };
+        let ram_refused = Some(Error::RamSizeOverflow {
+            bytes: MIN_RAM_BYTES,
+        });
+        assert_eq!(
+            X86_64Machine::restore(config(&[], None), &narrow, &mut Cursor::new(&[])).err(),
+            ram_refused
+        );
+        assert_eq!(restores(&narrow, &[]), [ram_refused; 2]);
+
+        // Saved views narrower than the built one, from a machine whose two devices fit.
+        let lens = [PMEM_ALIGN, 1 << 32];
+        if start + PMEM_ALIGN + (1 << 32) > limit {
+            eprintln!(
+                "{bits} bits leave no room for 2 MiB and 4 GiB devices: saved device cases not run"
+            );
+            return;
+        }
+        let seed = saved(&lens);
+        // At 33 bits only the last device crosses; at 32 bits both are outside.
+        assert!(start + PMEM_ALIGN <= 1 << 33 && start + PMEM_ALIGN + (1 << 32) > 1 << 33);
+        for bits in [33, 32] {
+            let state = with_bits(&seed, bits).unwrap();
+            assert_eq!(restores(&state, &lens), [refused; 2]);
+        }
+    }
+
+    #[test]
     fn saved_machine_view_digest_matches_host_probe() {
         if !kvm_available() {
             return;
@@ -9988,7 +10027,7 @@ fn console_input_waits_while_paused_and_delivers_on_resume() {
 }
 
 /// The Linux guest's root is mounted read-write and a file created there is written, synced and
-/// read back, on the fixture's image and on a copy given the ext4 quota and project features.
+/// read back, on both the plain fixture image and the image with the ext4 quota and project features.
 #[test]
 fn linux_root_is_writable_on_plain_and_quota_images() {
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

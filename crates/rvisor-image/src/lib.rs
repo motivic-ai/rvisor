@@ -36,11 +36,12 @@ pub use build::{
     ingest_build_context_with_ignore,
 };
 pub use context_upload::{
-    CommitResult, ContextEntry, ContextEntryKind, ContextUploadError, ContextUploadOptions,
-    CountingStore, MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS, MAX_PUT_FILE_BYTES,
-    MAX_PUT_FILES_COUNT, MAX_PUT_FILES_TOTAL_BYTES, PutFilesResult, TarContextResult,
-    commit as commit_context, data_blob_id, index_blob_id, ingest_tar as ingest_context_tar,
-    listing as context_listing, missing as missing_context_digests, put_files as put_context_files,
+    CommitResult, ContextEntry, ContextEntryKind, ContextReceiver, ContextUploadError,
+    ContextUploadOptions, CountingStore, MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS,
+    MAX_PUT_FILE_BYTES, MAX_PUT_FILES_COUNT, MAX_PUT_FILES_TOTAL_BYTES, PutFilesResult,
+    TarContextResult, commit as commit_context, data_blob_id, index_blob_id,
+    ingest_tar as ingest_context_tar, listing as context_listing,
+    missing as missing_context_digests, put_files as put_context_files,
 };
 pub use corpus::{
     CORPUS_MANIFEST_FORMAT, CORPUS_MTIME_EPOCH, CORPUS_SAMPLE_FILES, CORPUS_XATTR_NAME,
@@ -99,9 +100,9 @@ pub use spec::{
 pub use vivid_disk::{
     DEFAULT_ROOT_DISK_TOOL_TIMEOUT, ROOT_DISK_BLOCK_SIZE, ROOT_LOWER_ALIGN, RootDiskOptions,
     RootDiskOverlayEntry, RootDiskOverlayKind, RootDiskStats, RootDiskTools, RootDiskWriter,
-    RootLowerStats, build_root_disk, build_root_disk_with_tools, build_root_lower,
-    build_root_upper, min_root_disk_size, root_disk_key, root_disk_tools, root_disk_tools_in,
-    root_lower_key,
+    RootLower, RootLowerStats, build_root_disk, build_root_disk_with_tools, build_root_lower,
+    build_root_upper, ensure_root_lower, min_root_disk_size, root_disk_key, root_disk_tools,
+    root_disk_tools_in, root_lower_key,
 };
 
 #[cfg(test)]

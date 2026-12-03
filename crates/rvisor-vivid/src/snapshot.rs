@@ -762,6 +762,112 @@ mod tests {
         (cfg, platform_cfg, isa, devices)
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn restore_touched_ranges_from_edited_state_without_kvm() {
+        use crate::x86_64::{
+            X86_64Machine,
+            layout::{MMIO_WINDOW_END, MMIO_WINDOW_START, RAM_ALIGN},
+        };
+        use rvisor_kernel_core::PlatformError;
+
+        let (mut cfg, platform, _, devices) = sample_with_disk();
+        cfg.ram_bytes = MMIO_WINDOW_START + RAM_ALIGN;
+        let view: Vec<u8> = [4096u32, 0, 0x4b56_4d00, 0x4b56_4d01]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut isa = b"RVVX0002".to_vec();
+        push_section(&mut isa, &platform).unwrap();
+        push_section(&mut isa, &[0; 48]).unwrap(); // clock
+        push_section(&mut isa, &[0; 112]).unwrap(); // PIT
+        for id in 0..3 {
+            let mut chip = [0; 520];
+            chip[0] = id;
+            push_section(&mut isa, &chip).unwrap();
+        }
+        let mut clocks = Vec::new();
+        let mut sregs = Vec::new();
+        for _ in 0..2 {
+            // mp_state, regs, sregs, xcrs, xsave, lapic, events, debugregs
+            for len in [4, 144, 312, 392, 4096, 1024, 64, 128] {
+                if len == 312 {
+                    sregs.push(isa.len() + 4);
+                }
+                push_section(&mut isa, &vec![0; len]).unwrap();
+            }
+            let mut msrs = 2u32.to_le_bytes().to_vec();
+            for index in [0x4b56_4d00u32, 0x4b56_4d01] {
+                msrs.extend(index.to_le_bytes());
+                clocks.push(isa.len() + 4 + msrs.len());
+                msrs.extend(0u64.to_le_bytes());
+            }
+            push_section(&mut isa, &msrs).unwrap();
+        }
+        push_section(&mut isa, &1u32.to_le_bytes()).unwrap();
+        let encode = |isa: &[u8]| {
+            encode_snapshot(X86_64_MAGIC, &cfg, &platform, isa, &devices, &view).unwrap()
+        };
+        let ranges = |isa: &[u8]| X86_64Machine::restore_touched_ranges(&encode(isa));
+        let high = MMIO_WINDOW_END;
+        let hole = MMIO_WINDOW_START;
+        for (values, expected) in [
+            ([0, 0, 0, 0], vec![]),
+            ([hole, 0x2000, high + RAM_ALIGN, u64::MAX], vec![]),
+            ([0, 1, 0, 0], vec![(0, 4096)]), // enabled system time at GPA zero
+            ([0, 0x6ff1, 0, 0], vec![]),     // system time would straddle
+            ([0, 0x6fe1, 0, 0], vec![(0x6000, 4096)]), // the last address at which it fits
+            ([0, 0x6fe3, 0, 0], vec![]),
+            ([high + 0x1ff8, 0, 0, 0], vec![(hole + 0x1000, 8192)]),
+            (
+                [high + RAM_ALIGN - 1, 0, 0, 0],
+                vec![(hole + RAM_ALIGN - 4096, 4096)],
+            ),
+            (
+                [high + 0x2010, 0x3001, 0x4014, high + 0x2081],
+                vec![(0x3000, 8192), (hole + 0x2000, 4096)],
+            ),
+        ] {
+            for (&pos, value) in clocks.iter().zip(values) {
+                isa[pos..pos + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            assert_eq!(ranges(&isa), Ok(expected), "saved MSRs {values:x?}");
+        }
+
+        for &pos in &clocks {
+            isa[pos..pos + 8].fill(0);
+        }
+        // CR3 is a source only in legacy PAE paging. Exercise the second vCPU alone.
+        let sr = sregs[1];
+        isa[sr + 240..sr + 248].copy_from_slice(&(high + 0x2340).to_le_bytes());
+        for (pg, pae, long, expected) in [
+            (true, true, false, vec![(hole + 0x2000, 4096)]),
+            (true, true, true, vec![]),
+            (false, true, false, vec![]),
+            (true, false, false, vec![]),
+        ] {
+            // CR0.PE stays set: KVM refuses paging without protection.
+            isa[sr + 224..sr + 232].copy_from_slice(&(u64::from(pg) << 31 | 1).to_le_bytes());
+            isa[sr + 248..sr + 256].copy_from_slice(&(u64::from(pae) << 5).to_le_bytes());
+            isa[sr + 264..sr + 272].copy_from_slice(&(u64::from(long) << 10).to_le_bytes());
+            assert_eq!(ranges(&isa), Ok(expected));
+        }
+
+        // The ISA section has a valid envelope but an invalid TSC frequency.
+        let end = isa.len();
+        isa[end - 4..].fill(0);
+        assert_eq!(
+            ranges(&isa),
+            Err(Error::Platform(PlatformError::InvalidArgument))
+        );
+        let mut state = encode(&isa);
+        state[12] ^= 1;
+        assert_eq!(
+            X86_64Machine::restore_touched_ranges(&state),
+            Err(Error::SnapshotMalformed("machine view digest mismatch"))
+        );
+    }
+
     #[test]
     fn snapshot_codec_round_trips_with_and_without_root_disk() {
         let (cfg, platform_cfg, isa, devices) = sample_with_disk();

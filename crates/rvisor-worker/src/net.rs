@@ -1448,10 +1448,20 @@ mod tests {
             "unexpected bind error: {err}"
         );
 
-        // Dropping `BoundWorkerNet` without starting closes the socket.
+        // Dropping `BoundWorkerNet` without starting closes the socket. A child another test
+        // forked just before holds a copy until its exec, so the address frees a moment later.
         drop(first);
-        let rebound = WorkerNet::bind(&fixed_cfg)
-            .expect("dropping BoundWorkerNet without start must close socket");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let rebound = loop {
+            match WorkerNet::bind(&fixed_cfg) {
+                Ok(rebound) => break rebound,
+                Err(err) => assert!(
+                    Instant::now() < deadline,
+                    "dropping BoundWorkerNet without start must close socket: {err}"
+                ),
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         assert_eq!(rebound.tunnel_addr(), addr);
         drop(rebound);
     }

@@ -151,8 +151,21 @@ fn handle_pio(
 impl VividArch for X86_64 {
     const MAX_VCPUS: u8 = MAX_VCPUS;
     const VIRTIO_MMIO_SIZE: u64 = VIRTIO_MMIO_SIZE;
-    const DEVICE_MEMORY_END: u64 = u64::MAX;
     const SNAPSHOT_MAGIC: &'static [u8; 8] = crate::snapshot::X86_64_MAGIC;
+
+    fn physical_address_end(view: &[u8]) -> Result<u64, Error> {
+        let bits = Self::gpa_bits(view).map_err(Error::Platform)?;
+        1u64.checked_shl(u32::from(bits))
+            .ok_or(Error::Platform(PlatformError::InvalidArgument))
+    }
+
+    fn restore_accesses(
+        config: &(Self::VmConfig, Vec<Self::VcpuConfig>),
+        view: &[u8],
+        state: &[u8],
+    ) -> Result<Vec<(u64, u64)>, PlatformError> {
+        X86_64::restore_guest_ranges(config, view, state)
+    }
 
     fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
         ram_regions(ram_bytes)

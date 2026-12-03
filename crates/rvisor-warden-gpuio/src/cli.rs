@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::fd::{OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use rvisor_protocol::JobId;
 
@@ -21,6 +22,8 @@ use crate::server::BrokerServer;
 #[cfg(target_os = "linux")]
 use crate::sys;
 
+const DEFAULT_COMMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Configuration for the GPU device broker server.
 #[derive(Clone, Debug)]
 pub struct BrokerConfig {
@@ -34,6 +37,8 @@ pub struct BrokerConfig {
     pub arena_size: usize,
     /// Number of threads in the bounded blocking-ioctl worker pool.
     pub workers: usize,
+    /// Maximum time a standby waits for running ioctls of the fenced epoch.
+    pub commit_drain_timeout: Duration,
     /// Maximum allowed ioctl parameter block length in bytes (default 1 MiB).
     pub max_ioctl_param_len: u32,
     /// Allowed absolute directory prefixes for `OpenDevice` (default `["/dev"]`).
@@ -49,6 +54,7 @@ impl BrokerConfig {
             arena_base: DEFAULT_ARENA_BASE,
             arena_size: DEFAULT_ARENA_SIZE,
             workers: DEFAULT_WORKER_COUNT,
+            commit_drain_timeout: DEFAULT_COMMIT_DRAIN_TIMEOUT,
             max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
             allowed_prefixes: vec![PathBuf::from("/dev")],
         }
@@ -182,6 +188,7 @@ where
             arena_base,
             arena_size,
             workers,
+            commit_drain_timeout: DEFAULT_COMMIT_DRAIN_TIMEOUT,
             max_ioctl_param_len,
             allowed_prefixes,
         },

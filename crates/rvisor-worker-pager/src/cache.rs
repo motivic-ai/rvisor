@@ -1199,6 +1199,8 @@ fn quarantine(state: &Mutex<CacheState>, manifests_dir: &Path, blob_id: &BlobId)
 enum Step {
     /// A resolver opened a cache file and has not yet checked it is still the current one.
     Opened,
+    /// A resolver saw every unit it needs present and has not yet opened the cache file.
+    Present,
     /// A unit was written into a cache file and is not yet recorded.
     Written,
 }
@@ -1343,10 +1345,13 @@ impl PagerCache {
         Ok(cache)
     }
 
+    /// The hook is out of its slot while it runs, so it may itself resolve.
     #[cfg(test)]
     fn step(&self, step: Step) {
-        if let Some(hook) = self.step_hook.lock().unwrap().as_mut() {
+        let hook = self.step_hook.lock().unwrap().take();
+        if let Some(mut hook) = hook {
             hook(step);
+            self.step_hook.lock().unwrap().get_or_insert(hook);
         }
     }
 
@@ -1400,7 +1405,8 @@ impl PagerCache {
     /// Returns `Ok(None)` if `blob_id` is not cached or has no present unit in
     /// `[offset, offset + len)` (without pinning `blob_id` or charging budgets). When at least
     /// one unit is present, pins `blob_id` for `job_id`, enforces per-job and per-tenant budgets,
-    /// and returns a shared read-only descriptor to the sparse cache file.
+    /// and returns a shared read-only descriptor to the sparse cache file. An empty range names
+    /// the unit at its offset and, at the end of the blob, the last unit, as in a resolve.
     pub fn query_present(
         &self,
         job_id: JobId,
@@ -1796,7 +1802,7 @@ impl PagerCache {
             for _attempt in 0..MAX_RESOLVE_RETRIES {
                 self.ensure_empty_blob_entry(&blob_id, &blob_path, &presence_path)?;
                 if let Some(file) =
-                    self.open_for_checked(pin_for, blob_id, total_len, &blob_path)?
+                    self.open_for_checked(pin_for, blob_id, total_len, &blob_path, None)?
                 {
                     fetch_hold.commit();
                     return Ok(ResolvedBlobRange {
@@ -1837,22 +1843,25 @@ impl PagerCache {
                 self.fetch_and_commit_unit(blob_id, &meta, unit_idx, &blob_path, &presence_path)?;
             }
 
-            // Touch LRU and verify all requested units are present on the same generation before
-            // opening, so a detach/quarantine mid-loop re-fetches missing units into the new file.
-            let all_present = {
+            // Touch LRU and take the generation on which all requested units are present, so a
+            // detach/quarantine mid-loop or before the open re-fetches into the new file.
+            let present_gen = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let tick = guard.next_tick();
-                if let Some(entry) = guard.entries.get_mut(&blob_id) {
+                guard.entries.get_mut(&blob_id).and_then(|entry| {
                     entry.last_access = tick;
-                    (first_unit..=last_unit).all(|u| entry.presence.is_present(u))
-                } else {
-                    false
-                }
+                    (first_unit..=last_unit)
+                        .all(|u| entry.presence.is_present(u))
+                        .then_some(entry.generation)
+                })
             };
-            if !all_present {
+            if present_gen.is_none() {
                 continue;
             }
-            if let Some(file) = self.open_for_checked(pin_for, blob_id, total_len, &blob_path)? {
+            self.step(Step::Present);
+            if let Some(file) =
+                self.open_for_checked(pin_for, blob_id, total_len, &blob_path, present_gen)?
+            {
                 fetch_hold.commit();
                 let (present_offset, present_len) =
                     compute_present_span(unit_range, unit_bytes, total_len);
@@ -1872,17 +1881,20 @@ impl PagerCache {
     /// [`open_shared`] for a resolver holding a fetch hold, verifying the entry's generation across
     /// the open, charging `pin_for` once the file is stably opened, and detaching on `WouldBlock`
     /// (write lease). Returns `Ok(None)` when the caller should retry on the replacement file.
+    /// `seen_gen` is the generation whose units the caller found present; `None` takes the
+    /// current one, for a caller that reports no span.
     fn open_for_checked(
         &self,
         pin_for: Option<JobId>,
         blob_id: BlobId,
         total_len: u64,
         path: &Path,
+        seen_gen: Option<u64>,
     ) -> Result<Option<File>, PagerError> {
-        let expected_gen = {
+        let expected_gen = seen_gen.or_else(|| {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.entries.get(&blob_id).map(|e| e.generation)
-        };
+        });
         let Some(expected_gen) = expected_gen else {
             return Ok(None);
         };
@@ -2219,6 +2231,7 @@ impl PagerCache {
                 let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
                 if prefix.starts_with(&FRAMED_MAGIC)
                     && let Ok(header) = self.read_framed_header(&blob_id, prefix)
+                    && header.manifest.verify_id(&blob_id).is_ok()
                 {
                     return Ok(BlobMetadata {
                         total_len: header.manifest.raw_len,
@@ -2259,8 +2272,8 @@ impl PagerCache {
         }
 
         // 2. No sidecar: check head and probe for an `RVFB` framed header via ranged read.
-        //    If a raw blob merely starts with the ASCII bytes `b"RVFB"` without a valid RVFB
-        //    header, fall through cleanly to Step 3 (raw verification).
+        //    Raw content may begin with `b"RVFB"`, or be a whole frame of other bytes: only a
+        //    header whose manifest gives this id is this blob's. Anything else is Step 3's.
         let head = self
             .store
             .head(&blob_id)?
@@ -2270,11 +2283,8 @@ impl PagerCache {
             let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
             if prefix.starts_with(&FRAMED_MAGIC)
                 && let Ok(header) = self.read_framed_header(&blob_id, prefix)
+                && header.manifest.verify_id(&blob_id).is_ok()
             {
-                if let Err(err) = header.manifest.verify_id(&blob_id) {
-                    self.verify_failures.fetch_add(1, Ordering::Relaxed);
-                    return Err(PagerError::VerificationFailed(err.to_string()));
-                }
                 let _ = write_file_atomic(&self.manifests_dir, &lm_path, &header.manifest.encode());
                 return Ok(BlobMetadata {
                     total_len: header.manifest.raw_len,
@@ -2382,6 +2392,10 @@ impl PagerCache {
                 continue;
             }
             let (file, created_new) = opened?;
+            // A file that outlived its record (a sandbox still holds it) keeps what it had.
+            if !created_new {
+                file.set_len(0)?;
+            }
             let created_id = created_new
                 .then(|| file.metadata().ok().map(|m| (m.dev(), m.ino())))
                 .flatten();
@@ -2950,10 +2964,8 @@ fn compute_unit_range(
         return Ok(None);
     }
     if len == 0 {
-        if offset == total_len {
-            return Ok(None);
-        }
-        let u = (offset / unit_bytes) as u32;
+        // An empty request names the unit at its offset; at the end of the blob, the last unit.
+        let u = (offset.min(total_len - 1) / unit_bytes) as u32;
         return Ok(Some((u, u)));
     }
     let first_unit = (offset / unit_bytes) as u32;
@@ -3309,6 +3321,33 @@ mod tests {
     }
 
     #[test]
+    fn a_file_replaced_after_its_units_were_seen_present_is_filled_again() {
+        let dir = TempDir::new("replaced-present");
+        let (cache, blob, data) = cache_with_blob(&dir, 2);
+        let cache = Arc::new(cache);
+        let (job, other) = (JobId::new(1, 6), JobId::new(1, 7));
+
+        // Once this resolve has seen unit 1 present, the file is quarantined and another job's
+        // resolve makes a new one that holds unit 0 only.
+        let (inner, mut once) = (Arc::clone(&cache), true);
+        on_step(&cache, move |step| {
+            if step == Step::Present && std::mem::take(&mut once) {
+                quarantine(&inner.state, &inner.manifests_dir, &blob);
+                drop(inner.resolve(other, blob, 0, 4096).unwrap());
+            }
+        });
+        let resolved = cache.resolve(job, blob, UNIT, 4096).unwrap();
+        *cache.step_hook.lock().unwrap() = None;
+        assert_eq!(
+            (resolved.present_offset, resolved.present_len),
+            (UNIT, UNIT)
+        );
+        let mut unit = vec![0; UNIT as usize];
+        resolved.file.read_exact_at(&mut unit, UNIT).unwrap();
+        assert!(unit == data[UNIT as usize..], "a unit reads as a hole");
+    }
+
+    #[test]
     fn detach_leased_file_with_none_does_not_evict_committed_entry() {
         let dir = TempDir::new("detach-none");
         let (cache, blob, _) = cache_with_blob(&dir, 1);
@@ -3324,6 +3363,46 @@ mod tests {
         assert_eq!(fs::metadata(path).unwrap().ino(), ino);
         let second = cache.resolve(job, blob, 0, 4096).unwrap();
         assert_eq!(second.file.metadata().unwrap().ino(), ino);
+    }
+
+    #[test]
+    fn an_empty_request_at_the_end_of_a_blob_resolves_its_last_unit() {
+        let dir = TempDir::new("empty-at-end");
+        let (cache, blob, data) = cache_with_blob(&dir, 2);
+        let job = JobId::new(1, 8);
+        // Cold, then warm.
+        for _ in 0..2 {
+            let resolved = cache.resolve(job, blob, 2 * UNIT, 0).unwrap();
+            assert_eq!(
+                (
+                    resolved.present_offset,
+                    resolved.present_len,
+                    resolved.total_len
+                ),
+                (UNIT, UNIT, 2 * UNIT)
+            );
+            assert_eq!(read(&resolved.file, UNIT, UNIT), data[UNIT as usize..]);
+        }
+        assert!(matches!(
+            cache.resolve(job, blob, 2 * UNIT + 1, 0),
+            Err(PagerError::OutOfBounds { .. })
+        ));
+
+        // The presence question names the same unit: there with unit 1, not there without it.
+        let present = cache
+            .query_present(job, blob, 2 * UNIT, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((present.present_offset, present.present_len), (UNIT, UNIT));
+        let other_dir = TempDir::new("empty-at-end-unit-0");
+        let (other, blob, _) = cache_with_blob(&other_dir, 2);
+        drop(other.resolve(job, blob, 0, 4096).unwrap());
+        assert!(
+            other
+                .query_present(job, blob, 2 * UNIT, 0)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -3411,6 +3490,70 @@ mod tests {
         store.put_leaf_manifest(&blob, &manifest).unwrap();
         let cfg = CacheConfig::new(dir.0.join("cache"));
         (PagerCache::open(cfg, Arc::new(store)).unwrap(), blob, data)
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_presence_version_is_not_recovered() {
+        let dir = TempDir::new("old-presence");
+        let data: Vec<u8> = (0..2 * UNIT).map(|i| (i * 13 + i / 509) as u8).collect();
+        let (blob, manifest) =
+            LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+        let store = MemoryStore::new();
+        store.put(&blob, &data).unwrap();
+        store.put_leaf_manifest(&blob, &manifest).unwrap();
+        let store: Arc<dyn PagerBlobStore> = Arc::new(store);
+        let open =
+            || PagerCache::open(CacheConfig::new(dir.0.join("cache")), Arc::clone(&store)).unwrap();
+        let job = JobId::new(1, 30);
+
+        let cache = open();
+        drop(cache.resolve(job, blob, 0, 4096).unwrap());
+        let file = cache.blob_file_path(&blob).unwrap();
+        let record = cache.presence_file_path(&blob).unwrap();
+        drop(cache);
+        // What a version 1 cache can have left: its record, and other bytes of the same length.
+        let old = PresenceRecord::decode(&fs::read(&record).unwrap()).unwrap();
+        fs::write(&record, old.encode_as(1)).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, vec![0; data.len()]).unwrap();
+
+        let cache = open();
+        assert_eq!(cache.stats().recovered_blobs, 0);
+        let again = cache.resolve(job, blob, 0, 4096).unwrap();
+        assert!(read(&again.file, 0, 2 * UNIT) == data);
+    }
+
+    #[test]
+    fn an_empty_blobs_file_that_outlived_its_record_is_emptied() {
+        let dir = TempDir::new("held-empty");
+        let (blob, manifest) =
+            LeafManifest::compute(BlobClass::Data, &[], DEFAULT_LEAF_SIZE).unwrap();
+        let store = MemoryStore::new();
+        store.put(&blob, &[]).unwrap();
+        store.put_leaf_manifest(&blob, &manifest).unwrap();
+        let store: Arc<dyn PagerBlobStore> = Arc::new(store);
+        let open =
+            || PagerCache::open(CacheConfig::new(dir.0.join("cache")), Arc::clone(&store)).unwrap();
+        let job = JobId::new(1, 31);
+
+        let cache = open();
+        drop(cache.resolve(job, blob, 0, 0).unwrap());
+        let file = cache.blob_file_path(&blob).unwrap();
+        let record = cache.presence_file_path(&blob).unwrap();
+        drop(cache);
+        // A version 1 record, and a file with other bytes that a sandbox still holds.
+        let old = PresenceRecord::decode(&fs::read(&record).unwrap()).unwrap();
+        fs::write(&record, old.encode_as(1)).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, b"stale").unwrap();
+        let held = File::open(&file).unwrap();
+        held.try_lock_shared().unwrap();
+
+        let cache = open();
+        let again = cache.resolve(job, blob, 0, 0).unwrap();
+        assert_eq!(again.total_len, 0);
+        assert_eq!(again.file.metadata().unwrap().len(), 0);
+        assert_eq!(held.metadata().unwrap().len(), 0);
     }
 
     #[test]

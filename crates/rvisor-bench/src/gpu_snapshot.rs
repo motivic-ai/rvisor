@@ -55,6 +55,7 @@ const MIN_CHECKPOINT_DRIVER_MAJOR: u32 = 550;
 
 const BROKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Configuration for `rvisor-bench gpu-snapshot`.
 #[derive(Clone, Debug, PartialEq)]
@@ -2119,7 +2120,7 @@ pub(crate) fn spawn_gpuio_broker(
     ))
 }
 
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     mut cmd: Command,
     timeout: Duration,
 ) -> Result<(String, String, Duration), String> {
@@ -2203,8 +2204,26 @@ fn parse_ready_pid(line: &str) -> Option<u32> {
 }
 
 const GPU_CHECKPOINT_RESUME_PREFIX: &str = "rvisor-warden: GPU checkpoint resume took ";
+const GPU_CHECKPOINT_RESUME_FAILED_PREFIX: &str =
+    "rvisor-warden: GPU checkpoint resume failed after ";
 const GPU_CHECKPOINT_RESUME_SUFFIX: &str = " ms";
 const GPU_CHECKPOINT_RESUME_READ_PREFIX: &str = "rvisor-warden: GPU checkpoint resume read: ";
+
+/// The rest of the first line that starts with `prefix`, waiting up to `timeout` for it.
+fn wait_for_line(lines: &Mutex<Vec<String>>, prefix: &str, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let found = lines.lock().ok().and_then(|g| {
+            g.iter()
+                .find_map(|l| l.trim().strip_prefix(prefix))
+                .map(str::to_owned)
+        });
+        if found.is_some() || Instant::now() >= deadline {
+            return found;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
 
 fn parse_helper_resume_ms(lines: &[String]) -> Result<f64, String> {
     let mut found: Option<u64> = None;
@@ -2387,6 +2406,34 @@ impl ControlWardenSession {
         self.child.inner_mut().id()
     }
 
+    pub(crate) fn control_writer(&self) -> Result<std::os::unix::net::UnixStream, String> {
+        self.conn
+            .try_clone()
+            .map_err(|e| format!("clone control socket: {e}"))
+    }
+
+    pub(crate) fn wait_for_exit(&mut self) -> Result<std::process::ExitStatus, String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let error = loop {
+            match self.child.inner_mut().try_wait() {
+                Ok(Some(status)) => {
+                    self.child.mark_reaped();
+                    return Ok(status);
+                }
+                Err(e) => break format!("try_wait warden: {e}"),
+                Ok(None) => {}
+            }
+            if Instant::now() >= deadline {
+                break "warden did not exit within 30s".to_owned();
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        match self.child.kill_and_wait_for(REAP_TIMEOUT) {
+            Ok(()) => Err(error),
+            Err(e) => Err(format!("{error}; warden {e}")),
+        }
+    }
+
     pub(crate) fn set_read_timeout(&mut self, timeout: Duration) {
         let _ = self.conn.set_read_timeout(Some(timeout));
     }
@@ -2398,20 +2445,31 @@ impl ControlWardenSession {
             .unwrap_or_default()
     }
 
+    fn stderr_line(&self, prefix: &str, timeout: Duration) -> Option<String> {
+        wait_for_line(&self.stderr_lines, prefix, timeout)
+    }
+
+    /// The warden writes a failed resume's timing lines before its `Error` frame, but the
+    /// reader of its stderr pipe may trail the frame.
+    pub(crate) fn wait_resume_failure_lines(&self) {
+        let _ = self.stderr_line(GPU_CHECKPOINT_RESUME_FAILED_PREFIX, Duration::from_secs(2));
+        let _ = self.stderr_line(
+            GPU_CHECKPOINT_RESUME_READ_PREFIX,
+            Duration::from_millis(500),
+        );
+    }
+
     pub(crate) fn resume_read_line(&self, timeout: Duration) -> String {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let found = self.stderr_lines.lock().ok().and_then(|g| {
-                g.iter()
-                    .find_map(|l| l.trim().strip_prefix(GPU_CHECKPOINT_RESUME_READ_PREFIX))
-                    .map(str::to_owned)
-            });
-            match found {
-                Some(line) => return line,
-                None if Instant::now() >= deadline => return String::new(),
-                None => thread::sleep(Duration::from_millis(5)),
-            }
-        }
+        self.stderr_line(GPU_CHECKPOINT_RESUME_READ_PREFIX, timeout)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn helper_failed_ms(&self) -> Option<f64> {
+        self.stderr_line(GPU_CHECKPOINT_RESUME_FAILED_PREFIX, Duration::from_secs(2))?
+            .strip_suffix(GPU_CHECKPOINT_RESUME_SUFFIX)?
+            .parse::<u64>()
+            .ok()
+            .map(|ms| ms as f64)
     }
 
     pub(crate) fn wait_helper_resume_ms(&self, timeout: Duration) -> Result<f64, String> {
@@ -2437,15 +2495,26 @@ impl ControlWardenSession {
     }
 
     pub(crate) fn send(&mut self, msg: &WardenControlMessage, seq: u64) -> Result<(), String> {
+        Self::send_on(&mut self.conn, msg, seq)
+    }
+
+    pub(crate) fn send_on(
+        conn: &mut std::os::unix::net::UnixStream,
+        msg: &WardenControlMessage,
+        seq: u64,
+    ) -> Result<(), String> {
         let frame = msg
             .encode_frame_with_version(PROTOCOL_VERSION, seq)
             .map_err(|e| format!("encode control frame: {e}"))?;
-        self.conn
-            .write_all(&frame)
+        conn.write_all(&frame)
             .map_err(|e| format!("write control frame: {e}"))
     }
 
     pub(crate) fn recv(&mut self) -> Result<WardenControlMessage, String> {
+        self.recv_frame().map(|(_, message)| message)
+    }
+
+    pub(crate) fn recv_frame(&mut self) -> Result<(u64, WardenControlMessage), String> {
         let mut hdr = [0u8; FrameHeader::WIRE_LEN];
         self.conn.read_exact(&mut hdr).map_err(|e| {
             format!(
@@ -2467,7 +2536,7 @@ impl ControlWardenSession {
                 )
             })?;
         WardenControlMessage::decode_frame(&full)
-            .map(|(_, m)| m)
+            .map(|(header, message)| (header.correlation_id, message))
             .map_err(|e| format!("decode control message: {e}"))
     }
 
@@ -3095,8 +3164,10 @@ fn run_control_stop_restore_row(
                 match s2.recv()? {
                     WardenControlMessage::Ready => {}
                     WardenControlMessage::Error { code, message } => {
+                        let reply_ms = t1.elapsed().as_millis();
+                        s2.wait_resume_failure_lines();
                         return Err(format!(
-                            "StartFromManifest restore failed ({code}): {message} (stderr: {})",
+                            "StartFromManifest restore failed ({code}): {message}, {reply_ms} ms after the request (stderr: {})",
                             s2.stderr_summary()
                         ));
                     }
@@ -4072,6 +4143,27 @@ fn req_kv_str(text: &str, key: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_that_arrives_after_the_call_is_found_and_a_missing_one_times_out() {
+        let lines = Arc::new(Mutex::new(vec!["noise".to_owned()]));
+        let late = Arc::clone(&lines);
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            late.lock().unwrap().push("  key: value".to_owned());
+        });
+        assert_eq!(
+            wait_for_line(&lines, "key: ", Duration::from_secs(10)).as_deref(),
+            Some("value")
+        );
+        writer.join().unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            wait_for_line(&lines, "absent", Duration::from_millis(30)),
+            None
+        );
+        assert!(start.elapsed() >= Duration::from_millis(30));
+    }
 
     #[test]
     fn config_validation_and_vram_size_parsing() {

@@ -26,6 +26,14 @@ class SandboxState(enum.IntEnum):
     EXITED = 2
     STOPPED = 3
 
+class SandboxExitReason(enum.IntEnum):
+    NONE = 0
+    EXITED = 1
+    SIGNALED = 2
+    MOVED = 3
+    KILLED = 4
+    FAILED = 5
+
 class RestoreMode(enum.IntEnum):
     RESUME = 0
     CLONE = 1
@@ -237,6 +245,7 @@ class SandboxRecord:
     exit_count: int
     name: str
     last_snapshot: bytes
+    exit_reason: SandboxExitReason
 
     def encode(self) -> bytes:
         parts: List[bytes] = []
@@ -256,6 +265,7 @@ class SandboxRecord:
         parts.append(struct.pack('<I', len(_b)) + _b)
         if len(self.last_snapshot) != 32: raise ValueError('last_snapshot must be 32 bytes')
         parts.append(self.last_snapshot)
+        parts.append(struct.pack('<B', int(self.exit_reason)))
         body = b''.join(parts)
         return struct.pack('<I', len(body)) + body
 
@@ -301,6 +311,8 @@ class SandboxRecord:
         name = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
         if cur + 32 > sub_len: raise ValueError('truncated bytes32 field last_snapshot')
         last_snapshot = bytes(sub[cur:cur + 32]); cur += 32
+        if cur + 1 > sub_len: raise ValueError('truncated enum field exit_reason')
+        exit_reason = SandboxExitReason(sub[cur]); cur += 1
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
             job_shard=job_shard,
@@ -317,6 +329,7 @@ class SandboxRecord:
             exit_count=exit_count,
             name=name,
             last_snapshot=last_snapshot,
+            exit_reason=exit_reason,
         ), end
 
     @classmethod
@@ -583,6 +596,46 @@ class RestoreSandboxRequest:
         return obj
 
 @dataclass
+class RestoreSandboxResponse:
+    deduplicated: bool
+    sandbox: SandboxRecord
+
+    def encode(self) -> bytes:
+        parts: List[bytes] = []
+        parts.append(struct.pack('<B', 1 if self.deduplicated else 0))
+        parts.append(self.sandbox.encode())
+        body = b''.join(parts)
+        return struct.pack('<I', len(body)) + body
+
+    @classmethod
+    def decode_from(cls, buf: memoryview, offset: int) -> Tuple['RestoreSandboxResponse', int]:
+        if offset < 0 or offset + 4 > len(buf):
+            raise ValueError('truncated message length prefix')
+        (body_len,) = struct.unpack_from('<I', buf, offset)
+        offset += 4
+        end = offset + body_len
+        if end > len(buf):
+            raise ValueError(f'truncated message body: need {end}, have {len(buf)}')
+        sub = buf[offset:end]
+        sub_len = len(sub)
+        cur = 0
+        if cur + 1 > sub_len: raise ValueError('truncated bool field deduplicated')
+        _deduplicated_b = sub[cur]; cur += 1
+        if _deduplicated_b not in (0, 1): raise ValueError(f'invalid bool byte {_deduplicated_b} for deduplicated')
+        deduplicated = _deduplicated_b == 1
+        sandbox, cur = SandboxRecord.decode_from(sub, cur)
+        # Forward-compatibility: skip any unknown trailing bytes inside body_len.
+        return cls(
+            deduplicated=deduplicated,
+            sandbox=sandbox,
+        ), end
+
+    @classmethod
+    def decode(cls, data: bytes) -> 'RestoreSandboxResponse':
+        obj, _ = cls.decode_from(memoryview(data), 0)
+        return obj
+
+@dataclass
 class SnapshotSandboxRequest:
     job_shard: int
     job_seq: int
@@ -815,10 +868,10 @@ class EdgeServiceClient:
         tok = self.auth_token if auth_token is None else auth_token
         return self.conn.open_stream(METHOD_STREAM_EXEC, deadline_ms=deadline_ms, auth_token=tok, metadata=metadata, durable=durable, stale_ok=stale_ok)
 
-    def restore_sandbox(self, req: RestoreSandboxRequest, *, deadline_ms: int = 5000, auth_token: Optional[str] = None, metadata=None, durable: bool = False, stale_ok: bool = False) -> CreateSandboxResponse:
+    def restore_sandbox(self, req: RestoreSandboxRequest, *, deadline_ms: int = 5000, auth_token: Optional[str] = None, metadata=None, durable: bool = False, stale_ok: bool = False) -> RestoreSandboxResponse:
         tok = self.auth_token if auth_token is None else auth_token
         raw = self.conn.call_unary(METHOD_RESTORE_SANDBOX, req.encode(), deadline_ms=deadline_ms, auth_token=tok, metadata=metadata, durable=durable, stale_ok=stale_ok)
-        return CreateSandboxResponse.decode(raw)
+        return RestoreSandboxResponse.decode(raw)
 
     def snapshot_sandbox(self, req: SnapshotSandboxRequest, *, deadline_ms: int = 5000, auth_token: Optional[str] = None, metadata=None, durable: bool = False, stale_ok: bool = False) -> SnapshotSandboxResponse:
         tok = self.auth_token if auth_token is None else auth_token

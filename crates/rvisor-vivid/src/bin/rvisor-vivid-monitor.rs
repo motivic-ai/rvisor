@@ -7,39 +7,57 @@
 
 use std::process::ExitCode;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn main() -> ExitCode {
-    x86_64_linux::main_impl()
+    linux::main_impl()
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn main() -> ExitCode {
-    eprintln!("rvisor-vivid-monitor: unsupported target (requires x86_64 Linux)");
+    eprintln!("rvisor-vivid-monitor: unsupported target (requires x86_64 or aarch64 Linux)");
     ExitCode::from(1)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod x86_64_linux {
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod linux {
+    use std::env::consts::ARCH;
     use std::ffi::OsString;
     use std::fmt::Write;
     use std::path::PathBuf;
     use std::process::ExitCode;
+    use std::time::Duration;
 
     use rvisor_kernel_platform::kvm::missing::probe_userfaultfd;
     use rvisor_protocol::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION};
     use rvisor_vivid::monitor::{
-        DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, probe_kvm, run_monitor,
+        DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, OverlayDisks, probe_kvm, run_monitor,
     };
-    use rvisor_vivid::x86_64::boot::MAX_VCPUS;
-    use rvisor_vivid::x86_64::layout::{MIN_RAM_BYTES, RAM_ALIGN, ram_regions};
     use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
+
+    #[cfg(target_arch = "aarch64")]
+    use rvisor_vivid::arm64::layout::{MAX_VCPUS, MIN_RAM_BYTES, RAM_ALIGN, ram_regions};
+    #[cfg(target_arch = "x86_64")]
+    use rvisor_vivid::x86_64::layout::{MIN_RAM_BYTES, RAM_ALIGN, ram_regions};
+    #[cfg(target_arch = "x86_64")]
+    const MAX_VCPUS: u32 = rvisor_vivid::x86_64::boot::MAX_VCPUS as u32;
+    const MIN_MEMORY_MIB: u64 = MIN_RAM_BYTES / (1024 * 1024);
+    const ALIGN_MIB: u64 = RAM_ALIGN / (1024 * 1024);
 
     enum Action {
         Help,
         Version,
         WireVersion,
         Probe,
-        Run(MonitorConfig),
+        Run(Box<MonitorConfig>),
     }
 
     pub(super) fn main_impl() -> ExitCode {
@@ -91,7 +109,7 @@ mod x86_64_linux {
 
     fn probe_line(view: Option<[u8; 32]>, userfaultfd: bool) -> String {
         let mut line = format!(
-            "kvm={} userfaultfd={} arch=x86_64",
+            "kvm={} userfaultfd={} arch={ARCH} overlay=1 agent=1",
             u8::from(view.is_some()),
             u8::from(userfaultfd)
         );
@@ -105,28 +123,32 @@ mod x86_64_linux {
         line
     }
 
-    fn usage_text() -> &'static str {
-        "\
+    fn usage_text() -> String {
+        format!("\
 Usage: rvisor-vivid-monitor [OPTIONS]
 
 Required (unless --job-dir supplies socket and journal defaults):
   --control-socket <path>   Listening Unix domain control socket path
   --exit-journal <path>     Atomic exit-journal file path
-  --kernel <path>           Uncompressed x86-64 ELF Linux kernel image
+  --kernel <path>           Uncompressed Linux kernel (ELF on x86-64, flat Image on arm64)
 
 Optional:
   --job-dir <dir>           Default --control-socket to <dir>/warden.sock and
                             --exit-journal to <dir>/exit.journal
   --initrd <path>           Uncompressed cpio initial RAM disk
   --root-disk <path>        Writable root disk image (opened read-write, never created)
-  --vcpus <n>               Number of vCPUs (default: 1, range: 1..=254)
-  --memory-mib <n>          Guest RAM in MiB (default: 256, min: 32, even)
+  --lower-disk <path>       Open and attach read-only as /dev/vda (requires --upper-disk and --initrd)
+  --upper-disk <path>       Open read-write as /dev/vdb, never created (requires --lower-disk, conflicts with --root-disk)
+  --vcpus <n>               Number of vCPUs (default: {DEFAULT_VCPUS}, range: 1..={MAX_VCPUS})
+  --memory-mib <n>          Guest RAM in MiB (default: {DEFAULT_MEMORY_MIB}, min: {MIN_MEMORY_MIB}, multiple of {ALIGN_MIB})
+  --agent                   Wait for the guest agent on /dev/hvc1 and serve Exec
+  --agent-timeout-ms <n>    Time allowed for the agent to answer hello (default: 60000, requires --agent)
   --cmdline <str>           Extra kernel command-line arguments (ASCII, no NUL)
   -h, --help                Print this help and exit
   -V, --version             Print binary version and exit
   --wire-version            Print wire protocol versions and exit
   --probe                   Probe KVM and kernel-mode userfaultfd and exit
-"
+")
     }
 
     fn parse_args<I>(args: I) -> Result<Action, String>
@@ -148,8 +170,12 @@ Optional:
         let mut kernel: Option<PathBuf> = None;
         let mut initrd: Option<PathBuf> = None;
         let mut root_disk: Option<PathBuf> = None;
+        let mut lower_disk: Option<PathBuf> = None;
+        let mut upper_disk: Option<PathBuf> = None;
         let mut vcpus: Option<u8> = None;
         let mut memory_mib: Option<u64> = None;
+        let mut agent = None;
+        let mut agent_timeout = None;
         let mut cmdline: Option<String> = None;
 
         while let Some(raw) = iter.next() {
@@ -197,12 +223,20 @@ Optional:
                     let val = take_path(flag, inline_val, &mut iter)?;
                     set_once(&mut root_disk, val, flag)?;
                 }
+                "--lower-disk" => {
+                    let val = take_path(flag, inline_val, &mut iter)?;
+                    set_once(&mut lower_disk, val, flag)?;
+                }
+                "--upper-disk" => {
+                    let val = take_path(flag, inline_val, &mut iter)?;
+                    set_once(&mut upper_disk, val, flag)?;
+                }
                 "--vcpus" => {
                     let raw_val = take_utf8(flag, inline_val, &mut iter)?;
                     let parsed: u8 = raw_val
                         .parse()
                         .map_err(|_| format!("invalid value for --vcpus: {raw_val}"))?;
-                    if parsed == 0 || parsed > MAX_VCPUS {
+                    if parsed == 0 || u32::from(parsed) > MAX_VCPUS {
                         return Err(format!(
                             "invalid value for --vcpus: {parsed} (must be in 1..={MAX_VCPUS})"
                         ));
@@ -217,14 +251,30 @@ Optional:
                     let ram_bytes = parsed
                         .checked_mul(1024 * 1024)
                         .ok_or_else(|| format!("invalid value for --memory-mib: {parsed}"))?;
-                    if ram_regions(ram_bytes).is_err() {
-                        let min_mib = MIN_RAM_BYTES / (1024 * 1024);
-                        let align_mib = RAM_ALIGN / (1024 * 1024);
-                        return Err(format!(
-                            "invalid value for --memory-mib: {parsed} (must be >= {min_mib} and a multiple of {align_mib})"
-                        ));
+                    match ram_regions(ram_bytes) {
+                        Ok(_) => {}
+                        Err(rvisor_vivid::Error::RamSizeOverflow { .. }) => {
+                            return Err(format!(
+                                "invalid value for --memory-mib: {parsed} (too large for the machine's physical addresses)"
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "invalid value for --memory-mib: {parsed} (must be >= {MIN_MEMORY_MIB} and a multiple of {ALIGN_MIB})"
+                            ));
+                        }
                     }
                     set_once(&mut memory_mib, parsed, flag)?;
+                }
+                "--agent" if inline_val.is_none() => set_once(&mut agent, (), flag)?,
+                "--agent" => return Err("--agent takes no value".into()),
+                "--agent-timeout-ms" => {
+                    let ms = take_utf8(flag, inline_val, &mut iter)?
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&ms| ms > 0)
+                        .ok_or_else(|| format!("{flag} needs a positive millisecond count"))?;
+                    set_once(&mut agent_timeout, Duration::from_millis(ms), flag)?;
                 }
                 "--cmdline" => {
                     let val = take_utf8(flag, inline_val, &mut iter)?;
@@ -244,6 +294,30 @@ Optional:
             }
         }
 
+        let overlay = match (lower_disk, upper_disk) {
+            (None, None) => None,
+            (Some(lower), Some(upper)) => {
+                if root_disk.is_some() {
+                    return Err("--lower-disk and --upper-disk conflict with --root-disk".into());
+                }
+                if initrd.is_none() {
+                    return Err("--lower-disk and --upper-disk require --initrd".into());
+                }
+                Some(OverlayDisks { lower, upper })
+            }
+            _ => return Err("--lower-disk and --upper-disk must be given together".into()),
+        };
+        if overlay.is_some()
+            && cmdline
+                .as_deref()
+                .is_some_and(|text| names_key(text, &["rvisor.lower", "rvisor.upper"]))
+        {
+            return Err(
+                "--cmdline may not name rvisor.lower or rvisor.upper with --lower-disk and --upper-disk"
+                    .into(),
+            );
+        }
+
         if let Some(dir) = job_dir {
             let layout = WardenJobDir::new(dir);
             if control_socket.is_none() {
@@ -260,16 +334,39 @@ Optional:
             exit_journal.ok_or_else(|| String::from("missing required flag: --exit-journal"))?;
         let kernel = kernel.ok_or_else(|| String::from("missing required flag: --kernel"))?;
 
-        Ok(Action::Run(MonitorConfig {
+        let cmdline = cmdline.unwrap_or_default();
+        if agent.is_none() && agent_timeout.is_some() {
+            return Err("--agent-timeout-ms requires --agent".into());
+        }
+        if agent.is_some() && names_key(&cmdline, &["rvisor.agent"]) {
+            return Err("--agent conflicts with rvisor.agent in --cmdline".into());
+        }
+        Ok(Action::Run(Box::new(MonitorConfig {
             control_socket,
             exit_journal,
             kernel,
             initrd,
             root_disk,
+            overlay,
             vcpus: vcpus.unwrap_or(DEFAULT_VCPUS),
             memory_mib: memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
-            cmdline: cmdline.unwrap_or_default(),
-        }))
+            agent_timeout: agent.map(|()| agent_timeout.unwrap_or(Duration::from_secs(60))),
+            cmdline,
+        })))
+    }
+
+    /// Whether any piece of the text could reach the runtime's init as one of `keys`. Wider
+    /// than the init's own reading on purpose: quotes and a bare `--` change what the init
+    /// reads, and this splits at every quote and looks past every `--`.
+    fn names_key(cmdline: &str, keys: &[&str]) -> bool {
+        cmdline
+            .split(|c: char| c.is_ascii_whitespace() || c == '\x0b' || c == '"')
+            .any(|piece| {
+                piece
+                    .split('=')
+                    .next()
+                    .is_some_and(|key| keys.contains(&key))
+            })
     }
 
     fn take_value<I>(flag: &str, inline: Option<OsString>, iter: &mut I) -> Result<OsString, String>
@@ -339,11 +436,11 @@ Optional:
                 let uffd = u8::from(userfaultfd);
                 assert_eq!(
                     probe_line(None, userfaultfd),
-                    format!("kvm=0 userfaultfd={uffd} arch=x86_64\n")
+                    format!("kvm=0 userfaultfd={uffd} arch={ARCH} overlay=1 agent=1\n")
                 );
                 assert_eq!(
                     probe_line(Some(digest), userfaultfd),
-                    format!("kvm=1 userfaultfd={uffd} arch=x86_64 view={hex}\n")
+                    format!("kvm=1 userfaultfd={uffd} arch={ARCH} overlay=1 agent=1 view={hex}\n")
                 );
             }
         }
@@ -383,6 +480,124 @@ Optional:
         }
 
         #[test]
+        fn parses_overlay_disks() {
+            let action = parse_args(args(&[
+                "--job-dir",
+                "job",
+                "--kernel",
+                "kernel",
+                "--initrd",
+                "initrd",
+                "--lower-disk",
+                "lower",
+                "--upper-disk=upper",
+                "--cmdline",
+                "rvisor.lower_opts=dax=always rvisor.overlay_opts=index=off -- arg",
+            ]))
+            .expect("valid overlay");
+            let Action::Run(cfg) = action else {
+                panic!("expected Action::Run")
+            };
+            assert_eq!(
+                cfg.overlay,
+                Some(OverlayDisks {
+                    lower: "lower".into(),
+                    upper: "upper".into(),
+                })
+            );
+            assert_eq!(cfg.root_disk, None);
+            assert_eq!(cfg.initrd, Some("initrd".into()));
+            assert_eq!(
+                cfg.cmdline,
+                "rvisor.lower_opts=dax=always rvisor.overlay_opts=index=off -- arg"
+            );
+        }
+
+        #[test]
+        fn rejects_invalid_overlay_flags() {
+            for (flags, reason) in [
+                (&["--lower-disk=l", "--initrd=i"][..], "--upper-disk"),
+                (&["--upper-disk=u", "--initrd=i"], "--lower-disk"),
+                (
+                    &[
+                        "--lower-disk=l",
+                        "--upper-disk=u",
+                        "--initrd=i",
+                        "--root-disk=r",
+                    ],
+                    "--root-disk",
+                ),
+                (&["--lower-disk=l", "--upper-disk=u"], "--initrd"),
+                (
+                    &[
+                        "--lower-disk=l",
+                        "--upper-disk=u",
+                        "--initrd=i",
+                        "--cmdline",
+                        "quiet rvisor.upper=/dev/vdc",
+                    ],
+                    "--cmdline may not name",
+                ),
+                (
+                    &["--lower-disk=l", "--lower-disk=m"],
+                    "duplicate flag: --lower-disk",
+                ),
+                (
+                    &["--upper-disk=u", "--upper-disk=v"],
+                    "duplicate flag: --upper-disk",
+                ),
+            ] {
+                let mut argv = args(&["--job-dir", "job", "--kernel", "kernel"]);
+                argv.extend(args(flags));
+                let err = parse_args(argv).err().unwrap();
+                assert!(err.contains(reason), "{flags:?}: {err}");
+            }
+        }
+
+        #[test]
+        fn overlay_refuses_a_cmdline_that_names_its_disks() {
+            for cmdline in [
+                "rvisor.lower=/dev/vdc",
+                "quiet rvisor.upper=/dev/vdc",
+                "\"rvisor.lower=/dev/vdc\"",
+                "rvisor.upper=\"/dev/vdc\"",
+                "rvisor.lower",
+                "\"rvisor.upper\"",
+                "label=\"a -- b\" rvisor.upper=/dev/vda",
+                "quiet\x0brvisor.lower=/dev/vdb",
+                "quiet\trvisor.lower=/dev/vdb",
+                "-- rvisor.lower=/dev/vdc",
+            ] {
+                let err = parse_args(args(&[
+                    "--job-dir",
+                    "job",
+                    "--kernel",
+                    "kernel",
+                    "--initrd=i",
+                    "--lower-disk=l",
+                    "--upper-disk=u",
+                    "--cmdline",
+                    cmdline,
+                ]))
+                .err()
+                .unwrap_or_else(|| panic!("accepted {cmdline:?}"));
+                assert!(err.contains("--cmdline may not name"), "{cmdline:?}: {err}");
+                assert!(
+                    parse_args(args(&[
+                        "--job-dir",
+                        "job",
+                        "--kernel",
+                        "kernel",
+                        "--cmdline",
+                        cmdline
+                    ]))
+                    .is_ok(),
+                    "refused {cmdline:?} without the pair"
+                );
+            }
+        }
+
+        #[test]
         fn job_dir_supplies_socket_and_journal_defaults() {
             let action =
                 parse_args(args(&["--job-dir", "/run/job1", "--kernel", "/vmlinux"])).expect("ok");
@@ -411,6 +626,14 @@ Optional:
 
             let err = parse_args(args(&["--control-socket"])).err().unwrap();
             assert!(err.contains("--control-socket"));
+
+            let mib = (u64::MAX >> 20) - 1;
+            let err = parse_args(args(&["--memory-mib", &mib.to_string()]))
+                .err()
+                .unwrap();
+            assert!(err.contains("too large"), "{err}");
+            let err = parse_args(args(&["--memory-mib", "2"])).err().unwrap();
+            assert!(err.contains("must be >= "), "{err}");
 
             let err = parse_args(args(&["--control-socket", "/s", "--exit-journal", "/j"]))
                 .err()

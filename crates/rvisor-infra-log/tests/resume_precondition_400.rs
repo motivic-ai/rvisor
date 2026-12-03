@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use rvisor_infra_log::rpc::ControlMessage;
 use rvisor_infra_log::{
-    CreateOutcome, ExitOutcome, JobState, LogClient, LogError, LogServer, SHARD_SM_VERSION_V1,
-    SHARD_SM_VERSION_V2, ShardLog, SharedShardLog,
+    CreateOutcome, ExitOutcome, JobState, LogClient, LogError, LogServer, ReadyReport,
+    SHARD_SM_VERSION_V1, SHARD_SM_VERSION_V2, ShardLog, SharedShardLog,
 };
 use rvisor_protocol::{
     AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, Digest, ExitReason,
@@ -51,7 +51,6 @@ fn resume_req(
     req_id: RequestId,
     manifest: Digest,
     expected_incarnation: u64,
-    require_stopped: bool,
 ) -> JobCreateRequest {
     JobCreateRequest {
         record_version: RECORD_VERSION,
@@ -71,8 +70,7 @@ fn resume_req(
             JobTier::OnDemand,
             PreemptionOutcome::Stop,
             false,
-        )
-        .with_resume_require_stopped(require_stopped),
+        ),
         policy_id: 0,
         affinity_hint: AffinityHint::default(),
         job_id,
@@ -157,9 +155,9 @@ fn delayed_resume_after_cancel_is_rejected_without_reviving_job() {
     ));
     let index_before = log.log_index();
 
-    // Delayed resume prepared while the job was stopped carries require_stopped + expected_incarnation=1.
+    // Delayed resume prepared while the job was stopped carries expected_incarnation=1.
     let err = log
-        .append_create(term, resume_req(job_id, [0x02; 16], m1, 1, true), 4_000)
+        .append_create(term, resume_req(job_id, [0x02; 16], m1, 1), 4_000)
         .expect_err("delayed resume must not revive a cancelled job");
     assert!(
         matches!(
@@ -197,7 +195,7 @@ fn stale_delayed_resume_cannot_roll_back_to_older_snapshot_and_winner_retry_dedu
     place_and_stop(&mut log, term, job_id, 1, m1);
 
     // Winning resume at incarnation 1 -> advances job to incarnation 2.
-    let winner_req = resume_req(job_id, [0x10; 16], m1, 1, true);
+    let winner_req = resume_req(job_id, [0x10; 16], m1, 1);
     let won = log.append_create(term, winner_req, 3_000).unwrap();
     assert!(!won.deduplicated);
     assert_eq!(log.job(job_id).unwrap().incarnation, 2);
@@ -225,7 +223,7 @@ fn stale_delayed_resume_cannot_roll_back_to_older_snapshot_and_winner_retry_dedu
 
     // Stale delayed resume carrying expected_incarnation=1 and older manifest M1 is REJECTED.
     let index_before = log.log_index();
-    let stale_req = resume_req(job_id, [0x20; 16], m1, 1, true);
+    let stale_req = resume_req(job_id, [0x20; 16], m1, 1);
     let err = log
         .append_create(term, stale_req, 4_000)
         .expect_err("stale resume must not roll job back to M1");
@@ -248,7 +246,7 @@ fn stale_delayed_resume_cannot_roll_back_to_older_snapshot_and_winner_retry_dedu
     assert_eq!(entry.last_snapshot, Some(m2));
 
     // A fresh resume with expected_incarnation=2 and M2 succeeds.
-    let fresh_req = resume_req(job_id, [0x30; 16], m2, 2, true);
+    let fresh_req = resume_req(job_id, [0x30; 16], m2, 2);
     let ok = log.append_create(term, fresh_req, 4_500).unwrap();
     assert!(!ok.deduplicated);
     assert_eq!(log.job(job_id).unwrap().incarnation, 3);
@@ -353,23 +351,10 @@ fn a_resume_of_a_terminal_job_is_refused_whatever_the_request_says() {
             .unwrap();
 
         let n = n as u8;
-        for (i, (manifest, incarnation, flag)) in [
-            ([0u8; 32], 0, false),
-            (m1, 0, false),
-            (m1, 1, false),
-            (m1, 1, true),
-            ([0u8; 32], 0, true),
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, (manifest, incarnation)) in
+            [([0u8; 32], 0), (m1, 0), (m1, 1)].into_iter().enumerate()
         {
-            let req = resume_req(
-                job_id,
-                [0x40 + 8 * n + i as u8; 16],
-                manifest,
-                incarnation,
-                flag,
-            );
+            let req = resume_req(job_id, [0x40 + 8 * n + i as u8; 16], manifest, incarnation);
             refused_as_not_stopped(&mut log, term, req, reason);
         }
     }
@@ -386,7 +371,7 @@ fn a_resume_of_a_terminal_job_is_refused_whatever_the_request_says() {
     refused_as_not_stopped(
         &mut log,
         term,
-        resume_req(job_id, [0x02; 16], m1, 0, false),
+        resume_req(job_id, [0x02; 16], m1, 0),
         ExitReason::Killed,
     );
 }
@@ -405,11 +390,11 @@ fn a_stopped_job_resumes_and_a_retry_of_the_accepted_resume_outlives_a_later_ter
         .job_id;
     place_and_stop(&mut log, term, job_id, 1, m1);
 
-    let accepted = resume_req(job_id, [0x02; 16], m1, 0, false);
+    let accepted = resume_req(job_id, [0x02; 16], m1, 0);
     let index = log.log_index();
     let stopped = log.job(job_id).unwrap().clone();
-    for (incarnation, flag) in [(0, false), (0, true), (1, false), (1, true)] {
-        let missing = resume_req(job_id, accepted.request_id, [0; 32], incarnation, flag);
+    for incarnation in [0, 1] {
+        let missing = resume_req(job_id, accepted.request_id, [0; 32], incarnation);
         let err = log.append_create(term, missing, 3_000).unwrap_err();
         assert!(
             matches!(err, LogError::ResumeMissingManifest(id) if id == job_id),
@@ -447,8 +432,127 @@ fn a_stopped_job_resumes_and_a_retry_of_the_accepted_resume_outlives_a_later_ter
     refused_as_not_stopped(
         &mut log,
         term,
-        resume_req(job_id, [0x03; 16], m1, 0, false),
+        resume_req(job_id, [0x03; 16], m1, 0),
         ExitReason::Killed,
+    );
+}
+
+#[test]
+fn resume_checks_live_state_and_kind_before_tenant() {
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(0, term);
+    let job_id = log
+        .append_create(term, create_req([1; 16], [0; 32]), 1_000)
+        .unwrap()
+        .job_id;
+    place(&mut log, term, job_id, 1);
+    let shared = SharedShardLog::new(log);
+    shared.report_ready(ReadyReport {
+        job_id,
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+        ready: true,
+        control_endpoint: String::new(),
+        error_code: 0,
+        error_message: String::new(),
+    });
+    assert_eq!(shared.query_job(job_id).state, JobState::Running);
+    let foreign = JobCreateRequest {
+        tenant_id: 2,
+        ..resume_req(job_id, [2; 16], [0xA1; 32], 1)
+    };
+    let err = shared
+        .append_create(Some(term), foreign, 2_000)
+        .unwrap_err();
+    assert!(
+        matches!(err, LogError::JobAlreadyLive(id) if id == job_id),
+        "{err}"
+    );
+    shared
+        .append_exit(term, exit_record(job_id, 1, ExitReason::Moved))
+        .unwrap();
+    let wrong_kind = JobCreateRequest {
+        kind: JobKind::Function,
+        ..foreign
+    };
+    let err = shared
+        .append_create(Some(term), wrong_kind, 3_000)
+        .unwrap_err();
+    assert!(
+        matches!(err, LogError::JobKindMismatch { job_id: id, expected: JobKind::Sandbox, got: JobKind::Function } if id == job_id),
+        "{err}"
+    );
+}
+
+#[test]
+fn direct_resume_refuses_a_tenant_change_and_replays_the_accepted_request_id() {
+    let term = LeaderTerm(1);
+    let mut log = ShardLog::in_memory(0, term);
+    let create = JobCreateRequest {
+        tenant_id: 12345,
+        ..create_req([1; 16], [0; 32])
+    };
+    let job_id = log.append_create(term, create, 1_000).unwrap().job_id;
+    let manifest = [0xA1; 32];
+    place_and_stop(&mut log, term, job_id, 1, manifest);
+    let index = log.log_index();
+    let stopped = log.job(job_id).unwrap().clone();
+    let foreign = JobCreateRequest {
+        tenant_id: 67890,
+        ..resume_req(job_id, [2; 16], manifest, 1)
+    };
+    let err = log.append_create(term, foreign, 3_000).unwrap_err();
+    assert!(
+        matches!(err, LogError::ResumeTenantMismatch(id) if id == job_id),
+        "{err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!("resume precondition failed for {job_id}: job belongs to another tenant")
+    );
+    assert_eq!(log.log_index(), index);
+    assert_eq!(log.job(job_id), Some(&stopped));
+    for also_wrong in [
+        JobCreateRequest {
+            expected_incarnation: 7,
+            ..foreign
+        },
+        JobCreateRequest {
+            manifest_digest: [0; 32],
+            ..foreign
+        },
+    ] {
+        let err = log.append_create(term, also_wrong, 3_000).unwrap_err();
+        assert!(
+            matches!(err, LogError::ResumeTenantMismatch(id) if id == job_id),
+            "{err}"
+        );
+    }
+
+    let own = JobCreateRequest {
+        tenant_id: create.tenant_id,
+        ..foreign
+    };
+    let accepted = log.append_create(term, own, 3_000).unwrap();
+    assert_eq!(
+        accepted,
+        CreateOutcome {
+            job_id,
+            log_index: index + 1,
+            deduplicated: false
+        }
+    );
+    assert_eq!(
+        log.append_create(term, foreign, 3_000).unwrap(),
+        CreateOutcome {
+            deduplicated: true,
+            ..accepted
+        }
+    );
+    assert_eq!(log.log_index(), accepted.log_index);
+    assert_eq!(
+        log.job(job_id).unwrap().create_request.tenant_id,
+        create.tenant_id
     );
 }
 
@@ -465,7 +569,7 @@ fn group_commit_refuses_a_missing_resume_manifest_without_consuming_the_request_
     let shared = SharedShardLog::new(log);
     let index = shared.ping().2;
     let stopped = shared.query_job(job_id);
-    let missing = resume_req(job_id, [2; 16], [0; 32], 1, true);
+    let missing = resume_req(job_id, [2; 16], [0; 32], 1);
     let append = |req| shared.append_create(Some(term), req, 3_000);
     let err = append(missing).unwrap_err();
     assert!(
@@ -475,11 +579,23 @@ fn group_commit_refuses_a_missing_resume_manifest_without_consuming_the_request_
     assert_eq!(shared.ping().2, index);
     assert_eq!(shared.query_job(job_id), stopped);
 
-    let accepted = append(JobCreateRequest {
+    let own = JobCreateRequest {
         manifest_digest: manifest,
         ..missing
-    })
-    .unwrap();
+    };
+    let foreign = JobCreateRequest {
+        tenant_id: own.tenant_id + 1,
+        ..own
+    };
+    let err = append(foreign).unwrap_err();
+    assert!(
+        matches!(err, LogError::ResumeTenantMismatch(id) if id == job_id),
+        "{err}"
+    );
+    assert_eq!(shared.ping().2, index);
+    assert_eq!(shared.query_job(job_id), stopped);
+
+    let accepted = append(own).unwrap();
     assert_eq!(
         accepted,
         CreateOutcome {
@@ -488,17 +604,20 @@ fn group_commit_refuses_a_missing_resume_manifest_without_consuming_the_request_
             log_index: index + 1
         }
     );
-    assert_eq!(
-        append(missing).unwrap(),
-        CreateOutcome {
-            deduplicated: true,
-            ..accepted
-        }
-    );
+    for replay in [missing, foreign] {
+        assert_eq!(
+            append(replay).unwrap(),
+            CreateOutcome {
+                deduplicated: true,
+                ..accepted
+            }
+        );
+    }
     assert_eq!(shared.ping().2, accepted.log_index);
     let resumed = shared.query_job(job_id);
     assert_eq!(resumed.incarnation, 2);
     assert_eq!(resumed.create_request.unwrap().manifest_digest, manifest);
+    assert_eq!(resumed.create_request.unwrap().tenant_id, own.tenant_id);
 }
 
 #[test]
@@ -580,7 +699,7 @@ fn remote_log_client_exposes_incarnation_and_preserves_precondition_error() {
         .unwrap();
 
     let err_msg = client
-        .append_create(None, resume_req(job_id, [0x02; 16], m1, 1, true), 2_000)
+        .append_create(None, resume_req(job_id, [0x02; 16], m1, 1), 2_000)
         .unwrap()
         .expect_err("remote append_create must surface resume precondition failure");
     assert!(

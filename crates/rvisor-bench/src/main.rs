@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Duration;
 
+use rvisor_bench::gpu_parity::RestoreFault;
 use rvisor_bench::workloads::{WorkloadBenchConfig, run_workloads};
 use rvisor_bench::{
     ChatterBody, ChatterConfig, CreateBenchConfig, CutoverBenchConfig, DrainConfig,
@@ -1326,7 +1327,15 @@ const GPU_PARITY_USAGE: &str = "Usage: rvisor-bench gpu-parity [options]\n\n\
      \x20 --gpuio-broker <path>    Path to rvisor-warden-gpuio\n\
      \x20 --cuda-checkpoint <path> Path to the driver's cuda-checkpoint tool\n\
      \x20 --runsc <path>           Path to runsc\n\
-     \x20 --keep-cache             Do not drop the snapshot files' page cache before a restore\n\
+     \x20 --keep-cache             Keep the snapshot files' page cache before a clone or restore\n\
+     \x20 --clone                  Clone on the source GPU while it serves (warden column only, incompatible with --restore-fault)\n\
+     \x20                         Drops the snapshot files' page cache before the clone unless --keep-cache is set\n\
+     \x20 --restore-fault <stall-broker|terminate>\n\
+     \x20                         Inject a fault during restore (requires --columns warden)\n\
+     \x20 --restore-fault-after <seconds>\n\
+     \x20                         Delay before injecting --restore-fault (1 to 599 seconds, default: 30)\n\
+     \x20 --restore-fault-reply-within <seconds>\n\
+     \x20                         Maximum seconds from --restore-fault to its reply (positive integer, optional)\n\
      \x20 --json <path>            Write every repeat as JSON to <path>\n\
      \x20 -h, --help               Show this help message";
 
@@ -1334,6 +1343,7 @@ fn parse_gpu_parity_args(
     args: &[String],
 ) -> Result<Option<(GpuParityConfig, Option<PathBuf>)>, String> {
     let mut cfg = GpuParityConfig::default();
+    let mut fault_after = None;
     let mut json = None;
     let mut it = args.iter().skip(1);
     while let Some(raw) = it.next() {
@@ -1357,14 +1367,33 @@ fn parse_gpu_parity_args(
                     .map_err(|_| "--runs requires a positive integer".to_owned())?;
             }
             "--columns" => cfg.columns = value()?.split(',').map(str::to_owned).collect(),
+            "--restore-fault" => cfg.restore_fault = Some(RestoreFault::parse(&value()?)?),
+            "--restore-fault-after" | "--restore-fault-reply-within" => {
+                let seconds = value()?
+                    .parse()
+                    .map_err(|_| format!("{flag} requires a positive integer in seconds"))?;
+                let duration = Some(Duration::from_secs(seconds));
+                if flag == "--restore-fault-after" {
+                    fault_after = duration;
+                } else {
+                    cfg.restore_fault_reply_within = duration;
+                }
+            }
             "--warden" => cfg.warden = Some(PathBuf::from(value()?)),
             "--gpuio-broker" => cfg.gpuio_broker = Some(PathBuf::from(value()?)),
             "--cuda-checkpoint" => cfg.cuda_checkpoint = Some(PathBuf::from(value()?)),
             "--runsc" => cfg.runsc = Some(PathBuf::from(value()?)),
             "--json" => json = Some(PathBuf::from(value()?)),
             "--keep-cache" if inline.is_none() => cfg.drop_cache = false,
+            "--clone" if inline.is_none() => cfg.clone_live = true,
             _ => return Err(format!("unknown `gpu-parity` option: {raw}")),
         }
+    }
+    if let Some(delay) = fault_after {
+        if cfg.restore_fault.is_none() {
+            return Err("--restore-fault-after requires --restore-fault".to_owned());
+        }
+        cfg.restore_fault_after = delay;
     }
     cfg.validate()?;
     Ok(Some((cfg, json)))
@@ -2014,15 +2043,100 @@ mod tests {
         assert_eq!(json, None);
         assert_eq!(parse_gpu_parity_args(&s(&["gpu-parity", "-h"])), Ok(None));
 
+        let (clone, _) =
+            parse_gpu_parity_args(&s(&["gpu-parity", "--columns", "warden", "--clone"]))
+                .unwrap()
+                .unwrap();
+        assert!(clone.clone_live);
+
+        let (stall, _) = parse_gpu_parity_args(&s(&[
+            "gpu-parity",
+            "--columns=warden",
+            "--restore-fault",
+            "stall-broker",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(stall.restore_fault, Some(RestoreFault::StallBroker));
+        assert_eq!(stall.restore_fault_after, Duration::from_secs(30));
+        assert_eq!(stall.restore_fault_reply_within, None);
+        let (terminate, _) = parse_gpu_parity_args(&s(&[
+            "gpu-parity",
+            "--restore-fault-after",
+            "7",
+            "--restore-fault-reply-within",
+            "12",
+            "--restore-fault=terminate",
+            "--columns=warden",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(terminate.restore_fault, Some(RestoreFault::Terminate));
+        assert_eq!(terminate.restore_fault_after, Duration::from_secs(7));
+        assert_eq!(
+            terminate.restore_fault_reply_within,
+            Some(Duration::from_secs(12))
+        );
+
         for bad in [
             &["gpu-parity", "--columns", "kvm"][..],
             &["gpu-parity", "--runs", "0"],
             &["gpu-parity", "--json"],
             &["gpu-parity", "--json="],
             &["gpu-parity", "--keep-cache=1"],
+            &["gpu-parity", "--columns=warden", "--clone=true"],
+            &["gpu-parity", "--columns=warden", "--restore-fault=other"],
+            &[
+                "gpu-parity",
+                "--columns=warden",
+                "--restore-fault=terminate",
+                "--restore-fault-after",
+                "0",
+            ],
+            &["gpu-parity", "--columns=warden", "--restore-fault-after=30"],
+            &[
+                "gpu-parity",
+                "--columns=warden",
+                "--restore-fault-reply-within=1",
+            ],
+            &[
+                "gpu-parity",
+                "--columns=warden",
+                "--restore-fault=terminate",
+                "--restore-fault-reply-within=0",
+            ],
+            &[
+                "gpu-parity",
+                "--columns=warden",
+                "--restore-fault=terminate",
+                "--restore-fault-reply-within=1.5",
+            ],
             &["gpu-parity", "--bogus"],
         ] {
             assert!(parse_gpu_parity_args(&s(bad)).is_err(), "{bad:?}");
+        }
+        for delay in ["--restore-fault-after=600", "--restore-fault-after=601"] {
+            let err = parse_gpu_parity_args(&s(&[
+                "gpu-parity",
+                "--columns=warden",
+                "--restore-fault=terminate",
+                delay,
+            ]))
+            .unwrap_err();
+            assert!(err.contains("less than 600 seconds"), "{err}");
+        }
+        for bad in [
+            &["gpu-parity", "--restore-fault=terminate"][..],
+            &[
+                "gpu-parity",
+                "--restore-fault=stall-broker",
+                "--columns=native,warden",
+            ],
+        ] {
+            assert_eq!(
+                parse_gpu_parity_args(&s(bad)).unwrap_err(),
+                "--restore-fault requires --columns to be exactly warden"
+            );
         }
     }
 

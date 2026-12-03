@@ -97,10 +97,11 @@ define_atomic_row! {
         pub pending_summary: AtomicU64,
         /// Lock-free mirror of the task's blocked `SigSet` (uncatchables always 0).
         pub blocked_mask: AtomicU64,
-        /// Signals a `rt_sigtimedwait` caller is waiting for (Linux `real_blocked`):
-        /// they count as blocked for the "drop ignored signal" checks while the
-        /// waiter has them unblocked.
-        pub sigwait_mask: AtomicU64,
+        /// `blocked_mask` plus what an `rt_sigtimedwait` caller waits for and has unblocked:
+        /// the signals a sender must not drop as ignored (for a signal blocked before the
+        /// wait, Linux `blocked | real_blocked`). One word, so one load answers; two could
+        /// straddle the gap between two waits.
+        pub held_mask: AtomicU64,
         /// `TASK_FLAG_*` bitmask.
         pub state_flags: AtomicU32,
         /// Recorded task exit code.
@@ -343,6 +344,7 @@ pub struct TaskTables {
     /// Host monotonic time at the last CPU-clock tick (`0`: no ticker, read the host clock).
     pub(crate) coarse_clock: AtomicU64,
     stw_progress_seq_fast: AtomicU64,
+    tasks_created: AtomicU64,
     pub(crate) exiting_in_flight: AtomicUsize,
     stw_gate: Mutex<StwGateState>,
     stw_cv: Condvar,
@@ -479,6 +481,7 @@ impl TaskTables {
             stw_active_fast: AtomicBool::new(false),
             coarse_clock: AtomicU64::new(0),
             stw_progress_seq_fast: AtomicU64::new(0),
+            tasks_created: AtomicU64::new(0),
             exiting_in_flight: AtomicUsize::new(0),
             stw_gate: Mutex::new(StwGateState::default()),
             stw_cv: Condvar::new(),
@@ -697,6 +700,11 @@ impl TaskTables {
     #[inline]
     pub(crate) fn remove_tgid_index(&self, tgid: u32) {
         self.pid_index.write().unwrap().tgids.remove(&tgid);
+    }
+
+    #[inline]
+    pub(crate) fn tasks_created(&self) -> u64 {
+        self.tasks_created.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -920,6 +928,7 @@ impl TaskTables {
                 return Err(HostError::NotFound);
             }
             let task = task_draft.publish();
+            self.tasks_created.fetch_add(1, Ordering::Release);
             self.waiters.bind_task(task);
             let mut list = *tg_guard.read(&self.tg_tasks);
             list.push_back_container(
@@ -1099,6 +1108,7 @@ impl TaskTables {
 
             let tg = tg_draft.publish();
             let task = task_draft.publish();
+            self.tasks_created.fetch_add(1, Ordering::Release);
             debug_assert_eq!(tg, tg_preview);
             debug_assert_eq!(task, task_preview);
 
@@ -1176,7 +1186,7 @@ impl TaskTables {
         self.task_atomics.init(draft, |a| {
             a.pending_summary.store(0, Ordering::Relaxed);
             a.blocked_mask.store(blocked.0, Ordering::Relaxed);
-            a.sigwait_mask.store(0, Ordering::Relaxed);
+            a.held_mask.store(blocked.0, Ordering::Relaxed);
             a.state_flags.store(TASK_FLAG_ALIVE, Ordering::Relaxed);
             a.exit_code.store(0, Ordering::Relaxed);
             a.robust_list_head.store(0, Ordering::Relaxed);
@@ -1794,6 +1804,29 @@ impl TaskTables {
         kind: WaitKind,
         deadline: Option<Deadline>,
     ) -> WaitResult {
+        self.wait_inner(owner, thread, Some(ticket), kind, deadline)
+    }
+
+    /// Wait for `deadline` alone: no wake-up ends this wait, only what interrupts `kind`.
+    /// Past the deadline it is the stop and signal check of [`Self::wait_with_ticket`].
+    pub fn wait_for_deadline(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        kind: WaitKind,
+        deadline: Deadline,
+    ) -> WaitResult {
+        self.wait_inner(owner, thread, None, kind, Some(deadline))
+    }
+
+    fn wait_inner(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        ticket: Option<WaitTicket>,
+        kind: WaitKind,
+        deadline: Option<Deadline>,
+    ) -> WaitResult {
         let task = owner.handle();
         let meta = self
             .task_meta(thread, task)
@@ -1806,7 +1839,7 @@ impl TaskTables {
             self.waiters.block_wait(
                 owner,
                 thread,
-                Some(ticket),
+                ticket,
                 kind,
                 deadline,
                 &self.clock_rebase,
@@ -1983,11 +2016,32 @@ impl TaskTables {
     /// threads (Linux `retarget_shared_pending`).
     #[inline]
     pub fn set_blocked_mask(&self, owner: &mut PrivateOwner<Task>, mask: SigSet) {
+        self.set_signal_masks(owner, mask, SigSet::EMPTY);
+    }
+
+    /// Enter `rt_sigtimedwait` for `set`: unblock it so that its signals wake the caller,
+    /// and keep it held against senders. Returns the mask to give [`Self::end_sigwait`].
+    pub fn begin_sigwait(&self, owner: &mut PrivateOwner<Task>, set: SigSet) -> SigSet {
+        let old = self.blocked_mask(owner);
+        self.set_signal_masks(owner, SigSet(old.0 & !set.0), set);
+        old
+    }
+
+    /// Leave `rt_sigtimedwait`: block `old` again and hold nothing more.
+    pub fn end_sigwait(&self, owner: &mut PrivateOwner<Task>, old: SigSet) {
+        self.set_signal_masks(owner, old, SigSet::EMPTY);
+    }
+
+    fn set_signal_masks(&self, owner: &mut PrivateOwner<Task>, mask: SigSet, waited: SigSet) {
         let clean = mask.without_uncatchable();
         let st = self.task_private.get_mut(owner);
         let newly_blocked = clean.0 & !st.blocked_mask;
         st.blocked_mask = clean.0;
         if let Some(a) = self.task_atomics.get_guarded(&self.tasks, owner.handle()) {
+            // Held first: a signal blocked before a wait and waited for in it is in
+            // `held_mask` before `blocked_mask` drops it, and stays there on the way out.
+            a.held_mask
+                .store(clean.0 | waited.without_uncatchable().0, Ordering::Release);
             a.blocked_mask.store(clean.0, Ordering::Release);
         }
         if newly_blocked != 0 {
@@ -2037,15 +2091,6 @@ impl TaskTables {
                 stranded &= !takes;
             }
             cur = next;
-        }
-    }
-
-    /// Record the set a `rt_sigtimedwait` caller is waiting for (empty when done),
-    /// so senders never discard a default-ignored signal from it.
-    #[inline]
-    pub fn set_sigwait_set(&self, owner: &PrivateOwner<Task>, set: SigSet) {
-        if let Some(a) = self.task_atomics.get_guarded(&self.tasks, owner.handle()) {
-            a.sigwait_mask.store(set.0, Ordering::Release);
         }
     }
 
@@ -2239,6 +2284,18 @@ impl TaskTables {
         Some(tg_guard.read(&self.tg_sig_state).signal_handlers)
     }
 
+    /// The signal-handler table `task`'s thread group uses, read without a lock.
+    pub fn task_signal_handlers(
+        &self,
+        thread: &RegisteredThread,
+        task: Handle<Task>,
+    ) -> Option<Handle<SignalHandlers>> {
+        let tg = self.task_meta(thread, task)?.thread_group;
+        self.tg_atomics
+            .get_guarded(&self.thread_groups, tg)
+            .map(|a| a.signal_handlers_hint.load(Ordering::Acquire))
+    }
+
     /// Read the current reference count of a [`SignalHandlers`] row.
     pub fn signal_handlers_refcount(&self, sh: Handle<SignalHandlers>) -> Option<u32> {
         self.sh_refcount
@@ -2391,22 +2448,12 @@ impl TaskTables {
             return Err(Errno::ESRCH);
         }
 
-        let blocked = self
+        let held = self
             .task_atomics
             .get_guarded(&self.tasks, task)
             .map_or(SigSet::EMPTY, |a| {
-                SigSet(a.blocked_mask.load(Ordering::Acquire)).without_uncatchable()
+                SigSet(a.held_mask.load(Ordering::Acquire))
             });
-        // Load `blocked_mask` again after `sigwait_mask`: a waiter ending
-        // `rt_sigtimedwait` restores `blocked_mask` before clearing `sigwait_mask`,
-        // so seeing the cleared sigwait set orders the second load after the restore.
-        let (sigwait, blocked_after) = self.task_atomics.get_guarded(&self.tasks, task).map_or(
-            (SigSet::EMPTY, SigSet::EMPTY),
-            |a| {
-                let sigwait = SigSet(a.sigwait_mask.load(Ordering::Acquire));
-                (sigwait, SigSet(a.blocked_mask.load(Ordering::Acquire)))
-            },
-        );
 
         if force && !is_uncatchable(signo) {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
@@ -2431,12 +2478,7 @@ impl TaskTables {
                     }
                 }
             }
-        } else if !force
-            && !is_uncatchable(signo)
-            && !blocked.contains(signo)
-            && !sigwait.contains(signo)
-            && !blocked_after.contains(signo)
-        {
+        } else if !force && !is_uncatchable(signo) && !held.contains(signo) {
             let sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
             let bit = SigSet::of(signo).0;
             if self
@@ -2499,8 +2541,8 @@ impl TaskTables {
                 .store(pending.pending_mask().0, Ordering::Release);
         }
 
-        // Not gated on `blocked`: it was read before the store above, and a waiter that
-        // unblocked `signo` since then may already have seen nothing pending.
+        // Not gated on the task's mask: a waiter can unblock `signo` before the store
+        // above is visible to it and see nothing pending.
         let _ = self.waiters.wake_signal(task);
 
         drop(tg_guard);
@@ -2572,12 +2614,7 @@ impl TaskTables {
                         .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
                         .map_or(Handle::INVALID, |l| l.next);
                     if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur)
-                        && SigSet(
-                            a.blocked_mask.load(Ordering::Acquire)
-                                | a.sigwait_mask.load(Ordering::Acquire)
-                                | a.blocked_mask.load(Ordering::Acquire),
-                        )
-                        .contains(signo)
+                        && SigSet(a.held_mask.load(Ordering::Acquire)).contains(signo)
                     {
                         any_blocks = true;
                         break;
