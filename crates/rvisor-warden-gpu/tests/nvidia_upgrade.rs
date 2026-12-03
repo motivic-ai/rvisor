@@ -770,7 +770,7 @@ fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
         // Header + 0 GPUs + caps(0) + driver_abi(None) + open_fds_count = 65_536.
         let mut oom_fds = Vec::new();
         oom_fds.extend_from_slice(b"RVNVUPG\0");
-        oom_fds.extend_from_slice(&2u32.to_le_bytes());
+        oom_fds.extend_from_slice(&3u32.to_le_bytes());
         oom_fds.extend_from_slice(&0u32.to_le_bytes()); // assigned_gpus
         oom_fds.extend_from_slice(&0u32.to_le_bytes()); // capabilities
         oom_fds.push(0u8); // driver_abi = None
@@ -785,7 +785,7 @@ fn upgrade_state_tampering_and_wire_corruption_fail_closed() {
         // + object_tree totals(0,0) + object_tree count = 1_048_576.
         let mut oom_objs = Vec::new();
         oom_objs.extend_from_slice(b"RVNVUPG\0");
-        oom_objs.extend_from_slice(&2u32.to_le_bytes());
+        oom_objs.extend_from_slice(&3u32.to_le_bytes());
         oom_objs.extend_from_slice(&0u32.to_le_bytes()); // assigned_gpus
         oom_objs.extend_from_slice(&0u32.to_le_bytes()); // capabilities
         oom_objs.push(0u8); // driver_abi = None

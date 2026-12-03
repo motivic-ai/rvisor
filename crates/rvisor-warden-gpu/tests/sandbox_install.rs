@@ -32,7 +32,10 @@ use rvisor_warden_gpu::nvidia::{IoctlCaller, PciLocation};
 use rvisor_warden_gpu::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
 use rvisor_warden_gpu::passthrough::{AtomicGuestMemory, GuestMemory};
 use rvisor_warden_gpu::sandbox::{GpuFlags, SandboxGpus};
-use rvisor_warden_gpuio::{BrokerConfig, BrokerServer, BrokerShutdownHandle, FnExecutor};
+use rvisor_warden_gpuio::nv_query as rm;
+use rvisor_warden_gpuio::{
+    BrokerClient, BrokerConfig, BrokerServer, BrokerShutdownHandle, FnExecutor,
+};
 
 const DRIVER_VERSION: &str = "580.196.11";
 const HOST_MINOR: u32 = 3;
@@ -157,6 +160,10 @@ struct ScriptedBroker {
 
 impl ScriptedBroker {
     fn start(card: Option<NvIoctlCardInfo>) -> Self {
+        Self::with_uuid(card, parse_gpu_uuid(HOST_UUID).unwrap().0, 16, 0)
+    }
+
+    fn with_uuid(card: Option<NvIoctlCardInfo>, uuid: [u8; 16], len: u32, status: u32) -> Self {
         let tmp = TempDir::new("rvisor-sandbox-install");
         let dev_dir = tmp.0.join("dev");
         fs::create_dir_all(&dev_dir).expect("create fake dev dir");
@@ -210,6 +217,21 @@ impl ScriptedBroker {
                         p.status = 0;
                         block.copy_from_slice(&p.to_bytes());
                     }
+                    Ok(0)
+                }
+                c::NV_ESC_RM_CONTROL => {
+                    let at = rm::NVOS54_SIZE.next_multiple_of(64);
+                    if block.len() != at + rm::GPU_UUID_PARAMS_SIZE
+                        || block[8..12]
+                            != rm::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID.to_le_bytes()
+                        || block[at..at + 4] != HOST_GPU_ID.to_le_bytes()
+                        || block[at + 4..at + 8] != (rm::UuidFormat::Binary as u32).to_le_bytes()
+                    {
+                        return Err(22);
+                    }
+                    block[28..32].copy_from_slice(&status.to_le_bytes());
+                    block[at + 8..at + 24].copy_from_slice(&uuid);
+                    block[at + 264..].copy_from_slice(&len.to_le_bytes());
                     Ok(0)
                 }
                 c::NV_ESC_RM_FREE => {
@@ -478,9 +500,59 @@ fn install_mappable_attaches_validates_installs_and_tracks_bytes() {
     proxy.close_fd(ctl.guest_fd).expect("close_fd");
     assert_eq!(installed.tracked_gpu_bytes(), 0);
 
-    // Clean teardown on drop.
+    let observer = BrokerClient::attach_standby(&broker.socket_path).unwrap();
+    let fds = observer.get_state().unwrap().fds;
+    assert_eq!(fds.len(), 1);
+    let client = proxy.passthrough().broker().client();
+    let pin = client.export_fd(fds[0].fd).unwrap();
+    use std::os::fd::AsRawFd;
+    assert_eq!(
+        fs::read_link(format!("/proc/self/fd/{}", pin.as_raw_fd())).unwrap(),
+        broker.dev_dir.join(format!("nvidia{HOST_MINOR}"))
+    );
+    drop(pin);
+    drop(installed);
+    assert_eq!(observer.get_state().unwrap().fds, fds);
+    drop(tvfs);
+    assert!(observer.get_state().unwrap().fds.is_empty());
+}
+
+#[test]
+fn promoted_proxy_owns_the_original_card_pin() {
+    use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
+    use rvisor_warden_gpu::nvidia::{NvidiaProxy, NvidiaUpgradeState};
+    use rvisor_warden_gpu::passthrough::BrokerRole;
+
+    let broker = ScriptedBroker::start(Some(matching_card()));
+    let tvfs = TestVfs::new();
+    let installed = parse_sandbox(&broker, "")
+        .install_mappable(
+            &tvfs.vfs,
+            &tvfs.thread,
+            &tvfs.devfs,
+            Arc::new(MockDeviceRegistry::new()),
+        )
+        .unwrap();
+    let old = installed.nvidia_proxy().unwrap();
+    let wire = old.export_upgrade_state().unwrap().encode().unwrap();
+    let standby = GpuioBrokerTransport::attach_standby(&broker.socket_path).unwrap();
+    let fds = standby.get_state().unwrap().fds;
+    assert_eq!(fds.len(), 1);
+    let new = NvidiaProxy::from_upgrade_state(
+        standby,
+        NvidiaUpgradeState::decode(&wire).unwrap(),
+        BrokerRole::Standby,
+    )
+    .unwrap();
+    new.passthrough().broker().commit_active().unwrap();
+    new.commit_active();
+    installed.abandon_broker();
     drop(installed);
     drop(tvfs);
+    assert_eq!(new.passthrough().broker().get_state().unwrap().fds, fds);
+    let observer = BrokerClient::attach_standby(&broker.socket_path).unwrap();
+    drop(new);
+    assert!(observer.get_state().unwrap().fds.is_empty());
 }
 
 #[test]
@@ -488,6 +560,7 @@ fn card_table_mismatch_leaves_zero_device_nodes() {
     let mut wrong_card = matching_card();
     wrong_card.gpu_id = 0x0000_9999; // Does not match HOST_GPU_ID.
     let broker = ScriptedBroker::start(Some(wrong_card));
+    let observer = BrokerClient::attach_standby(&broker.socket_path).unwrap();
     let sandbox = parse_sandbox(&broker, "");
     let tvfs = TestVfs::new();
     let registry = Arc::new(MockDeviceRegistry::new());
@@ -500,6 +573,7 @@ fn card_table_mismatch_leaves_zero_device_nodes() {
         err.contains("the driver lists no card"),
         "unexpected error: {err}"
     );
+    assert!(observer.get_state().unwrap().fds.is_empty());
 
     for path in [
         b"/dev/nvidiactl".as_slice(),
@@ -511,6 +585,34 @@ fn card_table_mismatch_leaves_zero_device_nodes() {
             "device node {} must not exist after failed install",
             String::from_utf8_lossy(path)
         );
+    }
+}
+
+#[test]
+fn uuid_mismatch_short_reply_and_failed_control_release_pins() {
+    for (len, status, message) in [
+        (16, 0, GUEST_UUID),
+        (8, 0, "invalid driver UUID length"),
+        (16, 0x42, "RM_CONTROL status 0x42"),
+    ] {
+        let uuid = parse_gpu_uuid(GUEST_UUID).unwrap().0;
+        let broker = ScriptedBroker::with_uuid(Some(matching_card()), uuid, len, status);
+        let observer = BrokerClient::attach_standby(&broker.socket_path).unwrap();
+        let tvfs = TestVfs::new();
+        let err = parse_sandbox(&broker, "")
+            .install(&tvfs.vfs, &tvfs.thread, &tvfs.devfs)
+            .unwrap_err();
+        for want in ["minor 3", HOST_UUID, message] {
+            assert!(err.contains(want), "{err}");
+        }
+        for path in [
+            b"/dev/nvidiactl".as_slice(),
+            b"/dev/nvidia0",
+            b"/dev/nvidia-uvm",
+        ] {
+            assert!(tvfs.stat_dev(path).is_err());
+        }
+        assert!(observer.get_state().unwrap().fds.is_empty());
     }
 }
 
