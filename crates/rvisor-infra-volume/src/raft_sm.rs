@@ -225,20 +225,22 @@ impl std::fmt::Debug for VolumeRaftStateMachine {
 }
 
 impl VolumeRaftStateMachine {
-    /// Create a fresh deterministic [`VolumeRaftStateMachine`] with default [`VolumeServiceConfig`].
+    /// Create a fresh deterministic [`VolumeRaftStateMachine`].
     pub fn new() -> Self {
-        Self::with_config(VolumeServiceConfig::default())
-    }
-
-    /// Create a fresh deterministic [`VolumeRaftStateMachine`] with an explicit
-    /// [`VolumeServiceConfig`].
-    pub fn with_config(config: VolumeServiceConfig) -> Self {
         Self {
-            core: VolumeStateMachineCore::new(config),
+            core: VolumeStateMachineCore::new(),
             applied_bytes: Arc::new(AtomicU64::new(0)),
             fatal: VolumeRaftFatalHandle::new(),
             stop_signal: None,
         }
+    }
+
+    /// Create a fresh deterministic [`VolumeRaftStateMachine`].
+    ///
+    /// Committed-record application is independent of applying-node [`VolumeServiceConfig`];
+    /// `_config` is accepted for caller compatibility and ignored.
+    pub fn with_config(_config: VolumeServiceConfig) -> Self {
+        Self::new()
     }
 
     /// Attach a process-wide stop flag that is set immediately if a fatal undecodable committed

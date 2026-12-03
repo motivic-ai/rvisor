@@ -32,19 +32,23 @@ use crate::proto::{
 };
 use crate::tree::{CowVolumeTree, TreeInode, VolumeTreeSnapshot, shard_for_inode};
 
-const LOG_CMD_VERSION: u16 = 5;
+const LOG_CMD_VERSION: u16 = 6;
 const DEFAULT_FLUSH_THRESHOLD_OPS: u32 = 64;
 
 /// Tunable policy parameters for [`VolumeService`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VolumeServiceConfig {
     /// Silence deadline in milliseconds before a non-responsive lease holder is revoked.
+    /// Evaluated when proposing recalls, resumes, and progress renewals; never read while
+    /// applying committed log records.
     pub recall_silence_ms: u64,
     /// Grace extension applied to all active lease and recall timers after a leader change.
     pub leader_grace_ms: u64,
-    /// Maximum operations allowed in a single [`VolumeRequest::PublishDirBatch`].
+    /// Maximum operations allowed in a single [`VolumeRequest::PublishDirBatch`]. Checked when
+    /// the request is admitted, never when a committed batch is applied.
     pub max_dir_batch_ops: usize,
-    /// Maximum cached applied-sequence replies retained per active session.
+    /// Maximum cached applied-sequence replies retained per active session. Recorded on each
+    /// proposed session op so every applying node trims `applied_seqs` identically.
     pub max_session_dedup_entries: usize,
     /// Maximum inode ids one [`VolumeRequest::AcquireDirLease`] may reserve. Checked when the
     /// request is admitted, never when a committed grant is applied.
@@ -700,12 +704,15 @@ enum LogCommand {
         placement_epoch: PlacementEpoch,
         client_instance: u64,
         now_unix_ms: u64,
+        resumed_recall_deadline_ms: u64,
         held_leases: Vec<HeldLease>,
     },
     SessionOp {
         session_id: SessionId,
         seq: u64,
         now_unix_ms: u64,
+        recall_deadline_ms: u64,
+        max_session_dedup_entries: u32,
         request: VolumeRequest,
     },
     AnnouncePause {
@@ -799,6 +806,7 @@ impl LogCommand {
                 placement_epoch,
                 client_instance,
                 now_unix_ms,
+                resumed_recall_deadline_ms,
                 held_leases,
             } => {
                 w.put_u8(2);
@@ -808,6 +816,7 @@ impl LogCommand {
                 w.put_u64(placement_epoch.0);
                 w.put_u64(*client_instance);
                 w.put_u64(*now_unix_ms);
+                w.put_u64(*resumed_recall_deadline_ms);
                 w.put_len(held_leases.len())?;
                 for l in held_leases {
                     encode_held_lease(&mut w, l);
@@ -817,12 +826,16 @@ impl LogCommand {
                 session_id,
                 seq,
                 now_unix_ms,
+                recall_deadline_ms,
+                max_session_dedup_entries,
                 request,
             } => {
                 w.put_u8(3);
                 w.put_u64(*session_id);
                 w.put_u64(*seq);
                 w.put_u64(*now_unix_ms);
+                w.put_u64(*recall_deadline_ms);
+                w.put_u32(*max_session_dedup_entries);
                 encode_request(&mut w, request)?;
             }
             Self::AnnouncePause {
@@ -1003,6 +1016,7 @@ impl LogCommand {
                 let placement_epoch = PlacementEpoch(r.get_u64()?);
                 let client_instance = r.get_u64()?;
                 let now_unix_ms = r.get_u64()?;
+                let resumed_recall_deadline_ms = r.get_u64()?;
                 let n = r.get_len(17)?;
                 let mut held_leases = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -1015,6 +1029,7 @@ impl LogCommand {
                     placement_epoch,
                     client_instance,
                     now_unix_ms,
+                    resumed_recall_deadline_ms,
                     held_leases,
                 }
             }
@@ -1022,6 +1037,8 @@ impl LogCommand {
                 session_id: r.get_u64()?,
                 seq: r.get_u64()?,
                 now_unix_ms: r.get_u64()?,
+                recall_deadline_ms: r.get_u64()?,
+                max_session_dedup_entries: r.get_u32()?,
                 request: decode_request(&mut r)?,
             },
             4 => Self::AnnouncePause {
@@ -1511,7 +1528,7 @@ impl VolumeService {
         if let Some(msg) = log.fatal_error() {
             return Err(VolumeError::CorruptLog(msg));
         }
-        let state = load_service_state_from_log(&*store, &*log, &config)?;
+        let state = load_service_state_from_log(&*store, &*log)?;
         if let Some(msg) = log.fatal_error() {
             return Err(VolumeError::CorruptLog(msg));
         }
@@ -1583,14 +1600,7 @@ impl VolumeService {
                         continue;
                     }
                     let cmd = LogCommand::decode(&entry.payload)?;
-                    apply_log_command(
-                        &mut restored,
-                        &*self.store,
-                        &self.config,
-                        entry.index,
-                        cmd,
-                        true,
-                    )?;
+                    apply_log_command(&mut restored, &*self.store, entry.index, cmd, true)?;
                     restored.last_applied_index = entry.index;
                 }
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1624,14 +1634,7 @@ impl VolumeService {
                     continue;
                 }
                 let cmd = LogCommand::decode(&entry.payload)?;
-                apply_log_command(
-                    &mut guard,
-                    &*self.store,
-                    &self.config,
-                    entry.index,
-                    cmd,
-                    true,
-                )?;
+                apply_log_command(&mut guard, &*self.store, entry.index, cmd, true)?;
                 guard.last_applied_index = entry.index;
                 advanced = true;
             }
@@ -2455,7 +2458,7 @@ impl VolumeService {
         let encoded = cmd.encode()?;
         let idx = self.log.append(&encoded)?;
         self.check_not_fatal()?;
-        let resp = apply_log_command(state, &*self.store, &self.config, idx, cmd, false)?;
+        let resp = apply_log_command(state, &*self.store, idx, cmd, false)?;
         state.last_applied_index = idx;
         self.last_synced_log_index.fetch_max(idx, Ordering::Release);
         Ok((idx, resp))
@@ -2585,6 +2588,7 @@ impl VolumeService {
         }
 
         let now_unix_ms = self.clock.now_unix_ms();
+        let resumed_recall_deadline_ms = now_unix_ms.saturating_add(self.config.recall_silence_ms);
         let (_, mut resp) = self.append_and_apply_locked(
             state,
             LogCommand::OpenSession {
@@ -2594,6 +2598,7 @@ impl VolumeService {
                 placement_epoch,
                 client_instance,
                 now_unix_ms,
+                resumed_recall_deadline_ms,
                 held_leases,
             },
         )?;
@@ -2773,12 +2778,17 @@ impl VolumeService {
         // Dry-run validation before writing to WAL so invalid requests never clutter the log.
         validate_mutating_request(state, &self.config, volume_id, job_id, &req)?;
 
+        let recall_deadline_ms = now.saturating_add(self.config.recall_silence_ms);
+        let max_session_dedup_entries =
+            u32::try_from(self.config.max_session_dedup_entries).unwrap_or(u32::MAX);
         let (_, resp) = self.append_and_apply_locked(
             state,
             LogCommand::SessionOp {
                 session_id,
                 seq,
                 now_unix_ms: now,
+                recall_deadline_ms,
+                max_session_dedup_entries,
                 request: req,
             },
         )?;
@@ -3690,13 +3700,22 @@ fn validate_mutating_request(
             config.max_dir_lease_inodes
         )));
     }
+    if let VolumeRequest::PublishDirBatch { ops, .. } = req
+        && ops.len() > config.max_dir_batch_ops
+    {
+        return Err(VolumeError::InvalidArgument(format!(
+            "dir batch has {} ops, max is {}",
+            ops.len(),
+            config.max_dir_batch_ops
+        )));
+    }
     // Dry-run against a clone of the single volume state (fast, guarantees 100% identical checks).
     let mut vol_clone = state
         .volumes
         .get(&volume_id)
         .ok_or(VolumeError::NoSuchVolume(volume_id))?
         .clone();
-    let _ = apply_volume_mutation(&mut vol_clone, config, job_id, 0, req)?;
+    let _ = apply_volume_mutation(&mut vol_clone, job_id, 0, 0, req)?;
     Ok(())
 }
 
@@ -3923,7 +3942,6 @@ fn apply_import(
 fn apply_log_command(
     state: &mut ServiceState,
     store: &dyn BlobStore,
-    config: &VolumeServiceConfig,
     _log_index: u64,
     cmd: LogCommand,
     is_replay: bool,
@@ -3959,7 +3977,8 @@ fn apply_log_command(
             job_id,
             placement_epoch,
             client_instance,
-            now_unix_ms,
+            now_unix_ms: _,
+            resumed_recall_deadline_ms,
             held_leases,
         } => {
             let vol = match state.volumes.get(&volume_id) {
@@ -4032,8 +4051,7 @@ fn apply_log_command(
                 .is_some_and(|p| placement_epoch > p.announced_epoch)
             {
                 state.pauses.remove(&job_id);
-                let resumed_deadline = now_unix_ms.saturating_add(config.recall_silence_ms);
-                state.reschedule_job_recalls(job_id, Some(resumed_deadline));
+                state.reschedule_job_recalls(job_id, Some(resumed_recall_deadline_ms));
             }
 
             Ok(VolumeResponse::SessionOpened {
@@ -4046,6 +4064,8 @@ fn apply_log_command(
             session_id,
             seq,
             now_unix_ms,
+            recall_deadline_ms,
+            max_session_dedup_entries,
             request,
         } => {
             let (volume_id, job_id) = state.resolve_session(session_id)?;
@@ -4061,7 +4081,8 @@ fn apply_log_command(
                 .get_mut(&volume_id)
                 .ok_or(VolumeError::NoSuchVolume(volume_id))?;
             let tail_len_before = vol.unflushed_tail_blobs.len();
-            let resp = apply_volume_mutation(vol, config, job_id, now_unix_ms, &request)?;
+            let resp =
+                apply_volume_mutation(vol, job_id, now_unix_ms, recall_deadline_ms, &request)?;
             if vol.unflushed_tail_blobs.len() != tail_len_before {
                 state.bump_root_set_epoch();
             }
@@ -4075,7 +4096,8 @@ fn apply_log_command(
                 && let Some(session) = state.active_sessions.get_mut(&(volume_id, job_id))
             {
                 session.applied_seqs.insert(seq, resp.clone());
-                while session.applied_seqs.len() > config.max_session_dedup_entries {
+                let dedup_cap = max_session_dedup_entries as usize;
+                while session.applied_seqs.len() > dedup_cap {
                     if let Some(&oldest) = session.applied_seqs.keys().next() {
                         session.applied_seqs.remove(&oldest);
                     } else {
@@ -4418,9 +4440,9 @@ fn apply_log_command(
 
 fn apply_volume_mutation(
     vol: &mut VolumeState,
-    config: &VolumeServiceConfig,
     job_id: JobId,
     now_ms: u64,
+    recall_deadline_ms: u64,
     req: &VolumeRequest,
 ) -> Result<VolumeResponse, VolumeError> {
     match req {
@@ -5152,13 +5174,6 @@ fn apply_volume_mutation(
             epoch,
             ops,
         } => {
-            if ops.len() > config.max_dir_batch_ops {
-                return Err(VolumeError::InvalidArgument(format!(
-                    "dir batch has {} ops, max is {}",
-                    ops.len(),
-                    config.max_dir_batch_ops
-                )));
-            }
             let expected = vol
                 .dir_leases
                 .get(dir_inode)
@@ -5457,7 +5472,7 @@ fn apply_volume_mutation(
             epoch,
             bytes_remaining,
         } => {
-            let new_deadline = now_ms.saturating_add(config.recall_silence_ms);
+            let new_deadline = recall_deadline_ms;
 
             // Check file lease recall first.
             if let Some(lease) = vol
@@ -5656,7 +5671,6 @@ fn hydrate_cow_trees_from_store(
 fn load_service_state_from_log(
     store: &dyn BlobStore,
     log: &dyn VolumeLog,
-    config: &VolumeServiceConfig,
 ) -> Result<ServiceState, VolumeError> {
     let mut last_base_idx = 0u64;
     for _attempt in 0..MAX_SNAPSHOT_SYNC_RETRIES {
@@ -5693,7 +5707,7 @@ fn load_service_state_from_log(
                 continue;
             }
             let cmd = LogCommand::decode(&entry.payload)?;
-            apply_log_command(&mut state, store, config, entry.index, cmd, true)?;
+            apply_log_command(&mut state, store, entry.index, cmd, true)?;
             state.last_applied_index = entry.index;
         }
         if let Some(msg) = log.fatal_error() {
@@ -6387,7 +6401,6 @@ pub(crate) fn validate_snapshot_bytes(bytes: &[u8]) -> Result<(), VolumeError> {
 
 /// Internal deterministic volume state-machine core driven by [`crate::VolumeRaftStateMachine`].
 pub(crate) struct VolumeStateMachineCore {
-    config: VolumeServiceConfig,
     noop_store: MemoryStore,
     state: ServiceState,
     last_applied_index: u64,
@@ -6395,9 +6408,8 @@ pub(crate) struct VolumeStateMachineCore {
 }
 
 impl VolumeStateMachineCore {
-    pub(crate) fn new(config: VolumeServiceConfig) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            config,
             noop_store: MemoryStore::new(),
             state: ServiceState::new(),
             last_applied_index: 0,
@@ -6477,14 +6489,7 @@ impl VolumeStateMachineCore {
         let cmd = LogCommand::decode(payload).map_err(|err| ApplyError::FatalDecode {
             message: format_log_cmd_decode_error("committed Raft log record", index, payload, &err),
         })?;
-        let res = apply_log_command(
-            &mut self.state,
-            &self.noop_store,
-            &self.config,
-            index,
-            cmd,
-            true,
-        );
+        let res = apply_log_command(&mut self.state, &self.noop_store, index, cmd, true);
         self.last_applied_index = index;
         self.state.last_applied_index = index;
         if term > self.last_applied_term {
@@ -7262,14 +7267,13 @@ mod tests {
     #[test]
     fn rename_noop_same_inode_destination_returns_attr() {
         let mut vol = VolumeState::new(VolumeConfig::default(), 1_000, CowVolumeTree::default());
-        let cfg = VolumeServiceConfig::default();
         let job = JobId::new(1, 1);
 
         let created = match apply_volume_mutation(
             &mut vol,
-            &cfg,
             job,
             1_000,
+            0,
             &VolumeRequest::Create {
                 parent: ROOT_INODE,
                 name: "orig".into(),
@@ -7295,9 +7299,9 @@ mod tests {
 
         let resp = apply_volume_mutation(
             &mut vol,
-            &cfg,
             job,
             2_000,
+            0,
             &VolumeRequest::Rename {
                 old_parent: ROOT_INODE,
                 old_name: "orig".into(),
@@ -7862,5 +7866,528 @@ mod tests {
             Some(&own_leased)
         );
         assert_eq!(vol.dir_lease_owner_by_inode.get(&nested_sib), None);
+    }
+
+    #[test]
+    fn committed_publish_dir_batch_replays_under_smaller_max_dir_batch_ops() {
+        use crate::raft_sm::VolumeRaftStateMachine;
+        use rvisor_infra_log::raft::StateMachine;
+
+        let store = Arc::new(MemoryStore::new());
+        let log = Arc::new(LocalWalVolumeLog::in_memory());
+        let clock = Arc::new(ManualClock::new(10_000));
+        let cfg_proposer = VolumeServiceConfig {
+            max_dir_batch_ops: 10,
+            ..VolumeServiceConfig::default()
+        };
+        let cfg_replayer = VolumeServiceConfig {
+            max_dir_batch_ops: 1,
+            ..VolumeServiceConfig::default()
+        };
+
+        let svc_a = VolumeService::open(
+            store.clone(),
+            log.clone(),
+            clock.clone(),
+            None,
+            cfg_proposer.clone(),
+        )
+        .unwrap();
+        svc_a.create_volume(1, VolumeConfig::default()).unwrap();
+        let job_a = JobId::new(1, 1);
+        let (sess, _, _) = svc_a
+            .open_session(1, 0, job_a, PlacementEpoch(1), vec![])
+            .unwrap();
+
+        let VolumeResponse::DirLeaseGranted {
+            epoch, ino_start, ..
+        } = svc_a
+            .execute(VolumeRequestEnvelope {
+                session_id: sess,
+                seq: 1,
+                request: VolumeRequest::AcquireDirLease {
+                    dir_inode: ROOT_INODE,
+                    reserved_ino_count: 16,
+                },
+            })
+            .unwrap()
+        else {
+            panic!("expected DirLeaseGranted");
+        };
+
+        let make_batch = |start_idx: u64, prefix: &str| {
+            (0..4u64)
+                .map(|i| DirBatchOp::CreateFile {
+                    parent: ROOT_INODE,
+                    inode: ino_start + start_idx + i,
+                    name: format!("{prefix}{i}"),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    extents: vec![],
+                    size: 0,
+                    mtime_unix_ms: 10_000 + i,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let resp = svc_a
+            .execute(VolumeRequestEnvelope {
+                session_id: sess,
+                seq: 2,
+                request: VolumeRequest::PublishDirBatch {
+                    dir_inode: ROOT_INODE,
+                    epoch,
+                    ops: make_batch(0, "file_"),
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            resp,
+            VolumeResponse::PublishDirBatch { applied: 4 }
+        ));
+
+        let snap_a = {
+            let guard = svc_a.state.lock().unwrap();
+            encode_service_snapshot(&guard, guard.last_applied_index, log.leader_term()).unwrap()
+        };
+        drop(svc_a);
+
+        // Reopen the same WAL on a node configured with `max_dir_batch_ops = 1`.
+        let svc_b =
+            VolumeService::open(store, log.clone(), clock, None, cfg_replayer.clone()).unwrap();
+        let snap_b = {
+            let guard = svc_b.state.lock().unwrap();
+            let vol = &guard.volumes[&1];
+            for i in 0..4u64 {
+                let name = format!("file_{i}");
+                assert_eq!(
+                    vol.inodes[&ROOT_INODE].entries.get(&name),
+                    Some(&(ino_start + i))
+                );
+                assert_eq!(vol.inodes[&(ino_start + i)].attr.mtime_unix_ms, 10_000 + i);
+            }
+            encode_service_snapshot(&guard, guard.last_applied_index, log.leader_term()).unwrap()
+        };
+        assert_eq!(snap_a, snap_b);
+
+        // Also replay every WAL entry through two Raft state machines with differing configs.
+        let mut sm_a = VolumeRaftStateMachine::with_config(cfg_proposer);
+        let mut sm_b = VolumeRaftStateMachine::with_config(cfg_replayer);
+        for entry in log.replay_from(1).unwrap() {
+            assert!(
+                sm_a.apply(entry.index, LeaderTerm(1), &entry.payload)
+                    .is_empty()
+            );
+            assert!(
+                sm_b.apply(entry.index, LeaderTerm(1), &entry.payload)
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            sm_a.encode_to_bytes().unwrap(),
+            sm_b.encode_to_bytes().unwrap()
+        );
+
+        // Fresh admission on Node B (`max_dir_batch_ops = 1`) must still reject a 4-op batch
+        // without appending to the WAL.
+        let last_idx_before = log.last_index();
+        let rejected = svc_b.execute(VolumeRequestEnvelope {
+            session_id: sess,
+            seq: 3,
+            request: VolumeRequest::PublishDirBatch {
+                dir_inode: ROOT_INODE,
+                epoch,
+                ops: make_batch(4, "extra_"),
+            },
+        });
+        assert!(
+            matches!(rejected, Err(VolumeError::InvalidArgument(ref msg)) if msg.contains("dir batch has 4 ops, max is 1")),
+            "expected InvalidArgument for 4-op batch under cap 1, got: {rejected:?}"
+        );
+        assert_eq!(log.last_index(), last_idx_before);
+    }
+
+    #[test]
+    fn committed_recall_deadlines_replay_identically_under_different_recall_silence_ms() {
+        use crate::raft_sm::VolumeRaftStateMachine;
+        use rvisor_infra_log::raft::StateMachine;
+
+        let store = Arc::new(MemoryStore::new());
+        let log = Arc::new(LocalWalVolumeLog::in_memory());
+        let clock = Arc::new(ManualClock::new(10_000));
+        let cfg_proposer = VolumeServiceConfig {
+            recall_silence_ms: 9_000,
+            ..VolumeServiceConfig::default()
+        };
+        let cfg_replayer = VolumeServiceConfig {
+            recall_silence_ms: 1_000,
+            ..VolumeServiceConfig::default()
+        };
+
+        let svc_a = VolumeService::open(
+            store.clone(),
+            log.clone(),
+            clock.clone(),
+            None,
+            cfg_proposer.clone(),
+        )
+        .unwrap();
+        svc_a.create_volume(1, VolumeConfig::default()).unwrap();
+        let job_1 = JobId::new(1, 1);
+        let job_2 = JobId::new(1, 2);
+        let (s1, _, _) = svc_a
+            .open_session(1, 0, job_1, PlacementEpoch(1), vec![])
+            .unwrap();
+        let (s2, _, _) = svc_a
+            .open_session(1, 0, job_2, PlacementEpoch(1), vec![])
+            .unwrap();
+
+        let create_file = |sess, seq, name: &str| {
+            let VolumeResponse::Attr { attr } = svc_a
+                .execute(VolumeRequestEnvelope {
+                    session_id: sess,
+                    seq,
+                    request: VolumeRequest::Create {
+                        parent: ROOT_INODE,
+                        name: name.into(),
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        exclusive: true,
+                    },
+                })
+                .unwrap()
+            else {
+                panic!("expected Attr");
+            };
+            attr.inode
+        };
+        let f_resume = create_file(s1, 1, "f_resume");
+        let f_progress = create_file(s1, 2, "f_progress");
+
+        let acquire_excl = |sess, seq, inode| {
+            let VolumeResponse::LeaseGranted { epoch, .. } = svc_a
+                .execute(VolumeRequestEnvelope {
+                    session_id: sess,
+                    seq,
+                    request: VolumeRequest::AcquireLease {
+                        inode,
+                        mode: LeaseMode::Exclusive,
+                    },
+                })
+                .unwrap()
+            else {
+                panic!("expected LeaseGranted");
+            };
+            epoch
+        };
+        let _ep_resume = acquire_excl(s1, 3, f_resume);
+        let ep_progress = acquire_excl(s1, 4, f_progress);
+
+        // (a) Pause job 1, trigger recall on `f_resume`, then resume job 1 via OpenSession at
+        // T=12_000 -> resumed recall deadline must be 12_000 + 9_000 = 21_000.
+        svc_a
+            .execute(VolumeRequestEnvelope {
+                session_id: s1,
+                seq: 0,
+                request: VolumeRequest::AnnouncePause {
+                    job_id: job_1,
+                    until_unix_ms: 50_000,
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            svc_a
+                .execute(VolumeRequestEnvelope {
+                    session_id: s2,
+                    seq: 1,
+                    request: VolumeRequest::AcquireLease {
+                        inode: f_resume,
+                        mode: LeaseMode::Exclusive,
+                    },
+                })
+                .unwrap(),
+            VolumeResponse::LeasePendingRecall { .. }
+        ));
+        clock.set_ms(12_000);
+        let (s1_resumed, _, _) = svc_a
+            .open_session(1, 0, job_1, PlacementEpoch(2), vec![])
+            .unwrap();
+
+        // (b) Trigger recall on `f_progress` at T=12_000 (initial deadline 21_000), then renew
+        // via ReportRecallProgress at T=15_000 -> renewed deadline must be 15_000 + 9_000 = 24_000.
+        assert!(matches!(
+            svc_a
+                .execute(VolumeRequestEnvelope {
+                    session_id: s2,
+                    seq: 2,
+                    request: VolumeRequest::AcquireLease {
+                        inode: f_progress,
+                        mode: LeaseMode::Exclusive,
+                    },
+                })
+                .unwrap(),
+            VolumeResponse::LeasePendingRecall { .. }
+        ));
+        clock.set_ms(15_000);
+        svc_a
+            .execute(VolumeRequestEnvelope {
+                session_id: s1_resumed,
+                seq: 1,
+                request: VolumeRequest::ReportRecallProgress {
+                    inode: f_progress,
+                    epoch: ep_progress,
+                    bytes_remaining: 4096,
+                },
+            })
+            .unwrap();
+
+        let (resume_deadline_a, progress_deadline_a, snap_a) = {
+            let guard = svc_a.state.lock().unwrap();
+            let vol = &guard.volumes[&1];
+            let d_resume = vol.file_leases[&f_resume][&job_1]
+                .recall
+                .as_ref()
+                .unwrap()
+                .silence_deadline_ms;
+            let d_progress = vol.file_leases[&f_progress][&job_1]
+                .recall
+                .as_ref()
+                .unwrap()
+                .silence_deadline_ms;
+            let snap = encode_service_snapshot(&guard, guard.last_applied_index, log.leader_term())
+                .unwrap();
+            (d_resume, d_progress, snap)
+        };
+        assert_eq!(resume_deadline_a, 21_000);
+        assert_eq!(progress_deadline_a, 24_000);
+        drop(svc_a);
+
+        // Replay the exact same WAL on a node with `recall_silence_ms = 1_000`.
+        let svc_b =
+            VolumeService::open(store, log.clone(), clock, None, cfg_replayer.clone()).unwrap();
+        let (resume_deadline_b, progress_deadline_b, snap_b) = {
+            let guard = svc_b.state.lock().unwrap();
+            let vol = &guard.volumes[&1];
+            let d_resume = vol.file_leases[&f_resume][&job_1]
+                .recall
+                .as_ref()
+                .unwrap()
+                .silence_deadline_ms;
+            let d_progress = vol.file_leases[&f_progress][&job_1]
+                .recall
+                .as_ref()
+                .unwrap()
+                .silence_deadline_ms;
+            let snap = encode_service_snapshot(&guard, guard.last_applied_index, log.leader_term())
+                .unwrap();
+            (d_resume, d_progress, snap)
+        };
+        assert_eq!(resume_deadline_b, 21_000);
+        assert_eq!(progress_deadline_b, 24_000);
+        assert_eq!(snap_a, snap_b);
+
+        // Also replay through two Raft state machines with differing configs.
+        let mut sm_a = VolumeRaftStateMachine::with_config(cfg_proposer);
+        let mut sm_b = VolumeRaftStateMachine::with_config(cfg_replayer);
+        for entry in log.replay_from(1).unwrap() {
+            assert!(
+                sm_a.apply(entry.index, LeaderTerm(1), &entry.payload)
+                    .is_empty()
+            );
+            assert!(
+                sm_b.apply(entry.index, LeaderTerm(1), &entry.payload)
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            sm_a.file_recall_silence_deadline(1, f_resume, job_1),
+            Some(21_000)
+        );
+        assert_eq!(
+            sm_b.file_recall_silence_deadline(1, f_resume, job_1),
+            Some(21_000)
+        );
+        assert_eq!(
+            sm_a.file_recall_silence_deadline(1, f_progress, job_1),
+            Some(24_000)
+        );
+        assert_eq!(
+            sm_b.file_recall_silence_deadline(1, f_progress, job_1),
+            Some(24_000)
+        );
+        assert_eq!(
+            sm_a.encode_to_bytes().unwrap(),
+            sm_b.encode_to_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn committed_session_dedup_entries_replay_identically_under_smaller_cap() {
+        use crate::raft_sm::VolumeRaftStateMachine;
+        use rvisor_infra_log::raft::StateMachine;
+
+        let store = Arc::new(MemoryStore::new());
+        let log = Arc::new(LocalWalVolumeLog::in_memory());
+        let clock = Arc::new(ManualClock::new(1_000));
+        let cfg_proposer = VolumeServiceConfig {
+            max_session_dedup_entries: 6,
+            ..VolumeServiceConfig::default()
+        };
+        let cfg_replayer = VolumeServiceConfig {
+            max_session_dedup_entries: 2,
+            ..VolumeServiceConfig::default()
+        };
+
+        let svc_a = VolumeService::open(
+            store.clone(),
+            log.clone(),
+            clock.clone(),
+            None,
+            cfg_proposer.clone(),
+        )
+        .unwrap();
+        svc_a.create_volume(1, VolumeConfig::default()).unwrap();
+        let job_1 = JobId::new(1, 1);
+        let (sess, _, _) = svc_a
+            .open_session(1, 0, job_1, PlacementEpoch(1), vec![])
+            .unwrap();
+
+        for seq in 1..=6u64 {
+            svc_a
+                .execute(VolumeRequestEnvelope {
+                    session_id: sess,
+                    seq,
+                    request: VolumeRequest::Create {
+                        parent: ROOT_INODE,
+                        name: format!("f{seq}"),
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        exclusive: true,
+                    },
+                })
+                .unwrap();
+        }
+
+        let (seqs_a, snap_a) = {
+            let guard = svc_a.state.lock().unwrap();
+            let seqs: Vec<u64> = guard.active_sessions[&(1, job_1)]
+                .applied_seqs
+                .keys()
+                .copied()
+                .collect();
+            let snap = encode_service_snapshot(&guard, guard.last_applied_index, log.leader_term())
+                .unwrap();
+            (seqs, snap)
+        };
+        assert_eq!(seqs_a, vec![1, 2, 3, 4, 5, 6]);
+        drop(svc_a);
+
+        // Replay the same WAL on a node configured with `max_session_dedup_entries = 2`.
+        let svc_b =
+            VolumeService::open(store, log.clone(), clock, None, cfg_replayer.clone()).unwrap();
+        let (seqs_b, snap_b) = {
+            let guard = svc_b.state.lock().unwrap();
+            let seqs: Vec<u64> = guard.active_sessions[&(1, job_1)]
+                .applied_seqs
+                .keys()
+                .copied()
+                .collect();
+            let snap = encode_service_snapshot(&guard, guard.last_applied_index, log.leader_term())
+                .unwrap();
+            (seqs, snap)
+        };
+        assert_eq!(seqs_b, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(snap_a, snap_b);
+
+        // Also replay through two Raft state machines with differing configs.
+        let mut sm_a = VolumeRaftStateMachine::with_config(cfg_proposer);
+        let mut sm_b = VolumeRaftStateMachine::with_config(cfg_replayer);
+        for entry in log.replay_from(1).unwrap() {
+            assert!(
+                sm_a.apply(entry.index, LeaderTerm(1), &entry.payload)
+                    .is_empty()
+            );
+            assert!(
+                sm_b.apply(entry.index, LeaderTerm(1), &entry.payload)
+                    .is_empty()
+            );
+        }
+        assert_eq!(sm_a.session_applied_seq_count(1, job_1), Some(6));
+        assert_eq!(sm_b.session_applied_seq_count(1, job_1), Some(6));
+        assert_eq!(
+            sm_a.encode_to_bytes().unwrap(),
+            sm_b.encode_to_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn log_command_rejects_v5_and_roundtrips_v6_deterministic_fields() {
+        let open_cmd = LogCommand::OpenSession {
+            volume_id: 7,
+            tenant_id: 3,
+            job_id: JobId::new(1, 9),
+            placement_epoch: PlacementEpoch(4),
+            client_instance: 55,
+            now_unix_ms: 10_000,
+            resumed_recall_deadline_ms: 19_000,
+            held_leases: vec![],
+        };
+        let open_bytes = open_cmd.encode().unwrap();
+        assert_eq!(
+            u16::from_le_bytes([open_bytes[0], open_bytes[1]]),
+            LOG_CMD_VERSION
+        );
+        match LogCommand::decode(&open_bytes).unwrap() {
+            LogCommand::OpenSession {
+                volume_id,
+                resumed_recall_deadline_ms,
+                ..
+            } => {
+                assert_eq!(volume_id, 7);
+                assert_eq!(resumed_recall_deadline_ms, 19_000);
+            }
+            other => panic!("expected OpenSession, got {other:?}"),
+        }
+
+        let op_cmd = LogCommand::SessionOp {
+            session_id: 11,
+            seq: 2,
+            now_unix_ms: 15_000,
+            recall_deadline_ms: 24_000,
+            max_session_dedup_entries: 6,
+            request: VolumeRequest::ReportRecallProgress {
+                inode: 42,
+                epoch: 3,
+                bytes_remaining: 512,
+            },
+        };
+        let op_bytes = op_cmd.encode().unwrap();
+        match LogCommand::decode(&op_bytes).unwrap() {
+            LogCommand::SessionOp {
+                session_id,
+                seq,
+                now_unix_ms,
+                recall_deadline_ms,
+                max_session_dedup_entries,
+                ..
+            } => {
+                assert_eq!(session_id, 11);
+                assert_eq!(seq, 2);
+                assert_eq!(now_unix_ms, 15_000);
+                assert_eq!(recall_deadline_ms, 24_000);
+                assert_eq!(max_session_dedup_entries, 6);
+            }
+            other => panic!("expected SessionOp, got {other:?}"),
+        }
+
+        let mut legacy_v5 = open_bytes;
+        legacy_v5[..2].copy_from_slice(&5u16.to_le_bytes());
+        assert!(matches!(
+            LogCommand::decode(&legacy_v5),
+            Err(VolumeError::Wire(WireError::UnsupportedVersion(5)))
+        ));
     }
 }

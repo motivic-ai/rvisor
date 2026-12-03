@@ -5987,7 +5987,7 @@ fn replay_rejects_flushed_roots_with_unsupported_tree_payloads() {
     let mut index = store.get_index(&root).unwrap();
     index.payload[..2].copy_from_slice(&1u16.to_le_bytes());
     let (old, _) = store.put_index(&index).unwrap();
-    let mut record = 5u16.to_le_bytes().to_vec();
+    let mut record = 6u16.to_le_bytes().to_vec();
     record.push(9); // RootFlushed
     record.extend(1u64.to_le_bytes());
     record.extend(old.to_bytes());
