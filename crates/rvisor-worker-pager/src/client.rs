@@ -284,8 +284,8 @@ impl PagerClient {
     /// [`crate::CacheAccountingMode`] (full blob size by default). If a caller plans a warm
     /// image across many blobs and hits [`PagerError::QuotaExceeded`] partway through, blobs
     /// pinned by earlier hits stay in [`Self::held_pins`] and charged until unpinned or the
-    /// client disconnects (releasing pins) and the sandbox is unregistered (releasing job
-    /// charges).
+    /// job's last registered session closes (releasing pins) and the sandbox is unregistered
+    /// (releasing job charges).
     pub fn query_blob_presence(
         &mut self,
         blob_id: BlobId,

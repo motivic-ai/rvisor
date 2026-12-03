@@ -368,8 +368,9 @@ impl RamRestorePlan {
     /// full blob size under the default [`crate::CacheAccountingMode::FullBlob`] mode). If
     /// `build` fails partway through (for example with [`PagerError::QuotaExceeded`] under tight
     /// `max_job_bytes` or `max_tenant_bytes`), blobs hit earlier in the walk remain pinned in
-    /// [`PagerClient::held_pins`] and charged until the client unpins them or disconnects
-    /// (releasing pins) and the sandbox is unregistered (releasing job charges).
+    /// [`PagerClient::held_pins`] and charged until the client unpins them or the job's last
+    /// registered session closes (releasing pins) and the sandbox is unregistered (releasing
+    /// job charges).
     pub fn build<S: BlobRangeSource + ?Sized>(
         tree: &ExtentTree,
         ram_bytes: u64,
@@ -629,8 +630,8 @@ pub struct FetchedImageRanges {
 ///
 /// With a [`PagerClient`] every blob touched is pinned and charged to the job, as in
 /// [`RamRestorePlan::build`], and budget eviction skips a pinned blob. Build the plan on the same
-/// client and session: an unpin, a disconnect, a pager restart or a cache file the pager replaces
-/// in between can leave a fetched range missing in the plan.
+/// client and session: an unpin, the job's last registered session closing, a pager restart or a
+/// cache file the pager replaces in between can leave a fetched range missing in the plan.
 ///
 /// An error stops the walk where it comes: no retry, no later request, and earlier resolves are
 /// left as they are. A plan built after an error can fail the same way; a quota error can recur
