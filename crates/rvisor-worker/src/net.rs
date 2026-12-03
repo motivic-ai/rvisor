@@ -66,6 +66,8 @@ pub struct NetConfig {
     pub egress_uplink_deny: Vec<IpCidr>,
     /// UDP address the switch binds for cross-host tunnel traffic (`--net-tunnel-bind <ip:port>`).
     pub tunnel_bind: SocketAddr,
+    /// Regional edge tunnel addresses, with the reply fallback first (`--net-edge <ip:port>`).
+    pub edge_addrs: Vec<SocketAddr>,
 }
 
 impl Default for NetConfig {
@@ -77,6 +79,7 @@ impl Default for NetConfig {
             egress_uplink_allow: Vec::new(),
             egress_uplink_deny: Vec::new(),
             tunnel_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            edge_addrs: Vec::new(),
         }
     }
 }
@@ -114,6 +117,8 @@ fn build_switch_config(
         derive_subkey(&tunnel_key, b"rvisor-worker switch policy tokens"),
     );
     config.tunnel_crypto.intra_region_key = Some(tunnel_key);
+    config.authenticated_edges.extend(&cfg.edge_addrs);
+    config.edge_ingress_reply_addr = cfg.edge_addrs.first().copied();
     if cfg.egress_uplink == EgressUplinkMode::Host {
         config.special_egress_allow = cfg.egress_uplink_allow.clone();
     }

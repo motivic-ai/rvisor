@@ -91,6 +91,7 @@ fn tcp_exchange_half_close_and_clean_close_with_a_host_listener() {
     let sandbox = world.sandbox(allow_dialled());
     let (listener, port) = host_listener();
 
+    let drops_before = world.switch.stats().egress_no_route_drops;
     let server = thread::spawn(move || {
         let mut conn = accept(&listener);
         let mut hello = [0u8; 5];
@@ -125,6 +126,7 @@ fn tcp_exchange_half_close_and_clean_close_with_a_host_listener() {
     assert_eq!(stats.connect_failed, 0);
     assert!(world.switch.stats().egress_uplink_frames > 0);
     assert!(world.switch.stats().egress_return_frames > 0);
+    assert_eq!(world.switch.stats().egress_no_route_drops, drops_before);
 }
 
 #[test]
