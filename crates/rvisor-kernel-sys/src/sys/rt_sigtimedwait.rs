@@ -64,10 +64,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         return Errno::EAGAIN.into();
     }
 
-    let old_mask = ctx.tasks.blocked_mask(ctx.owner);
-    ctx.tasks.set_sigwait_set(ctx.owner, set);
-    ctx.tasks
-        .set_blocked_mask(ctx.owner, SigSet(old_mask.0 & !set.0));
+    let old_mask = ctx.tasks.begin_sigwait(ctx.owner, set);
     let task = ctx.owner.handle();
     let result = loop {
         let ticket = ctx.tasks.prepare_wait(task);
@@ -79,8 +76,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
             other => break other,
         }
     };
-    ctx.tasks.set_blocked_mask(ctx.owner, old_mask);
-    ctx.tasks.set_sigwait_set(ctx.owner, SigSet::EMPTY);
+    ctx.tasks.end_sigwait(ctx.owner, old_mask);
 
     if let Some(out) = take_signal(ctx, set, info_ptr) {
         return out;

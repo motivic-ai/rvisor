@@ -467,8 +467,9 @@ impl BrokerClient {
         }
     }
 
-    /// Atomically promotes this `Standby` warden to `Active`, increments the broker epoch,
-    /// demotes any previous active warden, and installs the new epoch's SHM ioctl ring.
+    /// Demotes any previous active warden. The broker has no active while it waits for
+    /// running ioctls. On success it advances the epoch and grants this standby the new
+    /// ring. On [`BrokerError::CommitDrainTimeout`] the standby can retry or detach.
     pub fn commit_active(&self) -> Result<u64> {
         let (resp, mut rfds) = self.call_uds(&Request::CommitActive, &[])?;
         match resp {

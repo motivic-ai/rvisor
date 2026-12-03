@@ -91,9 +91,11 @@ blue-green handover) rely on these rules; a change to one of them is a change to
 - The end of a connection, however it ends (`Detach`, a closed or shut-down socket, a crash,
   `BrokerClient::abandon`), drops that connection's transport, clears its role and, when it is the
   registered one, its poll notifier. An active one also has its ring revoked, its unclaimed ring
-  slots cancelled and its queued ioctls dropped, each with a `NotActive` reply that is attempted
-  and may not arrive. An ioctl a worker has already taken runs to its end: it may still call the
-  driver and write its result into the arena after the client has seen `Closed`.
+  slots cancelled and its queued ioctls dropped. Their `NotActive` replies are written one after
+  another from a thread of their own and may not arrive; when that thread cannot be started the
+  connection is shut down instead. An ioctl a worker has already admitted runs to its end: it may still call
+  the driver and write its result into the arena after the client has seen `Closed`. A ring slot
+  claimed but not yet admitted completes with `NotActive`.
 - While an active or a standby stays attached, the disconnect closes no descriptor in the table
   and removes no mapping, whichever connection created it. The active closes, unmaps and consumes
   them by id.
@@ -105,7 +107,11 @@ blue-green handover) rely on these rules; a change to one of them is a change to
 - A demoted connection may send `Ping`, `GetState` and `Detach`. An open, close, import, export,
   ioctl, map, unmap, poll arm or latch read from it is refused with `NotActive`; a second
   `PollNotifier` is `InvalidArgument` and its `CommitActive` is `NotStandby`. `CommitActive` by a
-  registered standby does not need the old active to be attached.
+  registered standby does not need the old active to be attached. It revokes the old ring,
+  rejects queued ioctls with `NotActive` and waits for the running ioctls to finish before it
+  advances the epoch and grants the new ring. The wait for running ioctls is bounded (2 s by
+  default). On `CommitDrainTimeout` there is no active, the old epoch stays fenced and the
+  standby may retry or detach.
 
 `BrokerClient::abandon` itself is local to its process: it retires the client's arena allocator,
 marks the client's side of its ring closed and shuts down its own socket. It sends no request and
