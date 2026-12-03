@@ -7,6 +7,8 @@
 //! cutover (L4).
 
 pub mod address;
+pub mod api_alias;
+mod api_http;
 pub mod api_location;
 pub mod cli;
 pub mod crypto;
@@ -32,6 +34,14 @@ pub use address::{
     format_sandbox_internal_name, internet_checksum, ipv4_header_checksum, parse_ip_packet,
     parse_ip_packet_with_gso, parse_ipv6_prefix48, parse_job_id_label, tcp_flags,
     transport_checksum_v4, transport_checksum_v6, verify_ipv4_header_checksum, verify_tcp_checksum,
+};
+pub use api_alias::{
+    AliasAnswer, AliasFetch, AliasFetchError, AliasRecord, AliasResolverConfig, AliasResolverStats,
+    ApiAliasClientConfig, ApiAliasFetch, DEFAULT_ALIAS_ERROR_BACKOFF, DEFAULT_ALIAS_MAX_ENTRIES,
+    DEFAULT_ALIAS_MAX_PENDING, DEFAULT_ALIAS_MAX_PENDING_PER_REQUESTER, DEFAULT_ALIAS_MAX_STALE,
+    DEFAULT_ALIAS_NEGATIVE_TTL, DEFAULT_ALIAS_REFRESH_AFTER, DEFAULT_ALIAS_WORKERS,
+    DEFAULT_API_ALIAS_CONNECT_TIMEOUT, DEFAULT_API_ALIAS_IO_TIMEOUT,
+    DEFAULT_API_ALIAS_MAX_RESPONSE_BYTES, ResolvingAliasDirectory,
 };
 pub use api_location::{
     ApiLocationClientConfig, ApiLocationFetch, DEFAULT_API_LOCATION_CONNECT_TIMEOUT,
