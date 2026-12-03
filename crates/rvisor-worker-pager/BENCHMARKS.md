@@ -2800,7 +2800,7 @@ load average at end: 15.08 15.86 14.96 12/9011 3177103
 Paired evaluation of the blob-backed `LazyJobDisk` fetch policies (`lazy-64k`, `lazy-8m`, `lazy-8m-prefetch`) against local materialized controls (`ext4-copy` and `lower-upper` at `files-50000`; `lower-upper` at `files-2000000`), using **`LocalDirStore`** (`blob_store=local-dir` on ext4, with `#2600` leaf-manifest sidecars so no data blob requires a whole-object GET).
 
 ### Fetch Policy & Prefetch Configuration
-- **Origin store:** `LocalDirStore` (`blob_store=local-dir`) backed by the same `disk_tree` root blob (`files-50000`: 35 data blobs, `290,713,600 B` data; `files-2000000`: 1,382 data blobs, `11,588,952,064 B` data).
+- **Origin store:** `LocalDirStore` (`blob_store=local-dir`) backed by the same `disk_tree` root blob (`files-50000`: 35 data blobs, `290,750,464 B` data; `files-2000000`: 1,382 data blobs, `11,588,952,064 B` data).
 - **Arms compared (same VM shape: 1 vCPU, 1,024 MiB guest RAM, pinned Vivid x86-64 Linux 6.1.193 guest kernel, fresh per-trial pager cache & private upper, alternating arm order across trials):**
   - `ext4-copy` (`files-50000` only): per-VM copied ext4 root image.
   - `lower-upper`: local materialized read-only EROFS lower + private empty ext4 upper.
@@ -2826,7 +2826,7 @@ Paired evaluation of the blob-backed `LazyJobDisk` fetch policies (`lazy-64k`, `
 
 ### Summary Tables (`rep 1 median [min..max] / rep 2 median [min..max]`)
 
-#### `files-50000` — `enumerate` (50,835 entries; 2 × 5 trials)
+#### `files-50000` — `enumerate` (50,771 entries; 2 × 5 trials)
 
 | Arm | `ready_ms` | `read_ms` (259 files) | `enumerate_ms` | Store reqs total (`work`) | Whole GETs | Store MB `ready` | Store MB `read` | Store MB `work` | Store MB total | Pager hits / coalesced | Private upper |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -2853,7 +2853,7 @@ Paired evaluation of the blob-backed `LazyJobDisk` fetch policies (`lazy-64k`, `
 | `lower-upper` | 144.6 [131.0..151.7] / 121.8 [118.4..133.1] | 106.4 [104.7..107.1] / 98.1 [95.5..103.8] | 24026.9 [23980.8..32200.9] / 23472.4 [21409.8..23508.2] | 0 (0) | 0 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0 / 0 | 1,284 KiB |
 | `lazy-64k` | 128.2 [126.3..143.9] / 135.9 [117.6..212.1] | 390.7 [385.1..415.7] / 346.2 [344.2..378.5] | 32318.7 [25371.0..32774.7] / 22535.8 [22471.0..25937.9] | 3,687 (2,394) | 0 | 0.07 / 0.07 | 51.66 / 51.66 | 156.89 / 156.89 | 208.62 / 208.62 | 512 / 0 | 1,284 KiB |
 | `lazy-8m` | 179.3 [136.4..259.2] / 133.2 [132.1..245.0] | 2132.4 [1978.7..2258.4] / 1167.1 [1092.8..1855.5] | 24288.5 [21906.8..30920.6] / 23742.7 [21260.2..23784.4] | 780 (0) | 0 | 8.39 / 8.39 | 2173.72 / 2173.72 | 0.00 / 0.00 | 2182.11 / 2182.11 | 24 / 0 | 1,284 KiB |
-| `lazy-8m-prefetch` | 155.2 [154.9..162.0] / 160.7 [149.7..227.0] | 230.0 [228.8..327.3] / 182.6 [147.9..204.4] | 30671.2 [23887.2..33646.2] / 23931.8 [23045.1..24529.8] | 781 (0) | 1 | 797.31 / 965.16 | 1368.00 / 1183.37 | 0.00 / 0.00 | 2182.12 / 2182.12 | 257 / 284 / 51 / 24 | 1,284 KiB |
+| `lazy-8m-prefetch` | 155.2 [154.9..162.0] / 160.7 [149.7..227.0] | 230.0 [228.8..327.3] / 182.6 [147.9..204.4] | 30671.2 [23887.2..33646.2] / 23931.8 [23045.1..24529.8] | 781 (0) | 1 | 797.31 / 965.16 | 1368.00 / 1183.37 | 0.00 / 0.00 | 2182.12 / 2182.12 | 257 (51) / 284 (24) | 1,284 KiB |
 
 #### `files-2000000` — `verify` (2,000,000 files, 6,038,363,176 B; 2 × 3 trials)
 
@@ -2862,19 +2862,19 @@ Paired evaluation of the blob-backed `LazyJobDisk` fetch policies (`lazy-64k`, `
 | `lower-upper` | 212.6 [160.3..294.8] / 126.8 [124.1..138.8] | 121.3 [111.1..185.6] / 94.6 [94.0..97.1] | 241607.2 [230763.7..267490.8] / 204471.2 [202093.2..206623.9] | 0 (0) | 0 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0 / 0 | 1,284 KiB |
 | `lazy-64k` | 136.8 [136.0..160.0] / 129.7 [126.0..159.5] | 368.5 [360.6..474.5] / 353.1 [351.1..353.7] | 331644.6 [317028.1..390173.9] / 282539.1 [278928.0..284674.6] | 179,581 (178,288) | 0 | 0.07 / 0.07 | 51.66 / 51.66 | 11541.80 / 11541.80 | 11593.53 / 11593.53 | 50,334 / 0 | 1,284 KiB |
 | `lazy-8m` | 137.9 [133.8..230.2] / 134.4 [127.8..135.4] | 1523.8 [1239.6..5368.6] / 1256.8 [1100.8..2074.8] | 252395.5 [245756.9..254121.5] / 214133.8 [213097.8..214268.5] | 4,146 (3,366) | 0 | 8.39 / 8.39 | 2173.72 / 2173.72 | 9412.53 / 9412.53 | 11594.64 / 11594.64 | 297 / 0 | 1,284 KiB |
-| `lazy-8m-prefetch` | 147.3 [142.9..150.7] / 142.4 [141.4..143.7] | 231.3 [218.4..243.8] / 218.7 [208.0..238.0] | 238824.0 [237030.0..268849.0] / 208033.6 [206051.0..208863.6] | 4,147 (3,355 / 3,354) | 1 | 805.71 / 830.89 | 1376.41 / 1351.22 | 9387.35 / 9378.96 | 11594.72 / 11594.72 | 1,916 / 1,923 / 57 / 50 | 1,284 KiB |
+| `lazy-8m-prefetch` | 147.3 [142.9..150.7] / 142.4 [141.4..143.7] | 231.3 [218.4..243.8] / 218.7 [208.0..238.0] | 238824.0 [237030.0..268849.0] / 208033.6 [206051.0..208863.6] | 4,147 (3,355 / 3,354) | 1 | 805.71 / 830.89 | 1376.41 / 1351.22 | 9387.35 / 9378.96 | 11594.72 / 11594.72 | 1,916 (57) / 1,923 (50) | 1,284 KiB |
 
 ### Key Findings & Decision
 
-1. **Zero whole-blob data GETs across every lazy arm:** With `#2600` leaf-manifest sidecars, `store_gets_total` is `0` on `lazy-64k` and `lazy-8m` and `1` on `lazy-8m-prefetch` (the small `WorkingSetList` manifest itself: `1,804 B` on `files-50000`; `14,284 B` / `79,130 B` on `files-2000000`).
+1. **Zero whole-blob data GETs across every lazy arm:** With `#2600` leaf-manifest sidecars, `store_gets_total` is `0` on `lazy-64k` and `lazy-8m` and `1` on `lazy-8m-prefetch` (the small `WorkingSetList` manifest itself: `1,879 B` on `files-50000`; `14,284 B` / `79,130 B` on `files-2000000`).
 2. **Background prefetch (`lazy-8m-prefetch`) cuts cold first-read latency dramatically with zero wasted bytes:**
-   - At `files-50000`, `lazy-8m-prefetch` overlaps fetching all 35 blobs (`290.8 MiB`) with VM boot (`ready_ms` `135–149 ms`), cutting `read_ms` from `263–339 ms` (`lazy-8m`) / `210–214 ms` (`lazy-64k`) to `79–83 ms` (parity with local `lower-upper`) and hitting `35/35` pager cache hits with `0` store requests during `read` and `work`.
+   - At `files-50000`, `lazy-8m-prefetch` overlaps fetching all 35 blobs (`290.9 MB` / `277.4 MiB` total store bytes) with VM boot (`ready_ms` `135–149 ms`), cutting `read_ms` from `262.6–339.5 ms` (`lazy-8m`) / `210–214 ms` (`lazy-64k`) to `79–83 ms` (parity with local `lower-upper`) and hitting `35/35` pager cache hits with `0` store requests during `read` and `work`.
    - At `files-2000000`, `lazy-8m-prefetch` cuts `read_ms` from `1,167–2,132 ms` (`lazy-8m`) down to **`182.6–230.0 ms`** on `enumerate` (**6.4×–9.3× faster**) and from `1,257–1,524 ms` down to **`218.7–231.3 ms`** on `verify` (**5.7×–6.6× faster**), also beating `lazy-64k` (`346–391 ms`). Total store bytes match `lazy-8m` byte-for-byte on data blobs (`0` wasted prefetch bytes; `pager_hits` 257–284 on `enumerate`, 1,916–1,923 on `verify`).
 3. **Full-tree `verify` favors 8 MiB fills (`lazy-8m-prefetch` matches local `lower-upper`):**
    - At `files-2000000`, `lazy-8m-prefetch` completes `verify_ms` in `208.0–238.8 s` (overlapping local materialized `lower-upper` at `204.5–241.6 s`, and faster than `lazy-8m` at `214.1–252.4 s`), while `lazy-64k` takes `282.5–331.6 s` (+74–93 s) due to `179,581` store requests vs `4,147` (**43.3× more requests**).
-   - At `files-50000`, `lazy-8m-prefetch` (`6,983–7,061 ms`) matches `lower-upper` (`6,943–6,944 ms`), while `lazy-64k` takes `9,037–9,110 ms` (+2.1 s, `4,491` vs `105` requests).
+   - At `files-50000`, `lazy-8m-prefetch` (`6,983–7,061 ms`) matches `lower-upper` (`6,942.6–6,943.4 ms`), while `lazy-64k` takes `9,037–9,110 ms` (+2.1 s, `4,491` vs `105` requests).
 4. **Metadata-only `enumerate` byte-amplification trade-off:**
-   - `lazy-64k` pulls **12.8× fewer bytes** on `files-50000` (`22.69 MB` vs `290.89 MB`) and **10.5× fewer bytes** on `files-2000000` (`208.62 MB` vs `2,182.11 MB`) at `4.7×` more requests (`3,687` vs `780`). On a bandwidth-constrained remote store for sparse/metadata-only jobs, smaller fetch units save upstream bytes; for general workloads that touch file content, aligned 8 MiB fills with working-set background prefetch (`lazy-8m-prefetch`) is the clear default, matching local `lower-upper` throughput while keeping per-VM private disk at `188 KiB` (`files-50000`) / `1,284 KiB` (`files-2000000`).
+   - `lazy-64k` pulls **12.8× fewer bytes** on `files-50000` (`22.69 MB` vs `290.89 MB`) and **10.5× fewer bytes** on `files-2000000` (`208.62 MB` vs `2,182.11 MB`) at `4.7×` more requests (`3,687` vs `780`). On a bandwidth-constrained remote store for sparse/metadata-only jobs, smaller fetch units save upstream bytes; for general workloads that touch file content, aligned 8 MiB fills with working-set background prefetch (`lazy-8m-prefetch`) is the clear default, matching local `lower-upper` throughput while keeping per-VM private disk at `164–184 KiB` (`files-50000`) / `1,284 KiB` (`files-2000000`).
 
 <details>
 <summary>Raw output: files-50000 (5-arm, rep 1 and rep 2 at 6676166af) and files-2000000 (4-arm, rep 1 and rep 2 at aaa109880)</summary>
