@@ -1929,8 +1929,10 @@ fn restore_warden(
     match session.recv()? {
         WardenControlMessage::Ready => {}
         WardenControlMessage::Error { code, message } => {
+            let reply_ms = sent.elapsed().as_millis();
+            session.wait_resume_failure_lines();
             return Err(format!(
-                "StartFromManifest failed ({code}): {message} (stderr: {})",
+                "StartFromManifest failed ({code}): {message}, {reply_ms} ms after the request (stderr: {})",
                 session.stderr_summary()
             ));
         }
