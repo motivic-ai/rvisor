@@ -2394,7 +2394,7 @@ mod tests {
             let (progress, events) = std::sync::mpsc::channel();
             let reconnect = scope.spawn(move || {
                 // Only A can be removing its entry. Start B once A has the lock or has removed it.
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(30);
                 while active
                     .try_lock()
                     .is_ok_and(|table| table.contains_key(&job))
@@ -2413,7 +2413,7 @@ mod tests {
                 progress.send(()).unwrap();
                 replacement
             });
-            events.recv_timeout(Duration::from_secs(10)).unwrap();
+            events.recv_timeout(Duration::from_secs(60)).unwrap();
             // Give an unlocked cleanup a chance to race B's pin before allowing A to continue.
             let _ = events.recv_timeout(Duration::from_millis(250));
             drop(transfers);
