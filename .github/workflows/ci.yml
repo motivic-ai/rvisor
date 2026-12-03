@@ -512,11 +512,11 @@ jobs:
           fi
 
       - name: Require the local stack's edge test to run
-        if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.stack != 'false')
+        if: steps.shards.outputs.covered != 'true' && steps.plan.outputs.tests == '--workspace' && steps.plan.outputs.stack != 'false'
         timeout-minutes: 10
         env:
           RVISOR_REQUIRE_LOCAL_EDGE: "1"
-        run: cargo nextest run -p rvisor --test local_edge --no-capture --no-tests=fail
+        run: cargo nextest run --workspace --no-tests=fail --no-capture -E 'package(rvisor) & binary(local_edge)'
 
       - name: Run GPU E2E (scripted driver & broker)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.gpu != 'false')
