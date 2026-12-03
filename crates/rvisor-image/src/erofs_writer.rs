@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 
 use rvisor_blob::BlobStore;
 
@@ -433,6 +434,20 @@ fn superblock(params: &ErofsParams, root_nid: u64, inodes: u64, blocks: u64) -> 
     let checksum = !crc32c::crc32c(sb);
     sb[4..8].copy_from_slice(&checksum.to_le_bytes());
     block
+}
+
+/// The length in bytes that the superblock of `file` gives, if it is an EROFS image with `uuid`.
+pub(crate) fn image_bytes_of(file: &File, uuid: &[u8; 16]) -> io::Result<Option<u64>> {
+    let mut sb = [0u8; 64];
+    match file.read_exact_at(&mut sb, SUPER_OFFSET as u64) {
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        read => read?,
+    }
+    if sb[0..4] != MAGIC.to_le_bytes() || sb[48..64] != *uuid {
+        return Ok(None);
+    }
+    let blocks = u32::from_le_bytes([sb[36], sb[37], sb[38], sb[39]]);
+    Ok(Some(u64::from(blocks) * BLOCK))
 }
 
 const fn encode_dev(major: u32, minor: u32) -> u32 {
