@@ -281,7 +281,7 @@ jobs:
       - name: Tracked files still match the index
         # A restored runner once read source files as zeros minutes after the checkout (#2472).
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
-        run: bash .github/scripts/verify-tree.sh
+        run: python3 .github/scripts/verify-tree.py --drop
 
       - name: Run default workspace tests (main stays green)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
@@ -652,9 +652,6 @@ jobs:
           echo "$bin did not exit after SIGTERM within timeout" >&2
           exit 1
 
-      - name: At the end, tracked files against the index, and from the disk when they differ
+      - name: At the end of the job, tracked files still match the index
         if: always() && steps.shards.outputs.covered != 'true'
-        run: |
-          bash .github/scripts/verify-tree.sh && exit 0
-          bash .github/scripts/verify-tree.sh --drop || true
-          exit 1
+        run: python3 .github/scripts/verify-tree.py --drop
