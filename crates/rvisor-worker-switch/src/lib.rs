@@ -7,6 +7,7 @@
 //! cutover (L4).
 
 pub mod address;
+pub mod api_location;
 pub mod cli;
 pub mod crypto;
 pub mod dns;
@@ -31,6 +32,10 @@ pub use address::{
     format_sandbox_internal_name, internet_checksum, ipv4_header_checksum, parse_ip_packet,
     parse_ip_packet_with_gso, parse_ipv6_prefix48, parse_job_id_label, tcp_flags,
     transport_checksum_v4, transport_checksum_v6, verify_ipv4_header_checksum, verify_tcp_checksum,
+};
+pub use api_location::{
+    ApiLocationClientConfig, ApiLocationFetch, DEFAULT_API_LOCATION_CONNECT_TIMEOUT,
+    DEFAULT_API_LOCATION_IO_TIMEOUT, DEFAULT_API_LOCATION_MAX_RESPONSE_BYTES,
 };
 pub use cli::run_cli;
 pub use crypto::{
