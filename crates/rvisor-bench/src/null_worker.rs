@@ -1744,9 +1744,10 @@ fn run_null_worker_with_stderr(
         }),
         signal.load(AtomicOrdering::Relaxed) as i32,
     ) {
+        (false, _) | (_, 0) => (path, io_result),
         (true, signal_hook::consts::SIGTERM) => ("sigterm", Ok(())),
         (true, signal_hook::consts::SIGINT) => ("sigint", Ok(())),
-        _ => (path, io_result),
+        (true, _) => ("signal", Ok(())),
     };
     let elapsed = started.elapsed();
     log_line(
@@ -2542,6 +2543,35 @@ mod tests {
         );
         let log = String::from_utf8(stderr).unwrap();
         assert!(log.contains(" exit path=control_read active_jobs=0 error=invalid frame magic: [0, 0, 0, 0] sent_frames=0"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_callers_own_flag_value_stops_cleanly_in_the_middle_of_a_frame() {
+        let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = NullWorkerConfig {
+            control_plane: cp.local_addr().unwrap().to_string(),
+            ..NullWorkerConfig::default()
+        };
+        let signal = Arc::new(AtomicUsize::new(0));
+        let peer_signal = Arc::clone(&signal);
+        let peer = thread::spawn(move || {
+            let mut conn = accept_worker(&cp);
+            accept_worker_join(&mut conn);
+            conn.write_all(&[0]).unwrap();
+            peer_signal.store(1, AtomicOrdering::Relaxed);
+            // The socket stays open: the worker has to end the read itself.
+            conn.read_to_end(&mut Vec::new()).unwrap();
+        });
+        let mut stderr = Vec::new();
+        let result = run_null_worker_with_stderr(config, &mut stderr, || Ok(signal), || {});
+        peer.join().unwrap();
+        assert_eq!(result, Ok(()));
+        let log = String::from_utf8(stderr).unwrap();
+        assert!(
+            log.contains(" exit path=signal active_jobs=0 error=- sent_frames=0\n"),
+            "{log}"
+        );
     }
 
     #[cfg(unix)]

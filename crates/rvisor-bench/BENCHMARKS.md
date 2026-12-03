@@ -11929,10 +11929,12 @@ out-3/res-100k.3: {"type": "complete", "window_s": 60.0, "seeded_count": 100000,
 ### Follow-up, 2026-12-03: frame totals from workers that did not fence; in `res-100k` three frames in four are exit reports sent again
 
 One calibrated grid of the `res-100k` cell on `main` with #2430, with null workers that print what they sent when
-the grid ends a step. No worker fenced and every step exited 0. In the calibration 1.5% of the frames the workers
-sent were exit reports sent again; in each of the three `res-100k` steps it was 72 to 74%, about eight re-sends for
-each exit, and at the end of a step at most 55 to 61% of the exits had been acknowledged. Nothing is decided from
-this run; it is the count the scheduler's change to how it takes exit reports (#2198) will be compared against.
+the grid ends a step. No worker fenced and every step exited 0. "Frames" here are the frames a worker hands to a
+control-plane flush after its join, a flush that fails included; replies sent straight to RPC peers are not in the
+count. In the calibration 1.5% of them were exit reports sent again; in each of the three `res-100k` steps it was 72
+to 74%, about eight re-sends for each exit, and at the end of a step at most 54.9 to 60.5% of the exits had been
+acknowledged. Nothing is decided from this run; it is the count the scheduler's change to how it takes exit reports
+(#2198) will be compared against.
 
 - **Commit:** `c1cae6ae`, the first commit of the pull request that adds this section: `main` at `c576dee5`, which
   has #2430 as `ab0d0547`, plus the null worker's totals (the `frames` line, `sent_frames` on the exit line, and
@@ -11941,7 +11943,9 @@ this run; it is the count the scheduler's change to how it takes exit reports (#
   rvisor-infra-data -p rvisor-worker`, then `bash crates/rvisor-bench/dashboard_load/grid.sh --calibrate
   target/release <out> 3 res-100k`. The table is computed from the driver's status lines, each worker's exit and
   `frames` lines in `<out>/<step>.logs/rvisor-bench-null-worker-*.err`, `<out>/<step>.logs/rvisor-infra-scheduler.err`
-  and the last record of each `<out>/<step>.jsonl`, all raw below.
+  and the last record of each `<out>/<step>.jsonl`. The driver's lines, the workers' exit and `frames` lines and the
+  completion fields are raw below. The two zero columns are read from the full logs and have no raw lines to show:
+  no worker's log has a `self_fence` line, and the scheduler's stderr file is empty in every step.
 - **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, release; Python 3.12.3.
 - **Machine:** the same as above (192 vCPUs, Intel Xeon 6975P-C, x86-64, Linux 7.0.0), shared. The 1-minute load
   average at the start of each step is in the table; the author's release build had ended as the calibration
@@ -11959,18 +11963,20 @@ Sums over the eight workers of a step:
 | `res-100k` 3 | 950.7 of 950.7/s | 0 | 0 | 0 | 1,402,146 | 88 | 128,522 | 1,016,492 | 7.91 | 72.5% | 77,807 | 173,870 to 176,314 | 8.94 |
 
 In every worker the six kinds of frame add up to `sent_frames`, and admits, readies and first exits are equal in
-every step: each job was admitted, became ready and exited once. "Exit acks handled" counts acknowledgement frames,
-duplicates included, so it bounds the exits acknowledged from above.
+every step, in every worker. "Exit acks handled" counts acknowledgement frames, duplicates included, so it bounds
+the exits acknowledged from above: at most 57.6%, 54.9% and 60.5% of the first exits in the three `res-100k` steps
+(94.4% in the calibration), which leaves at least 42.4%, 45.1% and 39.5% with no acknowledgement handled.
 
 **What the totals cover, and what they do not show.** A worker prints its totals once, at the end of the step, so
 they span the seed, the measurement window and the cleanup. In a `res-100k` step 28,522 terminations fall inside the
 60 s window and the other 100,000 come in the cleanup after it, as fast as the harness issues them. The run does not
 say in which phase the re-sends were sent. The calibration's ramp carried about the same exit rate on average as the
 `res-100k` window (about 470 a second) with 0.05 re-sends an exit, but it held 10,000 live jobs where `res-100k`
-holds 100,000, so the two are not a comparison of one thing. What the run shows is that somewhere in a `res-100k`
-step the scheduler falls behind on exit reports by enough that at least four exits in ten are unacknowledged when
-the step ends, and that the workers then send more re-sends than everything else together. It shows no cost of that
-inside the window: all three steps achieved their intended rate with no failed write.
+holds 100,000, so the two are not a comparison of one thing. What the run shows is that at the end of a `res-100k`
+step at least 39.5% of the exits have no acknowledgement that a worker has handled, and that over a step the workers
+hand over more re-sent exit reports than all other frames together. The counters are the workers': they do not say
+where between a worker's flush and its handling of the acknowledgement the time goes, in which phase, or what the
+re-sends cost. All three steps achieved their intended rate with no failed write; the run measures no other cost.
 
 **Open.** The split of the re-sends between the window and the cleanup, which needs a totals line at an interval.
 Whether the scheduler's memory in this cell (the peak RSS of the section above) is these queued re-sends. One run

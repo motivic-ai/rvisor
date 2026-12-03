@@ -430,6 +430,29 @@ while True:
             "expected 4 or 5 direct children (scheduler, api, two null workers[, rvisor-infra-data]), found {child_pids:?}"
         );
 
+        // A worker installs its handlers before it prints its join line; the supervisor's logs
+        // are written by threads that can trail the children.
+        let worker_log = |idx: usize, marker: &str, within: Duration| {
+            let path = tmp
+                .path()
+                .join(format!("rvisor-bench-null-worker-{idx}.err"));
+            let deadline = Instant::now() + within;
+            loop {
+                let log = fs::read_to_string(&path).unwrap_or_default();
+                if log.contains(marker) {
+                    return log;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "worker {idx} has no {marker:?} within {within:?}: {log}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        for idx in 0..2 {
+            worker_log(idx, " join lease_term=", Duration::from_secs(5));
+        }
+
         send_signal(rvisor_pid, "-TERM");
         let exit_deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
@@ -456,11 +479,7 @@ while True:
             );
         }
         for idx in 0..2 {
-            let log = fs::read_to_string(
-                tmp.path()
-                    .join(format!("rvisor-bench-null-worker-{idx}.err")),
-            )
-            .unwrap();
+            let log = worker_log(idx, " frames ", Duration::from_secs(2));
             for marker in [" exit path=sigterm ", " frames "] {
                 assert_eq!(
                     log.lines().filter(|line| line.contains(marker)).count(),
