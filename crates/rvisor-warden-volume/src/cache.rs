@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use rvisor_protocol::WireError;
+
 use crate::locks::LocalLockTable;
 use crate::proto::{
     BlobSlice, EXTENT_ALIGN, Extent, ExtentBacking, ExtentVersion, ExternalExtentRef, InodeAttr,
@@ -14,6 +16,52 @@ use crate::proto::{
 
 /// Extent page size in bytes (`4096`).
 pub const PAGE_SIZE: usize = EXTENT_ALIGN as usize;
+
+/// Maximum payload bytes packed into a single `BlobUploader::upload_extent_data` call,
+/// matching `rvisor-worker-pager`'s default `max_upload_bytes` (`rvisor_blob::DEFAULT_BLOB_CAP`,
+/// 8 MiB).
+pub const MAX_EXTENT_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
+
+/// Tracks coalesced blob `ExtentDelta` runs across `MAX_EXTENT_UPLOAD_BYTES`-bounded upload
+/// batches so framing calculations match `upload_dirty_snapshots` exactly.
+#[derive(Copy, Clone, Default)]
+struct CoalesceRunCounter {
+    batch_bytes: usize,
+    run_count: usize,
+    cur_run: Option<(u64, u32)>,
+}
+
+impl CoalesceRunCounter {
+    fn preview(self, file_offset: u64, len: usize) -> Self {
+        let len_u32 = len as u32;
+        let next_end = file_offset.checked_add(u64::from(len_u32));
+        if self.batch_bytes > 0 && self.batch_bytes.saturating_add(len) > MAX_EXTENT_UPLOAD_BYTES {
+            return Self {
+                batch_bytes: len,
+                run_count: self.run_count + 1,
+                cur_run: next_end.map(|end| (end, len_u32)),
+            };
+        }
+        let next_batch_bytes = self.batch_bytes.saturating_add(len);
+        match self.cur_run {
+            Some((expected_off, run_blob_len))
+                if expected_off == file_offset && run_blob_len.checked_add(len_u32).is_some() =>
+            {
+                let new_blob_len = run_blob_len + len_u32;
+                Self {
+                    batch_bytes: next_batch_bytes,
+                    run_count: self.run_count,
+                    cur_run: next_end.map(|end| (end, new_blob_len)),
+                }
+            }
+            _ => Self {
+                batch_bytes: next_batch_bytes,
+                run_count: self.run_count + 1,
+                cur_run: next_end.map(|end| (end, len_u32)),
+            },
+        }
+    }
+}
 
 /// Active file lease held locally on an inode.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -101,6 +149,15 @@ pub struct DirtyPageSnapshot {
     pub strict_version_check: bool,
     pub can_subpage_rebase: bool,
     pub write_gen: u64,
+}
+
+/// One committed extent produced by publishing one or more coalesced dirty pages, together with
+/// its concatenated bytes and the `(file_offset, snap_write_gen)` of every constituent page.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommittedExtent {
+    pub extent: Extent,
+    pub bytes: Vec<u8>,
+    pub pages: Vec<(u64, u64)>,
 }
 
 /// Open file descriptor state tracked by `SharedVolumeMount`.
@@ -490,6 +547,86 @@ impl InodeCacheEntry {
         out
     }
 
+    /// Count the number of coalesced blob `ExtentDelta` runs that all current non-empty dirty
+    /// pages will produce when packed into `MAX_EXTENT_UPLOAD_BYTES`-bounded blob uploads.
+    pub fn coalesced_dirty_run_count(&self) -> usize {
+        let mut runs = CoalesceRunCounter::default();
+        for (&file_offset, page) in &self.dirty_pages {
+            let len = self.effective_dirty_len(file_offset, page);
+            if len == 0 {
+                continue;
+            }
+            runs = runs.preview(file_offset, len);
+        }
+        runs.run_count
+    }
+
+    /// Snapshot up to `max_bytes` of dirty pages for an outgoing `Publish` RPC, enforcing that
+    /// the coalesced `ExtentDelta` list (plus optional `expected_base_versions` when
+    /// `always_enforce_versions` is true or any included page has `strict_version_check`) fits
+    /// within `max_frame_len`.
+    ///
+    /// Updates `last_snapshot_gen` ONLY for pages actually included in the returned chunk.
+    /// Returns `Err(WireError::FrameTooLarge { .. })` when non-empty dirty pages exist but even
+    /// a single page cannot fit in `max_frame_len`.
+    pub fn snapshot_dirty_chunk_for_publish_bounded(
+        &mut self,
+        max_bytes: usize,
+        always_enforce_versions: bool,
+        max_frame_len: usize,
+    ) -> Result<Vec<DirtyPageSnapshot>, WireError> {
+        let mut out = Vec::new();
+        let mut acc_bytes = 0usize;
+        let mut runs = CoalesceRunCounter::default();
+        let mut enforce_versions = always_enforce_versions;
+        let local_size = self.local_size;
+
+        for (&file_offset, page) in &mut self.dirty_pages {
+            let from_size = local_size.saturating_sub(file_offset).min(EXTENT_ALIGN) as usize;
+            let len = (page.valid_len as usize).min(from_size).min(PAGE_SIZE);
+            if len == 0 {
+                continue;
+            }
+            if !out.is_empty()
+                && (acc_bytes.saturating_add(len) > max_bytes
+                    || acc_bytes.saturating_add(len) > u32::MAX as usize)
+            {
+                break;
+            }
+
+            let next_runs = runs.preview(file_offset, len);
+            let next_enforce_versions = enforce_versions || page.strict_version_check;
+            let next_page_count = out.len() + 1;
+            let frame_len = crate::proto::publish_request_frame_len(
+                next_runs.run_count,
+                next_enforce_versions.then_some(next_page_count),
+            );
+            if frame_len > max_frame_len {
+                if out.is_empty() {
+                    return Err(WireError::FrameTooLarge {
+                        len: frame_len.try_into().unwrap_or(u32::MAX),
+                        max: max_frame_len.try_into().unwrap_or(u32::MAX),
+                    });
+                }
+                break;
+            }
+
+            page.last_snapshot_gen = page.write_gen;
+            out.push(DirtyPageSnapshot {
+                file_offset,
+                bytes: page.data[..len].to_vec(),
+                base_version: page.base_version,
+                strict_version_check: page.strict_version_check,
+                can_subpage_rebase: page.can_subpage_rebase(),
+                write_gen: page.write_gen,
+            });
+            acc_bytes = acc_bytes.saturating_add(len);
+            runs = next_runs;
+            enforce_versions = next_enforce_versions;
+        }
+        Ok(out)
+    }
+
     /// Snapshot all non-empty dirty pages for full publish or directory-batch creation.
     pub fn snapshot_all_dirty(&self) -> Vec<DirtyPageSnapshot> {
         self.snapshot_dirty_chunk(usize::MAX)
@@ -499,7 +636,7 @@ impl InodeCacheEntry {
     /// clean extents while preserving any page that was written concurrently mid-publish.
     pub fn mark_published(
         &mut self,
-        committed: Vec<(u64, u64, Extent, Vec<u8>)>,
+        committed: Vec<CommittedExtent>,
         new_size: u64,
         mtime_unix_ms: u64,
     ) {
@@ -507,23 +644,25 @@ impl InodeCacheEntry {
         self.local_size = self.local_size.max(self.attr.size);
         self.attr.mtime_unix_ms = self.attr.mtime_unix_ms.max(mtime_unix_ms);
 
-        for (file_offset, snap_gen, ext, bytes) in committed {
-            let new_ver = ext.version;
-            self.insert_clean_extent_splitting(ext, Some(bytes));
+        for item in committed {
+            let new_ver = item.extent.version;
+            self.insert_clean_extent_splitting(item.extent, Some(item.bytes));
 
-            let remove_dirty = match self.dirty_pages.get_mut(&file_offset) {
-                Some(dirty) if dirty.write_gen == snap_gen => true,
-                Some(dirty) => {
-                    // Concurrent write landed while publish was in flight; advance base version
-                    // monotonically and retain ONLY dirty ranges written after `snap_gen`.
-                    dirty.base_version = dirty.base_version.max(new_ver);
-                    dirty.dirty_ranges.retain(|r| r.write_gen > snap_gen);
-                    false
+            for (file_offset, snap_gen) in item.pages {
+                let remove_dirty = match self.dirty_pages.get_mut(&file_offset) {
+                    Some(dirty) if dirty.write_gen == snap_gen => true,
+                    Some(dirty) => {
+                        // Concurrent write landed while publish was in flight; advance base version
+                        // monotonically and retain ONLY dirty ranges written after `snap_gen`.
+                        dirty.base_version = dirty.base_version.max(new_ver);
+                        dirty.dirty_ranges.retain(|r| r.write_gen > snap_gen);
+                        false
+                    }
+                    None => false,
+                };
+                if remove_dirty {
+                    self.dirty_pages.remove(&file_offset);
                 }
-                None => false,
-            };
-            if remove_dirty {
-                self.dirty_pages.remove(&file_offset);
             }
         }
 
@@ -1101,10 +1240,8 @@ mod tests {
         // {0..64, gen=3} and {128..256, gen=2}, so a subsequent rebase onto another sandbox's v2
         // write to [64..128) NEVER clobbers [64..128)!
         entry.mark_published(
-            vec![(
-                0,
-                snap_a[0].write_gen,
-                Extent {
+            vec![CommittedExtent {
+                extent: Extent {
                     file_offset: 0,
                     len: 128,
                     backing: ExtentBacking::Blob(BlobSlice {
@@ -1120,8 +1257,9 @@ mod tests {
                     }),
                     version: 1,
                 },
-                snap_a[0].bytes.clone(),
-            )],
+                bytes: snap_a[0].bytes.clone(),
+                pages: vec![(0, snap_a[0].write_gen)],
+            }],
             128,
             10,
         );
