@@ -3546,6 +3546,33 @@ mod tests {
     }
 
     #[test]
+    fn published_metadata_shares_whole_get_until_resolves_return() {
+        let dir = TempDir::new("whole-lifetime");
+        let (store, config) = whole_get_store(&dir);
+        let id = put_raw(&store, 3, 19);
+        let cache = Arc::new(PagerCache::open(config, store).unwrap());
+        let job = JobId::new(2, 1);
+        let inner = Arc::downgrade(&cache);
+        on_step(&cache, move |step| {
+            if step == Step::Present {
+                let cache = inner.upgrade().unwrap();
+                let second = cache.resolve(job, id, UNIT, 4).unwrap();
+                assert_eq!(read(&second.file, UNIT, 4), [19; 4]);
+                assert_eq!(cache.stats().upstream_fetches, 0);
+            }
+        });
+        let first = cache.resolve(job, id, 0, 4).unwrap();
+        *cache.step_hook.lock().unwrap() = None;
+        assert_eq!(read(&first.file, 0, 4), [19; 4]);
+        assert!(cache.is_unit_present(&id, 1));
+
+        let last = cache.resolve(job, id, 2 * UNIT, 4).unwrap();
+        assert_eq!(read(&last.file, 2 * UNIT, 4), [19; 4]);
+        assert_eq!(cache.stats().upstream_fetches, 1);
+        assert_eq!(cache.stats().upstream_bytes_fetched, UNIT);
+    }
+
+    #[test]
     fn partial_whole_get_prefetch_leaves_other_units_unchargeable() {
         for limit in [UNIT, file_charge(UNIT, UNIT), file_charge(3 * UNIT, UNIT)] {
             let dir = TempDir::new("whole-query");

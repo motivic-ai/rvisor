@@ -86,7 +86,14 @@ fn read_at_exact(file: &File, offset: u64, len: usize) -> Vec<u8> {
 // Counting / latency / tamper-injecting PagerBlobStore wrapper
 // ---------------------------------------------------------------------------
 
+struct PausedRange {
+    offset: u64,
+    entered: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
 struct CountingStore<S> {
+    pause_range: Mutex<Option<PausedRange>>,
     inner: S,
     put_calls: AtomicU64,
     get_calls: AtomicU64,
@@ -102,6 +109,7 @@ impl<S> CountingStore<S> {
     fn new(inner: S) -> Self {
         Self {
             inner,
+            pause_range: Mutex::new(None),
             put_calls: AtomicU64::new(0),
             get_calls: AtomicU64::new(0),
             get_range_calls: AtomicU64::new(0),
@@ -183,6 +191,15 @@ impl<S: BlobStore> BlobStore for CountingStore<S> {
             && coff < offset + (bytes.len() as u64)
         {
             bytes[(coff - offset) as usize] ^= 0xFF;
+        }
+        let pause = self
+            .pause_range
+            .lock()
+            .unwrap()
+            .take_if(|p| p.offset == offset);
+        if let Some(pause) = pause {
+            pause.entered.send(()).unwrap();
+            pause.resume.recv().unwrap();
         }
         Ok(bytes)
     }
@@ -290,44 +307,63 @@ fn concurrent_resolves_share_verified_whole_get() {
         LocalDirStore::open(dir.path().join("store")).unwrap(),
     ));
     let unit = DEFAULT_LEAF_SIZE as usize;
-    let data = deterministic_bytes(3 * unit, 48);
+    let data = deterministic_bytes(4 * unit, 48);
     let (id, _) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
     store.put(&id, &data).unwrap();
-    store.set_range_delay(Duration::from_millis(50));
     let mut config = CacheConfig::new(dir.path().join("cache"));
     config.fetch_unit_bytes = unit;
+    config.verify_mode = VerifyMode::Lazy;
     let cache = PagerCache::open(config, store.clone()).unwrap();
-    let start = Barrier::new(2);
+    let resolve = |job, offset: usize, len: usize| {
+        let resolved = cache
+            .resolve(JobId::new(1, job), id, offset as u64, len as u64)
+            .unwrap();
+        assert_eq!(
+            read_at_exact(&resolved.file, offset as u64, len),
+            data[offset..offset + len]
+        );
+    };
+    resolve(0, 0, unit);
+
     thread::scope(|scope| {
-        for index in 0..2 {
-            let (cache, start, data) = (&cache, &start, &data);
-            scope.spawn(move || {
-                start.wait();
-                let offset = (index * unit) as u64;
-                let resolved = cache
-                    .resolve(JobId::new(1, index as u64), id, offset, 4096)
-                    .unwrap();
-                assert_eq!(
-                    read_at_exact(&resolved.file, offset, 4096),
-                    data[index * unit..index * unit + 4096]
-                );
-            });
+        // Quarantine unit 1 while the same resolve is still fetching unit 2.
+        let (entered, fetching) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        *store.pause_range.lock().unwrap() = Some(PausedRange {
+            offset: (2 * unit) as u64,
+            entered,
+            resume: paused,
+        });
+        store.set_corrupt_byte(Some((id, unit as u64)));
+        scope.spawn(|| resolve(0, unit, 2 * unit));
+        fetching.recv().unwrap();
+        cache.flush_lazy_verifications();
+        assert!(!cache.contains_blob(&id));
+        store.set_corrupt_byte(None);
+        store.reset_counters();
+        let fills = cache.stats().upstream_fetches;
+
+        // The fresh whole GET supplies unit 1, but its resolve cannot return until unit 2 resumes.
+        let first = scope.spawn(|| resolve(1, unit, 2 * unit));
+        while !cache.is_unit_present(&id, 1) {
+            assert!(
+                !first.is_finished(),
+                "resolve returned before unit 1 was present"
+            );
+            thread::yield_now();
         }
+        resolve(2, 0, unit);
+        assert_eq!(cache.stats().upstream_fetches, fills);
+        resume.send(()).unwrap();
     });
     assert_eq!((store.get_calls(), store.get_range_calls()), (1, 1));
     assert_eq!(store.bytes_read(), data.len() as u64 + 8192);
-    assert_eq!(cache.stats().upstream_fetches, 0);
-    assert!(cache.is_unit_present(&id, 0) && cache.is_unit_present(&id, 1));
-    assert!(!cache.is_unit_present(&id, 2));
-    assert_eq!(cache.stats().accounted_bytes, (2 * unit) as u64);
+    for index in 0..4 {
+        assert_eq!(cache.is_unit_present(&id, index), index < 3);
+    }
+    assert_eq!(cache.stats().accounted_bytes, (3 * unit) as u64);
     store.reset_counters();
-    let last = cache
-        .resolve(JobId::new(1, 2), id, (2 * unit) as u64, 4096)
-        .unwrap();
-    assert_eq!(
-        read_at_exact(&last.file, (2 * unit) as u64, unit),
-        data[2 * unit..]
-    );
+    resolve(3, 3 * unit, unit);
     assert_eq!((store.get_calls(), store.get_range_calls()), (0, 1));
     assert_eq!(store.bytes_read(), unit as u64);
 }
