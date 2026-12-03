@@ -847,7 +847,8 @@ pub struct SniProxyMetrics {
     pub connections_handler_start_failed: u64,
     /// Connected backend could not be registered for drain, before forwarding any bytes.
     pub connections_backend_registration_failed: u64,
-    /// Upload thread could not start after the ClientHello reached the backend.
+    /// Upload thread could not start after the buffered ClientHello was written to the backend
+    /// socket.
     pub connections_splice_start_failed: u64,
     /// Both the PROXY header and buffered ClientHello were written to the backend.
     pub connections_routed: u64,
@@ -1507,7 +1508,7 @@ mod tests {
         listener: TcpListener,
         done: mpsc::Receiver<bool>,
         hello: Vec<u8>,
-        // Keep the failed operation's socket duplicate alive across the peer's close check.
+        // Duplicates of both sockets, alive across the peers' close checks.
         _held: mpsc::Receiver<TcpStream>,
     }
 
@@ -1579,10 +1580,13 @@ mod tests {
         fn after_backend_registration_failure() -> Self {
             let test = Self::start(|conn, hold| {
                 hold.send(conn.client.try_clone()?).unwrap();
-                conn.spawn_with(|conn| {
+                conn.spawn_with(move |conn| {
                     handle_sni_connection(
                         conn,
-                        |_| Err(io::Error::other("injected backend clone failure")),
+                        move |backend| {
+                            hold.send(backend.try_clone()?).unwrap();
+                            Err(io::Error::other("injected backend clone failure"))
+                        },
                         spawn_splice,
                     )
                 })
@@ -1629,7 +1633,8 @@ mod tests {
     fn splice_start_failure_closes_both_legs_counts_hello_and_allows_next_route() {
         let mut test = InnerFailureTest::start(|conn, hold| {
             conn.spawn_with(move |conn| {
-                handle_sni_connection(conn, TcpStream::try_clone, |_, backend| {
+                handle_sni_connection(conn, TcpStream::try_clone, |client, backend| {
+                    hold.send(client).unwrap();
                     hold.send(backend).unwrap();
                     Err(io::Error::other("injected splice start failure"))
                 })
