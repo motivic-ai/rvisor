@@ -9,17 +9,19 @@
 
 use std::cmp::Ordering;
 use std::fs;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::thread;
+use std::time::{Duration, SystemTime};
 
-use rvisor_blob::LocalDirStore;
+use rvisor_blob::{BlobId, LocalDirStore};
 use rvisor_image::{
-    ImageError, ROOT_LOWER_ALIGN, RootLower, XATTR_SECURITY_CAPABILITY, build_root_lower,
-    build_root_upper, ensure_root_lower, root_lower_key,
+    EvictRootLowersStats, ImageError, ROOT_LOWER_ALIGN, RootLower, RootLowerCacheOptions,
+    XATTR_SECURITY_CAPABILITY, build_root_lower, build_root_upper, ensure_root_lower,
+    ensure_root_lower_with_options, evict_root_lowers, root_lower_key,
 };
 
 #[allow(dead_code)]
@@ -1067,25 +1069,40 @@ fn a_build_removes_the_temporary_files_a_crash_left_for_its_key() {
     fs::create_dir(&cache).unwrap();
     let key = rvisor_blob::hex_encode(&root_lower_key(&image_id));
     // Every temporary name this process could take for the key next, as a worker restarted
-    // under its old process id would find them, and one of another key.
+    // under its old process id would find them, plus a live build's temp for another key whose
+    // lock is held.
     let pid = std::process::id();
     for seq in 0..4096 {
         fs::write(cache.join(format!(".{key}.erofs.tmp-{pid}-{seq}")), b"").unwrap();
     }
-    let other = format!(".{}.erofs.tmp-1-0", "0".repeat(key.len()));
+    let other_key = "0".repeat(key.len());
+    let other = format!(".{other_key}.erofs.tmp-1-0");
+    let other_lock_name = format!("{other_key}.lock");
+    let other_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache.join(&other_lock_name))
+        .unwrap();
+    other_lock.lock().unwrap();
     fs::write(cache.join(&other), b"").unwrap();
 
     let lower = ensure_root_lower(&store, &image_id, &cache).expect("ensure_root_lower");
     assert!(lower.built);
+    drop(other_lock);
     let mut names: Vec<String> = fs::read_dir(&cache)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(
-        names,
-        [other, format!("{key}.erofs"), format!("{key}.lock")]
-    );
+    let mut expected = vec![
+        other,
+        other_lock_name,
+        format!("{key}.erofs"),
+        format!("{key}.lock"),
+    ];
+    expected.sort();
+    assert_eq!(names, expected);
 }
 
 #[test]
@@ -1277,4 +1294,283 @@ fn the_upper_is_an_empty_ext4_with_the_two_directories_overlayfs_needs() {
     );
     let dirs = listing.lines().filter(|l| l.contains(" 40755 ")).count();
     assert_eq!(dirs, 4, "{listing}");
+}
+
+fn build_tagged_image(store: &LocalDirStore, tag: &[u8]) -> BlobId {
+    let mut b = ImageTreeBuilder::new();
+    b.add_file(store, &[b"tag"], tag, NodeSpec::file(0o644));
+    b.finish(store).0
+}
+
+fn set_mtime_secs_ago(path: &Path, secs: u64) -> SystemTime {
+    let target = SystemTime::now()
+        .checked_sub(Duration::from_secs(secs))
+        .expect("timestamp in range");
+    fs::File::open(path).unwrap().set_modified(target).unwrap();
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+#[test]
+fn lru_eviction_removes_least_recently_handed_out_lower_first() {
+    let tmp = TempDir::new("lru-evict");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let cache = tmp.path.join("cache");
+    let img_a = build_tagged_image(&store, b"image-a");
+    let img_b = build_tagged_image(&store, b"image-b");
+    let img_c = build_tagged_image(&store, b"image-c");
+    let img_d = build_tagged_image(&store, b"image-d");
+
+    let a = ensure_root_lower(&store, &img_a, &cache).expect("build a");
+    let b = ensure_root_lower(&store, &img_b, &cache).expect("build b");
+    let c = ensure_root_lower(&store, &img_c, &cache).expect("build c");
+    assert_eq!(fs::metadata(&a.path).unwrap().len(), ROOT_LOWER_ALIGN);
+    assert_eq!(fs::metadata(&b.path).unwrap().len(), ROOT_LOWER_ALIGN);
+    assert_eq!(fs::metadata(&c.path).unwrap().len(), ROOT_LOWER_ALIGN);
+
+    // Make A oldest, B middle, C newest, then hand out A again so B becomes LRU.
+    let mtime_a_old = set_mtime_secs_ago(&a.path, 60);
+    let mtime_b = set_mtime_secs_ago(&b.path, 40);
+    let mtime_c = set_mtime_secs_ago(&c.path, 20);
+
+    let hit_a =
+        ensure_root_lower_with_options(&store, &img_a, &cache, RootLowerCacheOptions::default())
+            .expect("hit a");
+    assert!(!hit_a.built);
+    let mtime_a_new = fs::metadata(&a.path).unwrap().modified().unwrap();
+    assert!(mtime_a_new > mtime_a_old);
+    assert!(mtime_a_new > mtime_c);
+    assert!(mtime_b < mtime_c);
+
+    // Building D with room for 3 lowers evicts B and keeps A, C, D.
+    let d = ensure_root_lower_with_options(
+        &store,
+        &img_d,
+        &cache,
+        RootLowerCacheOptions {
+            max_bytes: Some(3 * ROOT_LOWER_ALIGN),
+        },
+    )
+    .expect("build d");
+    assert!(d.built);
+    assert!(!b.path.exists(), "B should be evicted as LRU");
+    assert!(a.path.exists(), "A was recently handed out");
+    assert!(c.path.exists(), "C is newer than B");
+    assert!(d.path.exists(), "D was just built");
+
+    // Explicit eviction down to 2 lowers removes C next.
+    let stats = evict_root_lowers(&cache, 2 * ROOT_LOWER_ALIGN).expect("evict");
+    assert_eq!(
+        stats,
+        EvictRootLowersStats {
+            evicted_lowers: 1,
+            evicted_bytes: ROOT_LOWER_ALIGN,
+            removed_temps: 0,
+            remaining_bytes: 2 * ROOT_LOWER_ALIGN,
+        }
+    );
+    assert!(!c.path.exists(), "C should be evicted next");
+    assert!(a.path.exists());
+    assert!(d.path.exists());
+}
+
+#[test]
+fn mode_0444_cache_hit_updates_recency_for_lru_eviction() {
+    let tmp = TempDir::new("lru-0444");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let cache = tmp.path.join("cache");
+    let img_a = build_tagged_image(&store, b"0444-a");
+    let img_b = build_tagged_image(&store, b"0444-b");
+    let img_c = build_tagged_image(&store, b"0444-c");
+
+    let a = ensure_root_lower(&store, &img_a, &cache).expect("build a");
+    let b = ensure_root_lower(&store, &img_b, &cache).expect("build b");
+
+    let mtime_a_before = set_mtime_secs_ago(&a.path, 60);
+    let mtime_b = set_mtime_secs_ago(&b.path, 30);
+
+    // Match the worker, which marks shared lowers 0444 before handing them to monitors.
+    fs::set_permissions(&a.path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let hit_a =
+        ensure_root_lower_with_options(&store, &img_a, &cache, RootLowerCacheOptions::default())
+            .expect("hit 0444 a");
+    assert!(!hit_a.built);
+    let mtime_a_after = fs::metadata(&a.path).unwrap().modified().unwrap();
+    assert!(
+        mtime_a_after > mtime_a_before,
+        "mtime on mode-0444 lower should advance on hit"
+    );
+    assert!(mtime_a_after > mtime_b);
+
+    let c = ensure_root_lower_with_options(
+        &store,
+        &img_c,
+        &cache,
+        RootLowerCacheOptions {
+            max_bytes: Some(2 * ROOT_LOWER_ALIGN),
+        },
+    )
+    .expect("build c");
+    assert!(c.built);
+    assert!(!b.path.exists(), "B should be evicted before mode-0444 A");
+    assert!(a.path.exists(), "mode-0444 A should be retained");
+    assert!(c.path.exists());
+}
+
+#[test]
+fn pinned_lower_with_nlink_gt_one_is_skipped_until_unlinked() {
+    let tmp = TempDir::new("lru-nlink");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let cache = tmp.path.join("cache");
+    let job_dir = tmp.path.join("job");
+    fs::create_dir(&job_dir).unwrap();
+    let img_a = build_tagged_image(&store, b"pin-a");
+    let img_b = build_tagged_image(&store, b"pin-b");
+    let img_c = build_tagged_image(&store, b"pin-c");
+
+    let a = ensure_root_lower(&store, &img_a, &cache).expect("build a");
+    let b = ensure_root_lower(&store, &img_b, &cache).expect("build b");
+    set_mtime_secs_ago(&a.path, 60);
+    set_mtime_secs_ago(&b.path, 30);
+
+    // Pin the oldest lower (A) by hard-linking it into a job directory.
+    let job_link = job_dir.join("lower.erofs");
+    fs::hard_link(&a.path, &job_link).unwrap();
+    assert_eq!(fs::metadata(&a.path).unwrap().nlink(), 2);
+
+    // Build C with a 1-lower budget: B is evicted, pinned A and newly built C both stay.
+    let c = ensure_root_lower_with_options(
+        &store,
+        &img_c,
+        &cache,
+        RootLowerCacheOptions {
+            max_bytes: Some(ROOT_LOWER_ALIGN),
+        },
+    )
+    .expect("build c");
+    assert!(c.built);
+    assert!(!b.path.exists(), "unpinned B should be evicted");
+    assert!(a.path.exists(), "pinned A (nlink=2) must not be evicted");
+    assert!(c.path.exists(), "newly built C must not be evicted");
+
+    // Explicit eviction to 0 bytes evicts C but still skips pinned A without error.
+    let stats = evict_root_lowers(&cache, 0).expect("evict with pin");
+    assert_eq!(
+        stats,
+        EvictRootLowersStats {
+            evicted_lowers: 1,
+            evicted_bytes: ROOT_LOWER_ALIGN,
+            removed_temps: 0,
+            remaining_bytes: ROOT_LOWER_ALIGN,
+        }
+    );
+    assert!(!c.path.exists());
+    assert!(a.path.exists());
+
+    // Once the job unlinks its hard link (nlink drops to 1), A can be evicted.
+    fs::remove_file(&job_link).unwrap();
+    assert_eq!(fs::metadata(&a.path).unwrap().nlink(), 1);
+    let stats = evict_root_lowers(&cache, 0).expect("evict after unpin");
+    assert_eq!(
+        stats,
+        EvictRootLowersStats {
+            evicted_lowers: 1,
+            evicted_bytes: ROOT_LOWER_ALIGN,
+            removed_temps: 0,
+            remaining_bytes: 0,
+        }
+    );
+    assert!(!a.path.exists());
+}
+
+#[test]
+fn newly_built_lower_larger_than_budget_is_not_evicted() {
+    let tmp = TempDir::new("lru-protect");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let cache = tmp.path.join("cache");
+    let img_a = build_tagged_image(&store, b"protect-a");
+    let img_b = build_tagged_image(&store, b"protect-b");
+
+    let tiny = RootLowerCacheOptions { max_bytes: Some(1) };
+    let a = ensure_root_lower_with_options(&store, &img_a, &cache, tiny).expect("build a");
+    assert!(a.built);
+    assert!(a.path.exists(), "newly built lower must not evict itself");
+
+    let b = ensure_root_lower_with_options(&store, &img_b, &cache, tiny).expect("build b");
+    assert!(b.built);
+    assert!(
+        !a.path.exists(),
+        "previous unpinned lower should be evicted"
+    );
+    assert!(b.path.exists(), "newly built lower B must not evict itself");
+}
+
+#[test]
+fn cross_key_crash_temp_sweep_removes_unlocked_and_keeps_locked() {
+    let tmp = TempDir::new("lru-temps");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let cache = tmp.path.join("cache");
+    fs::create_dir(&cache).unwrap();
+
+    let key_x = "a".repeat(64);
+    let key_y = "b".repeat(64);
+    let tmp_x0 = cache.join(format!(".{key_x}.erofs.tmp-99999-0"));
+    let tmp_x1 = cache.join(format!(".{key_x}.erofs.tmp-99999-1"));
+    let tmp_y0 = cache.join(format!(".{key_y}.erofs.tmp-88888-0"));
+    fs::write(&tmp_x0, b"crashed-0").unwrap();
+    fs::write(&tmp_x1, b"crashed-1").unwrap();
+    fs::write(&tmp_y0, b"live-build").unwrap();
+
+    // Hold key_y's lock exclusively to simulate a live concurrent build.
+    let lock_y = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache.join(format!("{key_y}.lock")))
+        .unwrap();
+    lock_y.lock().unwrap();
+
+    // Building an unrelated key sweeps unlocked crash temps even without a byte budget.
+    let img_z = build_tagged_image(&store, b"sweep-z");
+    let z = ensure_root_lower(&store, &img_z, &cache).expect("build z");
+    assert!(z.built);
+    assert!(!tmp_x0.exists(), "unlocked crash temp 0 should be swept");
+    assert!(!tmp_x1.exists(), "unlocked crash temp 1 should be swept");
+    assert!(tmp_y0.exists(), "locked live build temp must remain");
+
+    // Explicit sweep removes newly planted unlocked temps while keeping locked ones.
+    let tmp_x2 = cache.join(format!(".{key_x}.erofs.tmp-99999-2"));
+    fs::write(&tmp_x2, b"crashed-2").unwrap();
+    let stats = evict_root_lowers(&cache, u64::MAX).expect("evict with lock_y");
+    assert_eq!(
+        stats,
+        EvictRootLowersStats {
+            evicted_lowers: 0,
+            evicted_bytes: 0,
+            removed_temps: 1,
+            remaining_bytes: ROOT_LOWER_ALIGN,
+        }
+    );
+    assert!(!tmp_x2.exists());
+    assert!(tmp_y0.exists());
+
+    // Once lock_y is released, key_y's abandoned temp is swept too.
+    drop(lock_y);
+    let stats = evict_root_lowers(&cache, u64::MAX).expect("evict after unlock");
+    assert_eq!(
+        stats,
+        EvictRootLowersStats {
+            evicted_lowers: 0,
+            evicted_bytes: 0,
+            removed_temps: 1,
+            remaining_bytes: ROOT_LOWER_ALIGN,
+        }
+    );
+    assert!(!tmp_y0.exists());
+
+    // Sweeping a nonexistent directory is a no-op.
+    assert_eq!(
+        evict_root_lowers(&tmp.path.join("absent"), 0).expect("absent dir"),
+        EvictRootLowersStats::default()
+    );
 }

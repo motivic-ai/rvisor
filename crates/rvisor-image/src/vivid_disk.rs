@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -28,7 +28,7 @@ use std::path::{self, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rvisor_blob::{BlobId, BlobStore, Digest, MemoryStore, hex_encode};
 use sha2::{Digest as _, Sha256};
@@ -587,57 +587,317 @@ pub struct RootLower {
     pub built: bool,
 }
 
+/// Options for [`ensure_root_lower_with_options`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RootLowerCacheOptions {
+    /// Maximum total bytes of `<key>.erofs` lowers to retain in `cache_dir` after building a new
+    /// lower. `None` disables eviction (unbounded cache).
+    pub max_bytes: Option<u64>,
+}
+
+/// Summary of an eviction and crash-temporary sweep over a root-lower cache directory.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EvictRootLowersStats {
+    /// Number of `<key>.erofs` lower files removed.
+    pub evicted_lowers: u64,
+    /// Total bytes reclaimed from removed lower files.
+    pub evicted_bytes: u64,
+    /// Number of abandoned crash-temporary files removed.
+    pub removed_temps: u64,
+    /// Total bytes of `<key>.erofs` lower files remaining in the directory after the sweep.
+    pub remaining_bytes: u64,
+}
+
 /// The lower of `image_id` out of `cache_dir`, built there first if it is not: one file a key,
 /// named `<hex of root_lower_key>.erofs`.
+///
+/// Delegates to [`ensure_root_lower_with_options`] with [`RootLowerCacheOptions::default`]
+/// (unbounded cache; no lowers are evicted, though abandoned crash temporaries for other keys are
+/// still swept after a build).
+pub fn ensure_root_lower<S: BlobStore + ?Sized>(
+    store: &S,
+    image_id: &BlobId,
+    cache_dir: &Path,
+) -> Result<RootLower, ImageError> {
+    ensure_root_lower_with_options(store, image_id, cache_dir, RootLowerCacheOptions::default())
+}
+
+/// The lower of `image_id` out of `cache_dir`, built there first if it is not, with bounded cache
+/// eviction controlled by `options`.
 ///
 /// A build holds the key's lock file, so of several callers, in this process or another, one
 /// builds and the others wait for its file. A new lower is synced before it gets its name, so
 /// a name found after a crash is a whole lower; the name itself is not synced, so a lower built
 /// just before a crash can be gone, and is built again. A regular file found under the name is
 /// taken if its superblock has the key's UUID and gives the file's length. Any other file, a
-/// link or a FIFO there is built over; a directory there is an error. A build first removes
-/// the temporary files a crash left for its key. Nothing else may write in `cache_dir`.
-pub fn ensure_root_lower<S: BlobStore + ?Sized>(
+/// link or a FIFO there is built over; a directory there is an error.
+///
+/// Every hand-out (cache hit or newly built) refreshes the lower's modification time to track
+/// recency. Cache hits do not scan `cache_dir`. After a build completes and releases its key lock,
+/// this sweeps abandoned crash temporaries for other keys whose lock is free and, when
+/// `options.max_bytes` is `Some(budget)`, evicts the least recently handed-out unpinned lowers
+/// (`nlink == 1` on Unix, excluding the newly built lower) until total `<key>.erofs` bytes are at
+/// or below `budget` or no evictable lowers remain. Nothing else may write in `cache_dir`.
+pub fn ensure_root_lower_with_options<S: BlobStore + ?Sized>(
     store: &S,
     image_id: &BlobId,
     cache_dir: &Path,
+    options: RootLowerCacheOptions,
 ) -> Result<RootLower, ImageError> {
     let key = root_lower_key(image_id);
     let name = hex_encode(&key);
     let path = cache_dir.join(format!("{name}.erofs"));
     let found = |built| -> Result<Option<RootLower>, ImageError> {
-        Ok(open_root_lower(&path, &key)?.map(|file| RootLower {
-            file,
-            path: path.clone(),
-            built,
+        Ok(open_root_lower(&path, &key)?.map(|file| {
+            touch_root_lower(&file);
+            RootLower {
+                file,
+                path: path.clone(),
+                built,
+            }
         }))
     };
     if let Some(lower) = found(false)? {
         return Ok(lower);
     }
     fs::create_dir_all(cache_dir)?;
+    let lower = {
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(cache_dir.join(format!("{name}.lock")))?;
+        lock.lock()?;
+        if let Some(lower) = found(false)? {
+            return Ok(lower);
+        }
+        // The key's lock is held, so a temporary file of this lower is one a crash left: it holds
+        // space, and its name can be the one this build takes.
+        let tmp_prefix = sibling_tmp_prefix(&format!("{name}.erofs"));
+        for entry in fs::read_dir(cache_dir)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(&tmp_prefix) {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        write_root_lower(store, image_id, &path, true)?;
+        found(true)?.ok_or_else(|| {
+            ImageError::InvalidFormat(format!("lower {} is gone or not its key's", path.display()))
+        })?
+    };
+    // Release the key lock before sweeping so at most one per-key lock is held at a time
+    // (preventing AB-BA deadlocks across concurrent builds and sweeps). `name` is protected so
+    // the lower we just built is never evicted before the caller can hard-link it.
+    sweep_root_lowers(cache_dir, options.max_bytes, Some(&name))?;
+    Ok(lower)
+}
+
+/// Sweep `cache_dir` for abandoned crash temporaries and evict the least recently handed-out
+/// unpinned `<key>.erofs` lowers until total bytes are at or below `max_bytes`.
+///
+/// Lowers with `nlink > 1` (hard-linked into a running job directory on Unix) and keys whose lock
+/// is currently held by another caller are skipped. If pinned lowers alone exceed `max_bytes`, all
+/// evictable lowers are removed and `remaining_bytes` stays above `max_bytes` without error.
+/// Returns zeroes if `cache_dir` does not exist.
+pub fn evict_root_lowers(
+    cache_dir: &Path,
+    max_bytes: u64,
+) -> Result<EvictRootLowersStats, ImageError> {
+    sweep_root_lowers(cache_dir, Some(max_bytes), None)
+}
+
+const LOWER_KEY_HEX_LEN: usize = 64;
+
+fn is_lower_key_hex(s: &str) -> bool {
+    s.len() == LOWER_KEY_HEX_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// If `file_name` is `<64-hex>.erofs`, returns `<64-hex>`.
+fn parse_lower_file_key(file_name: &str) -> Option<&str> {
+    let key = file_name.strip_suffix(".erofs")?;
+    is_lower_key_hex(key).then_some(key)
+}
+
+/// If `file_name` is `.<64-hex>.erofs.tmp-<rest>`, returns `<64-hex>`.
+fn parse_lower_tmp_key(file_name: &str) -> Option<&str> {
+    let rest = file_name.strip_prefix('.')?;
+    let (key, tail) = rest.split_once(".erofs.tmp-")?;
+    (!tail.is_empty() && is_lower_key_hex(key)).then_some(key)
+}
+
+#[cfg(unix)]
+fn is_lower_pinned(meta: &fs::Metadata) -> bool {
+    meta.nlink() > 1
+}
+
+#[cfg(not(unix))]
+fn is_lower_pinned(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn touch_root_lower(file: &File) {
+    // Updating mtime tracks when a lower was last handed out for LRU eviction. On Unix
+    // `futimens` succeeds for the file's owner even on an `O_RDONLY` descriptor of a mode-0444
+    // file; ignore errors (such as `EPERM` on a read-only cache owned by another UID) so handing
+    // out a valid lower never fails on a recency update.
+    let _ = file.set_modified(SystemTime::now());
+}
+
+fn try_lock_lower_key(cache_dir: &Path, key: &str) -> io::Result<Option<File>> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(cache_dir.join(format!("{name}.lock")))?;
-    lock.lock()?;
-    if let Some(lower) = found(false)? {
-        return Ok(lower);
+        .open(cache_dir.join(format!("{key}.lock")))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err),
     }
-    // The key's lock is held, so a temporary file of this lower is one a crash left: it holds
-    // space, and its name can be the one this build takes.
-    let tmp_prefix = sibling_tmp_prefix(&format!("{name}.erofs"));
-    for entry in fs::read_dir(cache_dir)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(&tmp_prefix) {
-            fs::remove_file(entry.path())?;
+}
+
+struct LowerCandidate {
+    key: String,
+    path: PathBuf,
+    size: u64,
+    mtime: SystemTime,
+    pinned: bool,
+}
+
+fn sweep_root_lowers(
+    cache_dir: &Path,
+    max_bytes: Option<u64>,
+    protect_key: Option<&str>,
+) -> Result<EvictRootLowersStats, ImageError> {
+    let entries = match fs::read_dir(cache_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(EvictRootLowersStats::default());
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let mut temps_by_key: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let mut lowers: Vec<LowerCandidate> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let os_name = entry.file_name();
+        let Some(file_name) = os_name.to_str() else {
+            continue;
+        };
+        if let Some(key) = parse_lower_tmp_key(file_name) {
+            if protect_key != Some(key) {
+                temps_by_key
+                    .entry(key.to_owned())
+                    .or_default()
+                    .push(entry.path());
+            }
+            continue;
+        }
+        if max_bytes.is_some()
+            && let Some(key) = parse_lower_file_key(file_name)
+        {
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let size = meta.len();
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(size);
+            lowers.push(LowerCandidate {
+                key: key.to_owned(),
+                path,
+                size,
+                mtime,
+                pinned: is_lower_pinned(&meta),
+            });
         }
     }
-    write_root_lower(store, image_id, &path, true)?;
-    found(true)?.ok_or_else(|| {
-        ImageError::InvalidFormat(format!("lower {} is gone or not its key's", path.display()))
-    })
+
+    let mut stats = EvictRootLowersStats {
+        remaining_bytes: total_bytes,
+        ..EvictRootLowersStats::default()
+    };
+
+    // Always sweep abandoned crash temporaries for other keys whose lock is free.
+    for (key, paths) in temps_by_key {
+        let Some(_lock) = try_lock_lower_key(cache_dir, &key)? else {
+            continue;
+        };
+        for tmp_path in paths {
+            match fs::remove_file(&tmp_path) {
+                Ok(()) => stats.removed_temps += 1,
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    let Some(budget) = max_bytes else {
+        return Ok(stats);
+    };
+    if stats.remaining_bytes <= budget {
+        return Ok(stats);
+    }
+
+    // Evict least recently handed-out lowers first, with the hex key as deterministic tie-breaker.
+    lowers.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.key.cmp(&b.key)));
+
+    for candidate in lowers {
+        if stats.remaining_bytes <= budget {
+            break;
+        }
+        if protect_key == Some(candidate.key.as_str()) || candidate.pinned {
+            continue;
+        }
+        let Some(_lock) = try_lock_lower_key(cache_dir, &candidate.key)? else {
+            continue;
+        };
+        // Re-stat under the key's lock so we never evict a lower that was just hard-linked
+        // (`nlink > 1`) or replaced since the directory scan.
+        let meta = match fs::symlink_metadata(&candidate.path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                stats.remaining_bytes = stats.remaining_bytes.saturating_sub(candidate.size);
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if !meta.is_file() || is_lower_pinned(&meta) {
+            continue;
+        }
+        let current_size = meta.len();
+        match fs::remove_file(&candidate.path) {
+            Ok(()) => {
+                stats.evicted_lowers += 1;
+                stats.evicted_bytes = stats.evicted_bytes.saturating_add(current_size);
+                stats.remaining_bytes = stats.remaining_bytes.saturating_sub(candidate.size);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                stats.remaining_bytes = stats.remaining_bytes.saturating_sub(candidate.size);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    Ok(stats)
 }
 
 fn open_root_lower(path: &Path, key: &Digest) -> io::Result<Option<File>> {
@@ -2724,5 +2984,28 @@ mod tests {
             parse_overlay_path("/sbin/vivid-init").unwrap(),
             vec![b"sbin".to_vec(), b"vivid-init".to_vec()]
         );
+    }
+
+    #[test]
+    fn parse_lower_file_and_tmp_key_accepts_only_64_hex_names() {
+        let key = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            parse_lower_file_key(&format!("{key}.erofs")),
+            Some(key.as_str())
+        );
+        assert_eq!(parse_lower_file_key(&format!("{key}.lock")), None);
+        assert_eq!(parse_lower_file_key("short.erofs"), None);
+        assert_eq!(
+            parse_lower_file_key(&format!("{}.erofs", key.to_uppercase())),
+            None
+        );
+
+        assert_eq!(
+            parse_lower_tmp_key(&format!(".{key}.erofs.tmp-1234-5")),
+            Some(key.as_str())
+        );
+        assert_eq!(parse_lower_tmp_key(&format!(".{key}.erofs.tmp-")), None);
+        assert_eq!(parse_lower_tmp_key(&format!("{key}.erofs.tmp-1-0")), None);
+        assert_eq!(parse_lower_tmp_key(".short.erofs.tmp-1-0"), None);
     }
 }
