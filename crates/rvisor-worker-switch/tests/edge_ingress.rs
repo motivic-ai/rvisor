@@ -768,6 +768,9 @@ fn edge_ingress_icmpv6_errors_must_quote_the_request() {
 
     for (case, packet) in [
         ("no quote", error(2, &[])),
+        ("no quote, type 1", error(1, &[])),
+        ("no quote, type 3", error(3, &[])),
+        ("no quote, type 4", error(4, &[])),
         ("39-byte quote", error(2, &request[..39])),
         ("wrong version", error(2, &wrong_version)),
         ("other ingress", error(2, &tcp(edge_ip(2), sandbox))),
