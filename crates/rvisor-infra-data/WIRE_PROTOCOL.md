@@ -88,7 +88,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x0003` `OpenSession`:
   - Req: `ttl_ms: u64, label: str`
   - Resp: `session_id: u64, expires_at_ms: u64`
-  - On a local log, an ordinary session ends at restart and a fenced session survives. Log order identifies the owner of a session-bound object. Recovery attaches it to the session open at its CREATE. Replay from index 1 or from the record immediately after a restored snapshot identifies objects with no open session of their number at CREATE. A restore clears earlier candidates. The first server to take the service logs one DELETE for each candidate still present. A later OPEN can reuse the number (#2276). The same recovery rule applies to WALs written before this change.
+  - On a local log, an ordinary session ends at restart and a fenced session survives. Log order identifies the owner of a session-bound object. Recovery attaches it to the session open at its CREATE. Replay from index 1, from the record immediately after a restored snapshot, or from where an earlier replay in order ended identifies objects with no open session of their number at CREATE. A restore clears earlier candidates. The first server to take the service logs one DELETE for each candidate still present. A later OPEN can reuse the number (#2276). The same recovery rule applies to WALs written before this change.
 - `0x0004` `HeartbeatSession`:
   - Req: `session_id: u64, ttl_ms: u64`
   - Resp: `expires_at_ms: u64`
@@ -103,6 +103,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x0007` `DeleteObject`:
   - Req: `object_id: u64`
   - Resp: `deleted: u8`
+  - If the member still holds the object's entry, an append of its CREATE has timed out there and the entry is not yet known to be logged, the call answers `Timeout` and deletes nothing, even when the log already holds that CREATE. Once the publisher has finished, the call deletes a logged object durably or finds none.
 - `0x0008` `ListObjects`:
   - Req: `namespace: str, kind_filter: u8` (`0` = all)
   - Resp: `count: u32` + `count * (object_id: u64, kind: u8, ephemeral: u8, consistency: u8, namespace: str, name: str)`
@@ -155,7 +156,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 - `0x0202` `QueueGet`:
   - Req: `object_id: u64, consumer_id: str, max_items: u32, wait_ms: u32, visibility_timeout_ms: u64` (`0` = queue default), `auto_ack: u8`
   - Resp: `count: u32` + `count * (delivery_id: u64, seq: u64, attempts: u32, payload: bytes)` (`delivery_id == 0` when auto-acked or `single_reader` fast path)
-  - For a durable auto-ack or single-reader long poll, cancellation and queue close wake a get waiting for an earlier put at its poll deadline. Close ends that wait empty. The get checks cancellation under the object gate before each selection and answers `Cancelled` if set.
+  - For a durable auto-ack or single-reader long poll, cancellation and queue close wake a get waiting for an earlier put at its poll deadline. Close ends that wait empty, and a selection made after the close takes nothing. The get checks cancellation under the object gate before each selection and answers `Cancelled` if set.
   - A failed ACK that releases a refused lease checks the message's maximum wait at release, using the queue's monotonic clock floor. An expired message counts once in `total_expired` and adds zero to `total_redelivered`.
 - `0x0203` `QueueAck`:
   - Req: `object_id: u64, count: u32` + `count * delivery_id: u64`

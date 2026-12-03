@@ -1041,7 +1041,7 @@ impl QueueObject {
             {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 *swept |= g.reap_if_needed(clock);
-                if g.available_ready_len() == 0 {
+                if g.closed || g.available_ready_len() == 0 {
                     return Ok(FastPathPin::new(self, Vec::new()));
                 }
                 let (selection, wire_bytes, any_spilled) =
@@ -1089,6 +1089,9 @@ impl QueueObject {
             {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 *swept |= g.reap_if_needed(clock);
+                if g.closed {
+                    return Ok(FastPathPin::new(self, Vec::new()));
+                }
                 for seq in resolved_order {
                     if g.is_skipped(seq) {
                         continue;
@@ -3452,13 +3455,12 @@ mod tests {
         assert_eq!((st.queued, st.total_expired), (1, 3));
     }
 
-    struct ClockAdvancingBlobStore {
+    struct OnReadBlobStore {
         inner: MemoryStore,
-        clock: Arc<ManualClock>,
-        advance_on_get_ms: u64,
+        on_read: Box<dyn Fn() + Send + Sync>,
     }
 
-    impl rvisor_blob::BlobStore for ClockAdvancingBlobStore {
+    impl rvisor_blob::BlobStore for OnReadBlobStore {
         fn put(
             &self,
             id: &BlobId,
@@ -3468,7 +3470,7 @@ mod tests {
         }
 
         fn get(&self, id: &BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
-            self.clock.advance_ms(self.advance_on_get_ms);
+            (self.on_read)();
             self.inner.get(id)
         }
 
@@ -3505,12 +3507,54 @@ mod tests {
     }
 
     #[test]
+    fn closed_fast_path_peek_leaves_ready_items_unpinned() {
+        let f = Fixture::new(true, 1000);
+        f.put(b"ready");
+        f.queue.close_and_wake();
+        let mut out = BinWriter::new();
+        let pin = f
+            .queue
+            .peek_fast_path_into_writer(1, &f.clock, &f.spiller, &mut out)
+            .unwrap();
+        assert!(pin.is_empty(), "selected {:?}", pin.seqs());
+        assert!(out.as_slice().is_empty());
+        assert_eq!(f.queue.stats(f.clock.now_ms()).queued, 1);
+    }
+
+    #[test]
+    fn fast_path_peek_closed_during_spill_resolution_pins_nothing() {
+        let clock = ManualClock::new(1000);
+        let queue = Arc::new(QueueObject::new(true, 500, 0));
+        let closing = queue.clone();
+        let store = OnReadBlobStore {
+            inner: MemoryStore::new(),
+            on_read: Box::new(move || closing.close_and_wake()),
+        };
+        let spiller = BlobSpiller::new(Arc::new(store), 8);
+        let item = spiller.store_slice(&[7; 32]).unwrap();
+        assert!(item.is_spilled());
+        queue.put_batch(vec![item], 0, &clock);
+        let mut out = BinWriter::new();
+        let pin = queue
+            .peek_fast_path_into_writer(1, &clock, &spiller, &mut out)
+            .unwrap();
+        assert!(queue.is_closed());
+        assert!(pin.is_empty(), "selected {:?}", pin.seqs());
+        assert!(out.as_slice().is_empty());
+        assert_eq!(queue.stats(clock.now_ms()).queued, 1);
+    }
+
+    #[test]
     fn fast_path_peek_rechecks_expiry_after_resolving_spilled_blobs() {
         let clock = Arc::new(ManualClock::new(1_000));
-        let store = Arc::new(ClockAdvancingBlobStore {
+        let store = Arc::new(OnReadBlobStore {
             inner: MemoryStore::new(),
-            clock: Arc::clone(&clock),
-            advance_on_get_ms: 200,
+            on_read: Box::new({
+                let clock = clock.clone();
+                move || {
+                    clock.advance_ms(200);
+                }
+            }),
         });
         let spiller = BlobSpiller::new(store, 8);
         let queue = QueueObject::new(true, 500, 0);

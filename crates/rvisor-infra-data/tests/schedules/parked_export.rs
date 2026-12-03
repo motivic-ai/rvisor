@@ -8,6 +8,7 @@ use std::thread;
 
 type Hook = Box<dyn FnOnce() + Send>;
 thread_local! {
+    pub(super) static BEFORE_ADD: Cell<Option<Hook>> = const { Cell::new(None) };
     pub(super) static BEFORE_CAPTURE_MARK: Cell<Option<Hook>> = const { Cell::new(None) };
     pub(super) static AFTER_CAPTURE_ENTRY: Cell<Option<Hook>> = const { Cell::new(None) };
     pub(super) static AFTER_COLLECT: Cell<Option<Hook>> = const { Cell::new(None) };
@@ -30,7 +31,7 @@ impl Drop for AfterDictUnlock {
 
 const WAIT: Duration = Duration::from_secs(8);
 
-fn pause() -> (Hook, mpsc::Receiver<()>, mpsc::Sender<()>) {
+pub(super) fn pause() -> (Hook, mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (entered, at_cut) = mpsc::channel();
     let (release, resume) = mpsc::channel();
     let hook = Box::new(move || {
@@ -242,9 +243,9 @@ fn overlapping_parked_applies_stay_visible_until_the_last_finishes() {
             .collect_deltas(|| panic!("collected during a parked apply"))
             .is_none()
     );
-    registry.parked_apply_finished();
+    registry.parked_apply_finished(0);
     assert_eq!(registry.parked_apply_mark(), None);
-    registry.parked_apply_finished();
+    registry.parked_apply_finished(0);
     assert!(
         registry
             .parked_apply_mark()
@@ -682,4 +683,79 @@ fn parked_apply_during_full_collection_keeps_the_dirty_seed_and_recovery() {
         service.remote_region_health("away"),
         Some(RegionHealth::Healthy)
     );
+}
+
+#[test]
+fn snapshot_before_an_ordinary_add_accepts_the_create_index() {
+    let (_nodes, leader, service) = super::abandoned::publisher_cluster();
+    let (server, mut client) = serve_without_reaper(service);
+    let id = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "export",
+            "ordinary",
+        ))
+        .unwrap()
+        .object_id;
+    let index = leader.applied_index();
+    let term = leader.leader_term();
+    let svc = server.service().clone();
+    let (at_add, captured) = mpsc::channel();
+    let node = leader.clone();
+    BEFORE_ADD.set(Some(Box::new(move || {
+        at_add
+            .send((node.applied_index(), svc.encode_snapshot(index, term)))
+            .unwrap();
+    })));
+    let added = super::abandoned::dispatch_add(server.service(), id);
+    let (at_apply, image) = captured.recv_timeout(WAIT).unwrap();
+    let replay = image.map(|bytes| replay_counter(bytes, server.service().log().as_ref(), id));
+    assert_eq!(
+        (
+            index,
+            at_apply,
+            added.unwrap(),
+            client.counter_get(id, false).unwrap()
+        ),
+        (2, 3, 7, 7)
+    );
+    assert!(matches!(replay, Ok((1, 7))), "{replay:?}");
+}
+
+#[test]
+fn restoring_before_a_late_add_allows_its_old_label_again() {
+    let (nodes, leader, service) = super::abandoned::publisher_cluster();
+    let (server, mut client) = serve_without_reaper(service);
+    let service = server.service();
+    let id = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "export",
+            "restore",
+        ))
+        .unwrap()
+        .object_id;
+    let index = leader.applied_index();
+    let term = leader.leader_term();
+    let before = service.encode_snapshot(index, term).unwrap();
+    for n in &nodes {
+        if !Arc::ptr_eq(n, &leader) {
+            n.set_partitioned(true);
+        }
+    }
+    let write = client.counter_add(id, 7, true);
+    for n in &nodes {
+        n.set_partitioned(false);
+    }
+    assert!(matches!(write, Err(DataError::Timeout(_))), "{write:?}");
+    assert!(super::abandoned::wait_for(|| nodes
+        .iter()
+        .all(|n| n.applied_index() == index + 1)));
+    service.tick_reaper();
+    assert_eq!(client.counter_get(id, false).unwrap(), 7);
+    assert_eq!(service.restore_snapshot(&before).unwrap(), (index, term));
+    let image = service.encode_snapshot(index, term);
+    let replay = image.map(|bytes| replay_counter(bytes, service.log().as_ref(), id));
+    assert_eq!(index, 2);
+    assert!(matches!(replay, Ok((1, 7))), "{replay:?}");
 }

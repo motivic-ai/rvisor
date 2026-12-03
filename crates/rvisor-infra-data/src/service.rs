@@ -474,6 +474,7 @@ impl DurableApplyQueue {
         let mut drained = 0usize;
         while let Some(front) = guard.slots.front_mut() {
             let was_parked = front.status == ApplySlotStatus::Parked;
+            let mut parked_index = 0;
             if was_parked {
                 let outcome = front
                     .parked
@@ -481,7 +482,10 @@ impl DurableApplyQueue {
                     .map_or(UnresolvedSync::Lost, ParkedWrite::poll);
                 front.status = match outcome {
                     UnresolvedSync::Pending => break,
-                    UnresolvedSync::Committed(_) => ApplySlotStatus::Ready,
+                    UnresolvedSync::Committed(index) => {
+                        parked_index = index;
+                        ApplySlotStatus::Ready
+                    }
                     UnresolvedSync::Lost => {
                         // An abandoned handle may also have been refused before append.
                         self.refused.store(true, Ordering::Release);
@@ -505,7 +509,7 @@ impl DurableApplyQueue {
                 self.apply(apply_fn);
                 // Not a drop guard: an apply that unwinds stays counted until the abort.
                 if let Some(registry) = &registry {
-                    registry.parked_apply_finished();
+                    registry.parked_apply_finished(parked_index);
                 }
             }
         }
@@ -738,6 +742,8 @@ struct ApplyQueues {
     /// Applies of writes that were parked: the number running in the low half, the number ever
     /// started above it. Drains on different objects can overlap.
     parked_applies: AtomicU64,
+    /// Highest log index of a parked write applied since the last restore.
+    parked_index: AtomicU64,
 }
 
 const PARKED_APPLY_STARTED: u64 = 1 << 32;
@@ -765,7 +771,8 @@ impl ApplyQueues {
             .fetch_add(PARKED_APPLY_STARTED | 1, Ordering::AcqRel);
     }
 
-    fn parked_apply_finished(&self) {
+    fn parked_apply_finished(&self, index: u64) {
+        self.parked_index.fetch_max(index, Ordering::AcqRel);
         self.parked_applies.fetch_sub(1, Ordering::AcqRel);
     }
 
@@ -1082,6 +1089,8 @@ static NEXT_REAPER_KEY: AtomicU64 = AtomicU64::new(1);
 enum Retirement {
     Deleted,
     Resynced,
+    /// Rolled back while an append of its creation could still commit.
+    Unconfirmed,
 }
 
 #[derive(Default)]
@@ -1517,7 +1526,8 @@ struct GrantCheck {
 
 #[derive(Default)]
 struct LocalRecovery {
-    snapshot_index: u64,
+    /// The restored snapshot's index, then the last record replayed in order after it.
+    replayed_through: u64,
     unattached: HashSet<u64>,
 }
 
@@ -1805,20 +1815,20 @@ impl DataService {
         let start_from = max_applied.saturating_add(1);
         let entries = self.log.replay_from(start_from)?;
         // A compacted prefix can contain the fenced OPEN that owns a CREATE in this tail.
-        let mut unattached = recovery
-            .as_mut()
-            .filter(|base| {
-                entries
-                    .first()
-                    .is_some_and(|entry| entry.index == base.snapshot_index.saturating_add(1))
-            })
-            .map(|base| &mut base.unattached);
+        let mut base = recovery.as_mut().filter(|base| {
+            entries
+                .first()
+                .is_some_and(|entry| entry.index == base.replayed_through.saturating_add(1))
+        });
         for entry in entries {
             if entry.index <= max_applied {
                 continue;
             }
-            self.apply_wal_command(&entry.payload, unattached.as_deref_mut())?;
+            self.apply_wal_command(&entry.payload, base.as_mut().map(|b| &mut b.unattached))?;
             max_applied = entry.index;
+        }
+        if let Some(base) = base {
+            base.replayed_through = max_applied;
         }
         *applied_guard = max_applied;
         self.force_sync_pending.store(false, Ordering::Release);
@@ -2134,6 +2144,10 @@ impl DataService {
             w.write_u8(WAL_CMD_DELETE_OBJECT);
             w.write_u64(entry.meta.object_id);
             self.commit_wal_bytes(w.as_slice())?;
+        } else if entry.create_append_timed_out.load(Ordering::Relaxed) {
+            return Err(DataError::Timeout(
+                "object creation is not yet decided".into(),
+            ));
         } else {
             UNLOGGED_EFFECT.set(true);
         }
@@ -2658,6 +2672,12 @@ impl DataService {
             }
             Some(Retirement::Resynced) => {
                 return Err(self.leadership_error("object state was replaced by a resync"));
+            }
+            Some(Retirement::Unconfirmed) => {
+                return Err(DataError::NotFound(format!(
+                    "creation of object {} was not confirmed",
+                    entry.meta.object_id
+                )));
             }
             None => {}
         }
@@ -3412,6 +3432,7 @@ impl DataService {
     }
 
     /// Connection-scoped wire request dispatcher isolating `inflight_streams` by `(conn_id, stream_id)`.
+    /// When serving without `DataServer` or `DataRpcServer`, call [`DataService::start_serving`] first.
     pub fn dispatch_frame_for_conn(
         &self,
         conn_id: u64,
@@ -4858,7 +4879,7 @@ impl DataService {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .retired,
-                    Some(Retirement::Deleted)
+                    Some(Retirement::Deleted | Retirement::Unconfirmed)
                 ) =>
             {
                 return Ok(false);
@@ -5193,7 +5214,13 @@ impl DataService {
                 if logged {
                     return Err(err);
                 }
-                gate.retired = Some(Retirement::Deleted);
+                gate.retired.get_or_insert(
+                    if entry.create_append_timed_out.load(Ordering::Relaxed) {
+                        Retirement::Unconfirmed
+                    } else {
+                        Retirement::Deleted
+                    },
+                );
                 err
             };
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
@@ -7110,6 +7137,10 @@ impl DataService {
 
         let entry =
             self.lookup_object_kind(caller, object_id, ObjectKind::Counter, Opcode::CounterAdd)?;
+        #[cfg(test)]
+        if let Some(pause) = abandoned::AFTER_ADD_LOOKUP.take() {
+            pause();
+        }
         let PrimitiveBody::Counter(ref counter) = entry.body else {
             unreachable!();
         };
@@ -7146,6 +7177,10 @@ impl DataService {
                         let PrimitiveBody::Counter(ref c) = entry_clone.body else {
                             unreachable!();
                         };
+                        #[cfg(test)]
+                        if let Some(capture) = parked_export::BEFORE_ADD.take() {
+                            capture();
+                        }
                         c.add(delta)
                     },
                 )?;
@@ -8199,14 +8234,15 @@ impl DataService {
             }
         };
 
+        let parked_index = self.apply_queues.parked_index.load(Ordering::Acquire);
         if self.apply_queues.snapshot_mark()? != mark {
             return Err(DataError::Timeout(
                 "parked write applied during snapshot capture".into(),
             ));
         }
-        if last_applied_index < *self.applied_index.lock().unwrap_or_else(|e| e.into_inner()) {
+        if last_applied_index < parked_index {
             return Err(DataError::Timeout(
-                "snapshot index is behind the service's applied index".into(),
+                "snapshot index is behind a late commit in the image".into(),
             ));
         }
         Ok(FrozenDataSnapshot {
@@ -8457,9 +8493,10 @@ impl DataService {
         }
 
         if let Some(base) = recovery {
-            base.snapshot_index = last_applied_index;
+            base.replayed_through = last_applied_index;
             base.unattached.clear();
         }
+        self.apply_queues.parked_index.store(0, Ordering::Release);
         Ok((last_applied_index, last_applied_term))
     }
 

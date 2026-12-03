@@ -841,6 +841,7 @@ fn replay_collects_only_until_the_first_server_takes_the_service() {
 }
 
 thread_local! {
+    pub(super) static AFTER_ADD_LOOKUP: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static AFTER_CATALOG_INSERT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 }
@@ -877,7 +878,7 @@ pub(super) fn three_voters() -> (Vec<Voter>, usize) {
     (nodes, leader)
 }
 
-fn publisher_cluster() -> (Vec<Voter>, Voter, DataService) {
+pub(super) fn publisher_cluster() -> (Vec<Voter>, Voter, DataService) {
     let (nodes, leader) = three_voters();
     let leader = &nodes[leader];
     let service = DataService::with_raft_log(
@@ -1234,10 +1235,11 @@ fn a_timed_out_create_retires_the_gate_for_writers_holding_the_entry() {
     }
     let entry = original.get().unwrap();
     assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
-    assert!(matches!(
-        server.service().durable_gate(entry),
-        Err(DataError::NotFound(_))
-    ));
+    let refusal = server.service().durable_gate(entry).map(drop);
+    assert!(
+        matches!(&refusal, Err(DataError::NotFound(reason)) if reason == "creation of object 1 was not confirmed"),
+        "{refusal:?}"
+    );
     assert!(matches!(
         server.service().open_existing(entry),
         Err(DataError::NotLeader { .. })
@@ -1263,4 +1265,232 @@ fn publisher_keeps_a_logged_entry_when_its_gate_refuses_the_create() {
         unreachable!()
     };
     assert_eq!(counter.get(), 9);
+}
+
+pub(super) fn dispatch_add(svc: &DataService, id: u64) -> Result<i64, DataError> {
+    let mut req = BinWriter::new();
+    req.write_u64(id);
+    req.write_i64(7);
+    let mut out = BinWriter::new();
+    svc.dispatch_frame(
+        Opcode::CounterAdd,
+        FLAG_DURABLE,
+        1,
+        req.into_vec(),
+        &mut out,
+    )
+    .0?;
+    BinReader::new(out.as_slice()).read_i64()
+}
+
+pub(super) fn wait_for(mut ready: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(8);
+    while !ready() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+type FinishPublisher<'a> = Box<dyn FnOnce() -> Result<CreateOrOpenResp, DataError> + 'a>;
+
+fn with_undecided_counter(
+    check: impl FnOnce(
+        &DataService,
+        &Voter,
+        &mut crate::DataClient,
+        &mut crate::DataClient,
+        u64,
+        FinishPublisher<'_>,
+    ),
+) {
+    let (nodes, leader, service) = publisher_cluster();
+    let (server, mut client) = serve_without_reaper(service);
+    let followers: Vec<_> = nodes.iter().filter(|n| !Arc::ptr_eq(n, &leader)).collect();
+    let follower = DataService::from_raft_node(
+        DataServiceConfig::default(),
+        followers[0].clone(),
+        HashMap::new(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(crate::ManualClock::new(1000)),
+    )
+    .unwrap();
+    let (_follower_server, mut observer) = serve_without_reaper(follower);
+    let req = CreateOrOpenReq::named(ObjectKind::Counter, "pending", "counter");
+    let term = leader.leader_term();
+    std::thread::scope(|scope| {
+        let svc = server.service();
+        let (hook, inserted, release) = super::parked_export::pause();
+        let publish_req = req.clone();
+        let publisher = scope.spawn(move || {
+            AFTER_CATALOG_INSERT.set(Some(hook));
+            let mut body = BinWriter::new();
+            publish_req.encode(&mut body);
+            let mut out = BinWriter::new();
+            svc.dispatch_frame(Opcode::CreateOrOpenObject, 0, 1, body.into_vec(), &mut out)
+                .0?;
+            CreateOrOpenResp::decode(&mut BinReader::new(out.as_slice()))
+        });
+        let finish: FinishPublisher<'_> = Box::new(move || {
+            let _ = release.send(());
+            publisher.join().unwrap()
+        });
+        if let Err(err) = inserted.recv_timeout(Duration::from_secs(8)) {
+            let publisher = finish();
+            panic!("publisher missed catalog insertion: {err}, {publisher:?}");
+        }
+        for n in &followers {
+            n.set_partitioned(true);
+        }
+        let helper = client.create_or_open(&req);
+        for n in &followers {
+            n.set_partitioned(false);
+        }
+        let committed = wait_for(|| nodes.iter().all(|n| n.applied_index() == 2));
+        let handle = observer.open_object_with_flags(
+            "pending",
+            "counter",
+            Some(ObjectKind::Counter),
+            FLAG_STALE_OK,
+        );
+        if !matches!(helper, Err(DataError::Timeout(_))) || !committed || handle.is_err() {
+            let publisher = finish();
+            panic!(
+                "helper={helper:?}, committed={committed}, handle={handle:?}, publisher={publisher:?}"
+            );
+        }
+        check(
+            svc,
+            &leader,
+            &mut client,
+            &mut observer,
+            handle.unwrap().object_id,
+            finish,
+        );
+    });
+    assert_eq!(leader.leader_term(), term);
+}
+
+#[test]
+fn delete_during_an_undecided_named_create_requires_a_logged_delete() {
+    use crate::error::StatusCode;
+    with_undecided_counter(|svc, leader, client, follower, id, finish| {
+        let before = leader.applied_index();
+        let first = client.delete_object(id).map_err(|e| e.status_code());
+        let after = leader.applied_index();
+        let stale = follower.counter_get(id, true);
+        let publisher = finish()
+            .map(|r| (r.object_id, r.created))
+            .map_err(|e| e.status_code());
+        let published = leader.applied_index();
+        let second = client.delete_object(id).map_err(|e| e.status_code());
+        let deleted = leader.applied_index();
+        svc.recover_leadership().unwrap();
+        let open = client
+            .open_object("pending", "counter", Some(ObjectKind::Counter))
+            .map(|r| r.object_id)
+            .map_err(|e| e.status_code());
+        assert_eq!(
+            (first, before, after, stale.unwrap()),
+            (Err(StatusCode::Timeout), 2, 2, 0),
+            "publisher={publisher:?} at {published}, retry={second:?} at {deleted}, recovered={open:?}"
+        );
+        assert_eq!(publisher, Ok((id, true)));
+        assert_eq!(
+            (second, deleted, open),
+            (Ok(true), published + 1, Err(StatusCode::NotFound))
+        );
+    });
+}
+
+#[test]
+fn publisher_rollback_preserves_the_held_writers_resync_refusal() {
+    with_undecided_counter(|svc, leader, client, _, id, finish| {
+        let (hook, lookup, release) = super::parked_export::pause();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                AFTER_ADD_LOOKUP.set(Some(hook));
+                dispatch_add(svc, id)
+            });
+            let entered = lookup.recv_timeout(Duration::from_secs(8));
+            let recovered = svc.recover_leadership();
+            let open = client.open_object("pending", "counter", Some(ObjectKind::Counter));
+            let publisher = finish();
+            let _ = release.send(());
+            let held = writer.join().unwrap();
+            entered.unwrap();
+            assert_eq!((recovered.unwrap(), open.unwrap().object_id), (2, id));
+            assert!(
+                matches!(publisher, Err(DataError::Timeout(_))),
+                "{publisher:?}"
+            );
+            let before = leader.applied_index();
+            let fresh = client
+                .open_object("pending", "counter", Some(ObjectKind::Counter))
+                .unwrap()
+                .object_id;
+            let added = client.counter_add(fresh, 7, true).unwrap();
+            assert_eq!(
+                (fresh, before, added, leader.applied_index()),
+                (id, 2, 7, 3)
+            );
+            assert!(
+                matches!(&held, Err(DataError::NotLeader {msg, ..}) if msg == "object state was replaced by a resync"),
+                "{held:?}"
+            );
+        });
+    });
+}
+
+fn bind_after_two_replays(skip_record: bool) {
+    let src = super::tests::fresh_dir("split-source");
+    let dst = super::tests::fresh_dir("split-destination");
+    let (source, service) = group_commit_service(&src.0);
+    let (server, mut client) = serve_without_reaper(service);
+    let named = |name| CreateOrOpenReq::named(ObjectKind::Counter, "split", name);
+    client.create_or_open(&named("seed")).unwrap();
+    let image = server
+        .service()
+        .encode_snapshot(1, source.leader_term())
+        .unwrap();
+    client.create_or_open(&named("second")).unwrap();
+    if skip_record {
+        client.create_or_open(&named("third")).unwrap();
+    }
+    let first_end = source.last_index();
+    let (sid, _) = client.open_session(60_000, "ordinary").unwrap();
+    let id = attached_counter(server.service(), sid);
+    assert_eq!(client.counter_add(id, 7, true).unwrap(), 7);
+    let (log, boot) = group_commit_service(&dst.0);
+    assert_eq!(boot.restore_snapshot(&image).unwrap().0, 1);
+    for e in source.replay_from(1).unwrap() {
+        assert_eq!(log.append(&e.payload).unwrap(), e.index);
+        if e.index == first_end {
+            if skip_record {
+                log.compact_up_to(2).unwrap();
+            }
+            assert_eq!(boot.sync_from_log().unwrap(), first_end);
+        }
+    }
+    assert_eq!(boot.sync_from_log().unwrap(), first_end + 2);
+    let (_server, mut bound) = serve_without_reaper(boot);
+    let read = bound.counter_get(id, false).map_err(|e| e.status_code());
+    let observed = (id, read, delete_count(&log, id), log.last_index());
+    if skip_record {
+        assert_eq!(observed, (4, Ok(7), 0, 5));
+    } else {
+        assert_eq!(observed, (3, Err(crate::error::StatusCode::NotFound), 1, 5));
+    }
+}
+
+#[test]
+fn binding_after_split_checkpoint_replay_deletes_the_ordinary_counter() {
+    bind_after_two_replays(false);
+}
+
+#[test]
+fn contiguous_replay_after_a_gap_keeps_the_ordinary_counter() {
+    bind_after_two_replays(true);
 }

@@ -4981,9 +4981,10 @@ fn raft_3node_a_write_answered_timeout_and_then_lost_is_not_applied() {
         .expect("create counter")
         .object_id;
     assert_eq!(cli.counter_add(counter, 1, true).expect("first add"), 1);
-    let node = &cluster.replicas[&leader].raft;
-    let (index, term) = (node.applied_index(), node.leader_term());
-    cluster.wait_all_applied(index, Duration::from_secs(10));
+    cluster.wait_all_applied(
+        cluster.replicas[&leader].raft.applied_index(),
+        Duration::from_secs(10),
+    );
 
     // The leader alone proposes an add that nobody else ever sees, then is replaced.
     cluster.replicas[&leader].raft.set_partitioned(true);
@@ -5012,7 +5013,7 @@ fn raft_3node_a_write_answered_timeout_and_then_lost_is_not_applied() {
     // after polling the lost receipt, to check the old incarnation itself.
     let old = cluster.replicas[&leader].server.as_ref().unwrap().service();
     old.tick_reaper();
-    let image = old.encode_snapshot(index, term).unwrap();
+    let image = old.encode_snapshot(0, LeaderTerm(0)).unwrap();
     let observed = DataService::in_memory();
     observed.restore_snapshot(&image).unwrap();
     let mut out = BinWriter::new();
