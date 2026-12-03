@@ -426,22 +426,25 @@ impl DataClient {
         Ok((sid, exp))
     }
 
-    /// Open a session fenced by `(job_id, placement_epoch)` (`Opcode::SessionOpenFenced`).
+    /// Open a session fenced by the job's `(incarnation, placement_epoch)`
+    /// (`Opcode::SessionOpenFenced`).
     ///
-    /// Rejects with [`DataError::FencingTokenStale`] if `placement_epoch` is strictly less than
-    /// the highest epoch already recorded for `job_id`. If `placement_epoch` is strictly greater,
-    /// all active sessions for `job_id` at lower epochs are immediately revoked (releasing their
-    /// session-bound locks and deleting their ephemeral objects).
+    /// Rejects with [`DataError::FencingTokenStale`] if the pair is below the highest already
+    /// recorded for `job_id`. If it is above, all active sessions for `job_id` below it are
+    /// revoked at once (releasing their session-bound locks and deleting their ephemeral
+    /// objects).
     pub fn session_open_fenced(
         &mut self,
         ttl_ms: u64,
         job_id: JobId,
+        incarnation: u64,
         placement_epoch: u64,
     ) -> Result<(u64, u64), DataError> {
         self.req_buf.clear();
         self.req_buf.write_u64(ttl_ms);
         self.req_buf.write_u32(u32::from(job_id.shard));
         self.req_buf.write_u64(job_id.sequence);
+        self.req_buf.write_u64(incarnation);
         self.req_buf.write_u64(placement_epoch);
         self.call_unary(Opcode::SessionOpenFenced, 0)?;
         let mut r = BinReader::new(&self.resp_buf);
@@ -955,6 +958,30 @@ impl DataClient {
         auto_ack: bool,
         durable: bool,
     ) -> Result<Vec<QueueDelivery>, DataError> {
+        self.queue_get_with_budget(
+            object_id,
+            consumer_id,
+            max_items,
+            wait_ms,
+            visibility_timeout_ms,
+            auto_ack,
+            durable,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_get_with_budget(
+        &mut self,
+        object_id: u64,
+        consumer_id: &str,
+        max_items: u32,
+        wait_ms: u32,
+        visibility_timeout_ms: u64,
+        auto_ack: bool,
+        durable: bool,
+        max_bytes: Option<u32>,
+    ) -> Result<Vec<QueueDelivery>, DataError> {
         self.req_buf.clear();
         self.req_buf.write_u64(object_id);
         self.req_buf.write_str(consumer_id);
@@ -962,6 +989,9 @@ impl DataClient {
         self.req_buf.write_u32(wait_ms);
         self.req_buf.write_u64(visibility_timeout_ms);
         self.req_buf.write_u8(u8::from(auto_ack));
+        if let Some(budget) = max_bytes {
+            self.req_buf.write_u32(budget);
+        }
         let flags = if durable { FLAG_DURABLE } else { 0 };
         self.call_unary(Opcode::QueueGet, flags)?;
         let mut r = BinReader::new(&self.resp_buf);

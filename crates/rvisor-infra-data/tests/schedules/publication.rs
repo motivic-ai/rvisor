@@ -1394,3 +1394,180 @@ fn ordinary_publication_on_group_commit_wal() {
     let (_log, svc) = group_commit_service(&dir.0);
     ordinary_publication(svc);
 }
+
+fn counter_add(svc: &DataService, oid: u64, delta: i64) -> Result<i64, DataError> {
+    let mut body = BinWriter::with_capacity(16);
+    body.write_u64(oid);
+    body.write_i64(delta);
+    let mut out = BinWriter::new();
+    svc.dispatch_frame(
+        Opcode::CounterAdd,
+        crate::FLAG_DURABLE,
+        1,
+        body.into_vec(),
+        &mut out,
+    )
+    .0?;
+    BinReader::new(out.as_slice()).read_i64()
+}
+
+#[test]
+fn replay_delete_retires_a_held_entry() {
+    // Issue #2570: pause CounterAdd at AFTER_ADD_LOOKUP (which goes directly into durable_gate
+    // without re-looking up the catalog) across a WAL_CMD_DELETE_OBJECT applied by replay in the
+    // same term, covering both (a) a DELETE logged directly on the Raft log (retired == None
+    // before replay) and (b) a timed-out local DeleteObject that commits and is later replayed
+    // (retired == DeleteUnconfirmed before replay).
+    let (nodes, i) = three_voters();
+    let leader = &nodes[i];
+    let log = Arc::new(
+        RaftDataLog::new(leader.clone()).with_proposal_timeout(Duration::from_millis(250)),
+    );
+    let svc = DataService::with_raft_log(
+        DataServiceConfig::default(),
+        log,
+        Arc::new(MemoryStore::new()),
+        Arc::new(crate::ManualClock::new(1000)),
+    )
+    .unwrap();
+    let (server, mut c) = serve_without_reaper(svc);
+    let svc = server.service();
+
+    // Case (a): DELETE applied solely by replay (no local DeleteObject handler ran on `svc`).
+    let oid_a = c
+        .create_or_open(&named(ObjectKind::Counter, "c-direct-replay"))
+        .unwrap()
+        .object_id;
+    let term = leader.leader_term();
+    let writer_a = svc.clone();
+    let adding_a = Paused::at(&AFTER_ADD_LOOKUP, move || counter_add(&writer_a, oid_a, 7));
+
+    let mut del_wal = BinWriter::with_capacity(16);
+    del_wal.write_u8(WAL_CMD_DELETE_OBJECT);
+    del_wal.write_u64(oid_a);
+    let delete_idx_a = leader.propose(del_wal.into_vec()).unwrap().index;
+    assert!(wait_for(|| {
+        nodes.iter().all(|n| n.applied_index() >= delete_idx_a)
+    }));
+    assert_eq!(leader.leader_term(), term);
+
+    svc.recover_leadership().unwrap();
+
+    let add_err_a = adding_a.finish().unwrap_err();
+    assert!(
+        matches!(add_err_a, DataError::NotFound(_)),
+        "held writer after direct replay DELETE must get NotFound, got {add_err_a:?}"
+    );
+    assert_eq!(
+        leader.last_index(),
+        delete_idx_a,
+        "no write may be appended behind the replayed DELETE"
+    );
+    assert!(matches!(
+        c.open_object(NS, "c-direct-replay", Some(ObjectKind::Counter)),
+        Err(DataError::NotFound(_))
+    ));
+
+    // Case (b): single proposer, timed-out DeleteObject commits after partition heals, then
+    // replay applies WAL_CMD_DELETE_OBJECT in the same term.
+    let oid_b = c
+        .create_or_open(&named(ObjectKind::Counter, "c-timeout-replay"))
+        .unwrap()
+        .object_id;
+    let create_idx_b = leader.last_index();
+    let writer_b = svc.clone();
+    let adding_b = Paused::at(&AFTER_ADD_LOOKUP, move || counter_add(&writer_b, oid_b, 7));
+
+    partition_followers(&nodes, leader, true);
+    let del_err = c.delete_object(oid_b).unwrap_err();
+    assert!(
+        matches!(del_err, DataError::Timeout(_)),
+        "expected Timeout on partitioned delete, got {del_err:?}"
+    );
+    partition_followers(&nodes, leader, false);
+
+    let delete_idx_b = create_idx_b + 1;
+    assert!(wait_for(|| {
+        nodes.iter().all(|n| n.applied_index() >= delete_idx_b)
+    }));
+    assert_eq!(leader.leader_term(), term);
+
+    svc.recover_leadership().unwrap();
+
+    let add_err_b = adding_b.finish().unwrap_err();
+    assert!(
+        matches!(add_err_b, DataError::NotFound(_)),
+        "held writer after timed-out + replayed DELETE must get NotFound, got {add_err_b:?}"
+    );
+    assert_eq!(
+        leader.last_index(),
+        delete_idx_b,
+        "no write may be appended behind the timed-out + replayed DELETE"
+    );
+    assert!(matches!(
+        c.open_object(NS, "c-timeout-replay", Some(ObjectKind::Counter)),
+        Err(DataError::NotFound(_))
+    ));
+}
+
+#[test]
+fn timed_out_delete_blocks_a_held_writer_and_allows_delete_retry() {
+    // Issue #2570: even before any replay/resync runs, a DELETE whose append timed out marks the
+    // entry DeleteUnconfirmed so a held writer is refused Timeout (and appends nothing), while a
+    // retried DeleteObject once quorum returns succeeds cleanly and unlinks the object.
+    let (nodes, i) = three_voters();
+    let leader = &nodes[i];
+    let log = Arc::new(
+        RaftDataLog::from_node(leader.clone()).with_proposal_timeout(Duration::from_millis(250)),
+    );
+    let svc = DataService::with_raft_log(
+        DataServiceConfig::default(),
+        log,
+        Arc::new(MemoryStore::new()),
+        Arc::new(crate::ManualClock::new(1000)),
+    )
+    .unwrap();
+    let (server, mut c) = serve_without_reaper(svc);
+    let svc = server.service();
+
+    let oid = c
+        .create_or_open(&named(ObjectKind::Counter, "c2"))
+        .unwrap()
+        .object_id;
+    let create_idx = leader.last_index();
+
+    let writer = svc.clone();
+    let adding = Paused::at(&AFTER_ADD_LOOKUP, move || counter_add(&writer, oid, 7));
+
+    partition_followers(&nodes, leader, true);
+    let del_err = c.delete_object(oid).unwrap_err();
+    assert!(
+        matches!(del_err, DataError::Timeout(_)),
+        "expected Timeout on partitioned delete, got {del_err:?}"
+    );
+    partition_followers(&nodes, leader, false);
+
+    let delete_idx = create_idx + 1;
+    assert!(wait_for(|| {
+        nodes.iter().all(|n| n.applied_index() >= delete_idx)
+    }));
+
+    // Resume the held writer WITHOUT running recover_leadership().
+    let add_err = adding.finish().unwrap_err();
+    assert!(
+        matches!(add_err, DataError::Timeout(_)),
+        "held writer after timed-out DELETE must get Timeout, got {add_err:?}"
+    );
+    assert_eq!(
+        leader.last_index(),
+        delete_idx,
+        "no write may be appended behind the timed-out DELETE"
+    );
+
+    // Retrying DeleteObject on the same leader succeeds and unlinks the object.
+    c.delete_object(oid).unwrap();
+    assert!(matches!(
+        c.open_object(NS, "c2", Some(ObjectKind::Counter)),
+        Err(DataError::NotFound(_))
+    ));
+}

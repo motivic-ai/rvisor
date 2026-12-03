@@ -370,3 +370,157 @@ fn raft_stop_reply_codec() {
         assert!(RaftRpc::decode_payload(header.msg_type, &payload[..49]).is_err());
     }
 }
+
+#[test]
+fn raft_stop_leader_auto_transfers_to_healthy_voter() {
+    let (replicas, l) = cluster(3, 0);
+    let old_leader_id = replicas[l].node.node_id();
+    replicas[l].probe.rejects_ff.store(true, Ordering::Relaxed);
+
+    let n = replicas[l].node.applied_index() + 1;
+    let err = replicas[l].node.propose(vec![0xff]).unwrap_err();
+    assert_eq!(err, RaftError::StateMachineStopped(n));
+    assert_eq!(replicas[l].node.stopped_at(), Some(n));
+
+    wait(
+        "stopped leader did not automatically transfer leadership",
+        || {
+            replicas
+                .iter()
+                .any(|r| r.node.is_leader() && r.node.node_id() != old_leader_id)
+        },
+    );
+
+    let new_leader = replicas
+        .iter()
+        .find(|r| r.node.is_leader() && r.node.node_id() != old_leader_id)
+        .unwrap();
+    assert_eq!(new_leader.node.stopped_at(), None);
+    let end = new_leader.node.propose(vec![42]).unwrap().index;
+    assert_eq!(new_leader.node.applied_index(), end);
+    wait("stopped old leader did not commit new proposal", || {
+        replicas[l].node.commit_index() >= end
+    });
+    assert_eq!(replicas[l].node.applied_index(), n - 1);
+}
+
+#[test]
+fn raft_stop_leader_auto_transfers_to_lagging_healthy_voter() {
+    let (replicas, l) = cluster(3, 0);
+    let lagging = (l + 1) % 3;
+    let other_stopped = (l + 2) % 3;
+    let lagging_id = replicas[lagging].node.node_id();
+
+    // Partition the healthy voter so it falls behind by several entries.
+    replicas[lagging].node.set_partitioned(true);
+    for b in 1..=5u8 {
+        replicas[l].node.propose(vec![b]).unwrap();
+    }
+
+    // Stop BOTH the leader and the caught-up follower at the same entry.
+    replicas[l].probe.rejects_ff.store(true, Ordering::Relaxed);
+    replicas[other_stopped]
+        .probe
+        .rejects_ff
+        .store(true, Ordering::Relaxed);
+    let n = replicas[l].node.applied_index() + 1;
+    assert_eq!(
+        replicas[l].node.propose(vec![0xff]),
+        Err(RaftError::StateMachineStopped(n))
+    );
+    wait("other follower did not stop", || {
+        replicas[other_stopped].node.stopped_at() == Some(n)
+    });
+
+    // Heal the lagging healthy voter: the stopped leader must catch it up and transfer to it.
+    replicas[lagging].node.set_partitioned(false);
+    wait(
+        "lagging healthy voter did not catch up and become leader",
+        || replicas[lagging].node.is_leader() && replicas[lagging].node.applied_index() >= n,
+    );
+    assert_eq!(replicas[lagging].node.node_id(), lagging_id);
+    assert_eq!(replicas[lagging].node.stopped_at(), None);
+    let end = replicas[lagging].node.propose(vec![77]).unwrap().index;
+    assert_eq!(replicas[lagging].node.applied_index(), end);
+}
+
+#[test]
+fn raft_stop_elected_stopped_leader_auto_transfers_to_healthy_voter() {
+    let (replicas, l) = cluster(3, 0);
+    let stopped_follower = (l + 1) % 3;
+    let healthy_follower = (l + 2) % 3;
+
+    // Partition the healthy follower so the stopped follower ends up with a strictly longer log.
+    replicas[healthy_follower].node.set_partitioned(true);
+    replicas[stopped_follower]
+        .probe
+        .rejects_ff
+        .store(true, Ordering::Relaxed);
+    let n = replicas[l].node.propose(vec![0xff]).unwrap().index;
+    wait("stopped follower did not stop", || {
+        replicas[stopped_follower].node.stopped_at() == Some(n)
+    });
+
+    // Kill the old leader and heal the healthy follower: only the stopped follower has an
+    // up-to-date log, so it must win the election, replicate to the healthy follower, and then
+    // automatically transfer leadership to it.
+    replicas[l].node.kill();
+    replicas[healthy_follower].node.set_partitioned(false);
+
+    wait(
+        "healthy follower did not receive automatic leadership transfer from elected stopped leader",
+        || replicas[healthy_follower].node.is_leader(),
+    );
+    assert_eq!(replicas[healthy_follower].node.stopped_at(), None);
+    let end = replicas[healthy_follower]
+        .node
+        .propose(vec![99])
+        .unwrap()
+        .index;
+    assert_eq!(replicas[healthy_follower].node.applied_index(), end);
+}
+
+#[test]
+fn raft_stop_all_voters_stopped_no_ping_pong() {
+    let (replicas, l) = cluster(3, 0);
+    let initial_term = replicas[l].node.leader_term();
+    for r in &replicas {
+        r.probe.rejects_ff.store(true, Ordering::Relaxed);
+    }
+    let n = replicas[l].node.applied_index() + 1;
+    let err = replicas[l].node.propose(vec![0xff]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RaftError::StateMachineStopped(idx) if idx == n
+        ),
+        "unexpected propose error: {err:?}"
+    );
+    wait("all voters did not stop with a stable leader", || {
+        replicas.iter().all(|r| r.node.stopped_at() == Some(n))
+            && replicas.iter().any(|r| r.node.is_leader())
+    });
+
+    // While entry `n` is still propagating, at most `voters - 1` (2) transfers can race before
+    // every voter applies `n` and stops. Once every voter has stopped, leadership must remain
+    // completely stable with zero ping-pong.
+    let leader_idx = replicas.iter().position(|r| r.node.is_leader()).unwrap();
+    let leader_id = replicas[leader_idx].node.node_id();
+    let term_before = replicas[leader_idx].node.leader_term();
+    assert!(
+        term_before.0 <= initial_term.0 + 2,
+        "unexpected extra elections while all voters stopped: initial={initial_term:?}, now={term_before:?}"
+    );
+
+    thread::sleep(Duration::from_millis(600));
+    assert!(
+        replicas[leader_idx].node.is_leader(),
+        "stopped leader should retain leadership when every voter is stopped"
+    );
+    assert_eq!(replicas[leader_idx].node.leader_id(), Some(leader_id));
+    assert_eq!(
+        replicas[leader_idx].node.leader_term(),
+        term_before,
+        "term must not advance (no leadership ping-pong when all voters are stopped)"
+    );
+}

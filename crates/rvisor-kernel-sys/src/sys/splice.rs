@@ -75,6 +75,11 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         return Errno::EINVAL.into();
     }
 
+    // Linux `signalfd` defines neither `.splice_read` nor `.splice_write`.
+    if in_info.kind == FileKind::SIGNALFD || out_info.kind == FileKind::SIGNALFD {
+        return Errno::EINVAL.into();
+    }
+
     // Resolve optional explicit offsets and verify seekability of non-pipe descriptors.
     let in_pos = if off_in_ptr != 0 {
         tri!(vfs.lseek(ctx.thread, fd_table, fd_in, SeekFrom::Current(0)));
@@ -117,10 +122,13 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let out_space = if out_is_pipe {
         let nonblock =
             splice_nonblock || is_fd_nonblock(vfs, ctx.thread, fd_table, fd_out).unwrap_or(true);
-        match vfs
-            .pipe_store()
-            .wait_writable(out_info.meta.backend_id, 1, nonblock, ctx.owner, ctx.thread)
-        {
+        match vfs.pipe_store().wait_writable(
+            out_info.meta.backend_id,
+            1,
+            nonblock,
+            ctx.owner,
+            ctx.thread,
+        ) {
             Ok(space) => space,
             Err(Errno::EPIPE) => {
                 queue_sigpipe(ctx);

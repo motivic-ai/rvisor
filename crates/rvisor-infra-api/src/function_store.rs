@@ -245,6 +245,9 @@ fn runtime_from_byte(b: u8) -> Result<JobRuntime, EntryCodecError> {
     match b {
         0 => Ok(JobRuntime::Rvisor),
         1 => Ok(JobRuntime::Bare),
+        2 => Err(EntryCodecError(
+            crate::routes::VIVID_SANDBOX_ONLY.to_owned(),
+        )),
         other => Err(EntryCodecError(format!("unknown job runtime byte {other}"))),
     }
 }
@@ -1240,9 +1243,13 @@ mod tests {
     };
 
     #[test]
-    fn stored_runtime_byte_of_the_reserved_vivid_runtime_is_refused() {
+    fn stored_runtime_byte_of_the_vivid_function_runtime_is_refused() {
         assert_eq!(runtime_from_byte(1).ok(), Some(JobRuntime::Bare));
-        assert!(runtime_from_byte(runtime_to_byte(JobRuntime::Vivid)).is_err());
+        let err = runtime_from_byte(runtime_to_byte(JobRuntime::Vivid)).unwrap_err();
+        assert!(
+            err.to_string().contains("`vivid` runs sandboxes only"),
+            "{err}"
+        );
     }
 
     struct ToggleBacking {

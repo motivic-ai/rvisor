@@ -41,6 +41,7 @@ fn sample_manifest(ami_id: &str, arch: &str, version: BinaryVersion) -> AmiManif
             ("vm.max_map_count".to_owned(), "262144".to_owned()),
         ],
         registry_digest: MachineRegistry::builtin().registry_digest(),
+        host_features: Default::default(),
     }
 }
 

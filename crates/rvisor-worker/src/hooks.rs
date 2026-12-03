@@ -936,7 +936,7 @@ impl GpuScrubAdapter for DefaultGpuCleanupAdapter {
                 Some(GpuSlotState::Clean) => {}
                 Some(other) => {
                     return Err(format!(
-                        "GPU minor {minor} cannot be assigned to {job_id:?} in state {other:?}"
+                        "GPU minor {minor} cannot be assigned to {job_id} in state {other:?}"
                     ));
                 }
                 None => return Err(format!("unknown GPU minor {minor}")),
@@ -990,13 +990,13 @@ impl GpuScrubAdapter for DefaultGpuCleanupAdapter {
             match guard.slots.get(&slot.host_minor) {
                 Some(GpuSlotState::Assigned(owner)) if *owner != job_id => {
                     return Err(format!(
-                        "GPU minor {} is already assigned to {owner:?}, cannot adopt for {job_id:?}",
+                        "GPU minor {} is already assigned to {owner}, cannot adopt for {job_id}",
                         slot.host_minor
                     ));
                 }
                 Some(GpuSlotState::Faulted(reason)) => {
                     return Err(format!(
-                        "GPU minor {} is faulted ({reason}), cannot adopt for {job_id:?}",
+                        "GPU minor {} is faulted ({reason}), cannot adopt for {job_id}",
                         slot.host_minor
                     ));
                 }
@@ -1866,23 +1866,23 @@ impl PersistedGpuScrubAdapter {
                 && owner != job_id
             {
                 return Err(format!(
-                    "GPU slot {slot:?} is already leased to {owner:?}, cannot adopt for {job_id:?}"
+                    "GPU slot {slot:?} is already leased to {owner}, cannot adopt for {job_id}"
                 ));
             }
             match guard.manager.state(slot) {
                 Some(GpuLeaseState::Assigned { job_id: owner, .. }) if *owner != job_id => {
                     return Err(format!(
-                        "GPU slot {slot:?} is already assigned to {owner:?}, cannot adopt for {job_id:?}"
+                        "GPU slot {slot:?} is already assigned to {owner}, cannot adopt for {job_id}"
                     ));
                 }
                 Some(GpuLeaseState::Faulted { reason }) => {
                     return Err(format!(
-                        "GPU slot {slot:?} is faulted ({reason}), cannot adopt for {job_id:?}"
+                        "GPU slot {slot:?} is faulted ({reason}), cannot adopt for {job_id}"
                     ));
                 }
                 Some(state @ (GpuLeaseState::Scrubbing | GpuLeaseState::HealthChecking)) => {
                     return Err(format!(
-                        "GPU slot {slot:?} is in {state:?}, cannot adopt for {job_id:?}"
+                        "GPU slot {slot:?} is in {state:?}, cannot adopt for {job_id}"
                     ));
                 }
                 Some(_) => {}
@@ -2018,7 +2018,7 @@ impl GpuScrubAdapter for PersistedGpuScrubAdapter {
                 })
                 .copied()
                 .ok_or_else(|| {
-                    format!("GPU minor {minor} has no Clean slot assignable to {job_id:?}")
+                    format!("GPU minor {minor} has no Clean slot assignable to {job_id}")
                 })?;
             chosen.push(clean_slot);
         }
@@ -2035,7 +2035,7 @@ impl GpuScrubAdapter for PersistedGpuScrubAdapter {
         let assignable = guard.manager.assignable_slots();
         if assignable.len() < needed {
             return Err(format!(
-                "only {} clean GPU slot(s) available for {job_id:?}, need {needed}",
+                "only {} clean GPU slot(s) available for {job_id}, need {needed}",
                 assignable.len()
             ));
         }
@@ -2321,7 +2321,7 @@ impl GpuCleanupHook {
                         failed.insert(job_id);
                         let _ = writeln!(
                             io::stderr(),
-                            "rvisor-worker: confined gpuio broker cleanup failed for {job_id:?}: {err}"
+                            "rvisor-worker: confined gpuio broker cleanup failed for {job_id}: {err}"
                         );
                     }
                     return GpuCleanupReport {
@@ -2587,8 +2587,12 @@ mod tests {
         assert_eq!(adapter.slot_state(0), Some(GpuSlotState::Assigned(job)));
         assert_eq!(adapter.slot_state(1), Some(GpuSlotState::Clean));
 
-        // Slot 0 cannot be double-assigned.
-        assert!(hook.on_job_assign(next_job, &[0]).is_err());
+        // Slot 0 cannot be double-assigned, and the refusal names the job by its text.
+        let refused = hook.on_job_assign(next_job, &[0]).unwrap_err();
+        assert!(
+            refused.starts_with("GPU minor 0 cannot be assigned to job-0010000000000006 in state"),
+            "{refused}"
+        );
 
         // Cleanup marks slot 0 dirty and detaches broker tracking.
         let report = hook.on_job_cleanup(job, GpuCleanupReason::SandboxExited);
