@@ -8,12 +8,13 @@
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -2681,9 +2682,26 @@ fn mapped_memory_is_supplied_ahead_of_the_guest() {
 
     let supply_whole = |memory: &MappedMemory, path: &Path, len: u64| {
         let (memory, file) = (memory.clone(), open_disk(path, false));
-        thread::spawn(move || memory.map_piece(0, file.as_fd(), 0, len))
-            .join()
-            .expect("supplying thread")
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let result = memory.map_piece(0, file.as_fd(), 0, len);
+            let _ = tx.send(result);
+        });
+        let result = match rx.recv_timeout(LINUX_CMD_DEADLINE) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!(
+                    "supplying thread timed out after {LINUX_CMD_DEADLINE:?} mapping {}",
+                    path.display()
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                handle.join().expect("supplying thread panicked");
+                unreachable!("supplying thread exited without sending a result");
+            }
+        };
+        handle.join().expect("supplying thread");
+        result
     };
     assert_eq!(supply_whole(&image_memory, &image_path, len), Ok(()));
 
@@ -7371,9 +7389,21 @@ fn restore_partial_save_ram_matches_eager_twin_byte_for_byte() {
         "the partial twin did not reply"
     );
     partial.pause().expect("pause the partial twin");
+    let before_calls = calls.lock().expect("calls").clone();
+    let before_count = before_calls.len();
+    let before_units: BTreeSet<u64> = before_calls.iter().map(|&o| o - o % PARTIAL_UNIT).collect();
+    for unit in [0x28_0000u64, 0x2c_0000, 0x34_0000] {
+        assert!(
+            before_units.contains(&unit),
+            "the guest should have fetched touched missing unit {unit:#x} before save_ram \
+             (got {before_units:#x?})"
+        );
+    }
     assert!(
-        calls.lock().expect("calls").len() >= 3,
-        "the guest touches three missing units"
+        (before_units.len() as u64) < PARTIAL_MISSING_UNITS,
+        "at least one missing unit must remain unfetched when save_ram begins \
+         (got {} of {PARTIAL_MISSING_UNITS}: {before_units:#x?})",
+        before_units.len()
     );
     let mut partial_saved = Vec::with_capacity(MIN_RAM_BYTES as usize);
     partial
@@ -7405,6 +7435,28 @@ fn restore_partial_save_ram_matches_eager_twin_byte_for_byte() {
             "the resolver was called for {offset:#x}, which was not missing"
         );
     }
+    let after_units: BTreeSet<u64> = calls[before_count..]
+        .iter()
+        .map(|&o| o - o % PARTIAL_UNIT)
+        .collect();
+    assert!(
+        !after_units.is_empty(),
+        "save_ram should have fetched at least one remaining missing unit"
+    );
+    assert!(
+        before_units.is_disjoint(&after_units),
+        "save_ram re-fetched units already supplied before save_ram: \
+         before={before_units:#x?}, after={after_units:#x?}"
+    );
+    let expected_units: BTreeSet<u64> = PARTIAL_MISSING
+        .iter()
+        .flat_map(|&(start, len)| (start..start + len).step_by(PARTIAL_UNIT as usize))
+        .collect();
+    let all_units: BTreeSet<u64> = before_units.union(&after_units).copied().collect();
+    assert_eq!(
+        all_units, expected_units,
+        "before_units union after_units should cover every missing unit"
+    );
 }
 
 /// A resolver that fails for a page the guest touches ends the machine with a platform error,
