@@ -497,24 +497,37 @@ fn malformed_and_adversarial_http_and_json_responses_rejected() {
     }
     let _ = server.join().unwrap();
 
-    // Oversized response body and oversized headers rejected against max_response_bytes.
+    // Oversized valid location JSON body and oversized headers rejected against max_response_bytes.
     let (addr_big, server_big) = spawn_fixed_count_server(2, |_req, stream| {
-        let big = "a".repeat(2048);
+        let pad = "a".repeat(2048);
+        let big_valid_json = format!(
+            r#"{{"worker_id":1,"tunnel_addr":"127.0.0.1:9000","region_id":1,"epoch":1,"tenant_id":1,"environment_id":1,"network_id":1,"mesh_ids":[],"pad":"{pad}"}}"#
+        );
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big}",
-            big.len()
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big_valid_json}",
+            big_valid_json.len()
         );
         let _ = stream.write_all(resp.as_bytes());
     });
     let client_small =
         ApiLocationFetch::new(ApiLocationClientConfig::new(addr_big).with_max_response_bytes(256))
             .unwrap();
-    assert!(client_small.fetch(job_id).is_err());
+    let err_small = client_small.fetch(job_id).unwrap_err();
+    assert!(
+        err_small.message().contains("max_response_bytes"),
+        "expected max_response_bytes error, got: {}",
+        err_small.message()
+    );
 
     let client_tiny_hdr =
         ApiLocationFetch::new(ApiLocationClientConfig::new(addr_big).with_max_response_bytes(16))
             .unwrap();
-    assert!(client_tiny_hdr.fetch(job_id).is_err());
+    let err_tiny_hdr = client_tiny_hdr.fetch(job_id).unwrap_err();
+    assert!(
+        err_tiny_hdr.message().contains("max_response_bytes"),
+        "expected max_response_bytes header error, got: {}",
+        err_tiny_hdr.message()
+    );
     let _ = server_big.join().unwrap();
 }
 

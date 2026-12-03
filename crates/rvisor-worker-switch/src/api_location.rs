@@ -96,31 +96,14 @@ impl ApiLocationClientConfig {
                 "max_response_bytes must be greater than zero",
             ));
         }
-        if self.base_addr.port() == 0 {
-            return Err(LocationFetchError::new("base_addr port must not be 0"));
-        }
-        if self.base_addr.ip().is_unspecified() {
-            return Err(LocationFetchError::new(
-                "base_addr IP must not be unspecified",
-            ));
-        }
-        if self.base_addr.ip().is_multicast() {
-            return Err(LocationFetchError::new(
-                "base_addr IP must not be multicast",
-            ));
-        }
-        if is_ipv4_limited_broadcast(self.base_addr.ip()) {
-            return Err(LocationFetchError::new(
-                "base_addr IP must not be broadcast",
-            ));
-        }
+        validate_concrete_socket_addr(self.base_addr, "base_addr")?;
         if let Some(tok) = &self.bearer_token {
             if tok.is_empty() {
                 return Err(LocationFetchError::new("bearer_token must not be empty"));
             }
-            if tok.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            if tok.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 return Err(LocationFetchError::new(
-                    "bearer_token must not contain CR, LF, or NUL",
+                    "bearer_token must not contain ASCII control characters",
                 ));
             }
         }
@@ -724,6 +707,24 @@ fn decode_chunked_body(
 // Location JSON Decoding & Validation
 // ===========================================================================
 
+fn is_unspecified_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+        }
+    }
+}
+
+fn is_multicast_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_multicast(),
+        IpAddr::V6(v6) => {
+            v6.is_multicast() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_multicast())
+        }
+    }
+}
+
 fn is_ipv4_limited_broadcast(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_broadcast(),
@@ -731,28 +732,35 @@ fn is_ipv4_limited_broadcast(ip: IpAddr) -> bool {
     }
 }
 
+fn validate_concrete_socket_addr(addr: SocketAddr, label: &str) -> Result<(), LocationFetchError> {
+    if addr.port() == 0 {
+        return Err(LocationFetchError::new(format!(
+            "{label} port must not be 0"
+        )));
+    }
+    if is_unspecified_addr(addr.ip()) {
+        return Err(LocationFetchError::new(format!(
+            "{label} IP must not be unspecified"
+        )));
+    }
+    if is_multicast_addr(addr.ip()) {
+        return Err(LocationFetchError::new(format!(
+            "{label} IP must not be multicast"
+        )));
+    }
+    if is_ipv4_limited_broadcast(addr.ip()) {
+        return Err(LocationFetchError::new(format!(
+            "{label} IP must not be broadcast"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_tunnel_addr(raw: &str) -> Result<SocketAddr, LocationFetchError> {
     let addr = raw
         .parse::<SocketAddr>()
         .map_err(|_| LocationFetchError::new("invalid tunnel_addr socket address"))?;
-    if addr.port() == 0 {
-        return Err(LocationFetchError::new("tunnel_addr port must not be 0"));
-    }
-    if addr.ip().is_unspecified() {
-        return Err(LocationFetchError::new(
-            "tunnel_addr IP must not be unspecified",
-        ));
-    }
-    if addr.ip().is_multicast() {
-        return Err(LocationFetchError::new(
-            "tunnel_addr IP must not be multicast",
-        ));
-    }
-    if is_ipv4_limited_broadcast(addr.ip()) {
-        return Err(LocationFetchError::new(
-            "tunnel_addr IP must not be broadcast",
-        ));
-    }
+    validate_concrete_socket_addr(addr, "tunnel_addr")?;
     Ok(addr)
 }
 
@@ -1227,8 +1235,10 @@ mod tests {
             "127.0.0.1:0",
             "0.0.0.0:8080",
             "[::]:8080",
+            "[::ffff:0.0.0.0]:8080",
             "224.0.0.1:8080",
             "[ff02::1]:8080",
+            "[::ffff:224.0.0.1]:8080",
             "255.255.255.255:8080",
             "[::ffff:255.255.255.255]:8080",
         ] {
@@ -1239,8 +1249,16 @@ mod tests {
             );
         }
 
-        // Empty and CR/LF/NUL bearer tokens rejected without leaking the token.
-        for bad_tok in ["", "tok\r\nX-Inject: 1", "tok\nline", "tok\0nul", "tok\r"] {
+        // Empty and ASCII control-character bearer tokens rejected without leaking the token.
+        for bad_tok in [
+            "",
+            "tok\r\nX-Inject: 1",
+            "tok\nline",
+            "tok\0nul",
+            "tok\r",
+            "tok\ttab",
+            "tok\x7fdel",
+        ] {
             let err = ApiLocationClientConfig::new(loopback)
                 .with_bearer_token(bad_tok)
                 .validate()
@@ -1298,21 +1316,43 @@ mod tests {
     fn parse_rejects_malformed_and_invalid_fields() {
         let job_id = JobId::new(2, 9);
 
-        // Non-object top-level, trailing garbage, duplicate keys, unescaped control char.
+        // Non-object top-level and trailing garbage.
         for bad in [
             "[]",
             "null",
             "42",
             r#""str""#,
             &format!("{} trailing", valid_json_body()),
-            r#"{"worker_id":1,"worker_id":2}"#,
-            "{\"worker_id\":1,\"tunnel_addr\":\"127.0.0.1:9\n\"}",
         ] {
             assert!(
                 parse_location_entry(job_id, bad.as_bytes()).is_err(),
                 "expected error for: {bad}"
             );
         }
+
+        // Duplicate key on an otherwise complete, valid location object.
+        let dup_body = format!(
+            "{},\"worker_id\":99}}",
+            valid_json_body().trim_end_matches('}')
+        );
+        let dup_err = parse_location_entry(job_id, dup_body.as_bytes()).unwrap_err();
+        assert!(
+            dup_err.message().contains("duplicate key"),
+            "expected duplicate key error, got: {}",
+            dup_err.message()
+        );
+
+        // Unescaped control character in an otherwise complete, valid location object.
+        let ctrl_body = format!(
+            "{},\"extra\":\"line1\nline2\"}}",
+            valid_json_body().trim_end_matches('}')
+        );
+        let ctrl_err = parse_location_entry(job_id, ctrl_body.as_bytes()).unwrap_err();
+        assert!(
+            ctrl_err.message().contains("control character"),
+            "expected control character error, got: {}",
+            ctrl_err.message()
+        );
 
         // Deeply nested JSON rejected cleanly without stack overflow.
         let deep = format!(
@@ -1329,8 +1369,10 @@ mod tests {
             "127.0.0.1:0",
             "0.0.0.0:9000",
             "[::]:9000",
+            "[::ffff:0.0.0.0]:9000",
             "224.0.0.1:9000",
             "[ff02::1]:9000",
+            "[::ffff:224.0.0.1]:9000",
             "255.255.255.255:9000",
             "[::ffff:255.255.255.255]:9000",
         ] {
