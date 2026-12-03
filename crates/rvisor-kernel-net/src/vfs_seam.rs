@@ -824,15 +824,13 @@ impl NetSubsystem {
     /// # Caller Guarantees
     /// - `thread` must be registered with the same [`rvisor_kernel_table::QuiescenceDomain`]
     ///   as the [`Vfs`] passed to [`Self::register_with_vfs`] (asserted at runtime).
-    /// - The calling thread must hold no `rvisor-kernel-table` levelled lock
-    ///   (`held_lock_count() == 0`, asserted at runtime) and no other lock that this call can
-    ///   take, which the assertion does not see: the locks this subsystem and the [`Vfs`]
-    ///   take internally (`UnixTable`, the waiter maps, `Vfs` mutexes), and whatever the
-    ///   deferred work takes, which is every `ReadinessListener::on_ready` registered on a
-    ///   woken socket, the wait-queue and `epoll` wakes, and the release, through its file
-    ///   operations, of each file description whose last reference the hitlist held, of
-    ///   whatever file kind. A lock that none of those takes may be held, provided no other
-    ///   thread waits for it while holding one of them.
+    /// - The caller must hold no `rvisor-kernel-table` levelled lock. With a live registered
+    ///   `Vfs`, the pass asserts `held_lock_count() == 0`. The caller must also leave free
+    ///   every lock the pass or any of its callees may acquire, including during readiness
+    ///   callbacks, wait-queue and `epoll` wakes, file-release hooks, file operations of any
+    ///   kind, filesystem teardown, and any further collection they trigger. A caller may
+    ///   hold another lock only if the call can complete without waiting, directly or through
+    ///   other threads, for the caller to release it.
     /// - May be called with guest tasks stopped or running:
     ///   - Under a stop-the-world pause, one call is a fixpoint: every unreachable group
     ///     (including groups reachable only from another unreachable group) has its
@@ -842,6 +840,8 @@ impl NetSubsystem {
     ///     `epoll` readiness check in progress on a member holds a poll pin, which is not
     ///     a root: the group's rights-bearing messages are emptied all the same and that
     ///     member is released when the check ends.
+    /// - A collection invoked during an active release drain leaves its queued releases and
+    ///   their resulting wakes to the outermost drain.
     /// - Returns [`GcStats::default()`] without running if [`Self::register_with_vfs`]
     ///   has not been called or the `Vfs` has already been dropped.
     pub fn collect_unix_garbage(&self, thread: &RegisteredThread) -> GcStats {
@@ -874,7 +874,8 @@ impl NetSubsystem {
             &mut deferred,
         );
 
-        // Deliver peer wakeups and drop the hitlist's in-flight references outside all locks.
+        // Deliver peer wakeups and drop the hitlist's in-flight references after dropping the
+        // scan's locks, subject to the caller's lock preconditions.
         // Unreachable sockets reach zero references by ordinary counting and run `finish_release`.
         self.execute_deferred(deferred, Some(vfs), Some(thread));
 
