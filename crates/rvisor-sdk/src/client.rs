@@ -39,10 +39,10 @@ use crate::types::{
     generate_request_id, parse_kv_lines, validate_path_segment, validate_snapshot_manifest_digest,
 };
 use crate::workflows::{
-    CreateWorkflowRequest, DeleteWorkflowResponse, PatchWorkflowRequest, RecordWorkflowStepRequest,
-    StartWorkflowRunRequest, WorkflowDefinition, WorkflowListResponse, WorkflowRun,
-    WorkflowRunListResponse, WorkflowStepCheckpointResponse, validate_run_id, validate_step_key,
-    validate_workflow_name,
+    ClaimWorkflowRunnerRequest, CreateWorkflowRequest, DeleteWorkflowResponse,
+    PatchWorkflowRequest, RecordWorkflowStepRequest, StartWorkflowRunRequest, WorkflowDefinition,
+    WorkflowListResponse, WorkflowRun, WorkflowRunListResponse, WorkflowStepCheckpointResponse,
+    validate_run_id, validate_step_key, validate_workflow_name,
 };
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1579,6 +1579,30 @@ impl Client {
             tenant_id,
         )?;
         let resp = self.http()?.request("POST", &path, &[], None)?;
+        ensure_success(&path, &resp, &[200])?;
+        let val = parse_json(resp.body_str()?.trim())?;
+        WorkflowRun::from_json_value(&val)
+    }
+
+    /// `POST /v1/workflows/<name>/runs/<run_id>/runner[?tenant_id=<id>]` — claim runner ownership
+    /// for a workflow run at the given attempt.
+    pub fn claim_workflow_runner(
+        &self,
+        name: &str,
+        run_id: &str,
+        req: &ClaimWorkflowRunnerRequest,
+    ) -> Result<WorkflowRun> {
+        validate_workflow_name(name)?;
+        validate_run_id(run_id)?;
+        let payload = req.to_json_value()?.to_json_string();
+        let path = append_tenant_query(
+            format!("/v1/workflows/{name}/runs/{run_id}/runner"),
+            req.tenant_id,
+        )?;
+        let headers = [("Content-Type", "application/json")];
+        let resp = self
+            .http()?
+            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         WorkflowRun::from_json_value(&val)

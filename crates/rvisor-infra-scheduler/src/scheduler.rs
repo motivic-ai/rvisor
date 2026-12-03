@@ -36,7 +36,9 @@ use crate::batch::{
     discover_membership_shard_count, effective_batch_room_shards,
 };
 use crate::diagnostics::{Diagnostics, write_lines};
-use crate::log_handle::{ExitAppendResult, LogHandle, PlacementAppendResult, RemoteLogHandle};
+use crate::log_handle::{
+    ExitAppendResult, ExitWrite, LogHandle, PlacementAppendResult, RemoteLogHandle,
+};
 use crate::membership_bridge::{
     MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipWorkerBridge,
     MembershipWorkerSink,
@@ -77,6 +79,12 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// Maximum number of [`SpawnItem`]s packed into a single [`SpawnBatch`] frame
 /// so large backlogs never exceed [`rvisor_protocol::MAX_FRAME_PAYLOAD_LEN`].
 pub const MAX_SPAWN_BATCH_ITEMS: usize = 1024;
+/// Maximum outstanding exits and terminate replies per session.
+const MAX_EXIT_BATCH: usize = if cfg!(test) { 8 } else { 1024 };
+/// The frame types a session reads past without finishing its submitted exits. `WorkerMessage`
+/// keeps its wire numbers private; a test compares these with encoded frames.
+const EXIT_REPORT: u16 = 12;
+const TERMINATE_RESPONSE: u16 = 9;
 
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,7 +94,9 @@ const MAX_REMEMBERED_IDENTITIES: usize = 16_384;
 /// The bytes of worker frames that may wait for session threads, over every connection the
 /// scheduler accepts: a connection's share is this over `max_connections`, 16 MiB at the
 /// default. While a worker's queued frames fit its share its reader goes on reading, so a
-/// renewal does not wait for the session thread through a burst of reports that long.
+/// renewal does not wait for the session thread through a burst of reports that long. An empty
+/// queue takes one frame larger than the share, so a connection holds at most the larger of
+/// its share and one frame.
 const SESSION_BACKLOG_TOTAL_BYTES: usize = 4 << 30;
 /// A wait this long on the path of a lease renewal is logged. A worker renews half way through
 /// its lease, so a few of these in a row are a worker that fences itself.
@@ -779,6 +789,7 @@ struct SchedulerState {
     exclusion_initial_backoff_ms: u64,
     exclusion_max_backoff_ms: u64,
     all_excluded_timeout_ms: u64,
+    exits_in_flight: HashSet<JobId>,
     pending_exits: HashMap<(JobId, PlacementEpoch), PendingExit>,
     pending_exit_order: VecDeque<(JobId, PlacementEpoch)>,
 }
@@ -814,6 +825,7 @@ impl SchedulerState {
             exclusion_initial_backoff_ms: DEFAULT_EXCLUSION_INITIAL_BACKOFF_MS,
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
+            exits_in_flight: HashSet::new(),
             pending_exits: HashMap::new(),
             pending_exit_order: VecDeque::new(),
         }
@@ -918,7 +930,11 @@ impl SchedulerState {
     }
 
     fn earliest_pending_exit_retry(&self) -> Option<Instant> {
-        self.pending_exits.values().map(|e| e.retry_after).min()
+        self.pending_exits
+            .values()
+            .filter(|e| !self.exits_in_flight.contains(&e.record.job_id))
+            .map(|e| e.retry_after)
+            .min()
     }
 
     /// When the lease of session `(worker_id, lease_term)` ends; `None` once it has.
@@ -1052,6 +1068,9 @@ impl SchedulerState {
         }
         let mut out = Vec::new();
         for (at, job_id) in self.batch_backlog.window(MAX_SPAWN_BATCH_ITEMS) {
+            if self.exits_in_flight.contains(&job_id) {
+                continue;
+            }
             let Some(job) = self.jobs.get(&job_id) else {
                 self.batch_backlog.remove(at, job_id);
                 continue;
@@ -1187,6 +1206,10 @@ impl SchedulerState {
             let Some(job_id) = self.pending_queue.pop_front() else {
                 break;
             };
+            if self.exits_in_flight.contains(&job_id) {
+                self.pending_queue.push_back(job_id);
+                continue;
+            }
             let Some(job) = self
                 .jobs
                 .get(&job_id)
@@ -1523,6 +1546,15 @@ struct SchedulerShared {
     diagnostics: Diagnostics,
     #[cfg(test)]
     stall_started: Option<mpsc::Sender<Instant>>,
+    #[cfg(test)]
+    before_session_decode: Option<Box<dyn Fn(u64) + Send + Sync>>,
+    #[cfg(test)]
+    cancel_wait_deadline: Option<Box<dyn Fn(Instant) -> Instant + Send + Sync>>,
+    #[cfg(test)]
+    pipeline_event: Option<Box<dyn Fn(PipelineEvent) + Send + Sync>>,
+    #[cfg(test)]
+    fail_finisher_start: bool,
+    serial_exits: AtomicBool,
     lease_duration_ms: u64,
     fence_margin_ms: u64,
     telemetry_interval_ms: u32,
@@ -1551,6 +1583,50 @@ impl SchedulerShared {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.taken = (Instant::now(), Location::caller());
         state
+    }
+
+    #[track_caller]
+    fn after_exits<'a>(
+        &self,
+        mut state: MutexGuard<'a, SchedulerState>,
+        blocked: impl Fn(&SchedulerState) -> Option<JobId>,
+    ) -> MutexGuard<'a, SchedulerState> {
+        while !state.shutdown
+            && !state.exits_in_flight.is_empty()
+            && let Some(_id) = blocked(&state)
+        {
+            #[cfg(test)]
+            self.pipeline_event(PipelineEvent::Fenced(_id));
+            state = self
+                .commit_cv
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+            state.taken = (Instant::now(), Location::caller());
+        }
+        state
+    }
+
+    fn after_exit<'a>(
+        &self,
+        state: MutexGuard<'a, SchedulerState>,
+        job: JobId,
+    ) -> MutexGuard<'a, SchedulerState> {
+        self.after_exits(state, |s| s.exits_in_flight.contains(&job).then_some(job))
+    }
+
+    fn after_worker_exits(
+        &self,
+        worker: WorkerId,
+        lease_matches: impl Fn(LeaseTerm) -> bool,
+    ) -> MutexGuard<'_, SchedulerState> {
+        self.after_exits(self.lock_state(), |s| {
+            s.exits_in_flight.iter().copied().find(|id| {
+                s.jobs
+                    .get(id)
+                    .and_then(|j| j.active_placement.as_ref())
+                    .is_some_and(|a| a.worker_id == worker && lease_matches(a.lease_term))
+            })
+        })
     }
 
     fn report_slow_placement(&self, (held, dispatches, pending): (Duration, usize, usize)) {
@@ -1587,6 +1663,9 @@ impl SchedulerShared {
         let mut rollback_summaries: Vec<WorkerSummary> = Vec::new();
         {
             let mut state = self.lock_state();
+            if state.shutdown {
+                return;
+            }
             let now = Instant::now();
             let mut any_rolled_back = false;
             for dispatch in dispatches {
@@ -1656,6 +1735,9 @@ impl SchedulerShared {
                     stage_trace::emit("placed", dispatch.job_id);
                     let should_send = {
                         let mut state = self.lock_state();
+                        if state.shutdown {
+                            return;
+                        }
                         let now = Instant::now();
                         let mut send = false;
                         if let Some(job) = state.jobs.get_mut(&dispatch.job_id)
@@ -1834,6 +1916,9 @@ impl SchedulerShared {
         action: RollbackAction,
     ) -> Option<WorkerSummary> {
         let mut state = self.lock_state();
+        if state.shutdown {
+            return None;
+        }
         let summary = rollback_failed_commit_locked(
             &mut state, job_id, worker_id, lease_term, attempt, epoch, action,
         );
@@ -2212,6 +2297,15 @@ impl SchedulerServer {
             diagnostics,
             #[cfg(test)]
             stall_started: None,
+            #[cfg(test)]
+            before_session_decode: None,
+            #[cfg(test)]
+            cancel_wait_deadline: None,
+            #[cfg(test)]
+            pipeline_event: None,
+            #[cfg(test)]
+            fail_finisher_start: false,
+            serial_exits: AtomicBool::new(false),
             lease_duration_ms: config.lease_duration_ms,
             fence_margin_ms: config.fence_margin_ms,
             telemetry_interval_ms: config.telemetry_interval_ms,
@@ -2318,6 +2412,12 @@ impl SchedulerServer {
     /// Return the bound TCP listener address (resolved when bound to port `0`).
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Select serial exit handling for benchmark sessions started after this call.
+    #[doc(hidden)]
+    pub fn set_serial_exits(&self, serial: bool) {
+        self.shared.serial_exits.store(serial, Ordering::Release);
     }
 
     /// Access the colocated [`SharedShardLog`] when running in embedded log mode.
@@ -2535,12 +2635,15 @@ impl SchedulerServer {
         active_jobs: &[(JobId, PlacementEpoch)],
     ) -> usize {
         let active_set: HashSet<(JobId, PlacementEpoch)> = active_jobs.iter().copied().collect();
-        let stale_exits: Vec<(ExitRecord, Option<String>)> = {
-            let mut state = self.shared.lock_state();
-            if !state
-                .workers
-                .get(&worker_id)
-                .is_some_and(|w| w.lease_term == lease_term)
+        let stale_exits = {
+            let mut state = self
+                .shared
+                .after_worker_exits(worker_id, |term| term < lease_term);
+            if state.shutdown
+                || !state
+                    .workers
+                    .get(&worker_id)
+                    .is_some_and(|w| w.lease_term == lease_term)
             {
                 return 0;
             }
@@ -2574,12 +2677,12 @@ impl SchedulerServer {
                     exits.push((rec, msg));
                 }
             }
-            exits
+            claim_scheduler_exits(&self.shared, &mut state, exits)
         };
 
         let count = stale_exits.len();
-        for (rec, msg) in stale_exits {
-            submit_scheduler_exit(&self.shared, rec, msg);
+        for (flight, rec, msg) in stale_exits {
+            commit_exit(flight, rec, msg, false);
         }
         count
     }
@@ -2715,6 +2818,7 @@ impl SchedulerServer {
             // Gate behind any in-flight `append_placement` so we never race between
             // `prepare_dispatches` and `execute_dispatches`.
             loop {
+                state = self.shared.after_exit(state, job_id);
                 if state.shutdown {
                     return Ok(CancelPlacementOutcome::TimedOutLeaseLive);
                 }
@@ -2856,6 +2960,13 @@ impl SchedulerServer {
                     .enqueue(&WorkerMessage::CancelRequest(req), corr)
                     .is_ok();
 
+                #[cfg(test)]
+                let lease_expires_at =
+                    if send_ok && let Some(hook) = &self.shared.cancel_wait_deadline {
+                        hook(lease_expires_at)
+                    } else {
+                        lease_expires_at
+                    };
                 let wait_deadline = call_deadline.min(lease_expires_at);
                 let status = if send_ok {
                     slot.wait_until(wait_deadline, &self.shared.stop)
@@ -2915,7 +3026,10 @@ impl SchedulerServer {
         outcome: CancelPlacementOutcome,
     ) -> CancelPlacementOutcome {
         let (requeued, summary) = {
-            let mut state = self.shared.lock_state();
+            let mut state = self.shared.after_exit(self.shared.lock_state(), job_id);
+            if state.shutdown {
+                return CancelPlacementOutcome::TimedOutLeaseLive;
+            }
             if outcome == CancelPlacementOutcome::LeaseExpiredAndRequeued
                 && state
                     .session_lease_expires_at(worker_id, lease_term)
@@ -3027,7 +3141,10 @@ impl SchedulerServer {
     ) -> Result<Option<TerminateResponse>, String> {
         let corr = self.shared.next_correlation_id();
         let (worker_id, worker_lease_term, outbound, req, slot) = {
-            let mut state = self.shared.lock_state();
+            let mut state = self.shared.after_exit(self.shared.lock_state(), job_id);
+            if state.shutdown {
+                return Ok(None);
+            }
             let leader_term = state.leader_term;
             let Some(active) = state
                 .jobs
@@ -3336,7 +3453,8 @@ fn queued_bytes(payload: &Vec<u8>) -> usize {
 }
 
 /// The bytes of one worker's frames that wait for its session thread. The frames are in an
-/// unbounded channel, which allocates as it fills; `budget` is its bound.
+/// unbounded channel, which allocates as it fills; `budget` is its bound, but for one frame
+/// larger than it in an empty queue.
 struct SessionBacklog {
     budget: usize,
     bytes: Mutex<usize>,
@@ -3388,6 +3506,15 @@ impl SessionBacklog {
         *self.bytes.lock().unwrap_or_else(|e| e.into_inner()) -= frame;
         self.room.notify_one();
     }
+}
+
+fn next_session_frame(
+    rx: &mpsc::Receiver<QueuedFrame>,
+    backlog: &SessionBacklog,
+) -> Option<QueuedFrame> {
+    let (hdr, payload) = rx.recv().ok()?;
+    backlog.remove(queued_bytes(&payload));
+    Some((hdr, payload))
 }
 
 /// What one worker's reader has waited for room in a full session backlog since the last
@@ -3608,16 +3735,100 @@ fn handle_worker_connection(
         thread::Builder::new()
             .name("rvisor-sched-session".into())
             .spawn(move || {
-                for (hdr, payload) in rx {
-                    backlog.remove(queued_bytes(&payload));
-                    // The reader decoded these bytes before it queued them.
-                    let Ok(msg) = decode_worker_payload(&hdr, &payload) else {
-                        continue;
+                let pipeline = ExitPipeline::default();
+                let serial = shared.serial_exits.load(Ordering::Acquire);
+                thread::scope(|scope| {
+                    let finish = || {
+                        let _close = ClosePipeline(&pipeline);
+                        // Wake an idle reader too if waiting or finishing panics.
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            pipeline.finish(&shared, &outbound, worker_id, lease_term);
+                        }));
+                        if let Err(panic) = result {
+                            outbound.shutdown();
+                            let queued = {
+                                let mut state = pipeline.state.lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                state.closed = true;
+                                std::mem::take(&mut state.queued)
+                            };
+                            drop(queued);
+                            std::panic::resume_unwind(panic);
+                        }
                     };
-                    drop(payload);
-                    let corr = hdr.correlation_id;
-                    handle_worker_message(&shared, worker_id, lease_term, &outbound, corr, msg);
-                }
+                    let start = || {
+                        thread::Builder::new()
+                            .name("rvisor-sched-exit".into())
+                            .spawn_scoped(scope, finish)
+                    };
+                    #[cfg(test)]
+                    let start = || {
+                        if shared.fail_finisher_start {
+                            Err(io::Error::other("injected thread creation failure"))
+                        } else {
+                            start()
+                        }
+                    };
+                    if let Err(err) = start() {
+                        shared.diagnostics.send(format!(
+                            "rvisor-infra-scheduler: cannot start exit finisher for worker {worker_id}: {err}"
+                        ));
+                        outbound.shutdown();
+                        return;
+                    }
+                    let _close = ClosePipeline(&pipeline);
+                    while pipeline.until(&shared, |s| s.outstanding < MAX_EXIT_BATCH)
+                        && let Some((hdr, payload)) = next_session_frame(&rx, &backlog)
+                    {
+                        if !matches!(hdr.msg_type, EXIT_REPORT | TERMINATE_RESPONSE)
+                            && !pipeline.until(&shared, |s| s.outstanding == 0)
+                        {
+                            break;
+                        }
+                        let corr = hdr.correlation_id;
+                        #[cfg(test)]
+                        if let Some(hook) = &shared.before_session_decode {
+                            hook(corr);
+                        }
+                        let Ok(msg) = decode_worker_payload(&hdr, &payload) else {
+                            continue;
+                        };
+                        drop(payload);
+                        match msg {
+                            WorkerMessage::ExitReport(report) => {
+                                if report.record.worker_id != worker_id {
+                                    continue;
+                                }
+                                let id = report.record.job_id;
+                                let mut state = shared.after_exit(shared.lock_state(), id);
+                                if state.exits_in_flight.contains(&id) {
+                                    break;
+                                }
+                                let flight = submit_exit(&shared, &mut state, id);
+                                drop(state);
+                                if let Some((rec, result)) = exit_to_commit(&flight, report) {
+                                    let write = flight.write(rec, result);
+                                    if !pipeline.push(SessionItem::Exit(corr, rec, write, flight)) {
+                                        break;
+                                    }
+                                    if (rec.reason == ExitReason::Moved || serial)
+                                        && !pipeline.until(&shared, |s| s.outstanding == 0)
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            WorkerMessage::TerminateResponse(resp) => {
+                                if !pipeline.push(SessionItem::Reply(corr, resp)) {
+                                    handle_terminate_response(
+                                        &shared, worker_id, lease_term, corr, resp,
+                                    );
+                                }
+                            }
+                            msg => handle_worker_message(&shared, worker_id, lease_term, corr, msg),
+                        }
+                    }
+                });
             })
     };
     let session = session.ok();
@@ -3748,7 +3959,6 @@ fn handle_worker_message(
     shared: &SchedulerShared,
     worker_id: WorkerId,
     lease_term: LeaseTerm,
-    outbound: &WorkerOutbound,
     corr: u64,
     msg: WorkerMessage,
 ) {
@@ -3758,9 +3968,6 @@ fn handle_worker_message(
         }
         WorkerMessage::SpawnReadyEvent(ev) => {
             handle_spawn_ready_event(shared, worker_id, lease_term, ev);
-        }
-        WorkerMessage::ExitReport(report) => {
-            handle_exit_report(shared, worker_id, outbound, corr, report);
         }
         WorkerMessage::CancelResponse(resp) => {
             handle_cancel_response(shared, worker_id, lease_term, corr, resp);
@@ -3811,7 +4018,15 @@ fn apply_telemetry_internal(
     pending_exits_count: u32,
 ) -> TelemetryReconcileOutcome {
     let (outcome, updated_summary, stale_exits) = {
-        let mut state = shared.lock_state();
+        let reconcile_prior = batch.active_jobs == 0 && pending_exits_count == 0;
+        let mut state = if reconcile_prior {
+            shared.after_worker_exits(batch.worker_id, |term| term < batch.lease_term)
+        } else {
+            shared.lock_state()
+        };
+        if state.shutdown {
+            return TelemetryReconcileOutcome::IgnoredStaleLease;
+        }
         let Some(current_lt) = state.workers.get(&batch.worker_id).map(|w| w.lease_term) else {
             return TelemetryReconcileOutcome::IgnoredStaleLease;
         };
@@ -3859,7 +4074,7 @@ fn apply_telemetry_internal(
             // Reconcile prior-term placements when a rejoined worker reports zero active jobs
             // and zero pending exits (e.g. lost journal after restart, `Issue #520`).
             let mut exits = Vec::new();
-            if batch.active_jobs == 0 && pending_exits_count == 0 {
+            if reconcile_prior {
                 for (&job_id, job) in state.jobs.iter_mut() {
                     if job.exiting {
                         continue;
@@ -3891,7 +4106,11 @@ fn apply_telemetry_internal(
 
             let summary = state.worker_summary(batch.worker_id);
             shared.placement_cv.notify_all();
-            (outcome, summary, exits)
+            (
+                outcome,
+                summary,
+                claim_scheduler_exits(shared, &mut state, exits),
+            )
         } else {
             (outcome, None, Vec::new())
         }
@@ -3901,8 +4120,8 @@ fn apply_telemetry_internal(
     {
         let _ = shared.log.register_worker(summary);
     }
-    for (rec, msg) in stale_exits {
-        submit_scheduler_exit(shared, rec, msg);
+    for (flight, rec, msg) in stale_exits {
+        commit_exit(flight, rec, msg, false);
     }
     outcome
 }
@@ -3999,10 +4218,13 @@ fn handle_spawn_admit_reply(
 ) {
     let mut updated_summary: Option<WorkerSummary> = None;
     let mut stale_leader_ctx: Option<(LeaderTerm, u64)> = None;
-    let mut refused_for_good: Option<(ExitRecord, RefusalReason)> = None;
+    let mut refused_for_good = None;
 
     {
-        let mut state = shared.lock_state();
+        let mut state = shared.after_exit(shared.lock_state(), reply.job_id);
+        if state.shutdown {
+            return;
+        }
         let others: Vec<WorkerId> = match reply.decision {
             AdmitDecision::Refused(RefusalReason::InvalidSpec) => state
                 .workers
@@ -4063,7 +4285,8 @@ fn handle_spawn_admit_reply(
                     };
                     let rec = placement_exit(reply.job_id, a, exit_reason);
                     job.exiting = true;
-                    refused_for_good = Some((rec, reason));
+                    refused_for_good =
+                        Some((submit_exit(shared, &mut state, rec.job_id), rec, reason));
                 }
             }
             AdmitDecision::Refused(reason) => {
@@ -4150,15 +4373,18 @@ fn handle_spawn_admit_reply(
         }
     }
 
-    if let Some((rec, reason)) = refused_for_good {
+    if let Some((flight, rec, reason)) = refused_for_good {
         let msg = format!("worker {worker_id} refused the spawn: {reason:?}");
-        fail_placement(shared, rec, msg);
+        commit_exit(flight, rec, Some(msg), false);
         return;
     }
 
     if let Some((refused_leader_term, create_log_index)) = stale_leader_ctx {
         let ping_res = shared.log.ping();
         let mut state = shared.lock_state();
+        if state.shutdown {
+            return;
+        }
         let mut advanced_term = false;
         if let Ok((_, log_term, _)) = ping_res {
             state.leader_term = log_term;
@@ -4202,6 +4428,9 @@ fn handle_spawn_ready_event(
 ) {
     let (report, updated_summary) = {
         let mut state = shared.lock_state();
+        if state.shutdown {
+            return;
+        }
         let Some(job) = state.jobs.get_mut(&ev.job_id) else {
             return;
         };
@@ -4284,38 +4513,175 @@ fn handle_spawn_ready_event(
     }
 }
 
-fn handle_exit_report(
-    shared: &SchedulerShared,
-    session_worker_id: WorkerId,
-    outbound: &WorkerOutbound,
-    correlation_id: u64,
-    report: ExitReport,
-) {
-    let mut rec = report.record;
+enum SessionItem<'a> {
+    Exit(u64, ExitRecord, ExitWrite<'a>, ExitFlight<'a>),
+    Reply(u64, TerminateResponse),
+}
 
-    // Authenticate `ExitReport.record.worker_id` against the authenticated session
-    // `worker_id` to prevent cross-worker exit spoofing.
-    if rec.worker_id != session_worker_id {
-        return;
+#[derive(Default)]
+struct PipelineState<'a> {
+    queued: Vec<SessionItem<'a>>,
+    // Includes the finisher's take until its last ack has been enqueued.
+    outstanding: usize,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct ExitPipeline<'a> {
+    state: Mutex<PipelineState<'a>>,
+    changed: Condvar,
+}
+
+struct ClosePipeline<'p, 'a>(&'p ExitPipeline<'a>);
+
+impl Drop for ClosePipeline<'_, '_> {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
+        self.0.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum PipelineEvent {
+    Blocked(usize),
+    Fenced(JobId),
+    Skipped(JobId),
+    BeforeWait(u64),
+    BeforeAcks(u64),
+}
+
+#[cfg(test)]
+impl SchedulerShared {
+    fn pipeline_event(&self, event: PipelineEvent) {
+        if let Some(hook) = &self.pipeline_event {
+            hook(event);
+        }
+    }
+}
+
+impl<'a> ExitPipeline<'a> {
+    fn until(&self, _shared: &SchedulerShared, ready: impl Fn(&PipelineState<'a>) -> bool) -> bool {
+        let state = self.state.lock().unwrap();
+        let state = self
+            .changed
+            .wait_while(state, |s| {
+                let blocked = !s.closed && !ready(s);
+                #[cfg(test)]
+                if blocked {
+                    _shared.pipeline_event(PipelineEvent::Blocked(s.outstanding));
+                }
+                blocked
+            })
+            .unwrap();
+        !state.closed
     }
 
+    fn push(&self, item: SessionItem<'a>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closed || (matches!(&item, SessionItem::Reply(..)) && state.outstanding == 0) {
+            return false;
+        }
+        state.outstanding += 1;
+        state.queued.push(item);
+        self.changed.notify_one();
+        true
+    }
+
+    fn finish(
+        &self,
+        shared: &SchedulerShared,
+        outbound: &WorkerOutbound,
+        worker: WorkerId,
+        lease: LeaseTerm,
+    ) {
+        let mut items = Vec::new();
+        loop {
+            let state = self.state.lock().unwrap();
+            let mut state = self
+                .changed
+                .wait_while(state, |s| s.queued.is_empty() && !s.closed)
+                .unwrap();
+            if state.queued.is_empty() {
+                return;
+            }
+            std::mem::swap(&mut items, &mut state.queued);
+            drop(state);
+            let n = items.len();
+            finish_session_items(shared, outbound, worker, lease, &mut items);
+            self.state.lock().unwrap().outstanding -= n;
+            self.changed.notify_all();
+        }
+    }
+}
+
+fn finish_session_items(
+    shared: &SchedulerShared,
+    outbound: &WorkerOutbound,
+    worker: WorkerId,
+    lease: LeaseTerm,
+    items: &mut Vec<SessionItem<'_>>,
+) {
+    let exits = items
+        .iter()
+        .filter(|item| matches!(item, SessionItem::Exit(..)))
+        .count();
+    let mut wait = ExitWrite::waiter(exits);
+    let mut acks = Vec::new();
+    let enqueue = |acks: &mut Vec<(WorkerMessage, u64)>| {
+        #[cfg(test)]
+        if let Some((_, corr)) = acks.first() {
+            shared.pipeline_event(PipelineEvent::BeforeAcks(*corr));
+        }
+        let _ = outbound.enqueue_all(acks);
+        acks.clear();
+    };
+    for item in items.drain(..) {
+        match item {
+            SessionItem::Exit(corr, rec, write, flight) => {
+                #[cfg(test)]
+                shared.pipeline_event(PipelineEvent::BeforeWait(corr));
+                if finish_exit(flight, rec, wait(write), None) {
+                    acks.push((
+                        WorkerMessage::ExitAck {
+                            job_id: rec.job_id,
+                            attempt: rec.attempt,
+                            epoch: rec.epoch,
+                        },
+                        corr,
+                    ));
+                }
+            }
+            SessionItem::Reply(corr, resp) => {
+                enqueue(&mut acks);
+                handle_terminate_response(shared, worker, lease, corr, resp);
+            }
+        }
+    }
+    enqueue(&mut acks);
+}
+
+/// The record and result to commit for a worker's exit report, if any.
+fn exit_to_commit(
+    flight: &ExitFlight<'_>,
+    report: ExitReport,
+) -> Option<(ExitRecord, Option<BlobId>)> {
+    let shared = flight.shared;
+    let mut rec = report.record;
     let mut result = (!report.result.is_zero()).then_some(report.result);
 
     // An image build and a Vivid job are never moved; record a `Moved` report for one as
     // `Failed` with exit code `-1` and no result so it commits, releases capacity, and acks.
     if rec.reason == ExitReason::Moved {
-        let tracked = shared
-            .lock_state()
-            .jobs
-            .get(&rec.job_id)
-            .map(|j| (j.request.kind, j.request.runtime));
-        let (kind, runtime) = match tracked {
+        let (kind, runtime) = match flight.tracked {
             Some(pair) => pair,
             None => match shared.log.query_job(rec.job_id) {
                 Ok(status) => {
-                    let Some(request) = status.create_request else {
-                        return;
-                    };
+                    let request = status.create_request?;
                     (request.kind, request.runtime)
                 }
                 Err(err) => {
@@ -4323,14 +4689,14 @@ fn handle_exit_report(
                         "rvisor-infra-scheduler: failed to look up moved job {}: {err}",
                         rec.job_id
                     ));
-                    return;
+                    return None;
                 }
             },
         };
         if kind == JobKind::ImageBuild || runtime == JobRuntime::Vivid {
             shared.diagnostics.send(format!(
                 "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for non-checkpointable job {} from worker {}",
-                rec.job_id, session_worker_id
+                rec.job_id, rec.worker_id
             ));
             rec.reason = ExitReason::Failed;
             rec.exit_code = -1;
@@ -4338,48 +4704,84 @@ fn handle_exit_report(
         }
     }
 
-    if commit_exit(shared, rec, result) {
-        let ack = WorkerMessage::ExitAck {
-            job_id: rec.job_id,
-            attempt: rec.attempt,
-            epoch: rec.epoch,
-        };
-        let _ = outbound.enqueue(&ack, correlation_id);
+    Some((rec, result))
+}
+
+struct ExitFlight<'a> {
+    shared: &'a SchedulerShared,
+    job: JobId,
+    term: LeaderTerm,
+    tracked: Option<(JobKind, JobRuntime)>,
+}
+
+impl Drop for ExitFlight<'_> {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock_state();
+        state.exits_in_flight.remove(&self.job);
+        self.shared.commit_cv.notify_all();
+        if !state.shutdown
+            && state
+                .jobs
+                .get(&self.job)
+                .is_some_and(|j| j.phase == JobPhase::Pending)
+        {
+            self.shared.placement_cv.notify_all();
+        }
     }
 }
 
-/// Append `rec` (and optional `result`) to the log and stop tracking the job once its exit is
-/// recorded. Returns whether the worker may retire the exit from its outbox.
-fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>) -> bool {
-    let (leader_term, kind) = {
-        let state = shared.lock_state();
-        let kind = state.jobs.get(&rec.job_id).map(|j| j.request.kind);
-        (state.leader_term, kind)
-    };
+fn submit_exit<'a>(
+    shared: &'a SchedulerShared,
+    state: &mut SchedulerState,
+    job: JobId,
+) -> ExitFlight<'a> {
+    let inserted = state.exits_in_flight.insert(job);
+    debug_assert!(inserted, "duplicate exit in flight for {job}");
+    ExitFlight {
+        shared,
+        job,
+        term: state.leader_term,
+        tracked: state
+            .jobs
+            .get(&job)
+            .map(|j| (j.request.kind, j.request.runtime)),
+    }
+}
 
-    let result = if let Some(kind) = kind
-        && kind != JobKind::ImageBuild
-    {
-        match validate_exit_result_for(kind, rec.reason, result) {
-            Ok(()) => result,
-            Err(reason) => {
-                shared.diagnostics.send(format!(
-                    "rvisor-infra-scheduler: dropping unusable exit result for {} ({}): appending exit without result",
-                    rec.job_id, reason
-                ));
-                None
+impl<'a> ExitFlight<'a> {
+    fn write(&self, rec: ExitRecord, result: Option<BlobId>) -> ExitWrite<'a> {
+        let shared = self.shared;
+        let kind = self.tracked.map(|(kind, _)| kind);
+        let result = if let Some(kind) = kind
+            && kind != JobKind::ImageBuild
+        {
+            match validate_exit_result_for(kind, rec.reason, result) {
+                Ok(()) => result,
+                Err(reason) => {
+                    shared.diagnostics.send(format!(
+                        "rvisor-infra-scheduler: dropping unusable exit result for {} ({}): appending exit without result",
+                        rec.job_id, reason
+                    ));
+                    None
+                }
             }
-        }
-    } else {
-        result
-    };
+        } else {
+            result
+        };
 
-    let append_res = match result {
-        Some(blob) => shared
-            .log
-            .append_exit_with_result(leader_term, rec, Some(blob)),
-        None => shared.log.append_exit(leader_term, rec),
-    };
+        shared.log.submit_exit(self.term, rec, result)
+    }
+}
+
+/// Applies the log's answer to one exit to the scheduler's state. Returns whether the worker
+/// may retire the exit from its outbox.
+fn finish_exit(
+    flight: ExitFlight<'_>,
+    rec: ExitRecord,
+    append_res: ExitAppendResult,
+    retry: Option<(Option<String>, bool)>,
+) -> bool {
+    let shared = flight.shared;
     let (should_ack, updated_summary) = match append_res {
         ExitAppendResult::Recorded { log_index, .. } => {
             stage_trace::emit("exit_committed", rec.job_id);
@@ -4528,17 +4930,32 @@ fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>
     {
         let _ = shared.log.register_worker(summary);
     }
+    if !should_ack
+        && !shared.is_shutdown()
+        && let Some((message, reported)) = retry
+    {
+        shared
+            .lock_state()
+            .enqueue_pending_exit(rec, message, reported, Instant::now());
+    }
+    drop(flight);
     should_ack
 }
 
-/// Submit a scheduler-written exit record (with optional readiness failure report), queuing it
-/// into the bounded retry map if the log transiently rejects it (`Issue #523`).
-fn submit_scheduler_exit(
-    shared: &SchedulerShared,
-    rec: ExitRecord,
-    ready_failure_message: Option<String>,
-) {
-    let ready_reported = if let Some(ref message) = ready_failure_message {
+fn claim_scheduler_exits<'a>(
+    shared: &'a SchedulerShared,
+    state: &mut SchedulerState,
+    exits: impl IntoIterator<Item = (ExitRecord, Option<String>)>,
+) -> Vec<(ExitFlight<'a>, ExitRecord, Option<String>)> {
+    exits
+        .into_iter()
+        .map(|(rec, msg)| (submit_exit(shared, state, rec.job_id), rec, msg))
+        .collect()
+}
+
+fn commit_exit(flight: ExitFlight<'_>, rec: ExitRecord, message: Option<String>, reported: bool) {
+    let shared = flight.shared;
+    let ready_reported = if !reported && let Some(ref message) = message {
         let report = ReadyReport {
             job_id: rec.job_id,
             attempt: rec.attempt,
@@ -4553,82 +4970,52 @@ fn submit_scheduler_exit(
         true
     };
 
-    if !commit_exit(shared, rec, None) && !shared.is_shutdown() {
-        let mut state = shared.lock_state();
-        state.enqueue_pending_exit(rec, ready_failure_message, ready_reported, Instant::now());
-    }
+    let answer = flight.write(rec, None).wait();
+    finish_exit(flight, rec, answer, Some((message, ready_reported)));
 }
 
-/// Retry due scheduler-written exits queued after transient log failures (`Issue #523`).
 fn retry_pending_exits(shared: &SchedulerShared) {
-    let due: Vec<PendingExit> = {
-        let mut state = shared.lock_state();
-        if state.pending_exits.is_empty() {
-            return;
-        }
-        // Drop any pending exit already superseded by a newer epoch in local tracking.
-        let superseded: Vec<(JobId, PlacementEpoch)> = state
-            .pending_exits
-            .keys()
-            .copied()
-            .filter(|&(job_id, epoch)| {
-                state.jobs.get(&job_id).is_some_and(|job| {
-                    job.active_placement
-                        .as_ref()
-                        .is_some_and(|a| a.epoch > epoch)
-                        || job
-                            .last_committed_placement
-                            .is_some_and(|(_, _, e)| e > epoch)
-                })
-            })
-            .collect();
-        for (job_id, epoch) in superseded {
-            state.remove_pending_exit(job_id, epoch);
-        }
-        let now = Instant::now();
-        state
-            .pending_exits
-            .values()
-            .filter(|entry| now >= entry.retry_after)
-            .cloned()
-            .collect()
-    };
-
-    for mut entry in due {
-        if shared.is_shutdown() {
-            break;
-        }
-        if !entry.ready_reported
-            && let Some(ref message) = entry.ready_failure_message
-        {
-            let report = ReadyReport {
-                job_id: entry.record.job_id,
-                attempt: entry.record.attempt,
-                epoch: entry.record.epoch,
-                ready: false,
-                control_endpoint: String::new(),
-                error_code: entry.record.exit_code,
-                error_message: message.clone(),
-            };
-            if shared.log.report_ready(report).is_ok() {
-                entry.ready_reported = true;
-            }
-        }
-        if !commit_exit(shared, entry.record, None) && !shared.is_shutdown() {
+    let keys: Vec<_> = shared.lock_state().pending_exits.keys().copied().collect();
+    let now = Instant::now();
+    for key @ (job_id, epoch) in keys {
+        let (flight, entry) = {
             let mut state = shared.lock_state();
-            state.enqueue_pending_exit(
-                entry.record,
-                entry.ready_failure_message,
-                entry.ready_reported,
-                Instant::now(),
-            );
-        }
+            if state.shutdown {
+                return;
+            }
+            if state.exits_in_flight.contains(&job_id) {
+                #[cfg(test)]
+                shared.pipeline_event(PipelineEvent::Skipped(job_id));
+                continue;
+            }
+            if state.jobs.get(&job_id).is_some_and(|job| {
+                job.active_placement
+                    .as_ref()
+                    .is_some_and(|a| a.epoch > epoch)
+                    || job
+                        .last_committed_placement
+                        .is_some_and(|(_, _, e)| e > epoch)
+            }) {
+                state.remove_pending_exit(job_id, epoch);
+                continue;
+            }
+            let Some(entry) = state
+                .pending_exits
+                .get(&key)
+                .filter(|e| e.retry_after <= now)
+                .cloned()
+            else {
+                continue;
+            };
+            (submit_exit(shared, &mut state, job_id), entry)
+        };
+        commit_exit(
+            flight,
+            entry.record,
+            entry.ready_failure_message,
+            entry.ready_reported,
+        );
     }
-}
-
-/// Finish a placement that will never start: record why in its ready report, then its exit.
-fn fail_placement(shared: &SchedulerShared, rec: ExitRecord, message: String) {
-    submit_scheduler_exit(shared, rec, Some(message));
 }
 
 fn placement_exit(job_id: JobId, a: &ActivePlacement, reason: ExitReason) -> ExitRecord {
@@ -4659,8 +5046,16 @@ fn finish_departed_placements(
     worker_id: WorkerId,
     lease_term: LeaseTerm,
 ) {
-    let exits: Vec<ExitRecord> = {
-        let mut state = shared.lock_state();
+    let exits = {
+        let mut state = shared.after_worker_exits(worker_id, |term| term <= lease_term);
+        if state.shutdown
+            || state
+                .latest_session
+                .get(&worker_id)
+                .is_some_and(|&term| term > lease_term)
+        {
+            return;
+        }
         let mut out = Vec::new();
         for (&job_id, job) in state.jobs.iter_mut() {
             if job.exiting {
@@ -4675,19 +5070,16 @@ fn finish_departed_placements(
                 } else {
                     ExitReason::Failed
                 };
-                out.push(placement_exit(job_id, a, reason));
+                let msg = (reason == ExitReason::Failed)
+                    .then(|| format!("worker {worker_id} departed before the spawn finished"));
+                out.push((placement_exit(job_id, a, reason), msg));
                 job.exiting = true;
             }
         }
-        out
+        claim_scheduler_exits(shared, &mut state, out)
     };
-    for rec in exits {
-        if rec.reason == ExitReason::Killed {
-            submit_scheduler_exit(shared, rec, None);
-        } else {
-            let msg = format!("worker {worker_id} departed before the spawn finished");
-            fail_placement(shared, rec, msg);
-        }
+    for (flight, rec, msg) in exits {
+        commit_exit(flight, rec, msg, false);
     }
 }
 
@@ -4792,6 +5184,9 @@ fn handle_terminate_response(
 
 fn run_log_poller(shared: Arc<SchedulerShared>) {
     let mut after_log_index: u64 = 0;
+    // Re-read skipped creates from the log once their exits finish. A later poll may
+    // already have consumed unrelated creates, or the skipped job may no longer be pending.
+    let mut deferred_creates = HashMap::<JobId, u64>::new();
     let poll_wait_ms = if shared.log.is_embedded() {
         EMBEDDED_POLL_WAIT_MS
     } else {
@@ -4801,6 +5196,14 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
     while !shared.is_shutdown() {
         let effective_wait_ms = {
             let state = shared.lock_state();
+            deferred_creates.retain(|job, index| {
+                if state.exits_in_flight.contains(job) {
+                    true
+                } else {
+                    after_log_index = after_log_index.min(index.saturating_sub(1));
+                    false
+                }
+            });
             match state.earliest_pending_exit_retry() {
                 Some(at) => {
                     let now = Instant::now();
@@ -4835,6 +5238,13 @@ fn run_log_poller(shared: Arc<SchedulerShared>) {
                     }
                     let (now, now_unix_ms) = (Instant::now(), unix_now_ms());
                     for item in batch.items {
+                        if state.exits_in_flight.contains(&item.job_id) {
+                            deferred_creates
+                                .entry(item.job_id)
+                                .and_modify(|i| *i = (*i).min(item.log_index))
+                                .or_insert(item.log_index);
+                            continue;
+                        }
                         let should_insert = match state.jobs.get(&item.job_id) {
                             Some(existing) => item.log_index > existing.create_log_index,
                             None => match state.refused_jobs.get(&item.job_id) {
@@ -4978,7 +5388,14 @@ fn run_placement_loop(shared: Arc<SchedulerShared>) {
                 let slow = (held >= SLOW_RENEWAL_PATH)
                     .then(|| (held, dispatches.len(), state.pending_queue.len()));
                 if !dispatches.is_empty() || !timed_out_exits.is_empty() {
-                    break (dispatches, timed_out_exits, slow);
+                    let exits = timed_out_exits
+                        .into_iter()
+                        .map(|(rec, message)| (rec, Some(message)));
+                    break (
+                        dispatches,
+                        claim_scheduler_exits(&shared, &mut state, exits),
+                        slow,
+                    );
                 }
                 let mut wait = if let Some(retry_at) = earliest_retry {
                     retry_at
@@ -5008,7 +5425,7 @@ fn run_placement_loop(shared: Arc<SchedulerShared>) {
                         events.send(PlacementEvent::WaitReturned(acquired, _timeout.timed_out()));
                 }
                 if slow.is_some() {
-                    break (dispatches, timed_out_exits, slow);
+                    break (dispatches, Vec::new(), slow);
                 }
             }
         };
@@ -5016,8 +5433,8 @@ fn run_placement_loop(shared: Arc<SchedulerShared>) {
             shared.report_slow_placement(slow);
         }
 
-        for (rec, msg) in timed_out_exits {
-            fail_placement(&shared, rec, msg);
+        for (flight, rec, msg) in timed_out_exits {
+            commit_exit(flight, rec, msg, false);
         }
         if !dispatches.is_empty() {
             shared.execute_dispatches(dispatches);
@@ -5420,6 +5837,15 @@ mod tests {
         SchedulerShared {
             diagnostics: state.diagnostics.clone(),
             stall_started: None,
+            #[cfg(test)]
+            before_session_decode: None,
+            #[cfg(test)]
+            cancel_wait_deadline: None,
+            #[cfg(test)]
+            pipeline_event: None,
+            #[cfg(test)]
+            fail_finisher_start: false,
+            serial_exits: AtomicBool::new(false),
             lease_duration_ms: 60_000,
             fence_margin_ms: 5_000,
             telemetry_interval_ms: 1_000,
