@@ -61,6 +61,7 @@ use crate::wire::{
     read_leading_magic, read_worker_frame_after_magic_deadline, read_worker_payload_polling,
     write_worker_frame_sync,
 };
+use rvisor_infra_svid::SvidRoleKind;
 
 /// Default monotonic worker lease duration (30 seconds).
 pub const DEFAULT_LEASE_DURATION_MS: u64 = 30_000;
@@ -3498,12 +3499,12 @@ fn handle_accepted_stream_with_mtls(
         return;
     }
 
-    let mut stream = match mtls {
+    let (mut stream, verified_peer) = match mtls {
         Some(ref mtls_listener) => match mtls_listener.accept_stream(tcp) {
-            Ok((tls_stream, _peer)) => WorkerIo::Mtls(Box::new(tls_stream)),
+            Ok((tls_stream, peer)) => (WorkerIo::Mtls(Box::new(tls_stream)), Some(peer)),
             Err(_) => return,
         },
-        None => WorkerIo::Plain(tcp),
+        None => (WorkerIo::Plain(tcp), None),
     };
 
     if shared.is_shutdown() {
@@ -3517,10 +3518,26 @@ fn handle_accepted_stream_with_mtls(
     };
 
     if magic == FRAME_MAGIC {
+        if let Some(peer) = &verified_peer
+            && peer.role != SvidRoleKind::Worker
+        {
+            return;
+        }
         handle_worker_connection(stream, shared, handshake_deadline);
     } else if magic == CONTROL_FRAME_MAGIC
         && let Some(shared_log) = shared.log.embedded()
     {
+        if let Some(peer) = &verified_peer
+            && !matches!(
+                peer.role,
+                SvidRoleKind::Api
+                    | SvidRoleKind::Scheduler
+                    | SvidRoleKind::Autoscaler
+                    | SvidRoleKind::Log
+            )
+        {
+            return;
+        }
         match stream {
             WorkerIo::Plain(plain_tcp) => {
                 let _ = handle_control_stream(plain_tcp, true, shared_log);
