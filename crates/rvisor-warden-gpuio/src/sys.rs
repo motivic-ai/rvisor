@@ -10,7 +10,7 @@ use std::mem::{self, MaybeUninit};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::atomic::AtomicU32;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{BrokerError, Result};
 
@@ -542,9 +542,41 @@ pub fn poll_two(fd0: RawFd, fd1: RawFd) -> Result<(i16, i16)> {
     }
 }
 
+/// Waits until `fd` may take more bytes or `left` has passed.
+fn wait_writable(fd: RawFd, left: Duration) -> Result<()> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+    // SAFETY: `pfd` is a valid stack `pollfd` struct.
+    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(BrokerError::from_errno(
+                err.raw_os_error().unwrap_or(libc::EIO),
+                "poll",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Sends `[header, payload]` over an `AF_UNIX` `SOCK_STREAM` socket, attaching `fds`
 /// via `SCM_RIGHTS` on the first `sendmsg` call and setting `MSG_NOSIGNAL`.
-pub fn send_with_fds(sock_fd: RawFd, header: &[u8], payload: &[u8], fds: &[RawFd]) -> Result<()> {
+///
+/// With `within`, the whole frame has that long from the call: no send blocks, the wait for
+/// buffer space ends when the time has passed, and the error is then `ETIMEDOUT` with a part of
+/// the frame possibly written. Without it the sends block.
+pub fn send_with_fds(
+    sock_fd: RawFd,
+    header: &[u8],
+    payload: &[u8],
+    fds: &[RawFd],
+    within: Option<Duration>,
+) -> Result<()> {
     if fds.len() > MAX_SCM_FDS {
         return Err(BrokerError::InvalidArgument(format!(
             "cannot send {} fds in one frame (max {MAX_SCM_FDS})",
@@ -558,6 +590,8 @@ pub fn send_with_fds(sock_fd: RawFd, header: &[u8], payload: &[u8], fds: &[RawFd
         ));
     }
 
+    let start = Instant::now();
+    let flags = libc::MSG_NOSIGNAL | within.map_or(0, |_| libc::MSG_DONTWAIT);
     let mut sent = 0usize;
     let mut fds_pending = !fds.is_empty();
 
@@ -634,10 +668,17 @@ pub fn send_with_fds(sock_fd: RawFd, header: &[u8], payload: &[u8], fds: &[RawFd
         }
 
         // SAFETY: `msg` points to valid stack buffers (`iov`, `cbuf`) and `sock_fd` is open.
-        let n = unsafe { libc::sendmsg(sock_fd, &msg, libc::MSG_NOSIGNAL) };
+        let n = unsafe { libc::sendmsg(sock_fd, &msg, flags) };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if let (Some(within), io::ErrorKind::WouldBlock) = (within, err.kind()) {
+                match within.checked_sub(start.elapsed()) {
+                    Some(left) if !left.is_zero() => wait_writable(sock_fd, left)?,
+                    _ => return Err(BrokerError::from_errno(libc::ETIMEDOUT, "sendmsg")),
+                }
                 continue;
             }
             if err.kind() == io::ErrorKind::BrokenPipe
@@ -791,6 +832,7 @@ pub fn write_all_raw(fd: RawFd, mut data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
     use std::os::unix::thread::JoinHandleExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -829,5 +871,97 @@ mod tests {
             !waiter.join().unwrap(),
             "an interrupted wait must count as not woken"
         );
+    }
+
+    /// Runs `work` on a thread that takes `SIGUSR2`, handled without `SA_RESTART`, every few
+    /// milliseconds until it ends.
+    fn kicked<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let handler: extern "C" fn(libc::c_int) = ignore_signal;
+        // SAFETY: a zeroed `sigaction` with a no-op handler and no `SA_RESTART`.
+        let rc = unsafe {
+            let mut sa: libc::sigaction = mem::zeroed();
+            sa.sa_sigaction = handler as libc::sighandler_t;
+            libc::sigaction(libc::SIGUSR2, &sa, ptr::null_mut())
+        };
+        assert_eq!(rc, 0);
+        let worker = std::thread::spawn(work);
+        let id = worker.as_pthread_t() as usize as libc::pthread_t;
+        while !worker.is_finished() {
+            // SAFETY: `worker` has not been joined, so `id` is still valid; it may have
+            // finished between the check and here (`ESRCH`).
+            let rc = unsafe { libc::pthread_kill(id, libc::SIGUSR2) };
+            assert!(matches!(rc, 0 | libc::ESRCH), "pthread_kill: {rc}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn a_bounded_send_survives_signals_and_partial_writes() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let memfd = create_memfd("bounded", 4096).unwrap();
+        let identity = fstat_identity(memfd.as_raw_fd()).unwrap();
+        // More than a socket buffer holds, so the frame goes out in parts.
+        let payload: Vec<u8> = (0..1 << 20).map(|i| i as u8).collect();
+        let len = 8 + payload.len();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let (mut got, mut fds) = (Vec::new(), Vec::new());
+            let mut buf = [0u8; 4096];
+            while got.len() < len {
+                let n = recv_with_fds(b.as_raw_fd(), &mut buf, &mut fds).unwrap();
+                assert_ne!(n, 0, "the sender closed early");
+                got.extend_from_slice(&buf[..n]);
+            }
+            (got, fds)
+        });
+        let expect = payload.clone();
+        let sent = kicked(move || {
+            let within = Some(Duration::from_secs(60));
+            send_with_fds(
+                a.as_raw_fd(),
+                b"abcdefgh",
+                &payload,
+                &[memfd.as_raw_fd()],
+                within,
+            )
+        });
+        assert_eq!(sent, Ok(()));
+        let (got, fds) = reader.join().unwrap();
+        assert_eq!(&got[..8], b"abcdefgh");
+        assert!(got[8..] == expect[..]);
+        assert_eq!(fds.len(), 1);
+        assert_eq!(fstat_identity(fds[0].as_raw_fd()).unwrap(), identity);
+    }
+
+    #[test]
+    fn a_bounded_send_to_a_full_socket_fails_at_its_bound_and_not_at_a_signal() {
+        let (a, _unread) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        loop {
+            match io::Write::write(&mut &a, &[0u8; 4096]) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("filling the socket: {e}"),
+            }
+        }
+        a.set_nonblocking(false).unwrap();
+        let bound = Duration::from_millis(300);
+        let (result, took) = kicked(move || {
+            let start = Instant::now();
+            let result = send_with_fds(a.as_raw_fd(), b"abcdefgh", &[], &[], Some(bound));
+            (result, start.elapsed())
+        });
+        assert!(
+            matches!(
+                result,
+                Err(BrokerError::Os {
+                    errno: libc::ETIMEDOUT,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(took >= bound, "{took:?}");
     }
 }
