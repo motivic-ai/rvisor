@@ -762,14 +762,13 @@ impl Drop for SessionGuard<'_> {
             .active_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let count = active
-            .get_mut(&self.job_id)
-            .expect("registered pager session");
-        *count -= 1;
-        if *count != 0 {
-            return;
-        }
-        active.remove(&self.job_id);
+        match active.get_mut(&self.job_id) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                return;
+            }
+            _ => active.remove(&self.job_id),
+        };
 
         shared.peers.release_for_job(self.job_id);
         // A registered sandbox may still hold descriptors, so keep its charge until unregister.
