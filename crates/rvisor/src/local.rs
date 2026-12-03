@@ -2740,6 +2740,10 @@ fn start_real_components(
         shutdown,
         min_workers,
     )?;
+    if let Some(dir) = &edge_secrets {
+        fs::remove_dir_all(dir.path())
+            .map_err(|e| format!("remove edge credential directory: {e}"))?;
+    }
 
     Ok(RealParts {
         edge,

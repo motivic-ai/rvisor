@@ -159,12 +159,12 @@ fn local_edge_routes_to_sandbox() {
     }
     thread::spawn(|| {
         let _ = std::io::stdin().read(&mut [0]);
-        eprintln!("{TEST}: the outer test is gone");
+        let _ = writeln!(std::io::stderr(), "{TEST}: the outer test is gone");
         std::process::exit(3);
     });
     thread::spawn(|| {
         thread::sleep(LIMIT);
-        eprintln!("{TEST}: not finished after {LIMIT:?}");
+        let _ = writeln!(std::io::stderr(), "{TEST}: not finished after {LIMIT:?}");
         std::process::exit(4);
     });
     assert!(
@@ -309,7 +309,11 @@ fn local_edge_routes_to_sandbox() {
         .1;
     let args = String::from_utf8_lossy(&fs::read(edge.join("cmdline")).unwrap()).into_owned();
     let vars = String::from_utf8_lossy(&fs::read(edge.join("environ")).unwrap()).into_owned();
-    assert!(args.split('\0').any(|a| a == "--api-token-file"));
+    for flag in ["--api-token-file", "--tunnel-key-file"] {
+        let mut words = args.split('\0').skip_while(|a| *a != flag);
+        assert_eq!(words.next(), Some(flag));
+        assert!(!Path::new(words.next().unwrap()).exists(), "{flag}");
+    }
     assert!(!args.contains(key.trim()) && !args.contains("rvrt_"));
     assert!(!vars.contains(key.trim()) && !vars.contains("rvrt_"));
     for name in [
