@@ -54,6 +54,24 @@ pub struct PageInExtent {
     pub cow_on_write: bool,
 }
 
+/// Outcome returned by [`FileBacking::page_in`] when lazily resolving a missing file page.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PageInOutcome {
+    /// Backing populated a resident extent covering the requested `file_page` into `pool`.
+    /// Ownership of `ext.slice`'s refcount transfers to `FileContent`.
+    Loaded(PageInExtent),
+    /// Backing confirmed `[file_page_start, file_page_start + page_count)` is a contiguous
+    /// zero-filled run containing the requested `file_page` (`page_count >= 1`).
+    ZeroRun {
+        file_page_start: u64,
+        page_count: u32,
+        /// True when this backing exclusively serves a restored private VMA with no
+        /// external file writers (so `MAP_PRIVATE` faults may allocate and map a
+        /// contiguous private zero run directly in `ActiveState`, skipping `FileContent`).
+        direct_private: bool,
+    },
+}
+
 /// Pluggable lazy page-in backing for a [`rvisor_kernel_core::kind::FileContent`]
 /// (e.g., F2 extentfs base image files or M4 blob pager).
 ///
@@ -64,12 +82,14 @@ pub struct PageInExtent {
 pub trait FileBacking: Send + Sync + 'static {
     /// Populate the 4 KiB page at `file_page` (or a contiguous extent containing it) into `pool`.
     ///
-    /// - Return `Ok(Some(ext))` with `ext.file_page_start <= file_page` and
+    /// - Return `Ok(PageInOutcome::Loaded(ext))` with `ext.file_page_start <= file_page` and
     ///   `file_page < ext.file_page_start + ext.slice.page_count as u64` to cache `ext`.
     ///   Ownership of `ext.slice`'s refcount transfers to `FileContent`.
-    /// - Return `Ok(None)` if `file_page` is a sparse zero-filled hole.
+    /// - Return `Ok(PageInOutcome::ZeroRun { file_page_start, page_count, direct_private })`
+    ///   with `page_count >= 1` and `file_page_start <= file_page < file_page_start + page_count`
+    ///   if `file_page` lies in a sparse zero-filled run.
     /// - Return `Err(err)` on I/O or allocation failure (`MmError::BackingIo` / `MmError::OutOfMemory`).
-    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<Option<PageInExtent>, MmError>;
+    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<PageInOutcome, MmError>;
 }
 
 /// Descriptor for pre-populating an extent into a new `FileContent` (e.g., read-only image files).
@@ -314,6 +334,23 @@ impl FileExtentMap {
     pub(crate) fn next_extent_start_after(&self, file_page: u64) -> Option<u64> {
         let idx = self.extents.partition_point(|e| e.end_page() <= file_page);
         self.extents.get(idx).map(|e| e.file_page)
+    }
+
+    /// Return the maximal uncached `[start, end)` page span inside `[lo, hi)` containing
+    /// uncached `file_page`.
+    #[inline]
+    pub(crate) fn uncached_span(&self, file_page: u64, lo: u64, hi: u64) -> (u64, u64) {
+        let idx = self.extents.partition_point(|e| e.end_page() <= file_page);
+        debug_assert!(
+            self.extents
+                .get(idx)
+                .is_none_or(|e| e.file_page > file_page)
+        );
+        let start = idx
+            .checked_sub(1)
+            .map_or(lo, |i| lo.max(self.extents[i].end_page()));
+        let end = self.extents.get(idx).map_or(hi, |e| hi.min(e.file_page));
+        (start, end)
     }
 
     /// Split any boundary extents straddling `start_page` or `end_page` so the returned
