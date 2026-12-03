@@ -1358,26 +1358,53 @@ fn restart_removes_only_canonical_inactive_job_directories() {
 }
 
 #[cfg(target_os = "linux")]
+struct RestoreMode(PathBuf);
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn start_logs_a_journal_directory_it_cannot_list_and_serves() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("rv-journal-list");
+    let journal = tmp.0.join("journal");
+    fs::create_dir_all(&journal).unwrap();
+    let _restore = RestoreMode(journal.clone());
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o300)).unwrap();
+    if fs::read_dir(&journal).is_ok() {
+        return;
+    }
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let worker = spawn_worker(
+        cp.local_addr().unwrap(),
+        &tmp.0.join("blobs"),
+        &journal,
+        &tmp.0.join("unused"),
+        None,
+    );
+    let (conn, _) = accept_and_join(&cp, 31, 1);
+    let log = finish_worker(worker, conn);
+    let line = format!("job directories in {} are not swept: ", journal.display());
+    assert_eq!(log.matches(&line).count(), 1, "{log}");
+}
+
 #[test]
 fn restart_retries_job_directory_removal_after_permission_failure() {
     use std::os::unix::fs::PermissionsExt;
-    if rustix::process::geteuid().is_root() {
-        return;
-    }
     let tmp = TempDir::new("rv-job-perm");
     let journal = tmp.0.join("journal");
     let dir = journal.join("s-1-1-1-1.d");
     let protected = dir.join("protected");
     fs::create_dir_all(&protected).unwrap();
     fs::write(protected.join("disk"), b"disk").unwrap();
-    struct Restore(PathBuf);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
-        }
-    }
-    let restore = Restore(protected.clone());
+    let restore = RestoreMode(protected.clone());
     fs::set_permissions(&protected, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(protected.join("probe"), b"").is_ok() {
+        return;
+    }
     let cp = TcpListener::bind("127.0.0.1:0").unwrap();
     let start = || {
         spawn_worker(

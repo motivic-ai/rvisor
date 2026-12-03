@@ -1222,11 +1222,15 @@ fn try_launch_warden_until_ready(
             let mut cmd = Command::new(&spec.warden_bin);
             match (runtime, shared.vivid(), &spec.job_dir) {
                 (JobRuntime::Vivid, Some(vivid), Some(dir)) => {
-                    if let Err(err) = fs::create_dir_all(dir) {
+                    if let Err(err) = fs::create_dir(dir) {
+                        let message =
+                            format!("failed to create job directory {}: {err}", dir.display());
+                        // What holds the name is not this launch's to remove.
+                        spec.job_dir = None;
                         return LaunchAttemptOutcome::TerminalFailure {
                             child: None,
                             code: -1,
-                            message: format!("failed to create job directory: {err}"),
+                            message,
                         };
                     }
                     let disks = match vivid.prepare_disks(spec.item.source, &spec.blob_dir, dir) {

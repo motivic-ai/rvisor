@@ -1968,7 +1968,7 @@ fn is_job_dir_name(name: &str) -> bool {
     }) && fields.next().is_none()
 }
 
-fn remove_inactive_job_dirs(dir: &Path, state: &WorkerState) -> io::Result<()> {
+fn remove_inactive_job_dirs(dir: &Path, state: &WorkerState) {
     let active: HashSet<_> = state
         .sandboxes
         .values()
@@ -1977,8 +1977,17 @@ fn remove_inactive_job_dirs(dir: &Path, state: &WorkerState) -> io::Result<()> {
             bare::job_dir(&sandbox_paths(dir, r.job_id, r.attempt, r.epoch).1)
         })
         .collect();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+    let entries = match fs::read_dir(dir).and_then(Iterator::collect::<io::Result<Vec<_>>>) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!(
+                "rvisor-worker: job directories in {} are not swept: {err}",
+                dir.display()
+            );
+            return;
+        }
+    };
+    for entry in entries {
         let path = entry.path();
         if entry.file_name().to_str().is_some_and(is_job_dir_name)
             && !active.contains(&path)
@@ -1987,7 +1996,6 @@ fn remove_inactive_job_dirs(dir: &Path, state: &WorkerState) -> io::Result<()> {
             remove_job_dir(&path);
         }
     }
-    Ok(())
 }
 
 pub(crate) fn remove_job_dir(dir: &Path) {
@@ -2419,7 +2427,7 @@ fn run_with(
         }
     }
 
-    remove_inactive_job_dirs(journal.dir(), &worker_state)?;
+    remove_inactive_job_dirs(journal.dir(), &worker_state);
 
     if data_config.is_some() && negotiated_protocol_version < SPAWN_TENANT_PROTOCOL_VERSION {
         return Err(io::Error::new(
@@ -7831,13 +7839,51 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         }
 
         #[test]
+        fn vivid_job_directory_name_in_use_fails_the_start_and_is_left() {
+            for link in [true, false] {
+                let tmp = TestTempDir::new("vi-occupied");
+                let mut w = Worker::new(&tmp, config(&tmp), true);
+                let (_, source) = w.image(b"app");
+                let job = item(1, source);
+                let (_, journal) = w.shared.sandbox_paths(job.job_id, job.attempt, job.epoch);
+                let dir = bare::job_dir(&journal);
+                let held = if link {
+                    tmp.0.join("elsewhere")
+                } else {
+                    dir.clone()
+                };
+                fs::create_dir(&held).unwrap();
+                fs::write(held.join("upper.ext4"), b"kept").unwrap();
+                if link {
+                    std::os::unix::fs::symlink(&held, &dir).unwrap();
+                }
+                w.start(job);
+                let reply = w.reply();
+                let WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+                    outcome: ReadyOutcome::Failed { message, .. },
+                    ..
+                }) = reply
+                else {
+                    panic!("{reply:?}")
+                };
+                assert!(
+                    message.contains(&format!("job directory {}", dir.display())),
+                    "{message}"
+                );
+                assert_eq!(dir.symlink_metadata().unwrap().is_symlink(), link);
+                assert_eq!(fs::read(held.join("upper.ext4")).unwrap(), b"kept");
+                assert!(!held.join("lower.erofs").exists());
+            }
+        }
+
+        #[test]
         fn vivid_image_build_counts_against_start_deadline() {
             let tmp = TestTempDir::new("vi-deadline");
             let mut w = Worker::new(&tmp, config(&tmp), true);
             let (image, source) = w.image(b"slow");
             let mut job = item(1, source);
-            job.deadline_unix_ms = now_unix_ms() + 500;
             let lock = hold_build(&tmp, image);
+            job.deadline_unix_ms = now_unix_ms() + 500;
             let dir = w.start(job);
             wait_for(|| now_unix_ms() > job.deadline_unix_ms + 20);
             drop(lock);
@@ -8046,9 +8092,9 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                 .metadata()
                 .is_ok_and(|m| m.dev() != tmp.0.metadata().unwrap().dev());
             let mut other = None;
+            let path = shm.join(tmp.0.file_name().unwrap());
+            let cross_device = cross_device && fs::create_dir(&path).is_ok();
             if cross_device {
-                let path = shm.join(tmp.0.file_name().unwrap());
-                fs::create_dir(&path).unwrap();
                 cfg.cache_dir = Some(path.clone());
                 other = Some(TestTempDir(path));
             }
