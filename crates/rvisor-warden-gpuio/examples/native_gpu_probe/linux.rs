@@ -25,7 +25,8 @@ report. Exits 0 with a 'no NVIDIA device nodes' line when /dev/nvidiactl is abse
 
   --self-test         exercise everything that needs no NVIDIA device and assert on it
   --only PROBE        run one of: env, identity, q2, q3-sysmem, q3-vidmem, q4-flags0, q4-mps
-                      (default: all, in one process)
+                      (default: all but identity, which prints each card's UUID,
+                      in one process)
   --abi-profile VER   use this version-tree profile (e.g. 580.196.11) for layouts
   --rounds N          latency rounds per transport (default 3)
   --iters N           timed calls per round (default 2000)
@@ -372,11 +373,9 @@ fn probe_nvidia(opts: &Opts) -> i32 {
     println!("== native_gpu_probe (rvisor-warden-gpuio example) ==");
     let want = |p: &str| opts.only.as_deref().is_none_or(|o| o == p);
     let mut failures = 0;
-    if want("identity") {
+    if opts.only.as_deref() == Some("identity") {
         probe(&mut failures, "card identity and MIG mode", card_identity);
-        if opts.only.is_some() {
-            return i32::from(failures > 0);
-        }
+        return i32::from(failures > 0);
     }
     let abi = env_report(opts, want("env"));
     let Some(abi) = abi else {
