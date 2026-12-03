@@ -1,0 +1,68 @@
+#![forbid(unsafe_code)]
+
+use std::net::UdpSocket;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn assert_tunnel_rejected(addr: &str) {
+    let start = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
+        .args(["run", "--tunnel", addr, "--run-ms", "5000"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stdout.contains("rvisor-infra-edge ready"), "{stdout}");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    for reason in [
+        "loopback",
+        "--tunnel",
+        "no same-region tunnel key",
+        "unsigned frames",
+        "service-router --tun --tunnel-key-file",
+    ] {
+        assert!(stderr.contains(reason), "missing {reason:?} in {stderr:?}");
+    }
+    assert!(start.elapsed() < Duration::from_secs(5), "slow rejection");
+}
+
+#[test]
+fn run_rejects_unspecified_ipv4_tunnel() {
+    assert_tunnel_rejected("0.0.0.0:0");
+}
+
+#[test]
+fn run_rejects_unspecified_ipv6_tunnel() {
+    assert_tunnel_rejected("[::]:0");
+}
+
+#[test]
+fn run_checks_tunnel_before_binding_internet() {
+    let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let err = rvisor_infra_edge::run_cli(&[
+        "run".into(),
+        "--internet".into(),
+        occupied.local_addr().unwrap().to_string(),
+        "--tunnel".into(),
+        "0.0.0.0:0".into(),
+        "--run-ms".into(),
+        "0".into(),
+    ])
+    .unwrap_err();
+    assert!(err.contains("loopback --tunnel"), "{err}");
+}
+
+#[test]
+fn run_accepts_loopback_ipv6_tunnel() {
+    if let Err(err) = UdpSocket::bind("[::1]:0") {
+        eprintln!("skipping IPv6 loopback tunnel test: cannot bind [::1]:0: {err}");
+        return;
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
+        .args(["run", "--tunnel", "[::1]:0", "--run-ms", "0"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains(" tunnel=[::1]:"), "{stdout}");
+}
