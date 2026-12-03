@@ -95,7 +95,7 @@ Both lists include `placeholder.rs` (test entry). Covered groups:
 ## Snapshot, restore, and live upgrade today
 
 - **Live warden snapshot (`crates/rvisor-warden/src/{snapshot,runtime,fs_mount,gpu_snapshot}.rs`):** `snapshot_live` and `snapshot_and_end` (`#467`, `#612`, `#682`, `#1083`, `#1122`, `#1144`, `#1169`, `#1222`, `#1250`) stop the world, validate `guest_cpu` compatibility (x86-64 `host_cpu_features()` + arm64 PAC guard), and capture:
-  - **Multi-process & multi-thread task state (`RVPT0001`, `#697`, `#1250`):** all live processes/threads, registers, FP/XSAVE state, `RestartRecord`, signal queues/masks/handlers, process groups, sessions, and job-control state.
+  - **Multi-process & multi-thread task state (`RVPT0002`, `#697`, `#1250`, `#2613`):** all live processes/threads, registers, FP/XSAVE state, `RestartRecord`, signal queues/masks/handlers, process groups, sessions, and job-control state.
   - **Memory (`#467`, `#1122`):** frozen mapped memory and private file pages point-in-time, plus anonymous `MAP_SHARED` sharing across address spaces (`#1122`).
   - **VFS & `/proc` metadata (`RVFS0001` + `console_fds_v1` + `proc_meta_v1`, `#680`, `#1250`):** multi-mount unpromoted TmpFs trees, `FsContext`, shared `FdTable`s, console FDs, pipes, FIFOs, `eventfd`, `epoll`, and `/proc/self/{comm,cmdline,exe,limits}` restored truthfully.
   - **`/run/rvisor` guestfs state (`#1144`):** open `/run/rvisor/*` FDs, signal registrations, holds, and pending `snapshot`/`fork` transactions.

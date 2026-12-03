@@ -62,7 +62,7 @@ const O_NONBLOCK: i32 = 0o4000;
 /// Structured negative error codes reported on the warden control protocol.
 ///
 /// Reuses `rvisor-warden`'s `-11..=-16` codes (disjoint from
-/// `rvisor_warden_control::error_codes` `-1..=-6`) and Linux `-EOPNOTSUPP` (`-95`).
+/// `rvisor_warden_control::error_codes` `-1..=-7`) and Linux `-EOPNOTSUPP` (`-95`).
 pub mod error_codes {
     /// Kernel, initial RAM disk, or block disk image could not be opened.
     pub const IMAGE_RESOLVE_FAILED: i32 = -11;
@@ -318,6 +318,7 @@ fn supervise<'scope>(
                 }
                 Ok(Some(ControlCommand::Exec {
                     request,
+                    admitted_at,
                     client_id,
                     correlation_id,
                 })) => {
@@ -327,7 +328,7 @@ fn supervise<'scope>(
                     };
                     // The server admits an Exec only after Ready, which follows the hello.
                     if let Some(agent) = &mut agent {
-                        agent.enqueue(dest, request);
+                        agent.enqueue(dest, request, admitted_at);
                     } else if config.agent_timeout.is_some() {
                         answers.fail(dest, "guest agent disconnected");
                     } else {
@@ -394,6 +395,7 @@ fn supervise<'scope>(
         }
     };
     // Every vCPU and device thread is already joined by `wait_exit` or `stop`.
+    server.close_admission();
     drop(machine);
     if let Some(agent) = agent {
         agent.fail_pending(&answers, "machine ended");
@@ -415,17 +417,12 @@ fn supervise<'scope>(
 
     // Persist exit journal atomically before emitting `Exited` so observers never race the rename.
     let journal_res = write_exit_journal(&config.exit_journal, &record);
-    // Only `notify_exited` closes Exec admission. An Exec admitted after this drain is failed
-    // after `Exited`, which has already ended it for its caller.
-    fail_commands(
-        server,
-        &answers,
-        config.agent_timeout.is_some(),
-        COMMAND_BATCH,
-    );
+    // Admission is already closed above, so draining to empty answers every admitted Exec and
+    // Snapshot before `Exited`; any request arriving afterward receives `INVALID_STATE` from
+    // the control server.
+    fail_commands(server, &answers, config.agent_timeout.is_some());
     answers.flush(ANSWER_FLUSH_WAIT);
     let _ = server.notify_exited(record);
-    fail_commands(server, &answers, config.agent_timeout.is_some(), usize::MAX);
 
     wait_for_clients_to_drain(server, EXITED_FLUSH_WAIT);
     server.shutdown();
@@ -447,16 +444,8 @@ fn notify_ready(
     })
 }
 
-fn fail_commands(
-    server: &WardenControlServer,
-    answers: &Answers<'_, '_>,
-    agent: bool,
-    limit: usize,
-) {
-    for _ in 0..limit {
-        let Ok(Some(command)) = server.try_recv_command() else {
-            break;
-        };
+fn fail_commands(server: &WardenControlServer, answers: &Answers<'_, '_>, agent: bool) {
+    while let Ok(Some(command)) = server.try_recv_command() {
         match command {
             ControlCommand::Exec {
                 client_id,

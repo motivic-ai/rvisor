@@ -6,18 +6,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rvisor_kernel_abi::signal::{
-    KernelSigAction, SA_ONSTACK, SA_RESTART, SA_RESTORER, SA_SIGINFO, SIG_BLOCK, SIGCHLD, SIGKILL,
-    SIGSTOP, SIGUSR1, SIGUSR2, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet, SignalStack,
+    KernelSigAction, SA_ONSTACK, SA_RESTART, SA_RESTORER, SA_SIGINFO, SIG_BLOCK, SIGCHLD, SIGCONT,
+    SIGKILL, SIGSTOP, SIGUSR1, SIGUSR2, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet, SignalStack,
 };
 use rvisor_kernel_core::kind::{AddressSpace, FdTable, FileDescription, FsContext, WaitQueue};
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, TableConfig, held_lock_count};
 use rvisor_kernel_task::{
-    ClockId, Deadline, ExitStatus, FUTEX_TID_MASK, ForkOptions, MINSIGSTKSZ_ARM64, PlainSigAction,
-    QueuedSigInfo, RESTART_FLAG_ACTIVE, RESTART_FLAG_BYPASS_SECCOMP, RESTART_FLAG_DEADLINE_ARMED,
-    RLIMIT_NOFILE, RLimit, ROBUST_LIST_HEAD_SIZE, RestartKind, RestartRecord,
-    SignalHandlersSnapshot, TASK_TREE_SNAPSHOT_MAGIC, TaskFpState, TaskGeneralRegs, TaskHandleSet,
-    TaskResourceIds, TaskTables, TaskTreeSnapshot, TaskTreeSnapshotError, ThreadCloneOptions,
-    ThreadGroupLifecycleSnapshot, WNOHANG, wexitstatus, wifexited,
+    CLD_CONTINUED, CLD_STOPPED, ClockId, Deadline, ExitStatus, FUTEX_TID_MASK, ForkOptions,
+    MINSIGSTKSZ_ARM64, PlainSigAction, QueuedSigInfo, RESTART_FLAG_ACTIVE,
+    RESTART_FLAG_BYPASS_SECCOMP, RESTART_FLAG_DEADLINE_ARMED, RLIMIT_NOFILE, RLimit,
+    ROBUST_LIST_HEAD_SIZE, RestartKind, RestartRecord, SignalHandlersSnapshot,
+    TASK_TREE_SNAPSHOT_MAGIC, TaskFpState, TaskGeneralRegs, TaskHandleSet, TaskResourceIds,
+    TaskTables, TaskTreeSnapshot, TaskTreeSnapshotError, ThreadCloneOptions,
+    ThreadGroupLifecycleSnapshot, WAIT_EVENT_CONTINUED, WAIT_EVENT_STOPPED, WCONTINUED, WNOHANG,
+    wexitstatus, wifexited,
 };
 
 fn make_siginfo(signo: i32, code: i32, byte: u8) -> SigInfo {
@@ -116,7 +118,7 @@ fn test1_multiprocess_fork_tree_zombies_pgid_sid_subreaper() {
     assert_eq!(snap.thread_groups.len(), 4);
     assert_eq!(snap.tasks.len(), 3);
 
-    // Round-trip through RVPT0001 binary codec.
+    // Round-trip through RVPT0002 binary codec.
     let bytes = snap.encode();
     assert_eq!(&bytes[..8], &TASK_TREE_SNAPSHOT_MAGIC);
     let decoded = TaskTreeSnapshot::decode(&bytes).unwrap();
@@ -233,6 +235,134 @@ fn test1_multiprocess_fork_tree_zombies_pgid_sid_subreaper() {
     assert!(new_child.tid >= 5);
     assert_eq!(new_child.tid, 5);
     assert_eq!(new_child.tgid, 5);
+}
+
+#[test]
+fn snapshot_continued_wait() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+    let tables = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let mut init = tables
+        .spawn_init_process(&thread, TaskHandleSet::default())
+        .unwrap();
+    let child = tables
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let sigchld = SigSet::of(SIGCHLD);
+    tables.set_blocked_mask(&mut init.owner, sigchld);
+    tables.notify_group_stopped(child.thread_group, SIGSTOP, &thread);
+    assert_eq!(
+        tables
+            .dequeue_signal_in_set(&init.owner, &thread, sigchld)
+            .unwrap()
+            .code,
+        CLD_STOPPED
+    );
+    tables
+        .queue_group_signal(child.thread_group, SIGCONT, SigInfo::default(), &thread)
+        .unwrap();
+
+    let mut deferred = DeferredList::new();
+    let pid = child.tgid as i32;
+    let options = WCONTINUED | WNOHANG;
+    for collected in [false, true] {
+        if collected {
+            let event = tables
+                .wait_for_child(&init.owner, pid, options, &mut thread, &mut deferred)
+                .unwrap()
+                .unwrap();
+            assert_eq!((event.pid, event.wstatus), (child.tgid, 0xffff));
+        }
+        let snap = tables
+            .capture_task_tree_snapshot(
+                &thread,
+                &[(init.task, &init.owner), (child.task, &child.owner)],
+                |_, h| TaskResourceIds::from_handle_set(h),
+            )
+            .unwrap();
+        let restored = TaskTables::restore_task_tree_snapshot(
+            Arc::clone(&domain),
+            TableConfig::small(),
+            &thread,
+            &snap,
+            |_, _| TaskHandleSet::default(),
+        )
+        .unwrap();
+        let parent = &restored.tasks[&init.tid].1;
+        let mut wait = |flags| {
+            restored
+                .tables
+                .wait_for_child(parent, pid, flags, &mut thread, &mut deferred)
+                .unwrap()
+        };
+        assert_eq!(wait(WNOHANG), None);
+        assert_eq!(
+            wait(options).map(|r| (r.pid, r.wstatus)),
+            (!collected).then_some((child.tgid, 0xffff))
+        );
+        assert_eq!(wait(options), None);
+        assert_eq!(
+            restored
+                .tables
+                .dequeue_signal_in_set(parent, &thread, sigchld)
+                .unwrap()
+                .code,
+            CLD_CONTINUED
+        );
+        assert!(
+            restored
+                .tables
+                .dequeue_signal_in_set(parent, &thread, sigchld)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn snapshot_continued_codec() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tables = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tables
+        .spawn_init_process(&thread, TaskHandleSet::default())
+        .unwrap();
+    let child = tables
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    tables.notify_group_stopped(child.thread_group, SIGSTOP, &thread);
+    let _parent = tables.park_owner(init.owner);
+    let _child = tables.park_owner(child.owner);
+    let capture = || {
+        tables
+            .capture_task_tree_snapshot_stopped(&thread, |_, h| TaskResourceIds::from_handle_set(h))
+    };
+    assert!(matches!(
+        capture(),
+        Err(TaskTreeSnapshotError::UnsupportedState {
+            reason: "thread group is stopped by a job-control signal",
+            ..
+        })
+    ));
+    tables.notify_group_continued(child.thread_group, &thread);
+    let mut snap = capture().unwrap();
+    assert_eq!(snap.thread_groups[1].tgid, child.tgid);
+    assert_eq!(snap.thread_groups[1].wait_event_flags, WAIT_EVENT_CONTINUED);
+    assert_eq!(TaskTreeSnapshot::decode(&snap.encode()).unwrap(), snap);
+    for invalid in [
+        WAIT_EVENT_STOPPED,
+        WAIT_EVENT_STOPPED | WAIT_EVENT_CONTINUED,
+        1 << 31,
+    ] {
+        snap.thread_groups[1].wait_event_flags = invalid;
+        assert_eq!(
+            TaskTreeSnapshot::decode(&snap.encode()),
+            Err(TaskTreeSnapshotError::Validation(
+                "invalid wait_event_flags"
+            ))
+        );
+    }
 }
 
 #[test]
@@ -677,7 +807,7 @@ fn test4_adversarial_validation_and_corrupt_codec() {
 
     // 1. Bad magic.
     let mut bad_magic = valid_bytes.clone();
-    bad_magic[0] ^= 0xFF;
+    bad_magic[..8].copy_from_slice(b"RVPT0001");
     assert_eq!(
         TaskTreeSnapshot::decode(&bad_magic),
         Err(TaskTreeSnapshotError::InvalidMagic)
