@@ -228,6 +228,7 @@ pub const GROUP_STOP_DEQUEUED: u32 = 2;
 /// [`GroupSignalState::stopped`] above this shift: threads of a stopped group that
 /// have not stopped yet; the parent is told when it reaches zero.
 pub const GROUP_STOP_COUNT_SHIFT: u32 = 8;
+const STOP_SIGNALS: [i32; 4] = [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU];
 
 define_atomic_row! {
     /// Hot per-thread-group atomic summary state (stored cache-line-padded).
@@ -2460,28 +2461,23 @@ impl TaskTables {
 
         let job_control = force_was_blocked.is_none() && is_job_control_signal(signo);
         let mut discarded = Vec::new();
-        let queued = loop {
-            let mut tg_guard = self
-                .tg_signal_lock
-                .write(&self.thread_groups, tg)
-                .ok_or(Errno::ESRCH)?;
-            if let Some(task) = task
-                && self.task_tg_owner.owner_of(&self.tasks, task) != Some(tg)
-            {
-                return Err(Errno::ESRCH);
+        let mut tg_guard = self.signal_guard(tg, task)?;
+        let continued = job_control
+            && self.prepare_job_control_signal(&mut tg_guard, signo, thread, &mut discarded);
+        if continued {
+            // This sender ended a stop: the parent learns of it before a thread can take the signal.
+            drop(tg_guard);
+            for item in discarded.drain(..) {
+                let _ = self.signal_items.free(thread, item);
             }
-            let continued = job_control
-                && self.prepare_job_control_signal(&mut tg_guard, signo, thread, &mut discarded);
-            if continued {
-                // The parent learns of the continue before a thread can take the signal.
-                drop(tg_guard);
-                for item in discarded.drain(..) {
-                    let _ = self.signal_items.free(thread, item);
-                }
-                self.report_group_continued(tg, thread);
-                continue;
-            }
-            break item_draft
+            self.report_group_continued(tg, thread);
+            tg_guard = self.signal_guard(tg, task)?;
+        }
+        let queued = if continued && self.stop_generated_locked(&tg_guard) {
+            drop(tg_guard);
+            Ok(false)
+        } else {
+            item_draft
                 .map_err(|_| Errno::ENOMEM)
                 .and_then(|draft| match task {
                     Some(task) => self.queue_task_signal_locked(
@@ -2492,7 +2488,7 @@ impl TaskTables {
                         force_was_blocked,
                     ),
                     None => self.queue_group_signal_locked(tg_guard, signo, draft),
-                });
+                })
         };
         for item in discarded {
             let _ = self.signal_items.free(thread, item);
@@ -2501,6 +2497,49 @@ impl TaskTables {
             self.notify_signalfd(tg, task, signo, thread);
         }
         queued
+    }
+
+    fn signal_guard(
+        &self,
+        tg: Handle<ThreadGroup>,
+        task: Option<Handle<Task>>,
+    ) -> Result<RowWriteGuard<'_, ThreadGroup>, Errno> {
+        let tg_guard = self
+            .tg_signal_lock
+            .write(&self.thread_groups, tg)
+            .ok_or(Errno::ESRCH)?;
+        if let Some(task) = task
+            && self.task_tg_owner.owner_of(&self.tasks, task) != Some(tg)
+        {
+            return Err(Errno::ESRCH);
+        }
+        Ok(tg_guard)
+    }
+
+    /// A stop signal has been generated and not cancelled: one is pending for the group or
+    /// a thread, or was dequeued, or the group is stopped. It would have discarded a pending
+    /// `SIGCONT`.
+    fn stop_generated_locked(&self, tg_guard: &RowWriteGuard<'_, ThreadGroup>) -> bool {
+        let stops = STOP_SIGNALS.iter().fold(0, |m, &s| m | SigSet::of(s).0);
+        let st = tg_guard.read(&self.tg_sig_state);
+        if st.stopped != 0 || st.pending.pending_mask().0 & stops != 0 {
+            return true;
+        }
+        let mut cur = tg_guard.read(&self.tg_tasks).head;
+        while cur.is_valid() {
+            if self
+                .task_pending
+                .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                .is_ok_and(|q| q.pending_mask().0 & stops != 0)
+            {
+                return true;
+            }
+            cur = self
+                .task_tg_links
+                .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                .map_or(Handle::INVALID, |l| l.next);
+        }
+        false
     }
 
     fn queue_task_signal_locked(
@@ -2745,7 +2784,7 @@ impl TaskTables {
     /// Linux `prepare_signal` for a job-control signal, on the guard that then queues it:
     /// discards the opposite pending signals of the group and of every thread. `SIGCONT`
     /// also ends a group stop and wakes every thread; `true` then, and the caller reports
-    /// the continue before it queues the signal.
+    /// the continue before it queues the signal, unless a stop was generated meanwhile.
     fn prepare_job_control_signal(
         &self,
         tg_guard: &mut RowWriteGuard<'_, ThreadGroup>,
@@ -2758,7 +2797,7 @@ impl TaskTables {
             self.discard_signal_in_group_locked(tg_guard, tg, SIGCONT, thread, discarded);
             return false;
         }
-        for stop in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
+        for stop in STOP_SIGNALS {
             self.discard_signal_in_group_locked(tg_guard, tg, stop, thread, discarded);
         }
         let st = tg_guard.write(&self.tg_sig_state);

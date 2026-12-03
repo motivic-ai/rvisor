@@ -5,8 +5,8 @@
 
 mod common;
 
-use core::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
@@ -20,7 +20,7 @@ use rvisor_kernel_task::{
     ExitStatus, FUTEX_BITSET_MATCH_ANY, ForkOptions, FutexError, FutexKey, FutexMemError,
     GroupResources, GroupStop, GuestFutexMemory, RLIM_INFINITY, RLIMIT_NOFILE, RLIMIT_STACK,
     RLimit, SignalFdNotifier, TaskHandleSet, TaskTables, ThreadCloneOptions, WCONTINUED, WNOHANG,
-    wifcontinued,
+    WUNTRACED, wifcontinued, wifstopped,
 };
 
 fn handles() -> TaskHandleSet {
@@ -479,7 +479,8 @@ fn job_control_opposite_senders_leave_only_the_later_signal() {
         });
         tasks.set_signalfd_notifier(Arc::downgrade(&notifier));
 
-        // The continue report sends a stop before the outer send queues its signal.
+        // The continue report sends a stop before the outer send queues its signal: the
+        // continue came first, so the stop discards it.
         let info = SigInfo::default();
         if task_directed {
             tasks
@@ -501,8 +502,102 @@ fn job_control_opposite_senders_leave_only_the_later_signal() {
     });
     assert_eq!(
         stop_and_cont_pending,
-        [[false, true]; 2],
-        "a stop sent before the continue was queued survived it"
+        [[true, false]; 2],
+        "a SIGCONT was queued after the stop that followed its continue"
+    );
+}
+
+/// One `SIGCONT` ends one stop. Its sender is held between reporting the continue and
+/// queueing the signal while the parent collects the continue, stops the child again and
+/// collects that stop; the sender then leaves the second stop alone. From the kernel
+/// lead's reviewer.
+#[test]
+fn job_control_one_continue_does_not_end_a_later_stop() {
+    struct HoldAtSigchld {
+        armed: AtomicBool,
+        held: mpsc::SyncSender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl SignalFdNotifier for HoldAtSigchld {
+        fn on_signal_queued(
+            &self,
+            _: Handle<ThreadGroup>,
+            _: Option<Handle<Task>>,
+            signo: i32,
+            _: &RegisteredThread,
+        ) {
+            if signo == SIGCHLD && self.armed.swap(false, Ordering::SeqCst) {
+                self.held.send(()).unwrap();
+                let release = self.release.lock().unwrap();
+                release.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        }
+    }
+
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let mut parent = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let child = tasks
+        .fork_process(&parent.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let tg = child.thread_group;
+    tasks.notify_group_stopped(tg, SIGSTOP, &thread);
+    tasks.set_blocked_mask(&mut parent.owner, SigSet::of(SIGCHLD));
+    let mut deferred = DeferredList::new();
+    let mut wait = |options, thread: &mut RegisteredThread| {
+        tasks
+            .wait_for_child(
+                &parent.owner,
+                child.tgid as i32,
+                options | WNOHANG,
+                thread,
+                &mut deferred,
+            )
+            .unwrap()
+            .map(|r| r.wstatus)
+    };
+    assert!(wait(WUNTRACED, &mut thread).is_some_and(wifstopped));
+    let (held, is_held) = mpsc::sync_channel(1);
+    let (release, released) = mpsc::sync_channel(1);
+    let notifier: Arc<dyn SignalFdNotifier> = Arc::new(HoldAtSigchld {
+        armed: AtomicBool::new(true),
+        held,
+        release: Mutex::new(released),
+    });
+    tasks.set_signalfd_notifier(Arc::downgrade(&notifier));
+
+    std::thread::scope(|s| {
+        let sender = s.spawn(|| {
+            let sender = domain.register();
+            tasks
+                .queue_group_signal(tg, SIGCONT, SigInfo::default(), &sender)
+                .unwrap();
+        });
+        is_held.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(wait(WCONTINUED, &mut thread).is_some_and(wifcontinued));
+        tasks
+            .queue_group_signal(tg, SIGSTOP, SigInfo::default(), &thread)
+            .unwrap();
+        let stop = tasks
+            .dequeue_deliverable_signal(&child.owner, &thread)
+            .unwrap();
+        assert_eq!(stop.signo, SIGSTOP);
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, child.task, stop.signo, true, &thread),
+            GroupStop::Started
+        );
+        assert!(wait(WUNTRACED, &mut thread).is_some_and(wifstopped));
+        release.send(()).unwrap();
+        sender.join().unwrap();
+    });
+    assert!(tasks.is_group_stopped(tg));
+    assert_eq!(wait(WCONTINUED, &mut thread), None);
+    assert!(
+        !tasks
+            .pending_signals(&child.owner, &thread)
+            .contains(SIGCONT)
     );
 }
 
