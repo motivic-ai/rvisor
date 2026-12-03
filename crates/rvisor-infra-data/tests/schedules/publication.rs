@@ -1089,6 +1089,45 @@ fn scan_answers_a_published_object_whose_gate_a_writer_holds() {
     assert_eq!(page.names, ["published"]);
 }
 
+/// The read reaches its deadline behind a committed, unmarked creation; the publisher marks
+/// the entry and returns before the read looks at it again.
+fn read_published_at_the_deadline<T: Send + 'static>(
+    read: impl FnOnce(&DataService) -> Result<T, DataError> + Send + 'static,
+) -> T {
+    let (_nodes, _leader, svc) = publisher_cluster();
+    let (server, _) = serve_without_reaper(svc);
+    let svc = server.service();
+    let publishing = publisher(
+        svc,
+        &AFTER_CREATE_COMMIT,
+        named(ObjectKind::Counter, "published"),
+    );
+    let reader = svc.clone();
+    let reading = Paused::at(&AT_READ_DEADLINE, move || read(&reader));
+    publishing.finish().unwrap();
+    reading.finish().unwrap()
+}
+
+#[test]
+fn open_answers_an_object_published_as_its_deadline_passed() {
+    assert_eq!(
+        read_published_at_the_deadline(|svc| open(svc, "published", None)),
+        1
+    );
+}
+
+#[test]
+fn list_answers_an_object_published_as_its_deadline_passed() {
+    let page = read_published_at_the_deadline(|svc| Listing::List.read(svc, None, 10));
+    assert_eq!(page.names, ["published"]);
+}
+
+#[test]
+fn scan_answers_an_object_published_as_its_deadline_passed() {
+    let page = read_published_at_the_deadline(|svc| Listing::Scan.read(svc, None, 10));
+    assert_eq!(page.names, ["published"]);
+}
+
 #[test]
 fn granted_create_or_open_counts_its_wait_from_dispatch() {
     let (nodes, leader, svc) = publisher_cluster();
@@ -1109,10 +1148,12 @@ fn granted_create_or_open_counts_its_wait_from_dispatch() {
     // The request spends three quarters of its budget before it can look the name up.
     let catalog = svc.catalog.write().unwrap();
     let reader = svc.clone();
+    let (dispatching, dispatched) = mpsc::channel();
     let task = thread::spawn(move || {
         let mut req = BinWriter::new();
         named(ObjectKind::Counter, "next").encode(&mut req);
         let start = Instant::now();
+        let _ = dispatching.send(());
         let reply = reader
             .dispatch_frame_for_caller(
                 0,
@@ -1126,11 +1167,13 @@ fn granted_create_or_open_counts_its_wait_from_dispatch() {
             .0;
         (reply, start.elapsed())
     });
+    let dispatched = dispatched.recv_timeout(WAIT);
     thread::sleep(READ_BUDGET * 3 / 4);
     drop(catalog);
     let prompt = finishes_within(&task, READ_BUDGET);
     let published = publishing.finish();
     let (reply, elapsed) = task.join().unwrap();
+    assert!(dispatched.is_ok(), "the request was not dispatched");
     assert_eq!(published.unwrap().object_id, id);
     assert!(
         prompt && elapsed >= READ_BUDGET && elapsed < READ_BUDGET * 5 / 4,
