@@ -779,6 +779,18 @@ impl Drop for SessionGuard<'_> {
     }
 }
 
+fn register_session(sessions: &Mutex<HashMap<JobId, u64>>, job_id: JobId, session_id: u64) -> bool {
+    let mut active = sessions.lock().unwrap_or_else(|e| e.into_inner());
+    if active
+        .get(&job_id)
+        .is_some_and(|&current| current > session_id)
+    {
+        return false;
+    }
+    active.insert(job_id, session_id);
+    true
+}
+
 fn serve_session(
     shared: Arc<DaemonShared>,
     bound_job_id: Option<JobId>,
@@ -787,7 +799,7 @@ fn serve_session(
     let mut rx_buf = Vec::with_capacity(4096);
 
     // Phase 1: Receive and validate `Hello` handshake (version negotiation + identity check).
-    let (job_id, negotiated_version) = loop {
+    let (job_id, negotiated_version, session_id) = loop {
         if shared.shutdown.load(Ordering::Acquire) {
             endpoint.close();
             return;
@@ -891,6 +903,7 @@ fn serve_session(
             }
         };
 
+        let session_id = shared.next_session_id.fetch_add(1, Ordering::Relaxed);
         if send_response(
             &mut endpoint,
             negotiated,
@@ -906,17 +919,13 @@ fn serve_session(
             return;
         }
 
-        break (claimed_job_id, negotiated);
+        break (claimed_job_id, negotiated, session_id);
     };
 
-    // Register this session's generation token so an old session closing never races with a
-    // fast reconnect from the same `job_id`.
-    let session_id = shared.next_session_id.fetch_add(1, Ordering::Relaxed);
-    shared
-        .active_sessions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(job_id, session_id);
+    if !register_session(&shared.active_sessions, job_id, session_id) {
+        endpoint.close();
+        return;
+    }
     let _session = SessionGuard {
         shared: &shared,
         job_id,
@@ -2255,6 +2264,84 @@ mod tests {
     }
 
     #[test]
+    fn session_registration_keeps_the_newest_token_per_job() {
+        let job = JobId::new(1, 2);
+        let other = JobId::new(1, 3);
+        let active = Mutex::new(HashMap::new());
+        assert!(register_session(&active, job, 2));
+        assert!(register_session(&active, job, 4));
+        assert!(register_session(&active, other, 1));
+        assert!(!register_session(&active, job, 3));
+        assert_eq!(
+            *active.lock().unwrap(),
+            HashMap::from([(job, 4), (other, 1)])
+        );
+    }
+
+    #[test]
+    fn session_delayed_registration_preserves_successors_resources() {
+        let dir = TempDir::new();
+        let job = JobId::new(1, 2);
+        let (daemon, healthy, fault) = panic_test_daemon(&dir, job);
+        let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
+        let active = daemon.shared.active_sessions.lock().unwrap();
+        let replacement_id = daemon.shared.next_session_id.load(Ordering::Relaxed) + 1;
+        let mut old = PagerClient::connect_unix(job, &socket).unwrap();
+        let mut replacement = PagerClient::connect_unix(job, &socket).unwrap();
+        drop(active);
+
+        replacement.resolve_blob(healthy, 0, 1).unwrap();
+        let fd = MemfdRegion::create("successor", 1).unwrap();
+        replacement.peer_serve("transfer", &fd, 1).unwrap();
+        let err = old.resolve_blob(fault, 0, 1).unwrap_err();
+        assert!(err.is_closed(), "expected closed session, got {err:?}");
+        assert_eq!(
+            daemon.shared.active_sessions.lock().unwrap().get(&job),
+            Some(&replacement_id)
+        );
+        assert!(daemon.cache().is_pinned(&healthy));
+        assert_eq!(daemon.peers().len(), 1);
+    }
+
+    #[test]
+    fn session_failed_ack_preserves_current_session() {
+        let dir = TempDir::new();
+        let job = JobId::new(1, 2);
+        let (daemon, healthy, _) = panic_test_daemon(&dir, job);
+        let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
+        let mut current = PagerClient::connect_unix(job, &socket).unwrap();
+        current.resolve_blob(healthy, 0, 1).unwrap();
+        let fd = MemfdRegion::create("current", 1).unwrap();
+        current.peer_serve("transfer", &fd, 1).unwrap();
+        let token = daemon.shared.active_sessions.lock().unwrap()[&job];
+        let next = daemon.shared.next_session_id.load(Ordering::Relaxed);
+
+        let (mut client, server) = RingPair::create(default_pager_ring_config()).unwrap();
+        let version = current.negotiated_version();
+        let hello = crate::proto::encode_request(
+            version,
+            1,
+            &PagerRequest::Hello {
+                min_version: version,
+                max_version: version,
+                job_id: job,
+            },
+        )
+        .unwrap();
+        client.try_send(&hello).unwrap();
+        client.close();
+        serve_session(Arc::clone(&daemon.shared), Some(job), server);
+
+        assert_eq!(daemon.shared.active_sessions.lock().unwrap()[&job], token);
+        assert!(daemon.cache().is_pinned(&healthy));
+        assert_eq!(daemon.peers().len(), 1);
+        assert_eq!(
+            daemon.shared.next_session_id.load(Ordering::Relaxed),
+            next + 1
+        );
+    }
+
+    #[test]
     fn session_panic_releases_job_resources() {
         let dir = TempDir::new();
         let job = JobId::new(1, 2);
@@ -2307,10 +2394,15 @@ mod tests {
             let (progress, events) = std::sync::mpsc::channel();
             let reconnect = scope.spawn(move || {
                 // Only A can be removing its entry. Start B once A has the lock or has removed it.
+                let deadline = Instant::now() + Duration::from_secs(5);
                 while active
                     .try_lock()
                     .is_ok_and(|table| table.contains_key(&job))
                 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "old session did not begin cleanup"
+                    );
                     thread::yield_now();
                 }
                 progress.send(()).unwrap();
@@ -2321,7 +2413,7 @@ mod tests {
                 progress.send(()).unwrap();
                 replacement
             });
-            events.recv().unwrap();
+            events.recv_timeout(Duration::from_secs(10)).unwrap();
             // Give an unlocked cleanup a chance to race B's pin before allowing A to continue.
             let _ = events.recv_timeout(Duration::from_millis(250));
             drop(transfers);
