@@ -840,8 +840,9 @@ impl NetSubsystem {
     ///     `epoll` readiness check in progress on a member holds a poll pin, which is not
     ///     a root: the group's rights-bearing messages are emptied all the same and that
     ///     member is released when the check ends.
-    /// - A collection invoked during an active release drain leaves its queued releases and
-    ///   their resulting wakes to the outermost drain.
+    /// - If the calling thread is already draining releases, this pass delivers its
+    ///   scan-generated peer wakes and leaves its queued releases and the wakes they trigger
+    ///   to that thread's outermost drain.
     /// - Returns [`GcStats::default()`] without running if [`Self::register_with_vfs`]
     ///   has not been called or the `Vfs` has already been dropped.
     pub fn collect_unix_garbage(&self, thread: &RegisteredThread) -> GcStats {
