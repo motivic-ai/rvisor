@@ -8,6 +8,7 @@ use std::fs;
 use std::sync::atomic::AtomicU64;
 
 const BOUND: Duration = Duration::from_secs(4);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn write_script(path: &Path, body: &str) {
     assert!(
@@ -232,24 +233,17 @@ fn wake(worker: &ScrubThread) {
 fn a_slot_the_driver_report_does_not_give_is_never_scrubbed() {
     let f = Fixture::new();
     let slots = [card(1), card(2)];
-    let (a, stop) = f.adapter(&slots, "boot", BOUND);
+    let (a, stop) = f.adapter(&slots, "boot", COMMAND_TIMEOUT);
     let log = Log::default();
-    let (worker, reports) = Reports::start(&a, stop, log.clone());
+    let (_worker, reports) = Reports::start(&a, stop, log.clone());
     let reply = reports.next();
     assert!(f.calls().is_empty());
     assert_eq!(a.clean_slot_count(), 0);
     reply.send(vec![slots[1]]).unwrap();
     until("the given slot clean", || a.clean_slot_count() == 1);
     for _ in 0..3 {
-        // A wake can reach the loop before the previous answer. Keep waking
-        // until the next read starts, which proves the previous pass finished.
-        let mut next = None;
-        until("another report", || {
-            let _ = worker.wake.try_send(ScrubWake::Scan);
-            next = reports.0.try_recv().ok();
-            next.is_some()
-        });
-        next.unwrap().1.send(vec![slots[1]]).unwrap();
+        a.inner.lock().unwrap().wake();
+        reports.next().send(vec![slots[1]]).unwrap();
     }
     assert_eq!(f.calls(), [slots[1].uuid.to_string()]);
     assert!(a.slot_state(&slots[0]).unwrap().is_dirty());
@@ -261,11 +255,11 @@ fn a_slot_the_driver_report_does_not_give_is_never_scrubbed() {
 fn a_slot_a_later_report_refuses_is_not_scrubbed_again() {
     let f = Fixture::new();
     let slots = [card(1), card(2)];
-    let (a, stop) = f.adapter(&slots, "boot", BOUND);
+    let (a, stop) = f.adapter(&slots, "boot", COMMAND_TIMEOUT);
     let report = Arc::new(Mutex::new(slots.to_vec()));
     let current = report.clone();
     let log = Log::default();
-    let worker = a
+    let _worker = a
         .start_scrubbing_with_log(stop, move || current.lock().unwrap().clone(), log.clone())
         .unwrap();
     until("both clean", || a.assignable_slots() == slots);
@@ -282,7 +276,7 @@ fn a_slot_a_later_report_refuses_is_not_scrubbed_again() {
         assert_eq!(f.calls().len(), n + 1);
         assert_eq!(&f.calls()[..2], &expected);
         *report.lock().unwrap() = slots.to_vec();
-        wake(&worker);
+        a.inner.lock().unwrap().wake();
         until("released slot clean", || a.assignable_slots() == slots);
         assert_eq!(f.calls()[n + 1], expected[0]);
     }
@@ -292,7 +286,7 @@ fn a_slot_a_later_report_refuses_is_not_scrubbed_again() {
 fn dropping_the_scrub_thread_does_not_wait_for_a_report() {
     let f = Fixture::new();
     let slots = [card(1), card(2)];
-    let (a, stop) = f.adapter(&slots, "boot", BOUND);
+    let (a, stop) = f.adapter(&slots, "boot", COMMAND_TIMEOUT);
     let (worker, reports) = Reports::start(&a, stop, Log::default());
     thread::scope(|scope| {
         let reply = reports.next();
@@ -319,7 +313,7 @@ fn dropping_the_scrub_thread_does_not_wait_for_a_report() {
 fn a_report_returned_with_stop_set_starts_no_scrub() {
     let f = Fixture::new();
     let slot = card(1);
-    let (a, stop) = f.adapter(&[slot], "boot", BOUND);
+    let (a, stop) = f.adapter(&[slot], "boot", COMMAND_TIMEOUT);
     let before = a.slot_state(&slot);
     let (worker, reports) = Reports::start(&a, stop.clone(), Log::default());
     let reply = reports.next();
@@ -337,7 +331,7 @@ fn a_report_returned_with_stop_set_starts_no_scrub() {
 fn a_slot_dirtied_during_a_report_is_tried_with_a_report_of_its_own() {
     let f = Fixture::new();
     let slots = [card(1), card(2)];
-    let (a, stop) = f.adapter(&slots, "boot", BOUND);
+    let (a, stop) = f.adapter(&slots, "boot", COMMAND_TIMEOUT);
     let job = JobId::new(1, 1);
     a.scrub_slot(&slots[1]).unwrap();
     a.assign_slots(job, &slots[1..]).unwrap();
@@ -348,18 +342,176 @@ fn a_slot_dirtied_during_a_report_is_tried_with_a_report_of_its_own() {
     assert_eq!(a.dirty_slots(), slots);
     first.send(slots.to_vec()).unwrap();
     let second = reports.next();
-    assert_eq!(a.assignable_slots(), [slots[0]]);
-    assert_eq!(a.dirty_slots(), [slots[1]]);
-    assert_eq!(f.calls(), [slots[1], slots[0]].map(|s| s.uuid.to_string()));
+    assert_eq!(a.dirty_slots(), slots);
+    assert_eq!(f.calls(), [slots[1].uuid.to_string()]);
     second.send(slots.to_vec()).unwrap();
-    until("second slot clean", || a.assignable_slots() == slots);
+    until("both slots clean on the second grant", || {
+        a.assignable_slots() == slots
+    });
+    assert_eq!(
+        f.calls(),
+        [slots[1], slots[0], slots[1]].map(|s| s.uuid.to_string())
+    );
+}
+
+#[test]
+fn a_slot_adopted_and_released_during_a_report_waits_for_a_report_of_its_own() {
+    let f = Fixture::new();
+    let slot = card(1);
+    let (a, stop) = f.adapter(&[slot], "boot", COMMAND_TIMEOUT);
+    let (_worker, reports) = Reports::start(&a, stop, Log::default());
+    let first = reports.next();
+    let job = JobId::new(1, 1);
+    a.adopt_leased_slots(job, &[slot]).unwrap();
+    a.on_job_cleanup(job, GpuCleanupReason::SandboxExited);
+    first.send(vec![slot]).unwrap();
+    let second = reports.next();
+    assert!(f.calls().is_empty());
+    assert_eq!(a.dirty_slots(), [slot]);
+    second.send(vec![slot]).unwrap();
+    until("released slot clean", || a.assignable_slots() == [slot]);
+    assert_eq!(f.calls(), [slot.uuid.to_string()]);
+}
+
+#[test]
+fn a_wake_during_a_report_for_a_listed_slot_brings_a_new_report() {
+    let f = Fixture::new();
+    let slot = card(1);
+    let (a, stop) = f.adapter(&[slot], "boot", COMMAND_TIMEOUT);
+    let log = Log::default();
+    let (_worker, reports) = Reports::start(&a, stop, log.clone());
+    let first = reports.next();
+    let job = JobId::new(1, 1);
+    a.adopt_leased_slots(job, &[slot]).unwrap();
+    a.on_job_cleanup(job, GpuCleanupReason::SandboxExited);
+    first.send(vec![]).unwrap();
+    let second = reports.next();
+    assert_eq!(log.text(), refusal(slot));
+    assert!(f.calls().is_empty());
+    second.send(vec![slot]).unwrap();
+    until("released slot clean", || a.assignable_slots() == [slot]);
+}
+
+#[test]
+fn a_slot_still_adopted_at_its_turn_is_not_failed() {
+    let f = Fixture::new();
+    let slots = [card(1), card(2)];
+    let (a, stop) = f.adapter(&slots, "boot", COMMAND_TIMEOUT);
+    let log = Log::default();
+    let (_worker, reports) = Reports::start(&a, stop, log.clone());
+    let first = reports.next();
+    let job = JobId::new(1, 1);
+    a.adopt_leased_slots(job, &slots[..1]).unwrap();
+    first.send(slots.to_vec()).unwrap();
+    let neighbor = reports.next();
+    assert!(f.calls().is_empty());
+    assert!(log.text().is_empty());
+    neighbor.send(slots.to_vec()).unwrap();
+    until("only the neighbor clean", || {
+        a.assignable_slots() == slots[1..]
+    });
+    assert_eq!(f.calls(), [slots[1].uuid.to_string()]);
+    a.on_job_cleanup(job, GpuCleanupReason::SandboxExited);
+    reports.next().send(slots.to_vec()).unwrap();
+    until("adopted slot clean after release", || {
+        a.assignable_slots() == slots
+    });
+    assert!(log.text().is_empty());
+}
+
+#[test]
+fn a_refusal_alone_reads_no_further_report() {
+    let f = Fixture::new();
+    let slot = card(1);
+    let (a, stop) = f.adapter(&[slot], "boot", COMMAND_TIMEOUT);
+    let log = Log::default();
+    let (worker, reports) = Reports::start(&a, stop, log.clone());
+    reports.next().send(vec![]).unwrap();
+    until("refusal logged", || log.text() == refusal(slot));
+    // Two sends through a capacity-one channel prove the scanner reached a receive.
+    wake(&worker);
+    wake(&worker);
+    let job = JobId::new(1, 1);
+    a.adopt_leased_slots(job, &[slot]).unwrap();
+    a.on_job_cleanup(job, GpuCleanupReason::SandboxExited);
+    reports.next().send(vec![slot]).unwrap();
+    until("second report cleans the slot", || {
+        assert!(reports.0.try_recv().is_err(), "unexpected third report");
+        a.clean_slot_count() == 1
+    });
+    drop(worker);
+    assert!(matches!(
+        reports.0.recv_timeout(BOUND),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert_eq!(f.calls(), [slot.uuid.to_string()]);
+}
+
+#[test]
+fn dirty_list_and_change_count_describe_the_same_adoption() {
+    let f = Fixture::new();
+    let slot = card(1);
+    let (a, _) = f.adapter(&[slot], "boot", COMMAND_TIMEOUT);
+    let job = JobId::new(1, 1);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..10_000 {
+                a.adopt_leased_slots(job, &[slot]).unwrap();
+                a.on_job_cleanup(job, GpuCleanupReason::SandboxExited);
+            }
+        });
+        for _ in 0..10_000 {
+            let (changes, dirty) = a.dirty_slots_since(None);
+            assert_eq!(dirty.is_empty(), changes % 2 == 1, "change {changes}");
+        }
+    });
+}
+
+#[test]
+fn a_slot_scrubbed_directly_during_a_report_is_not_failed() {
+    let f = Fixture::new();
+    let slots = [card(1), card(2)];
+    let (a, stop) = f.adapter(&slots, "boot", COMMAND_TIMEOUT);
+    let log = Log::default();
+    let (_worker, reports) = Reports::start(&a, stop, log.clone());
+    let first = reports.next();
+    a.scrub_slot(&slots[0]).unwrap();
+    first.send(slots.to_vec()).unwrap();
+    until("the neighbor clean", || a.assignable_slots() == slots);
+    assert!(log.text().is_empty());
+    let job = JobId::new(1, 1);
+    a.assign_slots(job, &slots[..1]).unwrap();
+    a.on_job_cleanup(job, GpuCleanupReason::SandboxExited);
+    reports.next().send(slots.to_vec()).unwrap();
+    until("released slot clean", || a.assignable_slots() == slots);
+    assert_eq!(
+        f.calls(),
+        [slots[0], slots[1], slots[0]].map(|s| s.uuid.to_string())
+    );
+    assert!(log.text().is_empty());
+}
+
+#[test]
+fn recovery_that_makes_the_adapter_available_brings_a_report() {
+    let f = Fixture::new();
+    let slot = card(1);
+    let (a, stop) = f.adapter(&[slot], "boot", COMMAND_TIMEOUT);
+    a.recover(Ok(HashSet::from([JobId::new(1, 1)])));
+    let (worker, reports) = Reports::start(&a, stop, Log::default());
+    // Two sends through a capacity-one channel prove the scanner listed while held.
+    wake(&worker);
+    wake(&worker);
+    assert!(reports.0.try_recv().is_err());
+    a.recover(Ok(HashSet::new()));
+    reports.next().send(vec![slot]).unwrap();
+    until("slot clean", || a.assignable_slots() == [slot]);
 }
 
 #[test]
 fn a_wake_with_nothing_dirty_reads_no_report() {
     let f = Fixture::new();
     let slot = card(1);
-    let (a, stop) = f.adapter(&[slot], "boot", BOUND);
+    let (a, stop) = f.adapter(&[slot], "boot", COMMAND_TIMEOUT);
     a.scrub_slot(&slot).unwrap();
     let reads = Arc::new(AtomicU64::new(0));
     let count = reads.clone();
@@ -813,8 +965,10 @@ fn gpu_scrub_fault_reclaim_wakes_after_unlink_error() {
     fs::create_dir(marks.join(slot.stable_filename())).unwrap();
     let (wake, rx) = mpsc::sync_channel(1);
     adapter.inner.lock().unwrap().scrub_wake = Some(wake);
+    let changes = adapter.dirty_slots_since(None).0;
     assert!(adapter.reclaim_faulted_for_rescrub(&slot).is_err());
     rx.recv_timeout(BOUND).expect("missing reclaim wake");
+    assert_ne!(adapter.dirty_slots_since(None).0, changes);
     assert!(adapter.slot_state(&slot).unwrap().is_dirty());
 }
 

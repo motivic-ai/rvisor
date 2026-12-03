@@ -34,7 +34,7 @@ use std::process::ExitStatus;
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1457,6 +1457,7 @@ impl CleanMarkStore for WorkerCleanMarks {
 struct PersistedGpuScrubState {
     manager: GpuScrubManager<WorkerCleanMarks>,
     hold: Option<String>,
+    changes: u64,
     scrub_wake: Option<mpsc::SyncSender<ScrubWake>>,
     recovered_brokers: HashSet<JobId>,
     minor_to_slots: BTreeMap<u32, Vec<GpuSlotKey>>,
@@ -1507,7 +1508,16 @@ impl PersistedGpuScrubState {
         Ok(())
     }
 
-    fn wake(&self) {
+    fn dirty_unadopted(&self, slot: &GpuSlotKey) -> bool {
+        !self.adopted_leases.contains_key(slot)
+            && self
+                .manager
+                .state(slot)
+                .is_some_and(GpuLeaseState::is_dirty)
+    }
+
+    fn wake(&mut self) {
+        self.changes = self.changes.wrapping_add(1);
         if let Some(wake) = &self.scrub_wake {
             let _ = wake.try_send(ScrubWake::Scan);
         }
@@ -1608,6 +1618,7 @@ impl PersistedGpuScrubAdapter {
             inner: Mutex::new(PersistedGpuScrubState {
                 manager,
                 hold,
+                changes: 0,
                 scrub_wake: None,
                 recovered_brokers: HashSet::new(),
                 minor_to_slots,
@@ -1626,11 +1637,15 @@ impl PersistedGpuScrubAdapter {
 
     pub(crate) fn recover(&self, recovery: io::Result<HashSet<JobId>>) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let available = state.unavailable().is_none();
         match recovery {
             Ok(jobs) => state.recovered_brokers = jobs,
             Err(err) => {
                 state.hold.get_or_insert_with(|| err.to_string());
             }
+        }
+        if available != state.unavailable().is_none() {
+            state.wake();
         }
         if let Some(reason) = &state.hold {
             let _ = writeln!(io::stderr(), "rvisor-worker: GPU scrubbing held: {reason}");
@@ -1678,12 +1693,15 @@ impl PersistedGpuScrubAdapter {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut failed = BTreeSet::new();
                     let mut refused = BTreeSet::new();
-                    let mut rescan = true;
-                    while (rescan || rx.recv().is_ok()) && !stopping.load(Ordering::Acquire) {
-                        rescan = false;
-                        let mut listed = adapter.dirty_slots();
+                    let mut last_listed = None;
+                    while !stopping.load(Ordering::Acquire) {
+                        let (changes, mut listed) = adapter.dirty_slots_since(last_listed);
+                        last_listed = Some(changes);
                         listed.retain(|slot| !failed.contains(slot));
                         if listed.is_empty() {
+                            if rx.recv().is_err() {
+                                return;
+                            }
                             continue;
                         }
                         let Some(report) = read_scrub_report(
@@ -1705,7 +1723,14 @@ impl PersistedGpuScrubAdapter {
                                 }
                                 continue;
                             }
-                            match adapter.scrub_slot(&slot) {
+                            let guard = adapter.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.changes != changes {
+                                break;
+                            }
+                            if guard.unavailable().is_some() || !guard.dirty_unadopted(&slot) {
+                                continue;
+                            }
+                            match adapter.scrub_with_guard(&slot, guard) {
                                 Ok(state) if !state.is_dirty() => {}
                                 result => {
                                     if let Err(err) = result {
@@ -1718,10 +1743,6 @@ impl PersistedGpuScrubAdapter {
                                 }
                             }
                         }
-                        // Waiting for the report may have consumed a release wake.
-                        rescan = adapter.dirty_slots().iter().any(|slot| {
-                            !listed.contains(slot) && !failed.contains(slot)
-                        });
                     }
                 }));
             })?;
@@ -1780,21 +1801,20 @@ impl PersistedGpuScrubAdapter {
     /// Return all slots currently in [`GpuLeaseState::Dirty`] (excluding slots
     /// actively leased by handed-over jobs).
     pub fn dirty_slots(&self) -> Vec<GpuSlotKey> {
+        self.dirty_slots_since(None).1
+    }
+
+    fn dirty_slots_since(&self, last_listed: Option<u64>) -> (u64, Vec<GpuSlotKey>) {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.unavailable().is_some() {
-            return Vec::new();
-        }
         let mut dirty = Vec::new();
-        for slots in guard.minor_to_slots.values() {
-            for slot in slots {
-                if !guard.adopted_leases.contains_key(slot)
-                    && guard.manager.state(slot).is_some_and(|st| st.is_dirty())
-                {
+        if last_listed != Some(guard.changes) && guard.unavailable().is_none() {
+            for slot in guard.minor_to_slots.values().flatten() {
+                if guard.dirty_unadopted(slot) {
                     dirty.push(*slot);
                 }
             }
         }
-        dirty
+        (guard.changes, dirty)
     }
 
     /// Atomically assign `slots` to `job_id`, durably removing their clean marks before lease.
@@ -1869,7 +1889,7 @@ impl PersistedGpuScrubAdapter {
                 None => return Err(format!("unknown GPU slot {slot:?}")),
             }
         }
-        for slot in slots {
+        for (index, slot) in slots.iter().enumerate() {
             if guard.manager.state(slot).is_some_and(|st| st.is_clean()) {
                 guard
                     .manager
@@ -1877,6 +1897,9 @@ impl PersistedGpuScrubAdapter {
                     .map_err(|e| e.to_string())?;
             } else if guard.manager.state(slot).is_some_and(|st| st.is_dirty()) {
                 guard.adopted_leases.insert(*slot, job_id);
+            }
+            if index == 0 {
+                guard.wake();
             }
             let entries = guard.job_slots.entry(job_id).or_default();
             if !entries.contains(slot) {
@@ -1888,7 +1911,7 @@ impl PersistedGpuScrubAdapter {
 
     /// Scrub and health-check a single `Dirty` slot, persisting its clean mark on success.
     pub fn scrub_slot(&self, slot: &GpuSlotKey) -> Result<GpuLeaseState, ScrubManagerError> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(reason) = guard.unavailable() {
             return Err(ScrubManagerError::Store(CleanMarkStoreError::new(reason)));
         }
@@ -1902,6 +1925,14 @@ impl PersistedGpuScrubAdapter {
                 attempted: "begin_scrub",
             });
         }
+        self.scrub_with_guard(slot, guard)
+    }
+
+    fn scrub_with_guard(
+        &self,
+        slot: &GpuSlotKey,
+        mut guard: MutexGuard<'_, PersistedGpuScrubState>,
+    ) -> Result<GpuLeaseState, ScrubManagerError> {
         guard.manager.begin_scrub(slot)?;
         drop(guard);
         let mut checks = self.checks.lock().unwrap_or_else(|e| e.into_inner());
