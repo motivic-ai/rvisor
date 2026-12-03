@@ -634,7 +634,8 @@ impl RemoteRegionPool {
         let timeout = read_timeout_for_request(opcode, payload);
         let mut conn = pool.checkout();
         let res = conn.call_raw_with_timeout(opcode, flags, payload, timeout);
-        // The peer's own Timeout answer says nothing about the link.
+        // The peer's own Timeout answer is not a failed exchange. While the region is
+        // recovering it still counts as one, as it did, so the recovery pass sees it.
         let peer_timeout = conn.answered && matches!(res, Err(DataError::Timeout(_)));
         pool.checkin(conn);
         match &res {
@@ -643,7 +644,7 @@ impl RemoteRegionPool {
                     pool.record_reachable();
                 }
             }
-            Err(_) if peer_timeout => {}
+            Err(_) if peer_timeout && pool.health() != RegionHealth::Recovering => {}
             Err(err) => {
                 if is_connectivity_error(err) {
                     pool.record_failure();
@@ -920,6 +921,19 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(requests_read.recv_timeout(PEER_DONE), Ok(4));
+    }
+
+    #[test]
+    fn a_recovering_regions_timeout_reply_still_counts() {
+        let (addr, requests_read) = conversing_peer(vec![timeout_reply(), timeout_reply()]);
+        let pool = pool_of_one(addr);
+        assert!(pool.set_region_health("home", RegionHealth::Recovering));
+        for _ in 0..2 {
+            let err = forward_add(&pool);
+            assert!(matches!(err, DataError::Timeout(_)), "{err:?}");
+            assert_eq!(pool.region_health("home"), Some(RegionHealth::Degraded));
+        }
+        assert_eq!(requests_read.recv_timeout(PEER_DONE), Ok(2));
     }
 
     #[test]
