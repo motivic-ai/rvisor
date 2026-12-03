@@ -614,11 +614,13 @@ impl<S: StateMachine> RaftNode<S> {
             &mut Vec::new(),
         )?;
 
-        for &(pid, paddr) in &core.config().addrs {
-            if pid != config.node_id {
-                transport.register_peer(pid, paddr);
-            }
-        }
+        let committed_cfg = core.committed_config();
+        register_config_peers(
+            &mut transport,
+            config.node_id,
+            core.config(),
+            &committed_cfg,
+        );
 
         let partition = transport.partition_handle();
         let role_bits = Arc::new(AtomicU64::new(role_to_u64(core.role())));
@@ -1952,9 +1954,21 @@ impl<S: StateMachine> RaftActor<S> {
         }
     }
 
-    fn unregister_removed_peers(&mut self, committed_cfg: &ClusterConfig) {
+    fn register_active_peers(&mut self) {
+        let committed_cfg = self.core.committed_config();
+        register_config_peers(
+            &mut self.transport,
+            self.core.id(),
+            self.core.config(),
+            &committed_cfg,
+        );
+    }
+
+    fn reconcile_peer_writers(&mut self) {
         let my_id = self.core.id();
+        let committed_cfg = self.core.committed_config();
         let current_cfg = self.core.config();
+        register_config_peers(&mut self.transport, my_id, current_cfg, &committed_cfg);
         let registered = self.transport.registered_peer_ids();
         for pid in registered {
             if pid != my_id
@@ -1970,6 +1984,7 @@ impl<S: StateMachine> RaftActor<S> {
 
     fn drain_effects(&mut self, now_ms: u64, effects: &mut Vec<RaftEffect>) {
         let mut next_round = Vec::new();
+        let mut need_peer_reconcile = false;
         while !effects.is_empty() && self.fatal_error.is_none() {
             let current = std::mem::take(effects);
             for eff in current {
@@ -2051,7 +2066,7 @@ impl<S: StateMachine> RaftActor<S> {
                             effects.clear();
                             return;
                         }
-                        self.unregister_removed_peers(&snap.config);
+                        need_peer_reconcile = true;
                         self.fail_waiters_up_to(snap.last_included_index);
                     }
                     RaftEffect::ApplyCommitted {
@@ -2074,10 +2089,6 @@ impl<S: StateMachine> RaftActor<S> {
                                     continue;
                                 }
                                 EntryKind::ConfChange => {
-                                    if let Ok(committed_cfg) = ClusterConfig::decode(&entry.payload)
-                                    {
-                                        self.unregister_removed_peers(&committed_cfg);
-                                    }
                                     if let Some(w) = self.conf_waiters.remove(&entry.index) {
                                         if w.term == entry.term {
                                             ready_conf_replies.push((w.reply, Ok(entry.index)));
@@ -2175,13 +2186,9 @@ impl<S: StateMachine> RaftActor<S> {
                             });
                         }
                     }
-                    RaftEffect::ConfigChanged(cfg) => {
-                        let my_id = self.core.id();
-                        for &(pid, addr) in &cfg.addrs {
-                            if pid != my_id {
-                                self.transport.register_peer(pid, addr);
-                            }
-                        }
+                    RaftEffect::ConfigChanged(_) => {
+                        self.register_active_peers();
+                        need_peer_reconcile = true;
                     }
                     RaftEffect::LeadershipLost {
                         leader_hint,
@@ -2198,23 +2205,14 @@ impl<S: StateMachine> RaftActor<S> {
             }
             std::mem::swap(effects, &mut next_round);
         }
-        if self.core.stopped_at.is_some() {
-            let through = self
-                .transport_commit_index
-                .max(self.core.applied_index())
-                .max(self.core.snapshot_index());
-            // Only the newest that decodes: an older one may lack a peer that a later committed
-            // one added.
-            let newest = (through..self.core.commit_index())
-                .rev()
-                .filter_map(|previous| self.core.entry_at(previous + 1))
-                .filter(|entry| entry.kind == EntryKind::ConfChange)
-                .find_map(|entry| ClusterConfig::decode(&entry.payload).ok());
-            if let Some(cfg) = newest {
-                self.unregister_removed_peers(&cfg);
-            }
+        let commit_index = self.core.commit_index();
+        if need_peer_reconcile
+            || (commit_index != self.transport_commit_index
+                && self.transport_commit_index < self.core.last_config_index())
+        {
+            self.reconcile_peer_writers();
         }
-        self.transport_commit_index = self.core.commit_index();
+        self.transport_commit_index = commit_index;
     }
 
     fn resolve_compact_waiters(&mut self, persist_id: u64, res: Result<(), RaftError>) {
@@ -2357,6 +2355,28 @@ fn role_to_u64(role: Role) -> u64 {
         Role::PreCandidate => 1,
         Role::Candidate => 2,
         Role::Leader => 3,
+    }
+}
+
+fn register_config_peers(
+    transport: &mut TcpTransport,
+    my_id: NodeId,
+    current_cfg: &ClusterConfig,
+    committed_cfg: &ClusterConfig,
+) {
+    for &(pid, addr) in &current_cfg.addrs {
+        if pid != my_id && (current_cfg.is_voter(pid) || current_cfg.is_learner(pid)) {
+            transport.register_peer(pid, addr);
+        }
+    }
+    for &(pid, addr) in &committed_cfg.addrs {
+        if pid != my_id
+            && (committed_cfg.is_voter(pid) || committed_cfg.is_learner(pid))
+            && !current_cfg.is_voter(pid)
+            && !current_cfg.is_learner(pid)
+        {
+            transport.register_peer(pid, addr);
+        }
     }
 }
 
