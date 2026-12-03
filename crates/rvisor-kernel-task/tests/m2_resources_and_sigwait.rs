@@ -1070,12 +1070,17 @@ fn group_exec_cancels_sibling_stop_and_resumes_stops_after_exec() {
         .is_some()
     {}
 
-    // Part 2: if a stop already started before begin_group_exec, a sibling
-    // exiting during de-threading must not complete the stop and report CLD_STOPPED.
+    // Part 2: if a stop already started before begin_group_exec with multiple siblings
+    // (remaining = 2), siblings exiting during de-threading must not report CLD_STOPPED,
+    // and end_group_exec clamps the remaining count down to 1 so the surviving exec owner
+    // completes the stop and reports CLD_STOPPED when it takes its synthetic SIGSTOP.
     let child2 = tasks
         .fork_process(&init.owner, ForkOptions::default(), &thread)
         .unwrap();
     let sibling2 = tasks
+        .clone_thread_with_options(&child2.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let sibling3 = tasks
         .clone_thread_with_options(&child2.owner, ThreadCloneOptions::default(), &thread)
         .unwrap();
     let tg2 = child2.thread_group;
@@ -1098,6 +1103,8 @@ fn group_exec_cancels_sibling_stop_and_resumes_stops_after_exec() {
     assert!(tasks.begin_group_exec(tg2, child2.task));
     assert!(!tasks.exit_task(sibling2.owner, 0, &thread));
     tasks.exit_group_stop(tg2, &thread);
+    assert!(!tasks.exit_task(sibling3.owner, 0, &thread));
+    tasks.exit_group_stop(tg2, &thread);
     assert!(
         !tasks
             .pending_signals(&init.owner, &thread)
@@ -1105,6 +1112,21 @@ fn group_exec_cancels_sibling_stop_and_resumes_stops_after_exec() {
         "sibling exit during execve de-threading must not report CLD_STOPPED"
     );
     assert!(tasks.end_group_exec(tg2));
+    let synth = tasks
+        .dequeue_deliverable_signal(&child2.owner, &thread)
+        .unwrap();
+    assert_eq!(synth.signo, SIGSTOP);
+    assert_eq!(
+        tasks.enter_task_group_stop(tg2, child2.task, SIGSTOP, true, &thread),
+        GroupStop::Joined,
+        "surviving exec owner joins the clamped stop"
+    );
+    assert!(
+        tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD),
+        "parent must receive CLD_STOPPED once the surviving exec owner joins the clamped stop"
+    );
 }
 
 /// If group exit begins between `finish_task`'s unlocked check and

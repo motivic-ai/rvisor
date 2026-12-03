@@ -635,10 +635,14 @@ impl Kernel {
     /// Claim `tg` for an `execve` by `task`. `false` if another thread got there first
     /// or the group is already exiting.
     fn begin_exec(&self, task: Handle<Task>, tg: Handle<ThreadGroup>) -> bool {
+        // Pre-increment before publishing `exec_task` under `tg_signal_lock` so any
+        // thread that observes `exec_task` (or loses the race here) is guaranteed to
+        // see `exec_count >= 1` in `is_zapped`.
+        self.exec_count.fetch_add(1, Ordering::AcqRel);
         if self.tasks.begin_group_exec(tg, task) {
-            self.exec_count.fetch_add(1, Ordering::AcqRel);
             true
         } else {
+            self.exec_count.fetch_sub(1, Ordering::AcqRel);
             false
         }
     }
