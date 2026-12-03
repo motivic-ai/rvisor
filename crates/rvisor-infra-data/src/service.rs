@@ -75,7 +75,7 @@ const WAL_CMD_FUTURE_SUBSCRIBE: u8 = 18;
 const WAL_CMD_FUTURE_ACK: u8 = 19;
 const WAL_CMD_RING_APPEND_INLINE: u8 = 20;
 thread_local! {
-    static JOB_CALLER: std::cell::Cell<Option<(JobId, JobFence)>> = const { std::cell::Cell::new(None) };
+    static JOB_CALLER: std::cell::Cell<Option<(JobId, JobFence, u64)>> = const { std::cell::Cell::new(None) };
     /// Replicated term synchronized at mutation admission (zero outside that request).
     static ADMITTED_TERM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// This object operation was forwarded to its home region.
@@ -96,12 +96,41 @@ thread_local! {
     static READ_STARTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-struct JobCallerGuard(Option<(JobId, JobFence)>);
+/// Check at the object mutation, after acquiring the primitive or waking from its wait.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MutationCheck<'a>(Option<(&'a DataService, &'a JobGrant)>);
+
+impl MutationCheck<'_> {
+    #[inline]
+    pub(crate) fn locked<G>(&self, mut acquire: impl FnMut() -> G) -> Result<G, DataError> {
+        let mut guard = acquire();
+        if let Some((service, grant)) = self.0 {
+            loop {
+                service.check_expiry(grant.grant().job_id, grant.grant().not_after_unix_ms)?;
+                if grant.fence_moves().is_none() {
+                    break;
+                }
+                // Recovery takes the fence view before object locks. Drop the object before
+                // consulting it, then acquire and validate the object again.
+                drop(guard);
+                service.check_grant_fence(grant)?;
+                guard = acquire();
+            }
+        }
+        Ok(guard)
+    }
+}
+
+struct JobCallerGuard(Option<(JobId, JobFence, u64)>);
 
 impl JobCallerGuard {
     fn enter(caller: Caller<'_>) -> Self {
         Self(JOB_CALLER.replace(match caller {
-            Caller::Job(grant) => Some((grant.grant().job_id, grant.fence())),
+            Caller::Job(grant) => Some((
+                grant.grant().job_id,
+                grant.fence(),
+                grant.grant().not_after_unix_ms,
+            )),
             _ => None,
         }))
     }
@@ -2375,9 +2404,9 @@ impl DataService {
 
     /// Persist `WAL_CMD_DELETE_OBJECT` if `entry` has been logged to the WAL (prevents reaped or
     /// deleted durable objects from resurrecting after crash/restart).
-    fn persist_delete_if_logged(&self, entry: &ObjectEntry) -> Result<(), DataError> {
+    fn persist_delete_if_logged(&self, entry: &ObjectEntry) -> Result<bool, DataError> {
         if entry.is_remote_global(&self.cfg.region_name) {
-            return Ok(());
+            return Ok(false);
         }
         let _gate = self.durable_gate_for_delete(entry)?;
         entry.pending_applies.wait_empty(self)?;
@@ -2395,11 +2424,9 @@ impl DataService {
                 }
                 return Err(err);
             }
-        } else {
-            UNLOGGED_EFFECT.set(true);
+            entry.retire_deleted();
         }
-        entry.retire_deleted();
-        Ok(())
+        Ok(logged)
     }
 
     /// Trigger automatic Raft log compaction when applied log bytes or entries since the last
@@ -2607,6 +2634,7 @@ impl DataService {
             }
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
             if cat.by_id.get(&oid).is_some_and(|e| Arc::ptr_eq(e, &entry)) {
+                entry.retire_deleted();
                 cat.by_id.remove(&oid);
                 self.reaper.retire(&entry);
                 drop(cat);
@@ -3036,10 +3064,11 @@ impl DataService {
         &self,
         append: impl FnOnce() -> Result<T, DataError>,
     ) -> Result<T, DataError> {
-        if let Some((job, fence)) = JOB_CALLER.get() {
+        if let Some((job, fence, not_after)) = JOB_CALLER.get() {
             let _view = self.serving_fences()?;
             let cell = self.fence_cell(job);
             let _order = cell.order.read().unwrap_or_else(|e| e.into_inner());
+            self.check_expiry(job, not_after)?;
             self.compare_grant_fence(job, fence)?;
             return append();
         }
@@ -3475,13 +3504,7 @@ impl DataService {
             return Err(DataError::NotFound(format!("object {object_id} not found")));
         }
         if let Caller::Job(grant) = caller {
-            grant.check_object(
-                opcode,
-                object_id,
-                entry.meta.kind,
-                &entry.meta.namespace,
-                self.clock.now_ms(),
-            )?;
+            self.check_granted_object(grant, opcode, &entry.meta)?;
         }
         Ok(Arc::clone(entry))
     }
@@ -3653,6 +3676,29 @@ impl DataService {
         Arc::clone(cells.entry(job_id).or_default())
     }
 
+    fn check_expiry(&self, job: JobId, not_after: u64) -> Result<(), DataError> {
+        crate::auth::check_grant_expiry(job, not_after, self.clock.now_ms()).inspect_err(|_| {
+            self.grant_refused_expired.fetch_add(1, Ordering::Relaxed);
+        })
+    }
+
+    fn mutation_check<'a>(&'a self, caller: Caller<'a>) -> MutationCheck<'a> {
+        MutationCheck(match caller {
+            Caller::Job(grant) => Some((self, grant)),
+            _ => None,
+        })
+    }
+
+    /// Holds a request that waited to its grant again before it is served: the grant may have
+    /// expired, or its placement been superseded, while it waited.
+    fn recheck_grant(&self, caller: Caller<'_>) -> Result<(), DataError> {
+        let Caller::Job(grant) = caller else {
+            return Ok(());
+        };
+        self.check_expiry(grant.grant().job_id, grant.grant().not_after_unix_ms)?;
+        self.check_grant_fence(grant)
+    }
+
     fn check_grant_fence(&self, grant: &JobGrant) -> Result<(), DataError> {
         let Some(moves) = grant.fence_moves() else {
             return Ok(());
@@ -3678,6 +3724,16 @@ impl DataService {
             )));
         }
         Ok(())
+    }
+
+    fn check_granted_object(
+        &self,
+        grant: &JobGrant,
+        opcode: Opcode,
+        meta: &ObjectMeta,
+    ) -> Result<(), DataError> {
+        self.check_expiry(grant.grant().job_id, grant.grant().not_after_unix_ms)?;
+        grant.check_object_permission(opcode, meta.object_id, meta.kind, &meta.namespace)
     }
 
     fn lookup_object_kind(
@@ -4099,9 +4155,7 @@ impl DataService {
                 GrantRule::Never => Err(DataError::Unauthorized(format!(
                     "{opcode:?} is not available under a job's grant"
                 ))),
-                _ => grant.check_live(self.clock.now_ms()).inspect_err(|_| {
-                    self.grant_refused_expired.fetch_add(1, Ordering::Relaxed);
-                }),
+                _ => self.check_expiry(grant.grant().job_id, grant.grant().not_after_unix_ms),
             };
             if let Err(err) = refused {
                 return (Err(err), req_payload);
@@ -5618,7 +5672,7 @@ impl DataService {
     }
 
     fn delete_local_session_object(&self, entry: &Arc<ObjectEntry>) -> Result<bool, DataError> {
-        match self.persist_delete_if_logged(entry) {
+        let logged = match self.persist_delete_if_logged(entry) {
             Err(DataError::NotFound(_))
                 if matches!(
                     entry.retirement(),
@@ -5628,6 +5682,9 @@ impl DataService {
                 return Ok(false);
             }
             result => result?,
+        };
+        if !logged {
+            UNLOGGED_EFFECT.set(true);
         }
         Ok(self.unlink_object(entry))
     }
@@ -6073,23 +6130,44 @@ impl DataService {
 
         // Forward Global deletes to home_region FIRST and propagate errors (except NotFound)
         // BEFORE removing locally!
-        if entry.is_remote_global(&self.cfg.region_name) {
+        let ordered = if entry.is_remote_global(&self.cfg.region_name) {
             match self.forward_object_op(&entry, Opcode::DeleteObject, 0, payload) {
                 Ok(_) | Err(DataError::NotFound(_)) => {}
                 Err(err) => return Err(err),
             }
+            true
         } else {
-            self.persist_delete_if_logged(&entry)?;
-        }
+            self.persist_delete_if_logged(&entry)?
+        };
 
-        out.write_u8(u8::from(self.unlink_object(&entry)));
+        let check = if ordered {
+            MutationCheck::default()
+        } else {
+            self.mutation_check(caller)
+        };
+        let removed = self.unlink_object_checked(check, &entry)?;
+        if !ordered {
+            UNLOGGED_EFFECT.set(true);
+        }
+        out.write_u8(u8::from(removed));
         Ok(())
     }
 
     fn unlink_object(&self, entry: &Arc<ObjectEntry>) -> bool {
+        self.unlink_object_checked(MutationCheck::default(), entry)
+            .expect("unrestricted mutation")
+    }
+
+    fn unlink_object_checked(
+        &self,
+        check: MutationCheck<'_>,
+        entry: &Arc<ObjectEntry>,
+    ) -> Result<bool, DataError> {
         let object_id = entry.meta.object_id;
         let removed = {
-            let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
+            let mut cat =
+                check.locked(|| self.catalog.write().unwrap_or_else(|e| e.into_inner()))?;
+            entry.retire_deleted();
             if let Some(cur) = cat.by_id.get(&object_id)
                 && Arc::ptr_eq(cur, entry)
             {
@@ -6111,9 +6189,9 @@ impl DataService {
         if let Some(e) = removed {
             self.reaper.retire(&e);
             e.close_and_wake();
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -6693,8 +6771,13 @@ impl DataService {
             let PrimitiveBody::Ring(ref ring) = entry.body else {
                 unreachable!();
             };
-            OBSERVED.set(stored.is_empty());
-            ring.append_batch(stored)
+            let is_empty = stored.is_empty();
+            let resp = match ring.append_batch_checked(self.mutation_check(caller), stored) {
+                Ok(resp) => resp,
+                Err(err) => return (Err(err), recycled),
+            };
+            OBSERVED.set(is_empty);
+            resp
         };
 
         out.write_u64(resp.first_seq);
@@ -6743,7 +6826,8 @@ impl DataService {
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
-        let stored_cursor = ring.fetch_into_writer_with_cursor(
+        let stored_cursor = ring.fetch_into_writer_with_cursor_checked(
+            self.mutation_check(caller),
             reader_id,
             from_seq,
             max_items,
@@ -6782,7 +6866,7 @@ impl DataService {
         let PrimitiveBody::Ring(ref ring) = entry.body else {
             unreachable!();
         };
-        let resp = ring.seek(reader_id, target_seq)?;
+        let resp = ring.seek_checked(self.mutation_check(caller), reader_id, target_seq)?;
         UNLOGGED_EFFECT.set(!reader_id.is_empty());
         out.write_u64(resp.new_cursor);
         out.write_u64(resp.earliest_seq);
@@ -6948,7 +7032,12 @@ impl DataService {
                 return (Err(err), recycled);
             }
             let had_items = !stored.is_empty();
-            let resp = match queue.try_put_batch(stored, max_wait_ms, self.clock.as_ref()) {
+            let resp = match queue.put_batch_checked(
+                self.mutation_check(caller),
+                stored,
+                max_wait_ms,
+                self.clock.as_ref(),
+            ) {
                 Ok(resp) => resp,
                 Err(err) => return (Err(err), recycled),
             };
@@ -7097,15 +7186,18 @@ impl DataService {
                 if let Some(dl) = deadline
                     && !queue.is_closed()
                     && !self.shutdown.load(Ordering::Relaxed)
-                    && queue.wait_for_ready_tracking_sweep(
+                {
+                    let ready = queue.wait_for_ready_tracking_sweep(
                         dl,
                         self.clock.as_ref(),
                         &self.shutdown,
                         cancel_ref,
                         swept,
-                    )?
-                {
-                    continue;
+                    );
+                    self.recheck_grant(caller)?;
+                    if ready? {
+                        continue;
+                    }
                 }
                 if let Some(key) = predecessor
                     && deadline.is_none_or(|dl| Instant::now() >= dl)
@@ -7133,6 +7225,7 @@ impl DataService {
                         }
                         settled?;
                     }
+                    self.recheck_grant(caller)?;
                     continue;
                 }
                 break;
@@ -7144,7 +7237,8 @@ impl DataService {
         }
 
         self.wait_replicated_read_applies(&entry, false)?;
-        let delivery_ids = queue.get_tracking_sweep(
+        let delivery_ids = queue.get_tracking_sweep_checked(
+            self.mutation_check(caller),
             consumer_id,
             max_items,
             max_bytes,
@@ -7270,7 +7364,7 @@ impl DataService {
                 break self.finish_pipelined_commit(&entry, enqueued)?;
             }
         } else {
-            queue.ack(&dids).0
+            queue.ack_checked(self.mutation_check(caller), &dids)?.0
         };
         out.write_u32(acked);
         Ok(())
@@ -7302,7 +7396,8 @@ impl DataService {
         let PrimitiveBody::Queue(ref queue) = entry.body else {
             unreachable!();
         };
-        let requeued = queue.nack(&dids, self.clock.now_ms());
+        let requeued =
+            queue.nack_checked(self.mutation_check(caller), &dids, self.clock.now_ms())?;
         UNLOGGED_EFFECT.set(true);
         out.write_u32(requeued);
         Ok(())
@@ -7527,8 +7622,10 @@ impl DataService {
             })?
         } else {
             self.wait_replicated_read_applies(&entry, false)?;
-            OBSERVED.set(pairs.is_empty());
-            dict.put_batch(pairs, now_ms)
+            let is_empty = pairs.is_empty();
+            let res = dict.put_batch_checked(self.mutation_check(caller), pairs, now_ms)?;
+            OBSERVED.set(is_empty);
+            res
         };
         out.write_u64(version);
         out.write_u32(written);
@@ -7587,8 +7684,9 @@ impl DataService {
             })?
         } else {
             self.wait_replicated_read_applies(&entry, false)?;
+            let res = dict.delete_batch_checked(self.mutation_check(caller), &keys, now_ms)?;
             OBSERVED.set(keys.is_empty());
-            dict.delete_batch(&keys, now_ms)
+            res
         };
         out.write_u32(deleted);
         out.write_u64(version);
@@ -7701,7 +7799,8 @@ impl DataService {
                 }
             }
         } else {
-            dict.cas_with_stored(
+            dict.cas_with_stored_checked(
+                self.mutation_check(caller),
                 key,
                 expected.as_deref(),
                 stored_new,
@@ -7919,7 +8018,7 @@ impl DataService {
                 dict.apply_prepared_tx(prepared, now_ms)
             })?
         } else {
-            dict.tx_prepared(&read_checks, prepared, now_ms)?
+            dict.tx_prepared_checked(self.mutation_check(caller), &read_checks, prepared, now_ms)?
         };
 
         out.write_u8(1);
@@ -8000,7 +8099,7 @@ impl DataService {
                 })?
             }
         } else {
-            dict.clear(now_ms)
+            dict.clear_checked(self.mutation_check(caller), now_ms)?
         };
         out.write_u64(cleared);
         out.write_u64(version);
@@ -8089,7 +8188,7 @@ impl DataService {
                 .map_err(|err| entry.logged_counter_error(self.log.is_replicated(), err))?
             }
         } else {
-            counter.add(delta)?
+            counter.add_checked(self.mutation_check(caller), delta)?
         };
         out.write_i64(val);
         Ok(())
@@ -8174,7 +8273,7 @@ impl DataService {
             })?
             .map_err(|err| entry.logged_counter_error(self.log.is_replicated(), err))?
         } else {
-            counter.set(value)?
+            counter.set_checked(self.mutation_check(caller), value)?
         };
         out.write_i64(prev);
         out.write_i64(val);
@@ -8244,7 +8343,7 @@ impl DataService {
                 }
             }
         } else {
-            counter.cas(expected, new_value)?
+            counter.cas_checked(self.mutation_check(caller), expected, new_value)?
         };
         out.write_u8(u8::from(resp.swapped));
         out.write_i64(resp.current_value);
@@ -8373,7 +8472,7 @@ impl DataService {
                     drop(_commit_guard);
                     drop(_gate);
                     drop(_session_gate);
-                    lock.wait_until_retryable(
+                    let retry = lock.wait_until_retryable(
                         holder_id,
                         mode,
                         deadline.unwrap(),
@@ -8381,7 +8480,9 @@ impl DataService {
                         self.clock.as_ref(),
                         &self.shutdown,
                         cancel_ref,
-                    )?;
+                    );
+                    self.recheck_grant(caller)?;
+                    retry?;
                 }
                 Err(err) => return Err(err),
             }
@@ -8643,6 +8744,9 @@ impl DataService {
             &self.shutdown,
             cancel_ref,
         )?;
+        if wait_ms > 0 {
+            self.recheck_grant(caller)?;
+        }
         out.write_u8(u8::from(resp.resolved));
         out.write_u8(u8::from(resp.is_error));
         out.write_u32(resp.error_code);
@@ -8733,6 +8837,9 @@ impl DataService {
             &self.shutdown,
             cancel_ref,
         )?;
+        if wait_ms > 0 {
+            self.recheck_grant(caller)?;
+        }
         out.write_u8(u8::from(resp.delivered));
         out.write_u64(resp.delivery_id);
         out.write_u8(u8::from(resp.is_error));
@@ -11690,6 +11797,233 @@ mod tests {
         for svc in [&*home, &proxy] {
             assert_eq!(svc.catalog.read().unwrap().get_by_name("ns", "c"), None);
         }
+    }
+
+    #[test]
+    fn a_grant_ending_during_a_blob_read_preserves_the_message_cursor_and_dict_value() {
+        let clock = Arc::new(crate::ManualClock::new(10));
+        let svc = DataService::open(
+            DataServiceConfig {
+                blob_spill_threshold: 1,
+                ..Default::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            crate::test_support::advancing_blob_store(&clock, 1),
+            clock.clone(),
+        )
+        .unwrap();
+        let mut grant = grant_at(JobId::new(0, 5), 1, 1);
+        grant.not_after_unix_ms = 10;
+        let grant = svc.admit_grant(grant).unwrap();
+        let check = svc.mutation_check(Caller::Job(&grant));
+        let spilled = svc.spiller.store_slice(b"original").unwrap();
+        let mut out = BinWriter::new();
+        for auto_ack in [false, true] {
+            clock.set_ms(10);
+            let queue = QueueObject::new(false, 0, 0);
+            queue.put_batch(vec![spilled.clone()], 0, clock.as_ref());
+            let err = queue
+                .get_into_writer_checked(
+                    check,
+                    "stale",
+                    1,
+                    0,
+                    3_600_000,
+                    auto_ack,
+                    clock.as_ref(),
+                    &svc.spiller,
+                    &svc.shutdown,
+                    None,
+                    &mut out,
+                )
+                .unwrap_err();
+            assert!(matches!(err, DataError::Unauthorized(_)));
+            assert_eq!(queue.stats(clock.now_ms()).queued, 1);
+            assert_eq!(queue.stats(clock.now_ms()).in_flight, 0);
+        }
+        let ring = RingObject::new(10, 1024);
+        ring.append_batch(vec![spilled.clone()]);
+        for reader in ["reader", ""] {
+            clock.set_ms(10);
+            assert!(matches!(
+                ring.fetch_into_writer_checked(
+                    check,
+                    reader,
+                    0,
+                    1,
+                    0,
+                    0,
+                    &svc.spiller,
+                    &svc.shutdown,
+                    None,
+                    &mut out
+                ),
+                Err(DataError::Unauthorized(_))
+            ));
+        }
+        let read = ring
+            .fetch("reader", u64::MAX, 1, 0, 0, &svc.spiller, &svc.shutdown)
+            .unwrap();
+        assert_eq!(read.items[0].payload, b"original");
+        clock.set_ms(10);
+        let dict = DictObject::new(Consistency::Regional, 1);
+        dict.put_batch(vec![(b"k".to_vec(), spilled)], 10);
+        assert!(matches!(
+            dict.cas_with_stored_checked(
+                check,
+                b"k".to_vec(),
+                Some(b"original"),
+                None,
+                None,
+                10,
+                &svc.spiller
+            ),
+            Err(DataError::Unauthorized(_))
+        ));
+        assert_eq!(dict.len(), 1);
+        assert_eq!(svc.grant_refusals().expired, 5);
+    }
+
+    /// The clock crosses expiry either at object lookup or after lookup, at the unlogged change.
+    /// DataService is driven directly so no listener or reaper samples this clock.
+    #[test]
+    fn unlogged_object_changes_check_the_grant_after_lookup() {
+        struct ClockAtLookup(AtomicUsize);
+        impl Clock for ClockAtLookup {
+            fn now_ms(&self) -> u64 {
+                if self.0.fetch_add(1, Ordering::Relaxed) < 2 {
+                    1
+                } else {
+                    2
+                }
+            }
+        }
+        use Opcode::*;
+        let clock = Arc::new(ClockAtLookup(AtomicUsize::new(0)));
+        let svc = DataService::open(
+            DataServiceConfig::default(),
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .unwrap();
+        let mut missed = Vec::new();
+        for (kind, ops) in [
+            (ObjectKind::Ring, &[RingAppend, RingFetch, RingSeek][..]),
+            (
+                ObjectKind::Queue,
+                &[QueuePut, QueueGet, QueueAck, QueueNack],
+            ),
+            (
+                ObjectKind::Dict,
+                &[
+                    DictPut,
+                    DictDelete,
+                    DictCas,
+                    DictTx,
+                    DictClear,
+                    DictLen,
+                    DeleteObject,
+                ],
+            ),
+            (ObjectKind::Counter, &[CounterAdd, CounterSet, CounterCas]),
+        ] {
+            let id = svc
+                .create_or_open_internal(CreateOrOpenReq::ephemeral(kind, "ns", 0))
+                .unwrap()
+                .object_id;
+            let mut grant = grant_at(JobId::new(0, 5), 1, 1);
+            grant.not_after_unix_ms = 1;
+            grant.entries.push(rvisor_protocol::DataGrantEntry::new(
+                id,
+                kind as u8,
+                rvisor_protocol::DATA_GRANT_OP_BIT0
+                    | rvisor_protocol::DATA_GRANT_OP_BIT1
+                    | rvisor_protocol::DATA_GRANT_OP_DELETE,
+            ));
+            let grant = svc.admit_grant(grant).unwrap();
+            for &op in ops {
+                let mut frame = BinWriter::new();
+                frame.write_u64(id);
+                match op {
+                    RingAppend | QueuePut | DictPut => {
+                        if op == QueuePut {
+                            frame.write_u64(0);
+                        }
+                        frame.write_u32(1);
+                        if op == DictPut {
+                            frame.write_bytes(b"k");
+                        }
+                        frame.write_bytes(b"value");
+                    }
+                    RingFetch | RingSeek => {
+                        frame.write_str("reader");
+                        frame.write_u64(0);
+                        if op == RingFetch {
+                            for value in [1, 0, 0] {
+                                frame.write_u32(value);
+                            }
+                        }
+                    }
+                    QueueGet => {
+                        frame.write_str("consumer");
+                        frame.write_u32(1);
+                        frame.write_u32(0);
+                        frame.write_u64(0);
+                        frame.write_u8(1);
+                    }
+                    QueueAck | QueueNack => {
+                        frame.write_u32(1);
+                        frame.write_u64(1);
+                    }
+                    DictDelete => {
+                        frame.write_u32(1);
+                        frame.write_bytes(b"k");
+                    }
+                    DictCas => {
+                        frame.write_bytes(b"k");
+                        frame.write_opt_bytes(None);
+                        frame.write_opt_bytes(Some(b"new"));
+                    }
+                    DictTx => {
+                        frame.write_u32(0);
+                        frame.write_u32(1);
+                        frame.write_u8(1);
+                        frame.write_bytes(b"k");
+                        frame.write_bytes(b"v");
+                    }
+                    DictClear | DictLen | DeleteObject => {}
+                    CounterAdd | CounterSet => frame.write_i64(1),
+                    CounterCas => {
+                        frame.write_i64(0);
+                        frame.write_i64(1);
+                    }
+                    _ => unreachable!(),
+                }
+                for already_read in [0, 1] {
+                    if op == DictLen && already_read == 0 {
+                        continue; // A pure read has no mutation check.
+                    }
+                    let before = svc.grant_refusals().expired;
+                    clock.0.store(already_read, Ordering::Relaxed);
+                    let (result, _) = svc.dispatch_frame_for_caller(
+                        1,
+                        Caller::Job(&grant),
+                        op,
+                        FLAG_GRANT,
+                        1,
+                        frame.as_slice().to_vec(),
+                        &mut BinWriter::new(),
+                    );
+                    if !matches!(result, Err(DataError::Unauthorized(_)))
+                        || svc.grant_refusals().expired != before + 1
+                    {
+                        missed.push((op, already_read, result));
+                    }
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
     }
 
     #[test]

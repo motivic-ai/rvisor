@@ -6,6 +6,7 @@ use std::sync::RwLock;
 
 use crate::error::DataError;
 use crate::proto::{BinReader, BinWriter, Consistency, CounterCasResp, CounterDeltaSlot};
+use crate::service::MutationCheck;
 
 /// Result of validating a `CounterCas` precondition without mutating the counter.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -273,7 +274,15 @@ impl CounterObject {
     }
 
     pub fn add(&self, delta: i64) -> Result<i64, DataError> {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        self.add_checked(MutationCheck::default(), delta)
+    }
+
+    pub(crate) fn add_checked(
+        &self,
+        check: MutationCheck<'_>,
+        delta: i64,
+    ) -> Result<i64, DataError> {
+        let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
         let cur = g.current_value();
         let next = g.check_bounds(cur, i128::from(cur) + i128::from(delta))?;
         match g.consistency {
@@ -288,7 +297,15 @@ impl CounterObject {
     }
 
     pub fn set(&self, value: i64) -> Result<(i64, i64), DataError> {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        self.set_checked(MutationCheck::default(), value)
+    }
+
+    pub(crate) fn set_checked(
+        &self,
+        check: MutationCheck<'_>,
+        value: i64,
+    ) -> Result<(i64, i64), DataError> {
+        let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
         let prev = g.current_value();
         let checked = g.check_bounds(prev, i128::from(value))?;
         match g.consistency {
@@ -304,7 +321,16 @@ impl CounterObject {
     }
 
     pub fn cas(&self, expected: i64, new_value: i64) -> Result<CounterCasResp, DataError> {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        self.cas_checked(MutationCheck::default(), expected, new_value)
+    }
+
+    pub(crate) fn cas_checked(
+        &self,
+        check: MutationCheck<'_>,
+        expected: i64,
+        new_value: i64,
+    ) -> Result<CounterCasResp, DataError> {
+        let mut g = check.locked(|| self.inner.write().unwrap_or_else(|e| e.into_inner()))?;
         let cur = g.current_value();
         if cur != expected {
             return Ok(CounterCasResp {
