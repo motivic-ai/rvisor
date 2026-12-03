@@ -1584,7 +1584,9 @@ mod tests {
                     handle_sni_connection(
                         conn,
                         move |backend| {
-                            hold.send(backend.try_clone()?).unwrap();
+                            // A failed duplicate must not pass for the injected failure.
+                            hold.send(backend.try_clone().expect("duplicate backend"))
+                                .unwrap();
                             Err(io::Error::other("injected backend clone failure"))
                         },
                         spawn_splice,
