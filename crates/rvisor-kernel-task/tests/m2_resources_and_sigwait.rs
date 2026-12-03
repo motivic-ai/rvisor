@@ -11,16 +11,16 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
-    KernelSigAction, SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTSTP, SIGTTOU, SIGUSR1,
-    SIGUSR2, SIGWINCH, SigInfo, SigSet,
+    KernelSigAction, SIG_IGN, SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTSTP, SIGTTOU,
+    SIGUSR1, SIGUSR2, SIGWINCH, SigInfo, SigSet,
 };
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
     ExitStatus, FUTEX_BITSET_MATCH_ANY, ForkOptions, FutexError, FutexKey, FutexMemError,
     GroupResources, GroupStop, GuestFutexMemory, RLIM_INFINITY, RLIMIT_NOFILE, RLIMIT_STACK,
-    RLimit, SignalFdNotifier, TaskHandleSet, TaskTables, ThreadCloneOptions, WCONTINUED, WNOHANG,
-    WUNTRACED, wifcontinued, wifstopped,
+    RLimit, SignalFdNotifier, SpawnedTask, TaskHandleSet, TaskTables, ThreadCloneOptions,
+    WCONTINUED, WNOHANG, WUNTRACED, wifcontinued, wifstopped,
 };
 
 fn handles() -> TaskHandleSet {
@@ -507,12 +507,35 @@ fn job_control_opposite_senders_leave_only_the_later_signal() {
     );
 }
 
-/// One `SIGCONT` ends one stop. Its sender is held between reporting the continue and
-/// queueing the signal while the parent collects the continue, stops the child again and
-/// collects that stop; the sender then leaves the second stop alone. From the kernel
-/// lead's reviewer.
-#[test]
-fn job_control_one_continue_does_not_end_a_later_stop() {
+fn wait_status(
+    tasks: &TaskTables,
+    parent: &SpawnedTask,
+    child: &SpawnedTask,
+    options: u32,
+    thread: &mut RegisteredThread,
+) -> Option<i32> {
+    tasks
+        .wait_for_child(
+            &parent.owner,
+            child.tgid as i32,
+            options | WNOHANG,
+            thread,
+            &mut DeferredList::new(),
+        )
+        .unwrap()
+        .map(|r| r.wstatus)
+}
+
+/// What a `SIGCONT` sender left behind: a `SIGCONT` pending for the child, the group
+/// stopped, a continue for the parent to collect beyond the first.
+type Left = (bool, bool, bool);
+
+/// A stopped child that blocks `SIGCONT` is sent one, group-directed. The sender is held
+/// after it has reported the continue and before it queues the signal; the parent
+/// collects the continue, `between` runs, and the sender is released.
+fn continue_held_after_its_report(
+    between: impl FnOnce(&TaskTables, &SpawnedTask, &mut SpawnedTask, &mut RegisteredThread),
+) -> Left {
     struct HoldAtSigchld {
         armed: AtomicBool,
         held: mpsc::SyncSender<()>,
@@ -539,26 +562,14 @@ fn job_control_one_continue_does_not_end_a_later_stop() {
     let mut thread = domain.register();
     let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
     let mut parent = tasks.spawn_init_process(&thread, handles()).unwrap();
-    let child = tasks
+    let mut child = tasks
         .fork_process(&parent.owner, ForkOptions::default(), &thread)
         .unwrap();
     let tg = child.thread_group;
+    tasks.set_blocked_mask(&mut child.owner, SigSet::of(SIGCONT));
     tasks.notify_group_stopped(tg, SIGSTOP, &thread);
     tasks.set_blocked_mask(&mut parent.owner, SigSet::of(SIGCHLD));
-    let mut deferred = DeferredList::new();
-    let mut wait = |options, thread: &mut RegisteredThread| {
-        tasks
-            .wait_for_child(
-                &parent.owner,
-                child.tgid as i32,
-                options | WNOHANG,
-                thread,
-                &mut deferred,
-            )
-            .unwrap()
-            .map(|r| r.wstatus)
-    };
-    assert!(wait(WUNTRACED, &mut thread).is_some_and(wifstopped));
+    assert!(wait_status(&tasks, &parent, &child, WUNTRACED, &mut thread).is_some_and(wifstopped));
     let (held, is_held) = mpsc::sync_channel(1);
     let (release, released) = mpsc::sync_channel(1);
     let notifier: Arc<dyn SignalFdNotifier> = Arc::new(HoldAtSigchld {
@@ -576,29 +587,132 @@ fn job_control_one_continue_does_not_end_a_later_stop() {
                 .unwrap();
         });
         is_held.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(wait(WCONTINUED, &mut thread).is_some_and(wifcontinued));
-        tasks
-            .queue_group_signal(tg, SIGSTOP, SigInfo::default(), &thread)
-            .unwrap();
-        let stop = tasks
-            .dequeue_deliverable_signal(&child.owner, &thread)
-            .unwrap();
-        assert_eq!(stop.signo, SIGSTOP);
-        assert_eq!(
-            tasks.enter_task_group_stop(tg, child.task, stop.signo, true, &thread),
-            GroupStop::Started
+        assert!(
+            wait_status(&tasks, &parent, &child, WCONTINUED, &mut thread).is_some_and(wifcontinued)
         );
-        assert!(wait(WUNTRACED, &mut thread).is_some_and(wifstopped));
+        between(&tasks, &parent, &mut child, &mut thread);
         release.send(()).unwrap();
         sender.join().unwrap();
     });
-    assert!(tasks.is_group_stopped(tg));
-    assert_eq!(wait(WCONTINUED, &mut thread), None);
-    assert!(
-        !tasks
+    (
+        tasks
             .pending_signals(&child.owner, &thread)
-            .contains(SIGCONT)
+            .contains(SIGCONT),
+        tasks.is_group_stopped(tg),
+        wait_status(&tasks, &parent, &child, WCONTINUED, &mut thread).is_some_and(wifcontinued),
+    )
+}
+
+fn stop_child(
+    tasks: &TaskTables,
+    parent: &SpawnedTask,
+    child: &SpawnedTask,
+    thread: &mut RegisteredThread,
+) {
+    let tg = child.thread_group;
+    tasks
+        .queue_group_signal(tg, SIGSTOP, SigInfo::default(), thread)
+        .unwrap();
+    let stop = tasks
+        .dequeue_deliverable_signal(&child.owner, thread)
+        .unwrap();
+    assert_eq!(stop.signo, SIGSTOP);
+    assert_eq!(
+        tasks.enter_task_group_stop(tg, child.task, stop.signo, true, thread),
+        GroupStop::Started
     );
+    assert!(wait_status(tasks, parent, child, WUNTRACED, thread).is_some_and(wifstopped));
+}
+
+fn second_continue(
+    tasks: &TaskTables,
+    parent: &SpawnedTask,
+    child: &SpawnedTask,
+    thread: &mut RegisteredThread,
+) {
+    let stopped = tasks.is_group_stopped(child.thread_group);
+    tasks
+        .queue_group_signal(child.thread_group, SIGCONT, SigInfo::default(), thread)
+        .unwrap();
+    let taken = tasks.dequeue_signal_in_set(&child.owner, thread, SigSet::of(SIGCONT));
+    assert!(taken.is_some());
+    let continued = wait_status(tasks, parent, child, WCONTINUED, thread);
+    assert_eq!(continued.is_some_and(wifcontinued), stopped);
+}
+
+/// One `SIGCONT` ends one stop: a stop that the child entered and the parent collected
+/// after the continue was reported is still there when the sender finishes. From the
+/// kernel lead's reviewer.
+#[test]
+fn job_control_one_continue_does_not_end_a_later_stop() {
+    let left = continue_held_after_its_report(|tasks, parent, child, thread| {
+        stop_child(tasks, parent, child, thread);
+    });
+    assert_eq!(left, (false, true, false));
+}
+
+/// Generating a stop signal discards a pending `SIGCONT` whatever becomes of the stop
+/// signal, so one generated after the continue was reported leaves the sender nothing to
+/// queue: an ignored one, one taken by `sigwait`, one that stopped the group until a
+/// second `SIGCONT`, one that a second `SIGCONT` discarded. Schedules from the kernel
+/// lead's reviewer.
+#[test]
+fn job_control_stop_signal_after_the_continue_discards_its_sigcont() {
+    let ignore = KernelSigAction {
+        handler: SIG_IGN,
+        flags: 0,
+        restorer: 0,
+        mask: SigSet::EMPTY,
+    };
+    let tstp = |tasks: &TaskTables, child: &SpawnedTask, thread: &RegisteredThread| {
+        tasks
+            .queue_group_signal(child.thread_group, SIGTSTP, SigInfo::default(), thread)
+            .unwrap()
+    };
+    let block_tstp = |tasks: &TaskTables, child: &mut SpawnedTask| {
+        let mask = SigSet::of(SIGCONT).union(SigSet::of(SIGTSTP));
+        tasks.set_blocked_mask(&mut child.owner, mask);
+    };
+    let left = [
+        continue_held_after_its_report(|tasks, _, child, thread| {
+            tasks
+                .sigaction(child.thread_group, SIGTSTP, Some(ignore), thread)
+                .unwrap();
+            assert!(!tstp(tasks, child, thread));
+        }),
+        continue_held_after_its_report(|tasks, _, child, thread| {
+            block_tstp(tasks, child);
+            assert!(tstp(tasks, child, thread));
+            let taken = tasks.dequeue_signal_in_set(&child.owner, thread, SigSet::of(SIGTSTP));
+            assert!(taken.is_some());
+        }),
+        continue_held_after_its_report(|tasks, parent, child, thread| {
+            stop_child(tasks, parent, child, thread);
+            second_continue(tasks, parent, child, thread);
+        }),
+        continue_held_after_its_report(|tasks, parent, child, thread| {
+            block_tstp(tasks, child);
+            assert!(tstp(tasks, child, thread));
+            second_continue(tasks, parent, child, thread);
+        }),
+    ];
+    assert_eq!(left, [(false, false, false); 4]);
+}
+
+/// A ptrace stop is not a stop signal: one entered after the continue was reported
+/// stays, and the `SIGCONT` is queued beside it.
+#[test]
+fn job_control_ptrace_stop_after_the_continue_keeps_its_sigcont() {
+    let left = continue_held_after_its_report(|tasks, _, child, thread| {
+        let tg = child.thread_group;
+        tasks.ptrace_traceme(tg).unwrap();
+        let trap = tasks.ptrace_prepare_exec_stop(tg).unwrap();
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, child.task, trap, false, thread),
+            GroupStop::Started
+        );
+    });
+    assert_eq!(left, (true, true, false));
 }
 
 /// The parent can collect the continue, and has its `SIGCHLD`, before a thread of the
