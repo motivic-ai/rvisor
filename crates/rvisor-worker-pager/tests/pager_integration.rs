@@ -515,6 +515,149 @@ fn whole_get_respects_accounting_mode_and_cache_job_and_tenant_budgets() {
     }
 }
 
+#[test]
+fn small_raw_blob_reuses_prefix_probe_without_whole_get() {
+    for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
+        for (len, seed) in [(8usize, 60u8), (4096, 61), (8192, 62)] {
+            let dir = TempDir::new("small-prefix-reuse");
+            let store = Arc::new(CountingStore::new(
+                LocalDirStore::open(dir.path().join("store")).unwrap(),
+            ));
+            let data = deterministic_bytes(len, seed);
+            let (id, _) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+            store.put(&id, &data).unwrap();
+            let mut config = CacheConfig::new(dir.path().join("cache"));
+            config.verify_mode = mode;
+            let cache = PagerCache::open(config, store.clone()).unwrap();
+
+            let resolved = cache.resolve(JobId::new(1, 30), id, 0, len as u64).unwrap();
+            assert_eq!(resolved.total_len, len as u64);
+            assert_eq!(read_at_exact(&resolved.file, 0, len), data);
+            assert!(cache.is_unit_present(&id, 0));
+            assert_eq!((store.get_calls(), store.get_range_calls()), (0, 1));
+            assert_eq!(store.bytes_read(), len as u64);
+            assert_eq!(cache.stats().upstream_fetches, 0);
+            assert_eq!(cache.stats().verify_failures, 0);
+        }
+    }
+}
+
+#[test]
+fn small_raw_blob_with_rvfb_magic_reuses_prefix_probe_without_whole_get() {
+    let mut raw_4k = b"RVFB-not-a-framed-header".to_vec();
+    raw_4k.extend_from_slice(&deterministic_bytes(4096 - raw_4k.len(), 63));
+    let mut raw_8k = b"RVFB".to_vec();
+    raw_8k.extend_from_slice(&deterministic_bytes(8192 - raw_8k.len(), 64));
+    let (_, _, nested_frame) = encode_framed(
+        BlobClass::Data,
+        &deterministic_bytes(512, 65),
+        DEFAULT_LEAF_SIZE,
+        Codec::Lz4,
+    )
+    .unwrap();
+    assert!((8..=8192).contains(&nested_frame.len()));
+
+    let payloads = [b"RVFB1234".to_vec(), raw_4k, raw_8k, nested_frame];
+    for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
+        for data in &payloads {
+            let dir = TempDir::new("small-rvfb-prefix-reuse");
+            let store = Arc::new(CountingStore::new(
+                LocalDirStore::open(dir.path().join("store")).unwrap(),
+            ));
+            let (id, _) = LeafManifest::compute(BlobClass::Data, data, DEFAULT_LEAF_SIZE).unwrap();
+            store.put(&id, data).unwrap();
+            let mut config = CacheConfig::new(dir.path().join("cache"));
+            config.verify_mode = mode;
+            let cache = PagerCache::open(config, store.clone()).unwrap();
+
+            let resolved = cache
+                .resolve(JobId::new(1, 31), id, 0, data.len() as u64)
+                .unwrap();
+            assert_eq!(resolved.total_len, data.len() as u64);
+            assert_eq!(read_at_exact(&resolved.file, 0, data.len()), *data);
+            assert!(cache.is_unit_present(&id, 0));
+            assert_eq!((store.get_calls(), store.get_range_calls()), (0, 1));
+            assert_eq!(store.bytes_read(), data.len() as u64);
+            assert_eq!(cache.stats().upstream_fetches, 0);
+            assert_eq!(cache.stats().verify_failures, 0);
+        }
+    }
+}
+
+#[test]
+fn raw_blobs_outside_prefix_probe_window_still_use_whole_get() {
+    for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
+        let dir = TempDir::new("outside-prefix-window");
+        let store = Arc::new(CountingStore::new(
+            LocalDirStore::open(dir.path().join("store")).unwrap(),
+        ));
+        let data_7 = deterministic_bytes(7, 66);
+        let (id_7, _) = LeafManifest::compute(BlobClass::Data, &data_7, DEFAULT_LEAF_SIZE).unwrap();
+        store.put(&id_7, &data_7).unwrap();
+
+        let data_8193 = deterministic_bytes(8193, 67);
+        let (id_8193, _) =
+            LeafManifest::compute(BlobClass::Data, &data_8193, DEFAULT_LEAF_SIZE).unwrap();
+        store.put(&id_8193, &data_8193).unwrap();
+
+        let mut config = CacheConfig::new(dir.path().join("cache"));
+        config.verify_mode = mode;
+        let cache = PagerCache::open(config, store.clone()).unwrap();
+
+        let resolved_7 = cache.resolve(JobId::new(1, 32), id_7, 0, 7).unwrap();
+        assert_eq!(resolved_7.total_len, 7);
+        assert_eq!(read_at_exact(&resolved_7.file, 0, 7), data_7);
+        assert_eq!((store.get_calls(), store.get_range_calls()), (1, 0));
+        assert_eq!(store.bytes_read(), 7);
+        assert_eq!(cache.stats().upstream_fetches, 0);
+
+        store.reset_counters();
+        let resolved_8193 = cache.resolve(JobId::new(1, 32), id_8193, 0, 8193).unwrap();
+        assert_eq!(resolved_8193.total_len, 8193);
+        assert_eq!(read_at_exact(&resolved_8193.file, 0, 8193), data_8193);
+        assert_eq!((store.get_calls(), store.get_range_calls()), (1, 1));
+        assert_eq!(store.bytes_read(), 8192 + 8193);
+        assert_eq!(cache.stats().upstream_fetches, 0);
+    }
+}
+
+#[test]
+fn corrupt_small_raw_blob_prefix_probe_fails_verification() {
+    for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
+        for (len, corrupt_off, seed) in [(8usize, 7u64, 68u8), (4096, 1234, 69), (8192, 8191, 70)] {
+            let dir = TempDir::new("small-prefix-corrupt");
+            let store = Arc::new(CountingStore::new(
+                LocalDirStore::open(dir.path().join("store")).unwrap(),
+            ));
+            let data = deterministic_bytes(len, seed);
+            let (id, _) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+            store.put(&id, &data).unwrap();
+            store.set_corrupt_byte(Some((id, corrupt_off)));
+            let mut config = CacheConfig::new(dir.path().join("cache"));
+            config.verify_mode = mode;
+            let cache = PagerCache::open(config, store.clone()).unwrap();
+
+            assert!(matches!(
+                cache.resolve(JobId::new(1, 33), id, 0, len as u64),
+                Err(PagerError::VerificationFailed(_))
+            ));
+            assert_eq!((store.get_calls(), store.get_range_calls()), (0, 1));
+            assert_eq!(cache.stats().verify_failures, 1);
+            assert_eq!(cache.stats().accounted_bytes, 0);
+            assert_eq!(cache.stats().metadata_entries, 0);
+            assert_eq!(cache.stats().upstream_fetches, 0);
+            assert_eq!(cache.job_charged_bytes(JobId::new(1, 33)), 0);
+            for path in [
+                cache.blob_file_path(&id),
+                cache.presence_file_path(&id),
+                cache.manifest_file_path(&id),
+            ] {
+                assert!(!path.unwrap().exists());
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. M4 Demo 1 & 2: Cold lazy fault-fetch + two sandboxes sharing 1 host inode
 // ---------------------------------------------------------------------------

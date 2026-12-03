@@ -2287,24 +2287,37 @@ impl PagerCache {
             .store
             .head(&blob_id)?
             .ok_or_else(|| PagerError::NotFound(format!("blob {blob_id:?} not found")))?;
+        let mut probed_whole = None;
         if head.size >= 8 {
             let probe_len = head.size.min(8192) as usize;
             let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
-            if prefix.starts_with(&FRAMED_MAGIC)
-                && let Ok(header) = self.read_framed_header(&blob_id, prefix, head.size)
-                && header.manifest.verify_id(&blob_id).is_ok()
-            {
-                let _ = write_file_atomic(&self.manifests_dir, &lm_path, &header.manifest.encode());
-                return Ok(BlobMetadata {
-                    total_len: header.manifest.raw_len,
-                    manifest: Some(Arc::new(header.manifest.clone())),
-                    layout: BackingLayout::Framed(Arc::new(header)),
-                });
+            let prefix_is_whole = head.size <= 8192 && prefix.len() as u64 == head.size;
+            if prefix.starts_with(&FRAMED_MAGIC) {
+                if prefix_is_whole {
+                    probed_whole = Some(prefix.clone());
+                }
+                if let Ok(header) = self.read_framed_header(&blob_id, prefix, head.size)
+                    && header.manifest.verify_id(&blob_id).is_ok()
+                {
+                    let _ =
+                        write_file_atomic(&self.manifests_dir, &lm_path, &header.manifest.encode());
+                    return Ok(BlobMetadata {
+                        total_len: header.manifest.raw_len,
+                        manifest: Some(Arc::new(header.manifest.clone())),
+                        layout: BackingLayout::Framed(Arc::new(header)),
+                    });
+                }
+            } else if prefix_is_whole {
+                probed_whole = Some(prefix);
             }
         }
 
-        // 3. Fallback: raw blob without sidecar — read full blob, derive & verify manifest.
-        let raw = self.store.get(&blob_id)?;
+        // 3. Fallback: raw blob without sidecar — reuse the probe bytes when they already hold
+        //    the entire object, otherwise read the full blob, then derive & verify the manifest.
+        let raw = match probed_whole {
+            Some(bytes) => bytes,
+            None => self.store.get(&blob_id)?,
+        };
         let (computed_id, manifest) =
             LeafManifest::compute(blob_id.tag.class(), &raw, DEFAULT_LEAF_SIZE)?;
         if computed_id != blob_id {
