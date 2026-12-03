@@ -1094,7 +1094,9 @@ fn reused_session_number_only_owns_the_counter_created_after_its_open() {
         // Append its real OPEN and CREATE payloads to the same on-disk WAL.
         let producer = DataService::in_memory();
         for record in log.replay_from(1).unwrap() {
-            producer.apply_wal_command(&record.payload, None).unwrap();
+            producer
+                .apply_wal_command(&record.payload, None, None)
+                .unwrap();
         }
         assert_eq!(open_fenced_session(&producer), sid);
         let owned = attached_counter(&producer, sid);

@@ -217,6 +217,7 @@ impl AsyncGate {
 }
 
 struct RvrpRingWaiter {
+    log: Arc<dyn crate::DataLog>,
     responder: Option<UnaryResponder>,
     gate: Arc<AsyncGate>,
     gate_left: bool,
@@ -235,6 +236,7 @@ impl RingWaiterHandle for RvrpRingWaiter {
             self.gate.leave();
         }
         if let Some(responder) = self.responder.take() {
+            let res = self.log.check_state().and(res);
             finish(responder, res.as_deref().map_err(to_rpc_error));
             crate::longpoll_probe::mark_reply_dispatched();
         }
@@ -718,6 +720,7 @@ impl DataRpcHandler {
                             deadline,
                             spiller,
                             handle: Box::new(RvrpRingWaiter {
+                                log: Arc::clone(self.service.log()),
                                 responder: Some(parked_resp),
                                 gate,
                                 gate_left: false,
