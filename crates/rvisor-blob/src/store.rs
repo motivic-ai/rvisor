@@ -325,8 +325,8 @@ impl LocalDirStore {
     }
 
     /// Open the stored blob file for `id` read-only. The store writes regular files only:
-    /// anything else at the path is an error, and the open does not wait for it, as it would
-    /// for a FIFO with no writer.
+    /// anything else at the path is an error that names the key, and the open does not wait
+    /// for a FIFO's writer.
     pub fn open_file(&self, id: &BlobId) -> Result<File, BlobError> {
         let key = format_key(id)?;
         let mut options = OpenOptions::new();
@@ -335,7 +335,11 @@ impl LocalDirStore {
         options.custom_flags(libc::O_NONBLOCK);
         let file = options
             .open(self.root.join(&key))
-            .map_err(|e| map_not_found(e, *id))?;
+            .map_err(|err| match err.kind() {
+                ErrorKind::NotFound => BlobError::NotFound(*id),
+                // A socket, for one, cannot be opened at all.
+                kind => BlobError::Io(io::Error::new(kind, format!("blob {key}: {err}"))),
+            })?;
         if !file.metadata()?.is_file() {
             return Err(BlobError::Io(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -681,14 +685,6 @@ fn read_exact_at_offset(mut file: &File, buf: &mut [u8], offset: u64) -> io::Res
     file.read_exact(buf)
 }
 
-fn map_not_found(err: io::Error, id: BlobId) -> BlobError {
-    if err.kind() == ErrorKind::NotFound {
-        BlobError::NotFound(id)
-    } else {
-        BlobError::Io(err)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -732,13 +728,17 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_blob_path_that_is_not_a_regular_file_is_refused_without_waiting() {
-        let dir = TempDir::new("not-regular");
+        let dir = TempDir::new("kind");
         let store = Arc::new(LocalDirStore::open(&dir.0).unwrap());
         let data = b"a blob";
         let id = hash_data(data);
         store.put(&id, data).unwrap();
         let path = store.blob_path(&id).unwrap();
-        let refused = |res: Result<(), BlobError>| matches!(res, Err(BlobError::Io(err)) if err.kind() == ErrorKind::InvalidInput);
+        let key = format_key(&id).unwrap();
+        let names_key = |res: Result<(), BlobError>, kind: Option<ErrorKind>| {
+            matches!(res, Err(BlobError::Io(err))
+                if err.to_string().contains(&key) && kind.is_none_or(|kind| err.kind() == kind))
+        };
 
         fs::remove_file(&path).unwrap();
         let made = std::process::Command::new("mkfifo")
@@ -753,27 +753,41 @@ mod tests {
                 let got = [
                     store.get(&id).map(drop),
                     store.get_range(&id, 0, 1).map(drop),
+                    store.get_range_into(&id, 0, &mut [0]),
                     store.open_file(&id).map(drop),
                 ];
                 let _ = done_tx.send(());
                 got
             })
         };
-        let waited = done_rx.recv_timeout(Duration::from_secs(20)).is_err();
-        // A reader that waits in an open is let go by a writer, so the test fails and ends.
-        while waited && done_rx.recv_timeout(Duration::from_millis(50)).is_err() {
-            let _ = OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&path);
-        }
-        let got = reader.join().unwrap();
+        // A reader that panicked hangs up and is joined below; one held in an open is left
+        // behind when the assertion fails.
+        let waited = matches!(
+            done_rx.recv_timeout(Duration::from_secs(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
         assert!(!waited, "a read waited on a FIFO");
-        assert!(got.into_iter().all(refused));
+        let got = reader.join().unwrap();
+        assert!(
+            got.into_iter()
+                .all(|res| names_key(res, Some(ErrorKind::InvalidInput)))
+        );
 
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        assert!(refused(store.get(&id).map(drop)));
+        assert!(names_key(
+            store.get(&id).map(drop),
+            Some(ErrorKind::InvalidInput)
+        ));
+
+        // A socket cannot be opened; the error is the system's, with the key. It is bound
+        // under a short name, since a socket's path has a small limit.
+        fs::remove_dir(&path).unwrap();
+        let short = dir.0.join("s");
+        let _socket = std::os::unix::net::UnixListener::bind(&short).unwrap();
+        fs::rename(&short, &path).unwrap();
+        assert!(names_key(store.get(&id).map(drop), None));
+        assert!(names_key(store.get_range(&id, 0, 1).map(drop), None));
     }
 
     #[test]
