@@ -447,6 +447,7 @@ fn run_tx_worker(
 /// **Locking contract:** Callers must invoke [`GuestSignalSink::raise_group_signal`]
 /// with zero kernel locks held (`held_lock_count() == 0`).
 pub struct WardenGuestSignalSink {
+    pub(crate) delivery_lock: Arc<Mutex<()>>,
     tasks: Weak<TaskTables>,
     quiescence: Arc<QuiescenceDomain>,
     vcpus: Arc<VcpuRegistry>,
@@ -460,6 +461,7 @@ impl WardenGuestSignalSink {
         vcpus: Arc<VcpuRegistry>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            delivery_lock: Arc::new(Mutex::new(())),
             tasks,
             quiescence,
             vcpus,
@@ -480,6 +482,7 @@ impl GuestSignalSink for WardenGuestSignalSink {
         let Some(tasks) = self.tasks.upgrade() else {
             return;
         };
+        let _delivery = self.delivery_lock.lock().unwrap_or_else(|e| e.into_inner());
         let thread = self.quiescence.register();
         let info = SigInfo {
             signo,

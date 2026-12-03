@@ -157,7 +157,7 @@ fn warden_runs_threads_and_forked_processes_leak_free() {
 }
 
 /// A live snapshot of a multi-task guest (two threads blocked in `futex`, a
-/// spinning child process, a parent in `wait4`) succeeds via `RVPT0001`
+/// spinning child process, a parent in `wait4`) succeeds via `RVPT0002`
 /// (Step 4C lifted the M2 single-task refusal) without hanging. The guest
 /// keeps running and dies cleanly. Stop-the-world parking of every task is
 /// covered by `live_*_stw_parks_every_task` in kernel-sys.
@@ -175,14 +175,14 @@ fn live_snapshot_of_multitask_guest_is_refused_without_hanging() {
     let store: Arc<dyn BlobStore> =
         Arc::new(LocalDirStore::open(dir.0.join("blobs")).expect("open LocalDirStore"));
     let started = Instant::now();
-    // Step 4C: live snapshots now capture multi-task sandboxes via `RVPT0001`
+    // Step 4C: live snapshots now capture multi-task sandboxes via `RVPT0002`
     // in `manifest.table_entries` rather than refusing >1 live task.
     let committed = sb
         .snapshot_live(
             &store,
             CaptureOptions::durable_full(JobId::new(9, 1), HOST_ARCH),
         )
-        .expect("Step 4C captures multi-task sandbox via RVPT0001");
+        .expect("Step 4C captures multi-task sandbox via RVPT0002");
     assert!(started.elapsed() < Duration::from_secs(20));
     assert!(
         committed
@@ -190,7 +190,7 @@ fn live_snapshot_of_multitask_guest_is_refused_without_hanging() {
             .table_entries
             .iter()
             .any(|t| t.table_name == "task_tables_rvpt0001"),
-        "expected RVPT0001 table entry in manifest"
+        "expected RVPT0002 table entry in manifest"
     );
 
     sb.send_sigkill().expect("SIGKILL");

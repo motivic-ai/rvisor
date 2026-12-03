@@ -3,7 +3,8 @@
 Open-loop multi-process fleet driver, paired sweep runner, and Modal comparator
 adapter for running comparable data-primitive workloads (`dict_rw`, `dict_hot`,
 `queue_mpmc`, `queue_revisions`) against `memory-shared` (test-only local
-reference), `modal`, and `rvisor`.
+reference), `modal`, and `rvisor`. The driver also runs `future_wakeup` against
+`memory-shared` and `rvisor`; see "`future_wakeup`" below.
 
 ## Split with `crates/rvisor-infra-data/workloads`
 
@@ -20,8 +21,9 @@ reference), `modal`, and `rvisor`.
     fixed `t0 + phase + k / rate` arrival grid without shifting late sends,
     pipe-coordinated final-read and drain phases, optional mid-run `SIGKILL`
     spot-loss injection, and `RESULT` summary output).
-  - `shared_memory_adapter.py`: test-only linearizable Unix-socket Dict/Queue
-    adapter for unit tests and local dry runs without external services.
+  - `shared_memory_adapter.py`: test-only linearizable Unix-socket
+    Dict/Queue/Future adapter for unit tests and local dry runs without external
+    services.
   - `sweep.py`: paired sweep runner that invokes `driver.py` as a child process
     once per `(scenario, rung, repeat, provider)`, alternates provider order
     across repeats, climbs offered-load ladders, and writes `sweep.json`,
@@ -53,6 +55,11 @@ PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/parity/driver.py \
 PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/parity/driver.py \
   --adapter rvisor --urls 127.0.0.1:4001,127.0.0.1:4002,127.0.0.1:4003 \
   --workload queue_mpmc --clients 4 --rate 50 --duration 10 --out ./parity-rvisor-out
+
+# One resolver and 1, 8 and 64 waiters, each in its own process, against live rvisor
+PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/parity/driver.py \
+  --adapter rvisor --urls 127.0.0.1:4001,127.0.0.1:4002,127.0.0.1:4003 \
+  --workload future_wakeup --out ./parity-future-out
 
 # Paired sweep dry run against two memory-shared providers
 PYTHONDONTWRITEBYTECODE=1 python3 -B crates/rvisor-bench/parity/sweep.py \
@@ -206,6 +213,68 @@ PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/parity/driver.py \
   --kill-client 0 --kill-after 1.0
 ```
 
+## `future_wakeup`
+
+`--workload future_wakeup` runs data's Future workload with the roles in
+separate processes, as "Scheduling future rounds across processes" in
+`crates/rvisor-infra-data/workloads/README.md` describes. It is not on the
+arrival grid: `--clients`, `--rate` and `--duration` do not apply.
+
+The driver starts one resolver process and as many waiter processes as the
+largest of `--waiter-counts` (default `1,8,64`). For each count, in order and
+`--rounds` times over, a round is:
+
+1. the resolver creates a future and its handle goes to the first N waiters
+   over the driver's pipes;
+2. each waiter waits on the handle for up to `--future-wait-timeout` seconds
+   (default 30) and signals the driver when its wait's start record is flushed;
+3. once every start signal has arrived, the resolver resolves;
+4. once the resolver and every wait have returned, each waiter that timed out
+   reads the future once more without blocking.
+
+A round has one deadline: the wait timeout, twice `--timeout` and the
+hard-timeout margin. A client that has not answered by then, or that exits,
+ends the run with exit `3`.
+
+**Histories.** One file per process (`client-0.jsonl` is the resolver), with
+client ids `future-resolver` and `future-wN`. Each file's first record carries
+the driver's command, the placement, and the round-trip times below. Every
+process is on the driver's host, so they share a monotonic clock and the driver
+gives them one clock domain; the checker then reports `resolve_to_wake_ms`. The
+driver has no way to start a client on another host.
+
+**Completeness before a result.** The driver passes the checker the list of
+files it expects, not a directory. A missing file, or a waiter count with a
+different number of waits in the histories than the rounds ran, is reported as
+`incomplete collection` with exit `3`, and no `RESULT` line is printed.
+
+**Round-trip time.** With `--adapter rvisor` the driver first sends each node
+of `--urls` one `Ping` to connect and then `--rtt-pings` more (default 100),
+and prints `RTT node=I pings=N p50_us=… p99_us=… max_us=…` per node. It is the
+round trip of the data protocol's `Ping` from the driver's process over one
+connection, so it includes the SDK's framing in Python. `--placement TEXT`
+adds where the service's nodes run to the recorded placement; the driver knows
+only its own host.
+
+**Output.** One `RESULT` line with the labels, the outcome counts, the
+checker's `violations`, and `successful_wakeups`, `timeouts`, `errors` and
+`late_wakes` summed over the waiter counts; then one `FANOUT waiters=N` line
+per count with those four fields, `wait_duration` and `resolve_to_wake` as
+`_n`, `_p50_ms`, `_p95_ms`, `_p99_ms`. `resolve_to_wake_n=0` means the cell is
+empty; `summary.json` holds the checker's reason. `summary.json` (with `--out`)
+also has the command, placement, round-trip times and clock domain under
+`driver`.
+
+**No `modal` column.** `--adapter modal --workload future_wakeup` is refused
+with exit `2`. The provider's public Python SDK reference, as read on
+3 December 2026, lists no future or promise object. The nearest thing is the
+handle of a function call (`FunctionCall`): another process can look it up by
+id and wait for it, but its value is what the function returns, and no method
+of the handle sets it. That is a function invocation, not a value one client
+hands to waiters, so the cell stays empty.
+
+`sweep.py` has no `future_wakeup` scenario.
+
 ## Modal Column Labels and Applicable Checks
 
 `ModalAdapter.labels()` emits:
@@ -283,7 +352,7 @@ provider delete error).
 | `0` | Clean run (all surviving clients finished and the checker reported zero violations), or successful `--cleanup-namespace`. |
 | `1` | Completed run with one or more correctness violations reported by the checker. |
 | `2` | Bad CLI arguments (including killing the sole consumer of a queue workload), missing adapter dependency, non-empty `--out` directory, or malformed history (`BadHistoryError`). |
-| `3` | Incomplete run: pre-run setup failure (socket bind, provider auth, object creation), a non-killed client crashed or exceeded its hard wall-clock limit, a `drain()` or `final_read()` timed out (`TimeoutError` is treated as incomplete, never as loss), or the driver received `SIGINT`/`SIGTERM`. |
+| `3` | Incomplete run: pre-run setup failure (socket bind, provider auth, object creation), a non-killed client crashed or exceeded its hard wall-clock limit, a `drain()` or `final_read()` timed out (`TimeoutError` is treated as incomplete, never as loss), a `future_wakeup` client missed its round's deadline or the collected histories are not the whole run, or the driver received `SIGINT`/`SIGTERM`. |
 
 ## Not Measured Yet
 

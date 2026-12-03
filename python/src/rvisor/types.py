@@ -54,10 +54,10 @@ class JobTier(str, Enum):
 
 
 class JobRuntime(str, Enum):
-    """Isolation runtime for a job (`rvisor`, `vm`, `bare`; Issue #210)."""
+    """Isolation runtime for a job (`rvisor`, `vivid`, `bare`; Issue #210 / #1919)."""
 
     RVISOR = "rvisor"
-    VM = "vm"
+    VIVID = "vivid"
     BARE = "bare"
 
     @classmethod
@@ -69,7 +69,7 @@ class JobRuntime(str, Enum):
             if member.value == normalized:
                 return member
         raise ValueError(
-            f"invalid JobRuntime {value!r} (expected 'rvisor', 'vm', or 'bare')"
+            f"invalid JobRuntime {value!r} (expected 'rvisor', 'vivid', or 'bare')"
         )
 
 

@@ -1910,7 +1910,7 @@ mod linux {
 mod linux_agent {
     use super::linux::*;
     use std::fs;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -2243,44 +2243,13 @@ mod linux_agent {
 
     #[test]
     fn host_deadline_then_a_late_reply_and_another_exec() {
-        let Some((kernel, fixture)) = kvm_and_fixture() else {
-            return;
-        };
-        if !has_agent(&fixture) {
-            return;
-        }
-        let Some(tool) = debugfs_tool() else { return };
-        let dir = TempDir::new("late-reply");
-        let root = copy_rootfs_into(&fixture, dir.path());
         // The kernel protects PID 1 from SIGSTOP. Start the real agent as its child so
         // an exec can stop the agent's own timeout handler while its host keeps running.
-        let script = dir.path().join("start-agent");
-        fs::write(
-            &script,
-            b"mount -t devtmpfs devtmpfs /dev
-mount -t proc proc /proc
-/sbin/rvisor-vivid-agent --channel /dev/hvc1 &
-wait
-",
-        )
-        .unwrap();
-        debugfs(
-            &tool,
-            &root,
-            true,
-            &format!("write {} /start-agent", script.display()),
-        );
-        let mut vm = Monitor::start(
-            dir,
-            &kernel,
-            &[
-                "--root-disk",
-                root.to_str().unwrap(),
-                "--agent",
-                "--cmdline",
-                "init=/bin/sh -- /start-agent",
-            ],
-        );
+        let Some(mut vm) = Monitor::disk(
+            r#"init=/bin/sh -- -c "mount -t devtmpfs devtmpfs /dev; mount -t proc proc /proc; /sbin/rvisor-vivid-agent --channel /dev/hvc1 & wait""#,
+        ) else {
+            return;
+        };
         vm.ready();
         send_exec(
             &mut vm.client,
@@ -2310,12 +2279,21 @@ wait
             return;
         };
         vm.ready();
+        let root = vm.dir.path().join("rootfs.ext4");
+        let marker = format!(
+            "RVISOR-EXEC-STARTED-{}-{}",
+            std::process::id(),
+            vm.dir.path().file_name().unwrap().to_string_lossy()
+        );
+        if !guest_reboot {
+            assert!(!file_contains_bytes(&root, marker.as_bytes()));
+        }
         let cmd = if guest_reboot {
-            "sleep 0.3; reboot -f; sleep 60"
+            "sleep 0.3; reboot -f; sleep 60".to_string()
         } else {
-            "echo started > /exec-started; sync; sleep 60"
+            format!("echo {marker} > /exec-started; sync; sleep 60")
         };
-        send_exec(&mut vm.client, 2, &["/bin/sh", "-c", cmd], 60_000);
+        send_exec(&mut vm.client, 2, &["/bin/sh", "-c", &cmd], 60_000);
         send_exec(&mut vm.client, 3, &["/bin/true"], 60_000);
         let mut other = UnixStream::connect(&vm.socket).unwrap();
         send_msg(&mut other, 8, &Msg::QueryStatus);
@@ -2324,10 +2302,8 @@ wait
             Msg::Status(rvisor_protocol::WardenStatus::Running)
         );
         if !guest_reboot {
-            let Some(tool) = debugfs_tool() else { return };
-            let root = vm.dir.path().join("rootfs.ext4");
             let deadline = Instant::now() + CONTROL_TIMEOUT;
-            while debugfs(&tool, &root, false, "cat /exec-started") != b"started\n" {
+            while !file_contains_bytes(&root, marker.as_bytes()) {
                 assert!(Instant::now() < deadline, "first exec never started");
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -2362,7 +2338,8 @@ wait
             return;
         };
         vm.ready();
-        // One write: the server admits the Exec while the supervisor is stopping the machine.
+        // One write: the server either admits the Exec before `close_admission` (so it fails
+        // before `Exited`) or refuses it with `INVALID_STATE` once admission is closed.
         let mut frames = Msg::Terminate(WardenTerminate { grace_ms: 0 })
             .encode_frame(99)
             .unwrap();
@@ -2376,7 +2353,7 @@ wait
         vm.client.write_all(&frames).unwrap();
         let (hdr, msg) = recv_msg(&mut vm.client, CONTROL_TIMEOUT);
         if matches!(msg, Msg::Exited(_)) {
-            // The server's reader fell behind the whole stop and refused the Exec itself.
+            // The server's reader fell behind `close_admission` and `notify_exited` wrote first.
             let (late, refusal) = recv_msg(&mut vm.client, CONTROL_TIMEOUT);
             let Msg::Error { code, .. } = refusal else {
                 panic!("an admitted exec was answered after Exited: {refusal:?}")
@@ -2387,10 +2364,16 @@ wait
             return;
         }
         assert_eq!(hdr.correlation_id, 5, "{msg:?}");
-        assert!(
-            matches!(msg, Msg::ExecResult(ResultMsg::Failed { code: -5, .. })),
-            "{msg:?}"
-        );
+        match msg {
+            Msg::ExecResult(ResultMsg::Failed { code: -5, .. }) => {}
+            Msg::Error {
+                code: error_codes::INVALID_STATE,
+                ..
+            } => {
+                eprintln!("exec behind terminate was refused after close_admission");
+            }
+            other => panic!("unexpected reply for exec behind terminate: {other:?}"),
+        }
         vm.exited(99, ExitReason::Killed);
     }
 
@@ -2474,45 +2457,15 @@ wait
 
     #[test]
     fn a_banner_without_an_agent_is_not_ready_and_an_early_exec_is_refused() {
-        let Some((kernel, fixture)) = kvm_and_fixture() else {
+        // PID 1 prints the agent's banner without starting an agent, and ends the guest a
+        // second later: with that line on the console there must be no Ready without a
+        // protocol reply. The guest sets the pace, not a timeout. Formatting the banner with
+        // printf keeps the literal substring out of the kernel's command-line echo.
+        let Some(mut vm) = Monitor::disk(
+            r#"panic=0 init=/bin/sh -- -c "mount -t devtmpfs devtmpfs /dev; printf '%s %s\n' serving 'on /dev/hvc1' >&2; sleep 1; reboot -f; exec sleep 60""#,
+        ) else {
             return;
         };
-        let Some(tool) = debugfs_tool() else { return };
-        let dir = TempDir::new("no-agent");
-        let root = copy_rootfs_into(&fixture, dir.path());
-        // The ordinary fixture init prints the agent's banner without starting an agent, and
-        // ends the guest a second later: with that line on the console there must be no Ready
-        // without a protocol reply. The guest sets the pace, not a timeout.
-        let stub = dir.path().join("silent");
-        fs::write(
-            &stub,
-            b"#!/bin/sh\necho 'serving on /dev/hvc1' >&2\nsleep 1\nreboot -f\nexec sleep 60\n",
-        )
-        .unwrap();
-        debugfs(&tool, &root, true, "rm /sbin/rvisor-vivid-agent");
-        debugfs(
-            &tool,
-            &root,
-            true,
-            &format!("write {} /sbin/rvisor-vivid-agent", stub.display()),
-        );
-        debugfs(
-            &tool,
-            &root,
-            true,
-            "set_inode_field /sbin/rvisor-vivid-agent mode 0100755",
-        );
-        let mut vm = Monitor::start(
-            dir,
-            &kernel,
-            &[
-                "--root-disk",
-                root.to_str().unwrap(),
-                "--agent",
-                "--cmdline",
-                "init=/sbin/vivid-init panic=0",
-            ],
-        );
         send_exec(&mut vm.client, 2, &["/bin/true"], 5000);
         let (hdr, msg) = recv_msg(&mut vm.client, CONTROL_TIMEOUT);
         assert_eq!(hdr.correlation_id, 2);
@@ -2529,26 +2482,43 @@ wait
         failed_start(&mut vm, "serving on /dev/hvc1");
     }
 
+    fn file_contains_bytes(path: &Path, needle: &[u8]) -> bool {
+        assert!(!needle.is_empty());
+        let mut file = fs::File::open(path).unwrap();
+        let chunk_size = (1 << 20).max(needle.len());
+        let overlap = needle.len() - 1;
+        let mut buf = vec![0u8; overlap + chunk_size];
+        let mut carry = 0;
+        loop {
+            let n = file.read(&mut buf[carry..]).unwrap();
+            if n == 0 {
+                return false;
+            }
+            let total = carry + n;
+            if buf[..total].windows(needle.len()).any(|w| w == needle) {
+                return true;
+            }
+            carry = overlap.min(total);
+            buf.copy_within(total - carry..total, 0);
+        }
+    }
+
     fn debugfs_tool() -> Option<PathBuf> {
         if let Some(tool) = std::env::var_os("RVISOR_VIVID_DEBUGFS") {
             return Some(tool.into());
         }
-        let tool = ["/usr/sbin/debugfs", "/sbin/debugfs", "/usr/bin/debugfs"]
+        ["/usr/sbin/debugfs", "/sbin/debugfs", "/usr/bin/debugfs"]
             .into_iter()
             .map(PathBuf::from)
-            .find(|p| p.is_file());
-        if tool.is_none() {
-            eprintln!("skipping Vivid monitor test: no debugfs");
-        }
-        tool
+            .find(|p| p.is_file())
     }
 
-    fn debugfs(tool: &Path, image: &Path, write: bool, command: &str) -> Vec<u8> {
-        let mut cmd = Command::new(tool);
-        if write {
-            cmd.arg("-w");
-        }
-        let out = cmd.args(["-R", command]).arg(image).output().unwrap();
+    fn debugfs(tool: &Path, image: &Path, command: &str) -> Vec<u8> {
+        let out = Command::new(tool)
+            .args(["-R", command])
+            .arg(image)
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -2562,7 +2532,6 @@ wait
         let Some((kernel, root)) = kvm_and_fixture() else {
             return;
         };
-        let Some(tool) = debugfs_tool() else { return };
         let initrd = kernel.with_file_name("initrd.cpio");
         if !initrd.is_file() {
             assert!(
@@ -2572,9 +2541,19 @@ wait
             eprintln!("skipping Vivid monitor test: no initrd.cpio");
             return;
         }
+        let tool = debugfs_tool();
+        let busybox = match (std::env::var_os("RVISOR_VIVID_BUSYBOX"), &tool) {
+            (Some(path), _) => fs::read(path).expect("read RVISOR_VIVID_BUSYBOX"),
+            (None, Some(tool)) => debugfs(tool, &root, "cat /bin/busybox"),
+            (None, None) => {
+                eprintln!(
+                    "skipping Vivid monitor test: no debugfs found (set RVISOR_VIVID_DEBUGFS or RVISOR_VIVID_BUSYBOX)"
+                );
+                return;
+            }
+        };
         let dir = TempDir::new("lower");
         let lower = dir.path().join("lower.erofs");
-        let busybox = debugfs(&tool, &root, false, "cat /bin/busybox");
         assert!(busybox.starts_with(b"\x7fELF"));
         let store = MemoryStore::new();
         let image = ingest_single_binary(
@@ -2643,16 +2622,41 @@ wait
         assert_eq!(result(&mut second.client, 6), exited(0, b"", b""));
         first.terminate();
         first.exited(99, ExitReason::Killed);
-        assert_eq!(
-            debugfs(
-                &tool,
-                &first.dir.path().join("upper.ext4"),
-                false,
-                "cat /upper/written"
-            ),
-            b"private\n"
-        );
         second.terminate();
         second.exited(99, ExitReason::Killed);
+        let first_upper = first.dir.path().join("upper.ext4");
+        if let Some(tool) = &tool {
+            assert_eq!(
+                debugfs(tool, &first_upper, "cat /upper/written"),
+                b"private\n"
+            );
+        } else {
+            let mut reopened = Monitor::start(
+                TempDir::new("reopen"),
+                &kernel,
+                &[
+                    "--agent",
+                    "--lower-disk",
+                    lower.to_str().unwrap(),
+                    "--upper-disk",
+                    first_upper.to_str().unwrap(),
+                    "--initrd",
+                    initrd.to_str().unwrap(),
+                ],
+            );
+            reopened.ready();
+            send_exec(
+                &mut reopened.client,
+                7,
+                &["/busybox", "cat", "/written"],
+                5000,
+            );
+            assert_eq!(
+                result(&mut reopened.client, 7),
+                exited(0, b"private\n", b"")
+            );
+            reopened.terminate();
+            reopened.exited(99, ExitReason::Killed);
+        }
     }
 }
