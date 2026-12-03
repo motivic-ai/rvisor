@@ -23,6 +23,7 @@ use crate::server::BrokerServer;
 use crate::sys;
 
 const DEFAULT_COMMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_REPLY_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Configuration for the GPU device broker server.
 #[derive(Clone, Debug)]
@@ -39,6 +40,10 @@ pub struct BrokerConfig {
     pub workers: usize,
     /// Maximum time a standby waits for running ioctls of the fenced epoch.
     pub commit_drain_timeout: Duration,
+    /// Time one reply has to be written to a warden's socket, counted from the start of its
+    /// write. The broker starts no send for it after that, and a reply still incomplete ends
+    /// that connection.
+    pub reply_send_timeout: Duration,
     /// Maximum allowed ioctl parameter block length in bytes (default 1 MiB).
     pub max_ioctl_param_len: u32,
     /// Allowed absolute directory prefixes for `OpenDevice` (default `["/dev"]`).
@@ -55,6 +60,7 @@ impl BrokerConfig {
             arena_size: DEFAULT_ARENA_SIZE,
             workers: DEFAULT_WORKER_COUNT,
             commit_drain_timeout: DEFAULT_COMMIT_DRAIN_TIMEOUT,
+            reply_send_timeout: DEFAULT_REPLY_SEND_TIMEOUT,
             max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
             allowed_prefixes: vec![PathBuf::from("/dev")],
         }
@@ -189,6 +195,7 @@ where
             arena_size,
             workers,
             commit_drain_timeout: DEFAULT_COMMIT_DRAIN_TIMEOUT,
+            reply_send_timeout: DEFAULT_REPLY_SEND_TIMEOUT,
             max_ioctl_param_len,
             allowed_prefixes,
         },
