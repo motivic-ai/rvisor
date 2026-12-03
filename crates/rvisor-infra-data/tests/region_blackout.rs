@@ -751,8 +751,28 @@ fn regional_crdt_blackout_partition_and_recovery_convergence() {
         Some(RegionHealth::Recovering)
     );
 
-    east_svc.sync_cross_region_once();
-    west_svc2.sync_cross_region_once();
+    // A background sync tick may overlap the manual pass and temporarily hold the peer's
+    // durable gate, returning `TxConflict` until the in-flight sync finishes.
+    wait_until(
+        Duration::from_secs(5),
+        "east and west reach Healthy and converge after blackout",
+        || {
+            east_svc.sync_cross_region_once();
+            west_svc2.sync_cross_region_once();
+            east_svc.remote_region_health("us-west") == Some(RegionHealth::Healthy)
+                && west_svc2.remote_region_health("us-east") == Some(RegionHealth::Healthy)
+                && east_cli
+                    .dict_get(east_dict.object_id, &[b"west_after_restart"], false)
+                    .ok()
+                    .and_then(|v| v.into_iter().next().flatten())
+                    .is_some()
+                && west_cli2
+                    .dict_get(west_dict2.object_id, &[b"east_during_blackout"], false)
+                    .ok()
+                    .and_then(|v| v.into_iter().next().flatten())
+                    .is_some()
+        },
+    );
     assert_eq!(
         east_svc.remote_region_health("us-west"),
         Some(RegionHealth::Healthy)

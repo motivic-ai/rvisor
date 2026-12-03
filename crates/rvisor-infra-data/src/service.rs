@@ -731,6 +731,17 @@ impl DurableApplyQueue {
         }
     }
 
+    /// Drain any already-completed front slots without blocking and return `true` if the queue is
+    /// now empty.
+    fn try_drain_empty(&self) -> bool {
+        if self.pending_count() == 0 {
+            return true;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_front(&mut guard, 0);
+        guard.slots.is_empty()
+    }
+
     fn wait_empty(&self, service: &DataService) -> Result<(), DataError> {
         if self.pending_count() == 0 {
             return Ok(());
@@ -2970,6 +2981,89 @@ impl DataService {
                 gate.serial_pending = false;
             }
             (gate.generation, gate.dependency) = applies.submission_generation(self.log.as_ref());
+        }
+        Ok(gate)
+    }
+
+    /// Non-blocking variant of [`Self::durable_gate`] that also requires `entry.pending_applies`
+    /// to be empty after a non-blocking drain. Returns `DataError::TxConflict` immediately if
+    /// another durable write holds the gate or has pending/parked applies, so cross-region CRDT
+    /// sync retries on the next pass without stalling or counting as lost connectivity.
+    fn try_durable_gate<'a>(
+        &self,
+        entry: &'a ObjectEntry,
+    ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
+        if self.cfg.time_durable_writes {
+            self.durable_timing
+                .gate_waits
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let mut gate = match entry.durable_gate.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(DataError::TxConflict(
+                    "object is busy; retry cross-region sync".into(),
+                ));
+            }
+        };
+        if self.is_shutdown() {
+            return Err(DataError::Draining("service is shutting down".into()));
+        }
+        match entry.retirement() {
+            Some(Retirement::Deleted) => {
+                return Err(DataError::NotFound(format!(
+                    "object {} was deleted",
+                    entry.meta.object_id
+                )));
+            }
+            Some(Retirement::Resynced) => {
+                return Err(self.leadership_error("object state was replaced by a resync"));
+            }
+            Some(Retirement::Unconfirmed) => {
+                return Err(DataError::NotFound(format!(
+                    "creation of object {} was not confirmed",
+                    entry.meta.object_id
+                )));
+            }
+            Some(Retirement::DeleteUnconfirmed) => {
+                return Err(DataError::Timeout(format!(
+                    "deletion of object {} was not confirmed",
+                    entry.meta.object_id
+                )));
+            }
+            None => {}
+        }
+        let admitted = ADMITTED_TERM.get();
+        if admitted != 0
+            && (self.synced_leader_term.load(Ordering::Acquire) != admitted
+                || (self.log.has_state_snapshot()
+                    && entry.synced_term != 0
+                    && entry.synced_term != admitted))
+        {
+            return Err(
+                self.leadership_error("object is no longer synchronized for the admitted term")
+            );
+        }
+        if self.log.is_replicated() {
+            if admitted == 0 && self.synced_leader_term.load(Ordering::Acquire) == 0 {
+                return Err(self.leadership_error("catalog synchronization is in progress"));
+            }
+            let applies = &entry.pending_applies;
+            if !applies.try_drain_empty() {
+                return Err(DataError::TxConflict(
+                    "object has pending durable writes; retry cross-region sync".into(),
+                ));
+            }
+            if gate.serial_pending || applies.refused.load(Ordering::Acquire) {
+                applies.refused.store(false, Ordering::Release);
+                gate.serial_pending = false;
+            }
+            (gate.generation, gate.dependency) = applies.submission_generation(self.log.as_ref());
+        } else if !entry.pending_applies.try_drain_empty() {
+            return Err(DataError::TxConflict(
+                "object has pending durable writes; retry cross-region sync".into(),
+            ));
         }
         Ok(gate)
     }
@@ -8736,8 +8830,7 @@ impl DataService {
         };
 
         let merged = if entry.meta.durable_default || self.log.is_replicated() {
-            let mut gate = self.durable_gate(&entry)?;
-            entry.pending_applies.wait_empty(self)?;
+            let mut gate = self.try_durable_gate(&entry)?;
             if dict.would_merge_any(&deltas) {
                 self.ensure_object_logged(&entry)?;
                 let mut w = BinWriter::with_capacity(64 + deltas.len() * 32);
@@ -8822,8 +8915,7 @@ impl DataService {
 
         let merged_value =
             if (entry.meta.durable_default || self.log.is_replicated()) && !slots.is_empty() {
-                let mut gate = self.durable_gate(&entry)?;
-                entry.pending_applies.wait_empty(self)?;
+                let mut gate = self.try_durable_gate(&entry)?;
                 self.ensure_object_logged(&entry)?;
                 let mut w = BinWriter::with_capacity(24 + slots.len() * 20);
                 w.write_u8(WAL_CMD_COUNTER_MERGE_DELTA);
@@ -8842,7 +8934,11 @@ impl DataService {
                 })?
             } else {
                 // Nothing to log, but the value returned must not be behind a committed add.
-                self.wait_replicated_read_applies(&entry, false)?;
+                if self.log.is_replicated() && !entry.pending_applies.try_drain_empty() {
+                    return Err(DataError::TxConflict(
+                        "object has pending durable writes; retry cross-region sync".into(),
+                    ));
+                }
                 counter.merge_delta(&slots)
             };
         out.write_i64(merged_value);
