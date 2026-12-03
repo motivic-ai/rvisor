@@ -1514,7 +1514,7 @@ fn restart_removes_job_dir_for_committed_exit() {
     worker.join().unwrap().unwrap();
     assert_eq!(reported, record);
     assert!(!dir.exists());
-    assert!(sibling.is_dir());
+    assert!(!sibling.exists());
 }
 
 #[test]

@@ -1647,7 +1647,7 @@ fn fail_startup(
     let _ = fs::remove_file(net::nic_socket_path(&spec.socket_path));
     let _ = fs::remove_file(&spec.exit_journal_path);
     if let Some(ref dir) = spec.job_dir {
-        let _ = fs::remove_dir_all(dir);
+        crate::worker::remove_job_dir(dir);
     }
 
     shared.record_startup_failure(

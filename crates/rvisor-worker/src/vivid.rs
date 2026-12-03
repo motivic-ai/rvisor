@@ -1,22 +1,19 @@
 //! What the worker knows about the `vivid` runtime: whether this host can run the monitor,
 //! and the monitor's command line. Device and ioctl knowledge stays in the monitor.
 
-use std::collections::HashSet;
 use std::fs;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, LocalDirStore, hex_encode};
-use rvisor_image::{build_root_lower, build_root_upper, root_lower_key};
-use rvisor_protocol::{BlobId, HostProbe, SpawnSource};
+use rvisor_image::{RootLower, build_root_upper, ensure_root_lower};
+use rvisor_protocol::{HostProbe, SpawnSource};
 
 use crate::cli::VividConfig;
 
@@ -103,141 +100,51 @@ struct ImageCache {
     dir: PathBuf,
     initrd: PathBuf,
     upper_mib: u64,
-    builds: LowerBuilds,
 }
 
-#[derive(Default)]
-struct LowerBuilds {
-    active: Mutex<HashSet<BlobId>>,
-    finished: Condvar,
-}
-
-impl LowerBuilds {
-    fn ensure_root_lower(
-        &self,
-        store: &LocalDirStore,
-        image: &BlobId,
-        cache_dir: &Path,
-    ) -> io::Result<PathBuf> {
-        let path = cache_dir.join(format!("{}.erofs", hex_encode(&root_lower_key(image))));
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        while !active.insert(*image) {
-            active = self
-                .finished
-                .wait(active)
-                .unwrap_or_else(|e| e.into_inner());
-        }
-        drop(active);
-        let _building = Building(self, *image);
-        if !path.try_exists()? {
-            build_root_lower(store, image, &path).map_err(io::Error::other)?;
-        }
-        if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o444)) {
-            let _ = fs::remove_file(&path);
-            return Err(err);
-        }
-        Ok(path)
-    }
-}
-
-struct Building<'a>(&'a LowerBuilds, BlobId);
-
-impl Drop for Building<'_> {
-    fn drop(&mut self) {
-        let mut active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
-        active.remove(&self.1);
-        self.0.finished.notify_all();
-    }
-}
-
-fn prepare_cache(dir: &Path, boot: &str) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let mark = dir.join("boot-id");
-    if boot != "unknown-boot" && same_boot(&mark, boot).unwrap_or(false) {
+fn link_root_lower(lower: RootLower, dest: &Path) -> io::Result<()> {
+    let path = lower.path.display();
+    lower
+        .file
+        .set_permissions(fs::Permissions::from_mode(0o444))
+        .map_err(|e| io::Error::other(format!("chmod {path}: {e}")))?;
+    let verified = lower
+        .file
+        .metadata()
+        .map_err(|e| io::Error::other(format!("stat {path}: {e}")))?;
+    fs::hard_link(&lower.path, dest).map_err(|e| {
+        let why = format!("hard link {path} to {}: {e}", dest.display());
+        io::Error::new(e.kind(), why)
+    })?;
+    let linked = fs::symlink_metadata(dest);
+    if linked
+        .as_ref()
+        .is_ok_and(|m| m.is_file() && m.dev() == verified.dev() && m.ino() == verified.ino())
+    {
         return Ok(());
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_name().to_str().is_some_and(is_lower_name)
-            && fs::symlink_metadata(entry.path())?.is_file()
-        {
-            fs::remove_file(entry.path())?;
-        }
-    }
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".boot-id.tmp-{}-{seq}", std::process::id()));
-        let mut file = match fs::File::create_new(&tmp) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        };
-        let result = file
-            .write_all(boot.as_bytes())
-            .and_then(|()| fs::rename(&tmp, &mark));
-        if result.is_err() {
-            let _ = fs::remove_file(tmp);
-        }
-        return result;
-    }
+    let _ = fs::remove_file(dest);
+    Err(io::Error::other(format!(
+        "{} is not the verified lower {path}",
+        dest.display()
+    )))
 }
 
-fn same_boot(mark: &Path, boot: &str) -> io::Result<bool> {
-    use rustix::fs::OFlags;
-    const MAX: u64 = 128;
-    let file = fs::File::options()
-        .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(mark)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX {
-        return Ok(false);
+fn link_job_lower(
+    dest: &Path,
+    mut ensure: impl FnMut() -> Result<RootLower, String>,
+) -> Result<(), String> {
+    match link_root_lower(ensure()?, dest) {
+        Err(e) if e.kind() == ErrorKind::NotFound => link_root_lower(ensure()?, dest),
+        result => result,
     }
-    let mut id = Vec::new();
-    file.take(MAX + 1).read_to_end(&mut id)?;
-    Ok(id.len() <= MAX as usize && id == boot.as_bytes())
-}
-
-fn is_lower_name(name: &str) -> bool {
-    let key = if let Some(key) = name.strip_suffix(".erofs") {
-        key
-    } else {
-        let Some((key, suffix)) = name
-            .strip_prefix('.')
-            .and_then(|s| s.split_once(".erofs.tmp-"))
-        else {
-            return false;
-        };
-        let Some((pid, seq)) = suffix.split_once('-') else {
-            return false;
-        };
-        let canonical = |s: &str| {
-            s == "0"
-                || s.as_bytes()
-                    .first()
-                    .is_some_and(|b| matches!(b, b'1'..=b'9'))
-        };
-        if !canonical(pid)
-            || pid.parse::<u32>().is_err()
-            || !canonical(seq)
-            || seq.parse::<u64>().is_err()
-        {
-            return false;
-        }
-        key
-    };
-    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    .map_err(|e| e.to_string())
 }
 
 impl Monitor {
     pub(crate) fn new(config: VividConfig, overlay: bool) -> Self {
         let images = (|| {
             let dir = config.cache_dir.ok_or("missing --vivid-cache-dir")?;
-            let boot = crate::hooks::PersistedGpuScrubAdapter::host_boot_id();
-            prepare_cache(&dir, &boot)
-                .map_err(|e| format!("--vivid-cache-dir {}: {e}", dir.display()))?;
             let initrd = config.initrd.ok_or("missing --vivid-initrd")?;
             if !initrd.is_file() {
                 return Err(format!("missing --vivid-initrd file {}", initrd.display()));
@@ -251,7 +158,6 @@ impl Monitor {
                 dir,
                 initrd,
                 upper_mib: config.upper_mib,
-                builds: LowerBuilds::default(),
             })
         })();
         if let Err(why) = &images {
@@ -282,13 +188,16 @@ impl Monitor {
             .map_err(|e| format!("cold-boot spec {}: {e}", hex_encode(&spec.digest)))?
             .image;
         let cache = self.images.as_ref().map_err(Clone::clone)?;
-        let cached = cache
-            .builds
-            .ensure_root_lower(&store, &image, &cache.dir)
-            .map_err(|e| e.to_string())?;
         let lower = job_dir.join("lower.erofs");
-        fs::hard_link(&cached, &lower)
-            .map_err(|e| format!("hard link {} to {}: {e}", cached.display(), lower.display()))?;
+        link_job_lower(&lower, || {
+            ensure_root_lower(&store, &image, &cache.dir).map_err(|e| {
+                format!(
+                    "image {} in cache {}: {e}",
+                    hex_encode(&image.digest),
+                    cache.dir.display()
+                )
+            })
+        })?;
         let upper = job_dir.join("upper.ext4");
         build_root_upper(cache.upper_mib << 20, &upper).map_err(|e| e.to_string())?;
         Ok(Some(Disks {
@@ -505,41 +414,91 @@ mod tests {
         }
     }
 
+    fn test_lower(cache: &Path) -> impl Fn() -> RootLower + '_ {
+        let store = rvisor_blob::MemoryStore::new();
+        let image = rvisor_image::ingest_single_binary(
+            &store,
+            "/app",
+            b"app",
+            Default::default(),
+            &Default::default(),
+        )
+        .unwrap()
+        .image_id;
+        move || ensure_root_lower(&store, &image, cache).unwrap()
+    }
+
     #[test]
-    fn vivid_cache_replaces_boot_mark_symlink() {
+    fn vivid_link_rejects_a_replaced_cache_name() {
         let tmp = TempDir::new();
-        let dir = tmp.0.join("cache");
-        fs::create_dir(&dir).unwrap();
-        let target = tmp.0.join("outside");
-        let mark = dir.join("boot-id");
-        for contents in ["sentinel", "this boot"] {
-            fs::write(&target, contents).unwrap();
-            std::os::unix::fs::symlink(&target, &mark).unwrap();
-            prepare_cache(&dir, "this boot").unwrap();
-            assert_eq!(fs::read_to_string(&target).unwrap(), contents);
-            assert!(mark.symlink_metadata().unwrap().is_file());
-            assert_eq!(fs::read(&mark).unwrap(), b"this boot");
-            fs::remove_file(&mark).unwrap();
+        let cache = tmp.0.join("cache");
+        let ensure = test_lower(&cache);
+        let dest = tmp.0.join("lower.erofs");
+        for symlink in [false, true] {
+            let lower = ensure();
+            let path = lower.path.clone();
+            let original = tmp.0.join("original");
+            fs::rename(&path, &original).unwrap();
+            if symlink {
+                std::os::unix::fs::symlink(&original, &path).unwrap();
+            } else {
+                fs::write(&path, b"replacement").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            }
+            assert!(link_root_lower(lower, &dest).is_err());
+            assert_eq!(
+                dest.symlink_metadata().unwrap_err().kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(original.metadata().unwrap().mode() & 0o7777, 0o444);
+            if !symlink {
+                assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o640);
+            }
+            fs::remove_file(&path).unwrap();
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn vivid_cache_replaces_boot_mark_fifo_without_blocking() {
-        use rustix::fs::{CWD, Mode, mkfifoat};
+    fn vivid_link_retries_a_missing_cache_name_once() {
         let tmp = TempDir::new();
-        let mark = tmp.0.join("boot-id");
-        mkfifoat(CWD, &mark, Mode::RUSR | Mode::WUSR).unwrap();
-        let dir = tmp.0.clone();
-        let start = thread::spawn(move || prepare_cache(&dir, "this boot"));
-        let until = Instant::now() + Duration::from_secs(5);
-        while !start.is_finished() {
-            assert!(Instant::now() < until, "cache startup blocked on the FIFO");
-            thread::sleep(Duration::from_millis(5));
+        let cache = tmp.0.join("cache");
+        let ensure = test_lower(&cache);
+        let dest = tmp.0.join("lower.erofs");
+        for always_missing in [false, true] {
+            let mut calls = 0;
+            let result = link_job_lower(&dest, || {
+                calls += 1;
+                assert!(calls <= 2);
+                let lower = ensure();
+                if calls == 1 || always_missing {
+                    fs::remove_file(&lower.path).unwrap();
+                } else {
+                    assert!(lower.built);
+                }
+                Ok(lower)
+            });
+            assert_eq!(calls, 2);
+            if always_missing {
+                assert!(result.is_err());
+                assert!(!dest.exists());
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    dest.metadata().unwrap().ino(),
+                    ensure().file.metadata().unwrap().ino()
+                );
+                fs::remove_file(&dest).unwrap();
+            }
         }
-        start.join().unwrap().unwrap();
-        assert!(mark.symlink_metadata().unwrap().is_file());
-        assert_eq!(fs::read(mark).unwrap(), b"this boot");
+        fs::write(&dest, b"taken").unwrap();
+        let mut calls = 0;
+        let taken = link_job_lower(&dest, || {
+            calls += 1;
+            Ok(ensure())
+        });
+        assert!(taken.is_err());
+        assert_eq!(calls, 1);
+        assert_eq!(fs::read(&dest).unwrap(), b"taken");
     }
 
     #[test]
