@@ -736,6 +736,17 @@ def run_benchmark(args: argparse.Namespace) -> int:
             print(f"run.py: unknown connection mode {c!r} (expected fresh or warm)", file=sys.stderr)
             return 2
 
+    requested_scenarios = (
+        [s.strip() for s in args.scenarios.split(",") if s.strip()]
+        if args.scenarios is not None
+        else None
+    )
+    try:
+        scenarios = _resolve_scenarios(args.tree, requested_scenarios)
+    except ValueError as exc:
+        print(f"run.py: {exc}", file=sys.stderr)
+        return 2
+
     server_url: str | None = None
     server_bin: str | None = None
     remote_shell_argv: list[str] | None = None
@@ -799,16 +810,6 @@ def run_benchmark(args: argparse.Namespace) -> int:
         receiver_basename = os.path.basename(server_bin)
         listen_kind = "loopback"
 
-    requested_scenarios = (
-        [s.strip() for s in args.scenarios.split(",") if s.strip()]
-        if args.scenarios is not None
-        else None
-    )
-    try:
-        scenarios = _resolve_scenarios(args.tree, requested_scenarios)
-    except ValueError as exc:
-        print(f"run.py: {exc}", file=sys.stderr)
-        return 2
     python_version = platform.python_version()
 
     owns_run_dir = args.run_dir is None

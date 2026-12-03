@@ -1522,13 +1522,15 @@ class ContextUploadUnitTests(unittest.TestCase):
                 _resolve_scenarios(tree, req)
 
         run_py = str(_HERE / "run.py")
-        for extra in (
-            ["--rate-limit-mbps", "0"],
-            ["--rate-limit-mbps", "-5"],
-            ["--rate-limit-mbps", "nan"],
-            ["--rate-limit-mbps", "inf"],
-            ["--scenarios", "unchanged"],
-            ["--scenarios", "bogus"],
+        for extra, expected_err in (
+            (["--rate-limit-mbps", "0"], "--rate-limit-mbps must be finite and > 0"),
+            (["--rate-limit-mbps", "-5"], "--rate-limit-mbps must be finite and > 0"),
+            (["--rate-limit-mbps", "nan"], "--rate-limit-mbps must be finite and > 0"),
+            (["--rate-limit-mbps", "inf"], "--rate-limit-mbps must be finite and > 0"),
+            (["--scenarios", ""], "--scenarios must name at least one scenario"),
+            (["--scenarios", "cold,cold"], "duplicate scenario 'cold'"),
+            (["--scenarios", "unchanged"], "repeat scenarios require 'cold'"),
+            (["--scenarios", "bogus"], "unknown scenario 'bogus'"),
         ):
             proc = subprocess.run(
                 [sys.executable, run_py, "--tree", "small", "--scale", "0.001", *extra],
@@ -1537,6 +1539,7 @@ class ContextUploadUnitTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 2, msg=f"extra={extra} stderr={proc.stderr}")
+            self.assertIn(expected_err, proc.stderr, msg=f"extra={extra} stderr={proc.stderr}")
 
         # End-to-end run.py with --scenarios cold and --rate-limit-mbps against fake server.
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-cli-rl-") as td:
