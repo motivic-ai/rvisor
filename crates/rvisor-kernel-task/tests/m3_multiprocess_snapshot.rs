@@ -1515,6 +1515,8 @@ fn test7_deep_chain_linear_validation_and_raised_max_rt_pending() {
 fn fp_ext_state_fork_clone_exit_and_rvpt0003_codec() {
     use rvisor_kernel_task::{FpExtState, MAX_FP_EXT_TAIL_BYTES};
 
+    let _host = common::test_host();
+
     // TaskFpState MUST remain 528 bytes (zero column bloat on arm64 / FXSAVE-only hosts).
     assert_eq!(core::mem::size_of::<TaskFpState>(), 528);
 
