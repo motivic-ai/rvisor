@@ -38,7 +38,9 @@ use crate::cgroup::{
     CgroupPolicy, CgroupSeriesFds, CgroupSeriesSample, CgroupV2Hook, SERIES_READ_BUF_LEN,
     detect_delegated_cgroup_root,
 };
-use crate::cli::{VividConfig, WorkerConfig};
+#[cfg(test)]
+use crate::cli::VividConfig;
+use crate::cli::WorkerConfig;
 use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
@@ -69,6 +71,7 @@ use crate::supervisor::{
 use crate::telemetry::{
     TelemetrySnapshotInput, WatermarkTracker, WorkerLocality, build_telemetry_batch, remaining_ms,
 };
+use crate::vivid::Monitor;
 use crate::wire::{FrameWriter, read_worker_frame, write_worker_frame_with_version};
 
 /// Retry cadence for unacknowledged `ExitReport` outbox entries.
@@ -797,7 +800,7 @@ pub struct WorkerShared {
     pool: WardenPool,
     net: Option<WorkerNet>,
     /// Set when this worker advertises the `vivid` runtime.
-    vivid: Option<VividConfig>,
+    vivid: Option<Monitor>,
     data_config: Option<WardenDataConfig>,
     snapshot_backend: Arc<dyn SnapshotBackend>,
     spec_validator: Option<Arc<dyn SpecValidatorHook>>,
@@ -1471,7 +1474,7 @@ impl WorkerShared {
         self.data_config.is_some()
     }
 
-    pub(crate) fn vivid(&self) -> Option<&VividConfig> {
+    pub(crate) fn vivid(&self) -> Option<&Monitor> {
         self.vivid.as_ref()
     }
 
@@ -1887,7 +1890,7 @@ impl WorkerShared {
                 // Remove per-sandbox files ONLY after the worker journal has durably
                 // captured the ExitRecord in `exit_outbox`.
                 let _ = fs::remove_file(socket_path);
-                let _ = fs::remove_dir_all(bare::job_dir(exit_journal_path));
+                remove_job_dir(&bare::job_dir(exit_journal_path));
                 let _ = fs::remove_file(exit_journal_path);
             }
             Err(err) => {
@@ -1927,15 +1930,82 @@ impl WorkerShared {
         attempt: Attempt,
         epoch: PlacementEpoch,
     ) -> (PathBuf, PathBuf) {
-        let tag = format!(
-            "{:x}-{:x}-{:x}-{:x}",
-            job_id.shard, job_id.sequence, attempt.0, epoch.0
+        sandbox_paths(self.journal.dir(), job_id, attempt, epoch)
+    }
+}
+
+fn sandbox_paths(
+    dir: &Path,
+    job_id: JobId,
+    attempt: Attempt,
+    epoch: PlacementEpoch,
+) -> (PathBuf, PathBuf) {
+    let tag = format!(
+        "{:x}-{:x}-{:x}-{:x}",
+        job_id.shard, job_id.sequence, attempt.0, epoch.0
+    );
+    (
+        dir.join(format!("s-{tag}.sock")),
+        dir.join(format!("s-{tag}.exit")),
+    )
+}
+
+fn is_job_dir_name(name: &str) -> bool {
+    let Some(tag) = name.strip_prefix("s-").and_then(|s| s.strip_suffix(".d")) else {
+        return false;
+    };
+    let mut fields = tag.split('-');
+    // Hex widths of the shard, sequence, attempt and placement epoch.
+    [4, 16, 8, 16].into_iter().all(|width| {
+        fields.next().is_some_and(|field| {
+            !field.is_empty()
+                && field.len() <= width
+                && (field == "0" || !field.starts_with('0'))
+                && field
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    }) && fields.next().is_none()
+}
+
+fn remove_inactive_job_dirs(dir: &Path, state: &WorkerState) {
+    let active: HashSet<_> = state
+        .sandboxes
+        .values()
+        .map(|job| {
+            let r = &job.record;
+            bare::job_dir(&sandbox_paths(dir, r.job_id, r.attempt, r.epoch).1)
+        })
+        .collect();
+    let entries = match fs::read_dir(dir).and_then(Iterator::collect::<io::Result<Vec<_>>>) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!(
+                "rvisor-worker: job directories in {} are not swept: {err}",
+                dir.display()
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let path = entry.path();
+        if entry.file_name().to_str().is_some_and(is_job_dir_name)
+            && !active.contains(&path)
+            && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+        {
+            remove_job_dir(&path);
+        }
+    }
+}
+
+pub(crate) fn remove_job_dir(dir: &Path) {
+    if let Err(err) = fs::remove_dir_all(dir)
+        && err.kind() != ErrorKind::NotFound
+    {
+        eprintln!(
+            "rvisor-worker: failed to remove job directory {}: {err}",
+            dir.display()
         );
-        let dir = self.journal.dir();
-        (
-            dir.join(format!("s-{tag}.sock")),
-            dir.join(format!("s-{tag}.exit")),
-        )
     }
 }
 
@@ -2351,12 +2421,13 @@ fn run_with(
         journal.save(&worker_state.snapshot_journal())?;
         for (sock, exit_journal, consumed) in consumed_exit_journals {
             let _ = fs::remove_file(sock);
-            let _ = fs::remove_dir_all(bare::job_dir(&exit_journal));
             if consumed {
                 let _ = fs::remove_file(exit_journal);
             }
         }
     }
+
+    remove_inactive_job_dirs(journal.dir(), &worker_state);
 
     if data_config.is_some() && negotiated_protocol_version < SPAWN_TENANT_PROTOCOL_VERSION {
         return Err(io::Error::new(
@@ -3643,9 +3714,10 @@ fn admit_fresh_item(
     state
         .exposure
         .register_job(item.job_id, initial_exposure_bytes, outcome, now);
-    let job_dir = (!warden).then(|| bare::job_dir(&exit_journal_path));
+    // A Vivid job's directory is named in the spec once its supervisor has made it.
+    let job_dir = self_supervised.then(|| bare::job_dir(&exit_journal_path));
     let warden_bin = match &shared.vivid {
-        Some(config) if vivid => config.monitor_bin.clone(),
+        Some(monitor) if vivid => monitor.bin.clone(),
         _ => self_bin.unwrap_or_else(|| shared.warden_bin.clone()),
     };
 
@@ -6617,7 +6689,7 @@ mod tests {
     /// A worker with `vivid` set, a control-plane writer, and the end its replies arrive on.
     fn vivid_test_worker(
         tmp: &TestTempDir,
-        vivid: Option<VividConfig>,
+        vivid: Option<Monitor>,
         hooks: Vec<Arc<dyn JobLifecycleHook>>,
     ) -> (Arc<WorkerShared>, Arc<FrameWriter>, TcpStream) {
         let mut inner = Arc::try_unwrap(make_test_shared(
@@ -7075,10 +7147,16 @@ exec sleep 20"#,
         let runtimes = Arc::new(Mutex::new(Vec::new()));
         let (mut shared, writer, mut replies) = vivid_test_worker(
             &tmp,
-            Some(VividConfig {
-                monitor_bin,
-                monitor_args: vec!["--kernel=/boot/vmlinux".into()],
-            }),
+            Some(Monitor::new(
+                VividConfig {
+                    monitor_bin,
+                    cache_dir: None,
+                    initrd: None,
+                    upper_mib: 1024,
+                    monitor_args: vec!["--kernel=/boot/vmlinux".into()],
+                },
+                false,
+            )),
             vec![Arc::new(Seen(Arc::clone(&runtimes)))],
         );
 
@@ -7332,6 +7410,9 @@ exec sleep 20"#,
         let tmp = TestTempDir::new("rvisor-unit-vivid-refuse");
         let monitor = VividConfig {
             monitor_bin: tmp.0.join("never-started"),
+            cache_dir: None,
+            initrd: None,
+            upper_mib: 1024,
             monitor_args: Vec::new(),
         };
         let spec = BlobId::ZERO;
@@ -7355,7 +7436,8 @@ exec sleep 20"#,
         .into_iter()
         .enumerate()
         {
-            let (shared, writer, mut replies) = vivid_test_worker(&tmp, vivid, Vec::new());
+            let (shared, writer, mut replies) =
+                vivid_test_worker(&tmp, vivid.map(|c| Monitor::new(c, false)), Vec::new());
             spawn_one(
                 &shared,
                 &writer,
@@ -7370,6 +7452,720 @@ exec sleep 20"#,
                 "{source:?}: {reply:?}"
             );
             assert!(shared.state.lock().unwrap().sandboxes.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod vivid_images {
+        use super::*;
+        use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
+        use rvisor_warden_control::WardenControlMessage;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        const WAIT: Duration = Duration::from_secs(5);
+
+        struct Worker {
+            shared: Arc<WorkerShared>,
+            store: LocalDirStore,
+            writer: Arc<FrameWriter>,
+            replies: TcpStream,
+            supervisors: Vec<JoinHandle<()>>,
+        }
+
+        fn config(tmp: &TestTempDir) -> VividConfig {
+            let initrd = tmp.0.join("initrd.cpio");
+            fs::write(&initrd, b"test cpio").unwrap();
+            VividConfig {
+                monitor_bin: tmp.0.join("monitor"),
+                monitor_args: vec!["--kernel=test".into()],
+                initrd: Some(initrd),
+                cache_dir: Some(tmp.0.join("cache")),
+                upper_mib: 4,
+            }
+        }
+
+        impl Worker {
+            fn new(tmp: &TestTempDir, config: VividConfig, overlay: bool) -> Self {
+                let peer = tmp.0.join("peer");
+                if !peer.exists() {
+                    std::os::unix::fs::symlink(env::current_exe().unwrap(), peer).unwrap();
+                }
+                let probe = if overlay {
+                    "overlay=1"
+                } else {
+                    "other_overlay=1 overlay=0"
+                };
+                let script = r#"if [ "$1" = --probe ]; then echo 'kvm=1 userfaultfd=1 PROBE'; exit; fi
+touch "$2.started"
+printf '%s\n' "$@" > "$2/argv"
+export RVISOR_TEST_VIVID_SOCKET="$4" RVISOR_TEST_VIVID_DIR="$2"
+exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_peer"#;
+                crate::vivid::write_script(&config.monitor_bin, &script.replace("PROBE", probe));
+                for tool in ["mke2fs", "debugfs"] {
+                    crate::vivid::write_script(&tmp.0.join(tool), "exit 0");
+                }
+                let mut host = crate::probe::probe_host(&crate::probe::ProbeOptions {
+                    reclaimable: false,
+                    reclaim_notice_ms: 0,
+                    warden_bin: tmp.0.join("absent"),
+                });
+                host.has_kvm = true;
+                let monitor =
+                    crate::vivid::advertise(Some(config), &mut host, std::slice::from_ref(&tmp.0))
+                        .unwrap();
+                let (shared, writer, replies) = vivid_test_worker(tmp, Some(monitor), Vec::new());
+                let store = LocalDirStore::open(&shared.blob_dir).unwrap();
+                Self {
+                    shared,
+                    store,
+                    writer,
+                    replies,
+                    supervisors: Vec::new(),
+                }
+            }
+
+            fn image(&self, data: &[u8]) -> (BlobId, SpawnSource) {
+                let image = rvisor_image::ingest_single_binary(
+                    &self.store,
+                    "/bin/app",
+                    data,
+                    Default::default(),
+                    &Default::default(),
+                )
+                .unwrap()
+                .image_id;
+                let spec = self
+                    .store
+                    .put_cold_boot_spec(&ColdBootSpec {
+                        image,
+                        argv: vec![],
+                        env: vec![],
+                        tty: false,
+                        options: Default::default(),
+                    })
+                    .unwrap()
+                    .0;
+                (image, SpawnSource::ColdBoot { spec })
+            }
+
+            fn reply(&mut self) -> WorkerMessage {
+                read_worker_frame(&mut self.replies).unwrap().unwrap().1
+            }
+
+            fn start(&mut self, item: SpawnItem) -> PathBuf {
+                self.try_start(item).expect("admitted")
+            }
+
+            /// The job's directory, or `None` for an item the worker refused.
+            fn try_start(&mut self, item: SpawnItem) -> Option<PathBuf> {
+                let (_, journal) = self
+                    .shared
+                    .sandbox_paths(item.job_id, item.attempt, item.epoch);
+                let thread = process_single_spawn_item(
+                    &self.shared,
+                    &self.writer,
+                    1,
+                    LeaderTerm(1),
+                    LeaseTerm(1),
+                    item,
+                )
+                .unwrap();
+                assert!(
+                    matches!(self.reply(), WorkerMessage::SpawnAdmitReply(r) if r.job_id == item.job_id && (r.decision == AdmitDecision::Admitted) == thread.is_some())
+                );
+                self.supervisors.push(thread?);
+                Some(bare::job_dir(&journal))
+            }
+
+            fn ready(&mut self, items: &[SpawnItem]) {
+                let mut pending: HashSet<_> = items.iter().map(|i| i.job_id).collect();
+                while !pending.is_empty() {
+                    let reply = self.reply();
+                    assert!(
+                        matches!(&reply, WorkerMessage::SpawnReadyEvent(e) if matches!(e.outcome, ReadyOutcome::Ready { .. }) && pending.remove(&e.job_id)),
+                        "{reply:?}"
+                    );
+                }
+            }
+
+            fn failed(&mut self, dir: &Path, why: &str) -> String {
+                let reply = self.reply();
+                let WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+                    outcome: ReadyOutcome::Failed { message, .. },
+                    ..
+                }) = reply
+                else {
+                    panic!("{reply:?}")
+                };
+                assert!(message.contains(why), "{message}");
+                assert!(!dir.with_extension("d.started").exists(), "monitor started");
+                assert!(!dir.exists(), "failed job directory survived");
+                message
+            }
+
+            fn terminate(&mut self, item: SpawnItem) {
+                handle_terminate_request(
+                    &self.shared,
+                    &self.writer,
+                    1,
+                    TerminateRequest {
+                        leader_term: LeaderTerm(1),
+                        lease_term: LeaseTerm(1),
+                        job_id: item.job_id,
+                        epoch: item.epoch,
+                        grace_ms: 0,
+                    },
+                    false,
+                )
+                .unwrap();
+                assert!(
+                    matches!(self.reply(), WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered)
+                );
+            }
+        }
+
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                for entry in self.shared.state.lock().unwrap().sandboxes.values() {
+                    entry.control.mark_force_fence_killed();
+                }
+                let deadline = Instant::now() + Duration::from_secs(20);
+                for handle in self.supervisors.drain(..) {
+                    while !handle.is_finished() && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    if handle.is_finished() {
+                        let _ = handle.join();
+                    } else if !thread::panicking() {
+                        panic!("supervisor did not stop")
+                    }
+                }
+            }
+        }
+
+        fn item(seq: u64, source: SpawnSource) -> SpawnItem {
+            vivid_item(JobId::new(3, seq), source)
+        }
+
+        fn cached(tmp: &TestTempDir, image: BlobId) -> PathBuf {
+            tmp.0.join("cache").join(format!(
+                "{}.erofs",
+                hex_encode(&rvisor_image::root_lower_key(&image))
+            ))
+        }
+
+        fn assert_args(
+            worker: &Worker,
+            item: SpawnItem,
+            dir: &Path,
+            cpio: Option<&Path>,
+            operator_args: &[&str],
+        ) {
+            let (socket, journal) =
+                worker
+                    .shared
+                    .sandbox_paths(item.job_id, item.attempt, item.epoch);
+            let mut want: Vec<PathBuf> = vec![
+                "--job-dir".into(),
+                dir.into(),
+                "--control-socket".into(),
+                socket,
+                "--exit-journal".into(),
+                journal,
+            ];
+            if let Some(cpio) = cpio {
+                want.extend([
+                    "--initrd".into(),
+                    cpio.into(),
+                    "--lower-disk".into(),
+                    dir.join("lower.erofs"),
+                    "--upper-disk".into(),
+                    dir.join("upper.ext4"),
+                ]);
+            }
+            want.extend(operator_args.iter().map(PathBuf::from));
+            assert_eq!(
+                fs::read_to_string(dir.join("argv"))
+                    .unwrap()
+                    .lines()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>(),
+                want
+            );
+        }
+
+        fn wait_for(mut condition: impl FnMut() -> bool) {
+            let deadline = Instant::now() + WAIT;
+            while !condition() {
+                assert!(Instant::now() < deadline, "wait expired");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn vivid_image_monitor_peer() {
+            use std::os::unix::net::UnixListener;
+            let Some(sock) = env::var_os("RVISOR_TEST_VIVID_SOCKET") else {
+                return;
+            };
+            let dir = PathBuf::from(env::var_os("RVISOR_TEST_VIVID_DIR").unwrap());
+            let lower = dir.join("lower.erofs");
+            if lower.exists() {
+                // Whether mode 0444 refuses this process a write is the host's to say: a file
+                // of this process's own with that mode tells.
+                let own = dir.join("mode-probe");
+                let write = |path: &Path| fs::OpenOptions::new().write(true).open(path);
+                fs::write(&own, b"").unwrap();
+                fs::set_permissions(&own, fs::Permissions::from_mode(0o444)).unwrap();
+                if write(&own).is_err() {
+                    assert_eq!(
+                        write(&lower).unwrap_err().kind(),
+                        ErrorKind::PermissionDenied
+                    );
+                }
+                fs::remove_file(own).unwrap();
+            }
+            let listener = UnixListener::bind(sock).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + WAIT;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream.set_write_timeout(Some(WAIT)).unwrap();
+            let start = crate::wire::WardenFrameReader::new()
+                .read_next(&mut stream)
+                .unwrap();
+            assert!(matches!(
+                start,
+                crate::wire::FrameRead::Frame(_, WardenControlMessage::StartColdBoot(_))
+            ));
+            crate::wire::write_warden_frame(&mut stream, &WardenControlMessage::Ready, 1).unwrap();
+            let exit = dir.join("exit");
+            let until = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < until {
+                if exit.exists() {
+                    stream.write_all(&fs::read(exit).unwrap()).unwrap();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn vivid_image_jobs_share_only_the_lower_through_exit_and_terminate() {
+            let tmp = TestTempDir::new("vi-share");
+            let mut cfg = config(&tmp);
+            let operator = [
+                "--kernel=test",
+                "--initrd=operator.cpio",
+                "--lower-disk=operator",
+            ];
+            cfg.monitor_args = operator.map(String::from).to_vec();
+            let mut w = Worker::new(&tmp, cfg.clone(), true);
+            let (image, source) = w.image(b"first");
+            let cache = cached(&tmp, image);
+            let a = item(1, source);
+            let ad = w.start(a);
+            w.ready(&[a]);
+            let before = cache.metadata().unwrap();
+            w.store.delete(&image, None).unwrap();
+            let b = item(2, source);
+            let bd = w.start(b);
+            w.ready(&[b]);
+            for (job, dir) in [(a, &ad), (b, &bd)] {
+                assert_args(&w, job, dir, cfg.initrd.as_deref(), &operator);
+                let lower = dir.join("lower.erofs").metadata().unwrap();
+                assert_eq!(lower.ino(), before.ino());
+                assert_eq!(lower.permissions().mode() & 0o777, 0o444);
+                assert_eq!(dir.join("upper.ext4").metadata().unwrap().len(), 4 << 20);
+            }
+            assert_eq!(
+                before.modified().unwrap(),
+                cache.metadata().unwrap().modified().unwrap()
+            );
+            assert_ne!(
+                ad.join("upper.ext4").metadata().unwrap().ino(),
+                bd.join("upper.ext4").metadata().unwrap().ino()
+            );
+            let rec = ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id: a.job_id,
+                worker_id: 1,
+                attempt: a.attempt,
+                epoch: a.epoch,
+                reason: ExitReason::Exited,
+                exit_code: 42,
+                exited_at_unix_ms: now_unix_ms(),
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            };
+            fs::write(
+                ad.join("exit.tmp"),
+                WardenControlMessage::Exited(rec).encode_frame(2).unwrap(),
+            )
+            .unwrap();
+            fs::rename(ad.join("exit.tmp"), ad.join("exit")).unwrap();
+            wait_for(|| !ad.exists());
+            assert!(bd.join("upper.ext4").is_file());
+            w.terminate(b);
+            wait_for(|| !bd.exists());
+            assert_eq!(cache.metadata().unwrap().ino(), before.ino());
+            assert_eq!(cache.metadata().unwrap().nlink(), 1);
+        }
+
+        fn hold_build(tmp: &TestTempDir, image: BlobId) -> File {
+            let path = cached(tmp, image).with_extension("lock");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let lock = File::create_new(path).unwrap();
+            lock.try_lock().unwrap();
+            lock
+        }
+
+        #[test]
+        fn vivid_image_builds_once_while_a_different_image_can_start() {
+            let tmp = TestTempDir::new("vi-build");
+            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let (image, source) = w.image(b"one");
+            let (other, different) = w.image(b"two");
+            let (a, b, c) = (item(1, source), item(2, source), item(3, different));
+            let lock = hold_build(&tmp, image);
+            let ad = w.start(a);
+            let bd = w.start(b);
+            let cd = w.start(c);
+            w.ready(&[c]);
+            assert!(!cached(&tmp, image).exists());
+            drop(lock);
+            w.ready(&[a, b]);
+            let inode = cached(&tmp, image).metadata().unwrap().ino();
+            for dir in [ad, bd] {
+                assert_eq!(dir.join("lower.erofs").metadata().unwrap().ino(), inode);
+            }
+            assert_eq!(
+                cd.join("lower.erofs").metadata().unwrap().ino(),
+                cached(&tmp, other).metadata().unwrap().ino()
+            );
+            assert_ne!(inode, cached(&tmp, other).metadata().unwrap().ino());
+        }
+
+        #[test]
+        fn vivid_job_directory_name_in_use_fails_the_start_and_is_left() {
+            for link in [true, false] {
+                let tmp = TestTempDir::new("vi-occupied");
+                let mut w = Worker::new(&tmp, config(&tmp), true);
+                let (_, source) = w.image(b"app");
+                let job = item(1, source);
+                let (_, journal) = w.shared.sandbox_paths(job.job_id, job.attempt, job.epoch);
+                let dir = bare::job_dir(&journal);
+                let held = if link {
+                    tmp.0.join("elsewhere")
+                } else {
+                    dir.clone()
+                };
+                fs::create_dir(&held).unwrap();
+                fs::write(held.join("upper.ext4"), b"kept").unwrap();
+                if link {
+                    std::os::unix::fs::symlink(&held, &dir).unwrap();
+                }
+                w.start(job);
+                let reply = w.reply();
+                let WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+                    outcome: ReadyOutcome::Failed { message, .. },
+                    ..
+                }) = reply
+                else {
+                    panic!("{reply:?}")
+                };
+                assert!(
+                    message.contains(&format!("job directory {}: File exists", dir.display())),
+                    "{message}"
+                );
+                assert_eq!(dir.symlink_metadata().unwrap().is_symlink(), link);
+                assert_eq!(fs::read(held.join("upper.ext4")).unwrap(), b"kept");
+                assert!(!held.join("lower.erofs").exists());
+            }
+        }
+
+        #[test]
+        fn vivid_self_fence_before_the_launch_leaves_a_taken_name() {
+            let tmp = TestTempDir::new("vi-fenced");
+            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let admission = admit_fresh_item(
+                &w.shared,
+                &mut w.shared.state.lock().unwrap(),
+                &w.writer,
+                1,
+                LeaderTerm(1),
+                now_unix_ms(),
+                Ok(()),
+                item(1, VIVID_COLD_BOOT),
+            )
+            .unwrap();
+            let ItemAdmission::Launch(spec) = admission else {
+                panic!("not admitted")
+            };
+            let dir = bare::job_dir(&spec.exit_journal_path);
+            fs::create_dir(&dir).unwrap();
+            spec.control.mark_force_fence_killed();
+            spawn_fresh_supervisor(Arc::clone(&w.shared), *spec)
+                .unwrap()
+                .join()
+                .unwrap();
+            let reply = w.reply();
+            assert!(
+                matches!(&reply, WorkerMessage::SpawnReadyEvent(e) if matches!(&e.outcome, ReadyOutcome::Failed { message, .. } if message.contains("self-fenced"))),
+                "{reply:?}"
+            );
+            assert!(dir.is_dir());
+        }
+
+        #[test]
+        fn vivid_image_build_counts_against_start_deadline() {
+            let tmp = TestTempDir::new("vi-deadline");
+            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let (image, source) = w.image(b"slow");
+            let lock = hold_build(&tmp, image);
+            // An item this thread is kept from handing over for its 500 ms is refused as
+            // expired: the next one is tried.
+            let (job, dir) = (1..=20)
+                .find_map(|seq| {
+                    let mut job = item(seq, source);
+                    job.deadline_unix_ms = now_unix_ms() + 500;
+                    w.try_start(job).map(|dir| (job, dir))
+                })
+                .expect("an item admitted before its deadline");
+            // The supervisor has made the directory, so the build is what it does next.
+            wait_for(|| dir.exists());
+            wait_for(|| now_unix_ms() > job.deadline_unix_ms + 20);
+            assert!(!cached(&tmp, image).exists());
+            drop(lock);
+            w.failed(&dir, "create deadline");
+            assert!(cached(&tmp, image).is_file());
+        }
+
+        #[test]
+        fn vivid_image_requires_all_three_prerequisites_only_for_an_image() {
+            for why in ["--vivid-cache-dir", "--vivid-initrd", "overlay=1"] {
+                let tmp = TestTempDir::new("vi-cap");
+                let mut cfg = config(&tmp);
+                match why {
+                    "--vivid-cache-dir" => cfg.cache_dir = None,
+                    "--vivid-initrd" => cfg.initrd = None,
+                    _ => {}
+                }
+                let mut w = Worker::new(&tmp, cfg, why != "overlay=1");
+                let (image, source) = w.image(b"app");
+                let dir = w.start(item(1, source));
+                w.failed(&dir, why);
+                assert!(!cached(&tmp, image).exists());
+                let plain = item(2, VIVID_COLD_BOOT);
+                let dir = w.start(plain);
+                w.ready(&[plain]);
+                assert_args(&w, plain, &dir, None, &["--kernel=test"]);
+                assert!(!dir.join("upper.ext4").exists());
+                assert!(!dir.join("lower.erofs").exists());
+            }
+        }
+
+        #[test]
+        fn vivid_image_missing_content_fails_before_monitor_start() {
+            let tmp = TestTempDir::new("vi-missing");
+            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let bytes = vec![42; 65536];
+            let (image, source) = w.image(&bytes);
+            let data = w.store.list(Some(BlobClass::Data)).unwrap()[0].0;
+            assert!(w.store.delete(&data, None).unwrap());
+            let dir = w.start(item(1, source));
+            w.failed(&dir, &rvisor_blob::format_key(&data).unwrap());
+            assert!(!cached(&tmp, image).exists());
+        }
+
+        #[test]
+        fn vivid_zero_spec_launch_forwards_operator_words() {
+            use crate::cli::{CliAction, parse_args};
+            for words in [
+                &["--cmdline", "--lower-disk"][..],
+                &[
+                    "--initrd",
+                    "operator.cpio",
+                    "--lower-disk",
+                    "lower",
+                    "--upper-disk",
+                    "upper",
+                ],
+                &["--initrd=operator.cpio"],
+            ] {
+                for worker_initrd in [false, true] {
+                    let tmp = TestTempDir::new("vi-argv");
+                    let cfg = config(&tmp);
+                    let mut argv = vec![
+                        "--control-plane=127.0.0.1:0".into(),
+                        "--listen=127.0.0.1:0".into(),
+                        "--blob-dir=blobs".into(),
+                        "--journal-dir=journal".into(),
+                        format!("--vivid-monitor-bin={}", cfg.monitor_bin.display()),
+                    ];
+                    if worker_initrd {
+                        argv.push(format!("--vivid-initrd={}", cfg.initrd.unwrap().display()));
+                    }
+                    argv.extend(
+                        words
+                            .iter()
+                            .map(|word| format!("--vivid-monitor-arg={word}")),
+                    );
+                    let CliAction::RunWorker(cfg) = parse_args("rvisor-worker", &argv).unwrap()
+                    else {
+                        panic!("expected worker");
+                    };
+                    let mut w = Worker::new(&tmp, cfg.vivid.unwrap(), true);
+                    let job = item(1, VIVID_COLD_BOOT);
+                    let dir = w.start(job);
+                    w.ready(&[job]);
+                    assert_args(&w, job, &dir, None, words);
+                }
+            }
+        }
+
+        #[test]
+        fn vivid_image_missing_spec_fails_before_monitor_start() {
+            let tmp = TestTempDir::new("vi-no-spec");
+            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let (_, source) = w.image(b"app");
+            let SpawnSource::ColdBoot { spec } = source else {
+                unreachable!()
+            };
+            assert!(w.store.delete(&spec, None).unwrap());
+            let dir = w.start(item(1, source));
+            let msg = w.failed(&dir, &hex_encode(&spec.digest));
+            assert!(
+                msg.contains("cold-boot spec") && msg.contains("blob not found"),
+                "{msg}"
+            );
+        }
+
+        #[test]
+        fn vivid_image_wrong_spec_kind_fails_before_monitor_start() {
+            let tmp = TestTempDir::new("vi-spec-kind");
+            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let (image, _) = w.image(b"app");
+            let dir = w.start(item(1, SpawnSource::ColdBoot { spec: image }));
+            let msg = w.failed(&dir, &hex_encode(&image.digest));
+            assert!(msg.contains("expected IndexKind::Spec"), "{msg}");
+        }
+
+        #[test]
+        fn vivid_image_unusable_cache_fails_at_job_start() {
+            let tmp = TestTempDir::new("vi-cache");
+            let cfg = config(&tmp);
+            let cache = cfg.cache_dir.clone().unwrap();
+            let mut w = Worker::new(&tmp, cfg, true);
+            assert!(!cache.exists());
+            fs::write(&cache, b"occupied").unwrap();
+            let (image, source) = w.image(b"app");
+            let dir = w.start(item(1, source));
+            let msg = w.failed(&dir, cache.to_str().unwrap());
+            assert!(
+                msg.contains(&hex_encode(&image.digest)) && msg.contains("Not a directory"),
+                "{msg}"
+            );
+            fs::remove_file(cache).unwrap();
+            let next = item(2, source);
+            w.start(next);
+            w.ready(&[next]);
+        }
+
+        #[test]
+        fn vivid_image_restart_reuses_lower_and_restores_read_only_mode() {
+            let tmp = TestTempDir::new("vi-hit");
+            let cfg = config(&tmp);
+            let mut w = Worker::new(&tmp, cfg.clone(), true);
+            let (image, source) = w.image(b"app");
+            let first = item(1, source);
+            w.start(first);
+            w.ready(&[first]);
+            let cache = cached(&tmp, image);
+            let before = File::open(&cache).unwrap();
+            assert!(w.store.delete(&image, None).unwrap());
+            drop(w);
+            fs::set_permissions(&cache, fs::Permissions::from_mode(0o644)).unwrap();
+            let mut w = Worker::new(&tmp, cfg, true);
+            let job = item(2, source);
+            let dir = w.start(job);
+            w.ready(&[job]);
+            for path in [cache, dir.join("lower.erofs")] {
+                let meta = path.symlink_metadata().unwrap();
+                assert_eq!(meta.ino(), before.metadata().unwrap().ino());
+                assert_eq!(meta.mode() & 0o7777, 0o444);
+            }
+        }
+
+        #[test]
+        fn vivid_image_cache_symlink_is_rebuilt_without_touching_its_target() {
+            for relative in [false, true] {
+                let tmp = TestTempDir::new("vi-symlink");
+                let mut w = Worker::new(&tmp, config(&tmp), true);
+                let (image, source) = w.image(b"app");
+                let (other, _) = w.image(b"other app");
+                let outside = tmp.0.join("other.erofs");
+                rvisor_image::build_root_lower(&w.store, &other, &outside).unwrap();
+                fs::set_permissions(&outside, fs::Permissions::from_mode(0o640)).unwrap();
+                let contents = fs::read(&outside).unwrap();
+                let expected = tmp.0.join("expected.erofs");
+                rvisor_image::build_root_lower(&w.store, &image, &expected).unwrap();
+                let cache = cached(&tmp, image);
+                fs::create_dir(cache.parent().unwrap()).unwrap();
+                let target = if relative {
+                    Path::new("../other.erofs")
+                } else {
+                    &outside
+                };
+                std::os::unix::fs::symlink(target, &cache).unwrap();
+                let job = item(1, source);
+                let dir = w.start(job);
+                w.ready(&[job]);
+                let lower = dir.join("lower.erofs");
+                assert!(lower.symlink_metadata().unwrap().is_file());
+                assert_eq!(
+                    lower.metadata().unwrap().ino(),
+                    cache.metadata().unwrap().ino()
+                );
+                assert!(fs::read(lower).unwrap() == fs::read(expected).unwrap());
+                assert!(fs::read(&outside).unwrap() == contents);
+                assert_eq!(outside.metadata().unwrap().mode() & 0o7777, 0o640);
+            }
+        }
+
+        #[test]
+        fn vivid_image_hard_link_failure_names_both_directories() {
+            let tmp = TestTempDir::new("vi-link");
+            let mut cfg = config(&tmp);
+            // The cache on another file system, where this host has one that holds a lower.
+            let skip = || eprintln!("skipped: no second file system that holds a lower");
+            let path = Path::new("/dev/shm").join(tmp.0.file_name().unwrap());
+            if fs::create_dir(&path).is_err() {
+                return skip();
+            }
+            let cache = TestTempDir(path);
+            if cache.0.metadata().unwrap().dev() == tmp.0.metadata().unwrap().dev() {
+                return skip();
+            }
+            cfg.cache_dir = Some(cache.0.clone());
+            let mut w = Worker::new(&tmp, cfg, true);
+            let (image, source) = w.image(b"link");
+            if rvisor_image::ensure_root_lower(&w.store, &image, &cache.0).is_err() {
+                return skip();
+            }
+            let dir = w.start(item(1, source));
+            let message = w.failed(&dir, "hard link");
+            for path in [&dir, &cache.0] {
+                assert!(message.contains(path.to_str().unwrap()), "{message}");
+            }
         }
     }
 

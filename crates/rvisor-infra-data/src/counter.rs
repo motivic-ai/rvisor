@@ -14,6 +14,8 @@ pub enum CounterCasPreview {
     Mismatch(i64),
 }
 
+pub(crate) const MAX_PIPELINED_DELTA: i64 = 1 << 36;
+
 struct CounterInner {
     consistency: Consistency,
     region_id: u32,
@@ -208,8 +210,7 @@ impl CounterObject {
         }
         let cur = g.current_value();
         let max_cur = i64::MAX / 4;
-        let max_delta = 1i64 << 36;
-        if cur.saturating_abs() > max_cur || delta.saturating_abs() > max_delta {
+        if cur.saturating_abs() > max_cur || delta.saturating_abs() > MAX_PIPELINED_DELTA {
             return false;
         }
         if g.consistency == Consistency::Regional {
