@@ -572,6 +572,14 @@ class FutureWakeupTests(unittest.TestCase):
         self.assertFalse(kinds)
         self.assertEqual(row["timeouts"], 1)
 
+    def test_same_tick_poll_and_ack_in_separate_files(self):
+        poll = self.op("wait", None, client="R", domain="A", timeout=0, start_ns=5, end_ns=5)
+        ack = self.op("resolve", "ab", client="R", domain="A", start_ns=5, end_ns=5)
+        for order, info in enumerate(self.check_file_orders([ack], [poll])):
+            with self.subTest(order=order):
+                self.assertEqual(info["violation_count"], 0)
+                self.assertEqual(info["metrics"]["by_waiter_count"]["1"]["timeouts"], 1)
+
     def test_final_read_pending_after_ack(self):
         kinds, _ = self.check(self.op("wait", None), self.op("final_read", None), self.op("resolve", "ab"))
         self.assertEqual(kinds, {"future_missed_wake"})
@@ -808,6 +816,47 @@ class FutureWakeupTests(unittest.TestCase):
                 self.assertEqual((row["resolve_to_wake_ms"] or {}).get("count", 0),
                                  int(resolve_domain == wait_domain))
 
+    def check_recorded_clocks(self, resolver_ops, peer_ops):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / name for name in ("resolver.jsonl", "peer.jsonl")]
+            for path, ops in zip(paths, (resolver_ops, peer_ops)):
+                with HistoryRecorder(path, workload="future_wakeup") as rec:
+                    for op, client, start, end, start_clock, end_clock in ops:
+                        meta = {"waiter_count": 1, "clock_domain": start_clock}
+                        if op == "wait":
+                            meta["timeout_s"] = 1
+                        seq = rec.start_op(workload="future_wakeup", client=client, op=op,
+                                           key="other" if op == "create" else "k", start_ns=start,
+                                           value="ab" if op == "resolve" else None, meta=meta)
+                        rec.end_op(workload="future_wakeup", client=client, seq=seq, outcome="ok",
+                                   end_ns=end, value=None if op == "create" else "ab",
+                                   meta=None if end_clock is None else {"clock_domain": end_clock})
+            for order in (paths, paths[::-1]):
+                with self.subTest(first=order[0].name):
+                    info = check_history_files(order)["workloads"]["future_wakeup"]
+                    self.assertEqual(info["violation_count"], 0)
+                    row = info["metrics"]["by_waiter_count"]["1"]
+                    self.assertEqual(row["successful_wakeups"], 1)
+                    self.assertIsNone(row["resolve_to_wake_ms"])
+
+    def test_empty_resolve_end_clock_preserves_local_contradiction(self):
+        self.check_recorded_clocks(
+            [("resolve", "R", 100, 101, "B", ""), ("wait", "R", 3, 5, "A", None)],
+            [("create", "X", 0, 1, "X", None)],
+        )
+
+    def test_conflicting_resolve_end_clock_suppresses_latency(self):
+        self.check_recorded_clocks(
+            [("create", "R", 1, 2, "", None), ("resolve", "R", 3, 4, "B", "A")],
+            [("wait", "W", 8, 10, "A", None)],
+        )
+
+    def test_empty_create_end_clock_preserves_latency_contradiction(self):
+        self.check_recorded_clocks(
+            [("create", "R", 1, 2, "B", ""), ("resolve", "R", 3, 4, "A", None)],
+            [("wait", "W", 8, 10, "A", None)],
+        )
+
     def test_conflicting_local_domains_cannot_rule_out_a_resolve(self):
         for unrelated in (False, True):
             with self.subTest(unrelated=unrelated):
@@ -838,7 +887,7 @@ class FutureWakeupTests(unittest.TestCase):
         resolver = self.op("resolve", "ab", count=2, start_ns=resolve_start, end_ns=resolve_start + 1)
         waits = self.op("wait", "ab", count=2, start_ns=resolve_start, end_ns=resolve_start + 1)
         waits += self.op("wait", "ab", client="w2", count=2, start_ns=0, end_ns=25_000_000_000)
-        with self.assertRaisesRegex(AssertionError, "inconclusive about notification"):
+        with self.assertRaisesRegex(AssertionError, "inconclusive client-completion timing window"):
             check_wait_timing(resolver, waits)
 
     def test_fixture_ignores_a_delayed_rejected_resolve(self):

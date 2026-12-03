@@ -1004,7 +1004,9 @@ class _FutureTracker:
         counts = self.counts.setdefault(count, dict(successful_wakeups=0, timeouts=0, errors=0, late_wakes=0))
         client = rec["client"]
         domain = rec["meta"].get("clock_domain")
-        if isinstance(domain, str) and domain and self.clock_domains.setdefault(client, domain) != domain:
+        if rec.get("conflicting_clock_domains") or (
+            isinstance(domain, str) and domain and self.clock_domains.setdefault(client, domain) != domain
+        ):
             self.clock_domains[client] = None
         if op == "create":
             return
@@ -1411,7 +1413,7 @@ def _iter_resolved_ops(
             start_ns, end_ns = int(start["start_ns"]), int(raw["end_ns"])
             if end_ns < start_ns:
                 raise BadHistoryError(f"end_ns < start_ns for {op_id} ({end_ns} < {start_ns})")
-            meta = {**(start.get("meta") or {}), **(raw.get("meta") or {})}
+            start_meta, end_meta = start.get("meta") or {}, raw.get("meta") or {}
             rec = {
                 "workload": start["workload"],
                 "client": start["client"],
@@ -1424,8 +1426,16 @@ def _iter_resolved_ops(
                 "end_ns": end_ns,
                 "intended_ns": start.get("intended_ns"),
                 "after_mark": bool(raw.get("after_mark", False)),
-                "meta": meta,
             }
+            if op_id[0] == WORKLOAD_FUTURE_WAKEUP and "clock_domain" in end_meta:
+                domains = {name for name in (start_meta.get("clock_domain"), end_meta.get("clock_domain"))
+                           if isinstance(name, str) and name}
+                if len(domains) == 2:
+                    rec["conflicting_clock_domains"] = True
+                elif domains:
+                    # An empty end declaration cannot erase the operation's clock.
+                    end_meta = {**end_meta, "clock_domain": domains.pop()}
+            rec["meta"] = {**start_meta, **end_meta}
             if locate_futures and op_id[0] == WORKLOAD_FUTURE_WAKEUP:
                 rec["record_positions"] = (start["start_record"], (stream, position))
             yield "op", rec

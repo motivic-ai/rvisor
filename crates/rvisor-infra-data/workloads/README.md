@@ -288,15 +288,18 @@ no step ever waits on another client.
     a recorded attempt and no usable handle for that round. The loopback
     integration uses 25 s waits at fanouts 1, 8 and 64 and requires all 73
     successful primary deliveries within 5 s of the acknowledged resolve's start
-    in each round. The fixture checks the required deliveries and latency samples
+    in each round. The fixture checks the 73 deliveries and 73 latency samples
     first, so an expired wait that returns pending fails the delivery count.
     It then checks that every wait had more than 5 s remaining when the
     acknowledged resolve started. A shorter window, including exactly 5 s,
     makes the client-completion timing check inconclusive. A descheduled
     caller can miss the client completion deadline even after receiving the bytes.
     The fixture cannot count parked RPCs or attribute a return to a notification.
-    The Future service unit tests observe a plain await or a registered
-    subscriber parked before resolving, then check that notification wakes it.
+    For direct, committed and replayed resolves, the Future service unit tests
+    observe a plain await or a registered subscriber parked before resolving.
+    The waiter must return within 5 s of resolve invocation and by a 10 s
+    deadline set before spawning it. Its own timer runs for 30 s. Missing the
+    outer deadline fails the test as an inconclusive schedule.
     A separate loopback pending control expects eight primary timeouts.
   - The history key identifies the round. Each start carries
     `meta.waiter_count` and `meta.clock_domain`. The `resolve` start and
@@ -317,9 +320,11 @@ no step ever waits on another client.
     candidate write of the returned bytes in that round. An acknowledgement
     rules out ambiguous writes, even ones with identical bytes. The checker
     excludes a write the reader started strictly after the read returned.
-    This comparison uses the reader's own clock. Omitted or empty declarations
-    on any operation leave local comparisons available. Two distinct nonempty
-    names from that client suppress them. Equal ticks leave the write possible.
+    This comparison uses the reader's own clock. Both start and end records
+    can declare the operation's clock. An omitted or empty name leaves any
+    name on the other record in effect. Local comparisons also work without
+    a name. Two distinct nonempty names anywhere on that client's Future
+    records suppress these comparisons. Equal ticks leave the write possible.
   - The checker tests candidates per delivery. With several matching ambiguous
     writes, the writer's identity can remain uncertain. Two clients can each
     read the same bytes before attempting their own write. Both reads can pass
@@ -332,9 +337,12 @@ no step ever waits on another client.
     observation. It violates `future_missed_wake` only if that client's valid
     value read or acknowledged resolve for the round ended strictly before the
     poll started on its consistent local clock, or if the ticks tie and the
-    evidence end record precedes the poll start record in that client's stream.
-    Overlapping operations, ties without that record order, and contradictory
-    clock declarations leave the poll inconclusive.
+    evidence end record precedes the poll start record in the same input stream.
+    Overlapping operations, contradictory clocks and equal ticks in separate
+    files leave the poll inconclusive in either file order.
+    A flattened record list or concatenated file must preserve each
+    client's original record order, including the ends of overlapping operations.
+    The driver below passes each expected history as a separate path.
   - After the resolver and all primary waits finish, each timed-out waiter can
     make one zero-timeout `final_read`. A pending reply violates
     `future_missed_wake` if a resolve was acknowledged or any primary wait

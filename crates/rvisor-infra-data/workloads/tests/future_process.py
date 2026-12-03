@@ -43,7 +43,7 @@ def check_wait_timing(resolver_history, waiter_history):
                 wait_timeout_ns = int(wait["meta"]["timeout_s"] * 1_000_000_000)
                 remaining_ns = wait_timeout_ns - (rec["start_ns"] - wait["start_ns"])
                 if remaining_ns <= deadline_ns:
-                    raise AssertionError(f"{rec['key']}: inconclusive about notification: a wait timer had "
+                    raise AssertionError(f"{rec['key']}: inconclusive client-completion timing window: a wait timer had "
                                          f"{RETURN_DEADLINE_S}s or less remaining at resolve start")
             elapsed_ns = max(w["end_ns"] for w in waits) - rec["start_ns"]
             if elapsed_ns > deadline_ns:

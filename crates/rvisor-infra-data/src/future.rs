@@ -624,6 +624,8 @@ mod tests {
         let shutdown = AtomicBool::new(false);
         let limit = Duration::from_secs(5);
         thread::scope(|scope| {
+            let before_spawn = Instant::now();
+            let return_by = before_spawn + Duration::from_secs(10);
             let handle = scope.spawn(|| {
                 let payload = match waiter {
                     Waiter::Await => {
@@ -661,6 +663,11 @@ mod tests {
                 future.close_and_wake();
             }
             let (payload, returned) = handle.join().unwrap();
+            assert!(
+                returned <= return_by,
+                "inconclusive schedule: waiter returned {:?} after the pre-spawn timestamp (limit 10s)",
+                returned.duration_since(before_spawn)
+            );
             assert!(parked, "waiter did not park within {limit:?}");
             assert_eq!(payload, b"ready");
             let elapsed = returned.duration_since(start);
