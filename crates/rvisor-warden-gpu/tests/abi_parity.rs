@@ -301,8 +301,8 @@ const EXPECTED_TAGS: &[&str] = &[
 const EXPECTED_SUPPORTED_VERSIONS: &[&str] = &[
     "550.54.15",
     "570.133.07",
-    "580.178.04",
     "580.196.11",
+    "580.178.04",
     "595.112.13",
     "615.78.08",
     "615.71.09",
@@ -1120,15 +1120,15 @@ fn version_tree_inheritance_and_qualification_policy() {
     // Verify full ancestry walk up to R550 root
     assert_eq!(
         DriverAbi::version_ancestry(v620),
-        Some(vec![v620, v615, v595, v580, v580_178, v570, v550])
+        Some(vec![v620, v615, v595, v580, v570, v550])
     );
     assert_eq!(
         DriverAbi::version_ancestry(v615_71),
-        Some(vec![v615_71, v615, v595, v580, v580_178, v570, v550])
+        Some(vec![v615_71, v615, v595, v580, v570, v550])
     );
     assert_eq!(
         DriverAbi::version_ancestry(v580_178),
-        Some(vec![v580_178, v570, v550])
+        Some(vec![v580_178, v580, v570, v550])
     );
     assert_eq!(
         DriverAbi::version_ancestry(v570_unqual),
@@ -1136,7 +1136,17 @@ fn version_tree_inheritance_and_qualification_policy() {
     );
     assert_eq!(DriverAbi::version_ancestry(unknown), None);
 
-    // Verify real cross-release ABI deltas across 550 -> 570 -> 580.178 -> 580.196 -> 595 -> 615 -> 620
+    // Same-major fallback in callers (e.g. rvisor-worker) picks the first Supported
+    // version for a major branch; 580.196.11 stays primary ahead of 580.178.04.
+    assert_eq!(
+        DriverAbi::supported_versions()
+            .iter()
+            .find(|v| v.major == 580)
+            .copied(),
+        Some(v580)
+    );
+
+    // Verify real cross-release ABI deltas across 550 -> 570 -> 580.178 / 580.196 -> 595 -> 615 -> 620
     let abi_550 = DriverAbi::for_version(v550, false).unwrap();
     let abi_580_178 = DriverAbi::for_version(v580_178, false).unwrap();
     let abi_580 = DriverAbi::for_version(v580, false).unwrap();
@@ -1144,9 +1154,9 @@ fn version_tree_inheritance_and_qualification_policy() {
     let abi_620 = DriverAbi::for_version(v620, false).unwrap();
 
     assert_eq!(abi_580_178.profile(), AbiProfile::R580Dot178);
-    assert_eq!(abi_580_178.parent_version(), Some(v570));
+    assert_eq!(abi_580_178.parent_version(), Some(v580));
     assert_eq!(abi_580.profile(), AbiProfile::R580);
-    assert_eq!(abi_580.parent_version(), Some(v580_178));
+    assert_eq!(abi_580.parent_version(), Some(v570));
 
     // 550 -> 570: Blackwell classes appear; ECC_GET_ECI_COUNTERS replaced by ECC_GET_VOLATILE_COUNTS at 0x20803401
     assert!(abi_550.rm_alloc(BLACKWELL_COMPUTE_A).is_none());

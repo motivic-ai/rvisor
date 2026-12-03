@@ -110,16 +110,16 @@ pub const VERSION_NODES: &[VersionNode] = &[
         profile: AbiProfile::R570,
     },
     VersionNode {
-        version: DriverVersion::new(580, 178, 4),
+        version: DriverVersion::new(580, 196, 11),
         parent: Some(DriverVersion::new(570, 133, 7)),
         status: DriverSupportStatus::Supported,
-        profile: AbiProfile::R580Dot178,
+        profile: AbiProfile::R580,
     },
     VersionNode {
-        version: DriverVersion::new(580, 196, 11),
-        parent: Some(DriverVersion::new(580, 178, 4)),
+        version: DriverVersion::new(580, 178, 4),
+        parent: Some(DriverVersion::new(580, 196, 11)),
         status: DriverSupportStatus::Supported,
-        profile: AbiProfile::R580,
+        profile: AbiProfile::R580Dot178,
     },
     VersionNode {
         version: DriverVersion::new(595, 112, 13),
@@ -157,8 +157,8 @@ pub const VERSION_NODES: &[VersionNode] = &[
 pub const SUPPORTED_VERSIONS: &[DriverVersion] = &[
     DriverVersion::new(550, 54, 15),
     DriverVersion::new(570, 133, 7),
-    DriverVersion::new(580, 178, 4),
     DriverVersion::new(580, 196, 11),
+    DriverVersion::new(580, 178, 4),
     DriverVersion::new(595, 112, 13),
     DriverVersion::new(615, 78, 8),
     DriverVersion::new(615, 71, 9),

@@ -132616,15 +132616,15 @@
   },
   {
    "parent": "570.133.07",
-   "profile_tag": "580.178.04",
-   "status": "Supported",
-   "version": "580.178.04"
-  },
-  {
-   "parent": "580.178.04",
    "profile_tag": "580.196.11",
    "status": "Supported",
    "version": "580.196.11"
+  },
+  {
+   "parent": "580.196.11",
+   "profile_tag": "580.178.04",
+   "status": "Supported",
+   "version": "580.178.04"
   },
   {
    "parent": "580.196.11",
