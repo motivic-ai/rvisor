@@ -7,6 +7,97 @@ use std::cell::Cell;
 #[path = "../tests/common/busybox.rs"]
 mod busybox;
 
+#[test]
+fn live_snapshot_collects_queued_unix_rights() {
+    use rvisor_blob::{BlobStore, MemoryStore};
+    use rvisor_kernel_fs::{FileDescDropAction, OpenFileTarget, VfsSnapshot};
+    use rvisor_kernel_sys::TaskExit;
+    use rvisor_protocol::{HostArch, JobId};
+    use rvisor_warden_snapshot::CaptureOptions;
+
+    let dir = busybox::RootDir::new("rvisor-unix-gc");
+    let exe = dir.0.join("unix-gc");
+    let target = if cfg!(target_arch = "aarch64") {
+        "aarch64-unknown-linux-musl"
+    } else {
+        "x86_64-unknown-linux-musl"
+    };
+    assert!(
+        std::process::Command::new("rustc")
+            .args(["--edition=2024", "--target", target])
+            .args(["-C", "linker=rust-lld", "-C", "target-feature=+crt-static"])
+            .args(["-C", "relocation-model=static", "-O", "-o"])
+            .arg(&exe)
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/guests/unix_gc.rs"
+            ))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let boot = crate::image::resolve_direct_elf(&exe, &[]).unwrap();
+    let mut sandbox = RunningSandbox::launch_native(boot).unwrap();
+    let kernel = sandbox.executor.kernel.upgrade().unwrap();
+    let vfs = kernel.vfs().unwrap();
+    let net = kernel.net().unwrap();
+    let timeout = Duration::from_secs(5);
+    {
+        let thread = vfs.quiescence().register();
+        let task = kernel.tasks().alive_tasks()[0];
+        let files = kernel.task_fd_table(task).unwrap();
+        let deadline = Instant::now() + timeout;
+        let receiver = loop {
+            if let Ok(fd) = files.get_and_pin(&thread, vfs.file_table(), 42) {
+                break fd;
+            }
+            assert!(Instant::now() < deadline, "guest did not queue its rights");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(vfs.write(&thread, &files, 43, b"x").unwrap(), 1);
+        let deadline = Instant::now() + timeout;
+        while files.get_fd_flags(42).is_ok()
+            || !kernel.tasks().waiters().is_in_interruptible_wait(task)
+        {
+            assert!(Instant::now() < deadline, "guest did not block on its pipe");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // An ordinary last unpin collects immediately. Leave the cycle for the stopped scan.
+        assert_eq!(
+            vfs.file_table()
+                .unpin_external(&thread.pin(), receiver.handle()),
+            FileDescDropAction::BecameGcCandidate
+        );
+        assert_eq!(net.unix_gc_counters().collections_run, 0);
+    }
+    let arch = if cfg!(target_arch = "aarch64") {
+        HostArch::Arm64
+    } else {
+        HostArch::X86_64
+    };
+    let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+    let capture = sandbox
+        .snapshot_live(&store, CaptureOptions::durable_full(JobId::new(1, 1), arch))
+        .unwrap();
+    let done = sandbox
+        .recv_completion_timeout(timeout)
+        .expect("guest did not report pipe EOF after the live snapshot");
+    assert_eq!(done.result.unwrap(), TaskExit::GroupExited(0));
+    assert_eq!(net.unix_gc_counters().endpoints_collected, 2);
+    let root = capture
+        .manifest
+        .fs_roots
+        .iter()
+        .find(|r| r.fs_kind == "vfs_rvfs0001")
+        .unwrap();
+    let fs = VfsSnapshot::decode(&store.get_verified(&root.root_blob).unwrap()).unwrap();
+    assert_eq!(fs.open_files.len(), 1);
+    assert!(matches!(
+        fs.open_files[0].target,
+        OpenFileTarget::Pipe { .. }
+    ));
+}
+
 fn sandbox(init: &str) -> Option<(RunningSandbox, busybox::RootDir)> {
     let _ = crate::runtime::ensure_host_initialized();
     let root = busybox::RootDir::with_busybox(&busybox::busybox()?, &["sh", "sleep", "cat", "ps"]);

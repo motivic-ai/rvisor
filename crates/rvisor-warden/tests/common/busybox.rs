@@ -34,14 +34,20 @@ pub fn busybox() -> Option<Vec<u8>> {
 pub struct RootDir(pub PathBuf);
 
 impl RootDir {
-    pub fn with_busybox(elf: &[u8], applets: &[&str]) -> Self {
+    pub fn new(prefix: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "rvisor-m2-busybox-{}-{}",
+            "{prefix}-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let bin = dir.join("bin");
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    pub fn with_busybox(elf: &[u8], applets: &[&str]) -> Self {
+        let root = Self::new("rvisor-m2-busybox");
+        let bin = root.0.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("busybox"), elf).unwrap();
         std::fs::set_permissions(bin.join("busybox"), std::fs::Permissions::from_mode(0o755))
@@ -49,7 +55,7 @@ impl RootDir {
         for applet in applets {
             std::os::unix::fs::symlink("busybox", bin.join(applet)).unwrap();
         }
-        Self(dir)
+        root
     }
 }
 
