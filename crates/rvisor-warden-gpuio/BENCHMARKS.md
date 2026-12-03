@@ -6347,7 +6347,8 @@ alternative ran beside it, and nothing is chosen from it.
   No GPU is involved. Per round: the old active submits K ioctls; `min(K, 8)` of them are in the executor, each
   seen there before the round goes on, and the rest are queued in the ring; the executors are released and each
   sleeps D; the standby calls `commit_active`. The timed interval is that call, from just before it to just
-  after it returns, so it includes the control socket round trip and the mapping of the new ring.
+  after it returns: the control socket round trip and, when the commit succeeds, the transfer and mapping of
+  the new ring. A commit that times out returns before there is a new ring.
   `executor_remaining` is the time from the same start to the last executor's clock reading, taken after its
   sleep and before it returns to the broker. 8 rounds per case. The drain timeout is the 2 s default except in
   the timeout case, which runs on a second broker with 200 ms.
@@ -6384,7 +6385,7 @@ invocations, the last column per round (that round's commit latency less that ro
 ### What it shows, and what it does not
 
 - An idle commit took 92 to 186 µs.
-- In the rounds with running ioctls of the old epoch, the commit returned 100 to 922 µs after the last
+- In the rounds of the loaded cases, each a successful commit, the commit returned 100 to 922 µs after the last
   executor's clock reading at the end of its sleep: 100 to 303 µs in the rounds with 1 running ioctl, 120 to
   922 µs in the rounds with 8. That interval also holds the executor's return to the broker and the
   broker's release of its count of running ioctls, which the benchmark does not time separately. The ranges overlap and 16 rounds
@@ -6393,17 +6394,19 @@ invocations, the last column per round (that round's commit latency less that ro
 - The 16 calls that timed out returned 154 to 236 µs after the 200 ms configured for them. That is what
   these calls took, not a tolerance the broker guarantees. Every other case ran under the 2 s default without
   reaching it; an expiry at 2 s was not run.
-- The benchmark does not observe the broker's own count at the fence. A round whose ioctls ended after the
-  standby's clock reading and before the request reached the broker would count as a loaded round; a round
-  whose ioctls ended before that reading stops the run instead.
+- The benchmark does not observe the broker's own count at the fence. What it checks is that every executor's
+  clock reading is at or after the standby's start and that every ioctl returned what its place predicts. A
+  round whose ioctls ended after that start and before the request reached the broker can therefore pass as
+  a loaded round; a round with any executor's reading before that start stops the run.
 - An earlier sitting, two invocations at 04:26 UTC the same day (load 15.27 and 12.47) on the benchmark as it
   was before review, which differs from this commit in the default K above 32 workers and in the self-test
   only, gave: idle 104 to 173 µs; commit less remaining 98 to 837 µs (100 to 385 with 1 running ioctl, 98 to
   837 with 8); timed-out calls 169 to 243 µs after the 200 ms. Its raw output is not in this file.
-- Not measured: a real driver call in the executor, ioctls submitted over the socket instead of the ring, a
-  worker count other than 8, more than 8 rounds per case (the `p95` and `p99` the benchmark prints are its
-  maximum), another machine, arm64. Two invocations one after the other describe one short window on one
-  loaded machine.
+- Not measured: a real driver call in the executor, ioctls submitted over the socket instead of the ring,
+  more than 8 rounds per case (the `p95` and `p99` the benchmark prints are its
+  maximum), another machine, arm64. Not reported: any worker count but 8 (one round per case ran once with
+  33 workers, and the self-test runs 2). Two invocations one after the other describe one short window on
+  one loaded machine.
 
 <details>
 <summary>Raw output, invocation 1 (3 December 2026, 04:47:16 UTC, exit 0)</summary>

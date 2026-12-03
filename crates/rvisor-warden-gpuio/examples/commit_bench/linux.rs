@@ -12,8 +12,8 @@ use rvisor_warden_gpuio::{
 };
 
 const SETUP: Duration = Duration::from_secs(10);
-const USAGE: &str =
-    "commit_bench [--rounds N] [--workers W] [--k K,...] [--d-ms MS,...] [--raw] [--self-test]";
+const USAGE: &str = "commit_bench [--rounds N] [--workers W] [--k K,...] [--d-ms MS,...] \
+     [--dir DIR] [--raw] [--self-test]";
 
 struct Options {
     rounds: usize,
@@ -22,6 +22,8 @@ struct Options {
     delays: Vec<Duration>,
     raw: bool,
     self_test: bool,
+    /// Where the broker's socket goes; without it, a fresh temporary directory of the benchmark's.
+    dir: Option<PathBuf>,
 }
 
 impl Options {
@@ -32,6 +34,7 @@ impl Options {
         let mut delays = vec![1, 10, 100];
         let mut raw = false;
         let mut self_test = false;
+        let mut dir = None;
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             let mut value = || args.next().expect(USAGE);
@@ -50,6 +53,7 @@ impl Options {
                         .map(|s| s.parse().expect(USAGE))
                         .collect()
                 }
+                "--dir" => dir = Some(PathBuf::from(value())),
                 "--raw" => raw = true,
                 "--self-test" => self_test = true,
                 "--help" | "-h" => {
@@ -83,6 +87,7 @@ impl Options {
             delays: delays.into_iter().map(Duration::from_millis).collect(),
             raw,
             self_test,
+            dir,
         }
     }
 }
@@ -397,8 +402,15 @@ fn suite(socket: &Path, options: &Options, cases: &[Case], timeout: Duration) {
 
 pub fn run() {
     let options = Options::parse();
-    let dir = TempDir::new();
-    let socket = dir.0.join("broker.sock");
+    let own_dir;
+    let dir = match &options.dir {
+        Some(dir) => dir.as_path(),
+        None => {
+            own_dir = TempDir::new();
+            &own_dir.0
+        }
+    };
+    let socket = dir.join("broker.sock");
     let mut cases = vec![Case {
         k: 0,
         delay: Duration::ZERO,

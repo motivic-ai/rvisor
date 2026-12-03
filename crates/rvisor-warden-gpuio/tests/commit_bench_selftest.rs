@@ -42,6 +42,7 @@ impl Drop for TempDir {
 
 #[test]
 fn commit_bench_self_test_passes() {
+    // The example's socket goes here too, so a child killed at the deadline leaves nothing.
     let dir = TempDir::new();
     // A file, not a pipe: the wait below must not depend on every holder of stdout exiting.
     let out_path = dir.0.join("stdout");
@@ -49,7 +50,8 @@ fn commit_bench_self_test_passes() {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let child = Command::new(cargo)
         .args(["run", "--quiet", "-p", "rvisor-warden-gpuio"])
-        .args(["--example", "commit_bench", "--", "--self-test"])
+        .args(["--example", "commit_bench", "--", "--self-test", "--dir"])
+        .arg(&dir.0)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_file))
