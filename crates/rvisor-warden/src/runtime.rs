@@ -289,6 +289,7 @@ pub struct RunningSandbox {
     data_file: Option<WardenDataFile>,
     exited: Arc<AtomicBool>,
     control: TaskControl,
+    signal_delivery_lock: Arc<Mutex<()>>,
     done_rx: Option<mpsc::Receiver<SandboxCompletion>>,
     runner_thread: Option<JoinHandle<()>>,
     completed: bool,
@@ -1062,7 +1063,7 @@ impl RunningSandbox {
             .map(|&(oid, h)| ((oid & OBJECT_ID_RAW_MASK) as u32, h))
             .collect();
 
-        // 1. Restore task/process tree: prefer `RVPT0001` in `manifest.table_entries`,
+        // 1. Restore task/process tree: prefer `RVPT0002` in `manifest.table_entries`,
         //    falling back to legacy single-task `manifest.live_tasks` for backwards compatibility.
         struct ExtraTaskSpec {
             tid: u32,
@@ -1100,7 +1101,7 @@ impl RunningSandbox {
                     cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                     drop(mm);
                     return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                        format!("invalid RVPT0001 task tree snapshot: {err}"),
+                        format!("invalid RVPT0002 task tree snapshot: {err}"),
                     )));
                 }
             };
@@ -1122,7 +1123,7 @@ impl RunningSandbox {
                     cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                     drop(mm);
                     return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                        format!("RVPT0001 task tree restore failed: {err}"),
+                        format!("RVPT0002 task tree restore failed: {err}"),
                     )));
                 }
             };
@@ -1157,7 +1158,7 @@ impl RunningSandbox {
                 cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                 drop(mm);
                 return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                    "RVPT0001 snapshot missing init thread group".into(),
+                    "RVPT0002 snapshot missing init thread group".into(),
                 )));
             };
             let init_tg_snap = task_tree
@@ -1176,7 +1177,7 @@ impl RunningSandbox {
                 cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                 drop(mm);
                 return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                    "RVPT0001 snapshot missing init task".into(),
+                    "RVPT0002 snapshot missing init task".into(),
                 )));
             };
             let init_task_snap = task_tree.tasks.iter().find(|t| t.tid == init_tid).unwrap();
@@ -1248,7 +1249,7 @@ impl RunningSandbox {
                 cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                 drop(mm);
                 return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                    "snapshot manifest must hold RVPT0001 or exactly one live task".into(),
+                    "snapshot manifest must hold RVPT0002 or exactly one live task".into(),
                 )));
             };
 
@@ -1788,11 +1789,13 @@ impl RunningSandbox {
             kernel.set_syscall_trace(trace);
         }
         let vcpus = Arc::clone(kernel.vcpus());
-        guestfs.set_signal_sink(Some(WardenGuestSignalSink::new(
+        let signal_sink = WardenGuestSignalSink::new(
             Arc::downgrade(&tasks),
             Arc::clone(&quiescence),
             Arc::clone(&vcpus),
-        )));
+        );
+        let signal_delivery_lock = Arc::clone(&signal_sink.delivery_lock);
+        guestfs.set_signal_sink(Some(signal_sink));
         // Fire restore/clone event transitions AFTER installing `WardenGuestSignalSink`
         // and restoring `GuestFsSnapshotState` (and before spawning the vCPU runner
         // thread), so restored pending transactions resolve with `resumed`/`cloned`
@@ -1942,7 +1945,7 @@ impl RunningSandbox {
                         files: Some(init_files),
                         fs_ctx: init_fs_ctx,
                     };
-                    // Spawn all additional restored threads/processes (from `RVPT0001`)
+                    // Spawn all additional restored threads/processes (from `RVPT0002`)
                     // right before entering init's run loop.
                     for extra in extra_tasks {
                         if let Err(t) = kernel.spawn(extra) {
@@ -2070,6 +2073,7 @@ impl RunningSandbox {
             profile_recorder,
             backings,
             fs_guard,
+            signal_delivery_lock: Arc::clone(&signal_delivery_lock),
             exec_env: saved_exec_env,
             guest_cpu: recorded_guest_cpu,
             #[cfg(test)]
@@ -2086,6 +2090,7 @@ impl RunningSandbox {
             data_file,
             exited,
             control,
+            signal_delivery_lock,
             done_rx: Some(done_rx),
             runner_thread: Some(runner_thread),
             completed: false,
@@ -2186,6 +2191,10 @@ impl RunningSandbox {
 
     /// Queue a signal to the guest thread group and kick the running vCPU.
     pub fn send_signal(&self, signo: i32) -> Result<bool, Errno> {
+        let _delivery = self
+            .signal_delivery_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ctrl_thread = self.quiescence.register();
         self.control
             .send_group_signal(signo, SigInfo::default(), &ctrl_thread)
@@ -2214,6 +2223,7 @@ impl RunningSandbox {
     }
 
     /// Return a cloneable [`TaskControl`] handle to this running sandbox.
+    /// Use [`Self::send_signal`] for job-control delivery concurrent with live snapshots.
     pub fn task_control(&self) -> TaskControl {
         self.control.clone()
     }
