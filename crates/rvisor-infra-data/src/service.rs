@@ -5161,6 +5161,15 @@ impl DataService {
     // Forwarding helper for Global objects whose home_region != local region
     // -----------------------------------------------------------------------
 
+    fn check_region_forward(home_region: &str) -> Result<(), DataError> {
+        if JOB_CALLER.get().is_some() {
+            return Err(DataError::Unauthorized(format!(
+                "a grant cannot be used across regions yet (home region '{home_region}')"
+            )));
+        }
+        Ok(())
+    }
+
     fn forward_object_op(
         &self,
         entry: &ObjectEntry,
@@ -5168,6 +5177,7 @@ impl DataService {
         flags: u16,
         req_payload: &[u8],
     ) -> Result<Vec<u8>, DataError> {
+        Self::check_region_forward(&entry.meta.home_region)?;
         let remote_id = entry.meta.remote_object_id.ok_or_else(|| {
             DataError::InternalError("missing remote_object_id for global proxy".into())
         })?;
@@ -5756,6 +5766,7 @@ impl DataService {
         let is_remote_global =
             req.consistency == Consistency::Global && req.home_region != self.cfg.region_name;
         let (remote_object_id, remote_tokens) = if is_remote_global {
+            Self::check_region_forward(&req.home_region)?;
             if !self.remote_regions.has_region(&req.home_region) {
                 return Err(DataError::InvalidArgument(format!(
                     "home_region '{}' is not configured on region '{}'",
@@ -11515,6 +11526,42 @@ mod tests {
                 fenced: 1
             }
         );
+    }
+
+    #[test]
+    fn grant_refuses_outbound_create_before_installing_a_proxy() {
+        let home = Arc::new(DataService::in_memory());
+        let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), Arc::clone(&home))
+            .unwrap()
+            .spawn();
+        let home_region = &home.config().region_name;
+        let proxy = DataService::open(
+            DataServiceConfig {
+                region_name: "proxy".into(),
+                remote_regions: HashMap::from([(
+                    home_region.clone(),
+                    server.bound_addr().to_string(),
+                )]),
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap();
+        let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c");
+        req.consistency = Consistency::Global;
+        req.home_region = home_region.clone();
+        let grant = JobGrant::new(grant_at(JobId::new(1, 7), 1, 1));
+        let _caller = JobCallerGuard::enter(Caller::Job(&grant));
+        let err = proxy.create_or_open_internal(req).unwrap_err();
+        assert!(
+            matches!(&err, DataError::Unauthorized(msg) if msg.contains(home_region)),
+            "{err:?}"
+        );
+        for svc in [&*home, &proxy] {
+            assert_eq!(svc.catalog.read().unwrap().get_by_name("ns", "c"), None);
+        }
     }
 
     #[test]

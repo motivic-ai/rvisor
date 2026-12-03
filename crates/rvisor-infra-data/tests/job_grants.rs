@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rustls::{ClientConfig, ServerConfig};
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
-    BinWriter, BoundAddress, CreateOrOpenReq, DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD,
-    DataClient, DataError, DataServer, DataServerHandle, DataService, DataServiceConfig,
-    DurabilityMode, FLAG_DURABLE, FLAG_GRANT, GrantRefusals, JobFence, JobId, LocalWalDataLog,
-    ObjectKind, Opcode, SystemClock,
+    BinWriter, BoundAddress, Consistency, CreateOrOpenReq, DEFAULT_DATA_CLIENT_ROLES,
+    DEFAULT_DATA_SVID_SHARD, DataClient, DataError, DataServer, DataServerHandle, DataService,
+    DataServiceConfig, DurabilityMode, FLAG_DURABLE, FLAG_GRANT, GrantRefusals, JobFence, JobId,
+    LocalWalDataLog, ObjectKind, Opcode, SystemClock,
 };
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, DataGrantIssuer,
@@ -41,8 +41,8 @@ fn worker_uri(region: &str, id: &str) -> String {
         .to_spiffe_uri()
 }
 
-fn server_cfg(authority: &TwoLoopAuthority) -> Arc<ServerConfig> {
-    let role = SvidRole::log(REGION, DEFAULT_DATA_SVID_SHARD, "node-grants");
+fn server_cfg(authority: &TwoLoopAuthority, region: &str) -> Arc<ServerConfig> {
+    let role = SvidRole::log(region, DEFAULT_DATA_SVID_SHARD, "node-grants");
     let svid = SvidId::from_role(TRUST_DOMAIN, &role).unwrap();
     let leaf = authority
         .issue_leaf(&svid, now_unix_secs(), DEFAULT_LEAF_TTL_SECS)
@@ -75,6 +75,7 @@ struct Node {
     clock: Arc<SystemClock>,
     svc: Arc<DataService>,
     addr: SocketAddr,
+    peer_frames: Arc<AtomicU64>,
     _handle: DataServerHandle,
 }
 
@@ -84,6 +85,16 @@ impl Node {
     }
 
     fn start_on(log: LocalWalDataLog) -> Self {
+        Self::start_in(
+            DataServiceConfig {
+                region_name: REGION.into(),
+                ..DataServiceConfig::default()
+            },
+            log,
+        )
+    }
+
+    fn start_in(config: DataServiceConfig, log: LocalWalDataLog) -> Self {
         let authority = TwoLoopAuthority::new(
             TRUST_DOMAIN,
             now_unix_secs(),
@@ -95,7 +106,7 @@ impl Node {
         let clock = Arc::new(SystemClock::new());
         let svc = Arc::new(
             DataService::open(
-                DataServiceConfig::default(),
+                config,
                 Arc::new(log),
                 Arc::new(MemoryStore::new()),
                 Arc::clone(&clock) as _,
@@ -106,11 +117,16 @@ impl Node {
             DataGrantVerifier::new([issuer.active_public_key()]),
             AUDIENCE
         ));
-        let handle =
-            DataServer::bind_tcp_tls("127.0.0.1:0", Arc::clone(&svc), server_cfg(&authority))
-                .unwrap()
-                .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
-                .spawn();
+        let peer_frames = Arc::new(AtomicU64::new(0));
+        let handle = DataServer::bind_tcp_tls(
+            "127.0.0.1:0",
+            Arc::clone(&svc),
+            server_cfg(&authority, &svc.config().region_name),
+        )
+        .unwrap()
+        .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+        .with_peer_operation_counter(Arc::clone(&peer_frames))
+        .spawn();
         let addr = match handle.bound_addr() {
             BoundAddress::Tcp(addr) => *addr,
             #[cfg(unix)]
@@ -122,6 +138,7 @@ impl Node {
             clock,
             svc,
             addr,
+            peer_frames,
             _handle: handle,
         }
     }
@@ -200,6 +217,90 @@ fn is_unauthorized(err: &DataError) -> bool {
 
 fn is_not_found(err: &DataError) -> bool {
     matches!(err, DataError::NotFound(_))
+}
+
+#[test]
+fn grant_refuses_forwarded_operations_at_the_proxy() {
+    const HOME: &str = "us-east";
+    let home = Node::start_in(
+        DataServiceConfig {
+            region_name: HOME.into(),
+            ..DataServiceConfig::default()
+        },
+        LocalWalDataLog::in_memory(),
+    );
+    let proxy = Node::start_in(
+        DataServiceConfig {
+            region_name: REGION.into(),
+            region_id: 2,
+            remote_regions: [(HOME.into(), home.addr.to_string())].into(),
+            peer_tls_config: Some(client_cfg(
+                &home.authority,
+                &SvidRole::log(REGION, DEFAULT_DATA_SVID_SHARD, "proxy"),
+            )),
+            ..DataServiceConfig::default()
+        },
+        LocalWalDataLog::in_memory(),
+    );
+    let mut direct = home.api();
+    let mut api = proxy.api();
+    let mut global = |kind, name| {
+        let mut req = CreateOrOpenReq::named(kind, NS, name);
+        req.consistency = Consistency::Global;
+        req.home_region = HOME.into();
+        let proxy_id = api.create_or_open(&req).unwrap().object_id;
+        let home_id = direct.open_object(NS, name, Some(kind)).unwrap().object_id;
+        (proxy_id, home_id)
+    };
+    let (counter, home_counter) = global(ObjectKind::Counter, "counter");
+    let (queue, home_queue) = global(ObjectKind::Queue, "queue");
+    let (dict, _) = global(ObjectKind::Dict, "dict");
+    direct.counter_add(home_counter, 11, false).unwrap();
+    direct
+        .queue_put_batch(home_queue, &[b"item"], false)
+        .unwrap();
+
+    let mut job = proxy.job(&proxy.grant(&[
+        (
+            counter,
+            ObjectKind::Counter,
+            DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1 | DATA_GRANT_OP_DELETE,
+        ),
+        (queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0),
+        (dict, ObjectKind::Dict, DATA_GRANT_OP_BIT1),
+    ]));
+    let refused = |err: DataError| {
+        assert!(
+            matches!(&err, DataError::Unauthorized(msg)
+            if msg.contains(HOME) && msg.contains("a grant cannot be used across regions yet")),
+            "{err:?}"
+        );
+    };
+    let after_setup = home.peer_frames.load(Ordering::Relaxed);
+    assert_eq!(after_setup, 3);
+    refused(job.counter_add(counter, 7, false).unwrap_err());
+    refused(job.delete_object(counter).unwrap_err());
+    refused(job.queue_get(queue, "consumer", 1, 0, 0, true).unwrap_err());
+    refused(job.counter_get(counter, false).unwrap_err());
+    refused(job.dict_put(dict, &[(b"k", b"v")], false).unwrap_err());
+    assert_eq!(home.peer_frames.load(Ordering::Relaxed), after_setup);
+
+    assert_eq!(direct.counter_get(home_counter, false).unwrap(), 11);
+    assert_eq!(direct.queue_stats(home_queue).unwrap().queued, 1);
+
+    assert_eq!(api.counter_get(counter, false).unwrap(), 11);
+    assert_eq!(api.counter_add(counter, 7, false).unwrap(), 18);
+    assert_eq!(direct.counter_get(home_counter, false).unwrap(), 18);
+    let taken = api.queue_get(queue, "consumer", 1, 0, 0, true).unwrap();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].payload, b"item");
+    assert_eq!(direct.queue_stats(home_queue).unwrap().queued, 0);
+    assert!(api.delete_object(counter).unwrap());
+    assert_eq!(api.dict_put(dict, &[(b"k", b"v")], false).unwrap().1, 1);
+    assert_eq!(home.peer_frames.load(Ordering::Relaxed), after_setup + 5);
+    assert!(is_not_found(
+        &direct.counter_get(home_counter, false).unwrap_err()
+    ));
 }
 
 /// The case #1606 asks for: two objects of one kind in one namespace, read granted on one.
