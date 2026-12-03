@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId, WorkerId};
 use rvisor_worker_switch::{
-    DNS_TYPE_AAAA, DnsMessage, EgressPolicy, InMemoryAliasDirectory, InMemoryNicPort,
+    DNS_TYPE_AAAA, DnsMessage, EgressPolicy, ImportAnchor, InMemoryAliasDirectory, InMemoryNicPort,
     LocationAnswer, LocationEntry, LocationFetch, LocationFetchError, LocationLookup,
     LocationResolverConfig, MESH_ID_BIT, ManualClock, MeshMemberships, MeshSet,
     MockUpstreamResolver, MonotonicClock, NicFrame, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_SERVFAIL,
@@ -197,8 +197,10 @@ fn wait_until(what: &str, mut pred: impl FnMut() -> bool) {
 }
 
 #[track_caller]
-fn commit_all_jobs(standby: StandbySwitch, sock: &UnixStream) -> Switch {
-    let imported = standby.commit_from_peer(sock).expect("commit_from_peer");
+fn commit_all_jobs(standby: StandbySwitch, sock: &UnixStream, anchor: ImportAnchor) -> Switch {
+    let imported = standby
+        .commit_from_peer(sock, anchor)
+        .expect("commit_from_peer");
     assert!(
         imported.left_out.is_empty(),
         "left out: {:?}",
@@ -877,11 +879,13 @@ fn unregister_reregister_move_out_upgrade_and_lease_fence_while_held() {
     assert_eq!(sw1.held_location_frame_count(), 1);
 
     let (sock_a, sock_b) = UnixStream::pair().expect("unix pair");
+    let (accept, accepted) = mpsc::channel();
     let sw1_for_handover = Arc::clone(&sw1);
     let sender = thread::spawn(move || {
         sw1_for_handover
             .send_upgrade_prepare(&sock_a)
             .expect("send_upgrade_prepare");
+        accepted.recv().unwrap();
         sw1_for_handover
             .commit_upgrade_handover(&sock_a)
             .expect("commit_upgrade_handover");
@@ -898,7 +902,9 @@ fn unregister_reregister_move_out_upgrade_and_lease_fence_while_held() {
         0,
     )
     .expect("recv_upgrade_prepare");
-    let new_sw = commit_all_jobs(standby, &sock_b);
+    let anchor = standby.import_anchor();
+    accept.send(()).unwrap();
+    let new_sw = commit_all_jobs(standby, &sock_b, anchor);
     sender.join().unwrap();
 
     assert_eq!(sw1.held_location_frame_count(), 0);
@@ -2114,11 +2120,13 @@ fn settled_locations_is_bounded_overflow_releases_held_and_ignores_stopped_or_re
     assert!(sw_old.settled_location_count() >= 1);
 
     let (sock_a, sock_b) = UnixStream::pair().expect("unix pair");
+    let (accept, accepted) = mpsc::channel();
     let sw_old_bg = Arc::clone(&sw_old);
     let sender = thread::spawn(move || {
         sw_old_bg
             .send_upgrade_prepare(&sock_a)
             .expect("send_upgrade_prepare");
+        accepted.recv().unwrap();
         sw_old_bg
             .commit_upgrade_handover(&sock_a)
             .expect("commit_upgrade_handover");
@@ -2135,7 +2143,9 @@ fn settled_locations_is_bounded_overflow_releases_held_and_ignores_stopped_or_re
         0,
     )
     .expect("recv_upgrade_prepare");
-    let _sw_new = commit_all_jobs(standby, &sock_b);
+    let anchor = standby.import_anchor();
+    accept.send(()).unwrap();
+    let _sw_new = commit_all_jobs(standby, &sock_b, anchor);
     sender.join().unwrap();
 
     assert_eq!(sw_old.settled_location_count(), 0);
