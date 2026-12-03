@@ -452,6 +452,10 @@ impl RegionConnPool {
     /// In any other state it counts as before.
     fn record_timeout_answer(&self) -> RegionHealth {
         self.record_failure_if(|health| {
+            #[cfg(test)]
+            if let Some(hook) = tests::AT_TIMEOUT_ANSWER.take() {
+                hook();
+            }
             !matches!(health, RegionHealth::Healthy | RegionHealth::Degraded)
         })
     }
@@ -738,6 +742,11 @@ mod tests {
     use super::*;
     use crate::proto::encode_error_payload;
 
+    thread_local! {
+        pub(super) static AT_TIMEOUT_ANSWER: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     /// What the scripted peer does with a connection once it has read one request.
     enum Answer {
         Close,
@@ -959,19 +968,86 @@ mod tests {
         assert_eq!(requests_read.recv_timeout(PEER_DONE), Ok(3));
     }
 
+    /// Health, counted failures and idle connections of the one region.
+    fn region_state(pool: &RemoteRegionPool) -> (RegionHealth, u32, usize) {
+        let region = &pool.regions["home"];
+        let failures = region.health.lock().unwrap().consecutive_failures;
+        (region.health(), failures, region.idle.lock().unwrap().len())
+    }
+
     #[test]
-    fn a_timeout_reply_that_arrives_in_blackout_counts_and_drops_idle_connections() {
+    fn a_forwarded_timeout_reply_that_arrives_in_blackout_counts_and_drops_its_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let pool = RegionConnPool::new(addr, 3, None, default_tls_server_name());
-        let mut in_flight = pool.checkout();
-        in_flight.ensure_connected().unwrap();
-        pool.set_health(RegionHealth::Blackout);
-        pool.checkin(in_flight);
-        let idle = || pool.idle.lock().unwrap().len();
-        assert_eq!(idle(), 1);
-        assert_eq!(pool.record_timeout_answer(), RegionHealth::Blackout);
-        assert_eq!(idle(), 0);
+        let (holding, held) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let peer = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let (mut first, _) = listener.accept().unwrap();
+            let request = read_raw_frame(&mut first, &mut buf).unwrap().unwrap();
+            let _ = holding.send(());
+            for _ in 0..3 {
+                let (mut lost, _) = listener.accept().unwrap();
+                let _ = read_raw_frame(&mut lost, &mut buf);
+            }
+            let _ = released.recv_timeout(PEER_DONE);
+            let Answer::Send(mut bytes) = timeout_reply() else {
+                unreachable!()
+            };
+            bytes[12..20].copy_from_slice(&request.stream_id.to_le_bytes());
+            first.write_all(&bytes).unwrap();
+        });
+        let pool = Arc::new(pool_of_one(addr));
+        let late = {
+            let pool = pool.clone();
+            thread::spawn(move || forward_add(&pool))
+        };
+        let peer_holds = held.recv_timeout(PEER_DONE);
+        for _ in 0..3 {
+            forward_add(&pool);
+        }
+        let before = region_state(&pool);
+        let _ = release.send(());
+        let err = late.join().unwrap();
+        assert!(
+            peer_holds.is_ok(),
+            "the peer did not read the first request"
+        );
+        assert_eq!(before, (RegionHealth::Blackout, 3, 0));
+        assert!(matches!(err, DataError::Timeout(_)), "{err:?}");
+        assert_eq!(region_state(&pool), (RegionHealth::Blackout, 4, 0));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_forwarded_timeout_reply_is_classified_under_the_health_lock() {
+        let (addr, requests_read) = conversing_peer(vec![timeout_reply()]);
+        let pool = Arc::new(pool_of_one(addr));
+        assert!(pool.set_region_health("home", RegionHealth::Recovering));
+        let (reached, at_decision) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let forwarding = {
+            let pool = pool.clone();
+            thread::spawn(move || {
+                AT_TIMEOUT_ANSWER.set(Some(Box::new(move || {
+                    let _ = reached.send(());
+                    let _ = held.recv_timeout(PEER_DONE);
+                })));
+                forward_add(&pool)
+            })
+        };
+        let deciding = at_decision.recv_timeout(PEER_DONE);
+        let locked = matches!(
+            pool.regions["home"].health.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        );
+        let _ = release.send(());
+        let err = forwarding.join().unwrap();
+        assert!(deciding.is_ok(), "the forward did not classify its answer");
+        assert!(locked, "the decision was taken outside the health lock");
+        assert!(matches!(err, DataError::Timeout(_)), "{err:?}");
+        assert_eq!(region_state(&pool), (RegionHealth::Degraded, 1, 1));
+        assert_eq!(requests_read.recv_timeout(PEER_DONE), Ok(1));
     }
 
     #[test]
