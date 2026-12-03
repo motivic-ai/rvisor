@@ -447,3 +447,203 @@ fn raft_stop_pending_read_and_configuration() {
         Ok(Err(RaftError::StateMachineStopped(2)))
     );
 }
+
+#[test]
+fn healthy_member_keeps_later_committed_voter_when_applying_older_config() {
+    for single_frame in [false, true] {
+        let mut group = Group::new();
+        let peers = [3, 4].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        let learner = |cfg: &ClusterConfig, node_id: NodeId| {
+            let addr = peers[node_id as usize - 3].local_addr().unwrap();
+            cfg.apply_change(&ConfChange::AddLearner { node_id, addr })
+                .unwrap()
+        };
+        let with_3 = learner(group.actor.core.config(), 3);
+        let with_4 = learner(&with_3, 4);
+        let voter_4 = with_4
+            .apply_change(&ConfChange::PromoteLearner { node_id: 4 })
+            .unwrap();
+        let without_4 = voter_4
+            .apply_change(&ConfChange::RemoveVoter { node_id: 4 })
+            .unwrap();
+        let entries = [with_3, with_4, voter_4, without_4]
+            .iter()
+            .zip(1..)
+            .map(|(cfg, index)| entry(index, EntryKind::ConfChange, cfg.encode()))
+            .collect::<Vec<_>>();
+        if single_frame {
+            group.pass([append(0, entries, 3)]);
+        } else {
+            let frames = entries
+                .into_iter()
+                .map(|e| {
+                    let prev = e.index - 1;
+                    let commit = if e.index >= 3 { 3 } else { 0 };
+                    append(prev, vec![e], commit)
+                })
+                .collect::<Vec<_>>();
+            group.pass(frames);
+        }
+        assert_eq!(group.node.stopped_at(), None, "single_frame={single_frame}");
+        assert_eq!(group.node.commit_index(), 3, "single_frame={single_frame}");
+        assert_eq!(group.node.applied_index(), 3, "single_frame={single_frame}");
+        let registered = group.actor.transport.registered_peer_ids();
+        assert!(
+            registered.contains(&4),
+            "single_frame={single_frame}, registered={registered:?}"
+        );
+        assert!(
+            registered.contains(&3),
+            "single_frame={single_frame}, registered={registered:?}"
+        );
+
+        group.pass([append(4, vec![], 4)]);
+        let registered = group.actor.transport.registered_peer_ids();
+        assert!(
+            !registered.contains(&4),
+            "single_frame={single_frame}, registered={registered:?}"
+        );
+        assert!(
+            registered.contains(&3),
+            "single_frame={single_frame}, registered={registered:?}"
+        );
+    }
+}
+
+#[test]
+fn stopping_after_older_config_keeps_later_committed_voter() {
+    let mut group = Group::new();
+    let peers = [3, 4].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let learner = |cfg: &ClusterConfig, node_id: NodeId| {
+        let addr = peers[node_id as usize - 3].local_addr().unwrap();
+        cfg.apply_change(&ConfChange::AddLearner { node_id, addr })
+            .unwrap()
+    };
+    let with_3 = learner(group.actor.core.config(), 3);
+    let with_4 = learner(&with_3, 4);
+    let voter_4 = with_4
+        .apply_change(&ConfChange::PromoteLearner { node_id: 4 })
+        .unwrap();
+    let without_4 = voter_4
+        .apply_change(&ConfChange::RemoveVoter { node_id: 4 })
+        .unwrap();
+    // Apply entry 1 (with_3), stop at entry 2 (Normal), leaving committed entries 3..=4
+    // (adding and promoting voter 4) unapplied while entry 5 (without_4) is uncommitted.
+    group.pass([
+        append(
+            0,
+            vec![
+                entry(1, EntryKind::ConfChange, with_3.encode()),
+                entry(2, EntryKind::Normal, vec![2]),
+                entry(3, EntryKind::ConfChange, with_4.encode()),
+                entry(4, EntryKind::ConfChange, voter_4.encode()),
+            ],
+            4,
+        ),
+        append(
+            4,
+            vec![entry(5, EntryKind::ConfChange, without_4.encode())],
+            4,
+        ),
+    ]);
+    assert_eq!(group.node.stopped_at(), Some(2));
+    assert_eq!(group.node.commit_index(), 4);
+    assert_eq!(group.node.applied_index(), 1);
+    let registered = group.actor.transport.registered_peer_ids();
+    assert!(registered.contains(&4), "{registered:?}");
+    assert!(registered.contains(&3), "{registered:?}");
+
+    group.pass([append(5, vec![], 5)]);
+    let registered = group.actor.transport.registered_peer_ids();
+    assert!(!registered.contains(&4), "{registered:?}");
+    assert!(registered.contains(&3), "{registered:?}");
+}
+
+#[test]
+fn overwriting_uncommitted_readd_unregisters_removed_peer_healthy_and_stopped() {
+    for stopped in [false, true] {
+        let mut group = Group::new();
+        let peer_3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let with_3 = group
+            .actor
+            .core
+            .config()
+            .apply_change(&ConfChange::AddLearner {
+                node_id: 3,
+                addr: peer_3.local_addr().unwrap(),
+            })
+            .unwrap();
+        let voter_3 = with_3
+            .apply_change(&ConfChange::PromoteLearner { node_id: 3 })
+            .unwrap();
+        let without_3 = voter_3
+            .apply_change(&ConfChange::RemoveVoter { node_id: 3 })
+            .unwrap();
+        let readd_3 = without_3
+            .apply_change(&ConfChange::AddLearner {
+                node_id: 3,
+                addr: peer_3.local_addr().unwrap(),
+            })
+            .unwrap();
+        // Entries 1..=2 add and promote peer 3; entry 3 optionally stops the state machine.
+        let entry_3_payload = if stopped { vec![3] } else { vec![] };
+        group.pass([append(
+            0,
+            vec![
+                entry(1, EntryKind::ConfChange, with_3.encode()),
+                entry(2, EntryKind::ConfChange, voter_3.encode()),
+                entry(3, EntryKind::Normal, entry_3_payload),
+            ],
+            3,
+        )]);
+        assert_eq!(group.node.stopped_at(), stopped.then_some(3));
+        assert!(
+            group.actor.transport.registered_peer_ids().contains(&3),
+            "stopped={stopped}"
+        );
+
+        // Append removal (entry 4) and uncommitted re-add (entry 5), then commit entry 4.
+        // Peer 3's writer must stay while the effective configuration still contains 3.
+        group.pass([append(
+            3,
+            vec![
+                entry(4, EntryKind::ConfChange, without_3.encode()),
+                entry(5, EntryKind::ConfChange, readd_3.encode()),
+            ],
+            4,
+        )]);
+        assert_eq!(group.node.commit_index(), 4, "stopped={stopped}");
+        assert!(
+            group.actor.transport.registered_peer_ids().contains(&3),
+            "stopped={stopped}"
+        );
+
+        // A new leader in term 2 overwrites uncommitted entry 5 with its no-op.
+        // Neither the committed nor the effective configuration contains peer 3 now,
+        // so its writer must be unregistered without waiting for another ConfChange.
+        group.pass([RaftRpc::AppendEntries {
+            term: LeaderTerm(2),
+            leader_id: 1,
+            prev_log_index: 4,
+            prev_log_term: TERM,
+            entries: vec![LogEntry {
+                index: 5,
+                term: LeaderTerm(2),
+                kind: EntryKind::Noop,
+                payload: Vec::new(),
+            }],
+            leader_commit: 4,
+            read_ctx: 0,
+        }]);
+        assert_eq!(group.node.commit_index(), 4, "stopped={stopped}");
+        let registered = group.actor.transport.registered_peer_ids();
+        assert!(
+            !registered.contains(&3),
+            "stopped={stopped}, registered={registered:?}"
+        );
+        assert!(
+            registered.contains(&1),
+            "stopped={stopped}, registered={registered:?}"
+        );
+    }
+}
