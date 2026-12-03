@@ -6,8 +6,7 @@
 //!
 //! - NVIDIA: a stand-in broker, `BrokerServer` from `rvisor-warden-gpuio` with only the
 //!   final `ioctl(2)` replaced by [`standin_driver`] through `FnExecutor`; its nodes are
-//!   FIFOs in a fresh temp dir. It answers `NV_ESC_CARD_INFO` in the driver's layout and
-//!   nothing else; no other driver behaviour is exercised.
+//!   FIFOs in a fresh temp dir. It answers the card table and startup UUID check.
 //! - `/dev/dxg`: the real broker CLI on the live device; skipped with a `SKIP` line on
 //!   stdout when absent, a failure under `RVISOR_REQUIRE_DXG=1`.
 //! - No GPU flags: `/dev` holds no GPU node.
@@ -115,12 +114,42 @@ fn subproc_gpu_broker() {
     std::process::exit(0);
 }
 
-/// Answers `NV_ESC_CARD_INFO` on the `nvidiactl` node in `nv_ioctl_card_info_t[32]`
-/// (72 B entries) for [`STANDIN_GPUS`]; everything else is `ENOTTY`.
+fn standin_root_ioctl(request: u64, block: &mut [u8], uuid: &str) -> Result<i32, i32> {
+    use rvisor_warden_gpuio::nv_query as rm;
+
+    let iowr = |nr, size| rm::linux_iowr(rm::NV_IOCTL_MAGIC, nr, size);
+    if request == iowr(rm::NV_ESC_RM_ALLOC, rm::NVOS64_SIZE)
+        && block[..] == rm::encode_nvos64_alloc(0, 0, 0, rm::NV01_ROOT_CLIENT, 0, 0)
+    {
+        block[8..12].copy_from_slice(&1u32.to_le_bytes());
+    } else if request == iowr(rm::NV_ESC_RM_CONTROL, rm::NVOS54_SIZE)
+        && block.len() == 64 + rm::GPU_UUID_PARAMS_SIZE
+        && block[8..12] == rm::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID.to_le_bytes()
+        && block[64..] == rm::encode_gpu_uuid_req(0x300, rm::UuidFormat::Binary)
+    {
+        let uuid = rvisor_warden_gpu::inventory::parse_gpu_uuid(uuid).unwrap();
+        let params = &mut block[64..];
+        params[8..24].copy_from_slice(uuid.as_bytes());
+        params[264..].copy_from_slice(&16u32.to_le_bytes());
+    } else if request != iowr(rm::NV_ESC_RM_FREE, rm::NVOS00_SIZE)
+        || block[..] != rm::encode_nvos00_free(1, 1, 1)
+    {
+        return Err(ENOTTY);
+    }
+    Ok(0)
+}
+
+/// Answers the card table and root-client UUID check on the control node.
 fn standin_driver(fd: i32, request: u64, block: &mut [u8]) -> Result<i32, i32> {
     let node = fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| ENOTTY)?;
     let card_info = (3 << 30) | ((32 * CARD_INFO_SIZE as u64) << 16) | (0x46 << 8) | 0xC8;
-    if !node.ends_with("nvidiactl") || request != card_info || block.len() != 32 * CARD_INFO_SIZE {
+    if !node.ends_with("nvidiactl") {
+        return Err(ENOTTY);
+    }
+    if request != card_info {
+        return standin_root_ioctl(request, block, UUID);
+    }
+    if block.len() != 32 * CARD_INFO_SIZE {
         return Err(ENOTTY);
     }
     block.fill(0);
