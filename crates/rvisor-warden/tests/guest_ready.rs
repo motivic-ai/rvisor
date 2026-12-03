@@ -939,6 +939,7 @@ fn pre_sink_write_sends_ready_then_guest_ready_once() {
         pager_socket: None,
         platform: PlatformBackend::Auto,
         nic_socket: None,
+        net_policy_enforced: false,
         data_socket: None,
         data_worker_socket: None,
         data_namespace: None,
