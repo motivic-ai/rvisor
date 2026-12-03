@@ -4190,8 +4190,18 @@ impl DataService {
                 );
                 if swept {
                     UNLOGGED_EFFECT.set(true);
+                    match answer {
+                        Err(err) if !matches!(err, DataError::Timeout(_)) => {
+                            out.clear();
+                            Err(DataError::Timeout(format!(
+                                "queue get failed after sweeping expired entries: {err}"
+                            )))
+                        }
+                        other => other,
+                    }
+                } else {
+                    answer
                 }
-                answer
             }
             Opcode::QueueAck => {
                 self.handle_queue_ack(caller, flags, durable_flag, &req_payload, out)

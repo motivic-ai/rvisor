@@ -80,6 +80,7 @@ struct ScheduledLog {
     hold_dependent: AtomicBool,
     dependent_entered: AtomicBool,
     release_dependent: AtomicBool,
+    refuse_actor_read: AtomicBool,
 }
 
 fn join<T>(handle: thread::JoinHandle<T>) -> T {
@@ -141,6 +142,20 @@ impl ScheduledLog {
 }
 
 impl DataLog for ScheduledLog {
+    fn actor_read_index(&self) -> Result<u64, DataError> {
+        if self.refuse_actor_read.load(Ordering::Acquire) {
+            return Err(DataError::NotLeader {
+                leader_addr: String::new(),
+                msg: "actor read refused".into(),
+            });
+        }
+        if self.is_replicated() {
+            return Err(DataError::Timeout(
+                "log cannot order a read with a parked receipt".into(),
+            ));
+        }
+        self.linearize_barrier()
+    }
     fn append(&self, p: &[u8]) -> Result<u64, DataError> {
         self.park_serial();
         let mut v = self.records.lock().unwrap();
@@ -153,6 +168,10 @@ impl DataLog for ScheduledLog {
         Ok(index)
     }
     fn append_for_term(&self, payload: &[u8], term: LeaderTerm) -> Result<u64, DataError> {
+        if thread::current().name() == Some("swept-get-delete") {
+            self.snapshot_taken.store(true, Ordering::Release);
+            hold(&self.release_snapshot);
+        }
         assert!(
             !self.panic_before_append.swap(false, Ordering::AcqRel),
             "pre-append panic"
@@ -235,6 +254,9 @@ impl DataLog for ScheduledLog {
         Ok((0, token))
     }
     fn proposal_timeout(&self) -> Duration {
+        if thread::current().name() == Some("swept-get-delete") {
+            self.dependent_entered.store(true, Ordering::Release);
+        }
         if thread::current().name() == Some("deadline-predecessor-wait") {
             self.second_entered.store(true, Ordering::Release);
             return Duration::from_secs(5);
@@ -2663,4 +2685,203 @@ fn cancellation_wakes_the_get_waiting_for_an_uncommitted_put() {
 #[test]
 fn close_wakes_the_get_waiting_for_an_uncommitted_put() {
     stop_get_waiting_for_uncommitted_put(false);
+}
+
+fn run_zero_wait_actor_refusal_schedule(with_sweep: bool) -> Result<(), DataError> {
+    let (log, server, mut client, q) = setup_server(ObjectKind::Queue, false, false);
+    if with_sweep {
+        client
+            .queue_put_batch_with_max_wait(q, &["ttl"], 10, true)
+            .unwrap();
+    }
+    log.hold_receipt_unresolved.store(true, Ordering::Release);
+    *log.next_action.lock().unwrap() = Action::HoldCommit;
+    assert!(matches!(
+        client.queue_put_batch(q, &["held"], true),
+        Err(DataError::Timeout(_))
+    ));
+    let before = log.last_index();
+    if with_sweep {
+        log.clock_ms.store(20, Ordering::Release);
+    }
+    log.refuse_actor_read.store(true, Ordering::Release);
+    let svc = server.service().clone();
+    let answer = join(
+        thread::Builder::new()
+            .name("swept-zero-wait-actor".into())
+            .spawn(move || {
+                let mut req = BinWriter::new();
+                req.write_u64(q);
+                req.write_str("r");
+                req.write_u32(1);
+                req.write_u32(0);
+                req.write_u64(60_000);
+                req.write_u8(1);
+                svc.dispatch_frame(
+                    Opcode::QueueGet,
+                    0,
+                    1,
+                    req.into_vec(),
+                    &mut BinWriter::new(),
+                )
+                .0
+            })
+            .unwrap(),
+    );
+    log.clock_ms.store(0, Ordering::Release);
+    let mut stats = BinWriter::new();
+    server
+        .service()
+        .dispatch_frame(
+            Opcode::QueueStats,
+            FLAG_STALE_OK,
+            2,
+            q.to_le_bytes().to_vec(),
+            &mut stats,
+        )
+        .0
+        .unwrap();
+    let bytes = stats.as_slice();
+    let expired = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
+    assert_eq!(expired, u64::from(with_sweep));
+    assert_eq!(log.last_index(), before);
+    answer
+}
+
+fn run_deadline_get_after_predecessor_schedule(
+    with_sweep: bool,
+    delete: bool,
+) -> Result<(), DataError> {
+    let (log, server, mut client, id) = setup_server(ObjectKind::Queue, false, false);
+    if with_sweep {
+        client
+            .queue_put_batch_with_max_wait(id, &["expires"], 10, true)
+            .unwrap();
+    }
+    *log.next_action.lock().unwrap() = Action::HoldReceipt;
+    let put = thread::spawn(move || client.queue_put_batch(id, &["later"], true));
+    wait_for(&log.entered);
+    if with_sweep {
+        log.clock_ms.store(20, Ordering::Release);
+    }
+    let svc = server.service().clone();
+    let get = thread::Builder::new()
+        .name("deadline-predecessor-wait".into())
+        .spawn(move || {
+            let mut req = BinWriter::new();
+            req.write_u64(id);
+            req.write_str("r");
+            req.write_u32(1);
+            req.write_u32(20);
+            req.write_u64(60_000);
+            req.write_u8(1);
+            svc.dispatch_frame(
+                Opcode::QueueGet,
+                rvisor_infra_data::FLAG_DURABLE,
+                95,
+                req.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+        })
+        .unwrap();
+    wait_for(&log.second_entered);
+    log.clock_ms.store(0, Ordering::Release);
+    let mut stats = BinWriter::new();
+    server
+        .service()
+        .dispatch_frame(
+            Opcode::QueueStats,
+            FLAG_STALE_OK,
+            2,
+            id.to_le_bytes().to_vec(),
+            &mut stats,
+        )
+        .0
+        .unwrap();
+    let bytes = stats.as_slice();
+    assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()), 0);
+    assert_eq!(
+        u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap()),
+        u64::from(with_sweep)
+    );
+    let before = log.last_index();
+    if delete {
+        let svc = server.service().clone();
+        let del = thread::Builder::new()
+            .name("swept-get-delete".into())
+            .spawn(move || {
+                let mut out = BinWriter::new();
+                svc.dispatch_frame(
+                    Opcode::DeleteObject,
+                    0,
+                    2,
+                    id.to_le_bytes().to_vec(),
+                    &mut out,
+                )
+                .0
+                .unwrap();
+                assert_eq!(out.as_slice(), [1]);
+            })
+            .unwrap();
+        wait_for(&log.dependent_entered);
+        let gates = server.service().durable_timing().gate_waits;
+        log.release.store(true, Ordering::Release);
+        wait_for(&log.snapshot_taken);
+        let until = Instant::now() + Duration::from_secs(5);
+        while server.service().durable_timing().gate_waits == gates {
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        }
+        log.release_snapshot.store(true, Ordering::Release);
+        join(del);
+    } else {
+        *log.next_action.lock().unwrap() = Action::RefuseAndHoldReceipt;
+        log.release.store(true, Ordering::Release);
+    }
+    join(put).unwrap();
+    let answer = join(get);
+    let added = log.last_index() - before;
+    assert_eq!(added, u64::from(delete));
+    if !delete {
+        assert_eq!(log.leader_term().0, 1);
+    }
+    answer
+}
+
+#[test]
+fn swept_zero_wait_get_reports_timeout_when_actor_read_refused() {
+    let answer = run_zero_wait_actor_refusal_schedule(true);
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+}
+
+#[test]
+fn swept_deadline_get_reports_timeout_when_deleted_before_reselect() {
+    let answer = run_deadline_get_after_predecessor_schedule(true, true);
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+}
+
+#[test]
+fn swept_deadline_get_reports_timeout_when_reselect_ack_refused() {
+    let answer = run_deadline_get_after_predecessor_schedule(true, false);
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+}
+
+#[test]
+fn uneventful_get_preserves_refusal_when_no_message_was_swept() {
+    let zero_wait = run_zero_wait_actor_refusal_schedule(false);
+    assert!(
+        matches!(zero_wait, Err(DataError::NotLeader { .. })),
+        "zero-wait uneventful get should preserve NotLeader: {zero_wait:?}"
+    );
+    let deleted = run_deadline_get_after_predecessor_schedule(false, true);
+    assert!(
+        matches!(deleted, Err(DataError::NotFound(_))),
+        "deadline uneventful get on deleted queue should preserve NotFound: {deleted:?}"
+    );
+    let ack_refused = run_deadline_get_after_predecessor_schedule(false, false);
+    assert!(
+        matches!(ack_refused, Err(DataError::NotLeader { .. })),
+        "deadline uneventful get with refused ack should preserve NotLeader: {ack_refused:?}"
+    );
 }
