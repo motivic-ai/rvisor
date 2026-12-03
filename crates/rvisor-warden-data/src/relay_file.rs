@@ -60,13 +60,14 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
 use rvisor_protocol::JobId;
+use rvisor_ring::SpinPolicy;
 
 use super::client::WardenDataClient;
 use super::error::WardenDataError;
 use super::guardian::LeaseGuardian;
 use super::guest_file::{DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, MAX_CONNS};
 use super::proto::{
-    DEFAULT_WARDEN_SPIN_ITERS, MAX_BATCH_ITEMS, MAX_NAME_LEN, RVDR_HEADER_LEN, SeekTarget,
+    DEFAULT_WARDEN_SPIN_BUDGET, MAX_BATCH_ITEMS, MAX_NAME_LEN, RVDR_HEADER_LEN, SeekTarget,
 };
 use super::scope::{
     DataScope, ScopeState, UpstreamFrameFilter, is_guest_opcode, is_object_prefixed_opcode,
@@ -375,10 +376,10 @@ impl RelayConnState {
 
         let deadline = Instant::now() + RECONNECT_RETRY_BUDGET;
         loop {
-            let last_err = match WardenDataClient::connect_unix_with_config(
+            let last_err = match WardenDataClient::connect_unix_with_spin_policy(
                 &shared.relay_sock,
                 shared.job_id,
-                DEFAULT_WARDEN_SPIN_ITERS,
+                SpinPolicy::Duration(DEFAULT_WARDEN_SPIN_BUDGET),
                 Some(RECONNECT_CONNECT_TIMEOUT),
             ) {
                 Ok(mut client) => {

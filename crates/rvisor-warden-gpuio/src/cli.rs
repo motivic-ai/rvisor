@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::fd::{OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use rvisor_protocol::JobId;
 
@@ -21,6 +22,9 @@ use crate::server::BrokerServer;
 #[cfg(target_os = "linux")]
 use crate::sys;
 
+const DEFAULT_COMMIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_REPLY_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Configuration for the GPU device broker server.
 #[derive(Clone, Debug)]
 pub struct BrokerConfig {
@@ -34,6 +38,13 @@ pub struct BrokerConfig {
     pub arena_size: usize,
     /// Number of threads in the bounded blocking-ioctl worker pool.
     pub workers: usize,
+    /// Maximum time a standby waits for running ioctls of the fenced epoch.
+    pub commit_drain_timeout: Duration,
+    /// How long the broker keeps retrying to write one reply into a warden's full socket,
+    /// counted from the start of that reply's write. A retry is made only after a clock reading
+    /// that found time left, and may finish later; a reply still incomplete when a reading finds
+    /// none ends that connection.
+    pub reply_send_timeout: Duration,
     /// Maximum allowed ioctl parameter block length in bytes (default 1 MiB).
     pub max_ioctl_param_len: u32,
     /// Allowed absolute directory prefixes for `OpenDevice` (default `["/dev"]`).
@@ -49,6 +60,8 @@ impl BrokerConfig {
             arena_base: DEFAULT_ARENA_BASE,
             arena_size: DEFAULT_ARENA_SIZE,
             workers: DEFAULT_WORKER_COUNT,
+            commit_drain_timeout: DEFAULT_COMMIT_DRAIN_TIMEOUT,
+            reply_send_timeout: DEFAULT_REPLY_SEND_TIMEOUT,
             max_ioctl_param_len: DEFAULT_MAX_IOCTL_PARAM_LEN,
             allowed_prefixes: vec![PathBuf::from("/dev")],
         }
@@ -68,7 +81,7 @@ Usage: rvisor-warden-gpuio --socket <path> [options]
 
 Options:
   --socket <path>            Unix domain socket path to bind and listen on (required)
-  --job-id <shard:seq>       Owning JobId (e.g. 1:42, default: 0:0)
+  --job-id <job_id>          Owning JobId (job-..., default: the zero id)
   --arena-size <bytes>       Shared parameter arena size in bytes (default: 16777216)
   --arena-base <addr>        Fixed virtual address for arena, hex 0x... or dec (default: 0x300000000000)
   --workers <n>              Bounded blocking-ioctl worker threads (default: 8)
@@ -108,8 +121,9 @@ where
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --job-id".to_owned())?;
-                job_id =
-                    parse_job_id(&val).map_err(|e| format!("invalid --job-id `{val}`: {e}"))?;
+                job_id = val
+                    .parse::<JobId>()
+                    .map_err(|e| format!("invalid --job-id `{val}`: {e}"))?;
             }
             "--arena-size" => {
                 let val = iter
@@ -181,24 +195,13 @@ where
             arena_base,
             arena_size,
             workers,
+            commit_drain_timeout: DEFAULT_COMMIT_DRAIN_TIMEOUT,
+            reply_send_timeout: DEFAULT_REPLY_SEND_TIMEOUT,
             max_ioctl_param_len,
             allowed_prefixes,
         },
         ready_fd,
     }))
-}
-
-fn parse_job_id(s: &str) -> std::result::Result<JobId, String> {
-    let (shard_str, seq_str) = s
-        .split_once(':')
-        .ok_or_else(|| "expected `<shard>:<sequence>`".to_owned())?;
-    let shard = shard_str
-        .parse::<u16>()
-        .map_err(|e| format!("invalid shard: {e}"))?;
-    let seq = seq_str
-        .parse::<u64>()
-        .map_err(|e| format!("invalid sequence: {e}"))?;
-    Ok(JobId::new(shard, seq))
 }
 
 fn parse_u64_flexible(s: &str) -> std::result::Result<u64, String> {

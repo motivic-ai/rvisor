@@ -8,7 +8,7 @@
 //! 3. Direct boot from an `RVIM` image served as the guest's `/`:
 //!    `rvisor-warden --image <blob-id-hex> --blob-dir <dir> [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]`, or with the
 //!    blobs read through the worker pager:
-//!    `rvisor-warden --image <blob-id-hex> --pager-socket <path> --job-id <shard>:<seq> [--volume <id>,<path>[,ro]]... [--volume-epoch <n>] [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]`
+//!    `rvisor-warden --image <blob-id-hex> --pager-socket <path> --job-id <job_id> [--volume <id>,<path>[,ro]]... [--volume-epoch <n>] [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]`
 //!
 //! All modes accept `--platform=auto|systrap|kvm|ptrace` (overrides `RVISOR_PLATFORM`);
 //! `--run` also takes `--tty [--tty-size <rows>x<cols>]` (the guest console is a terminal).
@@ -20,12 +20,14 @@ use std::path::PathBuf;
 
 use rvisor_blob::VolumeMountSpec;
 use rvisor_protocol::{
-    BlobId, JobId, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION,
+    BlobId, JobId, MAX_EXEC_TIMEOUT_MS, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    PlacementEpoch, RECORD_VERSION,
 };
 use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
 use rvisor_warden_data::{DataScope, MAX_NAME_LEN};
 use rvisor_warden_gpu::sandbox::{GPU_FLAGS, GpuFlags, SandboxGpus};
 
+use crate::gpu_snapshot::GPU_RESUME_STALL_TIMEOUT_MS;
 use crate::runtime::PlatformBackend;
 use crate::tty::TtySize;
 use crate::volume::{validate_volume_mount_path, volume_mount_paths_overlap};
@@ -60,6 +62,9 @@ pub struct ControlSocketArgs {
     pub guest_cgroup: Option<PathBuf>,
     /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
     pub gpus: Option<SandboxGpus>,
+    /// `--gpu-resume-stall-ms <n>`: the longest the GPU resume after a start from a manifest
+    /// may go without snapshot backing activity (a page read, zero-filled or served warm).
+    pub gpu_resume_stall_ms: u64,
     /// `--export-root <file>`: export the `RVIM` root on exit 0 and write its 66-hex `BlobId`.
     pub export_root: Option<PathBuf>,
     /// True when `export_root` is the `--job-dir` default (`<job-dir>/root-export.id`) rather
@@ -104,7 +109,7 @@ pub struct DirectRunArgs {
     pub net: DirectNetArgs,
 }
 
-/// `--job-id <shard>:<seq>` and `--nic-socket <path>` for `--run`.
+/// `--job-id <job_id>` and `--nic-socket <path>` for `--run`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DirectNetArgs {
     /// Job identity; `eth0`'s addresses and `/run/rvisor/meta` derive from it.
@@ -118,7 +123,7 @@ pub struct DirectNetArgs {
 pub enum BlobSource {
     /// `--blob-dir <dir>`.
     Dir(PathBuf),
-    /// `--pager-socket <path> --job-id <shard>:<seq>`: the worker pager, as that job.
+    /// `--pager-socket <path> --job-id <job_id>`: the worker pager, as that job.
     Pager { socket: PathBuf, job_id: JobId },
 }
 
@@ -208,6 +213,7 @@ where
     let mut cwd: Option<String> = None;
     let mut volumes: Vec<VolumeMountSpec> = Vec::new();
     let mut volume_epoch: Option<u64> = None;
+    let mut gpu_resume_stall_ms: Option<u64> = None;
     let mut guest_args: Vec<OsString> = Vec::new();
     let mut saw_double_dash = false;
 
@@ -358,6 +364,20 @@ where
                     )?;
                     continue;
                 }
+                "--gpu-resume-stall-ms" => {
+                    let val = iter.next().ok_or_else(|| {
+                        "`--gpu-resume-stall-ms` requires an integer value".to_owned()
+                    })?;
+                    set_once_u64(
+                        &mut gpu_resume_stall_ms,
+                        "--gpu-resume-stall-ms",
+                        parse_u64_flag(
+                            "--gpu-resume-stall-ms",
+                            &utf8("--gpu-resume-stall-ms", val)?,
+                        )?,
+                    )?;
+                    continue;
+                }
                 flag if GPU_FLAGS.contains(&flag) => {
                     let val = iter
                         .next()
@@ -424,6 +444,15 @@ where
                 "--volume-epoch",
                 parse_u64_flag("--volume-epoch", val)?,
             )?;
+        } else if let Some(val) = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--gpu-resume-stall-ms="))
+        {
+            set_once_u64(
+                &mut gpu_resume_stall_ms,
+                "--gpu-resume-stall-ms",
+                parse_u64_flag("--gpu-resume-stall-ms", val)?,
+            )?;
         } else if let Some((flag, val)) = arg
             .to_str()
             .and_then(|s| s.split_once('='))
@@ -454,6 +483,14 @@ where
         return Err("`--export-root` cannot be combined with `--volume`".into());
     }
 
+    if gpu_resume_stall_ms.is_some() && (image.is_some() || run_elf.is_some()) {
+        return Err("`--gpu-resume-stall-ms` is only valid in control-socket mode".into());
+    }
+    if gpu_resume_stall_ms.is_some_and(|ms| !(1..=MAX_EXEC_TIMEOUT_MS).contains(&ms)) {
+        return Err(format!(
+            "`--gpu-resume-stall-ms` must be between 1 and {MAX_EXEC_TIMEOUT_MS}"
+        ));
+    }
     let has_control_flags = job_dir.is_some()
         || control_socket.is_some()
         || blob_dir.is_some()
@@ -493,7 +530,7 @@ where
             (Some(dir), None, None) => {
                 if !volumes.is_empty() {
                     return Err(
-                        "`--volume` in `--image` mode requires `--pager-socket <path>` and `--job-id <shard>:<seq>`"
+                        "`--volume` in `--image` mode requires `--pager-socket <path>` and `--job-id <job_id>`"
                             .into(),
                     );
                 }
@@ -503,12 +540,12 @@ where
                 socket,
                 job_id: job_id
                     .to_str()
-                    .and_then(parse_job_id)
-                    .ok_or("`--job-id` must be `<shard>:<sequence>`")?,
+                    .and_then(|s| s.parse::<JobId>().ok())
+                    .ok_or("`--job-id` must be a job id (`job-...`)")?,
             },
             _ => {
                 return Err(
-                    "`--image` requires `--blob-dir <dir>` or `--pager-socket <path> --job-id <shard>:<seq>`"
+                    "`--image` requires `--blob-dir <dir>` or `--pager-socket <path> --job-id <job_id>`"
                         .into(),
                 );
             }
@@ -571,16 +608,18 @@ where
             return Err("`--nic-socket` cannot be combined with `--snapshot-roundtrip`".into());
         }
         if nic_socket.is_some() && job_id.is_none() {
-            return Err("`--nic-socket` requires `--job-id <shard>:<sequence>`".into());
+            return Err("`--nic-socket` requires `--job-id <job_id>`".into());
         }
         let job_id = job_id
             .map(|v| {
-                v.to_str().and_then(parse_job_id).ok_or_else(|| {
-                    format!(
-                        "invalid `--job-id {}`: expected `<shard>:<sequence>`",
-                        v.to_string_lossy()
-                    )
-                })
+                v.to_str()
+                    .and_then(|s| s.parse::<JobId>().ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid `--job-id {}`: expected a job id (`job-...`)",
+                            v.to_string_lossy()
+                        )
+                    })
             })
             .transpose()?;
         return Ok(WardenCommand::DirectRun(DirectRunArgs {
@@ -684,6 +723,7 @@ where
         data_namespace,
         guest_cgroup,
         gpus,
+        gpu_resume_stall_ms: gpu_resume_stall_ms.unwrap_or(GPU_RESUME_STALL_TIMEOUT_MS),
         export_root,
         export_root_from_job_dir,
         export_blob_dir,
@@ -695,12 +735,6 @@ fn utf8(flag: &str, value: OsString) -> Result<String, String> {
     value
         .into_string()
         .map_err(|_| format!("`{flag}` value must be UTF-8"))
-}
-
-/// Parse `<shard>:<sequence>` (both base 10) as a [`JobId`].
-pub fn parse_job_id(s: &str) -> Option<JobId> {
-    let (shard, sequence) = s.split_once(':')?;
-    Some(JobId::new(shard.parse().ok()?, sequence.parse().ok()?))
 }
 
 /// Parse the hex form of a 33-byte [`BlobId`] wire encoding.
@@ -872,8 +906,8 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
      rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path> [--volume <volume-id>,<guest-path>[,ro]]...] [--nic-socket <unix-socket-path>] [--export-root <file>] [--export-blob-dir <dir>]\n  \
-     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <shard>:<seq> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
-     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <shard>:<seq> [--volume <volume-id>,<guest-path>[,ro]]... [--volume-epoch <n>]) [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <job_id> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <job_id> [--volume <volume-id>,<guest-path>[,ro]]... [--volume-epoch <n>]) [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
      <p> is auto|systrap|kvm|ptrace (default: RVISOR_PLATFORM, else auto)\n\
      --job-dir <dir> defaults --control-socket to <dir>/warden.sock, --exit-journal to <dir>/exit.journal, and --export-root to <dir>/root-export.id\n\
@@ -885,6 +919,8 @@ pub fn usage_text() -> &'static str {
      --volume <volume-id>,<guest-path>[,ro] mounts a shared volume over --pager-socket (repeatable;\n\
      <guest-path> must be absolute, normalized, not /, and not under /proc, /sys, /dev, /run/rvisor)\n\
      --volume-epoch <n> sets the placement epoch for shared volumes in --image mode (default: 1)\n\
+     --gpu-resume-stall-ms <n> (control-socket mode): after a start from a manifest, the GPU resume fails\n\
+     after this long with no snapshot backing activity in the sandbox (default: 180000)\n\
      --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
@@ -936,6 +972,7 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
+                gpu_resume_stall_ms: 180_000,
                 export_root: None,
                 export_root_from_job_dir: false,
                 export_blob_dir: None,
@@ -1011,7 +1048,7 @@ mod tests {
         let with_nic = parse_args([
             "--run",
             "/bin/guest",
-            "--job-id=3:42",
+            "--job-id=job-001g00000000001a",
             "--nic-socket",
             "/tmp/nic.sock",
         ])
@@ -1079,7 +1116,7 @@ mod tests {
             parse_args([
                 "--run=/bin/a",
                 "--snapshot-roundtrip=/tmp/s",
-                "--job-id=1:2",
+                "--job-id=job-000g000000000002",
                 "--nic-socket=/tmp/n"
             ])
             .is_err()
@@ -1089,7 +1126,7 @@ mod tests {
                 "--control-socket=/a",
                 "--blob-dir=/b",
                 "--exit-journal=/c",
-                "--job-id=1:2"
+                "--job-id=job-000g000000000002"
             ])
             .is_err()
         );
@@ -1372,7 +1409,10 @@ mod tests {
         assert!(parse_args(["--image", "zz", "--blob-dir", "/b"]).is_err());
         assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--run", "/a"]).is_err());
         assert!(parse_args(["--image", &hex, "--blob-dir", "/b", "--rootfs", "/r"]).is_err());
-        for net in [["--job-id", "1:2"], ["--nic-socket", "/n.sock"]] {
+        for net in [
+            ["--job-id", "job-000g000000000002"],
+            ["--nic-socket", "/n.sock"],
+        ] {
             let err =
                 parse_args(["--image", &hex, "--blob-dir", "/b", net[0], net[1]]).unwrap_err();
             assert!(err.contains(net[0]), "{err}");
@@ -1383,7 +1423,7 @@ mod tests {
             &hex,
             "--pager-socket=/p.sock",
             "--job-id",
-            "3:42",
+            "job-001g00000000001a",
         ]);
         assert_eq!(
             paged.unwrap(),
@@ -1410,6 +1450,18 @@ mod tests {
         );
         assert!(parse_args(["--image", &hex, "--pager-socket", "/p"]).is_err());
         assert!(parse_args(["--image", &hex, "--pager-socket", "/p", "--job-id", "x"]).is_err());
+        for old_form in ["3:42", "JOB-001G00000000001A", "job-1a"] {
+            let err = parse_args([
+                "--image",
+                &hex,
+                "--pager-socket",
+                "/p",
+                "--job-id",
+                old_form,
+            ])
+            .unwrap_err();
+            assert!(err.contains("`--job-id` must be a job id"), "{err}");
+        }
         assert!(
             parse_args([
                 "--image",
@@ -1417,7 +1469,7 @@ mod tests {
                 "--pager-socket",
                 "/p",
                 "--job-id",
-                "1:1",
+                "job-000g000000000001",
                 "--nic-socket",
                 "/n.sock"
             ])
@@ -1432,11 +1484,39 @@ mod tests {
                 "--pager-socket",
                 "/p",
                 "--job-id",
-                "1:1"
+                "job-000g000000000001"
             ])
             .is_err()
         );
         assert!(parse_args(["--run", "/a", "--pager-socket", "/p"]).is_err());
+    }
+
+    #[test]
+    fn gpu_resume_stall_ms_is_a_control_mode_flag_within_the_exec_limit() {
+        let control = |extra: &[&str]| {
+            let base = [
+                "--control-socket=/w.sock",
+                "--blob-dir=/b",
+                "--exit-journal=/j",
+            ];
+            parse_args(base.iter().chain(extra).copied())
+        };
+        for (extra, want) in [
+            (&[][..], 180_000),
+            (&["--gpu-resume-stall-ms", "500"][..], 500),
+            (&["--gpu-resume-stall-ms=3600000"][..], 3_600_000),
+        ] {
+            let WardenCommand::ControlSocket(args) = control(extra).unwrap() else {
+                panic!("expected ControlSocket");
+            };
+            assert_eq!(args.gpu_resume_stall_ms, want);
+        }
+        for bad in ["0", "3600001"] {
+            let err = control(&["--gpu-resume-stall-ms", bad]).unwrap_err();
+            assert!(err.contains("between 1 and 3600000"), "{err}");
+        }
+        let err = parse_args(["--run", "/bin/guest", "--gpu-resume-stall-ms=5"]).unwrap_err();
+        assert!(err.contains("control-socket mode"), "{err}");
     }
 
     #[test]
@@ -1458,7 +1538,7 @@ mod tests {
                 "--blob-dir=/b",
                 "--exit-journal=/j",
                 "--pager-socket=/p.sock",
-                "--job-id=1:1",
+                "--job-id=job-000g000000000001",
             ])
             .is_err()
         );
@@ -1487,6 +1567,7 @@ mod tests {
                 data_namespace: None,
                 guest_cgroup: None,
                 gpus: None,
+                gpu_resume_stall_ms: 180_000,
                 export_root: Some(PathBuf::from(
                     "/run/rvisor/jobs/0001-000000000000002a/root-export.id"
                 )),
@@ -1726,7 +1807,7 @@ mod tests {
             "--image",
             &hex,
             "--pager-socket=/p.sock",
-            "--job-id=1:2",
+            "--job-id=job-000g000000000002",
             "--export-root=/tmp/exported2.id",
             "--",
             "--export-root",
@@ -2014,7 +2095,7 @@ mod tests {
             "--image",
             &hex,
             "--pager-socket=/p.sock",
-            "--job-id=2:9",
+            "--job-id=job-0010000000000009",
             "--volume",
             "42,/mnt/data",
             "--volume=99,/mnt/ro,ro",
@@ -2046,7 +2127,7 @@ mod tests {
             "--image",
             &hex,
             "--pager-socket=/p.sock",
-            "--job-id=2:9",
+            "--job-id=job-0010000000000009",
             "--volume=7,/data/vol",
         ])
         .unwrap() else {
@@ -2106,7 +2187,7 @@ mod tests {
                 "--image",
                 &hex,
                 "--pager-socket=/p.sock",
-                "--job-id=1:1",
+                "--job-id=job-000g000000000001",
                 "--volume=1,/proc2",
                 "--volume=2,/system",
                 "--volume=3,/device",
@@ -2149,7 +2230,7 @@ mod tests {
                 "--image",
                 &hex,
                 "--pager-socket=/p.sock",
-                "--job-id=1:1",
+                "--job-id=job-000g000000000001",
                 "--volume",
                 bad,
             ])
@@ -2162,7 +2243,7 @@ mod tests {
             "--image",
             &hex,
             "--pager-socket=/p.sock",
-            "--job-id=1:1",
+            "--job-id=job-000g000000000001",
             "--volume=1,/mnt/shared",
             "--volume=2,/mnt/shared",
         ])
@@ -2198,7 +2279,7 @@ mod tests {
                 "--image",
                 &hex,
                 "--pager-socket=/p.sock",
-                "--job-id=1:1",
+                "--job-id=job-000g000000000001",
                 "--volume-epoch=1",
                 "--volume-epoch=2",
             ])
@@ -2209,7 +2290,7 @@ mod tests {
                 "--image",
                 &hex,
                 "--pager-socket=/p.sock",
-                "--job-id=1:1",
+                "--job-id=job-000g000000000001",
                 "--volume-epoch=nope",
             ])
             .is_err()
@@ -2219,7 +2300,7 @@ mod tests {
                 "--image",
                 &hex,
                 "--pager-socket=/p.sock",
-                "--job-id=1:1",
+                "--job-id=job-000g000000000001",
                 "--volume=1,/mnt/v",
                 "--export-root=/o",
             ])
@@ -2237,7 +2318,7 @@ mod tests {
             "--image",
             &hex,
             "--pager-socket=/p.sock",
-            "--job-id=1:1",
+            "--job-id=job-000g000000000001",
             "--volume=1,/mnt/v",
             "--volume=2,/mnt/v/sub",
         ])
@@ -2251,7 +2332,7 @@ mod tests {
             "--image",
             &hex,
             "--pager-socket=/p.sock",
-            "--job-id=1:1",
+            "--job-id=job-000g000000000001",
             "--volume=1,/mnt/v/sub",
             "--volume=2,/mnt/v",
         ])
@@ -2265,7 +2346,7 @@ mod tests {
             "--image",
             &hex,
             "--pager-socket=/p.sock",
-            "--job-id=1:1",
+            "--job-id=job-000g000000000001",
             "--volume=1,/mnt/v",
             "--volume=2,/mnt/v2",
         ]);
@@ -2275,7 +2356,7 @@ mod tests {
             "--image",
             &hex,
             "--pager-socket=/p.sock",
-            "--job-id=1:1",
+            "--job-id=job-000g000000000001",
             "--volume=1,/mnt/v2",
             "--volume=2,/mnt/v",
         ]);

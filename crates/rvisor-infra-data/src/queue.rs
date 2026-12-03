@@ -106,12 +106,14 @@ struct QueueInner {
     /// Messages expired locally on a WAL-tracked queue whose `WAL_CMD_QUEUE_EXPIRE_SEQS` record
     /// has not yet committed.
     pending_expired_seqs: HashSet<u64, FastBuildHasher>,
+    expire_flush_in_flight: bool,
     /// Ready sequences currently pinned by an in-flight durable fast-path `QueueGet` WAL commit.
     /// While pinned, they are absent from `wait_expirations` and skipped by concurrent readers.
     pinned_ready_seqs: HashSet<u64, FastBuildHasher>,
     /// In-flight delivery IDs currently pinned by an in-flight durable `QueueAck` WAL commit.
     /// While pinned, they are absent from `expirations` and skipped by `nack` and non-durable `ack`.
-    pinned_in_flight_dids: HashSet<u64, FastBuildHasher>,
+    /// The value is true if a refused delivery must be returned when the ACK fails.
+    pinned_in_flight_dids: HashMap<u64, bool, FastBuildHasher>,
     /// `true` once a durable/replicated put, replay, or snapshot restore has touched this queue
     /// (avoids allocating `pending_expired_seqs` on purely non-durable queues).
     wal_tracked: bool,
@@ -125,6 +127,38 @@ enum SelectedReady {
 }
 
 impl QueueInner {
+    fn replay_expired(&mut self, seqs: &[u64]) {
+        if seqs.is_empty() {
+            return;
+        }
+        self.wal_tracked = true;
+        let mut newly_expired = 0u64;
+        for &seq in seqs {
+            self.drain_front_tombstones();
+            if let Some(idx) = self.find_ready_index(seq) {
+                if idx == 0 {
+                    let item = self.pop_ready_front().unwrap();
+                    self.remove_wait_expiry(item.expire_at_ms, item.seq);
+                    self.pinned_ready_seqs.remove(&seq);
+                    if !self.tombstones.remove(&seq) {
+                        newly_expired += 1;
+                    }
+                } else {
+                    let exp = self.ready[idx].expire_at_ms;
+                    self.remove_wait_expiry(exp, seq);
+                    self.pinned_ready_seqs.remove(&seq);
+                    if self.tombstones.insert(seq) {
+                        newly_expired += 1;
+                    }
+                }
+            }
+            self.pending_expired_seqs.remove(&seq);
+        }
+        self.total_expired += newly_expired;
+        self.drain_front_tombstones();
+        self.maybe_compact_ready();
+    }
+
     #[inline]
     fn live_ready_len(&self) -> usize {
         self.ready.len() - self.tombstones.len()
@@ -244,6 +278,38 @@ impl QueueInner {
             || (!self.pinned_ready_seqs.is_empty() && self.pinned_ready_seqs.contains(&seq))
     }
 
+    /// Locate `seq` in `self.ready` in O(1) at front / O(front_unsorted + log N) elsewhere.
+    fn find_ready_index(&self, seq: u64) -> Option<usize> {
+        if self.ready.front().is_some_and(|e| e.seq == seq) {
+            return Some(0);
+        }
+        let unsorted = self.front_unsorted.min(self.ready.len());
+        for (i, item) in self.ready.iter().enumerate().take(unsorted) {
+            if item.seq == seq {
+                return Some(i);
+            }
+        }
+        let (a, b) = self.ready.as_slices();
+        if unsorted < a.len() {
+            if let Ok(pos) = a[unsorted..].binary_search_by_key(&seq, |e| e.seq) {
+                return Some(unsorted + pos);
+            }
+            if !b.is_empty()
+                && let Ok(pos) = b.binary_search_by_key(&seq, |e| e.seq)
+            {
+                return Some(a.len() + pos);
+            }
+        } else {
+            let b_start = unsorted - a.len();
+            if b_start < b.len()
+                && let Ok(pos) = b[b_start..].binary_search_by_key(&seq, |e| e.seq)
+            {
+                return Some(unsorted + pos);
+            }
+        }
+        None
+    }
+
     #[inline]
     fn remove_wait_expiry(&mut self, expire_at_ms: u64, seq: u64) {
         if expire_at_ms != 0 {
@@ -252,18 +318,19 @@ impl QueueInner {
     }
 
     #[inline]
-    fn reap_if_needed_at(&mut self, now_ms: u64) {
+    fn reap_if_needed_at(&mut self, now_ms: u64) -> bool {
         if !self.expirations.is_empty() || !self.wait_expirations.is_empty() {
-            self.reap_expired_locked(now_ms);
+            let expired = self.total_expired;
+            return self.reap_expired_locked(now_ms) != 0 || self.total_expired != expired;
         }
+        false
     }
 
     /// Reads the clock only when something can expire.
     #[inline]
-    fn reap_if_needed(&mut self, clock: &dyn Clock) {
-        if !self.expirations.is_empty() || !self.wait_expirations.is_empty() {
-            self.reap_expired_locked(clock.now_ms());
-        }
+    fn reap_if_needed(&mut self, clock: &dyn Clock) -> bool {
+        (!self.expirations.is_empty() || !self.wait_expirations.is_empty())
+            && self.reap_if_needed_at(clock.now_ms())
     }
 
     /// Select up to `limit` available (non-tombstoned, non-pinned) entries from `ready` fitting
@@ -622,6 +689,11 @@ impl<'a> FastPathPin<'a> {
     pub fn is_empty(&self) -> bool {
         self.seqs.is_empty()
     }
+
+    pub(crate) fn into_seqs(mut self) -> Vec<u64> {
+        self.active = false;
+        std::mem::take(&mut self.seqs)
+    }
 }
 
 impl Drop for FastPathPin<'_> {
@@ -629,48 +701,19 @@ impl Drop for FastPathPin<'_> {
         if !self.active || self.seqs.is_empty() {
             return;
         }
-        let mut g = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut unpinned: HashSet<u64, FastBuildHasher> =
-            HashSet::with_capacity_and_hasher(self.seqs.len(), FastBuildHasher::new());
-        for &seq in &self.seqs {
-            if g.pinned_ready_seqs.remove(&seq) {
-                unpinned.insert(seq);
-            }
-        }
-        if !unpinned.is_empty() {
-            let mut remaining = unpinned.len();
-            let QueueInner {
-                ready,
-                tombstones,
-                wait_expirations,
-                ..
-            } = &mut *g;
-            for entry in ready.iter() {
-                if unpinned.contains(&entry.seq) {
-                    if entry.expire_at_ms != 0 && !tombstones.contains(&entry.seq) {
-                        wait_expirations.insert((entry.expire_at_ms, entry.seq), ());
-                    }
-                    remaining -= 1;
-                    if remaining == 0 {
-                        break;
-                    }
-                }
-            }
-            if g.available_ready_len() > 0 && g.waiters > 0 {
-                self.queue.cv.notify_all();
-            }
-        }
+        self.queue.unpin_fast_path_seqs(&self.seqs);
     }
 }
 
 /// RAII guard pinning in-flight deliveries for an in-flight durable `QueueAck` WAL commit.
-/// Dropping without calling [`QueueObject::commit_ack_dids_and_seqs`] unpins the deliveries and
-/// restores their `expirations` entries automatically.
+/// Dropping without committing gives back refused deliveries and restores the other visibility leases.
 pub struct AckPin<'a> {
     queue: &'a QueueObject,
+    clock: &'a dyn Clock,
     dids: Vec<u64>,
     seqs: Vec<u64>,
     active: bool,
+    pub(crate) skipped_pinned: bool,
 }
 
 impl AckPin<'_> {
@@ -681,6 +724,14 @@ impl AckPin<'_> {
     pub fn is_empty(&self) -> bool {
         self.seqs.is_empty()
     }
+
+    pub(crate) fn into_dids_and_seqs(mut self) -> (Vec<u64>, Vec<u64>) {
+        self.active = false;
+        (
+            std::mem::take(&mut self.dids),
+            std::mem::take(&mut self.seqs),
+        )
+    }
 }
 
 impl Drop for AckPin<'_> {
@@ -688,20 +739,7 @@ impl Drop for AckPin<'_> {
         if !self.active || self.dids.is_empty() {
             return;
         }
-        let mut g = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut restored = false;
-        for &did in &self.dids {
-            if g.pinned_in_flight_dids.remove(&did)
-                && let Some(inf) = g.in_flight.get(&did)
-            {
-                let exp = inf.expires_at_ms;
-                g.expirations.insert((exp, did), ());
-                restored = true;
-            }
-        }
-        if restored && g.waiters > 0 {
-            self.queue.cv.notify_all();
-        }
+        self.queue.unpin_ack_dids(&self.dids, self.clock);
     }
 }
 
@@ -740,8 +778,9 @@ impl QueueObject {
                 total_redelivered: 0,
                 total_expired: 0,
                 pending_expired_seqs: HashSet::with_hasher(FastBuildHasher::new()),
+                expire_flush_in_flight: false,
                 pinned_ready_seqs: HashSet::with_hasher(FastBuildHasher::new()),
-                pinned_in_flight_dids: HashSet::with_hasher(FastBuildHasher::new()),
+                pinned_in_flight_dids: HashMap::with_hasher(FastBuildHasher::new()),
                 wal_tracked: false,
                 waiters: 0,
                 closed: false,
@@ -758,6 +797,10 @@ impl QueueObject {
 
     pub fn is_closed(&self) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).waiters > 0
     }
 
     pub fn wake_waiters(&self) {
@@ -843,7 +886,19 @@ impl QueueObject {
         items: Vec<StoredValue>,
         now_ms: u64,
     ) {
+        self.replay_put_with_expiry(first_seq, expire_at_ms, items, now_ms, &[]);
+    }
+
+    pub(crate) fn replay_put_with_expiry(
+        &self,
+        first_seq: u64,
+        expire_at_ms: u64,
+        items: Vec<StoredValue>,
+        now_ms: u64,
+        expired: &[u64],
+    ) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.replay_expired(expired);
         g.wal_tracked = true;
         if !items.is_empty() {
             g.push_ready_batch(first_seq, expire_at_ms, put_stamp(now_ms), items);
@@ -894,9 +949,10 @@ impl QueueObject {
         clock: &dyn Clock,
         shutdown: &AtomicBool,
         cancel: Option<&AtomicBool>,
+        swept: &mut bool,
     ) -> Result<MutexGuard<'a, QueueInner>, DataError> {
         loop {
-            g.reap_if_needed(clock);
+            *swept |= g.reap_if_needed(clock);
             if g.available_ready_len() > 0 || g.closed || shutdown.load(Ordering::Relaxed) {
                 return Ok(g);
             }
@@ -937,8 +993,20 @@ impl QueueObject {
         shutdown: &AtomicBool,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, DataError> {
+        self.wait_for_ready_tracking_sweep(deadline, clock, shutdown, cancel, &mut false)
+    }
+
+    pub(crate) fn wait_for_ready_tracking_sweep(
+        &self,
+        deadline: Instant,
+        clock: &dyn Clock,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        swept: &mut bool,
+    ) -> Result<bool, DataError> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let g = self.wait_until_available_locked(g, Some(deadline), clock, shutdown, cancel)?;
+        let g =
+            self.wait_until_available_locked(g, Some(deadline), clock, shutdown, cancel, swept)?;
         Ok(g.available_ready_len() > 0)
     }
 
@@ -954,6 +1022,17 @@ impl QueueObject {
         spiller: &BlobSpiller,
         out: &mut BinWriter,
     ) -> Result<FastPathPin<'_>, DataError> {
+        self.peek_fast_path_tracking_sweep(max_items, clock, spiller, out, &mut false)
+    }
+
+    pub(crate) fn peek_fast_path_tracking_sweep(
+        &self,
+        max_items: u32,
+        clock: &dyn Clock,
+        spiller: &BlobSpiller,
+        out: &mut BinWriter,
+        swept: &mut bool,
+    ) -> Result<FastPathPin<'_>, DataError> {
         let limit = (max_items as usize).max(1);
         let frame_budget = MAX_DATA_FRAME_LEN as usize;
 
@@ -961,8 +1040,8 @@ impl QueueObject {
             let deferred_spilled: Vec<(u64, StoredValue)>;
             {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.reap_if_needed(clock);
-                if g.available_ready_len() == 0 {
+                *swept |= g.reap_if_needed(clock);
+                if g.closed || g.available_ready_len() == 0 {
                     return Ok(FastPathPin::new(self, Vec::new()));
                 }
                 let (selection, wire_bytes, any_spilled) =
@@ -1009,7 +1088,10 @@ impl QueueObject {
             let mut peeked_seqs = Vec::with_capacity(resolved_order.len());
             {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.reap_if_needed(clock);
+                *swept |= g.reap_if_needed(clock);
+                if g.closed {
+                    return Ok(FastPathPin::new(self, Vec::new()));
+                }
                 for seq in resolved_order {
                     if g.is_skipped(seq) {
                         continue;
@@ -1046,12 +1128,16 @@ impl QueueObject {
     /// Pop previously peeked and WAL-committed fast-path sequences from `ready`.
     pub fn commit_fast_path_pop(&self, mut pin: FastPathPin<'_>) {
         pin.active = false;
-        if pin.seqs.is_empty() {
+        self.commit_fast_path_seqs(&pin.seqs);
+    }
+
+    pub(crate) fn commit_fast_path_seqs(&self, seqs: &[u64]) {
+        if seqs.is_empty() {
             return;
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut remaining_fallback: Option<HashSet<u64, FastBuildHasher>> = None;
-        for &seq in &pin.seqs {
+        for &seq in seqs {
             g.pinned_ready_seqs.remove(&seq);
             g.drain_front_tombstones();
             if g.ready.front().is_some_and(|e| e.seq == seq) {
@@ -1065,19 +1151,62 @@ impl QueueObject {
             }
         }
         if let Some(set) = remaining_fallback {
-            let mut i = 0;
-            while i < g.ready.len() {
-                let seq = g.ready[i].seq;
-                if set.contains(&seq) && !g.tombstones.contains(&seq) {
-                    let item = g.remove_ready_at(i);
-                    g.remove_wait_expiry(item.expire_at_ms, item.seq);
-                    g.total_acked += 1;
-                } else {
-                    i += 1;
+            for seq in set {
+                if let Some(idx) = g.find_ready_index(seq) {
+                    if idx == 0 {
+                        let item = g.pop_ready_front().unwrap();
+                        g.remove_wait_expiry(item.expire_at_ms, item.seq);
+                        if !g.tombstones.remove(&seq) {
+                            g.total_acked += 1;
+                        }
+                    } else if !g.tombstones.contains(&seq) {
+                        let exp = g.ready[idx].expire_at_ms;
+                        g.remove_wait_expiry(exp, seq);
+                        g.tombstones.insert(seq);
+                        g.total_acked += 1;
+                    }
                 }
             }
         }
         g.drain_front_tombstones();
+        g.maybe_compact_ready();
+    }
+
+    pub(crate) fn unpin_fast_path_seqs(&self, seqs: &[u64]) {
+        if seqs.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut unpinned: HashSet<u64, FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(seqs.len(), FastBuildHasher::new());
+        for &seq in seqs {
+            if g.pinned_ready_seqs.remove(&seq) {
+                unpinned.insert(seq);
+            }
+        }
+        if !unpinned.is_empty() {
+            let mut remaining = unpinned.len();
+            let QueueInner {
+                ready,
+                tombstones,
+                wait_expirations,
+                ..
+            } = &mut *g;
+            for entry in ready.iter() {
+                if unpinned.contains(&entry.seq) {
+                    if entry.expire_at_ms != 0 && !tombstones.contains(&entry.seq) {
+                        wait_expirations.insert((entry.expire_at_ms, entry.seq), ());
+                    }
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            if g.available_ready_len() > 0 && g.waiters > 0 {
+                self.cv.notify_all();
+            }
+        }
     }
 
     /// Dequeue up to `max_items` messages, using the zero-claim single-reader fast path whenever
@@ -1099,6 +1228,36 @@ impl QueueObject {
         cancel: Option<&AtomicBool>,
         out: &mut BinWriter,
     ) -> Result<Vec<u64>, DataError> {
+        self.get_tracking_sweep(
+            consumer_id,
+            max_items,
+            wait_ms,
+            visibility_timeout_ms,
+            auto_ack,
+            clock,
+            spiller,
+            shutdown,
+            cancel,
+            out,
+            &mut false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_tracking_sweep(
+        &self,
+        consumer_id: &str,
+        max_items: u32,
+        wait_ms: u32,
+        visibility_timeout_ms: u64,
+        auto_ack: bool,
+        clock: &dyn Clock,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        out: &mut BinWriter,
+        swept: &mut bool,
+    ) -> Result<Vec<u64>, DataError> {
         let limit = (max_items as usize).max(1);
         let frame_budget = MAX_DATA_FRAME_LEN as usize;
         let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
@@ -1115,7 +1274,7 @@ impl QueueObject {
             {
                 let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let mut g =
-                    self.wait_until_available_locked(g, deadline, clock, shutdown, cancel)?;
+                    self.wait_until_available_locked(g, deadline, clock, shutdown, cancel, swept)?;
                 let fast_path = g.single_reader || auto_ack;
                 if g.available_ready_len() == 0 {
                     out.write_u32(0);
@@ -1198,7 +1357,7 @@ impl QueueObject {
                     let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let now_ms = clock.now_ms();
                     g.maybe_drop_idle_peek_index(now_ms);
-                    g.reap_if_needed_at(now_ms);
+                    *swept |= g.reap_if_needed_at(now_ms);
                     let expires_at_ms = g.visibility_deadline_ms(now_ms, visibility_timeout_ms);
 
                     for seq in resolved_order {
@@ -1242,16 +1401,16 @@ impl QueueObject {
     }
 
     /// Inspect and pin currently in-flight `delivery_ids` WITHOUT removing them (used by durable
-    /// `QueueAck` so WAL commit precedes in-memory mutation). Dropping the returned [`AckPin`]
-    /// without calling [`Self::commit_ack_dids_and_seqs`] automatically unpins the deliveries and
-    /// restores their `expirations` entries.
-    pub fn peek_ack_seqs(&self, delivery_ids: &[u64]) -> AckPin<'_> {
+    /// `QueueAck` so WAL commit precedes in-memory mutation). The returned [`AckPin`] owns their leases.
+    pub fn peek_ack_seqs<'a>(&'a self, delivery_ids: &[u64], clock: &'a dyn Clock) -> AckPin<'a> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen = HashSet::with_hasher(FastBuildHasher::new());
         let mut pinned_dids = Vec::with_capacity(delivery_ids.len());
         let mut seqs = Vec::with_capacity(delivery_ids.len());
+        let mut skipped_pinned = false;
         for &did in delivery_ids {
-            if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains(&did) {
+            if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains_key(&did) {
+                skipped_pinned = true;
                 continue;
             }
             if let Some(inf) = g.in_flight.get(&did) {
@@ -1259,7 +1418,7 @@ impl QueueObject {
                 let exp = inf.expires_at_ms;
                 if seen.insert(seq) {
                     g.expirations.remove(&(exp, did));
-                    g.pinned_in_flight_dids.insert(did);
+                    g.pinned_in_flight_dids.insert(did, false);
                     pinned_dids.push(did);
                     seqs.push(seq);
                 }
@@ -1268,9 +1427,11 @@ impl QueueObject {
         let active = !seqs.is_empty();
         AckPin {
             queue: self,
+            clock,
             dids: pinned_dids,
             seqs,
             active,
+            skipped_pinned,
         }
     }
 
@@ -1335,8 +1496,52 @@ impl QueueObject {
     /// acknowledged deliveries (and any matching sequence still in `in_flight` or `ready`).
     pub fn commit_ack_dids_and_seqs(&self, mut pin: AckPin<'_>) -> u32 {
         pin.active = false;
+        self.commit_ack_dids_and_seqs_raw(&pin.dids, &pin.seqs)
+    }
+
+    pub(crate) fn commit_ack_dids_and_seqs_raw(&self, dids: &[u64], seqs: &[u64]) -> u32 {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::commit_ack_dids_and_seqs_locked(&mut g, &pin.dids, &pin.seqs)
+        Self::commit_ack_dids_and_seqs_locked(&mut g, dids, seqs)
+    }
+
+    pub(crate) fn unpin_ack_dids(&self, dids: &[u64], clock: &dyn Clock) {
+        if dids.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut restored = false;
+        for &did in dids.iter().rev() {
+            match g.pinned_in_flight_dids.remove(&did) {
+                Some(true) => {
+                    if let Some(inf) = g.remove_in_flight(did) {
+                        let now = g.effective_now_ms(clock.now_ms());
+                        restored |= g.requeue_or_expire_in_flight(inf, now);
+                    }
+                }
+                Some(false) => {
+                    if let Some(inf) = g.in_flight.get(&did) {
+                        let exp = inf.expires_at_ms;
+                        g.expirations.insert((exp, did), ());
+                        restored = true;
+                    }
+                }
+                None => {}
+            }
+        }
+        if restored && g.waiters > 0 {
+            self.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn has_any_pinned_ack(&self, delivery_ids: &[u64]) -> bool {
+        if delivery_ids.is_empty() {
+            return false;
+        }
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !g.pinned_in_flight_dids.is_empty()
+            && delivery_ids
+                .iter()
+                .any(|did| g.pinned_in_flight_dids.contains_key(did))
     }
 
     /// Acknowledge in-flight deliveries, permanently removing them. Skips deliveries currently
@@ -1346,7 +1551,7 @@ impl QueueObject {
         let mut acked = 0u32;
         let mut acked_seqs = Vec::with_capacity(delivery_ids.len());
         for &did in delivery_ids {
-            if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains(&did) {
+            if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains_key(&did) {
                 continue;
             }
             if let Some(inf) = g.remove_in_flight(did) {
@@ -1363,12 +1568,21 @@ impl QueueObject {
     /// queue for immediate redelivery and dropping any whose wait has already expired. Skips
     /// deliveries currently pinned by an in-flight durable `QueueAck` WAL commit.
     pub fn nack(&self, delivery_ids: &[u64], now_ms: u64) -> u32 {
+        self.nack_deliveries(delivery_ids, now_ms, false)
+    }
+
+    pub(crate) fn give_back_refused(&self, delivery_ids: &[u64], now_ms: u64) {
+        self.nack_deliveries(delivery_ids, now_ms, true);
+    }
+
+    fn nack_deliveries(&self, delivery_ids: &[u64], now_ms: u64, refused: bool) -> u32 {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.maybe_drop_idle_peek_index(now_ms);
         let eff_now_ms = g.effective_now_ms(now_ms);
         let mut requeued = 0u32;
         for &did in delivery_ids.iter().rev() {
-            if !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains(&did) {
+            if let Some(give_back) = g.pinned_in_flight_dids.get_mut(&did) {
+                *give_back |= refused;
                 continue;
             }
             if let Some(inf) = g.remove_in_flight(did) {
@@ -1387,13 +1601,49 @@ impl QueueObject {
     /// Reap waiting wait-expired messages and expired in-flight deliveries at `now_ms`,
     /// re-queueing unexpired in-flight entries and waking waiters.
     pub fn tick(&self, now_ms: u64) -> usize {
+        self.tick_and_check(now_ms).0
+    }
+
+    /// Reap waiting wait-expired messages, expired in-flight deliveries, and any idle derived
+    /// peek index at `now_ms`. Returns `(reaped, still_needs_tick, has_pending_expired_seqs)`
+    /// under a single mutex acquisition.
+    pub fn tick_and_check(&self, now_ms: u64) -> (usize, bool, bool) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.maybe_drop_idle_peek_index(now_ms);
         let n = g.reap_expired_locked(now_ms);
         if n > 0 && g.waiters > 0 {
             self.cv.notify_all();
         }
-        n
+        let has_pending_expired = !g.pending_expired_seqs.is_empty();
+        let still_needs = has_pending_expired
+            || !g.expirations.is_empty()
+            || !g.wait_expirations.is_empty()
+            || g.in_flight_by_seq.is_some()
+            || !g.pinned_ready_seqs.is_empty()
+            || !g.pinned_in_flight_dids.is_empty();
+        (n, still_needs, has_pending_expired)
+    }
+
+    /// Returns `true` if this queue holds any state that `DataService::tick_reaper` must visit:
+    /// active visibility leases, max-wait expirations, a live in-flight peek index, pending
+    /// expired sequences to flush to the WAL, or in-flight durable WAL pins.
+    pub fn needs_tick(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !g.expirations.is_empty()
+            || !g.wait_expirations.is_empty()
+            || g.in_flight_by_seq.is_some()
+            || !g.pending_expired_seqs.is_empty()
+            || !g.pinned_ready_seqs.is_empty()
+            || !g.pinned_in_flight_dids.is_empty()
+    }
+
+    /// Returns `true` if the derived `in_flight_by_seq` peek index is currently installed.
+    pub fn has_peek_index(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight_by_seq
+            .is_some()
     }
 
     /// Returns `true` if there are locally-expired sequences awaiting WAL replication.
@@ -1428,6 +1678,48 @@ impl QueueObject {
         out
     }
 
+    /// Claim up to `max_count` locally-expired sequences for a single in-flight
+    /// `WAL_CMD_QUEUE_EXPIRE_SEQS` commit so concurrent pipelined queue operations do not
+    /// redundantly piggyback the same expiry batch.
+    pub(crate) fn try_claim_pending_expired_seqs(
+        &self,
+        max_count: usize,
+        exclude: &[u64],
+    ) -> Vec<u64> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.expire_flush_in_flight || g.pending_expired_seqs.is_empty() || max_count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(g.pending_expired_seqs.len().min(max_count));
+        for &seq in &g.pending_expired_seqs {
+            if !exclude.is_empty() && exclude.contains(&seq) {
+                continue;
+            }
+            out.push(seq);
+            if out.len() >= max_count {
+                break;
+            }
+        }
+        if !out.is_empty() {
+            out.sort_unstable();
+            g.expire_flush_in_flight = true;
+        }
+        out
+    }
+
+    pub(crate) fn commit_expire_seqs_and_unclaim(&self, seqs: &[u64]) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for &seq in seqs {
+            g.pending_expired_seqs.remove(&seq);
+        }
+        g.expire_flush_in_flight = false;
+    }
+
+    pub(crate) fn unclaim_expire_flush(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.expire_flush_in_flight = false;
+    }
+
     /// Commit a `WAL_CMD_QUEUE_EXPIRE_SEQS` batch on the live leader after WAL commit succeeds,
     /// removing the sequences from `pending_expired_seqs` (`total_expired` was already
     /// incremented once when each message expired locally).
@@ -1445,68 +1737,53 @@ impl QueueObject {
     /// Counts each live message removed; a seq already expired locally (in `pending_expired_seqs`)
     /// is removed from the pending set without double-counting; unknown seqs are ignored.
     pub fn replay_expire_seqs(&self, seqs: &[u64]) {
-        if seqs.is_empty() {
-            return;
-        }
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.wal_tracked = true;
-        let seq_set: HashSet<u64, FastBuildHasher> = seqs.iter().copied().collect();
-        let mut newly_expired = 0u64;
-        let mut i = 0;
-        while i < g.ready.len() {
-            let seq = g.ready[i].seq;
-            if seq_set.contains(&seq) {
-                let item = g.remove_ready_at(i);
-                g.remove_wait_expiry(item.expire_at_ms, item.seq);
-                g.pinned_ready_seqs.remove(&seq);
-                if !g.tombstones.remove(&seq) {
-                    newly_expired += 1;
-                }
-            } else {
-                i += 1;
-            }
-        }
-        for seq in seq_set {
-            g.pending_expired_seqs.remove(&seq);
-        }
-        g.total_expired += newly_expired;
-        g.drain_front_tombstones();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay_expired(seqs);
     }
 
     /// Remove specific acknowledged sequence numbers during WAL replay (reconstructing durable
     /// queue state after a crash/restart).
     pub fn replay_ack_seqs(&self, seqs: &[u64]) {
+        self.replay_ack_with_expiry(seqs, &[]);
+    }
+
+    pub(crate) fn replay_ack_with_expiry(&self, seqs: &[u64], expired: &[u64]) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.replay_expired(expired);
         g.wal_tracked = true;
         if seqs.is_empty() {
             return;
         }
-        let seq_set: HashSet<u64, FastBuildHasher> = seqs.iter().copied().collect();
-        let mut accounted: HashSet<u64, FastBuildHasher> =
-            HashSet::with_hasher(FastBuildHasher::new());
         let mut removed = 0u64;
-        let mut i = 0;
-        while i < g.ready.len() {
-            let seq = g.ready[i].seq;
-            if seq_set.contains(&seq) {
-                let item = g.remove_ready_at(i);
-                g.remove_wait_expiry(item.expire_at_ms, item.seq);
-                g.tombstones.remove(&seq);
-                g.pinned_ready_seqs.remove(&seq);
-                g.pending_expired_seqs.remove(&seq);
-                accounted.insert(seq);
-                removed += 1;
-            } else {
-                i += 1;
-            }
-        }
-        for seq in seq_set {
-            if !accounted.contains(&seq) && g.pending_expired_seqs.remove(&seq) {
+        for &seq in seqs {
+            g.drain_front_tombstones();
+            if let Some(idx) = g.find_ready_index(seq) {
+                if idx == 0 {
+                    let item = g.pop_ready_front().unwrap();
+                    g.remove_wait_expiry(item.expire_at_ms, item.seq);
+                    g.tombstones.remove(&seq);
+                    g.pinned_ready_seqs.remove(&seq);
+                    g.pending_expired_seqs.remove(&seq);
+                    removed += 1;
+                } else {
+                    let exp = g.ready[idx].expire_at_ms;
+                    g.remove_wait_expiry(exp, seq);
+                    g.pinned_ready_seqs.remove(&seq);
+                    let newly_tombstoned = g.tombstones.insert(seq);
+                    let was_pending_expired = g.pending_expired_seqs.remove(&seq);
+                    if newly_tombstoned || was_pending_expired {
+                        removed += 1;
+                    }
+                }
+            } else if g.pending_expired_seqs.remove(&seq) {
                 removed += 1;
             }
         }
         g.total_acked += removed;
         g.drain_front_tombstones();
+        g.maybe_compact_ready();
     }
 
     pub fn stats(&self, now_ms: u64) -> QueueStatsResp {
@@ -1687,7 +1964,7 @@ impl QueueObject {
             eff_now: u64,
         ) -> InFlightView {
             let pinned =
-                !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains(&did);
+                !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains_key(&did);
             if pinned || inf.expires_at_ms > now_ms {
                 InFlightView::InFlight
             } else if inf.entry.expire_at_ms != 0 && inf.entry.expire_at_ms <= eff_now {
@@ -2079,6 +2356,7 @@ impl QueueObject {
         g.total_redelivered = total_redelivered;
         g.total_expired = total_expired;
         g.pending_expired_seqs.clear();
+        g.expire_flush_in_flight = false;
         g.pinned_ready_seqs.clear();
         g.pinned_in_flight_dids.clear();
         g.tombstones.clear();
@@ -2685,7 +2963,7 @@ mod tests {
         let _ = mono.sample(&f);
 
         // Client A starts durable QueueAck([did]) -> peeks & pins seq=[1], releases lock for WAL commit.
-        let ack_pin = f.queue.peek_ack_seqs(&[did]);
+        let ack_pin = f.queue.peek_ack_seqs(&[did], &f.clock);
         assert_eq!(ack_pin.seqs(), &[1]);
 
         // Concurrently, Client B sends a non-durable QueueAck([did]).
@@ -2702,6 +2980,73 @@ mod tests {
         assert_eq!(st.in_flight, 0);
         assert_eq!(st.total_acked, 1);
         assert_eq!(st.total_expired, 1);
+    }
+
+    #[test]
+    fn a_refused_pinned_delivery_expires_at_release() {
+        for rewind in [false, true] {
+            let f = Fixture::new(false, 1000);
+            f.put_with_wait(b"only", 15);
+            let dids = f.get(1);
+            let pin = f.queue.peek_ack_seqs(&dids, &f.clock);
+            assert_eq!(pin.seqs(), &[0]);
+            f.queue.give_back_refused(&dids, f.clock.now_ms());
+            f.clock.advance_ms(50);
+            if rewind {
+                // A nack has already observed the later time.
+                f.queue.nack(&[], f.clock.now_ms());
+                f.clock.set_ms(1000);
+            }
+            drop(pin);
+            let stats = f.queue.stats(f.clock.now_ms());
+            assert_eq!(
+                (
+                    stats.queued,
+                    stats.in_flight,
+                    stats.total_expired,
+                    stats.total_redelivered
+                ),
+                (0, 0, 1, 0),
+                "rewind={rewind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_pinned_delivery_follows_the_ack_outcome() {
+        for commit in [false, true] {
+            let f = Fixture::new(false, 1000);
+            f.put(b"first");
+            f.put(b"second");
+            f.put(b"accepted");
+            let dids = f.get(3);
+            let pin = f.queue.peek_ack_seqs(&dids, &f.clock);
+            assert_eq!(pin.seqs(), &[0, 1, 2]);
+            f.queue.give_back_refused(&dids[..2], f.clock.now_ms());
+            assert_eq!(f.queue.nack(&dids, f.clock.now_ms()), 0);
+            let held = f.queue.stats(f.clock.now_ms());
+            assert_eq!((held.queued, held.in_flight), (0, 3));
+            if commit {
+                assert_eq!(f.queue.commit_ack_dids_and_seqs(pin), 3);
+            } else {
+                drop(pin);
+            }
+            let stats = f.queue.stats(f.clock.now_ms());
+            if commit {
+                assert_eq!(
+                    (stats.in_flight, stats.total_acked, stats.total_redelivered),
+                    (0, 3, 0)
+                );
+            } else {
+                assert_eq!(
+                    (stats.in_flight, stats.total_acked, stats.total_redelivered),
+                    (1, 0, 2)
+                );
+                let retry = f.get_decoded(3, false);
+                assert_eq!(retry.iter().map(|item| item.1).collect::<Vec<_>>(), [0, 1]);
+            }
+            assert!(f.get(1).is_empty());
+        }
     }
 
     #[test]
@@ -2815,7 +3160,7 @@ mod tests {
 
         // At t=1_450, durable QueueAck peeks & pins did.
         f.clock.set_ms(1_450);
-        let ack_pin = f.queue.peek_ack_seqs(&[did]);
+        let ack_pin = f.queue.peek_ack_seqs(&[did], &f.clock);
         assert_eq!(ack_pin.seqs(), &[0]);
 
         // While WAL commit runs, clock advances past both wait (1_100) and visibility (1_500).
@@ -2875,7 +3220,7 @@ mod tests {
 
         // 3. At t=1_099, Consumer A begins durable QueueAck([did_a]).
         f.clock.set_ms(1_099);
-        let ack_pin = f.queue.peek_ack_seqs(&[did_a]);
+        let ack_pin = f.queue.peek_ack_seqs(&[did_a], &f.clock);
         assert_eq!(ack_pin.seqs(), &[0]);
 
         // 4. At t=1_105 (while WAL ack is in flight), Consumer B tries to QueueGet.
@@ -2944,7 +3289,7 @@ mod tests {
 
             let items = f.get_decoded_vis(1, 500, false);
             let did = items[0].0;
-            let ack_pin = f.queue.peek_ack_seqs(&[did]);
+            let ack_pin = f.queue.peek_ack_seqs(&[did], &f.clock);
             assert_eq!(ack_pin.seqs(), &[0]);
 
             // Concurrent explicit nack while durable ack is committing.
@@ -3024,7 +3369,7 @@ mod tests {
             let mut mono = MonotonicExpired::new();
             f.put_with_wait(b"m0", 100);
             let did = f.get_decoded_vis(1, 200, false)[0].0;
-            let pin = f.queue.peek_ack_seqs(&[did]);
+            let pin = f.queue.peek_ack_seqs(&[did], &f.clock);
             assert_eq!(pin.seqs(), &[0]);
 
             f.clock.set_ms(1_300);
@@ -3110,13 +3455,12 @@ mod tests {
         assert_eq!((st.queued, st.total_expired), (1, 3));
     }
 
-    struct ClockAdvancingBlobStore {
+    struct OnReadBlobStore {
         inner: MemoryStore,
-        clock: Arc<ManualClock>,
-        advance_on_get_ms: u64,
+        on_read: Box<dyn Fn() + Send + Sync>,
     }
 
-    impl rvisor_blob::BlobStore for ClockAdvancingBlobStore {
+    impl rvisor_blob::BlobStore for OnReadBlobStore {
         fn put(
             &self,
             id: &BlobId,
@@ -3126,7 +3470,7 @@ mod tests {
         }
 
         fn get(&self, id: &BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
-            self.clock.advance_ms(self.advance_on_get_ms);
+            (self.on_read)();
             self.inner.get(id)
         }
 
@@ -3163,12 +3507,54 @@ mod tests {
     }
 
     #[test]
+    fn closed_fast_path_peek_leaves_ready_items_unpinned() {
+        let f = Fixture::new(true, 1000);
+        f.put(b"ready");
+        f.queue.close_and_wake();
+        let mut out = BinWriter::new();
+        let pin = f
+            .queue
+            .peek_fast_path_into_writer(1, &f.clock, &f.spiller, &mut out)
+            .unwrap();
+        assert!(pin.is_empty(), "selected {:?}", pin.seqs());
+        assert!(out.as_slice().is_empty());
+        assert_eq!(f.queue.stats(f.clock.now_ms()).queued, 1);
+    }
+
+    #[test]
+    fn fast_path_peek_closed_during_spill_resolution_pins_nothing() {
+        let clock = ManualClock::new(1000);
+        let queue = Arc::new(QueueObject::new(true, 500, 0));
+        let closing = queue.clone();
+        let store = OnReadBlobStore {
+            inner: MemoryStore::new(),
+            on_read: Box::new(move || closing.close_and_wake()),
+        };
+        let spiller = BlobSpiller::new(Arc::new(store), 8);
+        let item = spiller.store_slice(&[7; 32]).unwrap();
+        assert!(item.is_spilled());
+        queue.put_batch(vec![item], 0, &clock);
+        let mut out = BinWriter::new();
+        let pin = queue
+            .peek_fast_path_into_writer(1, &clock, &spiller, &mut out)
+            .unwrap();
+        assert!(queue.is_closed());
+        assert!(pin.is_empty(), "selected {:?}", pin.seqs());
+        assert!(out.as_slice().is_empty());
+        assert_eq!(queue.stats(clock.now_ms()).queued, 1);
+    }
+
+    #[test]
     fn fast_path_peek_rechecks_expiry_after_resolving_spilled_blobs() {
         let clock = Arc::new(ManualClock::new(1_000));
-        let store = Arc::new(ClockAdvancingBlobStore {
+        let store = Arc::new(OnReadBlobStore {
             inner: MemoryStore::new(),
-            clock: Arc::clone(&clock),
-            advance_on_get_ms: 200,
+            on_read: Box::new({
+                let clock = clock.clone();
+                move || {
+                    clock.advance_ms(200);
+                }
+            }),
         });
         let spiller = BlobSpiller::new(store, 8);
         let queue = QueueObject::new(true, 500, 0);
@@ -3185,9 +3571,11 @@ mod tests {
         // At t=1_000 both are live, but resolving spilled blobs advances clock past 1_100.
         // Re-checking after blob resolution must expire seq=0 and return only seq=1.
         let mut out = BinWriter::new();
+        let mut swept = false;
         let pin = queue
-            .peek_fast_path_into_writer(2, clock.as_ref(), &spiller, &mut out)
+            .peek_fast_path_tracking_sweep(2, clock.as_ref(), &spiller, &mut out, &mut swept)
             .unwrap();
+        assert!(swept);
         assert_eq!(pin.seqs(), &[1]);
 
         let mut r = BinReader::new(out.as_slice());
@@ -3201,6 +3589,30 @@ mod tests {
         queue.commit_fast_path_pop(pin);
         let st = queue.stats(clock.now_ms());
         assert_eq!((st.queued, st.total_acked, st.total_expired), (0, 1, 1));
+
+        let leased = QueueObject::new(false, 500, 0);
+        let payload = spiller.store_slice(&[b'C'; 32]).unwrap();
+        let (seq, expiry) = leased.reserve_put(1, 100, clock.now_ms());
+        leased.commit_put_batch(seq, expiry, vec![payload], clock.as_ref());
+        swept = false;
+        out.clear();
+        let ids = leased
+            .get_tracking_sweep(
+                "reader",
+                1,
+                0,
+                500,
+                false,
+                clock.as_ref(),
+                &spiller,
+                &AtomicBool::new(false),
+                None,
+                &mut out,
+                &mut swept,
+            )
+            .unwrap();
+        assert!(swept && ids.is_empty());
+        assert_eq!(out.as_slice(), 0u32.to_le_bytes());
     }
 
     fn decode_peek_resp(buf: &[u8]) -> crate::proto::QueuePeekResp {
@@ -3318,7 +3730,7 @@ mod tests {
             });
         }
         for (&did, inf) in &g.in_flight {
-            let pinned = g.pinned_in_flight_dids.contains(&did);
+            let pinned = g.pinned_in_flight_dids.contains_key(&did);
             let (state, vis, cid) = if pinned || inf.expires_at_ms > now_ms {
                 in_flight += 1;
                 (
@@ -3485,12 +3897,12 @@ mod tests {
                                 queue.ack(&[did]);
                             }
                             1 => {
-                                let pin = queue.peek_ack_seqs(&[did]);
+                                let pin = queue.peek_ack_seqs(&[did], &clock);
                                 assert_queue_invariants(&queue);
                                 queue.commit_ack_dids_and_seqs(pin);
                             }
                             _ => {
-                                let pin = queue.peek_ack_seqs(&[did]);
+                                let pin = queue.peek_ack_seqs(&[did], &clock);
                                 assert_queue_invariants(&queue);
                                 drop(pin);
                                 live_dids.push(did);

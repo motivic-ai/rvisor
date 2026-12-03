@@ -53,7 +53,7 @@ impl FakeSandbox {
         self.write_guest("lifetime", "3600\n");
         self.write_guest("snapshot", "");
         self.write_guest("fork", "");
-        self.write_meta("job_id", "3:42\n");
+        self.write_meta("job_id", "job-001g00000000001a\n");
         self.write_meta("template", "ubuntu-slim\n");
         self.write_meta("region", "us-east-1\n");
         self.write_meta("tier", "spot\n");
@@ -139,7 +139,7 @@ fn sandbox_info_reads_meta_events_and_maintenance() {
     assert!(guest.is_inside_sandbox());
 
     let info = guest.sandbox_info().expect("sandbox_info");
-    assert_eq!(info.job_id.as_deref(), Some("3:42"));
+    assert_eq!(info.job_id.as_deref(), Some("job-001g00000000001a"));
     assert_eq!(info.parsed_job_id(), Some(JobId::new(3, 42)));
 
     assert_eq!(info.template.as_deref(), Some("ubuntu-slim"));

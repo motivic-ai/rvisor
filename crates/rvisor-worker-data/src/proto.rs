@@ -16,6 +16,8 @@
 //! directly on caller-owned reusable `Vec<u8>` scratch buffers so steady-state RPCs perform zero
 //! per-frame heap allocations on the transport path.
 
+use std::time::Duration;
+
 use rvisor_protocol::JobId;
 use rvisor_ring::{RingConfig, RingPairConfig};
 
@@ -39,8 +41,13 @@ pub const DEFAULT_DATA_RING_CAPACITY: u32 = 1024 * 1024;
 /// Default maximum message length per `rvisor-ring` frame (512 KiB).
 pub const DEFAULT_DATA_MAX_MSG_LEN: u32 = 512 * 1024;
 
-/// Default adaptive busy-spin iterations on worker-data rings.
+/// Default adaptive busy-spin iterations on worker-data rings (used as `RingConfig` fallback;
+/// accepted sessions apply [`DEFAULT_DATA_SPIN_BUDGET`]).
 pub const DEFAULT_DATA_SPIN_ITERS: u32 = 1024;
+
+/// Default time-bounded pre-sleep spin budget on worker-data rings (20 µs, matching the pager
+/// client's budget and portable across x86_64/ARM64 `PAUSE`/`YIELD` speeds).
+pub const DEFAULT_DATA_SPIN_BUDGET: Duration = Duration::from_micros(20);
 
 /// Hard upper bound on item count in a single batch frame (defends against untrusted peers).
 pub const MAX_BATCH_ITEMS: usize = 65_536;

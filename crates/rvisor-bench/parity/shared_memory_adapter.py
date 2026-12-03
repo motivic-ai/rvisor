@@ -25,6 +25,7 @@ FAULT_DROP_ACKED_QUEUE_ITEM = "drop_acked_queue_item"
 FAULT_STALE_DICT_VALUE = "stale_dict_value"
 FAULT_CLIENT_FATAL = "client_fatal"
 FAULT_REJECT_GET = "reject_get"
+FAULT_REJECT_DICT_PUT = "reject_dict_put"
 FAULT_STUCK_CALL = "stuck_call"
 
 ALL_SHARED_FAULTS: frozenset[str] = frozenset(
@@ -33,6 +34,7 @@ ALL_SHARED_FAULTS: frozenset[str] = frozenset(
         FAULT_STALE_DICT_VALUE,
         FAULT_CLIENT_FATAL,
         FAULT_REJECT_GET,
+        FAULT_REJECT_DICT_PUT,
         FAULT_STUCK_CALL,
     }
 )
@@ -191,6 +193,8 @@ class SharedMemoryServer:
                 return {"ok": False, "error": "server stopped during stuck call"}
 
             if op == "dict_put":
+                if self._fault == FAULT_REJECT_DICT_PUT:
+                    return {"ok": False, "rejected": True, "error": "injected put rejection"}
                 key = str(req["key"])
                 raw = _b64d(str(req["value_b64"]))
                 store = self._dicts.setdefault(name, {})

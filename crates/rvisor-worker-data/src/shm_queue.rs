@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use rvisor_ring::{MultiProducer, RingConfig, RingConsumer, RingError, RingProducer, ShmRing};
+use rvisor_ring::{
+    MultiProducer, RingConfig, RingConsumer, RingError, RingProducer, ShmRing, SpinPolicy,
+};
 
 use crate::error::WorkerDataError;
 use crate::proto::{BatchSliceIter, MAX_BATCH_ITEMS, QueueDelivery};
@@ -50,8 +52,10 @@ pub const DEFAULT_SHM_QUEUE_RING_CAPACITY: u32 = 1024 * 1024;
 /// `tests/bench.rs` and `BENCHMARKS.md`).
 pub const DEFAULT_SHM_QUEUE_MAX_MSG_LEN: u32 = 64 * 1024;
 
-/// Default adaptive busy-spin iterations for direct single-reader queues.
-pub const DEFAULT_SHM_QUEUE_SPIN_ITERS: u32 = 4096;
+/// Default busy-spin iterations before a direct single-reader queue sleeps. Chosen by
+/// `benches/ring_spin.rs` (the record is in the crate's `BENCHMARKS.md`): about 18 µs on the
+/// host it ran on.
+pub const DEFAULT_SHM_QUEUE_SPIN_ITERS: u32 = 1024;
 
 /// Hard upper bound on queue visibility timeouts (24 hours), preventing monotonic `Instant`
 /// overflow when callers supply untrusted durations over the wire.
@@ -61,7 +65,7 @@ pub const MAX_VISIBILITY_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_VISIBILITY_TIMEOUT: Duration = Duration::from_millis(MAX_VISIBILITY_TIMEOUT_MS);
 
 /// Default [`RingConfig`] for direct shared-memory single-reader queues (1 MiB L2-resident ring,
-/// 64 KiB max packed frame, 4096 adaptive spin iterations).
+/// 64 KiB max packed frame, [`DEFAULT_SHM_QUEUE_SPIN_ITERS`] spin iterations).
 pub fn default_shm_queue_ring_config() -> RingConfig {
     RingConfig::new(
         DEFAULT_SHM_QUEUE_RING_CAPACITY,
@@ -110,7 +114,12 @@ impl LocalShmQueueProducer {
         cons_wake_tx_fd: OwnedFd,
         spin_iters: u32,
     ) -> Result<Self, WorkerDataError> {
-        let producer = RingProducer::attach(shm_fd, prod_wake_rx_fd, cons_wake_tx_fd, spin_iters)?;
+        let producer = RingProducer::attach(
+            shm_fd,
+            prod_wake_rx_fd,
+            cons_wake_tx_fd,
+            SpinPolicy::Iters(spin_iters),
+        )?;
         Ok(Self::from_producer(producer))
     }
 
@@ -249,6 +258,16 @@ impl LocalShmQueueProducer {
     pub fn set_spin_iters(&mut self, spin_iters: u32) {
         self.producer.set_spin_iters(spin_iters);
     }
+
+    /// Override pre-sleep [`SpinPolicy`] on the underlying ring.
+    pub fn set_spin_policy(&mut self, policy: SpinPolicy) {
+        self.producer.set_spin_policy(policy);
+    }
+
+    /// Return the active pre-sleep [`SpinPolicy`] on the underlying ring.
+    pub const fn spin_policy(&self) -> SpinPolicy {
+        self.producer.spin_policy()
+    }
 }
 
 /// Thread-safe, cloneable multi-producer handle feeding a direct shared-memory single-reader Queue.
@@ -383,7 +402,12 @@ impl LocalShmQueueConsumer {
         prod_wake_tx_fd: OwnedFd,
         spin_iters: u32,
     ) -> Result<Self, WorkerDataError> {
-        let consumer = RingConsumer::attach(shm_fd, cons_wake_rx_fd, prod_wake_tx_fd, spin_iters)?;
+        let consumer = RingConsumer::attach(
+            shm_fd,
+            cons_wake_rx_fd,
+            prod_wake_tx_fd,
+            SpinPolicy::Iters(spin_iters),
+        )?;
         Ok(Self::from_consumer(consumer))
     }
 
@@ -631,6 +655,16 @@ impl LocalShmQueueConsumer {
     /// Override adaptive spin count on the underlying ring.
     pub fn set_spin_iters(&mut self, spin_iters: u32) {
         self.consumer.set_spin_iters(spin_iters);
+    }
+
+    /// Override pre-sleep [`SpinPolicy`] on the underlying ring.
+    pub fn set_spin_policy(&mut self, policy: SpinPolicy) {
+        self.consumer.set_spin_policy(policy);
+    }
+
+    /// Return the active pre-sleep [`SpinPolicy`] on the underlying ring.
+    pub const fn spin_policy(&self) -> SpinPolicy {
+        self.consumer.spin_policy()
     }
 }
 

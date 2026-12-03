@@ -23,8 +23,13 @@ pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 3;
 /// Fixed byte length of the `RVDR` frame header.
 pub const RVDR_HEADER_LEN: usize = 20;
 
-/// Default adaptive busy-spin count on warden-side attached rings.
+/// Default adaptive busy-spin count on warden-side attached rings (legacy count fallback;
+/// Unix-connected clients apply [`DEFAULT_WARDEN_SPIN_BUDGET`]).
 pub const DEFAULT_WARDEN_SPIN_ITERS: u32 = 1024;
+
+/// Default time-bounded pre-sleep spin budget on warden-side attached rings (20 µs, matching the
+/// worker relay and pager client, portable across x86_64/ARM64 `PAUSE`/`YIELD` speeds).
+pub const DEFAULT_WARDEN_SPIN_BUDGET: Duration = Duration::from_micros(20);
 
 /// Hard cap on item count in a single decoded batch (guards against malicious peers).
 pub const MAX_BATCH_ITEMS: usize = 65_536;

@@ -1705,6 +1705,7 @@ impl SandboxFs {
             vfs: Arc::downgrade(&self.vfs),
             fs_ctx: self.fs_ctx,
             base_ctx: self.vfs.fs_contexts().snapshot(self.fs_ctx).ok(),
+            kernel: Weak::new(),
             fds: Arc::downgrade(&self.fd_table),
             base_fds,
             devfs_mount: self.devfs_mount,
@@ -1935,7 +1936,6 @@ impl SandboxFs {
         if !std::mem::take(&mut self.live) {
             return None;
         }
-        self.installed_gpus = None;
         if let Some(tty) = self.tty.take() {
             tty.shutdown(&self.vfs, thread);
         }
@@ -1945,6 +1945,10 @@ impl SandboxFs {
             volumes.stop_recalls();
         }
         self.vfs.close_all_fds(thread, &self.fd_table);
+        // A GPU file kept open by a socket queue is closed when the VFS is dropped.
+        if let Some(gpus) = self.installed_gpus.take() {
+            gpus.abandon_broker();
+        }
         self.vfs.release_file_contents(thread);
         self.vfs.unpin_fs_context(thread, self.fs_ctx);
         let volume_sync_error = self
@@ -2404,6 +2408,7 @@ pub struct FsSnapshotGuard {
     vfs: Weak<Vfs>,
     fs_ctx: Handle<FsContext>,
     base_ctx: Option<FsContextState>,
+    pub(crate) kernel: Weak<rvisor_kernel_sys::Kernel>,
     fds: Weak<FdTable>,
     base_fds: Vec<(u32, Handle<FileDescription>, u32)>,
     devfs_mount: Handle<Mount>,
@@ -2415,6 +2420,24 @@ pub struct FsSnapshotGuard {
 }
 
 impl FsSnapshotGuard {
+    fn init_fds(&self, vfs: &Vfs, thread: &RegisteredThread) -> Option<Arc<FdTable>> {
+        let tasks = vfs.tasks();
+        if let Some(kernel) = self.kernel.upgrade() {
+            let init = tasks.init_thread_group();
+            let leader = tasks.thread_group_meta(thread, init)?.leader;
+            return kernel.task_fd_table(leader).or_else(|| {
+                tasks
+                    .thread_group_tasks(init)?
+                    .into_iter()
+                    .find_map(|t| kernel.task_fd_table(t))
+            });
+        }
+        tasks
+            .thread_group_meta(thread, tasks.init_thread_group())
+            .and_then(|meta| vfs.proc_files(meta.tgid))
+            .or_else(|| self.fds.upgrade())
+    }
+
     /// Return `true` when this sandbox has mounted shared volumes (static for its lifetime).
     pub(crate) const fn has_volumes(&self) -> bool {
         self.has_volumes
@@ -2526,7 +2549,7 @@ impl FsSnapshotGuard {
             mounts.iter().map(|m| (m.mount_handle, m)).collect();
 
         // 3. Open file descriptions of any kind across every live task's FD table.
-        let init_fd_arc = self.fds.upgrade();
+        let init_fd_arc = self.init_fds(&vfs, &thread);
         let mut fallback_tables: Vec<(u32, &FdTable)> = Vec::new();
         let tables: &[(u32, &FdTable)] = if fd_tables.is_empty() {
             if let Some(ref ft) = init_fd_arc {
@@ -2626,11 +2649,13 @@ impl FsSnapshotGuard {
     ///   unsupported FDs fail closed during `VfsSnapshot::capture_filtered`.
     /// - When `parts` does not include [`SnapshotParts::FILESYSTEM`], `--tty`, open FDs,
     ///   `FsContext`, and `TmpFs` remain strictly checked against the boot baseline,
-    ///   exempting `/run/rvisor` and (when `parts` includes [`SnapshotParts::GPU`])
-    ///   registered GPU device nodes installed in `/dev` for this sandbox.
+    ///   exempting only `/run/rvisor`. Open GPU device nodes are refused whatever
+    ///   `parts` holds.
     pub fn check_for_parts(&self, parts: SnapshotParts) -> Result<(), SnapshotError> {
         let allow_fs_capture = parts.contains(SnapshotParts::FILESYSTEM);
-        let allow_gpu_dev_fds = parts.contains(SnapshotParts::GPU);
+        // After `rvisor-gpu-checkpoint quiesce`, a checkpointed CUDA process holds no
+        // `/dev/nvidia*` FDs; any that remain must refuse the snapshot.
+        let allow_gpu_dev_fds = false;
         match self.uncaptured_state(allow_fs_capture, allow_gpu_dev_fds, false) {
             None => Ok(()),
             Some(why) => Err(SnapshotError::InvalidArgument(format!(
@@ -2645,8 +2670,7 @@ impl FsSnapshotGuard {
         parts: SnapshotParts,
     ) -> Result<(), SnapshotError> {
         let allow_fs_capture = parts.contains(SnapshotParts::FILESYSTEM);
-        let allow_gpu_dev_fds = parts.contains(SnapshotParts::GPU);
-        match self.uncaptured_state(allow_fs_capture, allow_gpu_dev_fds, true) {
+        match self.uncaptured_state(allow_fs_capture, false, true) {
             None => Ok(()),
             Some(why) => Err(SnapshotError::InvalidArgument(format!(
                 "live snapshot refused: {why}"
@@ -2691,7 +2715,7 @@ impl FsSnapshotGuard {
         } else {
             fs_contexts
         };
-        let init_fd_arc = self.fds.upgrade();
+        let init_fd_arc = self.init_fds(&vfs, &thread);
         let mut fallback_tables: Vec<(u32, &FdTable)> = Vec::new();
         let tables: &[(u32, &FdTable)] = if fd_tables.is_empty() {
             if let Some(ref ft) = init_fd_arc {
@@ -2867,11 +2891,7 @@ impl FsSnapshotGuard {
         &self,
         tasks: &TaskTables,
     ) -> Result<Option<Vec<u8>>, SnapshotError> {
-        let (Some(vfs), Some(fds), Some(guestfs)) = (
-            self.vfs.upgrade(),
-            self.fds.upgrade(),
-            self.guestfs.upgrade(),
-        ) else {
+        let (Some(vfs), Some(guestfs)) = (self.vfs.upgrade(), self.guestfs.upgrade()) else {
             return Ok(None);
         };
         if !self.guestfs_mount.is_valid() {
@@ -2879,6 +2899,9 @@ impl FsSnapshotGuard {
         }
 
         let thread = vfs.quiescence().register();
+        let Some(fds) = self.init_fds(&vfs, &thread) else {
+            return Ok(None);
+        };
         let guestfs_fs = guestfs.filesystem();
         let mut open_fds = Vec::new();
         let mut desc_ids: HashMap<Handle<FileDescription>, u64> = HashMap::new();
@@ -2972,43 +2995,55 @@ impl FsSnapshotGuard {
             return Some("the sandbox filesystem is gone");
         };
         if !allow_fs_capture {
-            let Some(fds) = self.fds.upgrade() else {
+            let thread = vfs.quiescence().register();
+            let Some(init) = self.init_fds(&vfs, &thread) else {
                 return Some("the sandbox filesystem is gone");
             };
-            let cur_fds = fd_state(&fds);
-            if cur_fds != self.base_fds {
-                // Exempt open FDs mounted on `/run/rvisor`: they are captured into
-                // `SnapshotManifest::guestfs_state` alongside `/run/rvisor/signal`
-                // registrations, active `/run/rvisor/hold` records, and pending transaction
-                // state, and restored at their exact original FD numbers on resume/clone (#659).
-                //
-                // When capturing `SnapshotParts::GPU`, also exempt open FDs referring to the
-                // specific registered GPU device nodes installed in `/dev` for this sandbox.
-                let gpu_kind = if allow_gpu_dev_fds && self.devfs_mount.is_valid() {
-                    self.gpu_file_kind.map(FileKind::raw)
-                } else {
-                    None
-                };
-                let allowed = (self.guestfs_mount.is_valid() || gpu_kind.is_some()) && {
-                    let thread = vfs.quiescence().register();
-                    let pin = thread.pin();
-                    let filtered: Vec<_> = cur_fds
-                        .into_iter()
-                        .filter(|&(_, file, _)| {
-                            vfs.file_table().meta_lockfree(&pin, file).is_none_or(|m| {
-                                let is_guestfs =
-                                    self.guestfs_mount.is_valid() && m.mount == self.guestfs_mount;
-                                let is_gpu_dev = gpu_kind.is_some_and(|kind| {
-                                    m.mount == self.devfs_mount && m.kind == kind
-                                });
-                                !(is_guestfs || is_gpu_dev)
+            // Restore puts every task on one table: the baseline plus the guestfs descriptors
+            // captured from init's. Every table in use has to be that table's equal.
+            let (live, boot) = match self.kernel.upgrade() {
+                Some(kernel) => (kernel.fd_tables(), None),
+                None => (Vec::new(), self.fds.upgrade()),
+            };
+            let init_fds = fd_state(&init);
+            if live.iter().any(|fds| fd_state(fds) != init_fds) {
+                return Some("guest changed its open fds");
+            }
+            for fds in boot.iter().chain([&init]) {
+                let cur_fds = fd_state(fds);
+                if cur_fds != self.base_fds {
+                    // Exempt open FDs mounted on `/run/rvisor`: they are captured into
+                    // `SnapshotManifest::guestfs_state` alongside `/run/rvisor/signal`
+                    // registrations, active `/run/rvisor/hold` records, and pending transaction
+                    // state, and restored at their exact original FD numbers on resume/clone (#659).
+                    //
+                    // When capturing `SnapshotParts::GPU`, also exempt open FDs referring to the
+                    // specific registered GPU device nodes installed in `/dev` for this sandbox.
+                    let gpu_kind = if allow_gpu_dev_fds && self.devfs_mount.is_valid() {
+                        self.gpu_file_kind.map(FileKind::raw)
+                    } else {
+                        None
+                    };
+                    let allowed = (self.guestfs_mount.is_valid() || gpu_kind.is_some()) && {
+                        let pin = thread.pin();
+                        let filtered: Vec<_> = cur_fds
+                            .into_iter()
+                            .filter(|&(_, file, _)| {
+                                vfs.file_table().meta_lockfree(&pin, file).is_none_or(|m| {
+                                    let is_guestfs = self.guestfs_mount.is_valid()
+                                        && m.mount == self.guestfs_mount;
+                                    let is_gpu_dev = gpu_kind.is_some_and(|kind| {
+                                        m.mount == self.devfs_mount && m.kind == kind
+                                    });
+                                    !(is_guestfs || is_gpu_dev)
+                                })
                             })
-                        })
-                        .collect();
-                    filtered == self.base_fds
-                };
-                if !allowed {
-                    return Some("guest changed its open fds");
+                            .collect();
+                        filtered == self.base_fds
+                    };
+                    if !allowed {
+                        return Some("guest changed its open fds");
+                    }
                 }
             }
             if vfs.fs_contexts().snapshot(self.fs_ctx).ok() != self.base_ctx {
@@ -3043,6 +3078,7 @@ impl FsSnapshotGuard {
             vfs: Weak::new(),
             fs_ctx: Handle::INVALID,
             base_ctx: None,
+            kernel: Weak::new(),
             fds: Weak::new(),
             base_fds: Vec::new(),
             devfs_mount: Handle::INVALID,
@@ -3073,6 +3109,7 @@ impl FsSnapshotGuard {
             vfs: Arc::downgrade(vfs),
             fs_ctx,
             base_ctx: None,
+            kernel: Weak::new(),
             fds: Arc::downgrade(fds),
             base_fds: Vec::new(),
             devfs_mount: Handle::INVALID,
@@ -4121,6 +4158,52 @@ mod tests {
     }
 
     #[test]
+    fn memory_snapshot_checks_init_replacement_fd_table() {
+        let _ = crate::runtime::ensure_host_initialized();
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let thread = quiescence.register();
+        let init = tasks
+            .spawn_init_process(&thread, Default::default())
+            .unwrap();
+        let fs = SandboxFs::build(
+            &thread,
+            &tasks,
+            Arc::new(NoopContentHost),
+            SandboxFsConfig::default(),
+        )
+        .unwrap();
+        let guard = fs.snapshot_guard();
+        let active = fs.vfs().clone_fd_table(&thread, fs.fd_table()).unwrap();
+        fs.vfs().register_proc_files(init.tgid, &active);
+        let fd = active
+            .dup_from(&thread, fs.vfs().file_table(), 1, 0, false)
+            .unwrap();
+        let err = guard.check_for_parts(SnapshotParts::MEMORY).unwrap_err();
+        assert!(
+            err.to_string().contains("guest changed its open fds"),
+            "{err}"
+        );
+        fs.vfs().close(&thread, &active, fd).unwrap();
+        guard.check_for_parts(SnapshotParts::MEMORY).unwrap();
+
+        // The boot table, as a process that still shares it would change it.
+        let fd = fs
+            .fd_table()
+            .dup_from(&thread, fs.vfs().file_table(), 1, 0, false)
+            .unwrap();
+        let err = guard.check_for_parts(SnapshotParts::MEMORY).unwrap_err();
+        assert!(
+            err.to_string().contains("guest changed its open fds"),
+            "{err}"
+        );
+        fs.vfs().close(&thread, fs.fd_table(), fd).unwrap();
+        guard.check_for_parts(SnapshotParts::MEMORY).unwrap();
+        fs.vfs().close_all_fds(&thread, &active);
+        fs.teardown(&thread);
+    }
+
+    #[test]
     fn guestfs_snapshot_dir_opath_and_dup_correlation() {
         let _ = crate::runtime::ensure_host_initialized();
         let quiescence = QuiescenceDomain::new();
@@ -4138,12 +4221,14 @@ mod tests {
         .unwrap();
         let guard = fs.snapshot_guard();
 
+        let active = fs.vfs().clone_fd_table(&thread, fs.fd_table()).unwrap();
+        fs.vfs().register_proc_files(spawned.tgid, &active);
         let dir_root_fd = fs
             .vfs()
             .open(
                 &thread,
                 fs.fs_ctx(),
-                fs.fd_table(),
+                &active,
                 b"/run/rvisor",
                 OpenFlags::RDONLY | OpenFlags::DIRECTORY,
                 0,
@@ -4154,7 +4239,7 @@ mod tests {
             .open(
                 &thread,
                 fs.fs_ctx(),
-                fs.fd_table(),
+                &active,
                 b"/run/rvisor/meta",
                 OpenFlags::RDONLY | OpenFlags::DIRECTORY | OpenFlags::CLOEXEC,
                 0,
@@ -4165,7 +4250,7 @@ mod tests {
             .open(
                 &thread,
                 fs.fs_ctx(),
-                fs.fd_table(),
+                &active,
                 b"/run/rvisor/events",
                 OpenFlags::RDONLY | OpenFlags::PATH,
                 0,
@@ -4176,14 +4261,13 @@ mod tests {
             .open(
                 &thread,
                 fs.fs_ctx(),
-                fs.fd_table(),
+                &active,
                 b"/run/rvisor/hold",
                 OpenFlags::RDWR,
                 0,
             )
             .unwrap();
-        let hold_dup_fd = fs
-            .fd_table()
+        let hold_dup_fd = active
             .dup_from(&thread, fs.vfs().file_table(), hold_fd, 0, true)
             .unwrap();
 
@@ -4191,6 +4275,7 @@ mod tests {
             .capture_guestfs_state(&tasks)
             .expect("capture")
             .expect("non-empty guestfs state");
+        fs.vfs().close_all_fds(&thread, &active);
         let decoded = GuestFsSnapshotState::decode_bytes(&bytes).expect("decode");
         assert_eq!(decoded.open_fds.len(), 5);
 

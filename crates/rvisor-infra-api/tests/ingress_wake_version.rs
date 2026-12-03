@@ -17,7 +17,7 @@ use rvisor_infra_api::{
     IngressWakeupRequest, IngressWakeupResult, TenantQuotaMode, TenantRecord, TenantRegistry,
 };
 use rvisor_infra_log::{ShardLog, SharedShardLog};
-use rvisor_protocol::{Attempt, JobId, LeaderTerm, PlacementEpoch, PlacementRecord};
+use rvisor_protocol::LeaderTerm;
 
 const ADMIN_KEY: &str = "wake-version-admin-key-01";
 const TENANT_ID: u64 = 10;
@@ -300,7 +300,7 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"cold-blk.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-blk","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"1:9","endpoint":"127.0.0.1:19001","state":"ready"}]}}"#,
+        r#"{"hostname":"cold-blk.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-blk","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-000g000000000009","endpoint":"127.0.0.1:19001","state":"ready"}]}}"#,
     );
     assert_eq!(up.status, 201, "body={}", up.body);
     let blk_ok = blk_handle.join().unwrap();
@@ -457,7 +457,7 @@ fn non_blocking_wakeup_records_idempotent_bounded_demand_and_preserves_blocking(
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"warm.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-warm","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"1:1","endpoint":"127.0.0.1:18081","state":"ready"},{"job_id":"1:2","endpoint":"127.0.0.1:18082","state":"ready"}]}}"#,
+        r#"{"hostname":"warm.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-warm","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-000g000000000001","endpoint":"127.0.0.1:18081","state":"ready"},{"job_id":"job-000g000000000002","endpoint":"127.0.0.1:18082","state":"ready"}]}}"#,
     );
     assert_eq!(r_warm.status, 201, "body={}", r_warm.body);
     let warm_ver = json_u64(&r_warm.body, "directory_version").unwrap();
@@ -797,7 +797,7 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19101","state":"ready"}]}}"#,
+        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19101","state":"ready"}]}}"#,
     );
     assert_eq!(bump.status, 201, "body={}", bump.body);
     let v2 = json_u64(&bump.body, "directory_version").expect("v2");
@@ -841,7 +841,7 @@ fn ingress_version_long_poll_auth_validation_wakeup_timeout_and_fanout() {
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19101","state":"ready"},{"job_id":"0:2","endpoint":"127.0.0.1:19102","state":"ready"}]}}"#,
+        r#"{"hostname":"lp.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-lp","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19101","state":"ready"},{"job_id":"job-0000000000000002","endpoint":"127.0.0.1:19102","state":"ready"}]}}"#,
     );
     assert_eq!(bump2.status, 201, "body={}", bump2.body);
     let v3 = json_u64(&bump2.body, "directory_version").expect("v3");
@@ -1361,7 +1361,7 @@ fn directory_epoch_present_and_consistent_across_internal_ingress_responses() {
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"epoch.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-epoch","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19201","state":"ready"}]}}"#,
+        r#"{"hostname":"epoch.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-epoch","tenant_id":10,"network_id":10,"scale_from_zero":true,"drain_timeout_ms":5000,"replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19201","state":"ready"}]}}"#,
     );
     assert_eq!(bump.status, 201, "body={}", bump.body);
 
@@ -1931,7 +1931,7 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"wake-b.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{"job_id":"0:41","endpoint":"127.0.0.1:19401","state":"ready"}]}}"#,
+        r#"{"hostname":"wake-b.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{"job_id":"job-0000000000000019","endpoint":"127.0.0.1:19401","state":"ready"}]}}"#,
     );
     assert_eq!(write_b.status, 201, "body={}", write_b.body);
 
@@ -1977,7 +1977,7 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
         Some(ADMIN_KEY),
         "PUT",
         "/v1/ingress/routes",
-        r#"{"hostname":"wake-a.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{"job_id":"0:42","endpoint":"127.0.0.1:19402","state":"ready"}]}}"#,
+        r#"{"hostname":"wake-a.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-multi-wake","replicas":[{"job_id":"job-000000000000001a","endpoint":"127.0.0.1:19402","state":"ready"}]}}"#,
     );
     assert_eq!(write_a.status, 201, "body={}", write_a.body);
 
@@ -1996,11 +1996,6 @@ fn wakeup_by_either_hostname_sees_ready_member_written_through_other() {
     );
 }
 
-fn parse_job_id(s: &str) -> JobId {
-    let (shard, seq) = s.split_once(':').expect("job_id shard:seq");
-    JobId::new(shard.parse().unwrap(), seq.parse().unwrap())
-}
-
 #[test]
 fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
     let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
@@ -2017,7 +2012,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
     let api = ApiServer::start(
         ApiConfig::new(
             "127.0.0.1:0".parse().unwrap(),
-            ApiBackend::EmbeddedLog(shared_log.clone()),
+            ApiBackend::EmbeddedLog(shared_log),
         )
         .with_api_key(Some(ADMIN_KEY.into()))
         .with_tenants(tenants)
@@ -2026,7 +2021,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
     .expect("start api");
     let addr = api.local_addr();
 
-    // Create one real sandbox for tenant 10 (unplaced -> default network 10) and one for tenant 20.
+    // Create a sandbox for each tenant.
     let job_a_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
     assert_eq!(job_a_resp.status, 201, "body={}", job_a_resp.body);
     let job_a = json_str(&job_a_resp.body, "job_id").unwrap();
@@ -2034,19 +2029,6 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
     let job_b_resp = http_req(addr, Some(&key_b), "POST", "/v1/sandboxes", "{}");
     assert_eq!(job_b_resp.status, 201, "body={}", job_b_resp.body);
     let job_b = json_str(&job_b_resp.body, "job_id").unwrap();
-    shared_log
-        .append_placement(
-            LeaderTerm(1),
-            PlacementRecord::assigned(
-                parse_job_id(&job_b),
-                1,
-                Attempt(1),
-                PlacementEpoch(1),
-                2002,
-                0,
-            ),
-        )
-        .unwrap();
 
     let lookup = |host: &str| {
         http_req(
@@ -2057,6 +2039,17 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
             "",
         )
     };
+
+    let owned = http_req(
+        addr,
+        Some(&key_a),
+        "POST",
+        "/v1/ingress/routes",
+        &format!(
+            r#"{{"hostname":"a1.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-foreign-rep","replicas":[{{"job_id":"{job_a}","endpoint":"127.0.0.1:19501"}}]}}}}"#
+        ),
+    );
+    assert_eq!(owned.status, 201, "{}", owned.body);
 
     // Case (a1): Admin writes a foreign tenant's replica on tenant 10's service;
     // tenant 10 omits both `network_id` and `replicas` when adding a second host.
@@ -2084,7 +2077,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
         r#"{"hostname":"b1.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-foreign-rep"}}"#,
     );
     assert_eq!(
-        r_a1.status, 403,
+        r_a1.status, 404,
         "case (a1) must reject inherited foreign replica; body={}",
         r_a1.body
     );
@@ -2108,7 +2101,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"a2.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-missing-rep","network_id":10,"replicas":[{"job_id":"0:9999","endpoint":"127.0.0.1:19502","state":"ready"}]}}"#,
+        r#"{"hostname":"a2.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-missing-rep","network_id":10,"replicas":[{"job_id":"job-00000000000009rf","endpoint":"127.0.0.1:19502","state":"ready"}]}}"#,
     );
     assert_eq!(
         seed_missing_rep.status, 201,
@@ -2123,7 +2116,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
         r#"{"hostname":"b2.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-missing-rep"}}"#,
     );
     assert_eq!(
-        r_a2.status, 403,
+        r_a2.status, 404,
         "case (a2) must reject inherited nonexistent replica; body={}",
         r_a2.body
     );
@@ -2131,7 +2124,11 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
         r_a2.body, r_a1.body,
         "foreign vs nonexistent inherited replica must produce identical body"
     );
-    assert!(!r_a2.body.contains("0:9999"), "body={}", r_a2.body);
+    assert!(
+        !r_a2.body.contains("job-00000000000009rf"),
+        "body={}",
+        r_a2.body
+    );
     assert_eq!(lookup("b2.apps.rvisor.local").status, 404);
 
     // Case (a3): Admin writes a foreign network_id (77) on tenant 10's service (with tenant 10's own job);
@@ -2243,7 +2240,7 @@ fn replica_pool_wrong_type_fields_return_400_and_do_not_advance_version() {
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"typed.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-types","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":8000,"max_held":16,"auth_mode":"public","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:19601","state":"ready","reported_load_score":2}]}}"#,
+        r#"{"hostname":"typed.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-types","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":5000,"hold_timeout_ms":8000,"max_held":16,"auth_mode":"public","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:19601","state":"ready","reported_load_score":2}]}}"#,
     );
     assert_eq!(seed.status, 201, "body={}", seed.body);
     let v0 = dir.directory_version();
@@ -2389,23 +2386,23 @@ fn replica_pool_wrong_type_fields_return_400_and_do_not_advance_version() {
         ),
         (
             "replica.endpoint number",
-            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":8080}]"#,
+            r#""service_id":"svc-types","replicas":[{"job_id":"job-0000000000000001","endpoint":8080}]"#,
         ),
         (
             "replica.state number",
-            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:8080","state":123}]"#,
+            r#""service_id":"svc-types","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:8080","state":123}]"#,
         ),
         (
             "replica.state bool",
-            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:8080","state":true}]"#,
+            r#""service_id":"svc-types","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:8080","state":true}]"#,
         ),
         (
             "replica.reported_load_score string",
-            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:8080","reported_load_score":"5"}]"#,
+            r#""service_id":"svc-types","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:8080","reported_load_score":"5"}]"#,
         ),
         (
             "replica.reported_load_score negative",
-            r#""service_id":"svc-types","replicas":[{"job_id":"0:1","endpoint":"127.0.0.1:8080","reported_load_score":-1}]"#,
+            r#""service_id":"svc-types","replicas":[{"job_id":"job-0000000000000001","endpoint":"127.0.0.1:8080","reported_load_score":-1}]"#,
         ),
     ];
 
@@ -2457,7 +2454,7 @@ fn admin_reowning_sole_service_host_starts_from_defaults_without_inheriting_prio
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"move.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-reown","network_id":1001,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth_mode":"public","replicas":[{"job_id":"0:77","endpoint":"127.0.0.1:19777","state":"ready","reported_load_score":5}]}}"#,
+        r#"{"hostname":"move.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-reown","network_id":1001,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth_mode":"public","replicas":[{"job_id":"job-000000000000002d","endpoint":"127.0.0.1:19777","state":"ready","reported_load_score":5}]}}"#,
     );
     assert_eq!(create_a.status, 201, "body={}", create_a.body);
 
@@ -2500,7 +2497,11 @@ fn admin_reowning_sole_service_host_starts_from_defaults_without_inheriting_prio
         Some("bearer_token")
     );
     assert!(lookup.body.contains(r#""replicas":[]"#), "{}", lookup.body);
-    assert!(!lookup.body.contains("0:77"), "{}", lookup.body);
+    assert!(
+        !lookup.body.contains("job-000000000000002d"),
+        "{}",
+        lookup.body
+    );
     assert!(!lookup.body.contains("127.0.0.1:19777"), "{}", lookup.body);
 }
 
@@ -2508,18 +2509,18 @@ fn admin_reowning_sole_service_host_starts_from_defaults_without_inheriting_prio
 fn cross_tenant_service_id_patch_returns_ownership_refusal_without_leaking_owner_pool() {
     let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
     let tenants = TenantRegistry::new();
-    for (tid, name) in [(10u64, "alpha"), (20u64, "beta")] {
+    for (tid, name) in [(1001u64, "alpha"), (20u64, "beta")] {
         tenants
             .create_tenant(TenantRecord::new(tid, name, TenantQuotaMode::HomeShard))
             .unwrap();
     }
-    let key_a = tenants.issue_api_key(10, "ka").unwrap().plaintext_key;
+    let key_a = tenants.issue_api_key(1001, "ka").unwrap().plaintext_key;
     let key_b = tenants.issue_api_key(20, "kb").unwrap().plaintext_key;
 
     let api = ApiServer::start(
         ApiConfig::new(
             "127.0.0.1:0".parse().unwrap(),
-            ApiBackend::EmbeddedLog(shared_log.clone()),
+            ApiBackend::EmbeddedLog(shared_log),
         )
         .with_api_key(Some(ADMIN_KEY.into()))
         .with_tenants(tenants)
@@ -2528,23 +2529,10 @@ fn cross_tenant_service_id_patch_returns_ownership_refusal_without_leaking_owner
     .expect("start api");
     let addr = api.local_addr();
 
-    // Tenant A creates a real sandbox placed on network 1001 and registers `svc-owned-by-a`.
+    // Tenant 1001 creates a real sandbox and registers `svc-owned-by-a`.
     let job_a_resp = http_req(addr, Some(&key_a), "POST", "/v1/sandboxes", "{}");
     assert_eq!(job_a_resp.status, 201, "body={}", job_a_resp.body);
     let job_a = json_str(&job_a_resp.body, "job_id").unwrap();
-    shared_log
-        .append_placement(
-            LeaderTerm(1),
-            PlacementRecord::assigned(
-                parse_job_id(&job_a),
-                1,
-                Attempt(1),
-                PlacementEpoch(1),
-                1001,
-                0,
-            ),
-        )
-        .unwrap();
 
     let create_a = http_req(
         addr,

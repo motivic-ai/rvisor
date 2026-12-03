@@ -15,7 +15,7 @@
 //! than that lapses at the API until its next report.
 
 use std::collections::HashSet;
-use std::io;
+use std::io::{self, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -369,7 +369,8 @@ fn run_pass(
                 let first_in_streak = shared.lock().failing_services.insert(service_id.clone());
                 if first_in_streak {
                     shared.error_logs_emitted.fetch_add(1, Ordering::AcqRel);
-                    eprintln!(
+                    let _ = writeln!(
+                        io::stderr().lock(),
                         "rvisor-infra-edge: load report failed for service `{service_id}`: {err}"
                     );
                 }

@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
 use rvisor_kernel_core::{PlatformError, RegionId};
 
@@ -11,15 +11,76 @@ use crate::host::BackingRegistry;
 
 use super::missing::{MissingWatch, WatchInner, start_watch};
 use super::sys::{
-    MADV_POPULATE_READ, MAP_FAILED, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE, alloc_anon_ram,
-    errno_to_platform_error, last_errno, mmap, unmap_ram,
+    EFAULT, EINVAL, MADV_POPULATE_READ, MAP_FAILED, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE,
+    alloc_anon_ram, errno_to_platform_error, last_errno, mmap, unmap_ram,
 };
+
+/// One bit per host page of a region that has had a [`MissingWatch`]. A set bit says the page
+/// may be missing or refused, so an accessor asks the host for it before touching it. A bit is
+/// set before a watch registers the page and cleared only once the page is in place, so a clear
+/// bit is safe to act on without a lock.
+#[derive(Clone)]
+pub(super) struct Gate {
+    bits: Arc<[AtomicU64]>,
+    page_shift: u32,
+}
+
+// Calls `f` with each bitmap word holding a page of `first..=last` and the mask of those pages,
+// until it returns `true`.
+fn page_words(first: usize, last: usize, mut f: impl FnMut(usize, u64) -> bool) -> bool {
+    for word in first / 64..=last / 64 {
+        let lo = if word == first / 64 { first % 64 } else { 0 };
+        let hi = if word == last / 64 { last % 64 } else { 63 };
+        if f(word, (u64::MAX >> (63 - (hi - lo))) << lo) {
+            return true;
+        }
+    }
+    false
+}
+
+impl Gate {
+    pub(super) fn close(&self, page: usize, count: usize) {
+        if count != 0 {
+            page_words(page, page + count - 1, |word, mask| {
+                self.bits[word].fetch_or(mask, Ordering::SeqCst);
+                false
+            });
+        }
+    }
+
+    pub(super) fn open(&self, page: usize, count: usize) {
+        if count != 0 {
+            page_words(page, page + count - 1, |word, mask| {
+                self.bits[word].fetch_and(!mask, Ordering::SeqCst);
+                false
+            });
+        }
+    }
+
+    fn closed(&self, first: usize, last: usize) -> bool {
+        page_words(first, last, |word, mask| {
+            self.bits[word].load(Ordering::SeqCst) & mask != 0
+        })
+    }
+
+    /// `closed`, small enough to inline into every accessor: also `true` when the pages are
+    /// not all in one word, which leaves the answer to `closed`.
+    #[inline(always)]
+    fn may_be_closed(&self, first: usize, last: usize) -> bool {
+        first / 64 != last / 64
+            || self.bits.get(first / 64).is_none_or(|word| {
+                let mask = (u64::MAX >> (63 - (last % 64 - first % 64))) << (first % 64);
+                word.load(Ordering::SeqCst) & mask != 0
+            })
+    }
+}
 
 pub(super) struct RamMapping {
     base: *mut u8,
     len: usize,
     reserved: bool,
     written: Box<[AtomicU64]>,
+    gate: OnceLock<Gate>,
     watch: RwLock<Option<Weak<WatchInner>>>,
     // Ranges a file piece was mapped over, merged, start to end. Taken after `watch`.
     pieces: Mutex<BTreeMap<usize, usize>>,
@@ -63,6 +124,19 @@ impl RamMapping {
     #[inline]
     pub(super) fn is_reserved(&self) -> bool {
         self.reserved
+    }
+
+    pub(super) fn gate(&self) -> Gate {
+        let gate = self.gate.get_or_init(|| {
+            let page_size = crate::sys::host_page_size();
+            Gate {
+                bits: (0..(self.len / page_size).div_ceil(64))
+                    .map(|_| AtomicU64::new(0))
+                    .collect(),
+                page_shift: page_size.trailing_zeros(),
+            }
+        });
+        gate.clone()
     }
 
     pub(super) fn install_watch(
@@ -197,9 +271,7 @@ impl GuestRam {
     /// registered in `registry`.
     pub fn map(registry: &BackingRegistry, region: RegionId) -> Result<Self, PlatformError> {
         let page_size = crate::sys::host_page_size();
-        let (dup_fd, len, fd_offset) = registry
-            .dup_shared_memfd(region)
-            .ok_or(PlatformError::InvalidArgument)?;
+        let (dup_fd, len, fd_offset) = registry.dup_shared_memfd(region)?;
         if len == 0 || !len.is_multiple_of(page_size) || !fd_offset.is_multiple_of(page_size as u64)
         {
             return Err(PlatformError::InvalidArgument);
@@ -247,6 +319,7 @@ impl GuestRam {
                 len,
                 reserved: false,
                 written,
+                gate: OnceLock::new(),
                 watch: RwLock::new(None),
                 pieces: Mutex::new(BTreeMap::new()),
             }),
@@ -270,6 +343,17 @@ impl GuestRam {
         }
 
         let base = alloc_anon_ram(len_usize)?;
+        // A huge page faulted in by one write would make its neighbours present, and a range
+        // watched afterwards would read as zeroes without its resolver being asked. `EINVAL`
+        // is a kernel built without transparent huge pages.
+        // SAFETY: `[base, base + len_usize)` was just mapped above.
+        let advised = unsafe { crate::sys::madvise(base, len_usize, crate::sys::MADV_NOHUGEPAGE) };
+        if let Err(errno) = advised
+            && errno != EINVAL
+        {
+            unmap_ram(base, len_usize);
+            return Err(errno_to_platform_error(errno));
+        }
         let num_pages = len_usize / page_size;
         let num_words = num_pages.div_ceil(64);
         let written: Box<[AtomicU64]> = (0..num_words).map(|_| AtomicU64::new(0)).collect();
@@ -280,6 +364,7 @@ impl GuestRam {
                 len: len_usize,
                 reserved: true,
                 written,
+                gate: OnceLock::new(),
                 watch: RwLock::new(None),
                 pieces: Mutex::new(BTreeMap::new()),
             }),
@@ -447,7 +532,9 @@ impl GuestRam {
     /// [`MissingWatch`], empty or unaligned or overlapping or out-of-bounds
     /// ranges (`InvalidArgument`), or a host where kernel-mode `userfaultfd`
     /// is unavailable (`Unsupported`). Ranges should not have been touched
-    /// prior to watching. A range any part of which [`Self::map_piece`] has
+    /// prior to watching, and the watch is started before anything else can
+    /// touch them: an accessor that passed its check just before the watch
+    /// began faults like any other touch. A range any part of which [`Self::map_piece`] has
     /// mapped a file over, whatever filesystem the file is on, is refused
     /// with `InvalidArgument` and the region stays unwatched. (The host
     /// itself refuses to watch a mapping of a disk file but accepts one of a
@@ -460,8 +547,15 @@ impl GuestRam {
     /// via [`Self::fill`] or [`Self::map_piece`]. If `on_fault` returns
     /// `Err(e)` (or `Ok(())` without supplying the faulting page), the page is
     /// marked `PROT_NONE`, waiters are woken (so KVM vCPUs exit `KVM_RUN` with
-    /// `EFAULT` and host accesses fail with `SIGSEGV`, without ever observing
-    /// zero bytes), and the error is recorded on [`MissingWatch::error`].
+    /// `EFAULT` and this type's accessors return `Backend(EFAULT)`, without ever
+    /// observing zero bytes), and the error is recorded on
+    /// [`MissingWatch::error`]. An accessor does not fault on such a page: on a
+    /// page a watch may still hold missing it first asks the host for it
+    /// (`MADV_POPULATE_READ`, Linux 5.14), which waits for the resolver and
+    /// comes back with an error where a touch would be killed by `SIGSEGV`.
+    /// The host running out of memory there is `OutOfMemory`, not a refusal.
+    /// A host older than Linux 5.14 is not supported: it does not know the
+    /// call, so an accessor fails on a page that is only missing.
     pub fn watch_missing<F>(
         &self,
         ranges: &[(u64, u64)],
@@ -556,6 +650,56 @@ impl GuestRam {
             .map_err(errno_to_platform_error)
     }
 
+    /// Page-aligned `(offset, len)` runs of the region, ascending and merged, whose pages
+    /// belong to this process alone: pages written through the mapping by anyone (the guest,
+    /// a device, the monitor) since a file piece was mapped there, and pages [`Self::fill`]
+    /// copied in. A page still shared with the file its piece maps, or never touched, is in
+    /// no run. Where no file piece is mapped, a page that was only read counts too; it holds
+    /// zeroes.
+    ///
+    /// Read from `/proc/self/pagemap`. The answer is exact only if nothing writes the region
+    /// meanwhile.
+    pub fn private_runs(&self) -> Result<Vec<(u64, u64)>, PlatformError> {
+        use std::os::unix::fs::FileExt as _;
+
+        // Documentation/admin-guide/mm/pagemap.rst: present, swapped, file-page or shared.
+        const PRESENT: u64 = 1 << 63;
+        const SWAPPED: u64 = 1 << 62;
+        const FILE_OR_SHARED: u64 = 1 << 61;
+        const ENTRIES_PER_READ: usize = 8192;
+
+        let io = |e: std::io::Error| errno_to_platform_error(e.raw_os_error().unwrap_or(5));
+        let page = crate::sys::host_page_size();
+        let pagemap = std::fs::File::open("/proc/self/pagemap").map_err(io)?;
+        let first = self.mapping.base as usize / page;
+        let pages = self.mapping.len / page;
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut buf = vec![0u8; 8 * pages.min(ENTRIES_PER_READ)];
+        let mut at = 0usize;
+        while at < pages {
+            let take = (pages - at).min(ENTRIES_PER_READ);
+            let Some(raw) = buf.get_mut(..8 * take) else {
+                return Err(PlatformError::InvalidArgument);
+            };
+            pagemap
+                .read_exact_at(raw, ((first + at) * 8) as u64)
+                .map_err(io)?;
+            for (i, entry) in raw.as_chunks::<8>().0.iter().enumerate() {
+                let entry = u64::from_ne_bytes(*entry);
+                if entry & (PRESENT | SWAPPED) == 0 || entry & FILE_OR_SHARED != 0 {
+                    continue;
+                }
+                let offset = ((at + i) * page) as u64;
+                match runs.last_mut() {
+                    Some((start, len)) if *start + *len == offset => *len += page as u64,
+                    _ => runs.push((offset, page as u64)),
+                }
+            }
+            at += take;
+        }
+        Ok(runs)
+    }
+
     /// Returns the mapped length in bytes.
     #[inline]
     pub fn len(&self) -> u64 {
@@ -570,14 +714,57 @@ impl GuestRam {
 
     #[inline]
     fn checked_range(&self, offset: u64, len: usize) -> Result<usize, PlatformError> {
-        let len = u64::try_from(len).map_err(|_| PlatformError::InvalidArgument)?;
+        let len_u64 = u64::try_from(len).map_err(|_| PlatformError::InvalidArgument)?;
         let end = offset
-            .checked_add(len)
+            .checked_add(len_u64)
             .ok_or(PlatformError::InvalidArgument)?;
         if end > self.len() {
             return Err(PlatformError::InvalidArgument);
         }
-        usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)
+        let off = usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)?;
+        self.ready(off, len)?;
+        Ok(off)
+    }
+
+    /// What every accessor does before it touches `off..off + len`, which lies inside the
+    /// mapping. Only a reserved region can be watched; one that never was costs one load here.
+    #[inline]
+    fn ready(&self, off: usize, len: usize) -> Result<(), PlatformError> {
+        if self.mapping.reserved
+            && len != 0
+            && let Some(gate) = self.mapping.gate.get()
+            && gate.may_be_closed(off >> gate.page_shift, (off + len - 1) >> gate.page_shift)
+        {
+            return self.ready_gated(gate, off, len);
+        }
+        Ok(())
+    }
+
+    // Out of line: inlined, the whole check costs every accessor registers and a stack frame,
+    // on regions with no gate too (`benches/guest_ram_copy.rs` shows it on a 64-byte copy).
+    #[cold]
+    #[inline(never)]
+    fn ready_gated(&self, gate: &Gate, off: usize, len: usize) -> Result<(), PlatformError> {
+        let shift = gate.page_shift;
+        let (first, last) = (off >> shift, (off + len - 1) >> shift);
+        if !gate.closed(first, last) {
+            return Ok(());
+        }
+        self.ask(first << shift, (last - first + 1) << shift)
+    }
+
+    // Has the host bring the pages in. Unlike a touch, the call comes back when it cannot: it
+    // waits for a watch's resolver as a fault would, and fails where the fault would be fatal.
+    #[cold]
+    fn ask(&self, off: usize, len: usize) -> Result<(), PlatformError> {
+        // SAFETY: `off..off + len` is whole pages inside `self.mapping`, which stays mapped for
+        // `&self`'s lifetime, and `MADV_POPULATE_READ` populates page-table entries for reading
+        // without changing memory.
+        unsafe { crate::sys::madvise(self.mapping.base as usize + off, len, MADV_POPULATE_READ) }
+            .map_err(|errno| match errno {
+                EINVAL | EFAULT => PlatformError::Backend(EFAULT),
+                other => errno_to_platform_error(other),
+            })
     }
 
     /// # Safety
@@ -759,7 +946,9 @@ impl GuestRam {
         if end > self.len() {
             return Err(PlatformError::InvalidArgument);
         }
-        usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)
+        let off = usize::try_from(offset).map_err(|_| PlatformError::InvalidArgument)?;
+        self.ready(off, width as usize)?;
+        Ok(off)
     }
 
     /// Atomically loads a little-endian `u16` from `offset`.
@@ -1422,6 +1611,109 @@ mod tests {
     }
 
     #[test]
+    fn a_write_to_reserved_memory_leaves_the_pages_around_it_missing() {
+        const MIB: u64 = 1 << 20;
+        let ps = crate::sys::host_page_size() as u64;
+        let ram = Arc::new(GuestRam::reserve(4 * MIB).expect("reserve"));
+
+        if std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists() {
+            let base = ram.mapping.base as usize;
+            let smaps = std::fs::read("/proc/self/smaps").expect("read smaps");
+            let smaps = String::from_utf8_lossy(&smaps);
+            let mut inside = false;
+            let mut flags = None;
+            for line in smaps.lines() {
+                if let Some(rest) = line.strip_prefix("VmFlags:") {
+                    if inside {
+                        flags = Some(rest);
+                        break;
+                    }
+                } else if let Some((start, end)) = line
+                    .split_whitespace()
+                    .next()
+                    .and_then(|range| range.split_once('-'))
+                    && let (Ok(start), Ok(end)) = (
+                        usize::from_str_radix(start, 16),
+                        usize::from_str_radix(end, 16),
+                    )
+                {
+                    inside = (start..end).contains(&base);
+                }
+            }
+            let flags = flags.expect("the reservation in smaps");
+            assert!(
+                flags.split_whitespace().any(|flag| flag == "nh"),
+                "VmFlags:{flags}"
+            );
+        }
+
+        ram.write(3 * MIB + ps + 100, b"placed").expect("write");
+        assert_eq!(ram.private_runs(), Ok(vec![(3 * MIB + ps, ps)]));
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&calls);
+        let supplier = Arc::clone(&ram);
+        let Some(watch) = try_watch_missing(&ram, &[(2 * MIB, MIB)], move |offset, len| {
+            seen.fetch_add(1, Ordering::AcqRel);
+            supplier.fill(offset, &vec![7u8; len as usize])
+        }) else {
+            return;
+        };
+        let mut byte = [0u8; 1];
+        ram.read(3 * MIB - ps, &mut byte).expect("read");
+        assert_eq!((byte[0], calls.load(Ordering::Acquire)), (7, 1));
+        watch.stop().expect("watch stop");
+    }
+
+    #[test]
+    fn private_runs_are_the_pages_written_since_a_piece_was_mapped() {
+        use std::os::fd::AsFd;
+
+        let ps = crate::sys::host_page_size() as u64;
+        let tmp = TempDir::new("private-runs");
+        let (path, original) = write_pattern_file(&tmp, "img.bin", 4);
+        let file = std::fs::File::open(&path).expect("open image");
+
+        // File pages 0..4 at region pages 2..6; pages 0..2 and 6..8 have no piece.
+        let ram = GuestRam::reserve(8 * ps).expect("reserve");
+        ram.map_piece(2 * ps, file.as_fd(), 0, 4 * ps)
+            .expect("map_piece");
+        assert_eq!(ram.private_runs(), Ok(Vec::new()));
+
+        // Reading a file piece shares the file's pages and makes none of them private.
+        let mut all = vec![0u8; (4 * ps) as usize];
+        ram.read(2 * ps, &mut all).expect("read the piece");
+        assert_eq!(all, original);
+        assert_eq!(ram.private_runs(), Ok(Vec::new()));
+
+        ram.write(3 * ps + 9, b"w").expect("write page 3");
+        assert_eq!(ram.private_runs(), Ok(vec![(3 * ps, ps)]));
+        ram.store_u64(4 * ps, 7, Ordering::Release)
+            .expect("write page 4");
+        assert_eq!(ram.private_runs(), Ok(vec![(3 * ps, 2 * ps)]));
+        ram.write(0, b"w").expect("write page 0");
+        assert_eq!(ram.private_runs(), Ok(vec![(0, ps), (3 * ps, 2 * ps)]));
+
+        // Outside a piece a page that was only read counts.
+        let mut byte = [0xffu8; 1];
+        ram.read(7 * ps, &mut byte).expect("read page 7");
+        assert_eq!(byte, [0]);
+        assert_eq!(
+            ram.private_runs(),
+            Ok(vec![(0, ps), (3 * ps, 2 * ps), (7 * ps, ps)])
+        );
+
+        // The file is untouched, and a second region over it has nothing private.
+        assert_eq!(std::fs::read(&path).expect("read image"), original);
+        let other = GuestRam::reserve(8 * ps).expect("reserve other");
+        other
+            .map_piece(2 * ps, file.as_fd(), 0, 4 * ps)
+            .expect("map_piece other");
+        other.read(2 * ps, &mut all).expect("read other");
+        assert_eq!(other.private_runs(), Ok(Vec::new()));
+    }
+
+    #[test]
     fn reserve_map_piece_reads_isolates_siblings_and_leaves_uncovered_zero() {
         use std::os::fd::AsFd;
 
@@ -1843,6 +2135,11 @@ mod tests {
             .expect("reader completed");
         assert_eq!(got, original);
         reader.join().expect("join reader");
+        let gate = ram.mapping.gate.get().expect("a watched region has a gate");
+        assert!(
+            !gate.closed(0, 3),
+            "a mapped piece is touched without asking"
+        );
 
         // Write to page 1, then call map_piece and fill again while the watch is active:
         // neither may discard the write.
@@ -2217,69 +2514,172 @@ mod tests {
 
     #[test]
     fn missing_watch_dropped_leaves_unsupplied_pages_inaccessible() {
-        use std::os::unix::process::ExitStatusExt;
-        use std::time::{Duration, Instant};
-
-        const ENV_KEY: &str = "RVISOR_MISSING_WATCH_DROPPED_CHILD";
-        const READ_RETURNED: i32 = 3;
-        if std::env::var_os(ENV_KEY).is_some() {
-            let ps = crate::sys::host_page_size() as u64;
-            let ram = GuestRam::reserve(2 * ps).expect("reserve");
-            let Some(watch) = try_watch_missing(&ram, &[(0, ps)], |_, _| Ok(())) else {
-                return;
-            };
-            drop(watch);
-            let mut byte = [0u8; 1];
-            ram.read(ps, &mut byte).expect("read a page never missing");
-            let _ = ram.read(0, &mut byte);
-            std::process::exit(READ_RETURNED);
-        }
-
-        struct ChildGuard(Option<std::process::Child>);
-        impl Drop for ChildGuard {
-            fn drop(&mut self) {
-                if let Some(mut c) = self.0.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-            }
-        }
-
-        let exe = std::env::current_exe().expect("current_exe");
-        let child = std::process::Command::new(exe)
-            .env(ENV_KEY, "1")
-            .args([
-                "--exact",
-                "kvm::guest_ram::tests::missing_watch_dropped_leaves_unsupplied_pages_inaccessible",
-                "--nocapture",
-            ])
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn child");
-        let mut guard = ChildGuard(Some(child));
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let status = loop {
-            match guard
-                .0
-                .as_mut()
-                .expect("child")
-                .try_wait()
-                .expect("try_wait")
-            {
-                Some(status) => break status,
-                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-                None => panic!("child timed out"),
-            }
-        };
-        guard.0 = None;
-        if status.success() {
+        let ps = crate::sys::host_page_size() as u64;
+        let ram = GuestRam::reserve(2 * ps).expect("reserve");
+        let Some(watch) = try_watch_missing(&ram, &[(0, ps)], |_, _| Ok(())) else {
             return;
-        }
+        };
+        drop(watch);
+        let mut byte = [0u8; 1];
+        ram.read(ps, &mut byte).expect("read a page never missing");
+        let refused = Err(PlatformError::Backend(EFAULT));
+        assert_eq!(ram.read(0, &mut byte), refused);
+        assert_eq!(ram.write(ps - 1, &byte), refused);
+        assert!(drain(&ram).is_empty(), "a refused write marks nothing");
+    }
+
+    #[test]
+    fn gate_closes_and_opens_page_ranges_across_words() {
+        let gate = Gate {
+            bits: (0..3).map(|_| AtomicU64::new(0)).collect(),
+            page_shift: 12,
+        };
+        gate.close(60, 70);
+        assert!(!gate.closed(0, 59));
+        assert!(gate.closed(59, 60));
+        assert!(gate.closed(63, 63));
+        assert!(gate.closed(64, 64));
+        assert!(gate.closed(129, 129));
+        assert!(gate.closed(0, 191));
+        assert!(!gate.closed(130, 191));
+        gate.open(62, 4);
+        assert!(!gate.closed(62, 65));
+        assert!(gate.closed(61, 61));
+        assert!(gate.closed(66, 66));
+        gate.open(61, 0);
+        assert!(gate.closed(61, 61));
+        gate.close(5, 0);
+        assert!(!gate.closed(5, 5));
+        gate.open(60, 70);
+        assert!(!gate.closed(0, 191));
+        // The inlined check answers for pages in one word and defers for the rest.
+        assert!(!gate.may_be_closed(0, 63));
+        assert!(!gate.may_be_closed(64, 64));
+        assert!(gate.may_be_closed(63, 64));
+        assert!(gate.may_be_closed(192, 192));
+        gate.close(70, 1);
+        assert!(gate.may_be_closed(70, 70));
+        assert!(gate.may_be_closed(64, 127));
+        assert!(!gate.may_be_closed(64, 69));
+        assert!(!gate.may_be_closed(71, 127));
+        assert!(!gate.may_be_closed(0, 63));
+
+        gate.close(0, 192);
+        assert!(gate.closed(0, 0) && gate.closed(191, 191));
+    }
+
+    /// Every accessor returns an error for a page whose resolver failed, whether it was already
+    /// waiting when the resolver failed or came later, and the resolver is not asked again.
+    #[test]
+    fn accessors_return_an_error_for_a_page_the_resolver_refused() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let ps = crate::sys::host_page_size() as u64;
+        let ram = Arc::new(GuestRam::reserve(4 * ps).expect("reserve"));
+        assert!(ram.mapping.gate.get().is_none(), "no gate before a watch");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (ram_cb, calls_cb) = (Arc::clone(&ram), Arc::clone(&calls));
+        let Some(watch) = try_watch_missing(&ram, &[(0, 3 * ps)], move |off, len| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            if off == ps {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                return Err(PlatformError::Backend(5));
+            }
+            ram_cb.fill(off, &vec![0x6bu8; len as usize])
+        }) else {
+            return;
+        };
+        let refused = Some(PlatformError::Backend(EFAULT));
+
+        let ram_reader = Arc::clone(&ram);
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 8];
+            ram_reader.read(ps + 8, &mut buf)
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the resolver is asked for the page the reader waits on");
+        release_tx.send(()).expect("let the resolver fail");
+        assert_eq!(reader.join().expect("join reader").err(), refused);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let mut buf = [0u8; 16];
+        let order = Ordering::Relaxed;
+        assert_eq!(ram.read(ps, &mut buf).err(), refused);
+        assert_eq!(ram.write(2 * ps - 1, &[1]).err(), refused);
+        assert_eq!(ram.read_bytewise(ps, &mut buf).err(), refused);
+        assert_eq!(ram.write_bytewise(ps, &buf).err(), refused);
+        assert_eq!(ram.load_u16(ps, order).err(), refused);
+        assert_eq!(ram.store_u16(ps, 1, order).err(), refused);
+        assert_eq!(ram.load_u32(ps, order).err(), refused);
+        assert_eq!(ram.store_u32(ps, 1, order).err(), refused);
+        assert_eq!(ram.load_u64(2 * ps - 8, order).err(), refused);
+        assert_eq!(ram.store_u64(2 * ps - 8, 1, order).err(), refused);
         assert_eq!(
-            status.signal(),
-            Some(11),
-            "a read of a page nobody supplied must fault, got {status}"
+            calls.load(Ordering::SeqCst),
+            1,
+            "a refused page is not asked for again"
         );
+
+        // A range that ends or begins in the refused page is refused whole.
+        assert_eq!(ram.read(ps - 4, &mut buf).err(), refused);
+        assert_eq!(ram.write(2 * ps - 4, &buf).err(), refused);
+        assert!(drain(&ram).is_empty(), "a refused write marks nothing");
+
+        // The pages around it are served, and one never watched is untouched by any of this.
+        ram.read(0, &mut buf).expect("read the page before");
+        assert_eq!(buf, [0x6b; 16]);
+        ram.read(2 * ps, &mut buf).expect("read the page after");
+        assert_eq!(buf, [0x6b; 16]);
+        ram.read(3 * ps, &mut buf)
+            .expect("read a page never watched");
+        assert_eq!(buf, [0; 16]);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(watch.error(), Some(PlatformError::Backend(5)));
+
+        let gate = ram.mapping.gate.get().expect("a watched region has a gate");
+        assert!(
+            !gate.closed(0, 0),
+            "a supplied page is touched without asking"
+        );
+        assert!(gate.closed(1, 1));
+        assert!(!gate.closed(2, 3));
+
+        drop(watch);
+        assert_eq!(ram.read(ps, &mut buf).err(), refused);
+        ram.read(0, &mut buf)
+            .expect("a supplied page outlives the watch");
+        assert_eq!(buf, [0x6b; 16]);
+    }
+
+    /// A watch over several ranges closes the gate over every one of them.
+    #[test]
+    fn accessors_return_an_error_in_every_range_of_a_watch() {
+        let ps = crate::sys::host_page_size() as u64;
+        let ram = GuestRam::reserve(6 * ps).expect("reserve");
+        let ranges = [(0, ps), (2 * ps, ps), (4 * ps, 2 * ps)];
+        let Some(watch) = try_watch_missing(&ram, &ranges, |_, _| Err(PlatformError::Backend(5)))
+        else {
+            return;
+        };
+        let gate = ram.mapping.gate.get().expect("a watched region has a gate");
+        assert!(gate.closed(0, 0) && gate.closed(2, 2) && gate.closed(4, 4) && gate.closed(5, 5));
+        assert!(!gate.closed(1, 1) && !gate.closed(3, 3));
+
+        let refused = Err(PlatformError::Backend(EFAULT));
+        let mut byte = [0u8; 1];
+        assert_eq!(ram.read(2 * ps, &mut byte), refused);
+        assert_eq!(ram.read(5 * ps, &mut byte), refused);
+        assert_eq!(ram.write(4 * ps, &byte), refused);
+        ram.read(ps, &mut byte).expect("read between the ranges");
+        ram.read(3 * ps, &mut byte)
+            .expect("read between the ranges");
+        assert_eq!(watch.error(), Some(PlatformError::Backend(5)));
     }
 
     #[test]
@@ -2309,6 +2709,15 @@ mod tests {
         drop(inner);
         unmap_ram(src, 4 * ps);
         assert!(res.is_err(), "the fill must report the unreadable tail");
+        let gate = ram.mapping.gate.get().expect("a watched region has a gate");
+        assert!(
+            !gate.closed(0, 1),
+            "the pages copied are touched without asking"
+        );
+        assert!(
+            gate.closed(2, 2) && gate.closed(3, 3),
+            "the pages not copied are still asked for"
+        );
 
         // Pages 0 and 1 are in place, so a write to one survives a second resolution of the range.
         ram.write(0, b"guest").expect("write page 0");

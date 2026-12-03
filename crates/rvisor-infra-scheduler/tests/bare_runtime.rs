@@ -62,6 +62,8 @@ fn join_at(
         total_memory_mib: 8192,
         total_cpu_millis: 4000,
         has_kvm: false,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable,
         reclaim_notice_ms: if reclaimable { 30_000 } else { 0 },
         gpu_count: 0,
@@ -77,6 +79,7 @@ fn join_at(
         max_protocol_version,
         identity: identity.into(),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe,
     });
     stream.write_all(&join.encode_frame(1).unwrap()).unwrap();
@@ -126,6 +129,10 @@ fn create(runtime: JobRuntime, seq: u8, tier: JobTier) -> JobCreateRequest {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -167,6 +174,7 @@ fn bare_jobs_follow_their_tier_and_reach_the_worker_as_bare() {
     )
     .unwrap();
     assert_eq!(item.source, SpawnSource::Bare { spec });
+    assert_eq!(item.runtime, JobRuntime::Bare);
 
     let log = sched.shared_log().expect("embedded log").clone();
     let job = log
@@ -183,20 +191,54 @@ fn bare_jobs_follow_their_tier_and_reach_the_worker_as_bare() {
     }
 }
 
-/// A worker one protocol version behind cannot decode `SpawnSource::Bare`, so the scheduler
-/// never sends it one: the job stays pending, the old worker's session and its other work are
-/// untouched, and the first worker whose session can carry the job gets it.
+/// A worker advertising a protocol version below `PROTOCOL_VERSION` (5) is refused at join,
+/// and a bare job waits until a v5 worker joins and receives it at version 5.
 #[test]
-fn a_bare_job_waits_for_a_worker_whose_session_can_carry_it() {
+fn an_older_worker_cannot_join_and_a_v5_worker_receives_bare_jobs() {
     let sched = SchedulerServer::start(SchedulerConfig::embedded_in_memory("127.0.0.1:0"))
         .expect("start scheduler");
-    let (mut old_stream, _) = join_at(
-        sched.local_addr(),
-        "old-1",
-        false,
-        SPAWN_BARE_PROTOCOL_VERSION - 1,
+
+    // A peer advertising max_protocol_version < PROTOCOL_VERSION (5) cannot negotiate a session
+    // and its connection is closed without registering a worker.
+    let mut old_stream = TcpStream::connect(sched.local_addr()).unwrap();
+    old_stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let old_join = WorkerMessage::JoinRequest(JoinRequest {
+        min_protocol_version: 1,
+        max_protocol_version: SPAWN_BARE_PROTOCOL_VERSION - 1,
+        identity: "old-1".into(),
+        listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
+        probe: HostProbe {
+            arch: HostArch::X86_64,
+            cpu_feature_fingerprint: [0x11; 32],
+            total_memory_mib: 8192,
+            total_cpu_millis: 4000,
+            has_kvm: false,
+            vivid: false,
+            vivid_partial_restore: false,
+            reclaimable: false,
+            reclaim_notice_ms: 0,
+            gpu_count: 0,
+            kernel_major: 6,
+            kernel_minor: 12,
+            page_size_bytes: 4096,
+            user_va_bits: 47,
+            warden_build_digest: [0x22; 32],
+            gpu_classes: Vec::new(),
+        },
+    });
+    old_stream
+        .write_all(&old_join.encode_frame(1).unwrap())
+        .unwrap();
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        old_stream.read(&mut byte).unwrap_or(0),
+        0,
+        "worker advertising protocol < 5 must be refused at join"
     );
-    wait_for_workers(&sched, 1);
+    assert_eq!(sched.worker_count(), 0);
 
     let log = sched.shared_log().expect("embedded log").clone();
     let bare = log
@@ -212,38 +254,23 @@ fn a_bare_job_waits_for_a_worker_whose_session_can_carry_it() {
         .expect("append sandbox create")
         .job_id;
 
-    // The sandbox queued behind the bare job reaches the old worker; the bare job does not.
-    match read_versioned_frame(&mut old_stream) {
-        (version, WorkerMessage::SpawnBatch(batch)) => {
-            assert_eq!(version, SPAWN_BARE_PROTOCOL_VERSION - 1);
-            let jobs: Vec<JobId> = batch.items.iter().map(|i| i.job_id).collect();
-            assert_eq!(jobs, [sandbox]);
-        }
-        other => panic!("expected the sandbox SpawnBatch on the old worker, got {other:?}"),
-    }
-    old_stream
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .unwrap();
-    let mut byte = [0u8; 1];
-    let quiet = old_stream
-        .read(&mut byte)
-        .expect_err("old worker was sent another frame");
-    assert!(
-        matches!(
-            quiet.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ),
-        "old worker session ended: {quiet}"
-    );
-
     let (mut new_stream, _) = join(sched.local_addr(), "new-1", false);
-    match read_versioned_frame(&mut new_stream) {
-        (version, WorkerMessage::SpawnBatch(batch)) => {
-            assert_eq!(version, PROTOCOL_VERSION);
-            assert_eq!(batch.items.len(), 1);
-            assert_eq!(batch.items[0].job_id, bare);
-            assert!(matches!(batch.items[0].source, SpawnSource::Bare { .. }));
+    wait_for_workers(&sched, 1);
+
+    let mut seen_bare = false;
+    let mut seen_sandbox = false;
+    while !seen_bare || !seen_sandbox {
+        let (version, msg) = read_versioned_frame(&mut new_stream);
+        assert_eq!(version, PROTOCOL_VERSION);
+        if let WorkerMessage::SpawnBatch(batch) = msg {
+            for item in batch.items {
+                if item.job_id == bare {
+                    assert!(matches!(item.source, SpawnSource::Bare { .. }));
+                    seen_bare = true;
+                } else if item.job_id == sandbox {
+                    seen_sandbox = true;
+                }
+            }
         }
-        other => panic!("expected the bare SpawnBatch on the new worker, got {other:?}"),
     }
 }

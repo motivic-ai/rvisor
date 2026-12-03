@@ -142,6 +142,7 @@ pub struct MembershipWorkerView {
     pub worker_id: WorkerId,
     pub identity: String,
     pub listen_addr: String,
+    pub tunnel_addr: String,
     pub arch: HostArch,
     pub lease_term: LeaseTerm,
     pub draining: bool,
@@ -165,6 +166,7 @@ impl MembershipWorkerView {
             worker_id: rec.worker_id,
             identity: rec.identity.clone(),
             listen_addr: rec.listen_addr.clone(),
+            tunnel_addr: rec.tunnel_addr.clone(),
             arch: rec.probe.arch,
             lease_term: rec.lease_term,
             draining: rec.status.is_draining(),
@@ -188,6 +190,7 @@ impl MembershipWorkerView {
             worker_id: self.worker_id,
             identity: self.identity.clone(),
             listen_addr: self.listen_addr.clone(),
+            tunnel_addr: self.tunnel_addr.clone(),
             arch: self.arch,
             lease_term: self.lease_term,
             total_cpu_millis: self.total_cpu_millis,
@@ -555,7 +558,7 @@ mod tests {
     use rvisor_infra_membership::{
         Locality as MembershipLocality, MembershipConfig, MembershipServer,
     };
-    use rvisor_protocol::{HostProbe, JoinRequest, PROTOCOL_VERSION};
+    use rvisor_protocol::{HostProbe, JoinRequest, PROTOCOL_VERSION, format_worker_id};
     use std::time::Instant;
 
     fn sample_join(identity: &str, port: u16, reclaimable: bool) -> JoinRequest {
@@ -564,12 +567,15 @@ mod tests {
             max_protocol_version: PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: format!("127.0.0.1:{port}"),
+            tunnel_addr: String::new(),
             probe: HostProbe {
                 arch: HostArch::X86_64,
                 cpu_feature_fingerprint: [0x11; 32],
                 total_memory_mib: 32_768,
                 total_cpu_millis: 16_000,
                 has_kvm: true,
+                vivid: false,
+                vivid_partial_restore: false,
                 reclaimable,
                 reclaim_notice_ms: if reclaimable { 120_000 } else { 0 },
                 gpu_count: 0,
@@ -827,7 +833,10 @@ mod tests {
 
             let (a_status, a_body) = send_get(api_addr, path, Some("admin-secret-token"));
             assert_eq!(a_status, 200, "admin must get 200 on {path}: {a_body}");
-            assert!(a_body.contains(&format!(r#""worker_id":{}"#, joined.record.worker_id)));
+            assert!(a_body.contains(&format!(
+                r#""worker_id":"{}""#,
+                format_worker_id(joined.record.worker_id)
+            )));
             assert!(a_body.contains(&format!(r#""lease_term":{}"#, joined.record.lease_term.0)));
             assert!(a_body.contains(r#""draining":false"#));
             assert!(a_body.contains(r#""reclaimable":true"#));
@@ -837,6 +846,24 @@ mod tests {
             assert!(a_body.contains(r#""cpus":16"#));
             assert!(a_body.contains(r#""mem_mb":32768"#));
         }
+        let mut plain = TcpStream::connect(api_addr).expect("connect api");
+        plain
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            plain,
+            "GET /v1/workers HTTP/1.1\r\nHost: {api_addr}\r\nAuthorization: Bearer admin-secret-token\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut plain_raw = String::new();
+        plain.read_to_string(&mut plain_raw).unwrap();
+        assert!(
+            plain_raw.contains(&format!(
+                "worker_id={} state=ready",
+                format_worker_id(joined.record.worker_id)
+            )),
+            "{plain_raw}"
+        );
         api.shutdown();
 
         // 2. Unauthenticated local mode preserves local-mode compatibility on /v1/workers.
@@ -921,5 +948,196 @@ mod tests {
             total >= Duration::from_secs(2),
             "retry budget {total:?} must cover Raft election + check_quorum window"
         );
+    }
+
+    #[test]
+    fn worker_listing_routes_surface_tunnel_addr_beside_endpoint() {
+        use crate::{ApiBackend, ApiConfig, ApiServer};
+        use rvisor_infra_log::{ShardLog, SharedShardLog};
+        use rvisor_protocol::LeaderTerm;
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let send_get = |addr: SocketAddr, path: &str, accept: &str| -> (u16, String) {
+            let mut s = TcpStream::connect(addr).expect("connect api");
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            s.read_to_string(&mut raw).unwrap();
+            let status = raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let body = raw
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_owned())
+                .unwrap_or_default();
+            (status, body)
+        };
+
+        // 1. Membership-backed routes (/v1/workers JSON + text, /v1/frontend/workers JSON).
+        let bound = MembershipNode::bind_ephemeral().expect("bind raft");
+        let cluster_cfg = ClusterConfig::voters_only(vec![(1, bound.addr)]);
+        let raft_cfg = RaftConfig::new(1, cluster_cfg, WalDurability::InMemory, None);
+        let node = Arc::new(
+            MembershipNode::spawn(MembershipConfig::default(), raft_cfg, Some(bound))
+                .expect("spawn membership"),
+        );
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !node.is_leader() && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(node.is_leader());
+
+        let mut with_tunnel = sample_join("w-with-tunnel", 41001, false);
+        with_tunnel.tunnel_addr = "10.0.0.7:45000".into();
+        node.join_with_locality(
+            with_tunnel,
+            MembershipLocality::new("us-west-2", "us-west-2a", "vpc-1"),
+        )
+        .expect("join with tunnel");
+
+        let without_tunnel = sample_join("w-no-tunnel", 41002, false);
+        node.join_with_locality(
+            without_tunnel,
+            MembershipLocality::new("us-west-2", "us-west-2b", "vpc-1"),
+        )
+        .expect("join without tunnel");
+
+        let bridge = MembershipApiBridge::from_node(Arc::clone(&node));
+        let views = bridge
+            .list_membership_workers()
+            .expect("list membership views");
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].tunnel_addr, "10.0.0.7:45000");
+        assert_eq!(views[0].to_worker_summary().tunnel_addr, "10.0.0.7:45000");
+        assert_eq!(views[1].tunnel_addr, "");
+
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let mut mem_api = ApiServer::start(
+            ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+                .with_membership(bridge),
+        )
+        .expect("start mem api");
+
+        for path in ["/v1/workers", "/v1/frontend/workers"] {
+            let (status, body) = send_get(mem_api.local_addr(), path, "application/json");
+            assert_eq!(status, 200, "membership {path} JSON: {body}");
+            let parsed = crate::json::parse_json(&body).expect("parse membership JSON");
+            let workers = parsed
+                .as_object()
+                .and_then(|o| o.get("workers"))
+                .and_then(|v| v.as_array())
+                .expect("workers array");
+            assert_eq!(workers.len(), 2);
+            let w0 = workers[0].as_object().expect("worker 0 object");
+            let w1 = workers[1].as_object().expect("worker 1 object");
+            assert_eq!(
+                w0.get("endpoint").and_then(|v| v.as_str()),
+                Some("127.0.0.1:41001")
+            );
+            assert_eq!(
+                w0.get("tunnel_addr").and_then(|v| v.as_str()),
+                Some("10.0.0.7:45000")
+            );
+            assert_eq!(
+                w1.get("endpoint").and_then(|v| v.as_str()),
+                Some("127.0.0.1:41002")
+            );
+            assert_eq!(w1.get("tunnel_addr"), None);
+        }
+        let (status, text_body) = send_get(mem_api.local_addr(), "/v1/workers", "text/plain");
+        assert_eq!(status, 200, "membership /v1/workers text: {text_body}");
+        assert!(
+            text_body.contains("endpoint=127.0.0.1:41001 tunnel_addr=10.0.0.7:45000 arch="),
+            "expected tunnel_addr beside endpoint in text output: {text_body}"
+        );
+        assert!(
+            text_body.contains("endpoint=127.0.0.1:41002 arch="),
+            "empty tunnel_addr must be omitted in text output: {text_body}"
+        );
+        mem_api.shutdown();
+
+        // 2. Backend (WorkerSummary)-backed routes (/v1/workers JSON + text, /v1/frontend/workers JSON).
+        let log2 = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        log2.register_worker(WorkerSummary {
+            worker_id: 1,
+            identity: "w-sum-tunnel".into(),
+            listen_addr: "127.0.0.1:42001".into(),
+            tunnel_addr: "[fd00::7]:45000".into(),
+            arch: HostArch::X86_64,
+            lease_term: LeaseTerm(1),
+            total_cpu_millis: 8000,
+            free_cpu_millis: 8000,
+            total_memory_mib: 16384,
+            free_memory_mib: 16384,
+            reclaimable: false,
+            draining: false,
+            active_jobs: 0,
+        });
+        log2.register_worker(WorkerSummary {
+            worker_id: 2,
+            identity: "w-sum-none".into(),
+            listen_addr: "127.0.0.1:42002".into(),
+            tunnel_addr: String::new(),
+            arch: HostArch::Arm64,
+            lease_term: LeaseTerm(1),
+            total_cpu_millis: 4000,
+            free_cpu_millis: 4000,
+            total_memory_mib: 8192,
+            free_memory_mib: 8192,
+            reclaimable: true,
+            draining: false,
+            active_jobs: 0,
+        });
+
+        let mut backend_api = ApiServer::start(ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            ApiBackend::EmbeddedLog(log2),
+        ))
+        .expect("start backend api");
+
+        for path in ["/v1/workers", "/v1/frontend/workers"] {
+            let (status, body) = send_get(backend_api.local_addr(), path, "application/json");
+            assert_eq!(status, 200, "backend {path} JSON: {body}");
+            let parsed = crate::json::parse_json(&body).expect("parse backend JSON");
+            let workers = parsed
+                .as_object()
+                .and_then(|o| o.get("workers"))
+                .and_then(|v| v.as_array())
+                .expect("workers array");
+            assert_eq!(workers.len(), 2);
+            let w0 = workers[0].as_object().expect("worker 0 object");
+            let w1 = workers[1].as_object().expect("worker 1 object");
+            assert_eq!(
+                w0.get("endpoint").and_then(|v| v.as_str()),
+                Some("127.0.0.1:42001")
+            );
+            assert_eq!(
+                w0.get("tunnel_addr").and_then(|v| v.as_str()),
+                Some("[fd00::7]:45000")
+            );
+            assert_eq!(
+                w1.get("endpoint").and_then(|v| v.as_str()),
+                Some("127.0.0.1:42002")
+            );
+            assert_eq!(w1.get("tunnel_addr"), None);
+        }
+        let (status, text_body) = send_get(backend_api.local_addr(), "/v1/workers", "text/plain");
+        assert_eq!(status, 200, "backend /v1/workers text: {text_body}");
+        assert!(
+            text_body.contains("endpoint=127.0.0.1:42001 tunnel_addr=[fd00::7]:45000 arch="),
+            "expected tunnel_addr beside endpoint in backend text output: {text_body}"
+        );
+        assert!(
+            text_body.contains("endpoint=127.0.0.1:42002 arch="),
+            "empty tunnel_addr must be omitted in backend text output: {text_body}"
+        );
+        backend_api.shutdown();
     }
 }

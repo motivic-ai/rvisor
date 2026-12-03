@@ -616,6 +616,7 @@ impl AutoMockWorker {
             worker_id: WORKER_ID,
             identity: "two-fronts-worker".into(),
             listen_addr: addr.to_string(),
+            tunnel_addr: String::new(),
             arch: HostArch::X86_64,
             lease_term: LeaseTerm(1),
             total_cpu_millis: 64_000,
@@ -668,6 +669,8 @@ impl AutoMockWorker {
                                 attempt: Attempt(1),
                                 exit_code: 0,
                                 exited_at_unix_ms: 1_700_000_001_000,
+                                cpu_usec_total: 0,
+                                mem_byte_ms_total: 0,
                             },
                         );
                         let reply = WorkerMessage::TerminateResponse(TerminateResponse {
@@ -702,6 +705,7 @@ impl AutoMockWorker {
                                     PlacementEpoch(1),
                                     0,
                                     0,
+                                    1_000,
                                 ),
                             )
                             .is_ok()

@@ -6,13 +6,13 @@
 
 use std::fmt;
 
-use rvisor_protocol::{JobId, WorkerId};
+use rvisor_protocol::{JobId, WorkerId, format_worker_id};
 
 use crate::filter::AffinityTier;
 use crate::stages::FilterReject;
 
 /// Current version of the structured decision-trace schema.
-pub const DECISION_TRACE_SCHEMA_VERSION: u32 = 1;
+pub const DECISION_TRACE_SCHEMA_VERSION: u32 = 2;
 
 const TRACE_MAGIC: [u8; 4] = *b"RVTR";
 
@@ -124,6 +124,8 @@ pub struct StageRejectionCounts {
     pub shape_class: u32,
     pub job_tier: u32,
     pub capacity: u32,
+    pub vivid: u32,
+    pub vivid_lazy_memory: u32,
     pub excluded: u32,
     pub region_pinned: u32,
     pub other_filter: u32,
@@ -145,6 +147,10 @@ impl StageRejectionCounts {
                 self.job_tier = self.job_tier.saturating_add(1)
             }
             FilterReject::InsufficientCapacity => self.capacity = self.capacity.saturating_add(1),
+            FilterReject::VividUnavailable => self.vivid = self.vivid.saturating_add(1),
+            FilterReject::VividLazyMemoryUnavailable => {
+                self.vivid_lazy_memory = self.vivid_lazy_memory.saturating_add(1)
+            }
             FilterReject::ExcludedWorker => self.excluded = self.excluded.saturating_add(1),
             FilterReject::RegionPinnedMismatch => {
                 self.region_pinned = self.region_pinned.saturating_add(1)
@@ -162,6 +168,8 @@ impl StageRejectionCounts {
             .saturating_add(self.shape_class)
             .saturating_add(self.job_tier)
             .saturating_add(self.capacity)
+            .saturating_add(self.vivid)
+            .saturating_add(self.vivid_lazy_memory)
             .saturating_add(self.excluded)
             .saturating_add(self.region_pinned)
             .saturating_add(self.other_filter)
@@ -175,6 +183,8 @@ impl StageRejectionCounts {
             self.shape_class,
             self.job_tier,
             self.capacity,
+            self.vivid,
+            self.vivid_lazy_memory,
             self.excluded,
             self.region_pinned,
             self.other_filter,
@@ -191,6 +201,8 @@ impl StageRejectionCounts {
             shape_class: cur.read_u32()?,
             job_tier: cur.read_u32()?,
             capacity: cur.read_u32()?,
+            vivid: cur.read_u32()?,
+            vivid_lazy_memory: cur.read_u32()?,
             excluded: cur.read_u32()?,
             region_pinned: cur.read_u32()?,
             other_filter: cur.read_u32()?,
@@ -262,15 +274,14 @@ impl BatchDecisionTrace {
                 s.push(',');
             }
             let chosen = match r.chosen_worker_id {
-                Some(wid) => wid.to_string(),
+                Some(wid) => format!("\"{}\"", format_worker_id(wid)),
                 None => "null".to_owned(),
             };
             let sr = r.stage_rejections;
             s.push_str(&format!(
-                "{{\"request_index\":{},\"job_id\":\"{}:{}\",\"candidates_evaluated\":{},\"stage_rejections\":{{\"page_size\":{},\"va_width\":{},\"draining\":{},\"shape_class\":{},\"job_tier\":{},\"capacity\":{},\"excluded\":{},\"region_pinned\":{},\"other_filter\":{}}},\"chosen_worker_id\":{},\"affinity_tier\":\"{}\",\"score\":{},\"fallback_reason\":\"{}\"}}",
+                "{{\"request_index\":{},\"job_id\":\"{}\",\"candidates_evaluated\":{},\"stage_rejections\":{{\"page_size\":{},\"va_width\":{},\"draining\":{},\"shape_class\":{},\"job_tier\":{},\"capacity\":{},\"vivid\":{},\"vivid_lazy_memory\":{},\"excluded\":{},\"region_pinned\":{},\"other_filter\":{}}},\"chosen_worker_id\":{},\"affinity_tier\":\"{}\",\"score\":{},\"fallback_reason\":\"{}\"}}",
                 r.request_index,
-                r.job_id.shard,
-                r.job_id.sequence,
+                r.job_id,
                 r.candidates_evaluated,
                 sr.page_size,
                 sr.va_width,
@@ -278,6 +289,8 @@ impl BatchDecisionTrace {
                 sr.shape_class,
                 sr.job_tier,
                 sr.capacity,
+                sr.vivid,
+                sr.vivid_lazy_memory,
                 sr.excluded,
                 sr.region_pinned,
                 sr.other_filter,
@@ -510,6 +523,14 @@ mod tests {
         let mut rej = StageRejectionCounts::default();
         rej.record(FilterReject::OnDemandTierExcludesReclaimable);
         rej.record(FilterReject::InsufficientCapacity);
+        for reject in [
+            FilterReject::VividUnavailable,
+            FilterReject::VividLazyMemoryUnavailable,
+        ] {
+            assert_eq!(FilterReject::from_code(reject.code()), Some(reject));
+            rej.record(reject);
+        }
+        rej.record(FilterReject::VividLazyMemoryUnavailable);
         let trace = BatchDecisionTrace {
             schema_version: DECISION_TRACE_SCHEMA_VERSION,
             batch_id: 99,
@@ -545,10 +566,17 @@ mod tests {
 
         let json = trace.to_json();
         assert!(json.contains("\"plugin_name\":\"pack\""));
+        assert!(json.contains("\"job_id\":\"job-000g000000000007\""));
+        assert_eq!(
+            "job-000g000000000007".parse::<JobId>().ok(),
+            Some(JobId::new(1, 7))
+        );
         assert!(json.contains("\"fuel_consumed\":4200"));
         assert!(json.contains("\"affinity_tier\":\"vpc\""));
         assert!(json.contains("\"job_tier\":1"));
-        assert!(json.contains("\"chosen_worker_id\":42"));
+        assert!(json.contains("\"vivid\":1"));
+        assert!(json.contains("\"vivid_lazy_memory\":2"));
+        assert!(json.contains("\"chosen_worker_id\":\"worker-000000000001a\""));
 
         // Trailing bytes rejected.
         let mut with_trailing = bin.clone();

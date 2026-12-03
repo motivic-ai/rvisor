@@ -16,11 +16,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{
-    BlobId, DEFAULT_BLOB_CAP, DEFAULT_FETCH_UNIT, DEFAULT_LEAF_SIZE, ExternalRangeStore,
-    LocalDirStore, S3Config, S3Store, Tier, TieredStore, hex_encode,
+    BlobId, DEFAULT_BLOB_CAP, DEFAULT_FETCH_UNIT, DEFAULT_FILL_UNIT, DEFAULT_LEAF_SIZE,
+    ExternalRangeStore, LocalDirStore, S3Config, S3Store, Tier, TieredStore, hex_encode,
 };
 use rvisor_protocol::{BINARY_VERSION_TAG, JobId, PlacementEpoch, TenantId};
-use rvisor_ring::{DEFAULT_SPIN_ITERS, RingEndpoint, RingError, RingPair, RingPairConfig};
+use rvisor_ring::{
+    DEFAULT_SPIN_ITERS, RingEndpoint, RingError, RingPair, RingPairConfig, SpinPolicy,
+};
 
 use crate::cache::{
     CacheAccountingMode, CacheConfig, CacheStats, LazyVerifyFailureHook, PagerBlobStore,
@@ -76,7 +78,9 @@ pub struct PagerConfig {
     /// Optional per-tenant byte budget for the external bucket cache
     /// (`<cache_dir>/ext/<tenant>/`; default `None` = unlimited).
     pub max_ext_tenant_bytes: Option<u64>,
-    /// Runtime fetch unit in bytes (default [`DEFAULT_FETCH_UNIT`] = 256 KiB).
+    /// Fill unit of the blob cache in bytes (default [`DEFAULT_FILL_UNIT`], one blob). The
+    /// external bucket cache, whose objects are not packed blobs, fills in units of this size or
+    /// [`DEFAULT_FETCH_UNIT`], whichever is smaller.
     pub fetch_unit_bytes: usize,
     /// Cryptographic leaf verification mode (default [`VerifyMode::Eager`]).
     pub verify_mode: VerifyMode,
@@ -136,7 +140,7 @@ impl PagerConfig {
             accounting_mode: CacheAccountingMode::FullBlob,
             max_ext_cache_bytes: None,
             max_ext_tenant_bytes: None,
-            fetch_unit_bytes: DEFAULT_FETCH_UNIT,
+            fetch_unit_bytes: DEFAULT_FILL_UNIT,
             verify_mode: VerifyMode::Eager,
             freshness_window_f_ms: DEFAULT_FRESHNESS_WINDOW_F_MS,
             upload_leaf_size: DEFAULT_LEAF_SIZE,
@@ -172,8 +176,8 @@ struct DaemonShared {
     relay: RwLock<Option<VolumeRelay>>,
     sandboxes: RwLock<HashMap<JobId, SandboxRegistration>>,
     recorders: Mutex<HashMap<JobId, WorkingSetRecorder>>,
-    active_sessions: Mutex<HashMap<JobId, u64>>,
-    next_session_id: AtomicU64,
+    /// Registered sessions per job. The last session holds this lock through job-wide release.
+    active_sessions: Mutex<HashMap<JobId, usize>>,
     shutdown: AtomicBool,
     listener: Mutex<SandboxListener>,
     session_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -344,7 +348,7 @@ impl PagerDaemon {
         let uploader = PagerUploader::new(upload_cfg, Arc::clone(&store));
         let external = ExternalCache::with_budgets(
             &config.cache_dir,
-            config.fetch_unit_bytes,
+            config.fetch_unit_bytes.min(DEFAULT_FETCH_UNIT),
             config.max_ext_cache_bytes,
             config.max_ext_tenant_bytes,
             external_fetcher,
@@ -362,7 +366,6 @@ impl PagerDaemon {
             sandboxes: RwLock::new(HashMap::new()),
             recorders: Mutex::new(HashMap::new()),
             active_sessions: Mutex::new(HashMap::new()),
-            next_session_id: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
             listener: Mutex::new(SandboxListener {
                 socket_path: None,
@@ -727,7 +730,9 @@ fn accept_unix_loop(
             .spawn(move || {
                 let _ = stream.set_read_timeout(Some(HANDSHAKE_SOCK_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(HANDSHAKE_SOCK_TIMEOUT));
-                let Ok(endpoint) = RingPair::attach_from_peer(&stream, DEFAULT_SPIN_ITERS) else {
+                let Ok(endpoint) =
+                    RingPair::attach_from_peer(&stream, SpinPolicy::Iters(DEFAULT_SPIN_ITERS))
+                else {
                     return;
                 };
                 // Clear socket timeout once RingPair is attached so blocking SCM_RIGHTS works cleanly.
@@ -737,6 +742,40 @@ fn accept_unix_loop(
             })
         {
             push_session_handle(&sessions, handle);
+        }
+    }
+}
+
+/// Counts one acknowledged session until its dispatch loop returns or unwinds.
+struct SessionGuard<'a> {
+    shared: &'a DaemonShared,
+    job_id: JobId,
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        let shared = self.shared;
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let mut active = shared
+            .active_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match active.get_mut(&self.job_id) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                return;
+            }
+            _ => active.remove(&self.job_id),
+        };
+
+        shared.peers.release_for_job(self.job_id);
+        // A registered sandbox may still hold descriptors, so keep its charge until unregister.
+        if shared.lookup_sandbox(self.job_id).is_ok() {
+            shared.cache.release_all_pins(self.job_id);
+        } else {
+            shared.cache.release_job(self.job_id);
         }
     }
 }
@@ -871,16 +910,16 @@ fn serve_session(
         break (claimed_job_id, negotiated);
     };
 
-    // Register this session's generation token so an old session closing never races with a
-    // fast reconnect from the same `job_id`.
-    let session_id = shared.next_session_id.fetch_add(1, Ordering::Relaxed);
-    {
-        shared
-            .active_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(job_id, session_id);
-    }
+    *shared
+        .active_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(job_id)
+        .or_default() += 1;
+    let _session = SessionGuard {
+        shared: &shared,
+        job_id,
+    };
 
     // Phase 2: Main request/response dispatch loop.
     loop {
@@ -949,32 +988,6 @@ fn serve_session(
     }
 
     endpoint.close();
-
-    // Phase 3: If the sandbox disconnected during normal operation (NOT during daemon shutdown /
-    // restart), release all pins held by `job_id` so unpinned cache files can be evicted. Its
-    // charge stays until the worker unregisters it, unless that already happened.
-    if !shared.shutdown.load(Ordering::Acquire) {
-        let should_release = {
-            let mut active = shared
-                .active_sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if active.get(&job_id) == Some(&session_id) {
-                active.remove(&job_id);
-                true
-            } else {
-                false
-            }
-        };
-        if should_release {
-            shared.peers.release_for_job(job_id);
-            if shared.lookup_sandbox(job_id).is_ok() {
-                shared.cache.release_all_pins(job_id);
-            } else {
-                shared.cache.release_job(job_id);
-            }
-        }
-    }
 }
 
 fn dispatch_request(
@@ -1178,7 +1191,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
     let mut accounting_mode = CacheAccountingMode::FullBlob;
     let mut max_ext_cache_bytes: Option<u64> = None;
     let mut max_ext_tenant_bytes: Option<u64> = None;
-    let mut fetch_unit_bytes: usize = DEFAULT_FETCH_UNIT;
+    let mut fetch_unit_bytes: usize = DEFAULT_FILL_UNIT;
     let mut verify_mode = VerifyMode::Eager;
     let mut freshness_window_f_ms: u64 = DEFAULT_FRESHNESS_WINDOW_F_MS;
     let mut exit_after_ms: Option<u64> = None;
@@ -1205,7 +1218,7 @@ pub fn run_pager_main(args: &[String]) -> Result<(), PagerError> {
                      --hold-sandbox-socket   bind --admin-socket first and defer binding --socket (and writing --addr-file /\n                                             printing listening=...) until the worker sends admin READY (requires --socket and --admin-socket).\n\
                      --max-job-bytes <N>     bytes of cache files one job may be handed over its whole life\n\
                                              (default: --max-cache-bytes). Each distinct file costs its blob's full length rounded\n\
-                                             up to whole fetch units, plus 8 KiB; nothing is refunded until the job is unregistered,\n\
+                                             up to 256 KiB units, plus 8 KiB per file; nothing is refunded until the job is unregistered,\n\
                                              and a resolve past the bound fails.\n\
                      --max-tenant-bytes <N>  per-tenant byte budget across active jobs of a tenant (default: unlimited).\n\
                                              Shared (BlobId, generation) files across jobs of the same tenant are charged once.\n\
@@ -2163,6 +2176,328 @@ const _ERROR_CODE_CHECK: ErrorCode = ErrorCode::Internal;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::PagerClient;
+    use rvisor_blob::{BlobClass, BlobError, BlobMeta, BlobStore, MemoryStore};
+    use rvisor_ring::MemfdRegion;
+
+    struct PanicOnRead {
+        store: MemoryStore,
+        blob: BlobId,
+    }
+
+    impl BlobStore for PanicOnRead {
+        fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+            self.store.put(id, data)
+        }
+
+        fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+            assert_ne!(*id, self.blob, "injected blob read panic");
+            self.store.get(id)
+        }
+
+        fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+            assert_ne!(*id, self.blob, "injected blob read panic");
+            self.store.get_range(id, offset, len)
+        }
+
+        fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+            self.store.head(id)
+        }
+
+        fn delete(&self, id: &BlobId, version: Option<&str>) -> Result<bool, BlobError> {
+            self.store.delete(id, version)
+        }
+
+        fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+            self.store.list(class)
+        }
+    }
+
+    impl PagerBlobStore for PanicOnRead {}
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "rvisor-sess-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn panic_test_daemon(dir: &TempDir, job: JobId) -> (PagerDaemon, BlobId, BlobId) {
+        let store = MemoryStore::new();
+        let (healthy, _) = store.put_data(b"healthy").unwrap();
+        let (fault, _) = store.put_data(b"fault").unwrap();
+        let daemon = PagerDaemon::new(
+            PagerConfig::new(&dir.0),
+            Arc::new(PanicOnRead { store, blob: fault }),
+        )
+        .unwrap();
+        daemon
+            .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
+            .unwrap();
+        (daemon, healthy, fault)
+    }
+
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+    const RECEIVE_TIMEOUT: Duration = Duration::from_secs(60);
+
+    fn join<T>(thread: JoinHandle<T>) -> thread::Result<T> {
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        while !thread.is_finished() {
+            assert!(Instant::now() < deadline, "thread did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread.join()
+    }
+
+    struct TestSession {
+        client: PagerClient,
+        server: JoinHandle<()>,
+    }
+
+    impl TestSession {
+        fn connect(daemon: &PagerDaemon, job: JobId) -> Self {
+            let (client, server) = RingPair::create(default_pager_ring_config()).unwrap();
+            let shared = Arc::clone(&daemon.shared);
+            let server = thread::spawn(move || serve_session(shared, Some(job), server));
+            let client = PagerClient::connect_endpoint(job, client)
+                .unwrap()
+                .with_timeout(Some(RECEIVE_TIMEOUT));
+            Self { client, server }
+        }
+
+        fn end(mut self, fault: Option<BlobId>) {
+            if let Some(fault) = fault {
+                let err = self.client.resolve_blob(fault, 0, 1).unwrap_err();
+                assert!(err.is_closed(), "expected closed session, got {err:?}");
+                assert!(join(self.server).is_err(), "handler did not panic");
+            } else {
+                self.client.close();
+                join(self.server).unwrap();
+            }
+        }
+    }
+
+    fn hold_resources(client: &mut PagerClient, blob: BlobId) {
+        client.resolve_blob(blob, 0, 1).unwrap();
+        let fd = MemfdRegion::create("session-transfer", 1).unwrap();
+        client.peer_serve("transfer", &fd, 1).unwrap();
+    }
+
+    fn assert_job_state(daemon: &PagerDaemon, job: JobId, blob: BlobId, live: Option<usize>) {
+        assert_eq!(
+            (
+                daemon.cache().is_pinned(&blob),
+                daemon.peers().len(),
+                daemon
+                    .shared
+                    .active_sessions
+                    .lock()
+                    .unwrap()
+                    .get(&job)
+                    .copied()
+            ),
+            (live.is_some(), usize::from(live.is_some()), live),
+            "(blob pinned, peer transfers, registered sessions)"
+        );
+    }
+
+    fn live_predecessor(panic: bool) {
+        let dir = TempDir::new();
+        let job = JobId::new(1, 2);
+        let (daemon, healthy, fault) = panic_test_daemon(&dir, job);
+        let mut a = TestSession::connect(&daemon, job);
+        hold_resources(&mut a.client, healthy);
+        assert_job_state(&daemon, job, healthy, Some(1));
+
+        let mut b = TestSession::connect(&daemon, job);
+        b.client.prefetch(&[]).unwrap();
+        b.end(panic.then_some(fault));
+        assert_job_state(&daemon, job, healthy, Some(1));
+        a.client.prefetch(&[]).unwrap();
+        a.end(None);
+        assert_job_state(&daemon, job, healthy, None);
+    }
+
+    #[test]
+    fn session_close_preserves_live_predecessor() {
+        live_predecessor(false);
+    }
+
+    #[test]
+    fn session_panic_preserves_live_predecessor() {
+        live_predecessor(true);
+    }
+
+    fn oldest_ends_last(panic: bool) {
+        let dir = TempDir::new();
+        let job = JobId::new(1, 2);
+        let (daemon, healthy, fault) = panic_test_daemon(&dir, job);
+        let mut a = TestSession::connect(&daemon, job);
+        hold_resources(&mut a.client, healthy);
+        let mut b = TestSession::connect(&daemon, job);
+        b.client.prefetch(&[]).unwrap();
+        let mut c = TestSession::connect(&daemon, job);
+        c.client.prefetch(&[]).unwrap();
+
+        let fault = panic.then_some(fault);
+        c.end(fault);
+        b.end(fault);
+        // An older handler can still acquire resources after both newer handlers have left.
+        hold_resources(&mut a.client, healthy);
+        a.end(fault);
+        assert_job_state(&daemon, job, healthy, None);
+    }
+
+    #[test]
+    fn session_oldest_closes_last_releases_job() {
+        oldest_ends_last(false);
+    }
+
+    #[test]
+    fn session_oldest_panics_last_releases_job() {
+        oldest_ends_last(true);
+    }
+
+    #[test]
+    fn session_delayed_registration_counts_both_acknowledged_sessions() {
+        let dir = TempDir::new();
+        let job = JobId::new(1, 2);
+        let (daemon, healthy, fault) = panic_test_daemon(&dir, job);
+        let active = daemon.shared.active_sessions.lock().unwrap();
+        let mut first = TestSession::connect(&daemon, job);
+        let mut second = TestSession::connect(&daemon, job);
+        drop(active);
+
+        first.client.prefetch(&[]).unwrap();
+        hold_resources(&mut second.client, healthy);
+        assert_job_state(&daemon, job, healthy, Some(2));
+        first.end(Some(fault));
+        assert_job_state(&daemon, job, healthy, Some(1));
+        second.end(None);
+        assert_job_state(&daemon, job, healthy, None);
+    }
+
+    #[test]
+    fn session_failed_ack_preserves_current_session() {
+        let dir = TempDir::new();
+        let job = JobId::new(1, 2);
+        let (daemon, healthy, _) = panic_test_daemon(&dir, job);
+        let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
+        let mut current = PagerClient::connect_unix(job, &socket)
+            .unwrap()
+            .with_timeout(Some(RECEIVE_TIMEOUT));
+        hold_resources(&mut current, healthy);
+        assert_job_state(&daemon, job, healthy, Some(1));
+
+        let (mut client, server) = RingPair::create(default_pager_ring_config()).unwrap();
+        let version = current.negotiated_version();
+        let hello = crate::proto::encode_request(
+            version,
+            1,
+            &PagerRequest::Hello {
+                min_version: version,
+                max_version: version,
+                job_id: job,
+            },
+        )
+        .unwrap();
+        client.try_send(&hello).unwrap();
+        client.close();
+        let shared = Arc::clone(&daemon.shared);
+        join(thread::spawn(move || {
+            serve_session(shared, Some(job), server)
+        }))
+        .unwrap();
+        assert_job_state(&daemon, job, healthy, Some(1));
+    }
+
+    #[test]
+    fn session_panic_releases_job_resources() {
+        let dir = TempDir::new();
+        let job = JobId::new(1, 2);
+        let (daemon, healthy, fault) = panic_test_daemon(&dir, job);
+        let mut session = TestSession::connect(&daemon, job);
+        hold_resources(&mut session.client, healthy);
+        assert_job_state(&daemon, job, healthy, Some(1));
+        assert_eq!(daemon.cache_stats().pinned_blobs, 1);
+        session.end(Some(fault));
+        assert_job_state(&daemon, job, healthy, None);
+        assert_eq!(daemon.cache_stats().pinned_blobs, 0);
+
+        let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
+        let mut replacement = PagerClient::connect_unix(job, &socket)
+            .unwrap()
+            .with_timeout(Some(RECEIVE_TIMEOUT));
+        replacement.resolve_blob(healthy, 0, 1).unwrap();
+        assert_eq!(daemon.cache_stats().pinned_blobs, 1);
+    }
+
+    #[test]
+    fn session_panic_preserves_reconnecting_sessions_pin() {
+        let dir = TempDir::new();
+        let job = JobId::new(1, 2);
+        let (daemon, healthy, fault) = panic_test_daemon(&dir, job);
+        let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
+        let mut old = TestSession::connect(&daemon, job);
+        let fd = MemfdRegion::create("reconnect", 1).unwrap();
+        old.client.peer_serve("transfer", &fd, 1).unwrap();
+        let active = &daemon.shared.active_sessions;
+
+        let transfers = daemon.peers().hold_transfers();
+        let retiring = thread::spawn(move || old.end(Some(fault)));
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        while active
+            .try_lock()
+            .is_ok_and(|table| table.contains_key(&job))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "old session did not begin cleanup"
+            );
+            thread::yield_now();
+        }
+        let (ack, acknowledged) = std::sync::mpsc::channel();
+        let reconnect = thread::spawn(move || {
+            let mut replacement = PagerClient::connect_unix(job, socket)
+                .unwrap()
+                .with_timeout(Some(RECEIVE_TIMEOUT));
+            ack.send(()).unwrap();
+            replacement.resolve_blob(healthy, 0, 1).unwrap();
+            replacement
+        });
+        acknowledged.recv_timeout(RECEIVE_TIMEOUT).unwrap();
+        let registration_blocked =
+            matches!(active.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        drop(transfers);
+
+        join(retiring).unwrap();
+        let _replacement = join(reconnect).unwrap();
+        assert!(
+            registration_blocked,
+            "registration lock released during job cleanup"
+        );
+        assert_eq!(active.lock().unwrap().get(&job), Some(&1));
+        assert!(daemon.peers().is_empty());
+        assert!(
+            daemon.cache().is_pinned(&healthy),
+            "replacement lost its pin"
+        );
+    }
 
     #[test]
     fn stats_round_trip_every_field() {

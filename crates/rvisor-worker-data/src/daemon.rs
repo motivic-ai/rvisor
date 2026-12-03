@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::JobId;
 use rvisor_ring::{
-    PeerCred, RingConfig, RingEndpoint, RingError, RingPair, RingPairConfig, peer_cred,
+    PeerCred, RingConfig, RingEndpoint, RingError, RingPair, RingPairConfig, SpinPolicy, peer_cred,
 };
 
 use crate::error::{StatusCode, WorkerDataError};
@@ -30,13 +30,13 @@ use crate::mtls::{
     build_data_upstream_client_tls, map_pem_svid_error, parse_server_name, spawn_tls_reloader,
 };
 use crate::proto::{
-    DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_ITERS, RVDR_HEADER_LEN,
-    RequestView, WORKER_DATA_PROTO_VERSION, decode_request_view, default_data_ring_pair_config,
-    encode_error_into, encode_hello_ack_into, encode_pong_into, encode_queue_acked_into,
-    encode_queue_deliveries_into, encode_queue_nacked_into, encode_queue_opened_into,
-    encode_queue_put_ack_into, encode_ring_appended_into, encode_ring_lagged_into,
-    encode_ring_opened_into, encode_ring_seeked_into, encode_upstream_reply_into,
-    negotiate_version, truncate_utf8,
+    DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_BUDGET,
+    DEFAULT_DATA_SPIN_ITERS, RVDR_HEADER_LEN, RequestView, WORKER_DATA_PROTO_VERSION,
+    decode_request_view, default_data_ring_pair_config, encode_error_into, encode_hello_ack_into,
+    encode_pong_into, encode_queue_acked_into, encode_queue_deliveries_into,
+    encode_queue_nacked_into, encode_queue_opened_into, encode_queue_put_ack_into,
+    encode_ring_appended_into, encode_ring_lagged_into, encode_ring_opened_into,
+    encode_ring_seeked_into, encode_upstream_reply_into, negotiate_version, truncate_utf8,
 };
 use crate::shm_queue::{
     LocalMultiReaderQueue, LocalQueueSnapshot, MAX_VISIBILITY_TIMEOUT, MAX_VISIBILITY_TIMEOUT_MS,
@@ -92,6 +92,8 @@ pub type PeerCredValidator = Arc<dyn Fn(PeerCred) -> Result<(), String> + Send +
 pub struct WorkerDataConfig {
     /// Shared-memory ring configuration handed to connecting wardens/clients.
     pub ring_config: RingPairConfig,
+    /// Pre-sleep spin policy applied to daemon-side ring halves accepted on Unix connections.
+    pub ring_spin_policy: SpinPolicy,
     /// Default bounded entry retention for newly created local Rings when caller passes `0`.
     pub default_ring_capacity: u32,
     /// Hard upper bound on client-requested local Ring capacity (defends against remote OOM).
@@ -123,6 +125,7 @@ impl Default for WorkerDataConfig {
     fn default() -> Self {
         Self {
             ring_config: default_data_ring_pair_config(),
+            ring_spin_policy: SpinPolicy::Duration(DEFAULT_DATA_SPIN_BUDGET),
             default_ring_capacity: 65_536,
             max_ring_capacity: DEFAULT_MAX_RING_CAPACITY,
             default_queue_capacity: 65_536,
@@ -143,6 +146,7 @@ impl fmt::Debug for WorkerDataConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkerDataConfig")
             .field("ring_config", &self.ring_config)
+            .field("ring_spin_policy", &self.ring_spin_policy)
             .field("default_ring_capacity", &self.default_ring_capacity)
             .field("max_ring_capacity", &self.max_ring_capacity)
             .field("default_queue_capacity", &self.default_queue_capacity)
@@ -1063,9 +1067,10 @@ fn accept_unix_loop(
 
                         // Daemon creates the sealed `RingPair` with daemon-enforced size quotas
                         // and passes the client half's 6 fds over `SCM_RIGHTS`.
-                        let Ok(endpoint) =
-                            RingPair::send_to_peer(&stream, conn_shared.config.ring_config)
-                        else {
+                        let mut ring_config = conn_shared.config.ring_config;
+                        ring_config.req.spin = conn_shared.config.ring_spin_policy;
+                        ring_config.resp.spin = conn_shared.config.ring_spin_policy;
+                        let Ok(endpoint) = RingPair::send_to_peer(&stream, ring_config) else {
                             return;
                         };
                         // Clear handshake timeouts and immediately drop the duplicate Unix socket
@@ -1614,6 +1619,7 @@ pub struct DataRelayCliArgs {
     pub ring_capacity: u32,
     pub max_msg_len: u32,
     pub spin_iters: u32,
+    pub spin_policy: SpinPolicy,
     pub default_ring_capacity: u32,
     pub default_queue_capacity: u32,
     pub visibility_timeout_ms: u64,
@@ -1638,6 +1644,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, WorkerDataErro
     let mut ring_capacity: u32 = DEFAULT_DATA_RING_CAPACITY;
     let mut max_msg_len: u32 = DEFAULT_DATA_MAX_MSG_LEN;
     let mut spin_iters: u32 = DEFAULT_DATA_SPIN_ITERS;
+    let mut spin_policy: SpinPolicy = SpinPolicy::Duration(DEFAULT_DATA_SPIN_BUDGET);
     let mut default_ring_capacity: u32 = 65_536;
     let mut default_queue_capacity: u32 = 65_536;
     let mut visibility_timeout_ms: u64 = 30_000;
@@ -1699,6 +1706,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, WorkerDataErro
                 spin_iters = raw.parse().map_err(|e| {
                     WorkerDataError::InvalidConfig(format!("invalid --spin-iters {raw:?}: {e}"))
                 })?;
+                spin_policy = SpinPolicy::Iters(spin_iters);
             }
             "--default-ring-entries" => {
                 let raw = take_flag_value(args, &mut i, flag, inline_val)?;
@@ -1889,6 +1897,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseOutcome, WorkerDataErro
         ring_capacity,
         max_msg_len,
         spin_iters,
+        spin_policy,
         default_ring_capacity,
         default_queue_capacity,
         visibility_timeout_ms,
@@ -1932,6 +1941,7 @@ pub fn run_data_relay_main(args: &[String]) -> Result<(), WorkerDataError> {
     let defaults = WorkerDataConfig::default();
     let cfg = WorkerDataConfig {
         ring_config: RingPairConfig::symmetric(ring_cfg),
+        ring_spin_policy: cli.spin_policy,
         default_ring_capacity: cli.default_ring_capacity,
         max_ring_capacity: defaults.max_ring_capacity.max(cli.default_ring_capacity),
         default_queue_capacity: cli.default_queue_capacity,

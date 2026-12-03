@@ -586,6 +586,16 @@ impl DictObject {
         self.has_scan_index.load(Ordering::Acquire)
     }
 
+    /// Locked check for whether the derived `DictScan` key index is installed.
+    /// Synchronizes with index installation through `self.inner`.
+    pub fn has_scan_index_locked(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .store
+            .is_scan_index_ready()
+    }
+
     /// Snapshot derived scan-index statistics for testing and diagnostics.
     #[doc(hidden)]
     pub fn scan_index_stats(&self) -> DictScanIndexStats {
@@ -746,6 +756,8 @@ impl DictObject {
 
     /// Batched `DictPut`. Returns `(new_version, written_count)`.
     pub fn put_batch(&self, pairs: Vec<(Vec<u8>, StoredValue)>, now_ms: u64) -> (u64, u32) {
+        #[cfg(test)]
+        let _unwind = crate::service::parked_export::AfterDictUnlock;
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if pairs.is_empty() {
             return (g.version, 0);
@@ -755,6 +767,10 @@ impl DictObject {
         let written = pairs.len() as u32;
         for (k, v) in pairs {
             g.put_internal(k, v, ver, hlc);
+            #[cfg(test)]
+            if crate::service::parked_export::PANIC_AFTER_KEY.replace(false) {
+                panic!("injected fault after first dict key");
+            }
         }
         (ver, written)
     }

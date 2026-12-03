@@ -28,14 +28,12 @@ export interface SandboxRecord {
   readonly state: string;
   readonly runtime: string;
   readonly tenant_id: number | null;
-  readonly worker_id: number | null;
+  readonly worker_id: string | null;
   readonly attempt: number | null;
   readonly epoch: number | null;
   readonly control_endpoint: string;
   readonly exit: SandboxExit | null;
   readonly _exitSig: string;
-  readonly _shard: number;
-  readonly _seq: number;
   readonly _idLower: string;
   readonly _stateLower: string;
   readonly _stateRank: number;
@@ -63,19 +61,6 @@ export interface SandboxStoreSnapshot {
   readonly flashingIds: ReadonlySet<string>;
 }
 
-function parseJobIdParts(jobId: string): [number, number] {
-  const colon = jobId.indexOf(':');
-  if (colon === -1) {
-    return [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER];
-  }
-  const shard = Number(jobId.slice(0, colon));
-  const seq = Number(jobId.slice(colon + 1));
-  return [
-    Number.isFinite(shard) ? shard : Number.MAX_SAFE_INTEGER,
-    Number.isFinite(seq) ? seq : Number.MAX_SAFE_INTEGER,
-  ];
-}
-
 function exitSignature(exitObj: SandboxExit | null | undefined): string {
   if (!exitObj) return '';
   return `${exitObj.reason || ''}:${exitObj.exit_code ?? ''}:${exitObj.exit_count ?? ''}`;
@@ -85,8 +70,9 @@ function stateBucket(stateRank: number): number {
   return stateRank >= 0 && stateRank < UNKNOWN_STATE_BUCKET ? stateRank : UNKNOWN_STATE_BUCKET;
 }
 
+/** A job id's text sorts as (shard, sequence). */
 function compareByIdAsc(a: SandboxRecord, b: SandboxRecord): number {
-  return a._shard - b._shard || a._seq - b._seq;
+  return a.job_id < b.job_id ? -1 : a.job_id > b.job_id ? 1 : 0;
 }
 
 function filterSpecsEqual(a: FilterSpec, b: FilterSpec): boolean {
@@ -340,7 +326,6 @@ export class SandboxStore {
 
       const existing = this.byId.get(id);
       if (!existing) {
-        const [shard, seq] = parseJobIdParts(id);
         const rec: SandboxRecord = {
           job_id: id,
           state,
@@ -352,8 +337,6 @@ export class SandboxStore {
           control_endpoint: controlEndpoint,
           exit: exitObj,
           _exitSig: exitSig,
-          _shard: shard,
-          _seq: seq,
           _idLower: id.toLowerCase(),
           _stateLower: state.toLowerCase(),
           _stateRank: STATE_ORDER[state] ?? 99,
@@ -386,8 +369,6 @@ export class SandboxStore {
             control_endpoint: controlEndpoint,
             exit: exitObj,
             _exitSig: exitSig,
-            _shard: existing._shard,
-            _seq: existing._seq,
             _idLower: existing._idLower,
             _stateLower: state.toLowerCase(),
             _stateRank: STATE_ORDER[state] ?? 99,

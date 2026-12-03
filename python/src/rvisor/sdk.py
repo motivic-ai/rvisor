@@ -788,7 +788,7 @@ class Sandbox:
 
     @classmethod
     def from_id(cls, job_id: str, *, client: Client | None = None) -> Sandbox:
-        """Attach to an existing sandbox by `<shard>:<sequence>` job ID.
+        """Attach to an existing sandbox by its job ID (`job-...`).
 
         Does NOT register the attached sandbox for `App.run()` auto-termination.
         """
@@ -848,7 +848,11 @@ class Sandbox:
         app: App | None = None,
         client: Client | None = None,
     ) -> Sandbox:
-        """Resume a paused sandbox by ID or resume this handle in place, using its client."""
+        """Resume a paused sandbox by ID or resume this handle in place, using its client.
+
+        Only a paused sandbox resumes. One that ended any other way is refused (`ApiError` 409)
+        and stays ended; `Sandbox.clone` starts a new sandbox from a snapshot of it.
+        """
         m_dig: str | None = None
         if isinstance(manifest_digest, Snapshot):
             m_dig = validate_digest(manifest_digest.manifest_digest, "manifest_digest")
@@ -890,7 +894,7 @@ class Sandbox:
 
     @property
     def id(self) -> str:
-        """Canonical `<shard>:<sequence>` job identifier."""
+        """The job identifier in its text form (`job-` and 16 characters)."""
         return self._info.job_id
 
     @property

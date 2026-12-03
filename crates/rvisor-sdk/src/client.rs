@@ -35,7 +35,7 @@ use crate::types::{
     IngressRouteRecord, IssuedApiKey, IssuedServiceToken, RevokedServiceToken, SandboxInfo,
     ServiceTokenList, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord,
     TerminateOutcome, TerminateResponse, UpsertIngressRouteRequest, WaitOptions, WorkerInfo,
-    attach_ticket_request_to_json, attach_ticket_response_from_json, encode_hex, format_job_id,
+    attach_ticket_request_to_json, attach_ticket_response_from_json, encode_hex,
     generate_request_id, parse_kv_lines, validate_path_segment, validate_snapshot_manifest_digest,
 };
 use crate::workflows::{
@@ -427,7 +427,7 @@ impl Client {
         id: JobId,
         req: &AttachTicketRequest,
     ) -> Result<AttachTicketResponse> {
-        let path = format!("/v1/sandboxes/{}/attach-ticket", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/attach-ticket", id);
         let payload = attach_ticket_request_to_json(req).to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
@@ -443,6 +443,9 @@ impl Client {
     ///
     /// Automatically generates a fresh 16-byte `request_id` if none was set on `req`,
     /// sending it both in the JSON payload and as the `Idempotency-Key` header.
+    /// If a resume or clone over RVRP is accepted and the API then cannot read the sandbox, the
+    /// returned info holds what the readiness wait observed (pending without a wait) and its
+    /// `last_snapshot` is `None` even if one exists; [`Self::get_sandbox`] gives the current value.
     pub fn create_sandbox(&self, req: &CreateSandboxRequest) -> Result<SandboxInfo> {
         req.validate()?;
         let request_id = req.request_id.unwrap_or_else(generate_request_id);
@@ -491,8 +494,8 @@ impl Client {
                 }
                 .encode();
                 let raw = rpc.call(METHOD_RESTORE_SANDBOX, &body, "RestoreSandbox")?;
-                let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
-                return Ok(info_from_create(&resp, req.tier, preemption_outcome));
+                let resp = edge::RestoreSandboxResponse::decode(&raw).map_err(proto_error)?;
+                return Ok(info_from_record(&resp.sandbox));
             }
         }
         let idempotency_key = encode_hex(&request_id);
@@ -521,7 +524,10 @@ impl Client {
     /// Resume a stopped sandbox keeping its `job_id` (`mode="resume"`).
     ///
     /// When `manifest_digest` is `None`, the control plane defaults to the sandbox's recorded
-    /// `last_snapshot` (Issue #402).
+    /// `last_snapshot` (Issue #402). Resuming a sandbox that exited for good returns
+    /// `409 resume_conflict` over HTTP. A named digest sent over RVRP returns
+    /// `FailedPrecondition` (shown as `409 failed_precondition`). [`Self::clone_sandbox`]
+    /// starts a new sandbox from its snapshot.
     pub fn resume_sandbox(
         &self,
         id: JobId,
@@ -540,7 +546,7 @@ impl Client {
         self.resume_sandbox(id, None)
     }
 
-    /// `GET /v1/sandboxes/<shard>:<sequence>`
+    /// `GET /v1/sandboxes/<job_id>`
     pub fn get_sandbox(&self, id: JobId) -> Result<SandboxInfo> {
         if let Some(rpc) = &self.rpc {
             let body = GetSandboxRequest {
@@ -552,7 +558,7 @@ impl Client {
             let rec = SandboxRecord::decode(&raw).map_err(proto_error)?;
             return Ok(info_from_record(&rec));
         }
-        let path = format!("/v1/sandboxes/{}", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}", id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         parse_sandbox_response(&resp)
@@ -622,7 +628,7 @@ impl Client {
         items.iter().map(WorkerInfo::from_json_value).collect()
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/terminate`
+    /// `POST /v1/sandboxes/<job_id>/terminate`
     pub fn terminate_sandbox(&self, id: JobId, grace_ms: Option<u64>) -> Result<TerminateResponse> {
         if let Some(rpc) = &self.rpc {
             let body = TerminateSandboxRequest {
@@ -640,7 +646,7 @@ impl Client {
                 status: terminate_outcome(resp.status),
             });
         }
-        let path = format!("/v1/sandboxes/{}/terminate", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/terminate", id);
         let payload = match grace_ms {
             Some(ms) => {
                 let mut obj = JsonObject::new();
@@ -674,10 +680,13 @@ impl Client {
         }
     }
 
-    /// Create a sandbox and request its console on the same HTTP connection.
-    /// An older server, a pending job, or a busy relay may return a plain create response.
-    /// In that case the caller owns the returned job and can attach to it separately.
-    pub fn create_with_console(
+    /// Interactive create request for a sandbox and its console.
+    ///
+    /// Sends the same create body as [`Self::create_sandbox`] and asks the server to
+    /// switch the connection to the console protocol. After a `101`, the session reads
+    /// guest output directly from this connection. A plain create response returns
+    /// the created job's ID and `None` so the caller can attach to that job.
+    pub fn create_interactive_sandbox(
         &self,
         req: &CreateSandboxRequest,
         options: &AttachOptions,
@@ -720,14 +729,14 @@ impl Client {
         }
     }
 
-    /// `GET /v1/sandboxes/<shard>:<sequence>/attach`, upgraded to `rvisor-console/1`.
+    /// `GET /v1/sandboxes/<job_id>/attach`, upgraded to `rvisor-console/1`.
     ///
     /// The session owns its own connection. A sandbox without a console or not yet placed
     /// answers `409`; a server without the route answers `404` or `501`.
     pub fn attach_console(&self, id: JobId, options: &AttachOptions) -> Result<ConsoleSession> {
         let path = format!(
             "/v1/sandboxes/{}/attach?offset={}&kill_on_close={}",
-            format_job_id(id),
+            id,
             options.offset,
             u8::from(options.kill_on_close)
         );
@@ -743,10 +752,10 @@ impl Client {
         }
     }
 
-    /// `GET /v1/sandboxes/<shard>:<sequence>/output?offset=<n>`: what the sandbox wrote, from
+    /// `GET /v1/sandboxes/<job_id>/output?offset=<n>`: what the sandbox wrote, from
     /// `offset`, while it runs and after it exits for as long as the worker remembers it.
     pub fn sandbox_output(&self, id: JobId, offset: u64) -> Result<SandboxOutput> {
-        let path = format!("/v1/sandboxes/{}/output?offset={offset}", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/output?offset={offset}", id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let header_u64 = |name: &str| resp.header(name).and_then(|v| v.trim().parse::<u64>().ok());
@@ -780,7 +789,7 @@ impl Client {
                 if now >= dl {
                     return Err(Error::Timeout(format!(
                         "sandbox {} did not exit within {:?}",
-                        format_job_id(id),
+                        id,
                         options.timeout.unwrap_or_default()
                     )));
                 }
@@ -792,7 +801,7 @@ impl Client {
         }
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/exec` (M2+; non-idempotent, never retried).
+    /// `POST /v1/sandboxes/<job_id>/exec` (M2+; non-idempotent, never retried).
     ///
     /// Validates `req.timeout_ms` (`1..=MAX_EXEC_TIMEOUT_MS` when set) before sending and waits
     /// at least `resolved_timeout_ms + 40 s` (`+ 60 s` more when `req.snapshot` is true), never
@@ -802,7 +811,7 @@ impl Client {
     /// [`Error::ExecFailed`], `503 exec_busy` to [`Error::ExecBusy`] (exposing `retry_after_s`),
     /// and `501` to [`Error::NotImplemented`].
     pub fn exec_sandbox(&self, id: JobId, req: &ExecRequest) -> Result<ExecResponse> {
-        let path = format!("/v1/sandboxes/{}/exec", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/exec", id);
         let payload = req.to_json_value()?.to_json_string();
         let headers = [("Content-Type", "application/json")];
         let http = self.http()?;
@@ -819,7 +828,7 @@ impl Client {
         ExecResponse::from_json_value(&val)
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/snapshot` (or `RVRP` `SnapshotSandbox` for `fork`/`stop`).
+    /// `POST /v1/sandboxes/<job_id>/snapshot` (or `RVRP` `SnapshotSandbox` for `fork`/`stop`).
     pub fn snapshot_sandbox(&self, id: JobId, req: &SnapshotRequest) -> Result<SnapshotResponse> {
         if let Some(rpc) = &self.rpc {
             if let Some(rpc_mode) = to_rpc_snapshot_mode(req.mode) {
@@ -849,7 +858,7 @@ impl Client {
                 });
             }
         }
-        let path = format!("/v1/sandboxes/{}/snapshot", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/snapshot", id);
         let payload = req.to_json_value().to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
@@ -905,9 +914,9 @@ impl Client {
         }
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/fork` (M3+; returns [`Error::NotImplemented`] on `501`).
+    /// `POST /v1/sandboxes/<job_id>/fork` (M3+; returns [`Error::NotImplemented`] on `501`).
     pub fn fork_sandbox(&self, id: JobId, req: &ForkRequest) -> Result<SandboxInfo> {
-        let path = format!("/v1/sandboxes/{}/fork", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/fork", id);
         let request_id = req.request_id.unwrap_or_else(generate_request_id);
         let idempotency_key = encode_hex(&request_id);
         let payload = req.to_json_value(request_id).to_json_string();
@@ -931,9 +940,9 @@ impl Client {
         FrontendSandboxesResponse::from_json_value(&val)
     }
 
-    /// `GET /v1/frontend/sandboxes/<shard>:<sequence>` — read-only JSON display view of one sandbox.
+    /// `GET /v1/frontend/sandboxes/<job_id>` — read-only JSON display view of one sandbox.
     pub fn frontend_sandbox(&self, id: JobId) -> Result<FrontendSandboxResponse> {
-        let path = format!("/v1/frontend/sandboxes/{}", format_job_id(id));
+        let path = format!("/v1/frontend/sandboxes/{}", id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -994,7 +1003,7 @@ impl Client {
         let seg = validate_path_segment(alias, "alias")?;
         let path = format!("/v1/aliases/{seg}");
         let mut obj = JsonObject::new();
-        obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
         if let Some(nid) = network_id {
             obj.insert("network_id".into(), JsonValue::from(nid));
         }
@@ -1631,12 +1640,10 @@ fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
         && req.constraints.is_none()
 }
 
-/// `RVRP` `RestoreSandbox` handles `clone` and `resume` requests that carry a `manifest_digest`
-/// and no HTTP-only fields (`runtime != rvisor`, `spec_digest`, `image_digest`, `image`,
-/// `shape_class`, `deadline_unix_ms`, `within_ms`, `argv`, `env`, `tty`, `constraints`).
+/// `RestoreSandbox` handles clones and resumes that use only RVRP fields.
 fn rpc_can_restore(req: &CreateSandboxRequest) -> bool {
     let valid_mode_and_id = match req.mode {
-        CreateMode::Clone => req.job_id.is_none(),
+        CreateMode::Clone => req.job_id.is_none() && req.manifest_digest.is_some(),
         CreateMode::Resume => req.job_id.is_some_and(|id| !id.is_zero()),
         CreateMode::Create => false,
     };
@@ -1644,7 +1651,6 @@ fn rpc_can_restore(req: &CreateSandboxRequest) -> bool {
         && req
             .runtime
             .is_none_or(|rt| rt == rvisor_protocol::JobRuntime::Rvisor)
-        && req.manifest_digest.is_some()
         && req.spec_digest.is_none()
         && req.image_digest.is_none()
         && req.image.is_none()

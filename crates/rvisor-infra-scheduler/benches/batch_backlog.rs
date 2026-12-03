@@ -93,6 +93,8 @@ fn join_worker(sched: &SchedulerServer, idx: usize, spawned: Arc<AtomicU64>) -> 
         total_memory_mib: WORKER_MEM,
         total_cpu_millis: WORKER_CPU,
         has_kvm: false,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable: false,
         reclaim_notice_ms: 0,
         gpu_count: 0,
@@ -108,6 +110,7 @@ fn join_worker(sched: &SchedulerServer, idx: usize, spawned: Arc<AtomicU64>) -> 
         max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: format!("bench-worker-{idx}"),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe,
     });
     stream
@@ -169,6 +172,10 @@ fn request(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape_class: u32) -> Job
             JobTier::OnDemand | JobTier::Spot => 0,
         },
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 

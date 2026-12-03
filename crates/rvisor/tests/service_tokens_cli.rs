@@ -219,7 +219,7 @@ fn cli_ingress_route_set_rejects_invalid_auth_mode_and_token_rejects_zero_tenant
             "route-set",
             "app.apps.rvisor.local",
             "--job-id",
-            "0:1",
+            "job-0000000000000001",
             "--auth-mode",
             "bogus",
         ])

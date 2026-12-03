@@ -12,15 +12,17 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use rvisor_blob::MemoryStore;
-use rvisor_infra_log::raft::{NodeId, RaftError, RaftNode, ReplicatedLog, StateMachine};
+use rvisor_infra_log::raft::{
+    MAX_PROPOSAL_BYTES, NodeId, PendingProposal, RaftError, RaftNode, ReplicatedLog, StateMachine,
+};
 use rvisor_protocol::LeaderTerm;
 
 use crate::error::DataError;
-use crate::log::{DataLog, DataLogEntry, LocalWalDataLog};
+use crate::log::{DataLog, DataLogEntry, LocalWalDataLog, UnresolvedSync};
 use crate::service::{DataService, DataServiceConfig, FrozenDataSnapshot};
 use crate::util::ManualClock;
 
@@ -126,7 +128,7 @@ impl StateMachine for DataRaftStateMachine {
             self.last_applied_term = term;
             self.state.on_leader_term_change(term);
         }
-        match self.state.apply_wal_command(payload) {
+        match self.state.apply_wal_command(payload, None) {
             Ok(()) => {
                 self.state.set_applied_index(index);
                 Vec::new()
@@ -191,6 +193,9 @@ pub struct RaftDataLog<L: ReplicatedLog + ?Sized> {
     snapshot_provider: Option<SnapshotProvider>,
     compaction_status_provider: Option<CompactionStatusProvider>,
     estimated_snapshot_bytes_provider: Option<EstimatedSnapshotBytesProvider>,
+    proposal_timeout: Duration,
+    next_pending_token: AtomicU64,
+    pending_proposals: Mutex<HashMap<u64, PendingProposal>>,
 }
 
 impl<L: ReplicatedLog + ?Sized> std::fmt::Debug for RaftDataLog<L> {
@@ -215,7 +220,53 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             snapshot_provider: None,
             compaction_status_provider: None,
             estimated_snapshot_bytes_provider: None,
+            proposal_timeout: crate::log::DEFAULT_PROPOSAL_TIMEOUT,
+            next_pending_token: AtomicU64::new(1),
+            pending_proposals: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Refuse an entry the log would refuse for its size. Here the refusal is definite; the
+    /// log's own `RaftError::Wire` is not, because a node also stops with it after entries were
+    /// appended, and so it stays an unknown outcome in [`Self::map_propose_error`].
+    fn check_entry_len(len: usize) -> Result<(), DataError> {
+        if len > MAX_PROPOSAL_BYTES {
+            return Err(DataError::InvalidArgument(format!(
+                "a log entry of {len} bytes exceeds the limit of {MAX_PROPOSAL_BYTES}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn submit_pending(
+        &self,
+        payloads: Vec<Vec<u8>>,
+        expected_term: Option<LeaderTerm>,
+        unless_refused_since: Option<u64>,
+    ) -> Result<u64, DataError> {
+        self.check_leader()?;
+        payloads
+            .iter()
+            .try_for_each(|p| Self::check_entry_len(p.len()))?;
+        // A caller with no term of its own is pinned to the term at this moment, which still
+        // refuses it if leadership changes before the actor takes the submission.
+        let term = expected_term.unwrap_or_else(|| self.log.leader_term());
+        let pending = self
+            .log
+            .submit_batch_unless_refused_since(payloads, term, unless_refused_since)
+            .map_err(|e| self.map_propose_error(e))?;
+        let tok = self.next_pending_token.fetch_add(1, Ordering::Relaxed);
+        self.pending_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tok, pending);
+        Ok(tok)
+    }
+
+    /// Use the node's configured proposal wait as the budget for a wait under an object gate.
+    pub fn with_proposal_timeout(mut self, timeout: Duration) -> Self {
+        self.proposal_timeout = timeout;
+        self
     }
 
     /// Attach a `NodeId -> client service address` lookup table used to populate
@@ -322,8 +373,9 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
     /// Clean pre-append rejections (`NotLeader`, `StaleLeaderTerm`, `InvalidConfig`,
     /// `ConfChangeInProgress`) are guaranteed not to be in the Raft log and delegate to
     /// [`Self::map_raft_error`] (so followers redirect clients with [`DataError::NotLeader`]).
-    /// `OutcomeUnknown`, `Timeout`, `NodeStopped`, `Io`, and any other uncertain error stay an
-    /// ambiguous [`DataError::Timeout`] so callers never falsely assume a write did not commit.
+    /// `OutcomeUnknown`, `Timeout`, `NodeStopped`, `Io`, `Wire` and any other uncertain error
+    /// stay an ambiguous [`DataError::Timeout`] so callers never falsely assume a write did not
+    /// commit. An entry over the size limit never gets here ([`Self::check_entry_len`]).
     pub(crate) fn map_propose_error(&self, err: RaftError) -> DataError {
         match err {
             RaftError::NotLeader { .. }
@@ -357,7 +409,8 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             | RaftError::Corruption(_)
             | RaftError::Snapshot(_)
             | RaftError::Wire(_)
-            | RaftError::StateMachine(_) => DataError::InternalError(err.to_string()),
+            | RaftError::StateMachine(_)
+            | RaftError::StateMachineStopped(_) => DataError::InternalError(err.to_string()),
         }
     }
 }
@@ -435,11 +488,10 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
                 .ok()
         });
         Self {
-            log: node,
-            peer_addrs: RwLock::new(HashMap::new()),
             snapshot_provider: Some(provider),
             compaction_status_provider: Some(status_provider),
             estimated_snapshot_bytes_provider: Some(est_provider),
+            ..Self::new(node)
         }
     }
 }
@@ -447,6 +499,7 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
 impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
     fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
         self.check_leader()?;
+        Self::check_entry_len(payload.len())?;
         let receipt = self
             .log
             .propose(payload.to_vec())
@@ -454,11 +507,149 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         Ok(receipt.index)
     }
 
+    fn refusal_generation(&self) -> u64 {
+        self.log.refusal_generation()
+    }
+
+    fn append_for_term(&self, payload: &[u8], term: LeaderTerm) -> Result<u64, DataError> {
+        self.check_leader()?;
+        Self::check_entry_len(payload.len())?;
+        let receipts = self
+            .log
+            .submit_batch(vec![payload.to_vec()], term)
+            .and_then(|pending| pending.wait())
+            .map_err(|err| self.map_propose_error(err))?;
+        receipts
+            .first()
+            .map(|receipt| receipt.index)
+            .ok_or_else(|| DataError::Timeout("missing Raft commit receipt".into()))
+    }
+
+    fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
+        self.append_enqueue_for_term(payload, None, None)
+    }
+
+    fn append_enqueue_for_term(
+        &self,
+        payload: &[u8],
+        expected_term: Option<LeaderTerm>,
+        unless_refused_since: Option<u64>,
+    ) -> Result<(u64, u64), DataError> {
+        let tok =
+            self.submit_pending(vec![payload.to_vec()], expected_term, unless_refused_since)?;
+        Ok((0, tok))
+    }
+
+    fn append_enqueue_prefixed(
+        &self,
+        prefix: &[u8],
+        payload: &[u8],
+    ) -> Result<(u64, u64), DataError> {
+        self.append_enqueue_prefixed_for_term(prefix, payload, None, None)
+    }
+
+    fn append_enqueue_prefixed_for_term(
+        &self,
+        prefix: &[u8],
+        payload: &[u8],
+        expected_term: Option<LeaderTerm>,
+        unless_refused_since: Option<u64>,
+    ) -> Result<(u64, u64), DataError> {
+        let mut combined = Vec::with_capacity(prefix.len() + payload.len());
+        combined.extend_from_slice(prefix);
+        combined.extend_from_slice(payload);
+        let tok = self.submit_pending(vec![combined], expected_term, unless_refused_since)?;
+        Ok((0, tok))
+    }
+
+    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+        self.append_batch_enqueue_for_term(payloads, None, None)
+    }
+
+    fn append_batch_enqueue_for_term(
+        &self,
+        payloads: &[Vec<u8>],
+        expected_term: Option<LeaderTerm>,
+        unless_refused_since: Option<u64>,
+    ) -> Result<(Vec<u64>, u64), DataError> {
+        if payloads.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let tok = self.submit_pending(payloads.to_vec(), expected_term, unless_refused_since)?;
+        Ok((vec![0; payloads.len()], tok))
+    }
+
+    fn wait_synced(&self, sync_token: u64) -> Result<(), DataError> {
+        self.wait_synced_index(sync_token).map(|_| ())
+    }
+
+    fn wait_synced_index(&self, sync_token: u64) -> Result<u64, DataError> {
+        if sync_token == 0 {
+            return Ok(0);
+        }
+        let pending = self
+            .pending_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sync_token)
+            .ok_or_else(|| {
+                DataError::Timeout(format!("no receipt for Raft sync token {sync_token}"))
+            })?;
+        let receipts = match pending.wait_or_keep() {
+            Ok(res) => res.map_err(|e| self.map_propose_error(e))?,
+            Err(kept) => {
+                // The actor may still append or commit this proposal. Keep the handle
+                // so the caller can learn the outcome (`poll_unresolved`).
+                self.pending_proposals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(sync_token, kept);
+                return Err(self.map_propose_error(RaftError::Timeout));
+            }
+        };
+        Ok(receipts.last().map_or(0, |r| r.index))
+    }
+
+    fn is_unresolved(&self, sync_token: u64) -> bool {
+        self.pending_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&sync_token)
+    }
+
+    fn poll_unresolved(&self, sync_token: u64) -> UnresolvedSync {
+        let mut pending = self
+            .pending_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = pending.get_mut(&sync_token) else {
+            return UnresolvedSync::Lost;
+        };
+        let Some(res) = handle.poll() else {
+            return UnresolvedSync::Pending;
+        };
+        pending.remove(&sync_token);
+        match res {
+            Ok(receipts) => UnresolvedSync::Committed(receipts.last().map_or(0, |r| r.index)),
+            Err(_) => UnresolvedSync::Lost,
+        }
+    }
+
+    fn forget_unresolved(&self, sync_token: u64) {
+        self.pending_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sync_token);
+    }
+
     fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
         if payloads.is_empty() {
             return Ok(Vec::new());
         }
         self.check_leader()?;
+        payloads
+            .iter()
+            .try_for_each(|p| Self::check_entry_len(p.len()))?;
         let receipts = self
             .log
             .propose_batch(payloads.to_vec())
@@ -520,7 +711,20 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         }
     }
 
+    fn proposal_timeout(&self) -> Duration {
+        self.proposal_timeout
+    }
+
+    fn actor_read_index(&self) -> Result<u64, DataError> {
+        self.read_index()
+    }
+
     fn linearize_barrier(&self) -> Result<u64, DataError> {
+        #[cfg(test)]
+        if let Some(hook) = AT_READ_INDEX.take() {
+            hook();
+            return self.read_index();
+        }
         if self.log.has_lease() {
             return Ok(self.log.last_index());
         }
@@ -532,6 +736,10 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             Some(provider) => Ok(Some(provider()?)),
             None => Ok(None),
         }
+    }
+
+    fn has_state_snapshot(&self) -> bool {
+        self.snapshot_provider.is_some()
     }
 
     fn compaction_status(&self) -> Option<(u64, u64, u64)> {
@@ -546,9 +754,84 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
 }
 
 #[cfg(test)]
+thread_local! {
+    pub(crate) static AT_READ_INDEX: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rvisor_infra_log::raft::{ClusterConfig, RaftConfig, WalDurability};
+
+    #[test]
+    fn an_entry_over_the_log_limit_is_refused_before_it_is_proposed() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let cfg = ClusterConfig::voters_only(vec![(1, addr)]);
+        let raft_cfg = RaftConfig::new(1, cfg, WalDurability::InMemory, None);
+        let node = Arc::new(
+            RaftNode::spawn(raft_cfg, DataRaftStateMachine::default(), None).expect("spawn node"),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !node.is_leader() {
+            assert!(std::time::Instant::now() < deadline, "lone voter never led");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let log = RaftDataLog::from_node(Arc::clone(&node));
+        let last = node.last_index();
+
+        let big = vec![0u8; MAX_PROPOSAL_BYTES + 1];
+        for err in [
+            log.append(&big).unwrap_err(),
+            log.append_batch(&[b"ok".to_vec(), big.clone()])
+                .unwrap_err(),
+            log.append_enqueue(&big).unwrap_err(),
+            log.append_enqueue_prefixed(b"p", &big[1..]).unwrap_err(),
+            log.append_batch_enqueue(std::slice::from_ref(&big))
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, DataError::InvalidArgument(_)),
+                "an oversized entry must be a definite refusal, got {err:?}"
+            );
+        }
+        assert_eq!(node.last_index(), last, "nothing may have been appended");
+        assert!(log.pending_proposals.lock().unwrap().is_empty());
+
+        let at_limit = vec![0u8; MAX_PROPOSAL_BYTES];
+        log.append(&at_limit).expect("an entry at the limit");
+        node.shutdown();
+    }
+
+    #[test]
+    fn enqueue_reports_indices_only_on_commit() {
+        use rvisor_infra_log::raft::NoopStateMachine;
+        let cfg = ClusterConfig::voters_only(vec![(1, "127.0.0.1:0".parse().unwrap())]);
+        let node = Arc::new(
+            RaftNode::spawn(
+                RaftConfig::new(1, cfg, WalDurability::InMemory, None),
+                NoopStateMachine,
+                None,
+            )
+            .unwrap(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !node.is_leader() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let log = RaftDataLog::new(node.clone());
+        let (single, a) = log.append_enqueue(b"a").unwrap();
+        let (prefixed, b) = log.append_enqueue_prefixed(b"b", b"c").unwrap();
+        let (batch, c) = log
+            .append_batch_enqueue(&[b"d".to_vec(), b"e".to_vec()])
+            .unwrap();
+        assert_eq!((single, prefixed, batch), (0, 0, vec![0, 0]));
+        let first = log.wait_synced_index(a).unwrap();
+        assert!(first > 0);
+        assert_eq!(log.wait_synced_index(b).unwrap(), first + 1);
+        assert_eq!(log.wait_synced_index(c).unwrap(), first + 3);
+        node.shutdown();
+    }
 
     #[test]
     fn raft_error_mapping_uses_peer_addr_table_and_fallback() {

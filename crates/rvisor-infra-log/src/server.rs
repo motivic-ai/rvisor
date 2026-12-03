@@ -120,6 +120,15 @@ pub struct JobQueryStatus {
     pub result: Option<BlobId>,
 }
 
+impl JobQueryStatus {
+    /// The snapshot taken in the job's current incarnation. A resume starts a new incarnation,
+    /// and the snapshot it started from is not a snapshot of that one.
+    pub fn current_snapshot(&self) -> Option<Digest> {
+        self.last_snapshot
+            .filter(|_| self.last_snapshot_incarnation == self.incarnation)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ReadinessEntry {
     attempt: Attempt,
@@ -540,6 +549,17 @@ impl SharedShardLog {
             .unwrap_or_else(|p| p.into_inner())
             .slow_gate
             .set_bound(bound);
+    }
+
+    #[cfg(test)]
+    fn set_slow_write_interval(&self, interval: Duration) {
+        let _solo = self.acquire_solo_write();
+        self.inner
+            .write_coord
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .slow_gate
+            .set_interval(interval);
     }
 
     #[cfg(test)]
@@ -1303,7 +1323,12 @@ impl SharedShardLog {
     }
 
     /// Record `manifest` as a snapshot of `job_id`, owned by the job's tenant (idempotent).
-    pub fn record_manifest_owner(&self, job_id: JobId, manifest: Digest) -> Result<(), LogError> {
+    pub fn record_manifest_owner(
+        &self,
+        job_id: JobId,
+        manifest: Digest,
+        capture_incarnation: u64,
+    ) -> Result<(), LogError> {
         let mut solo = self.acquire_solo_write();
         let mut wal_guard = self.lock_wal();
         if let Some(wal) = wal_guard.as_ref() {
@@ -1314,7 +1339,7 @@ impl SharedShardLog {
             let term = guard.log.leader_term();
             guard
                 .log
-                .prepare_record_manifest_owner(term, job_id, manifest)?
+                .prepare_record_manifest_owner(term, job_id, manifest, capture_incarnation)?
         };
         let Some(rec) = rec else {
             return Ok(());
@@ -1533,14 +1558,16 @@ impl SharedShardLog {
             ControlMessage::LiveJobRoots => ControlMessage::LiveJobRootsReply {
                 roots: self.live_job_roots(),
             },
-            ControlMessage::RecordManifestOwner { job_id, manifest } => {
-                ControlMessage::RecordManifestOwnerReply {
-                    error: self
-                        .record_manifest_owner(job_id, manifest)
-                        .err()
-                        .map(|e| e.to_string()),
-                }
-            }
+            ControlMessage::RecordManifestOwner {
+                job_id,
+                manifest,
+                capture_incarnation,
+            } => ControlMessage::RecordManifestOwnerReply {
+                error: self
+                    .record_manifest_owner(job_id, manifest, capture_incarnation)
+                    .err()
+                    .map(|e| e.to_string()),
+            },
             ControlMessage::ManifestOwned {
                 tenant_id,
                 manifest,
@@ -2489,8 +2516,13 @@ impl LogClient {
         &mut self,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Result<(), String>, RpcError> {
-        match self.round_trip(&ControlMessage::RecordManifestOwner { job_id, manifest })? {
+        match self.round_trip(&ControlMessage::RecordManifestOwner {
+            job_id,
+            manifest,
+            capture_incarnation,
+        })? {
             ControlMessage::RecordManifestOwnerReply { error } => Ok(error.map_or(Ok(()), Err)),
             _ => Err(RpcError::Wire(WireError::InvalidField(
                 "record_manifest_owner_reply",
@@ -2640,6 +2672,10 @@ mod group_commit_tests {
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         }
     }
 
@@ -2712,7 +2748,7 @@ mod group_commit_tests {
         shared
             .append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(seed_c, 3, Attempt(1), PlacementEpoch(1), 1, 1),
+                PlacementRecord::assigned(seed_c, 3, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
             )
             .expect("seed_c placement");
 
@@ -2758,11 +2794,27 @@ mod group_commit_tests {
             place_log.append_placements(vec![
                 (
                     LeaderTerm(1),
-                    PlacementRecord::assigned(seed_a, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+                    PlacementRecord::assigned(
+                        seed_a,
+                        1,
+                        Attempt(1),
+                        PlacementEpoch(1),
+                        1,
+                        1,
+                        1_000,
+                    ),
                 ),
                 (
                     LeaderTerm(1),
-                    PlacementRecord::assigned(seed_b, 2, Attempt(1), PlacementEpoch(1), 1, 1),
+                    PlacementRecord::assigned(
+                        seed_b,
+                        2,
+                        Attempt(1),
+                        PlacementEpoch(1),
+                        1,
+                        1,
+                        1_000,
+                    ),
                 ),
             ])
         });
@@ -2780,6 +2832,8 @@ mod group_commit_tests {
                         attempt: Attempt(1),
                         exit_code: 0,
                         exited_at_unix_ms: 250,
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     },
                     None,
                 )
@@ -2948,6 +3002,7 @@ mod group_commit_tests {
                             PlacementEpoch(1),
                             1,
                             1,
+                            1_000,
                         ),
                     )
                 })
@@ -3040,8 +3095,8 @@ mod group_commit_tests {
         });
         enter.wait();
 
-        let p1 = PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 1);
-        let p2 = PlacementRecord::assigned(job_id, 2, Attempt(1), PlacementEpoch(1), 1, 1);
+        let p1 = PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
+        let p2 = PlacementRecord::assigned(job_id, 2, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
 
         let log1 = shared.clone();
         let h1 = std::thread::spawn(move || log1.append_placement(LeaderTerm(1), p1));
@@ -3099,7 +3154,7 @@ mod group_commit_tests {
         assert_eq!(job_batched, job_sep);
 
         let placement =
-            PlacementRecord::assigned(job_batched, 7, Attempt(1), PlacementEpoch(1), 1, 1);
+            PlacementRecord::assigned(job_batched, 7, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
         let exit = ExitRecord {
             record_version: RECORD_VERSION,
             job_id: job_batched,
@@ -3109,6 +3164,8 @@ mod group_commit_tests {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 300,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
 
         let enter = Arc::new(Barrier::new(2));
@@ -3181,7 +3238,7 @@ mod group_commit_tests {
     fn same_batch_resume_conflict_and_placement_use_job_overlay() {
         // Fresh `CreateMode::Create` + placement cannot occur through the public API because
         // `JobId` is assigned by `ShardLog` during staging and returned only after Phase 3 commits.
-        // `CreateMode::Resume`, however, targets an already-known exited `JobId`, so a resume, a
+        // `CreateMode::Resume`, however, targets an already-known stopped `JobId`, so a resume, a
         // conflicting second resume, and a placement for the resumed job can all share one batch.
         let dir_batched = TempWalDir::new("overlay-resume-batched");
         let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
@@ -3195,7 +3252,7 @@ mod group_commit_tests {
                 .job_id;
             log.append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+                PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
             )
             .expect("initial placement");
             log.append_exit(
@@ -3203,12 +3260,14 @@ mod group_commit_tests {
                 ExitRecord {
                     record_version: RECORD_VERSION,
                     job_id,
-                    reason: ExitReason::Exited,
+                    reason: ExitReason::Moved,
                     worker_id: 1,
                     epoch: PlacementEpoch(1),
                     attempt: Attempt(1),
                     exit_code: 0,
                     exited_at_unix_ms: 150,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
             )
             .expect("initial exit");
@@ -3231,7 +3290,8 @@ mod group_commit_tests {
         };
         let resume_1 = make_resume(20);
         let resume_2 = make_resume(21);
-        let placement_2 = PlacementRecord::assigned(job_id, 2, Attempt(2), PlacementEpoch(2), 1, 1);
+        let placement_2 =
+            PlacementRecord::assigned(job_id, 2, Attempt(2), PlacementEpoch(2), 1, 1, 1_000);
 
         let enter = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
@@ -3427,11 +3487,11 @@ mod group_commit_tests {
         let dedup_create = shared.append_create(Some(LeaderTerm(1)), make_create(1), 300);
         let next_place = shared.append_placements(vec![(
             LeaderTerm(1),
-            PlacementRecord::assigned(seed_job, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+            PlacementRecord::assigned(seed_job, 1, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
         )]);
         let future_term_place = shared.append_placement(
             LeaderTerm(99),
-            PlacementRecord::assigned(seed_job, 1, Attempt(1), PlacementEpoch(1), 1, 1),
+            PlacementRecord::assigned(seed_job, 1, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
         );
         let unplaced_exit = shared.append_exit(
             LeaderTerm(1),
@@ -3444,6 +3504,8 @@ mod group_commit_tests {
                 exit_code: 0,
                 reason: ExitReason::Exited,
                 exited_at_unix_ms: 300,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         );
         let seed_after = shared.query_job(seed_job);
@@ -3597,7 +3659,7 @@ mod group_commit_tests {
             .append_create(Some(LeaderTerm(1)), make_create(2), 100)
             .expect("create job2")
             .job_id;
-        let p1 = PlacementRecord::assigned(job1, 10, Attempt(1), PlacementEpoch(1), 1, 1);
+        let p1 = PlacementRecord::assigned(job1, 10, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
         shared
             .append_placement(LeaderTerm(1), p1)
             .expect("place job1");
@@ -3626,7 +3688,7 @@ mod group_commit_tests {
         let next_create = shared.append_create(Some(LeaderTerm(1)), make_create(99), 600);
         let next_place = shared.append_placements(vec![(
             LeaderTerm(1),
-            PlacementRecord::assigned(job2, 20, Attempt(1), PlacementEpoch(1), 1, 1),
+            PlacementRecord::assigned(job2, 20, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
         )]);
         let next_sync = shared.sync();
         // Inspect disk state before `next_compact` so an unpoisoned second compact
@@ -3711,7 +3773,7 @@ mod group_commit_tests {
             .append_create(Some(LeaderTerm(1)), make_create(3), 600)
             .expect("create job3 after pre-WAL-rename failure")
             .job_id;
-        let p3 = PlacementRecord::assigned(job3, 30, Attempt(1), PlacementEpoch(1), 1, 1);
+        let p3 = PlacementRecord::assigned(job3, 30, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
         shared
             .append_placement(LeaderTerm(1), p3)
             .expect("place job3 after pre-WAL-rename failure");
@@ -3759,7 +3821,7 @@ mod group_commit_tests {
         shared
             .append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
             )
             .expect("seed placement");
 
@@ -3777,6 +3839,8 @@ mod group_commit_tests {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 210,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let worker_exit = ExitRecord {
             exited_at_unix_ms: 211,
@@ -3889,7 +3953,7 @@ mod group_commit_tests {
                 .job_id;
             log.append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
             )
             .expect("seed placement");
             job_id
@@ -3911,6 +3975,8 @@ mod group_commit_tests {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 210,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let killed_exit = ExitRecord {
             reason: ExitReason::Killed,
@@ -4011,7 +4077,8 @@ mod group_commit_tests {
             .append_create(Some(LeaderTerm(1)), make_create(1), 100)
             .expect("seed create")
             .job_id;
-        let placement = PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1);
+        let placement =
+            PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1, 1_000);
         shared
             .append_placement(LeaderTerm(1), placement)
             .expect("seed placement");
@@ -4044,6 +4111,8 @@ mod group_commit_tests {
             attempt: Attempt(1),
             exit_code: 137,
             exited_at_unix_ms: 210,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let moved_with_data_class = ExitRecord {
             reason: ExitReason::Moved,
@@ -4180,7 +4249,7 @@ mod group_commit_tests {
         shared
             .append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
             )
             .expect("seed placement");
 
@@ -4198,6 +4267,8 @@ mod group_commit_tests {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 210,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
 
         let enter = Arc::new(Barrier::new(2));
@@ -4268,7 +4339,7 @@ mod group_commit_tests {
         // WAL must be poisoned for subsequent group-commit and solo writes.
         let post_create = shared.append_create(Some(LeaderTerm(1)), make_create(99), 300);
         let post_exit = shared.append_exit_with_result(LeaderTerm(1), moved_exit, Some(m2));
-        let post_owner = shared.record_manifest_owner(job_id, [0x88; 32]);
+        let post_owner = shared.record_manifest_owner(job_id, [0x88; 32], 1);
         assert_poisoned_io(&post_create, "append_create after stop-exit panic");
         assert_poisoned_io(&post_exit, "append_exit after stop-exit panic");
         assert_poisoned_io(&post_owner, "record_manifest_owner after stop-exit panic");
@@ -4328,7 +4399,7 @@ mod group_commit_tests {
         shared
             .append_placement(
                 LeaderTerm(1),
-                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1),
+                PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 1, 1, 1_000),
             )
             .expect("seed placement");
 
@@ -4341,6 +4412,8 @@ mod group_commit_tests {
             attempt: Attempt(1),
             exit_code: -9,
             exited_at_unix_ms: 210,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         assert!(matches!(
             shared
@@ -4537,6 +4610,7 @@ mod group_commit_tests {
                         PlacementEpoch(1),
                         1,
                         1,
+                        0,
                     ),
                 )
             })
@@ -4622,5 +4696,57 @@ mod group_commit_tests {
             .parse()
             .unwrap_or_else(|_| panic!("expected integer ms in: {line}"));
         assert!(ms >= 15, "expected ms >= 15, got {ms} in {line}");
+    }
+
+    /// Each of the five writes that take the log alone is timed under its own name. With a
+    /// bound of one nanosecond and no rate limit, every one that reaches the WAL prints.
+    #[test]
+    fn every_solo_write_is_timed_under_its_name() {
+        let dir = TempWalDir::new("slow-solo-each");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+        let job_id = shared
+            .append_create(None, make_create(1), 1)
+            .expect("create")
+            .job_id;
+
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let lines_hook = Arc::clone(&lines);
+        shared.set_slow_write_bound(Duration::from_nanos(1));
+        shared.set_slow_write_interval(Duration::ZERO);
+        shared.set_slow_write_hook(Some(Arc::new(move |line| {
+            lines_hook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(line);
+        })));
+
+        shared
+            .advance_leader_term(LeaderTerm(2))
+            .expect("advance_leader_term");
+        shared
+            .record_manifest_owner(job_id, [0x77; 32], 1)
+            .expect("record_manifest_owner");
+        assert!(
+            shared
+                .remove_manifest_owner(1, [0x77; 32])
+                .expect("remove_manifest_owner")
+        );
+        shared.sync().expect("sync");
+        shared.compact(1).expect("compact");
+
+        let captured = lines.lock().unwrap_or_else(|p| p.into_inner());
+        for op in [
+            "advance_leader_term",
+            "record_manifest_owner",
+            "remove_manifest_owner",
+            "sync",
+            "compact",
+        ] {
+            let prefix = format!("rvisor-infra-log: shard 0 slow wal {op}: ");
+            assert!(
+                captured.iter().any(|line| line.starts_with(&prefix)),
+                "no line for {op}: {captured:?}"
+            );
+        }
     }
 }

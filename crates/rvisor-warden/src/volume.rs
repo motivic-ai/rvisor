@@ -278,6 +278,7 @@ fn classify_outbound_frame(frame: &[u8]) -> OutboundVolumeFrame {
             | VolumeRequest::Setattr { .. }
             | VolumeRequest::Create { .. }
             | VolumeRequest::Mkdir { .. }
+            | VolumeRequest::Symlink { .. }
             | VolumeRequest::Unlink { .. }
             | VolumeRequest::Rename { .. }
             | VolumeRequest::Truncate { .. }

@@ -139,7 +139,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                     )
                 )
                 with self.assertRaises(ExecTimeoutError) as ctx:
-                    client.exec_sandbox("0:1", ["/bin/sleep", "10"], timeout_ms=450)
+                    client.exec_sandbox("job-0000000000000001", ["/bin/sleep", "10"], timeout_ms=450)
                 err = ctx.exception
                 self.assertIsInstance(err, ApiError)
                 self.assertIsInstance(err, RvisorTimeoutError)
@@ -153,7 +153,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                     (408, b"error=exec_timeout\nmessage=timed out\n", "text/plain")
                 )
                 with self.assertRaises(ExecTimeoutError) as ctx2:
-                    client.exec_sandbox("0:1", ["/bin/sleep", "10"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/sleep", "10"])
                 self.assertIsNone(ctx2.exception.timeout_ms)
                 self.assertEqual(ctx2.exception.status, 408)
                 self.assertEqual(ctx2.exception.code, "exec_timeout")
@@ -163,7 +163,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                     _json_reply(408, {"error": "request_timeout", "message": "slow body"})
                 )
                 with self.assertRaises(ApiError) as ctx3:
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertIs(type(ctx3.exception), ApiError)
                 self.assertNotIsInstance(ctx3.exception, RvisorTimeoutError)
 
@@ -178,7 +178,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                 ):
                     next_reply.append(_json_reply(409, {"error": code, "message": f"msg {code}"}))
                     with self.assertRaises(SandboxNotRunningError, msg=code) as c409:
-                        client.exec_sandbox("0:1", ["/bin/true"])
+                        client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                     self.assertEqual(c409.exception.status, 409)
                     self.assertEqual(c409.exception.code, code)
                     self.assertEqual(c409.exception.message, f"msg {code}")
@@ -198,7 +198,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                         body["error"] = code
                     next_reply.append(_json_reply(409, body))
                     with self.assertRaises(ApiError, msg=str(code)) as c_other:
-                        client.exec_sandbox("0:1", ["/bin/true"])
+                        client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                     self.assertIs(type(c_other.exception), ApiError)
                     self.assertEqual(c_other.exception.status, 409)
                     self.assertEqual(c_other.exception.code, code)
@@ -210,7 +210,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                         body["error"] = code
                     next_reply.append(_json_reply(413, body))
                     with self.assertRaises(ExecLimitError, msg=str(code)) as c413:
-                        client.exec_sandbox("0:1", ["/bin/true"])
+                        client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                     self.assertEqual(c413.exception.status, 413)
                     self.assertEqual(c413.exception.code, code)
 
@@ -219,7 +219,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                     _json_reply(422, {"error": "exec_failed", "message": "ENOENT"})
                 )
                 with self.assertRaises(ExecFailedError) as c422:
-                    client.exec_sandbox("0:1", ["/no/such/bin"])
+                    client.exec_sandbox("job-0000000000000001", ["/no/such/bin"])
                 self.assertEqual(c422.exception.status, 422)
                 self.assertEqual(c422.exception.code, "exec_failed")
                 self.assertEqual(c422.exception.message, "ENOENT")
@@ -229,7 +229,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                     _json_reply(500, {"error": "exec_failed", "message": "internal errno"})
                 )
                 with self.assertRaises(ApiError) as c500:
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertIs(type(c500.exception), ApiError)
                 self.assertEqual(c500.exception.status, 500)
 
@@ -243,7 +243,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                     )
                 )
                 with self.assertRaises(ExecBusyError) as c_busy:
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertEqual(len(srv.requests), before_busy + 1)
                 self.assertEqual(c_busy.exception.status, 503)
                 self.assertEqual(c_busy.exception.code, "exec_busy")
@@ -258,7 +258,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                     )
                 )
                 with self.assertRaises(ExecBusyError) as c_busy0:
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertEqual(c_busy0.exception.retry_after_s, 0)
 
                 # 503 exec_busy without Retry-After
@@ -266,7 +266,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                     _json_reply(503, {"error": "exec_busy", "message": "no header"})
                 )
                 with self.assertRaises(ExecBusyError) as c_busy_none:
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertIsNone(c_busy_none.exception.retry_after_s)
 
                 # 503 exec_busy with invalid Retry-After values
@@ -279,7 +279,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                         )
                     )
                     with self.assertRaises(ExecBusyError, msg=bad_ra) as c_busy_bad:
-                        client.exec_sandbox("0:1", ["/bin/true"])
+                        client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                     self.assertIsNone(c_busy_bad.exception.retry_after_s)
 
                 # Other 503s stay generic ApiError
@@ -289,7 +289,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                         body["error"] = code
                     next_reply.append(_json_reply(503, body))
                     with self.assertRaises(ApiError, msg=str(code)) as c503:
-                        client.exec_sandbox("0:1", ["/bin/true"])
+                        client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                     self.assertIs(type(c503.exception), ApiError)
                     self.assertEqual(c503.exception.status, 503)
 
@@ -298,26 +298,26 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                     _json_reply(500, {"error": "exec_busy", "message": "proxied busy"})
                 )
                 with self.assertRaises(ExecBusyError) as c_code_first:
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertEqual(c_code_first.exception.status, 500)
                 self.assertIsNone(c_code_first.exception.retry_after_s)
 
                 # Existing 404, 501, and 502 mappings stay unchanged
                 next_reply.append(_json_reply(404, {"error": "not_found", "message": "missing"}))
                 with self.assertRaises(NotFoundError):
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
 
                 next_reply.append(
                     _json_reply(501, {"error": "not_implemented", "message": "old warden"})
                 )
                 with self.assertRaises(UnsupportedOperationError):
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
 
                 next_reply.append(
                     _json_reply(502, {"error": "exec_no_reply", "message": "unknown status"})
                 )
                 with self.assertRaises(ApiError) as c502:
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertIs(type(c502.exception), ApiError)
                 self.assertEqual(c502.exception.status, 502)
         finally:
@@ -340,12 +340,12 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
         try:
             with Client(srv.url) as client:
                 with self.assertRaises(ExecLimitError) as c1:
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertEqual(c1.exception.status, 500)
                 self.assertEqual(c1.exception.code, "exec_limit")
 
                 with self.assertRaises(ExecLimitError) as c2:
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertEqual(c2.exception.status, 400)
                 self.assertEqual(c2.exception.code, "payload_too_large")
 
@@ -399,21 +399,21 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
         try:
             with Client(srv.url) as client:
                 with self.assertRaises(ExecTimeoutError) as c_ok:
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertEqual(c_ok.exception.timeout_ms, 450)
 
                 for _ in range(7):
                     with self.assertRaises(ExecTimeoutError) as c_txt:
-                        client.exec_sandbox("0:1", ["/bin/true"])
+                        client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                     self.assertIsNone(c_txt.exception.timeout_ms)
 
                 for _ in range(6):
                     with self.assertRaises(ExecTimeoutError) as c_json:
-                        client.exec_sandbox("0:1", ["/bin/true"])
+                        client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                     self.assertIsNone(c_json.exception.timeout_ms)
 
                 for _ in range(6):
-                    res = client.exec_sandbox("0:1", ["/bin/true"])
+                    res = client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                     self.assertEqual(res.exit_code, 0)
                     self.assertIsNone(res.timeout_ms)
         finally:
@@ -436,12 +436,12 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
             with Client(srv.url) as client:
                 for bad in (0, -1, -100, MAX_EXEC_TIMEOUT_MS + 1, True, False, 1.5, "100"):
                     with self.assertRaises(ValueError, msg=f"bad={bad!r}"):
-                        client.exec_sandbox("0:1", ["/bin/true"], timeout_ms=bad)  # type: ignore[arg-type]
+                        client.exec_sandbox("job-0000000000000001", ["/bin/true"], timeout_ms=bad)  # type: ignore[arg-type]
                 self.assertEqual(len(srv.requests), 0)
 
                 sb = Sandbox(
                     client=client,
-                    _info=rvisor.SandboxInfo(job_id="0:1", state="running"),
+                    _info=rvisor.SandboxInfo(job_id="job-0000000000000001", state="running"),
                     _track=False,
                 )
                 for bad_timeout in (
@@ -473,11 +473,11 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                 self.assertEqual(len(srv.requests), 0)
 
                 # Valid bounds and omitted default
-                res_default = client.exec_sandbox("0:1", ["/bin/true"])
+                res_default = client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertEqual(res_default.timeout_ms, DEFAULT_EXEC_TIMEOUT_MS)
-                res_min = client.exec_sandbox("0:1", ["/bin/true"], timeout_ms=1)
+                res_min = client.exec_sandbox("job-0000000000000001", ["/bin/true"], timeout_ms=1)
                 self.assertEqual(res_min.timeout_ms, 1)
-                res_max = client.exec_sandbox("0:1", ["/bin/true"], timeout_ms=MAX_EXEC_TIMEOUT_MS)
+                res_max = client.exec_sandbox("job-0000000000000001", ["/bin/true"], timeout_ms=MAX_EXEC_TIMEOUT_MS)
                 self.assertEqual(res_max.timeout_ms, MAX_EXEC_TIMEOUT_MS)
                 res_sb = sb.exec("/bin/true", timeout_ms=500)
                 self.assertEqual(res_sb.timeout_ms, 500)
@@ -545,7 +545,7 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
 
                     transport.request = spy_request  # type: ignore[method-assign]
 
-                    r1 = client.exec_sandbox("0:1", ["/bin/true"])
+                    r1 = client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                     self.assertEqual(r1.timeout_ms, DEFAULT_EXEC_TIMEOUT_MS)
                     # Fresh connection must have used the client's ordinary connect timeout (0.08 s).
                     self.assertEqual(connect_timeouts, [0.08])
@@ -556,11 +556,11 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                     assert pooled.sock is not None
                     self.assertEqual(pooled.sock.gettimeout(), 0.08)
 
-                    r2 = client.exec_sandbox("0:1", ["/bin/true"], timeout_ms=100)
+                    r2 = client.exec_sandbox("job-0000000000000001", ["/bin/true"], timeout_ms=100)
                     self.assertEqual(r2.timeout_ms, 100)
-                    r3 = client.exec_sandbox("0:1", ["/bin/true"], snapshot=True)
+                    r3 = client.exec_sandbox("job-0000000000000001", ["/bin/true"], snapshot=True)
                     self.assertEqual(r3.timeout_ms, DEFAULT_EXEC_TIMEOUT_MS)
-                    r4 = client.exec_sandbox("0:1", ["/bin/true"], timeout_ms=100, snapshot=True)
+                    r4 = client.exec_sandbox("job-0000000000000001", ["/bin/true"], timeout_ms=100, snapshot=True)
                     self.assertEqual(r4.timeout_ms, 100)
 
                     self.assertEqual(len(transport._pool), 1)
@@ -573,9 +573,9 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                     with self.assertRaises(TransportError):
                         client.health()
 
-                self.assertEqual(seen_timeouts[0], ("/v1/sandboxes/0:1/exec", 100.0))
+                self.assertEqual(seen_timeouts[0], ("/v1/sandboxes/job-0000000000000001/exec", 100.0))
                 self.assertAlmostEqual(seen_timeouts[1][1] or 0.0, 40.1, places=6)
-                self.assertEqual(seen_timeouts[2], ("/v1/sandboxes/0:1/exec", 160.0))
+                self.assertEqual(seen_timeouts[2], ("/v1/sandboxes/job-0000000000000001/exec", 160.0))
                 self.assertAlmostEqual(seen_timeouts[3][1] or 0.0, 100.1, places=6)
                 self.assertEqual(seen_timeouts[4], ("/healthz", None))
 
@@ -592,9 +592,9 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
 
                     transport.request = spy_large  # type: ignore[method-assign]
 
-                    client.exec_sandbox("0:1", ["/bin/true"], timeout_ms=100)
-                    client.exec_sandbox("0:1", ["/bin/true"], timeout_ms=100, snapshot=True)
-                    client.exec_sandbox("0:1", ["/bin/true"], snapshot=True)
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"], timeout_ms=100)
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"], timeout_ms=100, snapshot=True)
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"], snapshot=True)
 
                 self.assertEqual(large_seen, [150.0, 150.0, 160.0])
             finally:
@@ -683,12 +683,12 @@ class ExecErrorsAndTimeoutsTests(unittest.TestCase):
                 # Warm the pool so the first exec runs over a reused keep-alive connection.
                 self.assertEqual(client.health().status, "ok")
                 with self.assertRaises(TransportError):
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertEqual(exec_count, 1)
 
                 # Second exec drops before headers on a fresh socket; must also never retry.
                 with self.assertRaises(TransportError):
-                    client.exec_sandbox("0:1", ["/bin/true"])
+                    client.exec_sandbox("job-0000000000000001", ["/bin/true"])
                 self.assertEqual(exec_count, 2)
         finally:
             stop.set()

@@ -28,6 +28,12 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.parse
 
+try:
+    from job_ids import parse_job_id
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from job_ids import parse_job_id
+
 _SEED_MAX_RETRIES = 5
 _SEED_RETRY_BASE_S = 0.2
 _DEFAULT_PAGE_LIMIT = 100
@@ -130,7 +136,8 @@ def _filter_message(
     *,
     max_chars: int = _MAX_ERROR_MSG_CHARS,
 ) -> str:
-    cleaned = _AUTH_SCHEME_RE.sub(rf"\1 {_REDACTED}", text)
+    cleaned = text.encode("utf-8", "replace").decode("utf-8")
+    cleaned = _AUTH_SCHEME_RE.sub(rf"\1 {_REDACTED}", cleaned)
     if api_key and len(api_key) >= _MIN_KEY_REDACT_LEN:
         cleaned = cleaned.replace(api_key, _REDACTED)
     cleaned = _CTRL_RE.sub(" ", cleaned)
@@ -157,7 +164,7 @@ def _parse_http_error(
         return "(none)", ""
     try:
         payload = json.loads(stripped)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return "(none)", ""
     if not isinstance(payload, Mapping):
         return "(none)", ""
@@ -249,12 +256,12 @@ def _classify_transport_error(exc: BaseException) -> str:
 
 
 class _ErrorTracker:
-    """Thread-safe error breakdown per side (viewer/churn) and per route with bounded samples."""
+    """Thread-safe error breakdown per side (viewer/churn/cleanup) and per route with bounded samples."""
 
     def __init__(self, api_key: str | None = None) -> None:
         self._lock = threading.Lock()
         self._api_key = api_key or None
-        self._sides: dict[str, dict[str, dict[str, Any]]] = {"viewer": {}, "churn": {}}
+        self._sides: dict[str, dict[str, dict[str, Any]]] = {"viewer": {}, "churn": {}, "cleanup": {}}
 
     def _route_bucket_locked(self, side: str, route: str) -> dict[str, Any]:
         side_map = self._sides.setdefault(side, {})
@@ -481,7 +488,6 @@ class _JsonlWriter:
 
     def close(self) -> None:
         with self._lock:
-            self._fh.flush()
             self._fh.close()
 
 
@@ -605,14 +611,12 @@ def is_exited_entry(entry: Mapping[str, Any]) -> bool:
 
 
 def _parse_job_id_key(jid: str) -> tuple[int, int] | None:
-    """Parse '<shard>:<seq>' into cursor.rs order_key (seq, shard)."""
-    shard_s, sep, seq_s = jid.partition(":")
-    if not sep:
-        return None
+    """Parse a job id's text into cursor.rs order_key (seq, shard)."""
     try:
-        return int(seq_s), int(shard_s)
+        shard, seq = parse_job_id(jid)
     except ValueError:
         return None
+    return seq, shard
 
 
 def check_list_consistency(
@@ -971,19 +975,20 @@ def _resolve_in_doubt_raw(
     attempts: int = _IN_DOUBT_MAX_ATTEMPTS,
     stop_event: _StopEvent | threading.Event | None = None,
     on_status: Callable[[int], None] | None = None,
-) -> tuple[bool, str | None, bool | None, int, bool]:
+) -> tuple[bool, str | None, bool | None, int, bool, Exception | None]:
     """Re-send an in-doubt create with the same request_id via a dedicated SDK Client.
 
-    Returns (resolved, job_id, sandbox_existed, attempts_used, already_exited).
+    Returns (resolved, job_id, sandbox_existed, attempts_used, already_exited, last_error).
     HTTP 200 OK means the API deduplicated an existing sandbox (sandbox_existed=True);
     HTTP 201 Created means no sandbox existed before this attempt (sandbox_existed=False).
     """
     delay = _IN_DOUBT_RETRY_BASE_S
     used = 0
+    last_error: Exception | None = None
     payload = {"request_id": request_id, "mode": "create", "tier": "on-demand"}
     for idx in range(attempts):
         if stop_event is not None and stop_event.is_set():
-            return False, None, None, used, False
+            break
         used = idx + 1
         try:
             # Client.create_sandbox discards the HTTP status (200 vs 201); _request preserves it
@@ -998,11 +1003,11 @@ def _resolve_in_doubt_raw(
             if on_status is not None:
                 on_status(resp.status)
             if resp.status in (200, 201):
-                try:
-                    jid, exited = _extract_job_from_create_body(resp.body)
-                    return True, jid, (resp.status == 200), used, exited
-                except Exception:
-                    pass
+                jid, exited = _extract_job_from_create_body(resp.body)
+                return True, jid, (resp.status == 200), used, exited, None
+            last_error = api_error_cls(
+                resp.status, "unexpected create status", body=resp.body.decode("utf-8", errors="replace")
+            )
         except api_error_cls as exc:
             status = getattr(exc, "status", 0)
             if on_status is not None and isinstance(status, int) and status > 0:
@@ -1012,17 +1017,18 @@ def _resolve_in_doubt_raw(
                 and 400 <= status < 500
                 and status not in (401, 403, 408, 409, 429)
             ):
-                return True, None, False, used, False
-        except Exception:
-            pass
+                return True, None, False, used, False, None
+            last_error = exc
+        except Exception as exc:
+            last_error = exc
         if idx + 1 < attempts:
             if stop_event is not None:
                 if stop_event.wait(delay):
-                    return False, None, None, used, False
+                    break
             else:
                 time.sleep(delay)
             delay *= 2.0
-    return False, None, None, used, False
+    return False, None, None, used, False, last_error
 
 
 def _in_doubt_reason_for_exc(
@@ -1385,7 +1391,7 @@ def run_load(
                     # Leave remaining in-doubt creates for the end-of-run cleanup backstop.
                     continue
                 req_id, why = item
-                resolved, jid, existed, attempts_used, already_exited = _resolve_in_doubt_raw(
+                resolved, jid, existed, attempts_used, already_exited, _ = _resolve_in_doubt_raw(
                     rclient,
                     ApiError,
                     req_id,
@@ -2303,6 +2309,17 @@ def run_load(
                     for sec_rec in series:
                         writer.write(sec_rec)
 
+                def _record_cleanup_error(route: str, exc: BaseException) -> None:
+                    sec = _run_second(time.monotonic())
+                    if isinstance(exc, ApiError):
+                        error_tracker.record_http_error(
+                            "cleanup", route, exc.status, getattr(exc, "body", None), sec
+                        )
+                    else:
+                        error_tracker.record_transport_error(
+                            "cleanup", route, _classify_transport_error(exc), type(exc).__name__, str(exc), sec
+                        )
+
                 remaining = tracker.unterminated_ids()
                 cleanup_errors = 0
                 if remaining:
@@ -2312,7 +2329,8 @@ def run_load(
                             _terminate_with_retry(client, ApiError, jid, attempts=3)
                             tracker.record_terminated_ok(jid)
                             return True
-                        except Exception:
+                        except Exception as exc:
+                            _record_cleanup_error("terminate", exc)
                             return False
 
                     with ThreadPoolExecutor(
@@ -2339,7 +2357,7 @@ def run_load(
                             keep_alive=True,
                         )
                         try:
-                            resolved, jid, existed, attempts_used, already_exited = (
+                            resolved, jid, existed, attempts_used, already_exited, last_error = (
                                 _resolve_in_doubt_raw(
                                     rclient,
                                     ApiError,
@@ -2352,6 +2370,8 @@ def run_load(
                         finally:
                             rclient.close()
                         if not resolved:
+                            if last_error is not None:
+                                _record_cleanup_error("resolve", last_error)
                             return False
                         with cleanup_res_lock:
                             cleanup_resolved_in_doubt += 1
@@ -2381,7 +2401,8 @@ def run_load(
                             _terminate_with_retry(client, ApiError, jid, attempts=3)
                             tracker.record_terminated_ok(jid)
                             return True
-                        except Exception:
+                        except Exception as exc:
+                            _record_cleanup_error("terminate", exc)
                             return False
 
                     with ThreadPoolExecutor(
@@ -2445,19 +2466,19 @@ def run_load(
                 complete["interrupted"] = interrupted_signal is not None
                 complete["signal"] = signal_name
                 complete["error"] = run_error
+                writer.write(complete)
+            finally:
                 try:
-                    writer.write(complete)
+                    writer.close()
                 finally:
                     try:
-                        writer.close()
+                        client.close()
                     finally:
                         try:
-                            client.close()
-                        finally:
                             stop_event.close()
-            finally:
-                for sig, prev in prev_signals.items():
-                    signal.signal(sig, prev)
+                        finally:
+                            for sig, prev in prev_signals.items():
+                                signal.signal(sig, prev)
 
     return complete
 

@@ -7,6 +7,12 @@
 // Modes:
 //   ckpt symbols                 driver version and checkpoint symbol presence
 //   ckpt hold [MiB]              allocate, print "READY pid=N", verify on a stdin line
+//   ckpt serve [MiB]             allocate, print "READY ...", then launch the kernel in a loop
+//                                and print one "OP" line per launch with both clocks; after
+//                                the first launch and after any gap longer than
+//                                CKPT_SERVE_GAP_MS (250) also check every byte and print a
+//                                "FULL" line. CKPT_SERVE_PERIOD_MS (10) between launches,
+//                                exit 0 after CKPT_SERVE_MAX_S (900). Needs CKPT_PTX.
 //   ckpt state <pid>             print cuCheckpointProcessGetState(pid)
 //   ckpt cycle <helper> [MiB]    run hold -> helper quiesce -> state -> helper resume -> state -> verify
 //   ckpt api [MiB]               lock / checkpoint / restore / unlock on a forked child
@@ -200,14 +206,9 @@ static int hold_alloc(struct hold *h, size_t mib, int managed) {
     return cuCtxSynchronize() == CUDA_SUCCESS;
 }
 
-static size_t hold_verify_mismatches(struct hold *h, int *copy_ok) {
+// Every byte against the pattern after h->launches launches.
+static size_t hold_check_mismatches(struct hold *h, int *copy_ok) {
     *copy_ok = 1;
-    CUresult k = hold_launch(h);
-    if (k) {
-        printf("  child kernel after the sequence: %s (%d)\n", errname(k), (int)k);
-        *copy_ok = 0;
-        return h->size ? h->size : 1;
-    }
     size_t chunk = h->size < (64 << 20) ? h->size : (64 << 20);
     unsigned char *buf = chunk ? malloc(chunk) : NULL;
     if (chunk && !buf) {
@@ -236,15 +237,25 @@ static size_t hold_verify_mismatches(struct hold *h, int *copy_ok) {
     return mismatches;
 }
 
+static size_t hold_verify_mismatches(struct hold *h, int *copy_ok) {
+    CUresult k = hold_launch(h);
+    if (k) {
+        printf("  child kernel after the sequence: %s (%d)\n", errname(k), (int)k);
+        *copy_ok = 0;
+        return h->size ? h->size : 1;
+    }
+    return hold_check_mismatches(h, copy_ok);
+}
+
 static int hold_verify(struct hold *h) {
     int copy_ok = 0;
     size_t mismatches = hold_verify_mismatches(h, &copy_ok);
     return copy_ok && mismatches == 0;
 }
 
-static int hold_main(size_t mib) {
+static int hold_main(size_t mib, int managed) {
     struct hold h = {0};
-    if (!hold_alloc(&h, mib, 0)) return 1;
+    if (!hold_alloc(&h, mib, managed)) return 1;
     printf("READY pid=%d mib=%zu\n", getpid(), mib);
     fflush(stdout);
     char line[64];
@@ -255,6 +266,95 @@ static int hold_main(size_t mib) {
     printf("VERIFY %s mismatches=%zu\n", ok ? "ok" : "FAIL", mismatches);
     fflush(stdout);
     return ok ? 0 : 1;
+}
+
+static uint64_t clock_ns(clockid_t id) {
+    struct timespec ts;
+    clock_gettime(id, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t env_u64(const char *name, uint64_t fallback) {
+    const char *v = getenv(name);
+    char *end = NULL;
+    if (!v || !*v) return fallback;
+    unsigned long long n = strtoull(v, &end, 10);
+    return end && !*end ? n : fallback;
+}
+
+#define SERVE_WINDOW ((size_t)64 << 10)
+
+// One window of device memory, at a position that moves with seq, against the pattern after
+// h->launches launches. Its FNV-1a digest goes to *digest. SIZE_MAX when the copy failed.
+static size_t serve_sample(struct hold *h, uint64_t seq, unsigned char *buf, uint64_t *digest) {
+    size_t n = h->size < SERVE_WINDOW ? h->size : SERVE_WINDOW;
+    size_t windows = n ? h->size / n : 1;
+    size_t off = (size_t)((seq * 0x9e3779b97f4a7c15ULL) % windows) * n;
+    if (n && cuMemcpyDtoH(buf, h->dev + off, n)) return SIZE_MAX;
+    size_t mismatches = 0;
+    uint64_t d = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] != (unsigned char)(pattern_byte(off + i) + h->launches)) mismatches++;
+        d = (d ^ buf[i]) * 0x100000001b3ULL;
+    }
+    *digest = d;
+    return mismatches;
+}
+
+static int serve_main(size_t mib) {
+    const char *ptx = getenv("CKPT_PTX");
+    if (!ptx || !*ptx) {
+        printf("serve needs CKPT_PTX\n");
+        return 2;
+    }
+    uint64_t period_ns = env_u64("CKPT_SERVE_PERIOD_MS", 10) * 1000000ULL;
+    uint64_t gap_ns = env_u64("CKPT_SERVE_GAP_MS", 250) * 1000000ULL;
+    uint64_t max_ns = env_u64("CKPT_SERVE_MAX_S", 900) * 1000000000ULL;
+    struct hold h = {0};
+    unsigned char *buf = malloc(SERVE_WINDOW);
+    if (!buf || !hold_alloc(&h, mib, 0)) return 1;
+    int driver = 0;
+    cuDriverGetVersion(&driver);
+    printf("READY pid=%d mib=%zu dev_bytes=%zu cuda_driver=%d\n", getpid(), mib, h.size, driver);
+    uint64_t began = clock_ns(CLOCK_MONOTONIC);
+    uint64_t last_mono = 0, last_real = 0;
+    for (uint64_t seq = 0;; seq++) {
+        uint64_t mono_start = clock_ns(CLOCK_MONOTONIC);
+        CUresult r = hold_launch(&h);
+        uint64_t digest = 0;
+        size_t bad = r ? 0 : serve_sample(&h, seq, buf, &digest);
+        uint64_t mono_done = clock_ns(CLOCK_MONOTONIC), real_done = clock_ns(CLOCK_REALTIME);
+        if (r || bad) {
+            printf("OP seq=%llu launches=%u launch=%s (%d) mismatches=%zu FAIL\n",
+                   (unsigned long long)seq, (unsigned)h.launches, errname(r), (int)r, bad);
+            return 1;
+        }
+        printf("OP seq=%llu launches=%u mono_start_ns=%llu mono_done_ns=%llu real_done_ns=%llu "
+               "digest=%016llx ok\n",
+               (unsigned long long)seq, (unsigned)h.launches, (unsigned long long)mono_start,
+               (unsigned long long)mono_done, (unsigned long long)real_done,
+               (unsigned long long)digest);
+        // Either clock: a restore may carry one of them across the pause.
+        if (seq == 0 || mono_done - last_mono > gap_ns || real_done - last_real > gap_ns) {
+            int copy_ok = 0;
+            size_t mismatches = hold_check_mismatches(&h, &copy_ok);
+            int ok = copy_ok && mismatches == 0;
+            mono_done = clock_ns(CLOCK_MONOTONIC);
+            real_done = clock_ns(CLOCK_REALTIME);
+            printf("FULL seq=%llu launches=%u mismatches=%zu mono_done_ns=%llu real_done_ns=%llu %s\n",
+                   (unsigned long long)seq, (unsigned)h.launches, mismatches,
+                   (unsigned long long)mono_done, (unsigned long long)real_done, ok ? "ok" : "FAIL");
+            if (!ok) return 1;
+        }
+        last_mono = mono_done;
+        last_real = real_done;
+        if (mono_done - began > max_ns) {
+            printf("DONE ops=%llu\n", (unsigned long long)seq + 1);
+            return 0;
+        }
+        struct timespec nap = {(time_t)(period_ns / 1000000000ULL), (long)(period_ns % 1000000000ULL)};
+        nanosleep(&nap, NULL);
+    }
 }
 
 static const char *state_name_lower(CUprocessState st) {
@@ -1100,7 +1200,8 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     size_t mib = argc > 2 ? strtoul(argv[2], NULL, 10) : 256;
     if (!strcmp(mode, "symbols")) return symbols();
-    if (!strcmp(mode, "hold")) return hold_main(mib);
+    if (!strcmp(mode, "hold")) return hold_main(mib, argc > 3 && !strcmp(argv[3], "managed"));
+    if (!strcmp(mode, "serve")) return serve_main(mib);
     if (!strcmp(mode, "state")) {
         if (argc < 3) {
             fprintf(stderr, "usage: ckpt state <pid>\n");
@@ -1121,6 +1222,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "maps")) return maps();
     if (!strcmp(mode, "custom")) return custom(mib, argc > 3 && !strcmp(argv[3], "freeze"));
     fprintf(stderr,
-            "usage: ckpt symbols|hold [MiB]|state <pid>|cycle <helper> [MiB]|api [MiB]|uvm [lock]|maps|custom [MiB] [freeze]\n");
+            "usage: ckpt symbols|hold [MiB]|serve [MiB]|state <pid>|cycle <helper> [MiB]|api [MiB]|uvm [lock]|maps|custom [MiB] [freeze]\n");
     return 2;
 }

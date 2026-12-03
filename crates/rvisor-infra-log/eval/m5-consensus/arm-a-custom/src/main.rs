@@ -27,11 +27,11 @@ fn run_throughput_bench(
         clusters.push(Arc::new(c));
     }
 
-    // Pre-generate a ring of unique valid 192B-packed batches per worker so payload encoding
+    // Pre-generate a ring of unique valid 256B-packed batches per worker so payload encoding
     // does not dominate steady-state consensus timing; each iteration stamps fresh RequestIds
     // on the leader only if needed, OR we pre-build 256 unique batches per worker (~50 MB total max)
     // with short 500ms deadlines so every batch is decoded and inserted honestly!
-    // Even cleaner: generate batches with unique RequestIds per submission (encoding 192B * B
+    // Even cleaner: generate batches with unique RequestIds per submission (encoding 256B * B
     // takes only ~2us for B=1024 — let's measure with real fresh RequestIds per batch so
     // dedup never accidentally hits a cached RequestId!).
     let stop = Arc::new(AtomicBool::new(false));
@@ -56,8 +56,8 @@ fn run_throughput_bench(
 
             handles.push(thread::spawn(move || {
                 // Pre-build a base valid batch and mutate the 8-byte batch sequence inside each
-                // 192-byte record's `request_id` (offset 16..32) + deadline (offset 104..112)
-                // so every single submitted record is a fresh, unique, valid 192B record without
+                // 256-byte record's `request_id` (offset 16..32) + deadline (offset 104..112)
+                // so every single submitted record is a fresh, unique, valid 256B record without
                 // wasting benchmark time allocating Vecs from scratch.
                 let base_deadline = now_unix_ms() + 400;
                 let mut template = make_create_batch(shard_id, 0, batch_size, base_deadline);

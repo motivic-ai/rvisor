@@ -38,7 +38,7 @@ pub enum BrokerErrorCode {
     AlreadyActive = 12,
     /// Invalid request arguments (unaligned offset, unsupported flags, missing FD, etc.).
     InvalidArgument = 13,
-    /// Bounded ioctl ring or worker queue is temporarily saturated.
+    /// Ioctl capacity is busy, or active attach is blocked by a pending commit or fenced ioctls.
     Busy = 14,
     /// Unknown transient mapping ID.
     MappingNotFound = 15,
@@ -48,6 +48,8 @@ pub enum BrokerErrorCode {
     Closed = 17,
     /// Unexpected internal broker error.
     Internal = 18,
+    /// Running ioctls of the fenced epoch exceeded the commit deadline.
+    CommitDrainTimeout = 19,
 }
 
 impl BrokerErrorCode {
@@ -73,6 +75,7 @@ impl BrokerErrorCode {
             16 => Some(Self::ArenaAddressMismatch),
             17 => Some(Self::Closed),
             18 => Some(Self::Internal),
+            19 => Some(Self::CommitDrainTimeout),
             _ => None,
         }
     }
@@ -111,7 +114,8 @@ pub enum BrokerError {
     AlreadyActive,
     /// Invalid argument passed to a broker operation.
     InvalidArgument(String),
-    /// Bounded ioctl ring or worker pool is full.
+    /// An arena range, ring slot or queue entry is unavailable, or active attach must wait
+    /// for a pending standby commit or for ioctls of the fenced epoch.
     Busy,
     /// Transient mapping handle does not exist.
     MappingNotFound(u64),
@@ -121,6 +125,8 @@ pub enum BrokerError {
     Closed,
     /// Internal broker error.
     Internal(String),
+    /// Running ioctls of the fenced epoch exceeded the commit deadline.
+    CommitDrainTimeout,
 }
 
 impl BrokerError {
@@ -145,6 +151,7 @@ impl BrokerError {
             Self::ArenaAddressMismatch { .. } => BrokerErrorCode::ArenaAddressMismatch,
             Self::Closed => BrokerErrorCode::Closed,
             Self::Internal(_) => BrokerErrorCode::Internal,
+            Self::CommitDrainTimeout => BrokerErrorCode::CommitDrainTimeout,
         }
     }
 
@@ -210,6 +217,7 @@ impl BrokerError {
             },
             BrokerErrorCode::Closed => Self::Closed,
             BrokerErrorCode::Internal => Self::Internal(detail),
+            BrokerErrorCode::CommitDrainTimeout => Self::CommitDrainTimeout,
         }
     }
 
@@ -265,7 +273,10 @@ impl fmt::Display for BrokerError {
             Self::NotStandby => write!(f, "only a standby warden may call CommitActive"),
             Self::AlreadyActive => write!(f, "an active warden is already attached"),
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
-            Self::Busy => write!(f, "broker ioctl worker pool or ring is saturated"),
+            Self::Busy => write!(
+                f,
+                "ioctl resources are busy, or a pending commit or fenced ioctl prevents active attach"
+            ),
             Self::MappingNotFound(id) => write!(f, "transient mapping {id} not found"),
             Self::ArenaAddressMismatch { expected, detail } => write!(
                 f,
@@ -273,6 +284,9 @@ impl fmt::Display for BrokerError {
             ),
             Self::Closed => write!(f, "broker connection closed"),
             Self::Internal(msg) => write!(f, "broker internal error: {msg}"),
+            Self::CommitDrainTimeout => {
+                write!(f, "timed out waiting for ioctls of the fenced epoch")
+            }
         }
     }
 }

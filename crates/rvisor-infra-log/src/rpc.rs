@@ -21,10 +21,13 @@ use crate::log::{
 pub const CONTROL_FRAME_MAGIC: [u8; 4] = *b"RVSC";
 
 /// Current internal log RPC protocol version.
-pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
+///
+/// Version 2 carries v2 fixed-layout log records (256-byte `JobCreateRequest`) and
+/// `WorkerSummary::tunnel_addr`; version 1 is refused.
+pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
 
 /// Oldest internal log RPC protocol version accepted by this build.
-pub const MIN_SUPPORTED_CONTROL_PROTOCOL_VERSION: u16 = 1;
+pub const MIN_SUPPORTED_CONTROL_PROTOCOL_VERSION: u16 = 2;
 
 /// Maximum permitted frame payload size (16 MiB) on both encode and decode.
 pub const MAX_CONTROL_FRAME_PAYLOAD: u32 = 16 * 1024 * 1024;
@@ -175,6 +178,7 @@ pub struct WorkerSummary {
     pub worker_id: WorkerId,
     pub identity: String,
     pub listen_addr: String,
+    pub tunnel_addr: String,
     pub arch: HostArch,
     pub lease_term: LeaseTerm,
     pub total_cpu_millis: u32,
@@ -301,6 +305,7 @@ pub enum ControlMessage {
     RecordManifestOwner {
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     },
     RecordManifestOwnerReply {
         error: Option<String>,
@@ -708,9 +713,14 @@ impl ControlMessage {
                 }
                 Self::MSG_LIVE_JOB_ROOTS_REPLY
             }
-            Self::RecordManifestOwner { job_id, manifest } => {
+            Self::RecordManifestOwner {
+                job_id,
+                manifest,
+                capture_incarnation,
+            } => {
                 payload.extend_from_slice(&job_id.to_le_bytes());
                 payload.extend_from_slice(manifest);
+                payload.extend_from_slice(&capture_incarnation.to_le_bytes());
                 Self::MSG_RECORD_MANIFEST_OWNER
             }
             Self::RecordManifestOwnerReply { error } => {
@@ -1200,6 +1210,7 @@ impl ControlMessage {
             Self::MSG_RECORD_MANIFEST_OWNER => Self::RecordManifestOwner {
                 job_id: JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?),
                 manifest: cur.get_array::<32>()?,
+                capture_incarnation: cur.get_u64()?,
             },
             Self::MSG_RECORD_MANIFEST_OWNER_REPLY => Self::RecordManifestOwnerReply {
                 error: cur.get_opt_str(
@@ -1304,6 +1315,7 @@ fn encode_worker_summary(payload: &mut Vec<u8>, w: &WorkerSummary) -> Result<(),
     put_u64(payload, w.worker_id);
     put_str(payload, &w.identity)?;
     put_str(payload, &w.listen_addr)?;
+    put_str(payload, &w.tunnel_addr)?;
     payload.push(w.arch as u8);
     put_u64(payload, w.lease_term.0);
     put_u32(payload, w.total_cpu_millis);
@@ -1320,6 +1332,7 @@ fn decode_worker_summary(cur: &mut Cursor<'_>) -> Result<WorkerSummary, WireErro
     let worker_id = cur.get_u64()?;
     let identity = cur.get_str("worker_summary.identity")?;
     let listen_addr = cur.get_str("worker_summary.listen_addr")?;
+    let tunnel_addr = cur.get_str("worker_summary.tunnel_addr")?;
     let arch = match cur.get_u8()? {
         1 => HostArch::Arm64,
         2 => HostArch::X86_64,
@@ -1342,6 +1355,7 @@ fn decode_worker_summary(cur: &mut Cursor<'_>) -> Result<WorkerSummary, WireErro
         worker_id,
         identity,
         listen_addr,
+        tunnel_addr,
         arch,
         lease_term,
         total_cpu_millis,
