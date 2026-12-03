@@ -235,13 +235,6 @@ impl MeshMemberships {
             names: names.into_iter().map(|n| n.map(Into::into)).collect(),
         }
     }
-
-    pub(crate) fn from_validated(ids: MeshSet, mesh_names: &MeshNames) -> Self {
-        Self {
-            ids,
-            names: mesh_names.as_slice(ids.len()).to_vec(),
-        }
-    }
 }
 
 impl From<MeshSet> for MeshMemberships {

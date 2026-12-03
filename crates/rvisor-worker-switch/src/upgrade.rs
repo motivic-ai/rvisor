@@ -11,7 +11,7 @@
 //!   HMAC-SHA256 (`ring::hmac`) over both Phase 1 prepare and Phase 2 commit messages using
 //!   `SwitchConfig::policy_token_key`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -24,8 +24,8 @@ use rvisor_ring::{PeerCred, RingError, peer_cred, recv_all_fds, send_all_fds};
 
 use crate::dns::{AliasDirectory, UpstreamResolver};
 use crate::location::{
-    LocationEntry, LocationLookup, MAX_DNS_LABEL_LEN, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT,
-    MeshMemberships, MeshNames, MeshSet, MeshSetError,
+    LocationEntry, LocationLookup, MAX_DNS_LABEL_LEN, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, MeshNames,
+    MeshSet, MeshSetError,
 };
 use crate::policy::{
     CidrProto, CidrRule, DedicatedIngressIp, DomainPattern, DomainRule, EgressBlock, EgressPolicy,
@@ -824,7 +824,47 @@ struct SandboxImport {
     state: ImportedSandboxState,
     remaining_lease_ms: u64,
     environment_id: u32,
-    meshes: MeshMemberships,
+    mesh_ids: MeshSet,
+    mesh_names: MeshNames,
+}
+
+impl SandboxImport {
+    fn activate(
+        self,
+        switch: &Switch,
+        lease_anchor: u64,
+        activating: &mut ActivatingPorts,
+    ) -> Result<(), SwitchUpgradeError> {
+        let (next_seq, drained_up_to) = self.cursors;
+        let port = Arc::new(self.port.commit(Some(next_seq), Some(drained_up_to))?);
+        activating.0.push(Arc::clone(&port));
+        let meta = self.meta;
+        let registered = switch.register_sandbox(SandboxRegistration {
+            job_id: meta.job_id,
+            tenant_id: meta.tenant_id,
+            network_id: meta.network_id,
+            epoch: meta.epoch,
+            lease_deadline_ms: lease_anchor.saturating_add(self.remaining_lease_ms),
+            egress_blocks: meta.egress_blocks,
+            dedicated_ingress_ips: meta.dedicated_ingress_ips,
+            egress_policy: meta.egress_policy,
+            rate_limits: meta.rate_limits,
+            nic: port,
+            imported_state: Some(self.state),
+        });
+        if let Err(error) = registered {
+            let port = activating.0.pop().unwrap();
+            let _ = port.detach_for_handover();
+            return Err(error.into());
+        }
+        switch.set_imported_mesh_memberships(
+            meta.job_id,
+            self.environment_id,
+            self.mesh_ids,
+            self.mesh_names,
+        );
+        Ok(())
+    }
 }
 
 // Hold a reference even when registration consumes the NIC and then fails.
@@ -1004,6 +1044,19 @@ impl Switch {
 // ============================================================================
 // Standby Switch Side (Phase 1 Receive + Abort / Phase 2 Commit)
 // ============================================================================
+
+/// The live switch and the jobs whose NICs it could not take over.
+pub struct ImportedSwitch {
+    pub switch: Switch,
+    pub left_out: Vec<LeftOutJob>,
+}
+
+/// A committed job omitted from the live switch, with its rings left open.
+#[derive(Debug)]
+pub struct LeftOutJob {
+    pub job_id: JobId,
+    pub error: SwitchUpgradeError,
+}
 
 /// Read-only standby switch prepared to take over all live sandboxes from a running [`Switch`].
 ///
@@ -1239,12 +1292,11 @@ impl StandbySwitch {
         drop(self);
     }
 
-    /// **Phase 2 (standby commit):** Authenticate and read the active switch's final commit
-    /// delta over `sock`, commit every [`StandbySwitchShmNicPort`] with its final
-    /// `(next_seq, drained_up_to)` (re-reading live `head`/`tail` cursors from shared memory),
-    /// construct the new live [`Switch`], register every sandbox with its final sealed state
-    /// token, and install the final location cache entries.
-    pub fn commit_from_peer(self, sock: impl AsFd) -> Result<Switch, SwitchUpgradeError> {
+    /// Authenticate the commit and validate every final token before activating any port.
+    /// Import each job independently. Even if every job is left out, return `Ok` with the
+    /// live switch and each omitted job's error. Their rings remain open.
+    pub fn commit_from_peer(self, sock: impl AsFd) -> Result<ImportedSwitch, SwitchUpgradeError> {
+        let now = self.clock.now_ms();
         let sock = sock.as_fd();
         let _ = verify_peer_cred(sock, self.peer_policy)?;
 
@@ -1256,7 +1308,7 @@ impl StandbySwitch {
         }
 
         let body = open_envelope(&wire, MSG_PHASE2_COMMIT, &self.config.policy_token_key)?;
-        let commit = decode_commit_body(body)?;
+        let mut commit = decode_commit_body(body)?;
 
         let mut prepared_by_id: HashMap<JobId, PreparedSandbox> = self
             .sandboxes
@@ -1264,7 +1316,6 @@ impl StandbySwitch {
             .map(|sb| (sb.meta.job_id, sb))
             .collect();
 
-        let now = self.clock.now_ms();
         // Consume each prepared entry once so duplicate commit IDs also fail before activation.
         let mut imports = Vec::with_capacity(commit.sandboxes.len());
         for delta in commit.sandboxes {
@@ -1299,7 +1350,8 @@ impl StandbySwitch {
                 remaining_lease_ms: delta.remaining_lease_ms,
                 environment_id: delta.environment_id,
                 // decode_commit_body already validated the IDs and aligned names.
-                meshes: MeshMemberships::from_validated(delta.mesh_ids, &delta.mesh_names),
+                mesh_ids: delta.mesh_ids,
+                mesh_names: delta.mesh_names,
             });
         }
 
@@ -1314,29 +1366,23 @@ impl StandbySwitch {
         )?;
 
         let mut activating = ActivatingPorts::default();
+        let mut left_out = Vec::new();
         for import in imports {
-            let (next_seq, drained_up_to) = import.cursors;
-            let port = Arc::new(import.port.commit(Some(next_seq), Some(drained_up_to))?);
-            activating.0.push(Arc::clone(&port));
-            let meta = import.meta;
-            switch.register_sandbox(SandboxRegistration {
-                job_id: meta.job_id,
-                tenant_id: meta.tenant_id,
-                network_id: meta.network_id,
-                epoch: meta.epoch,
-                lease_deadline_ms: now.saturating_add(import.remaining_lease_ms),
-                egress_blocks: meta.egress_blocks,
-                dedicated_ingress_ips: meta.dedicated_ingress_ips,
-                egress_policy: meta.egress_policy,
-                rate_limits: meta.rate_limits,
-                nic: port,
-                imported_state: Some(import.state),
-            })?;
-            switch.set_mesh_memberships(meta.job_id, import.environment_id, import.meshes)?;
+            let job_id = import.meta.job_id;
+            if let Err(error) = import.activate(&switch, now, &mut activating) {
+                left_out.push(LeftOutJob { job_id, error });
+            }
+        }
+        if !left_out.is_empty() && !commit.location_entries.is_empty() {
+            // A fresh cache entry may predate a local registration of the same job.
+            let omitted: HashSet<_> = left_out.iter().map(|job| job.job_id).collect();
+            commit
+                .location_entries
+                .retain(|(entry, _)| !omitted.contains(&entry.job_id));
         }
         switch.install_upgraded_location_entries(&commit.location_entries);
         activating.0.clear();
-        Ok(switch)
+        Ok(ImportedSwitch { switch, left_out })
     }
 }
 
