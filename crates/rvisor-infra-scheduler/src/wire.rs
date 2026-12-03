@@ -47,10 +47,12 @@ const SLOW_FRAME_WRITE: Duration = Duration::from_secs(1);
 /// Maximum number of queued outbound frames per worker before disconnecting the stalled peer.
 pub const MAX_OUTBOUND_FRAMES: usize = 256;
 
+const MAX_RUN_BYTES: usize = 64 * 1024;
+
 struct OutboundQueue {
     frames: VecDeque<Vec<u8>>,
     closed: bool,
-    // The last entry came from `enqueue_all`, and the next such call joins it.
+    // The tail was appended by enqueue_all.
     open_run: bool,
 }
 
@@ -85,7 +87,16 @@ impl WorkerOutbound {
     ) -> io::Result<(Arc<Self>, JoinHandle<()>)> {
         let _ = stream.set_write_timeout(Some(ACTIVE_FRAME_DEADLINE));
         let writer_stream = stream.try_clone()?;
-        let outbound = Arc::new(Self {
+        let outbound = Arc::new(Self::new(stream, protocol_version));
+        let thread_outbound = Arc::clone(&outbound);
+        let handle = thread::Builder::new()
+            .name("rvisor-sched-writer".into())
+            .spawn(move || run_outbound_writer(writer_stream, thread_outbound, diagnostics))?;
+        Ok((outbound, handle))
+    }
+
+    fn new(stream: TcpStream, protocol_version: u16) -> Self {
+        Self {
             stream,
             protocol_version,
             queue: Mutex::new(OutboundQueue {
@@ -94,12 +105,7 @@ impl WorkerOutbound {
                 open_run: false,
             }),
             cv: Condvar::new(),
-        });
-        let thread_outbound = Arc::clone(&outbound);
-        let handle = thread::Builder::new()
-            .name("rvisor-sched-writer".into())
-            .spawn(move || run_outbound_writer(writer_stream, thread_outbound, diagnostics))?;
-        Ok((outbound, handle))
+        }
     }
 
     /// Return the negotiated protocol version used by this outbound channel.
@@ -133,9 +139,7 @@ impl WorkerOutbound {
     }
 
     /// [`Self::enqueue`] for several frames as one entry of the queue, written back to back. A
-    /// call made while the entry of the call before it is still the queue's last joins that
-    /// entry, so a burst of acks counts once against `MAX_OUTBOUND_FRAMES`, however many calls
-    /// deliver it.
+    /// call joins a queued tail run while its existing length is below 64 KiB.
     pub fn enqueue_all(&self, frames: &[(WorkerMessage, u64)]) -> io::Result<()> {
         if frames.is_empty() {
             return Ok(());
@@ -173,6 +177,7 @@ impl WorkerOutbound {
         if run
             && q.open_run
             && let Some(last) = q.frames.back_mut()
+            && last.len() < MAX_RUN_BYTES
         {
             last.extend(bytes);
             return Ok(());
@@ -575,6 +580,90 @@ mod tests {
     use std::net::TcpListener;
 
     use rvisor_protocol::{Attempt, JobId, PlacementEpoch};
+
+    fn stalled_queue() -> (Arc<WorkerOutbound>, TcpStream, WorkerMessage) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let ack = WorkerMessage::ExitAck {
+            job_id: JobId::new(1, 2),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+        };
+        (
+            Arc::new(WorkerOutbound::new(stream, DEFAULT_FRAME_VERSION)),
+            peer,
+            ack,
+        )
+    }
+
+    #[test]
+    fn renewal_stall_a_full_run_starts_another_entry_and_delivers_every_ack_in_order() {
+        let (outbound, mut peer, ack) = stalled_queue();
+        let n = MAX_RUN_BYTES.div_ceil(ack.encode_frame(0).unwrap().len()) as u64;
+        for i in 0..=n {
+            outbound.enqueue_all(&[(ack.clone(), i)]).unwrap();
+        }
+        {
+            let q = outbound.queue.lock().unwrap();
+            assert_eq!(q.frames.len(), 2);
+            assert!(q.frames[0].len() >= MAX_RUN_BYTES);
+            assert_eq!(q.frames[1], ack.encode_frame(n).unwrap());
+        }
+        let stream = outbound.stream.try_clone().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| run_outbound_writer(stream, outbound.clone(), None));
+            struct Close<'a>(&'a WorkerOutbound);
+            impl Drop for Close<'_> {
+                fn drop(&mut self) {
+                    self.0.shutdown();
+                }
+            }
+            let _close = Close(&outbound);
+            for i in 0..=n {
+                let mut magic = [0; 4];
+                peer.read_exact(&mut magic).unwrap();
+                let (hdr, msg) = read_worker_frame_after_magic(&mut peer, magic).unwrap();
+                assert_eq!((hdr.correlation_id, msg), (i, ack.clone()));
+            }
+        });
+    }
+
+    #[test]
+    fn renewal_stall_ack_runs_overflow_and_close_a_stalled_writers_connection() {
+        let (outbound, mut peer, ack) = stalled_queue();
+        let n = MAX_RUN_BYTES.div_ceil(ack.encode_frame(0).unwrap().len());
+        let run = vec![(ack.clone(), 1); n];
+        for _ in 0..MAX_OUTBOUND_FRAMES {
+            outbound.enqueue_all(&run).unwrap();
+        }
+        let err = outbound.enqueue_all(&[(ack, 2)]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn renewal_stall_an_urgent_prepend_keeps_the_tail_run_open_at_capacity() {
+        let (outbound, _peer, ack) = stalled_queue();
+        for i in 0..MAX_OUTBOUND_FRAMES - 2 {
+            outbound.enqueue(&ack, i as u64).unwrap();
+        }
+        outbound.enqueue_all(&[(ack.clone(), 254)]).unwrap();
+        outbound.enqueue_urgent(&ack, 255).unwrap();
+        outbound.enqueue_all(&[(ack.clone(), 256)]).unwrap();
+        let q = outbound.queue.lock().unwrap();
+        assert_eq!(q.frames.len(), MAX_OUTBOUND_FRAMES);
+        assert_eq!(q.frames.front().unwrap(), &ack.encode_frame(255).unwrap());
+        assert_eq!(
+            q.frames.back().unwrap(),
+            &[
+                ack.encode_frame(254).unwrap(),
+                ack.encode_frame(256).unwrap()
+            ]
+            .concat()
+        );
+    }
 
     #[test]
     fn renewal_stall_frame_write() {

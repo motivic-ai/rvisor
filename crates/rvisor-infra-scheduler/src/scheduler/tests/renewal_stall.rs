@@ -78,6 +78,18 @@ fn with_identity<T>(
     identity: &str,
     test: impl FnOnce(&mut TcpStream, JoinResponse) -> T,
 ) -> T {
+    with_join(shared, identity, |peer, join| {
+        renew(peer, &join);
+        accepted(peer);
+        test(peer, join)
+    })
+}
+
+fn with_join<T>(
+    shared: &Arc<SchedulerShared>,
+    identity: &str,
+    test: impl FnOnce(&mut TcpStream, JoinResponse) -> T,
+) -> T {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     peer.set_read_timeout(Some(LIMIT)).unwrap();
@@ -102,8 +114,6 @@ fn with_identity<T>(
         let (_, WorkerMessage::JoinResponse(join)) = try_read(&mut peer).unwrap() else {
             panic!("expected join reply")
         };
-        renew(&mut peer, &join);
-        accepted(&mut peer);
         // Also when the test panics, so its failure is reported instead of a reader that
         // never ends.
         let _stop = StopOnDrop(shared);
@@ -115,7 +125,7 @@ struct StopOnDrop<'a>(&'a SchedulerShared);
 
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.stop.store(true, Ordering::Release);
+        stop_shared(self.0);
     }
 }
 
@@ -856,9 +866,10 @@ fn the_acks_of_one_batch_are_one_entry_of_the_outbound_queue() {
         .zip(&jobs)
         .flat_map(|(corr, &job_id)| {
             let rec = exited(job_id, LeaseTerm(1), 7).record;
+            let flight = submit_exit(&shared, &mut shared.lock_state(), job_id);
             [
                 SessionItem::Reply(corr, RESPONSE),
-                SessionItem::Exit(corr, rec, submit_exit(&shared, rec, None)),
+                SessionItem::Exit(corr, rec, flight.write(rec, None), flight),
             ]
         })
         .collect();
@@ -1114,6 +1125,143 @@ fn assert_reopened_stop(dir: &TempDir, stop: ExitReport) {
     assert!(reopened.manifest_owned(job.create_request.unwrap().tenant_id, &stop.result.digest));
 }
 
+fn queue_due_kill(
+    shared: &SchedulerShared,
+    log: &SharedShardLog,
+    peer: &mut TcpStream,
+    job: JobId,
+) {
+    let req = log.query_job(job).create_request.unwrap();
+    log.advance_leader_term(LeaderTerm(2)).unwrap();
+    let refusal = WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
+        request_id: req.request_id,
+        job_id: job,
+        attempt: Attempt(1),
+        decision: AdmitDecision::Refused(RefusalReason::Tombstoned),
+    });
+    write_worker_frame(peer, &refusal, 600).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if let Some(retry) = shared
+            .lock_state()
+            .pending_exits
+            .get_mut(&(job, PlacementEpoch(1)))
+        {
+            assert_eq!(retry.record.reason, ExitReason::Killed);
+            retry.retry_after = Instant::now();
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing tombstone retry");
+        thread::yield_now();
+    }
+}
+
+fn drive_log(log: &SharedShardLog, term: LeaderTerm) {
+    let mut req = sample_create_request(JobKind::Sandbox);
+    req.request_id = [0xab; 16];
+    log.append_create(Some(term), req, 101).unwrap();
+}
+
+fn hold_first_exit(
+    shared: &mut Arc<SchedulerShared>,
+    enabled: bool,
+) -> (
+    mpsc::Receiver<()>,
+    mpsc::Sender<()>,
+    mpsc::Receiver<PipelineEvent>,
+) {
+    let (held, release, wait) = gate();
+    let (seen, events) = mpsc::channel();
+    Arc::get_mut(shared).unwrap().pipeline_event = Some(Box::new(move |event| match event {
+        PipelineEvent::BeforeWait(10) if enabled => wait(),
+        PipelineEvent::Fenced(_) | PipelineEvent::Skipped(_) => {
+            let _ = seen.send(event);
+        }
+        _ => {}
+    }));
+    (held, release, events)
+}
+
+#[test]
+fn the_poller_reads_other_creates_and_revisits_a_job_after_its_exit_finishes() {
+    let dir = TempDir::new();
+    let (log, shared) = durable(&dir);
+    let [first, second] = [1, 2].map(|id| {
+        let mut req = sample_create_request(JobKind::Sandbox);
+        req.request_id = [id; 16];
+        log.append_create(Some(LeaderTerm(1)), req, 100)
+            .unwrap()
+            .job_id
+    });
+    let rec = exited(first, LeaseTerm(1), 7).record;
+    let flight = submit_exit(&shared, &mut shared.lock_state(), first);
+    let write = flight.write(rec, None);
+    thread::scope(|scope| {
+        scope.spawn(|| run_log_poller(shared.clone()));
+        let _stop = StopOnDrop(&shared);
+        let wait = |id| {
+            let (state, _) = shared
+                .placement_cv
+                .wait_timeout_while(shared.lock_state(), LIMIT, |s| !s.jobs.contains_key(&id))
+                .unwrap();
+            assert!(state.jobs.contains_key(&id));
+            state
+        };
+        assert!(!wait(second).jobs.contains_key(&first));
+        let answer = write.wait();
+        finish_exit(flight, rec, answer, None);
+        drop(wait(first));
+    });
+}
+
+#[test]
+fn a_stop_recorded_by_the_api_survives_a_stale_report_and_the_pollers_retry() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (_, finish, events) = hold_first_exit(&mut shared, true);
+    let (handed_over, resume) = hold_decode(&mut shared, 12);
+    let stop = with_worker(&shared, |peer, join| {
+        let jobs = placed_jobs(&log, join.worker_id, 2);
+        let job = jobs[0];
+        let stop = stop_report(&shared, &log, &join, job);
+        log.append_exit_with_result(LeaderTerm(1), stop.record, Some(stop.result))
+            .unwrap();
+        queue_due_kill(&shared, &log, peer, job);
+        let mut stale = exited(job, join.lease_term, join.worker_id);
+        stale.record.attempt = Attempt(2);
+        write_worker_frame(peer, &WorkerMessage::ExitReport(stale), 10).unwrap();
+        exit_report(peer, 11, jobs[1], &join, join.worker_id);
+        report(peer, 12);
+        handed_over.recv_timeout(LIMIT).unwrap();
+        drive_log(&log, LeaderTerm(2));
+        assert!(log.query_job(jobs[1]).exit.is_some());
+        retry_pending_exits(&shared);
+        assert_eq!(
+            events.recv_timeout(LIMIT).unwrap(),
+            PipelineEvent::Skipped(job)
+        );
+        assert!(
+            shared
+                .lock_state()
+                .pending_exits
+                .contains_key(&(job, PlacementEpoch(1)))
+        );
+        open_gate(finish);
+        let ack = WorkerMessage::ExitAck {
+            job_id: job,
+            attempt: Attempt(2),
+            epoch: PlacementEpoch(1),
+        };
+        assert_eq!(try_read(peer).unwrap(), (10, ack));
+        exit_ack(peer, 11, jobs[1]);
+        assert!(shared.lock_state().pending_exits.is_empty());
+        open_gate(resume);
+        stop
+    });
+    drop((log, shared));
+    assert_reopened_stop(&dir, stop);
+}
+
 #[test]
 fn a_due_refusal_retry_cannot_replace_the_stop_before_a_later_logged_exit() {
     let dir = TempDir::new();
@@ -1122,29 +1270,7 @@ fn a_due_refusal_retry_cannot_replace_the_stop_before_a_later_logged_exit() {
     let stop = with_worker(&shared, |peer, join| {
         let jobs = placed_jobs(&log, join.worker_id, 2);
         let stop = stop_report(&shared, &log, &join, jobs[0]);
-        let req = log.query_job(jobs[0]).create_request.unwrap();
-        log.advance_leader_term(LeaderTerm(2)).unwrap();
-        let refusal = WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
-            request_id: req.request_id,
-            job_id: jobs[0],
-            attempt: Attempt(1),
-            decision: AdmitDecision::Refused(RefusalReason::Tombstoned),
-        });
-        write_worker_frame(peer, &refusal, 600).unwrap();
-        let deadline = Instant::now() + LIMIT;
-        loop {
-            if let Some(retry) = shared
-                .lock_state()
-                .pending_exits
-                .get_mut(&(jobs[0], PlacementEpoch(1)))
-            {
-                assert_eq!(retry.record.reason, ExitReason::Killed);
-                retry.retry_after = Instant::now();
-                break;
-            }
-            assert!(Instant::now() < deadline, "missing tombstone retry");
-            thread::yield_now();
-        }
+        queue_due_kill(&shared, &log, peer, jobs[0]);
         write_worker_frame(peer, &WorkerMessage::ExitReport(stop), 601).unwrap();
         exit_report(peer, 603, jobs[1], &join, join.worker_id);
         report(peer, 604);
@@ -1288,7 +1414,7 @@ fn a_repeat_uses_the_refreshed_term_even_for_a_different_attempt() {
         let state = Arc::get_mut(&mut shared).unwrap();
         state.pipeline_event = Some(Box::new(move |event| match event {
             PipelineEvent::BeforeWait(10) => wait(),
-            PipelineEvent::Blocked(1) => {
+            PipelineEvent::Fenced(_) => {
                 let _ = point.send(false);
             }
             _ => {}
@@ -1512,10 +1638,14 @@ fn eof_drains_submitted_exits_and_evicts_tracking() {
 
 #[test]
 fn unwinding_session_drains_and_joins_its_finisher() {
+    bounded_child(|| drain_while_leaving_session(true));
+}
+
+fn bounded_child(test: impl FnOnce()) {
     // A broken scope join cannot be cancelled. Contain it in this single-test process.
     const CHILD: &str = "RVISOR_TEST_SESSION_UNWIND_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        drain_while_leaving_session(true);
+        test();
         return;
     }
     struct TestChild(std::process::Child);
@@ -1549,11 +1679,267 @@ fn unwinding_session_drains_and_joins_its_finisher() {
     }
 }
 
+fn caller_server(shared: &Arc<SchedulerShared>, peer: &TcpStream) -> SchedulerServer {
+    SchedulerServer {
+        addr: peer.local_addr().unwrap(),
+        shared: shared.clone(),
+        diagnostic_thread: None,
+        accept_thread: None,
+        poller_thread: None,
+        placer_thread: None,
+        shard_discovery_thread: None,
+        membership_bridge: Mutex::new(None),
+    }
+}
+
+#[test]
+fn terminate_job_sends_nothing_for_a_job_whose_exit_is_in_flight() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (_, finish, events) = hold_first_exit(&mut shared, true);
+    let (handed_over, resume) = hold_decode(&mut shared, 12);
+    with_worker(&shared, |peer, join| {
+        let server = caller_server(&shared, peer);
+        let jobs = placed_jobs(&log, join.worker_id, 2);
+        track_placement(&shared, &log, &join, jobs[0]);
+        for (corr, &job) in (10..).zip(&jobs) {
+            exit_report(peer, corr, job, &join, join.worker_id);
+        }
+        report(peer, 12);
+        handed_over.recv_timeout(LIMIT).unwrap();
+        drive_log(&log, LeaderTerm(1));
+        assert!(jobs.iter().all(|&job| log.query_job(job).exit.is_some()));
+        thread::scope(|scope| {
+            let (done, result) = mpsc::channel();
+            let server = &server;
+            let job = jobs[0];
+            scope.spawn(move || {
+                let _ = done.send(server.terminate_job(job, 53, Duration::ZERO));
+            });
+            let _stop = StopOnDrop(&shared);
+            let (finish, resume) = (finish, resume);
+            assert_eq!(
+                events.recv_timeout(LIMIT).unwrap(),
+                PipelineEvent::Fenced(jobs[0])
+            );
+            open_gate(finish);
+            assert_eq!(result.recv_timeout(LIMIT).unwrap().unwrap(), None);
+            for (corr, &job) in (10..).zip(&jobs) {
+                exit_ack(peer, corr, job);
+            }
+            let marker = WorkerMessage::TerminateResponse(RESPONSE);
+            shared.lock_state().workers[&join.worker_id]
+                .outbound
+                .enqueue(&marker, 13)
+                .unwrap();
+            assert_eq!(try_read(peer).unwrap(), (13, marker));
+            open_gate(resume);
+        });
+    });
+}
+
+#[test]
+fn a_second_sessions_report_waits_for_the_first_sessions_exit_of_the_job() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (held, release, events) = hold_first_exit(&mut shared, true);
+    with_identity(&shared, "returning", |peer, join| {
+        let job = placed_jobs(&log, join.worker_id, 1)[0];
+        track_placement(&shared, &log, &join, job);
+        log.advance_leader_term(LeaderTerm(2)).unwrap();
+        exit_report(peer, 10, job, &join, join.worker_id);
+        held.recv_timeout(LIMIT).unwrap();
+        with_identity(&shared, "returning", |next, rejoin| {
+            let release = release;
+            assert_eq!(rejoin.worker_id, join.worker_id);
+            assert!(rejoin.lease_term > join.lease_term);
+            exit_report(next, 11, job, &rejoin, rejoin.worker_id);
+            assert_eq!(
+                events.recv_timeout(LIMIT).unwrap(),
+                PipelineEvent::Fenced(job)
+            );
+            open_gate(release);
+            exit_ack(next, 11, job);
+            assert!(!shared.lock_state().jobs.contains_key(&job));
+        });
+    });
+}
+
+#[test]
+fn a_repeat_waits_for_the_second_take_after_the_first_has_retired() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (first, resume_a, a) = gate();
+    let (second, resume_b, b) = gate();
+    let (queued, events) = mpsc::channel();
+    Arc::get_mut(&mut shared).unwrap().pipeline_event = Some(Box::new(move |event| match event {
+        PipelineEvent::BeforeWait(10) => a(),
+        PipelineEvent::BeforeWait(11) => b(),
+        PipelineEvent::Fenced(job) => {
+            let _ = queued.send(job);
+        }
+        _ => {}
+    }));
+    let (marker, resume_marker) = hold_decode(&mut shared, 12);
+    with_worker(&shared, |peer, join| {
+        let jobs = placed_jobs(&log, join.worker_id, 2);
+        exit_report(peer, 10, jobs[0], &join, join.worker_id);
+        first.recv_timeout(LIMIT).unwrap();
+        exit_report(peer, 11, jobs[1], &join, join.worker_id);
+        report(peer, 12);
+        marker.recv_timeout(LIMIT).unwrap();
+        open_gate(resume_a);
+        second.recv_timeout(LIMIT).unwrap();
+        exit_report(peer, 13, jobs[1], &join, join.worker_id);
+        open_gate(resume_marker);
+        assert_eq!(events.recv_timeout(LIMIT).unwrap(), jobs[1]);
+        open_gate(resume_b);
+        for (corr, job) in [(10, jobs[0]), (11, jobs[1]), (13, jobs[1])] {
+            exit_ack(peer, corr, job);
+        }
+    });
+}
+
+#[test]
+fn a_handed_over_reply_belongs_to_the_receiving_sessions_lease() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (_, release, _) = hold_first_exit(&mut shared, true);
+    let (queued, next_decode) = hold_decode(&mut shared, 12);
+    with_identity(&shared, "returning", |peer, join| {
+        let jobs = placed_jobs(&log, join.worker_id, 2);
+        exit_report(peer, 10, jobs[0], &join, join.worker_id);
+        report(peer, 11);
+        // This frame proves the reply was handed over before rejoin.
+        exit_report(peer, 12, jobs[1], &join, join.worker_id);
+        queued.recv_timeout(LIMIT).unwrap();
+        with_identity(&shared, "returning", |next, rejoin| {
+            let (release, next_decode) = (release, next_decode);
+            let newer = ReplySlot::new();
+            let old = ReplySlot::new();
+            {
+                let mut state = shared.lock_state();
+                for (lease, slot) in [(join.lease_term, &old), (rejoin.lease_term, &newer)] {
+                    state
+                        .pending_terminates
+                        .insert((join.worker_id, lease, 11), slot.clone());
+                }
+            }
+            open_gate(release);
+            assert_eq!(
+                old.wait_until(Instant::now() + LIMIT, &shared.stop),
+                Some(RESPONSE)
+            );
+            assert!(newer.state.lock().unwrap().value.is_none());
+            let actual = TerminateResponse {
+                status: TerminateStatus::AlreadyExited,
+                ..RESPONSE
+            };
+            write_worker_frame(next, &WorkerMessage::TerminateResponse(actual), 11).unwrap();
+            assert_eq!(
+                newer.wait_until(Instant::now() + LIMIT, &shared.stop),
+                Some(actual)
+            );
+            open_gate(next_decode);
+        });
+    });
+}
+
+#[test]
+fn a_job_leaves_the_fence_when_its_pipeline_dies() {
+    bounded_child(|| {
+        let dir = TempDir::new();
+        let (log, mut shared) = durable(&dir);
+        let (taken, release, wait) = gate();
+        let (seen, events) = mpsc::channel();
+        Arc::get_mut(&mut shared).unwrap().pipeline_event =
+            Some(Box::new(move |event| match event {
+                PipelineEvent::BeforeWait(10) => {
+                    wait();
+                    panic!("injected finisher panic");
+                }
+                PipelineEvent::Fenced(job) => {
+                    let _ = seen.send(job);
+                }
+                _ => {}
+            }));
+        let mut released = false;
+        let mut eof = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_worker(&shared, |peer, join| {
+                let jobs = placed_jobs(&log, join.worker_id, 2);
+                exit_report(peer, 10, jobs[0], &join, join.worker_id);
+                taken.recv_timeout(LIMIT).unwrap();
+                exit_report(peer, 11, jobs[1], &join, join.worker_id);
+                exit_report(peer, 12, jobs[1], &join, join.worker_id);
+                assert_eq!(events.recv_timeout(LIMIT).unwrap(), jobs[1]);
+                thread::scope(|scope| {
+                    let waiter = scope.spawn(|| {
+                        let state = shared.after_exit(shared.lock_state(), jobs[0]);
+                        !state.exits_in_flight.contains(&jobs[0]) && !state.shutdown
+                    });
+                    let release = release;
+                    let deadline = Instant::now() + LIMIT;
+                    while events
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .unwrap()
+                        != jobs[0]
+                    {}
+                    open_gate(release);
+                    released = waiter.join().unwrap();
+                });
+                eof = peer.read(&mut [0]).unwrap() == 0;
+            });
+        }));
+        assert!(result.is_err());
+        assert!(released && eof);
+        assert!(shared.lock_state().exits_in_flight.is_empty());
+    });
+}
+
+#[test]
+fn a_failed_finisher_start_closes_the_connection_and_retires_the_worker() {
+    let (diagnostics, lines) = Diagnostics::channel();
+    let mut shared = test_shared(
+        SchedulerState::new(0, LeaderTerm(1), diagnostics),
+        LogHandle::embedded_log(SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)))),
+    );
+    shared.fail_finisher_start = true;
+    let shared = Arc::new(shared);
+    with_join(&shared, "", |peer, join| {
+        let line = lines.recv_timeout(LIMIT).unwrap().unwrap();
+        assert!(line.contains("cannot start exit finisher"));
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        let _ = write_worker_frame(
+            peer,
+            &WorkerMessage::LeaseRenewRequest(LeaseRenewRequest {
+                worker_id: join.worker_id,
+                current_lease_term: join.lease_term,
+                draining: false,
+                drain_until_ms: 0,
+            }),
+            2,
+        );
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    });
+    assert!(shared.lock_state().workers.is_empty());
+}
+
 #[test]
 fn a_submitted_exit_fences_expiry_before_the_next_decode() {
+    cancel_at_expiry(false);
+}
+
+#[test]
+fn a_cancel_at_its_leases_end_waits_for_an_exit_in_flight() {
+    cancel_at_expiry(true);
+}
+
+fn cancel_at_expiry(before_finish: bool) {
     let dir = TempDir::new();
     let (log, mut shared) = durable(&dir);
     let (at_decode, resume) = hold_decode(&mut shared, 20);
+    let (_, finish, fenced) = hold_first_exit(&mut shared, before_finish);
     let (_, expire, wait) = gate();
     Arc::get_mut(&mut shared).unwrap().cancel_wait_deadline = Some(Box::new(move |_deadline| {
         wait();
@@ -1561,16 +1947,7 @@ fn a_submitted_exit_fences_expiry_before_the_next_decode() {
     }));
     with_worker(&shared, |peer, join| {
         with_worker(&shared, |other_peer, other| {
-            let server = SchedulerServer {
-                addr: peer.local_addr().unwrap(),
-                shared: shared.clone(),
-                diagnostic_thread: None,
-                accept_thread: None,
-                poller_thread: None,
-                placer_thread: None,
-                shard_discovery_thread: None,
-                membership_bridge: Mutex::new(None),
-            };
+            let server = caller_server(&shared, peer);
             let job = placed_jobs(&log, join.worker_id, 1)[0];
             track_placement(&shared, &log, &join, job);
             let mut exit = exited(job, join.lease_term, join.worker_id);
@@ -1588,9 +1965,13 @@ fn a_submitted_exit_fences_expiry_before_the_next_decode() {
                 .pending_terminates
                 .insert((join.worker_id, join.lease_term, 20), slot.clone());
             thread::scope(|scope| {
-                let cancel = scope.spawn(|| server.cancel_placement(job, LIMIT).unwrap());
-                // Drop both senders before joining the caller on a failed assertion.
-                let (expire, resume) = (expire, resume);
+                let (done, result) = mpsc::channel();
+                let server = &server;
+                scope.spawn(move || {
+                    let _ = done.send(server.cancel_placement(job, LIMIT).unwrap());
+                });
+                let _stop = StopOnDrop(&shared);
+                let (expire, resume, finish) = (expire, resume, finish);
                 assert!(matches!(
                     try_read(peer).unwrap().1,
                     WorkerMessage::CancelRequest(_)
@@ -1599,18 +1980,35 @@ fn a_submitted_exit_fences_expiry_before_the_next_decode() {
                 report(peer, 20);
                 write_worker_frame(peer, &telemetry(&join, 750_000), 21).unwrap();
                 at_decode.recv_timeout(LIMIT).unwrap();
-                // Publication and eviction are separate. Wait for the independent finish
-                // while the session still cannot decode the terminate response.
-                let (mut state, _) = shared
-                    .commit_cv
-                    .wait_timeout_while(shared.lock_state(), LIMIT, |s| s.jobs.contains_key(&job))
-                    .unwrap();
-                assert!(!state.jobs.contains_key(&job));
+                if before_finish {
+                    drive_log(&log, LeaderTerm(1));
+                    shared
+                        .lock_state()
+                        .session_leases
+                        .insert(lease, Instant::now());
+                    open_gate(expire);
+                    assert_eq!(
+                        fenced.recv_timeout(LIMIT).unwrap(),
+                        PipelineEvent::Fenced(job)
+                    );
+                    open_gate(finish);
+                } else {
+                    let (mut state, _) = shared
+                        .commit_cv
+                        .wait_timeout_while(shared.lock_state(), LIMIT, |s| {
+                            s.jobs.contains_key(&job)
+                        })
+                        .unwrap();
+                    assert!(!state.jobs.contains_key(&job));
+                    state.session_leases.insert(lease, Instant::now());
+                    drop(state);
+                    open_gate(expire);
+                }
                 assert_eq!(log.query_job(job).exit, Some(exit.record));
-                state.session_leases.insert(lease, Instant::now());
-                drop(state);
-                expire.send(()).unwrap();
-                assert_eq!(cancel.join().unwrap(), CancelPlacementOutcome::NotPlaced);
+                assert_eq!(
+                    result.recv_timeout(LIMIT).unwrap(),
+                    CancelPlacementOutcome::NotPlaced
+                );
                 let (dispatches, _, _) = shared.lock_state().prepare_dispatches(
                     &shared.plugin_host,
                     &shared.unsupported_kind_refusals,
@@ -1772,4 +2170,312 @@ fn slow_empty_placement_pass_waits_and_records_the_return_before_reporting() {
         .strip_suffix(" (0 dispatches, 0 jobs pending)")
         .unwrap();
     duration_field(held);
+}
+
+#[test]
+fn earliest_pending_exit_retry_skips_jobs_with_exits_in_flight() {
+    let dir = TempDir::new();
+    let (log, shared) = durable(&dir);
+    let job = placed_jobs(&log, 1, 1)[0];
+    let rec = exited(job, LeaseTerm(1), 1).record;
+    let (flight, before, during) = {
+        let mut state = shared.lock_state();
+        state.enqueue_pending_exit(rec, None, true, Instant::now());
+        let before = state.earliest_pending_exit_retry();
+        let flight = submit_exit(&shared, &mut state, job);
+        let during = state.earliest_pending_exit_retry();
+        (flight, before, during)
+    };
+    assert!(before.is_some());
+    assert!(during.is_none());
+    drop(flight);
+    assert!(shared.lock_state().earliest_pending_exit_retry().is_some());
+}
+
+#[test]
+fn prepare_dispatches_skips_pending_jobs_with_exits_in_flight() {
+    let dir = TempDir::new();
+    let (log, shared) = durable(&dir);
+    with_worker(&shared, |_peer, _join| {
+        let mut req = sample_create_request(JobKind::Sandbox);
+        req.request_id = [0x51; 16];
+        let created = log.append_create(Some(LeaderTerm(1)), req, 100).unwrap();
+        let job = created.job_id;
+        let (flight, dispatches, timed_out, still_queued) = {
+            let mut state = shared.lock_state();
+            state.jobs.insert(
+                job,
+                TrackedJob {
+                    create_log_index: created.log_index,
+                    request: req,
+                    next_attempt: 1,
+                    next_epoch: PlacementEpoch(1),
+                    excluded_workers: HashMap::new(),
+                    all_excluded_since: None,
+                    last_committed_placement: None,
+                    phase: JobPhase::Pending,
+                    queued: false,
+                    exiting: false,
+                    retry_after: None,
+                    consecutive_failures: 0,
+                    active_placement: None,
+                    batch_promote_at: None,
+                },
+            );
+            state.enqueue_pending_back(job);
+            let flight = submit_exit(&shared, &mut state, job);
+            let (dispatches, _, timed_out) = state.prepare_dispatches(
+                &shared.plugin_host,
+                &shared.unsupported_kind_refusals,
+                1,
+                Instant::now(),
+            );
+            let still_queued = state.pending_queue.contains(&job);
+            (flight, dispatches, timed_out, still_queued)
+        };
+        assert!(dispatches.is_empty());
+        assert!(timed_out.is_empty());
+        assert!(still_queued);
+        drop(flight);
+        let (dispatches, _, _) = shared.lock_state().prepare_dispatches(
+            &shared.plugin_host,
+            &shared.unsupported_kind_refusals,
+            1,
+            Instant::now(),
+        );
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].job_id, job);
+    });
+}
+
+#[test]
+fn batch_fill_skips_batch_jobs_with_exits_in_flight() {
+    let dir = TempDir::new();
+    let (log, shared) = durable(&dir);
+    with_worker(&shared, |_peer, _join| {
+        let mut req = sample_create_request(JobKind::Sandbox);
+        req.request_id = [0x52; 16];
+        req.flags = rvisor_protocol::CreateFlags::new(
+            rvisor_protocol::CreateMode::Create,
+            JobTier::Batch,
+            rvisor_protocol::PreemptionOutcome::Move,
+            false,
+        );
+        req.batch_start_deadline_unix_ms = unix_now_ms() + 3_600_000;
+        let created = log.append_create(Some(LeaderTerm(1)), req, 100).unwrap();
+        let job = created.job_id;
+        let (flight, fill) = {
+            let mut state = shared.lock_state();
+            state.jobs.insert(
+                job,
+                TrackedJob {
+                    create_log_index: created.log_index,
+                    request: req,
+                    next_attempt: 1,
+                    next_epoch: PlacementEpoch(1),
+                    excluded_workers: HashMap::new(),
+                    all_excluded_since: None,
+                    last_committed_placement: None,
+                    phase: JobPhase::Pending,
+                    queued: false,
+                    exiting: false,
+                    retry_after: None,
+                    consecutive_failures: 0,
+                    active_placement: None,
+                    batch_promote_at: Some(Instant::now() + Duration::from_secs(3600)),
+                },
+            );
+            state.enqueue_pending_back(job);
+            let flight = submit_exit(&shared, &mut state, job);
+            let fill = state.batch_fill_candidates(1, Instant::now());
+            (flight, fill)
+        };
+        assert!(fill.is_empty());
+        drop(flight);
+        let fill = shared.lock_state().batch_fill_candidates(1, Instant::now());
+        assert_eq!(fill.len(), 1);
+        assert_eq!(fill[0].job_id, job);
+    });
+}
+
+#[test]
+fn reconcile_worker_jobs_waits_for_prior_sessions_exits_in_flight() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (held, finish, events) = hold_first_exit(&mut shared, true);
+    with_identity(&shared, "reconcile-worker", |peer, join| {
+        let job = placed_jobs(&log, join.worker_id, 1)[0];
+        track_placement(&shared, &log, &join, job);
+        exit_report(peer, 10, job, &join, join.worker_id);
+        held.recv_timeout(LIMIT).unwrap();
+        with_identity(&shared, "reconcile-worker", |_next, rejoin| {
+            let server = caller_server(&shared, peer);
+            assert_eq!(rejoin.worker_id, join.worker_id);
+            assert!(rejoin.lease_term > join.lease_term);
+            thread::scope(|scope| {
+                let (done, count) = mpsc::channel();
+                let server = &server;
+                scope.spawn(move || {
+                    let _ = done.send(server.reconcile_worker_jobs(
+                        rejoin.worker_id,
+                        rejoin.lease_term,
+                        &[],
+                    ));
+                });
+                let _stop = StopOnDrop(&shared);
+                let finish = finish;
+                assert_eq!(
+                    events.recv_timeout(LIMIT).unwrap(),
+                    PipelineEvent::Fenced(job)
+                );
+                open_gate(finish);
+                assert_eq!(count.recv_timeout(LIMIT).unwrap(), 0);
+            });
+            assert_eq!(log.query_job(job).exit.unwrap().reason, ExitReason::Exited);
+        });
+    });
+}
+
+#[test]
+fn cancel_placement_waits_before_sending_cancel_for_an_exit_in_flight() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (held, finish, events) = hold_first_exit(&mut shared, true);
+    with_worker(&shared, |peer, join| {
+        let server = caller_server(&shared, peer);
+        let job = placed_jobs(&log, join.worker_id, 1)[0];
+        track_placement(&shared, &log, &join, job);
+        exit_report(peer, 10, job, &join, join.worker_id);
+        held.recv_timeout(LIMIT).unwrap();
+        thread::scope(|scope| {
+            let (done, outcome) = mpsc::channel();
+            let server = &server;
+            scope.spawn(move || {
+                let _ = done.send(server.cancel_placement(job, LIMIT).unwrap());
+            });
+            let _stop = StopOnDrop(&shared);
+            let finish = finish;
+            assert_eq!(
+                events.recv_timeout(LIMIT).unwrap(),
+                PipelineEvent::Fenced(job)
+            );
+            open_gate(finish);
+            assert_eq!(
+                outcome.recv_timeout(LIMIT).unwrap(),
+                CancelPlacementOutcome::NotPlaced
+            );
+            exit_ack(peer, 10, job);
+            let marker = WorkerMessage::TerminateResponse(RESPONSE);
+            shared.lock_state().workers[&join.worker_id]
+                .outbound
+                .enqueue(&marker, 11)
+                .unwrap();
+            assert_eq!(try_read(peer).unwrap(), (11, marker));
+        });
+    });
+}
+
+#[test]
+fn zero_job_telemetry_waits_for_prior_sessions_exits_in_flight() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (held, finish, events) = hold_first_exit(&mut shared, true);
+    with_identity(&shared, "telemetry-worker", |peer, join| {
+        let job = placed_jobs(&log, join.worker_id, 1)[0];
+        track_placement(&shared, &log, &join, job);
+        exit_report(peer, 10, job, &join, join.worker_id);
+        held.recv_timeout(LIMIT).unwrap();
+        with_identity(&shared, "telemetry-worker", |next, rejoin| {
+            let finish = finish;
+            assert_eq!(rejoin.worker_id, join.worker_id);
+            assert!(rejoin.lease_term > join.lease_term);
+            write_worker_frame(next, &telemetry(&rejoin, 0), 11).unwrap();
+            assert_eq!(
+                events.recv_timeout(LIMIT).unwrap(),
+                PipelineEvent::Fenced(job)
+            );
+            open_gate(finish);
+            let (state, _) = shared
+                .commit_cv
+                .wait_timeout_while(shared.lock_state(), LIMIT, |s| s.jobs.contains_key(&job))
+                .unwrap();
+            assert!(!state.jobs.contains_key(&job));
+            drop(state);
+            let status = log.query_job(job);
+            assert_eq!(status.exit.unwrap().reason, ExitReason::Exited);
+            assert!(status.failed_message.is_empty());
+        });
+    });
+}
+
+#[test]
+fn spawn_admit_reply_waits_for_an_exit_in_flight() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (held, finish, events) = hold_first_exit(&mut shared, true);
+    with_worker(&shared, |peer, join| {
+        let job = placed_jobs(&log, join.worker_id, 1)[0];
+        track_placement(&shared, &log, &join, job);
+        let request_id = log.query_job(job).create_request.unwrap().request_id;
+        exit_report(peer, 10, job, &join, join.worker_id);
+        held.recv_timeout(LIMIT).unwrap();
+        thread::scope(|scope| {
+            let shared_ref = &shared;
+            let admit = scope.spawn(move || {
+                handle_spawn_admit_reply(
+                    shared_ref,
+                    join.worker_id,
+                    join.lease_term,
+                    SpawnAdmitReply {
+                        request_id,
+                        job_id: job,
+                        attempt: Attempt(1),
+                        decision: AdmitDecision::Refused(RefusalReason::Tombstoned),
+                    },
+                );
+            });
+            let _stop = StopOnDrop(&shared);
+            let finish = finish;
+            assert_eq!(
+                events.recv_timeout(LIMIT).unwrap(),
+                PipelineEvent::Fenced(job)
+            );
+            open_gate(finish);
+            admit.join().unwrap();
+            exit_ack(peer, 10, job);
+            assert_eq!(log.query_job(job).exit.unwrap().reason, ExitReason::Exited);
+            assert!(shared.lock_state().pending_exits.is_empty());
+        });
+    });
+}
+
+#[test]
+fn finish_departed_placements_waits_for_worker_exits_in_flight() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (held, finish, events) = hold_first_exit(&mut shared, true);
+    with_worker(&shared, |peer, join| {
+        let job = placed_jobs(&log, join.worker_id, 1)[0];
+        track_placement(&shared, &log, &join, job);
+        exit_report(peer, 10, job, &join, join.worker_id);
+        held.recv_timeout(LIMIT).unwrap();
+        thread::scope(|scope| {
+            let shared_ref = &shared;
+            let depart = scope.spawn(move || {
+                finish_departed_placements(shared_ref, join.worker_id, join.lease_term);
+            });
+            let _stop = StopOnDrop(&shared);
+            let finish = finish;
+            assert_eq!(
+                events.recv_timeout(LIMIT).unwrap(),
+                PipelineEvent::Fenced(job)
+            );
+            open_gate(finish);
+            depart.join().unwrap();
+            exit_ack(peer, 10, job);
+            let status = log.query_job(job);
+            assert_eq!(status.exit.unwrap().reason, ExitReason::Exited);
+            assert!(status.failed_message.is_empty());
+        });
+    });
 }
