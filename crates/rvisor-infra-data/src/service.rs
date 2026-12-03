@@ -4133,15 +4133,21 @@ impl DataService {
         let (mut res, payload) =
             self.dispatch_frame_inner(conn_id, caller, opcode, flags, stream_id, req_payload, out);
         let term = ADMITTED_TERM.replace(0);
-        let bind_term = !FORWARDED.get() && (res.is_err() || OBSERVED.get());
+        // A forwarded answer came from the object's home region and does not rest on this
+        // member's catalog, so do not run a local leadership barrier for it.
         if !CONFIRMED.get()
+            && !FORWARDED.get()
             && !matches!(
                 res,
                 Err(DataError::NotLeader { .. } | DataError::Draining(_))
             )
             && !res.as_ref().is_err_and(DataError::outcome_unknown)
             && let Err(err) = self.confirm_local_answer(
-                if bind_term { term } else { 0 },
+                if res.is_err() || OBSERVED.get() {
+                    term
+                } else {
+                    0
+                },
                 &res,
                 PROPOSED.get() || UNLOGGED_EFFECT.get(),
             )
