@@ -370,6 +370,9 @@ fn run_edge_daemon(args: &[String]) -> Result<(), String> {
         .unwrap_or("127.0.0.1:0")
         .parse()
         .map_err(|e| format!("invalid --sni addr: {e}"))?;
+    if args.last().is_some_and(|a| a == "--run-ms") {
+        return Err("--run-ms requires a value".into());
+    }
     let run_ms = parse_str_flag(args, "--run-ms")
         .map(str::parse::<u64>)
         .transpose()

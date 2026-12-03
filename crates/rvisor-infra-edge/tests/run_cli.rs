@@ -1,16 +1,8 @@
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-#[path = "support/router_process.rs"]
-mod router_process;
-mod support {
-    pub mod temp_dir;
-}
-
 use rustix::io::Errno;
 use std::net::UdpSocket;
 use std::process::Command;
-use std::time::Duration;
 
 fn assert_tunnel_rejected(tunnel_args: &[&str]) {
     let output = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
@@ -49,21 +41,30 @@ fn run_rejects_non_loopback_ipv4_tunnel() {
     assert_tunnel_rejected(&["--tunnel=192.0.2.1:0"]);
 }
 
-#[test]
-fn run_rejects_invalid_run_ms() {
-    let output = router_process::command_output(
-        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge")).args(["run", "--run-ms", "abc"]),
-        Duration::from_secs(5),
-    )
-    .expect("run --run-ms abc must exit");
+fn assert_run_ms_rejected(run_ms_args: &[&str]) {
+    // A bind attempted before the duration is validated fails on this port instead.
+    let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
+        .args(["run", "--internet"])
+        .arg(occupied.local_addr().unwrap().to_string())
+        .args(run_ms_args)
+        .output()
+        .unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(
-        router_process::mentions_flag(&stderr, "--run-ms"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("--run-ms"), "{stderr}");
     assert!(!stdout.contains("rvisor-infra-edge ready"), "{stdout}");
+}
+
+#[test]
+fn run_rejects_invalid_run_ms() {
+    assert_run_ms_rejected(&["--run-ms", "abc"]);
+}
+
+#[test]
+fn run_rejects_run_ms_without_a_value() {
+    assert_run_ms_rejected(&["--run-ms"]);
 }
 
 #[test]
