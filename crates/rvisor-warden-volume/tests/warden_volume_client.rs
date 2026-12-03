@@ -15891,7 +15891,7 @@ fn concurrent_failing_opens_on_uncached_inode_release_orphaned_session_epoch() {
         }));
         st.getattr_faults.push_back((
             FaultMode::BeforeApply,
-            VolumeClientError::Disconnected("injected getattr failure for Open A".into()),
+            VolumeClientError::PermissionDenied("injected getattr failure for Open A".into()),
         ));
     }
 
@@ -15917,7 +15917,7 @@ fn concurrent_failing_opens_on_uncached_inode_release_orphaned_session_epoch() {
         }));
         st.acquire_file_faults.push_back((
             FaultMode::BeforeApply,
-            VolumeClientError::Disconnected("injected acquire failure for Open B".into()),
+            VolumeClientError::PermissionDenied("injected acquire failure for Open B".into()),
         ));
     }
 
