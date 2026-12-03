@@ -1,14 +1,15 @@
-//! Digest-commit layouts and the receiver’s manifest memo.
+//! Digest-commit layouts and the receiver’s memos.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
-use rvisor_blob::{BlobError, BlobSlice, BlobStore, Digest, ExtentPacker};
+use rvisor_blob::{BlobError, BlobId, BlobSlice, BlobStore, Digest, ExtentPacker};
 use sha2::{Digest as _, Sha256};
 
 use super::{
     CommitResult, ContextEntry, ContextUploadError, ContextUploadOptions, FileContent,
-    IngestOptions, IngestResult, PreparedEntry, PreparedKind, commit_impl, split_parent_name,
+    IngestOptions, IngestResult, MAX_CONTEXT_ENTRIES, PreparedEntry, PreparedKind, commit_impl,
+    split_parent_name,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,7 +26,7 @@ pub struct LayoutReceiver<'a, S: BlobStore + ?Sized> {
     store: &'a S,
     opts: &'a ContextUploadOptions,
     layout: ContextLayout,
-    memo: ManifestMemo,
+    memo: CommitMemo,
 }
 
 impl<'a, S: BlobStore + ?Sized> LayoutReceiver<'a, S> {
@@ -34,7 +35,7 @@ impl<'a, S: BlobStore + ?Sized> LayoutReceiver<'a, S> {
             store,
             opts,
             layout,
-            memo: ManifestMemo::default(),
+            memo: CommitMemo::default(),
         }
     }
 
@@ -49,11 +50,14 @@ impl<'a, S: BlobStore + ?Sized> LayoutReceiver<'a, S> {
 }
 
 #[derive(Default)]
-pub(super) struct ManifestMemo(Mutex<VecDeque<(Digest, IngestResult)>>);
+pub(super) struct CommitMemo {
+    manifests: Mutex<VecDeque<(Digest, IngestResult)>>,
+    groups: Mutex<GroupMemo>,
+}
 
-impl ManifestMemo {
+impl CommitMemo {
     pub(super) fn insert(&self, key: Digest, res: IngestResult) {
-        let mut entries = self.0.lock().unwrap();
+        let mut entries = self.manifests.lock().unwrap();
         // Concurrent misses for the same manifest occupy one slot.
         if let Some(pos) = entries.iter().position(|(digest, _)| *digest == key) {
             entries.remove(pos);
@@ -70,7 +74,7 @@ impl ManifestMemo {
         uploads: &HashMap<Digest, Option<u64>>,
     ) -> Result<Option<IngestResult>, ContextUploadError> {
         let hit = self
-            .0
+            .manifests
             .lock()
             .unwrap()
             .iter()
@@ -129,17 +133,120 @@ enum Group<'a> {
     Prefix(u8),
 }
 
+struct SmallFile<'a> {
+    blob_id: BlobId,
+    size: u64,
+    content: &'a mut FileContent,
+}
+
+fn group_digest(files: &[SmallFile<'_>]) -> Digest {
+    let mut hash = Sha256::new();
+    for file in files {
+        hash.update(file.blob_id.digest);
+        hash.update(file.size.to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
+#[derive(Default)]
+struct GroupMemo {
+    by_digest: HashMap<Digest, Arc<[BlobSlice]>>,
+    order: VecDeque<Digest>,
+    slice_count: usize,
+}
+
+impl GroupMemo {
+    fn insert(&mut self, key: Digest, slices: Arc<[BlobSlice]>) {
+        // Room for two maximum-sized manifests, including overlapping versions of an edited group.
+        const LIMIT: usize = 2 * MAX_CONTEXT_ENTRIES;
+        if slices.len() > LIMIT || self.by_digest.contains_key(&key) {
+            return;
+        }
+        while self.slice_count + slices.len() > LIMIT {
+            let oldest = self.order.pop_front().unwrap();
+            self.slice_count -= self.by_digest.remove(&oldest).unwrap().len();
+        }
+        self.slice_count += slices.len();
+        self.order.push_back(key);
+        self.by_digest.insert(key, slices);
+    }
+}
+
+fn pack_group<S: BlobStore + ?Sized>(
+    store: &S,
+    files: &[SmallFile<'_>],
+    blob_cap: usize,
+) -> Result<Arc<[BlobSlice]>, ContextUploadError> {
+    let mut packer = ExtentPacker::new(store, blob_cap)?;
+    let mut runs = HashMap::new();
+    for file in files {
+        if let std::collections::hash_map::Entry::Vacant(slot) = runs.entry(file.blob_id) {
+            let bytes = store.get(&file.blob_id)?;
+            if bytes.len() as u64 != file.size {
+                return Err(BlobError::LengthMismatch {
+                    expected: file.size,
+                    actual: bytes.len() as u64,
+                }
+                .into());
+            }
+            slot.insert(packer.push(&bytes)?);
+        }
+    }
+    let packed = packer.finish()?;
+    // Every group member is nonempty and smaller than the cap, so its run has one slice.
+    Ok(files
+        .iter()
+        .map(|file| packed[runs[&file.blob_id]][0])
+        .collect())
+}
+
+fn packs_exist<S: BlobStore + ?Sized>(
+    store: &S,
+    slices: &[BlobSlice],
+    files: &[SmallFile<'_>],
+) -> Result<bool, BlobError> {
+    let mut checked = HashSet::new();
+    for (slice, file) in slices.iter().zip(files) {
+        let id = slice.blob_id;
+        if id != file.blob_id && checked.insert(id) && store.head(&id)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+impl CommitMemo {
+    fn group_slices<S: BlobStore + ?Sized>(
+        &self,
+        store: &S,
+        files: &[SmallFile<'_>],
+        blob_cap: usize,
+    ) -> Result<Arc<[BlobSlice]>, ContextUploadError> {
+        let key = group_digest(files);
+        let hit = self.groups.lock().unwrap().by_digest.get(&key).cloned();
+        if let Some(slices) = hit
+            && packs_exist(store, &slices, files)?
+        {
+            return Ok(slices);
+        }
+        let slices = pack_group(store, files, blob_cap)?;
+        self.groups.lock().unwrap().insert(key, slices.clone());
+        Ok(slices)
+    }
+}
+
 impl ContextLayout {
     pub(super) fn prepare<S: BlobStore + ?Sized>(
         self,
         store: &S,
         entries: &mut BTreeMap<String, PreparedEntry>,
         opts: &IngestOptions,
+        memo: Option<&CommitMemo>,
     ) -> Result<(), ContextUploadError> {
         if self == Self::Packed {
             return Ok(());
         }
-        let mut groups = BTreeMap::<Group<'_>, Vec<&mut FileContent>>::new();
+        let mut groups = BTreeMap::<Group<'_>, Vec<SmallFile<'_>>>::new();
         for (path, entry) in entries {
             let PreparedKind::File(content) = &mut entry.kind else {
                 continue;
@@ -176,37 +283,23 @@ impl ContextLayout {
                 } else {
                     Group::Directory(split_parent_name(path).0)
                 };
-                groups.entry(group).or_default().push(content);
+                groups.entry(group).or_default().push(SmallFile {
+                    blob_id,
+                    size,
+                    content,
+                });
             }
             // The other large files follow the ordinary ingest split path.
         }
         for files in groups.into_values() {
-            let mut packer = ExtentPacker::new(store, opts.blob_cap)?;
-            let mut runs = HashMap::new();
-            for content in &files {
-                let FileContent::DataBlob { size, blob_id } = **content else {
-                    unreachable!()
-                };
-                if let std::collections::hash_map::Entry::Vacant(slot) = runs.entry(blob_id) {
-                    let bytes = store.get(&blob_id)?;
-                    if bytes.len() as u64 != size {
-                        return Err(BlobError::LengthMismatch {
-                            expected: size,
-                            actual: bytes.len() as u64,
-                        }
-                        .into());
-                    }
-                    slot.insert(packer.push(&bytes)?);
-                }
-            }
-            let slices = packer.finish()?;
-            for content in files {
-                let FileContent::DataBlob { size, blob_id } = *content else {
-                    unreachable!()
-                };
-                *content = FileContent::Stored {
-                    size,
-                    slices: slices[runs[&blob_id]].clone(),
+            let slices = match memo {
+                Some(memo) => memo.group_slices(store, &files, opts.blob_cap)?,
+                None => pack_group(store, &files, opts.blob_cap)?,
+            };
+            for (file, slice) in files.into_iter().zip(slices.iter()) {
+                *file.content = FileContent::Stored {
+                    size: file.size,
+                    slices: vec![*slice],
                 };
             }
         }
