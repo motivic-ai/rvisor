@@ -37,7 +37,7 @@
 #[doc(hidden)]
 pub mod layout;
 
-use layout::{ContextLayout, ManifestMemo};
+use layout::{CommitMemo, ContextLayout};
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -440,21 +440,22 @@ const DIGEST_LAYOUT: ContextLayout = ContextLayout::HybridDirectory;
 
 /// A digest-upload receiver for one store and set of options. It remembers up to 64 committed
 /// manifests. A memo hit checks upload lengths and pack existence and reads the verified index
-/// without reading file data. Missing indexes or packs are rebuilt. Concurrent callers can
-/// share the receiver.
+/// without reading file data. On a manifest miss, unchanged directory packs can be reused.
+/// The group memo retains at most twice [`MAX_CONTEXT_ENTRIES`] file slices in insertion order.
+/// Missing indexes or packs are rebuilt. Concurrent callers can share the receiver.
 pub struct ContextReceiver<S> {
     store: S,
     opts: ContextUploadOptions,
-    memo: ManifestMemo,
+    memo: CommitMemo,
 }
 
 impl<S: BlobStore> ContextReceiver<S> {
-    /// Start with an empty manifest memo.
+    /// Start with empty manifest and group memos.
     pub fn new(store: S, opts: ContextUploadOptions) -> Self {
         Self {
             store,
             opts,
-            memo: ManifestMemo::default(),
+            memo: CommitMemo::default(),
         }
     }
 
@@ -505,7 +506,7 @@ fn commit_impl<S: BlobStore + ?Sized>(
     entries: &[ContextEntry],
     opts: &ContextUploadOptions,
     layout: ContextLayout,
-    memo: Option<&ManifestMemo>,
+    memo: Option<&CommitMemo>,
 ) -> Result<CommitResult, ContextUploadError> {
     opts.ingest.validate()?;
     if entries.len() > opts.max_entries {
@@ -624,7 +625,7 @@ fn commit_impl<S: BlobStore + ?Sized>(
     }
 
     let counting = CountingStore::new(store);
-    layout.prepare(&counting, &mut prepared, &opts.ingest)?;
+    layout.prepare(&counting, &mut prepared, &opts.ingest, memo)?;
     let res = build_and_finalize_context(
         &counting,
         TreeState::new(opts.ingest.max_total_inodes),
@@ -1503,7 +1504,7 @@ mod tests {
 
         let mut entries = big();
         ContextLayout::HybridDirectory
-            .prepare(&store, &mut entries, &opts)
+            .prepare(&store, &mut entries, &opts, None)
             .unwrap();
         assert!(matches!(
             entries["big"].kind,
@@ -1511,7 +1512,7 @@ mod tests {
         ));
         assert!(
             ContextLayout::Direct
-                .prepare(&store, &mut big(), &opts)
+                .prepare(&store, &mut big(), &opts, None)
                 .is_err()
         );
     }
