@@ -4,7 +4,7 @@
 //! egress source validation & policy, DNS proxy, token-bucket rate limiting,
 //! inline monotonic lease fencing, and L4 live-migration cutover.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::fd::BorrowedFd;
@@ -22,7 +22,7 @@ use crate::address::{
 };
 use crate::dns::{AliasDirectory, DnsProxy, TcpDnsTable, UpstreamResolver, build_udp_dns_reply};
 use crate::gso::{GroTable, segment_tcp_gso};
-use crate::hold::{HeldItem, HeldPayload, HoldLimits, HoldQueue};
+use crate::hold::{HeldItem, HeldPayload, HoldKey, HoldLimits, HoldQueue};
 use crate::location::{
     LocationAnswer, LocationCache, LocationEntry, LocationLookup, MESH_ID_BIT, MeshMemberships,
     MeshNames, MeshSet,
@@ -688,22 +688,22 @@ const NO_HOLD_DEADLINE_MS: u64 = u64::MAX;
 /// Maximum hold deadline assigned to an item so it can never equal [`NO_HOLD_DEADLINE_MS`].
 const MAX_HOLD_DEADLINE_MS: u64 = u64::MAX - 1;
 
-/// Minimum bound on the number of distinct job IDs buffered in [`SettledLocations`].
+/// Minimum bound on the number of distinct wait keys buffered in [`SettledWaiters`].
 const MIN_SETTLED_LOCATIONS_CAP: usize = 1024;
 
-/// Bounded set of destination job IDs whose background location fetch settled since the dataplane
-/// last drained it.
+/// Bounded set of wait keys (location job IDs or `(network_id, alias)` pairs) whose background
+/// fetch settled since the dataplane last drained it.
 ///
-/// Holds at most `max(location_hold_frames_total, 1024)` IDs. When an insert would exceed that
+/// Holds at most `max(location_hold_frames_total, 1024)` keys. When an insert would exceed that
 /// cap, `overflowed` is set instead and further inserts are skipped until the next drain. When
-/// `process_location_holds` sees `overflowed`, it treats every destination that currently has held
+/// `process_location_holds` sees `overflowed`, it treats every key that currently has held
 /// items in `HoldQueue` as settled for that pass (at most `location_hold_frames_total` of them),
-/// then clears both `overflowed` and `ids`. This is correct because a settle notification only
-/// tells the dataplane to look again, and looking again at an ID that has not settled simply holds
+/// then clears both `overflowed` and `keys`. This is correct because a settle notification only
+/// tells the dataplane to look again, and looking again at a key that has not settled simply holds
 /// the item again under its original deadline.
 #[derive(Default)]
-struct SettledLocations {
-    ids: HashSet<JobId>,
+struct SettledWaiters {
+    keys: HashSet<HoldKey>,
     overflowed: bool,
 }
 
@@ -759,7 +759,7 @@ enum HeldUdpDns<'a> {
     /// finalized or re-held.
     Settled {
         guard: CheckedOutHoldGuard<'a>,
-        waiting_on: JobId,
+        waiting_on: HoldKey,
         deadline_ms: u64,
     },
     /// Popped from `hold_queue` at its deadline; re-processed once with `Pending` treated as
@@ -839,16 +839,17 @@ pub struct Switch {
     egress_uplink: OnceLock<Arc<dyn EgressUplink>>,
     nonce_gen: NonceGenerator,
     state: Mutex<SwitchState>,
-    /// Job IDs whose background location fetch settled since the dataplane last drained them.
-    /// Guarded by its own leaf mutex so [`Switch::on_location_settled`] never blocks on the
-    /// dataplane's `state` lock. Bounded to `max(location_hold_frames_total, 1024)` IDs with an
+    /// Wait keys (location job IDs or `(network_id, alias)` pairs) whose background fetch settled
+    /// since the dataplane last drained them. Guarded by its own leaf mutex so
+    /// [`Switch::on_location_settled`] and [`Switch::on_alias_settled`] never block on the
+    /// dataplane's `state` lock. Bounded to `max(location_hold_frames_total, 1024)` keys with an
     /// overflow fallback; replaced with an empty set (`std::mem::take`) on every drain.
-    settled_locations: Mutex<SettledLocations>,
-    /// Set by [`Switch::on_location_settled`] under `settled_locations` and cleared under
-    /// `settled_locations` on drain (or retirement) so [`Switch::process_location_holds`] skips
-    /// locking `settled_locations` and reading the clock when nothing is held and no settle was
-    /// recorded.
-    has_settled_locations: AtomicBool,
+    settled_waiters: Mutex<SettledWaiters>,
+    /// Set by [`Switch::on_location_settled`] / [`Switch::on_alias_settled`] under
+    /// `settled_waiters` and cleared under `settled_waiters` on drain (or retirement) so
+    /// [`Switch::process_location_holds`] skips locking `settled_waiters` and reading the clock
+    /// when nothing is held and no settle was recorded.
+    has_settled_waiters: AtomicBool,
     /// Earliest hold deadline currently in `state.hold_queue` (`NO_HOLD_DEADLINE_MS` when empty),
     /// kept in sync under `state` so [`Switch::run`] and [`Switch::process_location_holds`] see
     /// an empty hold queue with an atomic load and zero lock acquisitions.
@@ -922,8 +923,8 @@ impl Switch {
                 kicked: HashSet::new(),
                 polled: HashSet::new(),
             }),
-            settled_locations: Mutex::new(SettledLocations::default()),
-            has_settled_locations: AtomicBool::new(false),
+            settled_waiters: Mutex::new(SettledWaiters::default()),
+            has_settled_waiters: AtomicBool::new(false),
             earliest_hold_deadline_ms: AtomicU64::new(NO_HOLD_DEADLINE_MS),
             poll: Mutex::new(poll),
             registry,
@@ -1017,13 +1018,14 @@ impl Switch {
         self.state.lock().unwrap().hold_queue.len()
     }
 
-    /// Number of distinct job IDs currently recorded in the pending-settle set awaiting the next
-    /// dataplane pass (bounded by `max(location_hold_frames_total, 1024)`).
+    /// Number of distinct wait keys (locations and aliases) currently recorded in the
+    /// pending-settle set awaiting the next dataplane pass (bounded by
+    /// `max(location_hold_frames_total, 1024)`).
     pub fn settled_location_count(&self) -> usize {
-        self.settled_locations
+        self.settled_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .ids
+            .keys
             .len()
     }
 
@@ -1034,6 +1036,36 @@ impl Switch {
             .max(MIN_SETTLED_LOCATIONS_CAP)
     }
 
+    fn record_settled_waiter(&self, key: HoldKey) {
+        if self.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let cap = self.settled_locations_cap();
+        let should_wake = {
+            let mut settled = self
+                .settled_waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.stop.load(Ordering::Acquire) {
+                return;
+            }
+            if settled.overflowed || settled.keys.contains(&key) {
+                false
+            } else if settled.keys.len() >= cap {
+                settled.overflowed = true;
+                self.has_settled_waiters.store(true, Ordering::Release);
+                true
+            } else {
+                settled.keys.insert(key);
+                self.has_settled_waiters.store(true, Ordering::Release);
+                true
+            }
+        };
+        if should_wake {
+            let _ = self.waker.wake();
+        }
+    }
+
     /// Notify the switch that a background location fetch for `job_id` has settled (present,
     /// absent, failed, or invalidated).
     ///
@@ -1042,43 +1074,41 @@ impl Switch {
     ///
     /// Records IDs even when nothing is currently held (closing the settle-before-hold race
     /// between `lookup_or_pending` returning `Pending` and the frame entering `HoldQueue`). The
-    /// set holds at most `max(location_hold_frames_total, 1024)` IDs; when an insert would exceed
+    /// set holds at most `max(location_hold_frames_total, 1024)` keys; when an insert would exceed
     /// that cap, an overflow flag is set instead and further inserts are skipped until the next
-    /// drain, which then re-checks every destination currently holding frames in `HoldQueue`.
+    /// drain, which then re-checks every key currently holding frames in `HoldQueue`.
     /// That fallback is sound because a settle notification only tells the dataplane to look
-    /// again, and looking again at an ID that has not settled simply holds the item again under
+    /// again, and looking again at a key that has not settled simply holds the item again under
     /// its original deadline.
     ///
     /// Does nothing once [`Self::stop`] has been called or the switch has been retired by
     /// `retire_for_upgrade_commit` (both set `self.stop`).
     pub fn on_location_settled(&self, job_id: JobId) {
-        if self.stop.load(Ordering::Acquire) {
+        self.record_settled_waiter(HoldKey::Location(job_id));
+    }
+
+    /// Notify the switch that a background alias fetch for `(network_id, alias)` has settled
+    /// (present, absent, failed, or invalidated).
+    ///
+    /// Normalizes `alias` (strips a single trailing `.` and ASCII-lowercases); invalid or empty
+    /// aliases are ignored without waking the dataplane. Callable from any thread and never
+    /// acquires the switch's dataplane state lock.
+    pub fn on_alias_settled(&self, network_id: u64, alias: &str) {
+        let normalized = alias
+            .strip_suffix('.')
+            .unwrap_or(alias)
+            .to_ascii_lowercase();
+        if normalized.is_empty()
+            || normalized.len() > 63
+            || normalized.contains('.')
+            || !normalized.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        {
             return;
         }
-        let cap = self.settled_locations_cap();
-        let should_wake = {
-            let mut settled = self
-                .settled_locations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if self.stop.load(Ordering::Acquire) {
-                return;
-            }
-            if settled.overflowed || settled.ids.contains(&job_id) {
-                false
-            } else if settled.ids.len() >= cap {
-                settled.overflowed = true;
-                self.has_settled_locations.store(true, Ordering::Release);
-                true
-            } else {
-                settled.ids.insert(job_id);
-                self.has_settled_locations.store(true, Ordering::Release);
-                true
-            }
-        };
-        if should_wake {
-            let _ = self.waker.wake();
-        }
+        self.record_settled_waiter(HoldKey::Alias {
+            network_id,
+            alias: normalized,
+        });
     }
 
     #[inline]
@@ -1878,18 +1908,18 @@ impl Switch {
     /// look again, and an unsettled ID is simply re-held under its original deadline.
     fn process_location_holds(&self) -> usize {
         let earliest = self.earliest_hold_deadline_ms.load(Ordering::Acquire);
-        let has_settled = self.has_settled_locations.load(Ordering::Acquire);
+        let has_settled = self.has_settled_waiters.load(Ordering::Acquire);
         if earliest == NO_HOLD_DEADLINE_MS {
             if !has_settled {
                 return 0;
             }
             let mut settled = self
-                .settled_locations
+                .settled_waiters
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let _ = std::mem::take(&mut settled.ids);
+            let _ = std::mem::take(&mut settled.keys);
             settled.overflowed = false;
-            self.has_settled_locations.store(false, Ordering::Release);
+            self.has_settled_waiters.store(false, Ordering::Release);
             return 0;
         }
 
@@ -1946,32 +1976,32 @@ impl Switch {
             }
         }
 
-        // 2. Drain settled destination IDs (replacing the table via `std::mem::take` so a
-        // transient burst never leaves a large allocation behind) and re-process their held items
-        // in arrival order.
+        // 2. Drain settled wait keys (replacing the table via `std::mem::take` so a transient
+        // burst never leaves a large allocation behind) and re-process their held items in
+        // arrival order.
         if has_settled {
-            let (settled_ids, overflowed) = {
+            let (settled_keys, overflowed) = {
                 let mut settled = self
-                    .settled_locations
+                    .settled_waiters
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let ids = std::mem::take(&mut settled.ids);
+                let keys = std::mem::take(&mut settled.keys);
                 let overflowed = std::mem::replace(&mut settled.overflowed, false);
-                self.has_settled_locations.store(false, Ordering::Release);
-                (ids, overflowed)
+                self.has_settled_waiters.store(false, Ordering::Release);
+                (keys, overflowed)
             };
 
-            if (overflowed || !settled_ids.is_empty())
+            if (overflowed || !settled_keys.is_empty())
                 && self.earliest_hold_deadline_ms.load(Ordering::Acquire) != NO_HOLD_DEADLINE_MS
             {
                 if overflowed {
                     let waiting = self.state.lock().unwrap().hold_queue.waiting_destinations();
-                    for wait_id in waiting {
-                        processed += self.process_settled_dst(wait_id, now);
+                    for wait_key in &waiting {
+                        processed += self.process_settled_dst(wait_key, now);
                     }
                 } else {
-                    for wait_id in settled_ids {
-                        processed += self.process_settled_dst(wait_id, now);
+                    for wait_key in &settled_keys {
+                        processed += self.process_settled_dst(wait_key, now);
                     }
                 }
             }
@@ -1983,7 +2013,7 @@ impl Switch {
         processed
     }
 
-    fn process_settled_dst(&self, wait_id: JobId, now: u64) -> usize {
+    fn process_settled_dst(&self, wait_key: &HoldKey, now: u64) -> usize {
         let mut processed = 0usize;
         loop {
             let checked_out = {
@@ -1991,7 +2021,7 @@ impl Switch {
                 if st.hold_queue.is_empty() {
                     break;
                 }
-                st.hold_queue.checkout_next_for_dst(wait_id)
+                st.hold_queue.checkout_next_for_dst(wait_key)
             };
             let Some((idx, item)) = checked_out else {
                 break;
@@ -2025,14 +2055,14 @@ impl Switch {
                     now,
                     Some(HeldUdpDns::Settled {
                         guard,
-                        waiting_on: wait_id,
+                        waiting_on: wait_key.clone(),
                         deadline_ms: item.deadline_ms,
                     }),
                 ),
             };
             if reheld_same_dst {
-                // `wait_id` is still pending and the head item was restored to the front of
-                // `by_dst[wait_id]`; stop draining this ID so later frames never leapfrog ahead of
+                // `wait_key` is still pending and the head item was restored to the front of
+                // `by_dst[wait_key]`; stop draining this key so later frames never leapfrog ahead of
                 // it if the fetch completes mid-pass.
                 break;
             }
@@ -2476,10 +2506,11 @@ impl Switch {
             upstream: self.upstream_dns.as_ref(),
         };
 
-        let first_pending: Cell<Option<JobId>> = Cell::new(None);
+        let first_pending: RefCell<Option<HoldKey>> = RefCell::new(None);
         let query_wire = &frame.payload[query_offset..query_offset + query_len];
-        let outcome = proxy.handle_query(
+        let outcome = proxy.handle_query_with_pending(
             query_wire,
+            Some(src_id),
             tenant_id,
             environment_id,
             network_id,
@@ -2487,18 +2518,37 @@ impl Switch {
             &mesh_names,
             &policy,
             now,
+            allow_pending,
             |id| {
                 if allow_pending {
-                    self.resolve_sandbox_network_or_pending(id, src_id, now, &first_pending)
+                    self.resolve_sandbox_network_or_pending(id, src_id, now, |pending_id| {
+                        let mut slot = first_pending.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some(HoldKey::Location(pending_id));
+                        }
+                    })
                 } else {
                     self.resolve_sandbox_network(id, src_id, now)
                 }
             },
+            |pending_net, pending_alias| {
+                let mut slot = first_pending.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(HoldKey::Alias {
+                        network_id: pending_net,
+                        alias: pending_alias.to_owned(),
+                    });
+                }
+            },
         );
 
-        if allow_pending && let Some(wait_id) = first_pending.get() {
+        let pending_key = first_pending.into_inner();
+        if allow_pending
+            && !outcome.ambiguous_alias
+            && let Some(wait_key) = pending_key
+        {
             // Discard this pass's outcome (internal-name queries have no side effects in DnsProxy)
-            // and hold (or re-hold) the query waiting on the first pending candidate ID.
+            // and hold (or re-hold) the query waiting on the first pending alias or location key.
             let mut st = self.state.lock().unwrap();
             let same_sb = st
                 .sandboxes
@@ -2521,16 +2571,16 @@ impl Switch {
             return match held.take() {
                 Some(HeldUdpDns::Settled {
                     guard,
-                    waiting_on: prev_wait_id,
+                    waiting_on: prev_wait_key,
                     deadline_ms,
                 }) => {
-                    let same_dst = wait_id == prev_wait_id;
+                    let same_dst = wait_key == prev_wait_key;
                     guard.rehold(
                         &mut st,
                         HeldItem {
                             src_id,
                             src_gen,
-                            waiting_on: wait_id,
+                            waiting_on: wait_key,
                             deadline_ms,
                             frame,
                             payload: HeldPayload::UdpDns {
@@ -2552,7 +2602,7 @@ impl Switch {
                     if st.hold_queue.push_new(HeldItem {
                         src_id,
                         src_gen,
-                        waiting_on: wait_id,
+                        waiting_on: wait_key,
                         deadline_ms,
                         frame,
                         payload: HeldPayload::UdpDns {
@@ -2660,11 +2710,12 @@ impl Switch {
         };
 
         let allow_pending = self.config.location_hold_ms > 0;
-        let pending_id: Cell<Option<JobId>> = Cell::new(None);
+        let had_pending = Cell::new(false);
         let outcome = tcp_dns.handle_tcp_packet_with_pending(
             parsed,
             raw_pkt,
             &proxy,
+            Some(src_id),
             tenant_id,
             environment_id,
             network_id,
@@ -2672,14 +2723,22 @@ impl Switch {
             &mesh_names,
             &policy,
             now,
+            allow_pending,
             |id| {
                 if allow_pending {
-                    self.resolve_sandbox_network_or_pending(id, src_id, now, &pending_id)
+                    self.resolve_sandbox_network_or_pending(id, src_id, now, |_| {
+                        had_pending.set(true);
+                    })
                 } else {
                     self.resolve_sandbox_network(id, src_id, now)
                 }
             },
-            || allow_pending && pending_id.take().is_some(),
+            |_, _| {
+                if allow_pending {
+                    had_pending.set(true);
+                }
+            },
+            || allow_pending && had_pending.replace(false),
         );
 
         let mut st = self.state.lock().unwrap();
@@ -2714,8 +2773,7 @@ impl Switch {
         requester: JobId,
         now: u64,
     ) -> Option<(TenantId, u32, u64, MeshSet)> {
-        let ignored = Cell::new(None);
-        self.resolve_sandbox_network_or_pending(id, requester, now, &ignored)
+        self.resolve_sandbox_network_or_pending(id, requester, now, |_| {})
     }
 
     fn resolve_sandbox_network_or_pending(
@@ -2723,7 +2781,7 @@ impl Switch {
         id: JobId,
         requester: JobId,
         now: u64,
-        first_pending: &Cell<Option<JobId>>,
+        on_pending: impl FnOnce(JobId),
     ) -> Option<(TenantId, u32, u64, MeshSet)> {
         {
             let st = self.state.lock().unwrap();
@@ -2755,9 +2813,7 @@ impl Switch {
                 ))
             }
             LocationAnswer::Pending => {
-                if first_pending.get().is_none() {
-                    first_pending.set(Some(id));
-                }
+                on_pending(id);
                 None
             }
             LocationAnswer::Absent => None,
@@ -3079,7 +3135,7 @@ impl Switch {
                                         HeldItem {
                                             src_id,
                                             src_gen,
-                                            waiting_on: dst_id,
+                                            waiting_on: HoldKey::Location(dst_id),
                                             deadline_ms,
                                             frame,
                                             payload: HeldPayload::Data { dst_id },
@@ -3096,7 +3152,7 @@ impl Switch {
                                 if st.hold_queue.push_new(HeldItem {
                                     src_id,
                                     src_gen,
-                                    waiting_on: dst_id,
+                                    waiting_on: HoldKey::Location(dst_id),
                                     deadline_ms,
                                     frame,
                                     payload: HeldPayload::Data { dst_id },
@@ -3918,16 +3974,16 @@ impl Switch {
         drop(st);
 
         // Mark this retired switch stopped and discard any buffered settles so late callbacks on
-        // a still-alive `Arc<Switch>` cannot grow `settled_locations`.
+        // a still-alive `Arc<Switch>` cannot grow `settled_waiters`.
         self.stop.store(true, Ordering::Release);
         {
             let mut settled = self
-                .settled_locations
+                .settled_waiters
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            settled.ids = HashSet::new();
+            settled.keys = HashSet::new();
             settled.overflowed = false;
-            self.has_settled_locations.store(false, Ordering::Release);
+            self.has_settled_waiters.store(false, Ordering::Release);
         }
 
         Ok(UpgradeCommitSnapshot {
@@ -4306,5 +4362,141 @@ mod tests {
             assert_eq!(sw.stats().location_hold_expired_drops, 1);
             assert_hold_accounting(&sw);
         }
+    }
+
+    #[test]
+    fn on_alias_settled_normalizes_and_ignores_invalid_aliases() {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let sw = test_switch(
+            SwitchConfig::new(1, 1, [0x33; 32], [0x44; 32]),
+            Arc::new(crate::location::InMemoryLocationDirectory::new()),
+            clock,
+        );
+
+        let overlong = "a".repeat(64);
+        for bad in ["", ".", "db..", "a.b", " db", "db ", "db\n", &overlong] {
+            sw.on_alias_settled(42, bad);
+        }
+        assert_eq!(sw.settled_location_count(), 0);
+
+        sw.on_alias_settled(42, "DB.");
+        sw.on_alias_settled(42, "db");
+        assert_eq!(sw.settled_location_count(), 1);
+        assert_eq!(sw.process_location_holds(), 0);
+        assert_eq!(sw.settled_location_count(), 0);
+    }
+
+    #[test]
+    fn panic_during_alias_release_lookup_cleans_up_checked_out_item() {
+        struct PanicOnSecondAliasLookup {
+            calls: AtomicU64,
+        }
+        impl AliasDirectory for PanicOnSecondAliasLookup {
+            fn resolve_alias(
+                &self,
+                _tenant_id: TenantId,
+                _environment_id: u32,
+                _network_id: u64,
+                _alias: &str,
+            ) -> Option<JobId> {
+                None
+            }
+            fn resolve_alias_or_pending(
+                &self,
+                _tenant_id: TenantId,
+                _environment_id: u32,
+                _network_id: u64,
+                _alias: &str,
+                _requester: JobId,
+            ) -> crate::api_alias::AliasAnswer {
+                if self.calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    crate::api_alias::AliasAnswer::Pending
+                } else {
+                    panic!("simulated alias release lookup panic");
+                }
+            }
+        }
+
+        let clock = Arc::new(ManualClock::new(1_000));
+        let dst_later = JobId::new(1, 502);
+        let locations = Arc::new(PanicOnSecondLookup::new(JobId::new(1, 999)));
+        let aliases = Arc::new(PanicOnSecondAliasLookup {
+            calls: AtomicU64::new(0),
+        });
+
+        let mut cfg = SwitchConfig::new(1, 1, [0x33; 32], [0x44; 32]);
+        cfg.location_hold_ms = 500;
+        cfg.location_hold_frames_per_sandbox = 2;
+        let sw = Switch::new(
+            cfg,
+            Arc::new(
+                crate::tunnel::UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap())
+                    .expect("bind"),
+            ),
+            locations,
+            aliases,
+            Arc::new(crate::dns::MockUpstreamResolver::new()),
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+            None,
+        )
+        .expect("Switch::new");
+
+        let src_id = JobId::new(1, 500);
+        let (port, warden) = InMemoryNicPort::pair(32);
+        let ip_src = sw
+            .register_sandbox(SandboxRegistration {
+                job_id: src_id,
+                tenant_id: 1,
+                network_id: 42,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: crate::ratelimit::RateLimits::UNLIMITED,
+                nic: Arc::new(port),
+                imported_state: None,
+            })
+            .expect("register src");
+
+        // Item 1 (cold alias, panics on release) arrives at t = 1_000 -> deadline = 1_500.
+        let q = build_dns_query(1, "boom.rvisor.internal", DNS_TYPE_AAAA);
+        let pkt = build_ipv6_udp_packet(ip_src, sw.address_config().dns_ipv6, 40_001, 53, &q);
+        warden.tx_send(NicFrame::new_ip(pkt)).unwrap();
+        assert_eq!(sw.poll_once(), 1);
+        assert_eq!(sw.held_location_frame_count(), 1);
+        assert_eq!(sw.next_hold_wait(), Some(Duration::from_millis(500)));
+
+        // Item 2 arrives at t = 1_200 -> deadline = 1_700.
+        clock.set_ms(1_200);
+        let ip_later = sw.address_config().sandbox_ipv6(dst_later);
+        let pkt2 = build_ipv6_udp_packet(ip_src, ip_later, 40_002, 50_002, b"later-item");
+        warden.tx_send(NicFrame::new_ip(pkt2)).unwrap();
+        assert_eq!(sw.poll_once(), 1);
+        assert_eq!(sw.held_location_frame_count(), 2);
+
+        // Settle alias and catch the panic thrown inside poll_once's release lookup.
+        sw.on_alias_settled(42, "BOOM.");
+        let res = catch_unwind(AssertUnwindSafe(|| sw.poll_once()));
+        assert!(res.is_err(), "expected alias release lookup panic");
+
+        // CheckedOutHoldGuard must have unlinked and finished item 1, counted it, and re-synced
+        // earliest_hold_deadline_ms to item 2 (1_700).
+        assert_eq!(sw.held_location_frame_count(), 1);
+        assert_eq!(sw.stats().location_hold_unregister_drops, 1);
+        assert_eq!(sw.next_hold_wait(), Some(Duration::from_millis(500)));
+
+        clock.set_ms(1_500);
+        assert_eq!(sw.next_hold_wait(), Some(Duration::from_millis(200)));
+        assert_eq!(sw.poll_once(), 0);
+        assert_eq!(sw.held_location_frame_count(), 1);
+
+        clock.set_ms(1_700);
+        assert_eq!(sw.next_hold_wait(), Some(Duration::ZERO));
+        assert_eq!(sw.poll_once(), 1);
+        assert_eq!(sw.held_location_frame_count(), 0);
+        assert_eq!(sw.next_hold_wait(), None);
+        assert_eq!(sw.stats().location_hold_expired_drops, 1);
+        assert_hold_accounting(&sw);
     }
 }
