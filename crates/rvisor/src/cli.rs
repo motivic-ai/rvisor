@@ -3259,7 +3259,10 @@ fn cmd_function(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit
                     }
                     "--runtime" => {
                         let raw = next_value(rest, &mut i, "--runtime")?;
-                        runtime = Some(parse_job_runtime(&raw).map_err(CliExit::from_sdk)?);
+                        runtime = Some(
+                            rvisor_sdk::functions::parse_job_runtime(&raw)
+                                .map_err(CliExit::from_sdk)?,
+                        );
                     }
                     "--target-concurrency" => {
                         let raw = next_value(rest, &mut i, "--target-concurrency")?;
@@ -4233,7 +4236,10 @@ fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit
                     }
                     "--runtime" => {
                         let raw = next_value(rest, &mut i, "--runtime")?;
-                        runtime = Some(parse_job_runtime(&raw).map_err(CliExit::from_sdk)?);
+                        runtime = Some(
+                            rvisor_sdk::workflows::parse_job_runtime(&raw)
+                                .map_err(CliExit::from_sdk)?,
+                        );
                     }
                     arg if !arg.starts_with('-') && name.is_none() => {
                         name = Some(arg.to_owned());
@@ -4468,7 +4474,10 @@ fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit
                     }
                     "--runtime" => {
                         let raw = next_value(rest, &mut i, "--runtime")?;
-                        req.runtime = Some(parse_job_runtime(&raw).map_err(CliExit::from_sdk)?);
+                        req.runtime = Some(
+                            rvisor_sdk::workflows::parse_job_runtime(&raw)
+                                .map_err(CliExit::from_sdk)?,
+                        );
                     }
                     arg if !arg.starts_with('-') && name.is_none() => {
                         name = Some(arg.to_owned());
@@ -4825,6 +4834,16 @@ fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit
                 .map_err(CliExit::from_sdk)?;
             if global.json {
                 println!("{}", resp.to_json_value().to_json_string());
+            } else if let Some(job_id) = resp.step.job_id {
+                println!(
+                    "step {} attempt={} status={} job_id={} run={} run_status={}",
+                    resp.step.step_key,
+                    resp.step.attempt,
+                    resp.step.status.as_str(),
+                    job_id,
+                    resp.run_id,
+                    resp.run_status.as_str()
+                );
             } else {
                 println!(
                     "step {} attempt={} status={} run={} run_status={}",
@@ -4885,13 +4904,28 @@ fn print_workflow_run(run: &WorkflowRun, json: bool) {
         if let Some(ref idem) = run.idempotency_key {
             println!("  idempotency_key: {idem}");
         }
-        for step in &run.steps {
+        if let Some(runner_job_id) = run.runner_job_id {
             println!(
-                "  step {}: attempt={} status={}",
-                step.step_key,
-                step.attempt,
-                step.status.as_str()
+                "  runner_job_id: {runner_job_id} (attempt={})",
+                run.runner_attempt
             );
+        }
+        for step in &run.steps {
+            if let Some(job_id) = step.job_id {
+                println!(
+                    "  step {}: attempt={} status={} job_id={job_id}",
+                    step.step_key,
+                    step.attempt,
+                    step.status.as_str()
+                );
+            } else {
+                println!(
+                    "  step {}: attempt={} status={}",
+                    step.step_key,
+                    step.attempt,
+                    step.status.as_str()
+                );
+            }
         }
     }
 }
@@ -5386,7 +5420,7 @@ fn print_subcommand_help(cmd: &str) {
              Options:\n\
              \x20 --request-id <32-HEX>                   Explicit idempotency request ID\n\
              \x20 --mode <create|resume>                  Create new or resume existing sandbox (default: create)\n\
-             \x20 --runtime <rvisor|bare>                 Isolation runtime (default: rvisor; bare requires admin key)\n\
+             \x20 --runtime <rvisor|bare|vivid>           Isolation runtime (default: rvisor; bare requires admin key; vivid runs a VM with no network in this slice)\n\
              \x20 --job-id <SHARD:SEQ>                    Target job ID when --mode resume (alias: --sandbox-id)\n\
              \x20 --image <REF>                           Image reference\n\
              \x20 --image-digest <64-HEX>                 Content digest of image\n\
@@ -6249,5 +6283,19 @@ mod tests {
                 .expect_err(&format!("expected usage error for {bad:?}"));
             assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
         }
+    }
+
+    #[test]
+    fn create_parses_vivid_runtime() {
+        let mut global = GlobalOpts::default();
+        let req = parse_create_args(&mut global, &s(&["--runtime", "vivid"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.runtime, Some(rvisor_sdk::JobRuntime::Vivid));
+
+        let req_upper = parse_create_args(&mut global, &s(&["--runtime", " VIVID "]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(req_upper.runtime, Some(rvisor_sdk::JobRuntime::Vivid));
     }
 }
