@@ -445,8 +445,24 @@ impl RegionConnPool {
     }
 
     fn record_failure(&self) -> RegionHealth {
+        self.record_failure_if(|_| true)
+    }
+
+    /// The peer's own Timeout answer is not a failed exchange for a Healthy or Degraded region.
+    /// In any other state it counts as before.
+    fn record_timeout_answer(&self) -> RegionHealth {
+        self.record_failure_if(|health| {
+            !matches!(health, RegionHealth::Healthy | RegionHealth::Degraded)
+        })
+    }
+
+    /// `counts` sees the health under the lock the failure is counted under.
+    fn record_failure_if(&self, counts: impl FnOnce(RegionHealth) -> bool) -> RegionHealth {
         let new_health = {
             let mut st = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            if !counts(st.health) {
+                return st.health;
+            }
             st.consecutive_failures = st.consecutive_failures.saturating_add(1);
             if st.health == RegionHealth::Blackout
                 || st.consecutive_failures >= self.blackout_threshold
@@ -634,8 +650,6 @@ impl RemoteRegionPool {
         let timeout = read_timeout_for_request(opcode, payload);
         let mut conn = pool.checkout();
         let res = conn.call_raw_with_timeout(opcode, flags, payload, timeout);
-        // The peer's own Timeout answer is not a failed exchange. While the region is
-        // recovering it still counts as one, as it did, so the recovery pass sees it.
         let peer_timeout = conn.answered && matches!(res, Err(DataError::Timeout(_)));
         pool.checkin(conn);
         match &res {
@@ -644,7 +658,9 @@ impl RemoteRegionPool {
                     pool.record_reachable();
                 }
             }
-            Err(_) if peer_timeout && pool.health() != RegionHealth::Recovering => {}
+            Err(_) if peer_timeout => {
+                pool.record_timeout_answer();
+            }
             Err(err) => {
                 if is_connectivity_error(err) {
                     pool.record_failure();
@@ -900,12 +916,14 @@ mod tests {
     fn a_peers_timeout_reply_neither_counts_nor_clears_failed_exchanges() {
         let (addr, requests_read) = conversing_peer(vec![
             Answer::Close,
+            timeout_reply(),
             Answer::Close,
             timeout_reply(),
             Answer::Close,
         ]);
         let pool = pool_of_one(addr);
         for health in [
+            RegionHealth::Degraded,
             RegionHealth::Degraded,
             RegionHealth::Degraded,
             RegionHealth::Degraded,
@@ -920,20 +938,50 @@ mod tests {
             matches!(refused, DataError::Io(ref msg) if msg.contains("is in blackout")),
             "{refused:?}"
         );
-        assert_eq!(requests_read.recv_timeout(PEER_DONE), Ok(4));
+        assert_eq!(requests_read.recv_timeout(PEER_DONE), Ok(5));
     }
 
     #[test]
     fn a_recovering_regions_timeout_reply_still_counts() {
-        let (addr, requests_read) = conversing_peer(vec![timeout_reply(), timeout_reply()]);
+        let (addr, requests_read) =
+            conversing_peer(vec![timeout_reply(), Answer::Close, Answer::Close]);
         let pool = pool_of_one(addr);
         assert!(pool.set_region_health("home", RegionHealth::Recovering));
-        for _ in 0..2 {
+        for health in [
+            RegionHealth::Degraded,
+            RegionHealth::Degraded,
+            RegionHealth::Blackout,
+        ] {
             let err = forward_add(&pool);
             assert!(matches!(err, DataError::Timeout(_)), "{err:?}");
-            assert_eq!(pool.region_health("home"), Some(RegionHealth::Degraded));
+            assert_eq!(pool.region_health("home"), Some(health));
         }
-        assert_eq!(requests_read.recv_timeout(PEER_DONE), Ok(2));
+        assert_eq!(requests_read.recv_timeout(PEER_DONE), Ok(3));
+    }
+
+    #[test]
+    fn a_timeout_reply_that_arrives_in_blackout_counts_and_drops_idle_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let pool = RegionConnPool::new(addr, 3, None, default_tls_server_name());
+        let mut in_flight = pool.checkout();
+        in_flight.ensure_connected().unwrap();
+        pool.set_health(RegionHealth::Blackout);
+        pool.checkin(in_flight);
+        let idle = || pool.idle.lock().unwrap().len();
+        assert_eq!(idle(), 1);
+        assert_eq!(pool.record_timeout_answer(), RegionHealth::Blackout);
+        assert_eq!(idle(), 0);
+    }
+
+    #[test]
+    fn timeout_replies_after_a_completed_recovery_leave_the_region_healthy() {
+        let pool = RegionConnPool::new("127.0.0.1:0".into(), 3, None, default_tls_server_name());
+        pool.set_health(RegionHealth::Recovering);
+        assert_eq!(pool.complete_recovery(), RegionHealth::Healthy);
+        for _ in 0..3 {
+            assert_eq!(pool.record_timeout_answer(), RegionHealth::Healthy);
+        }
     }
 
     #[test]
