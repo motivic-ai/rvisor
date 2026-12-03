@@ -3714,7 +3714,8 @@ fn admit_fresh_item(
     state
         .exposure
         .register_job(item.job_id, initial_exposure_bytes, outcome, now);
-    let job_dir = (!warden).then(|| bare::job_dir(&exit_journal_path));
+    // A Vivid job's directory is named in the spec once its supervisor has made it.
+    let job_dir = self_supervised.then(|| bare::job_dir(&exit_journal_path));
     let warden_bin = match &shared.vivid {
         Some(monitor) if vivid => monitor.bin.clone(),
         _ => self_bin.unwrap_or_else(|| shared.warden_bin.clone()),
@@ -7552,6 +7553,11 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
             }
 
             fn start(&mut self, item: SpawnItem) -> PathBuf {
+                self.try_start(item).expect("admitted")
+            }
+
+            /// The job's directory, or `None` for an item the worker refused.
+            fn try_start(&mut self, item: SpawnItem) -> Option<PathBuf> {
                 let (_, journal) = self
                     .shared
                     .sandbox_paths(item.job_id, item.attempt, item.epoch);
@@ -7563,13 +7569,12 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                     LeaseTerm(1),
                     item,
                 )
-                .unwrap()
                 .unwrap();
-                self.supervisors.push(thread);
                 assert!(
-                    matches!(self.reply(), WorkerMessage::SpawnAdmitReply(r) if r.job_id == item.job_id && r.decision == AdmitDecision::Admitted)
+                    matches!(self.reply(), WorkerMessage::SpawnAdmitReply(r) if r.job_id == item.job_id && (r.decision == AdmitDecision::Admitted) == thread.is_some())
                 );
-                bare::job_dir(&journal)
+                self.supervisors.push(thread?);
+                Some(bare::job_dir(&journal))
             }
 
             fn ready(&mut self, items: &[SpawnItem]) {
@@ -7705,9 +7710,20 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
             };
             let dir = PathBuf::from(env::var_os("RVISOR_TEST_VIVID_DIR").unwrap());
             let lower = dir.join("lower.erofs");
-            if lower.exists() && !rustix::process::geteuid().is_root() {
-                let err = fs::OpenOptions::new().write(true).open(lower).unwrap_err();
-                assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+            if lower.exists() {
+                // Whether mode 0444 refuses this process a write is the host's to say: a file
+                // of this process's own with that mode tells.
+                let own = dir.join("mode-probe");
+                let write = |path: &Path| fs::OpenOptions::new().write(true).open(path);
+                fs::write(&own, b"").unwrap();
+                fs::set_permissions(&own, fs::Permissions::from_mode(0o444)).unwrap();
+                if write(&own).is_err() {
+                    assert_eq!(
+                        write(&lower).unwrap_err().kind(),
+                        ErrorKind::PermissionDenied
+                    );
+                }
+                fs::remove_file(own).unwrap();
             }
             let listener = UnixListener::bind(sock).unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -7867,7 +7883,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                     panic!("{reply:?}")
                 };
                 assert!(
-                    message.contains(&format!("job directory {}", dir.display())),
+                    message.contains(&format!("job directory {}: File exists", dir.display())),
                     "{message}"
                 );
                 assert_eq!(dir.symlink_metadata().unwrap().is_symlink(), link);
@@ -7877,15 +7893,57 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         }
 
         #[test]
+        fn vivid_self_fence_before_the_launch_leaves_a_taken_name() {
+            let tmp = TestTempDir::new("vi-fenced");
+            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let admission = admit_fresh_item(
+                &w.shared,
+                &mut w.shared.state.lock().unwrap(),
+                &w.writer,
+                1,
+                LeaderTerm(1),
+                now_unix_ms(),
+                Ok(()),
+                item(1, VIVID_COLD_BOOT),
+            )
+            .unwrap();
+            let ItemAdmission::Launch(spec) = admission else {
+                panic!("not admitted")
+            };
+            let dir = bare::job_dir(&spec.exit_journal_path);
+            fs::create_dir(&dir).unwrap();
+            spec.control.mark_force_fence_killed();
+            spawn_fresh_supervisor(Arc::clone(&w.shared), *spec)
+                .unwrap()
+                .join()
+                .unwrap();
+            let reply = w.reply();
+            assert!(
+                matches!(&reply, WorkerMessage::SpawnReadyEvent(e) if matches!(&e.outcome, ReadyOutcome::Failed { message, .. } if message.contains("self-fenced"))),
+                "{reply:?}"
+            );
+            assert!(dir.is_dir());
+        }
+
+        #[test]
         fn vivid_image_build_counts_against_start_deadline() {
             let tmp = TestTempDir::new("vi-deadline");
             let mut w = Worker::new(&tmp, config(&tmp), true);
             let (image, source) = w.image(b"slow");
-            let mut job = item(1, source);
             let lock = hold_build(&tmp, image);
-            job.deadline_unix_ms = now_unix_ms() + 500;
-            let dir = w.start(job);
+            // An item this thread is kept from handing over for its 500 ms is refused as
+            // expired: the next one is tried.
+            let (job, dir) = (1..=20)
+                .find_map(|seq| {
+                    let mut job = item(seq, source);
+                    job.deadline_unix_ms = now_unix_ms() + 500;
+                    w.try_start(job).map(|dir| (job, dir))
+                })
+                .expect("an item admitted before its deadline");
+            // The supervisor has made the directory, so the build is what it does next.
+            wait_for(|| dir.exists());
             wait_for(|| now_unix_ms() > job.deadline_unix_ms + 20);
+            assert!(!cached(&tmp, image).exists());
             drop(lock);
             w.failed(&dir, "create deadline");
             assert!(cached(&tmp, image).is_file());
@@ -8087,31 +8145,27 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         fn vivid_image_hard_link_failure_names_both_directories() {
             let tmp = TestTempDir::new("vi-link");
             let mut cfg = config(&tmp);
-            let shm = Path::new("/dev/shm");
-            let cross_device = shm
-                .metadata()
-                .is_ok_and(|m| m.dev() != tmp.0.metadata().unwrap().dev());
-            let mut other = None;
-            let path = shm.join(tmp.0.file_name().unwrap());
-            let cross_device = cross_device && fs::create_dir(&path).is_ok();
-            if cross_device {
-                cfg.cache_dir = Some(path.clone());
-                other = Some(TestTempDir(path));
+            // The cache on another file system, where this host has one that holds a lower.
+            let skip = || eprintln!("skipped: no second file system that holds a lower");
+            let path = Path::new("/dev/shm").join(tmp.0.file_name().unwrap());
+            if fs::create_dir(&path).is_err() {
+                return skip();
             }
-            let cache = cfg.cache_dir.clone().unwrap();
+            let cache = TestTempDir(path);
+            if cache.0.metadata().unwrap().dev() == tmp.0.metadata().unwrap().dev() {
+                return skip();
+            }
+            cfg.cache_dir = Some(cache.0.clone());
             let mut w = Worker::new(&tmp, cfg, true);
-            let (_, source) = w.image(b"link");
-            let job = item(1, source);
-            if !cross_device {
-                let (_, journal) = w.shared.sandbox_paths(job.job_id, job.attempt, job.epoch);
-                fs::create_dir_all(bare::job_dir(&journal).join("lower.erofs")).unwrap();
+            let (image, source) = w.image(b"link");
+            if rvisor_image::ensure_root_lower(&w.store, &image, &cache.0).is_err() {
+                return skip();
             }
-            let dir = w.start(job);
+            let dir = w.start(item(1, source));
             let message = w.failed(&dir, "hard link");
-            for path in [dir, cache] {
+            for path in [&dir, &cache.0] {
                 assert!(message.contains(path.to_str().unwrap()), "{message}");
             }
-            drop(other);
         }
     }
 

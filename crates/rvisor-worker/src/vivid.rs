@@ -496,7 +496,10 @@ mod tests {
             calls += 1;
             Ok(ensure())
         });
-        assert!(taken.is_err());
+        let why = taken.unwrap_err();
+        for word in ["hard link", cache.to_str().unwrap(), dest.to_str().unwrap()] {
+            assert!(why.contains(word), "{why}");
+        }
         assert_eq!(calls, 1);
         assert_eq!(fs::read(&dest).unwrap(), b"taken");
     }

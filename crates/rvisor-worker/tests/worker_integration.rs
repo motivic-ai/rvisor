@@ -1357,7 +1357,6 @@ fn restart_removes_only_canonical_inactive_job_directories() {
     }
 }
 
-#[cfg(target_os = "linux")]
 struct RestoreMode(PathBuf);
 impl Drop for RestoreMode {
     fn drop(&mut self) {
@@ -1391,6 +1390,7 @@ fn start_logs_a_journal_directory_it_cannot_list_and_serves() {
     assert_eq!(log.matches(&line).count(), 1, "{log}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn restart_retries_job_directory_removal_after_permission_failure() {
     use std::os::unix::fs::PermissionsExt;
@@ -1399,11 +1399,15 @@ fn restart_retries_job_directory_removal_after_permission_failure() {
     let dir = journal.join("s-1-1-1-1.d");
     let protected = dir.join("protected");
     fs::create_dir_all(&protected).unwrap();
-    fs::write(protected.join("disk"), b"disk").unwrap();
+    for name in ["disk", "probe"] {
+        fs::write(protected.join(name), b"disk").unwrap();
+    }
     let restore = RestoreMode(protected.clone());
     fs::set_permissions(&protected, fs::Permissions::from_mode(0o555)).unwrap();
-    if fs::write(protected.join("probe"), b"").is_ok() {
-        return;
+    // The mode refuses this process the removal the worker will try, or the test has no case.
+    match fs::remove_file(protected.join("probe")) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+        _ => return,
     }
     let cp = TcpListener::bind("127.0.0.1:0").unwrap();
     let start = || {
