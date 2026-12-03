@@ -22,6 +22,7 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,6 +40,7 @@ use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_ring::{
     DEFAULT_SPIN_ITERS, NicFrameMeta as RingNicMeta, RingConfig, RingError, SpinPolicy,
 };
+use rvisor_worker_switch::MonotonicClock;
 use rvisor_worker_switch::{
     CaptureEgressSink, CidrProto, CidrRule, DNS_TYPE_A, DNS_TYPE_AAAA, DnsMessage, DomainPattern,
     DomainRule, EgressBlock, EgressPolicy, EgressSink, InMemoryAliasDirectory,
@@ -3946,18 +3948,24 @@ impl TwoJobUpgrade {
     }
 
     fn prepare(send_prepare: impl FnOnce(&Switch, &UnixStream)) -> Self {
+        Self::prepare_with_clock(send_prepare, Arc::new(ManualClock::new(0)))
+    }
+
+    fn prepare_with_clock(
+        send_prepare: impl FnOnce(&Switch, &UnixStream),
+        standby_clock: Arc<dyn MonotonicClock>,
+    ) -> Self {
         let config = || make_switch_config(1, [0x52; 32]);
         let locations = Arc::new(InMemoryLocationDirectory::new());
         let aliases = Arc::new(InMemoryAliasDirectory::new());
         let upstream = Arc::new(MockUpstreamResolver::new());
-        let clock = Arc::new(ManualClock::new(0));
         let active = Switch::new(
             config(),
             make_udp_transport(),
             locations.clone(),
             aliases.clone(),
             upstream.clone(),
-            clock.clone(),
+            Arc::new(ManualClock::new(0)),
             None,
         )
         .unwrap();
@@ -3975,7 +3983,7 @@ impl TwoJobUpgrade {
             locations,
             aliases,
             upstream,
-            clock,
+            standby_clock,
             None,
             &rx,
             DEFAULT_SPIN_ITERS,
@@ -3991,7 +3999,13 @@ impl TwoJobUpgrade {
         }
     }
 
-    fn commit(self) -> (SwitchUpgradeError, [WardenShmNicHandle; 2]) {
+    fn change_second_network(&self) {
+        let second = Self::IDS[1];
+        self.active.unregister_sandbox(second).unwrap();
+        Self::register(&self.active, second, 56, self.jobs[1].0.clone());
+    }
+
+    fn hand_off(self) -> (StandbySwitch, UnixStream, [WardenShmNicHandle; 2]) {
         assert_eq!(
             self.active
                 .commit_upgrade_handover(&self.tx)
@@ -4001,9 +4015,13 @@ impl TwoJobUpgrade {
         );
         let wardens = self.jobs.map(|(_, warden)| warden);
         assert!(wardens.iter().all(|warden| !warden.is_closed()));
-        let err = self
-            .standby
-            .commit_from_peer(&self.rx)
+        (self.standby, self.rx, wardens)
+    }
+
+    fn commit(self) -> (SwitchUpgradeError, [WardenShmNicHandle; 2]) {
+        let (standby, rx, wardens) = self.hand_off();
+        let err = standby
+            .commit_from_peer(&rx)
             .err()
             .expect("import must fail");
         (err, wardens)
@@ -4027,9 +4045,7 @@ fn final_token_mismatch_keeps_both_jobs_rings_open() {
     use std::io::Read;
 
     let upgrade = TwoJobUpgrade::prepare(send_prepare);
-    let second = TwoJobUpgrade::IDS[1];
-    upgrade.active.unregister_sandbox(second).unwrap();
-    TwoJobUpgrade::register(&upgrade.active, second, 56, upgrade.jobs[1].0.clone());
+    upgrade.change_second_network();
 
     // Activation clears the consumer's waiting bit. An armed TX notification surviving the
     // rejection distinguishes checking every token first from activating and then detaching.
@@ -4106,5 +4122,80 @@ fn partial_port_commit_keeps_both_jobs_rings_open() {
         "{err:?}"
     );
     tx_ring.write_all_at(&0u64.to_ne_bytes(), head).unwrap();
+    assert_wardens_can_send(&mut wardens);
+}
+
+struct ImportClock<F> {
+    reads: AtomicUsize,
+    on_read: F,
+}
+
+impl<F: Fn(usize) -> u64 + Send + Sync> ImportClock<F> {
+    fn new(on_read: F) -> Arc<Self> {
+        Arc::new(Self {
+            reads: AtomicUsize::new(0),
+            on_read,
+        })
+    }
+}
+
+impl<F: Fn(usize) -> u64 + Send + Sync> MonotonicClock for ImportClock<F> {
+    fn now_ms(&self) -> u64 {
+        (self.on_read)(self.reads.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[test]
+fn token_validation_time_counts_against_imported_lease() {
+    use rvisor_worker_switch::{ReturnError, StateTokenError, SwitchError};
+
+    // Token verification has no clock callback. Count the reads up to a real token rejection,
+    // then replay that prefix at 0 ms and every read after validation at 2 ms.
+    let clock = ImportClock::new(|_| 0);
+    let probe = TwoJobUpgrade::prepare_with_clock(send_prepare, clock.clone());
+    probe.change_second_network();
+    let (err, _) = probe.commit();
+    assert!(matches!(
+        err,
+        SwitchUpgradeError::Switch(SwitchError::InvalidStateToken(
+            StateTokenError::IdentityMismatch
+        ))
+    ));
+    let reads_before_validation_ends = clock.reads.load(Ordering::Relaxed);
+
+    let clock = ImportClock::new(move |read| {
+        if read < reads_before_validation_ends {
+            0
+        } else {
+            2
+        }
+    });
+    let upgrade = TwoJobUpgrade::prepare_with_clock(send_prepare, clock);
+    let job = TwoJobUpgrade::IDS[0];
+    upgrade.active.update_lease_deadline(job, 1).unwrap();
+    let (standby, rx, _wardens) = upgrade.hand_off();
+    let switch = standby.commit_from_peer(&rx).unwrap();
+    let result = switch.deliver_egress_return(job, NicFrame::new_ip(vec![0x45; 20]));
+    assert!(matches!(result, Err(ReturnError::Gone)), "{result:?}");
+    assert_eq!(switch.stats().lease_fenced_drops, 1);
+}
+
+#[test]
+fn location_install_panic_keeps_both_jobs_rings_open() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let clock = ImportClock::new(|read| {
+        // The lease anchor and both job registrations precede location installation.
+        if read == 3 {
+            panic!("location installation");
+        }
+        0
+    });
+    let (standby, rx, mut wardens) =
+        TwoJobUpgrade::prepare_with_clock(send_prepare, clock).hand_off();
+    let panic = catch_unwind(AssertUnwindSafe(|| standby.commit_from_peer(&rx)))
+        .err()
+        .expect("location installation must panic");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"location installation"));
     assert_wardens_can_send(&mut wardens);
 }

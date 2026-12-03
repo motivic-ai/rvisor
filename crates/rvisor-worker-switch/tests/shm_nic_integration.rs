@@ -641,6 +641,45 @@ fn shm_nic_two_switch_live_migration_exact_consumer_idx_zero_drops_zero_dups() {
 // ============================================================================
 
 #[test]
+fn warden_rx_cursor_error_leaves_both_rings_usable() {
+    use std::os::unix::fs::FileExt;
+
+    let (port, warden) = SharedMemNicPort::pair().unwrap();
+    let standby = WardenShmNicHandle::attach_standby(
+        warden.try_clone_handover_fds().unwrap(),
+        DEFAULT_SPIN_ITERS,
+    )
+    .unwrap();
+    let retry_fds = warden.try_clone_handover_fds().unwrap();
+    let rx_ring = std::fs::File::from(retry_fds.rx_shm_fd.try_clone().unwrap());
+    warden.detach_for_handover();
+    assert!(!port.is_closed());
+
+    let head = rvisor_ring::HEADER_OFF_HEAD as u64;
+    rx_ring.write_all_at(&1u64.to_ne_bytes(), head).unwrap();
+    let err = standby.commit().expect_err("invalid RX head must fail");
+    assert!(matches!(
+        err,
+        ShmNicError::Ring(RingError::Corrupted(
+            "standby commit observed unaligned ring head or tail"
+        ))
+    ));
+    assert!(!port.is_closed(), "failed warden commit closed a ring");
+
+    rx_ring.write_all_at(&0u64.to_ne_bytes(), head).unwrap();
+    let mut retry = WardenShmNicHandle::attach_standby(retry_fds, DEFAULT_SPIN_ITERS)
+        .unwrap()
+        .commit()
+        .unwrap();
+    retry.tx_send(&NicFrame::new_ip(b"tx".to_vec())).unwrap();
+    let mut frames = Vec::new();
+    assert_eq!(port.tx_dequeue_batch(&mut frames, 1), 1);
+    assert_eq!(frames[0].payload, b"tx");
+    port.rx_enqueue(NicFrame::new_ip(b"rx".to_vec())).unwrap();
+    assert_eq!(retry.try_recv().unwrap().payload, b"rx");
+}
+
+#[test]
 fn shm_nic_blue_green_warden_standby_rollback_and_commit() {
     let (port, mut old_warden) = SharedMemNicPort::pair().expect("create shm nic");
 

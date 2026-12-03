@@ -2247,7 +2247,13 @@ impl StandbyWardenShmNic {
     /// `head`/`tail` cursors from shared memory.
     pub fn commit(self) -> Result<WardenShmNicHandle, ShmNicError> {
         let tx = self.tx.commit()?;
-        let rx = self.rx.commit()?;
+        let rx = match self.rx.commit() {
+            Ok(consumer) => consumer,
+            Err(err) => {
+                tx.detach_for_handover();
+                return Err(err.into());
+            }
+        };
         Ok(WardenShmNicHandle::from_parts(tx, rx, self.fd_sock))
     }
 

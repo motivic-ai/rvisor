@@ -1264,6 +1264,7 @@ impl StandbySwitch {
 
         // Consume each prepared entry once so duplicate commit IDs also fail before activation.
         let mut imports = Vec::with_capacity(commit.sandboxes.len());
+        let now = self.clock.now_ms();
         for delta in commit.sandboxes {
             let prepared = prepared_by_id
                 .remove(&delta.job_id)
@@ -1310,7 +1311,6 @@ impl StandbySwitch {
             self.egress_sink,
         )?;
 
-        let now = switch.clock_now_ms();
         let mut activating = ActivatingPorts::default();
         for import in imports {
             let (next_seq, drained_up_to) = import.cursors;
@@ -1332,9 +1332,8 @@ impl StandbySwitch {
             })?;
             switch.set_mesh_memberships(meta.job_id, import.environment_id, import.meshes)?;
         }
-        activating.0.clear();
-
         switch.install_upgraded_location_entries(&commit.location_entries);
+        activating.0.clear();
         Ok(switch)
     }
 }

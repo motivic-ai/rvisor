@@ -3692,10 +3692,6 @@ impl Switch {
         self.transport.handover_socket()
     }
 
-    pub(crate) fn clock_now_ms(&self) -> u64 {
-        self.clock.now_ms()
-    }
-
     pub(crate) fn snapshot_for_upgrade(&self) -> UpgradePrepareSnapshot {
         let now = self.clock.now_ms();
         let st = self.state.lock().unwrap();
