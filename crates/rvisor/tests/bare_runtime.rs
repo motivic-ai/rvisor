@@ -241,3 +241,83 @@ fn cli_bare_runtime_rejects_zero_spec_digest_and_move_preemption() {
         "stderr={stderr}"
     );
 }
+
+#[test]
+fn cli_vivid_runtime_hits_sim_501_and_is_rejected_for_functions_and_workflows() {
+    let srv = SimServer::start(SimConfig {
+        api_key: Some(ADMIN_KEY.to_owned()),
+        ..SimConfig::default()
+    })
+    .expect("start sim");
+    let url = srv.api_url();
+
+    // 1. `rvisor create --runtime vivid` parses client-side and receives 501 from sim.
+    let out = Command::new(rvisor_bin())
+        .args([
+            "--url",
+            &url,
+            "--api-key",
+            ADMIN_KEY,
+            "create",
+            "--runtime",
+            "vivid",
+        ])
+        .output()
+        .expect("run create --runtime vivid");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("501") && stderr.contains("runtime `vivid` is not yet supported"),
+        "expected 501 unsupported runtime vivid, stderr={stderr}"
+    );
+
+    // 2. `rvisor function create --runtime vivid` is rejected client-side.
+    let out = Command::new(rvisor_bin())
+        .args([
+            "--url",
+            &url,
+            "--api-key",
+            ADMIN_KEY,
+            "function",
+            "create",
+            "fn-vivid",
+            "--queue-object-id",
+            "1",
+            "--image",
+            "alpine:latest",
+            "--runtime",
+            "vivid",
+        ])
+        .output()
+        .expect("run function create --runtime vivid");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("vivid") && stderr.contains("not supported for functions"),
+        "expected client-side refusal for function --runtime vivid, stderr={stderr}"
+    );
+
+    // 3. `rvisor workflow create` and `workflow update` reject `--runtime vivid` client-side.
+    for subcmd in ["create", "update"] {
+        let out = Command::new(rvisor_bin())
+            .args([
+                "--url",
+                &url,
+                "--api-key",
+                ADMIN_KEY,
+                "workflow",
+                subcmd,
+                "wf-vivid",
+                "--runtime",
+                "vivid",
+            ])
+            .output()
+            .expect("run workflow --runtime vivid");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("vivid") && stderr.contains("not supported for workflows"),
+            "expected client-side refusal for workflow {subcmd} --runtime vivid, stderr={stderr}"
+        );
+    }
+}

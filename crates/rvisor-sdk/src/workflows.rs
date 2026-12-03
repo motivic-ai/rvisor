@@ -245,14 +245,15 @@ pub const fn job_runtime_str(runtime: JobRuntime) -> &'static str {
     }
 }
 
-/// Parse [`JobRuntime`] from its wire string (`"rvisor"` or `"bare"`; `"vivid"` is reserved and
-/// refused by name).
+/// Parse [`JobRuntime`] from its wire string (`"rvisor"` or `"bare"`; `"vivid"` is sandboxes-only
+/// and refused by name).
 pub fn parse_job_runtime(raw: &str) -> Result<JobRuntime> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
         "vivid" => Err(Error::InvalidInput(
-            "runtime `vivid` is reserved and not yet implemented".to_owned(),
+            "runtime `vivid` is not supported for workflows: expected `rvisor` or `bare`"
+                .to_owned(),
         )),
         other => Err(Error::InvalidInput(format!(
             "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
