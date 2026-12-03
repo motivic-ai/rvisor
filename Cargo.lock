@@ -1122,6 +1122,7 @@ dependencies = [
  "rvisor-infra-svid",
  "rvisor-protocol",
  "rvisor-rpc",
+ "signal-hook",
  "socket2",
 ]
 
