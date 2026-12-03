@@ -1668,12 +1668,7 @@ fn edge_only_senders_are_scoped_to_job_and_attach_grace() {
                 .unwrap();
         }
         let dst = sw.address_config().sandbox_ipv6(job);
-        let src = if flag == TunnelFlags::EDGE_INGRESS {
-            edge_ip(1)
-        } else {
-            Ipv6Addr::LOCALHOST
-        };
-        let packet = build_ipv6_udp_packet(src, dst, 1000, 2000, b"sender test");
+        let packet = build_ipv6_udp_packet(edge_ip(1), dst, 1000, 2000, b"sender test");
         let send = |peer: &EdgePeer| {
             let received = sw.stats().tunnel_rx_datagrams;
             peer.send_frame(sw.local_tunnel_addr(), job, 9999, epoch, flag, &packet);
@@ -1728,9 +1723,9 @@ fn edge_only_senders_are_scoped_to_job_and_attach_grace() {
         send(&old);
         assert_delivery(&warden);
 
-        clock.advance_ms(2);
+        clock.advance_ms(1);
         send(&old);
-        assert_eq!(drops(), 3, "{flag:?} after grace");
+        assert_eq!(drops(), 3, "{flag:?} at the end of the grace");
         assert!(recv_one(&warden).is_none());
         send(&edge);
         assert_delivery(&warden);

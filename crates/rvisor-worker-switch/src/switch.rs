@@ -3467,7 +3467,7 @@ impl Switch {
             // Only delivery and move-in buffering require the edge-ingress flag.
             // Inspect the fixed IPv6 header without parsing the transport header for GRO.
             let unflagged_edge_source = || {
-                !is_edge_ingress
+                !edge_only
                     && payload.first_chunk::<40>().is_some_and(|ip| {
                         ip[0] >> 4 == 6
                             && ip[8..14] == self.config.address_config.edge_ingress_prefix
