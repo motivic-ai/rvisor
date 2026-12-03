@@ -1755,6 +1755,55 @@ fn ptrace_resume_discards_synthetic_sibling_sigstop_and_preserves_tracer_signal(
             "real task-directed SIGSTOP sent during stop must not be discarded on ptrace resume"
         );
     }
+
+    // Subcase 4: Sibling joins an active ptrace group stop without first dequeuing
+    // its synthetic SIGSTOP (possible after #2731 removed the SIGSTOP drain in
+    // wait_while_stopped). `group_stop_step` must clear only TASK_STOP_PENDING and
+    // preserve TASK_STOP_SYNTH_SIGSTOP so PTRACE_CONT(0) / PTRACE_DETACH(0) still
+    // discards the stale synthetic SIGSTOP.
+    for detach in [false, true] {
+        let leader = tasks
+            .fork_process(&tracer.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        let sibling = tasks
+            .clone_thread_with_options(&leader.owner, ThreadCloneOptions::default(), &thread)
+            .unwrap();
+        let tg = leader.thread_group;
+        tasks.ptrace_traceme(tg).unwrap();
+        let trap = tasks.ptrace_prepare_exec_stop(tg).unwrap();
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, leader.task, trap, false, &thread),
+            GroupStop::Started
+        );
+        assert!(
+            tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP),
+            "leader starting ptrace stop must queue synthetic SIGSTOP on sibling"
+        );
+        // Sibling joins the stop directly without dequeuing the synthetic SIGSTOP.
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, sibling.task, SIGSTOP, false, &thread),
+            GroupStop::Joined
+        );
+        assert!(
+            tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP),
+            "synthetic SIGSTOP remains pending while sibling is stopped"
+        );
+
+        tasks
+            .ptrace_cont(tracer.thread_group, tg, 0, detach, &thread)
+            .unwrap();
+        assert!(!tasks.is_group_stopped(tg));
+        assert!(
+            !tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP),
+            "ptrace resume (detach={detach}) must discard synthetic SIGSTOP even after sibling joined without dequeuing it"
+        );
+    }
 }
 
 #[test]

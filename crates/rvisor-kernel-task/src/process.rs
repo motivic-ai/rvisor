@@ -1980,13 +1980,17 @@ impl TaskTables {
                             &self.tasks,
                             t,
                         ) {
-                            if flags != 0 {
+                            if (flags & TASK_STOP_PENDING) != 0 {
+                                // Clear only `TASK_STOP_PENDING`: if the sibling joined the
+                                // active stop without first dequeuing its synthetic `SIGSTOP`,
+                                // `TASK_STOP_SYNTH_SIGSTOP` must stay set so a later
+                                // `PTRACE_CONT` / `PTRACE_DETACH` still discards it.
                                 *self.task_stop_pending.write(
                                     &mut tg_guard,
                                     &self.task_tg_owner,
                                     &self.tasks,
                                     t,
-                                ) = 0;
+                                ) = flags & !TASK_STOP_PENDING;
                             }
                             (flags & TASK_STOP_PENDING) != 0
                         } else {
