@@ -471,6 +471,7 @@ impl PinnedExtentTracker {
     /// blue-green warden handover.
     pub fn snapshot_state(&self) -> PinnedExtentSnapshot {
         PinnedExtentSnapshot {
+            card_fds: Vec::new(),
             next_pin_id: self.next_pin_id.max(1),
             pins: self.pins.values().copied().collect(),
         }
@@ -530,6 +531,8 @@ impl PinnedExtentTracker {
 /// Plain-data snapshot of [`PinnedExtentTracker`] for blue-green warden handover.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PinnedExtentSnapshot {
+    /// Broker descriptors pinning the assigned cards, in assignment order.
+    pub(crate) card_fds: Vec<BrokerFdId>,
     pub next_pin_id: u64,
     pub pins: Vec<PinnedExtent>,
 }
@@ -537,6 +540,7 @@ pub struct PinnedExtentSnapshot {
 impl Default for PinnedExtentSnapshot {
     fn default() -> Self {
         Self {
+            card_fds: Vec::new(),
             next_pin_id: 1,
             pins: Vec::new(),
         }

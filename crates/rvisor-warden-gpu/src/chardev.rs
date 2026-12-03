@@ -339,6 +339,7 @@ impl<B: BrokerTransport + 'static> NvidiaDeviceFile<B> {
     /// dropping any remaining `FdLease` skips `proxy.close_fd`.
     pub fn mark_handed_over(&self) {
         self.handed_over.store(true, Ordering::Release);
+        self.proxy.relinquish_card_pins();
     }
 
     /// Whether [`Self::mark_handed_over`] has been called.

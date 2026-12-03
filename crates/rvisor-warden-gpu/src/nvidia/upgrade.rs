@@ -33,7 +33,7 @@ use super::{
 };
 
 const UPGRADE_WIRE_MAGIC: &[u8; 8] = b"RVNVUPG\0";
-const UPGRADE_WIRE_VERSION: u32 = 2;
+const UPGRADE_WIRE_VERSION: u32 = 3;
 
 const MAX_UPGRADE_FDS: usize = 65_536;
 const MAX_UPGRADE_OBJECTS: usize = 1_048_576;
@@ -431,11 +431,16 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
                 })
                 .collect()
         };
-        let pinned_extents = self
+        let mut pinned_extents = self
             .pinned
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .snapshot_state();
+        pinned_extents.card_fds = self
+            .card_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mmap_contexts = {
             let map = self.mmap_contexts.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = BTreeMap::new();
@@ -591,6 +596,17 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             }
             fd_by_guest.insert(fd.guest_fd, fd.device_kind);
             open_broker_fds.insert(fd.broker_fd);
+        }
+        let card_fds = &state.pinned_extents.card_fds;
+        if !card_fds.is_empty() && card_fds.len() != state.assigned_gpus.len() {
+            return Err(invalid_upgrade("card pin count differs from assignment"));
+        }
+        let mut seen = BTreeSet::new();
+        if card_fds
+            .iter()
+            .any(|fd| open_broker_fds.contains(fd) || !seen.insert(fd))
+        {
+            return Err(invalid_upgrade("card pin repeats a broker descriptor"));
         }
         passthrough.restore_fds(state.open_fds)?;
 
@@ -824,6 +840,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
 
         Ok(Self {
             passthrough,
+            card_pins: Mutex::new(state.pinned_extents.card_fds),
             assigned_gpus: state.assigned_gpus,
             capabilities: state.capabilities,
             driver_abi: state.driver_abi,
@@ -1305,6 +1322,10 @@ fn encode_pinned_snapshot(
     enc: &mut WireEncoder,
     snap: &PinnedExtentSnapshot,
 ) -> Result<(), PassthroughError> {
+    enc.len(snap.card_fds.len(), NV_MAX_DEVICES, "card pins")?;
+    for fd in &snap.card_fds {
+        enc.u32(fd.0);
+    }
     enc.u64(snap.next_pin_id);
     enc.len(snap.pins.len(), MAX_UPGRADE_PINS, "pinned_extents")?;
     for p in &snap.pins {
@@ -1331,6 +1352,11 @@ fn encode_pinned_snapshot(
 fn decode_pinned_snapshot(
     dec: &mut WireDecoder<'_>,
 ) -> Result<PinnedExtentSnapshot, PassthroughError> {
+    let count = dec.len(NV_MAX_DEVICES, 4, "card pins")?;
+    let mut card_fds = Vec::with_capacity(count);
+    for _ in 0..count {
+        card_fds.push(BrokerFdId(dec.u32()?));
+    }
     let next_pin_id = dec.u64()?;
     let count = dec.len(MAX_UPGRADE_PINS, 61, "pinned_extents")?;
     let mut pins = Vec::with_capacity(count);
@@ -1361,5 +1387,9 @@ fn decode_pinned_snapshot(
             rm_owner,
         });
     }
-    Ok(PinnedExtentSnapshot { next_pin_id, pins })
+    Ok(PinnedExtentSnapshot {
+        card_fds,
+        next_pin_id,
+        pins,
+    })
 }

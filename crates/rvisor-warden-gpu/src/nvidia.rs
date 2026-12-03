@@ -1194,6 +1194,7 @@ const fn is_safe_uvm_simple(cmd: u32) -> bool {
 /// [`DriverAbi`] version tables, and [`SnapshotGate`].
 pub struct NvidiaProxy<B: BrokerTransport> {
     passthrough: PassthroughDevice<B>,
+    card_pins: Mutex<Vec<BrokerFdId>>,
     assigned_gpus: Vec<AssignedGpu>,
     capabilities: CapabilityMask,
     driver_abi: Option<DriverAbi>,
@@ -1220,7 +1221,39 @@ pub struct NvidiaProxy<B: BrokerTransport> {
     next_uvm_mapping_id: AtomicU64,
 }
 
+impl<B: BrokerTransport> Drop for NvidiaProxy<B> {
+    fn drop(&mut self) {
+        if self.role() == crate::passthrough::BrokerRole::Active {
+            for fd in self.card_pins.get_mut().unwrap_or_else(|e| e.into_inner()) {
+                let _ = self.passthrough.broker().close_fd(*fd);
+            }
+        }
+    }
+}
+
 impl<B: BrokerTransport> NvidiaProxy<B> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pin_cards(&mut self, flags: u32) -> Result<(), String> {
+        let pins = self.card_pins.get_mut().unwrap_or_else(|e| e.into_inner());
+        for gpu in &self.assigned_gpus {
+            let path = format!("{}/nvidia{}", self.dev_dir, gpu.host_minor);
+            let fd = self
+                .passthrough
+                .broker()
+                .open_device(&path, flags)
+                .map_err(|e| format!("does not open {path}: {e}"))?;
+            pins.push(fd);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn relinquish_card_pins(&self) {
+        self.card_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     /// Construct a new NVIDIA proxy, strictly renumbering assigned host GPUs
     /// from `0..N` in guest-visible minors, device instances, and virtual GPU IDs
     /// (capped at [`NV_MAX_DEVICES`] matching the NVIDIA ioctl wire table limit).
@@ -1305,6 +1338,7 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
         let filter = build_nvidia_ioctl_filter();
         Self {
             passthrough: PassthroughDevice::new(broker),
+            card_pins: Mutex::new(Vec::new()),
             assigned_gpus,
             capabilities,
             driver_abi,

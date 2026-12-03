@@ -416,17 +416,18 @@ mod install {
 
     use rvisor_kernel_fs::{Filesystem, Vfs};
     use rvisor_kernel_table::RegisteredThread;
+    use rvisor_warden_gpuio::nv_query as rm;
 
     use super::{SandboxDevices, SandboxGpus};
-    use crate::abi::structs::NvIoctlCardInfo;
+    use crate::abi::structs::{NvIoctlCardInfo, Nvos54Parameters};
     use crate::broker_transport::GpuioBrokerTransport;
     use crate::chardev::{
         DeviceRegistry, NvidiaDeviceFile, install_dxg_device, install_nvidia_devices,
         install_nvidia_devices_mappable,
     };
     use crate::dxg::{DXG_DEVICE_PATH, DxgProxy, probe_host_adapters};
-    use crate::nvidia::{HostGpuConfig, NV_MAX_DEVICES, NvidiaProxy};
-    use crate::passthrough::{BrokerTransport, CapabilityMask, PassthroughFd};
+    use crate::nvidia::{GpuUuid, HostGpuConfig, NV_MAX_DEVICES, NvidiaProxy};
+    use crate::passthrough::{BrokerFdId, BrokerTransport, CapabilityMask, StagedBlock};
 
     const O_RDWR: u32 = 2;
     const CARD_INFO_LEN: usize = NV_MAX_DEVICES * NvIoctlCardInfo::SIZE;
@@ -510,16 +511,11 @@ mod install {
     /// and, when given, PCI ids.
     fn check_card_table(
         transport: &GpuioBrokerTransport,
-        dev_dir: &str,
+        fd: BrokerFdId,
         gpus: &[HostGpuConfig],
     ) -> Result<(), String> {
-        let ctl = format!("{dev_dir}/nvidiactl");
-        let fd = transport
-            .open_device(&ctl, O_RDWR)
-            .map_err(|e| format!("does not open {ctl}: {e}"))?;
         let mut table = vec![0u8; CARD_INFO_LEN];
         let ret = transport.ioctl(fd, NV_ESC_CARD_INFO_IOWR, 0, &mut table);
-        let _ = transport.close_fd(fd);
         match ret {
             Ok(0) => {}
             Ok(r) => return Err(format!("NV_ESC_CARD_INFO returned {r}")),
@@ -561,6 +557,83 @@ mod install {
                     }
                 ));
             }
+        }
+        Ok(())
+    }
+
+    fn ioctl_result(ret: Result<i32, crate::passthrough::PassthroughError>) -> Result<(), String> {
+        match ret {
+            Ok(0) => Ok(()),
+            Ok(r) => Err(format!("ioctl returned {r}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn driver_uuid(
+        transport: &GpuioBrokerTransport,
+        fd: BrokerFdId,
+        client: u32,
+        gpu_id: u32,
+    ) -> Result<GpuUuid, String> {
+        let params = rm::encode_gpu_uuid_req(gpu_id, rm::UuidFormat::Binary);
+        let primary = rm::encode_nvos54_control(
+            client,
+            client,
+            rm::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID,
+            0,
+            params.len() as u32,
+        );
+        let cmd = rm::linux_iowr(rm::NV_IOCTL_MAGIC, rm::NV_ESC_RM_CONTROL, primary.len());
+        let mut block = StagedBlock::new(primary.to_vec());
+        let at = block.push(std::mem::offset_of!(Nvos54Parameters, params), &params);
+        ioctl_result(transport.ioctl_block(fd, cmd, &mut block))?;
+        let status = rm::decode_nvos54_status(block.bytes[..primary.len()].try_into().unwrap());
+        if status != 0 {
+            return Err(format!("RM_CONTROL status {status:#x}"));
+        }
+        let reply = block.bytes[at..].try_into().unwrap();
+        rm::decode_gpu_uuid_binary(reply)
+            .map(GpuUuid::from_bytes)
+            .ok_or_else(|| "invalid driver UUID length (expected 16 bytes)".into())
+    }
+
+    fn check_uuids(
+        transport: &GpuioBrokerTransport,
+        fd: BrokerFdId,
+        gpus: &[HostGpuConfig],
+    ) -> Result<(), String> {
+        let Some(first) = gpus.first() else {
+            return Ok(());
+        };
+        let error = |gpu: &HostGpuConfig, why: String| {
+            format!("minor {}: {why}, expected {}", gpu.host_minor, gpu.uuid)
+        };
+        let mut alloc = rm::encode_nvos64_alloc(0, 0, 0, rm::NV01_ROOT_CLIENT, 0, 0);
+        let cmd = rm::linux_iowr(rm::NV_IOCTL_MAGIC, rm::NV_ESC_RM_ALLOC, alloc.len());
+        ioctl_result(transport.ioctl(fd, cmd, 0, &mut alloc)).map_err(|e| error(first, e))?;
+        let (client, status) = rm::decode_nvos64_reply(&alloc);
+        if status != 0 || client == 0 {
+            return Err(error(
+                first,
+                format!("RM_ALLOC status {status:#x}, client {client:#x}"),
+            ));
+        }
+        let checked = gpus.iter().try_for_each(|gpu| {
+            let uuid =
+                driver_uuid(transport, fd, client, gpu.host_gpu_id).map_err(|e| error(gpu, e))?;
+            if uuid != gpu.uuid {
+                return Err(error(gpu, format!("driver UUID {uuid}")));
+            }
+            Ok(())
+        });
+        let mut free = rm::encode_nvos00_free(client, client, client);
+        let cmd = rm::linux_iowr(rm::NV_IOCTL_MAGIC, rm::NV_ESC_RM_FREE, free.len());
+        let freed = ioctl_result(transport.ioctl(fd, cmd, 0, &mut free));
+        checked?;
+        freed.map_err(|e| error(first, e))?;
+        let status = rm::decode_nvos00_status(&free);
+        if status != 0 {
+            return Err(error(first, format!("RM_FREE status {status:#x}")));
         }
         Ok(())
     }
@@ -608,9 +681,7 @@ mod install {
                     gpus,
                     ..
                 } => {
-                    check_card_table(&transport, dev_dir, gpus)
-                        .map_err(|e| format!("GPU broker {broker}: {e}"))?;
-                    let proxy = NvidiaProxy::with_driver_version_str(
+                    let mut proxy = NvidiaProxy::with_driver_version_str(
                         transport,
                         gpus.clone(),
                         CapabilityMask::DEFAULT_COMPUTE,
@@ -619,21 +690,23 @@ mod install {
                     )
                     .map_err(|e| format!("NVIDIA driver {driver}: {e}"))?
                     .with_dev_dir(dev_dir.as_str());
-                    let probe = |what: String, opened: Result<PassthroughFd, _>| {
-                        let fd = opened.map_err(|e| {
-                            format!("GPU broker {broker} does not open {what}: {e}")
-                        })?;
-                        proxy
-                            .close_fd(fd.guest_fd)
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    };
-                    probe(format!("{dev_dir}/nvidiactl"), proxy.open_ctl(O_RDWR))?;
-                    probe(format!("{dev_dir}/nvidia-uvm"), proxy.open_uvm(O_RDWR))?;
-                    for gpu in proxy.assigned_gpus() {
-                        let what = format!("{dev_dir}/nvidia{}", gpu.host_minor);
-                        probe(what, proxy.open_gpu(gpu.virtual_index, O_RDWR))?;
-                    }
+                    proxy
+                        .pin_cards(O_RDWR)
+                        .map_err(|e| format!("GPU broker {broker} {e}"))?;
+                    let transport = proxy.passthrough().broker();
+                    let ctl = format!("{dev_dir}/nvidiactl");
+                    let fd = transport
+                        .open_device(&ctl, O_RDWR)
+                        .map_err(|e| format!("GPU broker {broker} does not open {ctl}: {e}"))?;
+                    let checked = check_card_table(transport, fd, gpus)
+                        .and_then(|()| check_uuids(transport, fd, gpus));
+                    let closed = transport.close_fd(fd);
+                    checked.map_err(|e| format!("GPU broker {broker}: {e}"))?;
+                    closed.map_err(|e| e.to_string())?;
+                    let uvm = proxy.open_uvm(O_RDWR).map_err(|e| {
+                        format!("GPU broker {broker} does not open {dev_dir}/nvidia-uvm: {e}")
+                    })?;
+                    proxy.close_fd(uvm.guest_fd).map_err(|e| e.to_string())?;
                     let proxy = Arc::new(proxy);
                     let device_file = match registry {
                         Some(registry) => install_nvidia_devices_mappable(
