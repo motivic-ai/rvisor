@@ -1470,6 +1470,57 @@ fn lifecycle_hook_panic_in_on_exit_committed_is_isolated() {
 }
 
 #[test]
+fn restart_removes_job_dir_for_committed_exit() {
+    use rvisor_worker::journal::{ExitOutboxRecord, JournalData, JournalStore};
+
+    let tmp = TempDir::new("rvisor-outbox");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cfg = make_worker_config(
+        listener.local_addr().unwrap(),
+        &tmp.0,
+        tmp.0.join("unused"),
+        0,
+    );
+    let record = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: JobId::new(11, 1101),
+        worker_id: 7,
+        attempt: Attempt(2),
+        epoch: PlacementEpoch(3),
+        reason: ExitReason::Exited,
+        exit_code: 42,
+        exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+    JournalStore::open(cfg.journal_dir.clone())
+        .unwrap()
+        .save(&JournalData {
+            exit_outbox: vec![ExitOutboxRecord {
+                record,
+                result: BlobId::ZERO,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let dir = cfg.journal_dir.join("s-b-44d-2-3.d");
+    let sibling = cfg.journal_dir.join("s-b-44d-2-4.d");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    fs::write(dir.join("upper.ext4"), b"disk").unwrap();
+
+    let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
+    let mut cp = accept_and_join(&listener);
+    let reported = wait_for_exit_report(&mut cp, record.job_id);
+    drop(cp);
+    assert!(wait_until(Duration::from_secs(10), || worker.is_finished()));
+    worker.join().unwrap().unwrap();
+    assert_eq!(reported, record);
+    assert!(!dir.exists());
+    assert!(!sibling.exists());
+}
+
+#[test]
 fn restart_recovered_exit_cleans_up_exact_stale_cgroup_dir() {
     use rvisor_worker::journal::{ActiveSandboxRecord, JournalData, JournalStore};
 
