@@ -12358,3 +12358,99 @@ test exit=0
 ```
 
 </details>
+
+## One worker with the scrub command on the card: idle, held, and cut by its timeout (2026-12-03, L40S, driver 615.71.09)
+
+`crates/rvisor-warden-gpu/tools/native_gpu_scrub_worker.sh clean|held|timeout NEW_DIRECTORY` starts a scheduler, an
+API and one `rvisor-worker` with `--gpu-every-job --gpu-scrub-command <native_gpu_scrub.sh>` on a host with one
+card, submits jobs of a 129-byte program that exits 0, and checks what the worker did: its scrub lines, the
+admission replies on its own connection to the scheduler (read through a loopback relay), the clean mark, and the
+card's list of compute processes, each at the moments the script's header names. It prints one line per expected
+observation, `ok: ...` or `MISSING: ...`; when it reaches that summary it exits 0 only if every line is `ok` and it
+recorded no error, in its teardown too. This is a check of behaviour. The `wall_ms` values are the scrub command's
+own, relayed by the worker; nothing here is a benchmark and no time below decides anything.
+
+Everything below except the script's printed lines is the author's account: the build, that the commands were
+invoked as written, the comparison of the files, the machine, the exit statuses, the empty standard error, and
+the readings of the card and of the host before, during and after, which a wrapper that is not committed took.
+
+- **Commands:** from the repository root, after `cargo build -p rvisor -p rvisor-image -p rvisor-warden
+  -p rvisor-worker -p rvisor-infra-scheduler -p rvisor-infra-api` (the `dev` profile, exit 0):
+  `crates/rvisor-warden-gpu/tools/native_gpu_scrub_worker.sh clean DIR`, the same with `held`, with `timeout`,
+  and `SCRUB_TIMEOUT_MS=8000 crates/rvisor-warden-gpu/tools/native_gpu_scrub_worker.sh timeout DIR`, each with a
+  directory of its own. Once each, one after the other.
+- **Commit:** `7db1f892` on this branch, which adds the script, on `main` at `30dcd8b2`: the worker, the scrub
+  command and the other executables are `main`'s at that commit. The files on the host were compared one by one
+  against the commit (2,316 files, none different, none extra). The host copy has no `.git`, so the script's two
+  `git` commands exited 128 there, which it records and does not check.
+- **Machine:** one NVIDIA L40S (driver 615.71.09, persistence mode on) in a shared x86_64 Linux virtual machine
+  (AMD EPYC 7R13, 32 virtual CPUs, kernel 7.0.0-1017), `rustc 1.100.0`, bash 5.2, 3 December 2026, 05:44:04 to
+  05:44:59 UTC, 1-minute load 8.35 before the first run. The worker ran as root, configured to start the broker as
+  the calling user. Before and after each run `nvidia-smi` read 0 MiB in use and no compute process, and after
+  each no cgroup of a run under `/sys/fs/cgroup` and no scratch directory of a run under `/tmp` was found.
+
+| run | exit | the script's lines |
+|---|---|---|
+| `clean` | 0 | 6 of 6 `ok`: a first scrub line `success` with 45,104 of 45,539 MiB covered and `wall_ms=12750`; job 1 `Admitted`, exit code 0; a second scrub line `success`, `wall_ms=12883`; job 2, submitted after that line was read, `Admitted`, exit code 0 |
+| `held` | 0 | 5 of 5 `ok`: the holder on the card at 682 MiB before the worker started; a scrub line `scrub command failed; exit status: 1` whose dirty verdict names the holder's pid; two jobs `Refused(NoCapacity)`; one scrub line in all and no clean mark when the worker had exited, the holder still alive |
+| `timeout`, 3,000 ms | 0 | 4 of 4 `ok`: `scrub command timed out; signal: 9 (SIGKILL)`; at one reading the command's group leader gone and the worker alone in its cgroup; a job `Refused(NoCapacity)`; an empty list of compute processes at a reading before the worker's shutdown and at one after it |
+| `timeout`, 8,000 ms | 0 | 4 of 4 `ok`, the same observations. The wrapper's samples of the card, one every 0.55 s, read 45,539 MiB in use at 14 samples in a row, the last of them before the script saw the worker's line, and 0 MiB at the next |
+
+- **What the four runs show.** On this card, with the worker and the scrub command of `main`: a job submitted
+  after a scrub line that says clean was admitted, twice, and a second such line appeared between the two jobs;
+  two jobs submitted while another process held the card, and one submitted after a scrub that was cut, were
+  refused with `NoCapacity`, with no clean mark at the script's checks; after the cut the card listed no compute
+  process at the script's two readings. One run each.
+- **What they do not show.** That a job is admitted only after a clean scrub: the script submits job 2 after
+  it has read the second line, so what the worker answers to a job sent during a release scrub was not asked.
+  That the refusals have the scrub as their cause: `NoCapacity` is the answer, and the worker gives it for other
+  shortages too. A restart of the worker after a dirty or cut scrub. A descendant of the command that leaves its
+  process group. A worker killed during a scrub. More than one card, MIG. What a guest can do with the card: the
+  job exits at once. Where in the scrub either cut fell: the wrapper's samples are of the card's total, do not say
+  whose memory it was, and do not show the moment of the kill.
+- **The script's own failure paths were not run:** an interrupted run, a worker that does not stop, a process
+  left in the run's cgroup, a service that exits by itself, a reply the case does not allow, a full disk under
+  the output directory. `SCRUB_CMD` and `BIN_DIR` set by the caller, a release build and a checkout with `.git`
+  were not run either. `crates/rvisor-warden-gpuio/tests/native_probe_selftest.rs` runs `bash -n` on the script
+  and parses the Python inside it; nothing else of it is tested without a card.
+
+Raw output: the script's standard output in each run, which writes the card's UUID as `<UUID>`.
+
+`clean`:
+
+```text
+ok: one startup scrub | rvisor-worker: GPU scrub GpuSlotKey { host_minor: 0, uuid: GpuUuid(<UUID>), mig_gi_id: None, mig_ci_id: None }: success; exit status: 0; scrub: clean card=<UUID> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=12750
+ok: first admission | request=9310ae071012ff81760b97c025ed5cfa job=job-0000000000000001 attempt=1 Admitted payload=9310ae071012ff81760b97c025ed5cfa00000100000000000000010000000000
+ok: first guest exited zero | job-0000000000000001 exit: reason=exited exit_code=0 exit_count=1 exited_at_unix_ms=1796276657578
+ok: release scrub | rvisor-worker: GPU scrub GpuSlotKey { host_minor: 0, uuid: GpuUuid(<UUID>), mig_gi_id: None, mig_ci_id: None }: success; exit status: 0; scrub: clean card=<UUID> covered_mib=45102 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=12883
+ok: second admission after release scrub | request=91060a186593c801ddf27d2206cf1c25 job=job-0000000000000002 attempt=1 Admitted payload=91060a186593c801ddf27d2206cf1c2500000200000000000000010000000000
+ok: second guest exited zero | job-0000000000000002 exit: reason=exited exit_code=0 exit_count=1 exited_at_unix_ms=1796276670587
+```
+
+`held`:
+
+```text
+ok: holder ready and on card | HOLDING pid=3401883 mib=256 | 3401883, 682 MiB
+ok: exit 1 with dirty verdict | rvisor-worker: GPU scrub GpuSlotKey { host_minor: 0, uuid: GpuUuid(<UUID>), mig_gi_id: None, mig_ci_id: None }: scrub command failed; exit status: 1; scrub: dirty: before: compute processes on the card: 3401883 
+ok: first NoCapacity | request=16e73d0c7e8c6912e44151b1dac7bfc3 job=job-0000000000000001 attempt=1 Refused(NoCapacity) payload=16e73d0c7e8c6912e44151b1dac7bfc300000100000000000000010000000105
+ok: second NoCapacity | request=046a6a1a58db57e89c4ee8817ee8cef4 job=job-0000000000000002 attempt=1 Refused(NoCapacity) payload=046a6a1a58db57e89c4ee8817ee8cef400000200000000000000010000000105
+ok: dirty without a retry through worker shutdown | scrubs=1 clean_marks=0 | rvisor-worker: GPU scrub GpuSlotKey { host_minor: 0, uuid: GpuUuid(<UUID>), mig_gi_id: None, mig_ci_id: None }: scrub command failed; exit status: 1; scrub: dirty: before: compute processes on the card: 3401883 
+```
+
+`timeout`:
+
+```text
+ok: command group killed and direct child reaped | rvisor-worker: GPU scrub GpuSlotKey { host_minor: 0, uuid: GpuUuid(<UUID>), mig_gi_id: None, mig_ci_id: None }: scrub command timed out; signal: 9 (SIGKILL);  | pgid=3402537 remaining=3402511
+ok: dirty slot refuses job | request=3a1b367ec5aa41f9f95a0a878432e797 job=job-0000000000000001 attempt=1 Refused(NoCapacity) payload=3a1b367ec5aa41f9f95a0a878432e79700000100000000000000010000000105
+ok: no scrub process on card before teardown | post-timeout-apps.stdout: 0 rows, nvidia-smi exit 0
+ok: no scrub process on card after teardown | after-apps.stdout: 0 rows, nvidia-smi exit 0
+```
+
+`SCRUB_TIMEOUT_MS=8000`, `timeout`:
+
+```text
+ok: command group killed and direct child reaped | rvisor-worker: GPU scrub GpuSlotKey { host_minor: 0, uuid: GpuUuid(<UUID>), mig_gi_id: None, mig_ci_id: None }: scrub command timed out; signal: 9 (SIGKILL);  | pgid=3403882 remaining=3403855
+ok: dirty slot refuses job | request=addc2632a0a4e078ab26d0e2ab711ecc job=job-0000000000000001 attempt=1 Refused(NoCapacity) payload=addc2632a0a4e078ab26d0e2ab711ecc00000100000000000000010000000105
+ok: no scrub process on card before teardown | post-timeout-apps.stdout: 0 rows, nvidia-smi exit 0
+ok: no scrub process on card after teardown | after-apps.stdout: 0 rows, nvidia-smi exit 0
+```
