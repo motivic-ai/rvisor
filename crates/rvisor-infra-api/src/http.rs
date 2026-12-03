@@ -50,20 +50,18 @@ impl HttpRequest {
             .map(|(_, v)| v.as_str())
     }
 
+    pub(crate) fn query_pairs(&self) -> impl DoubleEndedIterator<Item = (&str, &str)> {
+        self.query
+            .as_deref()
+            .unwrap_or_default()
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+    }
+
     /// Look up a query parameter by exact key (returns the last occurrence if repeated).
     pub(crate) fn query_param(&self, key: &str) -> Option<&str> {
-        let q = self.query.as_deref()?;
-        let mut found = None;
-        for pair in q.split('&') {
-            if pair.is_empty() {
-                continue;
-            }
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if k == key {
-                found = Some(v);
-            }
-        }
-        found
+        self.query_pairs().rfind(|(k, _)| *k == key).map(|(_, v)| v)
     }
 
     /// Determine whether the caller prefers a JSON response per Issue #4 content negotiation:

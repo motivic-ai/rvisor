@@ -309,6 +309,11 @@ impl WorkflowStore {
         now_ms: u64,
     ) -> Result<WorkflowDefinition, WorkflowError> {
         validate_workflow_name(&input.name)?;
+        if input.runtime == JobRuntime::Vivid {
+            return Err(WorkflowError::InvalidInput(
+                crate::routes::VIVID_SANDBOX_ONLY.to_owned(),
+            ));
+        }
         if let Some(ref desc) = input.description {
             validate_description(desc)?;
         }
@@ -393,6 +398,11 @@ impl WorkflowStore {
         now_ms: u64,
     ) -> Result<WorkflowDefinition, WorkflowError> {
         validate_workflow_name(name)?;
+        if patch.runtime == Some(JobRuntime::Vivid) {
+            return Err(WorkflowError::InvalidInput(
+                crate::routes::VIVID_SANDBOX_ONLY.to_owned(),
+            ));
+        }
         if let Some(Some(ref desc)) = patch.description {
             validate_description(desc)?;
         }
@@ -1069,7 +1079,7 @@ fn parse_workflow_runtime(raw: &str) -> Result<JobRuntime, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
-        "vivid" => Err("runtime `vivid` is reserved and not yet implemented".to_owned()),
+        "vivid" => Err(crate::routes::VIVID_SANDBOX_ONLY.to_owned()),
         other => Err(format!(
             "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
         )),
@@ -2202,7 +2212,7 @@ mod tests {
     }
 
     #[test]
-    fn tier_and_runtime_exhaustive_round_trip() {
+    fn tier_and_runtime_round_trip_refuses_vivid_workflows() {
         for tier in [JobTier::OnDemand, JobTier::Spot, JobTier::Batch] {
             let s = job_tier_to_str(tier);
             assert_eq!(parse_workflow_tier(s).unwrap(), tier);
@@ -2215,8 +2225,32 @@ mod tests {
             assert_eq!(parse_workflow_runtime(s).unwrap(), rt);
         }
         assert!(parse_workflow_runtime("vm").is_err());
-        let reserved = parse_workflow_runtime("vivid").unwrap_err();
-        assert!(reserved.contains("`vivid` is reserved"), "{reserved}");
+        let refusal = parse_workflow_runtime("vivid").unwrap_err();
+        assert!(refusal.contains("`vivid` runs sandboxes only"), "{refusal}");
+    }
+
+    #[test]
+    fn workflow_store_refuses_vivid_on_create_and_patch() {
+        let store = WorkflowStore::new();
+        let mut input = sample_input("example");
+        input.runtime = JobRuntime::Vivid;
+        let refusal = store.create_workflow(1, input, 1).unwrap_err();
+        assert!(
+            matches!(refusal, WorkflowError::InvalidInput(msg) if msg.contains("`vivid` runs sandboxes only"))
+        );
+        let original = store
+            .create_workflow(1, sample_input("example"), 2)
+            .unwrap();
+        let patch = PatchWorkflowInput {
+            enabled: Some(false),
+            runtime: Some(JobRuntime::Vivid),
+            ..Default::default()
+        };
+        let refusal = store.patch_workflow(1, "example", patch, 3).unwrap_err();
+        assert!(
+            matches!(refusal, WorkflowError::InvalidInput(msg) if msg.contains("`vivid` runs sandboxes only"))
+        );
+        assert_eq!(store.get_workflow(1, "example"), Some(original));
     }
 
     #[test]

@@ -459,3 +459,102 @@ fn stable_groups_share_a_pack_and_leave_other_groups_intact_after_an_edit() {
         assert_ne!(before[0], after[0]);
     }
 }
+
+const FLOOR_FILES: [(&str, &[u8]); 7] = [
+    ("a/deep/leaf", b"aa"),
+    ("a/own", b"bbbb"),
+    ("b/child/leaf", b"c"),
+    ("b/empty", b""),
+    ("b/large", b"directly stored"),
+    ("root", b"dd"),
+    ("z/leaf", b"eeeeee"),
+];
+
+fn floor_fixture(store: &Store) -> [ContextEntry; FLOOR_FILES.len()] {
+    FLOOR_FILES.map(|(path, data)| {
+        store.put_data(data).unwrap();
+        file(path, data)
+    })
+}
+
+fn floor_options(cap: usize) -> ContextUploadOptions {
+    ContextUploadOptions {
+        ingest: rvisor_image::IngestOptions::default()
+            .with_blob_cap(cap)
+            .with_small_file_threshold(6),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn floor_zero_matches_the_directory_image() {
+    let opts = floor_options(12);
+    let store = Store::default();
+    let entries = floor_fixture(&store);
+    let mut hybrid = LayoutReceiver::new(&store, &opts, ContextLayout::HybridDirectory);
+    let id = committed(hybrid.commit(&entries).unwrap()).0;
+    // The content-addressed index on main at f1b07ff34 for this fixture.
+    assert_eq!(
+        id.digest,
+        [
+            32, 130, 174, 24, 91, 32, 103, 247, 24, 96, 60, 106, 194, 163, 244, 116, 30, 208, 62,
+            2, 191, 212, 83, 211, 1, 39, 203, 133, 22, 205, 175, 85
+        ]
+    );
+    let mut floor = LayoutReceiver::new(&store, &opts, ContextLayout::HybridFloor { floor: 0 });
+    assert_eq!(committed(floor.commit(&entries).unwrap()), (id, 0));
+}
+
+#[test]
+fn high_floor_packs_all_small_files_in_path_order_up_to_the_blob_cap() {
+    for (cap, packs) in [
+        (32, vec![b"aabbbbcddeeeeee".as_slice()]),
+        (12, vec![b"aabbbbcdd".as_slice(), b"eeeeee"]),
+    ] {
+        let opts = floor_options(cap);
+        let store = Store::default();
+        let mut entries = floor_fixture(&store);
+        entries.reverse();
+        let mut receiver =
+            LayoutReceiver::new(&store, &opts, ContextLayout::HybridFloor { floor: 100 });
+        let id = committed(receiver.commit(&entries).unwrap()).0;
+        let reader = ImageReader::load(&store, &id).unwrap();
+        assert_eq!(reader.refs().len(), packs.len() + 1);
+        for bytes in packs.into_iter().chain([b"directly stored".as_slice()]) {
+            assert!(reader.refs().contains(&hash_data(bytes)));
+        }
+        for (path, bytes) in FLOOR_FILES {
+            let ino = reader.resolve_path(path).unwrap().unwrap();
+            assert_eq!(reader.read_file(&store, ino).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn floor_keeps_complete_subtrees_and_rereads_only_the_edited_group() {
+    let opts = floor_options(12);
+    let store = Store::default();
+    let mut entries = floor_fixture(&store);
+    let mut receiver = LayoutReceiver::new(&store, &opts, ContextLayout::HybridFloor { floor: 6 });
+    let id = committed(receiver.commit(&entries).unwrap()).0;
+    let reader = ImageReader::load(&store, &id).unwrap();
+    // a reaches the floor with its child, z reaches it alone, and b/child joins the root.
+    let packs = [b"aabbbb".as_slice(), b"eeeeee", b"cdd", b"directly stored"];
+    assert_eq!(reader.refs().len(), packs.len());
+    for bytes in packs {
+        assert!(reader.refs().contains(&hash_data(bytes)));
+    }
+    entries[2] = file("b/child/leaf", b"C");
+    store.put_data(b"C").unwrap();
+    store.data_reads.lock().unwrap().clear();
+    let edited = committed(receiver.commit(&entries).unwrap()).0;
+    assert_eq!(
+        *store.data_reads.lock().unwrap(),
+        [hash_data(b"C"), hash_data(b"dd")]
+    );
+    let reader = ImageReader::load(&store, &edited).unwrap();
+    assert!(reader.refs().contains(&hash_data(b"Cdd")));
+    for bytes in [b"aabbbb".as_slice(), b"eeeeee"] {
+        assert!(reader.refs().contains(&hash_data(bytes)));
+    }
+}

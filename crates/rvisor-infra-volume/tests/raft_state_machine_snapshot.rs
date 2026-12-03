@@ -22,11 +22,11 @@ use rvisor_infra_log::raft::{
 use rvisor_infra_volume::{
     EXTENT_ALIGN, ExtentBacking, ExtentDelta, HeldLease, InodeId, LeaseMode, ListenEndpoint,
     LocalWalVolumeLog, LockKind, LockResult, LogEntry, ManualClock, ROOT_INODE, RaftVolumeLog,
-    SessionId, SystemClock, TREE_SHARD_FANOUT, VOLUME_PROTO_VERSION, VOLUME_RAFT_SNAPSHOT_MAGIC,
-    VOLUME_RAFT_SNAPSHOT_VERSION, VolumeClient, VolumeConfig, VolumeError, VolumeId, VolumeLog,
-    VolumeRaftStateMachine, VolumeRequest, VolumeRequestEnvelope, VolumeResponse, VolumeServer,
-    VolumeService, VolumeServiceConfig, VolumeTreeSnapshot, shard_for_inode,
-    validate_raft_state_dir,
+    RecallNotice, RecallReason, SessionId, SystemClock, TREE_SHARD_FANOUT, VOLUME_PROTO_VERSION,
+    VOLUME_RAFT_SNAPSHOT_MAGIC, VOLUME_RAFT_SNAPSHOT_VERSION, VolumeClient, VolumeConfig,
+    VolumeError, VolumeId, VolumeLog, VolumeRaftStateMachine, VolumeRequest, VolumeRequestEnvelope,
+    VolumeResponse, VolumeServer, VolumeService, VolumeServiceConfig, VolumeTreeSnapshot,
+    shard_for_inode, validate_raft_state_dir,
 };
 use rvisor_protocol::{JobId, LeaderTerm, PlacementEpoch, WireError};
 
@@ -395,7 +395,7 @@ fn rvvr_snapshot_roundtrip_async_determinism_and_corruption_rejection() {
     );
 
     // Hold an exclusive lease on file_ino from job 101 and trigger a recall from job 102
-    // so both file_leases, recall_queues, and recall_heap are populated in the snapshot.
+    // so both file_leases and recall_heap are populated in the snapshot.
     seq1 += 1;
     let ex_epoch = match svc
         .execute(VolumeRequestEnvelope {
@@ -1604,15 +1604,15 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
 }
 
 #[test]
-fn snapshot_legacy_versions_refused_and_v5_validates_session_volume_and_tenant() {
+fn snapshot_legacy_versions_refused_and_v6_validates_session_volume_and_tenant() {
     assert_eq!(
-        VOLUME_RAFT_SNAPSHOT_VERSION, 5,
-        "RVVR snapshot version must be 5"
+        VOLUME_RAFT_SNAPSHOT_VERSION, 6,
+        "RVVR snapshot version must be 6"
     );
 
-    // 1. Valid CRC32C v1..v4 RVVR snapshots must be refused cleanly on restore_from_bytes,
+    // 1. Valid CRC32C v1..v5 RVVR snapshots must be refused cleanly on restore_from_bytes,
     //    StateMachine::restore_snapshot (InstallSnapshot path), and RaftNode::spawn.
-    for legacy_ver in [1u16, 2u16, 3u16, 4u16] {
+    for legacy_ver in [1u16, 2u16, 3u16, 4u16, 5u16] {
         let legacy_snap = build_empty_legacy_rvvr_snapshot(legacy_ver, 5, 1);
         let mut sm = VolumeRaftStateMachine::new();
         let err = sm
@@ -1668,8 +1668,8 @@ fn snapshot_legacy_versions_refused_and_v5_validates_session_volume_and_tenant()
         );
     }
 
-    // 2. Produce a genuine v4 RVVR snapshot with volume 700 (tenant 7) and an active session for tenant 7.
-    let cluster = StatefulVolumeCluster::start("v4-snap-tenant", 1, WalDurability::InMemory);
+    // 2. Produce a genuine v6 RVVR snapshot with volume 700 (tenant 7) and an active session for tenant 7.
+    let cluster = StatefulVolumeCluster::start("v6-snap-tenant", 1, WalDurability::InMemory);
     let node = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
     let raft_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&node)));
     let svc = VolumeService::open(
@@ -1700,18 +1700,18 @@ fn snapshot_legacy_versions_refused_and_v5_validates_session_volume_and_tenant()
         .unwrap();
     assert!(sid > 0);
 
-    let snap_v4 = node
+    let snap_v6 = node
         .query_state(|sm| sm.encode_snapshot().unwrap())
         .unwrap();
     assert_eq!(
-        u16::from_le_bytes([snap_v4[4], snap_v4[5]]),
+        u16::from_le_bytes([snap_v6[4], snap_v6[5]]),
         VOLUME_RAFT_SNAPSHOT_VERSION
     );
 
     // Clean round-trip succeeds and preserves client_instance.
     let mut restored = VolumeRaftStateMachine::new();
-    restored.restore_from_bytes(&snap_v4).unwrap();
-    assert_eq!(restored.encode_to_bytes().unwrap(), snap_v4);
+    restored.restore_from_bytes(&snap_v6).unwrap();
+    assert_eq!(restored.encode_to_bytes().unwrap(), snap_v6);
     assert_eq!(
         restored.session_client_instance(700, JobId::new(1, 77)),
         Some(0xCAFE_BABE)
@@ -1729,38 +1729,38 @@ fn snapshot_legacy_versions_refused_and_v5_validates_session_volume_and_tenant()
     assert!(restored.fatal_error().is_none());
     assert_eq!(
         restored.encode_to_bytes().unwrap(),
-        snap_v4,
+        snap_v6,
         "failed v2 restore_snapshot must leave populated volumes and sessions intact"
     );
 
     // Locate the single active session record near the tail:
     // vol_id(8) + job_id(10) + session_id(8) + tenant_id(8) + placement_epoch(8)
-    // + client_instance(8) + applied_seqs_len(4) + fenced_len(4) + pauses_len(4) + recalls_len(4) + crc(4) = 70 bytes.
-    let len = snap_v4.len();
-    let vol_off = len - 70;
-    let tenant_off = len - 44;
-    assert_eq!(&snap_v4[vol_off..vol_off + 8], &700u64.to_le_bytes());
-    assert_eq!(&snap_v4[tenant_off..tenant_off + 8], &7u64.to_le_bytes());
+    // + client_instance(8) + applied_seqs_len(4) + fenced_len(4) + pauses_len(4) + crc(4) = 66 bytes.
+    let len = snap_v6.len();
+    let vol_off = len - 66;
+    let tenant_off = len - 40;
+    assert_eq!(&snap_v6[vol_off..vol_off + 8], &700u64.to_le_bytes());
+    assert_eq!(&snap_v6[tenant_off..tenant_off + 8], &7u64.to_le_bytes());
 
     // Mutate session tenant_id from 7 to 8 and re-sign CRC32C -> MUST fail with CorruptLog.
-    let mut wrong_tenant_snap = snap_v4.clone();
+    let mut wrong_tenant_snap = snap_v6.clone();
     wrong_tenant_snap[tenant_off..tenant_off + 8].copy_from_slice(&8u64.to_le_bytes());
     let wrong_tenant_snap = resign_rvvr_snapshot(wrong_tenant_snap);
     let err_tenant = VolumeRaftStateMachine::new()
         .restore_from_bytes(&wrong_tenant_snap)
-        .expect_err("v4 snapshot with mismatched session tenant must be refused");
+        .expect_err("v6 snapshot with mismatched session tenant must be refused");
     assert!(
         matches!(err_tenant, VolumeError::CorruptLog(_)),
         "expected CorruptLog for mismatched session tenant, got: {err_tenant:?}"
     );
 
     // Mutate session vol_id from 700 to missing volume 9999 and re-sign CRC32C -> MUST fail with CorruptLog.
-    let mut missing_vol_snap = snap_v4;
+    let mut missing_vol_snap = snap_v6;
     missing_vol_snap[vol_off..vol_off + 8].copy_from_slice(&9999u64.to_le_bytes());
     let missing_vol_snap = resign_rvvr_snapshot(missing_vol_snap);
     let err_missing = VolumeRaftStateMachine::new()
         .restore_from_bytes(&missing_vol_snap)
-        .expect_err("v4 snapshot with session referencing missing volume must be refused");
+        .expect_err("v6 snapshot with session referencing missing volume must be refused");
     assert!(
         matches!(err_missing, VolumeError::CorruptLog(_)),
         "expected CorruptLog for missing-volume session, got: {err_missing:?}"
@@ -3152,4 +3152,200 @@ fn snapshot_hydration_rejects_an_unsupported_tree_payload() {
         svc.sync_from_log(),
         Err(VolumeError::Wire(WireError::UnsupportedVersion(1)))
     ));
+}
+
+#[test]
+fn poll_recalls_idempotent_across_raft_v5_snapshot_restore() {
+    let cluster = StatefulVolumeCluster::start("poll-recalls-v5-snap", 1, WalDurability::InMemory);
+    let node = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
+    let raft_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&node)));
+    let clock = Arc::new(ManualClock::new(10_000));
+    let cfg = VolumeServiceConfig::default();
+    let svc = VolumeService::open(
+        cluster.blob_store.clone(),
+        raft_log.clone(),
+        clock.clone(),
+        None,
+        cfg.clone(),
+    )
+    .unwrap();
+
+    let vol_id: VolumeId = 55;
+    svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
+    let (sess1, _, _) = svc
+        .open_session(vol_id, 0, job(101), PlacementEpoch(1), vec![])
+        .unwrap();
+    let (sess2, _, _) = svc
+        .open_session(vol_id, 0, job(102), PlacementEpoch(1), vec![])
+        .unwrap();
+
+    let file_ino = match svc
+        .execute(VolumeRequestEnvelope {
+            session_id: sess1,
+            seq: 1,
+            request: VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "f.bin".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: false,
+            },
+        })
+        .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("unexpected create: {other:?}"),
+    };
+    let dir_ino = match svc
+        .execute(VolumeRequestEnvelope {
+            session_id: sess1,
+            seq: 2,
+            request: VolumeRequest::Mkdir {
+                parent: ROOT_INODE,
+                name: "sub".into(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+        })
+        .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("unexpected mkdir: {other:?}"),
+    };
+
+    let file_ep = match svc
+        .execute(VolumeRequestEnvelope {
+            session_id: sess1,
+            seq: 3,
+            request: VolumeRequest::AcquireLease {
+                inode: file_ino,
+                mode: LeaseMode::Exclusive,
+            },
+        })
+        .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("unexpected lease grant: {other:?}"),
+    };
+    let dir_ep = match svc
+        .execute(VolumeRequestEnvelope {
+            session_id: sess1,
+            seq: 4,
+            request: VolumeRequest::AcquireDirLease {
+                dir_inode: dir_ino,
+                reserved_ino_count: 8,
+            },
+        })
+        .unwrap()
+    {
+        VolumeResponse::DirLeaseGranted { epoch, .. } => epoch,
+        other => panic!("unexpected dir lease grant: {other:?}"),
+    };
+
+    // Trigger both a file recall and a dir recall from job 102.
+    assert!(matches!(
+        svc.execute(VolumeRequestEnvelope {
+            session_id: sess2,
+            seq: 1,
+            request: VolumeRequest::AcquireLease {
+                inode: file_ino,
+                mode: LeaseMode::SharedWrite,
+            },
+        })
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { .. }
+    ));
+    assert!(matches!(
+        svc.execute(VolumeRequestEnvelope {
+            session_id: sess2,
+            seq: 2,
+            request: VolumeRequest::Readdir { dir: dir_ino },
+        }),
+        Err(VolumeError::DirLeasePendingRecall { dir_inode, .. }) if dir_inode == dir_ino
+    ));
+
+    let expected_file = RecallNotice::FileRecall {
+        volume_id: vol_id,
+        inode: file_ino,
+        epoch: file_ep,
+        reason: RecallReason::WriteConflict,
+    };
+    let expected_dir = RecallNotice::DirRecall {
+        volume_id: vol_id,
+        dir_inode: dir_ino,
+        epoch: dir_ep,
+        reason: RecallReason::DirLookup,
+    };
+    let expected_both = vec![expected_file.clone(), expected_dir];
+
+    let poll_rpc = |s: &VolumeService| -> Vec<RecallNotice> {
+        match s
+            .execute(VolumeRequestEnvelope {
+                session_id: sess1,
+                seq: 0,
+                request: VolumeRequest::PollRecalls {
+                    volume_id: vol_id,
+                    job_id: job(101),
+                },
+            })
+            .unwrap()
+        {
+            VolumeResponse::Recalls { notices } => notices,
+            other => panic!("unexpected PollRecalls response: {other:?}"),
+        }
+    };
+
+    // Idempotent before snapshot.
+    assert_eq!(poll_rpc(&svc), expected_both);
+    assert_eq!(poll_rpc(&svc), expected_both);
+
+    // Compact into a v5 RVVR snapshot and verify byte-exact round-trip.
+    let snap_bytes = node
+        .query_state(|sm| sm.encode_snapshot().unwrap())
+        .unwrap();
+    assert_eq!(
+        u16::from_le_bytes([snap_bytes[4], snap_bytes[5]]),
+        VOLUME_RAFT_SNAPSHOT_VERSION
+    );
+    let mut restored_sm = VolumeRaftStateMachine::new();
+    restored_sm.restore_from_bytes(&snap_bytes).unwrap();
+    assert_eq!(restored_sm.encode_to_bytes().unwrap(), snap_bytes);
+
+    let compact_idx = raft_log.last_index();
+    node.compact_up_to(compact_idx).unwrap();
+    wait_snapshot_index(&node, compact_idx, CATCHUP_TIMEOUT);
+
+    // Reopen a fresh VolumeService from the snapshot-backed RaftVolumeLog:
+    // PollRecalls must still return both pending recalls idempotently.
+    let svc_reopened = VolumeService::open(
+        cluster.blob_store.clone(),
+        raft_log.clone(),
+        clock.clone(),
+        None,
+        cfg.clone(),
+    )
+    .unwrap();
+    assert_eq!(poll_rpc(&svc_reopened), expected_both);
+    assert_eq!(poll_rpc(&svc_reopened), expected_both);
+
+    // Release dir lease -> only file recall remains (still idempotent).
+    svc_reopened
+        .execute(VolumeRequestEnvelope {
+            session_id: sess1,
+            seq: 5,
+            request: VolumeRequest::ReleaseDirLease {
+                dir_inode: dir_ino,
+                epoch: dir_ep,
+            },
+        })
+        .unwrap();
+    assert_eq!(poll_rpc(&svc_reopened), vec![expected_file.clone()]);
+    assert_eq!(poll_rpc(&svc_reopened), vec![expected_file]);
+
+    // Advance clock past silence deadline -> PollRecalls revokes the expired file recall and
+    // returns empty.
+    clock.advance_ms(cfg.recall_silence_ms + 1);
+    assert!(poll_rpc(&svc_reopened).is_empty());
 }

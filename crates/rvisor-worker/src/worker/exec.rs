@@ -204,8 +204,9 @@ impl Placement {
         if entry.record.epoch != self.epoch {
             return Err(failure(-116, "stale sandbox placement"));
         }
-        if entry.record.runtime != JobRuntime::Rvisor {
-            return Err(failure(-95, "exec requires an rvisor sandbox"));
+        // A Vivid monitor answers for itself: one started without its agent refuses.
+        if entry.record.runtime == JobRuntime::Bare {
+            return Err(failure(-95, "exec requires a sandbox"));
         }
         if !entry.control.can_exec() {
             return Err(gone());

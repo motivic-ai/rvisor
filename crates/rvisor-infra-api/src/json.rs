@@ -357,7 +357,13 @@ impl<'a> Parser<'a> {
                     self.pos
                 )));
             }
+            let key_pos = self.pos;
             let key = self.parse_string()?;
+            if map.contains_key(&key) {
+                return Err(JsonError(format!(
+                    "duplicate key `{key}` in JSON object at byte {key_pos}"
+                )));
+            }
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(JsonError(format!(
