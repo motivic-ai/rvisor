@@ -1836,7 +1836,8 @@ impl TaskTables {
     /// stops the group ([`GroupStop::Started`]); the others join it. The parent is
     /// told once every thread has stopped (Linux `do_signal_stop`). With
     /// `dequeued`, a `SIGCONT` generated since the stop signal was dequeued
-    /// cancels the stop ([`GroupStop::Cancelled`]).
+    /// cancels the stop ([`GroupStop::Cancelled`]). A group that is exiting does
+    /// not stop.
     pub fn enter_group_stop(
         &self,
         tg: Handle<ThreadGroup>,
@@ -1889,6 +1890,9 @@ impl TaskTables {
                 };
                 let others = tg_guard.read(&self.tg_tasks).len().saturating_sub(1);
                 let st = tg_guard.write(&self.tg_sig_state);
+                if enter.is_some() && st.exiting != 0 {
+                    return GroupStop::Cancelled;
+                }
                 match enter {
                     _ if st.stopped & GROUP_STOPPED != 0 => {
                         let left = st.stopped >> GROUP_STOP_COUNT_SHIFT;
