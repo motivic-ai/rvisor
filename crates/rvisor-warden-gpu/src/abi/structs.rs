@@ -1192,7 +1192,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv0000CtrlGpuGetProbedIdsParams, excluded_gpu_ids) == 128);
 };
 
-/// Generated from NVIDIA C struct `NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS` (verified from `580.196.11`, size=384, align=4).
+/// Generated from NVIDIA C struct `NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS` (verified from `580.178.04`, size=384, align=4).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nv0000CtrlGpuGetProbedIdsParamsV580 {
@@ -3781,7 +3781,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv0080CtrlGpuGetClasslistV2ParamsV570, class_list) == 4);
 };
 
-/// Generated from NVIDIA C struct `NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS` (verified from `580.196.11`, size=804, align=4).
+/// Generated from NVIDIA C struct `NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS` (verified from `580.178.04`, size=804, align=4).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nv0080CtrlGpuGetClasslistV2ParamsV580 {
@@ -5151,7 +5151,7 @@ const _: () = {
     );
 };
 
-/// Generated from NVIDIA C struct `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS` (verified from `580.196.11`, size=56, align=8).
+/// Generated from NVIDIA C struct `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS` (verified from `580.178.04`, size=56, align=8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580 {
@@ -6413,7 +6413,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV570, link_info) == 8);
 };
 
-/// Generated from NVIDIA C struct `NV2080_CTRL_NVLINK_LINK_MASK` (verified from `580.196.11`, size=16, align=8).
+/// Generated from NVIDIA C struct `NV2080_CTRL_NVLINK_LINK_MASK` (verified from `580.178.04`, size=16, align=8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nv2080CtrlNvlinkLinkMask {
@@ -6495,7 +6495,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv2080CtrlNvlinkLinkMask, masks) == 8);
 };
 
-/// Generated from NVIDIA C struct `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS` (verified from `580.196.11`, size=13344, align=8).
+/// Generated from NVIDIA C struct `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS` (verified from `580.178.04`, size=13344, align=8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580 {
@@ -7396,7 +7396,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv2080CtrlFbGetInfoV2ParamsV570, fb_info_list) == 4);
 };
 
-/// Generated from NVIDIA C struct `NV2080_CTRL_FB_GET_INFO_V2_PARAMS` (verified from `580.196.11`, size=1028, align=4).
+/// Generated from NVIDIA C struct `NV2080_CTRL_FB_GET_INFO_V2_PARAMS` (verified from `580.178.04`, size=1028, align=4).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nv2080CtrlFbGetInfoV2ParamsV580 {
@@ -8108,7 +8108,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Nv2080CtrlGpuGetInfoV2Params, gpu_info_list) == 4);
 };
 
-/// Generated from NVIDIA C struct `NV2080_CTRL_GPU_GET_INFO_V2_PARAMS` (verified from `580.196.11`, size=564, align=4).
+/// Generated from NVIDIA C struct `NV2080_CTRL_GPU_GET_INFO_V2_PARAMS` (verified from `580.178.04`, size=564, align=4).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nv2080CtrlGpuGetInfoV2ParamsV580 {
@@ -9437,7 +9437,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Nva06cCtrlGpfifoScheduleParams, b_skip_submit) == 1);
 };
 
-/// Generated from NVIDIA C struct `NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS` (verified from `580.196.11`, size=3, align=1).
+/// Generated from NVIDIA C struct `NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS` (verified from `580.178.04`, size=3, align=1).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nva06cCtrlGpfifoScheduleParamsV580 {
@@ -9598,7 +9598,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Nva06fCtrlGpfifoScheduleParams, b_skip_submit) == 1);
 };
 
-/// Generated from NVIDIA C struct `NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS` (verified from `580.196.11`, size=3, align=1).
+/// Generated from NVIDIA C struct `NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS` (verified from `580.178.04`, size=3, align=1).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nva06fCtrlGpfifoScheduleParamsV580 {
@@ -11121,7 +11121,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Nvos46Parameters, status) == 48);
 };
 
-/// Generated from NVIDIA C struct `NVOS46_PARAMETERS` (verified from `580.196.11`, size=64, align=8).
+/// Generated from NVIDIA C struct `NVOS46_PARAMETERS` (verified from `580.178.04`, size=64, align=8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nvos46ParametersV580 {
@@ -14355,7 +14355,7 @@ const _: () = {
     assert!(core::mem::offset_of!(NvVaspaceAllocationParameters, va_base) == 40);
 };
 
-/// Generated from NVIDIA C struct `NV_VASPACE_ALLOCATION_PARAMETERS` (verified from `580.196.11`, size=56, align=8).
+/// Generated from NVIDIA C struct `NV_VASPACE_ALLOCATION_PARAMETERS` (verified from `580.178.04`, size=56, align=8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvVaspaceAllocationParametersV580 {
@@ -18097,7 +18097,7 @@ const _: () = {
     assert!(core::mem::offset_of!(NvIoctlExportToDmaBufFdV570, status) == 2600);
 };
 
-/// Generated from NVIDIA C struct `nv_ioctl_export_to_dma_buf_fd_t` (verified from `580.196.11`, size=2608, align=8).
+/// Generated from NVIDIA C struct `nv_ioctl_export_to_dma_buf_fd_t` (verified from `580.178.04`, size=2608, align=8).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvIoctlExportToDmaBufFdV580 {
@@ -18877,6 +18877,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -18908,6 +18909,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -18927,6 +18929,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -18953,6 +18956,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -18972,6 +18976,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -18998,6 +19003,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19017,6 +19023,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19078,6 +19085,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19134,6 +19142,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19186,7 +19195,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nv0000CtrlGpuGetProbedIdsParamsV580",
         c_name: "NV0000_CTRL_GPU_GET_PROBED_IDS_PARAMS",
-        tags: &["580.196.11", "595.112.13", "615.78.08", "620.70.10"],
+        tags: &[
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
         size: core::mem::size_of::<Nv0000CtrlGpuGetProbedIdsParamsV580>(),
         align: core::mem::align_of::<Nv0000CtrlGpuGetProbedIdsParamsV580>(),
         fields: &[
@@ -19216,6 +19231,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19252,6 +19268,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19293,6 +19310,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19324,6 +19342,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19343,6 +19362,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19369,6 +19389,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19420,6 +19441,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19451,6 +19473,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19501,6 +19524,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19553,6 +19577,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19579,6 +19604,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19691,6 +19717,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         c_name: "NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_V2_PARAMS",
         tags: &[
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19752,7 +19779,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nv0000CtrlSystemGetP2pCapsMatrixParams",
         c_name: "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_MATRIX_PARAMS",
-        tags: &["550.54.15", "570.133.07", "580.196.11"],
+        tags: &["550.54.15", "570.133.07", "580.178.04", "580.196.11"],
         size: core::mem::size_of::<Nv0000CtrlSystemGetP2pCapsMatrixParams>(),
         align: core::mem::align_of::<Nv0000CtrlSystemGetP2pCapsMatrixParams>(),
         fields: &[
@@ -19899,6 +19926,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19961,6 +19989,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -19997,6 +20026,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20023,6 +20053,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20064,6 +20095,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20093,6 +20125,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20154,6 +20187,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20188,6 +20222,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20249,7 +20284,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nv0080CtrlGpuGetClasslistV2ParamsV580",
         c_name: "NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS",
-        tags: &["580.196.11", "595.112.13", "615.78.08", "620.70.10"],
+        tags: &[
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
         size: core::mem::size_of::<Nv0080CtrlGpuGetClasslistV2ParamsV580>(),
         align: core::mem::align_of::<Nv0080CtrlGpuGetClasslistV2ParamsV580>(),
         fields: &[
@@ -20271,6 +20312,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20290,6 +20332,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20316,6 +20359,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20335,6 +20379,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20371,6 +20416,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20412,6 +20458,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20448,6 +20495,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20471,7 +20519,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nv00fdAllocationParameters",
         c_name: "NV00FD_ALLOCATION_PARAMETERS",
-        tags: &["550.54.15", "570.133.07", "580.196.11"],
+        tags: &["550.54.15", "570.133.07", "580.178.04", "580.196.11"],
         size: core::mem::size_of::<Nv00fdAllocationParameters>(),
         align: core::mem::align_of::<Nv00fdAllocationParameters>(),
         fields: &[
@@ -20572,6 +20620,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20591,6 +20640,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20617,6 +20667,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20643,6 +20694,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20669,6 +20721,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -20751,7 +20804,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580",
         c_name: "NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS",
-        tags: &["580.196.11", "595.112.13"],
+        tags: &["580.178.04", "580.196.11", "595.112.13"],
         size: core::mem::size_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580>(),
         align: core::mem::align_of::<Nv2080CtrlCmdGetGpuFabricProbeInfoParamsV580>(),
         fields: &[
@@ -21191,6 +21244,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         c_name: "NV2080_CTRL_NVLINK_DEVICE_INFO",
         tags: &[
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -21252,7 +21306,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nv2080CtrlNvlinkLinkStatusInfoV570",
         c_name: "NV2080_CTRL_NVLINK_LINK_STATUS_INFO",
-        tags: &["570.133.07", "580.196.11"],
+        tags: &["570.133.07", "580.178.04", "580.196.11"],
         size: core::mem::size_of::<Nv2080CtrlNvlinkLinkStatusInfoV570>(),
         align: core::mem::align_of::<Nv2080CtrlNvlinkLinkStatusInfoV570>(),
         fields: &[
@@ -21506,7 +21560,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nv2080CtrlNvlinkLinkMask",
         c_name: "NV2080_CTRL_NVLINK_LINK_MASK",
-        tags: &["580.196.11", "595.112.13", "615.78.08"],
+        tags: &["580.178.04", "580.196.11", "595.112.13", "615.78.08"],
         size: core::mem::size_of::<Nv2080CtrlNvlinkLinkMask>(),
         align: core::mem::align_of::<Nv2080CtrlNvlinkLinkMask>(),
         fields: &[
@@ -21525,7 +21579,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580",
         c_name: "NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS_PARAMS",
-        tags: &["580.196.11"],
+        tags: &["580.178.04", "580.196.11"],
         size: core::mem::size_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580>(),
         align: core::mem::align_of::<Nv2080CtrlCmdNvlinkGetNvlinkStatusParamsV580>(),
         fields: &[
@@ -21987,7 +22041,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nv2080CtrlFbGetInfoV2ParamsV580",
         c_name: "NV2080_CTRL_FB_GET_INFO_V2_PARAMS",
-        tags: &["580.196.11", "595.112.13", "615.78.08", "620.70.10"],
+        tags: &[
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
         size: core::mem::size_of::<Nv2080CtrlFbGetInfoV2ParamsV580>(),
         align: core::mem::align_of::<Nv2080CtrlFbGetInfoV2ParamsV580>(),
         fields: &[
@@ -22009,6 +22069,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22066,6 +22127,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22135,6 +22197,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         c_name: "NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS",
         tags: &[
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22161,6 +22224,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22197,6 +22261,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22232,7 +22297,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nv2080CtrlGpuGetInfoV2ParamsV580",
         c_name: "NV2080_CTRL_GPU_GET_INFO_V2_PARAMS",
-        tags: &["580.196.11", "595.112.13"],
+        tags: &["580.178.04", "580.196.11", "595.112.13"],
         size: core::mem::size_of::<Nv2080CtrlGpuGetInfoV2ParamsV580>(),
         align: core::mem::align_of::<Nv2080CtrlGpuGetInfoV2ParamsV580>(),
         fields: &[
@@ -22289,7 +22354,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nv2080CtrlGpuGetNameStringParams",
         c_name: "NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS",
-        tags: &["550.54.15", "570.133.07", "580.196.11"],
+        tags: &["550.54.15", "570.133.07", "580.178.04", "580.196.11"],
         size: core::mem::size_of::<Nv2080CtrlGpuGetNameStringParams>(),
         align: core::mem::align_of::<Nv2080CtrlGpuGetNameStringParams>(),
         fields: &[
@@ -22339,6 +22404,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22410,6 +22476,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22441,6 +22508,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22464,7 +22532,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nv503bAllocParameters",
         c_name: "NV503B_ALLOC_PARAMETERS",
-        tags: &["550.54.15", "570.133.07", "580.196.11"],
+        tags: &["550.54.15", "570.133.07", "580.178.04", "580.196.11"],
         size: core::mem::size_of::<Nv503bAllocParameters>(),
         align: core::mem::align_of::<Nv503bAllocParameters>(),
         fields: &[
@@ -22629,6 +22697,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22648,6 +22717,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22674,6 +22744,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22721,7 +22792,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nva06cCtrlGpfifoScheduleParamsV580",
         c_name: "NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS",
-        tags: &["580.196.11", "595.112.13", "615.78.08", "620.70.10"],
+        tags: &[
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
         size: core::mem::size_of::<Nva06cCtrlGpfifoScheduleParamsV580>(),
         align: core::mem::align_of::<Nva06cCtrlGpfifoScheduleParamsV580>(),
         fields: &[
@@ -22764,7 +22841,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nva06fCtrlGpfifoScheduleParamsV580",
         c_name: "NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS",
-        tags: &["580.196.11", "595.112.13", "615.78.08", "620.70.10"],
+        tags: &[
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
         size: core::mem::size_of::<Nva06fCtrlGpfifoScheduleParamsV580>(),
         align: core::mem::align_of::<Nva06fCtrlGpfifoScheduleParamsV580>(),
         fields: &[
@@ -22791,6 +22874,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22817,6 +22901,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22843,6 +22928,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22869,6 +22955,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22895,6 +22982,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22921,6 +23009,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -22957,6 +23046,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23013,6 +23103,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23064,6 +23155,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23130,6 +23222,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23191,6 +23284,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23247,6 +23341,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23293,6 +23388,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23359,6 +23455,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23441,7 +23538,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "Nvos46ParametersV580",
         c_name: "NVOS46_PARAMETERS",
-        tags: &["580.196.11", "595.112.13", "615.78.08", "620.70.10"],
+        tags: &[
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
         size: core::mem::size_of::<Nvos46ParametersV580>(),
         align: core::mem::align_of::<Nvos46ParametersV580>(),
         fields: &[
@@ -23508,6 +23611,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23564,6 +23668,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23615,6 +23720,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23666,6 +23772,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23712,6 +23819,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23731,6 +23839,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23767,6 +23876,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23803,6 +23913,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -23864,6 +23975,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -24036,7 +24148,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "NvChannelAllocParamsV570",
         c_name: "NV_CHANNEL_ALLOC_PARAMS",
-        tags: &["570.133.07", "580.196.11", "595.112.13"],
+        tags: &["570.133.07", "580.178.04", "580.196.11", "595.112.13"],
         size: core::mem::size_of::<NvChannelAllocParamsV570>(),
         align: core::mem::align_of::<NvChannelAllocParamsV570>(),
         fields: &[
@@ -24329,7 +24441,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "NvChannelGroupAllocationParameters",
         c_name: "NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS",
-        tags: &["550.54.15", "570.133.07", "580.196.11", "595.112.13"],
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+        ],
         size: core::mem::size_of::<NvChannelGroupAllocationParameters>(),
         align: core::mem::align_of::<NvChannelGroupAllocationParameters>(),
         fields: &[
@@ -24489,6 +24607,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -24508,6 +24627,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -24549,6 +24669,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -24608,6 +24729,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -24694,6 +24816,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -24730,6 +24853,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -24756,6 +24880,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -24905,6 +25030,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         c_name: "NV_MEMORY_MAPPER_ALLOCATION_PARAMS",
         tags: &[
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -24950,6 +25076,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -24981,6 +25108,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25056,7 +25184,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "NvVaspaceAllocationParametersV580",
         c_name: "NV_VASPACE_ALLOCATION_PARAMETERS",
-        tags: &["580.196.11", "595.112.13", "615.78.08", "620.70.10"],
+        tags: &[
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
         size: core::mem::size_of::<NvVaspaceAllocationParametersV580>(),
         align: core::mem::align_of::<NvVaspaceAllocationParametersV580>(),
         fields: &[
@@ -25108,6 +25242,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25144,6 +25279,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25190,6 +25326,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25231,6 +25368,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25259,7 +25397,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "UvmCreateRangeGroupParams",
         c_name: "UVM_CREATE_RANGE_GROUP_PARAMS",
-        tags: &["550.54.15", "570.133.07", "580.196.11", "595.112.13"],
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+        ],
         size: core::mem::size_of::<UvmCreateRangeGroupParams>(),
         align: core::mem::align_of::<UvmCreateRangeGroupParams>(),
         fields: &[
@@ -25278,7 +25422,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "UvmDestroyRangeGroupParams",
         c_name: "UVM_DESTROY_RANGE_GROUP_PARAMS",
-        tags: &["550.54.15", "570.133.07", "580.196.11", "595.112.13"],
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+        ],
         size: core::mem::size_of::<UvmDestroyRangeGroupParams>(),
         align: core::mem::align_of::<UvmDestroyRangeGroupParams>(),
         fields: &[
@@ -25300,6 +25450,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25331,6 +25482,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25362,6 +25514,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25393,6 +25546,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25421,7 +25575,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "UvmFreeParams",
         c_name: "UVM_FREE_PARAMS",
-        tags: &["550.54.15", "570.133.07", "580.196.11"],
+        tags: &["550.54.15", "570.133.07", "580.178.04", "580.196.11"],
         size: core::mem::size_of::<UvmFreeParams>(),
         align: core::mem::align_of::<UvmFreeParams>(),
         fields: &[
@@ -25467,6 +25621,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25493,6 +25648,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25529,6 +25685,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25590,6 +25747,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25626,6 +25784,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25689,7 +25848,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "UvmMigrateRangeGroupParams",
         c_name: "UVM_MIGRATE_RANGE_GROUP_PARAMS",
-        tags: &["550.54.15", "570.133.07", "580.196.11", "595.112.13"],
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+        ],
         size: core::mem::size_of::<UvmMigrateRangeGroupParams>(),
         align: core::mem::align_of::<UvmMigrateRangeGroupParams>(),
         fields: &[
@@ -25716,6 +25881,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25742,6 +25908,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25773,6 +25940,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25799,6 +25967,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25850,6 +26019,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25901,6 +26071,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25942,6 +26113,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -25978,6 +26150,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26019,7 +26192,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "UvmSetRangeGroupParams",
         c_name: "UVM_SET_RANGE_GROUP_PARAMS",
-        tags: &["550.54.15", "570.133.07", "580.196.11", "595.112.13"],
+        tags: &[
+            "550.54.15",
+            "570.133.07",
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+        ],
         size: core::mem::size_of::<UvmSetRangeGroupParams>(),
         align: core::mem::align_of::<UvmSetRangeGroupParams>(),
         fields: &[
@@ -26051,6 +26230,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26084,7 +26264,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "UvmUnregisterChannelParams",
         c_name: "UVM_UNREGISTER_CHANNEL_PARAMS",
-        tags: &["550.54.15", "570.133.07", "580.196.11"],
+        tags: &["550.54.15", "570.133.07", "580.178.04", "580.196.11"],
         size: core::mem::size_of::<UvmUnregisterChannelParams>(),
         align: core::mem::align_of::<UvmUnregisterChannelParams>(),
         fields: &[
@@ -26140,6 +26320,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26166,6 +26347,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26192,6 +26374,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26228,6 +26411,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26259,6 +26443,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26290,6 +26475,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26326,6 +26512,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26372,6 +26559,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26558,7 +26746,13 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
     StructLayoutMeta {
         rust_name: "NvIoctlExportToDmaBufFdV580",
         c_name: "nv_ioctl_export_to_dma_buf_fd_t",
-        tags: &["580.196.11", "595.112.13", "615.78.08", "620.70.10"],
+        tags: &[
+            "580.178.04",
+            "580.196.11",
+            "595.112.13",
+            "615.78.08",
+            "620.70.10",
+        ],
         size: core::mem::size_of::<NvIoctlExportToDmaBufFdV580>(),
         align: core::mem::align_of::<NvIoctlExportToDmaBufFdV580>(),
         fields: &[
@@ -26630,6 +26824,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26666,6 +26861,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26692,6 +26888,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26718,6 +26915,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26737,6 +26935,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26768,6 +26967,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26787,6 +26987,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
@@ -26813,6 +27014,7 @@ pub const GENERATED_STRUCT_LAYOUTS: &[StructLayoutMeta] = &[
         tags: &[
             "550.54.15",
             "570.133.07",
+            "580.178.04",
             "580.196.11",
             "595.112.13",
             "615.78.08",
