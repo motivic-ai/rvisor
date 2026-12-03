@@ -2828,7 +2828,9 @@ mod tests {
                         })
                         .ok_or(VolumeClientError::NotFound(name))?;
                     st.inodes.remove(&child_ino);
-                    Ok(VolumeResponse::Unit)
+                    Ok(VolumeResponse::Unlinked {
+                        deleted_inode: child_ino,
+                    })
                 }
                 VolumeRequest::Getattr { inode } => {
                     let node = st
@@ -2973,15 +2975,21 @@ mod tests {
                         .get_mut(&old_parent)
                         .and_then(|d| d.children.remove(&old_name))
                         .ok_or(VolumeClientError::NotFound(old_name))?;
-                    st.inodes
+                    let replaced = st
+                        .inodes
                         .get_mut(&new_parent)
                         .unwrap()
                         .children
-                        .insert(new_name, src_ino);
+                        .insert(new_name, src_ino)
+                        .filter(|&r| r != src_ino);
+                    if let Some(r_ino) = replaced {
+                        st.inodes.remove(&r_ino);
+                    }
                     let src = st.inodes.get_mut(&src_ino).unwrap();
                     src.attr.parent = new_parent;
-                    Ok(VolumeResponse::Attr {
+                    Ok(VolumeResponse::Renamed {
                         attr: src.attr.clone(),
+                        replaced_inode: replaced,
                     })
                 }
                 VolumeRequest::AcquireDirLease {

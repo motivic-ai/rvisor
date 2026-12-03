@@ -1604,15 +1604,15 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
 }
 
 #[test]
-fn snapshot_legacy_versions_refused_and_v5_validates_session_volume_and_tenant() {
+fn snapshot_legacy_versions_refused_and_v6_validates_session_volume_and_tenant() {
     assert_eq!(
-        VOLUME_RAFT_SNAPSHOT_VERSION, 5,
-        "RVVR snapshot version must be 5"
+        VOLUME_RAFT_SNAPSHOT_VERSION, 6,
+        "RVVR snapshot version must be 6"
     );
 
-    // 1. Valid CRC32C v1..v4 RVVR snapshots must be refused cleanly on restore_from_bytes,
+    // 1. Valid CRC32C v1..v5 RVVR snapshots must be refused cleanly on restore_from_bytes,
     //    StateMachine::restore_snapshot (InstallSnapshot path), and RaftNode::spawn.
-    for legacy_ver in [1u16, 2u16, 3u16, 4u16] {
+    for legacy_ver in [1u16, 2u16, 3u16, 4u16, 5u16] {
         let legacy_snap = build_empty_legacy_rvvr_snapshot(legacy_ver, 5, 1);
         let mut sm = VolumeRaftStateMachine::new();
         let err = sm
@@ -1668,8 +1668,8 @@ fn snapshot_legacy_versions_refused_and_v5_validates_session_volume_and_tenant()
         );
     }
 
-    // 2. Produce a genuine v5 RVVR snapshot with volume 700 (tenant 7) and an active session for tenant 7.
-    let cluster = StatefulVolumeCluster::start("v5-snap-tenant", 1, WalDurability::InMemory);
+    // 2. Produce a genuine v6 RVVR snapshot with volume 700 (tenant 7) and an active session for tenant 7.
+    let cluster = StatefulVolumeCluster::start("v6-snap-tenant", 1, WalDurability::InMemory);
     let node = cluster.wait_for_leader(ELECTION_TIMEOUT, None).unwrap();
     let raft_log = Arc::new(RaftVolumeLog::from_node(Arc::clone(&node)));
     let svc = VolumeService::open(
@@ -1700,15 +1700,18 @@ fn snapshot_legacy_versions_refused_and_v5_validates_session_volume_and_tenant()
         .unwrap();
     assert!(sid > 0);
 
-    let snap_v5 = node
+    let snap_v6 = node
         .query_state(|sm| sm.encode_snapshot().unwrap())
         .unwrap();
-    assert_eq!(u16::from_le_bytes([snap_v5[4], snap_v5[5]]), 5);
+    assert_eq!(
+        u16::from_le_bytes([snap_v6[4], snap_v6[5]]),
+        VOLUME_RAFT_SNAPSHOT_VERSION
+    );
 
     // Clean round-trip succeeds and preserves client_instance.
     let mut restored = VolumeRaftStateMachine::new();
-    restored.restore_from_bytes(&snap_v5).unwrap();
-    assert_eq!(restored.encode_to_bytes().unwrap(), snap_v5);
+    restored.restore_from_bytes(&snap_v6).unwrap();
+    assert_eq!(restored.encode_to_bytes().unwrap(), snap_v6);
     assert_eq!(
         restored.session_client_instance(700, JobId::new(1, 77)),
         Some(0xCAFE_BABE)
@@ -1726,38 +1729,38 @@ fn snapshot_legacy_versions_refused_and_v5_validates_session_volume_and_tenant()
     assert!(restored.fatal_error().is_none());
     assert_eq!(
         restored.encode_to_bytes().unwrap(),
-        snap_v5,
+        snap_v6,
         "failed v2 restore_snapshot must leave populated volumes and sessions intact"
     );
 
     // Locate the single active session record near the tail:
     // vol_id(8) + job_id(10) + session_id(8) + tenant_id(8) + placement_epoch(8)
     // + client_instance(8) + applied_seqs_len(4) + fenced_len(4) + pauses_len(4) + crc(4) = 66 bytes.
-    let len = snap_v5.len();
+    let len = snap_v6.len();
     let vol_off = len - 66;
     let tenant_off = len - 40;
-    assert_eq!(&snap_v5[vol_off..vol_off + 8], &700u64.to_le_bytes());
-    assert_eq!(&snap_v5[tenant_off..tenant_off + 8], &7u64.to_le_bytes());
+    assert_eq!(&snap_v6[vol_off..vol_off + 8], &700u64.to_le_bytes());
+    assert_eq!(&snap_v6[tenant_off..tenant_off + 8], &7u64.to_le_bytes());
 
     // Mutate session tenant_id from 7 to 8 and re-sign CRC32C -> MUST fail with CorruptLog.
-    let mut wrong_tenant_snap = snap_v5.clone();
+    let mut wrong_tenant_snap = snap_v6.clone();
     wrong_tenant_snap[tenant_off..tenant_off + 8].copy_from_slice(&8u64.to_le_bytes());
     let wrong_tenant_snap = resign_rvvr_snapshot(wrong_tenant_snap);
     let err_tenant = VolumeRaftStateMachine::new()
         .restore_from_bytes(&wrong_tenant_snap)
-        .expect_err("v5 snapshot with mismatched session tenant must be refused");
+        .expect_err("v6 snapshot with mismatched session tenant must be refused");
     assert!(
         matches!(err_tenant, VolumeError::CorruptLog(_)),
         "expected CorruptLog for mismatched session tenant, got: {err_tenant:?}"
     );
 
     // Mutate session vol_id from 700 to missing volume 9999 and re-sign CRC32C -> MUST fail with CorruptLog.
-    let mut missing_vol_snap = snap_v5;
+    let mut missing_vol_snap = snap_v6;
     missing_vol_snap[vol_off..vol_off + 8].copy_from_slice(&9999u64.to_le_bytes());
     let missing_vol_snap = resign_rvvr_snapshot(missing_vol_snap);
     let err_missing = VolumeRaftStateMachine::new()
         .restore_from_bytes(&missing_vol_snap)
-        .expect_err("v5 snapshot with session referencing missing volume must be refused");
+        .expect_err("v6 snapshot with session referencing missing volume must be refused");
     assert!(
         matches!(err_missing, VolumeError::CorruptLog(_)),
         "expected CorruptLog for missing-volume session, got: {err_missing:?}"
@@ -2597,8 +2600,14 @@ fn three_node_raft_reopen_preserves_applied_seqs_across_dropped_reply_and_snapsh
         )
         .unwrap()
     {
-        VolumeResponse::Attr { attr } => attr,
-        other => panic!("expected Attr, got {other:?}"),
+        VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
+            assert_eq!(replaced_inode, None);
+            attr
+        }
+        other => panic!("expected Renamed, got {other:?}"),
     };
     assert_eq!(renamed.inode, created.inode);
     drop(c2);
@@ -2635,12 +2644,13 @@ fn three_node_raft_reopen_preserves_applied_seqs_across_dropped_reply_and_snapsh
             },
         )
         .unwrap(),
-        VolumeResponse::Attr {
-            attr: renamed.clone()
+        VolumeResponse::Renamed {
+            attr: renamed.clone(),
+            replaced_inode: None,
         }
     );
 
-    assert!(matches!(
+    assert_eq!(
         c3.call(
             sid3,
             3,
@@ -2651,8 +2661,10 @@ fn three_node_raft_reopen_preserves_applied_seqs_across_dropped_reply_and_snapsh
             },
         )
         .unwrap(),
-        VolumeResponse::Unit
-    ));
+        VolumeResponse::Unlinked {
+            deleted_inode: created.inode,
+        }
+    );
     drop(c3);
 
     // Wait for both followers to apply all entries and verify identical client_instance and
@@ -2758,7 +2770,9 @@ fn three_node_raft_reopen_preserves_applied_seqs_across_dropped_reply_and_snapsh
                 },
             })
             .unwrap(),
-        VolumeResponse::Unit,
+        VolumeResponse::Unlinked {
+            deleted_inode: created.inode,
+        },
         "replayed Unlink after snapshot + InstallSnapshot + reopen must succeed from preserved applied_seqs"
     );
     let _ = follower_b_id;
