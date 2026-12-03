@@ -230,6 +230,18 @@ pub const GROUP_STOP_DEQUEUED: u32 = 2;
 /// have not stopped yet; the parent is told when it reaches zero.
 pub const GROUP_STOP_COUNT_SHIFT: u32 = 8;
 
+/// Per-task job-control stop participation flags (`TaskTables::task_stop_pending`,
+/// guarded exclusively by `tg_signal_lock`).
+///
+/// `TASK_STOP_PENDING`: this thread is counted in `GroupSignalState::stopped`'s
+/// remaining-participant counter and has not yet joined the stop or exited.
+pub(crate) const TASK_STOP_PENDING: u8 = 1 << 0;
+/// `TASK_STOP_SYNTH_SIGSTOP`: `stop_other_threads_locked` set a synthetic bare
+/// `SIGSTOP` bit in this task's private pending queue to pull it into the stop.
+/// Cleared when the task dequeues `SIGSTOP`, when a real task-directed `SIGSTOP`
+/// arrives, or when the stop ends.
+pub(crate) const TASK_STOP_SYNTH_SIGSTOP: u8 = 1 << 1;
+
 define_atomic_row! {
     /// Hot per-thread-group atomic summary state (stored cache-line-padded).
     #[derive(Debug)]
@@ -301,6 +313,7 @@ pub struct TaskTables {
     pub(crate) task_tg_owner: OwnerColumn<Task, ThreadGroup>,
     pub(crate) task_tg_links: ContainerGuardedColumn<ThreadGroup, Task, ListLinks<Task>>,
     pub(crate) task_pending: ContainerGuardedColumn<ThreadGroup, Task, PendingSignalQueue>,
+    pub(crate) task_stop_pending: ContainerGuardedColumn<ThreadGroup, Task, u8>,
     pub(crate) task_identity: AtomicColumn<Task, TaskIdentity>,
     pub(crate) task_caps: AtomicColumn<Task, TaskCaps>,
     pub(crate) task_cpu: AtomicColumn<Task, TaskCpuTime>,
@@ -404,6 +417,8 @@ impl TaskTables {
             tasks.add_container_guarded_column::<ThreadGroup, ListLinks<Task>>(&tg_signal_lock)?;
         let task_pending = tasks
             .add_container_guarded_column::<ThreadGroup, PendingSignalQueue>(&tg_signal_lock)?;
+        let task_stop_pending =
+            tasks.add_container_guarded_column::<ThreadGroup, u8>(&tg_signal_lock)?;
         let task_identity = tasks.add_atomic_column::<TaskIdentity>()?;
         let task_caps = tasks.add_atomic_column::<TaskCaps>()?;
         let task_cpu = tasks.add_atomic_column::<TaskCpuTime>()?;
@@ -450,6 +465,7 @@ impl TaskTables {
             task_tg_owner,
             task_tg_links,
             task_pending,
+            task_stop_pending,
             task_identity,
             task_caps,
             task_cpu,
@@ -1205,6 +1221,7 @@ impl TaskTables {
         self.task_private.init(draft, priv_state);
         self.task_tg_links.init(draft, ListLinks::unlinked());
         self.task_pending.init(draft, PendingSignalQueue::zeroed());
+        self.task_stop_pending.init(draft, 0);
         self.task_identity.init(draft, |id| {
             id.comm_lo.store(0, Ordering::Relaxed);
             id.comm_hi.store(0, Ordering::Relaxed);
@@ -1269,6 +1286,18 @@ impl TaskTables {
                 .task_tg_links
                 .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
                 .map_or(Handle::INVALID, |l| l.next);
+            if self
+                .task_stop_pending
+                .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                .is_ok_and(|&f| f != 0)
+            {
+                *self.task_stop_pending.write(
+                    &mut tg_guard,
+                    &self.task_tg_owner,
+                    &self.tasks,
+                    cur,
+                ) = 0;
+            }
             let _ = self.waiters.wake_signal(cur);
             cur = next;
         }
@@ -1300,11 +1329,28 @@ impl TaskTables {
             return false;
         }
         st.exec_task = Handle::INVALID;
-        // If a stop started before de-threading, only the surviving exec owner
-        // remains unstopped once siblings have exited.
-        if st.stopped & GROUP_STOPPED != 0 && (st.stopped >> GROUP_STOP_COUNT_SHIFT) > 1 {
+        // If a stop started before de-threading, recompute the remaining count from
+        // the live threads still marked `TASK_STOP_PENDING` so the surviving exec
+        // owner completes the stop once it stops.
+        if st.stopped & GROUP_STOPPED != 0 {
+            let mut remaining_pending = 0u32;
+            let mut cur = tg_guard.read(&self.tg_tasks).head;
+            while cur.is_valid() {
+                if self
+                    .task_stop_pending
+                    .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                    .is_ok_and(|&f| (f & TASK_STOP_PENDING) != 0)
+                {
+                    remaining_pending += 1;
+                }
+                cur = self
+                    .task_tg_links
+                    .try_read_from_write(&tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                    .map_or(Handle::INVALID, |l| l.next);
+            }
+            let st = tg_guard.write(&self.tg_sig_state);
             let low = st.stopped & ((1 << GROUP_STOP_COUNT_SHIFT) - 1);
-            st.stopped = low | (1 << GROUP_STOP_COUNT_SHIFT);
+            st.stopped = low | (remaining_pending << GROUP_STOP_COUNT_SHIFT);
         }
         true
     }
@@ -2653,6 +2699,22 @@ impl TaskTables {
             .map_err(|_| Errno::ESRCH)?;
 
         let bit = SigSet::of(signo).0;
+        if signo == SIGSTOP
+            && let Ok(&flags) = self.task_stop_pending.try_read_from_write(
+                &tg_guard,
+                &self.task_tg_owner,
+                &self.tasks,
+                task,
+            )
+            && (flags & TASK_STOP_SYNTH_SIGSTOP) != 0
+        {
+            // A real task-directed `SIGSTOP` promotes any synthetic fan-out bit so
+            // a ptrace resume will not discard it.
+            *self
+                .task_stop_pending
+                .write(&mut tg_guard, &self.task_tg_owner, &self.tasks, task) =
+                flags & !TASK_STOP_SYNTH_SIGSTOP;
+        }
         if is_std_signal(signo) {
             if (pending.pending_std & bit) != 0 {
                 // Coalesce duplicate standard signal; optional draft auto-aborts on drop.
@@ -2861,6 +2923,7 @@ impl TaskTables {
         let was_stopped = st.stopped & GROUP_STOPPED != 0;
         st.stopped = 0;
         st.stop_signal = 0;
+        self.clear_group_stop_pending_locked(tg_guard, false);
         if was_stopped {
             let mut cur = tg_guard.read(&self.tg_tasks).head;
             while cur.is_valid() {
@@ -2874,6 +2937,57 @@ impl TaskTables {
         was_stopped
     }
 
+    /// Clear `task_stop_pending` on every thread in `tg_tasks` under `tg_signal_lock`.
+    /// When `discard_synth_sigstop` is true, also remove any synthetic bare `SIGSTOP`
+    /// queued by [`Self::stop_other_threads_locked`] while preserving real signals.
+    pub(crate) fn clear_group_stop_pending_locked(
+        &self,
+        tg_guard: &mut RowWriteGuard<'_, ThreadGroup>,
+        discard_synth_sigstop: bool,
+    ) {
+        let stop_bit = SigSet::of(SIGSTOP).0;
+        let mut cur = tg_guard.read(&self.tg_tasks).head;
+        while cur.is_valid() {
+            let next = self
+                .task_tg_links
+                .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                .map_or(Handle::INVALID, |l| l.next);
+            if let Ok(&flags) = self.task_stop_pending.try_read_from_write(
+                tg_guard,
+                &self.task_tg_owner,
+                &self.tasks,
+                cur,
+            ) && flags != 0
+            {
+                if discard_synth_sigstop
+                    && (flags & TASK_STOP_SYNTH_SIGSTOP) != 0
+                    && let Ok(&before) = self.task_pending.try_read_from_write(
+                        tg_guard,
+                        &self.task_tg_owner,
+                        &self.tasks,
+                        cur,
+                    )
+                    && (before.pending_std & stop_bit) != 0
+                    && (before.std_info_mask & (stop_bit as u32)) == 0
+                {
+                    let mut queue = before;
+                    queue.pending_std &= !stop_bit;
+                    *self
+                        .task_pending
+                        .write(tg_guard, &self.task_tg_owner, &self.tasks, cur) = queue;
+                    if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur) {
+                        a.pending_summary
+                            .store(queue.pending_mask().0, Ordering::Release);
+                    }
+                }
+                *self
+                    .task_stop_pending
+                    .write(tg_guard, &self.task_tg_owner, &self.tasks, cur) = 0;
+            }
+            cur = next;
+        }
+    }
+
     /// `true` while `tg` is in a job-control stop.
     pub fn is_group_stopped(&self, tg: Handle<ThreadGroup>) -> bool {
         self.tg_signal_lock
@@ -2881,42 +2995,56 @@ impl TaskTables {
             .is_some_and(|g| (g.read(&self.tg_sig_state).stopped & GROUP_STOPPED) != 0)
     }
 
-    /// The group stop has begun: every thread but `except` gets a task-directed
-    /// `SIGSTOP` so it stops too (Linux `do_signal_stop`).
+    /// The group stop has begun: mark every thread but `except` with
+    /// `TASK_STOP_PENDING` (and `except` with `0`), queue a synthetic task-directed
+    /// `SIGSTOP` on each sibling that does not already have one pending, and return
+    /// the exact number of siblings marked (Linux `do_signal_stop`).
     pub(crate) fn stop_other_threads_locked(
         &self,
         tg_guard: &mut RowWriteGuard<'_, ThreadGroup>,
         except: Handle<Task>,
-    ) {
+    ) -> u32 {
         let bit = SigSet::of(SIGSTOP).0;
+        let mut marked = 0u32;
         let mut cur = tg_guard.read(&self.tg_tasks).head;
         while cur.is_valid() {
             let next = self
                 .task_tg_links
                 .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, cur)
                 .map_or(Handle::INVALID, |l| l.next);
-            if cur != except
-                && let Ok(&before) = self.task_pending.try_read_from_write(
+            if cur == except {
+                *self
+                    .task_stop_pending
+                    .write(tg_guard, &self.task_tg_owner, &self.tasks, cur) = 0;
+            } else {
+                marked += 1;
+                let mut flags = TASK_STOP_PENDING;
+                if let Ok(&before) = self.task_pending.try_read_from_write(
                     tg_guard,
                     &self.task_tg_owner,
                     &self.tasks,
                     cur,
-                )
-                && before.pending_std & bit == 0
-            {
-                let mut queue = before;
-                queue.pending_std |= bit;
-                *self
-                    .task_pending
-                    .write(tg_guard, &self.task_tg_owner, &self.tasks, cur) = queue;
-                if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur) {
-                    a.pending_summary
-                        .store(queue.pending_mask().0, Ordering::Release);
+                ) && before.pending_std & bit == 0
+                {
+                    let mut queue = before;
+                    queue.pending_std |= bit;
+                    *self
+                        .task_pending
+                        .write(tg_guard, &self.task_tg_owner, &self.tasks, cur) = queue;
+                    if let Some(a) = self.task_atomics.get_guarded(&self.tasks, cur) {
+                        a.pending_summary
+                            .store(queue.pending_mask().0, Ordering::Release);
+                    }
+                    flags |= TASK_STOP_SYNTH_SIGSTOP;
+                    let _ = self.waiters.wake_signal(cur);
                 }
-                let _ = self.waiters.wake_signal(cur);
+                *self
+                    .task_stop_pending
+                    .write(tg_guard, &self.task_tg_owner, &self.tasks, cur) = flags;
             }
             cur = next;
         }
+        marked
     }
 
     /// Lock-free fast check: returns `true` if `task` currently has any
@@ -3051,6 +3179,23 @@ impl TaskTables {
                     } else {
                         extra_freed.push(item);
                     }
+                }
+                if signo == SIGSTOP
+                    && !from_group_queue
+                    && let Ok(&flags) = self.task_stop_pending.try_read_from_write(
+                        &tg_guard,
+                        &self.task_tg_owner,
+                        &self.tasks,
+                        task,
+                    )
+                    && (flags & TASK_STOP_SYNTH_SIGSTOP) != 0
+                {
+                    *self.task_stop_pending.write(
+                        &mut tg_guard,
+                        &self.task_tg_owner,
+                        &self.tasks,
+                        task,
+                    ) = flags & !TASK_STOP_SYNTH_SIGSTOP;
                 }
 
                 // Look up disposition under LockLevel::SignalHandlers (nested inside ThreadGroupSignal).
