@@ -1,6 +1,6 @@
 //! Zero-dependency Linux NVIDIA Resource Manager (RM) inventory query helper.
 //!
-//! Queries per-GPU `gpu_id`, PCI bus location, and total VRAM directly from
+//! Queries per-GPU `gpu_id`, PCI bus location, UUID, MIG mode and total VRAM directly from
 //! `/dev/nvidiactl` and `/dev/nvidia<minor>` via Linux `ioctl(2)` without
 //! spawning `nvidia-smi` or linking `libnvidia-ml.so`.
 //!
@@ -59,8 +59,15 @@ pub enum UuidFormat {
 pub const NV2080_CTRL_CMD_GPU_GET_INFO_V2: u32 = 0x2080_0102;
 /// `ctrl2080gpu.h:89` (615.71.09).
 const NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE: u32 = 0x2a;
-/// `ctrl2080gpu.h:61,128,303-306` (615.71.09), count and 72 index/data pairs.
-const GPU_INFO_V2_SIZE: usize = 4 + 0x48 * 8;
+/// Wire sizes of `NV2080_CTRL_GPU_GET_INFO_V2_PARAMS`, a count and then index/data pairs,
+/// tried in this order: 615 (`ctrl2080gpu.h:61,128,303-306`, 72 pairs), 620 (73), 580 and
+/// 595 (70), 550 and 570 (65), as `rvisor-warden-gpu/src/abi/spec_snapshot.json` records them.
+pub const GPU_INFO_V2_SIZES: [usize; 4] = [580, 588, 564, 524];
+/// Largest of [`GPU_INFO_V2_SIZES`].
+pub const GPU_INFO_V2_MAX_SIZE: usize = 588;
+/// What a request holds where the driver writes the mode, so that a reply the driver left
+/// untouched does not read as [`MigMode::Unsupported`].
+const GPU_INFO_UNWRITTEN: u32 = u32::MAX;
 
 /// `NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_*` from `ctrl2080gpu.h:169-173` (615.71.09).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -399,15 +406,20 @@ pub fn decode_gpu_uuid_ascii(buf: &[u8; GPU_UUID_PARAMS_SIZE]) -> Option<&str> {
     .then_some(uuid)
 }
 
-pub fn encode_gpu_mig_mode_req() -> [u8; GPU_INFO_V2_SIZE] {
-    let mut buf = [0; GPU_INFO_V2_SIZE];
-    write_u32_le(&mut buf, 0, 1);
-    write_u32_le(&mut buf, 4, NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE);
-    buf
+/// Fills `dst`, one of [`GPU_INFO_V2_SIZES`] long, with a request for the MIG mode alone.
+pub fn encode_gpu_mig_mode_req(dst: &mut [u8]) {
+    dst.fill(0);
+    write_u32_le(dst, 0, 1);
+    write_u32_le(dst, 4, NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE);
+    write_u32_le(dst, 8, GPU_INFO_UNWRITTEN);
 }
 
-pub fn decode_gpu_mig_mode(buf: &[u8; GPU_INFO_V2_SIZE]) -> Option<MigMode> {
-    if read_u32_le(buf, 0) != 1 || read_u32_le(buf, 4) != NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE {
+pub fn decode_gpu_mig_mode(buf: &[u8]) -> Option<MigMode> {
+    if buf.len() < 12
+        || read_u32_le(buf, 0) != 1
+        || read_u32_le(buf, 4) != NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE
+        || read_u32_le(buf, 8) == GPU_INFO_UNWRITTEN
+    {
         return None;
     }
     Some(match read_u32_le(buf, 8) {
@@ -656,15 +668,20 @@ fn query_card_details(
         Some(&mut subdev_params),
     )?;
 
-    let mut info = encode_gpu_mig_mode_req();
-    if rm_control(
-        ctl_fd,
-        h_client,
-        H_SUBDEVICE,
-        NV2080_CTRL_CMD_GPU_GET_INFO_V2,
-        &mut info,
-    ) {
-        gpu.mig_mode = decode_gpu_mig_mode(&info);
+    let mut info = [0u8; GPU_INFO_V2_MAX_SIZE];
+    for &params_size in &GPU_INFO_V2_SIZES {
+        let slice = &mut info[..params_size];
+        encode_gpu_mig_mode_req(slice);
+        if rm_control(
+            ctl_fd,
+            h_client,
+            H_SUBDEVICE,
+            NV2080_CTRL_CMD_GPU_GET_INFO_V2,
+            slice,
+        ) {
+            gpu.mig_mode = decode_gpu_mig_mode(slice);
+            break;
+        }
     }
 
     // 5. Query `NV2080_CTRL_CMD_FB_GET_INFO_V2` trying known struct sizes across driver generations.
@@ -819,10 +836,15 @@ mod tests {
 
     #[test]
     fn gpu_info_v2_mig_mode_wire_layout() {
-        let mut buf = encode_gpu_mig_mode_req();
-        assert_eq!(buf.len(), 580);
+        assert_eq!(GPU_INFO_V2_SIZES[0], 4 + 0x48 * 8);
+        assert_eq!(GPU_INFO_V2_SIZES.iter().max(), Some(&GPU_INFO_V2_MAX_SIZE));
+        let mut buf = [0xAAu8; GPU_INFO_V2_MAX_SIZE];
+        encode_gpu_mig_mode_req(&mut buf);
         assert_eq!(&buf[..8], &[1, 0, 0, 0, 0x2a, 0, 0, 0]);
-        assert_eq!(&buf[8..], &[0; 572]);
+        assert_eq!(&buf[8..12], &[0xFF; 4]);
+        assert_eq!(&buf[12..], &[0; GPU_INFO_V2_MAX_SIZE - 12]);
+        assert_eq!(decode_gpu_mig_mode(&buf), None);
+        assert_eq!(decode_gpu_mig_mode(&buf[..11]), None);
         for (value, mode) in [
             (0u32, MigMode::Unsupported),
             (1, MigMode::Enabled),

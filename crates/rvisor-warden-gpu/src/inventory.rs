@@ -85,7 +85,8 @@ pub struct GpuReadError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DriverCardDetails {
     mig_mode: Option<MigMode>,
-    uuid_mismatch: bool,
+    /// The driver's card at this minor has another PCI address or UUID than procfs gives.
+    mismatch: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -355,7 +356,8 @@ impl NvidiaHost {
 
     /// Returns all schedulable GPU or MIG slots on this host in deterministic order.
     ///
-    /// Excluded GPUs, unreadable procfs UUIDs and driver UUID mismatches are skipped.
+    /// Excluded GPUs, GPUs without a readable procfs UUID, and GPUs whose minor the driver's
+    /// last query gave another PCI address or UUID are skipped.
     /// For each remaining GPU:
     /// - If complete MIG slots (both GI and CI access capabilities) are present, one
     ///   [`GpuSlotKey`] is emitted per [`MigSlot`].
@@ -364,7 +366,7 @@ impl NvidiaHost {
     ///   (fail-closed; never falls back to a whole-GPU slot).
     /// - Otherwise one whole-GPU [`GpuSlotKey`] is emitted unless MIG is enabled or changing.
     ///
-    /// When no query ran or the mode control failed, the existing capability rules apply.
+    /// A card whose mode the last driver query did not read keeps the capability rules alone.
     pub fn assignable_slots(&self) -> Vec<GpuSlotKey> {
         let mut slots = Vec::new();
         for gpu in &self.gpus {
@@ -376,7 +378,7 @@ impl NvidiaHost {
             };
             #[cfg(target_os = "linux")]
             if let Some(details) = self.driver_details.get(&gpu.device.minor)
-                && (details.uuid_mismatch
+                && (details.mismatch
                     || (gpu.mig_slots.is_empty()
                         && matches!(
                             details.mig_mode,
@@ -411,6 +413,9 @@ impl NvidiaHost {
     /// returns `Ok(0)` cleanly; other I/O errors (such as `ENOTTY` on a non-device file)
     /// are returned as `Err` so callers can treat driver enrichment as non-fatal if desired.
     ///
+    /// A query that runs replaces what the one before recorded for [`Self::assignable_slots`];
+    /// one that does not run (`Ok(0)` for a missing node, or `Err`) leaves it.
+    ///
     /// Note: on hosts without persistence mode enabled, opening each `/dev/nvidia<minor>`
     /// triggers a full GPU initialization and teardown (seconds per GPU on GSP cards).
     /// Call once at startup or on topology change, not in a tight polling loop.
@@ -440,6 +445,11 @@ impl NvidiaHost {
 
     #[cfg(target_os = "linux")]
     fn record_driver_details(&mut self, queried: Vec<QueriedNvidiaGpu>) -> usize {
+        self.driver_details.clear();
+        let mismatch = DriverCardDetails {
+            mig_mode: None,
+            mismatch: true,
+        };
         let mut enriched = 0usize;
         for entry in queried {
             let Some(gpu) = self
@@ -452,6 +462,8 @@ impl NvidiaHost {
             if !gpu.bus_location.is_empty()
                 && !gpu.bus_location.eq_ignore_ascii_case(&entry.bus_location())
             {
+                self.driver_details
+                    .insert(entry.minor_number, mismatch.clone());
                 continue;
             }
             let uuid_mismatch = gpu.uuid.is_some_and(|uuid| {
@@ -466,7 +478,7 @@ impl NvidiaHost {
                 entry.minor_number,
                 DriverCardDetails {
                     mig_mode: entry.mig_mode,
-                    uuid_mismatch,
+                    mismatch: uuid_mismatch,
                 },
             );
             gpu.rm_gpu_id = Some(entry.gpu_id);
@@ -793,5 +805,21 @@ mod tests {
             host.assignable_slots(),
             [GpuSlotKey::mig_slice(3, GpuUuid([7; 16]), 1, 2)]
         );
+    }
+
+    #[test]
+    fn a_refresh_replaces_the_driver_table_and_a_pci_conflict_vetoes_the_minor() {
+        let (mut host, mut query) = inventory();
+        let whole = GpuSlotKey::whole_gpu(3, GpuUuid([7; 16]));
+        query.mig_mode = Some(MigMode::Enabled);
+        assert_eq!(host.record_driver_details(vec![query.clone()]), 1);
+        assert!(host.assignable_slots().is_empty());
+        assert_eq!(host.record_driver_details(Vec::new()), 0);
+        assert_eq!(host.assignable_slots(), [whole]);
+
+        query.mig_mode = Some(MigMode::Disabled);
+        query.pci_bus = 4;
+        assert_eq!(host.record_driver_details(vec![query]), 0);
+        assert!(host.assignable_slots().is_empty());
     }
 }
