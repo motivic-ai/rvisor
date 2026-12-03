@@ -903,7 +903,7 @@ fn cli_mtls_embedded_log_rejects_worker_svid_on_rvsc_and_enforces_role_separatio
             .with_additional_role(SvidRoleKind::Api);
     let mut srv_cfg = SchedulerConfig::embedded("127.0.0.1:0", tmp.path().join("dual-state"));
     srv_cfg.mtls = Some(mtls_cfg);
-    let server =
+    let mut server =
         SchedulerServer::start(srv_cfg).expect("start embedded-log mTLS scheduler with Api role");
     let srv_addr = server.local_addr();
 
