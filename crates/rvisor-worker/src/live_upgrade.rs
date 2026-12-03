@@ -1373,6 +1373,10 @@ impl StandbyHandoverSession {
         standby_pid: u32,
         standby_version: u64,
     ) -> Result<CommittedWorkerHandover, UpgradeError> {
+        let standby_net = self.standby_net.map(|net| {
+            let anchor = net.import_anchor();
+            (net, anchor)
+        });
         send_handover_ack(
             handover_sock,
             &HandoverAck::Accepted {
@@ -1380,11 +1384,11 @@ impl StandbyHandoverSession {
                 standby_version,
             },
         )?;
-        let net = match (self.standby_net, self.standby_switch_sock) {
-            (Some(standby_net), Some(switch_sock)) => {
+        let net = match (standby_net, self.standby_switch_sock) {
+            (Some((standby_net, anchor)), Some(switch_sock)) => {
                 propagate_socket_timeouts(handover_sock, &switch_sock)?;
                 // Control will stop and report jobs whose NIC was left out in #2522.
-                let (net, _left_out) = standby_net.commit_from_peer(&switch_sock)?;
+                let (net, _left_out) = standby_net.commit_from_peer(&switch_sock, anchor)?;
                 Some(net)
             }
             _ => None,

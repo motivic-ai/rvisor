@@ -43,7 +43,7 @@ use rvisor_ring::{
 use rvisor_worker_switch::MonotonicClock;
 use rvisor_worker_switch::{
     CaptureEgressSink, CidrProto, CidrRule, DNS_TYPE_A, DNS_TYPE_AAAA, DnsMessage, DomainPattern,
-    DomainRule, EgressBlock, EgressPolicy, EgressSink, InMemoryAliasDirectory,
+    DomainRule, EgressBlock, EgressPolicy, EgressSink, ImportAnchor, InMemoryAliasDirectory,
     InMemoryLocationDirectory, IpCidr, LocationEntry, MESH_ID_BIT, ManualClock, MeshMemberships,
     MeshSet, MockUpstreamResolver, NicFrame, NicPort, PortRange, RateLimits, RuleAction,
     SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION, SandboxRegistration, SharedMemNicPort,
@@ -175,8 +175,10 @@ fn make_switch_config(worker_id: u64, key: [u8; 32]) -> SwitchConfig {
 }
 
 #[track_caller]
-fn commit_all_jobs(standby: StandbySwitch, sock: impl AsFd) -> Switch {
-    let imported = standby.commit_from_peer(sock).expect("commit_from_peer");
+fn commit_all_jobs(standby: StandbySwitch, sock: impl AsFd, anchor: ImportAnchor) -> Switch {
+    let imported = standby
+        .commit_from_peer(sock, anchor)
+        .expect("commit_from_peer");
     assert!(
         imported.left_out.is_empty(),
         "left out: {:?}",
@@ -703,12 +705,13 @@ fn live_switch_self_upgrade_preserves_active_tcp_and_learned_policy_with_zero_re
     runner_a.stop_and_join();
 
     let switch_a_commit = Arc::clone(&switch_a);
+    let anchor = standby.import_anchor();
     let commit_thread = thread::spawn(move || {
         switch_a_commit
             .commit_upgrade_handover(&sock_active)
             .unwrap()
     });
-    let switch_b = Arc::new(commit_all_jobs(standby, &sock_standby));
+    let switch_b = Arc::new(commit_all_jobs(standby, &sock_standby, anchor));
     let commit_summary = commit_thread.join().unwrap();
     assert_eq!(commit_summary.sandbox_count, 3);
     assert_eq!(commit_summary.shm_port_count, 3);
@@ -1238,6 +1241,7 @@ fn upgrade_handover_rejects_tampered_hmac_and_wrong_magic() {
         .unwrap();
         t.join().unwrap();
 
+        let anchor = standby.import_anchor();
         // Forge a bogus Phase 2 commit message with invalid HMAC tag.
         let mut forged = vec![0u8; 8 + 32];
         forged[0..4].copy_from_slice(&SWITCH_UPGRADE_MAGIC);
@@ -1247,7 +1251,7 @@ fn upgrade_handover_rejects_tampered_hmac_and_wrong_magic() {
         rvisor_ring::send_all_fds(tx.as_fd(), &forged, &[]).unwrap();
 
         let err = standby
-            .commit_from_peer(&rx)
+            .commit_from_peer(&rx, anchor)
             .err()
             .expect("tampered Phase 2 HMAC must fail");
         assert!(matches!(err, SwitchUpgradeError::AuthFailed));
@@ -1456,8 +1460,9 @@ fn upgrade_handover_roundtrips_policy_with_ports() {
     assert_eq!(prep_summary.sandbox_count, 1);
 
     let sw = Arc::clone(&old_switch);
+    let anchor = standby.import_anchor();
     let commit_thread = thread::spawn(move || sw.commit_upgrade_handover(&tx).unwrap());
-    let new_switch = commit_all_jobs(standby, &rx);
+    let new_switch = commit_all_jobs(standby, &rx, anchor);
     let commit_summary = commit_thread.join().unwrap();
     assert_eq!(commit_summary.sandbox_count, 1);
 
@@ -1691,9 +1696,10 @@ fn upgrade_reader_rejects_malformed_mesh_sets_in_prepare_envelope() {
         .unwrap();
         prep_thread.join().unwrap();
 
+        let anchor = standby.import_anchor();
         rvisor_ring::send_all_fds(tx.as_fd(), commit_wire, &[]).unwrap();
         let err = standby
-            .commit_from_peer(&rx)
+            .commit_from_peer(&rx, anchor)
             .err()
             .unwrap_or_else(|| panic!("{label} must be rejected"));
         assert!(
@@ -1850,8 +1856,9 @@ fn upgrade_handover_roundtrips_sandbox_mesh_memberships() {
         .unwrap();
 
     let sw = Arc::clone(&old_switch);
+    let anchor = standby.import_anchor();
     let commit_thread = thread::spawn(move || sw.commit_upgrade_handover(&tx).unwrap());
-    let new_switch = commit_all_jobs(standby, &rx);
+    let new_switch = commit_all_jobs(standby, &rx, anchor);
     commit_thread.join().unwrap();
 
     assert_eq!(new_switch.mesh_memberships(job_a), Some(updated_a));
@@ -2015,8 +2022,9 @@ fn run_tunnel_socket_handover_test(
 
     // Phase 2 commit: new switch owns the inherited socket at `old_addr`.
     let sw_commit = Arc::clone(&old_switch);
+    let anchor = standby.import_anchor();
     let commit_thread = thread::spawn(move || sw_commit.commit_upgrade_handover(&tx).unwrap());
-    let new_switch = Arc::new(commit_all_jobs(standby, &rx));
+    let new_switch = Arc::new(commit_all_jobs(standby, &rx, anchor));
     commit_thread.join().unwrap();
 
     assert_eq!(new_switch.local_tunnel_addr(), old_addr);
@@ -2620,8 +2628,9 @@ fn supplied_transport_prepare_ignores_sent_socket_and_uses_supplied_addr() {
     prep_thread.join().unwrap();
 
     let sw_commit = Arc::clone(&old_switch);
+    let anchor = standby.import_anchor();
     let commit_thread = thread::spawn(move || sw_commit.commit_upgrade_handover(&tx).unwrap());
-    let new_switch = Arc::new(commit_all_jobs(standby, &rx));
+    let new_switch = Arc::new(commit_all_jobs(standby, &rx, anchor));
     commit_thread.join().unwrap();
 
     assert_eq!(new_switch.local_tunnel_addr(), supplied_addr);
@@ -2825,8 +2834,9 @@ fn upgrade_handover_preserves_sandbox_and_location_environment_id() {
     old_switch.set_mesh_memberships(job_b, 3, mesh).unwrap();
 
     let sw = Arc::clone(&old_switch);
+    let anchor = standby.import_anchor();
     let commit_thread = thread::spawn(move || sw.commit_upgrade_handover(&tx).unwrap());
-    let new_switch = commit_all_jobs(standby, &rx);
+    let new_switch = commit_all_jobs(standby, &rx, anchor);
     commit_thread.join().unwrap();
 
     assert_eq!(new_switch.environment_id(job_a), Some(3));
@@ -3032,8 +3042,9 @@ fn upgrade_handover_enforces_mesh_removal_same_switch() {
 
         // Phase 2 commit.
         let sw_commit = Arc::clone(&old_switch);
+        let anchor = standby.import_anchor();
         let commit_thread = thread::spawn(move || sw_commit.commit_upgrade_handover(&tx).unwrap());
-        let new_switch = commit_all_jobs(standby, &rx);
+        let new_switch = commit_all_jobs(standby, &rx, anchor);
         commit_thread.join().unwrap();
 
         assert_eq!(new_switch.mesh_memberships(job_a), Some(mesh));
@@ -3300,8 +3311,9 @@ fn upgrade_handover_enforces_mesh_removal_two_switches() {
 
         // Phase 2 commit.
         let sw_commit = Arc::clone(&old_sw2);
+        let anchor = standby.import_anchor();
         let commit_thread = thread::spawn(move || sw_commit.commit_upgrade_handover(&tx).unwrap());
-        let new_sw2 = commit_all_jobs(standby, &rx);
+        let new_sw2 = commit_all_jobs(standby, &rx, anchor);
         commit_thread.join().unwrap();
 
         assert_eq!(new_sw2.local_tunnel_addr(), sw2_addr);
@@ -3514,8 +3526,9 @@ fn upgrade_handover_preserves_and_updates_mesh_names_across_prepare_and_commit()
 
     // Phase 2 commit.
     let sw_commit = Arc::clone(&old_switch);
+    let anchor = standby.import_anchor();
     let commit_thread = thread::spawn(move || sw_commit.commit_upgrade_handover(&tx).unwrap());
-    let new_switch = commit_all_jobs(standby, &rx);
+    let new_switch = commit_all_jobs(standby, &rx, anchor);
     commit_thread.join().unwrap();
 
     // Verify preserved names (B) and Phase 2 delta-updated names (A) with NO further setter call.
@@ -3794,10 +3807,11 @@ fn upgrade_rejects_malformed_mesh_names_and_old_switch_keeps_serving() {
         commit_body.extend_from_slice(&two_mesh_ids);
         commit_body.extend_from_slice(bad_names);
         let commit_wire = seal(2, &commit_body);
+        let anchor = standby.import_anchor();
         rvisor_ring::send_all_fds(tx2.as_fd(), &commit_wire, &[]).unwrap();
 
         let err = standby
-            .commit_from_peer(&rx2)
+            .commit_from_peer(&rx2, anchor)
             .err()
             .unwrap_or_else(|| panic!("commit must reject {label}"));
         assert!(
@@ -3890,10 +3904,11 @@ fn upgrade_rejects_malformed_mesh_names_and_old_switch_keeps_serving() {
         commit_body.extend_from_slice(&0u32.to_le_bytes()); // location_count = 0
         commit_body.push(0u8); // trailing byte after the last entry
         let commit_wire = seal(2, &commit_body);
+        let anchor = standby.import_anchor();
         rvisor_ring::send_all_fds(tx2.as_fd(), &commit_wire, &[]).unwrap();
 
         let err = standby
-            .commit_from_peer(&rx2)
+            .commit_from_peer(&rx2, anchor)
             .err()
             .expect("commit must reject trailing bytes");
         assert!(
@@ -3976,18 +3991,6 @@ impl TwoJobUpgrade {
         send_prepare: impl FnOnce(&Switch, &UnixStream),
         standby_clock: Arc<dyn MonotonicClock>,
     ) -> Self {
-        Self::prepare_with_config(
-            send_prepare,
-            standby_clock,
-            make_switch_config(1, [0x52; 32]),
-        )
-    }
-
-    fn prepare_with_config(
-        send_prepare: impl FnOnce(&Switch, &UnixStream),
-        standby_clock: Arc<dyn MonotonicClock>,
-        config: SwitchConfig,
-    ) -> Self {
         let locations = Arc::new(InMemoryLocationDirectory::new());
         let aliases = Arc::new(InMemoryAliasDirectory::new());
         let upstream = Arc::new(MockUpstreamResolver::new());
@@ -4013,7 +4016,7 @@ impl TwoJobUpgrade {
         #[cfg(target_os = "linux")]
         let standby_tunnel_fd = transport.recv_fd().unwrap();
         let standby = StandbySwitch::recv_upgrade_prepare(
-            config,
+            make_switch_config(1, [0x52; 32]),
             transport,
             locations,
             aliases,
@@ -4052,7 +4055,15 @@ impl TwoJobUpgrade {
         assert!(self.active.cached_location(id).is_some());
     }
 
-    fn hand_off(self) -> (StandbySwitch, UnixStream, [WardenShmNicHandle; 2]) {
+    fn hand_off(
+        self,
+    ) -> (
+        StandbySwitch,
+        ImportAnchor,
+        UnixStream,
+        [WardenShmNicHandle; 2],
+    ) {
+        let anchor = self.standby.import_anchor();
         assert_eq!(
             self.active
                 .commit_upgrade_handover(&self.tx)
@@ -4062,13 +4073,13 @@ impl TwoJobUpgrade {
         );
         let wardens = self.jobs.map(|(_, warden)| warden);
         assert!(wardens.iter().all(|warden| !warden.is_closed()));
-        (self.standby, self.rx, wardens)
+        (self.standby, anchor, self.rx, wardens)
     }
 
     fn commit(self) -> (SwitchUpgradeError, [WardenShmNicHandle; 2]) {
-        let (standby, rx, wardens) = self.hand_off();
+        let (standby, anchor, rx, wardens) = self.hand_off();
         let err = standby
-            .commit_from_peer(&rx)
+            .commit_from_peer(&rx, anchor)
             .err()
             .expect("import must fail");
         (err, wardens)
@@ -4140,8 +4151,8 @@ fn wake_registration_failure_leaves_only_that_job_out() {
         }
     });
     let tunnel_fd = upgrade.standby_tunnel_fd;
-    let (standby, rx, mut wardens) = upgrade.hand_off();
-    let imported = standby.commit_from_peer(&rx).unwrap();
+    let (standby, anchor, rx, mut wardens) = upgrade.hand_off();
+    let imported = standby.commit_from_peer(&rx, anchor).unwrap();
     let [job] = imported.left_out.as_slice() else {
         panic!("unexpected omissions: {:?}", imported.left_out)
     };
@@ -4318,8 +4329,8 @@ fn check_one_bad_cursor(omitted: usize) {
     upgrade.cache_then_reregister(omitted, destination.local_addr());
     upgrade.cache_then_reregister(1 - omitted, destination.local_addr());
     let ring = corrupt_tx_head(&upgrade.jobs[omitted].0);
-    let (standby, rx, mut wardens) = upgrade.hand_off();
-    let imported = standby.commit_from_peer(&rx).unwrap();
+    let (standby, anchor, rx, mut wardens) = upgrade.hand_off();
+    let imported = standby.commit_from_peer(&rx, anchor).unwrap();
     let [job] = imported.left_out.as_slice() else {
         panic!("unexpected omissions: {:?}", imported.left_out)
     };
@@ -4377,8 +4388,8 @@ fn both_cursor_failures_return_an_empty_switch_with_open_rings() {
         .jobs
         .each_ref()
         .map(|(port, _)| corrupt_tx_head(port));
-    let (standby, rx, mut wardens) = upgrade.hand_off();
-    let imported = standby.commit_from_peer(&rx).unwrap();
+    let (standby, anchor, rx, mut wardens) = upgrade.hand_off();
+    let imported = standby.commit_from_peer(&rx, anchor).unwrap();
     assert_eq!(imported.switch.registered_sandbox_count(), 0);
     assert_eq!(imported.left_out.len(), 2);
     for ((job, id), ring) in imported.left_out.iter().zip(TwoJobUpgrade::IDS).zip(rings) {
@@ -4409,83 +4420,119 @@ impl<F: Fn(usize) -> u64 + Send + Sync> MonotonicClock for ImportClock<F> {
 }
 
 #[test]
-fn token_validation_time_counts_against_imported_lease() {
-    use rvisor_worker_switch::{ReturnError, StateTokenError, SwitchError};
-
-    // Token verification has no clock callback. Count the reads up to a real token rejection,
-    // then replay that prefix at 0 ms and every read after validation at 2 ms.
-    let clock = ImportClock::new(|_| 0);
-    let probe = TwoJobUpgrade::prepare_with_clock(send_prepare, clock.clone());
-    probe.change_second_network();
-    let (err, _) = probe.commit();
-    assert!(matches!(
-        err,
-        SwitchUpgradeError::Switch(SwitchError::InvalidStateToken(
-            StateTokenError::IdentityMismatch
-        ))
-    ));
-    let reads_before_validation_ends = clock.reads.load(Ordering::Relaxed);
-
-    // Cross-check the successful token path at the first construction check. A read
-    // specific to either probe would otherwise silently shift the replay boundary.
-    let clock = ImportClock::new(|_| 0);
-    let mut config = make_switch_config(1, [0x52; 32]);
-    config.address_config.private_prefix = config.address_config.control_prefix;
-    let (err, _) = TwoJobUpgrade::prepare_with_config(send_prepare, clock.clone(), config).commit();
-    assert!(matches!(
-        err,
-        SwitchUpgradeError::Switch(SwitchError::InvalidConfig(
-            "private_prefix and control_prefix must be distinct /48 prefixes"
-        ))
-    ));
-    assert_eq!(
-        clock.reads.load(Ordering::Relaxed),
-        reads_before_validation_ends
-    );
-
-    let clock = ImportClock::new(move |read| {
-        if read < reads_before_validation_ends {
-            0
-        } else {
-            2
-        }
-    });
-    let upgrade = TwoJobUpgrade::prepare_with_clock(send_prepare, clock);
-    let job = TwoJobUpgrade::IDS[0];
-    upgrade.active.update_lease_deadline(job, 1).unwrap();
-    let (standby, rx, _wardens) = upgrade.hand_off();
-    let switch = commit_all_jobs(standby, &rx);
-    let result = switch.deliver_egress_return(job, NicFrame::new_ip(vec![0x45; 20]));
-    assert!(matches!(result, Err(ReturnError::Gone)), "{result:?}");
-    assert_eq!(switch.stats().lease_fenced_drops, 1);
-}
-
-#[test]
-fn receive_time_counts_against_imported_lease() {
-    struct CommitSocket {
-        rx: UnixStream,
-        clock: Arc<ManualClock>,
-    }
-
-    impl AsFd for CommitSocket {
-        fn as_fd(&self) -> BorrowedFd<'_> {
-            self.clock.advance_ms(2);
-            self.rx.as_fd()
-        }
-    }
-
-    let clock = Arc::new(ManualClock::new(0));
+fn queued_commit_does_not_restart_an_expired_lease() {
+    let clock = Arc::new(ManualClock::new(100));
     let upgrade = TwoJobUpgrade::prepare_with_clock(send_prepare, clock.clone());
-    let job = TwoJobUpgrade::IDS[0];
+    let [job, live_job] = TwoJobUpgrade::IDS;
     upgrade.active.update_lease_deadline(job, 1).unwrap();
-    let (standby, rx, _wardens) = upgrade.hand_off();
-    let switch = commit_all_jobs(standby, CommitSocket { rx, clock });
+    upgrade.active.update_lease_deadline(live_job, 3).unwrap();
+    let (standby, anchor, rx, _wardens) = upgrade.hand_off();
+    clock.advance_ms(2);
+    let switch = commit_all_jobs(standby, &rx, anchor);
+    assert_eq!(switch.registered_sandbox_count(), 2);
     let result = switch.deliver_egress_return(job, NicFrame::new_ip(vec![0x45; 20]));
     assert!(
         matches!(result, Err(rvisor_worker_switch::ReturnError::Gone)),
         "{result:?}"
     );
     assert_eq!(switch.stats().lease_fenced_drops, 1);
+    // The other job still has 1 ms. Fencing both would mask a missing clock translation.
+    switch
+        .deliver_egress_return(live_job, NicFrame::new_ip(vec![0x45; 20]))
+        .unwrap();
+    assert_eq!(switch.stats().egress_return_frames, 1);
+}
+
+#[test]
+fn dns_allowance_expires_at_anchor_when_active_clock_is_ahead() {
+    check_dns_allowance_handover(3_600_000, 100);
+}
+
+#[test]
+fn dns_allowance_expires_at_anchor_when_standby_clock_is_ahead() {
+    check_dns_allowance_handover(100, 3_600_000);
+}
+
+fn check_dns_allowance_handover(active_start: u64, standby_start: u64) {
+    let key = [0x52; 32];
+    let domain = "api.example.com";
+    let src = Ipv4Addr::new(198, 51, 100, 20);
+    let dst = Ipv4Addr::new(203, 0, 113, 7);
+    let active_clock = Arc::new(ManualClock::new(active_start));
+    let standby_clock = Arc::new(ManualClock::new(standby_start));
+    let upstream = Arc::new(MockUpstreamResolver::new());
+    upstream.add_a(domain, dst, 30);
+    let active = Switch::new(
+        make_switch_config(1, key),
+        make_udp_transport(),
+        Arc::new(InMemoryLocationDirectory::new()),
+        Arc::new(InMemoryAliasDirectory::new()),
+        upstream,
+        active_clock.clone(),
+        None,
+    )
+    .unwrap();
+    let (port, mut warden) = SharedMemNicPort::pair().unwrap();
+    let job = JobId::new(1, 1);
+    active
+        .register_sandbox(SandboxRegistration {
+            job_id: job,
+            tenant_id: 7,
+            network_id: 55,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: u64::MAX,
+            egress_blocks: vec![EgressBlock {
+                region_id: 1,
+                public_ipv4: src,
+                port_base: 10_000,
+                port_len: 64,
+            }],
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::allow_domains([domain]),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(port),
+            imported_state: None,
+        })
+        .unwrap();
+    let (tx, rx) = handover_socket_pair();
+    active.send_upgrade_prepare(&tx).unwrap();
+    let sink = Arc::new(CaptureEgressSink::new());
+    let standby = StandbySwitch::recv_upgrade_prepare(
+        make_switch_config(1, key),
+        make_udp_transport(),
+        Arc::new(InMemoryLocationDirectory::new()),
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::new(MockUpstreamResolver::new()),
+        standby_clock.clone(),
+        Some(sink.clone()),
+        &rx,
+        DEFAULT_SPIN_ITERS,
+    )
+    .unwrap();
+
+    // Learn after prepare so only the final token can authorize a packet.
+    let query = build_dns_query(1, domain, DNS_TYPE_A);
+    let packet = build_ipv4_udp_packet(src, active.address_config().dns_ipv4, 10_000, 53, &query);
+    warden.tx_send(&NicFrame::new_ip(packet)).unwrap();
+    active.poll_once();
+    active_clock.advance_ms(29_980);
+    let anchor = standby.import_anchor();
+    active.commit_upgrade_handover(&tx).unwrap();
+
+    // Of the 20 ms remaining, seven have elapsed by the time the queued commit is read.
+    standby_clock.advance_ms(7);
+    let switch = commit_all_jobs(standby, &rx, anchor);
+    let mut send_syn = |port| {
+        let syn = build_ipv4_tcp_packet(src, dst, port, 443, 1, 0, tcp_flags::SYN, 65535, &[]);
+        warden.tx_send(&NicFrame::new_ip(syn)).unwrap();
+        switch.poll_once();
+        sink.take_all().len()
+    };
+    standby_clock.advance_ms(12);
+    assert_eq!(send_syn(10_001), 1, "allowed 1 ms before expiry");
+    standby_clock.advance_ms(1);
+    assert_eq!(send_syn(10_002), 0, "denied at expiry");
+    assert_eq!(switch.stats().egress_policy_drops, 1);
 }
 
 #[test]
@@ -4512,8 +4559,8 @@ fn check_location_install_panic(omit_second: bool) {
     };
     let clock = ImportClock::new(|read| read as u64);
     let (probe, _ring) = prepare(clock.clone());
-    let (standby, rx, _wardens) = probe.hand_off();
-    let imported = standby.commit_from_peer(&rx).unwrap();
+    let (standby, anchor, rx, _wardens) = probe.hand_off();
+    let imported = standby.commit_from_peer(&rx, anchor).unwrap();
     if omit_second {
         let [job] = imported.left_out.as_slice() else {
             panic!("unexpected omissions: {:?}", imported.left_out)
@@ -4560,8 +4607,8 @@ fn check_location_install_panic(omit_second: bool) {
     let (upgrade, ring) = prepare(clock);
     #[cfg(target_os = "linux")]
     tunnel.set(upgrade.standby_tunnel_fd).unwrap();
-    let (standby, rx, mut wardens) = upgrade.hand_off();
-    let panic = catch_unwind(AssertUnwindSafe(|| standby.commit_from_peer(&rx)))
+    let (standby, anchor, rx, mut wardens) = upgrade.hand_off();
+    let panic = catch_unwind(AssertUnwindSafe(|| standby.commit_from_peer(&rx, anchor)))
         .err()
         .expect("location installation must panic");
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"location installation"));
