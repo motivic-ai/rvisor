@@ -3,12 +3,13 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -130,10 +131,10 @@ impl LowerBuilds {
         let _building = Building(self, *image);
         if !path.try_exists()? {
             build_root_lower(store, image, &path).map_err(io::Error::other)?;
-            if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o444)) {
-                let _ = fs::remove_file(&path);
-                return Err(err);
-            }
+        }
+        if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o444)) {
+            let _ = fs::remove_file(&path);
+            return Err(err);
         }
         Ok(path)
     }
@@ -152,35 +153,82 @@ impl Drop for Building<'_> {
 fn prepare_cache(dir: &Path, boot: &str) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mark = dir.join("boot-id");
-    if boot != "unknown-boot" && fs::read(&mark).is_ok_and(|id| id == boot.as_bytes()) {
+    if boot != "unknown-boot" && same_boot(&mark, boot).unwrap_or(false) {
         return Ok(());
     }
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let name = path.file_name().unwrap().as_encoded_bytes();
-        if name.ends_with(b".erofs") || is_lower_temp(name) {
-            fs::remove_file(path)?;
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(is_lower_name)
+            && fs::symlink_metadata(entry.path())?.is_file()
+        {
+            fs::remove_file(entry.path())?;
         }
     }
-    fs::write(mark, boot)
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".boot-id.tmp-{}-{seq}", std::process::id()));
+        let mut file = match fs::File::create_new(&tmp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let result = file
+            .write_all(boot.as_bytes())
+            .and_then(|()| fs::rename(&tmp, &mark));
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        return result;
+    }
 }
 
-// build_root_lower writes .<key>.erofs.tmp-<pid>-<sequence> beside its output.
-fn is_lower_temp(name: &[u8]) -> bool {
-    let Some(name) = std::str::from_utf8(name)
-        .ok()
-        .and_then(|s| s.strip_prefix('.'))
-    else {
-        return false;
+fn same_boot(mark: &Path, boot: &str) -> io::Result<bool> {
+    use rustix::fs::OFlags;
+    const MAX: u64 = 128;
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(mark)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return Ok(false);
+    }
+    let mut id = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut id)?;
+    Ok(id.len() <= MAX as usize && id == boot.as_bytes())
+}
+
+fn is_lower_name(name: &str) -> bool {
+    let key = if let Some(key) = name.strip_suffix(".erofs") {
+        key
+    } else {
+        let Some((key, suffix)) = name
+            .strip_prefix('.')
+            .and_then(|s| s.split_once(".erofs.tmp-"))
+        else {
+            return false;
+        };
+        let Some((pid, seq)) = suffix.split_once('-') else {
+            return false;
+        };
+        let canonical = |s: &str| {
+            s == "0"
+                || s.as_bytes()
+                    .first()
+                    .is_some_and(|b| matches!(b, b'1'..=b'9'))
+        };
+        if !canonical(pid)
+            || pid.parse::<u32>().is_err()
+            || !canonical(seq)
+            || seq.parse::<u64>().is_err()
+        {
+            return false;
+        }
+        key
     };
-    let Some((key, suffix)) = name.split_once(".erofs.tmp-") else {
-        return false;
-    };
-    key.len() == 64
-        && key.bytes().all(|b| b.is_ascii_hexdigit())
-        && suffix
-            .split_once('-')
-            .is_some_and(|(pid, seq)| pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok())
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl Monitor {
@@ -231,7 +279,7 @@ impl Monitor {
         let store = LocalDirStore::open(blob_dir).map_err(|e| format!("blob directory: {e}"))?;
         let image = store
             .get_cold_boot_spec(&spec)
-            .map_err(|e| format!("cold-boot spec: {e}"))?
+            .map_err(|e| format!("cold-boot spec {}: {e}", hex_encode(&spec.digest)))?
             .image;
         let cache = self.images.as_ref().map_err(Clone::clone)?;
         let cached = cache
@@ -455,6 +503,43 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn vivid_cache_replaces_boot_mark_symlink() {
+        let tmp = TempDir::new();
+        let dir = tmp.0.join("cache");
+        fs::create_dir(&dir).unwrap();
+        let target = tmp.0.join("outside");
+        let mark = dir.join("boot-id");
+        for contents in ["sentinel", "this boot"] {
+            fs::write(&target, contents).unwrap();
+            std::os::unix::fs::symlink(&target, &mark).unwrap();
+            prepare_cache(&dir, "this boot").unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), contents);
+            assert!(mark.symlink_metadata().unwrap().is_file());
+            assert_eq!(fs::read(&mark).unwrap(), b"this boot");
+            fs::remove_file(&mark).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vivid_cache_replaces_boot_mark_fifo_without_blocking() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let tmp = TempDir::new();
+        let mark = tmp.0.join("boot-id");
+        mkfifoat(CWD, &mark, Mode::RUSR | Mode::WUSR).unwrap();
+        let dir = tmp.0.clone();
+        let start = thread::spawn(move || prepare_cache(&dir, "this boot"));
+        let until = Instant::now() + Duration::from_secs(5);
+        while !start.is_finished() {
+            assert!(Instant::now() < until, "cache startup blocked on the FIFO");
+            thread::sleep(Duration::from_millis(5));
+        }
+        start.join().unwrap().unwrap();
+        assert!(mark.symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read(mark).unwrap(), b"this boot");
     }
 
     #[test]

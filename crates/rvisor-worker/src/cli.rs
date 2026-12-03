@@ -638,8 +638,8 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                     "--root-disk" => {
                         return Err("every Vivid job would write the same --root-disk".into());
                     }
-                    "--job-dir" | "--control-socket" | "--exit-journal" | "--initrd"
-                    | "--lower-disk" | "--upper-disk" => {
+                    "--job-dir" | "--control-socket" | "--exit-journal" | "--lower-disk"
+                    | "--upper-disk" => {
                         return Err(format!(
                             "the worker already supplies {flag} for each Vivid job"
                         ));
@@ -847,6 +847,13 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                 return Err(format!("{flag} needs --vivid-monitor-bin"));
             }
         }
+    }
+    if vivid_initrd.is_some()
+        && vivid_monitor_args
+            .iter()
+            .any(|arg| arg.split('=').next() == Some("--initrd"))
+    {
+        return Err("the worker already supplies --initrd for each Vivid job".into());
     }
     let vivid = vivid_monitor_bin.map(|monitor_bin| VividConfig {
         monitor_bin,
@@ -1487,8 +1494,33 @@ mod tests {
             }))
         );
 
+        let monitor = "--vivid-monitor-bin=/opt/monitor";
+        for arg in ["--initrd", "--initrd=/shared"] {
+            let forwarded = format!("--vivid-monitor-arg={arg}");
+            assert_eq!(
+                vivid(&[monitor, &forwarded]).unwrap().unwrap().monitor_args,
+                [arg]
+            );
+            for flags in [
+                [monitor, &forwarded, "--vivid-initrd=x"],
+                [monitor, "--vivid-initrd=x", &forwarded],
+            ] {
+                let err = vivid(&flags).unwrap_err();
+                assert!(
+                    err.contains("the worker already supplies --initrd"),
+                    "{err}"
+                );
+            }
+        }
+        assert_eq!(
+            vivid(&[monitor, "--vivid-upper-mib=16777215"])
+                .unwrap()
+                .unwrap()
+                .upper_mib,
+            16_777_215
+        );
+
         for flag in [
-            "--initrd",
             "--upper-disk",
             "--lower-disk",
             "--root-disk",
