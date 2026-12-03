@@ -43,6 +43,7 @@ pub use dict::{DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DictScanIndexStats, PreparedDict
 pub use error::{DataError, StatusCode};
 pub use log::{
     CommitStats, DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog, MAX_WAL_RECORD_PAYLOAD,
+    UnresolvedSync,
 };
 pub use proto::{
     BinReader, BinWriter, Consistency, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq,

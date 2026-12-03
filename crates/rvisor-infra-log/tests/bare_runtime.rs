@@ -41,6 +41,7 @@ fn create(runtime: JobRuntime, request_id: u8) -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -150,8 +151,9 @@ fn wal_replay_refuses_a_resume_with_another_runtime() {
     {
         let mut log = ShardLog::open(&tmp.0, 0, term).unwrap();
         let jid = stopped_job(&mut log, JobRuntime::Rvisor);
-        log.append_create(term, resume_of(jid, JobRuntime::Rvisor), 3_000)
-            .unwrap();
+        let mut resume = resume_of(jid, JobRuntime::Rvisor);
+        resume.manifest_digest = [0x33; 32];
+        log.append_create(term, resume, 3_000).unwrap();
         log.sync().unwrap();
     }
     assert!(ShardLog::open(&tmp.0, 0, term).is_ok());

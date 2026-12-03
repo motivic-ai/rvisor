@@ -1,4 +1,4 @@
-//! Compact little-endian binary wire framing (`b"RVRF"`, v2) for replicated Raft RPCs.
+//! Compact little-endian binary wire framing (`b"RVRF"`, v3) for replicated Raft RPCs.
 //!
 //! Zero external dependencies. Enforces [`MAX_RAFT_FRAME_PAYLOAD`] (32 MiB) on
 //! both encode and decode and uses stream-safe bounded reads (`min(64 KiB)`
@@ -21,7 +21,7 @@ pub const RAFT_FRAME_MAGIC: [u8; 4] = *b"RVRF";
 
 /// Current Raft wire protocol version. A frame at any other version is refused, so replicas whose
 /// builds disagree on the layout of the commands inside entries exchange nothing.
-pub const RAFT_WIRE_VERSION: u16 = 2;
+pub const RAFT_WIRE_VERSION: u16 = 3;
 
 /// Maximum permitted Raft frame payload length (32 MiB).
 pub const MAX_RAFT_FRAME_PAYLOAD: u32 = 32 * 1024 * 1024;
@@ -505,6 +505,7 @@ pub enum RaftRpc {
         conflict_term: LeaderTerm,
         conflict_index: u64,
         read_ctx: u64,
+        stopped: bool,
     },
     InstallSnapshot {
         term: LeaderTerm,
@@ -732,6 +733,7 @@ impl RaftRpc {
                 conflict_term,
                 conflict_index,
                 read_ctx,
+                stopped,
             } => {
                 out.extend_from_slice(&term.0.to_le_bytes());
                 out.extend_from_slice(&from.to_le_bytes());
@@ -740,6 +742,7 @@ impl RaftRpc {
                 out.extend_from_slice(&conflict_term.0.to_le_bytes());
                 out.extend_from_slice(&conflict_index.to_le_bytes());
                 out.extend_from_slice(&read_ctx.to_le_bytes());
+                out.push(u8::from(*stopped));
                 MSG_APPEND_ENTRIES_RESP
             }
             Self::InstallSnapshot {
@@ -898,6 +901,7 @@ impl RaftRpc {
                 conflict_term: LeaderTerm(cur.read_u64()?),
                 conflict_index: cur.read_u64()?,
                 read_ctx: cur.read_u64()?,
+                stopped: cur.read_bool("append_entries_resp.stopped")?,
             },
             MSG_INSTALL_SNAPSHOT | MSG_INSTALL_SNAPSHOT_CHUNK => {
                 let term = LeaderTerm(cur.read_u64()?);
@@ -1149,6 +1153,7 @@ mod tests {
                 conflict_term: LeaderTerm(0),
                 conflict_index: 0,
                 read_ctx: 42,
+                stopped: false,
             },
             RaftRpc::InstallSnapshot {
                 term: LeaderTerm(6),
@@ -1214,13 +1219,13 @@ mod tests {
             force: false,
         };
         let mut frame = rpc.encode_frame().expect("encode");
-        assert_eq!(frame[4..6], 2u16.to_le_bytes());
+        assert_eq!(frame[4..6], 3u16.to_le_bytes());
         assert_eq!(read_raft_frame(&mut &frame[..]).expect("decode"), rpc);
 
-        frame[4..6].copy_from_slice(&1u16.to_le_bytes());
+        frame[4..6].copy_from_slice(&2u16.to_le_bytes());
         assert!(matches!(
             read_raft_frame(&mut &frame[..]),
-            Err(RaftWireError::Wire(WireError::UnsupportedVersion(1)))
+            Err(RaftWireError::Wire(WireError::UnsupportedVersion(2)))
         ));
     }
 

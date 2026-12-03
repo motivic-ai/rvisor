@@ -307,8 +307,10 @@ impl SignalFdStore {
         }
     }
 
-    /// Atomically replace the signal mask of an existing `signalfd`, waking
-    /// waiters if any already-pending signal now matches the updated mask.
+    /// Replace the signal mask of an existing `signalfd`. Sleeping tasks that share the
+    /// updater's signal-handler table are always woken: each checks its own pending signals
+    /// against the new mask. Every other waiter is notified only when the updater has a
+    /// pending signal in it.
     pub fn update_mask(
         &self,
         id: u64,
@@ -333,6 +335,10 @@ impl SignalFdStore {
             if !deferred.is_empty() && held_lock_count() == 0 {
                 self.epoll.drain_deferred(thread, &mut deferred);
             }
+        } else if let Some(handlers) = self.tasks.task_signal_handlers(thread, task) {
+            self.tasks.wait_table().notify_tasks(sfd.wq, thread, &|t| {
+                self.tasks.task_signal_handlers(thread, t) == Some(handlers)
+            });
         }
         Ok(())
     }

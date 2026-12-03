@@ -164,7 +164,7 @@ impl PagerClient {
         listener: &UnixListener,
     ) -> Result<Self, PagerError> {
         let (stream, _) = listener.accept()?;
-        let endpoint = RingPair::attach_from_peer(&stream, DEFAULT_SPIN_ITERS)?;
+        let endpoint = RingPair::attach_from_peer(&stream, SpinPolicy::Iters(DEFAULT_SPIN_ITERS))?;
         let mut client =
             Self::from_endpoint_inner(job_id, endpoint, None, default_pager_ring_config())?;
         client.perform_hello()?;

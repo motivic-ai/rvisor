@@ -346,11 +346,8 @@ fn cmd_append_writer(args: &[String]) {
     }
 
     if let Some(done) = done_file {
-        retry_eagain("create done marker", || {
-            let mut f = File::create(done)?;
-            f.write_all(b"done\n")?;
-            drop(f);
-            Ok(())
+        retry_eagain("link done marker to completed stream", || {
+            symlink(file_path, done)
         });
     }
 }
@@ -406,6 +403,14 @@ fn cmd_poll_reader(args: &[String]) {
             Err(e) => fail(&format!("stat done marker: {e}")),
         };
         if done_exists && polls >= min_polls {
+            let target = retry_eagain("readlink completed stream", || fs::read_link(done_path));
+            assert_eq!(target, file_path);
+            let linked = retry_eagain("read stream through another mount's link", || {
+                fs::read(done_path)
+            });
+            let direct = retry_eagain("read completed stream", || fs::read(file_path));
+            assert!(!direct.is_empty());
+            assert_eq!(linked, direct);
             println!("polls={polls} last_records={last_records}");
             return;
         }
@@ -606,7 +611,9 @@ fn cmd_hold_and_release(args: &[String]) {
             env::set_current_dir(dir).unwrap_or_else(|e| fail(&format!("chdir to volume: {e}")));
         }
         "lock" => {
-            let mut f = retry_eagain("create locked file", || File::create(dir.join("locked.txt")));
+            let mut f = retry_eagain("create locked file", || {
+                File::create(dir.join("locked.txt"))
+            });
             f.write_all(b"locked")
                 .unwrap_or_else(|e| fail(&format!("write locked file: {e}")));
             f.lock()

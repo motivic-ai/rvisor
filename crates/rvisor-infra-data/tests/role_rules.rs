@@ -31,6 +31,7 @@ use rvisor_infra_svid::{
 };
 use rvisor_protocol::LeaderTerm;
 
+const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(10);
 const TRUST_DOMAIN: &str = "rvisor.test";
 const REGION_US: &str = "us-west";
 const REGION_EU: &str = "eu-west";
@@ -1123,7 +1124,7 @@ fn mtls_three_node_raft_refuses_before_proposal_and_survives_snapshot_install_an
         rcfg.election_timeout_min_ms = 120;
         rcfg.election_timeout_max_ms = 240;
         rcfg.check_quorum_timeout_ms = 500;
-        rcfg.default_timeout = Duration::from_secs(10);
+        rcfg.default_timeout = PROPOSAL_TIMEOUT;
         rcfg.lease_reads = true;
         rcfg = rcfg.with_peer_mtls(peer_mtls);
 
@@ -1131,7 +1132,9 @@ fn mtls_three_node_raft_refuses_before_proposal_and_survives_snapshot_install_an
             RaftNode::spawn(rcfg, DataRaftStateMachine::new(REGION_US, 1), Some(bound))
                 .expect("spawn RaftNode"),
         );
-        let raft_log = Arc::new(RaftDataLog::from_node(Arc::clone(&raft)));
+        let raft_log = Arc::new(
+            RaftDataLog::from_node(Arc::clone(&raft)).with_proposal_timeout(PROPOSAL_TIMEOUT),
+        );
         let svc = Arc::new(
             DataService::with_raft_log(
                 DataServiceConfig {
@@ -1401,7 +1404,7 @@ fn mtls_three_node_raft_refuses_before_proposal_and_survives_snapshot_install_an
     rcfg.election_timeout_min_ms = 120;
     rcfg.election_timeout_max_ms = 240;
     rcfg.check_quorum_timeout_ms = 500;
-    rcfg.default_timeout = Duration::from_secs(10);
+    rcfg.default_timeout = PROPOSAL_TIMEOUT;
     rcfg.lease_reads = true;
     rcfg = rcfg.with_peer_mtls(peer_mtls);
 
@@ -1409,7 +1412,9 @@ fn mtls_three_node_raft_refuses_before_proposal_and_survives_snapshot_install_an
         RaftNode::spawn(rcfg, DataRaftStateMachine::new(REGION_US, 1), Some(rebound))
             .expect("respawn lagging follower"),
     );
-    let new_raft_log = Arc::new(RaftDataLog::from_node(Arc::clone(&new_raft)));
+    let new_raft_log = Arc::new(
+        RaftDataLog::from_node(Arc::clone(&new_raft)).with_proposal_timeout(PROPOSAL_TIMEOUT),
+    );
     let new_svc = Arc::new(
         DataService::with_raft_log(
             DataServiceConfig {

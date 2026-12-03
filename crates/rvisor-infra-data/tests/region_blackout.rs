@@ -642,10 +642,11 @@ fn regional_crdt_blackout_partition_and_recovery_convergence() {
         3,
     );
 
-    assert_eq!(
-        east_svc.remote_region_health("us-west"),
-        Some(RegionHealth::Healthy)
-    );
+    // East's reaper may probe west before west has bound its socket, and is then `Degraded`
+    // until its next pass.
+    wait_until(Duration::from_secs(5), "east sees west healthy", || {
+        east_svc.remote_region_health("us-west") == Some(RegionHealth::Healthy)
+    });
     assert_eq!(
         west_svc.remote_region_health("us-east"),
         Some(RegionHealth::Healthy)
@@ -1911,5 +1912,5 @@ fn a_raise_waits_for_an_old_writers_wal_handoff() {
     });
     let records = log.replay_from(1).unwrap();
     let tail = &records[records.len() - 2..];
-    assert_eq!([tail[0].payload[0], tail[1].payload[0]], [COUNTER_ADD, 27]);
+    assert_eq!([tail[0].payload[0], tail[1].payload[0]], [COUNTER_ADD, 28]);
 }

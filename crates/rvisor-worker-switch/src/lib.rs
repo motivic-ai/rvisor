@@ -34,10 +34,10 @@ pub use address::{
 };
 pub use cli::run_cli;
 pub use crypto::{
-    AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN, CryptoError, SHA256_LEN, Sha256, aead_open,
-    aead_open_in_place, aead_seal, aead_seal_in_place, chacha20_block, chacha20_xor_in_place,
-    ct_eq, derive_subkey, hmac_sha256, hmac_sha256_parts, poly1305_mac, sha256, verify_hmac_sha256,
-    verify_hmac_sha256_parts,
+    AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN, CryptoError, INTRA_REGION_MAC_LABEL, SHA256_LEN,
+    Sha256, aead_open, aead_open_in_place, aead_seal, aead_seal_in_place, chacha20_block,
+    chacha20_xor_in_place, ct_eq, derive_subkey, hmac_sha256, hmac_sha256_parts,
+    intra_region_mac_key, poly1305_mac, sha256, verify_hmac_sha256, verify_hmac_sha256_parts,
 };
 pub use dns::{
     AliasDirectory, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_ANY, DNS_TYPE_CNAME,
@@ -112,8 +112,8 @@ pub use tunnel::{
     encode_unknown_sandbox_frame, is_supported_tunnel_version, negotiate_tunnel_version,
 };
 pub use upgrade::{
-    SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION, StandbySwitch, SwitchUpgradeError,
-    UpgradeCommitSummary, UpgradePeerPolicy, UpgradePrepareSummary, decode_egress_policy,
-    encode_egress_policy,
+    ImportedSwitch, LeftOutJob, SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION, StandbySwitch,
+    SwitchUpgradeError, UpgradeCommitSummary, UpgradePeerPolicy, UpgradePrepareSummary,
+    decode_egress_policy, encode_egress_policy,
 };
 pub use uplink::{HostSocketUplink, HostUplinkConfig, HostUplinkStats};

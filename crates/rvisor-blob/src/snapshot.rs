@@ -1863,6 +1863,7 @@ pub struct ExtentDeltaWriter<'a, S: BlobStore + ?Sized> {
     packer: StreamingBlobPacker<'a, S>,
     cursor: u64,
     dirty_bytes_submitted: u64,
+    zero_pages_skipped: u64,
     overrides_by_bucket: BTreeMap<u64, Vec<ExtentRun>>,
     poisoned: bool,
 }
@@ -1882,9 +1883,15 @@ impl<'a, S: BlobStore + ?Sized> ExtentDeltaWriter<'a, S> {
             packer: StreamingBlobPacker::new(store, cap),
             cursor: 0,
             dirty_bytes_submitted: 0,
+            zero_pages_skipped: 0,
             overrides_by_bucket: BTreeMap::new(),
             poisoned: false,
         })
+    }
+
+    /// Number of supplied all-zero 4 KiB pages written as zero overrides.
+    pub const fn zero_pages_skipped(&self) -> u64 {
+        self.zero_pages_skipped
     }
 
     /// Feed a page-aligned dirty slice covering `[guest_offset, guest_offset + data.len())`.
@@ -1935,6 +1942,7 @@ impl<'a, S: BlobStore + ?Sized> ExtentDeltaWriter<'a, S> {
         let mut off = guest_offset;
         for page in pages {
             if is_page_all_zero(page) {
+                self.zero_pages_skipped += 1;
                 push_run_into_buckets(
                     &mut self.overrides_by_bucket,
                     ExtentRun {

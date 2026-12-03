@@ -21,12 +21,14 @@ from .rvisor_adapter import RvisorAdapter
 from .workloads import (
     ALL_WORKLOADS,
     COMPARABLE_WORKLOADS,
+    WORKLOAD_FUTURE_WAKEUP,
     WORKLOAD_LOCK_FENCING,
     WORKLOAD_QUEUE_MPMC,
     WORKLOAD_QUEUE_REVISIONS,
     WORKLOAD_RING_FANOUT,
     WorkloadConfig,
     WorkloadIncomplete,
+    future_labels,
     run_workload_threaded,
     validate_capabilities,
 )
@@ -34,6 +36,16 @@ from .workloads import (
 
 def _positive(x: float) -> bool:
     return math.isfinite(x) and x > 0.0
+
+
+def _waiter_counts(raw: str) -> tuple[int, ...]:
+    try:
+        counts = tuple(int(n) for n in raw.split(","))
+        if counts and min(counts) >= 1:
+            return counts
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected comma-separated positive waiter counts")
 
 
 def _parse_workloads(raw: str) -> list[str]:
@@ -78,6 +90,10 @@ def _format_result_row(wl: str, info: dict[str, Any], *, incomplete: bool = Fals
     if wl == WORKLOAD_LOCK_FENCING:
         parts.append(f"stale_writes_refused={metrics.get('stale_writes_refused', 0)}")
         parts.append(f"lock_takeovers={metrics.get('lock_takeovers', 0)}")
+    elif wl == WORKLOAD_FUTURE_WAKEUP:
+        rows = metrics["by_waiter_count"].values()
+        for field in ("successful_wakeups", "timeouts", "errors"):
+            parts.append(f"{field}={sum(row[field] for row in rows)}")
     elif wl == WORKLOAD_RING_FANOUT:
         parts.append(f"ring_redelivered={metrics.get('ring_redelivered', 0)}")
         parts.append(f"lag_events={metrics.get('lag_events', 0)}")
@@ -154,7 +170,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if not _positive(args.drain_timeout):
         print("error: --drain-timeout must be > 0", file=sys.stderr)
         return 2
-    for flag in ("timeout", "lock_ttl"):
+    for flag in ("timeout", "lock_ttl", "future_wait_timeout"):
         if not _positive(getattr(args, flag)):
             print(f"error: --{flag.replace('_', '-')} must be > 0", file=sys.stderr)
             return 2
@@ -190,6 +206,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         lock_acquire_timeout_s=args.lock_acquire_timeout,
         stall_prob=args.stall_prob,
         ring_cursor_mode=args.ring_cursor_mode,
+        waiter_counts=args.waiter_counts,
+        future_wait_timeout_s=args.future_wait_timeout,
     )
 
     adapter: Adapter | None = None
@@ -238,8 +256,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 hpath,
                 workload=w,
                 adapter=adapter.name,
-                labels=adapter.labels(),
+                labels=future_labels(adapter) if w == WORKLOAD_FUTURE_WAKEUP else adapter.labels(),
                 mark_file=args.mark_file,
+                extra={"command": args.invocation, "placement": "resolver and waiters in one process"}
+                if w == WORKLOAD_FUTURE_WAKEUP else None,
             ) as rec:
                 try:
                     run_workload_threaded(w, adapter, config, rec)
@@ -335,6 +355,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--stall-prob", type=float, default=0.35)
     p_run.add_argument("--ring-capacity", type=int, default=65536)
     p_run.add_argument("--ring-cursor-mode", choices=("client", "server", "both"), default="client")
+    p_run.add_argument("--waiter-counts", type=_waiter_counts, default=(1,), metavar="N[,N...]")
+    p_run.add_argument("--future-wait-timeout", type=float, default=5.0)
     p_run.add_argument("--seed", type=int, default=1)
     p_run.set_defaults(func=_cmd_run)
 
@@ -353,6 +375,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
+    args.invocation = ["python3", "-m", "data_workloads", *(sys.argv[1:] if argv is None else argv)]
     return int(args.func(args))
 
 

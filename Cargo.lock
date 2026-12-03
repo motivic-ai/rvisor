@@ -1049,6 +1049,7 @@ dependencies = [
 name = "rvisor-blob"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "lz4_flex",
  "ring",
  "rotary-sha256",
@@ -1428,10 +1429,15 @@ dependencies = [
 name = "rvisor-vivid"
 version = "0.1.0"
 dependencies = [
+ "rvisor-blob",
+ "rvisor-guest",
+ "rvisor-image",
  "rvisor-kernel-core",
  "rvisor-kernel-platform",
  "rvisor-protocol",
  "rvisor-warden-control",
+ "rvisor-worker-pager",
+ "sha2 0.11.2",
 ]
 
 [[package]]
@@ -1651,6 +1657,7 @@ dependencies = [
  "mio",
  "nix",
  "ring",
+ "rustix",
  "rvisor-kernel-net",
  "rvisor-protocol",
  "rvisor-ring",

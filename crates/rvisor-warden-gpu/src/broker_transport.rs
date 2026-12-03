@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::{ExtentRun, Prot, RegionId};
 use rvisor_warden_gpuio::{
     ARENA_SLOT_ALIGN, ArenaLease, BrokerClient, BrokerError, BrokerFd, BrokerStateSnapshot,
@@ -76,8 +77,7 @@ impl GpuioBrokerTransport {
     /// Connects to a running `rvisor-warden-gpuio` broker at `socket_path` and
     /// attaches as the `Active` warden.
     pub fn attach_active(socket_path: impl AsRef<Path>) -> Result<Self, PassthroughError> {
-        let client = BrokerClient::connect(socket_path)
-            .map_err(|e| map_broker_error("attach_active", e, 0))?;
+        let client = BrokerClient::connect(socket_path).map_err(map_attach_error)?;
         Ok(Self::from_client(client))
     }
 
@@ -105,9 +105,9 @@ impl GpuioBrokerTransport {
         &self.client
     }
 
-    /// Atomically promotes this `Standby` connection to `Active`, increments
-    /// the broker epoch, demotes the previous active warden, and installs the
-    /// fresh epoch's SHM ioctl ring.
+    /// Demotes the previous active warden and waits for running ioctls with no active.
+    /// On success the broker advances the epoch and grants this standby the new ring.
+    /// A broker `CommitDrainTimeout` returns `ETIMEDOUT` and leaves the standby in place.
     pub fn commit_active(&self) -> Result<u64, PassthroughError> {
         self.client
             .commit_active()
@@ -481,6 +481,10 @@ impl GpuioBrokerTransport {
 }
 
 impl BrokerTransport for GpuioBrokerTransport {
+    fn abandon_broker(&self) {
+        self.client.abandon();
+    }
+
     fn open_device(&self, path: &str, flags: u32) -> Result<BrokerFdId, PassthroughError> {
         let bfd = self
             .client
@@ -804,6 +808,17 @@ fn map_alloc_error(
     }
 }
 
+/// `Busy` on an attach means a commit is pending or fenced ioctls still run, not a full arena.
+fn map_attach_error(err: BrokerError) -> PassthroughError {
+    match err {
+        BrokerError::Busy => PassthroughError::BrokerErrno {
+            op: "attach_active",
+            errno: Errno::EBUSY.raw(),
+        },
+        other => map_broker_error("attach_active", other, 0),
+    }
+}
+
 fn map_broker_error(op: &'static str, err: BrokerError, arena_capacity: usize) -> PassthroughError {
     match err {
         BrokerError::Os { errno, .. } => PassthroughError::BrokerErrno { op, errno },
@@ -833,6 +848,40 @@ fn map_broker_error(op: &'static str, err: BrokerError, arena_capacity: usize) -
             op,
             errno: LINUX_EPIPE,
         },
+        BrokerError::CommitDrainTimeout => PassthroughError::BrokerErrno {
+            op,
+            errno: Errno::ETIMEDOUT.raw(),
+        },
         other => PassthroughError::InvalidArgument(format!("{op}: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reserved_slot_and_a_drain_timeout_keep_their_reason() {
+        assert_eq!(
+            map_attach_error(BrokerError::Busy),
+            PassthroughError::BrokerErrno {
+                op: "attach_active",
+                errno: 16,
+            }
+        );
+        assert_eq!(
+            map_broker_error("commit_active", BrokerError::CommitDrainTimeout, 0),
+            PassthroughError::BrokerErrno {
+                op: "commit_active",
+                errno: 110,
+            }
+        );
+        assert_eq!(
+            map_broker_error("alloc", BrokerError::Busy, 64),
+            PassthroughError::ArenaExhausted {
+                requested: 0,
+                capacity: 64,
+            }
+        );
     }
 }

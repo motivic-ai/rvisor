@@ -614,6 +614,10 @@ impl SessionTable {
         entry.expires_at_ms
     }
 
+    pub(crate) fn get(&self, session_id: u64) -> Option<&SessionEntry> {
+        self.sessions.get(&session_id)
+    }
+
     pub fn contains(&self, session_id: u64) -> bool {
         self.sessions.contains_key(&session_id)
     }
