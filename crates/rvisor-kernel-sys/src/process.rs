@@ -216,6 +216,34 @@ struct SupervisedCommand {
     cancelled: bool,
 }
 
+#[derive(Default)]
+struct TaskFiles {
+    tables: HashMap<Handle<Task>, Arc<FdTable>>,
+    users: HashMap<usize, usize>,
+}
+
+impl TaskFiles {
+    fn adopt(&mut self, task: Handle<Task>, files: &Arc<FdTable>) {
+        self.tables.entry(task).or_insert_with(|| {
+            *self.users.entry(Arc::as_ptr(files) as usize).or_default() += 1;
+            Arc::clone(files)
+        });
+    }
+
+    fn release(&mut self, task: Handle<Task>) -> Option<Arc<FdTable>> {
+        let files = self.tables.remove(&task)?;
+        let key = Arc::as_ptr(&files) as usize;
+        let count = self.users.get_mut(&key).expect("registered table");
+        *count -= 1;
+        if *count != 0 {
+            return None;
+        }
+        self.users.remove(&key);
+        debug_assert!(!self.tables.values().any(|t| Arc::ptr_eq(t, &files)));
+        Some(files)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Ending {
     /// Exit of init's last thread.
@@ -237,16 +265,10 @@ pub struct Kernel {
     itimers: Arc<ItimerTicker>,
     /// Parent task -> `CLONE_VFORK` child it waits on.
     vforks: Mutex<HashMap<Handle<Task>, Handle<Task>>>,
-    /// Live task -> weak reference to its initial [`FdTable`] (used by live VFS snapshot capture).
-    task_fd_tables: Mutex<HashMap<Handle<Task>, Weak<FdTable>>>,
+    files: Mutex<TaskFiles>,
     /// Thread group -> the thread running `execve` in it. Every other thread of
     /// that group, including one cloned during the exec, is being killed.
     execing: Mutex<HashMap<Handle<ThreadGroup>, Handle<Task>>>,
-    /// Task -> unshared `FdTable` installed by `execve` when `CLONE_FILES` was active.
-    unshared_files: Mutex<HashMap<Handle<Task>, Arc<FdTable>>>,
-    /// Tasks whose `FdTable` is shared with another process via `clone(CLONE_FILES)`
-    /// (without `CLONE_THREAD`), requiring `unshare_files` on `execve`.
-    shared_files_tasks: Mutex<HashSet<Handle<Task>>>,
     exec_count: AtomicUsize,
     /// One lock for both, taken by every task start and by `kill_all` before it scans: a
     /// start either unlocks first, and its task is in the scan, or finds the sandbox ending.
@@ -315,10 +337,8 @@ impl Kernel {
             vcpus,
             itimers,
             vforks: Mutex::new(HashMap::new()),
-            task_fd_tables: Mutex::new(HashMap::new()),
+            files: Mutex::default(),
             execing: Mutex::new(HashMap::new()),
-            unshared_files: Mutex::new(HashMap::new()),
-            shared_files_tasks: Mutex::new(HashSet::new()),
             exec_count: AtomicUsize::new(0),
             ending: Mutex::default(),
             fatal_error: OnceLock::new(),
@@ -356,13 +376,73 @@ impl Kernel {
 
     /// Active [`FdTable`] for a currently running task, if any.
     pub fn task_fd_table(&self, task: Handle<Task>) -> Option<Arc<FdTable>> {
-        self.get_unshared_files(task).or_else(|| {
-            self.task_fd_tables
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&task)
-                .and_then(Weak::upgrade)
-        })
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tables
+            .get(&task)
+            .cloned()
+    }
+
+    /// Count restored tasks before any of their runners can exec or exit.
+    pub fn adopt_task_files(&self, task: Handle<Task>, files: &Arc<FdTable>) {
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adopt(task, files);
+    }
+
+    /// Every table a live task uses, each once.
+    pub fn fd_tables(&self) -> Vec<Arc<FdTable>> {
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = HashSet::new();
+        files
+            .tables
+            .values()
+            .filter(|t| seen.insert(Arc::as_ptr(t)))
+            .cloned()
+            .collect()
+    }
+
+    pub fn fd_table_users(&self, files: &Arc<FdTable>) -> usize {
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .users
+            .get(&(Arc::as_ptr(files) as usize))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn release_task_files(&self, task: Handle<Task>, thread: &RegisteredThread) {
+        self.set_task_files(task, None, thread);
+    }
+
+    fn set_task_files(
+        &self,
+        task: Handle<Task>,
+        replacement: Option<&Arc<FdTable>>,
+        thread: &RegisteredThread,
+    ) {
+        let last = {
+            let mut owner = self.files.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(new) = replacement {
+                debug_assert!(
+                    owner
+                        .tables
+                        .get(&task)
+                        .is_some_and(|old| !Arc::ptr_eq(old, new))
+                );
+            }
+            let last = owner.release(task);
+            if let Some(files) = replacement {
+                owner.adopt(task, files);
+            }
+            last
+        };
+        if let (Some(vfs), Some(table)) = (&self.vfs, last) {
+            vfs.close_all_fds(thread, &table);
+        }
     }
 
     /// `tg` armed an interval timer: have the ticker fire it.
@@ -507,6 +587,9 @@ impl Kernel {
 
     /// Hand `task` to the spawner.
     pub fn spawn(self: &Arc<Self>, task: NewTask) -> Result<(), NewTask> {
+        if let Some(files) = &task.files {
+            self.adopt_task_files(task.owner.handle(), files);
+        }
         self.spawner.spawn(Arc::clone(self), task)
     }
 
@@ -651,53 +734,6 @@ impl Kernel {
         done
     }
 
-    pub(crate) fn mark_files_shared(&self, task: Handle<Task>) {
-        self.shared_files_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(task);
-    }
-
-    fn files_shared(&self, task: Handle<Task>) -> bool {
-        self.shared_files_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&task)
-    }
-
-    pub(crate) fn take_files_shared(&self, task: Handle<Task>) -> bool {
-        self.shared_files_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&task)
-    }
-
-    pub(crate) fn set_unshared_files(
-        &self,
-        task: Handle<Task>,
-        files: Arc<FdTable>,
-    ) -> Option<Arc<FdTable>> {
-        self.unshared_files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(task, files)
-    }
-
-    pub(crate) fn get_unshared_files(&self, task: Handle<Task>) -> Option<Arc<FdTable>> {
-        self.unshared_files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&task)
-            .cloned()
-    }
-
-    pub(crate) fn take_unshared_files(&self, task: Handle<Task>) -> Option<Arc<FdTable>> {
-        self.unshared_files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&task)
-    }
-
     /// Release everything a finished task holds and publish its exit.
     pub fn finish_task(
         &self,
@@ -736,21 +772,16 @@ impl Kernel {
         }
 
         self.release_vfork(task);
-        let _ = self.take_files_shared(task);
+        if let Some(files) = files {
+            self.adopt_task_files(task, &files);
+        }
+        self.release_task_files(task, thread);
         if as_handle.is_valid() {
             let _ = self.mm.put_address_space(thread, as_handle);
         }
-        if let Some(vfs) = &self.vfs {
-            if let Some(table) = self.take_unshared_files(task).and_then(Arc::into_inner) {
-                vfs.close_all_fds(thread, &table);
-            }
-            if let Some(table) = files.and_then(Arc::into_inner) {
-                vfs.close_all_fds(thread, &table);
-            }
-            if let Some(fc) = fs_ctx {
-                let _ = tasks.swap_fs_context(task, Handle::INVALID);
-                vfs.unpin_fs_context(thread, fc);
-            }
+        if let (Some(vfs), Some(fc)) = (&self.vfs, fs_ctx) {
+            let _ = tasks.swap_fs_context(task, Handle::INVALID);
+            vfs.unpin_fs_context(thread, fc);
         }
 
         let parent = tasks
@@ -892,12 +923,8 @@ pub fn run_guest_task(
         return Ok(killed);
     }
     kernel.vcpus.insert(handle, vcpu);
-    if let Some(ref ft) = files {
-        kernel
-            .task_fd_tables
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(handle, Arc::downgrade(ft));
+    if let Some(ft) = &files {
+        kernel.adopt_task_files(handle, ft);
     }
     if let Some(fc) = fs_ctx {
         let _ = kernel.tasks.swap_fs_context(handle, fc);
@@ -908,6 +935,7 @@ pub fn run_guest_task(
     {
         vfs.register_proc_files(meta.tgid, ft);
     }
+    drop(files);
     let tgid = kernel
         .tasks
         .thread_group_meta(thread, thread_group)
@@ -918,11 +946,6 @@ pub fn run_guest_task(
         Ok(s) => s,
         Err(_) => {
             kernel.vcpus.remove(handle);
-            kernel
-                .task_fd_tables
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&handle);
             kernel.finish_task(
                 owner,
                 thread_group,
@@ -930,7 +953,7 @@ pub fn run_guest_task(
                     signo: SIGKILL,
                     core_dump: false,
                 },
-                files,
+                None,
                 fs_ctx,
                 thread,
             );
@@ -941,7 +964,7 @@ pub fn run_guest_task(
     };
     let services = RunLoopServices {
         vfs: kernel.vfs.as_deref(),
-        fd_table: files.as_ref(),
+        fd_table: None,
         fs_ctx,
         net: kernel.net.as_ref(),
         kernel: Some(kernel),
@@ -964,11 +987,6 @@ pub fn run_guest_task(
         services,
     );
     kernel.vcpus.remove(handle);
-    kernel
-        .task_fd_tables
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&handle);
     match res {
         Ok(outcome) => {
             kernel.add_stats(outcome.stats);
@@ -976,7 +994,7 @@ pub fn run_guest_task(
                 outcome.owner,
                 thread_group,
                 outcome.exit,
-                files,
+                None,
                 fs_ctx,
                 thread,
             );
@@ -991,17 +1009,10 @@ pub fn run_guest_task(
             if as_now.is_valid() {
                 let _ = kernel.mm.put_address_space(thread, as_now);
             }
-            if let Some(vfs) = &kernel.vfs {
-                if let Some(table) = kernel.take_unshared_files(handle).and_then(Arc::into_inner) {
-                    vfs.close_all_fds(thread, &table);
-                }
-                if let Some(table) = files.and_then(Arc::into_inner) {
-                    vfs.close_all_fds(thread, &table);
-                }
-                if let Some(fc) = fs_ctx {
-                    let _ = kernel.tasks.swap_fs_context(handle, Handle::INVALID);
-                    vfs.unpin_fs_context(thread, fc);
-                }
+            kernel.release_task_files(handle, thread);
+            if let (Some(vfs), Some(fc)) = (&kernel.vfs, fs_ctx) {
+                let _ = kernel.tasks.swap_fs_context(handle, Handle::INVALID);
+                vfs.unpin_fs_context(thread, fc);
             }
             kernel.fail_sandbox(err, thread);
             Err(err)
@@ -1348,8 +1359,10 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
             match r {
                 Ok(c) => Some(c),
                 Err(e) => {
-                    if let (Some(t), Some(vfs)) = (files.and_then(Arc::into_inner), &kernel.vfs) {
-                        vfs.close_all_fds(thread, &t);
+                    if flags & CLONE_FILES == 0
+                        && let Some(t) = &files
+                    {
+                        vfs.close_all_fds(thread, t);
                     }
                     undo_as(thread);
                     return Err(e);
@@ -1422,8 +1435,10 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
         Ok(s) => s,
         Err(_) => {
             if let Some(vfs) = &kernel.vfs {
-                if let Some(t) = files.and_then(Arc::into_inner) {
-                    vfs.close_all_fds(thread, &t);
+                if flags & CLONE_FILES == 0
+                    && let Some(t) = &files
+                {
+                    vfs.close_all_fds(thread, t);
                 }
                 if let Some(fc) = fs_ctx {
                     vfs.unpin_fs_context(thread, fc);
@@ -1436,11 +1451,16 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
     let tid = spawned.tid;
     if flags & CLONE_THREAD == 0
         && let Some(vfs) = &kernel.vfs
-        && let Some(parent) = tasks.task_meta(thread, parent_task)
-        && let Some(mut info) = vfs.proc_processes().process_info(parent.tgid)
     {
-        info.fd_table = None;
-        vfs.proc_processes().upsert(spawned.tgid, info);
+        if let Some(parent) = tasks.task_meta(thread, parent_task)
+            && let Some(mut info) = vfs.proc_processes().process_info(parent.tgid)
+        {
+            info.fd_table = None;
+            vfs.proc_processes().upsert(spawned.tgid, info);
+        }
+        if let Some(files) = &files {
+            vfs.register_proc_files(spawned.tgid, files);
+        }
     }
 
     if flags & CLONE_PARENT_SETTID != 0 {
@@ -1448,10 +1468,6 @@ fn clone_inner(ctx: &mut SyscallCtx<'_>, a: CloneArgs) -> Result<u32, Errno> {
     }
     if flags & CLONE_CHILD_SETTID != 0 {
         let _ = ctx.mm.copy_out(child_as, ctid, &tid.to_le_bytes());
-    }
-    if flags & CLONE_FILES != 0 && flags & CLONE_THREAD == 0 {
-        kernel.mark_files_shared(parent_task);
-        kernel.mark_files_shared(spawned.task);
     }
     if flags & CLONE_VFORK != 0 {
         kernel
@@ -2102,7 +2118,7 @@ fn execve_inner(
     // Unshare after siblings exit so their references and the sharers' last fd changes
     // are accounted for. Do it before the image switch so refusal keeps the old image.
     let new_ft = match ctx.fd_table {
-        Some(ft) if kernel.files_shared(me) && Arc::strong_count(ft) > 1 => {
+        Some(ft) if kernel.fd_table_users(ft) > 1 => {
             Some(vfs.clone_fd_table(ctx.thread, ft).inspect_err(|_| {
                 if !alone {
                     tasks.initiate_group_exit(
@@ -2132,27 +2148,20 @@ fn execve_inner(
         st.clear_child_tid = 0;
     }
     tasks.clear_robust_list(ctx.owner);
-    if let Some(ft) = ctx.fd_table {
-        kernel.take_files_shared(me);
-        if let Some(new_ft) = new_ft {
-            vfs.close_on_exec(ctx.thread, &new_ft);
-            if let Some(meta) = tasks.task_meta(ctx.thread, me) {
-                vfs.register_proc_files(meta.tgid, &new_ft);
-            }
-            if let Some(old) = kernel
-                .set_unshared_files(me, new_ft)
-                .and_then(Arc::into_inner)
-            {
-                vfs.close_all_fds(ctx.thread, &old);
-            }
-        } else {
-            vfs.close_on_exec(ctx.thread, ft);
-        }
+    let files = new_ft.as_ref().or(ctx.fd_table);
+    if let Some(files) = files {
+        vfs.close_on_exec(ctx.thread, files);
+    }
+    if let Some(new_ft) = &new_ft {
+        kernel.set_task_files(me, Some(new_ft), ctx.thread);
     }
     tasks.mark_did_exec(tg);
     tasks.set_comm(me, &comm);
     tasks.exec_caps(me);
     if let Some(meta) = tasks.task_meta(ctx.thread, me) {
+        if let Some(files) = files {
+            vfs.register_proc_files(meta.tgid, files);
+        }
         let cmdline = argv
             .iter()
             .map(|a| String::from_utf8_lossy(a).into_owned())
