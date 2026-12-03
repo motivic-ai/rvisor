@@ -4,8 +4,10 @@
 //! exec and `opened <fd>` for one opened after it, then spins.
 
 use std::ffi::{c_int, c_long};
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -20,16 +22,19 @@ unsafe extern "C" {
 const SYS_CLONE: c_long = 56;
 #[cfg(target_arch = "aarch64")]
 const SYS_CLONE: c_long = 220;
+const O_NONBLOCK: c_int = 0o4000;
 const CLONE_FILES: c_long = 0x400;
 const SIGCHLD: c_long = 17;
 const SIGKILL: c_int = 9;
 
 fn main() {
-    let Some(child) = std::env::args().nth(1) else {
-        // File::open uses O_CLOEXEC. Leave a lower slot for the open after exec.
+    let mut args = std::env::args().skip(1);
+    let mode = args.next().unwrap_or_else(|| "snapshot".into());
+    let Some(child) = args.next() else {
         let _lower = File::open("/etc/doomed").unwrap();
         let closed = File::open("/etc/doomed").unwrap();
         println!("closed {}", closed.as_raw_fd());
+        let _extra = (mode == "proc").then(|| File::open("/etc/doomed").unwrap());
         let pid = unsafe {
             syscall(
                 SYS_CLONE,
@@ -42,14 +47,34 @@ fn main() {
         };
         assert!(pid >= 0);
         if pid == 0 {
+            let _pipe = (mode == "pipe").then(|| {
+                let pair = io::pipe().unwrap();
+                fs::write("/tmp/reader.tmp", pair.0.as_raw_fd().to_string()).unwrap();
+                fs::rename("/tmp/reader.tmp", "/tmp/reader").unwrap();
+                pair
+            });
             loop {
                 unsafe { pause() };
             }
         }
-        panic!(
-            "exec: {}",
-            Command::new("/bin/probe").arg(pid.to_string()).exec()
-        );
+        let mut exec = Command::new("/bin/probe");
+        exec.args([&mode, &pid.to_string()]);
+        if mode == "pipe" {
+            let fd = loop {
+                match fs::read_to_string("/tmp/reader") {
+                    Ok(fd) => break fd,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => std::thread::yield_now(),
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            let reader = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NONBLOCK)
+                .open(format!("/proc/1/fd/{fd}"))
+                .unwrap();
+            exec.stdin(reader);
+        }
+        panic!("exec: {}", exec.exec());
     };
     let child = child.parse::<c_int>().unwrap();
     assert_eq!(unsafe { kill(child, SIGKILL) }, 0);
@@ -57,7 +82,31 @@ fn main() {
     assert_eq!(unsafe { waitpid(child, &mut status, 0) }, child);
     assert_eq!(status, SIGKILL);
 
+    if mode == "pipe" {
+        println!("pipe read {:?}", io::stdin().read(&mut [0]));
+        return;
+    }
     let file = File::open("/etc/meta").unwrap();
+    if mode == "proc" {
+        let mut fds: Vec<i32> = fs::read_dir("/proc/1/fd")
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        fds.sort_unstable();
+        println!(
+            "fds {fds:?} target {:?}",
+            fs::read_link(format!("/proc/1/fd/{}", file.as_raw_fd())).unwrap()
+        );
+        return;
+    }
     println!("opened {}", file.as_raw_fd());
     loop {
         std::hint::spin_loop();

@@ -1705,6 +1705,7 @@ impl SandboxFs {
             vfs: Arc::downgrade(&self.vfs),
             fs_ctx: self.fs_ctx,
             base_ctx: self.vfs.fs_contexts().snapshot(self.fs_ctx).ok(),
+            kernel: Weak::new(),
             fds: Arc::downgrade(&self.fd_table),
             base_fds,
             devfs_mount: self.devfs_mount,
@@ -2407,6 +2408,7 @@ pub struct FsSnapshotGuard {
     vfs: Weak<Vfs>,
     fs_ctx: Handle<FsContext>,
     base_ctx: Option<FsContextState>,
+    pub(crate) kernel: Weak<rvisor_kernel_sys::Kernel>,
     fds: Weak<FdTable>,
     base_fds: Vec<(u32, Handle<FileDescription>, u32)>,
     devfs_mount: Handle<Mount>,
@@ -2420,6 +2422,16 @@ pub struct FsSnapshotGuard {
 impl FsSnapshotGuard {
     fn init_fds(&self, vfs: &Vfs, thread: &RegisteredThread) -> Option<Arc<FdTable>> {
         let tasks = vfs.tasks();
+        if let Some(kernel) = self.kernel.upgrade() {
+            let init = tasks.init_thread_group();
+            let leader = tasks.thread_group_meta(thread, init)?.leader;
+            return kernel.task_fd_table(leader).or_else(|| {
+                tasks
+                    .thread_group_tasks(init)?
+                    .into_iter()
+                    .find_map(|t| kernel.task_fd_table(t))
+            });
+        }
         tasks
             .thread_group_meta(thread, tasks.init_thread_group())
             .and_then(|meta| vfs.proc_files(meta.tgid))
@@ -2537,7 +2549,7 @@ impl FsSnapshotGuard {
             mounts.iter().map(|m| (m.mount_handle, m)).collect();
 
         // 3. Open file descriptions of any kind across every live task's FD table.
-        let init_fd_arc = self.fds.upgrade();
+        let init_fd_arc = self.init_fds(&vfs, &thread);
         let mut fallback_tables: Vec<(u32, &FdTable)> = Vec::new();
         let tables: &[(u32, &FdTable)] = if fd_tables.is_empty() {
             if let Some(ref ft) = init_fd_arc {
@@ -2703,7 +2715,7 @@ impl FsSnapshotGuard {
         } else {
             fs_contexts
         };
-        let init_fd_arc = self.fds.upgrade();
+        let init_fd_arc = self.init_fds(&vfs, &thread);
         let mut fallback_tables: Vec<(u32, &FdTable)> = Vec::new();
         let tables: &[(u32, &FdTable)] = if fd_tables.is_empty() {
             if let Some(ref ft) = init_fd_arc {
@@ -2984,12 +2996,20 @@ impl FsSnapshotGuard {
         };
         if !allow_fs_capture {
             let thread = vfs.quiescence().register();
-            let Some(fds) = self.init_fds(&vfs, &thread) else {
+            let Some(init) = self.init_fds(&vfs, &thread) else {
                 return Some("the sandbox filesystem is gone");
             };
-            // The boot table can still be another process's after init's `execve` copied it.
-            let boot = self.fds.upgrade().filter(|boot| !Arc::ptr_eq(boot, &fds));
-            for fds in boot.iter().chain([&fds]) {
+            // Restore puts every task on one table: the baseline plus the guestfs descriptors
+            // captured from init's. Every table in use has to be that table's equal.
+            let (live, boot) = match self.kernel.upgrade() {
+                Some(kernel) => (kernel.fd_tables(), None),
+                None => (Vec::new(), self.fds.upgrade()),
+            };
+            let init_fds = fd_state(&init);
+            if live.iter().any(|fds| fd_state(fds) != init_fds) {
+                return Some("guest changed its open fds");
+            }
+            for fds in boot.iter().chain([&init]) {
                 let cur_fds = fd_state(fds);
                 if cur_fds != self.base_fds {
                     // Exempt open FDs mounted on `/run/rvisor`: they are captured into
@@ -3058,6 +3078,7 @@ impl FsSnapshotGuard {
             vfs: Weak::new(),
             fs_ctx: Handle::INVALID,
             base_ctx: None,
+            kernel: Weak::new(),
             fds: Weak::new(),
             base_fds: Vec::new(),
             devfs_mount: Handle::INVALID,
@@ -3088,6 +3109,7 @@ impl FsSnapshotGuard {
             vfs: Arc::downgrade(vfs),
             fs_ctx,
             base_ctx: None,
+            kernel: Weak::new(),
             fds: Arc::downgrade(fds),
             base_fds: Vec::new(),
             devfs_mount: Handle::INVALID,
