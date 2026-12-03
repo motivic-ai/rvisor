@@ -28,6 +28,7 @@ report. Exits 0 with a 'no NVIDIA device nodes' line when /dev/nvidiactl is abse
                       (default: all but identity, which prints each card's UUID,
                       in one process)
   --abi-profile VER   use this version-tree profile (e.g. 580.196.11) for layouts
+                      (identity does not use a profile)
   --rounds N          latency rounds per transport (default 3)
   --iters N           timed calls per round (default 2000)
   --spin-ns NS,...    run q2 for count=256 and each time budget in nanoseconds";

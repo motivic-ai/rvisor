@@ -366,7 +366,8 @@ impl NvidiaHost {
     ///   (fail-closed; never falls back to a whole-GPU slot).
     /// - Otherwise one whole-GPU [`GpuSlotKey`] is emitted unless MIG is enabled or changing.
     ///
-    /// A card whose mode the last driver query did not read keeps the capability rules alone.
+    /// A remaining GPU whose mode the last driver query did not read keeps the capability
+    /// rules alone.
     pub fn assignable_slots(&self) -> Vec<GpuSlotKey> {
         let mut slots = Vec::new();
         for gpu in &self.gpus {
@@ -820,6 +821,10 @@ mod tests {
         query.mig_mode = Some(MigMode::Disabled);
         query.pci_bus = 4;
         assert_eq!(host.record_driver_details(vec![query]), 0);
+        assert!(host.assignable_slots().is_empty());
+
+        assert!(!host.control.path.exists());
+        assert_eq!(host.populate_driver_details().unwrap(), 0);
         assert!(host.assignable_slots().is_empty());
     }
 }
