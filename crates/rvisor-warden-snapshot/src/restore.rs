@@ -19,7 +19,9 @@ use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, M
 use rvisor_kernel_core::kind::{AddressSpace, FileContent};
 use rvisor_kernel_core::{ObjectKind, Platform, Prot, host};
 use rvisor_kernel_frames::{ExtentPool, ExtentSlice, PAGE_SIZE};
-use rvisor_kernel_mm::{FileBacking, MappingFlags, MmError, MmManager, PageInExtent};
+use rvisor_kernel_mm::{
+    FileBacking, MappingFlags, MmError, MmManager, PageInExtent, PageInOutcome,
+};
 use rvisor_kernel_table::{
     DeferredList, Handle, PersistError, RegisteredThread, Table, TableSchemaDescriptor,
     TableSchemaUpgrade, TableSnapshotInfo,
@@ -39,6 +41,9 @@ use crate::profile::{BlobProfile, BlobProfileRecorder};
 use crate::schema::SchemaRegistry;
 
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
+/// Maximum contiguous zero-run span (in 4 KiB pages) reported by [`SnapshotExtentBacking`]
+/// in each direction from the faulting page (matches `MmConfig::fault_around_max_pages`).
+const ZERO_RUN_MAX_PAGES: u64 = 512;
 
 /// Default warm-preload gap coalescing threshold for local/cached blob stores
 /// (`0` bytes: coalesce contiguous ranges only to avoid gap over-read amplification).
@@ -296,6 +301,26 @@ impl WarmPageCache {
             .cloned()
     }
 
+    /// Return the smallest preloaded page index `>= page` for `object_id`, if any.
+    #[inline]
+    pub fn next_page_at_or_after(&self, object_id: u64, page: u64) -> Option<u64> {
+        self.pages
+            .read()
+            .expect("WarmPageCache lock")
+            .get(&object_id)
+            .and_then(|m| m.range(page..).next().map(|(&p, _)| p))
+    }
+
+    /// Return the largest preloaded page index `< page` for `object_id`, if any.
+    #[inline]
+    pub fn prev_page_before(&self, object_id: u64, page: u64) -> Option<u64> {
+        self.pages
+            .read()
+            .expect("WarmPageCache lock")
+            .get(&object_id)
+            .and_then(|m| m.range(..page).next_back().map(|(&p, _)| p))
+    }
+
     /// Extract sorted contiguous runs of preloaded pages for `object_id` within
     /// `[page_start, page_end)` without removing them from the cache.
     pub fn contiguous_runs_in_range(
@@ -420,6 +445,9 @@ pub struct SnapshotExtentBacking {
     /// Read whole fetch units at fixed offsets from the start of the blob, instead of
     /// from the faulting page forward.
     blob_aligned: bool,
+    /// True when this backing exclusively serves a restored private VMA with no external
+    /// file writers (enabling direct private zero-run mapping in `MmManager`).
+    direct_private: bool,
     warm_cache: Option<Arc<WarmPageCache>>,
     recorder: Option<Arc<BlobProfileRecorder>>,
     stats: BackingStatsAtomic,
@@ -445,6 +473,7 @@ impl SnapshotExtentBacking {
             fallback: None,
             fetch_unit_pages: fetch_unit_pages.max(1),
             blob_aligned: false,
+            direct_private: false,
             warm_cache,
             recorder,
             stats: BackingStatsAtomic::default(),
@@ -454,6 +483,13 @@ impl SnapshotExtentBacking {
     /// See [`RestoreOptions::blob_aligned_fetch`].
     pub fn with_blob_aligned_units(mut self, blob_aligned: bool) -> Self {
         self.blob_aligned = blob_aligned;
+        self
+    }
+
+    /// Mark whether this backing exclusively serves a restored private VMA with no
+    /// external file writers.
+    pub fn with_direct_private(mut self, direct_private: bool) -> Self {
+        self.direct_private = direct_private;
         self
     }
 
@@ -490,11 +526,69 @@ impl SnapshotExtentBacking {
 
 enum PageInLookup {
     Found(PageInExtent),
-    ExplicitZero,
-    Missing,
+    ExplicitZero { zero_start: u64, zero_end: u64 },
+    Missing { next_entry_start: Option<u64> },
 }
 
 impl SnapshotExtentBacking {
+    fn clamp_zero_run_to_warm_cache(
+        &self,
+        object_id: u64,
+        logical_page: u64,
+        mut lo: u64,
+        mut hi: u64,
+    ) -> (u64, u64) {
+        if let Some(ref cache) = self.warm_cache {
+            if let Some(prev) = cache.prev_page_before(object_id, logical_page) {
+                lo = lo.max(prev.saturating_add(1));
+            }
+            if let Some(next) = cache.next_page_at_or_after(object_id, logical_page) {
+                hi = hi.min(next);
+            }
+        }
+        debug_assert!(lo <= logical_page && logical_page < hi);
+        (lo, hi)
+    }
+
+    fn missing_gap_for_object(
+        &self,
+        object_id: u64,
+        logical_page: u64,
+        next_entry_start: Option<u64>,
+        min_logical: u64,
+        max_logical: u64,
+    ) -> Result<(u64, u64), MmError> {
+        let mut lo = min_logical;
+        let hi = next_entry_start.map_or(max_logical, |n| max_logical.min(n));
+        if logical_page > lo
+            && let Some(prev) = self
+                .tree
+                .prev_entry_before(object_id, logical_page)
+                .map_err(|_| MmError::BackingIo)?
+        {
+            let prev_end = prev.end_page().ok_or(MmError::BackingIo)?;
+            lo = lo.max(prev_end);
+        }
+        Ok(self.clamp_zero_run_to_warm_cache(object_id, logical_page, lo, hi))
+    }
+
+    fn make_zero_run(&self, file_page: u64, zero_file_lo: u64, zero_file_hi: u64) -> PageInOutcome {
+        let max_span = ZERO_RUN_MAX_PAGES.max(u64::from(self.fetch_unit_pages));
+        let lo = zero_file_lo
+            .max(file_page.saturating_sub(max_span - 1))
+            .min(file_page);
+        let hi = zero_file_hi
+            .min(self.max_file_pages)
+            .min(file_page.saturating_add(max_span))
+            .max(file_page.saturating_add(1));
+        let page_count = u32::try_from(hi - lo).unwrap_or(u32::MAX).max(1);
+        PageInOutcome::ZeroRun {
+            file_page_start: lo,
+            page_count,
+            direct_private: self.direct_private,
+        }
+    }
+
     fn page_in_for_object(
         &self,
         object_id: u64,
@@ -553,15 +647,30 @@ impl SnapshotExtentBacking {
         }
 
         // Direct O(log N) lookup in the snapshot's single ExtentTree root (zero parent chain!).
+        // `next_entry_at_or_after` returns either the covering entry or the earliest entry
+        // strictly after `logical_page`, giving us the forward zero-gap bound in one hop.
         let entry = self
             .tree
-            .lookup_page(object_id, logical_page)
+            .next_entry_at_or_after(object_id, logical_page)
             .map_err(|_| MmError::BackingIo)?;
         let Some(entry) = entry else {
-            return Ok(PageInLookup::Missing);
+            return Ok(PageInLookup::Missing {
+                next_entry_start: None,
+            });
         };
+        if entry.page_start > logical_page {
+            return Ok(PageInLookup::Missing {
+                next_entry_start: Some(entry.page_start),
+            });
+        }
 
         let entry_end = entry.end_page().ok_or(MmError::BackingIo)?;
+        if matches!(entry.backing, ExtentBacking::Zero { .. }) {
+            return Ok(PageInLookup::ExplicitZero {
+                zero_start: entry.page_start,
+                zero_end: entry_end,
+            });
+        }
         let forward_end = entry_end.min(
             logical_page
                 .checked_add(u64::from(max_batch))
@@ -588,7 +697,10 @@ impl SnapshotExtentBacking {
             .map_err(|_| MmError::BackingIo)?;
 
         match sub.backing {
-            ExtentBacking::Zero { .. } => Ok(PageInLookup::ExplicitZero),
+            ExtentBacking::Zero { .. } => Ok(PageInLookup::ExplicitZero {
+                zero_start: entry.page_start,
+                zero_end: entry_end,
+            }),
             ExtentBacking::Blob {
                 blob_id,
                 blob_offset,
@@ -627,11 +739,15 @@ impl SnapshotExtentBacking {
 }
 
 impl FileBacking for SnapshotExtentBacking {
-    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<Option<PageInExtent>, MmError> {
+    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<PageInOutcome, MmError> {
         self.stats.page_in_calls.fetch_add(1, Ordering::Relaxed);
         if file_page >= self.max_file_pages {
             self.stats.zero_faults.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
+            return Ok(PageInOutcome::ZeroRun {
+                file_page_start: file_page,
+                page_count: 1,
+                direct_private: false,
+            });
         }
         let remaining_pages = self.max_file_pages - file_page;
         let max_batch = remaining_pages.min(u64::from(self.fetch_unit_pages)) as u32;
@@ -639,8 +755,9 @@ impl FileBacking for SnapshotExtentBacking {
             .base_page_offset
             .checked_add(file_page)
             .ok_or(MmError::BackingIo)?;
+        let vma_logical_end = self.base_page_offset.saturating_add(self.max_file_pages);
 
-        match self.page_in_for_object(
+        let self_next_entry = match self.page_in_for_object(
             self.object_id,
             logical_page,
             file_page,
@@ -648,30 +765,73 @@ impl FileBacking for SnapshotExtentBacking {
             self.blob_aligned,
             pool,
         )? {
-            PageInLookup::Found(ext) => return Ok(Some(ext)),
-            PageInLookup::ExplicitZero => {
+            PageInLookup::Found(ext) => return Ok(PageInOutcome::Loaded(ext)),
+            PageInLookup::ExplicitZero {
+                zero_start,
+                zero_end,
+            } => {
                 // Explicit folded zero override in the private address space MUST NOT
                 // fall through to non-zero bytes in the underlying fallback FileContent!
+                let lo = zero_start.max(self.base_page_offset);
+                let hi = zero_end.min(vma_logical_end);
+                let (lo, hi) =
+                    self.clamp_zero_run_to_warm_cache(self.object_id, logical_page, lo, hi);
                 self.stats.zero_faults.fetch_add(1, Ordering::Relaxed);
-                return Ok(None);
+                return Ok(self.make_zero_run(
+                    file_page,
+                    lo - self.base_page_offset,
+                    hi - self.base_page_offset,
+                ));
             }
-            PageInLookup::Missing => {}
-        }
+            PageInLookup::Missing { next_entry_start } => next_entry_start,
+        };
+
+        let (self_lo, self_hi) = self.missing_gap_for_object(
+            self.object_id,
+            logical_page,
+            self_next_entry,
+            self.base_page_offset,
+            vma_logical_end,
+        )?;
+        let mut zero_file_lo = self_lo - self.base_page_offset;
+        let mut zero_file_hi = self_hi - self.base_page_offset;
 
         // For MAP_PRIVATE file-backed VMAs, fall back to the underlying FileContent object
-        // ONLY when `self.object_id` has no entry (1 page at a time so adjacent CoW private
-        // pages in `self.object_id` are never shadowed).
+        // ONLY when `self.object_id` has no entry (1 page at a time for data loads so adjacent
+        // CoW private pages in `self.object_id` are never shadowed; zero runs intersect both gaps).
         if let Some((fb_oid, fb_base)) = self.fallback {
             let fb_page = fb_base.checked_add(file_page).ok_or(MmError::BackingIo)?;
-            if let PageInLookup::Found(ext) =
-                self.page_in_for_object(fb_oid, fb_page, file_page, 1, false, pool)?
-            {
-                return Ok(Some(ext));
+            let fb_logical_end = fb_base.saturating_add(self.max_file_pages);
+            match self.page_in_for_object(fb_oid, fb_page, file_page, 1, false, pool)? {
+                PageInLookup::Found(ext) => return Ok(PageInOutcome::Loaded(ext)),
+                PageInLookup::ExplicitZero {
+                    zero_start,
+                    zero_end,
+                } => {
+                    let lo = zero_start.max(fb_base);
+                    let hi = zero_end.min(fb_logical_end);
+                    let (lo, hi) = self.clamp_zero_run_to_warm_cache(fb_oid, fb_page, lo, hi);
+                    zero_file_lo = zero_file_lo.max(lo - fb_base);
+                    zero_file_hi = zero_file_hi.min(hi - fb_base);
+                }
+                PageInLookup::Missing {
+                    next_entry_start: fb_next,
+                } => {
+                    let (fb_lo, fb_hi) = self.missing_gap_for_object(
+                        fb_oid,
+                        fb_page,
+                        fb_next,
+                        fb_base,
+                        fb_logical_end,
+                    )?;
+                    zero_file_lo = zero_file_lo.max(fb_lo - fb_base);
+                    zero_file_hi = zero_file_hi.min(fb_hi - fb_base);
+                }
             }
         }
 
         self.stats.zero_faults.fetch_add(1, Ordering::Relaxed);
-        Ok(None)
+        Ok(self.make_zero_run(file_page, zero_file_lo, zero_file_hi))
     }
 }
 
@@ -1245,7 +1405,8 @@ impl SnapshotEngine {
                             profile_recorder.clone(),
                         )
                         .with_max_file_pages(max_vma_pages)
-                        .with_blob_aligned_units(options.blob_aligned_fetch);
+                        .with_blob_aligned_units(options.blob_aligned_fetch)
+                        .with_direct_private(!vma_flags.is_shared());
                         let file_link = vma
                             .file_object_id
                             .filter(|fid| fc_by_oid.contains_key(fid))
