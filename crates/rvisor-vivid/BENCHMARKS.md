@@ -10930,7 +10930,7 @@ A trial is one machine, one vCPU, 1024 MiB:
 | `stop_ms` | `stop` on the machine. |
 | `private_allocated_bytes` | `st_blocks * 512` of the private disk after the machine has stopped. |
 
-Between `prepare_ms` and the start of `ready_ms` nothing is timed: the benchmark opens the disk or the two disks, copies the initial RAM disk's bytes for `lower-upper` (the file was read once in set-up) and opens the kernel. After the timed steps the trial checks that PID 1's root is the mount it should be (ext4, or the overlay). The two arms alternate, and the arm that goes first swaps every trial; `ext4-copy` is first in the first trial of every invocation. An invocation ends by comparing the lower's SHA-256 with the one taken before the first trial. A failed check in a trial, or an exec that times out, fails the invocation with the guest's console tail; a changed lower fails it with one line.
+Between `prepare_ms` and the start of `ready_ms` nothing is timed: the benchmark opens the disk or the two disks, copies the initial RAM disk's bytes for `lower-upper` (the file was read once in set-up) and opens the kernel. After the write's read-back is compared and before the timed stop, the trial checks that PID 1's root is the mount it should be (ext4, or the overlay). The two arms alternate, and the arm that goes first swaps every trial; `ext4-copy` is first in the first trial of every invocation. An invocation ends by comparing the lower's SHA-256 with the one taken before the first trial. A failed check in a trial, or an exec that times out, fails the invocation with the guest's console tail; a changed lower fails it with one line.
 
 ### Environment
 
@@ -11079,13 +11079,13 @@ Ninety rounds in the two sittings: ten an invocation at the two smaller corpora,
 
 Ranges overlap, so nothing is decided between the arms, on: `ready` on tmpfs, at 1,000 files on ext4 and in the second invocation at 50,000 files on ext4; the first exec; the sample read below 2,000,000 files; the write; and the walk at 1,000 files, in the first invocation at 50,000 files on tmpfs and in the second at 2,000,000.
 
-For a job that walks its whole tree once, the walk outweighs the copy at 2,000,000 files in these runs: the sum of the timed intervals `prepare`, `ready`, first exec, sample read and walk has medians of 32.9 and 38.3 s for `ext4-copy` and 48.8 and 41.1 s for `lower-upper`. These are sums of recorded intervals, not an end-to-end clock, and they inherit the walk's spread.
+For a job that walks its whole tree once, these runs do not settle whether the walk costs more than the copy saves at 2,000,000 files. The sum within each trial of the timed intervals `prepare`, `ready`, first exec, sample read and walk has medians of 32.9 and 38.3 s for `ext4-copy` and 48.8 and 41.1 s for `lower-upper`: the copy has the lower median in both invocations, and the lower sum in 5 of 5 rounds of the first and 3 of 5 of the second. The `lower-upper` sums span 43.0 and 15.8 s, each wider than its invocation's difference between the medians (15.9 and 2.7 s), and in the second invocation the two ranges overlap. These are sums of recorded intervals, not an end-to-end clock.
 
 ### Decision
 
 None is taken here: the layout is #1971's to decide, and neither arm wins every guest measure. What this record adds, for a Vivid guest on this host:
 
-- **For the lower and upper:** no per-machine copy (5.2 to 5.4 s of host time for each machine at 2,000,000 files on tmpfs, against 1.2 and 1.3 ms to make the upper), the sample read at 2,000,000 files, and a private disk of 1.3 MB after the trial against 17.1 GB.
+- **For the lower and upper:** no per-machine copy (medians of 5.4 and 5.2 s of host time for each machine at 2,000,000 files on tmpfs, against 1.2 and 1.3 ms to make the upper), the sample read at 2,000,000 files, and a private disk of 1.3 MB after the trial against 17.1 GB.
 - **For the copy:** a walk of the whole tree, in every round at 50,000 files (ratios of the medians of 1.20 to 1.27) and in 9 of 10 at 2,000,000 files, where the size of the difference is not established.
 - **Not separated by these runs:** boot to the agent's answer, the first exec, reads of the sample below 2,000,000 files and the synced write.
 
