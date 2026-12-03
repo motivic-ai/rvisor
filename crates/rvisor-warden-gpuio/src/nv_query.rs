@@ -42,6 +42,37 @@ pub const NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: u32 = 0x0000_0205;
 /// Wire size of `NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS`.
 pub const NV0000_GPU_ID_INFO_V2_SIZE: usize = 32;
 
+/// `ctrl0000gpu.h:631` (615.71.09).
+pub const NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID: u32 = 0x275;
+/// `ctrl0000gpu.h:572,635-640` (615.71.09), three NvU32s and 256 UUID bytes.
+pub const GPU_UUID_PARAMS_SIZE: usize = 4 + 4 + 256 + 4;
+
+/// SHA-1 UUID flags from `ctrl0000gpu.h:643-649` (615.71.09).
+#[derive(Clone, Copy, Debug)]
+#[repr(u32)]
+pub enum UuidFormat {
+    Ascii = 0,
+    Binary = 2,
+}
+
+/// `ctrl2080gpu.h:299` (615.71.09).
+pub const NV2080_CTRL_CMD_GPU_GET_INFO_V2: u32 = 0x2080_0102;
+/// `ctrl2080gpu.h:89` (615.71.09).
+const NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE: u32 = 0x2a;
+/// `ctrl2080gpu.h:61,128,303-306` (615.71.09), count and 72 index/data pairs.
+const GPU_INFO_V2_SIZE: usize = 4 + 0x48 * 8;
+
+/// `NV2080_CTRL_GPU_INFO_GPU_SMC_MODE_*` from `ctrl2080gpu.h:169-173` (615.71.09).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MigMode {
+    Unsupported,
+    Enabled,
+    Disabled,
+    EnablePending,
+    DisablePending,
+    Unknown(u32),
+}
+
 /// RM control command: query framebuffer info v2 (`NV2080_CTRL_CMD_FB_GET_INFO_V2`).
 pub const NV2080_CTRL_CMD_FB_GET_INFO_V2: u32 = 0x2080_1303;
 /// FB info index for usable framebuffer RAM size in KiB (`NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE`,
@@ -94,6 +125,9 @@ pub struct QueriedNvidiaGpu {
     pub pci_slot: u8,
     pub pci_function: u8,
     pub vram_bytes: Option<u64>,
+    pub uuid_ascii: Option<String>,
+    pub uuid_binary: Option<[u8; 16]>,
+    pub mig_mode: Option<MigMode>,
 }
 
 impl QueriedNvidiaGpu {
@@ -336,13 +370,63 @@ pub fn decode_gpu_id_info_v2_instances(buf: &[u8], expected_gpu_id: u32) -> Opti
     Some((read_u32_le(buf, 8), read_u32_le(buf, 12)))
 }
 
+pub fn encode_gpu_uuid_req(gpu_id: u32, format: UuidFormat) -> [u8; GPU_UUID_PARAMS_SIZE] {
+    let mut buf = [0; GPU_UUID_PARAMS_SIZE];
+    write_u32_le(&mut buf, 0, gpu_id);
+    write_u32_le(&mut buf, 4, format as u32);
+    buf
+}
+
+fn uuid_reply_bytes(buf: &[u8; GPU_UUID_PARAMS_SIZE]) -> Option<&[u8]> {
+    let len = read_u32_le(buf, 264) as usize;
+    buf[8..264].get(..len)
+}
+
+pub fn decode_gpu_uuid_binary(buf: &[u8; GPU_UUID_PARAMS_SIZE]) -> Option<[u8; 16]> {
+    uuid_reply_bytes(buf)?.try_into().ok()
+}
+
+pub fn decode_gpu_uuid_ascii(buf: &[u8; GPU_UUID_PARAMS_SIZE]) -> Option<&str> {
+    let bytes = uuid_reply_bytes(buf)?;
+    let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    let uuid = std::str::from_utf8(bytes).ok()?;
+    let digits = uuid.strip_prefix("GPU-")?.as_bytes();
+    (digits.len() == 36
+        && digits.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        }))
+    .then_some(uuid)
+}
+
+pub fn encode_gpu_mig_mode_req() -> [u8; GPU_INFO_V2_SIZE] {
+    let mut buf = [0; GPU_INFO_V2_SIZE];
+    write_u32_le(&mut buf, 0, 1);
+    write_u32_le(&mut buf, 4, NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE);
+    buf
+}
+
+pub fn decode_gpu_mig_mode(buf: &[u8; GPU_INFO_V2_SIZE]) -> Option<MigMode> {
+    if read_u32_le(buf, 0) != 1 || read_u32_le(buf, 4) != NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE {
+        return None;
+    }
+    Some(match read_u32_le(buf, 8) {
+        0 => MigMode::Unsupported,
+        1 => MigMode::Enabled,
+        2 => MigMode::Disabled,
+        3 => MigMode::EnablePending,
+        4 => MigMode::DisablePending,
+        n => MigMode::Unknown(n),
+    })
+}
+
 /// Queries all NVIDIA GPUs visible under `dev_dir` (normally `/dev`).
 ///
 /// On Linux, opens `<dev_dir>/nvidiactl`, issues `NV_ESC_CARD_INFO`, and for each
 /// valid card resolves its RM `(deviceInstance, subDeviceInstance)` via
 /// `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2` using `card.gpu_id` before querying total VRAM
 /// via `NV2080_CTRL_CMD_FB_GET_INFO_V2`.
-/// Per-GPU VRAM query failures leave `vram_bytes: None` without failing the overall call.
+/// UUID, MIG mode, and VRAM are queried independently once their RM objects are available.
 ///
 /// On non-Linux targets, returns `Ok(Vec::new())`.
 #[cfg(target_os = "linux")]
@@ -377,16 +461,20 @@ pub fn query_nvidia_gpus(dev_dir: &Path) -> io::Result<Vec<QueriedNvidiaGpu>> {
     let cards = parse_card_info_table(&card_buf);
     let mut out = Vec::with_capacity(cards.len());
     for card in cards {
-        let vram_bytes = query_card_vram_bytes(dev_dir, ctl_fd, card.minor_number, card.gpu_id);
-        out.push(QueriedNvidiaGpu {
+        let mut gpu = QueriedNvidiaGpu {
             minor_number: card.minor_number,
             gpu_id: card.gpu_id,
             pci_domain: card.pci_domain,
             pci_bus: card.pci_bus,
             pci_slot: card.pci_slot,
             pci_function: card.pci_function,
-            vram_bytes,
-        });
+            vram_bytes: None,
+            uuid_ascii: None,
+            uuid_binary: None,
+            mig_mode: None,
+        };
+        let _ = query_card_details(dev_dir, ctl_fd, &mut gpu);
+        out.push(gpu);
     }
     Ok(out)
 }
@@ -490,18 +578,18 @@ fn rm_control(
 }
 
 #[cfg(target_os = "linux")]
-fn query_card_vram_bytes(
+fn query_card_details(
     dev_dir: &Path,
     ctl_fd: std::os::fd::BorrowedFd<'_>,
-    minor_number: u32,
-    gpu_id: u32,
-) -> Option<u64> {
+    gpu: &mut QueriedNvidiaGpu,
+) -> Option<()> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
     // Open `/dev/nvidia<minor>` so the kernel module wakes and authorizes access to this GPU.
     // The `File` is held open until this function returns and closed automatically on drop.
-    let dev_path = dev_dir.join(format!("nvidia{minor_number}"));
+    let gpu_id = gpu.gpu_id;
+    let dev_path = dev_dir.join(format!("nvidia{}", gpu.minor_number));
     let _gpu_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -512,6 +600,21 @@ fn query_card_vram_bytes(
     // 1. Allocate a fresh RM root client; freed on drop via `RmClientGuard`.
     let h_client = rm_alloc(ctl_fd, 0, 0, 0, NV01_ROOT_CLIENT, None)?;
     let _client_guard = RmClientGuard { ctl_fd, h_client };
+
+    let query_uuid = |format| {
+        let mut buf = encode_gpu_uuid_req(gpu_id, format);
+        rm_control(
+            ctl_fd,
+            h_client,
+            h_client,
+            NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID,
+            &mut buf,
+        )
+        .then_some(buf)
+    };
+    gpu.uuid_ascii = query_uuid(UuidFormat::Ascii)
+        .and_then(|buf| decode_gpu_uuid_ascii(&buf).map(str::to_owned));
+    gpu.uuid_binary = query_uuid(UuidFormat::Binary).and_then(|buf| decode_gpu_uuid_binary(&buf));
 
     // 2. Resolve RM `deviceInstance` and `subDeviceInstance` for `gpu_id` via
     //    `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2`. RM assigns `deviceInstance` in attach order,
@@ -553,6 +656,17 @@ fn query_card_vram_bytes(
         Some(&mut subdev_params),
     )?;
 
+    let mut info = encode_gpu_mig_mode_req();
+    if rm_control(
+        ctl_fd,
+        h_client,
+        H_SUBDEVICE,
+        NV2080_CTRL_CMD_GPU_GET_INFO_V2,
+        &mut info,
+    ) {
+        gpu.mig_mode = decode_gpu_mig_mode(&info);
+    }
+
     // 5. Query `NV2080_CTRL_CMD_FB_GET_INFO_V2` trying known struct sizes across driver generations.
     let mut fb_buf = [0u8; FB_GET_INFO_V2_MAX_SIZE];
     for &params_size in &FB_GET_INFO_V2_SIZES {
@@ -566,10 +680,11 @@ fn query_card_vram_bytes(
             slice,
         ) && let Some(bytes) = decode_fb_get_info_v2_ram_size_bytes(slice)
         {
-            return Some(bytes);
+            gpu.vram_bytes = Some(bytes);
+            break;
         }
     }
-    None
+    Some(())
 }
 
 /// Non-Linux stub returning an empty list.
@@ -655,6 +770,9 @@ mod tests {
             pci_slot: parsed[0].pci_slot,
             pci_function: parsed[0].pci_function,
             vram_bytes: None,
+            uuid_ascii: None,
+            uuid_binary: None,
+            mig_mode: None,
         };
         assert_eq!(q0.bus_location(), "0000:18:00.0");
 
@@ -666,8 +784,61 @@ mod tests {
             pci_slot: parsed[1].pci_slot,
             pci_function: parsed[1].pci_function,
             vram_bytes: Some(34_359_738_368),
+            uuid_ascii: None,
+            uuid_binary: None,
+            mig_mode: None,
         };
         assert_eq!(q1.bus_location(), "0001:3b:0a.2");
+    }
+
+    #[test]
+    fn gpu_uuid_wire_layout() {
+        let mut buf = encode_gpu_uuid_req(0x4433_2211, UuidFormat::Binary);
+        assert_eq!(buf.len(), 268);
+        assert_eq!(&buf[..8], &[0x11, 0x22, 0x33, 0x44, 2, 0, 0, 0]);
+        assert_eq!(&buf[8..], &[0; 260]);
+        let raw: [u8; 16] = std::array::from_fn(|i| i as u8);
+        buf[8..24].copy_from_slice(&raw);
+        buf[264..].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(decode_gpu_uuid_binary(&buf), Some(raw));
+        for len in [0u32, 15, 17, 257] {
+            buf[264..].copy_from_slice(&len.to_le_bytes());
+            assert_eq!(decode_gpu_uuid_binary(&buf), None);
+        }
+        let mut buf = encode_gpu_uuid_req(1, UuidFormat::Ascii);
+        assert_eq!(&buf[..8], &[1, 0, 0, 0, 0, 0, 0, 0]);
+        let uuid = "GPU-00010203-0405-0607-0809-0a0b0c0d0e0f";
+        buf[8..48].copy_from_slice(uuid.as_bytes());
+        for len in [40u32, 41] {
+            buf[264..].copy_from_slice(&len.to_le_bytes());
+            assert_eq!(decode_gpu_uuid_ascii(&buf), Some(uuid));
+        }
+        buf[264..].copy_from_slice(&39u32.to_le_bytes());
+        assert_eq!(decode_gpu_uuid_ascii(&buf), None);
+    }
+
+    #[test]
+    fn gpu_info_v2_mig_mode_wire_layout() {
+        let mut buf = encode_gpu_mig_mode_req();
+        assert_eq!(buf.len(), 580);
+        assert_eq!(&buf[..8], &[1, 0, 0, 0, 0x2a, 0, 0, 0]);
+        assert_eq!(&buf[8..], &[0; 572]);
+        for (value, mode) in [
+            (0u32, MigMode::Unsupported),
+            (1, MigMode::Enabled),
+            (2, MigMode::Disabled),
+            (3, MigMode::EnablePending),
+            (4, MigMode::DisablePending),
+            (0x1122, MigMode::Unknown(0x1122)),
+        ] {
+            buf[8..12].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(decode_gpu_mig_mode(&buf), Some(mode));
+        }
+        buf[4] = 0;
+        assert_eq!(decode_gpu_mig_mode(&buf), None);
+        buf[4] = 0x2a;
+        buf[0] = 0;
+        assert_eq!(decode_gpu_mig_mode(&buf), None);
     }
 
     #[test]
