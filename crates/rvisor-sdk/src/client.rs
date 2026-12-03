@@ -680,10 +680,13 @@ impl Client {
         }
     }
 
-    /// Create a sandbox and request its console on the same HTTP connection.
-    /// An older server, a pending job, or a busy relay may return a plain create response.
-    /// In that case the caller owns the returned job and can attach to it separately.
-    pub fn create_with_console(
+    /// Interactive create request for a sandbox and its console.
+    ///
+    /// Sends the same create body as [`Self::create_sandbox`] and asks the server to
+    /// switch the connection to the console protocol. After a `101`, the session reads
+    /// guest output directly from this connection. A plain create response returns
+    /// the created job's ID and `None` so the caller can attach to that job.
+    pub fn create_interactive_sandbox(
         &self,
         req: &CreateSandboxRequest,
         options: &AttachOptions,

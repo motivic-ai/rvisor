@@ -1062,7 +1062,7 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         )
     } else {
         client
-            .create_with_console(&req, &options)
+            .create_interactive_sandbox(&req, &options)
             .map_err(CliExit::from_sdk)?
     };
     let ephemeral = shell::Ephemeral::new(exit_client, id);
