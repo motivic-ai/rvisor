@@ -13,7 +13,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use rvisor_blob::{BlobClass, BlobId, BlobStore, ColdBootOptions};
+use rvisor_blob::{BlobClass, BlobId, BlobStore, ColdBootOptions, VolumeMountSpec};
 use rvisor_image::{ImageError, ImageInodeId, ImageReader, InodeKind};
 
 use crate::error::WardenError;
@@ -46,6 +46,8 @@ pub struct SpecOptions {
     pub cwd: Option<String>,
     /// Export the root as a new image when the guest exits with status 0.
     pub export_root: bool,
+    /// Shared volumes to mount over the sandbox's pager session.
+    pub volume_mounts: Vec<VolumeMountSpec>,
 }
 
 /// Load and hash-verify `spec_blob` from `store`, resolve `spec.image` (supporting both
@@ -66,7 +68,6 @@ pub fn resolve_cold_boot_from_store(
     let refused: Vec<&str> = [
         (user.is_some(), "user"),
         (net_policy.is_some(), "net_policy"),
-        (!volume_mounts.is_empty(), "volume_mounts"),
     ]
     .into_iter()
     .filter_map(|(set, name)| set.then_some(name))
@@ -77,6 +78,9 @@ pub fn resolve_cold_boot_from_store(
             refused.join(", ")
         )));
     }
+    crate::volume::validate_volume_mount_specs(&volume_mounts).map_err(|msg| {
+        WardenError::ImageResolve(format!("cold-boot spec has invalid volume_mounts: {msg}"))
+    })?;
 
     let boot = match spec.image.tag.class() {
         BlobClass::Data => {
@@ -114,7 +118,14 @@ pub fn resolve_cold_boot_from_store(
             resolved
         }
     };
-    Ok((boot, SpecOptions { cwd, export_root }))
+    Ok((
+        boot,
+        SpecOptions {
+            cwd,
+            export_root,
+            volume_mounts,
+        },
+    ))
 }
 
 /// Resolve the entry program of `RVIM` image `image_id` (`argv`, or the image `entrypoint` +
@@ -444,9 +455,162 @@ mod tests {
             panic!("a spec with options must be refused");
         };
         assert!(
-            message.ends_with("cannot apply: user, net_policy, volume_mounts"),
+            message.ends_with("cannot apply: user, net_policy"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn accepts_and_validates_spec_volume_mounts() {
+        let tmp = TempDir::new("vol-mounts");
+        let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(&tmp.0).unwrap());
+
+        let (elf_id, _) = store.put_data(b"\x7fELF-raw-payload").unwrap();
+        let mounts = vec![
+            VolumeMountSpec {
+                volume_id: 7,
+                path: "/mnt/rw".into(),
+                read_only: false,
+            },
+            VolumeMountSpec {
+                volume_id: 8,
+                path: "/mnt/ro".into(),
+                read_only: true,
+            },
+        ];
+        let spec = ColdBootSpec {
+            image: elf_id,
+            argv: vec!["/bin/spinloop".into()],
+            env: Vec::new(),
+            tty: false,
+            options: ColdBootOptions {
+                volume_mounts: mounts.clone(),
+                ..Default::default()
+            },
+        };
+        let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
+        let (_, options) = resolve_cold_boot_from_store(&store, &spec_id).unwrap();
+        assert_eq!(options.volume_mounts, mounts);
+
+        let invalid_cases: [(&str, Vec<VolumeMountSpec>, &str); 9] = [
+            (
+                "root",
+                vec![VolumeMountSpec {
+                    volume_id: 1,
+                    path: "/".into(),
+                    read_only: false,
+                }],
+                "must not be `/`",
+            ),
+            (
+                "trailing-slash",
+                vec![VolumeMountSpec {
+                    volume_id: 1,
+                    path: "/mnt/data/".into(),
+                    read_only: false,
+                }],
+                "trailing `/`",
+            ),
+            (
+                "double-slash",
+                vec![VolumeMountSpec {
+                    volume_id: 1,
+                    path: "/mnt//data".into(),
+                    read_only: false,
+                }],
+                "normalized",
+            ),
+            (
+                "dot-segment",
+                vec![VolumeMountSpec {
+                    volume_id: 1,
+                    path: "/mnt/./data".into(),
+                    read_only: false,
+                }],
+                "normalized",
+            ),
+            (
+                "dotdot-segment",
+                vec![VolumeMountSpec {
+                    volume_id: 1,
+                    path: "/mnt/../data".into(),
+                    read_only: false,
+                }],
+                "normalized",
+            ),
+            (
+                "reserved-proc",
+                vec![VolumeMountSpec {
+                    volume_id: 1,
+                    path: "/proc/foo".into(),
+                    read_only: false,
+                }],
+                "reserved path `/proc`",
+            ),
+            (
+                "reserved-run-rvisor",
+                vec![VolumeMountSpec {
+                    volume_id: 1,
+                    path: "/run/rvisor/x".into(),
+                    read_only: false,
+                }],
+                "reserved path `/run/rvisor`",
+            ),
+            (
+                "overlap-parent-child",
+                vec![
+                    VolumeMountSpec {
+                        volume_id: 1,
+                        path: "/mnt/a".into(),
+                        read_only: false,
+                    },
+                    VolumeMountSpec {
+                        volume_id: 2,
+                        path: "/mnt/a/b".into(),
+                        read_only: false,
+                    },
+                ],
+                "overlapping",
+            ),
+            (
+                "overlap-child-parent",
+                vec![
+                    VolumeMountSpec {
+                        volume_id: 1,
+                        path: "/mnt/a/b".into(),
+                        read_only: false,
+                    },
+                    VolumeMountSpec {
+                        volume_id: 2,
+                        path: "/mnt/a".into(),
+                        read_only: false,
+                    },
+                ],
+                "overlapping",
+            ),
+        ];
+
+        for (label, bad_mounts, expected_substr) in invalid_cases {
+            let bad_spec = ColdBootSpec {
+                image: elf_id,
+                argv: vec!["/bin/spinloop".into()],
+                env: Vec::new(),
+                tty: false,
+                options: ColdBootOptions {
+                    volume_mounts: bad_mounts,
+                    ..Default::default()
+                },
+            };
+            let (bad_id, _) = store.put_cold_boot_spec(&bad_spec).unwrap();
+            let Err(WardenError::ImageResolve(msg)) = resolve_cold_boot_from_store(&store, &bad_id)
+            else {
+                panic!("case {label}: expected ImageResolve error");
+            };
+            assert!(
+                msg.contains(expected_substr),
+                "case {label}: expected {expected_substr:?} in {msg:?}"
+            );
+        }
     }
 
     #[test]
@@ -534,6 +698,7 @@ mod tests {
             SpecOptions {
                 cwd: Some("/usr/bin".into()),
                 export_root: true,
+                volume_mounts: Vec::new(),
             }
         );
         let (spec_no_cwd_id, _) = store.put_cold_boot_spec(&spec_cwd(None)).unwrap();
