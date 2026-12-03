@@ -69,8 +69,8 @@ pub use proto::{
 };
 pub use ram_restore::{
     ApplyStats, BlobRangeSource, DEFAULT_RESOLVE_MAX_RETRY_DELAY, DEFAULT_RESOLVE_RETRY_DELAY,
-    DEFAULT_RESOLVE_RETRY_TIMEOUT, RamPiece, RamRegion, RamRestoreCounters, RamRestorePlan,
-    RamRestoreResolver, RamRestoreRetryPolicy,
+    DEFAULT_RESOLVE_RETRY_TIMEOUT, FetchedImageRanges, RamPiece, RamRegion, RamRestoreCounters,
+    RamRestorePlan, RamRestoreResolver, RamRestoreRetryPolicy, fetch_image_ranges,
 };
 pub use relay::{SocketVolumeRelayBackend, VolumeRelay, VolumeRelayBackend, VolumeRelayEndpoint};
 pub use store_adapter::{

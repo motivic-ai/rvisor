@@ -21,9 +21,9 @@ use rvisor_infra_log::{
 };
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
-    DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, FRAME_MAGIC, HostProbe,
-    JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinResponse, LeaderTerm,
-    LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PlacementEpoch, PlacementRecord,
+    DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, FRAME_MAGIC, FrameHeader,
+    HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinResponse,
+    LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PlacementEpoch, PlacementRecord,
     RECORD_VERSION, ReadyOutcome, RefusalReason, RequestId, SPAWN_BARE_PROTOCOL_VERSION,
     ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
     SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage,
@@ -53,8 +53,9 @@ use crate::table::{
     DEFAULT_JOIN_SHAPE_CLASS, WorkerHostMeta, WorkerLocality, WorkerRow, WorkerTable,
 };
 use crate::wire::{
-    ACTIVE_FRAME_DEADLINE, HANDSHAKE_TIMEOUT, WorkerOutbound, read_leading_magic,
-    read_worker_frame_after_magic_deadline, read_worker_frame_polling, write_worker_frame_sync,
+    ACTIVE_FRAME_DEADLINE, HANDSHAKE_TIMEOUT, WorkerOutbound, decode_worker_payload,
+    read_leading_magic, read_worker_frame_after_magic_deadline, read_worker_payload_polling,
+    write_worker_frame_sync,
 };
 
 /// Default monotonic worker lease duration (30 seconds).
@@ -82,7 +83,11 @@ const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const EMBEDDED_POLL_WAIT_MS: u64 = 500;
 const REMOTE_POLL_WAIT_MS: u64 = 50;
 const MAX_REMEMBERED_IDENTITIES: usize = 16_384;
-const SESSION_BACKLOG_FRAMES: usize = 4_096;
+/// The bytes of worker frames that may wait for session threads, over every connection the
+/// scheduler accepts: a connection's share is this over `max_connections`, 16 MiB at the
+/// default. While a worker's queued frames fit its share its reader goes on reading, so a
+/// renewal does not wait for the session thread through a burst of reports that long.
+const SESSION_BACKLOG_TOTAL_BYTES: usize = 4 << 30;
 /// A wait this long on the path of a lease renewal is logged. A worker renews half way through
 /// its lease, so a few of these in a row are a worker that fences itself.
 const SLOW_RENEWAL_PATH: Duration = Duration::from_secs(1);
@@ -1522,6 +1527,7 @@ struct SchedulerShared {
     fence_margin_ms: u64,
     telemetry_interval_ms: u32,
     max_connections: usize,
+    session_backlog_bytes: usize,
     tunnel_key: [u8; 32],
     log: LogHandle,
     plugin_host: PluginHost,
@@ -2210,6 +2216,7 @@ impl SchedulerServer {
             fence_margin_ms: config.fence_margin_ms,
             telemetry_interval_ms: config.telemetry_interval_ms,
             max_connections: config.max_connections,
+            session_backlog_bytes: SESSION_BACKLOG_TOTAL_BYTES / config.max_connections,
             tunnel_key,
             log: log_handle,
             plugin_host,
@@ -3320,6 +3327,69 @@ fn handle_accepted_stream(mut stream: TcpStream, shared: Arc<SchedulerShared>) {
     // In standalone `--log` mode or on unrecognized magic, drop stream cleanly.
 }
 
+/// A worker frame as it waits for its session thread: undecoded, so that what it holds is its
+/// wire bytes and not whatever those decode to.
+type QueuedFrame = (FrameHeader, Vec<u8>);
+
+fn queued_bytes(payload: &Vec<u8>) -> usize {
+    size_of::<QueuedFrame>() + payload.capacity()
+}
+
+/// The bytes of one worker's frames that wait for its session thread. The frames are in an
+/// unbounded channel, which allocates as it fills; `budget` is its bound.
+struct SessionBacklog {
+    budget: usize,
+    bytes: Mutex<usize>,
+    room: Condvar,
+}
+
+impl SessionBacklog {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            bytes: Mutex::new(0),
+            room: Condvar::new(),
+        }
+    }
+
+    /// Counts a frame that fits the budget, or that is alone in the queue.
+    fn count(&self, bytes: &mut usize, frame: usize) -> bool {
+        let room = *bytes == 0 || bytes.saturating_add(frame) <= self.budget;
+        if room {
+            *bytes += frame;
+        }
+        room
+    }
+
+    fn try_add(&self, frame: usize) -> bool {
+        self.count(
+            &mut self.bytes.lock().unwrap_or_else(|e| e.into_inner()),
+            frame,
+        )
+    }
+
+    /// Waits for room and counts the frame; false, with nothing counted, once `go_on` is.
+    fn add(&self, frame: usize, go_on: impl Fn() -> bool) -> bool {
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.count(&mut bytes, frame) {
+            if !go_on() {
+                return false;
+            }
+            bytes = self
+                .room
+                .wait_timeout(bytes, Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+
+    fn remove(&self, frame: usize) {
+        *self.bytes.lock().unwrap_or_else(|e| e.into_inner()) -= frame;
+        self.room.notify_one();
+    }
+}
+
 /// What one worker's reader has waited for room in a full session backlog since the last
 /// renewal it read: a steadily full backlog slows the reader to the session thread's pace
 /// without any one hand-off being slow.
@@ -3529,55 +3599,76 @@ fn handle_worker_connection(
 
     // 7. Persistent reader loop: renewals are answered here, every other frame goes in order to a
     //    session thread, so a renewal never waits behind the log appends those frames cause.
-    let (tx, rx) = mpsc::sync_channel::<(u64, WorkerMessage)>(SESSION_BACKLOG_FRAMES);
+    let (tx, rx) = mpsc::channel::<QueuedFrame>();
+    let backlog = Arc::new(SessionBacklog::new(shared.session_backlog_bytes));
     let session = {
         let shared = Arc::clone(&shared);
         let outbound = Arc::clone(&outbound);
+        let backlog = Arc::clone(&backlog);
         thread::Builder::new()
             .name("rvisor-sched-session".into())
             .spawn(move || {
-                for (corr, msg) in rx {
+                for (hdr, payload) in rx {
+                    backlog.remove(queued_bytes(&payload));
+                    // The reader decoded these bytes before it queued them.
+                    let Ok(msg) = decode_worker_payload(&hdr, &payload) else {
+                        continue;
+                    };
+                    drop(payload);
+                    let corr = hdr.correlation_id;
                     handle_worker_message(&shared, worker_id, lease_term, &outbound, corr, msg);
                 }
             })
     };
     let session = session.ok();
+    let budget = backlog.budget;
     let mut backlog_wait = BacklogWait::default();
-    while session.is_some() && !shared.is_shutdown() {
-        let Ok(Some((frame_hdr, msg))) = read_worker_frame_polling(&mut stream, &shared.stop)
+    while let Some(session) = &session
+        && !shared.is_shutdown()
+    {
+        let Ok(Some((hdr, payload))) = read_worker_payload_polling(&mut stream, &shared.stop)
         else {
             break;
         };
-        let corr = frame_hdr.correlation_id;
+        // Decoded here too, so a frame that does not decode ends the connection as it arrives.
+        let Ok(msg) = decode_worker_payload(&hdr, &payload) else {
+            break;
+        };
         if let WorkerMessage::LeaseRenewRequest(req) = msg {
+            let corr = hdr.correlation_id;
             handle_lease_renew_request(&shared, worker_id, lease_term, &outbound, corr, req);
             if let Some((frames, waited)) = backlog_wait.take() {
                 shared.diagnostics.send(format!(
-                    "rvisor-infra-scheduler: worker {worker_id}: a lease renewal was read after {frames} frames ahead of it waited {waited:?} in all for room in its full session backlog of {SESSION_BACKLOG_FRAMES} frames"
+                    "rvisor-infra-scheduler: worker {worker_id}: a lease renewal was read after {frames} frames ahead of it waited {waited:?} in all for room in its full session backlog of {budget} bytes"
                 ));
             }
             continue;
         }
+        drop(msg);
         // A full backlog stops this thread, and no other reads this worker's renewals.
-        let frame = match tx.try_send((corr, msg)) {
-            Ok(()) => continue,
-            Err(mpsc::TrySendError::Full(frame)) => frame,
-            Err(mpsc::TrySendError::Disconnected(_)) => break,
-        };
-        let full_since = Instant::now();
-        #[cfg(test)]
-        if let Some(started) = &shared.stall_started {
-            let _ = started.send(full_since);
+        let frame = queued_bytes(&payload);
+        let full_since = (!backlog.try_add(frame)).then(Instant::now);
+        if full_since.is_some() {
+            #[cfg(test)]
+            if let (Some(started), Some(full_since)) = (&shared.stall_started, full_since) {
+                let _ = started.send(full_since);
+            }
+            let session_runs = || !shared.is_shutdown() && !session.is_finished();
+            if !backlog.add(frame, session_runs) {
+                break;
+            }
         }
-        if tx.send(frame).is_err() {
+        if tx.send((hdr, payload)).is_err() {
             break;
         }
-        let waited = full_since.elapsed();
-        backlog_wait.add(waited);
-        if waited >= SLOW_RENEWAL_PATH {
-            shared.diagnostics.send(format!(
-                "rvisor-infra-scheduler: worker {worker_id}: handing a frame to its full session backlog of {SESSION_BACKLOG_FRAMES} frames took {waited:?}; no lease renewal was read meanwhile"
-            ));
+        if let Some(full_since) = full_since {
+            let waited = full_since.elapsed();
+            backlog_wait.add(waited);
+            if waited >= SLOW_RENEWAL_PATH {
+                shared.diagnostics.send(format!(
+                    "rvisor-infra-scheduler: worker {worker_id}: handing a frame to its full session backlog of {budget} bytes took {waited:?}; no lease renewal was read meanwhile"
+                ));
+            }
         }
     }
 
@@ -3588,9 +3679,7 @@ fn handle_worker_connection(
     }
     outbound.shutdown();
     drop(tx);
-    if let Some(session) = session {
-        let _ = session.join();
-    }
+    let session = session.map(JoinHandle::join);
     let _ = writer_handle.join();
     cleanup_worker_disconnect(&shared, worker_id, lease_term);
     // Armed at the lease as last renewed, once the queued frames (exit reports among them) have
@@ -3599,6 +3688,9 @@ fn handle_worker_connection(
         && !shared.is_shutdown()
     {
         arm_departure_sweep(&shared, worker_id, lease_term, lease_expires_at);
+    }
+    if let Some(Err(panic)) = session {
+        std::panic::resume_unwind(panic);
     }
 }
 
@@ -5332,6 +5424,7 @@ mod tests {
             fence_margin_ms: 5_000,
             telemetry_interval_ms: 1_000,
             max_connections: 16,
+            session_backlog_bytes: SESSION_BACKLOG_TOTAL_BYTES / DEFAULT_MAX_CONNECTIONS,
             tunnel_key: [0x55; 32],
             log,
             plugin_host,

@@ -343,6 +343,7 @@ pub struct TaskTables {
     /// Host monotonic time at the last CPU-clock tick (`0`: no ticker, read the host clock).
     pub(crate) coarse_clock: AtomicU64,
     stw_progress_seq_fast: AtomicU64,
+    tasks_created: AtomicU64,
     pub(crate) exiting_in_flight: AtomicUsize,
     stw_gate: Mutex<StwGateState>,
     stw_cv: Condvar,
@@ -479,6 +480,7 @@ impl TaskTables {
             stw_active_fast: AtomicBool::new(false),
             coarse_clock: AtomicU64::new(0),
             stw_progress_seq_fast: AtomicU64::new(0),
+            tasks_created: AtomicU64::new(0),
             exiting_in_flight: AtomicUsize::new(0),
             stw_gate: Mutex::new(StwGateState::default()),
             stw_cv: Condvar::new(),
@@ -697,6 +699,11 @@ impl TaskTables {
     #[inline]
     pub(crate) fn remove_tgid_index(&self, tgid: u32) {
         self.pid_index.write().unwrap().tgids.remove(&tgid);
+    }
+
+    #[inline]
+    pub(crate) fn tasks_created(&self) -> u64 {
+        self.tasks_created.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -920,6 +927,7 @@ impl TaskTables {
                 return Err(HostError::NotFound);
             }
             let task = task_draft.publish();
+            self.tasks_created.fetch_add(1, Ordering::Release);
             self.waiters.bind_task(task);
             let mut list = *tg_guard.read(&self.tg_tasks);
             list.push_back_container(
@@ -1099,6 +1107,7 @@ impl TaskTables {
 
             let tg = tg_draft.publish();
             let task = task_draft.publish();
+            self.tasks_created.fetch_add(1, Ordering::Release);
             debug_assert_eq!(tg, tg_preview);
             debug_assert_eq!(task, task_preview);
 
@@ -1794,6 +1803,29 @@ impl TaskTables {
         kind: WaitKind,
         deadline: Option<Deadline>,
     ) -> WaitResult {
+        self.wait_inner(owner, thread, Some(ticket), kind, deadline)
+    }
+
+    /// Wait for `deadline` alone: no wake-up ends this wait, only what interrupts `kind`.
+    /// Past the deadline it is the stop and signal check of [`Self::wait_with_ticket`].
+    pub fn wait_for_deadline(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        kind: WaitKind,
+        deadline: Deadline,
+    ) -> WaitResult {
+        self.wait_inner(owner, thread, None, kind, Some(deadline))
+    }
+
+    fn wait_inner(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        ticket: Option<WaitTicket>,
+        kind: WaitKind,
+        deadline: Option<Deadline>,
+    ) -> WaitResult {
         let task = owner.handle();
         let meta = self
             .task_meta(thread, task)
@@ -1806,7 +1838,7 @@ impl TaskTables {
             self.waiters.block_wait(
                 owner,
                 thread,
-                Some(ticket),
+                ticket,
                 kind,
                 deadline,
                 &self.clock_rebase,
@@ -2237,6 +2269,18 @@ impl TaskTables {
     ) -> Option<Handle<SignalHandlers>> {
         let tg_guard = self.tg_signal_lock.read(&self.thread_groups, tg)?;
         Some(tg_guard.read(&self.tg_sig_state).signal_handlers)
+    }
+
+    /// The signal-handler table `task`'s thread group uses, read without a lock.
+    pub fn task_signal_handlers(
+        &self,
+        thread: &RegisteredThread,
+        task: Handle<Task>,
+    ) -> Option<Handle<SignalHandlers>> {
+        let tg = self.task_meta(thread, task)?.thread_group;
+        self.tg_atomics
+            .get_guarded(&self.thread_groups, tg)
+            .map(|a| a.signal_handlers_hint.load(Ordering::Acquire))
     }
 
     /// Read the current reference count of a [`SignalHandlers`] row.

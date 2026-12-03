@@ -569,12 +569,18 @@ fn explicit_null_absent_member_fields_accepted() {
 // ===========================================================================
 
 #[cfg(target_os = "linux")]
+#[path = "support/router_process.rs"]
+mod router_process;
+#[cfg(target_os = "linux")]
+mod support;
+
+#[cfg(target_os = "linux")]
 mod linux_e2e {
     use std::collections::VecDeque;
     use std::io::{Read, Write};
-    use std::net::{Ipv6Addr, SocketAddr, TcpStream};
+    use std::net::{Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
     use std::path::Path;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
@@ -607,47 +613,25 @@ mod linux_e2e {
         AliasDirectory, CaptureEgressSink, EgressPolicy, EgressSink, InMemoryAliasDirectory,
         InMemoryLocationDirectory, LocationLookup, ManualClock, MockUpstreamResolver,
         MonotonicClock, NicFrame, NicFrameFlags, NicPort, RateLimits, SandboxRegistration,
-        SharedMemNicPort, Switch, SwitchConfig, UdpTunnelTransport, UpstreamResolver,
-        WardenShmNicHandle,
+        SharedMemNicPort, Switch, SwitchConfig, TunnelTransport, UdpTunnelTransport,
+        UpstreamResolver, WardenShmNicHandle,
     };
 
+    use super::router_process::{
+        ChildGuard, assert_key_absent, command_output, mentions_flag, router_command,
+    };
     use super::{MockApiServer, MockHttpResponse, replica_pool_lookup_json};
 
     const IN_NETNS_ENV: &str = "RVISOR_SERVICE_ROUTER_SANDBOX_MEMBER_IN_NETNS";
     const EDGE_INGRESS_IP: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x7276, 0x0003, 0, 0, 0, 0, 1);
-    const SANDBOX_PORT: u16 = 8080;
+    const JOB: JobId = JobId::new(1, 888);
+    const WORKER: u64 = 1;
+    const REGION: u16 = 1;
+    const TENANT: u64 = 42;
+    const NETWORK: u64 = 700;
     const SERVICE_ID: &str = "svc-sandbox-port";
     const SERVICE_HOST: &str = "sandbox.apps.rvisor.test";
     const LINUX_EAGAIN: i32 = 11;
-
-    struct ChildGuard {
-        child: Option<Child>,
-    }
-
-    impl ChildGuard {
-        fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
-            let child = cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            Ok(Self { child: Some(child) })
-        }
-
-        fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
-            let child = self.child.take().expect("child present");
-            child.wait_with_output()
-        }
-    }
-
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            if let Some(mut c) = self.child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        }
-    }
 
     struct ThreadGuard<T> {
         stop: Arc<AtomicBool>,
@@ -681,26 +665,27 @@ mod linux_e2e {
         }
     }
 
-    fn unshare_available() -> bool {
-        let ok = Command::new("unshare")
-            .args(["-Urn", "--", "true"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        ok && Path::new("/dev/net/tun").exists()
+    fn netns_unavailable() -> Option<&'static str> {
+        if !command_output(
+            Command::new("unshare").args(["-Urn", "--", "true"]),
+            Duration::from_secs(5),
+        )
+        .is_ok_and(|out| out.status.success())
+        {
+            Some("unshare -Urn")
+        } else if !Path::new("/dev/net/tun").exists() {
+            Some("/dev/net/tun")
+        } else {
+            None
+        }
     }
 
     fn run_cmd(prog: &str, args: &[&str]) {
-        let status = Command::new(prog)
-            .args(args)
-            .status()
-            .unwrap_or_else(|e| panic!("run `{prog} {}`: {e}", args.join(" ")));
+        let out = command_output(Command::new(prog).args(args), Duration::from_secs(5)).unwrap();
         assert!(
-            status.success(),
-            "`{prog} {}` failed: {status}",
-            args.join(" ")
+            out.status.success(),
+            "{prog} {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 
@@ -711,10 +696,12 @@ mod linux_e2e {
             return;
         }
 
-        if !unshare_available() {
-            eprintln!(
-                "SKIP {test_name}: unprivileged `unshare -Urn` or `/dev/net/tun` unavailable in this environment"
+        if let Some(missing) = netns_unavailable() {
+            assert!(
+                std::env::var("RVISOR_REQUIRE_EDGE_NETNS").as_deref() != Ok("1"),
+                "{test_name} requires {missing}, which is unavailable"
             );
+            eprintln!("SKIP {test_name}: {missing} unavailable");
             return;
         }
 
@@ -725,22 +712,17 @@ mod linux_e2e {
             .args(["--exact", test_name, "--nocapture"])
             .env(IN_NETNS_ENV, "1");
 
-        let guard = ChildGuard::spawn(&mut cmd).expect("spawn unshare child");
-        let output = guard
-            .wait_with_output()
-            .expect("wait for unshare child test");
+        let output =
+            command_output(&mut cmd, Duration::from_secs(60)).expect("wait for unshare child test");
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stdout.is_empty() {
-            print!("{stdout}");
-        }
-        if !output.status.success() {
-            panic!(
-                "unshare -Urn child failed for {test_name} (status={:?}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
-                output.status
-            );
-        }
+        print!("{stdout}");
+        assert!(
+            output.status.success(),
+            "unshare -Urn child failed for {test_name} ({}): {stderr}",
+            output.status
+        );
     }
 
     #[inline]
@@ -811,7 +793,12 @@ mod linux_e2e {
             sent
         }
 
-        fn pump_rx(&mut self, max_frames: usize) -> usize {
+        fn pump_rx(
+            &mut self,
+            max_frames: usize,
+            watched: Option<&[u8]>,
+            seen: &AtomicBool,
+        ) -> usize {
             let mut raw_batch = Vec::with_capacity(max_frames.min(64));
             for _ in 0..max_frames {
                 match self.warden_nic.try_recv() {
@@ -828,6 +815,9 @@ mod linux_e2e {
             for frame in raw_batch {
                 if frame.header.flags.contains(NicFrameFlags::CONTROL_ENDPOINT) {
                     continue;
+                }
+                if Some(frame.payload.as_slice()) == watched {
+                    seen.store(true, Ordering::Release);
                 }
                 let meta = switch_frame_to_net_meta(&frame);
                 data_frames.push((meta, frame.payload));
@@ -889,23 +879,249 @@ mod linux_e2e {
         (status, body.to_owned())
     }
 
+    struct Sandbox {
+        sw: Arc<Switch>,
+        egress_capture: Arc<CaptureEgressSink>,
+        port: u16,
+        probe_seen: Arc<AtomicBool>,
+        sandbox_thread: ThreadGuard<(usize, usize)>,
+    }
+
+    fn start_sandbox(
+        authenticated_edges: &[SocketAddr],
+        transport: Arc<UdpTunnelTransport>,
+        intra_key: [u8; 32],
+        watched_packet: Option<Vec<u8>>,
+    ) -> Sandbox {
+        let egress_capture = Arc::new(CaptureEgressSink::new());
+        let mut sw_cfg = SwitchConfig::new(WORKER, REGION, [0x5Au8; 32], [0xC3u8; 32]);
+        sw_cfg.tunnel_crypto.intra_region_key = Some(intra_key);
+        sw_cfg.authenticated_edges.extend(authenticated_edges);
+        let sw = Arc::new(
+            Switch::new(
+                sw_cfg,
+                transport,
+                Arc::new(InMemoryLocationDirectory::new()) as Arc<dyn LocationLookup>,
+                Arc::new(InMemoryAliasDirectory::new()) as Arc<dyn AliasDirectory>,
+                Arc::new(MockUpstreamResolver::new()) as Arc<dyn UpstreamResolver>,
+                Arc::new(ManualClock::new(10_000)) as Arc<dyn MonotonicClock>,
+                Some(Arc::clone(&egress_capture) as Arc<dyn EgressSink>),
+            )
+            .expect("spawn switch"),
+        );
+
+        let (nic_port, warden_nic) = SharedMemNicPort::pair().expect("shm nic pair");
+        let sandbox_ip = sw
+            .register_sandbox(SandboxRegistration {
+                job_id: JOB,
+                tenant_id: TENANT,
+                network_id: NETWORK,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: u64::MAX,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(nic_port) as Arc<dyn NicPort>,
+                imported_state: None,
+            })
+            .expect("register sandbox");
+        assert_eq!(sandbox_ip, derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, JOB));
+
+        let tcp_cfg = TcpConfig {
+            checksum: ChecksumMode::Software,
+            gso_enabled: false,
+            ..TcpConfig::default()
+        };
+        let ident = SandboxNetworkIdentity::new_default(to_net_job_id(JOB));
+        let stack = NetStack::new(ident, 4, tcp_cfg);
+        let listen_sock = stack.tcp_socket(AF_INET6).expect("sandbox tcp_socket");
+        let port = stack
+            .tcp_bind(
+                listen_sock,
+                NetSocketAddr::new(IpAddrBytes::from_v6(sandbox_ip), 0),
+            )
+            .expect("sandbox tcp_bind")
+            .port;
+        stack
+            .tcp_listen(listen_sock, 16)
+            .expect("sandbox tcp_listen");
+
+        let mut node = WardenNetNode::new(stack, warden_nic, 1_000_000);
+        let stop_sandbox = Arc::new(AtomicBool::new(false));
+        let sw_bg = Arc::clone(&sw);
+        let stop_bg = Arc::clone(&stop_sandbox);
+
+        let probe_seen = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&probe_seen);
+        let sandbox_thread = ThreadGuard::new(
+            Arc::clone(&stop_sandbox),
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let mut conns: Vec<SandboxHttpConn> = Vec::new();
+                let mut scratch = [0u8; 16_384];
+                let mut conns_accepted = 0usize;
+                let mut requests_served = 0usize;
+                let mut idle = 0u32;
+
+                while !stop_bg.load(Ordering::Acquire) {
+                    let mut work = 0usize;
+                    work += node.pump_tx();
+                    work += sw_bg.poll_once();
+                    work += node.pump_rx(64, watched_packet.as_deref(), &seen);
+
+                    loop {
+                        match node.stack.tcp_accept(listen_sock) {
+                            Ok((sock, peer)) => {
+                                assert_eq!(
+                                    peer.ip,
+                                    IpAddrBytes::from_v6(EDGE_INGRESS_IP),
+                                    "sandbox must observe edge ingress address as peer"
+                                );
+                                conns.push(SandboxHttpConn {
+                                    sock,
+                                    rx_buf: Vec::with_capacity(1024),
+                                    tx_buf: VecDeque::new(),
+                                    peer_eof: false,
+                                    close_after_tx: false,
+                                    closed: false,
+                                });
+                                conns_accepted += 1;
+                                work += 1;
+                            }
+                            Err(e) if e.0 == LINUX_EAGAIN => break,
+                            Err(e) => panic!("sandbox tcp_accept failed: {e:?}"),
+                        }
+                    }
+
+                    for conn in &mut conns {
+                        if !conn.peer_eof && !conn.closed {
+                            loop {
+                                match node.stack.tcp_recv(
+                                    conn.sock,
+                                    &mut scratch,
+                                    false,
+                                    node.now_us,
+                                ) {
+                                    Ok((0, _)) => {
+                                        conn.peer_eof = true;
+                                        work += 1;
+                                        break;
+                                    }
+                                    Ok((n, _)) => {
+                                        conn.rx_buf.extend_from_slice(&scratch[..n]);
+                                        work += 1;
+                                    }
+                                    Err(e) if e.0 == LINUX_EAGAIN => break,
+                                    Err(_) => {
+                                        conn.peer_eof = true;
+                                        work += 1;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        while let Some(end) = find_header_end(&conn.rx_buf) {
+                            let head = String::from_utf8_lossy(&conn.rx_buf[..end]);
+                            let path = head
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/")
+                                .to_owned();
+                            let wants_close = head.lines().skip(1).any(|line| {
+                                let lower = line.to_ascii_lowercase();
+                                lower.starts_with("connection:") && lower.contains("close")
+                            });
+                            conn.rx_buf.drain(..end + 4);
+
+                            let body = format!("sandbox-ok:{path}");
+                            let conn_hdr = if wants_close { "close" } else { "keep-alive" };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            conn.tx_buf.extend(resp.as_bytes());
+                            if wants_close {
+                                conn.close_after_tx = true;
+                            }
+                            requests_served += 1;
+                            work += 1;
+                        }
+
+                        while !conn.tx_buf.is_empty() && !conn.closed {
+                            let slice = conn.tx_buf.as_slices().0;
+                            let n = slice.len().min(16_384);
+                            match node.stack.tcp_send(conn.sock, &slice[..n], node.now_us) {
+                                Ok((k, _)) if k > 0 => {
+                                    conn.tx_buf.drain(..k);
+                                    work += 1;
+                                }
+                                Ok(_) => break,
+                                Err(e) if e.0 == LINUX_EAGAIN => break,
+                                Err(_) => {
+                                    conn.closed = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (conn.peer_eof || conn.close_after_tx)
+                            && conn.tx_buf.is_empty()
+                            && !conn.closed
+                        {
+                            let _ = node.stack.tcp_close(conn.sock, node.now_us);
+                            conn.closed = true;
+                            work += 1;
+                        }
+                    }
+                    conns.retain(|c| !c.closed);
+
+                    work += node.pump_tx();
+                    work += sw_bg.poll_once();
+
+                    if work == 0 {
+                        assert!(
+                            Instant::now() < deadline,
+                            "sandbox HTTP responder timed out (requests_served={requests_served})"
+                        );
+                        idle += 1;
+                        if idle.is_multiple_of(8) {
+                            node.now_us += 1_000;
+                            let _ = node.stack.poll_timers(node.now_us);
+                        }
+                        thread::sleep(Duration::from_micros(250));
+                    } else {
+                        idle = 0;
+                    }
+                }
+                (requests_served, conns_accepted)
+            }),
+        );
+
+        Sandbox {
+            sw,
+            egress_capture,
+            port,
+            sandbox_thread,
+            probe_seen,
+        }
+    }
+
     #[test]
     fn service_router_routes_sandbox_port_member_via_tun_edge_ingress() {
         run_in_isolated_netns(
             "linux_e2e::service_router_routes_sandbox_port_member_via_tun_edge_ingress",
             || {
-                let region_id = 1u16;
-                let tenant_id = 42u64;
-                let network_id = 700u64;
-                let worker_id = 1u64;
-                let job_id = JobId::new(1, 888);
+                let sandbox_ip = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, JOB);
                 let intra_key = [0x88u8; 32];
 
                 // 1. Spawn EdgeTunNode with edge-ingress enabled and outbound ownership checks on.
                 let edge_dir = Arc::new(InMemoryDirectory::new(1024, 64));
                 let edge_router = EdgeRouter::new(
                     EdgeRouterConfig {
-                        local_region_id: region_id,
+                        local_region_id: REGION,
                         edge_ingress_addr: Some(EDGE_INGRESS_IP),
                         intra_region_key: Some(intra_key),
                         ..EdgeRouterConfig::default()
@@ -942,231 +1158,25 @@ mod linux_e2e {
                     ],
                 );
 
-                // 2. Spawn Switch over loopback UDP with a CaptureEgressSink attached and the
-                //    sandbox registered under `EgressPolicy::deny_all()`.
-                let egress_capture = Arc::new(CaptureEgressSink::new());
-                let mut sw_cfg =
-                    SwitchConfig::new(worker_id, region_id, [0x5Au8; 32], [0xC3u8; 32]);
-                sw_cfg.tunnel_crypto.intra_region_key = Some(intra_key);
-                sw_cfg.authenticated_edges.insert(edge.tunnel_addr());
-                let transport = Arc::new(
-                    UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap())
-                        .expect("bind switch udp"),
-                );
-                let sw = Arc::new(
-                    Switch::new(
-                        sw_cfg,
-                        transport,
-                        Arc::new(InMemoryLocationDirectory::new()) as Arc<dyn LocationLookup>,
-                        Arc::new(InMemoryAliasDirectory::new()) as Arc<dyn AliasDirectory>,
-                        Arc::new(MockUpstreamResolver::new()) as Arc<dyn UpstreamResolver>,
-                        Arc::new(ManualClock::new(10_000)) as Arc<dyn MonotonicClock>,
-                        Some(Arc::clone(&egress_capture) as Arc<dyn EgressSink>),
-                    )
-                    .expect("spawn switch"),
-                );
-
-                let (nic_port, warden_nic) = SharedMemNicPort::pair().expect("shm nic pair");
-                let sandbox_ip = sw
-                    .register_sandbox(SandboxRegistration {
-                        job_id,
-                        tenant_id,
-                        network_id,
-                        epoch: PlacementEpoch(1),
-                        lease_deadline_ms: u64::MAX,
-                        egress_blocks: Vec::new(),
-                        dedicated_ingress_ips: Vec::new(),
-                        egress_policy: EgressPolicy::deny_all(),
-                        rate_limits: RateLimits::UNLIMITED,
-                        nic: Arc::new(nic_port) as Arc<dyn NicPort>,
-                        imported_state: None,
-                    })
-                    .expect("register sandbox");
-                assert_eq!(
-                    sandbox_ip,
-                    derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job_id)
-                );
+                let transport =
+                    Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap());
+                let Sandbox {
+                    sw,
+                    egress_capture,
+                    port,
+                    sandbox_thread,
+                    ..
+                } = start_sandbox(&[edge.tunnel_addr()], transport, intra_key, None);
 
                 edge_dir.set_location(
-                    job_id,
+                    JOB,
                     LookupResult::Found(SandboxLocation {
-                        job_id,
-                        worker_id,
+                        job_id: JOB,
+                        worker_id: WORKER,
                         worker_addr: sw.local_tunnel_addr(),
                         epoch: PlacementEpoch(1),
-                        network_id,
-                        region_id,
-                    }),
-                );
-
-                // 3. Start the sandbox's NetStack HTTP/1.1 responder (supports keep-alive and
-                //    multiple TCP connections).
-                let tcp_cfg = TcpConfig {
-                    checksum: ChecksumMode::Software,
-                    gso_enabled: false,
-                    ..TcpConfig::default()
-                };
-                let ident = SandboxNetworkIdentity::new_default(to_net_job_id(job_id));
-                let stack = NetStack::new(ident, 4, tcp_cfg);
-                let listen_sock = stack.tcp_socket(AF_INET6).expect("sandbox tcp_socket");
-                stack
-                    .tcp_bind(
-                        listen_sock,
-                        NetSocketAddr::new(IpAddrBytes::from_v6(sandbox_ip), SANDBOX_PORT),
-                    )
-                    .expect("sandbox tcp_bind");
-                stack
-                    .tcp_listen(listen_sock, 16)
-                    .expect("sandbox tcp_listen");
-
-                let mut node = WardenNetNode::new(stack, warden_nic, 1_000_000);
-                let stop_sandbox = Arc::new(AtomicBool::new(false));
-                let sw_bg = Arc::clone(&sw);
-                let stop_bg = Arc::clone(&stop_sandbox);
-
-                let sandbox_thread = ThreadGuard::new(
-                    Arc::clone(&stop_sandbox),
-                    thread::spawn(move || {
-                        let deadline = Instant::now() + Duration::from_secs(30);
-                        let mut conns: Vec<SandboxHttpConn> = Vec::new();
-                        let mut scratch = [0u8; 16_384];
-                        let mut conns_accepted = 0usize;
-                        let mut requests_served = 0usize;
-                        let mut idle = 0u32;
-
-                        while !stop_bg.load(Ordering::Acquire) {
-                            let mut work = 0usize;
-                            work += node.pump_tx();
-                            work += sw_bg.poll_once();
-                            work += node.pump_rx(64);
-
-                            loop {
-                                match node.stack.tcp_accept(listen_sock) {
-                                    Ok((sock, peer)) => {
-                                        assert_eq!(
-                                            peer.ip,
-                                            IpAddrBytes::from_v6(EDGE_INGRESS_IP),
-                                            "sandbox must observe edge ingress address as peer"
-                                        );
-                                        conns.push(SandboxHttpConn {
-                                            sock,
-                                            rx_buf: Vec::with_capacity(1024),
-                                            tx_buf: VecDeque::new(),
-                                            peer_eof: false,
-                                            close_after_tx: false,
-                                            closed: false,
-                                        });
-                                        conns_accepted += 1;
-                                        work += 1;
-                                    }
-                                    Err(e) if e.0 == LINUX_EAGAIN => break,
-                                    Err(e) => panic!("sandbox tcp_accept failed: {e:?}"),
-                                }
-                            }
-
-                            for conn in &mut conns {
-                                if !conn.peer_eof && !conn.closed {
-                                    loop {
-                                        match node.stack.tcp_recv(
-                                            conn.sock,
-                                            &mut scratch,
-                                            false,
-                                            node.now_us,
-                                        ) {
-                                            Ok((0, _)) => {
-                                                conn.peer_eof = true;
-                                                work += 1;
-                                                break;
-                                            }
-                                            Ok((n, _)) => {
-                                                conn.rx_buf.extend_from_slice(&scratch[..n]);
-                                                work += 1;
-                                            }
-                                            Err(e) if e.0 == LINUX_EAGAIN => break,
-                                            Err(_) => {
-                                                conn.peer_eof = true;
-                                                work += 1;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                while let Some(end) = find_header_end(&conn.rx_buf) {
-                                    let head = String::from_utf8_lossy(&conn.rx_buf[..end]);
-                                    let path = head
-                                        .lines()
-                                        .next()
-                                        .and_then(|l| l.split_whitespace().nth(1))
-                                        .unwrap_or("/")
-                                        .to_owned();
-                                    let wants_close = head.lines().skip(1).any(|line| {
-                                        let lower = line.to_ascii_lowercase();
-                                        lower.starts_with("connection:") && lower.contains("close")
-                                    });
-                                    conn.rx_buf.drain(..end + 4);
-
-                                    let body = format!("sandbox-ok:{path}");
-                                    let conn_hdr = if wants_close { "close" } else { "keep-alive" };
-                                    let resp = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{body}",
-                                        body.len()
-                                    );
-                                    conn.tx_buf.extend(resp.as_bytes());
-                                    if wants_close {
-                                        conn.close_after_tx = true;
-                                    }
-                                    requests_served += 1;
-                                    work += 1;
-                                }
-
-                                while !conn.tx_buf.is_empty() && !conn.closed {
-                                    let slice = conn.tx_buf.as_slices().0;
-                                    let n = slice.len().min(16_384);
-                                    match node.stack.tcp_send(conn.sock, &slice[..n], node.now_us) {
-                                        Ok((k, _)) if k > 0 => {
-                                            conn.tx_buf.drain(..k);
-                                            work += 1;
-                                        }
-                                        Ok(_) => break,
-                                        Err(e) if e.0 == LINUX_EAGAIN => break,
-                                        Err(_) => {
-                                            conn.closed = true;
-                                            break;
-                                        }
-                                    }
-                                }
-
-                                if (conn.peer_eof || conn.close_after_tx)
-                                    && conn.tx_buf.is_empty()
-                                    && !conn.closed
-                                {
-                                    let _ = node.stack.tcp_close(conn.sock, node.now_us);
-                                    conn.closed = true;
-                                    work += 1;
-                                }
-                            }
-                            conns.retain(|c| !c.closed);
-
-                            work += node.pump_tx();
-                            work += sw_bg.poll_once();
-
-                            if work == 0 {
-                                assert!(
-                                    Instant::now() < deadline,
-                                    "sandbox HTTP responder timed out (requests_served={requests_served})"
-                                );
-                                idle += 1;
-                                if idle.is_multiple_of(8) {
-                                    node.now_us += 1_000;
-                                    let _ = node.stack.poll_timers(node.now_us);
-                                }
-                                thread::sleep(Duration::from_micros(250));
-                            } else {
-                                idle = 0;
-                            }
-                        }
-                        (requests_served, conns_accepted)
+                        network_id: NETWORK,
+                        region_id: REGION,
                     }),
                 );
 
@@ -1178,7 +1188,7 @@ mod linux_e2e {
                 let lookup_calls = Arc::new(AtomicUsize::new(0));
                 let serve_member_bg = Arc::clone(&serve_member);
                 let lookup_calls_bg = Arc::clone(&lookup_calls);
-                let job_id_str = job_id.to_string();
+                let job_id_str = JOB.to_string();
 
                 let mock_api = MockApiServer::start(Arc::new(move |req| {
                     if req.method != "GET" || !req.path_and_query.starts_with("/v1/ingress/lookup")
@@ -1208,7 +1218,7 @@ mod linux_e2e {
                         (
                             2,
                             format!(
-                                r#"{{"job_id": "{job_id_str}", "port": {SANDBOX_PORT}, "state": "ready"}}"#
+                                r#"{{"job_id": "{job_id_str}", "port": {port}, "state": "ready"}}"#
                             ),
                         )
                     } else {
@@ -1217,7 +1227,7 @@ mod linux_e2e {
                     MockHttpResponse::json(
                         200,
                         "OK",
-                        replica_pool_lookup_json(&host, SERVICE_ID, tenant_id, ver, &replicas_json),
+                        replica_pool_lookup_json(&host, SERVICE_ID, TENANT, ver, &replicas_json),
                     )
                 }));
 
@@ -1238,7 +1248,7 @@ mod linux_e2e {
                 let mut router = ServiceRouter::start(
                     ServiceRouterConfig {
                         service_id: SERVICE_ID.to_owned(),
-                        tenant_id,
+                        tenant_id: TENANT,
                         listen_addr: "127.0.0.1:0".parse().unwrap(),
                         worker_threads: 2,
                         auth: ServiceAuthConfig::Public,
@@ -1251,7 +1261,7 @@ mod linux_e2e {
                 .expect("start ServiceRouter");
                 let router_addr = router.local_addr();
 
-                // 6. First request: triggers live lookup -> parser derives `[sandbox_ip]:8080` ->
+                // 6. First request: triggers live lookup -> parser derives `[sandbox_ip]:port` ->
                 //    kernel TcpStream::connect routes into `tun0` -> Switch -> NetStack responder.
                 let (status_1, body_1) = send_http1_get(router_addr, SERVICE_HOST, "/first");
                 assert_eq!(status_1, 200, "first request failed: body={body_1:?}");
@@ -1261,14 +1271,14 @@ mod linux_e2e {
                     "ServiceRouter must have resolved hostname via mock HTTP API"
                 );
 
-                let expected_ep = SocketAddr::from((sandbox_ip, SANDBOX_PORT));
+                let expected_ep = SocketAddr::from((sandbox_ip, port));
                 let cached = api_dir
                     .cached_lookup(SERVICE_HOST)
                     .expect("lookup cached after first request");
                 match cached.target {
                     ApiIngressTarget::ReplicaPool(pool) => {
                         assert_eq!(pool.replicas.len(), 1);
-                        assert_eq!(pool.replicas[0].job_id, job_id);
+                        assert_eq!(pool.replicas[0].job_id, JOB);
                         assert_eq!(pool.replicas[0].endpoint, expected_ep);
                     }
                     other => panic!("expected replica_pool, got {other:?}"),
@@ -1338,6 +1348,428 @@ mod linux_e2e {
                     edge_metrics.edge_ingress_replies_accepted,
                     egress_pkts.len(),
                 );
+            },
+        );
+    }
+    fn signed_frame(job: JobId, packet: &[u8], key: &[u8; 32]) -> Vec<u8> {
+        use rvisor_infra_edge::tunnel::{
+            TunnelFlags, TunnelHeader, encode_intra_region_frame_into,
+        };
+        let header = TunnelHeader::data(
+            job,
+            NETWORK,
+            PlacementEpoch(1),
+            REGION,
+            REGION,
+            TunnelFlags::EDGE_INGRESS,
+            packet.len() as u32,
+        );
+        let mut frame = Vec::new();
+        encode_intra_region_frame_into(&header, packet, Some(key), &mut frame).unwrap();
+        frame
+    }
+
+    fn check_edge_mac(probe: &UdpSocket, edge: SocketAddr, job: JobId, key: &[u8; 32]) {
+        use rvisor_infra_edge::tunnel::decode_intra_region_frame;
+        use rvisor_kernel_net::wire::tcp::parse_ip_tcp;
+        use rvisor_worker_switch::{build_ipv6_tcp_packet, tcp_flags};
+        // Linux answers an ACK to a listening port with a RST whose sequence is the ACK number.
+        let listener = std::net::TcpListener::bind((EDGE_INGRESS_IP, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ip = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job);
+        let src_port = probe.local_addr().unwrap().port();
+        let ack_frame = |marker| {
+            signed_frame(
+                job,
+                &build_ipv6_tcp_packet(
+                    ip,
+                    EDGE_INGRESS_IP,
+                    src_port,
+                    port,
+                    1,
+                    marker,
+                    tcp_flags::ACK,
+                    1024,
+                    &[],
+                ),
+                key,
+            )
+        };
+        let got_reset = |marker, timeout| {
+            let deadline = Instant::now() + timeout;
+            let mut buf = [0; 2048];
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                probe
+                    .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+                    .unwrap();
+                match probe.recv_from(&mut buf) {
+                    Ok((n, peer)) if peer == edge => {
+                        let (hdr, inner) = decode_intra_region_frame(&buf[..n], Some(key)).unwrap();
+                        if hdr.job_id == job
+                            && parse_ip_tcp(inner, ChecksumMode::Software).is_some_and(|tcp| {
+                                tcp.src_ip == IpAddrBytes::from_v6(EDGE_INGRESS_IP)
+                                    && tcp.dst_ip == IpAddrBytes::from_v6(ip)
+                                    && tcp.src_port == port
+                                    && tcp.dst_port == src_port
+                                    && tcp.flags & tcp_flags::RST != 0
+                                    && tcp.seq == marker
+                            })
+                        {
+                            return true;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(e) => panic!("receive edge probe response: {e}"),
+                }
+            }
+            false
+        };
+        probe.send_to(&ack_frame(0xabc001), edge).unwrap();
+        assert!(
+            got_reset(0xabc001, Duration::from_secs(3)),
+            "missing tagged reset from edge for signed ACK"
+        );
+        let mut forged = ack_frame(0xabc002);
+        *forged.last_mut().unwrap() ^= 1;
+        probe.send_to(&forged, edge).unwrap();
+        assert!(
+            !got_reset(0xabc002, Duration::from_secs(1)),
+            "waited for the edge host's reset for the bad-MAC ACK and received it"
+        );
+    }
+
+    fn binary_command() -> Command {
+        let bin = Path::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"));
+        if !bin.is_file() {
+            let mut build = Command::new(env!("CARGO"));
+            build.args([
+                "build",
+                "-p",
+                "rvisor-infra-edge",
+                "--bin",
+                "rvisor-infra-edge",
+            ]);
+            if bin
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "release")
+            {
+                build.arg("--release");
+            }
+            assert!(
+                command_output(&mut build, Duration::from_secs(50))
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let mut cmd = router_command();
+        cmd.arg("service-router");
+        cmd
+    }
+
+    #[test]
+    fn service_router_binary_routes_sandbox_port_via_tun() {
+        run_in_isolated_netns(
+            "linux_e2e::service_router_binary_routes_sandbox_port_via_tun",
+            || {
+                use super::support::{MockApiServer, MockHttpResponse, temp_dir::TempDir};
+                use std::{fs, sync::OnceLock};
+
+                let key = [0xab; 32];
+                let secret = "Ab".repeat(32);
+                let tmp = TempDir::new();
+                let key_file = tmp.0.join("key");
+                fs::write(&key_file, format!("{secret}\n")).unwrap();
+                let token_file = tmp.0.join("token");
+                fs::write(&token_file, "rvrt_test\n").unwrap();
+                let log = tmp.0.join("output");
+                let transport =
+                    Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap());
+                let worker = transport.local_addr();
+                let probe_job = JobId::new(1, 889);
+                let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let probe_addr = probe.local_addr().unwrap();
+                let member_port = Arc::new(OnceLock::new());
+                let port = member_port.clone();
+                let api = MockApiServer::start(Arc::new(move |req| {
+                    if req.method != "GET"
+                        || req.header("Authorization") != Some("Bearer rvrt_test")
+                    {
+                        return MockHttpResponse::json(403, "Forbidden", "");
+                    }
+                    let body = match req.path.as_str() {
+                        "/v1/internal/ingress/service-auth" => format!(
+                            r#"{{"auth_mode":"public","auth_required":false,"directory_epoch":"0123456789abcdef","directory_version":1,"max_age_ms":60000,"service_id":"{SERVICE_ID}","tenant_id":{TENANT},"token_hash":"rvisor-service-token-v1","token_version":1,"tokens":[]}}"#
+                        ),
+                        "/v1/ingress/lookup"
+                            if req.query_param("host").as_deref() == Some(SERVICE_HOST) =>
+                        {
+                            let port = port.get().expect("sandbox is listening");
+                            let member =
+                                format!(r#"{{"job_id":"{JOB}","port":{port},"state":"ready"}}"#);
+                            replica_pool_lookup_json(SERVICE_HOST, SERVICE_ID, TENANT, 1, &member)
+                        }
+                        path => {
+                            let addr = if path == format!("/v1/internal/locations/{JOB}") {
+                                worker
+                            } else if path == format!("/v1/internal/locations/{probe_job}") {
+                                probe_addr
+                            } else {
+                                return MockHttpResponse::json(404, "Not Found", "");
+                            };
+                            format!(
+                                r#"{{"worker_id":{WORKER},"tunnel_addr":"{addr}","region_id":{REGION},"epoch":1,"network_id":{NETWORK}}}"#
+                            )
+                        }
+                    };
+                    MockHttpResponse::json(200, "OK", body)
+                }));
+                let command = |name: &str, bind: SocketAddr, run_ms: &str| {
+                    let mut cmd = binary_command();
+                    cmd.args([
+                        "--listen",
+                        "127.0.0.1:0",
+                        "--service-id",
+                        SERVICE_ID,
+                        "--tenant-id",
+                        &TENANT.to_string(),
+                        "--api",
+                        &api.addr().to_string(),
+                        "--api-token-file",
+                    ])
+                    .arg(&token_file)
+                    .args([
+                        "--api-host-check",
+                        "--tun",
+                        name,
+                        "--tunnel-bind",
+                        &bind.to_string(),
+                        "--region",
+                        &REGION.to_string(),
+                        "--edge-ingress-addr",
+                        &EDGE_INGRESS_IP.to_string(),
+                        "--run-ms",
+                        run_ms,
+                        "--tunnel-key-file",
+                    ])
+                    .arg(&key_file);
+                    cmd
+                };
+
+                let file = fs::File::create(&log).unwrap();
+                let bind = "127.0.0.1:0".parse().unwrap();
+                let mut guard = ChildGuard(
+                    command("edge0", bind, "10000")
+                        .stdin(Stdio::null())
+                        .stderr(file.try_clone().unwrap())
+                        .stdout(file)
+                        .spawn()
+                        .unwrap(),
+                );
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let (listener, tunnel) = loop {
+                    let output = fs::read_to_string(&log).unwrap();
+                    assert_key_absent(&output, &secret);
+                    if let Some(line) = output
+                        .lines()
+                        .find(|line| line.contains("service-router ready "))
+                    {
+                        assert!(line.contains(" tun=edge0 "));
+                        let address = |prefix| {
+                            line.split_whitespace()
+                                .find_map(|w| w.strip_prefix(prefix))
+                                .unwrap()
+                                .parse::<SocketAddr>()
+                                .unwrap()
+                        };
+                        break (address("listen="), address("tunnel="));
+                    }
+                    assert!(
+                        guard.0.try_wait().unwrap().is_none(),
+                        "exited before ready: {output}"
+                    );
+                    assert!(Instant::now() < deadline, "timed out waiting for ready");
+                    thread::sleep(Duration::from_millis(5));
+                };
+                assert_eq!(tunnel.ip(), bind.ip());
+                assert_ne!(tunnel.port(), 0);
+                for (name, addr, flag) in
+                    [("edge0", bind, "--tun"), ("edge1", tunnel, "--tunnel-bind")]
+                {
+                    let out = command_output(&mut command(name, addr, "0"), Duration::from_secs(5))
+                        .unwrap();
+                    let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+                    assert_key_absent(&output, &secret);
+                    assert!(
+                        !out.status.success()
+                            && !output.contains("service-router ready ")
+                            && mentions_flag(&output, flag),
+                        "{output}"
+                    );
+                }
+                let addrs = command_output(
+                    Command::new("ip").args(["-6", "-o", "addr", "show", "dev", "edge0"]),
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+                assert!(addrs.status.success());
+                let cidr = format!("{EDGE_INGRESS_IP}/128");
+                assert!(
+                    String::from_utf8_lossy(&addrs.stdout)
+                        .split_whitespace()
+                        .any(|field| field == cidr)
+                );
+                run_cmd(
+                    "ip",
+                    &[
+                        "-6",
+                        "route",
+                        "add",
+                        "fd00:7276::/48",
+                        "dev",
+                        "edge0",
+                        "src",
+                        &EDGE_INGRESS_IP.to_string(),
+                    ],
+                );
+                let unlisted = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let unlisted_packet = rvisor_kernel_net::wire::icmp::build_icmp_echo_vec(
+                    &IpAddrBytes::from_v6(EDGE_INGRESS_IP),
+                    &IpAddrBytes::from_v6(derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, JOB)),
+                    false,
+                    unlisted.local_addr().unwrap().port(),
+                    0x1234,
+                    0,
+                    64,
+                    b"unlisted edge probe",
+                    ChecksumMode::Software,
+                );
+                let unlisted_frame = signed_frame(JOB, &unlisted_packet, &key);
+                let sandbox = start_sandbox(&[tunnel], transport, key, Some(unlisted_packet));
+                member_port.set(sandbox.port).unwrap();
+                let before = sandbox.sw.stats();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let (status, body) = send_http1_get(listener, SERVICE_HOST, "/first");
+                    if status == 200 {
+                        assert_eq!(body, "sandbox-ok:/first");
+                        break;
+                    }
+                    assert!(
+                        status == 401 && Instant::now() < deadline,
+                        "first request: {status} {body}"
+                    );
+                    thread::yield_now();
+                }
+                let after = sandbox.sw.stats();
+                assert!(after.edge_ingress_delivered > before.edge_ingress_delivered);
+                assert!(after.edge_ingress_reply_forwarded > before.edge_ingress_reply_forwarded);
+
+                unlisted.send_to(&unlisted_frame, worker).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while Instant::now() < deadline {
+                    assert!(
+                        !sandbox.probe_seen.load(Ordering::Acquire),
+                        "waited for the tagged unlisted-peer echo at the sandbox NIC and received it"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(
+                    sandbox.sw.stats().edge_ingress_unauthenticated_drops,
+                    after.edge_ingress_unauthenticated_drops + 1,
+                    "worker switch did not count the unlisted peer's frame"
+                );
+                check_edge_mac(&probe, tunnel, probe_job, &key);
+                assert_eq!(
+                    send_http1_get(listener, SERVICE_HOST, "/after-forgery"),
+                    (200, "sandbox-ok:/after-forgery".into())
+                );
+                assert_eq!(sandbox.sandbox_thread.join().0, 2);
+                assert!(
+                    !sandbox.probe_seen.load(Ordering::Acquire),
+                    "tagged unlisted-peer echo reached the sandbox NIC"
+                );
+
+                assert!(
+                    guard
+                        .wait(Duration::from_secs(20))
+                        .expect("service-router did not shut down")
+                        .success()
+                );
+                let output = fs::read_to_string(&log).unwrap();
+                assert_key_absent(&output, &secret);
+                assert!(
+                    output
+                        .lines()
+                        .any(|line| line == "service-router stopped tunnel_auth_drops=1"),
+                    "edge did not count exactly one rejected tunnel authentication: {output}"
+                );
+                for name in ["edge0", "edge1"] {
+                    assert!(!tappers::Interface::new(name).unwrap().exists().unwrap());
+                }
+                let mut short_run = ChildGuard(
+                    command("edge0", bind, "500")
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap(),
+                );
+                {
+                    use std::io::{BufRead, BufReader};
+                    let mut ready = String::new();
+                    BufReader::new(short_run.0.stdout.take().unwrap())
+                        .read_line(&mut ready)
+                        .unwrap();
+                    assert!(
+                        ready.contains("service-router ready ") && ready.contains(" tun=edge0 ")
+                    );
+                }
+                let status = short_run.wait(Duration::from_secs(5)).unwrap();
+                assert!(
+                    status.success(),
+                    "router with closed stdout exited {status}"
+                );
+                let (reader, writer) = std::io::pipe().unwrap();
+                drop(reader);
+                let mut no_launcher = ChildGuard(
+                    command("edge0", bind, "60000")
+                        .stdout(writer)
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap(),
+                );
+                let status = no_launcher
+                    .wait(Duration::from_secs(5))
+                    .expect("router held the device after readiness failed");
+                let mut stderr = String::new();
+                no_launcher
+                    .0
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut stderr)
+                    .unwrap();
+                assert_key_absent(&stderr, &secret);
+                assert!(!stderr.contains("panicked"), "{stderr}");
+                assert_eq!(status.code(), Some(1), "{stderr}");
+                assert!(
+                    stderr.contains("write service-router ready line"),
+                    "{stderr}"
+                );
+                let interfaces = fs::read_to_string("/proc/net/dev").unwrap();
+                assert!(
+                    !interfaces
+                        .lines()
+                        .any(|line| line.trim_start().starts_with("edge0:"))
+                );
+                println!("RAN service_router_binary_routes_sandbox_port_via_tun");
             },
         );
     }

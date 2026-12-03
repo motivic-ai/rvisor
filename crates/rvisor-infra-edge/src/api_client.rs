@@ -2171,7 +2171,7 @@ fn parse_service_auth_snapshot(
     })
 }
 
-fn decode_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
+pub(crate) fn decode_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
     let digits = hex.as_bytes();
     if digits.len() != 2 * N {
         return None;
@@ -3451,7 +3451,10 @@ impl HttpApiClient {
             "GET",
             &format!("/v1/internal/locations/{job_id}"),
             None,
-            self.config.bearer_token.as_deref(),
+            self.config
+                .bearer_token
+                .as_deref()
+                .or(self.config.signer_token.as_deref()),
             self.config.io_timeout,
             register_stream,
             || (),
