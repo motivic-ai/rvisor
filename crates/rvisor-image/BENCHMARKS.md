@@ -3698,7 +3698,7 @@ Each read includes its own index GET. Listing walks all directories. A dash mean
 
 ### What the rows show
 
-A one-file edit in full small wrote 10.21 MiB with P, 2.84 MiB with A, 2.44 MiB with directory packing (B-dir and H-dir), and 2.79 MiB with B-prefix. A wrote the uploaded change and a larger index containing one reference per distinct nonempty file. Both grouping schemes reduced the new pack bytes for this edit. B-dir and H-dir wrote one pack and the index. With B-prefix the edited file left one digest group and joined another, so that commit wrote two packs and the index. The edit is a memo miss: both B layouts and H read all 81,845,233 B of small files again to rebuild their groups, as P did, and A read none. Since the group memo they read only the edited file's group ([the record of that change](#a-changed-manifest-reuses-the-packs-of-unchanged-groups-the-context_layout-commit-rows-before-and-after-1804)).
+A one-file edit in full small wrote 10.21 MiB with P, 2.84 MiB with A, 2.44 MiB with directory packing (B-dir and H-dir), and 2.79 MiB with B-prefix. A wrote the uploaded change and a larger index containing one reference per distinct nonempty file. Both grouping schemes reduced the new pack bytes for this edit. B-dir and H-dir wrote one pack and the index. With B-prefix the edited file left one digest group and joined another, so that commit wrote two packs and the index. The edit is a memo miss: both B layouts and H read all 81,845,233 B of small files again to rebuild their groups, as P did, and A read none. Since the group memo they read only the small uploads of the edited file's group, for B-prefix up to two nonempty prefix groups ([the record of that change](#a-changed-manifest-reuses-the-packs-of-unchanged-groups-the-context_layout-commit-rows-before-and-after-1804)).
 
 Cold storage on full mixed was 2.15 GiB with P and both B layouts, 1.08 GiB with A, and 1.09 GiB with H-dir. The middle edit wrote 18.63–18.64 MiB with P and B, 10.69 MiB with A, and 10.63 MiB with H-dir. A and H referenced the new upload directly.
 
@@ -7959,7 +7959,7 @@ nice -n 19 timeout 40m cargo bench -p rvisor-image --bench context_layout -- --s
 
 ### Environment
 
-- **Commits:** before `4d6e88c04` (`main`); after `a83b15bba` (`storage/context-group-memo`), which differs from it in `src/context_upload.rs`, `src/context_upload/layout.rs` and `tests/context_layout.rs` of this crate, and in this record. `benches/context_layout.rs` is the same file in both. They cannot share a binary: one build directory, the "after" invocation first, then the three files replaced by `main`'s, the crate rebuilt, and the "before" invocation.
+- **Commits:** before `4d6e88c04` (`main`); after `a83b15bba` (`storage/context-group-memo`), which differs from it in `src/context_upload.rs`, `src/context_upload/layout.rs` and `tests/context_layout.rs` of this crate. This record was added in the commit after it. `benches/context_layout.rs` is the same file in both. They cannot share a binary: one build directory, the "after" invocation first, then the three files replaced by `main`'s, the crate rebuilt, and the "before" invocation.
 - **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
 - **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
 - **OS / Kernel:** Ubuntu 24.04.5 (`Linux 7.0.0-1017-aws x86_64`)
@@ -7968,7 +7968,7 @@ nice -n 19 timeout 40m cargo bench -p rvisor-image --bench context_layout -- --s
 
 ### Summary: commit of an edited manifest, the full trees, zero added latency
 
-Store calls made by the commit alone (`commit_get`, `commit_get_B`), as defined in the record above. An arrow gives before → after. The scenarios follow each other on one store: the small edit flips one byte of one text file, the mtimes scenario then changes every timestamp, the middle edit then flips one byte of one binary.
+Whole-blob GETs made by the commit alone (`commit_get`, `commit_get_B`), as defined in the record above. Range reads are a separate column and are not in this table. An arrow gives before → after. The scenarios follow each other on one store: the small edit flips one byte of one text file, the mtimes scenario then changes every timestamp, the middle edit then flips one byte of one binary.
 
 | Full tree | Layout | Small edit GET | Small edit GET B | Mtimes GET | Mtimes GET B | Middle edit GET | Middle edit GET B |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -7979,7 +7979,7 @@ Store calls made by the commit alone (`commit_get`, `commit_get_B`), as defined 
 | mixed | B-prefix | 2,000 → 10 | 8,250,806 → 41,748 | 2,000 → 0 | 8,250,806 → 0 | 2,000 → 0 | 8,250,806 → 0 |
 | mixed | H-dir | 2,000 → 52 | 8,250,806 → 212,396 | 2,000 → 0 | 8,250,806 → 0 | 2,000 → 0 | 8,250,806 → 0 |
 
-`commit_head`, `commit_put` and `commit_put_B` are the same before and after in each of these cells: the commit writes the same packs and index and makes the same number of HEAD calls.
+`commit_head`, `commit_put`, `commit_put_B`, `commit_range` and `commit_range_B` are the same before and after in each of these cells: the commit writes the same packs and index, makes the same number of HEAD calls and the same range reads. The range reads are of files above the cap, which B-dir and B-prefix read to cut into chunks on every commit that misses the manifest memo: 154 range reads and 1,137,169,364 B on full mixed for each of the three edited commits, before and after. H-dir references those uploads and makes none.
 
 ### All 320 upload cells and all 720 pager cells
 
@@ -7989,23 +7989,23 @@ Five layouts, four trees, the delays each tree runs at and up to nine operations
 - **No counter rises in any cell.** `put`, `put_B`, `range` and `range_B` are the same in all 320.
 - **HEAD falls in 33 of the 60 cells and is the same in the rest.** These are the scaled mixed tree under all three layouts and the scaled small tree under B-prefix, where some groups hold one file. The pack of such a group is the upload itself. Packing it again made one HEAD for it (the commit's store wrapper asks before it writes), and a memo hit makes none, the commit having checked every upload already. Scaled mixed, H-dir, mtimes: 15 → 11 HEAD calls in the commit.
 - **P and A, the cold and unchanged commits and the four reader operations** are the same in every counter, as are all 720 pager cells.
-- **Mtimes and the middle edit read no file after the change** in any cell: every group is unchanged. **A small edit reads the edited file's group**, which for the directory layouts is its directory (53 GETs on full small, 52 on full mixed) and for B-prefix the two digest groups the file left and joined.
+- **Mtimes and the middle edit make no GET of a small upload after the change** in any cell: every group is unchanged. **A small edit reads the small uploads of the edited file's group**, which for the directory layouts is its directory (53 GETs on full small, 52 on full mixed) and for B-prefix up to two digest groups, the one the file left and the one it joined (on the scaled trees the one it left is then empty and only the other is read).
 
 ### Reading
 
-- **An edit no longer rereads the tree.** On full small under H-dir, the commit after a one-byte edit read 81,845,233 B in 20,000 GETs and now reads 230,039 B in 53; a timestamp-only change read the same 81,845,233 B and now reads nothing. What remains is one directory, the unit H-dir packs by.
+- **An edit no longer rereads every small file.** On full small under H-dir, the commit after a one-byte edit read 81,845,233 B in 20,000 GETs and now reads 230,039 B in 53; a timestamp-only change read the same 81,845,233 B and now makes no GET. What remains is one directory, the unit H-dir packs by. The B layouts' range reads of large files are not touched by this change.
 - **The index and the HEAD calls are unchanged on the full trees.** The commit still builds and writes the whole index (2,324,789 B on full small) and makes 20,761 HEAD calls on full small, before and after. The full trees were run at zero latency only, so what those calls cost at a delay is not measured here.
 - **The memo is in the receiver's memory.** It is bounded by slice count, not measured in bytes here, and a restarted receiver packs every group once more.
 
 ### What was decided
 
-The group memo is taken for the three grouped layouts, H-dir (the digest default) among them: in all 60 edited-manifest cells the commit's reads fall, and no counter rises in any of the 1,040 cells. The counters are deterministic for this benchmark (three repetitions agree in every cell of both invocations), so the decision does not rest on a spread. Nothing is concluded about time.
+The group memo is taken for the three grouped layouts, H-dir (the digest default) among them: in all 60 edited-manifest cells the commit's GETs of small uploads fall, and no counter rises in any of the 1,040 cells. The counters are deterministic for this benchmark (three repetitions agree in every cell of both invocations), so the decision does not rest on a spread. Nothing is concluded about time.
 
 ### Not measured
 
 - Wall and CPU time. They are recorded in the raw rows and excluded from the comparison: the host was shared and not quiet.
 - The receiver's memory with a full memo.
-- The full trees at 1 and 20 ms; a real object store; a tree whose edit touches many directories; concurrent commits to one receiver; arm64; macOS.
+- The full trees at 1 and 20 ms; a real object store; content edits in many directories at once (the mtimes scenario changes the timestamps of every directory, and no content); concurrent commits to one receiver; arm64; macOS.
 - A group whose pack was removed from the store: covered by a test of this crate, not by this benchmark.
 
 <details>
