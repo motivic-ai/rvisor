@@ -275,7 +275,10 @@ pub struct WorkerConfig {
     /// enabling deterministic testing without root/BPF).
     pub gpu_broker_manager: Option<Arc<GpuBrokerManager>>,
     /// Optional injected [`GpuScrubAdapter`] (overrides default/persisted scrub
-    /// initialization in `worker::run`).
+    /// initialization in `worker::run`). Which of its slots are clean at start is the
+    /// embedder's to decide: the worker neither clears its marks nor scrubs for it, so the
+    /// rule that a slot is clean only once this run has scrubbed it holds for the adapter the
+    /// worker opens itself and not for this one.
     pub gpu_scrub_adapter: Option<Arc<dyn GpuScrubAdapter>>,
 }
 

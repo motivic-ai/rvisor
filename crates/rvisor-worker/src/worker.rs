@@ -1697,8 +1697,9 @@ impl WorkerShared {
                 message: message.clone(),
             },
         });
-        let (console, runtime) = {
+        let (console, runtime, cleaning) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cleaning = self.hooks.gpu_cleanup.begin_cleanup(job_id);
             let mut console = None;
             let mut runtime = JobRuntime::Rvisor;
             let effective_deadline = if let Some(entry) = state.sandboxes.remove(&job_id) {
@@ -1751,7 +1752,7 @@ impl WorkerShared {
                     "rvisor-worker: failed to persist worker journal on startup failure: {err}"
                 );
             }
-            (console, runtime)
+            (console, runtime, cleaning)
         };
         self.finish_console(console.as_ref(), ExitReason::Failed, code);
         // Before the failure report reaches the control plane, mirroring `record_sandbox_exit`.
@@ -1763,6 +1764,7 @@ impl WorkerShared {
             .hooks
             .gpu_cleanup
             .on_job_cleanup(job_id, GpuCleanupReason::StartupFailed);
+        drop(cleaning);
         self.finish_job_series(job_id, attempt, epoch, runtime);
         self.run_on_exit_committed_hooks(job_id, attempt.0, epoch);
     }
@@ -1815,8 +1817,9 @@ impl WorkerShared {
         // Before the exit reaches the outbox, so no exit report precedes the unregistration.
         self.detach_net(record.job_id);
         let _ = fs::remove_file(crate::net::nic_socket_path(socket_path));
-        let (persisted, runtime) = {
+        let (persisted, runtime, cleaning) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cleaning = self.hooks.gpu_cleanup.begin_cleanup(record.job_id);
             let stop_manifest = control.finalize_exit(&mut record);
             let now_ms = now_unix_ms();
             let (tenant_id, is_image_build, runtime) =
@@ -1861,7 +1864,7 @@ impl WorkerShared {
                 ExitOutboxRecord { record, result },
             );
             state.outbox_revision = state.outbox_revision.wrapping_add(1);
-            (self.persist_locked(&state), runtime)
+            (self.persist_locked(&state), runtime, cleaning)
         };
         self.complete_console_exit(console.as_ref(), record.reason, record.exit_code);
 
@@ -1875,6 +1878,7 @@ impl WorkerShared {
             .hooks
             .gpu_cleanup
             .on_job_cleanup(record.job_id, gpu_reason);
+        drop(cleaning);
         self.finish_job_series(record.job_id, record.attempt, record.epoch, runtime);
         self.run_on_exit_committed_hooks(record.job_id, record.attempt.0, record.epoch);
 
@@ -2728,7 +2732,16 @@ fn open_host_gpu_cleanup(
     ) {
         Ok(inv) => inv
             .nvidia
-            .map(|nv| nv.assignable_slots())
+            .map(|nv| {
+                for card in &nv.gpu_errors {
+                    let _ = writeln!(
+                        log,
+                        "rvisor-worker: GPU inventory: card {}: {}; it serves no job until the worker is restarted",
+                        card.bus_location, card.error
+                    );
+                }
+                nv.assignable_slots()
+            })
             .unwrap_or_default(),
         Err(err) => {
             let _ = writeln!(
@@ -3506,7 +3519,8 @@ fn admit_fresh_item(
     {
         Some(RefusalReason::Tombstoned)
     } else if (gpu_count > 0
-        && shared.hooks.gpu_cleanup.clean_slot_count() < usize::from(gpu_count))
+        && (shared.hooks.gpu_cleanup.cleanup_pending(item.job_id)
+            || shared.hooks.gpu_cleanup.clean_slot_count() < usize::from(gpu_count)))
         || !state.can_fit(item.limits)
         || !state.exposure.can_admit(initial_exposure_bytes, outcome)
     {
@@ -6739,6 +6753,37 @@ mod tests {
     }
 
     #[test]
+    fn gpu_scrub_card_read_error_names_the_card_once() {
+        let tmp = TestTempDir::new("gpu-card-error");
+        let root = tmp.0.join("sysfs");
+        let card = root.join("proc/driver/nvidia/gpus/0000:01:00.0");
+        fs::create_dir_all(card.join("information")).unwrap();
+        fs::write(
+            root.join("proc/driver/nvidia/version"),
+            "NVRM version: NVIDIA UNIX x86_64 580.105.08",
+        )
+        .unwrap();
+        let mut log = Vec::new();
+        let (hook, _) = open_host_gpu_cleanup(
+            1,
+            Some(&root),
+            tmp.0.join("marks"),
+            None,
+            Ok(HashSet::new()),
+            &mut log,
+        )
+        .unwrap();
+        let log = String::from_utf8(log).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(
+            log.starts_with("rvisor-worker: GPU inventory: card 0000:01:00.0: ")
+                && log.ends_with("; it serves no job until the worker is restarted\n"),
+            "{log}"
+        );
+        assert_eq!(hook.clean_slot_count(), 0);
+    }
+
+    #[test]
     fn gpu_scrub_inventory_error_reports_restart_once() {
         let tmp = TestTempDir::new("gpu-inventory-error");
         let version = tmp.0.join("proc/driver/nvidia/version");
@@ -6831,6 +6876,140 @@ mod tests {
         assert!(
             matches!(reply,WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Refused(RefusalReason::NoCapacity))
         );
+    }
+
+    #[test]
+    fn gpu_scrub_no_attempt_is_admitted_during_the_jobs_gpu_cleanup() {
+        use rvisor_warden_gpu::{
+            nvidia::GpuUuid,
+            scrub::{GpuSlotKey, MockGpuHealthChecker, MockGpuScrubber},
+        };
+        let tmp = TestTempDir::new("gpu-pending");
+        let (mut shared, writer, mut replies) = vivid_test_worker(&tmp, None, vec![]);
+        let inner = Arc::get_mut(&mut shared).unwrap();
+        let slot = GpuSlotKey::whole_gpu(0, GpuUuid::from_bytes([7; 16]));
+        let adapter = Arc::new(
+            PersistedGpuScrubAdapter::open(
+                [slot],
+                "boot",
+                tmp.0.join("marks"),
+                Box::new(MockGpuScrubber::new()),
+                Box::new(MockGpuHealthChecker::new()),
+            )
+            .unwrap(),
+        );
+        assert!(adapter.scrub_slot(&slot).unwrap().is_clean());
+        inner.gpu_every_job = true;
+        inner.gpu_broker = Some(Arc::new(GpuBrokerManager::new(GpuBrokerConfig::new(
+            tmp.0.join("cg"),
+            tmp.0.join("state"),
+            "/bin/false",
+            1,
+            1,
+        ))));
+        inner.hooks.gpu_cleanup = GpuCleanupHook::new(adapter);
+        let hook = &shared.hooks.gpu_cleanup;
+        let job = JobId::new(1, 1);
+
+        // Two cleanups of one job: it stays excluded until the last has ended.
+        let cleanings = [hook.begin_cleanup(job), hook.begin_cleanup(job)];
+        for cleaning in cleanings {
+            assert_eq!(hook.clean_slot_count(), 1);
+            let mut item = vivid_item(job, VIVID_COLD_BOOT);
+            item.runtime = JobRuntime::Rvisor;
+            spawn_one(&shared, &writer, item);
+            let (_, reply) = read_worker_frame(&mut replies).unwrap().unwrap();
+            assert!(
+                matches!(reply, WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Refused(RefusalReason::NoCapacity))
+            );
+            assert!(hook.acquire_clean_slots(job, 1).is_err());
+            drop(cleaning);
+        }
+        assert!(!hook.cleanup_pending(job));
+        // Another job was never held back, and this one may lease again.
+        assert_eq!(hook.acquire_clean_slots(job, 1).unwrap(), [slot]);
+    }
+
+    /// The two paths that end a job mark its GPU cleanup as under way before they give up the
+    /// job's entry, and until the cleanup has returned.
+    #[test]
+    fn gpu_scrub_both_job_endings_hold_admission_through_the_cleanup() {
+        use crate::hooks::{GpuCleanupReport, GpuScrubAdapter};
+        #[derive(Debug, Default)]
+        struct Probe {
+            hook: Mutex<Option<GpuCleanupHook>>,
+            pending_during_cleanup: Mutex<Vec<bool>>,
+        }
+        impl GpuScrubAdapter for Probe {
+            fn on_job_assign(&self, _: JobId, _: &[u32]) -> Result<(), String> {
+                Ok(())
+            }
+            fn register_gpuio_broker(&self, _: JobId, _: PathBuf) {}
+            fn on_job_cleanup(&self, job_id: JobId, _: GpuCleanupReason) -> GpuCleanupReport {
+                let hook = self.hook.lock().unwrap().clone().unwrap();
+                self.pending_during_cleanup
+                    .lock()
+                    .unwrap()
+                    .push(hook.cleanup_pending(job_id));
+                GpuCleanupReport {
+                    job_id,
+                    slots_marked_dirty: 0,
+                    brokers_detached: 0,
+                }
+            }
+            fn on_worker_drain(&self) -> usize {
+                0
+            }
+        }
+        let tmp = TestTempDir::new("gpu-pending-paths");
+        let failed = JobId::new(1, 1);
+        let exited = JobId::new(1, 2);
+        let mut state = test_worker_state(30_000, 5_000);
+        let entry = starting_entry(exited, PlacementEpoch(1));
+        let control = Arc::clone(&entry.control);
+        state.sandboxes.insert(exited, entry);
+        state
+            .sandboxes
+            .insert(failed, starting_entry(failed, PlacementEpoch(1)));
+        let mut shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
+        let probe = Arc::new(Probe::default());
+        let hook = GpuCleanupHook::new(probe.clone());
+        *probe.hook.lock().unwrap() = Some(hook.clone());
+        Arc::get_mut(&mut shared).unwrap().hooks.gpu_cleanup = hook.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = FrameWriter::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (_peer, _) = listener.accept().unwrap();
+
+        shared.record_startup_failure(
+            &writer,
+            5,
+            failed,
+            [0x5A; 16],
+            Attempt(1),
+            PlacementEpoch(1),
+            now_unix_ms() + 60_000,
+            -10,
+            "no card".into(),
+        );
+        shared.record_sandbox_exit(
+            &control,
+            ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id: exited,
+                reason: ExitReason::Exited,
+                worker_id: 1,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: now_unix_ms(),
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            },
+            &tmp.0.join("exited.sock"),
+            &tmp.0.join("exited.journal"),
+        );
+        assert_eq!(*probe.pending_during_cleanup.lock().unwrap(), [true, true]);
+        assert!(!hook.cleanup_pending(failed) && !hook.cleanup_pending(exited));
     }
 
     const VIVID_COLD_BOOT: SpawnSource = SpawnSource::ColdBoot { spec: BlobId::ZERO };

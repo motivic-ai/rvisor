@@ -2040,7 +2040,26 @@ pub struct GpuCleanupHook {
     broker_cleaner: Option<Arc<dyn GpuBrokerCleaner>>,
     broker_teardown: Arc<Mutex<()>>,
     failed_cleanups: Arc<Mutex<HashSet<JobId>>>,
+    pending_cleanups: Arc<Mutex<HashMap<JobId, usize>>>,
     injected_recovered: Option<Arc<Mutex<HashSet<JobId>>>>,
+}
+
+/// A job's GPU cleanup under way: while one lives, no attempt of the job is admitted or leased.
+pub(crate) struct PendingGpuCleanup {
+    pending: Arc<Mutex<HashMap<JobId, usize>>>,
+    job_id: JobId,
+}
+
+impl Drop for PendingGpuCleanup {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = pending.get_mut(&self.job_id) {
+            *count -= 1;
+            if *count == 0 {
+                pending.remove(&self.job_id);
+            }
+        }
+    }
 }
 
 impl GpuCleanupHook {
@@ -2049,6 +2068,7 @@ impl GpuCleanupHook {
             adapter,
             broker_teardown: Arc::default(),
             failed_cleanups: Arc::default(),
+            pending_cleanups: Arc::default(),
             injected_recovered: None,
             broker_cleaner: None,
         }
@@ -2103,6 +2123,7 @@ impl GpuCleanupHook {
             adapter: Arc::clone(&adapter) as Arc<dyn GpuScrubAdapter>,
             broker_teardown: Arc::default(),
             failed_cleanups: Arc::default(),
+            pending_cleanups: Arc::default(),
             injected_recovered: None,
             broker_cleaner,
         };
@@ -2119,6 +2140,7 @@ impl GpuCleanupHook {
             adapter: adapter as Arc<dyn GpuScrubAdapter>,
             broker_teardown: Arc::default(),
             failed_cleanups: Arc::default(),
+            pending_cleanups: Arc::default(),
             injected_recovered: None,
             broker_cleaner,
         }
@@ -2131,15 +2153,38 @@ impl GpuCleanupHook {
     }
 
     fn check_acquisition(&self, job: JobId) -> Result<(), String> {
-        if self
-            .failed_cleanups
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&job)
+        if self.cleanup_pending(job)
+            || self
+                .failed_cleanups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&job)
         {
             return Err(unfinished_cleanup(job));
         }
         self.check_injected_recovery()
+    }
+
+    /// Taken under the lock that removes the job's entry from the worker's state and held
+    /// through [`Self::on_job_cleanup`], so a cleanup never runs beside a later attempt.
+    pub(crate) fn begin_cleanup(&self, job_id: JobId) -> PendingGpuCleanup {
+        *self
+            .pending_cleanups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(job_id)
+            .or_default() += 1;
+        PendingGpuCleanup {
+            pending: Arc::clone(&self.pending_cleanups),
+            job_id,
+        }
+    }
+
+    pub(crate) fn cleanup_pending(&self, job_id: JobId) -> bool {
+        self.pending_cleanups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&job_id)
     }
 
     pub fn on_job_assign(&self, job_id: JobId, device_minors: &[u32]) -> Result<(), String> {
