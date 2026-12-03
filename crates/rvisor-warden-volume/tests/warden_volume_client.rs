@@ -4578,6 +4578,7 @@ struct FaultHookState {
     on_before_truncate: Option<Box<dyn FnOnce() + Send>>,
     on_before_release_file: Option<Box<dyn FnOnce() + Send>>,
     on_before_release_dir: Option<Box<dyn FnOnce() + Send>>,
+    on_before_handover_locks: Option<Box<dyn FnOnce() + Send>>,
     pushed_recalls: Vec<RecallNotice>,
 }
 
@@ -4640,6 +4641,7 @@ impl VolumeTransport for FaultHookTransport {
         let mut before_release_file_hook: Option<Box<dyn FnOnce() + Send>> = None;
         let mut before_release_dir_hook: Option<Box<dyn FnOnce() + Send>> = None;
         let mut before_getattr_hook: Option<Box<dyn FnOnce() + Send>> = None;
+        let mut before_handover_locks_hook: Option<Box<dyn FnOnce() + Send>> = None;
 
         {
             let mut st = self.state.lock().unwrap();
@@ -4665,6 +4667,9 @@ impl VolumeTransport for FaultHookTransport {
                 VolumeRequest::Getattr { .. } => {
                     before_getattr_hook = st.on_before_getattr.take();
                 }
+                VolumeRequest::HandoverLocks { .. } => {
+                    before_handover_locks_hook = st.on_before_handover_locks.take();
+                }
                 _ => {}
             }
         }
@@ -4688,6 +4693,9 @@ impl VolumeTransport for FaultHookTransport {
             hook();
         }
         if let Some(hook) = before_getattr_hook {
+            hook();
+        }
+        if let Some(hook) = before_handover_locks_hook {
             hook();
         }
 
@@ -15676,4 +15684,275 @@ fn concurrent_mount_rename_and_unlink_evicts_only_server_deleted_inode() {
         );
         mount_b.close(h_b).unwrap();
     }
+}
+
+#[test]
+fn rename_dir_with_own_root_lease_preserves_dir_to_root() {
+    let srv = MockVolumeServer::new(479);
+    let blobs = MockBlobStore::new();
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(479, JobId::new(1, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let parent_a = mount.mkdir(ROOT_INODE, "parent_a", 0o755, 0, 0).unwrap();
+    let child_own = mount
+        .mkdir(parent_a.inode, "child_own", 0o755, 0, 0)
+        .unwrap();
+    let outside = mount.mkdir(ROOT_INODE, "outside", 0o755, 0, 0).unwrap();
+
+    let ep_parent = mount.acquire_dir_lease(parent_a.inode).unwrap();
+    let ep_child = mount.acquire_dir_lease(child_own.inode).unwrap();
+    assert_ne!(ep_parent, ep_child);
+
+    // Create a nested directory under `parent_a`'s lease as well.
+    let nested_in_parent = mount
+        .mkdir(parent_a.inode, "nested_in_parent", 0o755, 0, 0)
+        .unwrap();
+    assert_eq!(mount.dir_lease(nested_in_parent.inode), Some(ep_parent));
+
+    // Move `child_own` (which holds its own root lease) out of `parent_a` into `outside`.
+    mount
+        .rename(parent_a.inode, "child_own", outside.inode, "child_moved")
+        .unwrap();
+
+    // `child_own`'s own root lease must still be tracked in `dir_to_root` and usable locally.
+    assert_eq!(
+        mount.dir_lease(child_own.inode),
+        Some(ep_child),
+        "moving a directory that holds its own root lease must preserve dir_to_root"
+    );
+    let rpcs_before = srv.rpc_count();
+    let local_file = mount
+        .create(child_own.inode, "under_moved.txt", 0o644, 0, 0)
+        .unwrap();
+    assert_eq!(
+        srv.rpc_count(),
+        rpcs_before,
+        "child_own's own dir lease must still batch local creates with zero RPCs"
+    );
+    assert_eq!(
+        mount
+            .lookup(child_own.inode, "under_moved.txt")
+            .unwrap()
+            .inode,
+        local_file.inode
+    );
+
+    // Moving `nested_in_parent` (owned by `parent_a`) out of `parent_a` must detach it.
+    mount
+        .rename(
+            parent_a.inode,
+            "nested_in_parent",
+            outside.inode,
+            "nested_moved",
+        )
+        .unwrap();
+    assert_eq!(
+        mount.dir_lease(nested_in_parent.inode),
+        None,
+        "moving a nested directory out of its leased root must detach it from dir_to_root"
+    );
+}
+
+#[test]
+fn unlock_waits_for_in_flight_handover_locks_during_file_recall() {
+    let srv = MockVolumeServer::new(480);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(480, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(480, JobId::new(2, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let f = mount_a
+        .create(ROOT_INODE, "locked.txt", 0o644, 0, 0)
+        .unwrap();
+    let _h = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let (_, ep) = mount_a.file_lease(f.inode).unwrap();
+    assert_eq!(
+        mount_a
+            .lock(f.inode, 77, LockKind::Exclusive, 0, 64)
+            .unwrap(),
+        LockResult::Acquired
+    );
+
+    let handover_entered = SyncTestLatch::new();
+    let allow_handover = SyncTestLatch::new();
+    {
+        let entered = Arc::clone(&handover_entered);
+        let allow = Arc::clone(&allow_handover);
+        transport_a.state.lock().unwrap().on_before_handover_locks = Some(Box::new(move || {
+            entered.signal();
+            allow.wait("allow HandoverLocks to proceed");
+        }));
+    }
+
+    let mount_a_recall = Arc::clone(&mount_a);
+    let recall_thread = thread::spawn(move || mount_a_recall.handle_file_recall(f.inode, ep));
+
+    handover_entered.wait("handle_file_recall paused before HandoverLocks");
+
+    let unlock_finished = Arc::new(AtomicBool::new(false));
+    let unlock_finished_bg = Arc::clone(&unlock_finished);
+    let mount_a_unlock = Arc::clone(&mount_a);
+    let unlock_thread = thread::spawn(move || {
+        let res = mount_a_unlock.unlock(f.inode, 77, 0, 64);
+        unlock_finished_bg.store(true, Ordering::Release);
+        res
+    });
+
+    // Give `unlock` time to reach `recall_done_cv.wait(...)` and verify it does NOT
+    // send `Lock(Unlock)` ahead of the in-flight `HandoverLocks`.
+    thread::sleep(Duration::from_millis(25));
+    assert!(
+        !unlock_finished.load(Ordering::Acquire),
+        "unlock must wait for active recall (in-flight HandoverLocks) to finish"
+    );
+
+    allow_handover.signal();
+
+    let recall_outcome = recall_thread.join().unwrap().unwrap();
+    assert!(matches!(
+        recall_outcome,
+        FileRecallOutcome::Released {
+            locks_handed_over: 1,
+            ..
+        }
+    ));
+    unlock_thread.join().unwrap().unwrap();
+
+    assert!(
+        srv.server_locks(f.inode).is_empty(),
+        "service must have zero locks remaining after HandoverLocks + Unlock"
+    );
+    assert_eq!(
+        mount_b
+            .lock(f.inode, 88, LockKind::Exclusive, 0, 64)
+            .unwrap(),
+        LockResult::Acquired,
+        "another mount must immediately acquire an exclusive lock on the unlocked range"
+    );
+}
+
+#[test]
+fn concurrent_failing_opens_on_uncached_inode_release_orphaned_session_epoch() {
+    let srv = MockVolumeServer::new(481);
+    let blobs = MockBlobStore::new();
+    let transport_a = FaultHookTransport::new(Arc::clone(&srv));
+    let mount_a = Arc::new(
+        SharedVolumeMount::mount(
+            MountConfig::new(481, JobId::new(1, 1), PlacementEpoch(1))
+                .with_max_reconnect_retries(0),
+            Arc::clone(&transport_a),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap(),
+    );
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(481, JobId::new(2, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    // Create the file from `mount_b` so `f.inode` is uncached on `mount_a`.
+    let f = mount_b
+        .create(ROOT_INODE, "uncached.txt", 0o644, 0, 0)
+        .unwrap();
+    assert!(mount_a.cached_attr(f.inode).is_none());
+
+    let a_in_getattr = SyncTestLatch::new();
+    let allow_a_getattr_fail = SyncTestLatch::new();
+    {
+        let entered = Arc::clone(&a_in_getattr);
+        let allow = Arc::clone(&allow_a_getattr_fail);
+        let mut st = transport_a.state.lock().unwrap();
+        st.on_before_getattr = Some(Box::new(move || {
+            entered.signal();
+            allow.wait("allow Open A Getattr failure");
+        }));
+        st.getattr_faults.push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::PermissionDenied("injected getattr failure for Open A".into()),
+        ));
+    }
+
+    let mount_a_1 = Arc::clone(&mount_a);
+    let open_a = thread::spawn(move || mount_a_1.open(f.inode, OpenFlags::EXCLUSIVE_WRITE));
+
+    // Wait until Open A has acquired epoch E (tracked in session) and entered Getattr.
+    a_in_getattr.wait("Open A entered Getattr after acquiring write lease");
+    assert!(
+        srv.has_file_lease(f.inode, JobId::new(1, 1)),
+        "Open A must have acquired a file lease on the service before Getattr"
+    );
+
+    let b_in_acquire = SyncTestLatch::new();
+    let allow_b_acquire_fail = SyncTestLatch::new();
+    {
+        let entered = Arc::clone(&b_in_acquire);
+        let allow = Arc::clone(&allow_b_acquire_fail);
+        let mut st = transport_a.state.lock().unwrap();
+        st.on_before_acquire_file = Some(Box::new(move || {
+            entered.signal();
+            allow.wait("allow Open B AcquireLease failure");
+        }));
+        st.acquire_file_faults.push_back((
+            FaultMode::BeforeApply,
+            VolumeClientError::PermissionDenied("injected acquire failure for Open B".into()),
+        ));
+    }
+
+    let mount_a_2 = Arc::clone(&mount_a);
+    let open_b = thread::spawn(move || mount_a_2.open(f.inode, OpenFlags::EXCLUSIVE_WRITE));
+
+    // Wait until Open B is also inside `InFlightAcquireGuard` (`in_flight_acquires == 2`).
+    b_in_acquire.wait("Open B entered AcquireLease while Open A is in flight");
+
+    // Let Open A fail first: its `release_file_lease_if_idle(Some(E))` sees `in_flight_acquires == 1`
+    // and skips release.
+    allow_a_getattr_fail.signal();
+    assert!(
+        open_a.join().unwrap().is_err(),
+        "Open A must fail on injected Getattr error"
+    );
+
+    // Now let Open B fail: its `maybe_release_idle_lease` must fall back to the session's
+    // tracked file lease epoch for the uncached inode and release E!
+    allow_b_acquire_fail.signal();
+    assert!(
+        open_b.join().unwrap().is_err(),
+        "Open B must fail on injected AcquireLease error"
+    );
+
+    assert!(
+        !mount_a.may_hold_any_lease(),
+        "session must not retain an orphaned file lease epoch after both opens fail"
+    );
+    assert!(
+        mount_a.export_mount_state().held_file_leases.is_empty(),
+        "held_file_leases must be empty"
+    );
+    assert!(
+        !srv.has_file_lease(f.inode, JobId::new(1, 1)),
+        "service must not retain an orphaned file lease after both opens fail"
+    );
 }
