@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 use rvisor_infra_svid::{MtlsClientStream, MtlsServerStream, MtlsTransportError};
 use rvisor_protocol::{
-    Attempt, BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
-    PlacementKind, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
+    Attempt, BlobId, Digest, ExitRecord, JobCreateRequest, JobId, JobTier, LeaderTerm,
+    PlacementEpoch, PlacementKind, PlacementRecord, PreemptionOutcome, ShardId, TenantId,
+    WireError, WorkerId,
 };
 
 use crate::error::LogError;
@@ -1340,6 +1341,18 @@ impl SharedShardLog {
                 job_id: entry.job_id,
                 tenant_id: entry.create_request.tenant_id,
                 runtime: entry.create_request.runtime,
+                tier: entry
+                    .create_request
+                    .flags
+                    .tier()
+                    .unwrap_or(JobTier::OnDemand),
+                preemption_outcome: entry
+                    .create_request
+                    .flags
+                    .preemption_outcome()
+                    .unwrap_or(PreemptionOutcome::Move),
+                cpu_millis: entry.create_request.cpu_millis,
+                memory_mib: entry.create_request.memory_mib,
                 state,
                 worker_id,
                 attempt,
@@ -2295,6 +2308,18 @@ impl ReplicatedLogService {
                             job_id: entry.job_id,
                             tenant_id: entry.create_request.tenant_id,
                             runtime: entry.create_request.runtime,
+                            tier: entry
+                                .create_request
+                                .flags
+                                .tier()
+                                .unwrap_or(rvisor_protocol::JobTier::OnDemand),
+                            preemption_outcome: entry
+                                .create_request
+                                .flags
+                                .preemption_outcome()
+                                .unwrap_or(rvisor_protocol::PreemptionOutcome::Move),
+                            cpu_millis: entry.create_request.cpu_millis,
+                            memory_mib: entry.create_request.memory_mib,
                             state,
                             worker_id,
                             attempt,
