@@ -1229,11 +1229,29 @@ fn try_launch_warden_until_ready(
                             message: format!("failed to create job directory: {err}"),
                         };
                     }
+                    let disks = match vivid.prepare_disks(spec.item.source, &spec.blob_dir, dir) {
+                        Ok(disks) => disks,
+                        Err(message) => {
+                            return LaunchAttemptOutcome::TerminalFailure {
+                                child: None,
+                                code: -1,
+                                message,
+                            };
+                        }
+                    };
+                    if disks.is_some() && Instant::now() >= start_deadline {
+                        return LaunchAttemptOutcome::TerminalFailure {
+                            child: None,
+                            code: -1,
+                            message: CREATE_DEADLINE_PASSED.into(),
+                        };
+                    }
                     cmd.args(crate::vivid::monitor_args(
                         vivid,
                         dir,
                         &spec.socket_path,
                         &spec.exit_journal_path,
+                        disks,
                     ));
                 }
                 (JobRuntime::Vivid, ..) => {

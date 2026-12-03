@@ -38,7 +38,9 @@ use crate::cgroup::{
     CgroupPolicy, CgroupSeriesFds, CgroupSeriesSample, CgroupV2Hook, SERIES_READ_BUF_LEN,
     detect_delegated_cgroup_root,
 };
-use crate::cli::{VividConfig, WorkerConfig};
+#[cfg(test)]
+use crate::cli::VividConfig;
+use crate::cli::WorkerConfig;
 use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
@@ -69,6 +71,7 @@ use crate::supervisor::{
 use crate::telemetry::{
     TelemetrySnapshotInput, WatermarkTracker, WorkerLocality, build_telemetry_batch, remaining_ms,
 };
+use crate::vivid::Monitor;
 use crate::wire::{FrameWriter, read_worker_frame, write_worker_frame_with_version};
 
 /// Retry cadence for unacknowledged `ExitReport` outbox entries.
@@ -797,7 +800,7 @@ pub struct WorkerShared {
     pool: WardenPool,
     net: Option<WorkerNet>,
     /// Set when this worker advertises the `vivid` runtime.
-    vivid: Option<VividConfig>,
+    vivid: Option<Monitor>,
     data_config: Option<WardenDataConfig>,
     snapshot_backend: Arc<dyn SnapshotBackend>,
     spec_validator: Option<Arc<dyn SpecValidatorHook>>,
@@ -1469,7 +1472,7 @@ impl WorkerShared {
         self.data_config.is_some()
     }
 
-    pub(crate) fn vivid(&self) -> Option<&VividConfig> {
+    pub(crate) fn vivid(&self) -> Option<&Monitor> {
         self.vivid.as_ref()
     }
 
@@ -3577,7 +3580,7 @@ fn admit_fresh_item(
         .register_job(item.job_id, initial_exposure_bytes, outcome, now);
     let job_dir = (!warden).then(|| bare::job_dir(&exit_journal_path));
     let warden_bin = match &shared.vivid {
-        Some(config) if vivid => config.monitor_bin.clone(),
+        Some(monitor) if vivid => monitor.bin.clone(),
         _ => self_bin.unwrap_or_else(|| shared.warden_bin.clone()),
     };
 
@@ -6551,7 +6554,7 @@ mod tests {
     /// A worker with `vivid` set, a control-plane writer, and the end its replies arrive on.
     fn vivid_test_worker(
         tmp: &TestTempDir,
-        vivid: Option<VividConfig>,
+        vivid: Option<Monitor>,
         hooks: Vec<Arc<dyn JobLifecycleHook>>,
     ) -> (Arc<WorkerShared>, Arc<FrameWriter>, TcpStream) {
         let mut inner = Arc::try_unwrap(make_test_shared(
@@ -6621,10 +6624,16 @@ exec sleep 20"#,
         let runtimes = Arc::new(Mutex::new(Vec::new()));
         let (mut shared, writer, mut replies) = vivid_test_worker(
             &tmp,
-            Some(VividConfig {
-                monitor_bin,
-                monitor_args: vec!["--kernel=/boot/vmlinux".into()],
-            }),
+            Some(Monitor::new(
+                VividConfig {
+                    monitor_bin,
+                    cache_dir: None,
+                    initrd: None,
+                    upper_mib: 1024,
+                    monitor_args: vec!["--kernel=/boot/vmlinux".into()],
+                },
+                false,
+            )),
             vec![Arc::new(Seen(Arc::clone(&runtimes)))],
         );
 
@@ -6878,6 +6887,9 @@ exec sleep 20"#,
         let tmp = TestTempDir::new("rvisor-unit-vivid-refuse");
         let monitor = VividConfig {
             monitor_bin: tmp.0.join("never-started"),
+            cache_dir: None,
+            initrd: None,
+            upper_mib: 1024,
             monitor_args: Vec::new(),
         };
         let spec = BlobId::ZERO;
@@ -6901,7 +6913,8 @@ exec sleep 20"#,
         .into_iter()
         .enumerate()
         {
-            let (shared, writer, mut replies) = vivid_test_worker(&tmp, vivid, Vec::new());
+            let (shared, writer, mut replies) =
+                vivid_test_worker(&tmp, vivid.map(|c| Monitor::new(c, false)), Vec::new());
             spawn_one(
                 &shared,
                 &writer,
@@ -6916,6 +6929,528 @@ exec sleep 20"#,
                 "{source:?}: {reply:?}"
             );
             assert!(shared.state.lock().unwrap().sandboxes.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod vivid_images {
+        use super::*;
+        use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
+        use rvisor_warden_control::WardenControlMessage;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        const WAIT: Duration = Duration::from_secs(5);
+
+        struct Worker {
+            shared: Arc<WorkerShared>,
+            store: LocalDirStore,
+            writer: Arc<FrameWriter>,
+            replies: TcpStream,
+            supervisors: Vec<JoinHandle<()>>,
+        }
+
+        fn config(tmp: &TestTempDir) -> VividConfig {
+            let initrd = tmp.0.join("initrd.cpio");
+            fs::write(&initrd, b"test cpio").unwrap();
+            VividConfig {
+                monitor_bin: tmp.0.join("monitor"),
+                monitor_args: vec!["--kernel=test".into()],
+                initrd: Some(initrd),
+                cache_dir: Some(tmp.0.join("cache")),
+                upper_mib: 4,
+            }
+        }
+
+        impl Worker {
+            fn new(tmp: &TestTempDir, config: VividConfig, overlay: bool) -> Self {
+                let peer = tmp.0.join("peer");
+                if !peer.exists() {
+                    std::os::unix::fs::symlink(env::current_exe().unwrap(), peer).unwrap();
+                }
+                let probe = if overlay {
+                    "overlay=1"
+                } else {
+                    "other_overlay=1 overlay=0"
+                };
+                let script = r#"if [ "$1" = --probe ]; then echo 'kvm=1 userfaultfd=1 PROBE'; exit; fi
+touch "$2.started"
+printf '%s\n' "$@" > "$2/argv"
+export RVISOR_TEST_VIVID_SOCKET="$4" RVISOR_TEST_VIVID_DIR="$2"
+exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_peer"#;
+                crate::vivid::write_script(&config.monitor_bin, &script.replace("PROBE", probe));
+                for tool in ["mke2fs", "debugfs"] {
+                    crate::vivid::write_script(&tmp.0.join(tool), "exit 0");
+                }
+                let mut host = crate::probe::probe_host(&crate::probe::ProbeOptions {
+                    reclaimable: false,
+                    reclaim_notice_ms: 0,
+                    warden_bin: tmp.0.join("absent"),
+                });
+                host.has_kvm = true;
+                let monitor =
+                    crate::vivid::advertise(Some(config), &mut host, std::slice::from_ref(&tmp.0))
+                        .unwrap();
+                let (shared, writer, replies) = vivid_test_worker(tmp, Some(monitor), Vec::new());
+                let store = LocalDirStore::open(&shared.blob_dir).unwrap();
+                Self {
+                    shared,
+                    store,
+                    writer,
+                    replies,
+                    supervisors: Vec::new(),
+                }
+            }
+
+            fn image(&self, data: &[u8]) -> (BlobId, SpawnSource) {
+                let image = rvisor_image::ingest_single_binary(
+                    &self.store,
+                    "/bin/app",
+                    data,
+                    Default::default(),
+                    &Default::default(),
+                )
+                .unwrap()
+                .image_id;
+                let spec = self
+                    .store
+                    .put_cold_boot_spec(&ColdBootSpec {
+                        image,
+                        argv: vec![],
+                        env: vec![],
+                        tty: false,
+                        options: Default::default(),
+                    })
+                    .unwrap()
+                    .0;
+                (image, SpawnSource::ColdBoot { spec })
+            }
+
+            fn reply(&mut self) -> WorkerMessage {
+                read_worker_frame(&mut self.replies).unwrap().unwrap().1
+            }
+
+            fn start(&mut self, item: SpawnItem) -> PathBuf {
+                let (_, journal) = self
+                    .shared
+                    .sandbox_paths(item.job_id, item.attempt, item.epoch);
+                let thread = process_single_spawn_item(
+                    &self.shared,
+                    &self.writer,
+                    1,
+                    LeaderTerm(1),
+                    LeaseTerm(1),
+                    item,
+                )
+                .unwrap()
+                .unwrap();
+                self.supervisors.push(thread);
+                assert!(
+                    matches!(self.reply(), WorkerMessage::SpawnAdmitReply(r) if r.job_id == item.job_id && r.decision == AdmitDecision::Admitted)
+                );
+                bare::job_dir(&journal)
+            }
+
+            fn ready(&mut self, items: &[SpawnItem]) {
+                let mut pending: HashSet<_> = items.iter().map(|i| i.job_id).collect();
+                while !pending.is_empty() {
+                    let reply = self.reply();
+                    assert!(
+                        matches!(&reply, WorkerMessage::SpawnReadyEvent(e) if matches!(e.outcome, ReadyOutcome::Ready { .. }) && pending.remove(&e.job_id)),
+                        "{reply:?}"
+                    );
+                }
+            }
+
+            fn failed(&mut self, dir: &Path, why: &str) -> String {
+                let reply = self.reply();
+                let WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+                    outcome: ReadyOutcome::Failed { message, .. },
+                    ..
+                }) = reply
+                else {
+                    panic!("{reply:?}")
+                };
+                assert!(message.contains(why), "{message}");
+                assert!(!dir.with_extension("d.started").exists(), "monitor started");
+                assert!(!dir.exists(), "failed job directory survived");
+                message
+            }
+
+            fn terminate(&mut self, item: SpawnItem) {
+                handle_terminate_request(
+                    &self.shared,
+                    &self.writer,
+                    1,
+                    TerminateRequest {
+                        leader_term: LeaderTerm(1),
+                        lease_term: LeaseTerm(1),
+                        job_id: item.job_id,
+                        epoch: item.epoch,
+                        grace_ms: 0,
+                    },
+                    false,
+                )
+                .unwrap();
+                assert!(
+                    matches!(self.reply(), WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered)
+                );
+            }
+        }
+
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                for entry in self.shared.state.lock().unwrap().sandboxes.values() {
+                    entry.control.mark_force_fence_killed();
+                }
+                let deadline = Instant::now() + Duration::from_secs(20);
+                for handle in self.supervisors.drain(..) {
+                    while !handle.is_finished() && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    if handle.is_finished() {
+                        let _ = handle.join();
+                    } else if !thread::panicking() {
+                        panic!("supervisor did not stop")
+                    }
+                }
+            }
+        }
+
+        fn item(seq: u64, source: SpawnSource) -> SpawnItem {
+            vivid_item(JobId::new(3, seq), source)
+        }
+
+        fn cached(tmp: &TestTempDir, image: BlobId) -> PathBuf {
+            tmp.0.join("cache").join(format!(
+                "{}.erofs",
+                hex_encode(&rvisor_image::root_lower_key(&image))
+            ))
+        }
+
+        fn assert_args(worker: &Worker, item: SpawnItem, dir: &Path, cpio: Option<&Path>) {
+            let (socket, journal) =
+                worker
+                    .shared
+                    .sandbox_paths(item.job_id, item.attempt, item.epoch);
+            let mut want: Vec<PathBuf> = vec![
+                "--job-dir".into(),
+                dir.into(),
+                "--control-socket".into(),
+                socket,
+                "--exit-journal".into(),
+                journal,
+            ];
+            if let Some(cpio) = cpio {
+                want.extend([
+                    "--initrd".into(),
+                    cpio.into(),
+                    "--lower-disk".into(),
+                    dir.join("lower.erofs"),
+                    "--upper-disk".into(),
+                    dir.join("upper.ext4"),
+                ]);
+            }
+            want.push("--kernel=test".into());
+            assert_eq!(
+                fs::read_to_string(dir.join("argv"))
+                    .unwrap()
+                    .lines()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>(),
+                want
+            );
+        }
+
+        fn wait_for(mut condition: impl FnMut() -> bool) {
+            let deadline = Instant::now() + WAIT;
+            while !condition() {
+                assert!(Instant::now() < deadline, "wait expired");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn vivid_image_monitor_peer() {
+            use std::os::unix::net::UnixListener;
+            let Some(sock) = env::var_os("RVISOR_TEST_VIVID_SOCKET") else {
+                return;
+            };
+            let dir = PathBuf::from(env::var_os("RVISOR_TEST_VIVID_DIR").unwrap());
+            let argv = fs::read_to_string(dir.join("argv")).unwrap();
+            let mut args = argv.lines();
+            if args.any(|arg| arg == "--lower-disk") && !rustix::process::geteuid().is_root() {
+                let err = fs::OpenOptions::new()
+                    .write(true)
+                    .open(args.next().unwrap())
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+            }
+            let listener = UnixListener::bind(sock).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + WAIT;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream.set_write_timeout(Some(WAIT)).unwrap();
+            let start = crate::wire::WardenFrameReader::new()
+                .read_next(&mut stream)
+                .unwrap();
+            assert!(matches!(
+                start,
+                crate::wire::FrameRead::Frame(_, WardenControlMessage::StartColdBoot(_))
+            ));
+            crate::wire::write_warden_frame(&mut stream, &WardenControlMessage::Ready, 1).unwrap();
+            let exit = dir.join("exit");
+            let until = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < until {
+                if exit.exists() {
+                    stream.write_all(&fs::read(exit).unwrap()).unwrap();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn vivid_image_jobs_share_only_the_lower_through_exit_and_terminate() {
+            let tmp = TestTempDir::new("vi-share");
+            let cfg = config(&tmp);
+            let mut w = Worker::new(&tmp, cfg.clone(), true);
+            let (image, source) = w.image(b"first");
+            let cache = cached(&tmp, image);
+            let a = item(1, source);
+            let ad = w.start(a);
+            w.ready(&[a]);
+            let before = cache.metadata().unwrap();
+            w.store.delete(&image, None).unwrap();
+            let b = item(2, source);
+            let bd = w.start(b);
+            w.ready(&[b]);
+            for (job, dir) in [(a, &ad), (b, &bd)] {
+                assert_args(&w, job, dir, cfg.initrd.as_deref());
+                let lower = dir.join("lower.erofs").metadata().unwrap();
+                assert_eq!(lower.ino(), before.ino());
+                assert_eq!(lower.permissions().mode() & 0o777, 0o444);
+                assert_eq!(dir.join("upper.ext4").metadata().unwrap().len(), 4 << 20);
+            }
+            assert_eq!(
+                before.modified().unwrap(),
+                cache.metadata().unwrap().modified().unwrap()
+            );
+            assert_ne!(
+                ad.join("upper.ext4").metadata().unwrap().ino(),
+                bd.join("upper.ext4").metadata().unwrap().ino()
+            );
+            let rec = ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id: a.job_id,
+                worker_id: 1,
+                attempt: a.attempt,
+                epoch: a.epoch,
+                reason: ExitReason::Exited,
+                exit_code: 42,
+                exited_at_unix_ms: now_unix_ms(),
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            };
+            fs::write(
+                ad.join("exit.tmp"),
+                WardenControlMessage::Exited(rec).encode_frame(2).unwrap(),
+            )
+            .unwrap();
+            fs::rename(ad.join("exit.tmp"), ad.join("exit")).unwrap();
+            wait_for(|| !ad.exists());
+            assert!(bd.join("upper.ext4").is_file());
+            w.terminate(b);
+            wait_for(|| !bd.exists());
+            assert_eq!(cache.metadata().unwrap().ino(), before.ino());
+            assert_eq!(cache.metadata().unwrap().nlink(), 1);
+        }
+
+        // Hold the first builder in its read of the image index. Once its reader has
+        // opened the FIFO, remove the name: a second build cannot read this image.
+        fn hold_build(w: &mut Worker, image: BlobId, job: SpawnItem) -> (PathBuf, File, Vec<u8>) {
+            use rustix::fs::{CWD, Mode, OFlags, mkfifoat, openat};
+            let path = w.store.blob_path(&image).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+            let dir = w.start(job);
+            let deadline = Instant::now() + WAIT;
+            let writer = loop {
+                match openat(
+                    CWD,
+                    &path,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => break File::from(fd),
+                    Err(rustix::io::Errno::NXIO) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    result => panic!("image index reader: {result:?}"),
+                }
+            };
+            fs::remove_file(path).unwrap();
+            (dir, writer, bytes)
+        }
+
+        #[test]
+        fn vivid_image_builds_once_while_a_different_image_can_start() {
+            let tmp = TestTempDir::new("vi-build");
+            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let (image, source) = w.image(b"one");
+            let (other, different) = w.image(b"two");
+            let (a, b, c) = (item(1, source), item(2, source), item(3, different));
+            let (ad, mut writer, bytes) = hold_build(&mut w, image, a);
+            let bd = w.start(b);
+            let cd = w.start(c);
+            w.ready(&[c]);
+            assert!(!cached(&tmp, image).exists());
+            writer.write_all(&bytes).unwrap();
+            drop(writer);
+            w.ready(&[a, b]);
+            let inode = cached(&tmp, image).metadata().unwrap().ino();
+            for dir in [ad, bd] {
+                assert_eq!(dir.join("lower.erofs").metadata().unwrap().ino(), inode);
+            }
+            assert_eq!(
+                cd.join("lower.erofs").metadata().unwrap().ino(),
+                cached(&tmp, other).metadata().unwrap().ino()
+            );
+            assert_ne!(inode, cached(&tmp, other).metadata().unwrap().ino());
+        }
+
+        #[test]
+        fn vivid_image_build_counts_against_start_deadline() {
+            let tmp = TestTempDir::new("vi-deadline");
+            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let (image, source) = w.image(b"slow");
+            let mut job = item(1, source);
+            job.deadline_unix_ms = now_unix_ms() + 500;
+            let (dir, mut writer, bytes) = hold_build(&mut w, image, job);
+            wait_for(|| now_unix_ms() > job.deadline_unix_ms + 20);
+            writer.write_all(&bytes).unwrap();
+            drop(writer);
+            w.failed(&dir, "create deadline");
+            assert!(cached(&tmp, image).is_file());
+        }
+
+        #[test]
+        fn vivid_image_requires_all_three_prerequisites_only_for_an_image() {
+            for why in ["--vivid-cache-dir", "--vivid-initrd", "overlay=1"] {
+                let tmp = TestTempDir::new("vi-cap");
+                let mut cfg = config(&tmp);
+                match why {
+                    "--vivid-cache-dir" => cfg.cache_dir = None,
+                    "--vivid-initrd" => cfg.initrd = None,
+                    _ => {}
+                }
+                let mut w = Worker::new(&tmp, cfg, why != "overlay=1");
+                let (image, source) = w.image(b"app");
+                let dir = w.start(item(1, source));
+                w.failed(&dir, why);
+                assert!(!cached(&tmp, image).exists());
+                let plain = item(2, VIVID_COLD_BOOT);
+                let dir = w.start(plain);
+                w.ready(&[plain]);
+                assert_args(&w, plain, &dir, None);
+                assert!(!dir.join("upper.ext4").exists());
+                assert!(!dir.join("lower.erofs").exists());
+            }
+        }
+
+        #[test]
+        fn vivid_image_missing_content_fails_before_monitor_start() {
+            let tmp = TestTempDir::new("vi-missing");
+            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let bytes = vec![42; 65536];
+            let (image, source) = w.image(&bytes);
+            let data = w.store.list(Some(BlobClass::Data)).unwrap()[0].0;
+            assert!(w.store.delete(&data, None).unwrap());
+            let dir = w.start(item(1, source));
+            w.failed(&dir, &rvisor_blob::format_key(&data).unwrap());
+            assert!(!cached(&tmp, image).exists());
+        }
+
+        #[test]
+        fn vivid_image_cache_is_reused_only_on_the_same_boot() {
+            let tmp = TestTempDir::new("vi-boot");
+            let cfg = config(&tmp);
+            let mut w = Worker::new(&tmp, cfg.clone(), true);
+            let (image, source) = w.image(b"boot");
+            let a = item(1, source);
+            w.start(a);
+            w.ready(&[a]);
+            let cache = cached(&tmp, image);
+            let before = File::open(&cache).unwrap();
+            let bytes = w.store.get(&image).unwrap();
+            assert!(w.store.delete(&image, None).unwrap());
+            drop(w);
+            let mut w = Worker::new(&tmp, cfg.clone(), true);
+            w.start(a);
+            w.ready(&[a]);
+            assert_eq!(
+                cache.metadata().unwrap().ino(),
+                before.metadata().unwrap().ino()
+            );
+            w.store.put(&image, &bytes).unwrap();
+            drop(w);
+            let dir = cfg.cache_dir.as_ref().unwrap();
+            let partial = dir.join(format!(
+                ".{}.tmp-22-33",
+                cache.file_name().unwrap().to_str().unwrap()
+            ));
+            fs::write(&partial, "partial").unwrap();
+            fs::write(dir.join("old.erofs"), "old").unwrap();
+            fs::write(dir.join("boot-id"), "previous boot").unwrap();
+            let mut w = Worker::new(&tmp, cfg, true);
+            assert!(!partial.exists() && !cache.exists());
+            assert!(!cache.with_file_name("old.erofs").exists());
+            w.start(a);
+            w.ready(&[a]);
+            assert_ne!(
+                cache.metadata().unwrap().ino(),
+                before.metadata().unwrap().ino()
+            );
+        }
+
+        #[test]
+        fn vivid_image_hard_link_failure_names_both_directories() {
+            let tmp = TestTempDir::new("vi-link");
+            let mut cfg = config(&tmp);
+            let shm = Path::new("/dev/shm");
+            let cross_device = shm
+                .metadata()
+                .is_ok_and(|m| m.dev() != tmp.0.metadata().unwrap().dev());
+            let mut other = None;
+            if cross_device {
+                let path = shm.join(tmp.0.file_name().unwrap());
+                fs::create_dir(&path).unwrap();
+                cfg.cache_dir = Some(path.clone());
+                other = Some(TestTempDir(path));
+            }
+            let cache = cfg.cache_dir.clone().unwrap();
+            let mut w = Worker::new(&tmp, cfg, true);
+            let (_, source) = w.image(b"link");
+            let job = item(1, source);
+            if !cross_device {
+                let (_, journal) = w.shared.sandbox_paths(job.job_id, job.attempt, job.epoch);
+                fs::create_dir_all(bare::job_dir(&journal).join("lower.erofs")).unwrap();
+            }
+            let dir = w.start(job);
+            let message = w.failed(&dir, "hard link");
+            for path in [dir, cache] {
+                assert!(message.contains(path.to_str().unwrap()), "{message}");
+            }
+            drop(other);
         }
     }
 

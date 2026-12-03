@@ -1,16 +1,21 @@
 //! What the worker knows about the `vivid` runtime: whether this host can run the monitor,
 //! and the monitor's command line. Device and ioctl knowledge stays in the monitor.
 
+use std::collections::HashSet;
+use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_protocol::HostProbe;
+use rvisor_blob::{BlobStore, LocalDirStore, hex_encode};
+use rvisor_image::{build_root_lower, build_root_upper, root_lower_key};
+use rvisor_protocol::{BlobId, HostProbe, SpawnSource};
 
 use crate::cli::VividConfig;
 
@@ -24,12 +29,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VividCaps {
     pub partial_restore: bool,
+    pub overlay: bool,
 }
 
 /// Ask the monitor what this host can do. `Err` says why no Vivid job can run here.
 ///
 /// `<monitor> --probe` exits 0 and prints one line of `key=value` words. The worker reads
-/// `kvm=1` (required) and `userfaultfd=1`, and ignores every other word.
+/// `kvm=1` (required) `userfaultfd=1` and `overlay=1`.
 pub fn probe(
     config: &VividConfig,
     has_kvm: bool,
@@ -55,6 +61,7 @@ pub fn probe(
     }
     Ok(VividCaps {
         partial_restore: says("userfaultfd"),
+        overlay: says("overlay"),
     })
 }
 
@@ -64,7 +71,7 @@ pub(crate) fn advertise(
     config: Option<VividConfig>,
     host: &mut HostProbe,
     tool_dirs: &[PathBuf],
-) -> Option<VividConfig> {
+) -> Option<Monitor> {
     let config = config?;
     match probe(&config, host.has_kvm, tool_dirs) {
         Ok(caps) => {
@@ -75,13 +82,179 @@ pub(crate) fn advertise(
                     "rvisor-worker: this worker will not run vivid jobs: the monitor's probe does not say `userfaultfd=1`"
                 );
             }
-            caps.partial_restore.then_some(config)
+            caps.partial_restore
+                .then(|| Monitor::new(config, caps.overlay))
         }
         Err(why) => {
             eprintln!("rvisor-worker: this worker will not run vivid jobs: {why}");
             None
         }
     }
+}
+
+pub(crate) struct Monitor {
+    pub bin: PathBuf,
+    args: Vec<String>,
+    images: Result<ImageCache, String>,
+}
+
+struct ImageCache {
+    dir: PathBuf,
+    initrd: PathBuf,
+    upper_mib: u64,
+    builds: LowerBuilds,
+}
+
+#[derive(Default)]
+struct LowerBuilds {
+    active: Mutex<HashSet<BlobId>>,
+    finished: Condvar,
+}
+
+impl LowerBuilds {
+    fn ensure_root_lower(
+        &self,
+        store: &LocalDirStore,
+        image: &BlobId,
+        cache_dir: &Path,
+    ) -> io::Result<PathBuf> {
+        let path = cache_dir.join(format!("{}.erofs", hex_encode(&root_lower_key(image))));
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while !active.insert(*image) {
+            active = self
+                .finished
+                .wait(active)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        drop(active);
+        let _building = Building(self, *image);
+        if !path.try_exists()? {
+            build_root_lower(store, image, &path).map_err(io::Error::other)?;
+            if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o444)) {
+                let _ = fs::remove_file(&path);
+                return Err(err);
+            }
+        }
+        Ok(path)
+    }
+}
+
+struct Building<'a>(&'a LowerBuilds, BlobId);
+
+impl Drop for Building<'_> {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.1);
+        self.0.finished.notify_all();
+    }
+}
+
+fn prepare_cache(dir: &Path, boot: &str) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mark = dir.join("boot-id");
+    if boot != "unknown-boot" && fs::read(&mark).is_ok_and(|id| id == boot.as_bytes()) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap().as_encoded_bytes();
+        if name.ends_with(b".erofs") || is_lower_temp(name) {
+            fs::remove_file(path)?;
+        }
+    }
+    fs::write(mark, boot)
+}
+
+// build_root_lower writes .<key>.erofs.tmp-<pid>-<sequence> beside its output.
+fn is_lower_temp(name: &[u8]) -> bool {
+    let Some(name) = std::str::from_utf8(name)
+        .ok()
+        .and_then(|s| s.strip_prefix('.'))
+    else {
+        return false;
+    };
+    let Some((key, suffix)) = name.split_once(".erofs.tmp-") else {
+        return false;
+    };
+    key.len() == 64
+        && key.bytes().all(|b| b.is_ascii_hexdigit())
+        && suffix
+            .split_once('-')
+            .is_some_and(|(pid, seq)| pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok())
+}
+
+impl Monitor {
+    pub(crate) fn new(config: VividConfig, overlay: bool) -> Self {
+        let images = (|| {
+            let dir = config.cache_dir.ok_or("missing --vivid-cache-dir")?;
+            let boot = crate::hooks::PersistedGpuScrubAdapter::host_boot_id();
+            prepare_cache(&dir, &boot)
+                .map_err(|e| format!("--vivid-cache-dir {}: {e}", dir.display()))?;
+            let initrd = config.initrd.ok_or("missing --vivid-initrd")?;
+            if !initrd.is_file() {
+                return Err(format!("missing --vivid-initrd file {}", initrd.display()));
+            }
+            fs::File::open(&initrd)
+                .map_err(|e| format!("--vivid-initrd {}: {e}", initrd.display()))?;
+            if !overlay {
+                return Err("the monitor's probe does not say `overlay=1`".into());
+            }
+            Ok(ImageCache {
+                dir,
+                initrd,
+                upper_mib: config.upper_mib,
+                builds: LowerBuilds::default(),
+            })
+        })();
+        if let Err(why) = &images {
+            eprintln!("rvisor-worker: this worker will not run vivid image jobs: {why}");
+        }
+        Self {
+            bin: config.monitor_bin,
+            args: config.monitor_args,
+            images,
+        }
+    }
+
+    pub(crate) fn prepare_disks(
+        &self,
+        source: SpawnSource,
+        blob_dir: &Path,
+        job_dir: &Path,
+    ) -> Result<Option<Disks>, String> {
+        let SpawnSource::ColdBoot { spec } = source else {
+            return Ok(None);
+        };
+        if spec.is_zero() {
+            return Ok(None);
+        }
+        let store = LocalDirStore::open(blob_dir).map_err(|e| format!("blob directory: {e}"))?;
+        let image = store
+            .get_cold_boot_spec(&spec)
+            .map_err(|e| format!("cold-boot spec: {e}"))?
+            .image;
+        let cache = self.images.as_ref().map_err(Clone::clone)?;
+        let cached = cache
+            .builds
+            .ensure_root_lower(&store, &image, &cache.dir)
+            .map_err(|e| e.to_string())?;
+        let lower = job_dir.join("lower.erofs");
+        fs::hard_link(&cached, &lower)
+            .map_err(|e| format!("hard link {} to {}: {e}", cached.display(), lower.display()))?;
+        let upper = job_dir.join("upper.ext4");
+        build_root_upper(cache.upper_mib << 20, &upper).map_err(|e| e.to_string())?;
+        Ok(Some(Disks {
+            initrd: cache.initrd.clone(),
+            lower,
+            upper,
+        }))
+    }
+}
+
+pub(crate) struct Disks {
+    initrd: PathBuf,
+    lower: PathBuf,
+    upper: PathBuf,
 }
 
 /// Whether this process may execute the file at `path`. The mode bits alone do not say: an
@@ -186,10 +359,11 @@ fn read_probe(
 /// The monitor's arguments for one job, before the configured ones. Not a warden's: the
 /// monitor refuses every warden flag it does not know.
 pub(crate) fn monitor_args(
-    config: &VividConfig,
+    monitor: &Monitor,
     job_dir: &Path,
     control_socket: &Path,
     exit_journal: &Path,
+    disks: Option<Disks>,
 ) -> Vec<std::ffi::OsString> {
     let mut args = vec![
         "--job-dir".into(),
@@ -199,7 +373,17 @@ pub(crate) fn monitor_args(
         "--exit-journal".into(),
         exit_journal.into(),
     ];
-    args.extend(config.monitor_args.iter().map(Into::into));
+    if let Some(disks) = disks {
+        args.extend([
+            "--initrd".into(),
+            disks.initrd.into(),
+            "--lower-disk".into(),
+            disks.lower.into(),
+            "--upper-disk".into(),
+            disks.upper.into(),
+        ]);
+    }
+    args.extend(monitor.args.iter().map(Into::into));
     args
 }
 
@@ -259,6 +443,9 @@ mod tests {
             let config = VividConfig {
                 monitor_bin,
                 monitor_args: Vec::new(),
+                cache_dir: None,
+                initrd: None,
+                upper_mib: 1024,
             };
             (config, vec![self.0.join("absent"), self.0.clone()])
         }
@@ -277,15 +464,17 @@ mod tests {
         assert_eq!(
             probe(&config, true, &dirs),
             Ok(VividCaps {
-                partial_restore: false
+                partial_restore: false,
+                overlay: false,
             })
         );
 
-        let (config, dirs) = tmp.host("echo 'userfaultfd=1 kvm=1'");
+        let (config, dirs) = tmp.host("echo 'userfaultfd=1 kvm=1 overlay=1'");
         assert_eq!(
             probe(&config, true, &dirs),
             Ok(VividCaps {
-                partial_restore: true
+                partial_restore: true,
+                overlay: true,
             })
         );
     }
@@ -435,17 +624,19 @@ echo kvm=1",
             warden_bin: tmp.0.join("no-warden"),
         });
         assert!(!host.vivid && !host.vivid_partial_restore);
-        assert_eq!(advertise(None, &mut host, &[]), None);
+        assert!(advertise(None, &mut host, &[]).is_none());
 
         host.has_kvm = false;
         let (config, dirs) = tmp.host("echo 'kvm=1 userfaultfd=1'");
-        assert_eq!(advertise(Some(config.clone()), &mut host, &dirs), None);
+        assert!(advertise(Some(config.clone()), &mut host, &dirs).is_none());
         assert!(!host.vivid && !host.vivid_partial_restore);
 
         host.has_kvm = true;
         assert_eq!(
-            advertise(Some(config.clone()), &mut host, &dirs),
-            Some(config)
+            advertise(Some(config.clone()), &mut host, &dirs)
+                .unwrap()
+                .bin,
+            config.monitor_bin
         );
         assert!(host.vivid && host.vivid_partial_restore);
 
@@ -455,7 +646,7 @@ echo kvm=1",
             vivid_partial_restore: false,
             ..host
         };
-        assert_eq!(advertise(Some(config), &mut host, &dirs), None);
+        assert!(advertise(Some(config), &mut host, &dirs).is_none());
         assert!(host.vivid && !host.vivid_partial_restore);
     }
 
@@ -463,13 +654,17 @@ echo kvm=1",
     fn the_monitor_gets_its_own_command_line() {
         let config = VividConfig {
             monitor_bin: "/opt/monitor".into(),
+            cache_dir: None,
+            initrd: None,
+            upper_mib: 1024,
             monitor_args: vec!["--kernel=/boot/k".into(), "--vcpus".into(), "2".into()],
         };
         let args = monitor_args(
-            &config,
+            &Monitor::new(config, false),
             Path::new("/run/j.d"),
             Path::new("/run/j.sock"),
             Path::new("/run/j.exit"),
+            None,
         );
         assert_eq!(
             args,
