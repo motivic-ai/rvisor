@@ -196,6 +196,17 @@ fn wait_until(what: &str, mut pred: impl FnMut() -> bool) {
     }
 }
 
+#[track_caller]
+fn commit_all_jobs(standby: StandbySwitch, sock: &UnixStream) -> Switch {
+    let imported = standby.commit_from_peer(sock).expect("commit_from_peer");
+    assert!(
+        imported.left_out.is_empty(),
+        "left out: {:?}",
+        imported.left_out
+    );
+    imported.switch
+}
+
 fn switch_cfg(worker_id: WorkerId) -> SwitchConfig {
     let mut cfg = SwitchConfig::new(worker_id, 1, INTER_KEY, POLICY_KEY);
     cfg.tunnel_crypto.intra_region_key = Some(INTRA_KEY);
@@ -887,7 +898,7 @@ fn unregister_reregister_move_out_upgrade_and_lease_fence_while_held() {
         0,
     )
     .expect("recv_upgrade_prepare");
-    let new_sw = standby.commit_from_peer(&sock_b).expect("commit_from_peer");
+    let new_sw = commit_all_jobs(standby, &sock_b);
     sender.join().unwrap();
 
     assert_eq!(sw1.held_location_frame_count(), 0);
@@ -2124,7 +2135,7 @@ fn settled_locations_is_bounded_overflow_releases_held_and_ignores_stopped_or_re
         0,
     )
     .expect("recv_upgrade_prepare");
-    let _sw_new = standby.commit_from_peer(&sock_b).expect("commit_from_peer");
+    let _sw_new = commit_all_jobs(standby, &sock_b);
     sender.join().unwrap();
 
     assert_eq!(sw_old.settled_location_count(), 0);

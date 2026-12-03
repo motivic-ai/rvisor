@@ -16,11 +16,12 @@ use rvisor_protocol::{JobId, MAX_MESH_MEMBERSHIPS, PlacementEpoch, TenantId, Wor
 use rvisor_ring::DEFAULT_SPIN_ITERS;
 use rvisor_worker_switch::{
     AliasDirectory, DedicatedIngressIp, DnsError, EgressBlock, EgressPolicy, HostSocketUplink,
-    HostUplinkConfig, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr, LocationLookup,
-    MeshSet, MonotonicClock, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort,
-    StandbySwitch, Switch, SwitchConfig, SwitchError, SwitchUpgradeError, SystemUpstreamResolver,
-    TunnelTransport, UdpTunnelTransport, UpgradeCommitSummary, UpgradePrepareSummary,
-    UpstreamResolver, decode_and_compile, derive_subkey, intra_region_mac_key,
+    HostUplinkConfig, ImportedSwitch, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr,
+    LeftOutJob, LocationLookup, MeshSet, MonotonicClock, NicPort, RateLimits, SandboxRegistration,
+    SharedMemNicPort, StandbySwitch, Switch, SwitchConfig, SwitchError, SwitchUpgradeError,
+    SystemUpstreamResolver, TunnelTransport, UdpTunnelTransport, UpgradeCommitSummary,
+    UpgradePrepareSummary, UpstreamResolver, decode_and_compile, derive_subkey,
+    intra_region_mac_key,
 };
 
 const NIC_HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -592,12 +593,12 @@ impl StandbyWorkerNet {
     /// **Phase 2 (standby commit):** Commit the prepared [`StandbySwitch`] into a live
     /// [`Switch`] using the active worker's commit delta on `switch_sock`, start its
     /// `worker-switch` dataplane thread, reconstruct attached-sandbox tracking and the
-    /// remaining free egress port-block pool, and return the live [`WorkerNet`].
+    /// remaining free egress port-block pool, and return the live [`WorkerNet`] and omitted jobs.
     pub fn commit_from_peer(
         self,
         switch_sock: &UnixStream,
-    ) -> Result<WorkerNet, SwitchUpgradeError> {
-        let switch = self.standby.commit_from_peer(switch_sock)?;
+    ) -> Result<(WorkerNet, Vec<LeftOutJob>), SwitchUpgradeError> {
+        let ImportedSwitch { switch, left_out } = self.standby.commit_from_peer(switch_sock)?;
         let metadata = switch.attached_sandbox_metadata();
         let mut attached = HashMap::with_capacity(metadata.len());
         let mut used_blocks = HashSet::new();
@@ -627,7 +628,7 @@ impl StandbyWorkerNet {
             .spawn(move || sw.run())
             .map_err(|e| SwitchUpgradeError::Switch(SwitchError::Io(e)))?;
 
-        Ok(WorkerNet {
+        let net = WorkerNet {
             switch,
             switch_thread: Mutex::new(Some(switch_thread)),
             uplink: Mutex::new(uplink),
@@ -639,7 +640,8 @@ impl StandbyWorkerNet {
             free_blocks: Mutex::new(free_blocks),
             pool_configured: self.pool_configured,
             attached: Mutex::new(attached),
-        })
+        };
+        Ok((net, left_out))
     }
 }
 
