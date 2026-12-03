@@ -72,7 +72,7 @@ Platform layer (`runsc_scoreboard`, 6-syscall runner, same machine and session):
 
 ## In flight
 
-None from this swath (outside this docs refresh). Data's draft pull request `#2240` awaits a second read from this swath once data updates its head and files a `[to:platform-arm64]` issue.
+None from this swath. Data's draft pull request `#2240` awaits a second read from this swath once data updates its head and files a `[to:platform-arm64]` issue.
 
 ---
 
