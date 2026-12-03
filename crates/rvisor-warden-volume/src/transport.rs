@@ -77,9 +77,18 @@ impl<R: BlobReader + ?Sized> BlobReader for Arc<R> {
     }
 }
 
+/// Complete RVVM frame carried by one pager call. Matches
+/// `rvisor_worker_pager::proto::MAX_VOLUME_RELAY_PAYLOAD`.
+pub const MAX_RELAY_FRAME_LEN: usize = 120 * 1024;
+
 /// Transport abstraction for sending versioned volume metadata RPCs and receiving
 /// responses and pushed recall notifications.
 pub trait VolumeTransport: Send + Sync {
+    /// Maximum complete request frame, including the RVVM header.
+    fn max_frame_len(&self) -> usize {
+        VolumeFrameHeader::WIRE_LEN + crate::proto::MAX_VOLUME_FRAME_LEN as usize
+    }
+
     /// Send a versioned RPC request envelope and await its response.
     fn send_request(
         &self,
@@ -98,6 +107,10 @@ pub trait VolumeTransport: Send + Sync {
 }
 
 impl<T: VolumeTransport + ?Sized> VolumeTransport for Arc<T> {
+    fn max_frame_len(&self) -> usize {
+        (**self).max_frame_len()
+    }
+
     fn send_request(
         &self,
         envelope: VolumeRequestEnvelope,
@@ -393,6 +406,15 @@ impl RingVolumeTransport {
 }
 
 impl VolumeTransport for RingVolumeTransport {
+    fn max_frame_len(&self) -> usize {
+        (self
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_msg_len() as usize)
+            .min(MAX_RELAY_FRAME_LEN)
+    }
+
     fn send_request(
         &self,
         envelope: VolumeRequestEnvelope,
@@ -666,6 +688,10 @@ impl<F> VolumeTransport for RelayVolumeTransport<F>
 where
     F: Fn(u64, u64, &[u8]) -> Result<Vec<u8>, VolumeClientError> + Send + Sync,
 {
+    fn max_frame_len(&self) -> usize {
+        MAX_RELAY_FRAME_LEN
+    }
+
     fn send_request(
         &self,
         envelope: VolumeRequestEnvelope,

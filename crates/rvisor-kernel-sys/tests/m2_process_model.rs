@@ -45,6 +45,7 @@ use rvisor_kernel_sys::{
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
     FutexKey, SpawnedTask, StopTheWorldCoordinator, TaskHandleSet, TaskTables, WNOHANG,
+    group_exit_signaled,
 };
 
 const ARCHES: [ArchKind; 2] = [ArchKind::Arm64, ArchKind::X86_64];
@@ -633,9 +634,13 @@ impl Env {
         comm.split(|&b| b == 0).next().unwrap().to_vec()
     }
 
-    fn teardown(mut self, init: NewTask) {
+    fn teardown(self, init: NewTask) {
         let init_tg = init.thread_group;
         self.exit(init, TaskExit::GroupExited(0));
+        self.teardown_after_init(init_tg);
+    }
+
+    fn teardown_after_init(mut self, init_tg: Handle<rvisor_kernel_core::kind::ThreadGroup>) {
         for t in std::mem::take(&mut *self.spawner.spawned.lock().unwrap()) {
             self.exit(
                 t,
@@ -736,6 +741,137 @@ fn fork_cow_isolates_private_pages_and_keeps_map_shared_shared() {
         );
         env.teardown(init);
     }
+}
+
+#[test]
+fn kill_all_publishes_sigkill_to_every_group_before_tasks_run() {
+    let (mut env, mut init) = Env::new(ArchKind::X86_64);
+    ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+    let mut child = env.take_spawned();
+    let flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+    ret(env.clone(&mut child, flags, 0x8000, 0, 0, 0));
+    let sibling = env.take_spawned();
+    assert_ne!(child.thread_group, init.thread_group);
+    assert_eq!(child.thread_group, sibling.thread_group);
+
+    env.kernel().kill_all(&env.thread);
+    let status = env.tasks.thread_group_exit_status(init.thread_group);
+    for task in [&init, &child, &sibling] {
+        assert!(env.tasks.is_group_exiting(task.thread_group));
+        assert_eq!(
+            env.tasks.thread_group_exit_status(task.thread_group),
+            status
+        );
+    }
+    let child_exit = env.kernel().watch_supervised_exit(child.thread_group);
+    env.exit(sibling, TaskExit::Exited(0));
+    env.exit(child, TaskExit::Exited(0));
+    let killed = TaskExit::Signaled {
+        signo: SIGKILL,
+        core_dump: false,
+    };
+    assert_eq!(child_exit.try_recv().unwrap(), killed);
+    env.teardown(init);
+}
+
+/// A fork that was already under way when `kill_all` scanned publishes its child afterwards,
+/// in a group the scan never saw. The child must not reach the platform.
+#[test]
+fn process_forked_after_kill_all_never_runs() {
+    let (mut env, mut init) = Env::new(ArchKind::X86_64);
+    env.kernel().kill_all(&env.thread);
+    ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+    let child = env.take_spawned();
+    assert!(!env.tasks.is_group_exiting(child.thread_group));
+    let mut thread = env._quiescence.register();
+    let exit = run_guest_task(env.kernel(), child, VcpuId(9), &mut thread);
+    let killed = TaskExit::Signaled {
+        signo: SIGKILL,
+        core_dump: false,
+    };
+    assert!(matches!(exit, Ok(e) if e == killed), "{exit:?}");
+    assert!(env.kernel().fatal_error().is_none());
+    assert!(env.kernel().vcpus().is_empty());
+    drop(thread);
+    env.teardown(init);
+}
+
+/// `kill_all` is held after its scan, at its first group. In a group it has not reached, the
+/// one thread the scan saw creates a sibling and exits: the scan's handle is stale and the
+/// group is never marked. The sibling must still not reach the platform.
+#[test]
+fn thread_created_during_kill_all_never_runs() {
+    use rvisor_kernel_core::kind::ThreadGroup;
+    use rvisor_kernel_task::SignalFdNotifier;
+    use std::sync::mpsc;
+
+    type Gate = (mpsc::Sender<Handle<ThreadGroup>>, mpsc::Receiver<()>);
+    struct Pause(Mutex<Option<Gate>>);
+    impl SignalFdNotifier for Pause {
+        fn on_signal_queued(
+            &self,
+            tg: Handle<ThreadGroup>,
+            _: Option<Handle<Task>>,
+            signo: i32,
+            _: &RegisteredThread,
+        ) {
+            if signo != SIGKILL {
+                return;
+            }
+            let gate = self.0.lock().unwrap().take();
+            if let Some((marked, resume)) = gate {
+                marked.send(tg).unwrap();
+                assert_ne!(
+                    resume.recv_timeout(Duration::from_secs(10)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+            }
+        }
+    }
+
+    let (mut env, mut init) = Env::new(ArchKind::X86_64);
+    ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+    let a = env.take_spawned();
+    ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+    let b = env.take_spawned();
+    let (marked_tx, marked_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let pause: Arc<dyn SignalFdNotifier> =
+        Arc::new(Pause(Mutex::new(Some((marked_tx, resume_rx)))));
+    env.tasks.set_signalfd_notifier(Arc::downgrade(&pause));
+    let (kernel, domain) = (Arc::clone(env.kernel()), Arc::clone(&env._quiescence));
+    let scan = std::thread::spawn(move || kernel.kill_all(&domain.register()));
+    let marked = marked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Init's group may be the first; either child's is then still unmarked.
+    let (mut t, spare) = if marked == a.thread_group {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    assert!(!env.tasks.is_group_exiting(t.thread_group));
+    let seen = t.owner.handle();
+    let flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+    ret(env.clone(&mut t, flags, 0x8000, 0, 0, 0));
+    let t2 = env.take_spawned();
+    assert_eq!(t2.thread_group, t.thread_group);
+    env.exit(t, TaskExit::Exited(3));
+    assert!(env.tasks.task_meta(&env.thread, seen).is_none());
+    assert!(!env.tasks.is_group_exiting(t2.thread_group));
+    let mut thread = env._quiescence.register();
+    let exit = run_guest_task(env.kernel(), t2, VcpuId(9), &mut thread);
+    let _ = resume_tx.send(());
+    scan.join().unwrap();
+    let killed = TaskExit::Signaled {
+        signo: SIGKILL,
+        core_dump: false,
+    };
+    assert!(matches!(exit, Ok(e) if e == killed), "{exit:?}");
+    assert!(env.kernel().fatal_error().is_none());
+    assert!(env.kernel().vcpus().is_empty());
+    drop(thread);
+    drop(pause);
+    env.exit(spare, TaskExit::Exited(0));
+    env.teardown(init);
 }
 
 #[test]
@@ -918,6 +1054,36 @@ fn clone_rejects_invalid_flags_and_clone3_sizes() {
         );
         env.kernel = saved;
         env.teardown(init);
+    }
+}
+
+#[test]
+fn group_exit_recorded_before_a_plain_exit_is_what_wait_and_the_supervisor_see() {
+    let killed = group_exit_signaled(SIGKILL, false);
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        let page = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
+        let pid = ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+        let child = env.take_spawned();
+        env.tasks.initiate_group_exit(child.thread_group, killed);
+        env.exit(child, TaskExit::Exited(3));
+        assert_eq!(
+            ret(env.sys(&mut init, "wait4", [pid, page, 0, 0, 0, 0])),
+            pid
+        );
+        assert_eq!(env.read_u32(init.address_space, page), SIGKILL as u32);
+
+        let init_tg = init.thread_group;
+        env.tasks.initiate_group_exit(init_tg, killed);
+        env.exit(init, TaskExit::Exited(3));
+        assert_eq!(
+            env.kernel().init_exit(),
+            Some(TaskExit::Signaled {
+                signo: SIGKILL,
+                core_dump: false
+            })
+        );
+        env.teardown_after_init(init_tg);
     }
 }
 

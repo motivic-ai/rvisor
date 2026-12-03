@@ -175,6 +175,42 @@ fn exec_result_is_private_to_the_requesting_connection_and_correlation() {
 }
 
 #[test]
+fn terminate_requested_in_idle_starting_and_running() {
+    for (start, ready) in [(false, false), (true, false), (true, true)] {
+        let tmp = TempDir::new("rvisor-terminate-requested");
+        let sock = tmp.0.join("control");
+        let server = WardenControlServer::bind(&sock).unwrap();
+        let handle = server.handle();
+        let mut client = connect_client(&sock);
+        if start {
+            let req = sample_start(30_000);
+            write_frame(&mut client, 1, &WardenControlMessage::StartColdBoot(req)).unwrap();
+            assert_eq!(
+                server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+                Some(ControlCommand::StartColdBoot(req))
+            );
+        }
+        if ready {
+            server.notify_ready().unwrap();
+            assert_eq!(recv_msg(&mut client), (1, WardenControlMessage::Ready));
+        }
+        assert!(!handle.terminate_requested());
+        assert!(!server.terminate_requested());
+        let term = WardenTerminate { grace_ms: 0 };
+        write_frame(&mut client, 0, &WardenControlMessage::Terminate(term)).unwrap();
+        assert_eq!(
+            server.recv_command_timeout(Duration::from_secs(2)).unwrap(),
+            Some(ControlCommand::Terminate(term))
+        );
+        if start && !ready {
+            server.notify_start_failed(-1, "cancelled").unwrap();
+        }
+        assert!(handle.terminate_requested());
+        assert!(server.terminate_requested());
+    }
+}
+
+#[test]
 fn cold_boot_handshake_status_terminate_exited_and_journal() {
     let tmp = TempDir::new("rvisor-wc-handshake");
     let sock_path = tmp.0.join("warden.sock");

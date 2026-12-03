@@ -568,7 +568,7 @@ pub fn materialize<S: BlobRangeSource + ?Sized>(
 }
 
 /// Directory-backed cache of materialised read-only sparse base disk files, keyed by each disk
-/// tree's root [`BlobId`].
+/// tree's root [`BlobId`] and its length.
 ///
 /// # Trust Model and Lifecycle
 ///
@@ -597,15 +597,17 @@ impl BaseDiskCache {
         &self.dir
     }
 
-    /// Return the canonical file path for a materialised base disk with root `root_id`.
-    pub fn path_for(&self, root_id: BlobId) -> Result<PathBuf, PagerError> {
+    /// Return the canonical file path for a materialised base disk with root `root_id` and
+    /// length `len`. A root does not fix the length: disks that differ only by trailing zero
+    /// pages can share one.
+    pub fn path_for(&self, root_id: BlobId, len: u64) -> Result<PathBuf, PagerError> {
         Ok(self
             .dir
-            .join(format!("{}.img", format_blob_filename(&root_id)?)))
+            .join(format!("{}-{len}.img", format_blob_filename(&root_id)?)))
     }
 
-    /// Return an open read-only [`File`] for the base disk identified by `root_id`, materialising
-    /// `tree` through `source` if it is not yet present on disk.
+    /// Return an open read-only [`File`] for the base disk identified by `root_id` and
+    /// `tree`'s length, materialising `tree` through `source` if it is not yet present on disk.
     ///
     /// Refuses calls where `root_id != tree.root_blob()`. Concurrent calls for the same `root_id`
     /// are safe because [`materialize`] stages into a unique temporary file and atomically renames
@@ -622,7 +624,7 @@ impl BaseDiskCache {
                 tree.root_blob()
             )));
         }
-        let path = self.path_for(root_id)?;
+        let path = self.path_for(root_id, tree.total_size())?;
         match File::open(&path) {
             Ok(file) => {
                 let actual_len = file.metadata()?.len();

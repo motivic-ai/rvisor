@@ -34,6 +34,11 @@
 //!   [`MAX_PATH_LEN`] (4,095 bytes).
 //! - Tar uncompressed bytes and total inodes are additionally bounded by [`IngestOptions`].
 
+#[doc(hidden)]
+pub mod layout;
+
+use layout::{ContextLayout, ManifestMemo};
+
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -442,6 +447,16 @@ pub fn commit<S: BlobStore + ?Sized>(
     entries: &[ContextEntry],
     opts: &ContextUploadOptions,
 ) -> Result<CommitResult, ContextUploadError> {
+    commit_impl(store, entries, opts, ContextLayout::Packed, None)
+}
+
+fn commit_impl<S: BlobStore + ?Sized>(
+    store: &S,
+    entries: &[ContextEntry],
+    opts: &ContextUploadOptions,
+    layout: ContextLayout,
+    mut memo: Option<&mut ManifestMemo>,
+) -> Result<CommitResult, ContextUploadError> {
     opts.ingest.validate()?;
     if entries.len() > opts.max_entries {
         return Err(ContextUploadError::LimitExceeded(format!(
@@ -547,7 +562,19 @@ pub fn commit<S: BlobStore + ?Sized>(
         return Ok(CommitResult::Missing(missing_digests));
     }
 
+    let key = memo.as_ref().map(|_| layout::manifest_digest(&prepared));
+    if let (Some(key), Some(memo)) = (key, memo.as_deref_mut())
+        && let Some(hit) = memo.lookup(store, key, &head_cache)?
+    {
+        return Ok(CommitResult::Committed {
+            context_id: hit.image_id,
+            stats: hit.stats,
+            store_put_bytes: 0,
+        });
+    }
+
     let counting = CountingStore::new(store);
+    layout.prepare(&counting, &mut prepared, &opts.ingest)?;
     let res = build_and_finalize_context(
         &counting,
         TreeState::new(opts.ingest.max_total_inodes),
@@ -555,6 +582,9 @@ pub fn commit<S: BlobStore + ?Sized>(
         implicit_dirs,
         &opts.ingest,
     )?;
+    if let (Some(key), Some(memo)) = (key, memo) {
+        memo.insert(key, res);
+    }
     Ok(CommitResult::Committed {
         context_id: res.image_id,
         stats: res.stats,

@@ -2524,6 +2524,9 @@ where
                     got: request.runtime,
                 });
             }
+            if existing.create_request.tenant_id != request.tenant_id {
+                return Err(LogError::ResumeTenantMismatch(target));
+            }
             if request.expected_incarnation != 0
                 && existing.incarnation != request.expected_incarnation
             {
@@ -2547,6 +2550,9 @@ where
                     actual_incarnation: existing.incarnation,
                     last_exit_reason: existing.last_exit.map(|e| e.reason),
                 });
+            }
+            if request.manifest_digest == [0; 32] {
+                return Err(LogError::ResumeMissingManifest(target));
             }
             target
         }

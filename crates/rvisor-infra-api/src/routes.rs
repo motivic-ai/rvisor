@@ -1080,6 +1080,18 @@ impl RoutedCreateError {
     }
 }
 
+pub(crate) fn served_job_policy(
+    state: &ApiState,
+    flags: CreateFlags,
+) -> Result<(JobTier, PreemptionOutcome), &'static str> {
+    match (flags.tier(), flags.preemption_outcome()) {
+        (Ok(tier), Ok(outcome)) if tier != JobTier::Batch || state.enable_batch_tier => {
+            Ok((tier, outcome))
+        }
+        _ => Err("the resumed job's tier or preemption outcome is not served by this API"),
+    }
+}
+
 fn ensure_batch_tier_enabled(
     state: &ApiState,
     tier: JobTier,
@@ -1502,23 +1514,10 @@ fn create_sandbox(
         return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
     }
     if let Some(t) = resumed {
-        if let Err(refusal) = t.resumable() {
-            return not_resumable_response(refusal, wants_json);
-        }
-        if t.stopped && job_req.manifest_digest == [0u8; 32] {
-            if let Some(last_snap) = t.last_snapshot {
-                job_req.manifest_digest = last_snap;
-            } else {
-                return HttpResponse::error(
-                    wants_json,
-                    400,
-                    "Bad Request",
-                    "invalid_request",
-                    "manifest_digest is required to resume a stopped sandbox with no current snapshot",
-                );
-            }
-        }
-        job_req = t.apply(job_req);
+        job_req = match t.apply(job_req) {
+            Ok(req) => req,
+            Err(refusal) => return not_resumable_response(refusal, wants_json),
+        };
     }
     match manifest_allowed(state, &job_req) {
         Ok(true) => {}
@@ -1534,29 +1533,18 @@ fn create_sandbox(
         Err(err) => return backend_unavailable_response(&err, wants_json),
     }
     let effective_tenant_id = job_req.tenant_id;
-    let (Ok(tier), Ok(preemption)) = (job_req.flags.tier(), job_req.flags.preemption_outcome())
-    else {
-        return HttpResponse::error(
-            wants_json,
-            501,
-            "Not Implemented",
-            "unsupported_tier",
-            "the resumed job's tier or preemption outcome is not served by this API",
-        );
-    };
-    match tier {
-        JobTier::OnDemand | JobTier::Spot => {}
-        JobTier::Batch if state.enable_batch_tier => {}
-        JobTier::Batch => {
+    let (tier, preemption) = match served_job_policy(state, job_req.flags) {
+        Ok(policy) => policy,
+        Err(msg) => {
             return HttpResponse::error(
                 wants_json,
                 501,
                 "Not Implemented",
                 "unsupported_tier",
-                "the resumed job's tier or preemption outcome is not served by this API",
+                msg,
             );
         }
-    }
+    };
 
     let mut fork_request_id = None;
     let submitted = match submit_routed_create(
@@ -3410,38 +3398,20 @@ pub(crate) enum WorkerLookupError {
     NotFound(String),
 }
 
-/// The registered worker hosting `placement`, with a non-empty `listen_addr`.
+/// The worker hosting `placement`, among the registrations of the job's shard, with a non-empty
+/// `listen_addr`. A worker id is assigned by a shard's scheduler, so the same number elsewhere
+/// is another worker.
 pub(crate) fn resolve_worker(
     job_id: JobId,
     placement: &PlacementRecord,
     state: &ApiState,
 ) -> Result<WorkerSummary, WorkerLookupError> {
-    let shard_workers = state
+    let worker = state
         .backend
         .list_workers_for_shard(job_id.shard)
-        .map_err(WorkerLookupError::Backend)?;
-
-    let worker = shard_workers
+        .map_err(WorkerLookupError::Backend)?
         .into_iter()
-        .find(|w| w.worker_id == placement.worker_id)
-        .or_else(|| {
-            state
-                .backend
-                .list_workers()
-                .ok()?
-                .into_iter()
-                .find(|w| w.worker_id == placement.worker_id)
-        })
-        .or_else(|| {
-            state
-                .membership
-                .as_ref()?
-                .list_membership_workers()
-                .ok()?
-                .into_iter()
-                .find(|w| w.worker_id == placement.worker_id)
-                .map(|w| w.to_worker_summary())
-        });
+        .find(|w| w.worker_id == placement.worker_id);
 
     let Some(worker) = worker else {
         return Err(WorkerLookupError::NotFound(format!(
@@ -3460,13 +3430,6 @@ pub(crate) fn resolve_worker(
     Ok(worker)
 }
 
-const RESUME_FLAG: CreateFlags = CreateFlags::new(
-    CreateMode::Resume,
-    JobTier::OnDemand,
-    PreemptionOutcome::Move,
-    false,
-);
-
 /// The job a resume names, as the log has it.
 pub(crate) struct ResumeTarget {
     prev: JobCreateRequest,
@@ -3475,16 +3438,16 @@ pub(crate) struct ResumeTarget {
     /// report it).
     incarnation: u64,
     /// Its last exit is a stop: only a snapshot manifest brings its state back.
-    pub(crate) stopped: bool,
+    stopped: bool,
     /// The manifest the job's current incarnation recorded, if any: what a resume of a stopped
     /// job defaults to. An earlier incarnation's manifest is never a default.
-    pub(crate) last_snapshot: Option<Digest>,
+    last_snapshot: Option<Digest>,
 }
 
 /// Why a job cannot be resumed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NotResumable {
-    /// Its runtime keeps no snapshot: the request is wrong.
+    /// The job has no snapshot to resume from.
     NoSnapshot(&'static str),
     /// Its runtime is reserved and nothing runs it yet, as on create.
     UnsupportedRuntime(&'static str),
@@ -3519,17 +3482,20 @@ fn not_resumable_response(refusal: NotResumable, wants_json: bool) -> HttpRespon
 }
 
 impl ResumeTarget {
-    pub(crate) const fn resumable(&self) -> Result<(), NotResumable> {
-        runtime_resumable(self.prev.runtime)
-    }
-
     /// A resume keeps the job's owner, kind, tier and limits, and asks the scheduler for the
     /// worker it last ran on first (then that worker's AZ, then its region).
-    pub(crate) fn apply(&self, req: JobCreateRequest) -> JobCreateRequest {
+    pub(crate) fn apply(
+        &self,
+        mut req: JobCreateRequest,
+    ) -> Result<JobCreateRequest, NotResumable> {
         let prev = self.prev;
-        let flags = CreateFlags(prev.flags.raw() | RESUME_FLAG.raw())
-            .with_resume_require_stopped(self.stopped && self.incarnation > 0);
-        JobCreateRequest {
+        runtime_resumable(prev.runtime)?;
+        if self.stopped && req.manifest_digest == [0; 32] {
+            req.manifest_digest = self.last_snapshot.ok_or(NotResumable::NoSnapshot(
+                "manifest_digest is required to resume a stopped sandbox with no current snapshot",
+            ))?;
+        }
+        Ok(JobCreateRequest {
             kind: prev.kind,
             shape_class: prev.shape_class,
             tenant_id: prev.tenant_id,
@@ -3540,7 +3506,7 @@ impl ResumeTarget {
             },
             cpu_millis: prev.cpu_millis,
             memory_mib: prev.memory_mib,
-            flags,
+            flags: prev.flags.for_resume(),
             policy_id: prev.policy_id,
             affinity_hint: AffinityHint {
                 worker_id: self.remembered_worker,
@@ -3549,7 +3515,7 @@ impl ResumeTarget {
             batch_start_deadline_unix_ms: prev.batch_start_deadline_unix_ms,
             expected_incarnation: self.incarnation,
             ..req
-        }
+        })
     }
 }
 

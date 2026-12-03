@@ -82,6 +82,41 @@ in a `pre_exec` hook (one `write(2)` of `0` to `cgroup.procs`), so nothing runs 
   turns a privilege skip into a failure:
   `cargo test -p rvisor-warden-gpuio --lib --test device_cgroup --config 'target.x86_64-unknown-linux-gnu.runner="sudo -n env RVISOR_DEVCG_REQUIRE=1"'`.
 
+## When a warden's connection ends
+
+The broker's descriptor table, its transient mappings and the poll arms and latched readiness of
+its descriptors belong to the broker, not to a connection. Callers (the warden's teardown, the
+blue-green handover) rely on these rules; a change to one of them is a change to that contract.
+
+- The end of a connection, however it ends (`Detach`, a closed or shut-down socket, a crash,
+  `BrokerClient::abandon`), drops that connection's transport, clears its role and, when it is the
+  registered one, its poll notifier. An active one also has its ring revoked, its unclaimed ring
+  slots cancelled and its queued ioctls dropped, each with a `NotActive` reply that is attempted
+  and may not arrive. An ioctl a worker has already taken runs to its end: it may still call the
+  driver and write its result into the arena after the client has seen `Closed`.
+- While an active or a standby stays attached, the disconnect closes no descriptor in the table
+  and removes no mapping, whichever connection created it. The active closes, unmaps and consumes
+  them by id.
+- When a connection ends and leaves neither an active nor a standby, and some connection has held
+  a role before, the broker starts its shutdown: it joins its workers and handlers, then removes
+  the mappings and poll entries, closes the table's descriptors and exits. A connection that never
+  attached, or a demoted one, does not keep the broker alive. A driver call that does not return
+  holds the shutdown; killing the broker is the worker's job.
+- A demoted connection may send `Ping`, `GetState` and `Detach`. An open, close, import, export,
+  ioctl, map, unmap, poll arm or latch read from it is refused with `NotActive`; a second
+  `PollNotifier` is `InvalidArgument` and its `CommitActive` is `NotStandby`. `CommitActive` by a
+  registered standby does not need the old active to be attached.
+
+`BrokerClient::abandon` itself is local to its process: it retires the client's arena allocator,
+marks the client's side of its ring closed and shuts down its own socket. It sends no request and
+writes nothing to the shared arena or to a ring another warden uses, so the retiring side of a
+handover may abandon without touching what the other side holds. It does not show that an ioctl
+already issued has finished. `tests/broker_acceptance.rs` holds these rules for an imported
+descriptor across a `Detach`, a dropped socket, and an abandon by a demoted and by an active
+warden, and shows that the waiters of ioctls in flight return `Closed` on an abandon. What the
+broker does with such an ioctl afterwards, and an abandon with a transient mapping or an armed
+poll entry, have no test.
+
 ## Commands
 
 ```sh

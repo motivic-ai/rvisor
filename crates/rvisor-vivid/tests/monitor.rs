@@ -1,9 +1,12 @@
-//! Black-box integration tests for the `rvisor-vivid-monitor` binary (x86-64 Linux).
+//! Black-box integration tests for the `rvisor-vivid-monitor` binary on x86-64 and arm64 Linux.
 
 #![forbid(unsafe_code)]
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod x86_64_linux {
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod linux {
     use std::fs::{self, OpenOptions, Permissions};
     use std::io::{self, Read, Write};
     use std::os::unix::fs::PermissionsExt;
@@ -15,7 +18,6 @@ mod x86_64_linux {
     use std::time::{Duration, Instant};
 
     use rvisor_kernel_core::PlatformError;
-    use rvisor_kernel_platform::Kvm;
     use rvisor_kernel_platform::kvm::missing::probe_userfaultfd;
     use rvisor_protocol::{
         Attempt, BlobId, CONSOLE_PROTOCOL_VERSION, ExitReason, FrameHeader, JobId,
@@ -30,8 +32,21 @@ mod x86_64_linux {
         write_frame,
     };
 
+    #[cfg(target_arch = "aarch64")]
+    use rvisor_vivid::arm64::layout::{MAX_VCPUS, MIN_RAM_BYTES};
+    #[cfg(target_arch = "x86_64")]
+    use rvisor_vivid::x86_64::{boot::MAX_VCPUS, layout::MIN_RAM_BYTES};
+
+    #[cfg(target_arch = "aarch64")]
+    const FIXTURE: (&str, &str) = ("arm64-vivid", "Image");
+    #[cfg(target_arch = "x86_64")]
+    const FIXTURE: (&str, &str) = ("x86_64-vivid", "vmlinux");
+
     const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
     const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+    #[cfg(target_arch = "aarch64")]
+    const BOOT_EXIT_TIMEOUT: Duration = Duration::from_secs(300); // arm64 EL2 emulation
+    #[cfg(target_arch = "x86_64")]
     const BOOT_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
     const EXIT_WAIT_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -72,7 +87,7 @@ mod x86_64_linux {
 
     impl ChildGuard {
         fn spawn(args: &[&str]) -> Self {
-            let child = Command::new(env!("CARGO_BIN_EXE_rvisor-vivid-monitor"))
+            let child = Command::new(monitor_bin())
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -122,15 +137,22 @@ mod x86_64_linux {
         }
     }
 
-    fn monitor_bin() -> &'static str {
-        env!("CARGO_BIN_EXE_rvisor-vivid-monitor")
+    fn monitor_bin() -> PathBuf {
+        std::env::var_os("RVISOR_VIVID_MONITOR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_rvisor-vivid-monitor")))
     }
 
     fn kvm_available() -> bool {
-        match Kvm::open() {
+        #[cfg(target_arch = "x86_64")]
+        let kvm = rvisor_kernel_platform::Kvm::open().map_err(rvisor_vivid::Error::Platform);
+        #[cfg(target_arch = "aarch64")]
+        let kvm = probe_kvm(); // An open /dev/kvm alone does not guarantee GICv3 and PSCI.
+        match kvm {
             Ok(_) => true,
-            Err(PlatformError::Unsupported) => false,
-            Err(err) => panic!("unexpected Kvm::open() error: {err:?}"),
+            Err(rvisor_vivid::Error::Platform(PlatformError::Unsupported)) => false,
+            Err(err) => panic!("unexpected KVM error: {err:?}"),
         }
     }
 
@@ -144,11 +166,12 @@ mod x86_64_linux {
     ) -> ([Option<String>; 2], Option<String>) {
         let (status, stdout, stderr) = run;
         assert_eq!(status.code(), Some(0), "{context}: {stderr}");
+        let arch = format!(" arch={}", std::env::consts::ARCH);
         let fields = stdout
             .strip_prefix("kvm=")
             .and_then(|rest| rest.strip_suffix('\n'))
             .and_then(|rest| rest.split_once(" userfaultfd="))
-            .and_then(|(kvm, rest)| Some((kvm, rest.split_once(" arch=x86_64")?)));
+            .and_then(|(kvm, rest)| Some((kvm, rest.split_once(arch.as_str())?)));
         let Some((kvm, (userfaultfd, rest))) = fields else {
             panic!("{context}: {stdout:?}")
         };
@@ -174,6 +197,28 @@ mod x86_64_linux {
         (report, view)
     }
 
+    /// Whether two machines built on this host have one view. Not on an arm64 host whose cores
+    /// are of more than one kind, where the view depends on the core that builds the machine.
+    fn one_view_per_host() -> bool {
+        let mut kinds = std::collections::BTreeSet::new();
+        for cpu in fs::read_dir("/sys/devices/system/cpu")
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Ok(midr) = fs::read_to_string(cpu.path().join("regs/identification/midr_el1")) {
+                kinds.insert(midr);
+            }
+        }
+        if kinds.len() > 1 {
+            eprintln!(
+                "skipping the digest comparisons: this host's cores are of {} kinds",
+                kinds.len()
+            );
+        }
+        kinds.len() <= 1
+    }
+
     /// The binary's line says what the two library probes say in this process, the view's
     /// digest included.
     #[test]
@@ -191,7 +236,10 @@ mod x86_64_linux {
         let digest = kvm
             .ok()
             .map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        assert_eq!(view, digest);
+        assert_eq!(view.is_some(), digest.is_some());
+        if one_view_per_host() {
+            assert_eq!(view, digest);
+        }
     }
 
     /// A probe that runs out of descriptors says `kvm=0` and gives errno 24 as the reason,
@@ -208,6 +256,7 @@ mod x86_64_linux {
             eprintln!("skipping the descriptor limits: this host builds no machine ({reason})");
             return;
         }
+        let one_view = one_view_per_host();
         for limit in 4..=10 {
             let child = Command::new("sh")
                 .args([
@@ -227,7 +276,10 @@ mod x86_64_linux {
             match &report[0] {
                 None => {
                     assert!(limit > 5, "a machine built with {} descriptors", limit - 3);
-                    assert_eq!(limited_view, view, "limit {limit}");
+                    assert!(limited_view.is_some(), "limit {limit}");
+                    if one_view {
+                        assert_eq!(limited_view, view, "limit {limit}");
+                    }
                 }
                 Some(reason) => assert!(reason.contains("errno 24"), "limit {limit}: {reason}"),
             }
@@ -236,39 +288,31 @@ mod x86_64_linux {
 
     fn kvm_and_fixture() -> Option<(PathBuf, PathBuf)> {
         if !kvm_available() {
-            eprintln!("skipping Vivid monitor test: /dev/kvm is not available on this host");
+            eprintln!("skipping Vivid monitor test: KVM machine unavailable on this host");
             return None;
         }
 
-        if let Some(dir) = std::env::var_os("RVISOR_VIVID_FIXTURE") {
-            let base = PathBuf::from(dir);
-            let vmlinux = base.join("vmlinux");
-            let rootfs = base.join("rootfs.ext4");
-            assert!(
-                vmlinux.is_file(),
-                "RVISOR_VIVID_FIXTURE is set, but {} does not exist",
-                vmlinux.display()
-            );
-            assert!(
-                rootfs.is_file(),
-                "RVISOR_VIVID_FIXTURE is set, but {} does not exist",
-                rootfs.display()
-            );
-            return Some((vmlinux, rootfs));
-        }
-
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/x86_64-vivid");
-        let vmlinux = base.join("vmlinux");
+        let (default_dir, kernel_name) = FIXTURE;
+        let dir = std::env::var_os("RVISOR_VIVID_FIXTURE");
+        let base = dir.as_deref().map(PathBuf::from).unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/fixtures")
+                .join(default_dir)
+        });
+        let kernel = base.join(kernel_name);
         let rootfs = base.join("rootfs.ext4");
-        if vmlinux.is_file() && rootfs.is_file() {
-            Some((vmlinux, rootfs))
-        } else {
-            eprintln!(
-                "skipping Vivid monitor test: RVISOR_VIVID_FIXTURE is unset and {} does not exist",
-                base.display()
-            );
-            None
+        for file in [&kernel, &rootfs] {
+            if !file.is_file() {
+                assert!(
+                    dir.is_none(),
+                    "RVISOR_VIVID_FIXTURE is set, but {} does not exist",
+                    file.display()
+                );
+                eprintln!("skipping Vivid monitor test: missing {}", file.display());
+                return None;
+            }
         }
+        Some((kernel, rootfs))
     }
 
     fn copy_rootfs_into(fixture_rootfs: &Path, dir: &Path) -> PathBuf {
@@ -362,7 +406,7 @@ mod x86_64_linux {
 
     fn spawn_fixture_monitor(
         dir: &Path,
-        vmlinux: &Path,
+        kernel: &Path,
         rootfs: &Path,
         cmdline: &str,
     ) -> (ChildGuard, PathBuf, PathBuf) {
@@ -370,7 +414,7 @@ mod x86_64_linux {
         let journal_path = dir.join("exit.journal");
         let sock_s = sock_path.to_str().expect("utf8 sock path");
         let journal_s = journal_path.to_str().expect("utf8 journal path");
-        let kernel_s = vmlinux.to_str().expect("utf8 kernel path");
+        let kernel_s = kernel.to_str().expect("utf8 kernel path");
         let rootfs_s = rootfs.to_str().expect("utf8 rootfs path");
         let child = ChildGuard::spawn(&[
             "--control-socket",
@@ -393,13 +437,13 @@ mod x86_64_linux {
 
     #[test]
     fn monitor_start_to_ready() {
-        let Some((vmlinux, fixture_rootfs)) = kvm_and_fixture() else {
+        let Some((kernel, fixture_rootfs)) = kvm_and_fixture() else {
             return;
         };
         let dir = TempDir::new("start-ready");
         let rootfs = copy_rootfs_into(&fixture_rootfs, dir.path());
         let (mut child, sock_path, journal_path) =
-            spawn_fixture_monitor(dir.path(), &vmlinux, &rootfs, "init=/sbin/vivid-init");
+            spawn_fixture_monitor(dir.path(), &kernel, &rootfs, "init=/sbin/vivid-init");
 
         let mut client =
             connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
@@ -452,13 +496,13 @@ mod x86_64_linux {
 
     #[test]
     fn monitor_terminate_writes_journal_before_exited_and_answers_second_client() {
-        let Some((vmlinux, fixture_rootfs)) = kvm_and_fixture() else {
+        let Some((kernel, fixture_rootfs)) = kvm_and_fixture() else {
             return;
         };
         let dir = TempDir::new("terminate");
         let rootfs = copy_rootfs_into(&fixture_rootfs, dir.path());
         let (mut child, sock_path, journal_path) =
-            spawn_fixture_monitor(dir.path(), &vmlinux, &rootfs, "init=/sbin/vivid-init");
+            spawn_fixture_monitor(dir.path(), &kernel, &rootfs, "init=/sbin/vivid-init");
 
         let mut client1 =
             connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
@@ -523,21 +567,21 @@ mod x86_64_linux {
 
     #[test]
     fn monitor_guest_self_exit_via_reboot() {
-        let Some((vmlinux, fixture_rootfs)) = kvm_and_fixture() else {
+        let Some((kernel, fixture_rootfs)) = kvm_and_fixture() else {
             return;
         };
         let dir = TempDir::new("guest-self-exit");
         let rootfs = copy_rootfs_into(&fixture_rootfs, dir.path());
         let (mut child, sock_path, journal_path) = spawn_fixture_monitor(
             dir.path(),
-            &vmlinux,
+            &kernel,
             &rootfs,
             "init=/sbin/vivid-init vivid.exit=reboot",
         );
 
         let mut client =
             connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
-        let start = sample_cold_boot(303, 60_000);
+        let start = sample_cold_boot(303, BOOT_EXIT_TIMEOUT.as_millis() as u64 + 30_000);
         send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
         let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
         assert_eq!(msg, WardenControlMessage::Ready);
@@ -566,13 +610,15 @@ mod x86_64_linux {
 
     const INIT_TOKEN: &[u8] = b"VIVID-INITRD-INIT-RAN";
 
+    const INIT_BASE: u32 = 0x40_0000;
+    const INIT_CODE_OFF: u32 = 120;
+    const INIT_NAMES: &[u8] = b"devtmpfs\0/dev\0/dev/vda\0";
+
     /// A static x86-64 program for `/init`: mounts devtmpfs on `/dev`, writes [`INIT_TOKEN`] at the
     /// start of `/dev/vda`, and restarts the machine with `reboot(2)` and its magic numbers.
+    #[cfg(target_arch = "x86_64")]
     fn token_writing_init() -> Vec<u8> {
-        const BASE: u32 = 0x40_0000;
-        const CODE_OFF: u32 = 120;
         const CODE_LEN: u32 = 85;
-        const NAMES: &[u8] = b"devtmpfs\0/dev\0/dev/vda\0";
         const EAX: u8 = 0xb8;
         const EDX: u8 = 0xba;
         const ESI: u8 = 0xbe;
@@ -582,7 +628,7 @@ mod x86_64_linux {
             code.push(register);
             code.extend_from_slice(&value.to_le_bytes());
         }
-        let names = BASE + CODE_OFF + CODE_LEN;
+        let names = INIT_BASE + INIT_CODE_OFF + CODE_LEN;
         let mut code = Vec::new();
         mov(&mut code, EDI, names); // mount("devtmpfs", "/dev", "devtmpfs", 0, NULL)
         mov(&mut code, ESI, names + 9);
@@ -596,7 +642,7 @@ mod x86_64_linux {
         mov(&mut code, EAX, 2);
         code.extend_from_slice(&SYSCALL);
         code.extend_from_slice(&[0x89, 0xc7]); // mov edi, eax; write(fd, token, len)
-        mov(&mut code, ESI, names + NAMES.len() as u32);
+        mov(&mut code, ESI, names + INIT_NAMES.len() as u32);
         mov(&mut code, EDX, INIT_TOKEN.len() as u32);
         mov(&mut code, EAX, 1);
         code.extend_from_slice(&SYSCALL);
@@ -607,17 +653,62 @@ mod x86_64_linux {
         code.extend_from_slice(&SYSCALL);
         code.extend_from_slice(&[0xeb, 0xfe]); // jmp .
         assert_eq!(code.len(), CODE_LEN as usize);
-        code.extend_from_slice(NAMES);
+        code.extend_from_slice(INIT_NAMES);
         code.extend_from_slice(INIT_TOKEN);
 
-        let len = u64::from(CODE_OFF) + code.len() as u64;
-        let base = u64::from(BASE);
+        init_elf(&code, 62, 4096) // EM_X86_64
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn token_writing_init() -> Vec<u8> {
+        const WORDS: usize = 27;
+        let program: [u32; WORDS] = [
+            0x1000_0009 | ((WORDS as u32) << 5),             // adr x9, names
+            0xaa09_03e0,                                     // mov x0, x9 (devtmpfs)
+            0x9100_2521,                                     // add x1, x9, #9 (/dev)
+            0xaa09_03e2,                                     // mov x2, x9 (devtmpfs)
+            0xd280_0003,                                     // movz x3, #0
+            0xd280_0004,                                     // movz x4, #0
+            0xd280_0508,                                     // movz x8, #40 (mount)
+            0xd400_0001,                                     // svc #0
+            0x9280_0c60,                                     // movn x0, #99 (AT_FDCWD)
+            0x9100_3921,                                     // add x1, x9, #14 (/dev/vda)
+            0xd282_0022,                                     // movz x2, #0x1001
+            0xf2a0_0202, // movk x2, #0x10, lsl #16 (O_WRONLY | O_SYNC)
+            0xd280_0708, // movz x8, #56 (openat)
+            0xd400_0001, // svc #0 (fd in x0)
+            0x9100_0121 | ((INIT_NAMES.len() as u32) << 10), // add x1, x9, #23 (token)
+            0xd280_0002 | ((INIT_TOKEN.len() as u32) << 5), // movz x2, #21
+            0xd280_0808, // movz x8, #64 (write)
+            0xd400_0001, // svc #0
+            0x529b_d5a0, // movz w0, #0xdead
+            0x72bf_dc20, // movk w0, #0xfee1, lsl #16
+            0x5283_2d21, // movz w1, #0x1969
+            0x72a5_0241, // movk w1, #0x2812, lsl #16
+            0x5288_ace2, // movz w2, #0x4567
+            0x72a0_2462, // movk w2, #0x0123, lsl #16
+            0xd280_11c8, // movz x8, #142 (reboot)
+            0xd400_0001, // svc #0
+            0x1400_0000, // b .
+        ];
+        let mut code = Vec::new();
+        for word in program {
+            code.extend_from_slice(&word.to_le_bytes());
+        }
+        code.extend_from_slice(INIT_NAMES);
+        code.extend_from_slice(INIT_TOKEN);
+        init_elf(&code, 183, 1 << 16) // EM_AARCH64
+    }
+
+    fn init_elf(code: &[u8], machine: u16, align: u64) -> Vec<u8> {
+        let len = u64::from(INIT_CODE_OFF) + code.len() as u64;
+        let base = u64::from(INIT_BASE);
         let mut elf = Vec::new();
         elf.extend_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
         elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        elf.extend_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf.extend_from_slice(&machine.to_le_bytes());
         elf.extend_from_slice(&1u32.to_le_bytes());
-        elf.extend_from_slice(&(base + u64::from(CODE_OFF)).to_le_bytes());
+        elf.extend_from_slice(&(base + u64::from(INIT_CODE_OFF)).to_le_bytes());
         elf.extend_from_slice(&64u64.to_le_bytes()); // program headers follow the header
         elf.extend_from_slice(&0u64.to_le_bytes());
         elf.extend_from_slice(&0u32.to_le_bytes());
@@ -626,10 +717,10 @@ mod x86_64_linux {
         }
         elf.extend_from_slice(&1u32.to_le_bytes()); // PT_LOAD
         elf.extend_from_slice(&5u32.to_le_bytes()); // read and execute
-        for word in [0, base, base, len, len, 4096] {
+        for word in [0, base, base, len, len, align] {
             elf.extend_from_slice(&word.to_le_bytes());
         }
-        elf.extend_from_slice(&code);
+        elf.extend_from_slice(code);
         elf
     }
 
@@ -664,10 +755,10 @@ mod x86_64_linux {
     /// program leaves a token on the disk, which nothing else writes, and restarts the machine.
     #[test]
     fn monitor_boots_the_init_of_its_initial_ram_disk() {
-        let Some((vmlinux, _)) = kvm_and_fixture() else {
+        let Some((kernel, _)) = kvm_and_fixture() else {
             return;
         };
-        let config = fs::read_to_string(vmlinux.with_file_name("kernel.config"))
+        let config = fs::read_to_string(kernel.with_file_name("kernel.config"))
             .expect("read Vivid fixture kernel.config");
         assert!(
             config.lines().any(|line| line == "CONFIG_BLK_DEV_INITRD=y"),
@@ -696,7 +787,7 @@ mod x86_64_linux {
             "--exit-journal",
             journal_path.to_str().expect("utf8 journal path"),
             "--kernel",
-            vmlinux.to_str().expect("utf8 kernel path"),
+            kernel.to_str().expect("utf8 kernel path"),
             "--initrd",
             initrd.to_str().expect("utf8 initrd path"),
             "--root-disk",
@@ -704,7 +795,7 @@ mod x86_64_linux {
         ]);
         let mut client =
             connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
-        let start = sample_cold_boot(309, 60_000);
+        let start = sample_cold_boot(309, BOOT_EXIT_TIMEOUT.as_millis() as u64 + 30_000);
         send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
         let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
         assert_eq!(msg, WardenControlMessage::Ready);
@@ -733,7 +824,7 @@ mod x86_64_linux {
         assert!(made.success());
         let large = dir.path().join("large");
         fs::File::create(&large)
-            .and_then(|file| file.set_len((32 << 20) + 1))
+            .and_then(|file| file.set_len(MIN_RAM_BYTES + 1))
             .expect("create large file");
         let resolve = error_codes::IMAGE_RESOLVE_FAILED;
         let cases = [
@@ -742,35 +833,43 @@ mod x86_64_linux {
             (fifo, resolve, "not a regular file"),
             (large, error_codes::RUNTIME_INIT_FAILED, "does not fit"),
         ];
-        for (seq, (initrd, code, reason)) in cases.into_iter().enumerate() {
-            let sock_path = dir.path().join(format!("warden-{seq}.sock"));
-            let journal_path = dir.path().join(format!("exit-{seq}.journal"));
-            let mut child = ChildGuard::spawn(&[
-                "--control-socket",
-                sock_path.to_str().expect("utf8 sock path"),
-                "--exit-journal",
-                journal_path.to_str().expect("utf8 journal path"),
-                "--kernel",
-                kernel.to_str().expect("utf8 kernel path"),
-                "--initrd",
-                initrd.to_str().expect("utf8 initrd path"),
-                "--memory-mib",
-                "32",
-            ]);
-            let mut client =
-                connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
-            let start = sample_cold_boot(420 + seq as u64, 60_000);
-            send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
-            let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
-            let WardenControlMessage::Error { code: got, message } = msg else {
-                panic!("expected Error for {}, got {msg:?}", initrd.display());
-            };
-            assert_eq!(got, code, "{message}");
-            assert!(message.contains(reason), "{message}");
-            drop(client);
-            let (status, _, stderr) = child.wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
-            assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+        for (initrd, code, reason) in cases {
+            assert_initrd_refused(&kernel, &initrd, MIN_RAM_BYTES >> 20, code, reason);
         }
+    }
+
+    fn assert_initrd_refused(
+        kernel: &Path,
+        initrd: &Path,
+        memory_mib: u64,
+        code: i32,
+        reason: &str,
+    ) {
+        let dir = TempDir::new("initrd-start");
+        let sock_path = dir.path().join("warden.sock");
+        let mut child = ChildGuard::spawn(&[
+            "--job-dir",
+            dir.path().to_str().unwrap(),
+            "--kernel",
+            kernel.to_str().expect("utf8 kernel path"),
+            "--initrd",
+            initrd.to_str().expect("utf8 initrd path"),
+            "--memory-mib",
+            &memory_mib.to_string(),
+        ]);
+        let mut client =
+            connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
+        let start = sample_cold_boot(420, 60_000);
+        send_msg(&mut client, 1, &WardenControlMessage::StartColdBoot(start));
+        let (_, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+        let WardenControlMessage::Error { code: got, message } = msg else {
+            panic!("expected Error for {}, got {msg:?}", initrd.display());
+        };
+        assert_eq!(got, code, "{message}");
+        assert!(message.contains(reason), "{message}");
+        drop(client);
+        let (status, _, stderr) = child.wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
+        assert_eq!(status.code(), Some(0), "stderr: {stderr}");
     }
 
     #[test]
@@ -902,13 +1001,13 @@ mod x86_64_linux {
 
     #[test]
     fn monitor_refuses_unsupported_commands_without_ending_machine() {
-        let Some((vmlinux, fixture_rootfs)) = kvm_and_fixture() else {
+        let Some((kernel, fixture_rootfs)) = kvm_and_fixture() else {
             return;
         };
         let dir = TempDir::new("refusals");
         let rootfs = copy_rootfs_into(&fixture_rootfs, dir.path());
         let (mut child, sock_path, journal_path) =
-            spawn_fixture_monitor(dir.path(), &vmlinux, &rootfs, "init=/sbin/vivid-init");
+            spawn_fixture_monitor(dir.path(), &kernel, &rootfs, "init=/sbin/vivid-init");
 
         let mut client =
             connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
@@ -1074,6 +1173,10 @@ mod x86_64_linux {
         let s = sock.to_str().unwrap();
         let j = journal.to_str().unwrap();
         let k = kernel.to_str().unwrap();
+        let too_many_vcpus = (MAX_VCPUS + 1).to_string();
+        let min_mib = MIN_RAM_BYTES >> 20;
+        let too_small = (min_mib - 2).to_string();
+        let unaligned = (min_mib + 1).to_string();
 
         let cases: &[(&[&str], &str)] = &[
             (
@@ -1115,7 +1218,7 @@ mod x86_64_linux {
                     "--kernel",
                     k,
                     "--vcpus",
-                    "255",
+                    &too_many_vcpus,
                 ],
                 "--vcpus",
             ),
@@ -1128,7 +1231,7 @@ mod x86_64_linux {
                     "--kernel",
                     k,
                     "--memory-mib",
-                    "16",
+                    &too_small,
                 ],
                 "--memory-mib",
             ),
@@ -1141,7 +1244,7 @@ mod x86_64_linux {
                     "--kernel",
                     k,
                     "--memory-mib",
-                    "33",
+                    &unaligned,
                 ],
                 "--memory-mib",
             ),
@@ -1212,13 +1315,13 @@ mod x86_64_linux {
 
     #[test]
     fn monitor_survives_worker_disconnect_and_reconnect() {
-        let Some((vmlinux, fixture_rootfs)) = kvm_and_fixture() else {
+        let Some((kernel, fixture_rootfs)) = kvm_and_fixture() else {
             return;
         };
         let dir = TempDir::new("reconnect");
         let rootfs = copy_rootfs_into(&fixture_rootfs, dir.path());
         let (mut child, sock_path, journal_path) =
-            spawn_fixture_monitor(dir.path(), &vmlinux, &rootfs, "init=/sbin/vivid-init");
+            spawn_fixture_monitor(dir.path(), &kernel, &rootfs, "init=/sbin/vivid-init");
 
         let mut client1 =
             connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
@@ -1270,13 +1373,13 @@ mod x86_64_linux {
 
     #[test]
     fn monitor_lease_fence_expiry_ends_machine() {
-        let Some((vmlinux, fixture_rootfs)) = kvm_and_fixture() else {
+        let Some((kernel, fixture_rootfs)) = kvm_and_fixture() else {
             return;
         };
         let dir = TempDir::new("lease-expiry");
         let rootfs = copy_rootfs_into(&fixture_rootfs, dir.path());
         let (mut child, sock_path, journal_path) =
-            spawn_fixture_monitor(dir.path(), &vmlinux, &rootfs, "init=/sbin/vivid-init");
+            spawn_fixture_monitor(dir.path(), &kernel, &rootfs, "init=/sbin/vivid-init");
 
         let mut client =
             connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
@@ -1307,13 +1410,13 @@ mod x86_64_linux {
 
     #[test]
     fn monitor_renewed_lease_outlives_its_first_deadline() {
-        let Some((vmlinux, fixture_rootfs)) = kvm_and_fixture() else {
+        let Some((kernel, fixture_rootfs)) = kvm_and_fixture() else {
             return;
         };
         let dir = TempDir::new("lease-renew");
         let rootfs = copy_rootfs_into(&fixture_rootfs, dir.path());
         let (mut child, sock_path, _journal_path) =
-            spawn_fixture_monitor(dir.path(), &vmlinux, &rootfs, "init=/sbin/vivid-init");
+            spawn_fixture_monitor(dir.path(), &kernel, &rootfs, "init=/sbin/vivid-init");
 
         let mut client =
             connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);

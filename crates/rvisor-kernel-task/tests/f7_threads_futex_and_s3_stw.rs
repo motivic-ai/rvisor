@@ -41,8 +41,8 @@ use rvisor_kernel_task::{
     RestartKind, RobustListState, SleepResult, SnapshotClocks, StopTheWorldCoordinator,
     StopWorldError, TASK_FLAG_STOP_REQUESTED, TaskHandleSet, TaskTables, ThreadCloneOptions,
     WAIT_FLAG_EXCLUSIVE, WCONTINUED, WNOHANG, WNOWAIT, WUNTRACED, WaitChildError, WaitChildResult,
-    WaitKind, WaitResult, WakeKind, apply_signed_offset, futex_wake_op_val3, wcoredump,
-    wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped, wstatus_exited,
+    WaitKind, WaitResult, WakeKind, apply_signed_offset, futex_wake_op_val3, group_exit_signaled,
+    wcoredump, wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped, wstatus_exited,
     wstatus_signaled, wstopsig, wtermsig,
 };
 
@@ -1599,6 +1599,72 @@ fn f7_robust_list_exit_sets_owner_died_and_wakes_waiter() {
 // ============================================================================
 
 #[test]
+fn stw_membership_exec_before_service_parks() {
+    common::test_host();
+    let domain = QuiescenceDomain::new();
+    let coord = domain.register();
+    let tasks = TaskTables::new(domain.clone()).unwrap();
+    let parent = tasks
+        .spawn_init_process(&coord, TaskHandleSet::default())
+        .unwrap();
+    let stw = StopTheWorldCoordinator::new();
+    let timeout = Duration::from_secs(3);
+    let ready = Barrier::new(2);
+
+    thread::scope(|s| {
+        let service = s.spawn(|| {
+            let mut reg = domain.register();
+            ready.wait();
+            let deadline = Instant::now() + timeout;
+            while !reg.is_park_requested() {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let child = tasks
+                .spawn_exec_process(&reg, TaskHandleSet::default())
+                .unwrap();
+            assert!(tasks.park_if_stop_requested(child.owner, &mut reg).1);
+        });
+        let (kick, kicked) = std::sync::mpsc::channel();
+        let parent_domain = &domain;
+        let parent_tasks = &tasks;
+        let parent_worker = s.spawn(move || {
+            let mut reg = parent_domain.register();
+            kicked.recv_timeout(timeout).unwrap();
+            assert!(
+                parent_tasks
+                    .park_if_stop_requested(parent.owner, &mut reg)
+                    .1
+            );
+        });
+        ready.wait();
+        let guard = stw
+            .stop_the_world_with_caller(&tasks, &domain, Some(&coord), timeout, |_| {
+                let _ = kick.send(());
+            })
+            .unwrap();
+        let alive = tasks.alive_tasks();
+        assert_eq!(alive.len(), 2);
+        for task in alive {
+            assert!(
+                tasks.is_task_stop_requested(task),
+                "alive task {task:?} has no stop request"
+            );
+            assert!(tasks.waiters().is_parked_for_stop(task));
+            assert_eq!(tasks.ownership_state(task), Some(OwnershipState::Parked));
+            assert!(guard.parked_tasks().contains(&task));
+        }
+        assert!(!parent_worker.is_finished());
+        assert!(!service.is_finished());
+        guard.resume();
+    });
+    for task in tasks.alive_tasks() {
+        assert!(!tasks.is_task_stop_requested(task));
+        assert!(!tasks.waiters().is_parked_for_stop(task));
+    }
+}
+
+#[test]
 fn s3_stw_8_threads_20_cycles_mixed_workloads() {
     let _host = common::test_host();
     let domain = QuiescenceDomain::new();
@@ -2689,6 +2755,56 @@ fn regression_stw_duration_max_panic_recovery_and_concurrent_exit() {
 //     clone_thread/clone_process races, reap_thread_group guards,
 //     notify_clone_reset with multiple WAIT_FLAG_EXCLUSIVE, request_stop_all)
 // ============================================================================
+
+#[test]
+fn group_exit_status_is_the_wait_status_whatever_the_last_thread_exits_with() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let mut deferred = DeferredList::new();
+    let init = tasks
+        .spawn_init_process(&thread, TaskHandleSet::default())
+        .unwrap();
+    let dumped = ExitStatus::Signaled {
+        signo: SIGSEGV,
+        core_dumped: true,
+    };
+    for (group, own, want) in [
+        (
+            group_exit_signaled(SIGKILL, false),
+            ExitStatus::Normal(3),
+            wstatus_signaled(SIGKILL, false),
+        ),
+        (
+            group_exit_signaled(SIGSEGV, true),
+            ExitStatus::Normal(3),
+            wstatus_signaled(SIGSEGV, true),
+        ),
+        (5, ExitStatus::Normal(3), wstatus_exited(5)),
+        (5, dumped, wstatus_exited(5)),
+    ] {
+        let child = tasks
+            .fork_process(&init.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        tasks.initiate_group_exit(child.thread_group, group);
+        let exit = tasks.exit_task_with_status(child.owner, own, &thread);
+        assert!(exit.was_last_in_group && exit.group_exited);
+        assert_eq!(exit.wait_status, want, "group {group:#x}, own {own:?}");
+        let reaped = tasks
+            .wait_for_child(
+                &init.owner,
+                child.tgid as i32,
+                0,
+                &mut thread,
+                &mut deferred,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!((reaped.pid, reaped.wstatus), (child.tgid, want));
+        tasks.drain_deferred_list(&mut deferred, &thread, |_| {});
+    }
+}
 
 #[test]
 fn regression_process_lifecycle_races_and_clone_reset_exclusive() {

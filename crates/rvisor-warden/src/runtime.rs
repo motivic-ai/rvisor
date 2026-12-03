@@ -2189,10 +2189,12 @@ impl RunningSandbox {
         self.control.send_sigterm(&ctrl_thread)
     }
 
-    /// Queue `SIGKILL` to the guest thread group and kick the running vCPU.
+    /// Kill all guest groups before waking tasks blocked in the GPU broker.
     pub fn send_sigkill(&self) -> Result<bool, Errno> {
-        let ctrl_thread = self.quiescence.register();
-        self.control.send_sigkill(&ctrl_thread)
+        let result = self.control.send_sigkill(&self.quiescence.register());
+        self.executor.kill_all();
+        abandon_gpu_broker(&self.installed_gpus);
+        result
     }
 
     pub fn discard_console_output(&self) {
@@ -2309,14 +2311,17 @@ impl RunningSandbox {
         let quiescence = Arc::clone(&self.quiescence);
         let breaches = Arc::clone(&self.lease_breaches);
         let console_output = Arc::clone(&self.console_output);
+        let installed_gpus = self.installed_gpus.clone();
+        let executor = self.executor.clone();
         guardian.set_breach_callback(Arc::new(move |ev: &DeadlineBreachEvent| {
             breaches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(ev.clone());
             console_output.discard();
-            let ctrl_thread = quiescence.register();
-            let _ = control.send_sigkill(&ctrl_thread);
+            let _ = control.send_sigkill(&quiescence.register());
+            executor.kill_all();
+            abandon_gpu_broker(&installed_gpus);
         }));
         let watchdog = guardian.spawn_watchdog(max_poll_interval).map_err(|err| {
             WardenError::Internal(format!("failed to spawn LeaseGuardian watchdog: {err}"))
@@ -2707,6 +2712,15 @@ impl Drop for VdsoOwner {
         }
     }
 }
+
+pub(crate) fn abandon_gpu_broker(installed_gpus: &Option<Weak<InstalledSandboxGpus>>) {
+    if let Some(gpus) = installed_gpus.as_ref().and_then(Weak::upgrade) {
+        gpus.abandon_broker();
+    }
+}
+
+/// Allow five seconds for snapshot teardown to reap guest tasks on a busy host.
+pub(crate) const SNAPSHOT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long tasks may outlive init (after its `SIGKILL` to them) before the
 /// warden kills them again, and then gives up on them.
