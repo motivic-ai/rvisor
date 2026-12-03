@@ -114,31 +114,6 @@ fn subproc_gpu_broker() {
     std::process::exit(0);
 }
 
-fn standin_root_ioctl(request: u64, block: &mut [u8], uuid: &str) -> Result<i32, i32> {
-    use rvisor_warden_gpuio::nv_query as rm;
-
-    let iowr = |nr, size| rm::linux_iowr(rm::NV_IOCTL_MAGIC, nr, size);
-    if request == iowr(rm::NV_ESC_RM_ALLOC, rm::NVOS64_SIZE)
-        && block[..] == rm::encode_nvos64_alloc(0, 0, 0, rm::NV01_ROOT_CLIENT, 0, 0)
-    {
-        block[8..12].copy_from_slice(&1u32.to_le_bytes());
-    } else if request == iowr(rm::NV_ESC_RM_CONTROL, rm::NVOS54_SIZE)
-        && block.len() == 64 + rm::GPU_UUID_PARAMS_SIZE
-        && block[8..12] == rm::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID.to_le_bytes()
-        && block[64..] == rm::encode_gpu_uuid_req(0x300, rm::UuidFormat::Binary)
-    {
-        let uuid = rvisor_warden_gpu::inventory::parse_gpu_uuid(uuid).unwrap();
-        let params = &mut block[64..];
-        params[8..24].copy_from_slice(uuid.as_bytes());
-        params[264..].copy_from_slice(&16u32.to_le_bytes());
-    } else if request != iowr(rm::NV_ESC_RM_FREE, rm::NVOS00_SIZE)
-        || block[..] != rm::encode_nvos00_free(1, 1, 1)
-    {
-        return Err(ENOTTY);
-    }
-    Ok(0)
-}
-
 /// Answers the card table and root-client UUID check on the control node.
 fn standin_driver(fd: i32, request: u64, block: &mut [u8]) -> Result<i32, i32> {
     let node = fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| ENOTTY)?;
@@ -147,7 +122,7 @@ fn standin_driver(fd: i32, request: u64, block: &mut [u8]) -> Result<i32, i32> {
         return Err(ENOTTY);
     }
     if request != card_info {
-        return standin_root_ioctl(request, block, UUID);
+        return rvisor_warden_gpu::sandbox::standin_uuid_check(request, block, 0x300, UUID);
     }
     if block.len() != 32 * CARD_INFO_SIZE {
         return Err(ENOTTY);
