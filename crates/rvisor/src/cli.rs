@@ -4906,10 +4906,25 @@ fn cmd_local(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
             print_subcommand_help("local");
             Ok(EXIT_OK)
         }
+        "status" => {
+            let dir = match &args[1..] {
+                [flag, dir] if flag == "--state-dir" => dir,
+                _ => {
+                    return Err(CliExit::usage(
+                        "usage: rvisor local status --state-dir <DIR>",
+                    ));
+                }
+            };
+            let path = PathBuf::from(dir).join(crate::local::LOCAL_STATUS_FILE);
+            let status = std::fs::read_to_string(path)
+                .map_err(|e| CliExit::err(format!("read local stack status: {e}")))?;
+            print!("{status}");
+            Ok(EXIT_OK)
+        }
         "up" => cmd_local_up(global, &args[1..]),
         "smoke" => cmd_local_smoke(global, &args[1..]),
         other => Err(CliExit::usage(format!(
-            "unknown `local` subcommand `{other}` (expected `up` or `smoke`)"
+            "unknown `local` subcommand `{other}` (expected `up`, `status` or `smoke`)"
         ))),
     }
 }
@@ -5059,6 +5074,13 @@ fn parse_local_opts(
             }
             "--exit-on-stdin-eof" => {
                 opts.exit_on_stdin_eof = true;
+            }
+            "--edge" if subcommand_name == "local up" => opts.edge = true,
+            "--edge-service-id" if subcommand_name == "local up" => {
+                opts.edge_service_id = Some(next_value(args, &mut i, "--edge-service-id")?);
+            }
+            arg if subcommand_name == "local up" && arg.starts_with("--edge-service-id=") => {
+                opts.edge_service_id = Some(arg["--edge-service-id=".len()..].to_owned());
             }
             "--data-relay" => {
                 opts.data_relay = true;
@@ -5598,6 +5620,7 @@ fn print_subcommand_help(cmd: &str) {
         "local" | "up" | "local up" | "local smoke" => println!(
             "Usage:\n\
              \x20 rvisor local up [OPTIONS]    (alias: rvisor up)\n\
+             \x20 rvisor local status --state-dir <DIR>\n\
              \x20 rvisor local smoke [OPTIONS]\n\n\
              Options:\n\
              \x20 --mode <auto|real|sim>       Stack backend (default: auto; real when binaries are ready)\n\
@@ -5625,6 +5648,8 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
              \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\
              \x20 --net                        Enable virtual-switch networking on --worker real (default: enabled)\n\
+             \x20 --edge                       Start a local service router (Linux CAP_NET_ADMIN, real networked workers)\n\
+             \x20 --edge-service-id <ID>       Service served by --edge (default: default)\n\
              \x20 --no-net                     Disable virtual-switch networking on --worker real\n\
              \x20 --egress-uplink <none|host>  Internet egress uplink mode on --worker real (default: host)\n\
              \x20 --egress-uplink-allow <CIDR> CIDR permitted by host egress uplink (repeatable; requires --egress-uplink host)\n\
@@ -5645,6 +5670,32 @@ mod tests {
 
     fn s(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn local_edge_options() {
+        let parse =
+            |args: &[&str]| parse_local_opts(&mut GlobalOpts::default(), &s(args), "local up");
+        assert!(!parse(&[]).unwrap().unwrap().edge);
+        for args in [
+            &["--bin-dir", ".", "--edge", "--edge-service-id", "web"][..],
+            &["--bin-dir", ".", "--edge-service-id=web", "--edge"],
+        ] {
+            let opts = parse(args).unwrap().unwrap();
+            assert!(opts.edge);
+            assert_eq!(opts.edge_service_id.as_deref(), Some("web"));
+        }
+        for args in [
+            &["--edge", "--mode", "sim"][..],
+            &["--worker", "null", "--edge"],
+            &["--edge", "--no-net"],
+            &["--edge-service-id", "web"],
+            &["--edge", "--edge-service-id"],
+            &["--edge", "--edge-service-id="],
+            &["--edge", "--edge-service-id=bad/path"],
+        ] {
+            assert_eq!(parse(args).unwrap_err().code, EXIT_USAGE);
+        }
     }
 
     #[test]
