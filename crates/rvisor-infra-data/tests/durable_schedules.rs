@@ -727,23 +727,25 @@ fn counter_delta_follows_pending_add() {
     let add = thread::spawn(move || writer.counter_add(oid, 1, true));
     wait_for(&log.entered);
     let before = log.last_index();
-    let timer = release_soon(&log);
+    let slots = [rvisor_infra_data::CounterDeltaSlot {
+        region_id: 2,
+        pos: 7,
+        neg: 0,
+    }];
+    // While the preceding add is still pending, logged SyncCounterDelta refuses immediately
+    // with TxConflict instead of blocking; once the add settles, retry merges after it.
+    assert!(matches!(
+        client(&server).sync_counter_delta("test", "obj", 2, &slots),
+        Err(DataError::TxConflict(_))
+    ));
+    assert_eq!(log.last_index(), before);
+    log.release.store(true, Ordering::Release);
+    assert_eq!(join(add).unwrap(), 1);
     let merged = client(&server)
-        .sync_counter_delta(
-            "test",
-            "obj",
-            2,
-            &[rvisor_infra_data::CounterDeltaSlot {
-                region_id: 2,
-                pos: 7,
-                neg: 0,
-            }],
-        )
+        .sync_counter_delta("test", "obj", 2, &slots)
         .unwrap();
     assert_eq!(merged, 8);
-    assert_eq!(join(add).unwrap(), 1);
     assert_eq!(log.last_index(), before + 1);
-    join(timer);
 }
 
 #[test]
@@ -752,26 +754,26 @@ fn dict_delta_follows_pending_put() {
     *log.next_action.lock().unwrap() = Action::HoldReceipt;
     let put = thread::spawn(move || writer.dict_put(oid, &[("key", "local")], true));
     wait_for(&log.entered);
-    let timer = release_soon(&log);
-    // The remote version predates the put, so it must lose the merge.
+    let deltas = [rvisor_infra_data::DictDeltaEntry {
+        key: b"key".to_vec(),
+        deleted: false,
+        hlc_ms: 1,
+        logical: 0,
+        region_id: 2,
+        value: b"remote".to_vec(),
+    }];
+    // While the preceding put is still pending, logged SyncDictDelta refuses immediately with
+    // TxConflict; once the put settles, retry sees it and the older remote version loses.
+    assert!(matches!(
+        client(&server).sync_dict_delta("test", "obj", 2, &deltas),
+        Err(DataError::TxConflict(_))
+    ));
+    log.release.store(true, Ordering::Release);
+    join(put).unwrap();
     let merged = client(&server)
-        .sync_dict_delta(
-            "test",
-            "obj",
-            2,
-            &[rvisor_infra_data::DictDeltaEntry {
-                key: b"key".to_vec(),
-                deleted: false,
-                hlc_ms: 1,
-                logical: 0,
-                region_id: 2,
-                value: b"remote".to_vec(),
-            }],
-        )
+        .sync_dict_delta("test", "obj", 2, &deltas)
         .unwrap();
     assert_eq!(merged, 0);
-    join(put).unwrap();
-    join(timer);
 }
 
 #[test]
@@ -1095,12 +1097,17 @@ fn an_empty_counter_delta_returns_a_value_not_behind_a_committed_add() {
     *log.next_action.lock().unwrap() = Action::HoldReceipt;
     let add = thread::spawn(move || c.counter_add(oid, 1, true));
     wait_for(&log.entered);
-    let timer = release_soon(&log);
+    // While the committed add is still pending apply, an empty replicated SyncCounterDelta
+    // refuses immediately with TxConflict rather than returning a stale value or blocking.
+    assert!(matches!(
+        client(&server).sync_counter_delta("test", "obj", 2, &[]),
+        Err(DataError::TxConflict(_))
+    ));
+    log.release.store(true, Ordering::Release);
+    join(add).unwrap();
     let value = client(&server)
         .sync_counter_delta("test", "obj", 2, &[])
         .unwrap();
-    join(timer);
-    join(add).unwrap();
     server.shutdown();
     assert_eq!(value, 1);
 }
