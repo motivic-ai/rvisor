@@ -24,14 +24,22 @@ cross-process mmap of a device descriptor, and UVM process binding. Prints one r
 report. Exits 0 with a 'no NVIDIA device nodes' line when /dev/nvidiactl is absent.
 
   --self-test         exercise everything that needs no NVIDIA device and assert on it
-  --only PROBE        run one of: env, q2, q3-sysmem, q3-vidmem, q4-flags0, q4-mps
+  --only PROBE        run one of: env, identity, q2, q3-sysmem, q3-vidmem, q4-flags0, q4-mps
                       (default: all, in one process)
   --abi-profile VER   use this version-tree profile (e.g. 580.196.11) for layouts
   --rounds N          latency rounds per transport (default 3)
   --iters N           timed calls per round (default 2000)
   --spin-ns NS,...    run q2 for count=256 and each time budget in nanoseconds";
 
-const PROBES: &[&str] = &["env", "q2", "q3-sysmem", "q3-vidmem", "q4-flags0", "q4-mps"];
+const PROBES: &[&str] = &[
+    "env",
+    "identity",
+    "q2",
+    "q3-sysmem",
+    "q3-vidmem",
+    "q4-flags0",
+    "q4-mps",
+];
 
 const FIONREAD: u64 = 0x541b;
 const SIOCGIFCONF: u64 = 0x8912;
@@ -338,11 +346,39 @@ fn run_q2_spin_compare(opts: &Opts) -> Result<(), String> {
     Ok(())
 }
 
+fn card_identity() -> Result<(), String> {
+    let cards = rvisor_warden_gpuio::nv_query::query_nvidia_gpus(Path::new("/dev"))
+        .map_err(|e| e.to_string())?;
+    let mut complete = !cards.is_empty();
+    for gpu in cards {
+        println!(
+            "    minor={} id={:#x} pci={} uuid={} uuid_bytes={:02x?} mig_mode={:?}",
+            gpu.minor_number,
+            gpu.gpu_id,
+            gpu.bus_location(),
+            gpu.uuid_ascii.as_deref().unwrap_or("unavailable"),
+            gpu.uuid_binary,
+            gpu.mig_mode
+        );
+        complete &= gpu.uuid_ascii.is_some() && gpu.uuid_binary.is_some() && gpu.mig_mode.is_some();
+    }
+    if !complete {
+        return Err("incomplete card identity or MIG mode".into());
+    }
+    Ok(())
+}
+
 fn probe_nvidia(opts: &Opts) -> i32 {
     println!("== native_gpu_probe (rvisor-warden-gpuio example) ==");
     let want = |p: &str| opts.only.as_deref().is_none_or(|o| o == p);
-    let abi = env_report(opts, want("env"));
     let mut failures = 0;
+    if want("identity") {
+        probe(&mut failures, "card identity and MIG mode", card_identity);
+        if opts.only.is_some() {
+            return i32::from(failures > 0);
+        }
+    }
+    let abi = env_report(opts, want("env"));
     let Some(abi) = abi else {
         if want("q2") {
             section("q2 broker hop (transport baseline only)");
