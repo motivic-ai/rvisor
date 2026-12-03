@@ -20,7 +20,7 @@ use rvisor_worker_switch::{
     MeshSet, MonotonicClock, NicPort, RateLimits, SandboxRegistration, SharedMemNicPort,
     StandbySwitch, Switch, SwitchConfig, SwitchError, SwitchUpgradeError, SystemUpstreamResolver,
     TunnelTransport, UdpTunnelTransport, UpgradeCommitSummary, UpgradePrepareSummary,
-    UpstreamResolver, decode_and_compile, derive_subkey,
+    UpstreamResolver, decode_and_compile, derive_subkey, intra_region_mac_key,
 };
 
 const NIC_HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -116,7 +116,7 @@ fn build_switch_config(
         tunnel_key,
         derive_subkey(&tunnel_key, b"rvisor-worker switch policy tokens"),
     );
-    config.tunnel_crypto.intra_region_key = Some(tunnel_key);
+    config.tunnel_crypto.intra_region_key = Some(intra_region_mac_key(&tunnel_key));
     config.authenticated_edges.extend(&cfg.edge_addrs);
     config.edge_ingress_reply_addr = cfg.edge_addrs.first().copied();
     if cfg.egress_uplink == EgressUplinkMode::Host {
@@ -1334,10 +1334,17 @@ mod tests {
     }
 
     #[test]
-    fn same_region_data_signed_with_cluster_key_is_received() {
+    fn same_region_data_signed_with_derived_key_is_received() {
+        let net = WorkerNet::start(&NetConfig::default(), 1, REGION, CLUSTER_KEY).unwrap();
+        send_peer_data(&net, Some(intra_region_mac_key(&CLUSTER_KEY)));
+        assert_tunnel_counts(&net, 1, 0);
+    }
+
+    #[test]
+    fn same_region_data_signed_with_raw_tunnel_key_is_dropped() {
         let net = WorkerNet::start(&NetConfig::default(), 1, REGION, CLUSTER_KEY).unwrap();
         send_peer_data(&net, Some(CLUSTER_KEY));
-        assert_tunnel_counts(&net, 1, 0);
+        assert_tunnel_counts(&net, 0, 1);
     }
 
     #[test]
@@ -1414,8 +1421,12 @@ mod tests {
                 .flags
                 .contains(TunnelFlags::AUTHENTICATED)
         );
-        let (header, payload) =
-            decode_tunnel_datagram(wire, REGION, &peer_crypto(Some(CLUSTER_KEY))).unwrap();
+        let (header, payload) = decode_tunnel_datagram(
+            wire,
+            REGION,
+            &peer_crypto(Some(intra_region_mac_key(&CLUSTER_KEY))),
+        )
+        .unwrap();
         assert_eq!(header.msg_type, TunnelMessageType::Data);
         assert_eq!(header.job_id, TUNNEL_JOB);
         assert_eq!(payload, tunnel_packet());

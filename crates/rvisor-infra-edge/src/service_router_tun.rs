@@ -4,6 +4,7 @@ use std::net::{Ipv6Addr, SocketAddr};
 
 use crate::api_client::{ApiClientConfig, decode_hex_array};
 use crate::router::EdgeRouterConfig;
+use crate::tunnel::intra_region_mac_key;
 
 pub(super) struct ServiceRouterTun {
     pub ready_suffix: String,
@@ -99,7 +100,7 @@ impl<'a> TunOptions<'a> {
                 .parse()
                 .map_err(|e| format!("invalid --region: {e}"))?,
             edge_ingress_addr: Some(addr),
-            intra_region_key: Some(read_key(self.key_file)?),
+            intra_region_key: Some(intra_region_mac_key(&read_key(self.key_file)?)),
             ..EdgeRouterConfig::default()
         };
         config
