@@ -13,7 +13,7 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     Attempt, BlobId, ExitRecord, JobId, JobLimits, JobRuntime, LeaderTerm, PlacementEpoch,
@@ -24,9 +24,9 @@ const JOURNAL_MAGIC: [u8; 4] = *b"RVWJ";
 const JOURNAL_VERSION: u16 = 5;
 const JOURNAL_FILENAME: &str = "worker-journal.bin";
 const LOCK_FILENAME: &str = "worker.lock";
-/// How long [`JournalStore::open`] keeps trying a held lock. A child that the last holder
-/// forked keeps a copy of the lock's descriptor until its `exec`.
-const LOCK_RETRIES: u32 = 1_000;
+/// How long [`JournalStore::open`] keeps trying a held lock, and its sleep between tries. A
+/// child forked while the lock's descriptor is open holds a copy of it until its `exec`.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 const LOCK_PAUSE: Duration = Duration::from_millis(1);
 
 /// Terminal outcome of a completed spawn request persisted until its request
@@ -102,17 +102,29 @@ pub struct JournalStore {
     dir: PathBuf,
     file_path: PathBuf,
     tmp_seq: AtomicU64,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for JournalStore {
+    /// Unlocks, where closing alone would leave the lock with a copy of the descriptor.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
 }
 
 impl JournalStore {
-    /// Open or create the journal directory and take its lock, failing when another
-    /// store still holds it after [`LOCK_RETRIES`] further tries, [`LOCK_PAUSE`] apart.
+    /// Open or create the journal directory and take its lock, failing when a try at or
+    /// after [`LOCK_WAIT`] still finds it held.
     pub fn open(dir: PathBuf) -> io::Result<Self> {
-        Self::open_with(dir, LOCK_RETRIES, || thread::sleep(LOCK_PAUSE))
+        let start = Instant::now();
+        Self::open_with(dir, || start.elapsed(), || thread::sleep(LOCK_PAUSE))
     }
 
-    fn open_with(dir: PathBuf, mut retries: u32, mut pause: impl FnMut()) -> io::Result<Self> {
+    fn open_with(
+        dir: PathBuf,
+        mut waited: impl FnMut() -> Duration,
+        mut pause: impl FnMut(),
+    ) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
         let lock = File::options()
             .write(true)
@@ -122,10 +134,7 @@ impl JournalStore {
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
-                Err(TryLockError::WouldBlock) if retries > 0 => {
-                    retries -= 1;
-                    pause();
-                }
+                Err(TryLockError::WouldBlock) if waited() < LOCK_WAIT => pause(),
                 Err(TryLockError::WouldBlock) => {
                     return Err(io::Error::new(
                         ErrorKind::ResourceBusy,
@@ -143,7 +152,7 @@ impl JournalStore {
             dir,
             file_path,
             tmp_seq: AtomicU64::new(0),
-            _lock: lock,
+            lock,
         })
     }
 
@@ -570,11 +579,11 @@ mod tests {
         let tmp = TempDir::new("rvisor-worker-journal-lock");
         let first = JournalStore::open(tmp.0.clone()).unwrap();
 
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let err = JournalStore::open(tmp.0.clone())
             .err()
             .expect("a held journal directory must not open twice");
-        assert!(started.elapsed() >= LOCK_PAUSE * LOCK_RETRIES);
+        assert!(started.elapsed() >= LOCK_WAIT);
         assert_eq!(err.kind(), ErrorKind::ResourceBusy);
         assert_eq!(
             err.to_string(),
@@ -584,22 +593,12 @@ mod tests {
             )
         );
 
+        // The drop unlocks, so a copy of the descriptor, as a forked child holds one until its
+        // `exec`, does not keep the lock: the next open's one try takes it.
+        let copy = first.lock.try_clone().unwrap();
         drop(first);
-        // A child that another test's thread has forked and not yet exec'd still holds a copy
-        // of the lock's descriptor, so the release can lag the drop by a moment.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match JournalStore::open(tmp.0.clone()) {
-                Ok(_) => break,
-                Err(err)
-                    if err.kind() == ErrorKind::ResourceBusy
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(err) => panic!("the lock is released with the store: {err}"),
-            }
-        }
+        JournalStore::open_with(tmp.0.clone(), || LOCK_WAIT, || ()).unwrap();
+        drop(copy);
     }
 
     #[test]
@@ -612,22 +611,24 @@ mod tests {
             .open(tmp.0.join(LOCK_FILENAME))
             .unwrap();
         holder.lock().unwrap();
-        let mut pauses = 0;
-        let err = JournalStore::open_with(tmp.0.clone(), 3, || pauses += 1)
+        // A clock that each pause moves on by a third of the wait and a little.
+        let pauses = std::cell::Cell::new(0u32);
+        let waited = || (LOCK_WAIT / 3 + LOCK_PAUSE) * pauses.get();
+        let err = JournalStore::open_with(tmp.0.clone(), waited, || pauses.set(pauses.get() + 1))
             .err()
             .expect("a lock held at every try refuses the open");
         assert_eq!(err.kind(), ErrorKind::ResourceBusy);
-        assert_eq!(pauses, 3);
+        assert_eq!(pauses.get(), 3);
 
         // Unlocked, not dropped: a child another test's thread has forked may hold a copy of
         // this descriptor, and the unlock releases the lock for every copy.
-        let mut pauses = 0;
-        JournalStore::open_with(tmp.0.clone(), 1, || {
-            pauses += 1;
+        pauses.set(0);
+        JournalStore::open_with(tmp.0.clone(), waited, || {
+            pauses.set(pauses.get() + 1);
             holder.unlock().unwrap();
         })
         .unwrap();
-        assert_eq!(pauses, 1);
+        assert_eq!(pauses.get(), 1);
     }
 
     #[test]
