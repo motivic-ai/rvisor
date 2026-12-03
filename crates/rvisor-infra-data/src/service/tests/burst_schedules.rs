@@ -654,9 +654,9 @@ fn reset_and_revoke(prefixed: bool) {
     assert_eq!(reset, (high, 0));
     assert_eq!((revoked, live, reopened), (absent, absent, absent));
     if prefixed {
-        assert_eq!(replies, [Ok(1), Ok(1), absent]);
+        assert_eq!(replies, [Ok(1), absent, absent]);
     } else {
-        assert_eq!(replies, [Ok(1), absent]);
+        assert_eq!(replies, [absent, absent]);
     }
 }
 
@@ -793,7 +793,9 @@ fn revoke_before_add(initially_bounded: bool) {
     });
     let replies = node.pipelined_counter_adds([(b, 1), (a, 1), (a, 1)].into_iter());
     if let Some(streams) = streams {
-        assert_eq!(*streams.lock().unwrap(), [2, 3]);
+        // `apply_session_open_fenced` atomically retires `a` as deleted, so the burst refuses it
+        // directly at `durable_gate` without falling back to `dispatch_frame_for_caller`.
+        assert_eq!(*streams.lock().unwrap(), [] as [u64; 0]);
     }
     let revoked = revoke.try_recv().unwrap().unwrap();
     let live = node
@@ -1099,7 +1101,7 @@ fn lost_headroom_add_times_out_under_a_transient_merge_returns_on_reopen() {
     assert_eq!(
         (replies, values),
         (
-            vec![Err(StatusCode::Timeout), Ok(1)],
+            vec![Err(StatusCode::Timeout), Err(StatusCode::NotFound)],
             [
                 [Ok(H + 1), Err(StatusCode::NotFound)],
                 [Ok(H + 2), Err(StatusCode::NotFound)]

@@ -1095,7 +1095,11 @@ fn reused_session_number_only_owns_the_counter_created_after_its_open() {
         let producer = DataService::in_memory();
         for record in log.replay_from(1).unwrap() {
             producer
-                .apply_wal_command(&record.payload, None, None)
+                .apply_wal_command(
+                    &record.payload,
+                    None,
+                    SessionReplayMode::LocalCompactedPrefix,
+                )
                 .unwrap();
         }
         assert_eq!(open_fenced_session(&producer), sid);

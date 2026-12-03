@@ -1654,6 +1654,20 @@ pub(crate) fn wal_decode_message(index: u64, err: &DataError) -> String {
     format!("cannot decode WAL index {index}: {err}")
 }
 
+pub(crate) enum SessionReplayMode<'a> {
+    /// Replicated log (`DataRaftStateMachine` or replicated `sync_from_log`): every live session
+    /// is present in the log or restored snapshot, so a `WAL_CMD_CREATE_OBJECT` or
+    /// `WAL_CMD_LOCK_GRANT` referencing a missing or revoked session is deterministically
+    /// rejected.
+    Strict,
+    /// Local WAL recovery from a continuous prefix: ordinary sessions are not logged, so an
+    /// unattached ephemeral `CREATE` is recorded in `unattached` and swept on `start_serving()`.
+    LocalTrackUnattached(&'a mut HashSet<u64>),
+    /// Local WAL recovery after a compacted prefix without a snapshot: a compacted fenced `OPEN`
+    /// may own a tail `CREATE` or `LOCK_GRANT`, so missing sessions are allowed without sweeping.
+    LocalCompactedPrefix,
+}
+
 #[derive(Default)]
 struct LocalRecovery {
     /// The restored snapshot's index, then the last record replayed in order after it.
@@ -1679,11 +1693,15 @@ pub struct DataService {
     catalog: RwLock<CatalogState>,
     sessions: Mutex<SessionTable>,
     reaper: Arc<ReaperRegistry>,
-    /// Serializes WAL-before-mutate `SessionOpenFenced` epoch checks/revocations against
-    /// concurrent session-bound `LockAcquire`, `LockRenew`, and `LockRelease`. Always acquired
-    /// outermost (before `entry.durable_gate`, `self.sessions`, and lock inner mutexes) and
-    /// dropped before parking in `wait_until_retryable`.
-    fenced_session_gate: Mutex<()>,
+    /// Serializes session-removal paths (`close_session`, `tick_reaper` session expiry, and
+    /// `SessionOpenFenced` epoch checks/revocations, which take `.write()`) against concurrent
+    /// session-bound `CreateOrOpenObject`, `LockAcquire`, `LockRenew`, and `LockRelease` (which
+    /// take `.read()`). Always acquired outermost:
+    /// `session_lifecycle_gate` -> `entry.durable_gate` (ascending `object_id` when multiple) ->
+    /// `catalog` / `sessions` / `wal_create_mu` / lock inner mutexes -> `applied_index`.
+    /// Never acquired during WAL replay (`apply_wal_command`) and always dropped before parking
+    /// in `wait_until_retryable`.
+    session_lifecycle_gate: RwLock<()>,
     /// Set once when the node is given grant keys; from then on a `worker` peer needs a grant.
     grant_check: OnceLock<GrantCheck>,
     remote_regions: RemoteRegionPool,
@@ -1755,7 +1773,7 @@ impl DataService {
             }),
             sessions: Mutex::new(SessionTable::new()),
             reaper: Arc::new(ReaperRegistry::new()),
-            fenced_session_gate: Mutex::new(()),
+            session_lifecycle_gate: RwLock::new(()),
             grant_check: OnceLock::new(),
             remote_regions,
             applied_index: Arc::new(Mutex::new(0)),
@@ -1975,11 +1993,14 @@ impl DataService {
             if entry.index <= max_applied {
                 continue;
             }
-            match self.apply_wal_command(
-                &entry.payload,
-                None,
-                base.as_mut().map(|b| &mut b.unattached),
-            ) {
+            let replay_mode = if self.log.is_replicated() {
+                SessionReplayMode::Strict
+            } else if let Some(b) = base.as_mut() {
+                SessionReplayMode::LocalTrackUnattached(&mut b.unattached)
+            } else {
+                SessionReplayMode::LocalCompactedPrefix
+            };
+            match self.apply_wal_command(&entry.payload, None, replay_mode) {
                 Ok(()) | Err(WalApplyError::Rejected(_)) => {}
                 Err(WalApplyError::Decode(err)) => {
                     if let Some(base) = base {
@@ -5051,12 +5072,12 @@ impl DataService {
         })?;
         let job_id = JobId::new(job_shard, job_seq);
 
-        let _gate = self
-            .fenced_session_gate
-            .lock()
+        let _lifecycle = self
+            .session_lifecycle_gate
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let now_ms = self.clock.now_ms();
-        let (sid, eff_ttl_ms, exp) = {
+        let (sid, eff_ttl_ms, exp, superseded_oids) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(current_epoch) = sessions.highest_placement_epoch(job_id)
                 && placement_epoch < current_epoch
@@ -5065,8 +5086,11 @@ impl DataService {
                     "{job_id} placement_epoch {placement_epoch} < active epoch {current_epoch}"
                 )));
             }
-            sessions.reserve(ttl_ms, now_ms)
+            let superseded_oids = sessions.superseded_ephemeral_objects(job_id, placement_epoch);
+            let (sid, eff_ttl_ms, exp) = sessions.reserve(ttl_ms, now_ms);
+            (sid, eff_ttl_ms, exp, superseded_oids)
         };
+        let entries = self.catalog_entries(&superseded_oids);
 
         // WAL-before-mutate: persist the epoch advance + revocation record before mutating
         // in-memory sessions, ephemeral objects, or LeaseEngine lock state.
@@ -5079,7 +5103,14 @@ impl DataService {
         w.write_u64(job_id.sequence);
         w.write_u64(placement_epoch);
         w.write_u64(now_ms);
-        self.commit_wal_bytes(w.as_slice())?;
+        if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
+            if err.outcome_unknown() {
+                for entry in &entries {
+                    entry.retire_if_live(Retirement::DeleteUnconfirmed);
+                }
+            }
+            return Err(err);
+        }
 
         self.apply_session_open_fenced(sid, eff_ttl_ms, exp, job_id, placement_epoch, now_ms);
 
@@ -5118,6 +5149,7 @@ impl DataService {
             }
             for e in &removed {
                 self.reaper.retire(e);
+                e.retire_deleted();
                 e.close_and_wake();
             }
         }
@@ -5194,16 +5226,27 @@ impl DataService {
     /// `WAL_CMD_SESSION_CLOSE` covers the objects too.
     fn close_session(&self, session_id: u64) -> Result<u32, DataError> {
         if self.log.is_replicated() {
-            if !self
-                .sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(session_id)
-            {
-                OBSERVED.set(true);
-                return Ok(0);
+            let _lifecycle = self
+                .session_lifecycle_gate
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let ephemeral_oids: Vec<u64> = {
+                let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(session) = sessions.get(session_id) else {
+                    OBSERVED.set(true);
+                    return Ok(0);
+                };
+                session.ephemeral_objects.iter().copied().collect()
+            };
+            let entries = self.catalog_entries(&ephemeral_oids);
+            if let Err(err) = self.log_session_close(session_id) {
+                if err.outcome_unknown() {
+                    for entry in &entries {
+                        entry.retire_if_live(Retirement::DeleteUnconfirmed);
+                    }
+                }
+                return Err(err);
             }
-            self.log_session_close(session_id)?;
             return Ok(self.remove_session_objects(session_id).len() as u32);
         }
 
@@ -5219,22 +5262,39 @@ impl DataService {
         };
         loop {
             let ids: Vec<_> = {
-                let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(session) = sessions.get(session_id) else {
                     return Ok(reaped);
                 };
-                if session.ephemeral_objects.is_empty() {
-                    if session.fencing.is_some() {
-                        self.log_session_close(session_id)
-                            .map_err(|err| close_error(reaped, err))?;
-                    }
-                    let (_, locks) = sessions.close_with_locks(session_id);
-                    drop(sessions);
-                    self.release_session_locks(locks, self.clock.now_ms());
-                    return Ok(reaped);
-                }
                 session.ephemeral_objects.iter().copied().collect()
             };
+            if ids.is_empty() {
+                let _lifecycle = self
+                    .session_lifecycle_gate
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let is_fenced = {
+                    let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(session) = sessions.get(session_id) else {
+                        return Ok(reaped);
+                    };
+                    if !session.ephemeral_objects.is_empty() {
+                        continue;
+                    }
+                    session.fencing.is_some()
+                };
+                if is_fenced {
+                    self.log_session_close(session_id)
+                        .map_err(|err| close_error(reaped, err))?;
+                }
+                let (_, locks) = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .close_with_locks(session_id);
+                self.release_session_locks(locks, self.clock.now_ms());
+                return Ok(reaped);
+            }
             for id in ids {
                 if let Ok(entry) = self.lookup_object_unchecked(id) {
                     let removed = self
@@ -5249,6 +5309,17 @@ impl DataService {
                 }
             }
         }
+    }
+
+    fn catalog_entries(&self, object_ids: &[u64]) -> Vec<Arc<ObjectEntry>> {
+        if object_ids.is_empty() {
+            return Vec::new();
+        }
+        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        object_ids
+            .iter()
+            .filter_map(|oid| cat.by_id.get(oid).cloned())
+            .collect()
     }
 
     fn delete_local_session_object(&self, entry: &Arc<ObjectEntry>) -> Result<bool, DataError> {
@@ -5293,6 +5364,7 @@ impl DataService {
         }
         for e in &removed {
             self.reaper.retire(e);
+            e.retire_deleted();
             e.close_and_wake();
         }
         self.release_session_locks(held_locks, self.clock.now_ms());
@@ -5528,6 +5600,14 @@ impl DataService {
         };
 
         let body = build_primitive_body(&req, self.cfg.region_id, read_token, write_token)?;
+
+        // Serialize session-bound ephemeral creation against concurrent session close, expiry,
+        // and fenced-session supersession from attachment through WAL_CMD_CREATE_OBJECT commit.
+        let _session_gate = (ephemeral && req.session_id != 0).then(|| {
+            self.session_lifecycle_gate
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+        });
 
         // Insert into catalog under write lock (re-checking named race).
         let (entry, created) = {
@@ -7912,14 +7992,15 @@ impl DataService {
             Instant::now().checked_add(Duration::from_millis(u64::from(clamped_wait)))
         };
 
-        // WAL-before-mutate lock acquisition: hold `fenced_session_gate` (for session-bound
-        // holders) and `durable_gate` ONLY during session validation + preview + WAL commit +
-        // commit_acquire + attach_lock, NEVER while parked waiting for contention to clear!
-        // Lock order: `fenced_session_gate` -> `entry.durable_gate` -> `self.sessions` / `lock`.
+        // WAL-before-mutate lock acquisition: hold `session_lifecycle_gate.read()` (for
+        // session-bound holders) and `durable_gate` ONLY during session validation + preview +
+        // WAL commit + commit_acquire + attach_lock, NEVER while parked waiting for contention
+        // to clear!
+        // Lock order: `session_lifecycle_gate` -> `entry.durable_gate` -> `self.sessions` / `lock`.
         let resp = loop {
-            let _fenced_gate = holder_session_id.map(|_| {
-                self.fenced_session_gate
-                    .lock()
+            let _session_gate = holder_session_id.map(|_| {
+                self.session_lifecycle_gate
+                    .read()
                     .unwrap_or_else(|e| e.into_inner())
             });
             if let Some(sid) = holder_session_id {
@@ -7952,8 +8033,9 @@ impl DataService {
                     self.commit_wal_bytes(w.as_slice())?;
                     let granted = lock.commit_acquire(holder_id, plan)?;
                     self.reaper.register_leader(&entry);
-                    if let Some(sid) = holder_session_id {
-                        self.sessions
+                    if let Some(sid) = holder_session_id
+                        && let Err(err) = self
+                            .sessions
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .attach_lock(
@@ -7961,7 +8043,14 @@ impl DataService {
                                 object_id,
                                 holder_id.to_owned(),
                                 granted.fencing_token,
-                            );
+                            )
+                    {
+                        lock.force_release_holder(
+                            holder_id,
+                            granted.fencing_token,
+                            self.clock.now_ms(),
+                        );
+                        return Err(err);
                     }
                     break granted;
                 }
@@ -7970,7 +8059,7 @@ impl DataService {
                 {
                     drop(_commit_guard);
                     drop(_gate);
-                    drop(_fenced_gate);
+                    drop(_session_gate);
                     lock.wait_until_retryable(
                         holder_id,
                         mode,
@@ -8015,9 +8104,9 @@ impl DataService {
             unreachable!();
         };
         let holder_session_id = parse_session_holder_id(holder_id);
-        let _fenced_gate = holder_session_id.map(|_| {
-            self.fenced_session_gate
-                .lock()
+        let _session_gate = holder_session_id.map(|_| {
+            self.session_lifecycle_gate
+                .read()
                 .unwrap_or_else(|e| e.into_inner())
         });
         if let Some(sid) = holder_session_id {
@@ -8078,9 +8167,9 @@ impl DataService {
             unreachable!();
         };
         let holder_session_id = parse_session_holder_id(holder_id);
-        let _fenced_gate = holder_session_id.map(|_| {
-            self.fenced_session_gate
-                .lock()
+        let _session_gate = holder_session_id.map(|_| {
+            self.session_lifecycle_gate
+                .read()
                 .unwrap_or_else(|e| e.into_inner())
         });
         if let Some(sid) = holder_session_id {
@@ -8990,7 +9079,7 @@ impl DataService {
                 let oid = r.read_u64()?;
                 let token = r.read_u64()?;
                 let holder_id = r.read_string()?;
-                sessions.attach_lock(sid, oid, holder_id, token);
+                let _ = sessions.attach_lock(sid, oid, holder_id, token);
             }
         }
         r.finish()?;
@@ -9030,7 +9119,7 @@ impl DataService {
         &self,
         bytes: &[u8],
         new_term: Option<LeaderTerm>,
-        unattached: Option<&mut HashSet<u64>>,
+        replay_mode: SessionReplayMode<'_>,
     ) -> Result<(), WalApplyError> {
         let mut r = BinReader::new(bytes);
         let mut cmd = r.read_u8()?;
@@ -9068,7 +9157,7 @@ impl DataService {
                     header.read_u64().unwrap_or_default()
                 )
             },
-            || self.apply_wal_body(cmd, r, &expired, new_term, unattached),
+            || self.apply_wal_body(cmd, r, &expired, new_term, replay_mode),
         )
     }
 
@@ -9078,7 +9167,7 @@ impl DataService {
         mut r: BinReader<'_>,
         expired: &[u64],
         new_term: Option<LeaderTerm>,
-        unattached: Option<&mut HashSet<u64>>,
+        replay_mode: SessionReplayMode<'_>,
     ) -> Result<(), WalApplyError> {
         let finish = |r: BinReader<'_>| {
             r.finish()?;
@@ -9115,15 +9204,21 @@ impl DataService {
                     return Ok(());
                 }
                 if session_id != 0
-                    && self
+                    && let Err(err) = self
                         .sessions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .attach_ephemeral(session_id, object_id, 0)
-                        .is_err()
-                    && let Some(unattached) = unattached
                 {
-                    unattached.insert(object_id);
+                    match replay_mode {
+                        SessionReplayMode::Strict => {
+                            return Err(WalApplyError::Rejected(err));
+                        }
+                        SessionReplayMode::LocalTrackUnattached(unattached) => {
+                            unattached.insert(object_id);
+                        }
+                        SessionReplayMode::LocalCompactedPrefix => {}
+                    }
                 }
                 let durable_default = req.durable_default || req.kind.always_durable();
                 if durable_default {
@@ -9208,7 +9303,7 @@ impl DataService {
             WAL_CMD_DELETE_OBJECT => {
                 let object_id = r.read_u64()?;
                 finish(r)?;
-                if let Some(unattached) = unattached {
+                if let SessionReplayMode::LocalTrackUnattached(unattached) = replay_mode {
                     unattached.remove(&object_id);
                 }
                 let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
@@ -9512,14 +9607,31 @@ impl DataService {
                 finish(r)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Lock(ref l) = entry.body
-                    && let Ok(resp) = l.replay_grant(holder_id, mode, ttl_ms, now_ms)
                 {
-                    self.reaper.register_leader(&entry);
-                    if let Some(sid) = parse_session_holder_id(holder_id) {
+                    let holder_session_id = parse_session_holder_id(holder_id);
+                    if let Some(sid) = holder_session_id
+                        && matches!(replay_mode, SessionReplayMode::Strict)
+                    {
                         self.sessions
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .attach_lock(sid, object_id, holder_id.to_owned(), resp.fencing_token);
+                            .validate_active_session(sid, 0)
+                            .map_err(WalApplyError::Rejected)?;
+                    }
+                    if let Ok(resp) = l.replay_grant(holder_id, mode, ttl_ms, now_ms) {
+                        self.reaper.register_leader(&entry);
+                        if let Some(sid) = holder_session_id {
+                            let _ = self
+                                .sessions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .attach_lock(
+                                    sid,
+                                    object_id,
+                                    holder_id.to_owned(),
+                                    resp.fencing_token,
+                                );
+                        }
                     }
                 }
             }

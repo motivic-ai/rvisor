@@ -499,6 +499,17 @@ impl SessionTable {
         }
     }
 
+    /// Ephemeral object IDs currently owned by sessions of `job_id` with `placement_epoch < new_epoch`.
+    pub fn superseded_ephemeral_objects(&self, job_id: JobId, new_epoch: u64) -> Vec<u64> {
+        let mut oids = Vec::new();
+        for entry in self.sessions.values() {
+            if matches!(entry.fencing, Some((j, ep)) if j == job_id && ep < new_epoch) {
+                oids.extend(entry.ephemeral_objects.iter().copied());
+            }
+        }
+        oids
+    }
+
     /// Revoke all active sessions owned by `job_id` whose `placement_epoch < new_epoch`.
     ///
     /// Returns `(ephemeral_object_ids, held_locks)` where each held lock is
@@ -680,12 +691,20 @@ impl SessionTable {
         object_id: u64,
         holder_id: String,
         fencing_token: u64,
-    ) {
-        if let Some(entry) = self.sessions.get_mut(&session_id) {
-            entry
-                .held_locks
-                .insert((object_id, holder_id), fencing_token);
+    ) -> Result<(), DataError> {
+        if self.revoked_sessions.contains(&session_id) {
+            return Err(DataError::FencingTokenStale(format!(
+                "session {session_id} was revoked by a higher placement epoch"
+            )));
         }
+        let entry = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| DataError::NotFound(format!("session {session_id} not found")))?;
+        entry
+            .held_locks
+            .insert((object_id, holder_id), fencing_token);
+        Ok(())
     }
 
     /// Remove a session-bound lock record after full release.
