@@ -1916,6 +1916,9 @@ impl<S: StateMachine> RaftActor<S> {
                 }
                 return true;
             }
+            // Guarantee the atomic leader lease is revoked before TimeoutNow hits the socket
+            // (covers both explicit and automatic transfers).
+            self.lease_until_ms.store(0, Ordering::Release);
         }
         // A WAL acknowledgement can release a reply built before the local stop or restore.
         if let RaftRpc::AppendEntriesResp { stopped, .. } = &mut rpc {
@@ -2099,7 +2102,11 @@ impl<S: StateMachine> RaftActor<S> {
                                     )));
                                     up_to_index = entry.index - 1;
                                 } else {
-                                    self.core.stopped_at = Some(index);
+                                    self.core.on_state_machine_stopped(
+                                        index,
+                                        now_ms,
+                                        &mut next_round,
+                                    );
                                 }
                                 break;
                             }

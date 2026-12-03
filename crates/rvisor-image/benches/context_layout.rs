@@ -17,7 +17,7 @@ use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobMeta, BlobStore, LeafManifest, LocalDirStore, hash_data,
 };
 use rvisor_image::ImageReader;
-use rvisor_image::context_upload::layout::{ContextLayout, LayoutReceiver};
+use rvisor_image::context_upload::layout::{ContextLayout, FloorGroups, LayoutReceiver};
 use rvisor_image::context_upload::{
     CommitResult, ContextEntry, ContextEntryKind, ContextUploadOptions, missing, put_files,
 };
@@ -28,12 +28,15 @@ use rvisor_worker_pager::{
     SandboxRegistration,
 };
 
-const LAYOUTS: [(ContextLayout, &str); 5] = [
+const LAYOUTS: [(ContextLayout, &str); 8] = [
     (ContextLayout::Packed, "P"),
     (ContextLayout::Direct, "A"),
     (ContextLayout::Directory, "B-dir"),
     (ContextLayout::DigestPrefix, "B-prefix"),
     (ContextLayout::HybridDirectory, "H-dir"),
+    (ContextLayout::HybridFloor { floor: 256 << 10 }, "H-256K"),
+    (ContextLayout::HybridFloor { floor: 1 << 20 }, "H-1M"),
+    (ContextLayout::HybridFloor { floor: 4 << 20 }, "H-4M"),
 ];
 
 struct Temp(PathBuf);
@@ -249,6 +252,47 @@ fn generate(root: &Path, mixed: bool, scale: f64) -> Tree {
         });
     }
     Tree { files, dirs }
+}
+
+fn print_groups(name: &str, tree: &Tree) {
+    let small_files: Vec<_> = tree
+        .files
+        .iter()
+        .filter(|f| !f.large)
+        .map(|f| (f.path.as_str(), fs::metadata(&f.base).unwrap().len()))
+        .collect();
+    for (layout, label) in LAYOUTS {
+        let floor = match layout {
+            ContextLayout::HybridDirectory => None,
+            ContextLayout::HybridFloor { floor } => {
+                Some(FloorGroups::new(small_files.iter().copied(), floor))
+            }
+            _ => continue,
+        };
+        let mut sizes = HashMap::<_, (u64, u64)>::new();
+        for &(path, bytes) in &small_files {
+            let dir = match &floor {
+                Some(groups) => groups.directory(path),
+                None => path.rsplit_once('/').unwrap().0,
+            };
+            let group = sizes.entry(dir).or_default();
+            group.0 += bytes;
+            group.1 += 1;
+        }
+        let distribution = |mut values: Vec<u64>| {
+            values.sort_unstable();
+            let n = values.len();
+            let median = (values[(n - 1) / 2] + values[n / 2]) as f64 / 2.0;
+            format!("{},{median},{}", values[0], values[n - 1])
+        };
+        let (bytes, files) = sizes.values().copied().unzip();
+        println!(
+            "groups,{label},{name},{},{},{}",
+            sizes.len(),
+            distribution(bytes),
+            distribution(files)
+        );
+    }
 }
 
 impl Source {
@@ -667,10 +711,12 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut scale = 1.0f64;
     let mut full_zero = false;
+    let mut groups = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--scale" => scale = args.next().unwrap().parse().unwrap(),
             "--full-zero" => full_zero = true,
+            "--groups" => groups = true,
             "--bench" => {}
             other => panic!("unknown argument {other}"),
         }
@@ -682,6 +728,13 @@ fn main() {
         std::env::temp_dir()
     };
     let work = Temp::new(&parent);
+    if groups {
+        println!("record,layout,tree,groups,min_B,median_B,max_B,min_files,median_files,max_files");
+        for (name, mixed) in [("small-full", false), ("mixed-full", true)] {
+            print_groups(name, &generate(&work.0.join(name), mixed, 1.0));
+        }
+        return;
+    }
     let mut results = Results::default();
     let start = Instant::now();
     let load = || {

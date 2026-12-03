@@ -38,7 +38,9 @@ use crate::cgroup::{
     CgroupPolicy, CgroupSeriesFds, CgroupSeriesSample, CgroupV2Hook, SERIES_READ_BUF_LEN,
     detect_delegated_cgroup_root,
 };
-use crate::cli::{VividConfig, WorkerConfig};
+#[cfg(test)]
+use crate::cli::VividConfig;
+use crate::cli::WorkerConfig;
 use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
@@ -69,10 +71,14 @@ use crate::supervisor::{
 use crate::telemetry::{
     TelemetrySnapshotInput, WatermarkTracker, WorkerLocality, build_telemetry_batch, remaining_ms,
 };
+use crate::vivid::Monitor;
 use crate::wire::{FrameWriter, read_worker_frame, write_worker_frame_with_version};
 
-/// Retry cadence for unacknowledged `ExitReport` outbox entries.
+/// Initial retry cadence for unacknowledged `ExitReport` outbox entries.
 const EXIT_OUTBOX_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Maximum per-entry backoff cap for unacknowledged `ExitReport` outbox entries.
+const EXIT_OUTBOX_MAX_RETRY_INTERVAL: Duration = Duration::from_secs(4);
 
 /// Maximum number of recently exited job epochs retained in memory for
 /// `TerminateStatus::AlreadyExited` replies (entries still in `exit_outbox`
@@ -507,7 +513,9 @@ struct WorkerState {
     /// `ExitReason::Moved` was rewritten to `ExitReason::Killed` by a racing terminate,
     /// so an in-flight `ExitAck` for the earlier `Moved` report cannot drop the rewrite.
     rewritten_exit_min_corr: HashMap<ExitOutboxKey, u64>,
-    outbox_revision: u64,
+    /// Incremented when an explicit flush (drain or reclaim notice) requires all
+    /// pending outbox entries to be re-sent immediately regardless of backoff.
+    outbox_flush_gen: u64,
     watermarks: WatermarkTracker,
     exposure: ExposureTracker,
 }
@@ -797,7 +805,7 @@ pub struct WorkerShared {
     pool: WardenPool,
     net: Option<WorkerNet>,
     /// Set when this worker advertises the `vivid` runtime.
-    vivid: Option<VividConfig>,
+    vivid: Option<Monitor>,
     data_config: Option<WardenDataConfig>,
     snapshot_backend: Arc<dyn SnapshotBackend>,
     spec_validator: Option<Arc<dyn SpecValidatorHook>>,
@@ -1156,7 +1164,7 @@ impl WorkerShared {
             exited_consoles: ExitedConsoleCache::new(EXITED_CONSOLE_BUDGET_BYTES),
             exit_outbox: HashMap::new(),
             rewritten_exit_min_corr: HashMap::new(),
-            outbox_revision: 0,
+            outbox_flush_gen: 0,
             watermarks: WatermarkTracker::new(),
             exposure: ExposureTracker::new(exposure_config),
         };
@@ -1471,7 +1479,7 @@ impl WorkerShared {
         self.data_config.is_some()
     }
 
-    pub(crate) fn vivid(&self) -> Option<&VividConfig> {
+    pub(crate) fn vivid(&self) -> Option<&Monitor> {
         self.vivid.as_ref()
     }
 
@@ -1863,7 +1871,6 @@ impl WorkerShared {
                 (record.job_id, record.attempt, record.epoch),
                 ExitOutboxRecord { record, result },
             );
-            state.outbox_revision = state.outbox_revision.wrapping_add(1);
             (self.persist_locked(&state), runtime, cleaning)
         };
         self.complete_console_exit(console.as_ref(), record.reason, record.exit_code);
@@ -1887,7 +1894,7 @@ impl WorkerShared {
                 // Remove per-sandbox files ONLY after the worker journal has durably
                 // captured the ExitRecord in `exit_outbox`.
                 let _ = fs::remove_file(socket_path);
-                let _ = fs::remove_dir_all(bare::job_dir(exit_journal_path));
+                remove_job_dir(&bare::job_dir(exit_journal_path));
                 let _ = fs::remove_file(exit_journal_path);
             }
             Err(err) => {
@@ -1927,15 +1934,82 @@ impl WorkerShared {
         attempt: Attempt,
         epoch: PlacementEpoch,
     ) -> (PathBuf, PathBuf) {
-        let tag = format!(
-            "{:x}-{:x}-{:x}-{:x}",
-            job_id.shard, job_id.sequence, attempt.0, epoch.0
+        sandbox_paths(self.journal.dir(), job_id, attempt, epoch)
+    }
+}
+
+fn sandbox_paths(
+    dir: &Path,
+    job_id: JobId,
+    attempt: Attempt,
+    epoch: PlacementEpoch,
+) -> (PathBuf, PathBuf) {
+    let tag = format!(
+        "{:x}-{:x}-{:x}-{:x}",
+        job_id.shard, job_id.sequence, attempt.0, epoch.0
+    );
+    (
+        dir.join(format!("s-{tag}.sock")),
+        dir.join(format!("s-{tag}.exit")),
+    )
+}
+
+fn is_job_dir_name(name: &str) -> bool {
+    let Some(tag) = name.strip_prefix("s-").and_then(|s| s.strip_suffix(".d")) else {
+        return false;
+    };
+    let mut fields = tag.split('-');
+    // Hex widths of the shard, sequence, attempt and placement epoch.
+    [4, 16, 8, 16].into_iter().all(|width| {
+        fields.next().is_some_and(|field| {
+            !field.is_empty()
+                && field.len() <= width
+                && (field == "0" || !field.starts_with('0'))
+                && field
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    }) && fields.next().is_none()
+}
+
+fn remove_inactive_job_dirs(dir: &Path, state: &WorkerState) {
+    let active: HashSet<_> = state
+        .sandboxes
+        .values()
+        .map(|job| {
+            let r = &job.record;
+            bare::job_dir(&sandbox_paths(dir, r.job_id, r.attempt, r.epoch).1)
+        })
+        .collect();
+    let entries = match fs::read_dir(dir).and_then(Iterator::collect::<io::Result<Vec<_>>>) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!(
+                "rvisor-worker: job directories in {} are not swept: {err}",
+                dir.display()
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let path = entry.path();
+        if entry.file_name().to_str().is_some_and(is_job_dir_name)
+            && !active.contains(&path)
+            && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+        {
+            remove_job_dir(&path);
+        }
+    }
+}
+
+pub(crate) fn remove_job_dir(dir: &Path) {
+    if let Err(err) = fs::remove_dir_all(dir)
+        && err.kind() != ErrorKind::NotFound
+    {
+        eprintln!(
+            "rvisor-worker: failed to remove job directory {}: {err}",
+            dir.display()
         );
-        let dir = self.journal.dir();
-        (
-            dir.join(format!("s-{tag}.sock")),
-            dir.join(format!("s-{tag}.exit")),
-        )
     }
 }
 
@@ -2341,7 +2415,7 @@ fn run_with(
         exited_consoles: ExitedConsoleCache::new(EXITED_CONSOLE_BUDGET_BYTES),
         exit_outbox,
         rewritten_exit_min_corr: HashMap::new(),
-        outbox_revision: 0,
+        outbox_flush_gen: 0,
         watermarks,
         exposure,
     };
@@ -2351,12 +2425,13 @@ fn run_with(
         journal.save(&worker_state.snapshot_journal())?;
         for (sock, exit_journal, consumed) in consumed_exit_journals {
             let _ = fs::remove_file(sock);
-            let _ = fs::remove_dir_all(bare::job_dir(&exit_journal));
             if consumed {
                 let _ = fs::remove_file(exit_journal);
             }
         }
     }
+
+    remove_inactive_job_dirs(journal.dir(), &worker_state);
 
     if data_config.is_some() && negotiated_protocol_version < SPAWN_TENANT_PROTOCOL_VERSION {
         return Err(io::Error::new(
@@ -2748,6 +2823,26 @@ fn host_gpu_slots(root: &Path, log: &mut impl Write) -> Vec<rvisor_warden_gpu::s
     nv.assignable_slots()
 }
 
+/// The slots of a fresh inventory after the driver query. The scrub thread reads them: the
+/// query opens every card, which can take seconds a card, and the worker's start does not wait.
+fn queried_gpu_slots(
+    root: &Path,
+    log: &mut impl Write,
+) -> Vec<rvisor_warden_gpu::scrub::GpuSlotKey> {
+    let Ok(Some(mut nv)) =
+        rvisor_warden_gpu::inventory::host_gpu_inventory(root).map(|inv| inv.nvidia)
+    else {
+        return Vec::new();
+    };
+    if let Err(err) = nv.populate_driver_details() {
+        let _ = writeln!(
+            log,
+            "rvisor-worker: GPU driver query: {err}; slots are those procfs alone gives"
+        );
+    }
+    nv.assignable_slots()
+}
+
 fn open_host_gpu_cleanup(
     gpu_count: u16,
     broker_root: Option<&Path>,
@@ -2759,7 +2854,8 @@ fn open_host_gpu_cleanup(
     if gpu_count == 0 && broker_root.is_none() {
         return Ok((GpuCleanupHook::default_for_gpu_count(0), None));
     }
-    let slots = host_gpu_slots(broker_root.unwrap_or(Path::new("/")), log);
+    let root = broker_root.unwrap_or(Path::new("/")).to_path_buf();
+    let slots = host_gpu_slots(&root, log);
     let stop = command.as_ref().map(|cmd| cmd.stop.clone());
     let adapter = Arc::new(match command {
         Some(cmd) => PersistedGpuScrubAdapter::open_for_worker(
@@ -2776,7 +2872,10 @@ fn open_host_gpu_cleanup(
         ),
     });
     adapter.recover(recovery);
-    let thread = stop.map(|stop| adapter.start_scrubbing(stop)).transpose()?;
+    let queried = move || queried_gpu_slots(&root, &mut io::stderr());
+    let thread = stop
+        .map(|stop| adapter.start_scrubbing(stop, queried))
+        .transpose()?;
     Ok((
         GpuCleanupHook::with_persisted_adapter(adapter, None),
         thread,
@@ -3643,9 +3742,10 @@ fn admit_fresh_item(
     state
         .exposure
         .register_job(item.job_id, initial_exposure_bytes, outcome, now);
-    let job_dir = (!warden).then(|| bare::job_dir(&exit_journal_path));
+    // A Vivid job's directory is named in the spec once its supervisor has made it.
+    let job_dir = self_supervised.then(|| bare::job_dir(&exit_journal_path));
     let warden_bin = match &shared.vivid {
-        Some(config) if vivid => config.monitor_bin.clone(),
+        Some(monitor) if vivid => monitor.bin.clone(),
         _ => self_bin.unwrap_or_else(|| shared.warden_bin.clone()),
     };
 
@@ -3967,7 +4067,6 @@ fn cancel_moved_exit_in_outbox(
                 }
                 return Err(err);
             }
-            state.outbox_revision = state.outbox_revision.wrapping_add(1);
             needs_notify = true;
         }
         if needs_notify {
@@ -4044,6 +4143,10 @@ fn handle_drain_request(
         let _ = shared.hooks.gpu_cleanup.on_worker_drain();
     }
     if should_flush {
+        {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.outbox_flush_gen = state.outbox_flush_gen.wrapping_add(1);
+        }
         shared.outbox_cv.notify_all();
     }
 }
@@ -4108,6 +4211,7 @@ fn handle_lease_renew_response(
             deadline: Option<Instant>,
             fallback_ms: u64,
             controls: Vec<Arc<SandboxControl>>,
+            lease_term_changed: bool,
         },
     }
 
@@ -4136,6 +4240,7 @@ fn handle_lease_renew_response(
                 RenewOutcome::SelfFence("accepted lease renewal had zero fenced window")
             } else {
                 let now = Instant::now();
+                let lease_term_changed = resp.lease_term != state.lease_term;
                 state.lease_term = resp.lease_term;
                 state.lease_granted_at = sent_at;
                 state.lease_duration_ms = resp.lease_duration_ms;
@@ -4156,6 +4261,7 @@ fn handle_lease_renew_response(
                         deadline,
                         fallback_ms,
                         controls,
+                        lease_term_changed,
                     }
                 }
             }
@@ -4173,8 +4279,12 @@ fn handle_lease_renew_response(
             deadline,
             fallback_ms,
             controls,
+            lease_term_changed,
         } => {
             shared.notify_lease_updated();
+            if lease_term_changed {
+                shared.outbox_cv.notify_all();
+            }
             shared.enqueue_warden_renew(deadline, fallback_ms, controls);
         }
     }
@@ -4856,6 +4966,7 @@ fn apply_imds_reclaim(shared: &WorkerShared, notice: &ReclaimNotice) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            state.outbox_flush_gen = state.outbox_flush_gen.wrapping_add(1);
         }
         first
     };
@@ -5096,28 +5207,152 @@ fn handle_exit_ack(
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+struct ScheduledExit {
+    last_sent: ExitOutboxRecord,
+    next_send_at: Instant,
+    next_retry_delay: Duration,
+}
+
+/// Per-entry send schedule for `run_exit_outbox_flusher`.
+///
+/// Tracks when each unacknowledged outbox entry was last transmitted and its
+/// exponential backoff deadline so newly arrived exits are sent once by
+/// themselves instead of re-flushing the entire outbox.
+struct ExitOutboxScheduler {
+    initial_retry: Duration,
+    max_retry: Duration,
+    last_lease_term: Option<LeaseTerm>,
+    last_flush_gen: u64,
+    entries: HashMap<ExitOutboxKey, ScheduledExit>,
+}
+
+impl ExitOutboxScheduler {
+    fn new(initial_retry: Duration, max_retry: Duration) -> Self {
+        Self {
+            initial_retry,
+            max_retry: max_retry.max(initial_retry),
+            last_lease_term: None,
+            last_flush_gen: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn tracked_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Collect all outbox entries that are due at `now`, advance their per-entry
+    /// backoff deadlines, prune entries no longer present in `outbox`, and
+    /// return `(due_entries, earliest_next_wakeup)` in deterministic key order
+    /// `(job_id, attempt, epoch)`.
+    fn poll_due(
+        &mut self,
+        outbox: &HashMap<ExitOutboxKey, ExitOutboxRecord>,
+        lease_term: LeaseTerm,
+        flush_gen: u64,
+        now: Instant,
+    ) -> (Vec<ExitOutboxRecord>, Option<Instant>) {
+        if self.last_lease_term != Some(lease_term) || self.last_flush_gen != flush_gen {
+            self.entries.clear();
+            self.last_lease_term = Some(lease_term);
+            self.last_flush_gen = flush_gen;
+        }
+
+        self.entries.retain(|key, _| outbox.contains_key(key));
+
+        let mut due = Vec::new();
+        let mut next_wakeup: Option<Instant> = None;
+
+        for (&key, &record) in outbox {
+            let is_new_or_rewritten = match self.entries.get(&key) {
+                None => true,
+                Some(scheduled) => scheduled.last_sent != record,
+            };
+
+            if is_new_or_rewritten {
+                let delay = self.initial_retry;
+                let next_send_at = now + delay;
+                let next_retry_delay = delay.saturating_mul(2).min(self.max_retry);
+                self.entries.insert(
+                    key,
+                    ScheduledExit {
+                        last_sent: record,
+                        next_send_at,
+                        next_retry_delay,
+                    },
+                );
+                due.push(record);
+                next_wakeup = Some(match next_wakeup {
+                    Some(cur) => cur.min(next_send_at),
+                    None => next_send_at,
+                });
+            } else if let Some(scheduled) = self.entries.get_mut(&key) {
+                if now >= scheduled.next_send_at {
+                    let delay = scheduled.next_retry_delay;
+                    let next_send_at = now + delay;
+                    scheduled.next_send_at = next_send_at;
+                    scheduled.next_retry_delay = delay.saturating_mul(2).min(self.max_retry);
+                    due.push(record);
+                    next_wakeup = Some(match next_wakeup {
+                        Some(cur) => cur.min(next_send_at),
+                        None => next_send_at,
+                    });
+                } else {
+                    next_wakeup = Some(match next_wakeup {
+                        Some(cur) => cur.min(scheduled.next_send_at),
+                        None => scheduled.next_send_at,
+                    });
+                }
+            }
+        }
+
+        due.sort_by_key(|r| (r.record.job_id, r.record.attempt.0, r.record.epoch.0));
+        (due, next_wakeup)
+    }
+}
+
 fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter>) {
+    let mut scheduler =
+        ExitOutboxScheduler::new(EXIT_OUTBOX_RETRY_INTERVAL, EXIT_OUTBOX_MAX_RETRY_INTERVAL);
     loop {
-        let (lease_term, rev, pending): (LeaseTerm, u64, Vec<(ExitOutboxRecord, u64)>) = {
+        let (lease_term, pending): (LeaseTerm, Vec<(ExitOutboxRecord, u64)>) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.shutdown {
                     return;
                 }
-                if !state.exit_outbox.is_empty() {
-                    let mut recs: Vec<ExitOutboxRecord> =
-                        state.exit_outbox.values().copied().collect();
-                    recs.sort_by_key(|r| (r.record.job_id, r.record.attempt.0, r.record.epoch.0));
-                    let pending = recs
+                let now = Instant::now();
+                let (due, next_wakeup) = scheduler.poll_due(
+                    &state.exit_outbox,
+                    state.lease_term,
+                    state.outbox_flush_gen,
+                    now,
+                );
+                if !due.is_empty() {
+                    let pending = due
                         .into_iter()
                         .map(|r| (r, shared.next_correlation_id()))
                         .collect();
-                    break (state.lease_term, state.outbox_revision, pending);
+                    break (state.lease_term, pending);
                 }
-                state = shared
-                    .outbox_cv
-                    .wait(state)
-                    .unwrap_or_else(|e| e.into_inner());
+                match next_wakeup {
+                    Some(deadline) => {
+                        let wait_dur = deadline.saturating_duration_since(now);
+                        let (next_state, _) = shared
+                            .outbox_cv
+                            .wait_timeout(state, wait_dur)
+                            .unwrap_or_else(|e| e.into_inner());
+                        state = next_state;
+                    }
+                    None => {
+                        state = shared
+                            .outbox_cv
+                            .wait(state)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
             }
         };
 
@@ -5135,19 +5370,6 @@ fn run_exit_outbox_flusher(shared: Arc<WorkerShared>, cp_writer: Arc<FrameWriter
             }
             crate::stage_trace::emit("exit_sent", entry.record.job_id);
         }
-
-        // Sleep until either a new/updated exit, drain, or shutdown wakes us, or retry interval elapses.
-        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.shutdown {
-            return;
-        }
-        if state.outbox_revision != rev {
-            continue;
-        }
-        let _ = shared
-            .outbox_cv
-            .wait_timeout(state, EXIT_OUTBOX_RETRY_INTERVAL)
-            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -5236,7 +5458,7 @@ mod tests {
             exited_consoles: ExitedConsoleCache::new(EXITED_CONSOLE_BUDGET_BYTES),
             exit_outbox: HashMap::new(),
             rewritten_exit_min_corr: HashMap::new(),
-            outbox_revision: 0,
+            outbox_flush_gen: 0,
             watermarks: WatermarkTracker::new(),
             exposure: ExposureTracker::new(ExposureConfig::from_worker_flags(false, 0, None, None)),
         }
@@ -6617,7 +6839,7 @@ mod tests {
     /// A worker with `vivid` set, a control-plane writer, and the end its replies arrive on.
     fn vivid_test_worker(
         tmp: &TestTempDir,
-        vivid: Option<VividConfig>,
+        vivid: Option<Monitor>,
         hooks: Vec<Arc<dyn JobLifecycleHook>>,
     ) -> (Arc<WorkerShared>, Arc<FrameWriter>, TcpStream) {
         let mut inner = Arc::try_unwrap(make_test_shared(
@@ -6806,6 +7028,23 @@ mod tests {
                  rvisor-worker: GPU inventory: card 0000:03:00.0: no usable `GPU UUID`; {restart}\n"
             )
         );
+
+        // The scrub thread's read: the same slots, and no line unless the query fails.
+        let mut log = Vec::new();
+        assert_eq!(queried_gpu_slots(&root, &mut log), slots);
+        assert!(log.is_empty());
+        // A control node that cannot be opened for writing: the query runs, fails and is logged.
+        if cfg!(target_os = "linux") {
+            fs::create_dir_all(root.join("dev/nvidiactl")).unwrap();
+            assert_eq!(queried_gpu_slots(&root, &mut log), slots);
+            let log = String::from_utf8(log).unwrap();
+            assert!(
+                log.starts_with("rvisor-worker: GPU driver query: ")
+                    && log.ends_with("; slots are those procfs alone gives\n")
+                    && log.lines().count() == 1,
+                "{log}"
+            );
+        }
     }
 
     #[test]
@@ -6873,7 +7112,7 @@ mod tests {
         );
         assert!(adapter.scrub_slot(&slots[0]).unwrap().is_clean());
         let _thread = adapter
-            .start_scrubbing(Arc::new(AtomicBool::new(false)))
+            .start_scrubbing(Arc::new(AtomicBool::new(false)), move || slots.to_vec())
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         while adapter.clean_slot_count() != 0 {
@@ -7075,10 +7314,16 @@ exec sleep 20"#,
         let runtimes = Arc::new(Mutex::new(Vec::new()));
         let (mut shared, writer, mut replies) = vivid_test_worker(
             &tmp,
-            Some(VividConfig {
-                monitor_bin,
-                monitor_args: vec!["--kernel=/boot/vmlinux".into()],
-            }),
+            Some(Monitor::new(
+                VividConfig {
+                    monitor_bin,
+                    cache_dir: None,
+                    initrd: None,
+                    upper_mib: 1024,
+                    monitor_args: vec!["--kernel=/boot/vmlinux".into()],
+                },
+                crate::vivid::VividCaps::PLAIN,
+            )),
             vec![Arc::new(Seen(Arc::clone(&runtimes)))],
         );
 
@@ -7332,6 +7577,9 @@ exec sleep 20"#,
         let tmp = TestTempDir::new("rvisor-unit-vivid-refuse");
         let monitor = VividConfig {
             monitor_bin: tmp.0.join("never-started"),
+            cache_dir: None,
+            initrd: None,
+            upper_mib: 1024,
             monitor_args: Vec::new(),
         };
         let spec = BlobId::ZERO;
@@ -7355,7 +7603,11 @@ exec sleep 20"#,
         .into_iter()
         .enumerate()
         {
-            let (shared, writer, mut replies) = vivid_test_worker(&tmp, vivid, Vec::new());
+            let (shared, writer, mut replies) = vivid_test_worker(
+                &tmp,
+                vivid.map(|c| Monitor::new(c, crate::vivid::VividCaps::PLAIN)),
+                Vec::new(),
+            );
             spawn_one(
                 &shared,
                 &writer,
@@ -7370,6 +7622,807 @@ exec sleep 20"#,
                 "{source:?}: {reply:?}"
             );
             assert!(shared.state.lock().unwrap().sandboxes.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod vivid_images {
+        use super::*;
+        use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore, hex_encode};
+        use rvisor_warden_control::WardenControlMessage;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        const WAIT: Duration = Duration::from_secs(5);
+
+        struct Worker {
+            shared: Arc<WorkerShared>,
+            store: LocalDirStore,
+            writer: Arc<FrameWriter>,
+            replies: TcpStream,
+            supervisors: Vec<JoinHandle<()>>,
+        }
+
+        /// The probe words of a monitor that runs image jobs.
+        const IMAGES: &str = "overlay=1 agent=1";
+
+        fn config(tmp: &TestTempDir) -> VividConfig {
+            let initrd = tmp.0.join("initrd.cpio");
+            fs::write(&initrd, b"test cpio").unwrap();
+            VividConfig {
+                monitor_bin: tmp.0.join("monitor"),
+                monitor_args: vec!["--kernel=test".into()],
+                initrd: Some(initrd),
+                cache_dir: Some(tmp.0.join("cache")),
+                upper_mib: 4,
+            }
+        }
+
+        impl Worker {
+            /// `probe` is what the monitor's probe line says after `kvm=1 userfaultfd=1`.
+            fn new(tmp: &TestTempDir, config: VividConfig, probe: &str) -> Self {
+                let peer = tmp.0.join("peer");
+                if !peer.exists() {
+                    std::os::unix::fs::symlink(env::current_exe().unwrap(), peer).unwrap();
+                }
+                let script = r#"if [ "$1" = --probe ]; then echo 'kvm=1 userfaultfd=1 PROBE'; exit; fi
+touch "$2.started"
+printf '%s\n' "$@" > "$2/argv"
+export RVISOR_TEST_VIVID_SOCKET="$4" RVISOR_TEST_VIVID_DIR="$2"
+exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_peer"#;
+                crate::vivid::write_script(&config.monitor_bin, &script.replace("PROBE", probe));
+                for tool in ["mke2fs", "debugfs"] {
+                    crate::vivid::write_script(&tmp.0.join(tool), "exit 0");
+                }
+                let mut host = crate::probe::probe_host(&crate::probe::ProbeOptions {
+                    reclaimable: false,
+                    reclaim_notice_ms: 0,
+                    warden_bin: tmp.0.join("absent"),
+                });
+                host.has_kvm = true;
+                let monitor =
+                    crate::vivid::advertise(Some(config), &mut host, std::slice::from_ref(&tmp.0))
+                        .unwrap();
+                let (shared, writer, replies) = vivid_test_worker(tmp, Some(monitor), Vec::new());
+                let store = LocalDirStore::open(&shared.blob_dir).unwrap();
+                Self {
+                    shared,
+                    store,
+                    writer,
+                    replies,
+                    supervisors: Vec::new(),
+                }
+            }
+
+            fn image(&self, data: &[u8]) -> (BlobId, SpawnSource) {
+                let image = rvisor_image::ingest_single_binary(
+                    &self.store,
+                    "/bin/app",
+                    data,
+                    Default::default(),
+                    &Default::default(),
+                )
+                .unwrap()
+                .image_id;
+                let spec = self
+                    .store
+                    .put_cold_boot_spec(&ColdBootSpec {
+                        image,
+                        argv: vec![],
+                        env: vec![],
+                        tty: false,
+                        options: Default::default(),
+                    })
+                    .unwrap()
+                    .0;
+                (image, SpawnSource::ColdBoot { spec })
+            }
+
+            fn reply(&mut self) -> WorkerMessage {
+                read_worker_frame(&mut self.replies).unwrap().unwrap().1
+            }
+
+            fn start(&mut self, item: SpawnItem) -> PathBuf {
+                self.try_start(item).expect("admitted")
+            }
+
+            /// The job's directory, or `None` for an item the worker refused.
+            fn try_start(&mut self, item: SpawnItem) -> Option<PathBuf> {
+                let (_, journal) = self
+                    .shared
+                    .sandbox_paths(item.job_id, item.attempt, item.epoch);
+                let thread = process_single_spawn_item(
+                    &self.shared,
+                    &self.writer,
+                    1,
+                    LeaderTerm(1),
+                    LeaseTerm(1),
+                    item,
+                )
+                .unwrap();
+                assert!(
+                    matches!(self.reply(), WorkerMessage::SpawnAdmitReply(r) if r.job_id == item.job_id && (r.decision == AdmitDecision::Admitted) == thread.is_some())
+                );
+                self.supervisors.push(thread?);
+                Some(bare::job_dir(&journal))
+            }
+
+            fn ready(&mut self, items: &[SpawnItem]) {
+                let mut pending: HashSet<_> = items.iter().map(|i| i.job_id).collect();
+                while !pending.is_empty() {
+                    let reply = self.reply();
+                    assert!(
+                        matches!(&reply, WorkerMessage::SpawnReadyEvent(e) if matches!(e.outcome, ReadyOutcome::Ready { .. }) && pending.remove(&e.job_id)),
+                        "{reply:?}"
+                    );
+                }
+            }
+
+            fn failed(&mut self, dir: &Path, why: &str) -> String {
+                let reply = self.reply();
+                let WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+                    outcome: ReadyOutcome::Failed { message, .. },
+                    ..
+                }) = reply
+                else {
+                    panic!("{reply:?}")
+                };
+                assert!(message.contains(why), "{message}");
+                assert!(!dir.with_extension("d.started").exists(), "monitor started");
+                assert!(!dir.exists(), "failed job directory survived");
+                message
+            }
+
+            fn terminate(&mut self, item: SpawnItem) {
+                handle_terminate_request(
+                    &self.shared,
+                    &self.writer,
+                    1,
+                    TerminateRequest {
+                        leader_term: LeaderTerm(1),
+                        lease_term: LeaseTerm(1),
+                        job_id: item.job_id,
+                        epoch: item.epoch,
+                        grace_ms: 0,
+                    },
+                    false,
+                )
+                .unwrap();
+                assert!(
+                    matches!(self.reply(), WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered)
+                );
+            }
+        }
+
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                for entry in self.shared.state.lock().unwrap().sandboxes.values() {
+                    entry.control.mark_force_fence_killed();
+                }
+                let deadline = Instant::now() + Duration::from_secs(20);
+                for handle in self.supervisors.drain(..) {
+                    while !handle.is_finished() && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    if handle.is_finished() {
+                        let _ = handle.join();
+                    } else if !thread::panicking() {
+                        panic!("supervisor did not stop")
+                    }
+                }
+            }
+        }
+
+        fn item(seq: u64, source: SpawnSource) -> SpawnItem {
+            vivid_item(JobId::new(3, seq), source)
+        }
+
+        fn cached(tmp: &TestTempDir, image: BlobId) -> PathBuf {
+            tmp.0.join("cache").join(format!(
+                "{}.erofs",
+                hex_encode(&rvisor_image::root_lower_key(&image))
+            ))
+        }
+
+        fn assert_args(
+            worker: &Worker,
+            item: SpawnItem,
+            dir: &Path,
+            cpio: Option<&Path>,
+            operator_args: &[&str],
+        ) {
+            let (socket, journal) =
+                worker
+                    .shared
+                    .sandbox_paths(item.job_id, item.attempt, item.epoch);
+            let mut want: Vec<PathBuf> = vec![
+                "--job-dir".into(),
+                dir.into(),
+                "--control-socket".into(),
+                socket,
+                "--exit-journal".into(),
+                journal,
+            ];
+            if let Some(cpio) = cpio {
+                want.extend([
+                    "--initrd".into(),
+                    cpio.into(),
+                    "--lower-disk".into(),
+                    dir.join("lower.erofs"),
+                    "--upper-disk".into(),
+                    dir.join("upper.ext4"),
+                    "--agent".into(),
+                ]);
+            }
+            want.extend(operator_args.iter().map(PathBuf::from));
+            assert_eq!(
+                fs::read_to_string(dir.join("argv"))
+                    .unwrap()
+                    .lines()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>(),
+                want
+            );
+        }
+
+        fn wait_for(mut condition: impl FnMut() -> bool) {
+            let deadline = Instant::now() + WAIT;
+            while !condition() {
+                assert!(Instant::now() < deadline, "wait expired");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn vivid_image_monitor_peer() {
+            use std::os::unix::net::UnixListener;
+            let Some(sock) = env::var_os("RVISOR_TEST_VIVID_SOCKET") else {
+                return;
+            };
+            let dir = PathBuf::from(env::var_os("RVISOR_TEST_VIVID_DIR").unwrap());
+            let lower = dir.join("lower.erofs");
+            if lower.exists() {
+                // Whether mode 0444 refuses this process a write is the host's to say: a file
+                // of this process's own with that mode tells.
+                let own = dir.join("mode-probe");
+                let write = |path: &Path| fs::OpenOptions::new().write(true).open(path);
+                fs::write(&own, b"").unwrap();
+                fs::set_permissions(&own, fs::Permissions::from_mode(0o444)).unwrap();
+                if write(&own).is_err() {
+                    assert_eq!(
+                        write(&lower).unwrap_err().kind(),
+                        ErrorKind::PermissionDenied
+                    );
+                }
+                fs::remove_file(own).unwrap();
+            }
+            let listener = UnixListener::bind(sock).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + WAIT;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream.set_write_timeout(Some(WAIT)).unwrap();
+            let start = crate::wire::WardenFrameReader::new()
+                .read_next(&mut stream)
+                .unwrap();
+            assert!(matches!(
+                start,
+                crate::wire::FrameRead::Frame(_, WardenControlMessage::StartColdBoot(_))
+            ));
+            crate::wire::write_warden_frame(&mut stream, &WardenControlMessage::Ready, 1).unwrap();
+            let exit = dir.join("exit");
+            let until = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < until {
+                if exit.exists() {
+                    stream.write_all(&fs::read(exit).unwrap()).unwrap();
+                    return;
+                }
+                // An exec comes on a connection of its own; answer it as a monitor with an
+                // agent would, with the command line for output.
+                if let Ok((mut conn, _)) = listener.accept() {
+                    use crate::wire::{FrameRead, write_warden_frame_with_version as write};
+                    use rvisor_protocol::{PROTOCOL_VERSION, WardenExecResult};
+                    conn.set_nonblocking(false).unwrap();
+                    conn.set_read_timeout(Some(WAIT)).unwrap();
+                    let mut reader = crate::wire::WardenFrameReader::new();
+                    let hello = reader.read_next(&mut conn).unwrap();
+                    assert!(matches!(
+                        hello,
+                        FrameRead::Frame(_, WardenControlMessage::Hello { .. })
+                    ));
+                    let ack = WardenControlMessage::HelloAck {
+                        negotiated_protocol_version: PROTOCOL_VERSION,
+                    };
+                    write(&mut conn, PROTOCOL_VERSION, &ack, 1).unwrap();
+                    let FrameRead::Frame(_, WardenControlMessage::Exec(exec)) =
+                        reader.read_next(&mut conn).unwrap()
+                    else {
+                        panic!("not an exec")
+                    };
+                    let result = WardenControlMessage::ExecResult(WardenExecResult::Exited {
+                        exit_code: 7,
+                        stdout: exec.argv.join(" ").into_bytes(),
+                        stderr: Vec::new(),
+                    });
+                    write(&mut conn, PROTOCOL_VERSION, &result, 2).unwrap();
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn vivid_image_jobs_share_only_the_lower_through_exit_and_terminate() {
+            let tmp = TestTempDir::new("vi-share");
+            let mut cfg = config(&tmp);
+            let operator = [
+                "--kernel=test",
+                "--initrd=operator.cpio",
+                "--lower-disk=operator",
+            ];
+            cfg.monitor_args = operator.map(String::from).to_vec();
+            let mut w = Worker::new(&tmp, cfg.clone(), IMAGES);
+            let (image, source) = w.image(b"first");
+            let cache = cached(&tmp, image);
+            let a = item(1, source);
+            let ad = w.start(a);
+            w.ready(&[a]);
+            let before = cache.metadata().unwrap();
+            w.store.delete(&image, None).unwrap();
+            let b = item(2, source);
+            let bd = w.start(b);
+            w.ready(&[b]);
+            for (job, dir) in [(a, &ad), (b, &bd)] {
+                assert_args(&w, job, dir, cfg.initrd.as_deref(), &operator);
+                let lower = dir.join("lower.erofs").metadata().unwrap();
+                assert_eq!(lower.ino(), before.ino());
+                assert_eq!(lower.permissions().mode() & 0o777, 0o444);
+                assert_eq!(dir.join("upper.ext4").metadata().unwrap().len(), 4 << 20);
+            }
+            assert_eq!(
+                before.modified().unwrap(),
+                cache.metadata().unwrap().modified().unwrap()
+            );
+            assert_ne!(
+                ad.join("upper.ext4").metadata().unwrap().ino(),
+                bd.join("upper.ext4").metadata().unwrap().ino()
+            );
+            let rec = ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id: a.job_id,
+                worker_id: 1,
+                attempt: a.attempt,
+                epoch: a.epoch,
+                reason: ExitReason::Exited,
+                exit_code: 42,
+                exited_at_unix_ms: now_unix_ms(),
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            };
+            fs::write(
+                ad.join("exit.tmp"),
+                WardenControlMessage::Exited(rec).encode_frame(2).unwrap(),
+            )
+            .unwrap();
+            fs::rename(ad.join("exit.tmp"), ad.join("exit")).unwrap();
+            wait_for(|| !ad.exists());
+            assert!(bd.join("upper.ext4").is_file());
+            w.terminate(b);
+            wait_for(|| !bd.exists());
+            assert_eq!(cache.metadata().unwrap().ino(), before.ino());
+            assert_eq!(cache.metadata().unwrap().nlink(), 1);
+        }
+
+        fn hold_build(tmp: &TestTempDir, image: BlobId) -> File {
+            let path = cached(tmp, image).with_extension("lock");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let lock = File::create_new(path).unwrap();
+            lock.try_lock().unwrap();
+            lock
+        }
+
+        #[test]
+        fn vivid_image_builds_once_while_a_different_image_can_start() {
+            let tmp = TestTempDir::new("vi-build");
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
+            let (image, source) = w.image(b"one");
+            let (other, different) = w.image(b"two");
+            let (a, b, c) = (item(1, source), item(2, source), item(3, different));
+            let lock = hold_build(&tmp, image);
+            let ad = w.start(a);
+            let bd = w.start(b);
+            let cd = w.start(c);
+            w.ready(&[c]);
+            assert!(!cached(&tmp, image).exists());
+            drop(lock);
+            w.ready(&[a, b]);
+            let inode = cached(&tmp, image).metadata().unwrap().ino();
+            for dir in [ad, bd] {
+                assert_eq!(dir.join("lower.erofs").metadata().unwrap().ino(), inode);
+            }
+            assert_eq!(
+                cd.join("lower.erofs").metadata().unwrap().ino(),
+                cached(&tmp, other).metadata().unwrap().ino()
+            );
+            assert_ne!(inode, cached(&tmp, other).metadata().unwrap().ino());
+        }
+
+        #[test]
+        fn vivid_job_directory_name_in_use_fails_the_start_and_is_left() {
+            for link in [true, false] {
+                let tmp = TestTempDir::new("vi-occupied");
+                let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
+                let (_, source) = w.image(b"app");
+                let job = item(1, source);
+                let (_, journal) = w.shared.sandbox_paths(job.job_id, job.attempt, job.epoch);
+                let dir = bare::job_dir(&journal);
+                let held = if link {
+                    tmp.0.join("elsewhere")
+                } else {
+                    dir.clone()
+                };
+                fs::create_dir(&held).unwrap();
+                fs::write(held.join("upper.ext4"), b"kept").unwrap();
+                if link {
+                    std::os::unix::fs::symlink(&held, &dir).unwrap();
+                }
+                w.start(job);
+                let reply = w.reply();
+                let WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+                    outcome: ReadyOutcome::Failed { message, .. },
+                    ..
+                }) = reply
+                else {
+                    panic!("{reply:?}")
+                };
+                assert!(
+                    message.contains(&format!("job directory {}: File exists", dir.display())),
+                    "{message}"
+                );
+                assert_eq!(dir.symlink_metadata().unwrap().is_symlink(), link);
+                assert_eq!(fs::read(held.join("upper.ext4")).unwrap(), b"kept");
+                assert!(!held.join("lower.erofs").exists());
+            }
+        }
+
+        #[test]
+        fn vivid_self_fence_before_the_launch_leaves_a_taken_name() {
+            let tmp = TestTempDir::new("vi-fenced");
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
+            let admission = admit_fresh_item(
+                &w.shared,
+                &mut w.shared.state.lock().unwrap(),
+                &w.writer,
+                1,
+                LeaderTerm(1),
+                now_unix_ms(),
+                Ok(()),
+                item(1, VIVID_COLD_BOOT),
+            )
+            .unwrap();
+            let ItemAdmission::Launch(spec) = admission else {
+                panic!("not admitted")
+            };
+            let dir = bare::job_dir(&spec.exit_journal_path);
+            fs::create_dir(&dir).unwrap();
+            spec.control.mark_force_fence_killed();
+            spawn_fresh_supervisor(Arc::clone(&w.shared), *spec)
+                .unwrap()
+                .join()
+                .unwrap();
+            let reply = w.reply();
+            assert!(
+                matches!(&reply, WorkerMessage::SpawnReadyEvent(e) if matches!(&e.outcome, ReadyOutcome::Failed { message, .. } if message.contains("self-fenced"))),
+                "{reply:?}"
+            );
+            assert!(dir.is_dir());
+        }
+
+        #[test]
+        fn vivid_job_answers_an_exec_through_its_monitor() {
+            use rvisor_protocol::{WardenExec, WardenExecResult, WorkerExecRequest};
+            let tmp = TestTempDir::new("vi-exec");
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
+            let (_, source) = w.image(b"app");
+            let job = item(1, source);
+            w.start(job);
+            w.ready(&[job]);
+            let request = |id: u8| WorkerExecRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                job_id: job.job_id,
+                epoch: job.epoch,
+                request_id: [id; 16],
+                issued_unix_ms: now_unix_ms(),
+                exec: WardenExec {
+                    argv: vec!["/bin/echo".into(), "hi".into()],
+                    env: vec![],
+                    workdir: None,
+                    timeout_ms: 1000,
+                },
+                auth: [0; 32],
+            };
+            assert_eq!(
+                exec::run(&w.shared, request(1), true),
+                WardenExecResult::Exited {
+                    exit_code: 7,
+                    stdout: b"/bin/echo hi".to_vec(),
+                    stderr: Vec::new(),
+                }
+            );
+            // A self-supervised job has nothing to exec in.
+            let mut state = w.shared.state.lock().unwrap();
+            state.sandboxes.get_mut(&job.job_id).unwrap().record.runtime = JobRuntime::Bare;
+            drop(state);
+            assert!(matches!(
+                exec::run(&w.shared, request(2), true),
+                WardenExecResult::Failed { code: -95, .. }
+            ));
+            w.shared
+                .state
+                .lock()
+                .unwrap()
+                .sandboxes
+                .get_mut(&job.job_id)
+                .unwrap()
+                .record
+                .runtime = JobRuntime::Vivid;
+        }
+
+        #[test]
+        fn vivid_image_build_counts_against_start_deadline() {
+            let tmp = TestTempDir::new("vi-deadline");
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
+            let (image, source) = w.image(b"slow");
+            let lock = hold_build(&tmp, image);
+            // An item this thread is kept from handing over for its 500 ms is refused as
+            // expired: the next one is tried.
+            let (job, dir) = (1..=20)
+                .find_map(|seq| {
+                    let mut job = item(seq, source);
+                    job.deadline_unix_ms = now_unix_ms() + 500;
+                    w.try_start(job).map(|dir| (job, dir))
+                })
+                .expect("an item admitted before its deadline");
+            // The supervisor has made the directory, so the build is what it does next.
+            wait_for(|| dir.exists());
+            wait_for(|| now_unix_ms() > job.deadline_unix_ms + 20);
+            assert!(!cached(&tmp, image).exists());
+            drop(lock);
+            w.failed(&dir, "create deadline");
+            assert!(cached(&tmp, image).is_file());
+        }
+
+        #[test]
+        fn vivid_image_requires_all_four_prerequisites_only_for_an_image() {
+            for why in [
+                "--vivid-cache-dir",
+                "--vivid-initrd",
+                "overlay=1",
+                "agent=1",
+            ] {
+                let tmp = TestTempDir::new("vi-cap");
+                let mut cfg = config(&tmp);
+                let mut probe = IMAGES;
+                match why {
+                    "--vivid-cache-dir" => cfg.cache_dir = None,
+                    "--vivid-initrd" => cfg.initrd = None,
+                    "overlay=1" => probe = "other_overlay=1 overlay=0 agent=1",
+                    _ => probe = "overlay=1 agent=0",
+                }
+                let mut w = Worker::new(&tmp, cfg, probe);
+                let (image, source) = w.image(b"app");
+                let dir = w.start(item(1, source));
+                w.failed(&dir, why);
+                assert!(!cached(&tmp, image).exists());
+                let plain = item(2, VIVID_COLD_BOOT);
+                let dir = w.start(plain);
+                w.ready(&[plain]);
+                assert_args(&w, plain, &dir, None, &["--kernel=test"]);
+                assert!(!dir.join("upper.ext4").exists());
+                assert!(!dir.join("lower.erofs").exists());
+            }
+        }
+
+        #[test]
+        fn vivid_image_missing_content_fails_before_monitor_start() {
+            let tmp = TestTempDir::new("vi-missing");
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
+            let bytes = vec![42; 65536];
+            let (image, source) = w.image(&bytes);
+            let data = w.store.list(Some(BlobClass::Data)).unwrap()[0].0;
+            assert!(w.store.delete(&data, None).unwrap());
+            let dir = w.start(item(1, source));
+            w.failed(&dir, &rvisor_blob::format_key(&data).unwrap());
+            assert!(!cached(&tmp, image).exists());
+        }
+
+        #[test]
+        fn vivid_zero_spec_launch_forwards_operator_words() {
+            use crate::cli::{CliAction, parse_args};
+            for words in [
+                &["--cmdline", "--lower-disk"][..],
+                &[
+                    "--initrd",
+                    "operator.cpio",
+                    "--lower-disk",
+                    "lower",
+                    "--upper-disk",
+                    "upper",
+                ],
+                &["--initrd=operator.cpio"],
+            ] {
+                for worker_initrd in [false, true] {
+                    let tmp = TestTempDir::new("vi-argv");
+                    let cfg = config(&tmp);
+                    let mut argv = vec![
+                        "--control-plane=127.0.0.1:0".into(),
+                        "--listen=127.0.0.1:0".into(),
+                        "--blob-dir=blobs".into(),
+                        "--journal-dir=journal".into(),
+                        format!("--vivid-monitor-bin={}", cfg.monitor_bin.display()),
+                    ];
+                    if worker_initrd {
+                        argv.push(format!("--vivid-initrd={}", cfg.initrd.unwrap().display()));
+                    }
+                    argv.extend(
+                        words
+                            .iter()
+                            .map(|word| format!("--vivid-monitor-arg={word}")),
+                    );
+                    let CliAction::RunWorker(cfg) = parse_args("rvisor-worker", &argv).unwrap()
+                    else {
+                        panic!("expected worker");
+                    };
+                    let mut w = Worker::new(&tmp, cfg.vivid.unwrap(), IMAGES);
+                    let job = item(1, VIVID_COLD_BOOT);
+                    let dir = w.start(job);
+                    w.ready(&[job]);
+                    assert_args(&w, job, &dir, None, words);
+                }
+            }
+        }
+
+        #[test]
+        fn vivid_image_missing_spec_fails_before_monitor_start() {
+            let tmp = TestTempDir::new("vi-no-spec");
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
+            let (_, source) = w.image(b"app");
+            let SpawnSource::ColdBoot { spec } = source else {
+                unreachable!()
+            };
+            assert!(w.store.delete(&spec, None).unwrap());
+            let dir = w.start(item(1, source));
+            let msg = w.failed(&dir, &hex_encode(&spec.digest));
+            assert!(
+                msg.contains("cold-boot spec") && msg.contains("blob not found"),
+                "{msg}"
+            );
+        }
+
+        #[test]
+        fn vivid_image_wrong_spec_kind_fails_before_monitor_start() {
+            let tmp = TestTempDir::new("vi-spec-kind");
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
+            let (image, _) = w.image(b"app");
+            let dir = w.start(item(1, SpawnSource::ColdBoot { spec: image }));
+            let msg = w.failed(&dir, &hex_encode(&image.digest));
+            assert!(msg.contains("expected IndexKind::Spec"), "{msg}");
+        }
+
+        #[test]
+        fn vivid_image_unusable_cache_fails_at_job_start() {
+            let tmp = TestTempDir::new("vi-cache");
+            let cfg = config(&tmp);
+            let cache = cfg.cache_dir.clone().unwrap();
+            let mut w = Worker::new(&tmp, cfg, IMAGES);
+            assert!(!cache.exists());
+            fs::write(&cache, b"occupied").unwrap();
+            let (image, source) = w.image(b"app");
+            let dir = w.start(item(1, source));
+            let msg = w.failed(&dir, cache.to_str().unwrap());
+            assert!(
+                msg.contains(&hex_encode(&image.digest)) && msg.contains("Not a directory"),
+                "{msg}"
+            );
+            fs::remove_file(cache).unwrap();
+            let next = item(2, source);
+            w.start(next);
+            w.ready(&[next]);
+        }
+
+        #[test]
+        fn vivid_image_restart_reuses_lower_and_restores_read_only_mode() {
+            let tmp = TestTempDir::new("vi-hit");
+            let cfg = config(&tmp);
+            let mut w = Worker::new(&tmp, cfg.clone(), IMAGES);
+            let (image, source) = w.image(b"app");
+            let first = item(1, source);
+            w.start(first);
+            w.ready(&[first]);
+            let cache = cached(&tmp, image);
+            let before = File::open(&cache).unwrap();
+            assert!(w.store.delete(&image, None).unwrap());
+            drop(w);
+            fs::set_permissions(&cache, fs::Permissions::from_mode(0o644)).unwrap();
+            let mut w = Worker::new(&tmp, cfg, IMAGES);
+            let job = item(2, source);
+            let dir = w.start(job);
+            w.ready(&[job]);
+            for path in [cache, dir.join("lower.erofs")] {
+                let meta = path.symlink_metadata().unwrap();
+                assert_eq!(meta.ino(), before.metadata().unwrap().ino());
+                assert_eq!(meta.mode() & 0o7777, 0o444);
+            }
+        }
+
+        #[test]
+        fn vivid_image_cache_symlink_is_rebuilt_without_touching_its_target() {
+            for relative in [false, true] {
+                let tmp = TestTempDir::new("vi-symlink");
+                let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
+                let (image, source) = w.image(b"app");
+                let (other, _) = w.image(b"other app");
+                let outside = tmp.0.join("other.erofs");
+                rvisor_image::build_root_lower(&w.store, &other, &outside).unwrap();
+                fs::set_permissions(&outside, fs::Permissions::from_mode(0o640)).unwrap();
+                let contents = fs::read(&outside).unwrap();
+                let expected = tmp.0.join("expected.erofs");
+                rvisor_image::build_root_lower(&w.store, &image, &expected).unwrap();
+                let cache = cached(&tmp, image);
+                fs::create_dir(cache.parent().unwrap()).unwrap();
+                let target = if relative {
+                    Path::new("../other.erofs")
+                } else {
+                    &outside
+                };
+                std::os::unix::fs::symlink(target, &cache).unwrap();
+                let job = item(1, source);
+                let dir = w.start(job);
+                w.ready(&[job]);
+                let lower = dir.join("lower.erofs");
+                assert!(lower.symlink_metadata().unwrap().is_file());
+                assert_eq!(
+                    lower.metadata().unwrap().ino(),
+                    cache.metadata().unwrap().ino()
+                );
+                assert!(fs::read(lower).unwrap() == fs::read(expected).unwrap());
+                assert!(fs::read(&outside).unwrap() == contents);
+                assert_eq!(outside.metadata().unwrap().mode() & 0o7777, 0o640);
+            }
+        }
+
+        #[test]
+        fn vivid_image_hard_link_failure_names_both_directories() {
+            let tmp = TestTempDir::new("vi-link");
+            let mut cfg = config(&tmp);
+            // The cache on another file system, where this host has one that holds a lower.
+            let skip = || eprintln!("skipped: no second file system that holds a lower");
+            let path = Path::new("/dev/shm").join(tmp.0.file_name().unwrap());
+            if fs::create_dir(&path).is_err() {
+                return skip();
+            }
+            let cache = TestTempDir(path);
+            if cache.0.metadata().unwrap().dev() == tmp.0.metadata().unwrap().dev() {
+                return skip();
+            }
+            cfg.cache_dir = Some(cache.0.clone());
+            let mut w = Worker::new(&tmp, cfg, IMAGES);
+            let (image, source) = w.image(b"link");
+            if rvisor_image::ensure_root_lower(&w.store, &image, &cache.0).is_err() {
+                return skip();
+            }
+            let dir = w.start(item(1, source));
+            let message = w.failed(&dir, "hard link");
+            for path in [&dir, &cache.0] {
+                assert!(message.contains(path.to_str().unwrap()), "{message}");
+            }
         }
     }
 
@@ -8989,5 +10042,418 @@ exec sleep 20"#,
                 },
             }
         );
+    }
+
+    fn make_outbox_record(
+        job_id: JobId,
+        attempt: u32,
+        epoch: u64,
+        reason: ExitReason,
+        result: BlobId,
+    ) -> (ExitOutboxKey, ExitOutboxRecord) {
+        let key = (job_id, Attempt(attempt), PlacementEpoch(epoch));
+        let rec = ExitOutboxRecord {
+            record: ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id,
+                reason,
+                worker_id: 1,
+                epoch: PlacementEpoch(epoch),
+                attempt: Attempt(attempt),
+                exit_code: 0,
+                exited_at_unix_ms: 1_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            },
+            result,
+        };
+        (key, rec)
+    }
+
+    #[test]
+    fn exit_outbox_scheduler_sends_new_entries_once_without_resending_unacked() {
+        let mut sched =
+            ExitOutboxScheduler::new(EXIT_OUTBOX_RETRY_INTERVAL, EXIT_OUTBOX_MAX_RETRY_INTERVAL);
+        let mut outbox = HashMap::new();
+        let t0 = Instant::now();
+        let mut total_sent = 0usize;
+
+        for i in 1..=10u64 {
+            let (k, r) =
+                make_outbox_record(JobId::new(1, i), 1, 1, ExitReason::Exited, BlobId::ZERO);
+            outbox.insert(k, r);
+            let now = t0 + Duration::from_millis(i * 10);
+            let (due, next_wakeup) = sched.poll_due(&outbox, LeaseTerm(1), 0, now);
+            assert_eq!(
+                due.len(),
+                1,
+                "adding exit #{i} must send only the new exit, not re-send unacked exits"
+            );
+            assert_eq!(due[0].record.job_id, JobId::new(1, i));
+            assert_eq!(
+                next_wakeup,
+                Some(t0 + Duration::from_millis(10) + EXIT_OUTBOX_RETRY_INTERVAL),
+                "earliest wakeup must remain the oldest unacked entry's deadline"
+            );
+            total_sent += due.len();
+        }
+        assert_eq!(total_sent, 10);
+
+        // Multiple simultaneously due entries must be returned in deterministic key order.
+        let mut sched_order =
+            ExitOutboxScheduler::new(EXIT_OUTBOX_RETRY_INTERVAL, EXIT_OUTBOX_MAX_RETRY_INTERVAL);
+        let mut unordered = HashMap::new();
+        for &(id, attempt, epoch) in &[
+            (JobId::new(1, 3), 1, 1),
+            (JobId::new(1, 1), 2, 1),
+            (JobId::new(1, 1), 1, 2),
+            (JobId::new(1, 1), 1, 1),
+            (JobId::new(1, 2), 1, 1),
+        ] {
+            let (k, r) = make_outbox_record(id, attempt, epoch, ExitReason::Exited, BlobId::ZERO);
+            unordered.insert(k, r);
+        }
+        let (due, _) = sched_order.poll_due(&unordered, LeaseTerm(1), 0, t0);
+        let keys: Vec<_> = due
+            .iter()
+            .map(|r| (r.record.job_id, r.record.attempt.0, r.record.epoch.0))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (JobId::new(1, 1), 1, 1),
+                (JobId::new(1, 1), 1, 2),
+                (JobId::new(1, 1), 2, 1),
+                (JobId::new(1, 2), 1, 1),
+                (JobId::new(1, 3), 1, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn exit_outbox_scheduler_exponential_backoff_and_cap() {
+        let mut sched =
+            ExitOutboxScheduler::new(EXIT_OUTBOX_RETRY_INTERVAL, EXIT_OUTBOX_MAX_RETRY_INTERVAL);
+        let mut outbox = HashMap::new();
+        let t0 = Instant::now();
+
+        let (k1, r1) = make_outbox_record(JobId::new(1, 1), 1, 1, ExitReason::Exited, BlobId::ZERO);
+        outbox.insert(k1, r1);
+        let (due, wakeup) = sched.poll_due(&outbox, LeaseTerm(1), 0, t0);
+        assert_eq!(due, vec![r1]);
+        assert_eq!(wakeup, Some(t0 + Duration::from_millis(250)));
+
+        // Insert a second exit 100ms later; only exit 2 is due.
+        let (k2, r2) = make_outbox_record(JobId::new(1, 2), 1, 1, ExitReason::Exited, BlobId::ZERO);
+        outbox.insert(k2, r2);
+        let (due, wakeup) =
+            sched.poll_due(&outbox, LeaseTerm(1), 0, t0 + Duration::from_millis(100));
+        assert_eq!(due, vec![r2]);
+        assert_eq!(wakeup, Some(t0 + Duration::from_millis(250)));
+
+        // 1ms before exit 1's first retry: nothing due.
+        let (due, wakeup) =
+            sched.poll_due(&outbox, LeaseTerm(1), 0, t0 + Duration::from_millis(249));
+        assert!(due.is_empty());
+        assert_eq!(wakeup, Some(t0 + Duration::from_millis(250)));
+
+        // At +250ms: only exit 1 is due, and next wakeup is exit 2 at +350ms.
+        let (due, wakeup) =
+            sched.poll_due(&outbox, LeaseTerm(1), 0, t0 + Duration::from_millis(250));
+        assert_eq!(due, vec![r1]);
+        assert_eq!(wakeup, Some(t0 + Duration::from_millis(350)));
+
+        // Remove exit 2 so we can trace exit 1's exact backoff sequence:
+        // 250ms (already fired) -> +500ms (750) -> +1s (1750) -> +2s (3750) -> +4s (7750) -> +4s (11750).
+        outbox.remove(&k2);
+        let expected_fire_ms = [750u64, 1_750, 3_750, 7_750, 11_750];
+        let expected_next_ms = [1_750u64, 3_750, 7_750, 11_750, 15_750];
+        for (&fire_ms, &next_ms) in expected_fire_ms.iter().zip(expected_next_ms.iter()) {
+            let (due_before, wakeup_before) = sched.poll_due(
+                &outbox,
+                LeaseTerm(1),
+                0,
+                t0 + Duration::from_millis(fire_ms - 1),
+            );
+            assert!(
+                due_before.is_empty(),
+                "must not fire early at {fire_ms}-1ms"
+            );
+            assert_eq!(wakeup_before, Some(t0 + Duration::from_millis(fire_ms)));
+
+            let (due_at, wakeup_at) = sched.poll_due(
+                &outbox,
+                LeaseTerm(1),
+                0,
+                t0 + Duration::from_millis(fire_ms),
+            );
+            assert_eq!(due_at, vec![r1], "must fire at {fire_ms}ms");
+            assert_eq!(wakeup_at, Some(t0 + Duration::from_millis(next_ms)));
+        }
+    }
+
+    #[test]
+    fn exit_outbox_scheduler_rewrite_in_place_sends_immediately_and_resets_backoff() {
+        let mut sched =
+            ExitOutboxScheduler::new(EXIT_OUTBOX_RETRY_INTERVAL, EXIT_OUTBOX_MAX_RETRY_INTERVAL);
+        let mut outbox = HashMap::new();
+        let t0 = Instant::now();
+
+        let manifest = BlobId::new(BlobTag(1), [0xAB; 32]);
+        let (k1, r1_moved) =
+            make_outbox_record(JobId::new(1, 1), 1, 1, ExitReason::Moved, manifest);
+        let (k2, r2) = make_outbox_record(JobId::new(1, 2), 1, 1, ExitReason::Exited, BlobId::ZERO);
+        outbox.insert(k1, r1_moved);
+        outbox.insert(k2, r2);
+
+        let (due, _) = sched.poll_due(&outbox, LeaseTerm(1), 0, t0);
+        assert_eq!(due, vec![r1_moved, r2]);
+
+        // Advance both entries through 2 retries so next retry is 1s away (at +1750ms).
+        let (due, _) = sched.poll_due(&outbox, LeaseTerm(1), 0, t0 + Duration::from_millis(250));
+        assert_eq!(due, vec![r1_moved, r2]);
+        let (due, wakeup) =
+            sched.poll_due(&outbox, LeaseTerm(1), 0, t0 + Duration::from_millis(750));
+        assert_eq!(due, vec![r1_moved, r2]);
+        assert_eq!(wakeup, Some(t0 + Duration::from_millis(1_750)));
+
+        // Rewrite k1 in place from Moved -> Killed at +800ms.
+        let (_, r1_killed) =
+            make_outbox_record(JobId::new(1, 1), 1, 1, ExitReason::Killed, BlobId::ZERO);
+        outbox.insert(k1, r1_killed);
+
+        let (due, wakeup) =
+            sched.poll_due(&outbox, LeaseTerm(1), 0, t0 + Duration::from_millis(800));
+        assert_eq!(
+            due,
+            vec![r1_killed],
+            "rewritten entry must be sent immediately without re-sending unrelated entry"
+        );
+        assert_eq!(
+            wakeup,
+            Some(t0 + Duration::from_millis(1_050)),
+            "rewritten entry must reset backoff to initial 250ms"
+        );
+
+        // Confirm k1 retries at +1050ms while k2 is still waiting until +1750ms.
+        let (due, _) = sched.poll_due(&outbox, LeaseTerm(1), 0, t0 + Duration::from_millis(1_049));
+        assert!(due.is_empty());
+        let (due, wakeup) =
+            sched.poll_due(&outbox, LeaseTerm(1), 0, t0 + Duration::from_millis(1_050));
+        assert_eq!(due, vec![r1_killed]);
+        assert_eq!(wakeup, Some(t0 + Duration::from_millis(1_550)));
+    }
+
+    #[test]
+    fn exit_outbox_scheduler_lease_term_and_flush_gen_reset_schedule() {
+        let mut sched =
+            ExitOutboxScheduler::new(EXIT_OUTBOX_RETRY_INTERVAL, EXIT_OUTBOX_MAX_RETRY_INTERVAL);
+        let mut outbox = HashMap::new();
+        let t0 = Instant::now();
+
+        let (k1, r1) = make_outbox_record(JobId::new(1, 1), 1, 1, ExitReason::Exited, BlobId::ZERO);
+        let (k2, r2) = make_outbox_record(JobId::new(1, 2), 1, 1, ExitReason::Exited, BlobId::ZERO);
+        outbox.insert(k1, r1);
+        outbox.insert(k2, r2);
+
+        let (due, _) = sched.poll_due(&outbox, LeaseTerm(1), 0, t0);
+        assert_eq!(due, vec![r1, r2]);
+
+        // Same lease term & flush_gen shortly after: nothing due.
+        let (due, _) = sched.poll_due(&outbox, LeaseTerm(1), 0, t0 + Duration::from_millis(10));
+        assert!(due.is_empty());
+
+        // Lease term advances -> all pending entries immediately due with fresh backoff.
+        let (due, wakeup) =
+            sched.poll_due(&outbox, LeaseTerm(2), 0, t0 + Duration::from_millis(20));
+        assert_eq!(due, vec![r1, r2]);
+        assert_eq!(wakeup, Some(t0 + Duration::from_millis(270)));
+
+        // Explicit flush_gen bump (drain / reclaim) -> all pending entries immediately due.
+        let (due, wakeup) =
+            sched.poll_due(&outbox, LeaseTerm(2), 1, t0 + Duration::from_millis(30));
+        assert_eq!(due, vec![r1, r2]);
+        assert_eq!(wakeup, Some(t0 + Duration::from_millis(280)));
+    }
+
+    #[test]
+    fn exit_outbox_scheduler_prunes_acked_entries() {
+        let mut sched =
+            ExitOutboxScheduler::new(EXIT_OUTBOX_RETRY_INTERVAL, EXIT_OUTBOX_MAX_RETRY_INTERVAL);
+        let mut outbox = HashMap::new();
+        let t0 = Instant::now();
+
+        let (k1, r1) = make_outbox_record(JobId::new(1, 1), 1, 1, ExitReason::Exited, BlobId::ZERO);
+        let (k2, r2) = make_outbox_record(JobId::new(1, 2), 1, 1, ExitReason::Exited, BlobId::ZERO);
+        outbox.insert(k1, r1);
+        let _ = sched.poll_due(&outbox, LeaseTerm(1), 0, t0);
+        outbox.insert(k2, r2);
+        let _ = sched.poll_due(&outbox, LeaseTerm(1), 0, t0 + Duration::from_millis(100));
+        assert_eq!(sched.tracked_len(), 2);
+
+        // Ack k1: pruned from scheduler, next wakeup becomes k2's deadline (+350ms).
+        outbox.remove(&k1);
+        let (due, wakeup) =
+            sched.poll_due(&outbox, LeaseTerm(1), 0, t0 + Duration::from_millis(120));
+        assert!(due.is_empty());
+        assert_eq!(sched.tracked_len(), 1);
+        assert_eq!(wakeup, Some(t0 + Duration::from_millis(350)));
+
+        // Ack k2: scheduler becomes completely empty and next_wakeup is None.
+        outbox.remove(&k2);
+        let (due, wakeup) =
+            sched.poll_due(&outbox, LeaseTerm(1), 0, t0 + Duration::from_millis(130));
+        assert!(due.is_empty());
+        assert_eq!(sched.tracked_len(), 0);
+        assert_eq!(wakeup, None);
+    }
+
+    #[test]
+    fn exit_outbox_flusher_live_no_resend_on_new_exit_and_resends_on_lease_term_and_reconnect() {
+        let tmp = TestTempDir::new("rvisor-unit-outbox-flusher");
+        let shared = make_test_shared(
+            &tmp,
+            test_worker_state(30_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client1 = TcpStream::connect(addr).unwrap();
+        let (mut server1, _) = listener.accept().unwrap();
+        server1
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let writer1 = Arc::new(FrameWriter::with_protocol_version(
+            client1,
+            PROTOCOL_VERSION,
+        ));
+
+        let flusher1 = thread::spawn({
+            let shared = Arc::clone(&shared);
+            let writer = Arc::clone(&writer1);
+            move || run_exit_outbox_flusher(shared, writer)
+        });
+
+        let (k1, r1) = make_outbox_record(JobId::new(1, 1), 1, 1, ExitReason::Exited, BlobId::ZERO);
+        let (k2, r2) = make_outbox_record(JobId::new(1, 2), 1, 1, ExitReason::Exited, BlobId::ZERO);
+
+        // 1. Enqueue exit 1 (unacked) -> receive exactly exit 1.
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.exit_outbox.insert(k1, r1);
+        }
+        shared.outbox_cv.notify_all();
+        let (_, msg1) = read_worker_frame(&mut server1).unwrap().unwrap();
+        match msg1 {
+            WorkerMessage::ExitReport(rep) => {
+                assert_eq!(rep.lease_term, LeaseTerm(1));
+                assert_eq!(rep.record.job_id, JobId::new(1, 1));
+            }
+            other => panic!("expected ExitReport for job 1, got {other:?}"),
+        }
+
+        // 2. Enqueue exit 2 immediately while exit 1 is still unacked ->
+        //    must receive ONLY exit 2, NOT a duplicate exit 1.
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.exit_outbox.insert(k2, r2);
+        }
+        shared.outbox_cv.notify_all();
+        let (_, msg2) = read_worker_frame(&mut server1).unwrap().unwrap();
+        match msg2 {
+            WorkerMessage::ExitReport(rep) => {
+                assert_eq!(rep.lease_term, LeaseTerm(1));
+                assert_eq!(rep.record.job_id, JobId::new(1, 2));
+            }
+            other => panic!("expected ExitReport for job 2, got {other:?}"),
+        }
+
+        // Verify no extra frame arrived within 80ms (well under the 250ms retry interval).
+        server1
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        let extra = read_worker_frame(&mut server1);
+        assert!(
+            matches!(
+                extra,
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut
+            ),
+            "must not re-send exit 1 when exit 2 arrives, got {extra:?}"
+        );
+
+        // 3. Advance lease_term -> flusher must immediately re-send BOTH exits under LeaseTerm(2).
+        server1
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.lease_term = LeaseTerm(2);
+        }
+        shared.outbox_cv.notify_all();
+        let mut resent = Vec::new();
+        for _ in 0..2 {
+            let (_, msg) = read_worker_frame(&mut server1).unwrap().unwrap();
+            match msg {
+                WorkerMessage::ExitReport(rep) => {
+                    assert_eq!(rep.lease_term, LeaseTerm(2));
+                    resent.push(rep.record.job_id);
+                }
+                other => panic!("expected ExitReport after lease term bump, got {other:?}"),
+            }
+        }
+        assert_eq!(resent, vec![JobId::new(1, 1), JobId::new(1, 2)]);
+
+        // 4. Simulate reconnect: close connection 1 so flusher 1 exits on next send/shutdown,
+        //    then spawn a new flusher on connection 2 -> must immediately send BOTH unacked exits.
+        writer1.shutdown();
+        drop(server1);
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.outbox_flush_gen = state.outbox_flush_gen.wrapping_add(1);
+        }
+        shared.outbox_cv.notify_all();
+        flusher1.join().unwrap();
+
+        let client2 = TcpStream::connect(addr).unwrap();
+        let (mut server2, _) = listener.accept().unwrap();
+        server2
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let writer2 = Arc::new(FrameWriter::with_protocol_version(
+            client2,
+            PROTOCOL_VERSION,
+        ));
+        let flusher2 = thread::spawn({
+            let shared = Arc::clone(&shared);
+            let writer = Arc::clone(&writer2);
+            move || run_exit_outbox_flusher(shared, writer)
+        });
+
+        let mut reconnected = Vec::new();
+        for _ in 0..2 {
+            let (_, msg) = read_worker_frame(&mut server2).unwrap().unwrap();
+            match msg {
+                WorkerMessage::ExitReport(rep) => {
+                    assert_eq!(rep.lease_term, LeaseTerm(2));
+                    reconnected.push(rep.record.job_id);
+                }
+                other => panic!("expected ExitReport after reconnect, got {other:?}"),
+            }
+        }
+        assert_eq!(reconnected, vec![JobId::new(1, 1), JobId::new(1, 2)]);
+
+        // Clean shutdown.
+        shared.shutdown.store(true, Ordering::Release);
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.shutdown = true;
+        }
+        shared.outbox_cv.notify_all();
+        writer2.shutdown();
+        flusher2.join().unwrap();
     }
 }

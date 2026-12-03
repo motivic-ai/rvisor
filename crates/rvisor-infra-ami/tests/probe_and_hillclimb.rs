@@ -99,6 +99,7 @@ fn sample_manifest(ami_id: &str, region: &str, arch: &str, reg: &MachineRegistry
         ],
         sysctl_profile: vec![("vm.max_map_count".to_owned(), "1048576".to_owned())],
         registry_digest: reg.registry_digest(),
+        host_features: Default::default(),
     }
 }
 

@@ -20,7 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_kernel_core::PlatformError;
 use rvisor_protocol::{ExitReason, ExitRecord, RECORD_VERSION, WardenExecResult};
 use rvisor_warden_control::{
-    ControlCommand, ControlError, ControlHandle, ExitJournal, WardenControlServer,
+    ControlCommand, ControlError, ControlHandle, ExitJournal, WardenControlConfig,
+    WardenControlServer,
 };
 
 use crate::block::{Block, BlockBackend, FileBlockBackend};
@@ -47,6 +48,9 @@ const BLOCK_QUEUE_SIZE: u16 = 256;
 const CONSOLE_OUTPUT_RING_BYTES: usize = 64 * 1024;
 const CONSOLE_INPUT_RING_BYTES: usize = 4096;
 const CAPTURED_OUTPUT_BYTES: usize = 4096;
+// Requested `SO_SNDBUF` for accepted control sockets; Linux doubles this to 212,992 bytes,
+// bounding per-client kernel buffering independently of host `net.core.wmem_default`.
+const CONTROL_SEND_BUFFER_BYTES: usize = 106_496;
 
 const IDLE_RECV_TIMEOUT: Duration = Duration::from_millis(50);
 const SUPERVISE_SLICE: Duration = Duration::from_millis(10);
@@ -62,7 +66,7 @@ const O_NONBLOCK: i32 = 0o4000;
 /// Structured negative error codes reported on the warden control protocol.
 ///
 /// Reuses `rvisor-warden`'s `-11..=-16` codes (disjoint from
-/// `rvisor_warden_control::error_codes` `-1..=-6`) and Linux `-EOPNOTSUPP` (`-95`).
+/// `rvisor_warden_control::error_codes` `-1..=-7`) and Linux `-EOPNOTSUPP` (`-95`).
 pub mod error_codes {
     /// Kernel, initial RAM disk, or block disk image could not be opened.
     pub const IMAGE_RESOLVE_FAILED: i32 = -11;
@@ -231,8 +235,14 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
     create_parent_dir(&config.control_socket, "create control socket directory")?;
     create_parent_dir(&config.exit_journal, "create exit journal directory")?;
 
-    let server =
-        WardenControlServer::bind(&config.control_socket).map_err(MonitorError::Control)?;
+    let server = WardenControlServer::bind_with_config(
+        &config.control_socket,
+        WardenControlConfig {
+            send_buffer_size: Some(CONTROL_SEND_BUFFER_BYTES),
+            ..WardenControlConfig::default()
+        },
+    )
+    .map_err(MonitorError::Control)?;
 
     let (start_req, machine, agent_socket) = loop {
         match server.recv_command_timeout(IDLE_RECV_TIMEOUT) {
@@ -318,6 +328,7 @@ fn supervise<'scope>(
                 }
                 Ok(Some(ControlCommand::Exec {
                     request,
+                    admitted_at,
                     client_id,
                     correlation_id,
                 })) => {
@@ -327,7 +338,7 @@ fn supervise<'scope>(
                     };
                     // The server admits an Exec only after Ready, which follows the hello.
                     if let Some(agent) = &mut agent {
-                        agent.enqueue(dest, request);
+                        agent.enqueue(dest, request, admitted_at);
                     } else if config.agent_timeout.is_some() {
                         answers.fail(dest, "guest agent disconnected");
                     } else {
@@ -394,6 +405,7 @@ fn supervise<'scope>(
         }
     };
     // Every vCPU and device thread is already joined by `wait_exit` or `stop`.
+    server.close_admission();
     drop(machine);
     if let Some(agent) = agent {
         agent.fail_pending(&answers, "machine ended");
@@ -415,17 +427,12 @@ fn supervise<'scope>(
 
     // Persist exit journal atomically before emitting `Exited` so observers never race the rename.
     let journal_res = write_exit_journal(&config.exit_journal, &record);
-    // Only `notify_exited` closes Exec admission. An Exec admitted after this drain is failed
-    // after `Exited`, which has already ended it for its caller.
-    fail_commands(
-        server,
-        &answers,
-        config.agent_timeout.is_some(),
-        COMMAND_BATCH,
-    );
+    // Admission is already closed above, so draining to empty answers every admitted Exec and
+    // Snapshot before `Exited`; any request arriving afterward receives `INVALID_STATE` from
+    // the control server.
+    fail_commands(server, &answers, config.agent_timeout.is_some());
     answers.flush(ANSWER_FLUSH_WAIT);
     let _ = server.notify_exited(record);
-    fail_commands(server, &answers, config.agent_timeout.is_some(), usize::MAX);
 
     wait_for_clients_to_drain(server, EXITED_FLUSH_WAIT);
     server.shutdown();
@@ -447,16 +454,8 @@ fn notify_ready(
     })
 }
 
-fn fail_commands(
-    server: &WardenControlServer,
-    answers: &Answers<'_, '_>,
-    agent: bool,
-    limit: usize,
-) {
-    for _ in 0..limit {
-        let Ok(Some(command)) = server.try_recv_command() else {
-            break;
-        };
+fn fail_commands(server: &WardenControlServer, answers: &Answers<'_, '_>, agent: bool) {
+    while let Ok(Some(command)) = server.try_recv_command() {
         match command {
             ControlCommand::Exec {
                 client_id,

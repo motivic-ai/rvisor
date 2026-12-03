@@ -8272,3 +8272,217 @@ fn durable_write_timers_count_only_when_asked_for() {
         server.shutdown();
     }
 }
+
+#[test]
+fn queue_get_max_bytes_packs_fitting_prefix_and_leaves_oversized_head_intact() {
+    let svc = Arc::new(DataService::in_memory());
+    let (server, mut client) = serve_and_connect(svc);
+
+    let cases = [
+        ("nondurable-auto", false, true, false),
+        ("durable-auto", true, true, false),
+        ("durable-sr", true, false, true),
+        ("claim-lease", false, false, false),
+    ];
+
+    for (name, durable, auto_ack, single_reader) in cases {
+        let mut req = CreateOrOpenReq::named(ObjectKind::Queue, "max-bytes", name);
+        req.durable_default = durable;
+        if single_reader {
+            req.obj_flags = OBJ_FLAG_SINGLE_READER;
+        }
+        let qid = client.create_or_open(&req).unwrap().object_id;
+
+        // Invalid tiny budgets (1..=3 cannot fit the 4-byte count header).
+        for tiny in [1u32, 2, 3] {
+            let err = client
+                .queue_get_with_budget(qid, "c1", 10, 0, 0, auto_ack, durable, Some(tiny))
+                .unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                StatusCode::InvalidFrame,
+                "{name} tiny={tiny}"
+            );
+        }
+
+        // 5 items x 100 bytes => 24 + 100 = 124 bytes each.
+        // Budget 400 fits 4 + 3 * 124 = 376 bytes (3 items), not 4 (500 bytes).
+        let items: Vec<Vec<u8>> = (0u8..5).map(|i| vec![i; 100]).collect();
+        let slices: Vec<&[u8]> = items.iter().map(|v| v.as_slice()).collect();
+        client.queue_put_batch(qid, &slices, durable).unwrap();
+
+        let batch1 = client
+            .queue_get_with_budget(qid, "c1", 10, 0, 30_000, auto_ack, durable, Some(400))
+            .unwrap();
+        assert_eq!(batch1.len(), 3, "{name}: should pack 3 fitting items");
+        assert_eq!(batch1[0].payload, items[0]);
+        assert_eq!(batch1[1].payload, items[1]);
+        assert_eq!(batch1[2].payload, items[2]);
+
+        let batch2 = client
+            .queue_get_with_budget(qid, "c1", 10, 0, 30_000, auto_ack, durable, Some(400))
+            .unwrap();
+        assert_eq!(batch2.len(), 2, "{name}: remaining 2 items in order");
+        assert_eq!(batch2[0].payload, items[3]);
+        assert_eq!(batch2[1].payload, items[4]);
+
+        if !auto_ack && !single_reader {
+            let dids: Vec<u64> = batch1
+                .iter()
+                .chain(batch2.iter())
+                .map(|d| d.delivery_id)
+                .collect();
+            assert_eq!(client.queue_ack(qid, &dids, durable).unwrap(), 5);
+        }
+        let acked_before = client.queue_stats(qid).unwrap().total_acked;
+        assert_eq!(acked_before, 5, "{name}");
+
+        // Head item = 1000 bytes (wire size = 4 + 24 + 1000 = 1028), followed by 50 bytes.
+        let big = vec![0xABu8; 1000];
+        let small = vec![0xCDu8; 50];
+        client
+            .queue_put_batch(qid, &[big.as_slice(), small.as_slice()], durable)
+            .unwrap();
+
+        // Refused immediately even when wait_ms > 0; item stays intact.
+        let t0 = std::time::Instant::now();
+        let err = client
+            .queue_get_with_budget(qid, "c1", 10, 5_000, 30_000, auto_ack, durable, Some(400))
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidFrame, "{name}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "{name}: oversized head must refuse immediately without waiting"
+        );
+
+        // Exact off-by-one boundary (1027 < 1028) also refuses without consuming.
+        let err = client
+            .queue_get_with_budget(qid, "c1", 10, 0, 30_000, auto_ack, durable, Some(1027))
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidFrame, "{name}");
+
+        let st = client.queue_stats(qid).unwrap();
+        assert_eq!(st.queued, 2, "{name}: oversized head must remain queued");
+        assert_eq!(
+            st.in_flight, 0,
+            "{name}: oversized head must not be claimed"
+        );
+        assert_eq!(
+            st.total_acked, acked_before,
+            "{name}: refused get must not ack"
+        );
+
+        // Exact fitting boundary (1028) delivers only the big item with attempts == 1.
+        let got_big = client
+            .queue_get_with_budget(qid, "c2", 10, 0, 30_000, auto_ack, durable, Some(1028))
+            .unwrap();
+        assert_eq!(got_big.len(), 1, "{name}");
+        assert_eq!(got_big[0].payload, big);
+        assert_eq!(
+            got_big[0].attempts, 1,
+            "{name}: earlier refusals must not bump attempts"
+        );
+
+        // Omitted max_bytes (None) delivers the trailing small item.
+        let got_small = client
+            .queue_get_with_budget(qid, "c2", 10, 0, 30_000, auto_ack, durable, None)
+            .unwrap();
+        assert_eq!(got_small.len(), 1, "{name}");
+        assert_eq!(got_small[0].payload, small);
+    }
+
+    server.shutdown();
+}
+
+#[test]
+fn queue_get_max_bytes_spilled_and_waiting_refuses_without_consuming() {
+    let svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                blob_spill_threshold: 64,
+                ..DataServiceConfig::default()
+            },
+            Arc::new(LocalWalDataLog::in_memory()),
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap(),
+    );
+    let (server, mut client) = serve_and_connect(svc);
+
+    for (name, durable, auto_ack) in [
+        ("spilled-durable-auto", true, true),
+        ("spilled-claim", false, false),
+    ] {
+        let mut req = CreateOrOpenReq::named(ObjectKind::Queue, "spilled-budget", name);
+        req.durable_default = durable;
+        let qid = client.create_or_open(&req).unwrap().object_id;
+
+        // 4 spilled items x 200 bytes => 24 + 200 = 224 bytes each.
+        // Budget 500 fits 4 + 2 * 224 = 452 bytes (2 items), not 3 (676 bytes).
+        let items: Vec<Vec<u8>> = (0u8..4).map(|i| vec![i + 1; 200]).collect();
+        let slices: Vec<&[u8]> = items.iter().map(|v| v.as_slice()).collect();
+        client.queue_put_batch(qid, &slices, durable).unwrap();
+
+        let b1 = client
+            .queue_get_with_budget(qid, "c1", 10, 0, 30_000, auto_ack, durable, Some(500))
+            .unwrap();
+        assert_eq!(b1.len(), 2, "{name}");
+        assert_eq!(b1[0].payload, items[0]);
+        assert_eq!(b1[1].payload, items[1]);
+
+        // Oversized head (200 bytes -> 228 wire bytes) refused under budget 200.
+        let err = client
+            .queue_get_with_budget(qid, "c1", 10, 0, 30_000, auto_ack, durable, Some(200))
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidFrame, "{name}");
+
+        // Larger budget (explicit 0 = default) drains the remaining 2 items intact.
+        let b2 = client
+            .queue_get_with_budget(qid, "c2", 10, 0, 30_000, auto_ack, durable, Some(0))
+            .unwrap();
+        assert_eq!(b2.len(), 2, "{name}");
+        assert_eq!(b2[0].payload, items[2]);
+        assert_eq!(b2[1].payload, items[3]);
+        assert_eq!(b2[0].attempts, 1, "{name}");
+
+        // Waiting get on empty queue: producer puts an oversized spilled item while waiter waits.
+        let addr = server.bound_addr().to_owned();
+        let waiter = std::thread::spawn(move || {
+            let mut wc = DataClient::connect(&addr).unwrap();
+            wc.queue_get_with_budget(
+                qid,
+                "waiter",
+                10,
+                5_000,
+                30_000,
+                auto_ack,
+                durable,
+                Some(200),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let big = vec![0xEEu8; 500];
+        client
+            .queue_put_batch(qid, &[big.as_slice()], durable)
+            .unwrap();
+
+        let err = waiter.join().unwrap().unwrap_err();
+        assert_eq!(
+            err.status_code(),
+            StatusCode::InvalidFrame,
+            "{name}: waiting oversized"
+        );
+        let st = client.queue_stats(qid).unwrap();
+        assert_eq!(st.queued, 1, "{name}: waiting oversized must remain queued");
+
+        let recovered = client
+            .queue_get_with_budget(qid, "big-reader", 10, 0, 30_000, auto_ack, durable, None)
+            .unwrap();
+        assert_eq!(recovered.len(), 1, "{name}");
+        assert_eq!(recovered[0].payload, big);
+        assert_eq!(recovered[0].attempts, 1, "{name}");
+    }
+
+    server.shutdown();
+}

@@ -111,6 +111,11 @@ class Plan(unittest.TestCase):
                 *_, edge = ci_plan.plan([path])
                 self.assertEqual(edge, expected)
 
+    def test_an_edge_change_runs_the_cli_tests_that_start_the_edge(self):
+        _, _, test_filter, stack, *_ = ci_plan.plan(["crates/rvisor-infra-edge/src/lib.rs"])
+        self.assertIn("package(rvisor)", test_filter.split(" | "))
+        self.assertTrue(stack)
+
     def test_mixed_docs_and_code_is_the_code(self):
         self.assertEqual(ci_plan.plan(["docs/x.md", "crates/rvisor-guest/src/lib.rs"]), ci_plan.plan(["crates/rvisor-guest/src/lib.rs"]))
 

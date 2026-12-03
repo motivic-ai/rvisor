@@ -4,8 +4,8 @@
 //!
 //! Offline tests parse the Clang-extracted ground-truth manifest
 //! (`src/abi/spec_snapshot.json`) with a zero-dependency pure-Rust JSON parser
-//! and assert byte-for-byte parity across all 6 supported releases
-//! (`550.54.15`, `570.133.07`, `580.196.11`, `595.112.13`, `615.78.08`, `620.70.10`):
+//! and assert byte-for-byte parity across all 7 extracted releases
+//! (`550.54.15`, `570.133.07`, `580.178.04`, `580.196.11`, `595.112.13`, `615.78.08`, `620.70.10`):
 //!   - Exact Rust `size_of` / `align_of` / `offset_of!` vs Clang `sizeof`/`alignof`/`offsetof`
 //!   - Exact frontend escape, RM alloc class, RM control cmd, and UVM ioctl numbers
 //!   - Simple-ioctl recursive `NvP64` / pointer / `*fd` field audit
@@ -291,6 +291,7 @@ fn load_snapshot() -> Json {
 const EXPECTED_TAGS: &[&str] = &[
     "550.54.15",
     "570.133.07",
+    "580.178.04",
     "580.196.11",
     "595.112.13",
     "615.78.08",
@@ -301,6 +302,7 @@ const EXPECTED_SUPPORTED_VERSIONS: &[&str] = &[
     "550.54.15",
     "570.133.07",
     "580.196.11",
+    "580.178.04",
     "595.112.13",
     "615.78.08",
     "615.71.09",
@@ -1034,6 +1036,7 @@ fn version_tree_inheritance_and_qualification_policy() {
     let v550 = DriverVersion::new(550, 54, 15);
     let v570 = DriverVersion::new(570, 133, 7);
     let v570_unqual = DriverVersion::new(570, 172, 8);
+    let v580_178 = DriverVersion::new(580, 178, 4);
     let v580 = DriverVersion::new(580, 196, 11);
     let v595 = DriverVersion::new(595, 112, 13);
     let v615 = DriverVersion::new(615, 78, 8);
@@ -1045,6 +1048,10 @@ fn version_tree_inheritance_and_qualification_policy() {
     // Qualification statuses
     assert_eq!(
         DriverAbi::support_status(v550),
+        DriverSupportStatus::Supported
+    );
+    assert_eq!(
+        DriverAbi::support_status(v580_178),
         DriverSupportStatus::Supported
     );
     assert_eq!(
@@ -1120,16 +1127,36 @@ fn version_tree_inheritance_and_qualification_policy() {
         Some(vec![v615_71, v615, v595, v580, v570, v550])
     );
     assert_eq!(
+        DriverAbi::version_ancestry(v580_178),
+        Some(vec![v580_178, v580, v570, v550])
+    );
+    assert_eq!(
         DriverAbi::version_ancestry(v570_unqual),
         Some(vec![v570_unqual, v570, v550])
     );
     assert_eq!(DriverAbi::version_ancestry(unknown), None);
 
-    // Verify real cross-release ABI deltas across 550 -> 570 -> 580 -> 595 -> 615 -> 620
+    // Same-major fallback in callers (e.g. rvisor-worker) picks the first Supported
+    // version for a major branch; 580.196.11 stays primary ahead of 580.178.04.
+    assert_eq!(
+        DriverAbi::supported_versions()
+            .iter()
+            .find(|v| v.major == 580)
+            .copied(),
+        Some(v580)
+    );
+
+    // Verify real cross-release ABI deltas across 550 -> 570 -> 580.178 / 580.196 -> 595 -> 615 -> 620
     let abi_550 = DriverAbi::for_version(v550, false).unwrap();
+    let abi_580_178 = DriverAbi::for_version(v580_178, false).unwrap();
     let abi_580 = DriverAbi::for_version(v580, false).unwrap();
     let abi_595 = DriverAbi::for_version(v595, false).unwrap();
     let abi_620 = DriverAbi::for_version(v620, false).unwrap();
+
+    assert_eq!(abi_580_178.profile(), AbiProfile::R580Dot178);
+    assert_eq!(abi_580_178.parent_version(), Some(v580));
+    assert_eq!(abi_580.profile(), AbiProfile::R580);
+    assert_eq!(abi_580.parent_version(), Some(v570));
 
     // 550 -> 570: Blackwell classes appear; ECC_GET_ECI_COUNTERS replaced by ECC_GET_VOLATILE_COUNTS at 0x20803401
     assert!(abi_550.rm_alloc(BLACKWELL_COMPUTE_A).is_none());
@@ -1143,13 +1170,20 @@ fn version_tree_inheritance_and_qualification_policy() {
         "NV2080_CTRL_CMD_ECC_GET_VOLATILE_COUNTS"
     );
 
-    // 570 -> 580: NVOS46 grows 56 -> 64; DRAM encryption cmd shifts; BUS_GET_PCI_INFO_V2 added
+    // 570 -> 580.178 -> 580.196: NVOS46 grows 56 -> 64 in 580.178; BUS_GET_PCI_INFO_V2 added in 580.196
     assert_eq!(
         abi_570
             .frontend_ioctl(NV_ESC_RM_MAP_MEMORY_DMA)
             .unwrap()
             .kind,
         IoctlKind::Simple { size: 56 }
+    );
+    assert_eq!(
+        abi_580_178
+            .frontend_ioctl(NV_ESC_RM_MAP_MEMORY_DMA)
+            .unwrap()
+            .kind,
+        IoctlKind::Simple { size: 64 }
     );
     assert_eq!(
         abi_580
@@ -1160,6 +1194,11 @@ fn version_tree_inheritance_and_qualification_policy() {
     );
     assert!(
         abi_570
+            .rm_control(NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2)
+            .is_none()
+    );
+    assert!(
+        abi_580_178
             .rm_control(NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2)
             .is_none()
     );

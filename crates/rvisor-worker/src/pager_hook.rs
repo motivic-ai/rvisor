@@ -119,14 +119,14 @@ impl JobLifecycleHook for PagerLifecycleHook {
         if ctx.pid == 0 {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                format!("invalid warden pid 0 for job {:?}", ctx.job_id),
+                format!("invalid warden pid 0 for job {}", ctx.job_id),
             ));
         }
         let pid = i32::try_from(ctx.pid).map_err(|_| {
             io::Error::new(
                 ErrorKind::InvalidInput,
                 format!(
-                    "warden pid {} exceeds i32::MAX for job {:?}",
+                    "warden pid {} exceeds i32::MAX for job {}",
                     ctx.pid, ctx.job_id
                 ),
             )
@@ -139,7 +139,7 @@ impl JobLifecycleHook for PagerLifecycleHook {
         self.with_client(&mut state, |client| client.register(&reg))
             .map_err(|err| {
                 io::Error::other(format!(
-                    "pager register failed for {:?} (pid={}, uid={}): {err}",
+                    "pager register failed for {} (pid={}, uid={}): {err}",
                     ctx.job_id, pid, ctx.uid
                 ))
             })?;
@@ -157,7 +157,7 @@ impl JobLifecycleHook for PagerLifecycleHook {
         state.registered.remove(&job_id);
         if let Err(err) = self.with_client(&mut state, |client| client.unregister_sandbox(job_id)) {
             eprintln!(
-                "rvisor-worker: pager unregister failed for {job_id:?} \
+                "rvisor-worker: pager unregister failed for {job_id} \
                  (attempt={attempt}, epoch={}): {err}",
                 epoch.0
             );

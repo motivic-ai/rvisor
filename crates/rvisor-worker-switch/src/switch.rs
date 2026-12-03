@@ -1120,7 +1120,8 @@ impl Switch {
     /// Register a sandbox on this switch (called ONLY by `rvisor-worker`).
     ///
     /// Performs zero host netns/veth setup and returns the sandbox's deterministic
-    /// bijective IPv6 address in O(1) time.
+    /// bijective IPv6 address in O(1) time. For a sealed token from another worker,
+    /// allowance validity starts at registration on this clock. Time in transit is uncharged.
     pub fn register_sandbox(&self, reg: SandboxRegistration) -> Result<Ipv6Addr, SwitchError> {
         if (reg.network_id & MESH_ID_BIT) != 0 {
             return Err(SwitchError::InvalidConfig(
@@ -1138,6 +1139,7 @@ impl Switch {
                         reg.job_id,
                         reg.network_id,
                         &self.config.policy_token_key,
+                        now,
                     )
                     .map_err(SwitchError::InvalidStateToken)?,
             ),
@@ -1434,7 +1436,14 @@ impl Switch {
 
     /// Export a sandbox's learned DNS allowances and remembered flow verdicts.
     pub fn export_sandbox_state(&self, job_id: JobId) -> Result<ExportedSandboxState, SwitchError> {
-        let now = self.clock.now_ms();
+        self.export_sandbox_state_at(job_id, self.clock.now_ms())
+    }
+
+    fn export_sandbox_state_at(
+        &self,
+        job_id: JobId,
+        now: u64,
+    ) -> Result<ExportedSandboxState, SwitchError> {
         let st = self.state.lock().unwrap();
         let sb = st
             .sandboxes
@@ -1447,8 +1456,13 @@ impl Switch {
 
     /// Export and seal a sandbox's learned state into an HMAC-SHA256 authenticated opaque token.
     pub fn export_sealed_sandbox_state(&self, job_id: JobId) -> Result<Vec<u8>, SwitchError> {
-        let state = self.export_sandbox_state(job_id)?;
-        Ok(seal_sandbox_state(&state, &self.config.policy_token_key))
+        let now = self.clock.now_ms();
+        let state = self.export_sandbox_state_at(job_id, now)?;
+        Ok(seal_sandbox_state(
+            &state,
+            &self.config.policy_token_key,
+            now,
+        ))
     }
 
     /// Import worker-held exported state into an already registered sandbox.
@@ -1495,6 +1509,7 @@ impl Switch {
             sb.network_id,
             &sb.policy_engine.policy.digest(),
             &self.config.policy_token_key,
+            now,
         )
         .map_err(SwitchError::InvalidStateToken)?;
         sb.policy_engine.import_state(unsealed, now);
@@ -1645,7 +1660,8 @@ impl Switch {
         }
         self.flush_tunnel_tx();
 
-        let sealed_state_token = seal_sandbox_state(&exported_state, &self.config.policy_token_key);
+        let sealed_state_token =
+            seal_sandbox_state(&exported_state, &self.config.policy_token_key, now);
 
         Ok(MoveOutSummary {
             drained_frames: drained.len(),
@@ -1726,6 +1742,7 @@ impl Switch {
                     reg.network_id,
                     &policy_digest,
                     &self.config.policy_token_key,
+                    now,
                 )
                 .map_err(SwitchError::InvalidStateToken)?;
                 Some(state)
@@ -3823,10 +3840,11 @@ impl Switch {
                     sb.policy_engine
                         .export_state(sb.job_id, sb.tenant_id, sb.network_id, now);
                 let sealed_state_token =
-                    seal_sandbox_state(&exported, &self.config.policy_token_key);
+                    seal_sandbox_state(&exported, &self.config.policy_token_key, now);
                 let shm_nic = sb.nic.as_shm_nic().map(|_| Arc::clone(&sb.nic));
                 UpgradeSandboxSnapshot {
                     job_id: sb.job_id,
+                    registration_gen: sb.registration_gen,
                     tenant_id: sb.tenant_id,
                     environment_id: sb.environment_id,
                     network_id: sb.network_id,
@@ -3875,7 +3893,8 @@ impl Switch {
             let exported =
                 sb.policy_engine
                     .export_state(sb.job_id, sb.tenant_id, sb.network_id, now);
-            let sealed_state_token = seal_sandbox_state(&exported, &self.config.policy_token_key);
+            let sealed_state_token =
+                seal_sandbox_state(&exported, &self.config.policy_token_key, now);
             let shm_cursors = if let Some(shm) = sb.nic.as_shm_nic() {
                 Some(shm.detach_for_handover()?)
             } else {
@@ -3883,6 +3902,7 @@ impl Switch {
             };
             deltas.push(UpgradeSandboxCommitDelta {
                 job_id: sb.job_id,
+                registration_gen: sb.registration_gen,
                 environment_id: sb.environment_id,
                 mesh_ids: sb.mesh_ids,
                 mesh_names: sb.mesh_names,
@@ -3964,6 +3984,7 @@ impl EgressReturn for Switch {
 
 pub(crate) struct UpgradeSandboxSnapshot {
     pub(crate) job_id: JobId,
+    pub(crate) registration_gen: u64,
     pub(crate) tenant_id: TenantId,
     pub(crate) environment_id: u32,
     pub(crate) network_id: u64,
@@ -3986,6 +4007,7 @@ pub(crate) struct UpgradePrepareSnapshot {
 
 pub(crate) struct UpgradeSandboxCommitDelta {
     pub(crate) job_id: JobId,
+    pub(crate) registration_gen: u64,
     pub(crate) environment_id: u32,
     pub(crate) mesh_ids: MeshSet,
     pub(crate) mesh_names: MeshNames,

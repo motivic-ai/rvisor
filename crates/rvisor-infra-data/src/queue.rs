@@ -133,6 +133,7 @@ impl QueueInner {
         }
         self.wal_tracked = true;
         let mut newly_expired = 0u64;
+        let mut remaining_for_in_flight: Option<HashSet<u64, FastBuildHasher>> = None;
         for &seq in seqs {
             self.drain_front_tombstones();
             if let Some(idx) = self.find_ready_index(seq) {
@@ -140,6 +141,7 @@ impl QueueInner {
                     let item = self.pop_ready_front().unwrap();
                     self.remove_wait_expiry(item.expire_at_ms, item.seq);
                     self.pinned_ready_seqs.remove(&seq);
+                    self.pending_expired_seqs.remove(&seq);
                     if !self.tombstones.remove(&seq) {
                         newly_expired += 1;
                     }
@@ -147,12 +149,24 @@ impl QueueInner {
                     let exp = self.ready[idx].expire_at_ms;
                     self.remove_wait_expiry(exp, seq);
                     self.pinned_ready_seqs.remove(&seq);
+                    self.pending_expired_seqs.remove(&seq);
                     if self.tombstones.insert(seq) {
                         newly_expired += 1;
                     }
                 }
+            } else if !self.in_flight.is_empty() {
+                remaining_for_in_flight
+                    .get_or_insert_with(|| HashSet::with_hasher(FastBuildHasher::new()))
+                    .insert(seq);
+            } else {
+                self.pending_expired_seqs.remove(&seq);
             }
-            self.pending_expired_seqs.remove(&seq);
+        }
+        if let Some(mut rem) = remaining_for_in_flight {
+            newly_expired += self.remove_in_flight_seqs(&mut rem);
+            for seq in rem {
+                self.pending_expired_seqs.remove(&seq);
+            }
         }
         self.total_expired += newly_expired;
         self.drain_front_tombstones();
@@ -235,6 +249,36 @@ impl QueueInner {
             }
         }
         Some(inf)
+    }
+
+    /// Remove any in-flight deliveries whose `seq` is in `seq_set`, releasing their visibility
+    /// expirations, durable-ack pins, pending expiries, and peek index entries. Callers check
+    /// `!self.in_flight.is_empty()` first so pure followers and start-up replay pay nothing.
+    fn remove_in_flight_seqs(&mut self, seq_set: &mut HashSet<u64, FastBuildHasher>) -> u64 {
+        let dids: Vec<u64> = if let Some(ref idx) = self.in_flight_by_seq {
+            seq_set
+                .iter()
+                .filter_map(|seq| idx.get(seq).copied())
+                .collect()
+        } else {
+            self.in_flight
+                .iter()
+                .filter_map(|(&did, inf)| seq_set.contains(&inf.entry.seq).then_some(did))
+                .collect()
+        };
+        let mut removed = 0u64;
+        for did in dids {
+            self.pinned_in_flight_dids.remove(&did);
+            if let Some(inf) = self.remove_in_flight(did) {
+                self.expirations
+                    .remove(&(inf.expires_at_ms, inf.delivery_id));
+                self.pending_expired_seqs.remove(&inf.entry.seq);
+                if seq_set.remove(&inf.entry.seq) {
+                    removed += 1;
+                }
+            }
+        }
+        removed
     }
 
     #[inline]
@@ -601,6 +645,51 @@ impl QueueInner {
         self.expirations.first_key_value().map(|(&(exp, _), _)| exp)
     }
 
+    /// Read-only `(queued, in_flight)` counts for this queue.
+    ///
+    /// With `eval_clock = Some(now_ms)` (leader or standalone), accounts for unswept wait
+    /// expiries and elapsed visibility leases without mutating any state. With
+    /// `eval_clock = None` (Raft follower under `FLAG_STALE_OK`), reports applied state as-is
+    /// without consulting the local clock so `QueueStats`, `QueuePeek`, and `ObjectScan` agree.
+    fn readonly_counts(&self, eval_clock: Option<u64>) -> (u64, u64) {
+        let Some(now_ms) = eval_clock else {
+            return (self.live_ready_len() as u64, self.in_flight.len() as u64);
+        };
+        let eff_now_ms = now_ms.max(self.max_reaped_ms);
+        let unswept_wait_expired = if self
+            .wait_expirations
+            .first_key_value()
+            .is_some_and(|(&(exp_ms, _), _)| exp_ms <= eff_now_ms)
+        {
+            self.wait_expirations
+                .range(..=(eff_now_ms, u64::MAX))
+                .count()
+        } else {
+            0
+        };
+        let mut unswept_lease_requeued = 0usize;
+        let mut unswept_lease_expired = 0usize;
+        if self
+            .expirations
+            .first_key_value()
+            .is_some_and(|(&(vis_exp_ms, _), _)| vis_exp_ms <= now_ms)
+        {
+            for (&(_vis_exp_ms, did), ()) in self.expirations.range(..=(now_ms, u64::MAX)) {
+                if let Some(inf) = self.in_flight.get(&did) {
+                    if inf.entry.expire_at_ms != 0 && inf.entry.expire_at_ms <= eff_now_ms {
+                        unswept_lease_expired += 1;
+                    } else {
+                        unswept_lease_requeued += 1;
+                    }
+                }
+            }
+        }
+        let queued = (self.live_ready_len() - unswept_wait_expired + unswept_lease_requeued) as u64;
+        let in_flight =
+            (self.in_flight.len() - unswept_lease_requeued - unswept_lease_expired) as u64;
+        (queued, in_flight)
+    }
+
     /// Redelivered entries sit at the head in the order they came back, so the longest wait is
     /// among them and the first never-delivered entry; everything behind that was put later.
     fn oldest_queued_age_ms(&self, now_ms: u64) -> Option<u64> {
@@ -620,6 +709,16 @@ impl QueueInner {
 
 type ResolvedSpilled = (Vec<u64>, HashMap<u64, Vec<u8>, FastBuildHasher>, usize);
 
+#[inline]
+fn effective_frame_budget(max_bytes: u32) -> usize {
+    let cap = MAX_DATA_FRAME_LEN as usize;
+    if max_bytes == 0 {
+        cap
+    } else {
+        (max_bytes as usize).min(cap)
+    }
+}
+
 fn resolve_spilled_batch(
     peeked: Vec<(u64, StoredValue)>,
     spiller: &BlobSpiller,
@@ -631,12 +730,16 @@ fn resolve_spilled_batch(
     let mut actual_wire = 4usize;
     for (seq, val) in peeked {
         let bytes = spiller.resolve_to_vec(&val)?;
-        actual_wire = actual_wire.saturating_add(24).saturating_add(bytes.len());
-        if actual_wire > frame_budget {
+        let item_wire = 24usize.saturating_add(bytes.len());
+        if !resolved_order.is_empty() && actual_wire.saturating_add(item_wire) > frame_budget {
+            break;
+        }
+        if actual_wire.saturating_add(item_wire) > frame_budget {
             return Err(DataError::InvalidFrame(format!(
                 "queue entry {seq} resolved payload exceeds max frame size"
             )));
         }
+        actual_wire = actual_wire.saturating_add(item_wire);
         resolved_order.push(seq);
         resolved_map.insert(seq, bytes);
     }
@@ -832,15 +935,28 @@ impl QueueObject {
     /// timestamp without exposing entries in `ready` yet (used by durable `QueuePut` so
     /// `WAL_CMD_QUEUE_PUT_V2` records the exact `first_seq` and `expire_at_ms`).
     pub fn reserve_put(&self, count: u64, max_wait_ms: u64, now_ms: u64) -> (u64, u64) {
+        self.try_reserve_put(count, max_wait_ms, now_ms)
+            .expect("queue sequence range exhausted")
+    }
+
+    pub(crate) fn try_reserve_put(
+        &self,
+        count: u64,
+        max_wait_ms: u64,
+        now_ms: u64,
+    ) -> Result<(u64, u64), DataError> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let first_seq = g.next_seq;
-        g.next_seq += count;
+        let next_seq = first_seq
+            .checked_add(count)
+            .ok_or_else(|| DataError::InvalidArgument("queue sequence range exhausted".into()))?;
+        g.next_seq = next_seq;
         let expire_at_ms = if max_wait_ms == 0 {
             0
         } else {
             g.effective_now_ms(now_ms).saturating_add(max_wait_ms)
         };
-        (first_seq, expire_at_ms)
+        Ok((first_seq, expire_at_ms))
     }
 
     /// Commit a durable batch of items at an explicit `first_seq` and `expire_at_ms` after its
@@ -912,34 +1028,49 @@ impl QueueObject {
         max_wait_ms: u64,
         clock: &dyn Clock,
     ) -> QueuePutResp {
+        self.try_put_batch(items, max_wait_ms, clock)
+            .expect("queue sequence range exhausted")
+    }
+
+    pub(crate) fn try_put_batch(
+        &self,
+        items: Vec<StoredValue>,
+        max_wait_ms: u64,
+        clock: &dyn Clock,
+    ) -> Result<QueuePutResp, DataError> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = clock.now_ms();
         g.maybe_drop_idle_peek_index(now_ms);
         if items.is_empty() {
             g.reap_wait_expired_locked(now_ms);
-            return QueuePutResp {
+            return Ok(QueuePutResp {
                 first_seq: g.next_seq,
                 last_seq: g.next_seq,
                 backlog: g.live_ready_len() as u64,
-            };
+            });
+        }
+        let first_seq = g.next_seq;
+        if first_seq.checked_add(items.len() as u64).is_none() {
+            return Err(DataError::InvalidArgument(
+                "queue sequence range exhausted".into(),
+            ));
         }
         let expire_at_ms = if max_wait_ms == 0 {
             0
         } else {
             g.effective_now_ms(now_ms).saturating_add(max_wait_ms)
         };
-        let first_seq = g.next_seq;
         let end_seq = g.push_ready_batch(first_seq, expire_at_ms, put_stamp(now_ms), items);
         g.reap_wait_expired_locked(now_ms);
         let backlog = g.live_ready_len() as u64;
         if g.available_ready_len() > 0 && g.waiters > 0 {
             self.cv.notify_all();
         }
-        QueuePutResp {
+        Ok(QueuePutResp {
             first_seq,
             last_seq: end_seq - 1,
             backlog,
-        }
+        })
     }
 
     fn wait_until_available_locked<'a>(
@@ -1022,19 +1153,20 @@ impl QueueObject {
         spiller: &BlobSpiller,
         out: &mut BinWriter,
     ) -> Result<FastPathPin<'_>, DataError> {
-        self.peek_fast_path_tracking_sweep(max_items, clock, spiller, out, &mut false)
+        self.peek_fast_path_tracking_sweep(max_items, 0, clock, spiller, out, &mut false)
     }
 
     pub(crate) fn peek_fast_path_tracking_sweep(
         &self,
         max_items: u32,
+        max_bytes: u32,
         clock: &dyn Clock,
         spiller: &BlobSpiller,
         out: &mut BinWriter,
         swept: &mut bool,
     ) -> Result<FastPathPin<'_>, DataError> {
         let limit = (max_items as usize).max(1);
-        let frame_budget = MAX_DATA_FRAME_LEN as usize;
+        let frame_budget = effective_frame_budget(max_bytes);
 
         loop {
             let deferred_spilled: Vec<(u64, StoredValue)>;
@@ -1231,6 +1363,7 @@ impl QueueObject {
         self.get_tracking_sweep(
             consumer_id,
             max_items,
+            0,
             wait_ms,
             visibility_timeout_ms,
             auto_ack,
@@ -1248,6 +1381,7 @@ impl QueueObject {
         &self,
         consumer_id: &str,
         max_items: u32,
+        max_bytes: u32,
         wait_ms: u32,
         visibility_timeout_ms: u64,
         auto_ack: bool,
@@ -1259,7 +1393,7 @@ impl QueueObject {
         swept: &mut bool,
     ) -> Result<Vec<u64>, DataError> {
         let limit = (max_items as usize).max(1);
-        let frame_budget = MAX_DATA_FRAME_LEN as usize;
+        let frame_budget = effective_frame_budget(max_bytes);
         let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
         let deadline = if clamped_wait == 0 {
             None
@@ -1734,8 +1868,9 @@ impl QueueObject {
     }
 
     /// Remove specific expired sequence numbers during WAL replay or Raft state machine apply.
-    /// Counts each live message removed; a seq already expired locally (in `pending_expired_seqs`)
-    /// is removed from the pending set without double-counting; unknown seqs are ignored.
+    /// Counts each live message removed (from `ready` or a deposed leader's `in_flight`); a seq
+    /// already expired locally (in `tombstones` / `pending_expired_seqs`) is cleared without
+    /// double-counting; unknown seqs are ignored.
     pub fn replay_expire_seqs(&self, seqs: &[u64]) {
         self.inner
             .lock()
@@ -1743,8 +1878,8 @@ impl QueueObject {
             .replay_expired(seqs);
     }
 
-    /// Remove specific acknowledged sequence numbers during WAL replay (reconstructing durable
-    /// queue state after a crash/restart).
+    /// Remove specific acknowledged sequence numbers during WAL replay or Raft state machine
+    /// apply (from `ready` or a deposed leader's `in_flight`).
     pub fn replay_ack_seqs(&self, seqs: &[u64]) {
         self.replay_ack_with_expiry(seqs, &[]);
     }
@@ -1757,6 +1892,7 @@ impl QueueObject {
             return;
         }
         let mut removed = 0u64;
+        let mut remaining_for_in_flight: Option<HashSet<u64, FastBuildHasher>> = None;
         for &seq in seqs {
             g.drain_front_tombstones();
             if let Some(idx) = g.find_ready_index(seq) {
@@ -1777,8 +1913,20 @@ impl QueueObject {
                         removed += 1;
                     }
                 }
+            } else if !g.in_flight.is_empty() {
+                remaining_for_in_flight
+                    .get_or_insert_with(|| HashSet::with_hasher(FastBuildHasher::new()))
+                    .insert(seq);
             } else if g.pending_expired_seqs.remove(&seq) {
                 removed += 1;
+            }
+        }
+        if let Some(mut rem) = remaining_for_in_flight {
+            removed += g.remove_in_flight_seqs(&mut rem);
+            for seq in rem {
+                if g.pending_expired_seqs.remove(&seq) {
+                    removed += 1;
+                }
             }
         }
         g.total_acked += removed;
@@ -1801,36 +1949,33 @@ impl QueueObject {
         }
     }
 
-    /// Count of waiting plus in-flight messages at `now_ms` without mutating any queue state
-    /// (no wait-expiry sweep, no visibility-timeout redelivery, no `max_reaped_ms` update).
-    pub fn live_count_readonly(&self, now_ms: u64) -> u64 {
+    /// Read-only statistics for a Raft follower answering under `FLAG_STALE_OK`: never mutates
+    /// queue state or expires messages from the local clock, so counters stay consistent and
+    /// monotonic with the applied Raft log.
+    pub fn stats_readonly(&self, now_ms: u64) -> QueueStatsResp {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let eff_now_ms = now_ms.max(g.max_reaped_ms);
-        let waiting_expired = if g
-            .wait_expirations
-            .first_key_value()
-            .is_some_and(|(&(exp_ms, _), _)| exp_ms <= eff_now_ms)
-        {
-            g.wait_expirations.range(..=(eff_now_ms, u64::MAX)).count()
-        } else {
-            0
-        };
-        let mut inflight_expired_and_dropped = 0usize;
-        if g.expirations
-            .first_key_value()
-            .is_some_and(|(&(vis_exp_ms, _), _)| vis_exp_ms <= now_ms)
-        {
-            for (&(_vis_exp_ms, did), ()) in g.expirations.range(..=(now_ms, u64::MAX)) {
-                if let Some(inf) = g.in_flight.get(&did)
-                    && inf.entry.expire_at_ms != 0
-                    && inf.entry.expire_at_ms <= eff_now_ms
-                {
-                    inflight_expired_and_dropped += 1;
-                }
-            }
+        let (queued, in_flight) = g.readonly_counts(None);
+        QueueStatsResp {
+            queued,
+            in_flight,
+            total_enqueued: g.total_enqueued,
+            total_acked: g.total_acked,
+            total_redelivered: g.total_redelivered,
+            single_reader: g.single_reader,
+            oldest_queued_age: g.oldest_queued_age_ms(now_ms).map(Duration::from_millis),
+            total_expired: g.total_expired,
         }
-        (g.live_ready_len() + g.in_flight.len())
-            .saturating_sub(waiting_expired + inflight_expired_and_dropped) as u64
+    }
+
+    /// Count of waiting plus in-flight messages without mutating any queue state.
+    ///
+    /// Pass `Some(now_ms)` on a leader or standalone node (excludes unswept wait-expired entries
+    /// and elapsed visibility leases whose wait also elapsed) or `None` on a Raft follower
+    /// (applied state only, matching `stats_readonly` and follower `QueuePeek`).
+    pub fn live_count_readonly(&self, eval_clock: Option<u64>) -> u64 {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (queued, in_flight) = g.readonly_counts(eval_clock);
+        queued + in_flight
     }
 
     /// Non-consuming paginated read of waiting and in-flight messages in ascending `seq` order
@@ -1839,12 +1984,14 @@ impl QueueObject {
     /// Never consumes, acknowledges, counts a delivery attempt, touches visibility timers, or
     /// sweeps/expires messages. Copies metadata and O(1) `StoredValue` handles under the queue
     /// lock, releases the lock, and reads any spilled body previews by range afterwards.
+    #[allow(clippy::too_many_arguments)]
     pub fn peek_into_writer(
         &self,
         after_seq: Option<u64>,
         limit: u32,
         preview_bytes: u32,
         now_ms: u64,
+        eval_clock_expiry: bool,
         spiller: &BlobSpiller,
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
@@ -1853,6 +2000,7 @@ impl QueueObject {
             limit,
             preview_bytes,
             now_ms,
+            eval_clock_expiry,
             spiller,
             MAX_DATA_FRAME_LEN as usize,
             PEEK_MAX_SCAN_STEPS,
@@ -1867,6 +2015,7 @@ impl QueueObject {
         limit: u32,
         preview_bytes: u32,
         now_ms: u64,
+        eval_clock_expiry: bool,
         spiller: &BlobSpiller,
         frame_budget: usize,
         max_scan_steps: usize,
@@ -1942,11 +2091,12 @@ impl QueueObject {
         }
 
         #[inline]
-        fn is_ready_entry_live(g: &QueueInner, entry: &QueueEntry, eff_now: u64) -> bool {
+        fn is_ready_entry_live(g: &QueueInner, entry: &QueueEntry, eff_now: Option<u64>) -> bool {
             if !g.tombstones.is_empty() && g.tombstones.contains(&entry.seq) {
                 return false;
             }
-            if entry.expire_at_ms != 0
+            if let Some(eff_now) = eff_now
+                && entry.expire_at_ms != 0
                 && entry.expire_at_ms <= eff_now
                 && (g.pinned_ready_seqs.is_empty() || !g.pinned_ready_seqs.contains(&entry.seq))
             {
@@ -1961,8 +2111,11 @@ impl QueueObject {
             did: u64,
             inf: &InFlightEntry,
             now_ms: u64,
-            eff_now: u64,
+            eff_now: Option<u64>,
         ) -> InFlightView {
+            let Some(eff_now) = eff_now else {
+                return InFlightView::InFlight;
+            };
             let pinned =
                 !g.pinned_in_flight_dids.is_empty() && g.pinned_in_flight_dids.contains_key(&did);
             if pinned || inf.expires_at_ms > now_ms {
@@ -1992,7 +2145,7 @@ impl QueueObject {
                 g.last_peek_ms = g.last_peek_ms.max(now_ms);
             }
 
-            let eff_now = g.max_reaped_ms.max(now_ms);
+            let eff_now = eval_clock_expiry.then(|| g.max_reaped_ms.max(now_ms));
 
             let min_bound = match scan_after {
                 None => Bound::Unbounded,
@@ -2184,31 +2337,7 @@ impl QueueObject {
                 continue;
             }
 
-            let mut unswept_wait_expired = 0usize;
-            if !g.wait_expirations.is_empty() {
-                for (&(exp_ms, _seq), ()) in g.wait_expirations.range(..=(eff_now, u64::MAX)) {
-                    debug_assert!(exp_ms <= eff_now);
-                    unswept_wait_expired += 1;
-                }
-            }
-            let mut unswept_lease_requeued = 0usize;
-            let mut unswept_lease_expired = 0usize;
-            if !g.expirations.is_empty() {
-                for (&(exp_ms, did), ()) in g.expirations.range(..=(now_ms, u64::MAX)) {
-                    debug_assert!(exp_ms <= now_ms);
-                    if let Some(inf) = g.in_flight.get(&did) {
-                        if inf.entry.expire_at_ms != 0 && inf.entry.expire_at_ms <= eff_now {
-                            unswept_lease_expired += 1;
-                        } else {
-                            unswept_lease_requeued += 1;
-                        }
-                    }
-                }
-            }
-            let queued =
-                (g.live_ready_len() - unswept_wait_expired + unswept_lease_requeued) as u64;
-            let in_flight =
-                (g.in_flight.len() - unswept_lease_requeued - unswept_lease_expired) as u64;
+            let (queued, in_flight) = g.readonly_counts(eval_clock_expiry.then_some(now_ms));
             break (done, queued, in_flight, wire_bytes, selected);
         };
 
@@ -3573,7 +3702,7 @@ mod tests {
         let mut out = BinWriter::new();
         let mut swept = false;
         let pin = queue
-            .peek_fast_path_tracking_sweep(2, clock.as_ref(), &spiller, &mut out, &mut swept)
+            .peek_fast_path_tracking_sweep(2, 0, clock.as_ref(), &spiller, &mut out, &mut swept)
             .unwrap();
         assert!(swept);
         assert_eq!(pin.seqs(), &[1]);
@@ -3600,6 +3729,7 @@ mod tests {
             .get_tracking_sweep(
                 "reader",
                 1,
+                0,
                 0,
                 500,
                 false,
@@ -3775,7 +3905,7 @@ mod tests {
         loop {
             let mut out = BinWriter::new();
             queue
-                .peek_into_writer(after, limit, preview_bytes, now_ms, spiller, &mut out)
+                .peek_into_writer(after, limit, preview_bytes, now_ms, true, spiller, &mut out)
                 .unwrap();
             let page = decode_peek_resp(out.as_slice());
             if let Some((q, inf)) = first_counts {
@@ -4265,7 +4395,7 @@ mod tests {
         // Build the in-flight index at t = 100_000.
         out.clear();
         queue
-            .peek_into_writer(None, 10, 0, clock.now_ms(), &spiller, &mut out)
+            .peek_into_writer(None, 10, 0, clock.now_ms(), true, &spiller, &mut out)
             .unwrap();
         assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_some());
 
@@ -4321,7 +4451,7 @@ mod tests {
             .unwrap();
         out.clear();
         queue
-            .peek_into_writer(None, 10, 0, 100_000, &spiller, &mut out)
+            .peek_into_writer(None, 10, 0, 100_000, true, &spiller, &mut out)
             .unwrap();
         let has_index = || queue.inner.lock().unwrap().in_flight_by_seq.is_some();
         assert!(has_index());
@@ -4382,7 +4512,7 @@ mod tests {
         loop {
             let mut out = BinWriter::new();
             queue
-                .peek_into_writer(after, 3, 0, clock.now_ms(), &spiller, &mut out)
+                .peek_into_writer(after, 3, 0, clock.now_ms(), true, &spiller, &mut out)
                 .unwrap();
             let page = decode_peek_resp(out.as_slice());
             assert_eq!((page.queued, page.in_flight), (0, 10));
@@ -4518,14 +4648,14 @@ mod tests {
         // Build index at t = 100_000.
         out.clear();
         queue
-            .peek_into_writer(None, 10, 0, 100_000, &spiller, &mut out)
+            .peek_into_writer(None, 10, 0, 100_000, true, &spiller, &mut out)
             .unwrap();
         assert!(queue.inner.lock().unwrap().in_flight_by_seq.is_some());
 
         // A concurrent peek carrying an earlier timestamp must not move last_peek_ms backwards.
         out.clear();
         queue
-            .peek_into_writer(None, 10, 0, 50_000, &spiller, &mut out)
+            .peek_into_writer(None, 10, 0, 50_000, true, &spiller, &mut out)
             .unwrap();
 
         // A tick at 100_000 (and up to 1 ms before timeout from 100_000) must NOT drop the index.
@@ -4634,6 +4764,7 @@ mod tests {
                 200,
                 64,
                 f.clock.now_ms(),
+                true,
                 &f.spiller,
                 MAX_DATA_FRAME_LEN as usize,
                 12,
@@ -4655,6 +4786,7 @@ mod tests {
                 200,
                 64,
                 f.clock.now_ms(),
+                true,
                 &f.spiller,
                 MAX_DATA_FRAME_LEN as usize,
                 12,
@@ -4679,6 +4811,7 @@ mod tests {
                 200,
                 64,
                 f.clock.now_ms(),
+                true,
                 &f.spiller,
                 100,
                 PEEK_MAX_SCAN_STEPS,
@@ -4699,6 +4832,7 @@ mod tests {
                 200,
                 64,
                 f.clock.now_ms(),
+                true,
                 &f.spiller,
                 40,
                 PEEK_MAX_SCAN_STEPS,
@@ -4790,7 +4924,7 @@ mod tests {
         // preview_bytes = 0 must not call get or get_range at all.
         let mut out = BinWriter::new();
         queue
-            .peek_into_writer(None, 10, 0, clock.now_ms(), &spiller, &mut out)
+            .peek_into_writer(None, 10, 0, clock.now_ms(), true, &spiller, &mut out)
             .unwrap();
         let p0 = decode_peek_resp(out.as_slice());
         assert_eq!(p0.entries.len(), 1);
@@ -4802,7 +4936,7 @@ mod tests {
         // preview_bytes = 128 calls get_range once for 128 bytes, never full get.
         out.clear();
         queue
-            .peek_into_writer(None, 10, 128, clock.now_ms(), &spiller, &mut out)
+            .peek_into_writer(None, 10, 128, clock.now_ms(), true, &spiller, &mut out)
             .unwrap();
         let p128 = decode_peek_resp(out.as_slice());
         assert_eq!(p128.entries[0].body_len, 8192);
@@ -4810,5 +4944,207 @@ mod tests {
         assert_eq!(store.get_calls.load(Ordering::Relaxed), 0);
         assert_eq!(store.get_range_calls.load(Ordering::Relaxed), 1);
         assert_eq!(store.get_range_bytes.load(Ordering::Relaxed), 128);
+    }
+
+    #[test]
+    fn replay_ack_and_expire_remove_deposed_leader_in_flight_entries() {
+        // Checked right after the replay: a later `stats` sweeps `expirations` by itself.
+        let assert_no_delivery_state = |f: &Fixture, what: &str| {
+            let g = f.queue.inner.lock().unwrap();
+            assert!(g.in_flight.is_empty(), "{what}");
+            assert!(g.expirations.is_empty(), "{what}");
+            assert!(g.pinned_in_flight_dids.is_empty(), "{what}");
+            assert!(g.in_flight_by_seq.is_none(), "{what}");
+        };
+
+        // Case A: new leader acks messages that were in flight on the deposed leader (one with
+        // max_wait_ms, one unlimited). After the old visibility lease expires, neither is
+        // requeued nor counted expired.
+        {
+            let f = Fixture::new(false, 10_000);
+            let (s0, e0) = f.queue.reserve_put(1, 100, f.clock.now_ms());
+            f.queue
+                .commit_put_batch(s0, e0, vec![StoredValue::from_slice(b"exp-wait")], &f.clock);
+            let (s1, e1) = f.queue.reserve_put(1, 0, f.clock.now_ms());
+            f.queue
+                .commit_put_batch(s1, e1, vec![StoredValue::from_slice(b"no-wait")], &f.clock);
+
+            let items = f.get_decoded_vis(2, 500, false);
+            assert_eq!(items.len(), 2);
+
+            f.queue.replay_ack_seqs(&[0, 1]);
+            assert_no_delivery_state(&f, "after the ack replay");
+
+            f.clock.advance_ms(600);
+            let st_ro = f.queue.stats_readonly(f.clock.now_ms());
+            assert_eq!(
+                (
+                    st_ro.queued,
+                    st_ro.in_flight,
+                    st_ro.total_enqueued,
+                    st_ro.total_acked,
+                    st_ro.total_expired,
+                    st_ro.total_redelivered,
+                ),
+                (0, 0, 2, 2, 0, 0),
+                "follower stats must agree after ack replay"
+            );
+            assert_eq!(f.queue.live_count_readonly(None), 0);
+            assert_eq!(f.queue.live_count_readonly(Some(f.clock.now_ms())), 0);
+            let st = f.queue.stats(f.clock.now_ms());
+            assert_eq!(
+                (
+                    st.queued,
+                    st.in_flight,
+                    st.total_enqueued,
+                    st.total_acked,
+                    st.total_expired,
+                    st.total_redelivered,
+                ),
+                (0, 0, 2, 2, 0, 0),
+                "acked in-flight entries must not be requeued or expired after old lease deadline"
+            );
+
+            for eval_clock in [false, true] {
+                let mut out = BinWriter::new();
+                f.queue
+                    .peek_into_writer(
+                        None,
+                        10,
+                        64,
+                        f.clock.now_ms(),
+                        eval_clock,
+                        &f.spiller,
+                        &mut out,
+                    )
+                    .unwrap();
+                let peek = decode_peek_resp(out.as_slice());
+                assert!(peek.done);
+                assert_eq!((peek.queued, peek.in_flight), (0, 0));
+                assert!(peek.entries.is_empty());
+            }
+
+            let g = f.queue.inner.lock().unwrap();
+            assert!(g.in_flight.is_empty());
+            assert!(g.expirations.is_empty());
+            assert!(g.pinned_in_flight_dids.is_empty());
+            assert!(g.in_flight_by_seq.is_none());
+        }
+
+        // Case B: new leader expires messages that were in flight on the deposed leader (one past
+        // local wait, one still inside local wait due to clock skew). After the old lease runs
+        // out, neither is requeued nor counted expired a second time.
+        {
+            let f = Fixture::new(false, 20_000);
+            let (s0, e0) = f.queue.reserve_put(1, 100, f.clock.now_ms());
+            f.queue
+                .commit_put_batch(s0, e0, vec![StoredValue::from_slice(b"short")], &f.clock);
+            let (s1, e1) = f.queue.reserve_put(1, 5_000, f.clock.now_ms());
+            f.queue
+                .commit_put_batch(s1, e1, vec![StoredValue::from_slice(b"skewed")], &f.clock);
+
+            let items = f.get_decoded_vis(2, 500, false);
+            assert_eq!(items.len(), 2);
+
+            f.queue.replay_expire_seqs(&[0, 1]);
+            assert_no_delivery_state(&f, "after the expire replay");
+
+            f.clock.advance_ms(600);
+            let st = f.queue.stats(f.clock.now_ms());
+            assert_eq!(
+                (
+                    st.queued,
+                    st.in_flight,
+                    st.total_enqueued,
+                    st.total_acked,
+                    st.total_expired,
+                    st.total_redelivered,
+                ),
+                (0, 0, 2, 0, 2, 0),
+                "expired in-flight entries must be counted once and never requeued"
+            );
+
+            // Advancing further past the longer wait must not expire anything a second time.
+            f.clock.advance_ms(10_000);
+            let st2 = f.queue.stats(f.clock.now_ms());
+            assert_eq!(
+                (
+                    st2.queued,
+                    st2.in_flight,
+                    st2.total_enqueued,
+                    st2.total_acked,
+                    st2.total_expired,
+                    st2.total_redelivered,
+                ),
+                (0, 0, 2, 0, 2, 0)
+            );
+            assert!(!f.queue.has_pending_expired_seqs());
+
+            let mut out = BinWriter::new();
+            f.queue
+                .peek_into_writer(None, 10, 64, f.clock.now_ms(), true, &f.spiller, &mut out)
+                .unwrap();
+            let peek = decode_peek_resp(out.as_slice());
+            assert!(peek.done);
+            assert_eq!((peek.queued, peek.in_flight), (0, 0));
+            assert!(peek.entries.is_empty());
+        }
+
+        // Case C: in_flight_by_seq index (> PEEK_INDEX_BUILD_THRESHOLD) and a live AckPin held
+        // across replay_ack_seqs / replay_expire_seqs are cleaned without leaking pins or index
+        // entries.
+        {
+            let count = (PEEK_INDEX_BUILD_THRESHOLD + 10) as u64;
+            let f = Fixture::new(false, 30_000);
+            let (s0, e0) = f.queue.reserve_put(count, 100, f.clock.now_ms());
+            let payloads: Vec<StoredValue> = (0..count)
+                .map(|i| StoredValue::from_slice(&i.to_le_bytes()))
+                .collect();
+            f.queue.commit_put_batch(s0, e0, payloads, &f.clock);
+
+            let items = f.get_decoded_vis(count as u32, 500, false);
+            assert_eq!(items.len(), count as usize);
+
+            // Build in_flight_by_seq via QueuePeek.
+            let mut out = BinWriter::new();
+            f.queue
+                .peek_into_writer(None, 10, 0, f.clock.now_ms(), true, &f.spiller, &mut out)
+                .unwrap();
+            assert!(f.queue.inner.lock().unwrap().in_flight_by_seq.is_some());
+
+            // Hold an AckPin on the first two deliveries (simulating an uncommitted durable ack).
+            let ack_pin = f.queue.peek_ack_seqs(&[items[0].0, items[1].0], &f.clock);
+            assert_eq!(ack_pin.seqs(), &[0, 1]);
+
+            let half = count / 2;
+            let ack_seqs: Vec<u64> = (0..half).collect();
+            let exp_seqs: Vec<u64> = (half..count).collect();
+            f.queue.replay_ack_seqs(&ack_seqs);
+            f.queue.replay_expire_seqs(&exp_seqs);
+            assert_no_delivery_state(&f, "after both replays, pin still held");
+
+            // Dropping the aborted AckPin after replay must not restore expirations or leak pins.
+            drop(ack_pin);
+            assert_no_delivery_state(&f, "after the pin is dropped");
+
+            f.clock.advance_ms(600);
+            let st = f.queue.stats(f.clock.now_ms());
+            assert_eq!(
+                (
+                    st.queued,
+                    st.in_flight,
+                    st.total_enqueued,
+                    st.total_acked,
+                    st.total_expired,
+                    st.total_redelivered,
+                ),
+                (0, 0, count, half, count - half, 0)
+            );
+            let g = f.queue.inner.lock().unwrap();
+            assert!(g.in_flight.is_empty());
+            assert!(g.in_flight_by_seq.is_none());
+            assert!(g.expirations.is_empty());
+            assert!(g.pinned_in_flight_dids.is_empty());
+        }
     }
 }

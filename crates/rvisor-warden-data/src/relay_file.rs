@@ -22,8 +22,27 @@
 //!   whether *this sandbox* had not yet opened the object (per-sandbox grant tracking), rather
 //!   than whether `WorkerDataDaemon` newly created the object across all sandboxes.
 //! - **`from_seq > tail_seq` returns `InvalidArgument`**: `RingFetch` with an explicit `from_seq`
-//!   (`from_seq != u64::MAX`) performs `SeekTarget::Exact(from_seq)` before reading; seeking past
+//!   (`from_seq != u64::MAX`) selects the start under the ring lock; seeking past
 //!   `tail_seq` returns `STATUS_INVALID_ARGUMENT` rather than returning an empty batch or waiting.
+//!
+//! ## What an error status means for a write
+//!
+//! The rule of `rvisor-infra-data`'s `WIRE_PROTOCOL.md` section 3 holds on this path: `Timeout`
+//! is the only status after which a request that changes state may have been applied. Neither hop
+//! automatically resends a mutation whose outcome is unknown. The guest gets `Timeout` when
+//!
+//! - the data service answered `Timeout` itself (the reply is passed on unchanged);
+//! - the daemon wrote the request to the data service and no usable answer came back (`RVDR`
+//!   status 11, `OutcomeUnknown`);
+//! - the request was put on the ring to the daemon and the ring failed, timed out, or returned
+//!   something that is not the answer, before an answer was read. This covers worker-local
+//!   `Ring` and `Queue` calls too.
+//!
+//! A request that was never handed over is `InternalError`: no daemon to connect to, a ring the
+//! daemon had already closed, or a daemon that could not reach any data service (`RVDR`
+//! status 8, `UpstreamUnavailable`). One case of it is still reported as `Timeout`: a ring that
+//! stayed full until the wait ran out. After a transport failure the session is torn down and
+//! the next request on the same file description reconnects.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -89,6 +108,8 @@ const STATUS_RING_LAGGED: u16 = 6;
 const STATUS_UNAUTHORIZED: u16 = 12;
 const STATUS_TIMEOUT: u16 = 16;
 const STATUS_INTERNAL_ERROR: u16 = 19;
+const STATUS_DRAINING: u16 = 20;
+const STATUS_FENCING_TOKEN_STALE: u16 = 21;
 
 // `RVDT` v2 opcodes (`WIRE_PROTOCOL.md` Section 5).
 const OP_HELLO: u16 = 0x0001;
@@ -108,6 +129,8 @@ const LOCAL_OBJECT_ID_BIT: u64 = 1u64 << 62;
 const LOCAL_OBJECT_ID_BASE: u64 = LOCAL_OBJECT_ID_BIT + 1;
 /// `RVDR` `UpstreamRelay` wire overhead (`RVDR_HEADER_LEN` + `object_id: u64` + `len: u32`).
 const RVDR_UPSTREAM_OVERHEAD: usize = RVDR_HEADER_LEN + 8 + 4;
+/// `RVDR` `UpstreamReply` wire overhead (`RVDR_HEADER_LEN` + `reply_len: u32` + `RVDT` header).
+const RVDR_UPSTREAM_REPLY_OVERHEAD: usize = RVDR_HEADER_LEN + 4 + FRAME_HEADER_LEN;
 
 // `RVDT` v2 `ObjectKind` discriminants.
 const OBJECT_KIND_RING: u8 = 1;
@@ -145,10 +168,35 @@ struct TrackedObjectSpec {
     default_visibility_ms: u64,
 }
 
+impl TrackedObjectSpec {
+    fn open(&self, client: &mut WardenDataClient) -> Result<u64, WardenDataError> {
+        match self.kind {
+            LocalObjectKind::Ring => client
+                .ring_create_or_open(&self.canonical_key, self.capacity)
+                .map(|info| info.ring_id),
+            LocalObjectKind::Queue => client
+                .queue_create_or_open(
+                    &self.canonical_key,
+                    self.capacity,
+                    Duration::from_millis(self.default_visibility_ms),
+                )
+                .map(|info| info.queue_id),
+        }
+    }
+}
+
 struct ObjectRegistry {
     next_guest_id: u64,
     by_guest_id: HashMap<u64, TrackedObjectSpec>,
     by_key: HashMap<(LocalObjectKind, String), u64>,
+    // One slot per unconfirmed name, shared by concurrent opens of that name.
+    pending: HashMap<(LocalObjectKind, String), PendingCreate>,
+}
+
+#[derive(Default)]
+struct PendingCreate {
+    callers: usize,
+    outcome_unknown: bool,
 }
 
 impl ObjectRegistry {
@@ -157,12 +205,72 @@ impl ObjectRegistry {
             next_guest_id: LOCAL_OBJECT_ID_BASE,
             by_guest_id: HashMap::new(),
             by_key: HashMap::new(),
+            pending: HashMap::new(),
         }
+    }
+
+    fn reserve_create(&mut self, key: &(LocalObjectKind, String)) -> bool {
+        if self.by_key.contains_key(key) {
+            return true;
+        }
+        if self.by_key.len() + self.pending.len() >= MAX_TRACKED_ENTRIES
+            && !self.pending.contains_key(key)
+        {
+            return false;
+        }
+        self.pending.entry(key.clone()).or_default().callers += 1;
+        true
+    }
+
+    fn failed_create(&mut self, key: &(LocalObjectKind, String), unknown: bool) {
+        if let Some(slot) = self.pending.get_mut(key) {
+            slot.callers -= 1;
+            slot.outcome_unknown |= unknown;
+            if slot.callers == 0 && !slot.outcome_unknown {
+                self.pending.remove(key);
+            }
+        }
+    }
+
+    /// Record an opened object spec and return `(guest_object_id, created)` where `created` is
+    /// `true` iff this sandbox had not yet opened `(kind, canonical_key)`.
+    ///
+    /// Prefers `initial_daemon_id` as the guest-visible `object_id` when unused (preserving
+    /// daemon-wide distinct IDs across sandboxes), and allocates a non-colliding fallback ID if
+    /// a post-restart daemon reuses an ID already assigned to another tracked object.
+    fn record_object(&mut self, initial_daemon_id: u64, spec: TrackedObjectSpec) -> (u64, bool) {
+        let key = (spec.kind, spec.canonical_key.clone());
+        self.pending.remove(&key);
+        if let Some(&existing_id) = self.by_key.get(&key) {
+            return (existing_id, false);
+        }
+        let preferred_id = if initial_daemon_id != 0 && initial_daemon_id < LOCAL_OBJECT_ID_BIT {
+            LOCAL_OBJECT_ID_BIT | initial_daemon_id
+        } else {
+            0
+        };
+        let guest_id = if preferred_id >= LOCAL_OBJECT_ID_BASE
+            && !self.by_guest_id.contains_key(&preferred_id)
+        {
+            self.next_guest_id = self.next_guest_id.max(preferred_id.saturating_add(1));
+            preferred_id
+        } else {
+            while self.by_guest_id.contains_key(&self.next_guest_id) {
+                self.next_guest_id = self.next_guest_id.saturating_add(1);
+            }
+            let id = self.next_guest_id;
+            self.next_guest_id = self.next_guest_id.saturating_add(1);
+            id
+        };
+        self.by_key.insert(key, guest_id);
+        self.by_guest_id.insert(guest_id, spec);
+        (guest_id, true)
     }
 
     fn clear(&mut self) {
         self.by_guest_id.clear();
         self.by_key.clear();
+        self.pending.clear();
     }
 }
 
@@ -281,19 +389,7 @@ impl RelayConnState {
                     let mut mapped = HashMap::with_capacity(tracked.len());
                     let mut rereg_err = None;
                     for (guest_id, spec) in tracked {
-                        let res = match spec.kind {
-                            LocalObjectKind::Ring => client
-                                .ring_create_or_open(&spec.canonical_key, spec.capacity)
-                                .map(|info| info.ring_id),
-                            LocalObjectKind::Queue => client
-                                .queue_create_or_open(
-                                    &spec.canonical_key,
-                                    spec.capacity,
-                                    Duration::from_millis(spec.default_visibility_ms),
-                                )
-                                .map(|info| info.queue_id),
-                        };
-                        match res {
+                        match spec.open(&mut client) {
                             Ok(daemon_id) => {
                                 mapped.insert(guest_id, daemon_id);
                             }
@@ -368,22 +464,7 @@ impl RelayConnState {
             return Ok(daemon_id);
         }
         let client = self.client.as_mut().ok_or(WardenDataError::Closed)?;
-        let daemon_id = match spec.kind {
-            LocalObjectKind::Ring => {
-                client
-                    .ring_create_or_open(&spec.canonical_key, spec.capacity)?
-                    .ring_id
-            }
-            LocalObjectKind::Queue => {
-                client
-                    .queue_create_or_open(
-                        &spec.canonical_key,
-                        spec.capacity,
-                        Duration::from_millis(spec.default_visibility_ms),
-                    )?
-                    .queue_id
-            }
-        };
+        let daemon_id = spec.open(client)?;
         self.client_object_ids.insert(guest_id, daemon_id);
         Ok(daemon_id)
     }
@@ -817,48 +898,6 @@ impl RelayShared {
         if !deferred.is_empty() {
             self.epoll.drain_deferred(thread, &mut deferred);
         }
-    }
-
-    /// Record an opened object spec and return `(guest_object_id, created)` where `created` is
-    /// `true` iff this sandbox had not yet opened `(kind, canonical_key)`.
-    ///
-    /// Prefers `initial_daemon_id` as the guest-visible `object_id` when unused (preserving
-    /// daemon-wide distinct IDs across sandboxes), and allocates a non-colliding fallback ID if
-    /// a post-restart daemon reuses an ID already assigned to another tracked object.
-    fn record_object(
-        &self,
-        initial_daemon_id: u64,
-        spec: TrackedObjectSpec,
-    ) -> Result<(u64, bool), &'static str> {
-        let mut reg = self.objects.write().unwrap_or_else(|e| e.into_inner());
-        let key = (spec.kind, spec.canonical_key.clone());
-        if let Some(&existing_id) = reg.by_key.get(&key) {
-            return Ok((existing_id, false));
-        }
-        if reg.by_guest_id.len() >= MAX_TRACKED_ENTRIES {
-            return Err("sandbox tracked object limit reached");
-        }
-        let preferred_id = if initial_daemon_id != 0 && initial_daemon_id < LOCAL_OBJECT_ID_BIT {
-            LOCAL_OBJECT_ID_BIT | initial_daemon_id
-        } else {
-            0
-        };
-        let guest_id = if preferred_id >= LOCAL_OBJECT_ID_BASE
-            && !reg.by_guest_id.contains_key(&preferred_id)
-        {
-            reg.next_guest_id = reg.next_guest_id.max(preferred_id.saturating_add(1));
-            preferred_id
-        } else {
-            while reg.by_guest_id.contains_key(&reg.next_guest_id) {
-                reg.next_guest_id = reg.next_guest_id.saturating_add(1);
-            }
-            let id = reg.next_guest_id;
-            reg.next_guest_id = reg.next_guest_id.saturating_add(1);
-            id
-        };
-        reg.by_key.insert(key, guest_id);
-        reg.by_guest_id.insert(guest_id, spec);
-        Ok((guest_id, true))
     }
 
     fn check_and_get_object(
@@ -1332,7 +1371,32 @@ fn dispatch_frame(
     }
 }
 
-fn validate_upstream_reply(reply: &[u8]) -> bool {
+/// The data service's reads, as `rvisor_worker_data::upstream::is_pure_read_opcode` has them
+/// (this crate does not link that one). An unusable answer to a read is a protocol error, not
+/// an unknown outcome.
+const fn is_pure_read_opcode(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        OP_HELLO
+            | OP_PING
+            | 0x0008 // ListObjects
+            | 0x000A // BlobRoots
+            | 0x000C // OpenObject
+            | 0x000D // ObjectScan
+            | 0x0104 // RingStats
+            | 0x0206 // QueueStats
+            | 0x0207 // QueuePeek
+            | 0x0301 // DictGet
+            | 0x0305 // DictKeys
+            | 0x0307 // DictLen
+            | 0x0309 // DictScan
+            | 0x0402 // CounterGet
+            | 0x0504 // LockCheck
+            | 0x0602 // FutureAwait
+    )
+}
+
+fn validate_upstream_reply(request: ParsedHeader, reply: &[u8]) -> bool {
     if reply.len() < FRAME_HEADER_LEN {
         return false;
     }
@@ -1342,9 +1406,66 @@ fn validate_upstream_reply(reply: &[u8]) -> bool {
     let version = u16::from_le_bytes([reply[4], reply[5]]);
     let flags = u16::from_le_bytes([reply[6], reply[7]]);
     let payload_len = u32::from_le_bytes([reply[20], reply[21], reply[22], reply[23]]) as usize;
+    let status = u16::from_le_bytes([reply[10], reply[11]]);
+    let opcode = u16::from_le_bytes([reply[8], reply[9]]);
+    let stream_id = u64::from_le_bytes(reply[12..20].try_into().unwrap());
+    let answers_request = opcode == request.opcode && stream_id == request.stream_id;
+    let drain_notice = status == STATUS_DRAINING && opcode == OP_PING && stream_id == 0;
     version == DATA_PROTO_VERSION
+        && (answers_request || drain_notice)
+        && flags & !KNOWN_FLAGS_MASK == 0
+        && flags & FLAG_STREAM_END != 0
+        && status <= STATUS_FENCING_TOKEN_STALE
+        && payload_len <= MAX_DATA_FRAME_LEN as usize
         && (flags & FLAG_RESPONSE) != 0
         && FRAME_HEADER_LEN.checked_add(payload_len) == Some(reply.len())
+}
+
+/// Constrain a relayed `QueueGet` request's response payload to what fits in the warden-to-worker
+/// shared-memory ring (`worker_max`), appending or clamping the optional trailing `max_bytes: u32`.
+fn apply_queue_get_ring_budget(raw_frame: &mut Vec<u8>, payload: &[u8], worker_max: usize) {
+    if worker_max == 0 || worker_max >= RVDR_UPSTREAM_REPLY_OVERHEAD + MAX_DATA_FRAME_LEN as usize {
+        return;
+    }
+    let mut r = RvdtReader::new(payload);
+    let parsed = (|| -> WireResult<Option<u32>> {
+        let _object_id = r.get_u64()?;
+        let _consumer_id = r.get_str()?;
+        let _max_items = r.get_u32()?;
+        let _wait_ms = r.get_u32()?;
+        let _visibility_timeout_ms = r.get_u64()?;
+        let _auto_ack = r.get_bool_u8("auto_ack")?;
+        let guest_max_bytes = if r.remaining() > 0 {
+            Some(r.get_u32()?)
+        } else {
+            None
+        };
+        r.expect_eof()?;
+        Ok(guest_max_bytes)
+    })();
+    let Ok(guest_max_bytes) = parsed else {
+        return;
+    };
+    let ring_budget = worker_max
+        .saturating_sub(RVDR_UPSTREAM_REPLY_OVERHEAD)
+        .min(MAX_DATA_FRAME_LEN as usize)
+        .max(1) as u32;
+    match guest_max_bytes {
+        None => {
+            raw_frame.extend_from_slice(&ring_budget.to_le_bytes());
+            let new_payload_len = (payload.len() + 4) as u32;
+            raw_frame[20..24].copy_from_slice(&new_payload_len.to_le_bytes());
+        }
+        Some(0) => {
+            let start = raw_frame.len() - 4;
+            raw_frame[start..].copy_from_slice(&ring_budget.to_le_bytes());
+        }
+        Some(guest) if guest > ring_budget => {
+            let start = raw_frame.len() - 4;
+            raw_frame[start..].copy_from_slice(&ring_budget.to_le_bytes());
+        }
+        Some(_) => {}
+    }
 }
 
 fn handle_upstream_relay(
@@ -1384,6 +1505,10 @@ fn handle_upstream_relay(
     };
 
     let worker_max = client.worker_max_msg_len() as usize;
+    if hdr.opcode == OP_QUEUE_GET {
+        apply_queue_get_ring_budget(&mut raw_frame, payload, worker_max);
+    }
+
     if worker_max > 0 && raw_frame.len().saturating_add(RVDR_UPSTREAM_OVERHEAD) > worker_max {
         st.push_error_frame(
             hdr.opcode,
@@ -1400,16 +1525,21 @@ fn handle_upstream_relay(
     let reply = match client.upstream_relay(target_object_id, &raw_frame) {
         Ok(bytes) => bytes,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
 
-    if !validate_upstream_reply(&reply) {
+    if !validate_upstream_reply(hdr, &reply) {
+        let status = if is_pure_read_opcode(hdr.opcode) {
+            STATUS_INVALID_ARGUMENT
+        } else {
+            STATUS_TIMEOUT
+        };
         st.push_error_frame(
             hdr.opcode,
             hdr.stream_id,
-            STATUS_INTERNAL_ERROR,
+            status,
             "malformed RVDT reply frame from upstream relay",
         );
         return;
@@ -1501,7 +1631,7 @@ fn handle_ping(st: &mut RelayConnState, shared: &RelayShared, hdr: ParsedHeader,
         return;
     };
     if let Err(err) = client.ping() {
-        handle_client_error(st, shared, hdr, err);
+        handle_call_error(st, shared, hdr, err);
         return;
     }
     let now_ms = unix_now_ms();
@@ -1537,6 +1667,37 @@ struct QueueGetParsed<'a> {
     max_items: u32,
     visibility_timeout_ms: u64,
     auto_ack: bool,
+}
+
+/// Returns None when capacity is exhausted, before publishing a request to the daemon.
+fn open_reserved_object(
+    objects: &RwLock<ObjectRegistry>,
+    client: &mut WardenDataClient,
+    spec: TrackedObjectSpec,
+) -> Result<Option<(u64, u64, bool)>, WardenDataError> {
+    let key = (spec.kind, spec.canonical_key.clone());
+    if !objects
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .reserve_create(&key)
+    {
+        return Ok(None);
+    }
+    let opened = spec.open(client);
+    let mut registry = objects.write().unwrap_or_else(|e| e.into_inner());
+    match opened {
+        Ok(id) => {
+            let (guest_id, created) = registry.record_object(id, spec);
+            Ok(Some((guest_id, id, created)))
+        }
+        Err(err) => {
+            registry.failed_create(
+                &key,
+                client.answer_lost() || matches!(err, WardenDataError::UpstreamOutcomeUnknown(_)),
+            );
+            Err(err)
+        }
+    }
 }
 
 fn handle_create_or_open(
@@ -1654,26 +1815,6 @@ fn handle_create_or_open(
         return;
     };
 
-    let daemon_object_id = match local_kind {
-        LocalObjectKind::Ring => match client.ring_create_or_open(&canonical_key, cap_u32) {
-            Ok(info) => info.ring_id,
-            Err(err) => {
-                handle_client_error(st, shared, hdr, err);
-                return;
-            }
-        },
-        LocalObjectKind::Queue => {
-            let vis = Duration::from_millis(ttl_ms);
-            match client.queue_create_or_open(&canonical_key, cap_u32, vis) {
-                Ok(info) => info.queue_id,
-                Err(err) => {
-                    handle_client_error(st, shared, hdr, err);
-                    return;
-                }
-            }
-        }
-    };
-
     let spec = TrackedObjectSpec {
         kind: local_kind,
         canonical_key,
@@ -1684,13 +1825,23 @@ fn handle_create_or_open(
             0
         },
     };
-    let (guest_object_id, created) = match shared.record_object(daemon_object_id, spec) {
-        Ok(v) => v,
-        Err(msg) => {
-            st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_INTERNAL_ERROR, msg);
-            return;
-        }
-    };
+    let (guest_object_id, daemon_object_id, created) =
+        match open_reserved_object(&shared.objects, client, spec) {
+            Ok(Some(ids)) => ids,
+            Ok(None) => {
+                st.push_error_frame(
+                    hdr.opcode,
+                    hdr.stream_id,
+                    STATUS_INTERNAL_ERROR,
+                    "sandbox tracked object limit reached",
+                );
+                return;
+            }
+            Err(err) => {
+                handle_call_error(st, shared, hdr, err);
+                return;
+            }
+        };
     st.client_object_ids
         .insert(guest_object_id, daemon_object_id);
 
@@ -1771,7 +1922,7 @@ fn handle_ring_append(
     let ack = match client.ring_append_batch(daemon_id, &items) {
         Ok(a) => a,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
@@ -1850,13 +2001,6 @@ fn handle_ring_fetch(
         return;
     };
 
-    if from_seq != u64::MAX
-        && let Err(err) = client.ring_seek(daemon_id, reader_u64, SeekTarget::Exact(from_seq))
-    {
-        handle_client_error(st, shared, hdr, err);
-        return;
-    }
-
     let frame_start = st.rx.len();
     // Reserve 24-byte RVDT header + next_seq(8) + tail_seq(8) + count(4) = 44 bytes.
     append_rvdt_header(&mut st.rx, hdr.opcode, STATUS_OK, hdr.stream_id, 0);
@@ -1864,9 +2008,10 @@ fn handle_ring_fetch(
     st.rx.extend_from_slice(&[0u8; 20]);
 
     let rx = &mut st.rx;
-    let fetch_res = client.ring_fetch_slices(
+    let fetch_res = client.ring_fetch_from(
         daemon_id,
         reader_u64,
+        from_seq,
         max_items,
         max_bytes,
         |seq, item_bytes| {
@@ -1884,7 +2029,7 @@ fn handle_ring_fetch(
                 st.push_error_frame(
                     hdr.opcode,
                     hdr.stream_id,
-                    STATUS_INVALID_ARGUMENT,
+                    STATUS_TIMEOUT,
                     &format!(
                         "ring fetch response length {body_len} exceeds maximum RVDT frame size {MAX_DATA_FRAME_LEN}"
                     ),
@@ -1900,7 +2045,7 @@ fn handle_ring_fetch(
         }
         Err(err) => {
             st.rx.truncate(frame_start);
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
         }
     }
 }
@@ -1966,7 +2111,7 @@ fn handle_ring_seek(
     let ack = match client.ring_seek(daemon_id, reader_u64, target) {
         Ok(a) => a,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
@@ -2054,7 +2199,7 @@ fn handle_queue_put(
     let ack = match client.queue_put_batch(daemon_id, &items) {
         Ok(a) => a,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
@@ -2097,7 +2242,14 @@ fn handle_queue_get(
         let _wait_ms = r.get_u32()?;
         let visibility_timeout_ms = r.get_u64()?;
         let auto_ack = r.get_bool_u8("auto_ack")?;
+        let max_bytes = if r.remaining() > 0 { r.get_u32()? } else { 0 };
         r.expect_eof()?;
+        if max_bytes != 0 {
+            return Err((
+                STATUS_INVALID_ARGUMENT,
+                "max_bytes is not supported on worker-local shared-memory fast path".into(),
+            ));
+        }
         Ok(QueueGetParsed {
             object_id,
             consumer_id,
@@ -2158,27 +2310,58 @@ fn handle_queue_get(
     ) {
         Ok(d) => d,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
-
-    if auto_ack && !deliveries.is_empty() {
-        let ids: Vec<u64> = deliveries.iter().map(|d| d.delivery_id).collect();
-        if let Err(err) = client.queue_ack(daemon_id, &ids) {
-            handle_client_error(st, shared, hdr, err);
-            return;
-        }
-        for d in &mut deliveries {
-            d.delivery_id = 0;
-        }
-    }
 
     // count: u32 + count * (delivery_id: u64, seq: u64, attempts: u32, payload: bytes)
     let mut body_len = 4usize;
     for d in &deliveries {
         body_len += 8 + 8 + 4 + 4 + d.payload.len();
     }
+    if body_len > MAX_DATA_FRAME_LEN as usize {
+        st.push_error_frame(
+            hdr.opcode,
+            hdr.stream_id,
+            STATUS_TIMEOUT,
+            "claimed deliveries exceed the guest frame limit",
+        );
+        return;
+    }
+
+    if auto_ack && !deliveries.is_empty() {
+        let ids: Vec<u64> = deliveries.iter().map(|d| d.delivery_id).collect();
+        match client.queue_ack(daemon_id, &ids) {
+            Ok(count) if count as usize == ids.len() => {}
+            Ok(_) => {
+                st.push_error_frame(
+                    hdr.opcode,
+                    hdr.stream_id,
+                    STATUS_TIMEOUT,
+                    "not all claimed deliveries were acknowledged",
+                );
+                return;
+            }
+            Err(err) => {
+                // The claim took effect, even if this acknowledgement never reached the ring.
+                if client.answer_lost() || err.is_transport_error() {
+                    st.teardown_dead_client(shared);
+                }
+                st.push_error_frame(
+                    hdr.opcode,
+                    hdr.stream_id,
+                    STATUS_TIMEOUT,
+                    &format!("queue claimed deliveries before acknowledgement failed: {err}"),
+                );
+                return;
+            }
+        }
+        for d in &mut deliveries {
+            d.delivery_id = 0;
+        }
+    }
+
     append_rvdt_header(
         &mut st.rx,
         hdr.opcode,
@@ -2246,7 +2429,7 @@ fn handle_queue_ack(
     let acked = match client.queue_ack(daemon_id, &ids) {
         Ok(n) => n,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
@@ -2303,7 +2486,7 @@ fn handle_queue_nack(
     let requeued = match client.queue_nack(daemon_id, &ids) {
         Ok(n) => n,
         Err(err) => {
-            handle_client_error(st, shared, hdr, err);
+            handle_call_error(st, shared, hdr, err);
             return;
         }
     };
@@ -2330,12 +2513,12 @@ fn parse_delivery_id_req(payload: &[u8]) -> Result<(u64, Vec<u64>), (u16, String
     Ok((object_id, ids))
 }
 
-/// Handle an error returned by `WardenDataClient` during an RPC or reconnect attempt.
+/// Handle an error returned by `WardenDataClient` before the guest's request was handed to the
+/// daemon: connecting, reconnecting, or opening the object again. Nothing was applied.
 ///
 /// On any transport failure (`Closed`, `TimedOut`, `Io`, `Ring`), immediately tears down the dead
 /// `WardenDataClient` (releasing its `RingPair` FDs and shared memory) and marks the connection
-/// needing reconnect — WITHOUT retrying the in-flight RPC (preserving B3 non-idempotent write
-/// safety). Emits a clean `RVDT` error frame so the guest never wedges.
+/// needing reconnect. Emits a clean `RVDT` error frame so the guest never wedges.
 fn handle_client_error(
     st: &mut RelayConnState,
     shared: &RelayShared,
@@ -2346,6 +2529,26 @@ fn handle_client_error(
         st.teardown_dead_client(shared);
     }
     push_warden_error(st, hdr, err);
+}
+
+/// Handle an error returned by the call that carries the guest's request to the daemon.
+///
+/// Once the request is on the ring the daemon may have carried it out. Unless the daemon then
+/// answered with an error of its own, the guest is told `Timeout`, the status whose outcome is
+/// unknown, and the request is not sent again: the ring failed or timed out, or what came back
+/// could not be read as the answer. A request that never reached the ring is reported as before.
+fn handle_call_error(
+    st: &mut RelayConnState,
+    shared: &RelayShared,
+    hdr: ParsedHeader,
+    err: WardenDataError,
+) {
+    if !st.client.as_ref().is_some_and(|c| c.answer_lost()) {
+        return handle_client_error(st, shared, hdr, err);
+    }
+    st.teardown_dead_client(shared);
+    let msg = format!("worker data relay took the request and its answer was lost: {err}");
+    st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_TIMEOUT, &msg);
 }
 
 fn push_warden_error(st: &mut RelayConnState, hdr: ParsedHeader, err: WardenDataError) {
@@ -2395,6 +2598,9 @@ fn push_warden_error(st: &mut RelayConnState, hdr: ParsedHeader, err: WardenData
                 STATUS_INTERNAL_ERROR
             };
             st.push_error_frame(hdr.opcode, hdr.stream_id, status, &msg);
+        }
+        WardenDataError::UpstreamOutcomeUnknown(msg) => {
+            st.push_error_frame(hdr.opcode, hdr.stream_id, STATUS_TIMEOUT, &msg);
         }
         WardenDataError::TimedOut => {
             st.push_error_frame(
@@ -2589,5 +2795,75 @@ impl<'a> RvdtReader<'a> {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod relay_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn the_warden_and_the_relay_agree_on_which_opcodes_are_reads() {
+        for opcode in 0..=u16::MAX {
+            assert_eq!(
+                is_pure_read_opcode(opcode),
+                rvisor_worker_data::upstream::is_pure_read_opcode(opcode),
+                "opcode {opcode:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn object_slots_are_reserved_before_create_and_retained_for_unknown_outcomes() {
+        let mut objects = ObjectRegistry::new();
+        for n in 1..MAX_TRACKED_ENTRIES {
+            objects
+                .by_key
+                .insert((LocalObjectKind::Ring, n.to_string()), n as u64);
+        }
+        let last = (LocalObjectKind::Queue, "last".to_owned());
+        let next = (LocalObjectKind::Queue, "next".to_owned());
+        assert!(objects.reserve_create(&last));
+        assert!(objects.reserve_create(&last));
+        objects.failed_create(&last, false);
+        assert!(!objects.reserve_create(&next));
+        objects.failed_create(&last, false);
+        assert!(objects.reserve_create(&next));
+        objects.failed_create(&next, true);
+        assert!(!objects.reserve_create(&last));
+        assert!(objects.reserve_create(&next));
+        let spec = TrackedObjectSpec {
+            kind: next.0,
+            canonical_key: next.1.clone(),
+            capacity: 8,
+            default_visibility_ms: 1,
+        };
+        assert!(objects.record_object(42, spec).1);
+        assert!(objects.pending.is_empty());
+        assert!(objects.reserve_create(&next));
+        assert!(!objects.reserve_create(&last));
+
+        let daemon = rvisor_worker_data::WorkerDataDaemon::new(Default::default()).unwrap();
+        let handle = daemon.start_in_process();
+        let (warden, worker) =
+            rvisor_ring::RingPair::create(rvisor_worker_data::default_data_ring_pair_config())
+                .unwrap();
+        handle.attach_endpoint(worker).unwrap();
+        let mut client = WardenDataClient::connect_endpoint(warden, JobId::new(0, 42)).unwrap();
+        let new_ring = TrackedObjectSpec {
+            kind: LocalObjectKind::Ring,
+            canonical_key: "new-ring".into(),
+            capacity: 1,
+            default_visibility_ms: 0,
+        };
+        let result = open_reserved_object(&RwLock::new(objects), &mut client, new_ring).unwrap();
+        assert_eq!(
+            handle.stats().local_rings,
+            0,
+            "no create was sent to the daemon"
+        );
+        assert!(result.is_none());
+        client.close();
+        handle.shutdown();
     }
 }

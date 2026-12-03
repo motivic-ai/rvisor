@@ -123,6 +123,18 @@ fn failure(code: i32, message: impl Into<String>) -> WardenExecResult {
     }
 }
 
+/// Control protocol errors use a separate namespace from guest errno.
+fn control_errno(code: i32) -> i32 {
+    match code {
+        error_codes::TOO_MANY_CLIENTS | error_codes::COMMAND_QUEUE_FULL => -16,
+        error_codes::READ_TIMEOUT => -110,
+        error_codes::INVALID_STATE => -3,
+        error_codes::UNEXPECTED_MESSAGE | error_codes::MALFORMED_FRAME => -95,
+        error_codes::PAYLOAD_TOO_LARGE => -7,
+        _ => -5,
+    }
+}
+
 fn transport_error(err: io::Error) -> WardenExecResult {
     match err.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
@@ -192,8 +204,9 @@ impl Placement {
         if entry.record.epoch != self.epoch {
             return Err(failure(-116, "stale sandbox placement"));
         }
-        if entry.record.runtime != JobRuntime::Rvisor {
-            return Err(failure(-95, "exec requires an rvisor sandbox"));
+        // A Vivid monitor answers for itself: one started without its agent refuses.
+        if entry.record.runtime == JobRuntime::Bare {
+            return Err(failure(-95, "exec requires a sandbox"));
         }
         if !entry.control.can_exec() {
             return Err(gone());
@@ -228,7 +241,7 @@ pub(super) fn run_at(
     }
     if now_ms.abs_diff(req.issued_unix_ms) > EXEC_REQUEST_WINDOW_MS {
         eprintln!(
-            "rvisor-worker: exec rejected for {:?}: issued_unix_ms={} outside {}ms window of now_ms={}",
+            "rvisor-worker: exec rejected for {}: issued_unix_ms={} outside {}ms window of now_ms={}",
             req.job_id, req.issued_unix_ms, EXEC_REQUEST_WINDOW_MS, now_ms
         );
         return failure(-74, "exec request outside the accepted time window");
@@ -258,14 +271,14 @@ pub(super) fn run_at(
         Ok(()) => {}
         Err(ExecReplayError::OutOfWindow) => {
             eprintln!(
-                "rvisor-worker: exec rejected for {:?}: issued_unix_ms={} outside {}ms window of now_ms={}",
+                "rvisor-worker: exec rejected for {}: issued_unix_ms={} outside {}ms window of now_ms={}",
                 req.job_id, req.issued_unix_ms, EXEC_REQUEST_WINDOW_MS, now_ms
             );
             return failure(-74, "exec request outside the accepted time window");
         }
         Err(ExecReplayError::Duplicate) => {
             eprintln!(
-                "rvisor-worker: exec rejected for {:?}: duplicate request_id",
+                "rvisor-worker: exec rejected for {}: duplicate request_id",
                 req.job_id
             );
             return failure(-74, "duplicate exec request");
@@ -384,19 +397,22 @@ fn response(
             FrameRead::Frame(hdr, Msg::Error { code, message })
                 if hdr.correlation_id == correlation || hdr.correlation_id == 0 =>
             {
-                // Control protocol errors use a separate namespace from guest errno.
-                let errno = match code {
-                    error_codes::TOO_MANY_CLIENTS => -16,
-                    error_codes::READ_TIMEOUT => -110,
-                    error_codes::INVALID_STATE => -3,
-                    error_codes::UNEXPECTED_MESSAGE | error_codes::MALFORMED_FRAME => -95,
-                    error_codes::PAYLOAD_TOO_LARGE => -7,
-                    _ => -5,
-                };
-                return Err(failure(errno, message));
+                return Err(failure(control_errno(code), message));
             }
             FrameRead::Frame(hdr, msg) if hdr.correlation_id == correlation => return Ok(msg),
             FrameRead::Frame(_, _) => continue,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_command_queue_is_busy_like_a_full_client_table() {
+        assert_eq!(control_errno(error_codes::COMMAND_QUEUE_FULL), -16);
+        assert_eq!(control_errno(error_codes::TOO_MANY_CLIENTS), -16);
+        assert_eq!(control_errno(error_codes::INVALID_STATE), -3);
     }
 }

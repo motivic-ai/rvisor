@@ -947,72 +947,15 @@ impl SandboxFs {
             }
         };
 
-        // Re-install saved console FDs into the restored FdTables at their exact original numbers,
-        // preserving `dup()` sharing via `desc_id`.
-        if let Some(cfds) = console_fds {
-            let mut created_descs: HashMap<u32, Handle<FileDescription>> = HashMap::new();
-            for entry in &cfds.entries {
-                let Some(ft) = restored.fd_tables.get(&entry.table_id) else {
-                    continue;
-                };
-                let saved_limit = ft.nofile_limit();
-                let _ = ft.set_nofile_limit(rvisor_kernel_fs::MAX_FD_LIMIT);
-                let fh = if let Some(&existing) = created_descs.get(&entry.desc_id) {
-                    let ok = {
-                        let pin = thread.pin();
-                        vfs.file_table().try_pin_external(&pin, existing)
-                    };
-                    if !ok {
-                        let _ = ft.set_nofile_limit(saved_limit);
-                        return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                            format!("failed to pin duplicated console fd {}", entry.fd),
-                        )));
-                    }
-                    existing
-                } else {
-                    let spec = FileDescSpec {
-                        kind: CONSOLE_KIND,
-                        flags: OpenFlags::from_bits(entry.status_flags),
-                        mount: Handle::INVALID,
-                        dentry: Handle::INVALID,
-                        inode: Handle::INVALID,
-                        backend_id: entry.stream,
-                        backend_aux: 0,
-                    };
-                    let h = vfs
-                        .file_table()
-                        .alloc(thread, spec)
-                        .map_err(fs_err("restore console fd"))?;
-                    created_descs.insert(entry.desc_id, h);
-                    h
-                };
-                match ft.install_at(entry.fd, fh, entry.cloexec) {
-                    Ok(replaced) => {
-                        if let Some(prev) = replaced {
-                            vfs.unpin_file(thread, PinnedFile(prev));
-                        }
-                    }
-                    Err(errno) => {
-                        vfs.unpin_file(thread, PinnedFile(fh));
-                        let _ = ft.set_nofile_limit(saved_limit);
-                        return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                            format!(
-                                "failed to install restored console fd {}: {errno:?}",
-                                entry.fd
-                            ),
-                        )));
-                    }
-                }
-                let _ = ft.set_nofile_limit(saved_limit);
-            }
-        }
+        let restored = RestoredVfsRollback::new(Arc::clone(&vfs), thread, restored);
 
         let init_fd_table = restored
+            .state()
             .fd_tables
             .get(&init_fd_table_id)
             .cloned()
             .unwrap_or_else(FdTable::with_default_limit);
-        let init_fs_ctx = match restored.fs_contexts.get(&init_fs_ctx_id).copied() {
+        let init_fs_ctx = match restored.state().fs_contexts.get(&init_fs_ctx_id).copied() {
             Some(ctx) => vfs
                 .fs_contexts()
                 .share(thread, ctx)
@@ -1047,25 +990,78 @@ impl SandboxFs {
             volumes: volumes_out,
             live: true,
         };
+        // Rebind after `sandbox` so any early error drops `restored` first (closing
+        // all restored FdTables and releasing builder FsContext pins) before
+        // `SandboxFs::drop` tears down mounts, volumes, and `extent_root`.
+        let restored = restored;
+
+        // Re-install saved console FDs into the restored FdTables at their exact original numbers,
+        // preserving `dup()` sharing via `desc_id`.
+        if let Some(cfds) = console_fds {
+            let mut created_descs: HashMap<u32, Handle<FileDescription>> = HashMap::new();
+            for entry in &cfds.entries {
+                let Some(ft) = restored.state().fd_tables.get(&entry.table_id) else {
+                    continue;
+                };
+                let saved_limit = ft.nofile_limit();
+                let _ = ft.set_nofile_limit(rvisor_kernel_fs::MAX_FD_LIMIT);
+                let fh = if let Some(&existing) = created_descs.get(&entry.desc_id) {
+                    let ok = {
+                        let pin = thread.pin();
+                        sandbox.vfs.file_table().try_pin_external(&pin, existing)
+                    };
+                    if !ok {
+                        let _ = ft.set_nofile_limit(saved_limit);
+                        return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                            format!("failed to pin duplicated console fd {}", entry.fd),
+                        )));
+                    }
+                    existing
+                } else {
+                    let spec = FileDescSpec {
+                        kind: CONSOLE_KIND,
+                        flags: OpenFlags::from_bits(entry.status_flags),
+                        mount: Handle::INVALID,
+                        dentry: Handle::INVALID,
+                        inode: Handle::INVALID,
+                        backend_id: entry.stream,
+                        backend_aux: 0,
+                    };
+                    let h = sandbox
+                        .vfs
+                        .file_table()
+                        .alloc(thread, spec)
+                        .map_err(fs_err("restore console fd"))?;
+                    created_descs.insert(entry.desc_id, h);
+                    h
+                };
+                match ft.install_at(entry.fd, fh, entry.cloexec) {
+                    Ok(replaced) => {
+                        if let Some(prev) = replaced {
+                            sandbox.vfs.unpin_file(thread, PinnedFile(prev));
+                        }
+                    }
+                    Err(errno) => {
+                        sandbox.vfs.unpin_file(thread, PinnedFile(fh));
+                        let _ = ft.set_nofile_limit(saved_limit);
+                        return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
+                            format!(
+                                "failed to install restored console fd {}: {errno:?}",
+                                entry.fd
+                            ),
+                        )));
+                    }
+                }
+                let _ = ft.set_nofile_limit(saved_limit);
+            }
+        }
 
         // Rebuild `TtyConsole` solely from the manifest's console state (ignoring
         // any disagreeing `config.tty` on the restore request).
         let restored_tty = match console_tty {
             ConsoleTtyState::None => None,
             ConsoleTtyState::Live(pty_id) => {
-                match TtyConsole::restore(&sandbox.vfs, thread, pty_id) {
-                    Ok(t) => Some(t),
-                    Err(err) => {
-                        for (_, ctx_h) in restored.fs_contexts {
-                            sandbox.vfs.unpin_fs_context(thread, ctx_h);
-                        }
-                        for (_, ft) in restored.fd_tables {
-                            sandbox.vfs.close_all_fds(thread, &ft);
-                        }
-                        sandbox.teardown(thread);
-                        return Err(err);
-                    }
-                }
+                Some(TtyConsole::restore(&sandbox.vfs, thread, pty_id)?)
             }
             ConsoleTtyState::Closed => Some(TtyConsole::restore_closed()),
         };
@@ -1123,7 +1119,7 @@ impl SandboxFs {
             sandbox.install_resolv_conf(thread)?;
         }
 
-        Ok((sandbox, restored))
+        Ok((sandbox, restored.disarm()))
     }
 
     fn mount_standard(
@@ -1979,6 +1975,47 @@ impl Drop for SandboxFs {
     }
 }
 
+/// RAII rollback guard for [`RestoredVfsState`] returned by `VfsSnapshot::restore_with_mount_hooks`.
+///
+/// Closes every restored [`FdTable`] and releases the builder's initial refcount on every
+/// restored [`FsContext`] if `SandboxFs::restore_with_image_root` returns early on error.
+struct RestoredVfsRollback<'a> {
+    vfs: Arc<Vfs>,
+    thread: &'a RegisteredThread,
+    restored: Option<RestoredVfsState>,
+}
+
+impl<'a> RestoredVfsRollback<'a> {
+    fn new(vfs: Arc<Vfs>, thread: &'a RegisteredThread, restored: RestoredVfsState) -> Self {
+        Self {
+            vfs,
+            thread,
+            restored: Some(restored),
+        }
+    }
+
+    fn state(&self) -> &RestoredVfsState {
+        self.restored.as_ref().expect("RestoredVfsRollback armed")
+    }
+
+    fn disarm(mut self) -> RestoredVfsState {
+        self.restored.take().expect("RestoredVfsRollback armed")
+    }
+}
+
+impl Drop for RestoredVfsRollback<'_> {
+    fn drop(&mut self) {
+        if let Some(restored) = self.restored.take() {
+            for (_, ft) in restored.fd_tables {
+                self.vfs.close_all_fds(self.thread, &ft);
+            }
+            for (_, ctx_h) in restored.fs_contexts {
+                self.vfs.unpin_fs_context(self.thread, ctx_h);
+            }
+        }
+    }
+}
+
 /// Bridges `rvisor-warden-gpu`'s [`DeviceRegistry`] to `BackingRegistry`'s
 /// host character-device table for guest `mmap()` of GPU device nodes.
 struct BackingDeviceRegistry {
@@ -2023,8 +2060,9 @@ fn resolve_backing_region(registry: &BackingRegistry, region: RegionId) -> Optio
     registry.dup_backing_fd(region)
 }
 
-/// Manifest `table_entries` name for the `RVPT0001` multi-process/multi-thread
+/// Manifest `table_entries` name for the `RVPT0002` multi-process/multi-thread
 /// `TaskTreeSnapshot` blob.
+/// Keep the lookup key stable so older payloads reach the RVPT magic check.
 pub(crate) const RVPT_TABLE_NAME: &str = "task_tables_rvpt0001";
 /// Manifest `fs_roots` mount path for the `RVFS0001` `VfsSnapshot` blob.
 pub(crate) const RVFS_MOUNT_PATH: &str = "/";
@@ -2679,7 +2717,7 @@ impl FsSnapshotGuard {
     }
 
     /// Acquire the console pump's `io_lock` once under STW and apply any queued
-    /// resize before task (`RVPT0001`) and VFS (`RVFS0001`) capture so the pump
+    /// resize before task (`RVPT0002`) and VFS (`RVFS0001`) capture so the pump
     /// cannot mutate PTY state or queue signals between the two captures.
     pub(crate) fn quiesce_tty_for_snapshot(
         &self,
@@ -4563,5 +4601,249 @@ mod tests {
                 "unexpected error for {parts:?}: {err:?}"
             );
         }
+    }
+
+    struct CountingReleaseHook(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl rvisor_kernel_fs::FileReleaseHook for CountingReleaseHook {
+        fn on_file_release(&self, _thread: &RegisteredThread, _file: Handle<FileDescription>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn build_multi_table_vfs_snapshot(
+        thread: &RegisteredThread,
+        tasks: &Arc<TaskTables>,
+        make_etc_regular_file: bool,
+    ) -> VfsSnapshot {
+        let src_fs = SandboxFs::build(
+            thread,
+            tasks,
+            Arc::new(NoopContentHost),
+            SandboxFsConfig::default(),
+        )
+        .expect("build source SandboxFs");
+        let vfs = src_fs.vfs();
+
+        if make_etc_regular_file {
+            let etc_fd = vfs
+                .open(
+                    thread,
+                    src_fs.fs_ctx(),
+                    src_fs.fd_table(),
+                    b"/etc",
+                    OpenFlags::RDWR | OpenFlags::CREAT,
+                    0o644,
+                )
+                .expect("create regular /etc");
+            vfs.close(thread, src_fs.fd_table(), etc_fd).unwrap();
+        }
+
+        // Open a regular file in init's FD table (table 1).
+        let _init_file = vfs
+            .open(
+                thread,
+                src_fs.fs_ctx(),
+                src_fs.fd_table(),
+                b"/tmp/init.txt",
+                OpenFlags::RDWR | OpenFlags::CREAT,
+                0o644,
+            )
+            .expect("open /tmp/init.txt");
+
+        // Create a second distinct FsContext (cwd = /tmp) and distinct FdTable (table 2)
+        // holding a regular file, a pipe pair, and a PTY master.
+        let extra_ctx = vfs
+            .fs_contexts()
+            .clone_context(thread, vfs.mounts(), src_fs.fs_ctx())
+            .expect("clone extra fs context");
+        vfs.chdir(thread, extra_ctx, b"/tmp")
+            .expect("chdir extra ctx");
+        let extra_fds = FdTable::with_default_limit();
+        let _extra_file = vfs
+            .open(
+                thread,
+                extra_ctx,
+                &extra_fds,
+                b"/tmp/extra.txt",
+                OpenFlags::RDWR | OpenFlags::CREAT,
+                0o644,
+            )
+            .expect("open /tmp/extra.txt");
+        let (_pipe_r, _pipe_w) = vfs.create_pipe(thread, &extra_fds, 0).expect("pipe");
+        let _ptmx = vfs
+            .open(
+                thread,
+                extra_ctx,
+                &extra_fds,
+                b"/dev/ptmx",
+                OpenFlags::RDWR,
+                0,
+            )
+            .expect("open /dev/ptmx");
+
+        let console_handles: HashSet<Handle<FileDescription>> = src_fs
+            .fd_table()
+            .list_open_fds()
+            .into_iter()
+            .filter_map(|(fd, h)| (fd <= 2).then_some(h))
+            .collect();
+        let snap = VfsSnapshot::capture_filtered(
+            vfs,
+            thread,
+            &[(1, src_fs.fs_ctx()), (2, extra_ctx)],
+            &[(1, src_fs.fd_table().as_ref()), (2, extra_fds.as_ref())],
+            |_, _, h| console_handles.contains(&h),
+        )
+        .expect("capture VfsSnapshot");
+
+        vfs.close_all_fds(thread, &extra_fds);
+        vfs.unpin_fs_context(thread, extra_ctx);
+        src_fs.teardown(thread);
+        snap
+    }
+
+    #[test]
+    fn restore_rollback_closes_all_tables_and_contexts_on_console_fd_install_failure() {
+        let _ = crate::runtime::ensure_host_initialized();
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let thread = quiescence.register();
+
+        let snap = build_multi_table_vfs_snapshot(&thread, &tasks, false);
+
+        // One valid console FD (actually installed) followed by one at MAX_FD_LIMIT
+        // which fails `FdTable::install_at` after RVFS already returned its tables.
+        let bad_console = ConsoleFdSnapshot {
+            console_tty: ConsoleTtyState::None,
+            entries: vec![
+                SavedConsoleFd {
+                    table_id: 1,
+                    fd: 0,
+                    desc_id: 1,
+                    stream: STDIN,
+                    status_flags: OpenFlags::RDONLY.bits(),
+                    cloexec: false,
+                },
+                SavedConsoleFd {
+                    table_id: 1,
+                    fd: rvisor_kernel_fs::MAX_FD_LIMIT,
+                    desc_id: 2,
+                    stream: STDOUT,
+                    status_flags: OpenFlags::WRONLY.bits(),
+                    cloexec: false,
+                },
+            ],
+        };
+
+        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut observed_vfs: Option<Arc<Vfs>> = None;
+        let res = SandboxFs::restore_with_image_root(
+            &thread,
+            &tasks,
+            Arc::new(NoopContentHost),
+            None,
+            SandboxFsConfig::default(),
+            &snap,
+            1,
+            1,
+            Some(&bad_console),
+            |vfs| {
+                vfs.file_table()
+                    .register_release_hook(Arc::new(CountingReleaseHook(Arc::clone(&released))));
+                observed_vfs = Some(Arc::clone(vfs));
+            },
+        );
+        let err = match res {
+            Ok(_) => panic!("expected console fd install_at failure"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, WardenError::Snapshot(SnapshotError::InvalidManifest(ref m)) if m.contains("install restored console fd")),
+            "unexpected error: {err:?}"
+        );
+
+        let vfs = observed_vfs.expect("pre_restore_ops must observe restored Vfs");
+        assert_eq!(
+            vfs.file_table().stats().live_rows,
+            0,
+            "every restored FileDescription across all tables must be closed on rollback"
+        );
+        assert_eq!(
+            vfs.fs_contexts().stats().live_rows,
+            0,
+            "every restored FsContext pin must be released on rollback"
+        );
+        // 1 init file + 1 extra file + 2 pipe ends + 1 ptmx + 1 installed console fd 0 + 1 failed console fd = 7.
+        assert!(
+            released.load(Ordering::Acquire) >= 6,
+            "expected FileReleaseHook to fire for all restored FDs, got {}",
+            released.load(Ordering::Acquire)
+        );
+        assert_eq!(rvisor_kernel_table::held_lock_count(), 0);
+    }
+
+    #[test]
+    fn restore_rollback_closes_all_tables_and_contexts_on_post_sandbox_failure() {
+        let _ = crate::runtime::ensure_host_initialized();
+        let quiescence = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&quiescence)).unwrap());
+        let thread = quiescence.register();
+
+        // Regular file at `/etc` causes `install_resolv_conf` to fail with ENOTDIR
+        // AFTER `SandboxFs` is constructed (where `SandboxFs::drop` alone only drains table 1).
+        let snap = build_multi_table_vfs_snapshot(&thread, &tasks, true);
+
+        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut observed_vfs: Option<Arc<Vfs>> = None;
+        let cfg = SandboxFsConfig {
+            nic: Some(NicSource::Connect(PathBuf::from(
+                "/nonexistent/rvisor-rollback-nic.sock",
+            ))),
+            ..SandboxFsConfig::default()
+        };
+        let res = SandboxFs::restore_with_image_root(
+            &thread,
+            &tasks,
+            Arc::new(NoopContentHost),
+            None,
+            cfg,
+            &snap,
+            1,
+            1,
+            None,
+            |vfs| {
+                vfs.file_table()
+                    .register_release_hook(Arc::new(CountingReleaseHook(Arc::clone(&released))));
+                observed_vfs = Some(Arc::clone(vfs));
+            },
+        );
+        let err = match res {
+            Ok(_) => panic!("expected install_resolv_conf failure"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, WardenError::Fs { .. }),
+            "unexpected error: {err:?}"
+        );
+
+        let vfs = observed_vfs.expect("pre_restore_ops must observe restored Vfs");
+        assert_eq!(
+            vfs.file_table().stats().live_rows,
+            0,
+            "every restored FileDescription across all tables must be closed on rollback"
+        );
+        assert_eq!(
+            vfs.fs_contexts().stats().live_rows,
+            0,
+            "every restored FsContext pin must be released on rollback"
+        );
+        // 1 init file + 1 extra file + 2 pipe ends + 1 ptmx = 5.
+        assert!(
+            released.load(Ordering::Acquire) >= 5,
+            "expected FileReleaseHook to fire for all restored FDs, got {}",
+            released.load(Ordering::Acquire)
+        );
+        assert_eq!(rvisor_kernel_table::held_lock_count(), 0);
     }
 }

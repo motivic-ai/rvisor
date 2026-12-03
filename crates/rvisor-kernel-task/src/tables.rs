@@ -204,11 +204,12 @@ const _: () = {
 
 define_plain! {
     /// Thread-group signal and exit state guarded by `LockLevel::ThreadGroupSignal`
-    /// (72 bytes, zero padding).
+    /// (80 bytes, zero padding).
     #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
     pub struct GroupSignalState {
         pub pending: PendingSignalQueue,
         pub signal_handlers: Handle<SignalHandlers>,
+        pub exec_task: Handle<Task>,
         pub exiting: u32,
         pub exit_status: i32,
         pub stopped: u32,
@@ -217,7 +218,7 @@ define_plain! {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<GroupSignalState>() == 72);
+    assert!(core::mem::size_of::<GroupSignalState>() == 80);
 };
 
 /// [`GroupSignalState::stopped`]: the group is in a job-control stop.
@@ -1042,6 +1043,7 @@ impl TaskTables {
             GroupSignalState {
                 pending: PendingSignalQueue::zeroed(),
                 signal_handlers: sh,
+                exec_task: Handle::INVALID,
                 exiting: 0,
                 exit_status: 0,
                 stopped: 0,
@@ -1270,6 +1272,48 @@ impl TaskTables {
             let _ = self.waiters.wake_signal(cur);
             cur = next;
         }
+    }
+
+    /// Claim `tg` for a multi-threaded `execve` by `task` under `tg_signal_lock`
+    /// (Linux `signal_struct::group_exec_task`). Returns `false` if another thread
+    /// already claimed `tg` or the group is already exiting.
+    pub fn begin_group_exec(&self, tg: Handle<ThreadGroup>, task: Handle<Task>) -> bool {
+        let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
+            return false;
+        };
+        let st = tg_guard.write(&self.tg_sig_state);
+        if st.exiting != 0 || st.exec_task.is_valid() {
+            return false;
+        }
+        st.exec_task = task;
+        true
+    }
+
+    /// Release the `execve` claim on `tg` once de-threading completes or aborts.
+    /// Returns `true` if a claim was active and cleared.
+    pub fn end_group_exec(&self, tg: Handle<ThreadGroup>) -> bool {
+        let Some(mut tg_guard) = self.tg_signal_lock.write(&self.thread_groups, tg) else {
+            return false;
+        };
+        let st = tg_guard.write(&self.tg_sig_state);
+        if !st.exec_task.is_valid() {
+            return false;
+        }
+        st.exec_task = Handle::INVALID;
+        // If a stop started before de-threading, only the surviving exec owner
+        // remains unstopped once siblings have exited.
+        if st.stopped & GROUP_STOPPED != 0 && (st.stopped >> GROUP_STOP_COUNT_SHIFT) > 1 {
+            let low = st.stopped & ((1 << GROUP_STOP_COUNT_SHIFT) - 1);
+            st.stopped = low | (1 << GROUP_STOP_COUNT_SHIFT);
+        }
+        true
+    }
+
+    /// The task currently claiming `tg` for `execve`, if any.
+    pub fn group_exec_task(&self, tg: Handle<ThreadGroup>) -> Option<Handle<Task>> {
+        let tg_guard = self.tg_signal_lock.read(&self.thread_groups, tg)?;
+        let task = tg_guard.read(&self.tg_sig_state).exec_task;
+        task.is_valid().then_some(task)
     }
 
     /// Reap an exited [`ThreadGroup`], unlinking it from the process tree,

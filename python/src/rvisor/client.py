@@ -605,11 +605,13 @@ class Client(WorkflowsMixin):
         runtime_enum: JobRuntime | None = None
         if runtime is not None:
             if not isinstance(runtime, (str, JobRuntime)):
-                raise ValueError(f"invalid runtime {runtime!r} (expected 'rvisor' or 'bare')")
-            runtime_enum = JobRuntime.coerce(runtime)
-            if runtime_enum not in (JobRuntime.RVISOR, JobRuntime.BARE):
                 raise ValueError(
-                    f"unsupported sandbox runtime {runtime_enum.value!r} (expected 'rvisor' or 'bare')"
+                    f"invalid runtime {runtime!r} (expected 'rvisor', 'vivid', or 'bare')"
+                )
+            runtime_enum = JobRuntime.coerce(runtime)
+            if runtime_enum not in (JobRuntime.RVISOR, JobRuntime.BARE, JobRuntime.VIVID):
+                raise ValueError(
+                    f"unsupported sandbox runtime {runtime_enum.value!r} (expected 'rvisor', 'vivid', or 'bare')"
                 )
         tier_enum = JobTier.coerce(tier)
         po_enum: PreemptionOutcome | None = (
