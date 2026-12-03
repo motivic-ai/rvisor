@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One rvisor-worker with a GPU scrub command on a host with one NVIDIA card (issue 2306), in one
-# of three cases, with what the worker did checked:
+# of four cases, with what the worker did checked:
 #
-#   crates/rvisor-warden-gpu/tools/native_gpu_scrub_worker.sh clean|held|timeout NEW_DIRECTORY
+#   crates/rvisor-warden-gpu/tools/native_gpu_scrub_worker.sh clean|held|timeout|resume NEW_DIRECTORY
 #
 #   clean    the card is idle. The worker's first scrub line says clean and one clean mark is
 #            there; job 1 is admitted and exits 0; a second scrub line says clean; job 2, which
@@ -17,19 +17,37 @@
 #            started in; a job submitted after that line is refused with NoCapacity; the card
 #            lists no compute process at a reading before the script stops the worker and at
 #            one after the worker's exit and the removal of the run's cgroup.
+#   resume   the card is idle and the job is a CUDA program (issue 1457): native_gpu_probe/ckpt.c
+#            fills 64 MiB of device memory, launches a kernel over it, prints READY and waits
+#            for a line of input. The script stops the job with `rvisor snapshot --mode stop`,
+#            whose answer names a manifest and captured parts 7 (filesystem, memory, GPU); the
+#            job's record then says stopped with that manifest. After it has read the scrub
+#            line that follows, the script resumes the same job with `rvisor resume`: the job
+#            is admitted and runs under another epoch, the warden prints its line for the GPU
+#            checkpoint resume, and the checkpoint helper in the guest reports the process
+#            running. Given one line of input, the guest launches its kernel once more,
+#            compares all of its device memory with what that many launches give, prints
+#            VERIFY ok and exits 0. It has printed no second READY, which a restart of the
+#            program would.
 #
 # These are readings and an order of events, not causes. A mark that came and went between two
 # checks, a scrub that wrote no line, when a line was written, and what the worker would have
 # answered to a job sent at another moment are not seen. A clean mark is counted by its name,
 # an entry ending in .clean in the worker's mark directory; what it holds is not read.
-# NoCapacity is the worker's answer, not its reason.
+# NoCapacity is the worker's answer, not its reason. In the resume case the comparison of the
+# device memory is the guest's own: the script reads the guest's lines, not the card. One
+# worker and one card: where a resumed job would be placed among several is not asked.
 #
 # It starts rvisor-infra-scheduler, rvisor-infra-api and one rvisor-worker (--gpu-every-job,
 # --gpu-scrub-command, the broker configured to run as the calling user) from BIN_DIR when that
 # is set, otherwise from target/release or target/debug of this checkout, whichever first holds
-# the six executables it needs. They are not built here: cargo build -p rvisor -p rvisor-image
-# -p rvisor-warden -p rvisor-worker -p rvisor-infra-scheduler -p rvisor-infra-api. The job is a
-# 129-byte static program that exits 0.
+# the executables it needs. They are not built here: cargo build -p rvisor -p rvisor-image
+# -p rvisor-warden -p rvisor-worker -p rvisor-infra-scheduler -p rvisor-infra-api, and for the
+# resume case -p rvisor-warden-gpuio, whose rvisor-gpu-checkpoint goes into the guest. The job
+# is a 129-byte static program that exits 0, except in the resume case. There the script
+# compiles ckpt.c and its kernel with cc and nvcc and puts them in a root directory with the
+# shared libraries the host's loader resolves for them, the driver's libcuda.so.1 among them,
+# and the driver's libnvidia-ptxjitcompiler.so.1 as ldconfig lists it.
 #
 # Admission is read from the frames the worker sends to the scheduler, through a loopback relay
 # that takes the first connection made to it, since the worker prints nothing for a NoCapacity.
@@ -81,15 +99,16 @@
 # Environment: SCRUB_CMD (default: native_gpu_scrub.sh next to this script), BIN_DIR,
 # SCRUB_TIMEOUT_MS (the timeout case only, 1000 to 99999), CUDA_HOME (default /usr/local/cuda).
 # Needs x86_64 Linux with cgroup v2, python3 3.9 or later, one NVIDIA card with nvidia-smi, what
-# native_gpu_scrub.sh needs, and for the held case cc and the CUDA toolkit.
+# native_gpu_scrub.sh needs, for the held case cc and the CUDA toolkit, and for the resume case
+# those, nvcc, ldd and ldconfig.
 set -u
 umask 077
 dir=${BASH_SOURCE[0]%/*}
 [ "$dir" != "${BASH_SOURCE[0]}" ] || dir=.
 HERE=$(cd -- "$dir" && pwd) || exit 2
 SCRUB_CMD=${SCRUB_CMD:-$HERE/native_gpu_scrub.sh}
-if (( $# != 2 )) || [[ ! $1 =~ ^(clean|held|timeout)$ || -z $2 ]]; then
-    echo 'usage: native_gpu_scrub_worker.sh clean|held|timeout NEW_DIRECTORY' >&2
+if (( $# != 2 )) || [[ ! $1 =~ ^(clean|held|timeout|resume)$ || -z $2 ]]; then
+    echo 'usage: native_gpu_scrub_worker.sh clean|held|timeout|resume NEW_DIRECTORY' >&2
     exit 2
 fi
 if [[ $SCRUB_CMD != /* || ! -f $SCRUB_CMD || ! -x $SCRUB_CMD ]]; then
@@ -107,6 +126,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import shutil
 import select
 import signal
 import socket
@@ -160,7 +180,17 @@ expected = {
     "timeout": ["timeout line, group leader gone, worker alone in its leaf",
                 "job submitted after the timeout line refused",
                 "no compute process on card before the script stops the worker",
-                "no compute process on card after worker exit and cgroup removal"]
+                "no compute process on card after worker exit and cgroup removal"],
+    "resume": ["first scrub line clean, one mark", "CUDA job admitted",
+               "guest ready with 64 MiB of device memory",
+               "stop snapshot answered with the GPU part",
+               "job stopped with that snapshot",
+               "second scrub line clean, one mark",
+               "resume of the same job, submitted after that line, admitted",
+               "job running under another epoch, one GPU resume line from the warden",
+               "helper reports the restored process running",
+               "restored guest verified its device memory after one more launch, no second READY",
+               "restored guest exited zero"]
 }[case]
 
 def received(sig, frame):
@@ -212,7 +242,7 @@ def until(label, fn, seconds=80):
             raise RuntimeError(f"deadline waiting for {label}")
         time.sleep(.05)
 
-def command(name, argv, *, service=False, checked=True, timeout=60):
+def command(name, argv, *, service=False, checked=True, timeout=60, feed=None):
     check()
     args = list(map(str, argv))
     streams = []
@@ -224,7 +254,7 @@ def command(name, argv, *, service=False, checked=True, timeout=60):
                 errors.append(f"evidence not written: {e}")
                 streams.append(sp.DEVNULL)
         try:
-            p = sp.Popen(args, stdin=sp.DEVNULL, stdout=streams[0], stderr=streams[1],
+            p = sp.Popen(args, stdin=sp.DEVNULL if feed is None else sp.PIPE, stdout=streams[0], stderr=streams[1],
                          start_new_session=True, cwd=out if out.is_dir() else "/", env=env)
         except OSError as e:
             record(name=name, argv=args, spawn_error=str(e))
@@ -239,6 +269,9 @@ def command(name, argv, *, service=False, checked=True, timeout=60):
         return p
     record(name=name, pid=p.pid, argv=args)
     try:
+        if feed is not None:
+            p.stdin.write(feed)
+            p.stdin.close()
         rc = p.wait(timeout)
     except BaseException:
         # Unreaped, so the group is still this command's. A command under sudo may refuse the signal.
@@ -355,11 +388,15 @@ def start_observer(scheduler):
 def replies(request=None):
     return [row for row in list(seen) if request in (None, row[1][0])]
 
-def scrub_lines():
+def worker_lines(prefix):
+    # The warden's standard error is the worker's.
     path = out / "worker.stderr"
     data = path.read_bytes() if path.exists() else b""
     return [s for s in data[:data.rfind(b"\n") + 1].decode(errors="replace").split("\n")
-            if s.startswith("rvisor-worker: GPU scrub GpuSlotKey {")]
+            if s.startswith(prefix)]
+
+def scrub_lines():
+    return worker_lines("rvisor-worker: GPU scrub GpuSlotKey {")
 
 def verdict(index, pattern):
     def read():
@@ -383,11 +420,11 @@ def clean_scrub(index):
         raise RuntimeError("more scrub lines than expected before the next submission")
     return line
 
-def submit(n, decision):
+def submit(n, decision, cpu=250, memory=256):
     request = secrets.token_hex(16)
     name = f"create-{n}"
     command(name, [cli, "--url", api_url, "create", "--request-id", request, "--no-wait",
-                   "--spec-digest", spec, "--cpu-millis", "250", "--memory-mib", "256"])
+                   "--spec-digest", spec, "--cpu-millis", cpu, "--memory-mib", memory])
     job = re.search(r"^job_id: (job-[0-9a-z]{16})$", contents(name+".stdout"), re.M)
     if not job:
         raise RuntimeError("create returned no job_id")
@@ -408,6 +445,88 @@ def wait_exit(n, job):
     if not line:
         raise RuntimeError(f"{job} lacks a normal zero exit")
     return f"{job} {line[0]}"
+
+def ask(name, argv, pattern, seconds, feed=None):
+    # One pair of files per name: each try replaces the last, and the last is what is read.
+    def once():
+        for suffix in (".stdout", ".stderr"):
+            (out / (name + suffix)).unlink(missing_ok=True)
+        rc = command(name, [cli, "--url", api_url, "--request-timeout-ms", "60000", *argv],
+                     checked=False, timeout=70, feed=feed)
+        found = rc == 0 and re.search(pattern, contents(name + ".stdout"), re.M)
+        if not found:
+            time.sleep(.5)
+        return found
+    return until(name, once, seconds)
+
+def resume(job, manifest):
+    request = secrets.token_hex(16)
+    command("resume", [cli, "--url", api_url, "resume", job, "--manifest-digest", manifest,
+                       "--request-id", request, "--no-wait"])
+    jobs[request] = job
+    def reply():
+        rows = replies(request)
+        if rows and (rows[0][1][1], rows[0][1][3]) != (job, "Admitted"):
+            raise RuntimeError(f"resume: wanted {job} Admitted, the worker sent {rows[0][0]}")
+        return rows and rows[0][0]
+    return until("resume Admitted", reply, 45)
+
+def closure(paths):
+    # What ldd resolves for each path: the name asked for and the file found. The loader is
+    # the entry without a name.
+    libs, loader = {}, None
+    for i, path in enumerate(paths):
+        name = f"ldd-{i}"
+        command(name, ["ldd", path])
+        for line in contents(name + ".stdout").splitlines():
+            m = re.fullmatch(r"\s*(\S+) => (/\S+) \(0x[0-9a-f]+\)", line)
+            if m:
+                libs[m[1]] = Path(m[2])
+                continue
+            m = re.fullmatch(r"\s*(/\S+) \(0x[0-9a-f]+\)", line)
+            if m:
+                loader = Path(m[1])
+            elif "=>" in line and "not found" in line:
+                raise RuntimeError(f"ldd {path}: {line.strip()}")
+    return libs, loader
+
+def stage_cuda_guest():
+    # /bench/ckpt, its PTX kernel and the checkpoint helper, with the shared libraries the
+    # host's loader resolves for them (the driver's libcuda among them) and the driver's PTX
+    # compiler, all in the directory of the host's libc; the loader at its own path.
+    src = tools / "native_gpu_probe"
+    command("ckpt-build", ["cc", "-O2", "-DNO_CUSTOM_STORAGE", "-I" + cuda + "/include", src / "ckpt.c",
+                           "-o", out / "ckpt", "-L" + cuda + "/lib64/stubs", "-lcuda", "-ldl", "-lpthread"])
+    command("ptx-build", [cuda + "/bin/nvcc", "-ptx", src / "ckpt_kernel.cu", "-o", out / "ckpt_kernel.ptx"],
+            timeout=180)
+    command("ldconfig", ["ldconfig", "-p"])
+    jit = re.search(r"^\s*libnvidia-ptxjitcompiler\.so\.1 \(libc6,x86-64\) => (/\S+)$",
+                    contents("ldconfig.stdout"), re.M)
+    if not jit:
+        raise RuntimeError("ldconfig lists no libnvidia-ptxjitcompiler.so.1")
+    helper = binaries / "rvisor-gpu-checkpoint"
+    libs, loader = closure([out / "ckpt", helper, jit[1]])
+    libs["libnvidia-ptxjitcompiler.so.1"] = Path(jit[1])
+    if loader is None or "libc.so.6" not in libs or "libcuda.so.1" not in libs:
+        raise RuntimeError(f"ldd gave no loader, libc or libcuda: {sorted(libs)}")
+    rootfs = out / "rootfs"
+    libdir = rootfs / libs["libc.so.6"].parent.relative_to("/")
+    for d in (rootfs / "bench", libdir, rootfs / loader.parent.relative_to("/"),
+              *(rootfs / d for d in ("tmp", "proc", "dev", "sys", "etc"))):
+        d.mkdir(parents=True, exist_ok=True)
+    for source, dest, mode in ((out / "ckpt", rootfs / "bench/ckpt", 0o755),
+                               (helper, rootfs / "bench/rvisor-gpu-checkpoint", 0o755),
+                               (out / "ckpt_kernel.ptx", rootfs / "bench/ckpt_kernel.ptx", 0o644),
+                               (loader, rootfs / loader.relative_to("/"), 0o755),
+                               *((found, libdir / name, 0o755) for name, found in libs.items())):
+        shutil.copyfile(source, dest)
+        dest.chmod(mode)
+    record(name="guest", loader=str(loader), libdir=str(libdir.relative_to(rootfs)),
+           libs={name: str(found) for name, found in sorted(libs.items())})
+    command("import", [binaries / "rvisor-image", "import", rootfs, "--format", "dir",
+                       "--blob-dir", out / "blobs", "--env", "PATH=/bench:/usr/local/bin:/usr/bin:/bin",
+                       "--env", "CKPT_PTX=/bench/ckpt_kernel.ptx", "--", "/bench/ckpt", "hold", "64"],
+            timeout=180)
 
 def group_members(pgid):
     found = []
@@ -558,7 +677,7 @@ def reap_launcher():
     raise RuntimeError(f"the worker's launcher ended with status {rc} after the cgroup was removed")
 
 def check_replies():
-    want = "Admitted" if case == "clean" else "Refused(NoCapacity)"
+    want = "Admitted" if case in ("clean", "resume") else "Refused(NoCapacity)"
     wrong = [line for line, (request, job, _, decision) in replies()
              if decision != want or jobs.get(request) != job]
     if wrong or failed_starts:
@@ -614,25 +733,29 @@ try:
     command("revision", ["git", "-C", root, "rev-parse", "HEAD"], checked=False)
     command("revision-changes", ["git", "-C", root, "status", "--porcelain"], checked=False)
     names = ["rvisor", "rvisor-image", "rvisor-warden", "rvisor-worker",
-             "rvisor-infra-scheduler", "rvisor-infra-api"]
+             "rvisor-infra-scheduler", "rvisor-infra-api"] + ["rvisor-gpu-checkpoint"] * (case == "resume")
     candidates = [Path(os.environ["BIN_DIR"]).resolve()] if "BIN_DIR" in os.environ else [
         root / "target/release", root / "target/debug"]
     binaries = next((d for d in candidates if all(os.access(d/n, os.X_OK) for n in names)), None)
     if binaries is None:
-        raise RuntimeError("no directory holds the six executables: " + " ".join(names))
+        raise RuntimeError("no directory holds the executables: " + " ".join(names))
     cli = binaries / "rvisor"
     scratch = Path(tempfile.mkdtemp(prefix="rvgs.", dir="/tmp"))
     record(name="scratch", path=str(scratch))
     for d in ("j/gpu-brokers", "j/gpu-clean-marks", "tmp"):
         (scratch/d).mkdir(parents=True)
     env["TMPDIR"] = str(scratch/"tmp")
+    cuda = os.environ.get("CUDA_HOME", "/usr/local/cuda")
     (out/"rootfs").mkdir()
-    guest = out/"rootfs/true"
-    # A 129-byte ELF64 executable, one PT_LOAD, entry 0x400078: xor edi,edi; mov eax,60; syscall.
-    guest.write_bytes(base64.b64decode("f0VMRgIBAQAAAAAAAAAAAAIAPgABAAAAeABAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAEAAOAABAAAAAAAAAAEAAAAFAAAAAAAAAAAAAAAAAEAAAAAAAAAAQAAAAAAAgQAAAAAAAACBAAAAAAAAAAAQAAAAAAAAMf+4PAAAAA8F"))
-    guest.chmod(0o755)
-    command("import", [binaries/"rvisor-image", "import", out/"rootfs", "--format", "dir",
-                       "--blob-dir", out/"blobs", "--", "/true"])
+    if case == "resume":
+        stage_cuda_guest()
+    else:
+        guest = out/"rootfs/true"
+        # A 129-byte ELF64 executable, one PT_LOAD, entry 0x400078: xor edi,edi; mov eax,60; syscall.
+        guest.write_bytes(base64.b64decode("f0VMRgIBAQAAAAAAAAAAAAIAPgABAAAAeABAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAEAAOAABAAAAAAAAAAEAAAAFAAAAAAAAAAAAAAAAAEAAAAAAAAAAQAAAAAAAgQAAAAAAAACBAAAAAAAAAAAQAAAAAAAAMf+4PAAAAA8F"))
+        guest.chmod(0o755)
+        command("import", [binaries/"rvisor-image", "import", out/"rootfs", "--format", "dir",
+                           "--blob-dir", out/"blobs", "--", "/true"])
     spec = re.search(r"^spec_digest=([0-9a-f]{64})$", contents("import.stdout"), re.M)[1]
     # mkdir fails on a name that exists, so only a mkdir that reported success makes the name
     # this run's. One cut at its deadline does not: teardown tries an rmdir of it.
@@ -660,7 +783,6 @@ try:
             "--log", sched, "--api-key-file", key, "--peer-key-file", peer_key,
             "--addr-file", out/"api.addr"], service=True)
     api_url = "http://"+until("API address", lambda: contents("api.addr").strip())
-    cuda = os.environ.get("CUDA_HOME", "/usr/local/cuda")
     if case == "held":
         command("holder-build", ["cc", "-O2", "-I"+cuda+"/include", tools/"native_gpu_probe/holder.c",
                                  "-o", out/"holder", "-L"+cuda+"/lib64/stubs", "-lcuda"])
@@ -700,6 +822,53 @@ try:
         observed("second job, submitted after that line, admitted", line)
         observed("second guest exited zero", wait_exit(2, second))
         clean_scrub(3)  # Let the second job's release finish before shutdown.
+    elif case == "resume":
+        observed("first scrub line clean, one mark", clean_scrub(1))
+        job, line = submit(1, "Admitted", 1000, 2048)
+        observed("CUDA job admitted", line)
+        ready = ask("output-ready", ["output", job], r"^READY pid=(\d+) mib=64\r?$", 90)
+        first = ask("get-first", ["get", job], r"^epoch: (\d+)$", 30)
+        observed("guest ready with 64 MiB of device memory", f"{job} epoch={first[1]} {ready[0].strip()}")
+        began = time.monotonic()
+        command("snapshot", [cli, "--url", api_url, "--request-timeout-ms", "60000", "snapshot", job,
+                             "--mode", "stop"], timeout=70)
+        took = time.monotonic() - began
+        text = contents("snapshot.stdout")
+        manifest = re.search(r"^manifest_digest: ([0-9a-f]{64})$", text, re.M)
+        if not manifest or not re.search(r"^captured_parts: 7$", text, re.M) or not (out/"blobs/i"/manifest[1]).exists():
+            raise RuntimeError(f"snapshot answer or manifest blob not as expected: {text!r}")
+        observed("stop snapshot answered with the GPU part",
+                 f"{job} manifest={manifest[1]} captured_parts=7 answered_in_ms={took * 1000:.0f}")
+        ask("get-stopped", ["get", job], r"^state: stopped$", 30)
+        text = contents("get-stopped.stdout")
+        gone = re.search(r"^exit: reason=moved exit_code=0 .*", text, re.M)
+        if not gone or not re.search(rf"^last_snapshot: {manifest[1]}$", text, re.M):
+            raise RuntimeError(f"stopped job's record not as expected: {text!r}")
+        observed("job stopped with that snapshot", f"{job} state: stopped | {gone[0]}")
+        observed("second scrub line clean, one mark", clean_scrub(2))
+        took = "rvisor-warden: GPU checkpoint resume took "
+        if worker_lines(took):
+            raise RuntimeError("a GPU resume line before the resume was asked for")
+        observed("resume of the same job, submitted after that line, admitted", resume(job, manifest[1]))
+        ask("get-running", ["get", job], r"^state: running$", 300)
+        again = re.search(r"^epoch: (\d+)$", contents("get-running.stdout"), re.M)
+        lines = worker_lines(took)
+        if not again or again[1] == first[1] or len(lines) != 1 or not re.fullmatch(took + r"\d+ ms", lines[0]):
+            raise RuntimeError(f"resumed job's epoch or the warden's resume lines not as expected: {lines}")
+        observed("job running under another epoch, one GPU resume line from the warden",
+                 f"{job} epoch={again[1]} | {lines[0]}")
+        state = ask("exec-state", ["exec", job, "--timeout-ms", "10000", "--", "/bench/ckpt", "state", ready[1]],
+                    r"^state=running \(\d+\)\r?$", 30)
+        observed("helper reports the restored process running", f"pid={ready[1]} {state[0].strip()}")
+        command("attach", [cli, "--url", api_url, "attach", job, "--no-tty"], checked=False, timeout=70,
+                feed=b"verify\n")
+        verified = ask("output-verify", ["output", job], r"^VERIFY ok mismatches=0\r?$", 60)
+        if "READY" in contents("output-verify.stdout") or len(worker_lines(took)) != 1:
+            raise RuntimeError("the resumed job printed READY again, or the warden resumed twice")
+        observed("restored guest verified its device memory after one more launch, no second READY",
+                 verified[0].strip())
+        observed("restored guest exited zero", wait_exit(3, job))
+        clean_scrub(3)  # Let the job's release finish before shutdown.
     else:
         if case == "held":
             line = verdict(1, r"scrub command failed; exit status: 1; scrub: dirty: .*")
