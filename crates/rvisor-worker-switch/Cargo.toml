@@ -14,12 +14,10 @@ rvisor-ring = { workspace = true }
 rvisor-kernel-net = { workspace = true }
 mio = { workspace = true, features = ["os-ext"] }
 socket2 = { workspace = true }
+rustix = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true }
-
-[dev-dependencies]
-rustix = { workspace = true }
 
 [lints]
 workspace = true
