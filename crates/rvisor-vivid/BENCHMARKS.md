@@ -11312,10 +11312,10 @@ What it adds for #1971, on that host: with a full copy on a network volume at 2,
 
 | field | what it times |
 |---|---|
-| `enumerate_ms` | In place of `walk_ms`. BusyBox `find` over the corpus's top-level directories, piped to `wc -l`. `find` reads every directory and calls `lstat` on every entry; it opens no file. The count must equal the corpus manifest's regular files, directories, symlinks and hard-link names exactly, in every trial. The names are not compared. |
+| `enumerate_ms` | In place of `walk_ms`. BusyBox `find` over the corpus's top-level directories, piped to `wc -l`. `find` reads every directory and calls `lstat` on every entry; it opens directories and reads no regular file. The count must equal the corpus manifest's regular files, directories, symlinks and hard-link names exactly, in every trial. The names are not compared. |
 | `verify_ms` | New. One pipeline in the guest: for every directory that holds corpus files, in the shell's sorted order, every regular file in sorted order goes through `sha256sum` by `xargs -0`, and that listing of `<sha256>  <path>` lines goes through `sha256sum` once more. Set-up builds the same listing on the host from `CorpusSpec`, hashing each file's generated content (`phase=tree`), and the trial compares the one digest. A match verifies every regular file's path and content, so the verified counts are the corpus's own. Symlinks and the second names of hard links are not read. |
 
-A trial is now one machine with one workload: `prepare`, agent ready, first exec, the read of the 259 sampled files, then `enumerate` or `verify`, then the synced write, the check of PID 1's root and stop. A round is four machines, one for each arm and workload, each with a private disk of its own. `ext4-copy` goes first in odd rounds and `lower-upper` in even ones, and within an arm `enumerate` goes first in odd rounds and `verify` in even ones. So each workload starts in a guest that has booted, run one command and read 259 files. `verify` includes hashing every byte in the guest on its one vCPU and starting `sha256sum` once for each batch `xargs` makes; neither is timed apart from the reads. Both commands are printed by every invocation and are in the raw output:
+A trial is now one machine with one workload: `prepare`, agent ready, first exec, the read of the sampled files (259 of them in these sittings), then `enumerate` or `verify`, then the synced write, the check of PID 1's root and stop. A round is four machines, one for each arm and workload, each with a private disk of its own. `ext4-copy` goes first in odd rounds and `lower-upper` in even ones, and within an arm `enumerate` goes first in odd rounds and `verify` in even ones. So each workload starts in a guest that has booted, run one command and read the sample. `verify` includes hashing every byte in the guest on its one vCPU and starting `sha256sum` once for each batch `xargs` makes; neither is timed apart from the reads. Both commands are printed by every invocation and are in the raw output:
 
 ```sh
 set -o pipefail; /busybox find /empty /links /nested /wide /names /deep | /busybox wc -l
@@ -11323,9 +11323,9 @@ set -o pipefail; { for d in /nested/*/*/; do printf '%s\0' "$d"f[0-9]*; done; fo
 ```
 
 - **Machine, OS, guest, fixture and toolchain:** as under "Environment". Three sittings, one after the other from one script with one binary: tmpfs, ext4 on the host's root volume (the network volume of the second sitting above), and XFS on the local array of the XFS sitting above. Six invocations between 2026-12-03T06:52:32Z and 2026-12-03T07:07:37Z, all exit 0. One-minute load was between 10.88 and 19.52 at their starts and ends.
-- **This author's other work on the host:** none during the six invocations, by their own account: no build, test or delegate of theirs used the host in that time. Read by working directory just before the start, nothing ran under this author's directories but the shell that read it. The raw output's line `cargo or rustc processes of this account at start, all users of it` printed 16, 18 and 21 at the three starts; the account is shared.
+- **This author's other work on the host:** none during the six invocations, by their own account: no build, test or delegate of theirs used the host in that time. Read by working directory just before the start, nothing ran under this author's directories but the shell that read it. The raw output's line `cargo or rustc processes of this account at start, all users of it` printed 16, 18 and 21 at the three starts; the account is shared, and three counts do not show whose work ran throughout.
 - **Commit:** `77ca4c00c32f98c49d24cf073790e91812507a63`, the head of this change's branch when the sittings ran. The SHA-256 of `benches/root_layouts.rs` as it ran, `25728895dfda6dbaae2fbd54288a48940739e4fc458f7f11a0a9271b5a5298ba`, is in the raw output.
-- **Host cache:** as in the sittings above, `drop_caches` is not writable and `fincore` is absent, so resident pages were not sampled and every `run` line says `host_cache=as_left_by_setup_and_prior_runs`. On XFS every `ext4-copy` `run` line says `reflink=true`: the copy there is a clone, and the difference in host cache between a new clone and a lower that set-up has just read, described in the XFS sitting above, applies here too.
+- **Host cache:** as in the sittings above, `drop_caches` is not writable and `fincore` is absent, so resident pages were not sampled and every `run` line says `host_cache=as_left_by_setup_and_prior_runs`. On XFS every `ext4-copy` `run` line says `reflink=true`: the copy there is a clone. As in the XFS sitting above, set-up has just read the lower and a clone is a new file; what either had resident in the host's cache when a workload began was not measured.
 - **Corpus:** `files-50000`, seed 1971, one image id in all six invocations. In every one of the 120 `enumerate` machines 50,771 entries were counted, and in every one of the 120 `verify` machines 50,000 files, 149,762,908 bytes, were verified; the expected listing's SHA-256 is the same in all six invocations. `files-2000000` is not in this section.
 
 ```sh
@@ -11410,10 +11410,11 @@ Sixty rounds, ten an invocation, read as the rounds above are: overlapping range
 - **Enumerating the tree.** `lower-upper` was slower in 58 of 60 rounds, and the two arms' ranges are apart in 4 of the six invocations. On tmpfs it was slower in 9 of 10 and 9 of 10 rounds, by 98.7 and 103.5 ms (medians of the per-round difference): medians of 579.3 and 578.8 ms against 482.7 and 475.2 ms, ratios of the medians of 1.20 and 1.22, the ranges overlapping in both invocations. On ext4 it was slower in 10 of 10 and 10 of 10 rounds, by 102.5 and 109.7 ms (medians of the per-round difference): medians of 580.7 and 598.5 ms against 476.9 and 488.5 ms, ratios of the medians of 1.22 and 1.23, the ranges apart in both invocations. On XFS it was slower in 10 of 10 and 10 of 10 rounds, by 105.4 and 95.2 ms (medians of the per-round difference): medians of 594.0 and 587.4 ms against 488.1 and 493.5 ms, ratios of the medians of 1.22 and 1.19, the ranges apart in both invocations.
 - **Reading and verifying every file.** The two arms' ranges are apart in none of the six invocations. On tmpfs: medians of 6046.0 and 5965.2 ms for `ext4-copy` and 6261.7 and 6056.5 ms for `lower-upper`; `lower-upper` faster in 2 of 10 and 2 of 10 rounds, the medians of the per-round difference +184.0 and +74.6 ms, the ranges overlapping in both invocations. On ext4: medians of 5938.3 and 6126.5 ms for `ext4-copy` and 6015.8 and 6224.6 ms for `lower-upper`; `lower-upper` faster in 2 of 10 and 2 of 10 rounds, the medians of the per-round difference +85.8 and +50.6 ms, the ranges overlapping in both invocations. On XFS: medians of 6147.6 and 6240.2 ms for `ext4-copy` and 6117.9 and 6171.7 ms for `lower-upper`; `lower-upper` faster in 5 of 10 and 6 of 10 rounds, the medians of the per-round difference −21.3 and −82.7 ms, the ranges overlapping in both invocations.
 - **What a file costs in `verify`.** The invocations' medians are 118.8 to 125.2 µs a file across both arms and the three sittings, for files of 2995 bytes on average. How much of that is the read, the hashing, or starting `sha256sum` was not measured.
-- **Sums.** Through `enumerate`, `lower-upper` has the lower sum in 10 of 10 and 10 of 10 rounds on tmpfs (the ranges apart in both invocations), 10 of 10 and 10 of 10 on ext4 (the ranges apart in both invocations) and 0 of 10 and 0 of 10 on XFS (the ranges overlapping in both invocations). Through `verify`: 5 of 10 and 8 of 10 on tmpfs (the ranges overlapping in both invocations), 9 of 10 and 8 of 10 on ext4 (the ranges overlapping in both invocations) and 7 of 10 and 6 of 10 on XFS (the ranges overlapping in both invocations).
+- **Sums through the enumeration, with preparation counted.** On tmpfs `lower-upper` had the lower sum in 10 of 10 and 10 of 10 rounds, the ranges apart in both invocations; the medians differ by 63.6 and 36.5 ms and the wider arm's ten machines span 149.6 and 300.2 ms. On ext4 `lower-upper` had the lower sum in 10 of 10 and 10 of 10 rounds, the ranges apart in both invocations; the medians differ by 165.6 and 107.0 ms and the wider arm's ten machines span 56.8 and 112.4 ms. On XFS `ext4-copy` had the lower sum in 10 of 10 and 10 of 10 rounds, the ranges overlapping in both invocations; the medians differ by 71.2 and 59.6 ms and the wider arm's ten machines span 151.4 and 140.0 ms. Only in the first invocation on ext4 is the difference between the medians larger than the wider arm's span, so these sums give a direction in the rounds observed and do not establish a choice.
+- **Sums through `verify`.** `lower-upper` has the lower sum in 5 of 10 and 8 of 10 rounds on tmpfs, 9 of 10 and 8 of 10 on ext4 and 7 of 10 and 6 of 10 on XFS; the ranges overlap in all six invocations.
 - **The lower's SHA-256 was the same before and after** each of the six invocations, and every machine of both arms passed its check: the exact entry count, or the listing digest.
 
-What it adds for #2561, on this host at 50,000 files: the two commands run on both layouts, each in a machine of its own, and verify the same counts. Enumeration was slower on the lower and upper in 58 of 60 rounds, by ratios of the medians of 1.19 to 1.23, with the ranges apart in the four invocations on a disk and overlapping in the two on tmpfs. Reading and verifying every file does not separate the layouts: the ranges overlap in all six invocations. With preparation counted, the sum through the enumeration is lower for the lower and upper where the host copies (tmpfs and ext4: 40 of 40 rounds, the ranges apart in all four invocations) and lower for the copy where the host clones (XFS: 20 of 20 rounds, the ranges overlapping in both). It says nothing about 2,000,000 files or about a blob-backed disk.
+What it adds for #2561, on this host at 50,000 files: the two commands run on both layouts, each in a machine of its own, and verify the same counts. Enumeration was slower on the lower and upper in 58 of 60 rounds, by ratios of the medians of 1.19 to 1.23, with the ranges apart in the four invocations on a disk and overlapping in the two on tmpfs: a direction in these runs, not a settled size. Reading and verifying every file does not separate the layouts: the ranges overlap in all six invocations. With preparation counted, the sum through the enumeration was lower for the lower and upper in all 40 rounds on tmpfs and ext4, where the host copies, and lower for the copy in all 20 rounds on XFS, where it clones. In five of those six invocations the wider arm's machines span more than the difference between the medians, and on XFS the ranges overlap, so that is a direction in the rounds observed and not an established choice. The three sittings differ in storage as well as in copying or cloning; nothing here varies cloning alone. It says nothing about 2,000,000 files or about a blob-backed disk.
 
 ### Not measured
 
@@ -12409,6 +12410,8 @@ repetition,trial,arm,prepare_ms,ready_ms,exec_ms,read_ms,walk_ms,write_ms,privat
 
 <details><summary>sitting on tmpfs with `enumerate` and `verify`, files-50000</summary>
 
+The script's output as written, except that a block device's name on the `work filesystem` line is replaced by `<block device>`.
+
 ```text
 sitting=tmpfs
 Thu Dec  3 06:52:32 UTC 2026
@@ -12655,6 +12658,8 @@ SERIES-DONE
 
 <details><summary>sitting on ext4 with `enumerate` and `verify`, files-50000</summary>
 
+The script's output as written, except that a block device's name on the `work filesystem` line is replaced by `<block device>`.
+
 ```text
 sitting=ext4
 Thu Dec  3 06:57:31 UTC 2026
@@ -12677,7 +12682,7 @@ vivid_agent_sha256=bb6af439620205bf047920e0498f4f703f4bf0ba38acef9baaeffa0b89237
 initrd.cpio_sha256=2c2baff344e6e67858bb2b289f748b6651e8eea4fab20ee57934afa5476b0288
 initrd.cpio_size=1056256
 25728895dfda6dbaae2fbd54288a48940739e4fc458f7f11a0a9271b5a5298ba  crates/rvisor-vivid/benches/root_layouts.rs
-work filesystem: ext4   /dev/nvme0n1p1
+work filesystem: ext4   <block device>
 drop_caches: not writable  fincore: absent
 cargo or rustc processes of this account at start, all users of it: 18
 === begin utc=2026-12-03T06:57:31Z corpus=files-50000 trials=10 repetition=1 load="13.73 18.16 22.58"
@@ -12901,6 +12906,8 @@ SERIES-DONE
 
 <details><summary>sitting on XFS with `enumerate` and `verify`, files-50000</summary>
 
+The script's output as written, except that a block device's name on the `work filesystem` line is replaced by `<block device>`.
+
 ```text
 sitting=xfs
 Thu Dec  3 07:02:38 UTC 2026
@@ -12923,7 +12930,7 @@ vivid_agent_sha256=bb6af439620205bf047920e0498f4f703f4bf0ba38acef9baaeffa0b89237
 initrd.cpio_sha256=2c2baff344e6e67858bb2b289f748b6651e8eea4fab20ee57934afa5476b0288
 initrd.cpio_size=1056256
 25728895dfda6dbaae2fbd54288a48940739e4fc458f7f11a0a9271b5a5298ba  crates/rvisor-vivid/benches/root_layouts.rs
-work filesystem: xfs    /dev/md0
+work filesystem: xfs    <block device>
 drop_caches: not writable  fincore: absent
 cargo or rustc processes of this account at start, all users of it: 21
 reflink=1
