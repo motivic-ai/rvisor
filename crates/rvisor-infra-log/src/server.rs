@@ -9,7 +9,7 @@
 //!   exits, updates ephemeral readiness, and maintains worker directory entries.
 //! - Registry queries live job blob roots at GC mark time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -164,9 +164,6 @@ enum WriteOp {
         record: ExitRecord,
         result: Option<BlobId>,
     },
-    ExitBatch {
-        items: Vec<(LeaderTerm, ExitRecord, Option<BlobId>)>,
-    },
 }
 
 enum WriteOutput {
@@ -174,15 +171,23 @@ enum WriteOutput {
     Placement(Result<PlacementOutcome, LogError>),
     PlacementBatch(Vec<Result<PlacementOutcome, LogError>>),
     Exit(Result<ExitOutcome, LogError>),
-    ExitBatch(Vec<Result<ExitOutcome, LogError>>),
 }
 
 struct WriteCoord {
     leader_active: bool,
     next_id: u64,
     queue: Vec<(u64, WriteOp)>,
+    abandoned: HashSet<u64, FastBuildHasher>,
     completed: HashMap<u64, WriteOutput, FastBuildHasher>,
     slow_gate: SlowWriteGate,
+}
+
+impl WriteCoord {
+    fn complete(&mut self, id: u64, output: WriteOutput) {
+        if !self.abandoned.remove(&id) {
+            self.completed.insert(id, output);
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -315,7 +320,6 @@ enum PendingOpKind {
     Placement,
     PlacementBatch(usize),
     Exit,
-    ExitBatch(usize),
 }
 
 struct BatchLeaderGuard<'a> {
@@ -336,7 +340,6 @@ impl<'a> BatchLeaderGuard<'a> {
                     WriteOp::Placement { .. } => PendingOpKind::Placement,
                     WriteOp::PlacementBatch { items } => PendingOpKind::PlacementBatch(items.len()),
                     WriteOp::Exit { .. } => PendingOpKind::Exit,
-                    WriteOp::ExitBatch { items } => PendingOpKind::ExitBatch(items.len()),
                 };
                 (*id, kind)
             })
@@ -380,11 +383,8 @@ impl Drop for BatchLeaderGuard<'_> {
                     WriteOutput::PlacementBatch((0..count).map(|_| Err(err())).collect())
                 }
                 PendingOpKind::Exit => WriteOutput::Exit(Err(err())),
-                PendingOpKind::ExitBatch(count) => {
-                    WriteOutput::ExitBatch((0..count).map(|_| Err(err())).collect())
-                }
             };
-            coord.completed.insert(id, out);
+            coord.complete(id, out);
         }
         coord.leader_active = false;
         self.inner.write_cv.notify_all();
@@ -458,6 +458,32 @@ pub struct SharedShardLog {
     inner: Arc<SharedInner>,
 }
 
+/// An exit already ordered against other group writes. Dropping it gives up its answer.
+pub struct PendingExit<'a> {
+    log: &'a SharedShardLog,
+    id: Option<u64>,
+}
+
+impl PendingExit<'_> {
+    pub fn wait(mut self) -> Result<ExitOutcome, LogError> {
+        match self.log.wait_for_write(self.id.take().unwrap()) {
+            WriteOutput::Exit(res) => res,
+            _ => unreachable!("Exit op always yields Exit output"),
+        }
+    }
+}
+
+impl Drop for PendingExit<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let mut coord = self.log.lock_coord();
+            if coord.completed.remove(&id).is_none() {
+                coord.abandoned.insert(id);
+            }
+        }
+    }
+}
+
 impl SharedShardLog {
     /// Wrap a [`ShardLog`] for concurrent access and RPC serving.
     pub fn new(mut log: ShardLog) -> Self {
@@ -479,6 +505,7 @@ impl SharedShardLog {
                     leader_active: false,
                     next_id: 1,
                     queue: Vec::new(),
+                    abandoned: HashSet::default(),
                     completed: HashMap::with_hasher(FastBuildHasher::new()),
                     slow_gate: SlowWriteGate::new(SLOW_WAL_WRITE_BOUND),
                 }),
@@ -660,18 +687,29 @@ impl SharedShardLog {
         }
     }
 
-    fn submit_group_write(&self, op: WriteOp) -> WriteOutput {
-        let mut coord = self
-            .inner
+    fn lock_coord(&self) -> std::sync::MutexGuard<'_, WriteCoord> {
+        self.inner
             .write_coord
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn submit_group_write(&self, op: WriteOp) -> WriteOutput {
+        self.wait_for_write(self.queue_write(op))
+    }
+
+    fn queue_write(&self, op: WriteOp) -> u64 {
+        let mut coord = self.lock_coord();
         let my_id = coord.next_id;
         coord.next_id = coord.next_id.wrapping_add(1);
         coord.queue.push((my_id, op));
         #[cfg(test)]
         self.inner.write_cv.notify_all();
+        my_id
+    }
 
+    fn wait_for_write(&self, my_id: u64) -> WriteOutput {
+        let mut coord = self.lock_coord();
         loop {
             if let Some(out) = coord.completed.remove(&my_id) {
                 return out;
@@ -702,7 +740,7 @@ impl SharedShardLog {
                         if id == my_id {
                             my_out = Some(out);
                         } else {
-                            coord.completed.insert(id, out);
+                            coord.complete(id, out);
                         }
                     }
                     coord.leader_active = false;
@@ -772,11 +810,6 @@ impl SharedShardLog {
                             WriteOp::Exit { .. } => {
                                 WriteOutput::Exit(Err(clone_wal_io_error(&io_err)))
                             }
-                            WriteOp::ExitBatch { items } => WriteOutput::ExitBatch(
-                                (0..items.len())
-                                    .map(|_| Err(clone_wal_io_error(&io_err)))
-                                    .collect(),
-                            ),
                         };
                         (id, out)
                     })
@@ -833,17 +866,6 @@ impl SharedShardLog {
                             .stage_exit_with_result(leader_term, record, result)
                             .map(|(outcome, _)| outcome),
                     ),
-                    WriteOp::ExitBatch { items } => {
-                        let mut outs = Vec::with_capacity(items.len());
-                        for (leader_term, record, result) in items {
-                            outs.push(
-                                staged
-                                    .stage_exit_with_result(leader_term, record, result)
-                                    .map(|(outcome, _)| outcome),
-                            );
-                        }
-                        WriteOutput::ExitBatch(outs)
-                    }
                 };
                 results.push((id, out));
             }
@@ -885,13 +907,6 @@ impl SharedShardLog {
                             }
                         }
                         WriteOutput::Exit(res @ Ok(_)) => *res = Err(clone_wal_io_error(&io_err)),
-                        WriteOutput::ExitBatch(items) => {
-                            for item in items {
-                                if item.is_ok() {
-                                    *item = Err(clone_wal_io_error(&io_err));
-                                }
-                            }
-                        }
                         _ => {}
                     }
                 }
@@ -1134,29 +1149,23 @@ impl SharedShardLog {
         record: ExitRecord,
         result: Option<BlobId>,
     ) -> Result<ExitOutcome, LogError> {
-        match self.submit_group_write(WriteOp::Exit {
+        self.submit_exit(leader_term, record, result).wait()
+    }
+
+    pub fn submit_exit(
+        &self,
+        leader_term: LeaderTerm,
+        record: ExitRecord,
+        result: Option<BlobId>,
+    ) -> PendingExit<'_> {
+        let id = self.queue_write(WriteOp::Exit {
             leader_term,
             record,
             result,
-        }) {
-            WriteOutput::Exit(res) => res,
-            _ => unreachable!("Exit op always yields Exit output"),
-        }
-    }
-
-    /// Commit a batch of [`ExitRecord`]s, each with its optional result blob, in a single
-    /// group-commit WAL sync. Each is staged in order against the ones before it, as the same
-    /// calls to [`Self::append_exit_with_result`] one after another would be.
-    pub fn append_exits(
-        &self,
-        items: Vec<(LeaderTerm, ExitRecord, Option<BlobId>)>,
-    ) -> Vec<Result<ExitOutcome, LogError>> {
-        if items.is_empty() {
-            return Vec::new();
-        }
-        match self.submit_group_write(WriteOp::ExitBatch { items }) {
-            WriteOutput::ExitBatch(res) => res,
-            _ => unreachable!("ExitBatch op always yields ExitBatch output"),
+        });
+        PendingExit {
+            log: self,
+            id: Some(id),
         }
     }
 
@@ -3111,89 +3120,33 @@ mod group_commit_tests {
     }
 
     #[test]
-    fn an_exit_batch_is_one_wal_sync_and_answers_as_the_same_appends_one_by_one() {
-        let dir_batched = TempWalDir::new("exit-batch-batched");
-        let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
-        let dir_separate = TempWalDir::new("exit-batch-separate");
-        let separate = SharedShardLog::new(open_durable_shard_log(&dir_separate));
-
-        let seed = |log: &SharedShardLog| -> Vec<JobId> {
-            (1u8..=3)
-                .map(|i| {
-                    let job_id = log
-                        .append_create(Some(LeaderTerm(1)), make_create(i), 100)
-                        .expect("create")
-                        .job_id;
-                    log.append_placement(
-                        LeaderTerm(1),
-                        PlacementRecord::assigned(
-                            job_id,
-                            7,
-                            Attempt(1),
-                            PlacementEpoch(1),
-                            1,
-                            1,
-                            1_000,
-                        ),
-                    )
-                    .expect("placement");
-                    job_id
-                })
-                .collect()
-        };
-        let jobs = seed(&batched);
-        assert_eq!(seed(&separate), jobs);
-
-        let exit = |job_id: JobId, epoch: u64| ExitRecord {
-            record_version: RECORD_VERSION,
-            job_id,
-            reason: ExitReason::Exited,
-            worker_id: 7,
-            epoch: PlacementEpoch(epoch),
-            attempt: Attempt(1),
-            exit_code: 0,
-            exited_at_unix_ms: 300,
-            cpu_usec_total: 0,
-            mem_byte_ms_total: 0,
-        };
-        // Two exits, a repeat of the first, an exit of a placement that never was, a third.
-        let items = vec![
-            (LeaderTerm(1), exit(jobs[0], 1), None),
-            (LeaderTerm(1), exit(jobs[1], 1), None),
-            (LeaderTerm(1), exit(jobs[0], 1), None),
-            (LeaderTerm(1), exit(jobs[2], 2), None),
-            (LeaderTerm(1), exit(jobs[2], 1), None),
-        ];
-
-        let syncs = batched.wal_sync_count();
-        let together = batched.append_exits(items.clone());
-        assert_eq!(batched.wal_sync_count() - syncs, 1);
-
-        let syncs = separate.wal_sync_count();
-        let one_by_one: Vec<_> = items
-            .into_iter()
-            .map(|(term, record, result)| separate.append_exit_with_result(term, record, result))
-            .collect();
-        assert_eq!(separate.wal_sync_count() - syncs, 3);
-
-        assert_eq!(format!("{together:?}"), format!("{one_by_one:?}"));
-        assert!(matches!(together[0], Ok(ExitOutcome::Recorded { .. })));
-        assert!(matches!(together[1], Ok(ExitOutcome::Recorded { .. })));
-        assert!(matches!(together[2], Ok(ExitOutcome::Deduplicated { .. })));
-        assert!(matches!(together[3], Err(LogError::StaleExit { .. })));
-        assert!(matches!(together[4], Ok(ExitOutcome::Recorded { .. })));
-        assert!(batched.append_exits(Vec::new()).is_empty());
-
-        drop(batched);
-        drop(separate);
-        let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
-        let separate = SharedShardLog::new(open_durable_shard_log(&dir_separate));
-        assert_eq!(
-            format!("{:?}", batched.list_jobs()),
-            format!("{:?}", separate.list_jobs())
-        );
-        for job_id in jobs {
-            assert!(batched.query_job(job_id).exit.is_some());
+    fn submitted_exits_share_a_sync_and_match_serial_appends() {
+        let dir = TempWalDir::new("submitted");
+        let log = SharedShardLog::new(open_durable_shard_log(&dir));
+        let serial = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let [a, b, abandoned, unclaimed] = [1, 2, 3, 4].map(|n| {
+            let rec = placed_exit(&log, n);
+            assert_eq!(placed_exit(&serial, n), rec);
+            rec
+        });
+        let mut stale = b;
+        stale.epoch = PlacementEpoch(2);
+        let records = [a, stale, b, a];
+        let before = log.wal_sync_count();
+        let pending = records.map(|r| log.submit_exit(LeaderTerm(1), r, None));
+        drop(log.submit_exit(LeaderTerm(1), abandoned, None));
+        let unclaimed_answer = log.submit_exit(LeaderTerm(1), unclaimed, None);
+        for (handle, r) in pending.into_iter().zip(records) {
+            let expected = serial.append_exit(LeaderTerm(1), r);
+            assert_eq!(format!("{:?}", handle.wait()), format!("{expected:?}"));
+        }
+        assert_eq!(log.wal_sync_count() - before, 1);
+        drop(unclaimed_answer);
+        assert_eq!(log.completed_len(), 0);
+        drop(log);
+        let reopened = SharedShardLog::new(open_durable_shard_log(&dir));
+        for rec in [a, b, abandoned, unclaimed] {
+            assert_eq!(reopened.query_job(rec.job_id).exit, Some(rec));
         }
     }
 
@@ -4447,6 +4400,7 @@ mod group_commit_tests {
             create_log.append_create(Some(LeaderTerm(1)), make_create(21), 211)
         });
         shared.wait_for_queued_writes(2);
+        let pending = shared.submit_exit(LeaderTerm(1), moved_exit, Some(m2));
 
         release.wait();
 
@@ -4469,6 +4423,7 @@ mod group_commit_tests {
             (Ok(a), Ok(b)) => panic!("expected batch #2 leader to panic, got {a:?} and {b:?}"),
             (Err(_), Err(_)) => panic!("expected follower not to panic"),
         }
+        assert!(matches!(pending.wait(), Err(LogError::Io(_))));
         assert_eq!(shared.completed_len(), 0);
 
         // WAL must be poisoned for subsequent group-commit and solo writes.
@@ -4518,12 +4473,8 @@ mod group_commit_tests {
         run_stop_manifest_post_wal_panic_case("panic-stop-sync-apply", false, Some(hook));
     }
 
-    #[test]
-    fn same_batch_repeat_exit_with_unusable_result_deduplicates_without_wal_write() {
-        let dir = TempWalDir::new("repeat-exit-unusable-result");
-        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
-
-        let mut req = make_create(1);
+    fn placed_exit(shared: &SharedShardLog, n: u8) -> ExitRecord {
+        let mut req = make_create(n);
         req.kind = JobKind::ImageBuild;
         req.manifest_digest = [0u8; 32];
         req.spec_digest = [0x42; 32];
@@ -4538,7 +4489,7 @@ mod group_commit_tests {
             )
             .expect("seed placement");
 
-        let killed = ExitRecord {
+        ExitRecord {
             record_version: RECORD_VERSION,
             job_id,
             reason: ExitReason::Killed,
@@ -4549,7 +4500,16 @@ mod group_commit_tests {
             exited_at_unix_ms: 210,
             cpu_usec_total: 0,
             mem_byte_ms_total: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn same_batch_repeat_exit_with_unusable_result_deduplicates_without_wal_write() {
+        let dir = TempWalDir::new("repeat-exit-unusable-result");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+
+        let killed = placed_exit(&shared, 1);
+        let job_id = killed.job_id;
         assert!(matches!(
             shared
                 .append_exit_with_result(LeaderTerm(1), killed, None)
