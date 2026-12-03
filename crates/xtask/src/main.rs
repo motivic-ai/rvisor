@@ -30,7 +30,7 @@ mod untar;
 mod vivid_fixture;
 
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -48,8 +48,11 @@ const DEV_DOCKERFILE: &str = "docker/dev.Dockerfile";
 const MUSL_ARM64_TARGET: &str = "aarch64-unknown-linux-musl";
 const MUSL_X86_64_TARGET: &str = "x86_64-unknown-linux-musl";
 
-/// Alpine's `busybox-static` from v3.21. The mirror keeps only the newest revision of a
-/// package: when Alpine rebuilds it, this name and both checksums have to follow.
+/// Alpine's `busybox-static` from v3.21, unmodified. Alpine's mirror keeps only the newest
+/// revision of a package, so the two pinned files are kept with their source in a pre-release of
+/// this repository, and the mirror is the second source for the same bytes.
+const BUSYBOX_RELEASE_URL: &str =
+    "https://github.com/motivic-ai/rvisor/releases/download/fixtures-busybox-1.37.0-r15";
 const BUSYBOX_APK_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main";
 const BUSYBOX_APK: &str = "busybox-static-1.37.0-r15.apk";
 const BUSYBOX_APK_SHA256_AARCH64: &str =
@@ -1451,9 +1454,13 @@ fn fetch_busybox(
     machine: u16,
 ) -> Result<(), String> {
     let cache_dir = root.join("target").join("fixtures").join("downloads");
-    let apk = cache_dir.join(format!("{arch}-{BUSYBOX_APK}"));
-    download_pinned(
-        &format!("{BUSYBOX_APK_URL}/{arch}/{BUSYBOX_APK}"),
+    let name = format!("{arch}-{BUSYBOX_APK}");
+    let apk = cache_dir.join(&name);
+    download_pinned_from(
+        &[
+            &format!("{BUSYBOX_RELEASE_URL}/{name}"),
+            &format!("{BUSYBOX_APK_URL}/{arch}/{BUSYBOX_APK}"),
+        ],
         sha256,
         &apk,
     )?;
@@ -1470,19 +1477,69 @@ fn fetch_busybox(
     res
 }
 
+/// Downloads the first of `urls` that yields the pinned digest. An attempt is cut off at one
+/// minute and a source gets at most two, so a source that hangs leaves the next one time within
+/// the fixtures step.
+fn download_pinned_from(urls: &[&str], sha256: &str, dst: &Path) -> Result<(), String> {
+    const LIMITS: [&str; 8] = [
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "60",
+        "--retry",
+        "1",
+        "--retry-max-time",
+        "60",
+    ];
+    let mut errors = Vec::new();
+    for url in urls {
+        match download_pinned_within(url, sha256, dst, &LIMITS) {
+            Ok(()) => return Ok(()),
+            Err(e) => errors.push(e),
+        }
+    }
+    Err(errors.join("; then "))
+}
+
 /// Downloads `url` to `dst` unless `dst` already has the pinned digest.
 fn download_pinned(url: &str, sha256: &str, dst: &Path) -> Result<(), String> {
-    if dst.is_file() && sha256_file(dst)? == sha256 {
+    download_pinned_within(url, sha256, dst, &["--retry", "3", "--max-time", "300"])
+}
+
+/// A `dst` with the pinned digest is used as it is, without writing beside it. One with any other
+/// digest is removed first, so a failed download leaves nothing there; that check, the removal
+/// and the rename run under `dst`'s lock, so one run cannot remove what another has just verified.
+fn download_pinned_within(
+    url: &str,
+    sha256: &str,
+    dst: &Path,
+    limits: &[&str],
+) -> Result<(), String> {
+    // Only a hit counts here: a file that another run removes under this read is settled below.
+    if matches!(has_digest(dst, sha256), Ok(true)) {
         return Ok(());
     }
     if let Some(dir) = dst.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     }
+    let _lock = lock_download(dst)?;
+    fetch_pinned_locked(url, sha256, dst, limits)
+}
+
+fn has_digest(path: &Path, sha256: &str) -> Result<bool, String> {
+    Ok(path.is_file() && sha256_file(path)? == sha256)
+}
+
+fn fetch_pinned_locked(url: &str, sha256: &str, dst: &Path, limits: &[&str]) -> Result<(), String> {
+    if has_digest(dst, sha256)? {
+        return Ok(());
+    }
+    if dst.is_file() {
+        fs::remove_file(dst).map_err(|e| format!("failed to remove {}: {e}", dst.display()))?;
+    }
     let tmp = unique_tmp_path(dst);
     let mut curl = Command::new("curl");
-    curl.args(["-fsSL", "--retry", "3", "--max-time", "300", "-o"])
-        .arg(&tmp)
-        .arg(url);
+    curl.arg("-fsSL").args(limits).arg("-o").arg(&tmp).arg(url);
     let res = run_checked(&mut curl, &format!("download {url}")).and_then(|()| {
         let got = sha256_file(&tmp)?;
         if got != sha256 {
@@ -1496,6 +1553,27 @@ fn download_pinned(url: &str, sha256: &str, dst: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+fn download_lock_path(dst: &Path) -> PathBuf {
+    let name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("fixture");
+    dst.with_file_name(format!(".{name}.lock"))
+}
+
+fn lock_download(dst: &Path) -> Result<File, String> {
+    let path = download_lock_path(dst);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("failed to lock {}: {e}", path.display()))?;
+    Ok(file)
 }
 
 fn ubuntu_base(arch: &str) -> (&'static str, &'static str) {
@@ -3036,6 +3114,95 @@ mod tests {
             "unexpected error: {err_all_agent}"
         );
         assert!(parse(&["--arch", "riscv64"]).is_err());
+    }
+
+    #[test]
+    fn download_pinned_from_takes_the_first_source_with_the_pinned_bytes() {
+        let scratch = ScratchDir::new("sources");
+        let dir = &scratch.0;
+        let url = |name: &str| format!("file://{}", dir.join(name).display());
+        fs::write(dir.join("other"), b"other\n").unwrap();
+        fs::write(dir.join("pinned"), b"hello\n").unwrap();
+        let sha256 = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+
+        let dst = dir.join("dst");
+        download_pinned_from(
+            &[&url("missing"), &url("other"), &url("pinned")],
+            sha256,
+            &dst,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"hello\n");
+        download_pinned_from(&[&url("missing")], sha256, &dst).unwrap();
+
+        use std::os::unix::fs::PermissionsExt;
+        struct Writable<'a>(&'a Path);
+        impl Drop for Writable<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let seeded = dir.join("seeded");
+        fs::create_dir(&seeded).unwrap();
+        let cached = seeded.join("cached");
+        fs::write(&cached, b"hello\n").unwrap();
+        let reused = {
+            let _writable_again = Writable(&seeded);
+            fs::set_permissions(&seeded, fs::Permissions::from_mode(0o555)).unwrap();
+            download_pinned_from(&[&url("missing")], sha256, &cached)
+        };
+        reused.unwrap();
+        assert!(!download_lock_path(&cached).exists());
+
+        let none = dir.join("none");
+        fs::write(&none, b"stale\n").unwrap();
+        let err =
+            download_pinned_from(&[&url("missing"), &url("other")], sha256, &none).unwrap_err();
+        assert!(
+            err.contains("missing") && err.contains("; then sha256 mismatch"),
+            "{err}"
+        );
+        assert!(!none.exists());
+        let left: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_stale_download_is_not_removed_while_another_run_holds_its_lock() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        let scratch = ScratchDir::new("repair");
+        let dir = &scratch.0;
+        let sha256 = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+        let dst = &dir.join("dst");
+        fs::write(dst, b"stale\n").unwrap();
+        let missing = format!("file://{}", dir.join("missing").display());
+        let missing = missing.as_str();
+
+        // The lock is taken inside the scope, so a failed assertion lets go of it before the
+        // scope joins the download.
+        thread::scope(|scope| {
+            let held = lock_download(dst).unwrap();
+            let (done, waiter) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = done.send(download_pinned_from(&[missing], sha256, dst));
+            });
+            assert_eq!(
+                waiter.recv_timeout(std::time::Duration::from_millis(250)),
+                Err(RecvTimeoutError::Timeout)
+            );
+
+            let repaired = dir.join("repaired");
+            fs::write(&repaired, b"hello\n").unwrap();
+            fs::rename(&repaired, dst).unwrap();
+            drop(held);
+
+            waiter.recv().unwrap().unwrap();
+        });
+        assert_eq!(fs::read(dst).unwrap(), b"hello\n");
     }
 
     #[test]
