@@ -481,4 +481,74 @@ fn captured_task_fp_ext_manifest_roundtrip_and_restore_compat() {
         matches!(err, SnapshotError::IncompatibleGuestCpu(_)),
         "expected IncompatibleGuestCpu, got {err:?}"
     );
+
+    // XSTATE_BV mismatch (feature_mask matches destination, but XSTATE_BV sets AVX-512 bits).
+    let xstate_bv_mismatch = FpExtState {
+        feature_mask: 0x7,
+        tail: make_tail(320, 0xe7, 0x22),
+    };
+    let err = validate_fp_ext_compat(&xstate_bv_mismatch, avx_dst).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::IncompatibleGuestCpu(_)),
+        "expected IncompatibleGuestCpu for XSTATE_BV mismatch, got {err:?}"
+    );
+
+    // Zero feature_mask with non-empty tail must be rejected in both compat and manifest validation.
+    let zero_mask = FpExtState {
+        feature_mask: 0,
+        tail: make_tail(320, 0x7, 0x33),
+    };
+    assert!(matches!(
+        validate_fp_ext_compat(&zero_mask, avx_dst),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
+    let mut bad_zero_mask = base_manifest(HostArch::X86_64, None);
+    bad_zero_mask.live_tasks = vec![make_task(1, Some(zero_mask))];
+    assert!(matches!(
+        bad_zero_mask.validate(),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
+
+    // Truncated XSAVE header (< 64 bytes: 0, 7, and 63 bytes) must be rejected.
+    for short_len in [0usize, 7, 63] {
+        let short_ext = FpExtState {
+            feature_mask: 0x7,
+            tail: vec![0x7u8; short_len],
+        };
+        assert!(
+            matches!(
+                validate_fp_ext_compat(&short_ext, avx_dst),
+                Err(SnapshotError::InvalidManifest(_))
+            ),
+            "expected InvalidManifest for short tail len={short_len}"
+        );
+        let mut bad_short = base_manifest(HostArch::X86_64, None);
+        bad_short.live_tasks = vec![make_task(1, Some(short_ext))];
+        assert!(
+            matches!(bad_short.validate(), Err(SnapshotError::InvalidManifest(_))),
+            "expected manifest validate error for short tail len={short_len}"
+        );
+    }
+
+    // Truncated manifest fp_ext payload must fail decode cleanly.
+    let trunc_payload = env.payload[..env.payload.len() - 16].to_vec();
+    let trunc_env = IndexEnvelope::new(IndexKind::Manifest, env.refs.clone(), trunc_payload);
+    assert!(matches!(
+        SnapshotManifest::from_envelope(&trunc_env),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
+
+    // MANIFEST_FLAG_HAS_FP_EXT (1 << 4) without MANIFEST_FLAG_HAS_LIVE_TASKS (1 << 1) refused.
+    let no_tasks_env = base_manifest(HostArch::X86_64, None).to_envelope().unwrap();
+    let mut bad_flags_payload = no_tasks_env.payload.clone();
+    // Header layout: magic(4) + format_version(2) + flags(2)
+    let orig_flags = u16::from_le_bytes([bad_flags_payload[6], bad_flags_payload[7]]);
+    let forged_flags = (orig_flags & !(1u16 << 1)) | (1u16 << 4);
+    bad_flags_payload[6..8].copy_from_slice(&forged_flags.to_le_bytes());
+    let bad_flags_env =
+        IndexEnvelope::new(IndexKind::Manifest, no_tasks_env.refs, bad_flags_payload);
+    assert!(matches!(
+        SnapshotManifest::from_envelope(&bad_flags_env),
+        Err(SnapshotError::InvalidManifest(_))
+    ));
 }

@@ -1624,14 +1624,28 @@ fn fp_ext_state_fork_clone_exit_and_rvpt0003_codec() {
         Err(TaskTreeSnapshotError::Truncated)
     );
 
-    // Reject empty fp_ext tail when Some.
-    let mut bad_empty = snap.clone();
-    bad_empty.tasks[0].fp_ext = Some(FpExtState {
-        feature_mask: 0x7,
-        tail: Vec::new(),
+    // Reject empty or < 64-byte fp_ext tail and feature_mask == 0 when Some.
+    for short_len in [0usize, 7, 63] {
+        let mut bad_short = snap.clone();
+        bad_short.tasks[0].fp_ext = Some(FpExtState {
+            feature_mask: 0x7,
+            tail: vec![0x7u8; short_len],
+        });
+        assert!(
+            matches!(
+                bad_short.validate(),
+                Err(TaskTreeSnapshotError::Validation(_))
+            ),
+            "expected Validation error for short fp_ext tail len={short_len}"
+        );
+    }
+    let mut bad_zero_mask = snap.clone();
+    bad_zero_mask.tasks[0].fp_ext = Some(FpExtState {
+        feature_mask: 0,
+        tail: vec![0xaa; 320],
     });
     assert!(matches!(
-        bad_empty.validate(),
+        bad_zero_mask.validate(),
         Err(TaskTreeSnapshotError::Validation(_))
     ));
 

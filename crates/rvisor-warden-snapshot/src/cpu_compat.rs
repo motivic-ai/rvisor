@@ -17,7 +17,7 @@
 //! per-process keys that cannot be migrated across processes.
 
 use rvisor_kernel_arch::{FpStateLayout, arm64, x86_64};
-use rvisor_kernel_task::FpExtState;
+use rvisor_kernel_task::{FpExtState, MAX_FP_EXT_TAIL_BYTES, MIN_FP_EXT_TAIL_BYTES};
 use rvisor_protocol::HostArch;
 
 use crate::error::SnapshotError;
@@ -320,9 +320,24 @@ pub fn validate_fp_ext_compat(
     fp_ext: &FpExtState,
     dst_fp: FpStateLayout,
 ) -> Result<(), SnapshotError> {
-    if fp_ext.feature_mask != 0
-        && (dst_fp.feature_mask & fp_ext.feature_mask) != fp_ext.feature_mask
-    {
+    if fp_ext.feature_mask == 0 {
+        return Err(SnapshotError::InvalidManifest(
+            "captured extended FP feature_mask must be non-zero when present".into(),
+        ));
+    }
+    if fp_ext.tail.len() < MIN_FP_EXT_TAIL_BYTES {
+        return Err(SnapshotError::InvalidManifest(format!(
+            "captured extended FP tail length {} is smaller than the {MIN_FP_EXT_TAIL_BYTES}-byte XSAVE header",
+            fp_ext.tail.len()
+        )));
+    }
+    if fp_ext.tail.len() > MAX_FP_EXT_TAIL_BYTES {
+        return Err(SnapshotError::InvalidManifest(format!(
+            "captured extended FP tail length {} exceeds max {MAX_FP_EXT_TAIL_BYTES}",
+            fp_ext.tail.len()
+        )));
+    }
+    if (dst_fp.feature_mask & fp_ext.feature_mask) != fp_ext.feature_mask {
         return Err(SnapshotError::IncompatibleGuestCpu(format!(
             "destination fp_state.feature_mask {:#x} does not cover captured extended FP feature_mask {:#x} (missing bits {:#x})",
             dst_fp.feature_mask,
@@ -330,16 +345,14 @@ pub fn validate_fp_ext_compat(
             fp_ext.feature_mask & !dst_fp.feature_mask
         )));
     }
-    if fp_ext.tail.len() >= 8 {
-        let xstate_bv = read_u64_le(&fp_ext.tail, 0);
-        if xstate_bv != 0 && (dst_fp.feature_mask & xstate_bv) != xstate_bv {
-            return Err(SnapshotError::IncompatibleGuestCpu(format!(
-                "destination fp_state.feature_mask {:#x} does not cover captured XSTATE_BV {:#x} (missing bits {:#x})",
-                dst_fp.feature_mask,
-                xstate_bv,
-                xstate_bv & !dst_fp.feature_mask
-            )));
-        }
+    let xstate_bv = read_u64_le(&fp_ext.tail, 0);
+    if xstate_bv != 0 && (dst_fp.feature_mask & xstate_bv) != xstate_bv {
+        return Err(SnapshotError::IncompatibleGuestCpu(format!(
+            "destination fp_state.feature_mask {:#x} does not cover captured XSTATE_BV {:#x} (missing bits {:#x})",
+            dst_fp.feature_mask,
+            xstate_bv,
+            xstate_bv & !dst_fp.feature_mask
+        )));
     }
     let required_size = x86_64::FpState::FXSAVE_SIZE.saturating_add(fp_ext.tail.len());
     if required_size > dst_fp.size as usize {

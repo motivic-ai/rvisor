@@ -159,6 +159,11 @@ pub const fn split_regs(regs: Regs, fp: FpState) -> (TaskGeneralRegs, TaskFpStat
     (TaskGeneralRegs::from_arch(regs), TaskFpState::from_arch(fp))
 }
 
+/// Minimum allowed byte length of an extended FP/XSAVE tail (`bytes 512..size`):
+/// a valid x86-64 XSAVE image beyond FXSAVE always carries at least the 64-byte
+/// XSAVE header (`bytes 512..576`, starting with `XSTATE_BV`).
+pub const MIN_FP_EXT_TAIL_BYTES: usize = 64;
+
 /// Maximum allowed byte length of an extended FP/XSAVE tail (`bytes 512..size`)
 /// carried in [`FpExtState`] and snapshot encodings (64 KiB covers AVX, AVX-512,
 /// and future XSAVE components while bounding untrusted snapshot allocations).

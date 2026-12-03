@@ -1076,7 +1076,9 @@ fn fetch_fp_from_platform(
                 platform.get_fp_state(vcpu, &mut buf)?;
                 store_x86_64_fp_state(tasks, owner, X86_64FpState::from_le_bytes(&buf));
                 tasks.clear_fp_ext_state(owner);
-            } else if sz > X86_64FpState::FXSAVE_SIZE {
+            } else if sz >= X86_64FpState::FXSAVE_SIZE + rvisor_kernel_task::MIN_FP_EXT_TAIL_BYTES
+                && caps.fp_state.feature_mask != 0
+            {
                 let mut buf = vec![0u8; sz];
                 platform.get_fp_state(vcpu, &mut buf)?;
                 let fx: [u8; X86_64FpState::FXSAVE_SIZE] =
@@ -1123,7 +1125,9 @@ fn sync_fp_to_platform(
             let fp = load_x86_64_fp_state(tasks, owner);
             if sz == X86_64FpState::FXSAVE_SIZE {
                 platform.set_fp_state(vcpu, &fp.to_le_bytes())?;
-            } else if sz > X86_64FpState::FXSAVE_SIZE {
+            } else if sz >= X86_64FpState::FXSAVE_SIZE + rvisor_kernel_task::MIN_FP_EXT_TAIL_BYTES
+                && caps.fp_state.feature_mask != 0
+            {
                 if let Some(ext) = x86_64_xstate {
                     platform.set_fp_state(vcpu, &xsave_image(&fp, Some(ext), sz))?;
                 } else if let Some(ext) = tasks.fp_ext_state(owner) {

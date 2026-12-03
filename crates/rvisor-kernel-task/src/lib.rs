@@ -95,7 +95,8 @@ pub use process::{
     wstatus_stopped, wstopsig, wtermsig,
 };
 pub use regs::{
-    FpExtState, MAX_FP_EXT_TAIL_BYTES, TaskFpState, TaskGeneralRegs, combine_regs, split_regs,
+    FpExtState, MAX_FP_EXT_TAIL_BYTES, MIN_FP_EXT_TAIL_BYTES, TaskFpState, TaskGeneralRegs,
+    combine_regs, split_regs,
 };
 pub use resources::{
     GroupResources, NR_OPEN_HARD_MAX, NR_OPEN_MAX, RLIM_INFINITY, RLIM_NLIMITS, RLIMIT_AS,

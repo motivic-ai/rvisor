@@ -18,8 +18,8 @@ use std::collections::{HashMap, HashSet};
 use rvisor_blob::{BlobId, BlobMeta, BlobSlice, BlobStore, IndexEnvelope, IndexKind, split_fixed};
 use rvisor_kernel_table::Handle;
 use rvisor_kernel_task::{
-    FpExtState, MAX_FP_EXT_TAIL_BYTES, PlainSigAction, ProcessSnapshotState, QueuedSigInfo,
-    RLIM_NLIMITS, RLimit, RestartRecord, SnapshotClocks, TASK_COMM_LEN, TaskFpState,
+    FpExtState, MAX_FP_EXT_TAIL_BYTES, MIN_FP_EXT_TAIL_BYTES, PlainSigAction, ProcessSnapshotState,
+    QueuedSigInfo, RLIM_NLIMITS, RLimit, RestartRecord, SnapshotClocks, TASK_COMM_LEN, TaskFpState,
     TaskGeneralRegs, TaskPrivateState,
 };
 use rvisor_protocol::{HostArch, JobId};
@@ -396,10 +396,17 @@ impl SnapshotManifest {
         }
         for task in &self.live_tasks {
             if let Some(ref ext) = task.fp_ext {
-                if ext.tail.is_empty() {
+                if ext.feature_mask == 0 {
                     return Err(SnapshotError::InvalidManifest(
-                        "CapturedTaskState fp_ext tail must be non-empty when present".into(),
+                        "CapturedTaskState fp_ext feature_mask must be non-zero when present"
+                            .into(),
                     ));
+                }
+                if ext.tail.len() < MIN_FP_EXT_TAIL_BYTES {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "CapturedTaskState fp_ext tail length {} is smaller than the {MIN_FP_EXT_TAIL_BYTES}-byte XSAVE header",
+                        ext.tail.len()
+                    )));
                 }
                 if ext.tail.len() > MAX_FP_EXT_TAIL_BYTES {
                     return Err(SnapshotError::InvalidManifest(format!(
@@ -1754,11 +1761,16 @@ fn decode_captured_task_state(
     let fp_ext = if include_fp_ext {
         if read_bool(r, "captured_task.has_fp_ext")? {
             let feature_mask = r.read_u64()?;
-            let tail_len = r.read_u32()? as usize;
-            if tail_len == 0 {
+            if feature_mask == 0 {
                 return Err(SnapshotError::InvalidManifest(
-                    "CapturedTaskState fp_ext tail must be non-empty when present".into(),
+                    "CapturedTaskState fp_ext feature_mask must be non-zero when present".into(),
                 ));
+            }
+            let tail_len = r.read_u32()? as usize;
+            if tail_len < MIN_FP_EXT_TAIL_BYTES {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "CapturedTaskState fp_ext tail length {tail_len} is smaller than the {MIN_FP_EXT_TAIL_BYTES}-byte XSAVE header"
+                )));
             }
             if tail_len > MAX_FP_EXT_TAIL_BYTES {
                 return Err(SnapshotError::InvalidManifest(format!(

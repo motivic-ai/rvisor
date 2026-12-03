@@ -844,7 +844,10 @@ fn handle_rt_sigreturn_x86_64(ctx: &mut SyscallCtx<'_>) -> SyscallOutcome {
     store_x86_64_regs(ctx.tasks, ctx.owner, restored.regs, restored.fp);
     ctx.fp_restored = true;
     let fp_layout = ctx.mm.fp_layout();
-    if fp_layout.size as usize > X86_64FpState::FXSAVE_SIZE {
+    if fp_layout.size as usize
+        >= X86_64FpState::FXSAVE_SIZE + rvisor_kernel_task::MIN_FP_EXT_TAIL_BYTES
+        && fp_layout.feature_mask != 0
+    {
         let img = xsave_image_from_sigframe(fp_buf.as_deref(), &restored.fp, fp_layout);
         ctx.tasks.set_fp_ext_state(
             ctx.owner,

@@ -218,7 +218,9 @@ use rvisor_kernel_table::{DeferredList, QuiescenceDomain, TableConfig, held_lock
 
 use crate::clock::{ClockId, SnapshotClocks};
 use crate::process::{ExitStatus, PROC_STATE_ALIVE, PROC_STATE_ZOMBIE, WAIT_EVENT_CONTINUED};
-use crate::regs::{FpExtState, MAX_FP_EXT_TAIL_BYTES, TaskFpState, TaskGeneralRegs};
+use crate::regs::{
+    FpExtState, MAX_FP_EXT_TAIL_BYTES, MIN_FP_EXT_TAIL_BYTES, TaskFpState, TaskGeneralRegs,
+};
 use crate::restart::{
     RESTART_FLAG_ACTIVE, RESTART_FLAG_BYPASS_SECCOMP, RESTART_FLAG_DEADLINE_ARMED,
     RESTART_FLAG_SAVED_SIGMASK, RestartKind, RestartRecord,
@@ -809,9 +811,14 @@ impl TaskTreeSnapshot {
                 ));
             }
             if let Some(ref ext) = task.fp_ext {
-                if ext.tail.is_empty() {
+                if ext.feature_mask == 0 {
                     return Err(TaskTreeSnapshotError::Validation(
-                        "task fp_ext tail must be non-empty when present",
+                        "task fp_ext feature_mask must be non-zero when present",
+                    ));
+                }
+                if ext.tail.len() < MIN_FP_EXT_TAIL_BYTES {
+                    return Err(TaskTreeSnapshotError::Validation(
+                        "task fp_ext tail must contain at least the 64-byte XSAVE header",
                     ));
                 }
                 check_bound(
@@ -1292,6 +1299,16 @@ impl TaskTreeSnapshot {
                 1 => {
                     let feature_mask = r.take_u64()?;
                     let tail_len = r.take_u32()?;
+                    if feature_mask == 0 {
+                        return Err(TaskTreeSnapshotError::Validation(
+                            "task fp_ext feature_mask must be non-zero when present",
+                        ));
+                    }
+                    if (tail_len as usize) < MIN_FP_EXT_TAIL_BYTES {
+                        return Err(TaskTreeSnapshotError::Validation(
+                            "task fp_ext tail must contain at least the 64-byte XSAVE header",
+                        ));
+                    }
                     check_bound(
                         "task.fp_ext.tail.len",
                         u64::from(tail_len),
