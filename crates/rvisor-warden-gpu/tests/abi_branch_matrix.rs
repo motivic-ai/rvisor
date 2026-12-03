@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Cross-branch NVIDIA ABI handler verification matrix across all six extracted
-//! driver branches (`550.54.15`, `570.133.07`, `580.196.11`, `595.112.13`,
-//! `615.78.08`, `620.70.10`).
+//! Cross-branch NVIDIA ABI handler verification matrix across all supported
+//! driver versions (`550.54.15`, `570.133.07`, `580.178.04`, `580.196.11`,
+//! `595.112.13`, `615.78.08`, `615.71.09`, `620.70.10`).
 //!
 //! Exercises every drifted RM allocation class, RM control struct, UVM ioctl,
 //! and Step 5 intentional denial through real `NvidiaProxy::with_driver_version_str`
@@ -44,6 +44,7 @@ use rvisor_warden_gpu::passthrough::{CapabilityMask, PassthroughError};
 const ALL_BRANCHES: &[&str] = &[
     "550.54.15",
     "570.133.07",
+    "580.178.04",
     "580.196.11",
     "595.112.13",
     "615.78.08",
@@ -72,6 +73,140 @@ fn uvm_ioctl(rig: &Rig, cmd: u32, payload: &[u8]) -> Result<Vec<u8>, Passthrough
     let ret = rig.ioctl(&rig.uvm, u64::from(cmd), payload.len())?;
     assert_eq!(ret, 0);
     Ok(rig.get(A, payload.len()))
+}
+
+#[test]
+fn driver_580_178_04_resolves_supported_profile_and_reflects_pci_info_v2_drift() {
+    let v178 = DriverVersion::parse("580.178.04").unwrap();
+    let v196 = DriverVersion::parse("580.196.11").unwrap();
+    let abi_178 = DriverAbi::for_version(v178, false).expect("580.178.04 must be Supported");
+    let abi_196 = DriverAbi::for_version(v196, false).expect("580.196.11 must be Supported");
+
+    assert_eq!(abi_178.version(), v178);
+    assert_eq!(abi_178.status(), DriverSupportStatus::Supported);
+    assert_eq!(abi_178.profile(), AbiProfile::R580Dot178);
+    assert_eq!(abi_196.profile(), AbiProfile::R580);
+
+    // Extracted drift between 580.178.04 and 580.196.11:
+    // NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2 is absent in 580.178.04 and present (28 B Simple) in 580.196.11.
+    assert!(
+        abi_178
+            .rm_control(c::NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2)
+            .is_none()
+    );
+    let pci_v2_196 = abi_196
+        .rm_control(c::NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2)
+        .expect("580.196.11 must allow NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2");
+    assert_eq!(pci_v2_196.max_payload, 28);
+
+    // Verify end-to-end through NvidiaProxy on both R580 profiles.
+    let rig_178 = Rig::with(CapabilityMask::DEFAULT_COMPUTE, "580.178.04");
+    assert_eq!(rig_178.proxy.driver_abi(), Some(abi_178));
+    let client_178 = rig_178.client();
+    let dev_178 = 0x2001;
+    let subdev_178 = 0x3001;
+    assert_eq!(
+        rig_178
+            .alloc(
+                client_178,
+                client_178,
+                dev_178,
+                c::NV01_DEVICE_0.raw(),
+                Some(
+                    &Nv0080AllocParameters {
+                        h_client_share: NvHandle(client_178),
+                        ..Default::default()
+                    }
+                    .to_bytes()
+                ),
+            )
+            .out
+            .status,
+        0
+    );
+    assert_eq!(
+        rig_178
+            .alloc(
+                client_178,
+                dev_178,
+                subdev_178,
+                c::NV20_SUBDEVICE_0.raw(),
+                Some(&Nv2080AllocParameters::default().to_bytes()),
+            )
+            .out
+            .status,
+        0
+    );
+    let before_178 = rig_178.dispatched();
+    let resp_178 = rig_178.control(
+        client_178,
+        subdev_178,
+        c::NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2,
+        &[0u8; 28],
+    );
+    assert_eq!(resp_178.ret, Ok(0));
+    assert_eq!(
+        resp_178.out.status,
+        c::NV_ERR_NOT_SUPPORTED,
+        "580.178.04 must deny NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2 with NV_ERR_NOT_SUPPORTED"
+    );
+    assert_eq!(
+        rig_178.dispatched(),
+        before_178,
+        "580.178.04 must refuse NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2 before reaching the host driver"
+    );
+
+    let rig_196 = Rig::with(CapabilityMask::DEFAULT_COMPUTE, "580.196.11");
+    assert_eq!(rig_196.proxy.driver_abi(), Some(abi_196));
+    let client_196 = rig_196.client();
+    let dev_196 = 0x2001;
+    let subdev_196 = 0x3001;
+    assert_eq!(
+        rig_196
+            .alloc(
+                client_196,
+                client_196,
+                dev_196,
+                c::NV01_DEVICE_0.raw(),
+                Some(
+                    &Nv0080AllocParameters {
+                        h_client_share: NvHandle(client_196),
+                        ..Default::default()
+                    }
+                    .to_bytes()
+                ),
+            )
+            .out
+            .status,
+        0
+    );
+    assert_eq!(
+        rig_196
+            .alloc(
+                client_196,
+                dev_196,
+                subdev_196,
+                c::NV20_SUBDEVICE_0.raw(),
+                Some(&Nv2080AllocParameters::default().to_bytes()),
+            )
+            .out
+            .status,
+        0
+    );
+    let before_196 = rig_196.dispatched();
+    let resp_196 = rig_196.control(
+        client_196,
+        subdev_196,
+        c::NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2,
+        &[0u8; 28],
+    );
+    assert_eq!(resp_196.ret, Ok(0));
+    assert_eq!(resp_196.out.status, 0);
+    assert_eq!(
+        rig_196.dispatched(),
+        before_196 + 1,
+        "580.196.11 must forward NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2 to the host driver"
+    );
 }
 
 #[test]

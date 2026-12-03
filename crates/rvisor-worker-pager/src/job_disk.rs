@@ -842,7 +842,10 @@ impl PageBitmap {
 
 /// Store the pages set in `pages`, read from `file`, as a tree sharing every other run with
 /// `base_tree`.
-pub(crate) fn capture_pages<S: BlobStore + ?Sized>(
+///
+/// Each newly written data blob also stores its leaf manifest sidecar when `store` supports
+/// sidecars.
+pub(crate) fn capture_pages<S: PagerBlobStore + ?Sized>(
     base_tree: &ExtentTree,
     pages: &PageBitmap,
     file: &File,
@@ -861,7 +864,8 @@ pub(crate) fn capture_pages<S: BlobStore + ?Sized>(
         ));
     }
 
-    let mut writer = base_tree.delta_writer(store, options.blob_cap)?;
+    let store = DiskTreeStore(store);
+    let mut writer = base_tree.delta_writer(&store, options.blob_cap)?;
     let mut buf: Vec<u8> = Vec::new();
     for (start_page, end_page) in dirty_ranges {
         let mut pos = start_page * EXTENT_PAGE_SIZE;
@@ -1069,8 +1073,9 @@ impl JobDisk {
     ///
     /// Does not clear the dirty bitmap: calling `capture` again with no intervening writes produces
     /// the same tree relative to the base. Pages overwritten with all zeros become zero runs and
-    /// store no data blobs.
-    pub fn capture<S: BlobStore + ?Sized>(
+    /// store no data blobs. Each newly written data blob also stores its leaf manifest sidecar
+    /// when `store` supports sidecars.
+    pub fn capture<S: PagerBlobStore + ?Sized>(
         &self,
         store: &S,
     ) -> Result<(ExtentTree, ExtentWriteStats), PagerError> {
@@ -1078,7 +1083,10 @@ impl JobDisk {
     }
 
     /// Capture the current disk contents into `store` with explicit [`DiskTreeWriteOptions`].
-    pub fn capture_with_options<S: BlobStore + ?Sized>(
+    ///
+    /// Each newly written data blob also stores its leaf manifest sidecar when `store` supports
+    /// sidecars.
+    pub fn capture_with_options<S: PagerBlobStore + ?Sized>(
         &self,
         store: &S,
         options: DiskTreeWriteOptions,

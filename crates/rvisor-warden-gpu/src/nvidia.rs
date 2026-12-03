@@ -3232,7 +3232,7 @@ impl MockNvidiaBroker {
         self.record_log.store(enabled, Ordering::Release);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn insert_open_fd(&self, fd: BrokerFdId, path: impl Into<String>) {
         self.open_fds
             .write()
