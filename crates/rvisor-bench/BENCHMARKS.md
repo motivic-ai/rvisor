@@ -11932,9 +11932,9 @@ One calibrated grid of the `res-100k` cell on `main` with #2430, with null worke
 the grid ends a step. No worker fenced and every step exited 0. "Frames" here are the frames a worker hands to a
 control-plane flush after its join, a flush that fails included; replies sent straight to RPC peers are not in the
 count. In the calibration 1.5% of them were exit reports sent again; in each of the three `res-100k` steps it was 72
-to 74%, about eight re-sends for each exit, and at the end of a step at most 54.9 to 60.5% of the exits had been
-acknowledged. Nothing is decided from this run; it is the count the scheduler's change to how it takes exit reports
-(#2198) will be compared against.
+to 74%, about eight re-sends for each exit, and at the end of a step the workers had handled acknowledgements for
+at most 54.9 to 60.6% of the exits. Nothing is decided from this run; it is the count the scheduler's change to how
+it takes exit reports (#2198) will be compared against.
 
 - **Commit:** `c1cae6ae`, the first commit of the pull request that adds this section: `main` at `c576dee5`, which
   has #2430 as `ab0d0547`, plus the null worker's totals (the `frames` line, `sent_frames` on the exit line, and
@@ -11964,19 +11964,22 @@ Sums over the eight workers of a step:
 
 In every worker the six kinds of frame add up to `sent_frames`, and admits, readies and first exits are equal in
 every step, in every worker. "Exit acks handled" counts acknowledgement frames, duplicates included, so it bounds
-the exits acknowledged from above: at most 57.6%, 54.9% and 60.5% of the first exits in the three `res-100k` steps
-(94.4% in the calibration), which leaves at least 42.4%, 45.1% and 39.5% with no acknowledgement handled.
+the exits whose acknowledgement a worker has handled from above: at most 57.6%, 54.9% and 60.6% of the first exits
+in the three `res-100k` steps (94.4% in the calibration), which leaves at least 54,539, 57,980 and 50,715 of the
+128,522 (42.4%, 45.1% and 39.4%) with none handled. An acknowledgement that was sent and not yet read counts as not
+handled.
 
 **What the totals cover, and what they do not show.** A worker prints its totals once, at the end of the step, so
-they span the seed, the measurement window and the cleanup. In a `res-100k` step 28,522 terminations fall inside the
-60 s window and the other 100,000 come in the cleanup after it, as fast as the harness issues them. The run does not
-say in which phase the re-sends were sent. The calibration's ramp carried about the same exit rate on average as the
+they span the seed, the measurement window and the cleanup. In a `res-100k` step 28,522 terminations are the churn's,
+requested inside the 60 s window, and the other 100,000 are the cleanup's, requested after it as fast as the harness
+issues them; the record does not time a worker's exits against the window. The run does not say in which phase the
+re-sends were sent. The calibration's ramp carried about the same exit rate on average as the
 `res-100k` window (about 470 a second) with 0.05 re-sends an exit, but it held 10,000 live jobs where `res-100k`
 holds 100,000, so the two are not a comparison of one thing. What the run shows is that at the end of a `res-100k`
-step at least 39.5% of the exits have no acknowledgement that a worker has handled, and that over a step the workers
+step at least 39.4% of the exits have no acknowledgement that a worker has handled, and that over a step the workers
 hand over more re-sent exit reports than all other frames together. The counters are the workers': they do not say
 where between a worker's flush and its handling of the acknowledgement the time goes, in which phase, or what the
-re-sends cost. All three steps achieved their intended rate with no failed write; the run measures no other cost.
+re-sends cost. All three steps achieved their intended rate with no failed write.
 
 **Open.** The split of the re-sends between the window and the cleanup, which needs a totals line at an interval.
 Whether the scheduler's memory in this cell (the peak RSS of the section above) is these queued re-sends. One run

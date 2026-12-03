@@ -1737,18 +1737,7 @@ fn run_null_worker_with_stderr(
     };
     // Socket shutdown in the listener can wake either a blocked write or the control reader.
     #[cfg(unix)]
-    let (path, io_result) = match (
-        io_result.as_ref().err().is_none_or(|e| {
-            is_disconnect_err(e)
-                || matches!(e.kind(), ErrorKind::WriteZero | ErrorKind::NotConnected)
-        }),
-        signal.load(AtomicOrdering::Relaxed) as i32,
-    ) {
-        (false, _) | (_, 0) => (path, io_result),
-        (true, signal_hook::consts::SIGTERM) => ("sigterm", Ok(())),
-        (true, signal_hook::consts::SIGINT) => ("sigint", Ok(())),
-        (true, _) => ("signal", Ok(())),
-    };
+    let (path, io_result) = stop_outcome(path, io_result, signal.load(AtomicOrdering::Relaxed));
     let elapsed = started.elapsed();
     log_line(
         stderr,
@@ -1942,6 +1931,26 @@ pub fn read_frame_or_eof(
     let msg = WorkerMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
     Ok(Some((hdr, msg)))
+}
+
+#[cfg(unix)]
+fn stop_outcome(
+    path: &'static str,
+    io_result: io::Result<()>,
+    flag: usize,
+) -> (&'static str, io::Result<()>) {
+    const SIGTERM: usize = signal_hook::consts::SIGTERM as usize;
+    const SIGINT: usize = signal_hook::consts::SIGINT as usize;
+    let from_shutdown = io_result.as_ref().err().is_none_or(|e| {
+        is_disconnect_err(e) || matches!(e.kind(), ErrorKind::WriteZero | ErrorKind::NotConnected)
+    });
+    match flag {
+        0 => (path, io_result),
+        _ if !from_shutdown => (path, io_result),
+        SIGTERM => ("sigterm", Ok(())),
+        SIGINT => ("sigint", Ok(())),
+        _ => ("signal", Ok(())),
+    }
 }
 
 fn is_disconnect_err(e: &io::Error) -> bool {
@@ -2547,7 +2556,59 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_callers_own_flag_value_stops_cleanly_in_the_middle_of_a_frame() {
+    fn a_stop_flag_relabels_only_what_a_shutdown_can_cause_at_its_full_width() {
+        let wide = 1 << (usize::BITS - 1);
+        let sigterm = signal_hook::consts::SIGTERM as usize;
+        let sigint = signal_hook::consts::SIGINT as usize;
+        let from_shutdown = [
+            None,
+            Some(ErrorKind::UnexpectedEof),
+            Some(ErrorKind::ConnectionReset),
+            Some(ErrorKind::ConnectionAborted),
+            Some(ErrorKind::BrokenPipe),
+            Some(ErrorKind::WriteZero),
+            Some(ErrorKind::NotConnected),
+        ];
+        let kept = [ErrorKind::InvalidData, ErrorKind::PermissionDenied];
+        let outcome = |kind: Option<ErrorKind>, flag| {
+            let (path, result) = stop_outcome(
+                "control_read",
+                kind.map_or(Ok(()), |kind| Err(io::Error::from(kind))),
+                flag,
+            );
+            (path, result.map_err(|e| e.kind()))
+        };
+        for (flag, label) in [
+            (sigterm, "sigterm"),
+            (sigint, "sigint"),
+            (1, "signal"),
+            (wide, "signal"),
+            (wide + sigterm, "signal"),
+            (wide + sigint, "signal"),
+        ] {
+            for kind in from_shutdown {
+                assert_eq!(outcome(kind, flag), (label, Ok(())), "{flag} {kind:?}");
+            }
+            for kind in kept {
+                assert_eq!(
+                    outcome(Some(kind), flag),
+                    ("control_read", Err(kind)),
+                    "{flag} {kind:?}"
+                );
+            }
+        }
+        for kind in from_shutdown.into_iter().chain(kept.map(Some)) {
+            assert_eq!(
+                outcome(kind, 0),
+                ("control_read", kind.map_or(Ok(()), Err)),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_callers_own_flag_value_ends_a_run_whose_peer_stays_connected() {
         let cp = TcpListener::bind("127.0.0.1:0").unwrap();
         let config = NullWorkerConfig {
             control_plane: cp.local_addr().unwrap().to_string(),
