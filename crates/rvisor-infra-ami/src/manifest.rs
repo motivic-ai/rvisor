@@ -8,6 +8,40 @@ use sha2::{Digest as _, Sha256};
 use crate::registry::{ARCH_AARCH64, ARCH_X86_64, MachineRegistry};
 use crate::version::{BinaryVersion, VersionRolloutWindow};
 
+/// What a host image provides beyond its kernel and sysctls, as a bit set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct HostFeatures(u32);
+
+impl HostFeatures {
+    pub const NONE: Self = Self(0);
+    /// `/dev/userfaultfd` belongs to the Vivid monitor's group: the image has the files in
+    /// `host/vivid/` installed.
+    pub const VIVID_USERFAULTFD: Self = Self(1 << 0);
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The feature a manifest file names, exactly as spelled here.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "vivid-userfaultfd" => Some(Self::VIVID_USERFAULTFD),
+            _ => None,
+        }
+    }
+}
+
+const USERFAULTFD_SYSCTL: &str = "vm.unprivileged_userfaultfd";
+
 /// Immutable metadata for a baked worker machine image (AMI).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmiManifest {
@@ -31,6 +65,8 @@ pub struct AmiManifest {
     pub sysctl_profile: Vec<(String, String)>,
     /// SHA-256 digest of the frozen [`MachineRegistry`] baked into this AMI.
     pub registry_digest: [u8; 32],
+    /// Host features the image carries.
+    pub host_features: HostFeatures,
 }
 
 impl AmiManifest {
@@ -41,7 +77,7 @@ impl AmiManifest {
     /// sysctl maps produce identical digests.
     pub fn manifest_digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        hasher.update(b"rvisor-infra-ami/ami-manifest/v1\0");
+        hasher.update(b"rvisor-infra-ami/ami-manifest/v2\0");
         update_len_prefixed_str(&mut hasher, &self.ami_id);
         update_len_prefixed_str(&mut hasher, &self.region);
         update_len_prefixed_str(&mut hasher, &self.arch);
@@ -68,6 +104,7 @@ impl AmiManifest {
         }
 
         hasher.update(self.registry_digest);
+        hasher.update(self.host_features.bits().to_le_bytes());
         hasher.finalize().into()
     }
 
@@ -124,6 +161,12 @@ impl AmiManifest {
             if !seen_keys.insert(key.as_str()) {
                 return Err(AmiManifestError::DuplicateSysctlKey(key.clone()));
             }
+            if key == USERFAULTFD_SYSCTL
+                && value.trim() != "0"
+                && self.host_features.contains(HostFeatures::VIVID_USERFAULTFD)
+            {
+                return Err(AmiManifestError::UnrestrictedUserfaultfd(value.clone()));
+            }
         }
 
         Ok(())
@@ -173,6 +216,9 @@ pub enum AmiManifestError {
     EmptySysctlValue(String),
     /// Two sysctl entries specified the same key.
     DuplicateSysctlKey(String),
+    /// The image grants the Vivid monitor's group `/dev/userfaultfd` and also sets
+    /// `vm.unprivileged_userfaultfd` to this non-zero value.
+    UnrestrictedUserfaultfd(String),
     /// Manifest `registry_digest` did not match the active [`MachineRegistry`].
     RegistryDigestMismatch {
         expected: [u8; 32],
@@ -211,6 +257,11 @@ impl fmt::Display for AmiManifestError {
                     "AMI manifest sysctl_profile contains duplicate key '{key}'"
                 )
             }
+            Self::UnrestrictedUserfaultfd(value) => write!(
+                f,
+                "AMI manifest sysctl '{USERFAULTFD_SYSCTL}' is '{value}' on an image with the \
+                 vivid-userfaultfd host feature; it must be 0"
+            ),
             Self::RegistryDigestMismatch { .. } => {
                 f.write_str("AMI manifest registry_digest does not match active MachineRegistry")
             }
