@@ -375,7 +375,7 @@ fn corrupt_whole_get_leaves_no_entry_or_manifest() {
 }
 
 #[test]
-fn whole_get_respects_cache_job_and_tenant_budgets() {
+fn whole_get_respects_accounting_mode_and_cache_job_and_tenant_budgets() {
     let unit = DEFAULT_LEAF_SIZE as u64;
     let len = 3 * unit;
     let data = deterministic_bytes(len as usize, 51);
@@ -414,7 +414,7 @@ fn whole_get_respects_cache_job_and_tenant_budgets() {
                 assert_eq!(cache.tenant_bytes(9), 0);
                 continue;
             }
-            let whole = cache_limit >= len && job_limit >= len && tenant_limit >= len;
+            let whole = mode == CacheAccountingMode::FullBlob && cache_limit >= len;
             assert_eq!(
                 read_at_exact(&resolved.unwrap().file, unit, 4096),
                 data[unit as usize..unit as usize + 4096]
@@ -422,7 +422,7 @@ fn whole_get_respects_cache_job_and_tenant_budgets() {
             assert_eq!(cache.is_unit_present(&id, 0), whole);
             assert_eq!(cache.is_unit_present(&id, 2), whole);
             assert!(cache.stats().accounted_bytes <= cache_limit);
-            let charged = if whole || mode == CacheAccountingMode::FullBlob {
+            let charged = if mode == CacheAccountingMode::FullBlob {
                 len
             } else {
                 unit

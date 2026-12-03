@@ -1221,7 +1221,7 @@ type InflightUnitMap = Mutex<HashMap<(BlobId, u32), Arc<InflightOp<()>>>>;
 #[derive(Clone, Copy)]
 enum FillPolicy {
     Requested,
-    IfSpaceAvailable(Option<JobId>),
+    IfSpaceAvailable,
 }
 
 struct FastHitInfo {
@@ -1858,7 +1858,6 @@ impl PagerCache {
                         blob_id,
                         total_len,
                         (first_unit, last_unit),
-                        pin_for,
                         &bytes,
                         (&blob_path, &presence_path),
                     )?;
@@ -2709,37 +2708,14 @@ impl PagerCache {
         Ok(())
     }
 
-    fn can_keep_whole(
-        &self,
-        state: &CacheState,
-        blob_id: BlobId,
-        job: Option<JobId>,
-        total_len: u64,
-        allocation: u64,
-    ) -> bool {
-        if state.entries.contains_key(&blob_id)
-            || allocation
-                > self
+    fn can_keep_whole(&self, state: &CacheState, blob_id: BlobId, allocation: u64) -> bool {
+        self.config.accounting_mode == CacheAccountingMode::FullBlob
+            && !state.entries.contains_key(&blob_id)
+            && allocation
+                <= self
                     .config
                     .max_cache_bytes
                     .saturating_sub(state.accounted_bytes)
-        {
-            return false;
-        }
-        let (job_cost, tenant_cost) = self.compute_costs(total_len, total_len);
-        job.is_none_or(|job| {
-            state
-                .check_budgets(
-                    job,
-                    &blob_id,
-                    None,
-                    job_cost,
-                    tenant_cost,
-                    self.config.job_limit(),
-                    self.config.max_tenant_bytes,
-                )
-                .is_ok()
-        })
     }
 
     fn commit_verified_get(
@@ -2747,7 +2723,6 @@ impl PagerCache {
         blob_id: BlobId,
         total_len: u64,
         (first, last): (u32, u32),
-        job: Option<JobId>,
         whole: &VerifiedBytes,
         paths: (&Path, &Path),
     ) -> Result<(), PagerError> {
@@ -2756,19 +2731,10 @@ impl PagerCache {
             return Ok(());
         };
         let unit = self.config.fetch_unit_bytes as u64;
-        let start = u64::from(first) * unit;
-        let end = ((u64::from(last) + 1) * unit).min(total_len);
-        let requested_all = start == 0 && end == total_len;
+        let requested_all = first == 0 && u64::from(last) + 1 == total_len.div_ceil(unit);
         let try_whole = !requested_all && {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state
-                .entries
-                .get(&blob_id)
-                .is_some_and(|entry| (first..=last).all(|u| entry.presence.is_present(u)))
-            {
-                return Ok(());
-            }
-            self.can_keep_whole(&state, blob_id, job, total_len, total_len)
+            self.can_keep_whole(&state, blob_id, total_len)
         };
         if try_whole
             && self.commit_units(
@@ -2777,20 +2743,27 @@ impl PagerCache {
                 0,
                 bytes,
                 paths,
-                FillPolicy::IfSpaceAvailable(job),
+                FillPolicy::IfSpaceAvailable,
             )?
         {
             *buffer = None;
             return Ok(());
         }
-        self.commit_units(
-            blob_id,
-            total_len,
-            first,
-            &bytes[start as usize..end as usize],
-            paths,
-            FillPolicy::Requested,
-        )?;
+        for index in first..=last {
+            if self.is_unit_present(&blob_id, index) {
+                continue;
+            }
+            let start = u64::from(index) * unit;
+            let end = (start + unit).min(total_len);
+            self.commit_units(
+                blob_id,
+                total_len,
+                index,
+                &bytes[start as usize..end as usize],
+                paths,
+                FillPolicy::Requested,
+            )?;
+        }
         if requested_all {
             *buffer = None;
         }
@@ -2798,7 +2771,7 @@ impl PagerCache {
     }
 
     /// Commit a contiguous run of verified units. An optional fill stages its write so it can
-    /// decline publication if the actual allocation or a concurrent charge no longer fits.
+    /// decline publication if the actual allocation exceeds the remaining cache space.
     fn commit_units(
         &self,
         blob_id: BlobId,
@@ -2821,7 +2794,7 @@ impl PagerCache {
                 let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.entries.get(&blob_id).map(|e| e.generation)
             };
-            let (opened, staged) = if matches!(policy, FillPolicy::IfSpaceAvailable(_)) {
+            let (opened, staged) = if matches!(policy, FillPolicy::IfSpaceAvailable) {
                 if expected_gen.is_some() {
                     return Ok(false);
                 }
@@ -2876,8 +2849,8 @@ impl PagerCache {
             //    lock, update byte accounting, and run pin-aware LRU eviction — ONLY if `file` is
             //    still the live file at `blob_path` and was not quarantined/replaced.
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let (FillPolicy::IfSpaceAvailable(job), Some(stage)) = (policy, staged.as_ref()) {
-                if !self.can_keep_whole(&guard, blob_id, job, total_len, physical.max(total_len)) {
+            if let Some(stage) = &staged {
+                if !self.can_keep_whole(&guard, blob_id, physical.max(total_len)) {
                     return Ok(false);
                 }
                 // Never replace an existing inode. It can be held even without a presence record.
@@ -3660,6 +3633,129 @@ mod tests {
         assert_eq!(cache.active_tenants(), 0);
     }
 
+    fn whole_get_store(dir: &TempDir) -> (Arc<LocalDirStore>, CacheConfig) {
+        let store = LocalDirStore::open(dir.0.join("store")).unwrap();
+        let mut config = CacheConfig::new(dir.0.join("cache"));
+        config.fetch_unit_bytes = UNIT as usize;
+        config.max_job_bytes = Some(u64::MAX);
+        (Arc::new(store), config)
+    }
+
+    fn put_raw(store: &LocalDirStore, units: u64, byte: u8) -> BlobId {
+        let data = vec![byte; (units * UNIT) as usize];
+        let (id, _) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+        store.put(&id, &data).unwrap();
+        id
+    }
+
+    #[test]
+    fn whole_get_prefetched_unit_fits_the_job_limit() {
+        let dir = TempDir::new("whole-prefetch");
+        let (store, mut config) = whole_get_store(&dir);
+        let id = put_raw(&store, 3, 19);
+        config.accounting_mode = CacheAccountingMode::PresentUnits;
+        config.max_job_bytes = Some(UNIT);
+        let cache = PagerCache::open(config, store).unwrap();
+        let job = JobId::new(2, 1);
+        cache.prefetch_range(id, UNIT + 7, 4).unwrap();
+        assert_eq!(cache.job_charged_bytes(job), 0);
+        let result = cache.resolve(job, id, UNIT + 7, 4).unwrap();
+        assert_eq!(read(&result.file, UNIT + 7, 4), [19; 4]);
+        assert_eq!(cache.job_charged_bytes(job), UNIT);
+        assert!(!cache.is_unit_present(&id, 0));
+        assert!(!cache.is_unit_present(&id, 2));
+        assert_eq!(cache.stats().upstream_fetches, 0);
+    }
+
+    #[test]
+    fn whole_get_fits_beside_a_late_charge_to_the_same_job() {
+        let dir = TempDir::new("whole-late-job");
+        let (store, mut config) = whole_get_store(&dir);
+        let id = put_raw(&store, 3, 19);
+        let other = put_raw(&store, 2, 23);
+        config.accounting_mode = CacheAccountingMode::PresentUnits;
+        config.max_job_bytes = Some(3 * UNIT);
+        let cache = Arc::new(PagerCache::open(config, store).unwrap());
+        let job = JobId::new(2, 1);
+        let inner = Arc::downgrade(&cache);
+        on_step(&cache, move |step| {
+            if step == Step::Present {
+                let cache = inner.upgrade().unwrap();
+                drop(cache.resolve(job, other, 0, 2 * UNIT).unwrap());
+                assert_eq!(cache.job_charged_bytes(job), 2 * UNIT);
+            }
+        });
+        let result = cache.resolve(job, id, UNIT, 4).unwrap();
+        assert_eq!(read(&result.file, UNIT, 4), [19; 4]);
+        assert_eq!(cache.job_charged_bytes(job), 3 * UNIT);
+        assert!(cache.is_pinned(&id) && cache.is_pinned(&other));
+    }
+
+    #[test]
+    fn whole_get_evicts_between_requested_unit_writes() {
+        let dir = TempDir::new("whole-unit-eviction");
+        let (store, mut config) = whole_get_store(&dir);
+        let id = put_raw(&store, 3, 19);
+        let victim = put_raw(&store, 2, 23);
+        config.max_cache_bytes = 2 * UNIT;
+        let cache = PagerCache::open(config, store).unwrap();
+        cache.prefetch_range(victim, 0, 2 * UNIT).unwrap();
+        let victim_path = cache.blob_file_path(&victim).unwrap();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&writes);
+        on_step(&cache, move |step| {
+            if step == Step::Written {
+                seen.lock().unwrap().push(victim_path.exists());
+            }
+        });
+        let result = cache.resolve(JobId::new(2, 1), id, UNIT, 2 * UNIT).unwrap();
+        assert_eq!(*writes.lock().unwrap(), [true, false]);
+        assert!(read(&result.file, UNIT, 2 * UNIT) == vec![19; (2 * UNIT) as usize]);
+        assert!(!cache.is_unit_present(&id, 0));
+        assert_eq!(cache.stats().evictions, 1);
+        assert_eq!(cache.stats().upstream_fetches, 0);
+    }
+
+    #[test]
+    fn whole_get_reuses_a_held_inode_without_a_presence_record() {
+        let dir = TempDir::new("whole-held");
+        let (store, config) = whole_get_store(&dir);
+        let id = put_raw(&store, 3, 19);
+        let cache = PagerCache::open(config.clone(), store.clone()).unwrap();
+        let path = cache.blob_file_path(&id).unwrap();
+        let held = File::create_new(&path).unwrap();
+        held.try_lock_shared().unwrap();
+        drop(cache);
+        let cache = PagerCache::open(config, store).unwrap();
+        assert!(!cache.presence_file_path(&id).unwrap().exists());
+        let result = cache.resolve(JobId::new(2, 1), id, UNIT, 4).unwrap();
+        let ino = held.metadata().unwrap().ino();
+        assert_eq!(result.file.metadata().unwrap().ino(), ino);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), ino);
+        assert_eq!(read(&held, UNIT, 4), [19; 4]);
+        assert!(!cache.is_unit_present(&id, 0));
+        assert!(!cache.is_unit_present(&id, 2));
+    }
+
+    #[test]
+    fn whole_get_keeps_an_unpinned_victim_when_only_one_unit_fits() {
+        let dir = TempDir::new("whole-free-room");
+        let (store, mut config) = whole_get_store(&dir);
+        let id = put_raw(&store, 3, 19);
+        let victim = put_raw(&store, 2, 23);
+        config.max_cache_bytes = 3 * UNIT;
+        let cache = PagerCache::open(config, store).unwrap();
+        cache.prefetch_range(victim, 0, 2 * UNIT).unwrap();
+        assert!(!cache.is_pinned(&victim));
+        let result = cache.resolve(JobId::new(2, 1), id, UNIT, 4).unwrap();
+        assert_eq!(read(&result.file, UNIT, 4), [19; 4]);
+        assert_eq!(cache.stats().evictions, 0);
+        assert!(cache.is_unit_present(&victim, 0) && cache.is_unit_present(&victim, 1));
+        assert!(cache.blob_file_path(&victim).unwrap().exists());
+        assert!(!cache.is_unit_present(&id, 0));
+        assert!(!cache.is_unit_present(&id, 2));
+    }
+
     #[test]
     fn a_replaced_whole_get_write_records_only_the_retry() {
         let dir = TempDir::new("whole-replaced");
@@ -3681,7 +3777,7 @@ mod tests {
         });
         let job = JobId::new(2, 1);
         let result = cache.resolve(job, id, 0, 3 * UNIT).unwrap();
-        assert_eq!(writes.load(Ordering::Relaxed), 2);
+        assert_eq!(writes.load(Ordering::Relaxed), 4);
         assert!(read(&result.file, 0, 3 * UNIT) == data);
         assert!((0..3).all(|u| cache.is_unit_present(&id, u)));
         assert_eq!(cache.stats().upstream_fetches, 0);
@@ -3706,7 +3802,7 @@ mod tests {
                 0,
                 &data,
                 (&file, &record),
-                FillPolicy::IfSpaceAvailable(None),
+                FillPolicy::IfSpaceAvailable,
             )
             .unwrap();
         assert!(!cache.contains_blob(&id));
@@ -3716,46 +3812,31 @@ mod tests {
     }
 
     #[test]
-    fn a_late_tenant_charge_discards_only_the_unrequested_units() {
-        let dir = TempDir::new("whole-late-tenant");
-        let store = LocalDirStore::open(dir.0.join("store")).unwrap();
-        let data = vec![19; (3 * UNIT) as usize];
-        let (id, _) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
-        store.put(&id, &data).unwrap();
-        let other = &data[..(2 * UNIT) as usize];
-        let (held_id, sidecar) =
-            LeafManifest::compute(BlobClass::Data, other, DEFAULT_LEAF_SIZE).unwrap();
-        store.put(&held_id, other).unwrap();
-        store.put_leaf_manifest(&held_id, &sidecar).unwrap();
-        let mut config = CacheConfig::new(dir.0.join("cache"));
-        config.fetch_unit_bytes = UNIT as usize;
-        config.accounting_mode = CacheAccountingMode::PresentUnits;
-        config.max_tenant_bytes = Some(3 * UNIT);
-        let cache = PagerCache::open(config, Arc::new(store)).unwrap();
-        let (holder, job) = (JobId::new(2, 2), JobId::new(2, 3));
-        cache.register_job_tenant(job, 17);
-        let held = cache.resolve(holder, held_id, 0, 2 * UNIT).unwrap();
-        let state = Arc::clone(&cache.state);
+    fn whole_get_rechecks_free_room_after_staging() {
+        let dir = TempDir::new("whole-late-fill");
+        let (store, mut config) = whole_get_store(&dir);
+        let id = put_raw(&store, 3, 19);
+        let victim = put_raw(&store, 2, 23);
+        config.max_cache_bytes = 3 * UNIT;
+        let cache = Arc::new(PagerCache::open(config, store).unwrap());
+        let inner = Arc::downgrade(&cache);
+        let mut once = true;
         on_step(&cache, move |step| {
-            if step == Step::Written {
-                state.lock().unwrap().register_job_tenant(
-                    holder,
-                    17,
-                    CacheAccountingMode::PresentUnits,
-                );
+            if step == Step::Written && std::mem::take(&mut once) {
+                inner
+                    .upgrade()
+                    .unwrap()
+                    .prefetch_range(victim, 0, 2 * UNIT)
+                    .unwrap();
             }
         });
+        let job = JobId::new(2, 3);
         let result = cache.resolve(job, id, UNIT, 4096).unwrap();
-        assert_eq!(
-            read(&result.file, UNIT, UNIT),
-            data[UNIT as usize..2 * UNIT as usize]
-        );
+        assert_eq!(read(&result.file, UNIT, 4096), vec![19; 4096]);
         assert!(!cache.is_unit_present(&id, 0));
         assert!(!cache.is_unit_present(&id, 2));
-        assert_eq!(cache.job_charged_bytes(job), UNIT);
-        assert_eq!(cache.tenant_bytes(17), 3 * UNIT);
-        assert_eq!(read(&held.file, 0, 2 * UNIT), other);
-        assert!(cache.is_pinned(&held_id));
+        assert_eq!(cache.job_charged_bytes(job), file_charge(3 * UNIT, UNIT));
+        assert!(cache.is_unit_present(&victim, 0) && cache.is_unit_present(&victim, 1));
         assert_eq!(cache.stats().evictions, 0);
     }
 
