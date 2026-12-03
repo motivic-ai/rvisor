@@ -846,13 +846,47 @@ fn replay_collects_only_until_the_first_server_takes_the_service() {
 }
 
 thread_local! {
+    pub(super) static AFTER_CREATE_COMMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static WAIT_TIME: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    pub(super) static AFTER_SYNC_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static AFTER_OPEN_SETTLED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static READ_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<u64>>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static AFTER_ADD_LOOKUP: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static AFTER_CATALOG_INSERT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[derive(Default)]
+pub(super) struct ReadWaitTime(Option<Instant>);
+
+impl ReadWaitTime {
+    pub(super) fn contended(&mut self, id: u64) {
+        self.0.get_or_insert_with(Instant::now);
+        if let Some(seen) = READ_WAIT.take() {
+            let _ = seen.send(id);
+        }
+    }
+}
+
+impl Drop for ReadWaitTime {
+    fn drop(&mut self) {
+        if let Some(start) = self.0 {
+            WAIT_TIME.set(WAIT_TIME.get() + start.elapsed());
+        }
+    }
 }
 
 type Voter = Arc<RaftNode<DataRaftStateMachine>>;
 
 pub(super) fn three_voters() -> (Vec<Voter>, usize) {
+    three_voters_in(None)
+}
+
+fn three_voters_in(dir: Option<&std::path::Path>) -> (Vec<Voter>, usize) {
     use rvisor_infra_log::raft::BoundRaftNode;
 
     let voters: Vec<_> = (1..=3)
@@ -863,7 +897,13 @@ pub(super) fn three_voters() -> (Vec<Voter>, usize) {
     let nodes: Vec<_> = voters
         .into_iter()
         .map(|(id, bound)| {
-            let mut cfg = RaftConfig::new(id, membership.clone(), WalDurability::InMemory, None);
+            let path = dir.map(|d| d.join(id.to_string()));
+            let mode = if path.is_some() {
+                WalDurability::WriteOnly
+            } else {
+                WalDurability::InMemory
+            };
+            let mut cfg = RaftConfig::new(id, membership.clone(), mode, path);
             cfg.default_timeout = Duration::from_millis(500);
             cfg.election_timeout_min_ms = 1_000;
             cfg.election_timeout_max_ms = 2_000;
@@ -882,8 +922,11 @@ pub(super) fn three_voters() -> (Vec<Voter>, usize) {
     (nodes, leader)
 }
 
-fn publisher_cluster() -> (Vec<Voter>, Voter, DataService) {
-    let (nodes, leader) = three_voters();
+pub(super) fn publisher_cluster() -> (Vec<Voter>, Voter, DataService) {
+    publisher_on(three_voters())
+}
+
+fn publisher_on((nodes, leader): (Vec<Voter>, usize)) -> (Vec<Voter>, Voter, DataService) {
     let leader = &nodes[leader];
     let service = DataService::with_raft_log(
         DataServiceConfig::default(),
@@ -1239,13 +1282,14 @@ fn a_timed_out_create_retires_the_gate_for_writers_holding_the_entry() {
     }
     let entry = original.get().unwrap();
     assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
-    assert!(matches!(
-        server.service().durable_gate(entry),
-        Err(DataError::NotFound(_))
-    ));
+    let refusal = server.service().durable_gate(entry).map(drop);
+    assert!(
+        matches!(&refusal, Err(DataError::NotFound(reason)) if reason == "creation of object 1 was not confirmed"),
+        "{refusal:?}"
+    );
     assert!(matches!(
         server.service().open_existing(entry),
-        Err(DataError::NotLeader { .. })
+        Err(DataError::NotLeader { msg, .. }) if msg == UNCONFIRMED
     ));
 }
 
@@ -1269,3 +1313,474 @@ fn publisher_keeps_a_logged_entry_when_its_gate_refuses_the_create() {
     };
     assert_eq!(counter.get(), 9);
 }
+
+pub(super) fn dispatch_add(svc: &DataService, id: u64) -> Result<i64, DataError> {
+    let mut req = BinWriter::new();
+    req.write_u64(id);
+    req.write_i64(7);
+    let mut out = BinWriter::new();
+    svc.dispatch_frame(
+        Opcode::CounterAdd,
+        FLAG_DURABLE,
+        1,
+        req.into_vec(),
+        &mut out,
+    )
+    .0?;
+    BinReader::new(out.as_slice()).read_i64()
+}
+
+pub(super) fn wait_for(mut ready: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(8);
+    while !ready() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+type FinishPublisher<'a> = Box<dyn FnOnce() -> Result<CreateOrOpenResp, DataError> + 'a>;
+
+const UNCONFIRMED: &str = "the object's creation is not confirmed";
+
+fn pending_counter() -> CreateOrOpenReq {
+    CreateOrOpenReq::named(ObjectKind::Counter, "pending", "counter")
+}
+
+fn partition_followers(nodes: &[Voter], leader: &Voter, partition: bool) {
+    for node in nodes.iter().filter(|n| !Arc::ptr_eq(n, leader)) {
+        node.set_partitioned(partition);
+    }
+}
+
+fn create_indices(service: &DataService, id: u64) -> Vec<u64> {
+    let mut prefix = BinWriter::new();
+    prefix.write_u8(WAL_CMD_CREATE_OBJECT);
+    prefix.write_u64(id);
+    service
+        .log()
+        .replay_from(1)
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.payload.starts_with(prefix.as_slice()))
+        .map(|entry| entry.index)
+        .collect()
+}
+
+fn with_paused_publisher(
+    (nodes, leader, service): (Vec<Voter>, Voter, DataService),
+    check: impl FnOnce(
+        &DataService,
+        &[Voter],
+        &Voter,
+        &mut crate::DataClient,
+        &mut crate::DataClient,
+        FinishPublisher<'_>,
+    ),
+) {
+    let (server, mut client) = serve_without_reaper(service);
+    let followers: Vec<_> = nodes.iter().filter(|n| !Arc::ptr_eq(n, &leader)).collect();
+    let follower = DataService::from_raft_node(
+        DataServiceConfig::default(),
+        followers[0].clone(),
+        HashMap::new(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(crate::ManualClock::new(1000)),
+    )
+    .unwrap();
+    let (_follower_server, mut observer) = serve_without_reaper(follower);
+    let term = leader.leader_term();
+    std::thread::scope(|scope| {
+        let svc = server.service();
+        let (hook, inserted, release) = super::parked_export::pause();
+        let publish_req = pending_counter();
+        let publisher = scope.spawn(move || {
+            AFTER_CATALOG_INSERT.set(Some(hook));
+            let mut body = BinWriter::new();
+            publish_req.encode(&mut body);
+            let mut out = BinWriter::new();
+            svc.dispatch_frame(Opcode::CreateOrOpenObject, 0, 1, body.into_vec(), &mut out)
+                .0?;
+            CreateOrOpenResp::decode(&mut BinReader::new(out.as_slice()))
+        });
+        let finish: FinishPublisher<'_> = Box::new(move || {
+            let _ = release.send(());
+            publisher.join().unwrap()
+        });
+        if let Err(err) = inserted.recv_timeout(Duration::from_secs(8)) {
+            let publisher = finish();
+            panic!("publisher missed catalog insertion: {err}, {publisher:?}");
+        }
+        check(svc, &nodes, &leader, &mut client, &mut observer, finish);
+    });
+    assert_eq!(leader.leader_term(), term);
+}
+
+#[test]
+fn named_opener_before_publication_refuses_without_appending() {
+    let dir = super::tests::fresh_dir("publisher-voters");
+    let (nodes, leader) = three_voters_in(Some(&dir.0));
+    let wal = dir.0.join((leader + 1).to_string()).join("raft.wal");
+    // RaftNode::last_index reports the commit index and cannot see an isolated proposal.
+    let tail = || {
+        let copy = super::tests::fresh_dir("publisher-tail");
+        std::fs::copy(&wal, copy.0.join("raft.wal")).unwrap();
+        let (_, state) =
+            rvisor_infra_log::raft::RaftWal::open_and_recover(&copy.0, WalDurability::WriteOnly)
+                .unwrap();
+        state.entries.last().unwrap().index
+    };
+    with_paused_publisher(
+        publisher_on((nodes, leader)),
+        |svc, nodes, leader, client, follower, finish| {
+            let open = |c: &mut crate::DataClient, flags| {
+                c.open_object_with_flags("pending", "counter", Some(ObjectKind::Counter), flags)
+                    .map(|r| r.object_id)
+                    .map_err(|e| e.status_code())
+            };
+            let before = tail();
+            partition_followers(nodes, leader, true);
+            let start = Instant::now();
+            let answer = client.create_or_open(&pending_counter());
+            let elapsed = start.elapsed();
+            let after = tail();
+            partition_followers(nodes, leader, false);
+            // On the old submitting opener its timed-out proposal can now reach every voter.
+            if after > before {
+                wait_for(|| nodes.iter().all(|n| n.applied_index() > before));
+            }
+            let stale = open(follower, FLAG_STALE_OK);
+            let linear = open(client, 0);
+            let published = finish().unwrap();
+            let id = published.object_id;
+            let committed = wait_for(|| {
+                nodes
+                    .iter()
+                    .all(|n| n.applied_index() >= leader.last_index())
+            });
+            let indices = create_indices(svc, id);
+            assert!(
+                matches!(&answer, Err(DataError::NotLeader { msg, .. }) if msg == UNCONFIRMED),
+                "{answer:?} after {elapsed:?}, indices {before}->{after}, follower={stale:?}, leader={linear:?}, CREATEs={indices:?}"
+            );
+            assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
+            assert_eq!((before, after), (1, 1));
+            assert_eq!(
+                (stale, linear),
+                (
+                    Err(crate::StatusCode::NotFound),
+                    Err(crate::StatusCode::NotFound)
+                )
+            );
+            assert!(published.created && committed);
+            assert_eq!(
+                (open(client, 0), open(follower, FLAG_STALE_OK)),
+                (Ok(id), Ok(id))
+            );
+            assert_eq!(client.counter_get(id, false).unwrap(), 0);
+            assert_eq!(indices, [before + 1]);
+        },
+    );
+}
+
+fn behind_publishing_counter(heal_before_timeout: bool) {
+    let (nodes, leader, mut service) = publisher_cluster();
+    service.cfg.time_durable_writes = true;
+    let (server, mut publisher) = serve_without_reaper(service);
+    let svc = server.service();
+    svc.recover_leadership().unwrap();
+    let before = leader.commit_index();
+    let term = leader.leader_term();
+    let mut opener = crate::DataClient::connect(server.bound_addr()).unwrap();
+    opener
+        .set_timeouts(Some(Duration::from_secs(8)), Some(Duration::from_secs(8)))
+        .unwrap();
+    partition_followers(&nodes, &leader, true);
+    let publishing = std::thread::spawn(move || publisher.create_or_open(&pending_counter()));
+    let in_commit = wait_for(|| {
+        publishing.is_finished()
+            || svc
+                .lookup_object_unchecked(1)
+                .is_ok_and(|entry| entry.wal_create_mu.try_lock().is_err())
+    }) && !publishing.is_finished();
+    let waits = svc.durable_timing().gate_waits;
+    let opening = std::thread::spawn(move || (opener.create_or_open(&pending_counter()), opener));
+    let waiting = wait_for(|| {
+        svc.durable_timing().gate_waits > waits || opening.is_finished() || publishing.is_finished()
+    }) && svc.durable_timing().gate_waits > waits
+        && !opening.is_finished()
+        && !publishing.is_finished();
+    if heal_before_timeout {
+        partition_followers(&nodes, &leader, false);
+    }
+    let published = publishing.join().unwrap();
+    let (opened, mut opener) = opening.join().unwrap();
+    partition_followers(&nodes, &leader, false);
+    assert!(
+        in_commit && waiting,
+        "in_commit={in_commit}, waiting={waiting}, publisher={published:?}, opener={opened:?}"
+    );
+    assert!(wait_for(|| nodes
+        .iter()
+        .all(|n| n.applied_index() > before)));
+    assert_eq!(leader.leader_term(), term);
+    let creates = create_indices(svc, 1);
+    if heal_before_timeout {
+        let published = published.unwrap();
+        let opened = opened.unwrap();
+        assert!(published.created && !opened.created);
+        assert_eq!((published.object_id, opened.object_id), (1, 1));
+    } else {
+        assert!(
+            matches!(published, Err(DataError::Timeout(_))),
+            "{published:?}"
+        );
+        let recovered = svc.recover_leadership().unwrap();
+        let reopened = opener.create_or_open(&pending_counter()).unwrap();
+        assert!(
+            matches!(&opened, Err(DataError::NotLeader { msg, .. }) if msg == UNCONFIRMED),
+            "{opened:?}, CREATEs={creates:?}, recovered={recovered}, reopened={reopened:?}"
+        );
+        assert_eq!((reopened.object_id, reopened.created), (1, false));
+    }
+    assert_eq!(creates, [2]);
+    assert_eq!((before, leader.last_index()), (1, 2));
+}
+
+#[test]
+fn named_opener_waiting_for_a_timed_out_publisher_refuses_confirmation() {
+    behind_publishing_counter(false);
+}
+
+#[test]
+fn named_opener_waiting_for_a_committed_publisher_observes_its_id() {
+    behind_publishing_counter(true);
+}
+
+#[test]
+fn publisher_rollback_preserves_the_held_writers_resync_refusal() {
+    with_paused_publisher(
+        publisher_cluster(),
+        |svc, nodes, leader, client, follower, finish| {
+            let id = 1;
+            partition_followers(nodes, leader, true);
+            let helper = client.counter_add(id, 1, true);
+            partition_followers(nodes, leader, false);
+            let committed = wait_for(|| nodes.iter().all(|n| n.applied_index() == 2));
+            let handle = follower.open_object_with_flags(
+                "pending",
+                "counter",
+                Some(ObjectKind::Counter),
+                FLAG_STALE_OK,
+            );
+            if !matches!(helper, Err(DataError::Timeout(_)))
+                || !committed
+                || !matches!(&handle, Ok(r) if r.object_id == id)
+            {
+                let published = finish();
+                panic!(
+                    "add={helper:?}, committed={committed}, open={handle:?}, publisher={published:?}"
+                );
+            }
+            let (hook, lookup, release) = super::parked_export::pause();
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(move || {
+                    AFTER_ADD_LOOKUP.set(Some(hook));
+                    dispatch_add(svc, id)
+                });
+                let entered = lookup.recv_timeout(Duration::from_secs(8));
+                let recovered = svc.recover_leadership();
+                let open = client.open_object("pending", "counter", Some(ObjectKind::Counter));
+                let publisher = finish();
+                let _ = release.send(());
+                let held = writer.join().unwrap();
+                entered.unwrap();
+                assert_eq!((recovered.unwrap(), open.unwrap().object_id), (2, id));
+                assert!(
+                    matches!(publisher, Err(DataError::Timeout(_))),
+                    "{publisher:?}"
+                );
+                let before = leader.applied_index();
+                let fresh = client
+                    .open_object("pending", "counter", Some(ObjectKind::Counter))
+                    .unwrap()
+                    .object_id;
+                let added = client.counter_add(fresh, 7, true).unwrap();
+                assert_eq!(
+                    (fresh, before, added, leader.applied_index()),
+                    (id, 2, 7, 3)
+                );
+                assert!(
+                    matches!(&held, Err(DataError::NotLeader {msg, ..}) if msg == "object state was replaced by a resync"),
+                    "{held:?}"
+                );
+            });
+        },
+    );
+}
+
+fn bind_after_two_replays(skip_record: bool) {
+    let src = super::tests::fresh_dir("split-source");
+    let dst = super::tests::fresh_dir("split-destination");
+    let (source, service) = group_commit_service(&src.0);
+    let (server, mut client) = serve_without_reaper(service);
+    let named = |name| CreateOrOpenReq::named(ObjectKind::Counter, "split", name);
+    client.create_or_open(&named("seed")).unwrap();
+    let image = server
+        .service()
+        .encode_snapshot(1, source.leader_term())
+        .unwrap();
+    client.create_or_open(&named("second")).unwrap();
+    if skip_record {
+        client.create_or_open(&named("third")).unwrap();
+    }
+    let first_end = source.last_index();
+    let (sid, _) = client.open_session(60_000, "ordinary").unwrap();
+    let id = attached_counter(server.service(), sid);
+    assert_eq!(client.counter_add(id, 7, true).unwrap(), 7);
+    let (log, boot) = group_commit_service(&dst.0);
+    assert_eq!(boot.restore_snapshot(&image).unwrap().0, 1);
+    for e in source.replay_from(1).unwrap() {
+        assert_eq!(log.append(&e.payload).unwrap(), e.index);
+        if e.index == first_end {
+            if skip_record {
+                log.compact_up_to(2).unwrap();
+            }
+            assert_eq!(boot.sync_from_log().unwrap(), first_end);
+        }
+    }
+    assert_eq!(boot.sync_from_log().unwrap(), first_end + 2);
+    let (_server, mut bound) = serve_without_reaper(boot);
+    let read = bound.counter_get(id, false).map_err(|e| e.status_code());
+    let observed = (id, read, delete_count(&log, id), log.last_index());
+    if skip_record {
+        assert_eq!(observed, (4, Ok(7), 0, 5));
+    } else {
+        assert_eq!(observed, (3, Err(crate::error::StatusCode::NotFound), 1, 5));
+    }
+}
+
+#[test]
+fn binding_after_split_checkpoint_replay_deletes_the_ordinary_counter() {
+    bind_after_two_replays(false);
+}
+
+#[test]
+fn contiguous_replay_after_a_gap_keeps_the_ordinary_counter() {
+    bind_after_two_replays(true);
+}
+
+#[derive(Clone, Copy)]
+enum EphemeralEnd {
+    Delete,
+    SessionClose,
+    Expiry,
+}
+
+fn retire_after_failed_lazy_create(end: EphemeralEnd) {
+    let dir = super::tests::fresh_dir("lazy-create");
+    let clock = Arc::new(crate::ManualClock::new(1000));
+    let log = Arc::new(
+        LocalWalDataLog::open(&dir.0, crate::DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        clock.clone(),
+    )
+    .unwrap();
+    let (server, mut client) = serve_without_reaper(svc);
+    let sid = if matches!(end, EphemeralEnd::SessionClose) {
+        client.open_session(60_000, "ordinary").unwrap().0
+    } else {
+        0
+    };
+    let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "lazy", sid);
+    if matches!(end, EphemeralEnd::Expiry) {
+        req.ttl_ms = 5;
+    }
+    let id = client.create_or_open(&req).unwrap().object_id;
+    assert_eq!(client.counter_add(id, 11, false).unwrap(), 11);
+    assert_eq!(log.last_index(), 0);
+    log.fail_next_syncs(2);
+    let set = client.counter_set(id, 90, true);
+    assert!(matches!(set, Err(DataError::Timeout(_))), "{set:?}");
+    let results = [0, 1].map(|_| {
+        let removed = match end {
+            EphemeralEnd::Delete => client.delete_object(id).map(u32::from),
+            EphemeralEnd::SessionClose => client.close_session(sid),
+            EphemeralEnd::Expiry => {
+                clock.advance_ms(10);
+                server.service().tick_reaper();
+                Ok(0)
+            }
+        }
+        .map_err(|e| e.status_code());
+        let read = client.counter_get(id, false).map_err(|e| e.status_code());
+        (removed, read, log.last_index())
+    });
+    let first = u32::from(!matches!(end, EphemeralEnd::Expiry));
+    assert_eq!(
+        results,
+        [
+            (Ok(first), Err(crate::StatusCode::NotFound), 1),
+            (Ok(0), Err(crate::StatusCode::NotFound), 1)
+        ]
+    );
+}
+
+#[test]
+fn delete_after_failed_lazy_create_retires_the_published_counter() {
+    retire_after_failed_lazy_create(EphemeralEnd::Delete);
+}
+
+#[test]
+fn session_close_after_failed_lazy_create_retires_the_published_counter() {
+    retire_after_failed_lazy_create(EphemeralEnd::SessionClose);
+}
+
+#[test]
+fn expiry_after_failed_lazy_create_retires_the_published_counter() {
+    retire_after_failed_lazy_create(EphemeralEnd::Expiry);
+}
+
+#[test]
+fn local_named_opener_waits_for_the_publishers_group_commit() {
+    let dir = super::tests::fresh_dir("waiting-opener");
+    let (log, mut service) = group_commit_service(&dir.0);
+    service.cfg.time_durable_writes = true;
+    let (server, mut publisher) = serve_without_reaper(service);
+    let mut opener = crate::DataClient::connect(server.bound_addr()).unwrap();
+    opener
+        .set_timeouts(Some(Duration::from_secs(8)), Some(Duration::from_secs(8)))
+        .unwrap();
+    log.set_bench_sync_delay(Duration::from_millis(300));
+    let publishing = std::thread::spawn(move || publisher.create_or_open(&pending_counter()));
+    let submitted = wait_for(|| log.last_index() == 1 || publishing.is_finished());
+    let waits = server.service().durable_timing().gate_waits;
+    let opening = std::thread::spawn(move || opener.create_or_open(&pending_counter()));
+    let waiting = wait_for(|| {
+        server.service().durable_timing().gate_waits > waits
+            || publishing.is_finished()
+            || opening.is_finished()
+    }) && server.service().durable_timing().gate_waits > waits
+        && !publishing.is_finished()
+        && !opening.is_finished();
+    let published = publishing.join().unwrap();
+    let opened = opening.join().unwrap();
+    let published = published.unwrap();
+    let opened = opened.unwrap();
+    assert!(submitted && waiting);
+    assert!(published.created && !opened.created);
+    assert_eq!(published.object_id, opened.object_id);
+    drop((server, log));
+    let (log, service) = group_commit_service(&dir.0);
+    assert_eq!(log.last_index(), 1);
+    assert_eq!(create_indices(&service, opened.object_id), [1]);
+}
+
+#[path = "publication.rs"]
+mod publication;
