@@ -1614,16 +1614,20 @@ impl PersistedGpuScrubAdapter {
         }
     }
 
+    /// Starts the thread that scrubs dirty slots. It calls `eligible` once, first, and never
+    /// scrubs a slot that is not among what it returns.
     pub(crate) fn start_scrubbing(
         self: &Arc<Self>,
         stop: Arc<AtomicBool>,
+        eligible: impl FnOnce() -> Vec<GpuSlotKey> + Send + 'static,
     ) -> io::Result<ScrubThread> {
-        self.start_scrubbing_with_log(stop, io::stderr())
+        self.start_scrubbing_with_log(stop, eligible, io::stderr())
     }
 
     fn start_scrubbing_with_log(
         self: &Arc<Self>,
         stop: Arc<AtomicBool>,
+        eligible: impl FnOnce() -> Vec<GpuSlotKey> + Send + 'static,
         mut log: impl Write + Send + 'static,
     ) -> io::Result<ScrubThread> {
         let (wake, rx) = mpsc::sync_channel(1);
@@ -1648,6 +1652,7 @@ impl PersistedGpuScrubAdapter {
                 }
                 let _hold = HoldOnExit(&adapter, &stopping);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let eligible = eligible();
                     let mut failed = BTreeSet::new();
                     while !stopping.load(Ordering::Acquire) {
                         for slot in adapter.dirty_slots() {
@@ -1655,6 +1660,14 @@ impl PersistedGpuScrubAdapter {
                                 return;
                             }
                             if failed.contains(&slot) {
+                                continue;
+                            }
+                            if !eligible.contains(&slot) {
+                                let _ = writeln!(
+                                    log,
+                                    "rvisor-worker: GPU slot {slot:?}: the driver's report at start does not give it; it serves no job until the worker is restarted"
+                                );
+                                failed.insert(slot);
                                 continue;
                             }
                             match adapter.scrub_slot(&slot) {

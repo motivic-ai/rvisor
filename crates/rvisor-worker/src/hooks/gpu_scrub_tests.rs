@@ -71,6 +71,18 @@ echo "scrub: clean card=$1${suffix-} covered_mib=1"
         boot: &str,
         timeout: Duration,
     ) -> (Arc<PersistedGpuScrubAdapter>, ScrubThread) {
+        let (adapter, stop) = self.adapter(slots, boot, timeout);
+        let eligible = slots.to_vec();
+        let worker = adapter.start_scrubbing(stop, move || eligible).unwrap();
+        (adapter, worker)
+    }
+
+    fn adapter(
+        &self,
+        slots: &[GpuSlotKey],
+        boot: &str,
+        timeout: Duration,
+    ) -> (Arc<PersistedGpuScrubAdapter>, Arc<AtomicBool>) {
         let stop = Arc::new(AtomicBool::new(false));
         let command = CommandGpuScrubber {
             worker_binary: std::env::current_exe()
@@ -93,8 +105,7 @@ echo "scrub: clean card=$1${suffix-} covered_mib=1"
             )
             .unwrap(),
         );
-        let worker = adapter.start_scrubbing(stop).unwrap();
-        (adapter, worker)
+        (adapter, stop)
     }
 
     fn calls(&self) -> Vec<String> {
@@ -139,6 +150,55 @@ fn failure(adapter: &PersistedGpuScrubAdapter, slot: &GpuSlotKey) -> Option<Stri
         } => Some(message),
         _ => None,
     }
+}
+
+#[test]
+fn a_slot_the_driver_report_does_not_give_is_never_scrubbed() {
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let f = Fixture::new();
+    let slots = [card(1), card(2)];
+    let (a, stop) = f.adapter(&slots, "boot", BOUND);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    // The report is read on the scrub thread, and nothing is scrubbed before it returns.
+    let (read, reading) = mpsc::channel();
+    let (ran, ran_on) = mpsc::channel();
+    let eligible = move || {
+        ran.send(thread::current().id()).unwrap();
+        let _ = reading.recv_timeout(BOUND);
+        vec![slots[1]]
+    };
+    let worker = a
+        .start_scrubbing_with_log(stop, eligible, Log(log.clone()))
+        .unwrap();
+    assert_ne!(ran_on.recv_timeout(BOUND).unwrap(), thread::current().id());
+    assert!(f.calls().is_empty());
+    assert_eq!(a.clean_slot_count(), 0);
+    read.send(()).unwrap();
+    until("the given slot clean", || a.clean_slot_count() == 1);
+    // A later pass does not try the other slot or name it again: the third wake is taken
+    // only once the pass the first one started has ended.
+    for _ in 0..3 {
+        worker.wake.send(()).unwrap();
+    }
+    assert_eq!(f.calls(), [slots[1].uuid.to_string()]);
+    assert!(a.slot_state(&slots[0]).unwrap().is_dirty());
+    assert!(a.acquire_clean_slots(JobId::new(1, 2), 2).is_err());
+    assert_eq!(
+        String::from_utf8(log.lock().unwrap().clone()).unwrap(),
+        format!(
+            "rvisor-worker: GPU slot {:?}: the driver's report at start does not give it; it serves no job until the worker is restarted\n",
+            slots[0]
+        )
+    );
 }
 
 #[test]
@@ -535,7 +595,11 @@ fn gpu_scrub_error_log_panic_holds_clean_card() {
     adapter.scrub_slot(&slots[0]).unwrap();
     fs::create_dir(marks.join(slots[1].stable_filename())).unwrap();
     let mut scanner = adapter
-        .start_scrubbing_with_log(Arc::new(AtomicBool::new(false)), PanicWriter)
+        .start_scrubbing_with_log(
+            Arc::new(AtomicBool::new(false)),
+            move || slots.to_vec(),
+            PanicWriter,
+        )
         .unwrap();
     let thread = scanner.thread.take().unwrap();
     until("scanner exit", || thread.is_finished());

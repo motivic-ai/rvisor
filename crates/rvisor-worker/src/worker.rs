@@ -2211,22 +2211,6 @@ fn run_with(
     let identity = config.identity.clone().unwrap_or_else(default_identity);
     let probe_us = elapsed_us(probe_start);
 
-    // The slots of the scrub manager, read before the join anchors the lease: the driver query
-    // opens every card, which takes seconds a card on a host without persistence mode.
-    let gpu_root = config
-        .gpu_broker_manager
-        .as_ref()
-        .map(|m| m.config().sysfs_root.clone());
-    let broker_flags = config.gpu_broker_cgroup_parent.is_some()
-        && config.gpu_broker_uid.is_some_and(|uid| uid != 0)
-        && config.gpu_broker_gid.is_some();
-    let gpu_slots = (config.gpu_scrub_adapter.is_none()
-        && (probe.gpu_count != 0 || gpu_root.is_some() || broker_flags))
-        .then(|| {
-            let root = gpu_root.as_deref().unwrap_or(Path::new("/"));
-            host_gpu_slots(root, &mut io::stderr())
-        });
-
     // 2. Bind the switch tunnel UDP socket (with `--net`), then `--listen`, without DNS
     // lookups for IP literals. The tunnel address is then known for `JoinRequest`, and a
     // worker that cannot bind it exits before it listens or joins.
@@ -2503,10 +2487,12 @@ fn run_with(
             None
         };
         open_host_gpu_cleanup(
-            gpu_slots,
+            probe.gpu_count,
+            gpu_broker.as_ref().map(|m| m.config().sysfs_root.as_path()),
             journal.dir().join("gpu-clean-marks"),
             command,
             recovery,
+            &mut io::stderr(),
         )?
     };
     if let Some(manager) = &gpu_broker {
@@ -2741,15 +2727,9 @@ fn host_gpu_slots(root: &Path, log: &mut impl Write) -> Vec<rvisor_warden_gpu::s
             None
         }
     };
-    let Some(mut nv) = nv else {
+    let Some(nv) = nv else {
         return Vec::new();
     };
-    if let Err(err) = nv.populate_driver_details() {
-        let _ = writeln!(
-            log,
-            "rvisor-worker: GPU driver query: {err}; slots are those procfs alone gives"
-        );
-    }
     let unreadable = nv
         .gpu_errors
         .iter()
@@ -2768,15 +2748,39 @@ fn host_gpu_slots(root: &Path, log: &mut impl Write) -> Vec<rvisor_warden_gpu::s
     nv.assignable_slots()
 }
 
+/// The slots of a fresh inventory after the driver query. The scrub thread reads them: the
+/// query opens every card, which can take seconds a card, and the worker's start does not wait.
+fn queried_gpu_slots(
+    root: &Path,
+    log: &mut impl Write,
+) -> Vec<rvisor_warden_gpu::scrub::GpuSlotKey> {
+    let Ok(Some(mut nv)) =
+        rvisor_warden_gpu::inventory::host_gpu_inventory(root).map(|inv| inv.nvidia)
+    else {
+        return Vec::new();
+    };
+    if let Err(err) = nv.populate_driver_details() {
+        let _ = writeln!(
+            log,
+            "rvisor-worker: GPU driver query: {err}; slots are those procfs alone gives"
+        );
+    }
+    nv.assignable_slots()
+}
+
 fn open_host_gpu_cleanup(
-    slots: Option<Vec<rvisor_warden_gpu::scrub::GpuSlotKey>>,
+    gpu_count: u16,
+    broker_root: Option<&Path>,
     mark_dir: PathBuf,
     command: Option<CommandGpuScrubber>,
     recovery: io::Result<HashSet<JobId>>,
+    log: &mut impl Write,
 ) -> io::Result<(GpuCleanupHook, Option<crate::hooks::ScrubThread>)> {
-    let Some(slots) = slots else {
+    if gpu_count == 0 && broker_root.is_none() {
         return Ok((GpuCleanupHook::default_for_gpu_count(0), None));
-    };
+    }
+    let root = broker_root.unwrap_or(Path::new("/")).to_path_buf();
+    let slots = host_gpu_slots(&root, log);
     let stop = command.as_ref().map(|cmd| cmd.stop.clone());
     let adapter = Arc::new(match command {
         Some(cmd) => PersistedGpuScrubAdapter::open_for_worker(
@@ -2793,7 +2797,10 @@ fn open_host_gpu_cleanup(
         ),
     });
     adapter.recover(recovery);
-    let thread = stop.map(|stop| adapter.start_scrubbing(stop)).transpose()?;
+    let queried = move || queried_gpu_slots(&root, &mut io::stderr());
+    let thread = stop
+        .map(|stop| adapter.start_scrubbing(stop, queried))
+        .transpose()?;
     Ok((
         GpuCleanupHook::with_persisted_adapter(adapter, None),
         thread,
@@ -6766,10 +6773,12 @@ mod tests {
         )
         .unwrap();
         let (hook, _) = open_host_gpu_cleanup(
-            Some(host_gpu_slots(&root, &mut io::sink())),
+            1,
+            Some(&root),
             tmp.0.join("marks"),
             None,
             Ok(HashSet::new()),
+            &mut io::sink(),
         )
         .unwrap();
         assert_eq!(hook.clean_slot_count(), 0);
@@ -6822,19 +6831,21 @@ mod tests {
             )
         );
 
+        // The scrub thread's read: the same slots, and no line unless the query fails.
+        let mut log = Vec::new();
+        assert_eq!(queried_gpu_slots(&root, &mut log), slots);
+        assert!(log.is_empty());
         // A control node that cannot be opened for writing: the query runs, fails and is logged.
         if cfg!(target_os = "linux") {
             fs::create_dir_all(root.join("dev/nvidiactl")).unwrap();
-            let mut log = Vec::new();
-            assert_eq!(host_gpu_slots(&root, &mut log), slots);
+            assert_eq!(queried_gpu_slots(&root, &mut log), slots);
             let log = String::from_utf8(log).unwrap();
-            let (query, rest) = log.split_once('\n').unwrap();
             assert!(
-                query.starts_with("rvisor-worker: GPU driver query: ")
-                    && query.ends_with("; slots are those procfs alone gives"),
-                "{query}"
+                log.starts_with("rvisor-worker: GPU driver query: ")
+                    && log.ends_with("; slots are those procfs alone gives\n")
+                    && log.lines().count() == 1,
+                "{log}"
             );
-            assert_eq!(rest.lines().count(), 3);
         }
     }
 
@@ -6846,10 +6857,12 @@ mod tests {
         let error = fs::read_to_string(&version).unwrap_err();
         let open = |log: &mut Vec<u8>| {
             open_host_gpu_cleanup(
-                Some(host_gpu_slots(&tmp.0, log)),
+                1,
+                Some(&tmp.0),
                 tmp.0.join("marks"),
                 None,
                 Ok(HashSet::new()),
+                log,
             )
             .unwrap()
             .0
@@ -6901,7 +6914,7 @@ mod tests {
         );
         assert!(adapter.scrub_slot(&slots[0]).unwrap().is_clean());
         let _thread = adapter
-            .start_scrubbing(Arc::new(AtomicBool::new(false)))
+            .start_scrubbing(Arc::new(AtomicBool::new(false)), move || slots.to_vec())
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         while adapter.clean_slot_count() != 0 {
