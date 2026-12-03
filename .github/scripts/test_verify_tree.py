@@ -1,4 +1,5 @@
 import os
+import resource
 import subprocess
 import sys
 import tempfile
@@ -26,10 +27,17 @@ class VerifyTree(unittest.TestCase):
         subprocess.run(GIT + ["add", "."], cwd=self.repo, check=True)
         subprocess.run(GIT + ["commit", "-q", "-m", "seed"], cwd=self.repo, check=True)
 
-    def verify(self, *args, cwd=None, drop=None):
+    def verify(self, *args, cwd=None, drop=None, files=None):
         env = dict(os.environ, **({"VERIFY_TREE_DROP": drop} if drop is not None else {}))
+        limit = (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (files, files))) if files else None
         return subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), *args], cwd=cwd or self.repo, env=env, capture_output=True, text=True
+            [sys.executable, "-B", str(SCRIPT), *args],
+            cwd=cwd or self.repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            preexec_fn=limit,
         )
 
     def test_a_file_of_zeros_of_the_same_length_fails_by_name(self):
@@ -70,10 +78,22 @@ class VerifyTree(unittest.TestCase):
             failed.stdout,
             f"^DIFFER 'a': index {BLOB}; read a symbolic link\n"
             f"DIFFER 'f': index {BLOB}; read not a regular file \\(p.*\\)\n"
-            f"DIFFER 'm': index {BLOB}; read Is a directory\n"
+            f"DIFFER 'm': index {BLOB}; read not a regular file \\(d.*\\)\n"
             f"DIFFER 'z': index {BLOB}; read No such file or directory\n"
             f"4 of 4 tracked files differ from the index\n$",
         )
+
+    def test_many_replaced_files_do_not_use_up_the_descriptors_the_rest_need(self):
+        names = [f"d{i:02}" for i in range(40)]
+        self.commit({name: "x\n" for name in names} | {"z": "z\n"})
+        for name in names:
+            (self.repo / name).unlink()
+            (self.repo / name).mkdir()
+        failed = self.verify("--drop", drop="true", files=32)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertEqual(failed.stdout.count("read not a regular file (d"), 80, failed.stdout)
+        self.assertNotIn("'z'", failed.stdout)
+        self.assertIn("\n40 of 41 tracked files differ from the index in the second read\n", failed.stdout)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a file of mode 000")
     def test_an_unreadable_file_is_named_and_the_file_after_it_is_not(self):

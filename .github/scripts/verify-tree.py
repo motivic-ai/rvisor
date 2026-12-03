@@ -4,10 +4,11 @@
 A restored runner once read source files as zeros minutes after the checkout had written them
 (#2472). Exits 0 only when every file was read and matches; prints one DIFFER line for each that
 does not, as it finds them. With --drop, a difference is followed by a request to drop the clean
-page cache and a second read of every file, printed as SECOND lines, so the log holds both reads
-of each file: one that matches the second time recovered, one that reads the same wrong bytes
-twice persisted. The pair does not name the layer at fault: the drop evicts clean pages the
-kernel chooses to evict, does not write dirty ones out, and does not reach caches below it.
+page cache and a second read of every file, with a SECOND line for each file that differed in
+either read: one that matches the second time recovered, one that reads the same wrong bytes
+twice persisted, and one with no DIFFER line matched the index the first time. The pair does not
+name the layer at fault: the drop evicts clean pages the kernel chooses to evict, does not write
+dirty ones out, and does not reach caches below it.
 
     verify-tree.py [--drop]
 
@@ -39,11 +40,15 @@ def tracked():
 def read(path, blob):
     """What is at `path`, as text that starts with the blob hash of the bytes when they were read."""
     try:
-        with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
-            kind = os.fstat(f.fileno()).st_mode
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            kind = os.fstat(fd).st_mode
             if not stat.S_ISREG(kind):
                 return f"not a regular file ({stat.filemode(kind)})"
-            data = f.read()
+            with open(fd, "rb", closefd=False) as f:
+                data = f.read()
+        finally:
+            os.close(fd)
     except OSError as e:
         return "a symbolic link" if e.errno == errno.ELOOP else e.strerror or type(e).__name__
     algo = hashlib.sha1 if len(blob) == 40 else hashlib.sha256
