@@ -370,7 +370,10 @@ fn run_edge_daemon(args: &[String]) -> Result<(), String> {
         .unwrap_or("127.0.0.1:0")
         .parse()
         .map_err(|e| format!("invalid --sni addr: {e}"))?;
-    let run_ms = parse_u64_flag(args, "--run-ms");
+    let run_ms = parse_str_flag(args, "--run-ms")
+        .map(str::parse::<u64>)
+        .transpose()
+        .map_err(|e| format!("invalid --run-ms: {e}"))?;
 
     if !tunnel_bind.ip().is_loopback() {
         return Err(

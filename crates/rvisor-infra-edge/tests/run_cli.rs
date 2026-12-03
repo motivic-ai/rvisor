@@ -1,13 +1,22 @@
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+#[path = "support/router_process.rs"]
+mod router_process;
+mod support {
+    pub mod temp_dir;
+}
+
+use rustix::io::Errno;
 use std::net::UdpSocket;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-fn assert_tunnel_rejected(addr: &str) {
-    let start = Instant::now();
+fn assert_tunnel_rejected(tunnel_args: &[&str]) {
     let output = Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge"))
-        .args(["run", "--tunnel", addr, "--run-ms", "5000"])
+        .arg("run")
+        .args(tunnel_args)
+        .args(["--run-ms", "0"])
         .output()
         .unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -23,17 +32,38 @@ fn assert_tunnel_rejected(addr: &str) {
     ] {
         assert!(stderr.contains(reason), "missing {reason:?} in {stderr:?}");
     }
-    assert!(start.elapsed() < Duration::from_secs(5), "slow rejection");
 }
 
 #[test]
 fn run_rejects_unspecified_ipv4_tunnel() {
-    assert_tunnel_rejected("0.0.0.0:0");
+    assert_tunnel_rejected(&["--tunnel", "0.0.0.0:0"]);
 }
 
 #[test]
 fn run_rejects_unspecified_ipv6_tunnel() {
-    assert_tunnel_rejected("[::]:0");
+    assert_tunnel_rejected(&["--tunnel", "[::]:0"]);
+}
+
+#[test]
+fn run_rejects_non_loopback_ipv4_tunnel() {
+    assert_tunnel_rejected(&["--tunnel=192.0.2.1:0"]);
+}
+
+#[test]
+fn run_rejects_invalid_run_ms() {
+    let output = router_process::command_output(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-infra-edge")).args(["run", "--run-ms", "abc"]),
+        Duration::from_secs(5),
+    )
+    .expect("run --run-ms abc must exit");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        router_process::mentions_flag(&stderr, "--run-ms"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("rvisor-infra-edge ready"), "{stdout}");
 }
 
 #[test]
@@ -55,6 +85,13 @@ fn run_checks_tunnel_before_binding_internet() {
 #[test]
 fn run_accepts_loopback_ipv6_tunnel() {
     if let Err(err) = UdpSocket::bind("[::1]:0") {
+        assert!(
+            matches!(
+                Errno::from_io_error(&err),
+                Some(Errno::AFNOSUPPORT | Errno::ADDRNOTAVAIL)
+            ),
+            "unexpected IPv6 loopback bind error: {err}"
+        );
         eprintln!("skipping IPv6 loopback tunnel test: cannot bind [::1]:0: {err}");
         return;
     }
