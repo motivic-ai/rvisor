@@ -632,12 +632,14 @@ pub fn ensure_root_lower<S: BlobStore + ?Sized>(
 /// taken if its superblock has the key's UUID and gives the file's length. Any other file, a
 /// link or a FIFO there is built over; a directory there is an error.
 ///
-/// Every hand-out (cache hit or newly built) refreshes the lower's modification time to track
-/// recency. Cache hits do not scan `cache_dir`. After a build completes and releases its key lock,
-/// this sweeps abandoned crash temporaries for other keys whose lock is free and, when
-/// `options.max_bytes` is `Some(budget)`, evicts the least recently handed-out unpinned lowers
-/// (`nlink == 1` on Unix, excluding the newly built lower) until total `<key>.erofs` bytes are at
-/// or below `budget` or no evictable lowers remain. Nothing else may write in `cache_dir`.
+/// Every hand-out (cache hit or newly built) refreshes the key's `<key>.lock` modification time to
+/// track recency without mutating `<key>.erofs` itself (so `<key>.erofs` stays immutable after
+/// build, including when marked mode `0444`). Cache hits do not scan `cache_dir`. After a build
+/// completes and releases its key lock, this sweeps abandoned crash temporaries for other keys
+/// whose lock is free and, when `options.max_bytes` is `Some(budget)`, evicts the least recently
+/// handed-out unpinned lowers (`nlink == 1` on Unix, ordered by `max(lock_mtime, erofs_mtime)`
+/// then key, excluding the newly built lower) until total `<key>.erofs` bytes are at or below
+/// `budget` or no evictable lowers remain. Nothing else may write in `cache_dir`.
 pub fn ensure_root_lower_with_options<S: BlobStore + ?Sized>(
     store: &S,
     image_id: &BlobId,
@@ -649,7 +651,7 @@ pub fn ensure_root_lower_with_options<S: BlobStore + ?Sized>(
     let path = cache_dir.join(format!("{name}.erofs"));
     let found = |built| -> Result<Option<RootLower>, ImageError> {
         Ok(open_root_lower(&path, &key)?.map(|file| {
-            touch_root_lower(&file);
+            touch_lower_recency(cache_dir, &name);
             RootLower {
                 file,
                 path: path.clone(),
@@ -741,12 +743,19 @@ fn is_lower_pinned(_meta: &fs::Metadata) -> bool {
     false
 }
 
-fn touch_root_lower(file: &File) {
-    // Updating mtime tracks when a lower was last handed out for LRU eviction. On Unix
-    // `futimens` succeeds for the file's owner even on an `O_RDONLY` descriptor of a mode-0444
-    // file; ignore errors (such as `EPERM` on a read-only cache owned by another UID) so handing
-    // out a valid lower never fails on a recency update.
-    let _ = file.set_modified(SystemTime::now());
+fn touch_lower_recency(cache_dir: &Path, key: &str) {
+    // Track hand-out recency on `<key>.lock` rather than `<key>.erofs` so the shared lower's own
+    // mtime stays immutable after build (including when marked mode 0444 by a worker). Ignore
+    // errors (such as `EPERM`/`EROFS` on a read-only cache) so handing out a valid lower never
+    // fails on a recency update.
+    if let Ok(lock) = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache_dir.join(format!("{key}.lock")))
+    {
+        let _ = lock.set_modified(SystemTime::now());
+    }
 }
 
 fn try_lock_lower_key(cache_dir: &Path, key: &str) -> io::Result<Option<File>> {
@@ -819,7 +828,12 @@ fn sweep_root_lowers(
                 continue;
             }
             let size = meta.len();
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let erofs_mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let lock_mtime = fs::symlink_metadata(cache_dir.join(format!("{key}.lock")))
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok());
+            let mtime = lock_mtime.map_or(erofs_mtime, |lt| lt.max(erofs_mtime));
             total_bytes = total_bytes.saturating_add(size);
             lowers.push(LowerCandidate {
                 key: key.to_owned(),
@@ -871,7 +885,7 @@ fn sweep_root_lowers(
             continue;
         };
         // Re-stat under the key's lock so we never evict a lower that was just hard-linked
-        // (`nlink > 1`) or replaced since the directory scan.
+        // (`nlink > 1`) or concurrently removed since the directory scan.
         let meta = match fs::symlink_metadata(&candidate.path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => {

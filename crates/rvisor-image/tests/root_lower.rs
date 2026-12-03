@@ -1302,12 +1302,19 @@ fn build_tagged_image(store: &LocalDirStore, tag: &[u8]) -> BlobId {
     b.finish(store).0
 }
 
-fn set_mtime_secs_ago(path: &Path, secs: u64) -> SystemTime {
+fn set_lower_mtime_secs_ago(erofs_path: &Path, secs: u64) -> SystemTime {
     let target = SystemTime::now()
         .checked_sub(Duration::from_secs(secs))
         .expect("timestamp in range");
-    fs::File::open(path).unwrap().set_modified(target).unwrap();
-    fs::metadata(path).unwrap().modified().unwrap()
+    fs::File::open(erofs_path)
+        .unwrap()
+        .set_modified(target)
+        .unwrap();
+    let lock_path = erofs_path.with_extension("lock");
+    if let Ok(lock) = fs::File::open(&lock_path) {
+        lock.set_modified(target).unwrap();
+    }
+    fs::metadata(erofs_path).unwrap().modified().unwrap()
 }
 
 #[test]
@@ -1328,17 +1335,25 @@ fn lru_eviction_removes_least_recently_handed_out_lower_first() {
     assert_eq!(fs::metadata(&c.path).unwrap().len(), ROOT_LOWER_ALIGN);
 
     // Make A oldest, B middle, C newest, then hand out A again so B becomes LRU.
-    let mtime_a_old = set_mtime_secs_ago(&a.path, 60);
-    let mtime_b = set_mtime_secs_ago(&b.path, 40);
-    let mtime_c = set_mtime_secs_ago(&c.path, 20);
+    let mtime_a_old = set_lower_mtime_secs_ago(&a.path, 60);
+    let mtime_b = set_lower_mtime_secs_ago(&b.path, 40);
+    let mtime_c = set_lower_mtime_secs_ago(&c.path, 20);
 
     let hit_a =
         ensure_root_lower_with_options(&store, &img_a, &cache, RootLowerCacheOptions::default())
             .expect("hit a");
     assert!(!hit_a.built);
-    let mtime_a_new = fs::metadata(&a.path).unwrap().modified().unwrap();
-    assert!(mtime_a_new > mtime_a_old);
-    assert!(mtime_a_new > mtime_c);
+    assert_eq!(
+        fs::metadata(&a.path).unwrap().modified().unwrap(),
+        mtime_a_old,
+        "cache hit must not mutate the shared lower's own mtime"
+    );
+    let lock_mtime_a_new = fs::metadata(a.path.with_extension("lock"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(lock_mtime_a_new > mtime_a_old);
+    assert!(lock_mtime_a_new > mtime_c);
     assert!(mtime_b < mtime_c);
 
     // Building D with room for 3 lowers evicts B and keeps A, C, D.
@@ -1385,8 +1400,8 @@ fn mode_0444_cache_hit_updates_recency_for_lru_eviction() {
     let a = ensure_root_lower(&store, &img_a, &cache).expect("build a");
     let b = ensure_root_lower(&store, &img_b, &cache).expect("build b");
 
-    let mtime_a_before = set_mtime_secs_ago(&a.path, 60);
-    let mtime_b = set_mtime_secs_ago(&b.path, 30);
+    let mtime_a_before = set_lower_mtime_secs_ago(&a.path, 60);
+    let mtime_b = set_lower_mtime_secs_ago(&b.path, 30);
 
     // Match the worker, which marks shared lowers 0444 before handing them to monitors.
     fs::set_permissions(&a.path, fs::Permissions::from_mode(0o444)).unwrap();
@@ -1395,12 +1410,20 @@ fn mode_0444_cache_hit_updates_recency_for_lru_eviction() {
         ensure_root_lower_with_options(&store, &img_a, &cache, RootLowerCacheOptions::default())
             .expect("hit 0444 a");
     assert!(!hit_a.built);
-    let mtime_a_after = fs::metadata(&a.path).unwrap().modified().unwrap();
-    assert!(
-        mtime_a_after > mtime_a_before,
-        "mtime on mode-0444 lower should advance on hit"
+    assert_eq!(
+        fs::metadata(&a.path).unwrap().modified().unwrap(),
+        mtime_a_before,
+        "cache hit on mode-0444 lower must leave lower.erofs mtime immutable"
     );
-    assert!(mtime_a_after > mtime_b);
+    let lock_mtime_a_after = fs::metadata(a.path.with_extension("lock"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(
+        lock_mtime_a_after > mtime_a_before,
+        "lock mtime on mode-0444 lower should advance on hit"
+    );
+    assert!(lock_mtime_a_after > mtime_b);
 
     let c = ensure_root_lower_with_options(
         &store,
@@ -1430,8 +1453,8 @@ fn pinned_lower_with_nlink_gt_one_is_skipped_until_unlinked() {
 
     let a = ensure_root_lower(&store, &img_a, &cache).expect("build a");
     let b = ensure_root_lower(&store, &img_b, &cache).expect("build b");
-    set_mtime_secs_ago(&a.path, 60);
-    set_mtime_secs_ago(&b.path, 30);
+    set_lower_mtime_secs_ago(&a.path, 60);
+    set_lower_mtime_secs_ago(&b.path, 30);
 
     // Pin the oldest lower (A) by hard-linking it into a job directory.
     let job_link = job_dir.join("lower.erofs");
