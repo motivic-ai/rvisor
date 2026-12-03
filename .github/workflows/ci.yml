@@ -381,8 +381,11 @@ jobs:
           set -euo pipefail
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            qemu-system-arm cpio gcc-aarch64-linux-gnu gcc make flex bison bc xz-utils e2fsprogs
-          cargo xtask fixtures --vivid --arch arm64
+            qemu-system-arm cpio gcc-aarch64-linux-gnu gcc make flex bison bc xz-utils e2fsprogs clang llvm
+          # The Vivid tests' dependencies include `ring`, which compiles C: the cross build needs
+          # a C compiler for the guest's target.
+          export CC_aarch64_unknown_linux_musl=clang AR_aarch64_unknown_linux_musl=llvm-ar
+          cargo xtask fixtures --vivid --arch arm64 --vivid-agent built --vivid-initrd
           EL2_TIMEOUT=300 EL2_DENY='skipping ' bash crates/rvisor-kernel-platform/tests/arm64_el2.sh 2>&1 | tee "$RUNNER_TEMP/el2-kvm.log"
           if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/el2-kvm.log"; then
             echo "::error::No arm64 KVM test ran in the emulated guest."
@@ -422,6 +425,8 @@ jobs:
             linux::monitor_terminate_writes_journal_before_exited_and_answers_second_client
             linux::monitor_guest_self_exit_via_reboot
             linux::monitor_boots_the_init_of_its_initial_ram_disk
+            linux::monitor_boots_with_a_lower_and_an_upper_disk
+            linux::monitor_refuses_an_overlay_disk_it_cannot_open
             linux::monitor_refuses_an_initial_ram_disk_it_cannot_load
             linux::monitor_start_failure_missing_kernel_and_unreadable_root_disk
             linux::monitor_refuses_unsupported_commands_without_ending_machine
@@ -430,14 +435,19 @@ jobs:
             linux::monitor_lease_fence_expiry_ends_machine
             linux::monitor_renewed_lease_outlives_its_first_deadline
             linux::monitor_terminate_while_idle_ends_the_process_without_a_journal
+            guest_agent_serves_on_the_second_console
+            pid_one_serves_with_kernel_supplied_arguments
+            pid_one_mounts_its_root_and_reaps_orphans
+            pid_one_reports_the_failed_mount_and_halts
+            guest_agent_switches_from_initrd_to_overlay_root
           )
           # The monitor's tests start the monitor, which is no test binary: the harness copies it
           # into the guest through this link, after its own build has made it.
           ln -sf "$PWD/target/aarch64-unknown-linux-musl/debug/rvisor-vivid-monitor" target/fixtures/arm64-vivid/rvisor-vivid-monitor
           EL2_PACKAGE=rvisor-vivid EL2_FILES=target/fixtures/arm64-vivid \
-            EL2_GUEST_ENV='RVISOR_VIVID_FIXTURE=/files RVISOR_VIVID_MONITOR=/files/rvisor-vivid-monitor' \
+            EL2_GUEST_ENV='RVISOR_VIVID_FIXTURE=/files RVISOR_VIVID_MONITOR=/files/rvisor-vivid-monitor RVISOR_VIVID_BUSYBOX=/bin/busybox' \
             EL2_MEM_MIB=2048 EL2_TIMEOUT=900 EL2_REQUIRE="${vivid[*]}" \
-            bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --bin rvisor-vivid-monitor --test acceptance_v0_arm64 --test monitor 2>&1 | tee "$RUNNER_TEMP/el2-vivid.log"
+            bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --bin rvisor-vivid-monitor --test acceptance_v0_arm64 --test monitor --test guest_agent 2>&1 | tee "$RUNNER_TEMP/el2-vivid.log"
           # One skip is expected in this guest: the loader's test wants the x86-64 kernel. Any
           # other is a test that did not run.
           if grep -F 'skipping' "$RUNNER_TEMP/el2-vivid.log" | grep -v -F \

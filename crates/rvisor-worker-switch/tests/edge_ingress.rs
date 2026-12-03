@@ -604,7 +604,7 @@ fn replies_bypass_deny_all_and_uplink_and_filter_protocols_and_syn() {
         .unwrap();
 
     // 3. ICMPv6 error (type 2: Packet Too Big) -> forwarded back to edge with EDGE_INGRESS.
-    let icmp_ptb = build_ipv6_icmpv6_packet(ip_a, e1, 2, 0, &[0xaa; 16]);
+    let icmp_ptb = build_ipv6_icmpv6_packet(ip_a, e1, 2, 0, &syn);
     warden_a
         .tx_send(NicFrame::new_ip(icmp_ptb.clone()))
         .unwrap();
@@ -731,6 +731,89 @@ fn replies_bypass_deny_all_and_uplink_and_filter_protocols_and_syn() {
     // Nothing went to the uplink and policy never dropped anything.
     assert_eq!(uplink.sent.load(Ordering::Relaxed), 0);
     assert_eq!(sw.stats().egress_policy_drops, 0);
+}
+
+#[test]
+fn edge_ingress_icmpv6_errors_must_quote_the_request() {
+    let edge = EdgePeer::bind();
+    let sw = spawn_switch(&[edge.addr], Arc::new(ManualClock::new(1_000)));
+    let job = JobId::new(1, 10);
+    let epoch = PlacementEpoch(1);
+    let (sandbox, warden) = register_sandbox(&sw, job, 77, epoch, u64::MAX, RateLimits::UNLIMITED);
+    let ingress = edge_ip(1);
+    let tcp =
+        |src, dst| build_ipv6_tcp_packet(src, dst, 40000, 80, 1, 0, tcp_flags::SYN, 65535, &[]);
+    let request = tcp(ingress, sandbox);
+    edge.send_frame(
+        sw.local_tunnel_addr(),
+        job,
+        77,
+        epoch,
+        TunnelFlags::EDGE_INGRESS,
+        &request,
+    );
+    poll_until("edge request delivered", &sw, || {
+        recv_one(&warden).is_some()
+    });
+
+    let error = |kind, quote: &[u8]| build_ipv6_icmpv6_packet(sandbox, ingress, kind, 0, quote);
+    let quoted_icmp = |kind| build_ipv6_icmpv6_packet(ingress, sandbox, kind, 0, &[]);
+    let mut wrong_version = request.clone();
+    wrong_version[0] = 0x40;
+    let other_sandbox = sw.address_config().sandbox_ipv6(JobId::new(1, 20));
+    let mut padded = error(2, &request[..39]);
+    padded.push(request[39]);
+    let mut zero_length = error(2, &request);
+    zero_length[4..6].fill(0);
+
+    for (case, packet) in [
+        ("no quote", error(2, &[])),
+        ("no quote, type 1", error(1, &[])),
+        ("no quote, type 3", error(3, &[])),
+        ("no quote, type 4", error(4, &[])),
+        ("39-byte quote", error(2, &request[..39])),
+        ("wrong version", error(2, &wrong_version)),
+        ("other ingress", error(2, &tcp(edge_ip(2), sandbox))),
+        ("other sandbox", error(2, &tcp(ingress, other_sandbox))),
+        (
+            "quoted Destination Unreachable",
+            error(2, &quoted_icmp(1)[..41]),
+        ),
+        ("quoted Redirect", error(2, &quoted_icmp(137)[..41])),
+        ("padded 39-byte quote", padded),
+        ("zero payload length", zero_length),
+    ] {
+        let before = sw.stats().edge_ingress_reply_proto_drops;
+        warden.tx_send(NicFrame::new_ip(packet)).unwrap();
+        sw.poll_once();
+        assert_eq!(
+            sw.stats().edge_ingress_reply_proto_drops,
+            before + 1,
+            "{case}"
+        );
+        assert_eq!(sw.stats().edge_ingress_reply_forwarded, 0, "{case}");
+        assert!(edge.try_recv().is_none(), "{case}");
+    }
+
+    for (case, packet) in [
+        ("40-byte TCP quote", error(2, &request[..40])),
+        ("full TCP request", error(2, &request)),
+        ("ICMPv6 type truncated", error(2, &quoted_icmp(1)[..40])),
+        ("echo request", error(2, &quoted_icmp(128)[..41])),
+        ("Destination Unreachable", error(1, &request)),
+        ("Time Exceeded", error(3, &request)),
+        ("Parameter Problem", error(4, &request)),
+    ] {
+        warden.tx_send(NicFrame::new_ip(packet.clone())).unwrap();
+        let mut reply = None;
+        poll_until(case, &sw, || {
+            reply = edge.try_recv();
+            reply.is_some()
+        });
+        let (header, payload) = reply.unwrap();
+        assert!(header.flags.contains(TunnelFlags::EDGE_INGRESS), "{case}");
+        assert_eq!(payload, packet, "{case}");
+    }
 }
 
 #[test]

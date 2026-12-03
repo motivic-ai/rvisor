@@ -778,7 +778,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
     scratch_dir = Path(tempfile.mkdtemp(prefix=f"rvisor-ctx-scratch-{os.getpid()}-"))
 
     all_runs: list[dict[str, Any]] = []
-    expected_context_ids: dict[str, str] = {}
+    expected_context_ids: dict[tuple[str, str], str] = {}
     base_pairs = [(v, c) for v in variants for c in conn_modes]
     repeat_orders: list[list[list[str]]] = []
     t_start = time.perf_counter()
@@ -793,6 +793,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
             order = rotate_cell_order(base_pairs, repeat, args.repeats)
             repeat_orders.append([[v, c] for v, c in order])
             for variant, conn_mode in order:
+                transport = variant.split("/", 1)[0]
                 tag = f"r{repeat}-{variant.replace('/', '_')}-{conn_mode}"
                 store_dir = scratch_dir / f"store-{tag}"
                 cache_path = (
@@ -850,12 +851,12 @@ def run_benchmark(args: argparse.Namespace) -> int:
                                     label=f"{tag}/{scenario}",
                                 )
 
-                                prev_ctx = expected_context_ids.get(scenario)
-                                if prev_ctx is None:
-                                    expected_context_ids[scenario] = result.context_id
-                                elif prev_ctx != result.context_id:
+                                prev_ctx = expected_context_ids.setdefault(
+                                    (scenario, transport), result.context_id
+                                )
+                                if prev_ctx != result.context_id:
                                     raise RuntimeError(
-                                        f"context id mismatch for scenario={scenario}: "
+                                        f"context id mismatch for scenario={scenario} transport={transport}: "
                                         f"{tag} produced {result.context_id}, expected {prev_ctx}"
                                     )
 
@@ -966,7 +967,10 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Acknowledge that --server shares one store across cells",
     )
-    ap.add_argument("--variants", help="Comma-separated subset of transport variants")
+    ap.add_argument(
+        "--variants",
+        help="Comma-separated transport variants. Context IDs are compared within each transport.",
+    )
     ap.add_argument("--conn", help="Comma-separated subset of connection modes (fresh,warm)")
     ap.add_argument("--run-dir", help="Directory to keep receiver logs and JSON output")
     ap.add_argument("--out", help="Path to write JSON results document")
