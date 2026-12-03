@@ -6,6 +6,7 @@ use std::process;
 use std::time::Duration;
 
 use rvisor_bench::gpu_parity::RestoreFault;
+use rvisor_bench::null_worker::run_null_worker_with_shutdown;
 use rvisor_bench::workloads::{WorkloadBenchConfig, run_workloads};
 use rvisor_bench::{
     ChatterBody, ChatterConfig, CreateBenchConfig, CutoverBenchConfig, DrainConfig,
@@ -15,7 +16,7 @@ use rvisor_bench::{
     compare_gpu_snapshot_reports, parse_byte_size, run_chatter, run_create_scoreboard,
     run_cutover_benchmark, run_drain_scoreboard, run_exec_blue_helper, run_exec_green_helper,
     run_gpu_parity_scoreboard, run_gpu_scoreboard, run_gpu_snapshot_scoreboard, run_loadgen,
-    run_null_worker, run_runtime_scoreboard, run_scm_green_helper, run_snapshot_scoreboard,
+    run_runtime_scoreboard, run_scm_green_helper, run_snapshot_scoreboard,
 };
 
 fn print_usage() {
@@ -835,7 +836,15 @@ fn cmd_null_worker(args: &[String]) {
         process::exit(2);
     }
 
-    if let Err(e) = run_null_worker(cfg) {
+    if let Err(e) = run_null_worker_with_shutdown(cfg, || {
+        let signal = std::sync::Arc::default();
+        #[cfg(unix)]
+        for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+            signal_hook::flag::register_usize(sig, std::sync::Arc::clone(&signal), sig as usize)
+                .map_err(|e| format!("register signal {sig}: {e}"))?;
+        }
+        Ok(signal)
+    }) {
         eprintln!("rvisor-bench null-worker error: {e}");
         process::exit(1);
     }

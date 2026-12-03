@@ -11498,6 +11498,594 @@ out-3/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read afte
 out-3/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 1608 frames ahead of it waited 4.405524215s in all for room in its full session backlog of 4096 frames
 ```
 
+### Follow-up, 2026-12-02: with the reader no longer held at 4,096 frames no worker fenced in 26 steps; the base fenced in two of three
+
+Three calibrated runs of the `res-100k` cell the same evening and a fixed-rate comparison after them, around the
+scheduler change of #2430, which lets a worker's reader go on reading while that worker's session thread is behind.
+On both heads of #2430 no worker fenced: 24 calibrated steps (six calibrations, eighteen `res-100k` steps) and two
+steps at the script's fixed rate. On its base, run between and beside them, all eight workers fenced in the one
+calibration and in one of two fixed-rate steps. The runs do not say the change raises the rate the cell holds, and
+they leave one scheduler line of the first head unexplained.
+
+- **Commits:** one source tree, the scheduler's changed files (`src/scheduler.rs`,
+  `src/scheduler/tests/renewal_stall.rs`, and at the second head `src/wire.rs`; the crate's `AGENTS.md`, which also
+  differs there, was left) swapped and the scheduler rebuilt for each run; the other
+  five binaries are one build throughout. No run is a clean checkout of one commit.
+- Everything but the scheduler: `main` at `e598f3d6` with `null_worker.rs` of #2413 at `322c2d13` (the fields of the
+  follow-up above; #2413's two later commits, before its squash onto `main` as `b8a6b82e`, changed a test and this
+  record).
+- Run D: the scheduler of #2430's first head, `574567f9`. Its reader queues decoded frames up to 262,144 a worker
+  and waits beyond that.
+- Run E: the scheduler of `e598f3d6`, #2430's base: the reader waits at 4,096 queued frames.
+- Run F: the scheduler of #2430's second head, `fd945ee5`. Its reader queues undecoded frames up to a share of
+  bytes, 16 MiB a connection at the default connection limit, and waits beyond that; a frame larger than the share
+  is admitted to an empty queue. This is the head that was approved and queued.
+- Run G: the same cell without `--calibrate`, one repetition a leg, in the order F's scheduler, E's, E's, F's, the
+  scheduler rebuilt before each leg (two binaries by SHA-256, the same one each time a side was rebuilt).
+- **Command:** `cargo build --release -p rvisor -p rvisor-bench -p rvisor-infra-api -p rvisor-infra-scheduler -p
+  rvisor-infra-data -p rvisor-worker` once, then `cargo build --release -p rvisor-infra-scheduler` after each swap.
+  Runs D and F: three grids each, `bash crates/rvisor-bench/dashboard_load/grid.sh --calibrate target/release <out>
+  3 res-100k`. Run E: one such grid. Run G: `bash crates/rvisor-bench/dashboard_load/grid.sh target/release <out> 1
+  res-100k` a leg, which uses the script's fixed rate (100 writes a second for 55 s and 1,000 for 5, which is 175 a
+  second over the window). A grid whose calibration exits 1 stops there. The table is computed from the driver's
+  status lines, the workers' `self_fence` lines, `<out>/*.logs/rvisor-infra-scheduler.err` and the last record of
+  each `<out>/*.jsonl`, all raw below.
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, release; Python 3.12.3.
+- **Machine:** the same as above (192 vCPUs, Intel Xeon 6975P-C, x86-64, Linux 7.0.0), shared. The 1-minute load
+  average at the start of a step: 12.5 to 28.1 in run D, 27.8 in run E, 4.3 to 16.7 in run F, 4.5 to 6.6 in run G.
+  Low-priority builds of the author's overlapped grids 2 and 3 of run D, run E, and the first half minute of run F's
+  first grid.
+- **Stack:** one API, one scheduler (one voter), eight null workers; lease 30,000 ms and fence margin 5,000 ms.
+- **Scheduler peak RSS** is the scheduler process's `VmHWM` from `/proc/<pid>/status`, read every 2 s by a loop
+  beside the driver. The loop is not committed, so that column is a claim. It recorded nothing before grid 2's
+  second `res-100k` step of run D.
+
+Every step, in order. "Reader lines" are the scheduler's line of #2394 (a renewal read after frames ahead of it had
+waited for room), with the bound it names, the frames and the waits; "other" counts every other line on the
+scheduler's standard error. A calibration's rate is the last rate held and the step that failed; another step's is
+what was achieved of what was intended.
+
+| run | step | rate | exit | workers that fenced | reader lines | other | scheduler peak RSS (a claim) |
+|---|---|---|---:|---|---|---:|---:|
+| D | grid 1, calibration | held 1,591.6/s; failed at 1,750/s | 0 | none | none | 0 | not sampled |
+| D | grid 1, `res-100k` run 1 | 895.3/s of 895.3/s | 0 | none | none | 0 | not sampled |
+| D | grid 1, `res-100k` run 2 | 895.3/s of 895.3/s | 0 | none | none | 0 | not sampled |
+| D | grid 1, `res-100k` run 3 | 895.3/s of 895.3/s | 0 | none | none | 0 | not sampled |
+| D | grid 2, calibration | held 1,675.0/s; failed at 1,750/s | 0 | none | 1, of 262144 frames: 581 frames, 8.4 s | 2 | not sampled |
+| D | grid 2, `res-100k` run 1 | 942.2/s of 942.2/s | 0 | none | none | 0 | not sampled |
+| D | grid 2, `res-100k` run 2 | 942.2/s of 942.2/s | 0 | none | none | 0 | 2,284 MiB |
+| D | grid 2, `res-100k` run 3 | 942.2/s of 942.2/s | 0 | none | none | 1 | 2,330 MiB |
+| D | grid 3, calibration | held 1,973.2/s; failed at 2,150/s | 0 | none | none | 1 | 253 MiB |
+| D | grid 3, `res-100k` run 1 | 1,048.3/s of 1,109.9/s | 0 | none | none | 0 | 2,398 MiB |
+| D | grid 3, `res-100k` run 2 | 1,098.8/s of 1,109.9/s | 0 | none | none | 1 | 2,511 MiB |
+| D | grid 3, `res-100k` run 3 | 1,038.7/s of 1,109.9/s | 0 | none | none | 0 | 2,294 MiB |
+| E | grid 1, calibration | held 1,845.0/s; failed at 2,100/s | 1 | 8 of 8 at 212,502 to 229,002 ms; `sent_frames` 63,536 to 99,913 | 32, of 4096 frames: 322 to 3,551 frames, 2.2 to 25.8 s | 0 | 173 MiB |
+| F | grid 1, calibration | held 1,762.6/s; failed at 1,900/s | 0 | none | none | 0 | 128 MiB |
+| F | grid 1, `res-100k` run 1 | 989.0/s of 991.5/s | 0 | none | none | 0 | 2,236 MiB |
+| F | grid 1, `res-100k` run 2 | 991.5/s of 991.5/s | 0 | none | none | 0 | 2,219 MiB |
+| F | grid 1, `res-100k` run 3 | 977.8/s of 991.5/s | 0 | none | none | 0 | 2,264 MiB |
+| F | grid 2, calibration | held 1,720.8/s; failed at 1,900/s | 0 | none | none | 0 | 124 MiB |
+| F | grid 2, `res-100k` run 1 | 968.0/s of 968.0/s | 0 | none | none | 0 | 2,255 MiB |
+| F | grid 2, `res-100k` run 2 | 968.0/s of 968.0/s | 0 | none | none | 0 | 2,230 MiB |
+| F | grid 2, `res-100k` run 3 | 968.0/s of 968.0/s | 0 | none | none | 0 | 2,260 MiB |
+| F | grid 3, calibration | held 1,702.6/s; failed at 1,900/s | 0 | none | none | 0 | 125 MiB |
+| F | grid 3, `res-100k` run 1 | 957.7/s of 957.7/s | 0 | none | none | 0 | 2,222 MiB |
+| F | grid 3, `res-100k` run 2 | 957.7/s of 957.7/s | 0 | none | none | 0 | 2,236 MiB |
+| F | grid 3, `res-100k` run 3 | 957.7/s of 957.7/s | 0 | none | none | 0 | 2,244 MiB |
+| G | fixed rate, `fd945ee5`, leg 1 | 175.0/s of 175.0/s | 0 | none | none | 0 | 1,102 MiB |
+| G | fixed rate, base, leg 1 | 175.0/s of 175.0/s | 0 | none | 8, of 4096 frames: 1,932 to 2,067 frames, 10.0 to 10.6 s | 0 | 959 MiB |
+| G | fixed rate, base, leg 2 | 175.0/s of 175.0/s | 1 | 8 of 8 at 125,000 to 125,001 ms; `sent_frames` 95,344 to 95,858 | 32, of 4096 frames: 4,079 to 5,723 frames, 19.0 to 25.5 s | 0 | 1,076 MiB |
+| G | fixed rate, `fd945ee5`, leg 2 | 175.0/s of 175.0/s | 0 | none | none | 0 | 1,117 MiB |
+
+- **Run D** (`574567f9`): twelve steps, exit 0, no fence; no worker printed anything after its `join` line. Each
+  calibration's failing step failed on the completion rule (achieved under 90 % of intended) with no failed write.
+  The scheduler's six lines are five `slow wal batch` lines (102 to 172 ms) and one reader line, in grid 2's
+  calibration: 581 frames had waited 8.4 s in all for room in a backlog the line calls full at 262,144 frames. The
+  line carries no time; by the uncommitted watcher's stamp (a claim, as in the follow-up above) it was written about
+  3 s before the driver saw the step end. No fence followed. That calibration seeded 10,000 jobs and then made
+  155,101 churn writes in a measurement window of 177.5 s, 165,101 writes in all, in a step the driver timed at 186
+  s; the workers of run C's calibrations above handed 34,259 to 84,081 frames each to a flush in steps of 73,241 to
+  254,976 writes. The control lead's reading is that exit reports re-sent while their acks are late can fill it;
+  these runs have no per-worker count for a step without a fence, so it is open.
+- **Run E** (the base): the calibration exited 1 at 2,100/s with 2,455 failed writes, all eight workers fenced at
+  212.5 to 229.0 s, and the reader line printed 32 times for a backlog of 4,096 frames. No `res-100k` step ran.
+- **Run F** (`fd945ee5`): twelve steps, exit 0, no fence, and nothing at all on the scheduler's standard error. The
+  calibrations held 1,702.6 to 1,762.6/s and failed at 1,900/s on the completion rule with no failed write.
+- **Run G:** at the fixed rate the base printed eight reader lines and no fence in one leg, and fenced all eight
+  workers at 125.0 s in the other, whose step exited 1 (the grid script itself exited 0). `fd945ee5` printed nothing
+  and fenced nobody in either leg.
+
+**What was observed, and how far it goes.** On this shared host no worker fenced in the 26 steps on the two heads of
+#2430. On the base, all eight workers fenced in its only calibration and in one of its two fixed-rate steps. Runs A
+to C above fenced in 12 of 15 steps, on earlier trees. Nothing is settled by this under this file's rules: every
+tree here is a composite, the base ran three steps, the two heads have different readers, and the load differed
+between runs. Relying on #2430 to keep this cell from fencing is an interim choice until a run at one commit of
+`main` repeats it.
+
+**What is open.**
+
+- The one reader line of run D. Whether 262,144 frames were queued for one worker in a calibration is not
+  established: the workers print `sent_frames` only on a fence or on a sampled renewal reply out of the ordinary,
+  and none printed either. The line did not recur in run F's three calibrations, whose share holds fewer exit
+  reports (115,704 by the figures in #2430), so its absence there is three calibrations and not a bound.
+- The rate. Calibrations held 1,591.6 to 1,973.2/s in run D and 1,702.6 to 1,762.6/s in run F, and 1,845.0/s on the
+  base before the step that fenced; runs A to C held 749.4 to 2,022.0/s. The spread within a side is wider than any
+  gap between sides, on a shared host whose load differed between runs, so nothing here says the change moves the
+  rate. Under #2430 the session thread still handles a worker's reports one at a time; these runs do not isolate its
+  speed.
+- Memory. At the fixed rate the base's two legs peaked at 959 and 1,076 MiB and `fd945ee5`'s at 1,102 and 1,117 MiB:
+  the base's own legs differ by more than the gap between the sides, and its larger leg is the one that fenced and
+  ran longer. The calibrated `res-100k` steps peaked at 2,219 to 2,511 MiB on both heads and the calibrations, which
+  seed a tenth of the jobs, at 124 to 253 MiB, with no base step at a calibrated rate to set beside them. All of it
+  from an uncommitted sampler.
+- What the cell's failing steps measure about the dashboard's reads, which no run here separates from the
+  scheduler's write path.
+- A quiet host, and arm64.
+
+Raw driver status lines, run D (`574567f9`):
+
+```
+### build exit=0 end 2026-12-02T22:32:11Z
+### null worker unit tests start 2026-12-02T22:32:11Z
+### fmt exit=0
+### null worker tests exit=0
+### own verification finished 2026-12-02T22:32:37Z
+### grid 1 start 2026-12-02T22:32:37Z load=12.97 14.95 19.19
+### calibrate start 22:32:37 load=12.97 14.95 19.19
+calibrate: last_held_rate=1591.60/s (intended=1700.00/s)
+failing_step: step=34 rate=1750.00/s reason=achieved_below_90pct (achieved=1433.80/s, succeeded=7169, failed=0)
+### calibrate exit=0 end 22:35:42
+### calibrate held_rate=1591.60/s
+### res-100k.1 start 22:35:45 load=28.05 18.73 19.71
+### res-100k.1 exit=0 end 22:38:01
+### res-100k.2 start 22:38:02 load=15.76 17.68 19.22
+### res-100k.2 exit=0 end 22:40:16
+### res-100k.3 start 22:40:16 load=20.62 18.12 19.11
+### res-100k.3 exit=0 end 22:42:29
+### GRID DONE
+### grid 1 exit=0 end 2026-12-02T22:42:30Z load=12.48 16.06 18.23
+### grid 2 start 2026-12-02T22:42:30Z load=12.48 16.06 18.23
+### calibrate start 22:42:30 load=12.48 16.06 18.23
+calibrate: last_held_rate=1675.00/s (intended=1700.00/s)
+failing_step: step=34 rate=1750.00/s reason=achieved_below_90pct (achieved=1479.80/s, succeeded=7399, failed=0)
+### calibrate exit=0 end 22:45:36
+### calibrate held_rate=1675.00/s
+### res-100k.1 start 22:45:39 load=21.87 20.64 19.67
+### res-100k.1 exit=0 end 22:47:55
+### res-100k.2 start 22:47:55 load=14.86 18.69 19.11
+### res-100k.2 exit=0 end 22:50:12
+### res-100k.3 start 22:50:13 load=25.01 20.01 19.46
+### res-100k.3 exit=0 end 22:52:29
+### GRID DONE
+### grid 2 exit=0 end 2026-12-02T22:52:29Z load=16.38 19.45 19.40
+### grid 3 start 2026-12-02T22:52:29Z load=16.38 19.45 19.40
+### calibrate start 22:52:29 load=16.38 19.45 19.40
+calibrate: last_held_rate=1973.20/s (intended=2100.00/s)
+failing_step: step=42 rate=2150.00/s reason=achieved_below_90pct (achieved=1864.00/s, succeeded=9320, failed=0)
+### calibrate exit=0 end 22:56:14
+### calibrate held_rate=1973.20/s
+### res-100k.1 start 22:56:16 load=14.81 15.55 17.72
+### res-100k.1 exit=0 end 22:58:32
+### res-100k.2 start 22:58:32 load=17.13 15.60 17.40
+### res-100k.2 exit=0 end 23:00:50
+### res-100k.3 start 23:00:50 load=14.64 15.07 16.95
+### res-100k.3 exit=0 end 23:03:05
+### GRID DONE
+### grid 3 exit=0 end 2026-12-02T23:03:05Z load=14.98 15.36 16.83
+### done 2026-12-02T23:03:07Z
+```
+
+Scheduler standard error, run D (`574567f9`):
+
+```
+out-2/calibrate: rvisor-infra-log: shard 0 slow wal batch: 125 ms (records=21 ops=24 waiting=48)
+out-2/calibrate: rvisor-infra-log: shard 0 slow wal batch: 107 ms (records=24 ops=28 waiting=45)
+out-2/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 581 frames ahead of it waited 8.427241933s in all for room in its full session backlog of 262144 frames
+out-2/res-100k.3: rvisor-infra-log: shard 0 slow wal batch: 107 ms (records=71 ops=49 waiting=16)
+out-3/calibrate: rvisor-infra-log: shard 0 slow wal batch: 102 ms (records=25 ops=10 waiting=24)
+out-3/res-100k.2: rvisor-infra-log: shard 0 slow wal batch: 172 ms (records=39 ops=39 waiting=26)
+```
+
+The last record of each step's `.jsonl`, run D (`574567f9`), cut to the fields the table uses:
+
+```
+out-1/calibrate: {"type": "complete", "window_s": 176.83354573091492, "seeded_count": 10000, "seed_failures": 0, "churn_intended_rate_per_s": 890.6681102219457, "churn_achieved_rate_per_s": 878.9621864876001, "churn_attempted_events": 155430, "churn_succeeded_events": 155430, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-1/res-100k.1: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 895.275, "churn_achieved_rate_per_s": 895.2666666666667, "churn_attempted_events": 53716, "churn_succeeded_events": 53716, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-1/res-100k.2: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 895.275, "churn_achieved_rate_per_s": 895.2666666666667, "churn_attempted_events": 53716, "churn_succeeded_events": 53716, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-1/res-100k.3: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 895.275, "churn_achieved_rate_per_s": 895.2666666666667, "churn_attempted_events": 53716, "churn_succeeded_events": 53716, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-2/calibrate: {"type": "complete", "window_s": 177.47611073590815, "seeded_count": 10000, "seed_failures": 0, "churn_intended_rate_per_s": 887.4433823624103, "churn_achieved_rate_per_s": 873.9260701447123, "churn_attempted_events": 155101, "churn_succeeded_events": 155101, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-2/res-100k.1: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 942.1875, "churn_achieved_rate_per_s": 942.1833333333333, "churn_attempted_events": 56531, "churn_succeeded_events": 56531, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-2/res-100k.2: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 942.1875, "churn_achieved_rate_per_s": 942.1833333333333, "churn_attempted_events": 56531, "churn_succeeded_events": 56531, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-2/res-100k.3: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 942.1875, "churn_achieved_rate_per_s": 942.1833333333333, "churn_attempted_events": 56531, "churn_succeeded_events": 56531, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-3/calibrate: {"type": "complete", "window_s": 217.14422697690316, "seeded_count": 10000, "seed_failures": 0, "churn_intended_rate_per_s": 1089.1378660744024, "churn_achieved_rate_per_s": 1068.1794456578925, "churn_attempted_events": 231949, "churn_succeeded_events": 231949, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-3/res-100k.1: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 1109.925, "churn_achieved_rate_per_s": 1048.3333333333333, "churn_attempted_events": 62900, "churn_succeeded_events": 62900, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-3/res-100k.2: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 1109.925, "churn_achieved_rate_per_s": 1098.8, "churn_attempted_events": 65928, "churn_succeeded_events": 65928, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-3/res-100k.3: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 1109.925, "churn_achieved_rate_per_s": 1038.7166666666667, "churn_attempted_events": 62323, "churn_succeeded_events": 62323, "churn_failed_events": 0, "cleanup_all_terminated": true}
+```
+
+Raw driver status lines, run E (the base):
+
+```
+### build exit=0 end 2026-12-02T23:03:24Z
+### grid 1 start 2026-12-02T23:03:24Z load=27.76 18.31 17.77
+### calibrate start 23:03:25 load=27.76 18.31 17.77
+calibrate: last_held_rate=1845.00/s (intended=2050.00/s)
+failing_step: step=41 rate=2100.00/s reason=write_failed_and_achieved_below_90pct (achieved=1285.80/s, succeeded=6429, failed=2455)
+### calibrate exit=1 end 23:07:32
+### calibrate failed (exit=1)
+### grid 1 exit=1 end 2026-12-02T23:07:32Z load=13.38 15.38 16.65
+### source put back: same
+### done 2026-12-02T23:07:34Z
+```
+
+Raw fence lines, run E (the base) (`<out>/<step>: line`):
+
+```
+out-1/calibrate: null-worker 3: t_ms=225002 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=892 inbound_wait_ms=0 inbound_backlog=0 sent_frames=88049
+out-1/calibrate: null-worker 8: t_ms=212502 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1209 inbound_wait_ms=0 inbound_backlog=0 sent_frames=64513
+out-1/calibrate: null-worker 5: t_ms=212502 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1199 inbound_wait_ms=0 inbound_backlog=0 sent_frames=64381
+out-1/calibrate: null-worker 4: t_ms=212502 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1199 inbound_wait_ms=0 inbound_backlog=1 sent_frames=64892
+out-1/calibrate: null-worker 7: t_ms=229002 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=9 last_renew_ago_ms=1437 dropped_jobs=708 inbound_wait_ms=0 inbound_backlog=0 sent_frames=99913
+out-1/calibrate: null-worker 2: t_ms=225002 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=897 inbound_wait_ms=0 inbound_backlog=0 sent_frames=89589
+out-1/calibrate: null-worker 1: t_ms=212502 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1221 inbound_wait_ms=0 inbound_backlog=0 sent_frames=63536
+out-1/calibrate: null-worker 6: t_ms=212502 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=1205 inbound_wait_ms=0 inbound_backlog=0 sent_frames=65158
+```
+
+Scheduler standard error, run E (the base):
+
+```
+out-1/calibrate: rvisor-infra-scheduler: worker 2: a lease renewal was read after 322 frames ahead of it waited 2.214195331s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 737 frames ahead of it waited 5.406284597s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 2592 frames ahead of it waited 20.143680444s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 2519 frames ahead of it waited 19.954774273s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 1643 frames ahead of it waited 13.14143762s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 2986 frames ahead of it waited 22.674958014s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 3389 frames ahead of it waited 24.906218394s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 3551 frames ahead of it waited 25.816496286s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 1261 frames ahead of it waited 5.873781453s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 1268 frames ahead of it waited 6.007851614s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 7: a lease renewal was read after 1281 frames ahead of it waited 5.920284407s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1288 frames ahead of it waited 6.095563139s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 1315 frames ahead of it waited 5.932377767s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 1196 frames ahead of it waited 5.514442892s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 1397 frames ahead of it waited 6.437347607s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1163 frames ahead of it waited 4.949750526s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 1573 frames ahead of it waited 7.183174434s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 1363 frames ahead of it waited 5.875949955s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 1298 frames ahead of it waited 5.434517848s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1383 frames ahead of it waited 5.375655355s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 1523 frames ahead of it waited 6.228699742s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 1600 frames ahead of it waited 6.224337883s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 1496 frames ahead of it waited 5.776396668s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 1567 frames ahead of it waited 5.912709808s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 975 frames ahead of it waited 3.391832732s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 1394 frames ahead of it waited 4.943383965s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 1533 frames ahead of it waited 5.556344852s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 6: a lease renewal was read after 1519 frames ahead of it waited 5.314723025s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 4: a lease renewal was read after 1875 frames ahead of it waited 7.108629718s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 1: a lease renewal was read after 1599 frames ahead of it waited 5.658596846s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1972 frames ahead of it waited 7.611105153s in all for room in its full session backlog of 4096 frames
+out-1/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read after 1489 frames ahead of it waited 5.030928558s in all for room in its full session backlog of 4096 frames
+```
+
+The last record of each step's `.jsonl`, run E (the base), cut to the fields the table uses:
+
+```
+out-1/calibrate: {"type": "complete", "window_s": 212.5034173100721, "seeded_count": 10000, "seed_failures": 0, "churn_intended_rate_per_s": 1062.3358572657646, "churn_achieved_rate_per_s": 1027.1599523574077, "churn_attempted_events": 220730, "churn_succeeded_events": 218275, "churn_failed_events": 2455, "cleanup_all_terminated": false}
+```
+
+Raw driver status lines, runs F and G (`fd945ee5`, then the fixed-rate legs):
+
+```
+### build fix exit=0 2026-12-02T23:09:09Z 1 scheduler compile line(s) binary=70420dc259bf
+### grid 1 start 2026-12-02T23:09:09Z load=16.65 15.96 16.72
+### calibrate start 23:09:10 load=16.65 15.96 16.72
+calibrate: last_held_rate=1762.60/s (intended=1850.00/s)
+failing_step: step=37 rate=1900.00/s reason=achieved_below_90pct (achieved=1694.00/s, succeeded=8470, failed=0)
+### calibrate exit=0 end 23:12:29
+### calibrate held_rate=1762.60/s
+### res-100k.1 start 23:12:30 load=8.42 13.11 15.52
+### res-100k.1 exit=0 end 23:14:45
+### res-100k.2 start 23:14:46 load=7.93 11.35 14.54
+### res-100k.2 exit=0 end 23:17:00
+### res-100k.3 start 23:17:00 load=6.19 9.29 13.33
+### res-100k.3 exit=0 end 23:19:17
+### GRID DONE
+### grid 1 exit=0 end 2026-12-02T23:19:17Z load=7.00 8.29 12.39
+### grid 2 start 2026-12-02T23:19:17Z load=7.00 8.29 12.39
+### calibrate start 23:19:18 load=6.52 8.17 12.33
+calibrate: last_held_rate=1720.80/s (intended=1850.00/s)
+failing_step: step=37 rate=1900.00/s reason=achieved_below_90pct (achieved=1691.20/s, succeeded=8456, failed=0)
+### calibrate exit=0 end 23:22:37
+### calibrate held_rate=1720.80/s
+### res-100k.1 start 23:22:38 load=4.28 6.39 10.81
+### res-100k.1 exit=0 end 23:24:52
+### res-100k.2 start 23:24:53 load=4.81 5.95 10.06
+### res-100k.2 exit=0 end 23:27:09
+### res-100k.3 start 23:27:10 load=5.10 5.98 9.53
+### res-100k.3 exit=0 end 23:29:25
+### GRID DONE
+### grid 2 exit=0 end 2026-12-02T23:29:25Z load=6.20 6.14 9.11
+### grid 3 start 2026-12-02T23:29:25Z load=6.20 6.14 9.11
+### calibrate start 23:29:25 load=6.20 6.14 9.11
+calibrate: last_held_rate=1702.60/s (intended=1850.00/s)
+failing_step: step=37 rate=1900.00/s reason=achieved_below_90pct (achieved=1696.40/s, succeeded=8482, failed=0)
+### calibrate exit=0 end 23:32:44
+### calibrate held_rate=1702.60/s
+### res-100k.1 start 23:32:45 load=7.16 5.82 8.35
+### res-100k.1 exit=0 end 23:35:02
+### res-100k.2 start 23:35:03 load=5.41 5.64 7.94
+### res-100k.2 exit=0 end 23:37:16
+### res-100k.3 start 23:37:17 load=9.90 6.97 8.09
+### res-100k.3 exit=0 end 23:39:30
+### GRID DONE
+### grid 3 exit=0 end 2026-12-02T23:39:30Z load=7.03 7.08 7.99
+### build fix-1 exit=0 2026-12-02T23:39:36Z 1 scheduler compile line(s) binary=70420dc259bf
+### fixed fix 1 start 2026-12-02T23:39:36Z load=6.55 6.98 7.95
+### res-100k.1 start 23:39:37 load=6.55 6.98 7.95
+### res-100k.1 exit=0 end 23:41:51
+### GRID DONE
+### fixed fix 1 exit=0 end 2026-12-02T23:41:52Z load=4.77 6.04 7.47
+### build base-1 exit=0 2026-12-02T23:41:56Z 1 scheduler compile line(s) binary=2befbd83ee3a
+### fixed base 1 start 2026-12-02T23:41:56Z load=4.46 5.96 7.43
+### res-100k.1 start 23:41:56 load=4.46 5.96 7.43
+### res-100k.1 exit=0 end 23:44:10
+### GRID DONE
+### fixed base 1 exit=0 end 2026-12-02T23:44:10Z load=5.26 5.83 7.19
+### build base-2 exit=0 2026-12-02T23:44:15Z 1 scheduler compile line(s) binary=2befbd83ee3a
+### fixed base 2 start 2026-12-02T23:44:15Z load=6.28 6.04 7.25
+### res-100k.1 start 23:44:15 load=6.28 6.04 7.25
+### res-100k.1 exit=1 end 23:47:36
+### GRID DONE
+### fixed base 2 exit=0 end 2026-12-02T23:47:36Z load=5.26 5.42 6.76
+### build fix-2 exit=0 2026-12-02T23:47:40Z 1 scheduler compile line(s) binary=70420dc259bf
+### fixed fix 2 start 2026-12-02T23:47:40Z load=5.64 5.50 6.78
+### res-100k.1 start 23:47:41 load=5.64 5.50 6.78
+### res-100k.1 exit=0 end 23:49:55
+### GRID DONE
+### fixed fix 2 exit=0 end 2026-12-02T23:49:55Z load=5.09 5.15 6.46
+### done 2026-12-02T23:49:57Z
+```
+
+Raw fence lines, runs F and G (`fd945ee5`, then the fixed-rate legs) (`<out>/<step>: line`):
+
+```
+fixed-base-2/res-100k.1: null-worker 1: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3459 inbound_wait_ms=0 inbound_backlog=0 sent_frames=95575
+fixed-base-2/res-100k.1: null-worker 8: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3500 inbound_wait_ms=0 inbound_backlog=0 sent_frames=95344
+fixed-base-2/res-100k.1: null-worker 4: t_ms=125001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3482 inbound_wait_ms=0 inbound_backlog=0 sent_frames=95794
+fixed-base-2/res-100k.1: null-worker 5: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3444 inbound_wait_ms=0 inbound_backlog=0 sent_frames=95858
+fixed-base-2/res-100k.1: null-worker 2: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3447 inbound_wait_ms=0 inbound_backlog=0 sent_frames=95628
+fixed-base-2/res-100k.1: null-worker 6: t_ms=125001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3432 inbound_wait_ms=0 inbound_backlog=0 sent_frames=95559
+fixed-base-2/res-100k.1: null-worker 3: t_ms=125000 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3489 inbound_wait_ms=0 inbound_backlog=0 sent_frames=95503
+fixed-base-2/res-100k.1: null-worker 7: t_ms=125001 self_fence cause=lease_expired grant_age_ms=25000 pending_renewals=7 last_renew_ago_ms=499 dropped_jobs=3518 inbound_wait_ms=0 inbound_backlog=0 sent_frames=95358
+```
+
+Scheduler standard error, runs F and G (`fd945ee5`, then the fixed-rate legs):
+
+```
+fixed-base-1/res-100k.1: rvisor-infra-scheduler: worker 2: a lease renewal was read after 1932 frames ahead of it waited 10.000234314s in all for room in its full session backlog of 4096 frames
+fixed-base-1/res-100k.1: rvisor-infra-scheduler: worker 5: a lease renewal was read after 1939 frames ahead of it waited 10.171349201s in all for room in its full session backlog of 4096 frames
+fixed-base-1/res-100k.1: rvisor-infra-scheduler: worker 4: a lease renewal was read after 2022 frames ahead of it waited 10.379388908s in all for room in its full session backlog of 4096 frames
+fixed-base-1/res-100k.1: rvisor-infra-scheduler: worker 1: a lease renewal was read after 2014 frames ahead of it waited 10.398211109s in all for room in its full session backlog of 4096 frames
+fixed-base-1/res-100k.1: rvisor-infra-scheduler: worker 8: a lease renewal was read after 2005 frames ahead of it waited 10.478876932s in all for room in its full session backlog of 4096 frames
+fixed-base-1/res-100k.1: rvisor-infra-scheduler: worker 7: a lease renewal was read after 2035 frames ahead of it waited 10.515650471s in all for room in its full session backlog of 4096 frames
+fixed-base-1/res-100k.1: rvisor-infra-scheduler: worker 6: a lease renewal was read after 2021 frames ahead of it waited 10.546561383s in all for room in its full session backlog of 4096 frames
+fixed-base-1/res-100k.1: rvisor-infra-scheduler: worker 3: a lease renewal was read after 2067 frames ahead of it waited 10.588134965s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 2: a lease renewal was read after 4079 frames ahead of it waited 20.685269136s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 1: a lease renewal was read after 4110 frames ahead of it waited 20.715719792s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 6: a lease renewal was read after 4097 frames ahead of it waited 20.808905715s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 5: a lease renewal was read after 4193 frames ahead of it waited 20.99999872s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 7: a lease renewal was read after 4101 frames ahead of it waited 21.114186302s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 3: a lease renewal was read after 4169 frames ahead of it waited 21.29397189s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 8: a lease renewal was read after 4141 frames ahead of it waited 21.490606544s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 4: a lease renewal was read after 4243 frames ahead of it waited 21.923073409s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 7: a lease renewal was read after 4277 frames ahead of it waited 21.309013289s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 3: a lease renewal was read after 4313 frames ahead of it waited 21.567174104s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 1: a lease renewal was read after 4555 frames ahead of it waited 22.546822436s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 6: a lease renewal was read after 4464 frames ahead of it waited 22.26909732s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 5: a lease renewal was read after 4452 frames ahead of it waited 22.385598771s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 2: a lease renewal was read after 4586 frames ahead of it waited 22.957130554s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 4: a lease renewal was read after 4323 frames ahead of it waited 21.666905769s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 8: a lease renewal was read after 4508 frames ahead of it waited 22.904376252s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 7: a lease renewal was read after 4532 frames ahead of it waited 19.589748868s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 3: a lease renewal was read after 4909 frames ahead of it waited 20.795085022s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 2: a lease renewal was read after 4742 frames ahead of it waited 20.134279712s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 6: a lease renewal was read after 4909 frames ahead of it waited 20.760254243s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 1: a lease renewal was read after 4998 frames ahead of it waited 21.311168889s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 4: a lease renewal was read after 4944 frames ahead of it waited 21.028351569s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 8: a lease renewal was read after 4884 frames ahead of it waited 20.906206717s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 5: a lease renewal was read after 5163 frames ahead of it waited 22.608050141s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 2: a lease renewal was read after 4976 frames ahead of it waited 18.975393025s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 3: a lease renewal was read after 4903 frames ahead of it waited 19.880290302s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 7: a lease renewal was read after 5200 frames ahead of it waited 21.063400145s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 1: a lease renewal was read after 5155 frames ahead of it waited 21.784649518s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 5: a lease renewal was read after 4826 frames ahead of it waited 20.409587206s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 4: a lease renewal was read after 5516 frames ahead of it waited 23.027494384s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 8: a lease renewal was read after 5309 frames ahead of it waited 22.795134214s in all for room in its full session backlog of 4096 frames
+fixed-base-2/res-100k.1: rvisor-infra-scheduler: worker 6: a lease renewal was read after 5723 frames ahead of it waited 25.539734401s in all for room in its full session backlog of 4096 frames
+```
+
+The last record of each step's `.jsonl`, runs F and G (`fd945ee5`, then the fixed-rate legs), cut to the fields the table uses:
+
+```
+fixed-base-1/res-100k.1: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 175.0, "churn_achieved_rate_per_s": 175.0, "churn_attempted_events": 10500, "churn_succeeded_events": 10500, "churn_failed_events": 0, "cleanup_all_terminated": true}
+fixed-base-2/res-100k.1: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 175.0, "churn_achieved_rate_per_s": 175.0, "churn_attempted_events": 10500, "churn_succeeded_events": 10500, "churn_failed_events": 0, "cleanup_all_terminated": false}
+fixed-fix-1/res-100k.1: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 175.0, "churn_achieved_rate_per_s": 175.0, "churn_attempted_events": 10500, "churn_succeeded_events": 10500, "churn_failed_events": 0, "cleanup_all_terminated": true}
+fixed-fix-2/res-100k.1: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 175.0, "churn_achieved_rate_per_s": 175.0, "churn_attempted_events": 10500, "churn_succeeded_events": 10500, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-1/calibrate: {"type": "complete", "window_s": 191.0740042119287, "seeded_count": 10000, "seed_failures": 0, "churn_intended_rate_per_s": 969.5196411675707, "churn_achieved_rate_per_s": 957.4771866772787, "churn_attempted_events": 182949, "churn_succeeded_events": 182949, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-1/res-100k.1: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 991.4625, "churn_achieved_rate_per_s": 989.0333333333333, "churn_attempted_events": 59342, "churn_succeeded_events": 59342, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-1/res-100k.2: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 991.4625, "churn_achieved_rate_per_s": 991.45, "churn_attempted_events": 59487, "churn_succeeded_events": 59487, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-1/res-100k.3: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 991.4625, "churn_achieved_rate_per_s": 977.7666666666667, "churn_attempted_events": 58666, "churn_succeeded_events": 58666, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-2/calibrate: {"type": "complete", "window_s": 190.99230189598165, "seeded_count": 10000, "seed_failures": 0, "churn_intended_rate_per_s": 969.9343803966035, "churn_achieved_rate_per_s": 956.6825373910228, "churn_attempted_events": 182719, "churn_succeeded_events": 182719, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-2/res-100k.1: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 967.95, "churn_achieved_rate_per_s": 967.95, "churn_attempted_events": 58077, "churn_succeeded_events": 58077, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-2/res-100k.2: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 967.95, "churn_achieved_rate_per_s": 967.95, "churn_attempted_events": 58077, "churn_succeeded_events": 58077, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-2/res-100k.3: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 967.95, "churn_achieved_rate_per_s": 967.95, "churn_attempted_events": 58077, "churn_succeeded_events": 58077, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-3/calibrate: {"type": "complete", "window_s": 190.9527776071336, "seeded_count": 10000, "seed_failures": 0, "churn_intended_rate_per_s": 970.1351418994988, "churn_achieved_rate_per_s": 955.5294365782696, "churn_attempted_events": 182461, "churn_succeeded_events": 182461, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-3/res-100k.1: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 957.7125, "churn_achieved_rate_per_s": 957.7, "churn_attempted_events": 57462, "churn_succeeded_events": 57462, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-3/res-100k.2: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 957.7125, "churn_achieved_rate_per_s": 957.7166666666667, "churn_attempted_events": 57463, "churn_succeeded_events": 57463, "churn_failed_events": 0, "cleanup_all_terminated": true}
+out-3/res-100k.3: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 957.7125, "churn_achieved_rate_per_s": 957.7166666666667, "churn_attempted_events": 57463, "churn_succeeded_events": 57463, "churn_failed_events": 0, "cleanup_all_terminated": true}
+```
+
+### Follow-up, 2026-12-03: frame totals from workers that did not fence; in `res-100k` three frames in four are exit reports sent again
+
+One calibrated grid of the `res-100k` cell on `main` with #2430, with null workers that print what they sent when
+the grid ends a step. No worker fenced and every step exited 0. "Frames" here are the frames a worker hands to a
+control-plane flush after its join, a flush that fails included; replies sent straight to RPC peers are not in the
+count. In the calibration 1.5% of them were exit reports sent again; in each of the three `res-100k` steps it was 72
+to 74%, about eight re-sends for each exit, and at the end of a step the workers had handled acknowledgements for
+at most 54.9 to 60.6% of the exits. Nothing is decided from this run; it is the count the scheduler's change to how
+it takes exit reports (#2198) will be compared against.
+
+- **Commit:** `c1cae6ae`, the first commit of the pull request that adds this section: `main` at `c576dee5`, which
+  has #2430 as `ab0d0547`, plus the null worker's totals (the `frames` line, `sent_frames` on the exit line, and
+  SIGTERM from `rvisor local up` to its null workers before it kills them). Nothing else differs from `main`.
+- **Command:** `cargo build --release -p rvisor -p rvisor-bench -p rvisor-infra-api -p rvisor-infra-scheduler -p
+  rvisor-infra-data -p rvisor-worker`, then `bash crates/rvisor-bench/dashboard_load/grid.sh --calibrate
+  target/release <out> 3 res-100k`. The table is computed from the driver's status lines, each worker's exit and
+  `frames` lines in `<out>/<step>.logs/rvisor-bench-null-worker-*.err`, `<out>/<step>.logs/rvisor-infra-scheduler.err`
+  and the last record of each `<out>/<step>.jsonl`. The driver's lines, the workers' exit and `frames` lines and the
+  completion fields are raw below. The two zero columns are read from the full logs and have no raw lines to show:
+  no worker's log has a `self_fence` line, and the scheduler's stderr file is empty in every step.
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, release; Python 3.12.3.
+- **Machine:** the same as above (192 vCPUs, Intel Xeon 6975P-C, x86-64, Linux 7.0.0), shared. The 1-minute load
+  average at the start of each step is in the table; the author's release build had ended as the calibration
+  started, and other users' work ran throughout.
+- **Stack:** one API, one scheduler (one voter), eight null workers; lease 30,000 ms and fence margin 5,000 ms. A
+  null worker sends an exit report again every second until it is acknowledged (its default).
+
+Sums over the eight workers of a step:
+
+| step | rate | exit | workers fenced | scheduler stderr lines | frames sent | renewals | first exits | exits sent again | per first exit | share of frames | exit acks handled | `sent_frames` a worker | load at start |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| calibration | held 1,690.2/s, failed at 1,850/s | 0 | 0 | 0 | 295,260 | 120 | 96,887 | 4,479 | 0.05 | 1.5% | 91,440 | 36,397 to 37,340 | 17.29 |
+| `res-100k` 1 | 950.7 of 950.7/s | 0 | 0 | 0 | 1,415,199 | 80 | 128,522 | 1,029,553 | 8.01 | 72.7% | 73,983 | 176,032 to 177,567 | 10.83 |
+| `res-100k` 2 | 950.7 of 950.7/s | 0 | 0 | 0 | 1,463,391 | 80 | 128,522 | 1,077,745 | 8.39 | 73.6% | 70,542 | 181,149 to 184,054 | 8.48 |
+| `res-100k` 3 | 950.7 of 950.7/s | 0 | 0 | 0 | 1,402,146 | 88 | 128,522 | 1,016,492 | 7.91 | 72.5% | 77,807 | 173,870 to 176,314 | 8.94 |
+
+In every worker the six kinds of frame add up to `sent_frames`, and admits, readies and first exits are equal in
+every step, in every worker. "Exit acks handled" counts acknowledgement frames, duplicates included, so it bounds
+the exits whose acknowledgement a worker has handled from above: at most 57.6%, 54.9% and 60.6% of the first exits
+in the three `res-100k` steps (94.4% in the calibration), which leaves at least 54,539, 57,980 and 50,715 of the
+128,522 (42.4%, 45.1% and 39.4%) with none handled. An acknowledgement that was sent and not yet read counts as not
+handled.
+
+**What the totals cover, and what they do not show.** A worker prints its totals once, at the end of the step, so
+they span the seed, the measurement window and the cleanup. In a `res-100k` step 28,522 terminations are the churn's,
+requested inside the 60 s window, and the other 100,000 are the cleanup's, requested after it as fast as the harness
+issues them; the record does not time a worker's exits against the window. The run does not say in which phase the
+re-sends were sent. The calibration's ramp carried about the same exit rate on average as the
+`res-100k` window (about 470 a second) with 0.05 re-sends an exit, but it held 10,000 live jobs where `res-100k`
+holds 100,000, so the two are not a comparison of one thing. What the run shows is that at the end of a `res-100k`
+step at least 39.4% of the exits have no acknowledgement that a worker has handled, and that over a step the workers
+hand over more re-sent exit reports than all other frames together. The counters are the workers': they do not say
+where between a worker's flush and its handling of the acknowledgement the time goes, in which phase, or what the
+re-sends cost. All three steps achieved their intended rate with no failed write.
+
+**Open.** The split of the re-sends between the window and the cleanup, which needs a totals line at an interval.
+Whether the scheduler's memory in this cell (the peak RSS of the section above) is these queued re-sends. One run
+on a shared host: the counts of jobs are fixed by the workload, the counts of re-sends are not, and their spread
+over three steps is the only repeat here.
+
+Raw driver status lines (the `grid start` and `grid exit` lines are the wrapper's around the command):
+
+```text
+### grid start 2026-12-03T03:09:10Z load=17.29 11.99 9.92
+### calibrate start 03:09:10 load=17.29 11.99 9.92
+calibrate: last_held_rate=1690.20/s (intended=1800.00/s)
+failing_step: step=36 rate=1850.00/s reason=achieved_below_90pct (achieved=1658.60/s, succeeded=8293, failed=0)
+failing_step per-second series:
+sec  c_sent    c_ok  c_fail  t_sent    t_ok  t_fail  in_flt  backlog
+  0     806     796       0     806     799       0      17      238
+  1     817     817       0     816     815       0      18      455
+  2     838     835       0     838     834       0      25      629
+  3     822     829       0     823     829       0      12      834
+  4     869     870       0     868     869       0      10      947
+  5       0       5       0       0       5       0       0      947
+### calibrate exit=0 end 03:12:24
+### calibrate held_rate=1690.20/s
+### res-100k.1 start 03:12:25 load=10.83 10.98 9.89
+### res-100k.1 exit=0 end 03:14:39
+### res-100k.2 start 03:14:40 load=8.48 9.82 9.59
+### res-100k.2 exit=0 end 03:16:54
+### res-100k.3 start 03:16:55 load=8.94 9.40 9.45
+### res-100k.3 exit=0 end 03:19:13
+### GRID DONE
+### grid exit=0 end 2026-12-03T03:19:13Z load=12.49 10.67 9.92
+```
+
+Raw worker lines and the fields of each step's completion record used above (`<step>: line`):
+
+```text
+calibrate: null-worker 3: t_ms=194536 exit path=sigterm active_jobs=0 error=- sent_frames=36540
+calibrate: null-worker 3: t_ms=194536 frames renewals=15 admits=11985 readies=11985 exits_first=11985 exits_resent=570 other=0 exit_acks=11314
+calibrate: null-worker 1: t_ms=194532 exit path=sigterm active_jobs=0 error=- sent_frames=37075
+calibrate: null-worker 1: t_ms=194532 frames renewals=15 admits=12154 readies=12154 exits_first=12154 exits_resent=598 other=0 exit_acks=11459
+calibrate: null-worker 7: t_ms=194533 exit path=sigterm active_jobs=0 error=- sent_frames=37181
+calibrate: null-worker 7: t_ms=194533 frames renewals=15 admits=12199 readies=12199 exits_first=12199 exits_resent=569 other=0 exit_acks=11504
+calibrate: null-worker 2: t_ms=194531 exit path=sigterm active_jobs=0 error=- sent_frames=37178
+calibrate: null-worker 2: t_ms=194531 frames renewals=15 admits=12205 readies=12205 exits_first=12205 exits_resent=548 other=0 exit_acks=11531
+calibrate: null-worker 5: t_ms=194531 exit path=sigterm active_jobs=0 error=- sent_frames=37340
+calibrate: null-worker 5: t_ms=194531 frames renewals=15 admits=12273 readies=12273 exits_first=12273 exits_resent=506 other=0 exit_acks=11607
+calibrate: null-worker 4: t_ms=194532 exit path=sigterm active_jobs=0 error=- sent_frames=36879
+calibrate: null-worker 4: t_ms=194532 frames renewals=15 admits=12099 readies=12099 exits_first=12099 exits_resent=567 other=0 exit_acks=11414
+calibrate: null-worker 6: t_ms=194534 exit path=sigterm active_jobs=0 error=- sent_frames=36397
+calibrate: null-worker 6: t_ms=194534 frames renewals=15 admits=11946 readies=11946 exits_first=11946 exits_resent=544 other=0 exit_acks=11264
+calibrate: null-worker 8: t_ms=194530 exit path=sigterm active_jobs=0 error=- sent_frames=36670
+calibrate: null-worker 8: t_ms=194530 frames renewals=15 admits=12026 readies=12026 exits_first=12026 exits_resent=577 other=0 exit_acks=11347
+calibrate: completion {"churn_achieved_rate_per_s": 934.0822472835082, "churn_attempted_events": 173752, "churn_failed_events": 0, "churn_intended_rate_per_s": 944.8233974865127, "churn_succeeded_events": 173752, "cleanup_all_terminated": true, "cleanup_created_total": 96887, "cleanup_terminated_total": 96887, "seeded_count": 10000, "window_s": 186.01359837991185}
+res-100k.1: null-worker 1: t_ms=134319 exit path=sigterm active_jobs=0 error=- sent_frames=177567
+res-100k.1: null-worker 1: t_ms=134319 frames renewals=10 admits=16013 readies=16013 exits_first=16013 exits_resent=129518 other=0 exit_acks=9233
+res-100k.1: null-worker 2: t_ms=134318 exit path=sigterm active_jobs=0 error=- sent_frames=177037
+res-100k.1: null-worker 2: t_ms=134318 frames renewals=10 admits=15974 readies=15974 exits_first=15974 exits_resent=129105 other=0 exit_acks=9239
+res-100k.1: null-worker 5: t_ms=134318 exit path=sigterm active_jobs=0 error=- sent_frames=176032
+res-100k.1: null-worker 5: t_ms=134318 frames renewals=10 admits=16185 readies=16185 exits_first=16185 exits_resent=127467 other=0 exit_acks=9413
+res-100k.1: null-worker 7: t_ms=134318 exit path=sigterm active_jobs=0 error=- sent_frames=177052
+res-100k.1: null-worker 7: t_ms=134318 frames renewals=10 admits=16081 readies=16081 exits_first=16081 exits_resent=128799 other=0 exit_acks=9173
+res-100k.1: null-worker 3: t_ms=134317 exit path=sigterm active_jobs=0 error=- sent_frames=176754
+res-100k.1: null-worker 3: t_ms=134317 frames renewals=10 admits=16089 readies=16089 exits_first=16089 exits_resent=128477 other=0 exit_acks=9343
+res-100k.1: null-worker 4: t_ms=134317 exit path=sigterm active_jobs=0 error=- sent_frames=176502
+res-100k.1: null-worker 4: t_ms=134317 frames renewals=10 admits=16141 readies=16141 exits_first=16141 exits_resent=128069 other=0 exit_acks=9266
+res-100k.1: null-worker 6: t_ms=134316 exit path=sigterm active_jobs=0 error=- sent_frames=176904
+res-100k.1: null-worker 6: t_ms=134316 frames renewals=10 admits=16024 readies=16024 exits_first=16024 exits_resent=128822 other=0 exit_acks=9217
+res-100k.1: null-worker 8: t_ms=134317 exit path=sigterm active_jobs=0 error=- sent_frames=177351
+res-100k.1: null-worker 8: t_ms=134317 frames renewals=10 admits=16015 readies=16015 exits_first=16015 exits_resent=129296 other=0 exit_acks=9099
+res-100k.1: completion {"churn_achieved_rate_per_s": 950.7333333333333, "churn_attempted_events": 57044, "churn_failed_events": 0, "churn_intended_rate_per_s": 950.7375, "churn_succeeded_events": 57044, "cleanup_all_terminated": true, "cleanup_created_total": 128522, "cleanup_terminated_total": 128522, "seeded_count": 100000, "window_s": 60.0}
+res-100k.2: null-worker 1: t_ms=134787 exit path=sigterm active_jobs=0 error=- sent_frames=182070
+res-100k.2: null-worker 1: t_ms=134787 frames renewals=10 admits=16148 readies=16148 exits_first=16148 exits_resent=133616 other=0 exit_acks=8904
+res-100k.2: null-worker 2: t_ms=134786 exit path=sigterm active_jobs=0 error=- sent_frames=184054
+res-100k.2: null-worker 2: t_ms=134786 frames renewals=10 admits=16009 readies=16009 exits_first=16009 exits_resent=136017 other=0 exit_acks=8726
+res-100k.2: null-worker 3: t_ms=134786 exit path=sigterm active_jobs=0 error=- sent_frames=183531
+res-100k.2: null-worker 3: t_ms=134786 frames renewals=10 admits=16046 readies=16046 exits_first=16046 exits_resent=135383 other=0 exit_acks=8705
+res-100k.2: null-worker 8: t_ms=134785 exit path=sigterm active_jobs=0 error=- sent_frames=183319
+res-100k.2: null-worker 8: t_ms=134785 frames renewals=10 admits=16057 readies=16057 exits_first=16057 exits_resent=135138 other=0 exit_acks=8882
+res-100k.2: null-worker 6: t_ms=134785 exit path=sigterm active_jobs=0 error=- sent_frames=182570
+res-100k.2: null-worker 6: t_ms=134785 frames renewals=10 admits=16097 readies=16097 exits_first=16097 exits_resent=134269 other=0 exit_acks=8827
+res-100k.2: null-worker 7: t_ms=134786 exit path=sigterm active_jobs=0 error=- sent_frames=183872
+res-100k.2: null-worker 7: t_ms=134786 frames renewals=10 admits=16018 readies=16018 exits_first=16018 exits_resent=135808 other=0 exit_acks=8697
+res-100k.2: null-worker 5: t_ms=134784 exit path=sigterm active_jobs=0 error=- sent_frames=182826
+res-100k.2: null-worker 5: t_ms=134784 frames renewals=10 admits=16069 readies=16069 exits_first=16069 exits_resent=134609 other=0 exit_acks=8873
+res-100k.2: null-worker 4: t_ms=134784 exit path=sigterm active_jobs=0 error=- sent_frames=181149
+res-100k.2: null-worker 4: t_ms=134784 frames renewals=10 admits=16078 readies=16078 exits_first=16078 exits_resent=132905 other=0 exit_acks=8928
+res-100k.2: completion {"churn_achieved_rate_per_s": 950.7333333333333, "churn_attempted_events": 57044, "churn_failed_events": 0, "churn_intended_rate_per_s": 950.7375, "churn_succeeded_events": 57044, "cleanup_all_terminated": true, "cleanup_created_total": 128522, "cleanup_terminated_total": 128522, "seeded_count": 100000, "window_s": 60.0}
+res-100k.3: null-worker 1: t_ms=138339 exit path=sigterm active_jobs=0 error=- sent_frames=174624
+res-100k.3: null-worker 1: t_ms=138339 frames renewals=11 admits=16049 readies=16049 exits_first=16049 exits_resent=126466 other=0 exit_acks=9759
+res-100k.3: null-worker 3: t_ms=138338 exit path=sigterm active_jobs=0 error=- sent_frames=175265
+res-100k.3: null-worker 3: t_ms=138338 frames renewals=11 admits=16040 readies=16040 exits_first=16040 exits_resent=127134 other=0 exit_acks=9699
+res-100k.3: null-worker 4: t_ms=138338 exit path=sigterm active_jobs=0 error=- sent_frames=176075
+res-100k.3: null-worker 4: t_ms=138338 frames renewals=11 admits=16055 readies=16055 exits_first=16055 exits_resent=127899 other=0 exit_acks=9663
+res-100k.3: null-worker 5: t_ms=138337 exit path=sigterm active_jobs=0 error=- sent_frames=174761
+res-100k.3: null-worker 5: t_ms=138337 frames renewals=11 admits=16183 readies=16183 exits_first=16183 exits_resent=126201 other=0 exit_acks=9857
+res-100k.3: null-worker 2: t_ms=138337 exit path=sigterm active_jobs=0 error=- sent_frames=176314
+res-100k.3: null-worker 2: t_ms=138337 frames renewals=11 admits=16009 readies=16009 exits_first=16009 exits_resent=128276 other=0 exit_acks=9744
+res-100k.3: null-worker 6: t_ms=138337 exit path=sigterm active_jobs=0 error=- sent_frames=175522
+res-100k.3: null-worker 6: t_ms=138337 frames renewals=11 admits=16019 readies=16019 exits_first=16019 exits_resent=127454 other=0 exit_acks=9660
+res-100k.3: null-worker 8: t_ms=138336 exit path=sigterm active_jobs=0 error=- sent_frames=175715
+res-100k.3: null-worker 8: t_ms=138336 frames renewals=11 admits=16049 readies=16049 exits_first=16049 exits_resent=127557 other=0 exit_acks=9602
+res-100k.3: null-worker 7: t_ms=138336 exit path=sigterm active_jobs=0 error=- sent_frames=173870
+res-100k.3: null-worker 7: t_ms=138336 frames renewals=11 admits=16118 readies=16118 exits_first=16118 exits_resent=125505 other=0 exit_acks=9823
+res-100k.3: completion {"churn_achieved_rate_per_s": 950.7333333333333, "churn_attempted_events": 57044, "churn_failed_events": 0, "churn_intended_rate_per_s": 950.7375, "churn_succeeded_events": 57044, "cleanup_all_terminated": true, "cleanup_created_total": 128522, "cleanup_terminated_total": 128522, "seeded_count": 100000, "window_s": 60.0}
+```
+
 ## Build-context upload: one tar stream against per-file digests, client and receiver on two machines (`context_upload/run.py`)
 
 What it costs to get a build context from a client to the content store, for the two transports #1581 asks about:
@@ -11602,6 +12190,8 @@ the receiver process's own CPU time across the upload. "New in store" is what th
 
 In all 300 uploads the listing fetched back from the receiver matched the tree's manifest, the context id was the
 same across variants for the same scenario, and no connection was re-opened.
+
+Update (2026-12-02). All 300 uploads above used the previous path-order layout for digest commits. With the hybrid digest layout from #1804, each transport reproduces its own context ID. Both must reproduce the source manifest. [Context ID decision](https://github.com/motivic-ai/rvisor/issues/2445)
 
 ### What Is Decided vs Open
 

@@ -386,8 +386,9 @@ def _make_fake_manifest_server(
     seed: int,
     *,
     ctx_id_fn: Callable[[str, int], str],
+    corrupt_listing_at: int | None = None,
 ) -> _CountingFakeServer:
-    """Fake server that records tar/commit uploads and returns exact listings for run.py tests."""
+    """Serve the source listing unless a test requests a corrupt file digest for one upload."""
     # Precompute expected listings for small tree scenarios in cumulative order.
     scenario_entries: list[list[dict[str, Any]]] = []
     with tempfile.TemporaryDirectory(prefix="rvisor-ctx-sim-") as sim_td:
@@ -420,7 +421,11 @@ def _make_fake_manifest_server(
             state["upload_idx"] += 1
             scen_idx = idx % len(scenario_entries)
             cid = ctx_id_fn(path, idx)
-            state["listings"][cid] = scenario_entries[scen_idx]
+            entries = scenario_entries[scen_idx]
+            if idx == corrupt_listing_at:
+                entries = copy.deepcopy(entries)
+                next(e for e in entries if e["kind"] == "file")["digest"] = "f" * 64
+            state["listings"][cid] = entries
             return 200, {"context": cid}, len(body), False
         if method == "GET" and path.startswith("/v1/contexts/") and path.endswith("/listing"):
             cid = path[len("/v1/contexts/") : -len("/listing")]
@@ -428,6 +433,23 @@ def _make_fake_manifest_server(
         return 404, {"error": "not found"}, 0, False
 
     return _CountingFakeServer(_handler)
+
+
+def _run_fake_cells(server_url: str, variants: str, modes: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable, str(_HERE / "run.py"),
+            "--tree", "small",
+            "--scale", "0.0005",
+            "--variants", variants,
+            "--conn", modes,
+            "--server", server_url,
+            "--store-is-fresh",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 class ContextUploadUnitTests(unittest.TestCase):
@@ -1004,10 +1026,14 @@ class ContextUploadUnitTests(unittest.TestCase):
             base_dir = Path(td)
             base_manifest = generate_tree("small", base_dir / "ref", seed=1, scale=0.0005)
 
-            # 1. Rotation recorded in JSON and followed in execution order.
-            with _make_fake_manifest_server(
-                base_manifest, 1, ctx_id_fn=lambda _p, idx: f"{idx % 4:064x}"
-            ) as srv:
+            # IDs may agree or differ across transports. Each is stable across modes and repeats.
+            ids = {"tar": ("a", "a", "b", "c"), "digests": ("d", "d", "e", "c")}
+
+            def context_id(path: str, idx: int) -> str:
+                transport = "tar" if path.endswith("/tar") else "digests"
+                return ids[transport][idx % 4] * 64
+
+            with _make_fake_manifest_server(base_manifest, 1, ctx_id_fn=context_id) as srv:
                 out_json = base_dir / "rot.json"
                 proc = subprocess.run(
                     [
@@ -1041,6 +1067,14 @@ class ContextUploadUnitTests(unittest.TestCase):
                 for rec in doc["runs"]:
                     self.assertGreater(rec["unmeasured_wait_s"], 0.04)
                     self.assertLess(rec["total_wall_s"], rec["unmeasured_wait_s"] + 30.0)
+                    self.assertEqual(rec["manifest_tree_digest"], rec["listing_tree_digest"])
+                    self.assertEqual(
+                        rec["manifest_file_digests_sha256"], rec["listing_file_digests_sha256"]
+                    )
+                for row in doc["runs"] + doc["cells"]:
+                    scenario_index = doc["scenarios"].index(row["scenario"])
+                    transport = row["variant"].split("/", 1)[0]
+                    self.assertEqual(row["context_id"], ids[transport][scenario_index] * 64)
                 base_order = [
                     ["tar/none", "fresh"],
                     ["tar/none", "warm"],
@@ -1059,42 +1093,7 @@ class ContextUploadUnitTests(unittest.TestCase):
                     ]
                     self.assertEqual(cold_order, doc["repeat_orders"][r])
 
-            # 2. Cross-variant context_id mismatch fails loudly.
-            with _make_fake_manifest_server(
-                base_manifest,
-                1,
-                ctx_id_fn=lambda p, _idx: ("a" * 64) if p == "/v1/contexts/tar" else ("b" * 64),
-            ) as srv:
-                proc = subprocess.run(
-                    [
-                        sys.executable,
-                        run_py,
-                        "--tree",
-                        "small",
-                        "--scale",
-                        "0.0005",
-                        "--seed",
-                        "1",
-                        "--repeats",
-                        "1",
-                        "--variants",
-                        "tar/none,digests/nocache",
-                        "--conn",
-                        "fresh",
-                        "--server",
-                        srv.url,
-                        "--store-is-fresh",
-                        "--run-dir",
-                        str(base_dir / "xvar"),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertIn("context id mismatch", proc.stderr)
-
-            # 3. Cross-repeat context_id mismatch fails loudly AND cleans up auto-created run_dir.
+            # Cross-repeat context_id mismatch fails loudly AND cleans up auto-created run_dir.
             with _make_fake_manifest_server(
                 base_manifest,
                 1,
@@ -1129,8 +1128,35 @@ class ContextUploadUnitTests(unittest.TestCase):
                     env=env,
                 )
                 self.assertNotEqual(proc.returncode, 0)
-                self.assertIn("context id mismatch", proc.stderr)
+                self.assertIn("context id mismatch for scenario=cold transport=tar", proc.stderr)
                 self.assertEqual(list(isolated_tmp.iterdir()), [])
+
+    def test_context_id_mismatch_across_digest_variants_or_connections(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rvisor-ctx-ids-") as td:
+            manifest = generate_tree("small", Path(td) / "ref", seed=1, scale=0.0005)
+            for variants, modes in [
+                ("digests/nocache,digests/cache", "fresh"),
+                ("digests/cache", "fresh,warm"),
+            ]:
+                with self.subTest(variants=variants, modes=modes), _make_fake_manifest_server(
+                    manifest, 1, ctx_id_fn=lambda _path, idx: f"{idx:064x}"
+                ) as srv:
+                    proc = _run_fake_cells(srv.url, variants, modes)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("context id mismatch for scenario=cold transport=digests", proc.stderr)
+
+    def test_bad_listing_fails_with_equal_or_different_transport_ids(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rvisor-ctx-bad-listing-") as td:
+            manifest = generate_tree("small", Path(td) / "ref", seed=1, scale=0.0005)
+            for digest_id in ("a" * 64, "b" * 64):
+                with self.subTest(digest_id=digest_id), _make_fake_manifest_server(
+                    manifest, 1,
+                    ctx_id_fn=lambda path, _idx: "a" * 64 if path.endswith("/tar") else digest_id,
+                    corrupt_listing_at=4,  # first digest upload, after all four tar scenarios
+                ) as srv:
+                    proc = _run_fake_cells(srv.url, "tar/none,digests/cache", "fresh")
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("digests_cache-fresh/cold: listing mismatch", proc.stderr)
 
     def test_keyboard_interrupt_waiting_for_listening_leaves_no_receiver(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-int-") as td:
@@ -1449,7 +1475,7 @@ class LiveReceiverTests(unittest.TestCase):
                 pids.append(int(m.group(1)))
         return pids
 
-    def test_same_context_id_listing_unchanged_and_single_file_edit(self) -> None:
+    def test_listings_and_repeat_ids_per_transport_after_upload_and_edit(self) -> None:
         assert _SERVER_BIN is not None
         with tempfile.TemporaryDirectory(prefix="rvisor-ctx-live-") as td:
             base = Path(td)
@@ -1465,7 +1491,6 @@ class LiveReceiverTests(unittest.TestCase):
                 with WireClient(srv_tar.url) as c_tar, WireClient(srv_dig.url) as c_dig:
                     r_tar_cold = upload_tar(c_tar, tree, codec="none")
                     r_dig_cold = upload_digests(c_dig, tree, stat_cache_path=base / "cache.json")
-                    self.assertEqual(r_tar_cold.context_id, r_dig_cold.context_id)
                     self.assertGreater(r_tar_cold.store_put_bytes, 0)
                     self.assertGreater(r_dig_cold.store_put_bytes, 0)
 
@@ -1495,7 +1520,10 @@ class LiveReceiverTests(unittest.TestCase):
                     os.utime(tree / "sub" / "hello.txt", (BASE_MTIME + 50, BASE_MTIME + 50))
                     r_tar_edit = upload_tar(c_tar, tree, codec="none")
                     r_dig_edit = upload_digests(c_dig, tree, stat_cache_path=base / "cache.json")
-                    self.assertEqual(r_tar_edit.context_id, r_dig_edit.context_id)
+                    edited_entries = [e.to_dict() for e in scan_tree_manifest(tree)]
+                    self.assertEqual(c_tar.get_listing(r_tar_edit.context_id), edited_entries)
+                    self.assertEqual(c_dig.get_listing(r_dig_edit.context_id), edited_entries)
+                    self.assertNotEqual(r_dig_edit.context_id, r_dig_cold.context_id)
                     self.assertNotEqual(r_tar_edit.context_id, r_tar_cold.context_id)
                     self.assertEqual(r_dig_edit.files_sent, 1)
                     self.assertEqual(r_dig_edit.files_hashed, 1)
@@ -1649,9 +1677,13 @@ class LiveReceiverTests(unittest.TestCase):
                     self.assertEqual(hashed[("unchanged", conn)], 0)
                     self.assertEqual(hashed[("small_edit", conn)], 1)
 
-            local_ctx = {c["scenario"]: c["context_id"] for c in doc_local["cells"]}
-            remote_ctx = {c["scenario"]: c["context_id"] for c in doc_remote["cells"]}
-            self.assertEqual(remote_ctx, local_ctx)
+            def cell_ids(doc):
+                return {
+                    (c["scenario"], c["variant"], c["conn_mode"]): c["context_id"]
+                    for c in doc["cells"]
+                }
+
+            self.assertEqual(cell_ids(doc_remote), cell_ids(doc_local))
             for rec in doc_remote["runs"]:
                 self.assertEqual(rec["manifest_tree_digest"], rec["listing_tree_digest"])
                 self.assertEqual(

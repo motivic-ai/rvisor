@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Native NVIDIA confirmation probe: builds and runs every probe with a timeout and
-# prints one raw report to stdout. Steps are independent; a failing or hanging step is
+# Native NVIDIA confirmation probe: builds and runs every probe but `identity` (it prints
+# card UUIDs) with a timeout and prints one raw report to stdout. Steps are independent; a failing or hanging step is
 # reported and the next one runs.
 #
 #   crates/rvisor-warden-gpu/tools/native_gpu_probe.sh 2>&1 | tee native_gpu_probe.txt

@@ -753,6 +753,43 @@ mod live {
         assert_eq!(done.live_frames_after_teardown, 0);
     }
 
+    fn run_fd_owner_guest(mode: &str) -> String {
+        let tmp = TempDir::new(mode);
+        let elf = fs::read(build_guest(&tmp.0, "tests/guests/unshared_files.rs")).unwrap();
+        let (store, source) = ingest_tree(&tmp, &[("bin/probe", &elf)], "/");
+        let boot = resolve_image_boot(
+            &store,
+            &source.reader().image_id(),
+            vec!["/bin/probe".into(), mode.into()],
+            &[],
+        )
+        .unwrap();
+        let console = Console::capture();
+        let mut sandbox = RunningSandbox::launch_native(boot).unwrap();
+        let done = sandbox
+            .recv_completion_timeout(GUEST_TIMEOUT)
+            .expect("guest timed out");
+        let output = String::from_utf8(console.bytes()).unwrap();
+        assert_eq!(done.result.unwrap(), TaskExit::GroupExited(0), "{output}");
+        assert_eq!(done.live_frames_after_teardown, 0);
+        output
+    }
+
+    #[test]
+    fn fd_owner_init_exec_then_peer_exit_closes_writer() {
+        let output = run_fd_owner_guest("pipe");
+        assert!(output.contains("pipe read Ok(0)"), "{output}");
+    }
+
+    #[test]
+    fn fd_owner_proc_lists_init_replacement() {
+        let output = run_fd_owner_guest("proc");
+        assert!(
+            output.contains("fds [0, 1, 2, 3, 4] target \"/etc/meta\""),
+            "{output}"
+        );
+    }
+
     #[test]
     fn snapshot_captures_init_fds_after_exec_unshares_files() {
         use rvisor_kernel_fs::{OpenFileTarget, VfsSnapshot};

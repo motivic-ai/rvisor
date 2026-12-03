@@ -38,7 +38,7 @@ use crate::protocol::{
 };
 use crate::ring::{IoctlJobRequest, IoctlRing};
 use crate::sys;
-use crate::uds::{UdsFrameReader, send_frame};
+use crate::uds::UdsFrameReader;
 
 /// Pluggable host `ioctl` execution backend.
 ///
@@ -219,11 +219,17 @@ impl RoleState {
     }
 }
 
+/// One connection's socket for replies, `None` once a reply to it has failed.
+struct ReplyWriter {
+    stream: Mutex<Option<Arc<UnixStream>>>,
+    within: Duration,
+}
+
 struct UdsIoctlJob {
     epoch: u64,
     req: IoctlJobRequest,
     correlation_id: u64,
-    writer: Arc<Mutex<UnixStream>>,
+    writer: Arc<ReplyWriter>,
 }
 
 struct WorkerState {
@@ -395,7 +401,9 @@ fn reject_stale_uds_jobs(stale: Vec<UdsIoctlJob>) -> bool {
         .spawn(move || {
             let resp = Response::from_error(&BrokerError::NotActive);
             for job in &stale {
-                let _ = send_reply(&job.writer, job.correlation_id, &resp, &[]);
+                if send_reply(&job.writer, job.correlation_id, &resp, &[]).is_err() {
+                    break;
+                }
             }
         })
         .is_ok()
@@ -1044,6 +1052,11 @@ impl BrokerServer {
                 "max_ioctl_param_len must be non-zero".into(),
             ));
         }
+        if config.reply_send_timeout.is_zero() {
+            return Err(BrokerError::InvalidArgument(
+                "reply_send_timeout must be non-zero".into(),
+            ));
+        }
 
         let shared = Arc::new(BrokerShared::new(config, executor)?);
         let socket_path = &shared.config.socket_path;
@@ -1118,8 +1131,7 @@ impl BrokerServer {
     ///
     /// Joins all worker and connection threads, unmaps transient mappings, closes the host
     /// file descriptors of the table, and removes the listening socket file before returning.
-    /// A thread still writing the `NotActive` replies of fenced jobs to a detached peer that
-    /// neither reads nor closes outlives it, with that peer's socket.
+    /// A stale-reply thread may outlive the server until its last send completes or times out.
     pub fn run(mut self) -> Result<()> {
         let mut conn_handles: Vec<JoinHandle<()>> = Vec::new();
         let listener_raw = self.listener.as_raw_fd();
@@ -1211,10 +1223,7 @@ fn ioctl_worker_loop(shared: &BrokerShared) {
                 Ok(res) => Response::Ioctl(res),
                 Err(err) => Response::from_error(&err),
             };
-            if let Ok((hdr, payload)) = resp.encode(uds_job.correlation_id, 0) {
-                let w = uds_job.writer.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = send_frame(w.as_raw_fd(), &hdr, &payload, &[]);
-            }
+            let _ = send_reply(&uds_job.writer, uds_job.correlation_id, &resp, &[]);
             continue;
         }
 
@@ -1272,22 +1281,33 @@ fn ioctl_worker_loop(shared: &BrokerShared) {
 }
 
 fn send_reply(
-    writer: &Mutex<UnixStream>,
+    writer: &ReplyWriter,
     correlation_id: u64,
     resp: &Response,
     fds: &[RawFd],
 ) -> Result<()> {
-    let (hdr, payload) = resp.encode(correlation_id, fds.len())?;
-    let guard = writer.lock().unwrap_or_else(|e| e.into_inner());
-    send_frame(guard.as_raw_fd(), &hdr, &payload, fds)
+    let mut guard = writer.stream.lock().unwrap_or_else(|e| e.into_inner());
+    let stream = guard.as_ref().ok_or(BrokerError::Closed)?;
+    let result = resp
+        .encode(correlation_id, fds.len())
+        .and_then(|(hdr, payload)| {
+            sys::send_with_fds(
+                stream.as_raw_fd(),
+                &hdr.encode(),
+                &payload,
+                fds,
+                Some(writer.within),
+            )
+        });
+    if result.is_err() {
+        let _ = stream.shutdown(Shutdown::Both);
+        *guard = None;
+    }
+    result
 }
 
 fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStream) {
-    let reader_fd = stream.as_raw_fd();
-    let stream_for_shutdown = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
+    let stream = Arc::new(stream);
 
     // Register stream immediately under `roles.lock()` so a concurrent shutdown always
     // unblocks pre-`Attach` connections instead of hanging `conn_handles.join()`.
@@ -1296,15 +1316,18 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
         if shared.shutdown.load(Ordering::SeqCst) {
             return;
         }
-        roles.streams.insert(conn_id, Arc::new(stream_for_shutdown));
+        roles.streams.insert(conn_id, Arc::clone(&stream));
     }
     let _conn_guard = ConnGuard {
         shared: Arc::clone(&shared),
         conn_id,
     };
 
-    let writer = Arc::new(Mutex::new(stream));
-    let mut reader = UdsFrameReader::new(reader_fd);
+    let writer = Arc::new(ReplyWriter {
+        stream: Mutex::new(Some(Arc::clone(&stream))),
+        within: shared.config.reply_send_timeout,
+    });
+    let mut reader = UdsFrameReader::new(stream.as_raw_fd());
 
     // Step 1: First message MUST be `Attach` (Active or Standby) at PROTOCOL_VERSION.
     let (hdr, payload, _fds) = match reader.recv_frame() {
@@ -1437,12 +1460,16 @@ fn handle_connection(shared: Arc<BrokerShared>, conn_id: ConnId, stream: UnixStr
         match req {
             Request::Attach { .. } => {
                 let err = BrokerError::Protocol("connection already attached".into());
-                let _ = send_reply(
+                if send_reply(
                     &writer,
                     hdr.correlation_id,
                     &Response::from_error(&err),
                     &[],
-                );
+                )
+                .is_err()
+                {
+                    break;
+                }
             }
             Request::Ping { nonce } => {
                 let epoch = shared.roles.lock().unwrap_or_else(|e| e.into_inner()).epoch;
@@ -1820,10 +1847,14 @@ mod tests {
         config.arena_base = 0x0000_3300_0000_0000;
         let shared = Arc::new(BrokerShared::new(config, Arc::new(RealIoctlExecutor)).unwrap());
         let (mut blue_peer, blue) = UnixStream::pair().unwrap();
-        let held_by_a_worker = Arc::new(Mutex::new(blue.try_clone().unwrap()));
+        let blue = Arc::new(blue);
+        let held_by_a_worker = Arc::new(ReplyWriter {
+            stream: Mutex::new(Some(Arc::clone(&blue))),
+            within: shared.config.reply_send_timeout,
+        });
         {
             let mut roles = shared.roles.lock().unwrap();
-            roles.streams.insert(ConnId(1), Arc::new(blue));
+            roles.streams.insert(ConnId(1), blue);
             shared.activate(&mut roles, ConnId(1)).unwrap();
             roles.standby = Some(ConnId(2));
         }
