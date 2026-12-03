@@ -108,7 +108,6 @@ use uapi::{
 const SYS_RT_SIGACTION: c_long = 13;
 const SYS_IOCTL: c_long = 16;
 const SYS_GETPID: c_long = 39;
-const SYS_GETTID: c_long = 186;
 const SYS_TGKILL: c_long = 234;
 
 // Signal `si_code` values (`uapi/asm-generic/siginfo.h`).
@@ -295,8 +294,7 @@ fn current_pid() -> i32 {
 
 #[inline]
 fn current_tid() -> i32 {
-    // SAFETY: `SYS_GETTID` takes no arguments and cannot fail.
-    unsafe { syscall(SYS_GETTID) as i32 }
+    crate::sys::gettid()
 }
 
 #[inline]
@@ -1427,6 +1425,9 @@ impl VcpuNotify {
 struct VcpuExecState {
     /// True iff hardware RIP currently sits at `LSTAR_SYSRET_VA` (`sysretq`) in Ring 0.
     at_sysret_stub: bool,
+    /// True iff hardware CS is Ring 0 after an IDT exception exit (so `iretq` returns
+    /// directly to Ring 3 without `KVM_SYNC_X86_SREGS` when `CR3` and segments match).
+    at_ring0_exc: bool,
     /// True iff hardware `CS/SS/DS/ES` are already configured for Ring 3.
     sregs_ring3_synced: bool,
     /// True whenever the vCPU may have run since `MSR_KERNEL_GS_BASE` was last known to hold `vcpu_scratch_va`.
@@ -2787,7 +2788,12 @@ impl KvmPlatform {
         regs.ss = user_ss;
         regs.orig_rax = u64::MAX;
         copy_segments_from_exec(regs, exec);
-        self.exception_exit(exec, vec, err_code, kvm_sregs, regs)
+        let res = self.exception_exit(exec, vec, err_code, kvm_sregs, regs);
+        if res.is_ok() {
+            exec.at_ring0_exc =
+                self.has_sync_regs && kvm_sregs.cs.selector == KERNEL_CS_SEL && kvm_sregs.cs.dpl == 0;
+        }
+        res
     }
 
     /// Map exception `vec` raised by the Ring-3 instruction at `regs.rip` to its `Exit`.
@@ -2801,6 +2807,7 @@ impl KvmPlatform {
     ) -> Result<Exit, PlatformError> {
         let user_rip = regs.rip;
         exec.at_sysret_stub = false;
+        exec.at_ring0_exc = false;
         exec.sregs_ring3_synced = false;
 
         match vec {
@@ -2921,6 +2928,7 @@ impl KvmPlatform {
                 guest_regs.rdx = read_u64_le(page_host, VCPU_SCRATCH_OFFSET + SCRATCH_OFF_RDX);
             }
             exec.at_sysret_stub = false;
+            exec.at_ring0_exc = false;
             exec.sregs_ring3_synced = false;
             populate_syscall_regs(regs, &guest_regs, exec);
             return Ok(Some(Exit::Syscall));
@@ -2931,6 +2939,7 @@ impl KvmPlatform {
             // state is still in `rcx` (rip) and `r11` (eflags), while `rax` holds
             // the post-syscall return value — do NOT clobber `orig_rax` with it.
             exec.at_sysret_stub = true;
+            exec.at_ring0_exc = false;
             exec.sregs_ring3_synced = false;
             copy_gprs_from_kvm(regs, &kvm_regs);
             regs.orig_rax = u64::MAX;
@@ -2964,6 +2973,7 @@ impl KvmPlatform {
             regs.orig_rax = u64::MAX;
             copy_segments_from_exec(regs, exec);
             exec.at_sysret_stub = false;
+            exec.at_ring0_exc = false;
             exec.sregs_ring3_synced = false;
             // Force a fresh TLB flush on re-entry in case `mov cr3, rax` had not executed yet.
             exec.loaded_tlb_gen = 0;
@@ -2990,6 +3000,7 @@ impl KvmPlatform {
         regs.orig_rax = u64::MAX;
         copy_segments_from_exec(regs, exec);
         exec.at_sysret_stub = false;
+        exec.at_ring0_exc = false;
 
         if let Some((vec, err_code)) = vcpu.take_queued_exception()? {
             return self
@@ -3346,6 +3357,7 @@ impl Platform for KvmPlatform {
             dirty_ring,
             exec: Mutex::new(VcpuExecState {
                 at_sysret_stub: false,
+                at_ring0_exc: false,
                 sregs_ring3_synced: false,
                 kernel_gs_base_unsettled: false,
                 cached_space: None,
@@ -3498,6 +3510,7 @@ impl Platform for KvmPlatform {
         }
 
         exec.at_sysret_stub = false;
+        exec.at_ring0_exc = false;
         exec.sregs_ring3_synced = false;
         exec.cached_space = None;
         exec.loaded_space = None;
@@ -4194,6 +4207,7 @@ impl Platform for KvmPlatform {
                 exec.loaded_tlb_gen = 0;
                 exec.sregs_ring3_synced = false;
                 exec.at_sysret_stub = false;
+                exec.at_ring0_exc = false;
                 return Err(PlatformError::InvalidArgument);
             }
 
@@ -4222,6 +4236,7 @@ impl Platform for KvmPlatform {
             if !is_canonical_addr(regs.rip) {
                 regs.orig_rax = u64::MAX;
                 exec.at_sysret_stub = false;
+                exec.at_ring0_exc = false;
                 exec.sregs_ring3_synced = false;
                 return Ok(Exit::Signal(SignalInfo {
                     signo: SIGSEGV,
@@ -4240,6 +4255,7 @@ impl Platform for KvmPlatform {
                 regs.cs = USER_CS;
                 regs.ss = USER_DS;
                 exec.at_sysret_stub = false;
+                exec.at_ring0_exc = false;
                 exec.sregs_ring3_synced = false;
                 return Ok(Exit::Fault {
                     addr: regs.rip,
@@ -4265,13 +4281,15 @@ impl Platform for KvmPlatform {
 
             let need_tlb_flush = exec.loaded_space != Some(space) || exec.loaded_tlb_gen != cur_gen;
 
-            let sregs_unchanged = !need_tlb_flush
+            let segments_unchanged = exec.loaded_space == Some(space)
                 && exec.loaded_fs_base == fs_seg.base
                 && exec.loaded_gs_base == gs_seg.base
                 && exec.loaded_ds_sel == ds_sel
                 && exec.loaded_es_sel == es_sel
                 && exec.loaded_fs_sel == fs_sel
                 && exec.loaded_gs_sel == gs_sel;
+
+            let sregs_unchanged = !need_tlb_flush && segments_unchanged;
 
             // 2. Fast-path syscall resume via `sysretq` (zero `KVM_SET_SREGS` ioctl!):
             //    Safe whenever vCPU is parked at `LSTAR_SYSRET_VA` (`sysretq`), `sregs`
@@ -4284,7 +4302,19 @@ impl Platform for KvmPlatform {
                 && regs.r11 == user_rflags
                 && (user_rflags & (eflags::TF | eflags::RF)) == 0;
 
+            // 2b. Fast-path Ring-0 `iretq` resume (zero `KVM_SYNC_X86_SREGS`!):
+            //     When the vCPU is already in Ring 0 (`at_ring0_exc` after `#PF`/exception, or
+            //     `at_sysret_stub` when `sysretq` is ineligible or `need_tlb_flush` is set) and
+            //     `CR3` + user data/TLS segments are unchanged, jump directly to `pop rax; iretq`
+            //     (or `mov rax, cr3; mov cr3, rax; pop rax; iretq` when flushing TLB).
+            let use_iret_fast_path = !use_sysret_fast_path
+                && (exec.at_ring0_exc || exec.at_sysret_stub)
+                && segments_unchanged
+                && regs.rip < CANONICAL_USER_MAX
+                && is_canonical_addr(regs.rsp);
+
             let need_sregs_sync = !use_sysret_fast_path
+                && !use_iret_fast_path
                 && (need_tlb_flush || !exec.sregs_ring3_synced || !sregs_unchanged);
 
             let entry_kvm_regs = if use_sysret_fast_path {
@@ -4294,10 +4324,9 @@ impl Platform for KvmPlatform {
                 kr.rcx = regs.rip;
                 kr.r11 = user_rflags;
                 kr
-            } else if need_tlb_flush {
-                // Architectural hardware TLB flush via Ring-0 `mov rax, cr3; mov cr3, rax;
-                // pop rax; iretq` (zero extra VM exits; guarantees guest TLB invalidation
-                // even when KVM skips flushing unchanged `CR3` in `KVM_SET_SREGS`).
+            } else if use_iret_fast_path || need_tlb_flush {
+                // Ring-0 `iretq` return (with architectural `mov rax, cr3; mov cr3, rax` prefix
+                // when `need_tlb_flush` is set, or direct `pop rax; iretq` otherwise).
                 let page_host = self.sys_ram_base + vcpu.sys_page_idx * PAGE_SIZE_USIZE;
                 let rsp0_va = KERNEL_VA_BASE + ((vcpu.sys_page_idx as u64) + 1) * PAGE_SIZE;
                 write_u64_le(page_host, PAGE_SIZE_USIZE - 8, USER_DS);
@@ -4306,7 +4335,12 @@ impl Platform for KvmPlatform {
                 write_u64_le(page_host, PAGE_SIZE_USIZE - 32, USER_CS);
                 write_u64_le(page_host, PAGE_SIZE_USIZE - 40, regs.rip);
                 write_u64_le(page_host, PAGE_SIZE_USIZE - 48, regs.rax);
-                let mut kr = user_regs_to_kvm_regs(regs, TLB_FLUSH_STUB_VA, eflags::FIXED);
+                let stub_va = if need_tlb_flush {
+                    TLB_FLUSH_STUB_VA
+                } else {
+                    TLB_FLUSH_STUB_VA + TLB_FLUSH_POP_RAX_OFF
+                };
+                let mut kr = user_regs_to_kvm_regs(regs, stub_va, eflags::FIXED);
                 kr.rsp = rsp0_va - 48;
                 kr
             } else {
@@ -4344,6 +4378,7 @@ impl Platform for KvmPlatform {
                 // `run()` reloads segments and flushes TLB cleanly.
                 if need_sregs_sync {
                     exec.at_sysret_stub = false;
+                    exec.at_ring0_exc = false;
                     exec.sregs_ring3_synced = false;
                     exec.loaded_space = None;
                     exec.loaded_tlb_gen = 0;
@@ -4351,6 +4386,7 @@ impl Platform for KvmPlatform {
                 }
                 if let Err(e) = vcpu.ioctl_set_regs(&entry_kvm_regs) {
                     exec.at_sysret_stub = false;
+                    exec.at_ring0_exc = false;
                     exec.sregs_ring3_synced = false;
                     exec.loaded_space = None;
                     exec.loaded_tlb_gen = 0;
@@ -4387,6 +4423,7 @@ impl Platform for KvmPlatform {
                         vcpu.set_dirty_regs(0);
                     } else if !resuming_dirty_ring {
                         exec.at_sysret_stub = false;
+                        exec.at_ring0_exc = false;
                         exec.sregs_ring3_synced = false;
                         exec.loaded_space = None;
                         exec.loaded_tlb_gen = 0;
@@ -4397,6 +4434,7 @@ impl Platform for KvmPlatform {
                         exec.loaded_tlb_gen = 0;
                         exec.sregs_ring3_synced = false;
                         exec.at_sysret_stub = false;
+                        exec.at_ring0_exc = false;
                         return Err(PlatformError::InvalidArgument);
                     }
                     if resuming_dirty_ring {
@@ -4405,6 +4443,7 @@ impl Platform for KvmPlatform {
                             Ok(None) => continue 'outer,
                             Err(e) => {
                                 exec.at_sysret_stub = false;
+                                exec.at_ring0_exc = false;
                                 exec.sregs_ring3_synced = false;
                                 exec.loaded_space = None;
                                 exec.loaded_tlb_gen = 0;
@@ -4444,21 +4483,26 @@ impl Platform for KvmPlatform {
                             }
                             continue 'outer;
                         }
-                        if !resuming_dirty_ring && need_sregs_sync {
-                            exec.loaded_space = Some(space);
-                            exec.loaded_tlb_gen = cur_gen;
-                            exec.loaded_fs_base = fs_seg.base;
-                            exec.loaded_gs_base = gs_seg.base;
-                            exec.loaded_ds_sel = ds_sel;
-                            exec.loaded_es_sel = es_sel;
-                            exec.loaded_fs_sel = fs_sel;
-                            exec.loaded_gs_sel = gs_sel;
+                        if !resuming_dirty_ring {
+                            if need_sregs_sync {
+                                exec.loaded_space = Some(space);
+                                exec.loaded_tlb_gen = cur_gen;
+                                exec.loaded_fs_base = fs_seg.base;
+                                exec.loaded_gs_base = gs_seg.base;
+                                exec.loaded_ds_sel = ds_sel;
+                                exec.loaded_es_sel = es_sel;
+                                exec.loaded_fs_sel = fs_sel;
+                                exec.loaded_gs_sel = gs_sel;
+                            } else if use_iret_fast_path && need_tlb_flush {
+                                exec.loaded_tlb_gen = cur_gen;
+                            }
                         }
                         match self.handle_async_exit(&vcpu, &mut exec, regs) {
                             Ok(Some(exit)) => return Ok(exit),
                             Ok(None) => continue 'outer,
                             Err(e) => {
                                 exec.at_sysret_stub = false;
+                                exec.at_ring0_exc = false;
                                 exec.sregs_ring3_synced = false;
                                 exec.loaded_space = None;
                                 exec.loaded_tlb_gen = 0;
@@ -4467,6 +4511,7 @@ impl Platform for KvmPlatform {
                         }
                     }
                     exec.at_sysret_stub = false;
+                    exec.at_ring0_exc = false;
                     exec.sregs_ring3_synced = false;
                     exec.loaded_space = None;
                     exec.loaded_tlb_gen = 0;
@@ -4474,15 +4519,19 @@ impl Platform for KvmPlatform {
                 }
 
                 // KVM executed `sync_regs` and ran the guest. Commit `sregs` cache state.
-                if !resuming_dirty_ring && need_sregs_sync {
-                    exec.loaded_space = Some(space);
-                    exec.loaded_tlb_gen = cur_gen;
-                    exec.loaded_fs_base = fs_seg.base;
-                    exec.loaded_gs_base = gs_seg.base;
-                    exec.loaded_ds_sel = ds_sel;
-                    exec.loaded_es_sel = es_sel;
-                    exec.loaded_fs_sel = fs_sel;
-                    exec.loaded_gs_sel = gs_sel;
+                if !resuming_dirty_ring {
+                    if need_sregs_sync {
+                        exec.loaded_space = Some(space);
+                        exec.loaded_tlb_gen = cur_gen;
+                        exec.loaded_fs_base = fs_seg.base;
+                        exec.loaded_gs_base = gs_seg.base;
+                        exec.loaded_ds_sel = ds_sel;
+                        exec.loaded_es_sel = es_sel;
+                        exec.loaded_fs_sel = fs_sel;
+                        exec.loaded_gs_sel = gs_sel;
+                    } else if use_iret_fast_path && need_tlb_flush {
+                        exec.loaded_tlb_gen = cur_gen;
+                    }
                 }
 
                 let exit_reason = vcpu.exit_reason();
@@ -4496,6 +4545,7 @@ impl Platform for KvmPlatform {
                                 Ok(r) => r,
                                 Err(e) => {
                                     exec.at_sysret_stub = false;
+                                    exec.at_ring0_exc = false;
                                     exec.sregs_ring3_synced = false;
                                     exec.loaded_space = None;
                                     exec.loaded_tlb_gen = 0;
@@ -4510,6 +4560,7 @@ impl Platform for KvmPlatform {
                             let page_host = self.sys_ram_base + vcpu.sys_page_idx * PAGE_SIZE_USIZE;
                             sync_segments_from_scratch(&mut exec, page_host);
                             exec.at_sysret_stub = true;
+                            exec.at_ring0_exc = false;
                             exec.sregs_ring3_synced = false;
                             exec.kernel_gs_base_unsettled = false;
                             populate_syscall_regs(regs, &kvm_regs, &exec);
@@ -4521,6 +4572,7 @@ impl Platform for KvmPlatform {
                                 Ok(s) => s,
                                 Err(e) => {
                                     exec.at_sysret_stub = false;
+                                    exec.at_ring0_exc = false;
                                     exec.sregs_ring3_synced = false;
                                     exec.loaded_space = None;
                                     exec.loaded_tlb_gen = 0;
@@ -4536,6 +4588,7 @@ impl Platform for KvmPlatform {
                         }
 
                         exec.at_sysret_stub = false;
+                        exec.at_ring0_exc = false;
                         exec.sregs_ring3_synced = false;
                         exec.loaded_space = None;
                         exec.loaded_tlb_gen = 0;
@@ -4547,6 +4600,7 @@ impl Platform for KvmPlatform {
                         // without touching live guest register state.
                         if let Err(err) = self.drain_vcpu_dirty_ring(&vcpu, true) {
                             exec.at_sysret_stub = false;
+                            exec.at_ring0_exc = false;
                             exec.sregs_ring3_synced = false;
                             exec.loaded_space = None;
                             exec.loaded_tlb_gen = 0;
@@ -4564,6 +4618,7 @@ impl Platform for KvmPlatform {
                         Ok(None) => continue 'outer,
                         Err(e) => {
                             exec.at_sysret_stub = false;
+                            exec.at_ring0_exc = false;
                             exec.sregs_ring3_synced = false;
                             exec.loaded_space = None;
                             exec.loaded_tlb_gen = 0;
@@ -4572,6 +4627,7 @@ impl Platform for KvmPlatform {
                     },
                     KVM_EXIT_MMIO => {
                         exec.at_sysret_stub = false;
+                        exec.at_ring0_exc = false;
                         exec.sregs_ring3_synced = false;
                         exec.loaded_space = None;
                         exec.loaded_tlb_gen = 0;
@@ -4582,6 +4638,7 @@ impl Platform for KvmPlatform {
                     | KVM_EXIT_FAIL_ENTRY
                     | KVM_EXIT_INTERNAL_ERROR => {
                         exec.at_sysret_stub = false;
+                        exec.at_ring0_exc = false;
                         exec.sregs_ring3_synced = false;
                         exec.loaded_space = None;
                         exec.loaded_tlb_gen = 0;
@@ -4589,6 +4646,7 @@ impl Platform for KvmPlatform {
                     }
                     _ => {
                         exec.at_sysret_stub = false;
+                        exec.at_ring0_exc = false;
                         exec.sregs_ring3_synced = false;
                         exec.loaded_space = None;
                         exec.loaded_tlb_gen = 0;
@@ -5545,6 +5603,7 @@ mod tests {
                 exec.loaded_fs_sel = fs_seg.selector;
                 exec.loaded_gs_sel = gs_seg.selector;
                 exec.at_sysret_stub = false;
+                exec.at_ring0_exc = false;
                 exec.sregs_ring3_synced = false;
 
                 let rip0 = vcpu.ioctl_get_regs().expect("get_regs at LSTAR_VA").rip;
@@ -5656,6 +5715,7 @@ mod tests {
             assert_eq!(vcpu.io_port(), PORT_SYSCALL);
             set_guest_debug(&vcpu, &KvmGuestDebug::default());
             exec.at_sysret_stub = false;
+            exec.at_ring0_exc = false;
             exec.sregs_ring3_synced = false;
         }
 
@@ -6104,6 +6164,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(!exec.at_sysret_stub);
+            assert!(!exec.at_ring0_exc);
             assert!(!exec.sregs_ring3_synced);
             assert!(!exec.kernel_gs_base_unsettled);
             assert!(exec.cached_space.is_none());

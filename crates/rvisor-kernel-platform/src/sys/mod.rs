@@ -5,6 +5,11 @@
 
 #![allow(dead_code)]
 
+use core::cell::Cell;
+use core::ffi::c_int;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Once;
+
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::time::Timespec;
 
@@ -133,10 +138,46 @@ pub fn getpid() -> i32 {
     unsafe { syscall0(SYS_GETPID) as i32 }
 }
 
+static GETTID_FORK_GEN: AtomicU64 = AtomicU64::new(1);
+static GETTID_ATFORK_ONCE: Once = Once::new();
+
+extern "C" fn bump_gettid_fork_gen() {
+    GETTID_FORK_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+unsafe extern "C" {
+    fn pthread_atfork(
+        prepare: Option<extern "C" fn()>,
+        parent: Option<extern "C" fn()>,
+        child: Option<extern "C" fn()>,
+    ) -> c_int;
+}
+
+/// Returns the calling thread's Linux kernel TID (`SYS_gettid`), cached per OS thread
+/// and invalidated in child processes after `fork(2)` via `pthread_atfork`.
 #[inline]
 pub fn gettid() -> i32 {
-    // SAFETY: `gettid` takes no arguments and never fails.
-    unsafe { syscall0(SYS_GETTID) as i32 }
+    thread_local! {
+        static CACHED_TID: Cell<(u64, i32)> = const { Cell::new((0, 0)) };
+    }
+    let fork_gen = GETTID_FORK_GEN.load(Ordering::Relaxed);
+    CACHED_TID.with(|cell| {
+        let (cached_gen, cached_tid) = cell.get();
+        if cached_gen == fork_gen && cached_tid > 0 {
+            return cached_tid;
+        }
+        GETTID_ATFORK_ONCE.call_once(|| {
+            // SAFETY: `bump_gettid_fork_gen` performs only an async-signal-safe atomic increment.
+            unsafe {
+                let _ = pthread_atfork(None, None, Some(bump_gettid_fork_gen));
+            }
+        });
+        let fork_gen = GETTID_FORK_GEN.load(Ordering::Relaxed);
+        // SAFETY: `gettid` takes no arguments and never fails.
+        let tid = unsafe { syscall0(SYS_GETTID) as i32 };
+        cell.set((fork_gen, tid));
+        tid
+    })
 }
 
 #[inline]
