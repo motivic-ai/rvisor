@@ -370,10 +370,14 @@ pub(crate) fn cleanup_tmp_files(dir: &Path) -> io::Result<()> {
 /// Atomically write `data` to `final_path` by creating a unique temporary file in `dir` and
 /// renaming it into place.
 pub(crate) fn write_file_atomic(dir: &Path, final_path: &Path, data: &[u8]) -> io::Result<()> {
+    stage_file(dir, data)?.rename_to(final_path)
+}
+
+pub(crate) fn stage_file(dir: &Path, data: &[u8]) -> io::Result<TempFileGuard> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
 
-    let (mut file, tmp_path, mut guard) = loop {
+    let (mut file, guard) = loop {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!(".tmp-{pid}-{seq}"));
         match OpenOptions::new()
@@ -381,25 +385,17 @@ pub(crate) fn write_file_atomic(dir: &Path, final_path: &Path, data: &[u8]) -> i
             .create_new(true)
             .open(&tmp_path)
         {
-            Ok(file) => {
-                let guard = TempFileGuard::new(tmp_path.clone());
-                break (file, tmp_path, guard);
-            }
+            Ok(file) => break (file, TempFileGuard::new(tmp_path)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         }
     };
-
     file.write_all(data)?;
     file.flush()?;
-    drop(file);
-
-    fs::rename(&tmp_path, final_path)?;
-    guard.disarm();
-    Ok(())
+    Ok(guard)
 }
 
-struct TempFileGuard {
+pub(crate) struct TempFileGuard {
     path: Option<PathBuf>,
 }
 
@@ -408,8 +404,13 @@ impl TempFileGuard {
         Self { path: Some(path) }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn rename_to(mut self, final_path: &Path) -> io::Result<()> {
+        fs::rename(
+            self.path.as_ref().expect("temporary file still armed"),
+            final_path,
+        )?;
         self.path = None;
+        Ok(())
     }
 }
 
