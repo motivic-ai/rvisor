@@ -45,7 +45,7 @@ pub use batch::{
     BATCH_FLEET_HEADROOM_PERCENT, BatchBacklog, DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT,
     DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL, DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT, FleetRoom,
     MAX_BATCH_DEFER_MS, batch_promote_at, discover_membership_shard_count,
-    effective_batch_room_shards,
+    discover_membership_shard_count_with_mtls, effective_batch_room_shards,
 };
 pub use blackout::{
     BlackoutAction, BlackoutConfigError, BlackoutHoldReason, BlackoutJobSpec, BlackoutPlan,

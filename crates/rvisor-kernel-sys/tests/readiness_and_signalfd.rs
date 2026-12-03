@@ -1247,3 +1247,678 @@ fn signalfd_multithread_tgkill_and_fork_inheritance() {
         env.close_fd(sfd);
     }
 }
+
+fn dispatch_as_task(
+    env: &Env,
+    owner: &mut PrivateOwner<Task>,
+    tg: Handle<ThreadGroup>,
+    fds: &Arc<FdTable>,
+    thread: &mut RegisteredThread,
+    name: &str,
+    a: &[u64],
+) -> SyscallOutcome {
+    let nr = env.nr(name);
+    let mut raw = [0u64; 6];
+    raw[..a.len()].copy_from_slice(a);
+    let sa = SyscallArgs { args: raw };
+    let mut deferred = DeferredList::new();
+    let mut ctx = SyscallCtx {
+        mm: &*env.mm,
+        tasks: &env.tasks,
+        owner,
+        thread_group: tg,
+        address_space: env.as_handle,
+        thread,
+        deferred: &mut deferred,
+        syscall_nr: nr as u64,
+        orig_arg0: raw[0],
+        fp_restored: false,
+        fp_xstate: None,
+        vfs: Some(&env.vfs),
+        fd_table: Some(fds),
+        fs_ctx: Some(env.fs_ctx),
+        net: None,
+        kernel: None,
+    };
+    let outcome = match env.arch {
+        ArchKind::Arm64 => dispatch_syscall_arm64(nr, &mut ctx, &sa),
+        ArchKind::X86_64 => dispatch_syscall_x86_64(nr, &mut ctx, &sa),
+    };
+    env.tasks.drain_deferred_list(&mut deferred, thread, |_| {});
+    outcome
+}
+
+/// Issue #2400 row 1: a forked child inherits a signalfd and has its own `SignalHandlers`.
+/// Queueing a signal to the parent must NOT trigger a spurious `EPOLLET` event on the child's
+/// watch (and vice versa); updating the mask from the child DOES trigger the child's watch
+/// (`1, 0, 0, 1` matching Linux 7.0).
+#[test]
+fn signalfd_fork_epoll_no_spurious_event() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let m_usr1 = env.put(&SigSet::of(SIGUSR1).0.to_le_bytes());
+        env.ok("rt_sigprocmask", &[SIG_BLOCK as u64, m_usr1, 0, 8]);
+
+        let sfd = env.ok("signalfd4", &[-1i64 as u64, m_usr1, 8, SFD_NONBLOCK as u64]) as u32;
+
+        // Parent watches `sfd` with `EPOLLIN | EPOLLET`.
+        let ep_p = env.epoll_create1(0);
+        assert_eq!(
+            env.epoll_ctl(ep_p, EPOLL_CTL_ADD, sfd, EPOLLIN | EPOLLET, 11),
+            SyscallOutcome::Return(0)
+        );
+
+        // Fork child (independent SignalHandlers, inherited `sfd`).
+        let SpawnedTask {
+            thread_group: child_tg,
+            owner: mut child_owner,
+            ..
+        } = env
+            .tasks
+            .fork_process(
+                &env.owner,
+                ForkOptions {
+                    handles: TaskHandleSet {
+                        address_space: env.as_handle,
+                        ..TaskHandleSet::default()
+                    },
+                    ..ForkOptions::default()
+                },
+                &env.thread,
+            )
+            .unwrap();
+        let child_fds = env
+            .fds
+            .clone_table(&env.thread, env.vfs.file_table())
+            .unwrap();
+        let mut child_thread = env.domain.register();
+
+        let ep_c = match dispatch_as_task(
+            &env,
+            &mut child_owner,
+            child_tg,
+            &child_fds,
+            &mut child_thread,
+            "epoll_create1",
+            &[0],
+        ) {
+            SyscallOutcome::Return(fd) => fd as u32,
+            other => panic!("child epoll_create1 failed: {other:?}"),
+        };
+        let ev_c = env.put(&env.encode_epoll_event(EPOLLIN | EPOLLET, 22));
+        assert_eq!(
+            dispatch_as_task(
+                &env,
+                &mut child_owner,
+                child_tg,
+                &child_fds,
+                &mut child_thread,
+                "epoll_ctl",
+                &[ep_c as u64, EPOLL_CTL_ADD as u64, sfd as u64, ev_c]
+            ),
+            SyscallOutcome::Return(0)
+        );
+
+        let out_c = env.alloc(32);
+
+        // Queue SIGUSR1 to parent and take parent's edge (leave unread).
+        env.tasks
+            .queue_group_signal(env.tg, SIGUSR1, SigInfo::default(), &env.thread)
+            .unwrap();
+        assert_eq!(env.epoll_pwait(ep_p, 4, 0).len(), 1);
+        assert_eq!(env.epoll_pwait(ep_p, 4, 0).len(), 0);
+
+        // Queue SIGUSR1 to child -> child takes edge (`1`), parent MUST stay `0`!
+        env.tasks
+            .queue_group_signal(child_tg, SIGUSR1, SigInfo::default(), &env.thread)
+            .unwrap();
+        assert_eq!(
+            env.epoll_pwait(ep_p, 4, 0).len(),
+            0,
+            "child signal must not produce a spurious EPOLLET event on parent"
+        );
+        assert_eq!(
+            dispatch_as_task(
+                &env,
+                &mut child_owner,
+                child_tg,
+                &child_fds,
+                &mut child_thread,
+                "epoll_pwait",
+                &[ep_c as u64, out_c, 2, 0, 0, 8]
+            ),
+            SyscallOutcome::Return(1)
+        );
+        // Edge taken (signal left unread) -> next poll is `0`.
+        assert_eq!(
+            dispatch_as_task(
+                &env,
+                &mut child_owner,
+                child_tg,
+                &child_fds,
+                &mut child_thread,
+                "epoll_pwait",
+                &[ep_c as u64, out_c, 2, 0, 0, 8]
+            ),
+            SyscallOutcome::Return(0)
+        );
+
+        // Queue a signal to parent (SIGUSR2 / RT 35 or another SIGUSR1 after draining) ->
+        // child MUST stay `0`!
+        let m_both = env.put(
+            &SigSet::of(SIGUSR1)
+                .union(SigSet::of(SIGUSR2))
+                .0
+                .to_le_bytes(),
+        );
+        env.ok("rt_sigprocmask", &[SIG_BLOCK as u64, m_both, 0, 8]);
+        env.tasks
+            .queue_group_signal(env.tg, SIGUSR2, SigInfo::default(), &env.thread)
+            .unwrap();
+        assert_eq!(
+            dispatch_as_task(
+                &env,
+                &mut child_owner,
+                child_tg,
+                &child_fds,
+                &mut child_thread,
+                "epoll_pwait",
+                &[ep_c as u64, out_c, 2, 0, 0, 8]
+            ),
+            SyscallOutcome::Return(0),
+            "parent signal must not produce a spurious EPOLLET event on child"
+        );
+
+        // Child updates mask itself -> wakes child's sighand queue -> `1`!
+        assert_eq!(
+            dispatch_as_task(
+                &env,
+                &mut child_owner,
+                child_tg,
+                &child_fds,
+                &mut child_thread,
+                "signalfd4",
+                &[sfd as u64, m_usr1, 8, 0]
+            ),
+            SyscallOutcome::Return(sfd as u64)
+        );
+        assert_eq!(
+            dispatch_as_task(
+                &env,
+                &mut child_owner,
+                child_tg,
+                &child_fds,
+                &mut child_thread,
+                "epoll_pwait",
+                &[ep_c as u64, out_c, 2, 0, 0, 8]
+            ),
+            SyscallOutcome::Return(1)
+        );
+
+        let _ = dispatch_as_task(
+            &env,
+            &mut child_owner,
+            child_tg,
+            &child_fds,
+            &mut child_thread,
+            "close",
+            &[ep_c as u64],
+        );
+        let _ = dispatch_as_task(
+            &env,
+            &mut child_owner,
+            child_tg,
+            &child_fds,
+            &mut child_thread,
+            "close",
+            &[sfd as u64],
+        );
+        env.close_fd(ep_p);
+        env.close_fd(sfd);
+    }
+}
+
+/// Issue #2400 row 2: one process, signalfd A watched `EPOLLIN | EPOLLET`, edge taken with
+/// signal unread. Updating a second signalfd B OR queueing a blocked signal outside A's mask
+/// wakes the shared `sighand->signalfd_wqh` and delivers `1, 0, 1`.
+#[test]
+fn signalfd_shared_sighand_wqh_second_fd_and_unrelated_signal() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let m_usr1 = env.put(&SigSet::of(SIGUSR1).0.to_le_bytes());
+        let m_usr2 = env.put(&SigSet::of(SIGUSR2).0.to_le_bytes());
+        let m_both = env.put(
+            &SigSet::of(SIGUSR1)
+                .union(SigSet::of(SIGUSR2))
+                .0
+                .to_le_bytes(),
+        );
+        env.ok("rt_sigprocmask", &[SIG_BLOCK as u64, m_both, 0, 8]);
+
+        let sfd_a = env.ok("signalfd4", &[-1i64 as u64, m_usr1, 8, SFD_NONBLOCK as u64]) as u32;
+        let sfd_b = env.ok("signalfd4", &[-1i64 as u64, m_usr2, 8, SFD_NONBLOCK as u64]) as u32;
+        let ep = env.epoll_create1(0);
+        assert_eq!(
+            env.epoll_ctl(ep, EPOLL_CTL_ADD, sfd_a, EPOLLIN | EPOLLET, 101),
+            SyscallOutcome::Return(0)
+        );
+
+        // Queue SIGUSR1 -> take edge (1), leave unread -> 0.
+        env.tasks
+            .queue_group_signal(env.tg, SIGUSR1, SigInfo::default(), &env.thread)
+            .unwrap();
+        assert_eq!(env.epoll_pwait(ep, 4, 0).len(), 1);
+        assert_eq!(env.epoll_pwait(ep, 4, 0).len(), 0);
+
+        // Update second signalfd B's mask -> wakes shared sighand queue -> epoll on A gets 1!
+        assert_eq!(
+            env.ok("signalfd4", &[sfd_b as u64, m_usr2, 8, 0]),
+            sfd_b as u64
+        );
+        assert_eq!(env.epoll_pwait(ep, 4, 0).len(), 1);
+        assert_eq!(env.epoll_pwait(ep, 4, 0).len(), 0);
+
+        // Queue blocked SIGUSR2 (outside A's mask) -> wakes shared sighand queue -> A gets 1!
+        env.tasks
+            .queue_group_signal(env.tg, SIGUSR2, SigInfo::default(), &env.thread)
+            .unwrap();
+        assert_eq!(env.epoll_pwait(ep, 4, 0).len(), 1);
+        assert_eq!(env.epoll_pwait(ep, 4, 0).len(), 0);
+
+        env.close_fd(ep);
+        env.close_fd(sfd_b);
+        env.close_fd(sfd_a);
+    }
+}
+
+/// Issue #2400 row 3: a child registers a watch in an epoll instance shared with its parent
+/// and exits; after reap (`wake_up_pollfree`), the parent queues itself a signal and sees
+/// `0, 1, 0` while the child's wait queue is cleanly destroyed.
+#[test]
+fn signalfd_child_watch_teardown_pollfree_wake() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let m_both = env.put(
+            &SigSet::of(SIGUSR1)
+                .union(SigSet::of(SIGUSR2))
+                .0
+                .to_le_bytes(),
+        );
+        env.ok("rt_sigprocmask", &[SIG_BLOCK as u64, m_both, 0, 8]);
+
+        let ep = env.epoll_create1(0);
+        let sfd = env.ok("signalfd4", &[-1i64 as u64, m_both, 8, SFD_NONBLOCK as u64]) as u32;
+
+        // Fork child sharing `ep` and `sfd` file descriptions, with its own SignalHandlers.
+        let SpawnedTask {
+            thread_group: child_tg,
+            owner: mut child_owner,
+            ..
+        } = env
+            .tasks
+            .fork_process(
+                &env.owner,
+                ForkOptions {
+                    handles: TaskHandleSet {
+                        address_space: env.as_handle,
+                        ..TaskHandleSet::default()
+                    },
+                    ..ForkOptions::default()
+                },
+                &env.thread,
+            )
+            .unwrap();
+        let child_fds = env
+            .fds
+            .clone_table(&env.thread, env.vfs.file_table())
+            .unwrap();
+        let mut child_thread = env.domain.register();
+
+        let child_sh = env.tasks.thread_group_signal_handlers(child_tg).unwrap();
+        assert_eq!(env.tasks.signalfd_wait_queue_if_present(child_sh), None);
+
+        // Child registers `sfd` on the shared `ep` -> attaches to child's `sh_signalfd_wq`.
+        let ev_c = env.put(&env.encode_epoll_event(EPOLLIN | EPOLLET, 303));
+        assert_eq!(
+            dispatch_as_task(
+                &env,
+                &mut child_owner,
+                child_tg,
+                &child_fds,
+                &mut child_thread,
+                "epoll_ctl",
+                &[ep as u64, EPOLL_CTL_ADD as u64, sfd as u64, ev_c]
+            ),
+            SyscallOutcome::Return(0)
+        );
+        let child_wq = env
+            .tasks
+            .signalfd_wait_queue_if_present(child_sh)
+            .expect("child watch must lazily allocate child sighand wait queue");
+        assert_eq!(env.tasks.wait_table().queue_len(child_wq), Some(1));
+
+        // 1st epoll_wait (before child exits): 0.
+        assert_eq!(env.epoll_pwait(ep, 4, 0).len(), 0);
+
+        // Child closes its inherited fds, exits, and is reaped -> triggers `wake_up_pollfree`.
+        let _ = dispatch_as_task(
+            &env,
+            &mut child_owner,
+            child_tg,
+            &child_fds,
+            &mut child_thread,
+            "close",
+            &[ep as u64],
+        );
+        let _ = dispatch_as_task(
+            &env,
+            &mut child_owner,
+            child_tg,
+            &child_fds,
+            &mut child_thread,
+            "close",
+            &[sfd as u64],
+        );
+        assert!(env.tasks.exit_task(child_owner, 0, &child_thread));
+        let mut deferred = DeferredList::new();
+        assert!(
+            env.tasks
+                .reap_thread_group(child_tg, &env.thread, &mut deferred)
+                .unwrap()
+        );
+        env.tasks
+            .drain_deferred_list(&mut deferred, &env.thread, |_| {});
+
+        // Child's wait queue is destroyed cleanly with no dangling queue.
+        assert_eq!(env.tasks.wait_table().queue_len(child_wq), None);
+
+        // After reap, parent queues itself SIGUSR1 -> 2nd epoll_wait returns 1 (from pollfree wake!).
+        env.tasks
+            .queue_group_signal(env.tg, SIGUSR1, SigInfo::default(), &env.thread)
+            .unwrap();
+        assert_eq!(env.epoll_pwait(ep, 4, 0).len(), 1);
+
+        // 3rd epoll_wait: 0, even after queueing another signal (watch is detached from freed queue).
+        env.tasks
+            .queue_group_signal(env.tg, SIGUSR2, SigInfo::default(), &env.thread)
+            .unwrap();
+        assert_eq!(env.epoll_pwait(ep, 4, 0).len(), 0);
+
+        env.close_fd(ep);
+        env.close_fd(sfd);
+    }
+}
+
+/// Issue #2400 row 4: thread A watches a signalfd and has a thread-directed signal pending
+/// outside the mask; thread B (with no matching signal pending) widens the mask -> thread A's
+/// epoll watch gets its event.
+#[test]
+fn signalfd_thread_mask_update_wakes_sibling_epoll() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let m_empty = env.put(&SigSet::EMPTY.0.to_le_bytes());
+        let m_usr1 = env.put(&SigSet::of(SIGUSR1).0.to_le_bytes());
+        env.ok("rt_sigprocmask", &[SIG_BLOCK as u64, m_usr1, 0, 8]);
+
+        let sfd = env.ok(
+            "signalfd4",
+            &[-1i64 as u64, m_empty, 8, SFD_NONBLOCK as u64],
+        ) as u32;
+        let ep = env.epoll_create1(0);
+        assert_eq!(
+            env.epoll_ctl(ep, EPOLL_CTL_ADD, sfd, EPOLLIN | EPOLLET, 404),
+            SyscallOutcome::Return(0)
+        );
+
+        let SpawnedTask {
+            owner: mut owner_b, ..
+        } = env
+            .tasks
+            .clone_thread(
+                env.tg,
+                SigSet::of(SIGUSR1),
+                &env.thread,
+                TaskHandleSet {
+                    address_space: env.as_handle,
+                    ..TaskHandleSet::default()
+                },
+            )
+            .unwrap();
+        let mut thread_b = env.domain.register();
+
+        // Thread A gets a thread-directed SIGUSR1 (not in mask yet).
+        env.tasks
+            .queue_task_signal(env.owner.handle(), SIGUSR1, SigInfo::default(), &env.thread)
+            .unwrap();
+        assert!(env.epoll_pwait(ep, 4, 0).is_empty());
+
+        // Thread B (no pending signal of its own) widens `sfd` mask -> wakes shared sighand queue.
+        assert_eq!(
+            dispatch_as_task(
+                &env,
+                &mut owner_b,
+                env.tg,
+                &env.fds,
+                &mut thread_b,
+                "signalfd4",
+                &[sfd as u64, m_usr1, 8, 0]
+            ),
+            SyscallOutcome::Return(sfd as u64)
+        );
+        assert_eq!(env.epoll_pwait(ep, 4, 0), vec![(EPOLLIN, 404)]);
+
+        env.close_fd(ep);
+        env.close_fd(sfd);
+    }
+}
+
+/// Issue #2400 row 5 + `CLONE_SIGHAND` without `CLONE_THREAD`:
+/// A reader in process P2 (sharing `SignalHandlers` with P1 via `CLONE_SIGHAND`) sleeps in
+/// `read` on signalfd B with a blocked signal pending that B's mask lacks.
+/// Process P3 (independent `SignalHandlers`) widens B -> P2 stays asleep.
+/// Process P1 (same `SignalHandlers`, different `ThreadGroup`) updates a *different* signalfd A
+/// -> P2 wakes and returns the signal!
+#[test]
+fn signalfd_clone_sighand_reader_and_second_sfd_wake() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let m_empty = env.put(&SigSet::EMPTY.0.to_le_bytes());
+        let m_usr1 = env.put(&SigSet::of(SIGUSR1).0.to_le_bytes());
+        env.ok("rt_sigprocmask", &[SIG_BLOCK as u64, m_usr1, 0, 8]);
+
+        let sfd_a = env.ok("signalfd4", &[-1i64 as u64, m_empty, 8, 0]) as u32;
+        let sfd_b = env.ok("signalfd4", &[-1i64 as u64, m_empty, 8, 0]) as u32;
+
+        // P2: `CLONE_SIGHAND` without `CLONE_THREAD` (distinct ThreadGroup, same SignalHandlers).
+        let SpawnedTask {
+            thread_group: tg2,
+            owner: owner2,
+            ..
+        } = env
+            .tasks
+            .fork_process(
+                &env.owner,
+                ForkOptions {
+                    share_sighand: true,
+                    handles: TaskHandleSet {
+                        address_space: env.as_handle,
+                        ..TaskHandleSet::default()
+                    },
+                    ..ForkOptions::default()
+                },
+                &env.thread,
+            )
+            .unwrap();
+        assert_ne!(tg2, env.tg);
+        assert_eq!(
+            env.tasks.thread_group_signal_handlers(tg2),
+            env.tasks.thread_group_signal_handlers(env.tg)
+        );
+        let fds2 = env
+            .fds
+            .clone_table(&env.thread, env.vfs.file_table())
+            .unwrap();
+
+        // P3: independent `SignalHandlers`.
+        let SpawnedTask {
+            thread_group: tg3,
+            owner: mut owner3,
+            ..
+        } = env
+            .tasks
+            .fork_process(
+                &env.owner,
+                ForkOptions {
+                    share_sighand: false,
+                    handles: TaskHandleSet {
+                        address_space: env.as_handle,
+                        ..TaskHandleSet::default()
+                    },
+                    ..ForkOptions::default()
+                },
+                &env.thread,
+            )
+            .unwrap();
+        assert_ne!(
+            env.tasks.thread_group_signal_handlers(tg3),
+            env.tasks.thread_group_signal_handlers(env.tg)
+        );
+        let fds3 = env
+            .fds
+            .clone_table(&env.thread, env.vfs.file_table())
+            .unwrap();
+        let mut thread3 = env.domain.register();
+
+        // Queue blocked SIGUSR1 to P2 (not yet in sfd_b's mask).
+        env.tasks
+            .queue_group_signal(tg2, SIGUSR1, SigInfo::default(), &env.thread)
+            .unwrap();
+
+        // Spawn P2 blocked in `read(sfd_b)`.
+        let domain_r = Arc::clone(&env.domain);
+        let vfs_r = Arc::clone(&env.vfs);
+        let fds2_r = Arc::clone(&fds2);
+        let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_r = Arc::clone(&done_flag);
+        let reader = thread::spawn(move || {
+            let mut reg = domain_r.register();
+            let mut buf = [0u8; SIGNALFD_SIGINFO_SIZE];
+            let n = vfs_r
+                .read_blocking(&fds2_r, sfd_b, &mut buf, &owner2, &mut reg)
+                .unwrap();
+            done_r.store(true, Ordering::Release);
+            let _ = vfs_r.close(&reg, &fds2_r, sfd_a);
+            let _ = vfs_r.close(&reg, &fds2_r, sfd_b);
+            (n, u32::from_le_bytes(buf[0..4].try_into().unwrap()))
+        });
+
+        // Wait until P2 is attached to the shared sighand wait queue.
+        let sh = env.tasks.thread_group_signal_handlers(env.tg).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(wq) = env.tasks.signalfd_wait_queue_if_present(sh)
+                && env.tasks.wait_table().queue_len(wq) == Some(1)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader did not attach to shared sighand wait queue"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // P3 (foreign handler table) widens sfd_b to SIGUSR1 -> P2 must stay asleep!
+        assert_eq!(
+            dispatch_as_task(
+                &env,
+                &mut owner3,
+                tg3,
+                &fds3,
+                &mut thread3,
+                "signalfd4",
+                &[sfd_b as u64, m_usr1, 8, 0]
+            ),
+            SyscallOutcome::Return(sfd_b as u64)
+        );
+        thread::sleep(Duration::from_millis(25));
+        assert!(
+            !done_flag.load(Ordering::Acquire),
+            "foreign handler table mask update must not wake P2"
+        );
+
+        // P1 (same SignalHandlers, different ThreadGroup) updates *sfd_a* -> wakes P2 on sfd_b!
+        assert_eq!(
+            env.ok("signalfd4", &[sfd_a as u64, m_empty, 8, 0]),
+            sfd_a as u64
+        );
+        let (n, signo) = reader.join().unwrap();
+        assert_eq!(n, SIGNALFD_SIGINFO_SIZE);
+        assert_eq!(signo, SIGUSR1 as u32);
+
+        let _ = dispatch_as_task(
+            &env,
+            &mut owner3,
+            tg3,
+            &fds3,
+            &mut thread3,
+            "close",
+            &[sfd_a as u64],
+        );
+        let _ = dispatch_as_task(
+            &env,
+            &mut owner3,
+            tg3,
+            &fds3,
+            &mut thread3,
+            "close",
+            &[sfd_b as u64],
+        );
+        env.close_fd(sfd_b);
+        env.close_fd(sfd_a);
+    }
+}
+
+/// Issue #2400 companion: `splice` with a signalfd as input or output returns `EINVAL`
+/// immediately rather than hanging in the generic readiness wait loop.
+#[test]
+fn signalfd_splice_returns_einval() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let m_usr1 = env.put(&SigSet::of(SIGUSR1).0.to_le_bytes());
+        env.ok("rt_sigprocmask", &[SIG_BLOCK as u64, m_usr1, 0, 8]);
+        let sfd = env.ok("signalfd4", &[-1i64 as u64, m_usr1, 8, 0]) as u32;
+        let (rfd, wfd) = env.pipe2(0);
+
+        // Make both pipe and signalfd ready so any broken blocking loop would be exercised.
+        assert_eq!(env.write_fd(wfd, b"hello"), SyscallOutcome::Return(5));
+        env.tasks
+            .queue_group_signal(env.tg, SIGUSR1, SigInfo::default(), &env.thread)
+            .unwrap();
+
+        // signalfd -> pipe: EINVAL
+        assert_eq!(
+            env.err(
+                "splice",
+                &[
+                    sfd as u64,
+                    0,
+                    wfd as u64,
+                    0,
+                    SIGNALFD_SIGINFO_SIZE as u64,
+                    0
+                ]
+            ),
+            Errno::EINVAL
+        );
+        // pipe -> signalfd: EINVAL
+        assert_eq!(
+            env.err("splice", &[rfd as u64, 0, sfd as u64, 0, 5, 0]),
+            Errno::EINVAL
+        );
+
+        env.close_fd(rfd);
+        env.close_fd(wfd);
+        env.close_fd(sfd);
+    }
+}

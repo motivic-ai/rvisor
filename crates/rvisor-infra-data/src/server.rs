@@ -186,6 +186,7 @@ fn leadership_transfer_budget(remaining: Option<Duration>) -> Duration {
 struct TlsPeerIdentityConfig {
     trust_domain: Option<String>,
     expected_shard: Option<String>,
+    operation_frames: Option<Arc<AtomicU64>>,
 }
 
 /// Pipelined binary `RVDT` v2 server exposing a [`DataService`] over TCP or Unix domain sockets.
@@ -286,10 +287,15 @@ impl DataServer {
         trust_domain: impl Into<String>,
         expected_shard: impl Into<String>,
     ) -> Self {
-        self.tls_peer_identity = TlsPeerIdentityConfig {
-            trust_domain: Some(trust_domain.into()),
-            expected_shard: Some(expected_shard.into()),
-        };
+        self.tls_peer_identity.trust_domain = Some(trust_domain.into());
+        self.tls_peer_identity.expected_shard = Some(expected_shard.into());
+        self
+    }
+
+    /// Count non-ping request frames received from authenticated data peers.
+    #[doc(hidden)]
+    pub fn with_peer_operation_counter(mut self, count: Arc<AtomicU64>) -> Self {
+        self.tls_peer_identity.operation_frames = Some(count);
         self
     }
 
@@ -890,28 +896,30 @@ fn try_pop_buffered_durable_frame(
     Some(BufferedBurstFrame { hdr, payload })
 }
 
-/// Keep a verified grant for this connection and answer its handle. A newer grant for a job
-/// replaces the older one under the same handle; an older one is refused.
-fn store_grant(grants: &mut Vec<JobGrant>, presented: JobGrant) -> Result<u32, DataError> {
-    let new = presented.grant();
-    if let Some(slot) = grants.iter().position(|g| g.grant().job_id == new.job_id) {
-        let held = grants[slot].grant();
-        if (new.incarnation, new.epoch.0) < (held.incarnation, held.epoch.0) {
-            return Err(DataError::FencingTokenStale(format!(
-                "a grant for {} at incarnation {} epoch {} was already presented here",
-                new.job_id, held.incarnation, held.epoch.0
-            )));
-        }
-        grants[slot] = presented;
-        return Ok(slot as u32);
-    }
-    if grants.len() == MAX_GRANTS_PER_CONNECTION {
+/// Decide the connection-local slot before admission, which may commit a fence raise.
+fn present_grant(
+    service: &DataService,
+    grants: &mut Vec<JobGrant>,
+    bytes: &[u8],
+    presenter: &str,
+) -> Result<u32, DataError> {
+    let grant = service.decode_grant(bytes, presenter)?;
+    let slot = grants
+        .iter()
+        .position(|held| held.grant().job_id == grant.job_id)
+        .unwrap_or(grants.len());
+    if slot == MAX_GRANTS_PER_CONNECTION {
         return Err(DataError::InvalidArgument(format!(
             "this connection already holds {MAX_GRANTS_PER_CONNECTION} grants"
         )));
     }
-    grants.push(presented);
-    Ok((grants.len() - 1) as u32)
+    let admitted = service.admit_grant(grant)?;
+    if slot == grants.len() {
+        grants.push(admitted);
+    } else {
+        grants[slot] = admitted;
+    }
+    Ok(slot as u32)
 }
 
 /// Who a request frame acts for: the job whose grant handle ends its payload, or the peer.
@@ -957,7 +965,7 @@ fn handle_connection(
     stop: Arc<AtomicBool>,
     in_dispatch: Option<DispatchFlag>,
 ) {
-    let (stream, caller) = if let Some(tls_cfg) = tls_config {
+    let (stream, caller, peer_uri) = if let Some(tls_cfg) = tls_config {
         let ConnStream::Tcp(tcp) = stream else {
             return;
         };
@@ -976,11 +984,19 @@ fn handle_connection(
         ) else {
             return;
         };
-        (ConnStream::Tls(Box::new(tls_stream)), caller)
+        (
+            ConnStream::Tls(Box::new(tls_stream)),
+            caller,
+            peer_svid.to_spiffe_uri(),
+        )
     } else {
-        (stream, Caller::None)
+        (stream, Caller::None, String::new())
     };
 
+    let peer_frames = tls_peer_identity
+        .operation_frames
+        .as_deref()
+        .filter(|_| caller == Caller::DataNode);
     let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(ACTIVE_WRITE_TIMEOUT));
 
@@ -1012,6 +1028,11 @@ fn handle_connection(
         };
 
         let raw = RawFrameHeader::decode(&hdr_bytes);
+        if let Some(count) = peer_frames
+            && raw.opcode != Opcode::Ping as u16
+        {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
         if let Err(err) = raw.check_framing() {
             // Magic mismatch or payload_len > 16 MiB: reject BEFORE allocating payload buffer!
             let _ =
@@ -1072,8 +1093,27 @@ fn handle_connection(
         }
 
         if (hdr.flags & FLAG_CANCEL) != 0 && hdr.opcode != Opcode::CancelStream {
-            service.cancel_stream_for_conn(conn_id, hdr.stream_id);
-            let err = DataError::Cancelled(format!("stream {} cancelled", hdr.stream_id));
+            let cancelled = if hdr.flags & FLAG_GRANT != 0 {
+                frame_caller(&service, caller, &grants, &hdr, &mut req_payload).and_then(|job| {
+                    service
+                        .dispatch_frame_for_caller(
+                            conn_id,
+                            job,
+                            Opcode::CancelStream,
+                            hdr.flags,
+                            hdr.stream_id,
+                            hdr.stream_id.to_le_bytes().to_vec(),
+                            &mut err_writer,
+                        )
+                        .0
+                })
+            } else {
+                service.cancel_stream_for_conn(conn_id, hdr.stream_id);
+                Ok(())
+            };
+            let err = cancelled.err().unwrap_or_else(|| {
+                DataError::Cancelled(format!("stream {} cancelled", hdr.stream_id))
+            });
             if write_raw_error_frame(
                 &mut conn,
                 hdr.opcode as u16,
@@ -1093,9 +1133,7 @@ fn handle_connection(
 
         if hdr.opcode == Opcode::GrantPresent {
             let presented = if caller == Caller::Role(SvidRoleKind::Worker) {
-                service
-                    .verify_grant(&req_payload)
-                    .and_then(|grant| store_grant(&mut grants, grant))
+                present_grant(&service, &mut grants, &req_payload, &peer_uri)
             } else {
                 Err(DataError::Unauthorized(
                     "only a worker presents a job's grant".into(),
@@ -1174,6 +1212,9 @@ fn handle_connection(
                     burst_frames.push(next_frame);
                 }
 
+                if let Some(count) = peer_frames {
+                    count.fetch_add((burst_frames.len() - 1) as u64, Ordering::Relaxed);
+                }
                 service.dispatch_durable_burst(
                     conn_id,
                     caller,

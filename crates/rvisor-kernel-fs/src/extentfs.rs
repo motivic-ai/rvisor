@@ -26,7 +26,7 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::kind::{Dentry, FileContent, Inode};
 use rvisor_kernel_core::{Platform, host};
 use rvisor_kernel_frames::{ExtentPool, ExtentSlice, PAGE_SIZE};
-use rvisor_kernel_mm::{FileBacking, MmError, MmManager, PageInExtent};
+use rvisor_kernel_mm::{FileBacking, MmError, MmManager, PageInExtent, PageInOutcome};
 use rvisor_kernel_table::{
     Handle, OnlinePin, QuiescenceDomain, RegisteredThread, TableConfig, held_lock_count,
 };
@@ -734,7 +734,7 @@ impl StandaloneFileContentHost {
         let Some(backing) = &slot.backing else {
             return Ok(false);
         };
-        let Some(ext) = backing
+        let PageInOutcome::Loaded(ext) = backing
             .page_in(file_page, &self.pool)
             .map_err(mm_err_to_errno)?
         else {
@@ -1289,7 +1289,7 @@ impl ExtentFileBacking {
 }
 
 impl FileBacking for ExtentFileBacking {
-    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<Option<PageInExtent>, MmError> {
+    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<PageInOutcome, MmError> {
         debug_assert_eq!(
             held_lock_count(),
             0,
@@ -1297,8 +1297,12 @@ impl FileBacking for ExtentFileBacking {
         );
         let total_pages = self.base_size.div_ceil(PAGE_SIZE_U64);
         if file_page >= total_pages || !self.page_overlaps_any_extent(file_page) {
-            // Sparse zero hole: return None so neither read() nor mmap allocates a frame unnecessarily.
-            return Ok(None);
+            // Sparse zero hole: return ZeroRun so neither read() nor mmap allocates a frame unnecessarily.
+            return Ok(PageInOutcome::ZeroRun {
+                file_page_start: file_page,
+                page_count: 1,
+                direct_private: false,
+            });
         }
 
         // Compute contiguous non-hole read-ahead window clamped to file size.
@@ -1356,7 +1360,7 @@ impl FileBacking for ExtentFileBacking {
             }
         }
 
-        Ok(Some(PageInExtent {
+        Ok(PageInOutcome::Loaded(PageInExtent {
             file_page_start: file_page,
             slice,
             cow_on_write: true,

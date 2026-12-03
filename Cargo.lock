@@ -1112,8 +1112,10 @@ dependencies = [
 name = "rvisor-infra-api"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "ring",
  "rvisor-blob",
+ "rvisor-image",
  "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-membership",
@@ -1200,6 +1202,7 @@ version = "0.1.0"
 dependencies = [
  "rvisor-infra-svid",
  "rvisor-protocol",
+ "signal-hook",
 ]
 
 [[package]]
@@ -1237,6 +1240,7 @@ dependencies = [
  "rvisor-infra-svid",
  "rvisor-protocol",
  "sha2 0.11.2",
+ "signal-hook",
  "wasmtime",
 ]
 
@@ -1618,6 +1622,7 @@ name = "rvisor-worker-data"
 version = "0.1.0"
 dependencies = [
  "mio",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rvisor-blob",

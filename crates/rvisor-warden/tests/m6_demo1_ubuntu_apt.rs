@@ -981,18 +981,29 @@ fn copy_rootfs(src: &Path, dst: &Path) {
     let _ = fs::copy("/etc/resolv.conf", dst.join("etc/resolv.conf"));
 }
 
-fn runsc_version_string() -> String {
-    let out = Command::new("runsc")
-        .arg("--version")
-        .output()
-        .expect("spawn runsc --version");
-    assert!(out.status.success(), "runsc --version failed");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()
-        .unwrap_or("unknown")
-        .trim()
-        .to_string()
+fn try_runsc_version_string(test_name: &str) -> Option<String> {
+    let out = match Command::new("runsc").arg("--version").output() {
+        Ok(out) => out,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            eprintln!("SKIP {test_name}: runsc not found in PATH");
+            return None;
+        }
+        Err(err) => panic!("spawn runsc --version: {err}"),
+    };
+    assert!(
+        out.status.success(),
+        "runsc --version failed ({:?}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("unknown")
+            .trim()
+            .to_string(),
+    )
 }
 
 fn run_native_ubuntu_script(rootfs_template: &Path, script: &str) -> Duration {
@@ -1159,7 +1170,9 @@ fn bench_m6_demo1_hermetic_3col() {
         return;
     };
     let trials = bench_trials();
-    let runsc_ver = runsc_version_string();
+    let Some(runsc_ver) = try_runsc_version_string("bench_m6_demo1_hermetic_3col") else {
+        return;
+    };
 
     let http_repo = build_apt_repo("hello-rvisor", "hello-rvisor", "RVISOR_M6_DEMO1_PKG_OK");
     let http_server = LocalRepoServer::start(host_ip, http_repo, None);
@@ -1254,7 +1267,9 @@ apt-get -o APT::Sandbox::User=root \
 fn bench_m6_demo1_real_internet_3col() {
     let Some(root) = ubuntu_root() else { return };
     let trials = bench_trials();
-    let runsc_ver = runsc_version_string();
+    let Some(runsc_ver) = try_runsc_version_string("bench_m6_demo1_real_internet_3col") else {
+        return;
+    };
 
     let guest_script = r#"set -euo pipefail
 apt-get -o APT::Sandbox::User=root \

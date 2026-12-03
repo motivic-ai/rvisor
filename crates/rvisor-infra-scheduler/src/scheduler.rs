@@ -16,9 +16,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::rpc::{CONTROL_FRAME_MAGIC, WorkerSummary};
 use rvisor_infra_log::{
-    ReadyReport, ShardLog, ShardLogConfig, SharedShardLog, SyncMode, handle_control_stream,
-    stage_trace, validate_exit_result_for,
+    LogMtlsConnector, ReadyReport, ShardLog, ShardLogConfig, SharedShardLog, SyncMode,
+    handle_control_stream, handle_control_stream_mtls, stage_trace, validate_exit_result_for,
 };
+use rvisor_infra_membership::MembershipMtlsConnector;
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
     DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, FRAME_MAGIC, FrameHeader,
@@ -26,14 +27,14 @@ use rvisor_protocol::{
     LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm, PlacementEpoch, PlacementRecord,
     RECORD_VERSION, ReadyOutcome, RefusalReason, RequestId, SPAWN_BARE_PROTOCOL_VERSION,
     ShapeClassId, ShardId, SpawnAdmitReply, SpawnBatch, SpawnItem, SpawnMode, SpawnReadyEvent,
-    SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage,
+    SpawnSource, TerminateRequest, TerminateResponse, WorkerId, WorkerMessage, format_worker_id,
     negotiate_protocol_version,
 };
 
 use crate::batch::{
     BatchBacklog, DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT, DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL,
     DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT, FleetRoom, batch_promote_at,
-    discover_membership_shard_count, effective_batch_room_shards,
+    discover_membership_shard_count_with_mtls, effective_batch_room_shards,
 };
 use crate::diagnostics::{Diagnostics, write_lines};
 use crate::log_handle::{
@@ -43,6 +44,7 @@ use crate::membership_bridge::{
     MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipWorkerBridge,
     MembershipWorkerSink,
 };
+use crate::mtls::{SchedulerMtlsConfig, SchedulerMtlsListener};
 use crate::plugin::{
     BatchDecisionTrace, BatchPlacementRequest, BatchPlacementResult, PluginError, PluginHost,
     PluginHostConfig, RecordedBatch, ShadowDiffReport, ShadowMetrics,
@@ -55,10 +57,11 @@ use crate::table::{
     DEFAULT_JOIN_SHAPE_CLASS, WorkerHostMeta, WorkerLocality, WorkerRow, WorkerTable,
 };
 use crate::wire::{
-    ACTIVE_FRAME_DEADLINE, HANDSHAKE_TIMEOUT, WorkerOutbound, decode_worker_payload,
+    ACTIVE_FRAME_DEADLINE, HANDSHAKE_TIMEOUT, WorkerIo, WorkerOutbound, decode_worker_payload,
     read_leading_magic, read_worker_frame_after_magic_deadline, read_worker_payload_polling,
     write_worker_frame_sync,
 };
+use rvisor_infra_svid::SvidRoleKind;
 
 /// Default monotonic worker lease duration (30 seconds).
 pub const DEFAULT_LEASE_DURATION_MS: u64 = 30_000;
@@ -202,6 +205,13 @@ pub struct SchedulerConfig {
     /// Cluster dataplane tunnel key issued to every joining worker (`None` draws a fresh
     /// 32-byte key from `/dev/urandom` at startup; must not be all zeros).
     pub tunnel_key: Option<[u8; 32]>,
+    /// Optional server-side SPIFFE X.509-SVID mTLS 1.3 configuration for `--listen`.
+    /// When `Some`, all inbound worker connections must authenticate via mTLS 1.3.
+    pub mtls: Option<SchedulerMtlsConfig>,
+    /// Optional outbound mTLS 1.3 connector for `LogMode::Remote` (`--log`).
+    pub log_mtls: Option<LogMtlsConnector>,
+    /// Optional outbound mTLS 1.3 connector for `--membership-addr` shard discovery.
+    pub membership_mtls: Option<MembershipMtlsConnector>,
 }
 
 impl fmt::Debug for SchedulerConfig {
@@ -225,6 +235,9 @@ impl fmt::Debug for SchedulerConfig {
                 "tunnel_key",
                 &self.tunnel_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("mtls", &self.mtls.is_some())
+            .field("log_mtls", &self.log_mtls.is_some())
+            .field("membership_mtls", &self.membership_mtls.is_some())
             .finish()
     }
 }
@@ -250,6 +263,9 @@ impl SchedulerConfig {
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
             tunnel_key: None,
+            mtls: None,
+            log_mtls: None,
+            membership_mtls: None,
         }
     }
 
@@ -271,6 +287,9 @@ impl SchedulerConfig {
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
             tunnel_key: None,
+            mtls: None,
+            log_mtls: None,
+            membership_mtls: None,
         }
     }
 
@@ -291,6 +310,9 @@ impl SchedulerConfig {
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
             tunnel_key: None,
+            mtls: None,
+            log_mtls: None,
+            membership_mtls: None,
         }
     }
 
@@ -598,6 +620,9 @@ struct WorkerEntry {
     lease_term: LeaseTerm,
     lease_expires_at: Instant,
     draining: bool,
+    /// Per-connection wire frame sequence number of the latest accepted `LeaseRenewRequest`.
+    /// A `TelemetryBatch` read from the wire before that sequence must not overwrite `draining`.
+    last_renew_frame_seq: u64,
     outbound: Arc<WorkerOutbound>,
 }
 
@@ -2192,7 +2217,11 @@ impl SchedulerServer {
                 (LogHandle::embedded_log(shared_log), sid, term)
             }
             LogMode::Remote { addr } => {
-                let (remote, (sid, term, _)) = RemoteLogHandle::connect(&addr)?;
+                let (remote, (sid, term, _)) = if let Some(log_mtls) = config.log_mtls {
+                    RemoteLogHandle::connect_with_mtls(&addr, log_mtls)?
+                } else {
+                    RemoteLogHandle::connect(&addr)?
+                };
                 (LogHandle::remote(remote), sid, term)
             }
         };
@@ -2203,18 +2232,29 @@ impl SchedulerServer {
         let listener = bind_tcp_fast(&config.listen)?;
         let local_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
+        let accept_listener = if let Some(mtls_cfg) = config.mtls {
+            let mtls_listener =
+                SchedulerMtlsListener::from_listener(listener, mtls_cfg).map_err(|e| {
+                    io::Error::other(format!("failed to initialize scheduler mTLS listener: {e}"))
+                })?;
+            AcceptListener::Mtls(Arc::new(mtls_listener))
+        } else {
+            AcceptListener::Plain(listener)
+        };
 
         let membership_addrs = config.membership_addrs;
+        let membership_mtls = config.membership_mtls;
         let probe_limit = DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT.max(shard_id.saturating_add(1));
         let mut preferred_leader = 0usize;
         let initial_membership_shards = if membership_addrs.is_empty() {
             0
         } else {
-            discover_membership_shard_count(
+            discover_membership_shard_count_with_mtls(
                 &membership_addrs,
                 &mut preferred_leader,
                 DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT,
                 probe_limit,
+                membership_mtls.as_ref(),
             )
             .unwrap_or(0)
         };
@@ -2355,7 +2395,7 @@ impl SchedulerServer {
         let accept_shared = Arc::clone(&shared);
         let accept_thread = match thread::Builder::new()
             .name("rvisor-sched-accept".into())
-            .spawn(move || run_accept_loop(listener, accept_shared))
+            .spawn(move || run_accept_loop(accept_listener, accept_shared))
         {
             Ok(h) => h,
             Err(err) => {
@@ -2376,6 +2416,7 @@ impl SchedulerServer {
                     run_membership_shard_discovery(
                         discovery_shared,
                         membership_addrs,
+                        membership_mtls,
                         preferred_leader,
                         probe_limit,
                     )
@@ -2616,7 +2657,7 @@ impl SchedulerServer {
     /// `NoCapacity` exclusions when capacity frees up (`Issue #521`), and reconciling
     /// stale prior-term placements when a rejoined worker reports zero active jobs (`Issue #520`).
     pub fn apply_telemetry(&self, batch: WorkerTelemetryBatch) -> TelemetryReconcileOutcome {
-        apply_telemetry_internal(&self.shared, batch, 0)
+        apply_telemetry_internal(&self.shared, batch, 0, None)
     }
 
     /// Reconcile a live worker's reported active `(job_id, epoch)` set against this
@@ -2669,8 +2710,10 @@ impl SchedulerServer {
                     let rec = placement_exit(job_id, a, reason);
                     let msg = (reason == ExitReason::Failed).then(|| {
                         format!(
-                            "worker {worker_id} rejoined under lease {} without job {}",
-                            lease_term.0, job_id
+                            "worker {} rejoined under lease {} without job {}",
+                            format_worker_id(worker_id),
+                            lease_term.0,
+                            job_id
                         )
                     });
                     job.exiting = true;
@@ -3273,6 +3316,7 @@ fn wait_until_deadline_or_stop(deadline: Instant, stop: &AtomicBool) {
 fn run_membership_shard_discovery(
     shared: Arc<SchedulerShared>,
     addrs: Vec<SocketAddr>,
+    membership_mtls: Option<MembershipMtlsConnector>,
     mut preferred_leader: usize,
     probe_limit: u16,
 ) {
@@ -3284,11 +3328,12 @@ fn run_membership_shard_discovery(
         if shared.is_shutdown() {
             break;
         }
-        if let Some(count) = discover_membership_shard_count(
+        if let Some(count) = discover_membership_shard_count_with_mtls(
             &addrs,
             &mut preferred_leader,
             DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT,
             probe_limit,
+            membership_mtls.as_ref(),
         ) {
             let prev = shared.membership_shard_count.swap(count, Ordering::AcqRel);
             if prev != count {
@@ -3351,9 +3396,30 @@ fn stop_shared(shared: &SchedulerShared) {
     rpcs.notify_all();
 }
 
-fn run_accept_loop(listener: TcpListener, shared: Arc<SchedulerShared>) {
+enum AcceptListener {
+    Plain(TcpListener),
+    Mtls(Arc<SchedulerMtlsListener>),
+}
+
+impl AcceptListener {
+    fn tcp_listener(&self) -> &TcpListener {
+        match self {
+            Self::Plain(listener) => listener,
+            Self::Mtls(mtls) => mtls.listener(),
+        }
+    }
+
+    fn mtls(&self) -> Option<Arc<SchedulerMtlsListener>> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Mtls(mtls) => Some(Arc::clone(mtls)),
+        }
+    }
+}
+
+fn run_accept_loop(listener: AcceptListener, shared: Arc<SchedulerShared>) {
     while !shared.is_shutdown() {
-        match listener.accept() {
+        match listener.tcp_listener().accept() {
             Ok((stream, _peer)) => {
                 if shared.is_shutdown() {
                     break;
@@ -3370,13 +3436,14 @@ fn run_accept_loop(listener: TcpListener, shared: Arc<SchedulerShared>) {
 
                 let conn_shared = Arc::clone(&shared);
                 let conn_slots = Arc::clone(&shared.active_connections);
+                let conn_mtls = listener.mtls();
                 let spawn_res = thread::Builder::new()
                     .name("rvisor-sched-conn".into())
                     .spawn(move || {
                         let _slot = ConnSlotGuard {
                             active_connections: conn_slots,
                         };
-                        handle_accepted_stream(stream, conn_shared);
+                        handle_accepted_stream_with_mtls(stream, conn_mtls, conn_shared);
                     });
                 if spawn_res.is_err() {
                     let (lock, cv) = &*shared.active_connections;
@@ -3399,17 +3466,26 @@ fn run_accept_loop(listener: TcpListener, shared: Arc<SchedulerShared>) {
     }
 }
 
-fn handle_accepted_stream(mut stream: TcpStream, shared: Arc<SchedulerShared>) {
-    if stream.set_nonblocking(false).is_err() {
+#[cfg(test)]
+fn handle_accepted_stream(tcp: TcpStream, shared: Arc<SchedulerShared>) {
+    handle_accepted_stream_with_mtls(tcp, None, shared);
+}
+
+fn handle_accepted_stream_with_mtls(
+    tcp: TcpStream,
+    mtls: Option<Arc<SchedulerMtlsListener>>,
+    shared: Arc<SchedulerShared>,
+) {
+    if tcp.set_nonblocking(false).is_err() {
         return;
     }
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(ACTIVE_FRAME_DEADLINE));
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_write_timeout(Some(ACTIVE_FRAME_DEADLINE));
 
     // Register socket immediately so `stop_shared()` can shut down silent or stalled
-    // pre-handshake and RVSC peers cleanly.
+    // pre-handshake (including TLS 1.3 handshake) and RVSC peers cleanly.
     let sock_id = shared.next_sock_id.fetch_add(1, Ordering::Relaxed);
-    let Ok(reg_clone) = stream.try_clone() else {
+    let Ok(reg_clone) = tcp.try_clone() else {
         return;
     };
     {
@@ -3428,6 +3504,18 @@ fn handle_accepted_stream(mut stream: TcpStream, shared: Arc<SchedulerShared>) {
         return;
     }
 
+    let (mut stream, verified_peer) = match mtls {
+        Some(ref mtls_listener) => match mtls_listener.accept_stream(tcp) {
+            Ok((tls_stream, peer)) => (WorkerIo::Mtls(Box::new(tls_stream)), Some(peer)),
+            Err(_) => return,
+        },
+        None => (WorkerIo::Plain(tcp), None),
+    };
+
+    if shared.is_shutdown() {
+        return;
+    }
+
     let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let Ok(Some(magic)) = read_leading_magic(&mut stream, &shared.stop, Some(handshake_deadline))
     else {
@@ -3435,18 +3523,42 @@ fn handle_accepted_stream(mut stream: TcpStream, shared: Arc<SchedulerShared>) {
     };
 
     if magic == FRAME_MAGIC {
+        if let Some(peer) = &verified_peer
+            && peer.role != SvidRoleKind::Worker
+        {
+            return;
+        }
         handle_worker_connection(stream, shared, handshake_deadline);
     } else if magic == CONTROL_FRAME_MAGIC
         && let Some(shared_log) = shared.log.embedded()
     {
-        let _ = handle_control_stream(stream, true, shared_log);
+        if let Some(peer) = &verified_peer
+            && !matches!(
+                peer.role,
+                SvidRoleKind::Api
+                    | SvidRoleKind::Scheduler
+                    | SvidRoleKind::Autoscaler
+                    | SvidRoleKind::Log
+            )
+        {
+            return;
+        }
+        match stream {
+            WorkerIo::Plain(plain_tcp) => {
+                let _ = handle_control_stream(plain_tcp, true, shared_log);
+            }
+            WorkerIo::Mtls(tls_stream) => {
+                let _ = handle_control_stream_mtls(*tls_stream, true, shared_log);
+            }
+        }
     }
     // In standalone `--log` mode or on unrecognized magic, drop stream cleanly.
 }
 
-/// A worker frame as it waits for its session thread: undecoded, so that what it holds is its
-/// wire bytes and not whatever those decode to.
-type QueuedFrame = (FrameHeader, Vec<u8>);
+/// A worker frame as it waits for its session thread: its per-connection wire sequence number
+/// paired with undecoded wire bytes, so that what it holds is its wire bytes and not whatever
+/// those decode to.
+type QueuedFrame = (u64, FrameHeader, Vec<u8>);
 
 fn queued_bytes(payload: &Vec<u8>) -> usize {
     size_of::<QueuedFrame>() + payload.capacity()
@@ -3512,9 +3624,9 @@ fn next_session_frame(
     rx: &mpsc::Receiver<QueuedFrame>,
     backlog: &SessionBacklog,
 ) -> Option<QueuedFrame> {
-    let (hdr, payload) = rx.recv().ok()?;
+    let (frame_seq, hdr, payload) = rx.recv().ok()?;
     backlog.remove(queued_bytes(&payload));
-    Some((hdr, payload))
+    Some((frame_seq, hdr, payload))
 }
 
 /// What one worker's reader has waited for room in a full session backlog since the last
@@ -3540,7 +3652,7 @@ impl BacklogWait {
 }
 
 fn handle_worker_connection(
-    mut stream: TcpStream,
+    mut stream: WorkerIo,
     shared: Arc<SchedulerShared>,
     handshake_deadline: Instant,
 ) {
@@ -3626,10 +3738,10 @@ fn handle_worker_connection(
         return;
     }
 
-    let Ok(write_half) = stream.try_clone() else {
+    let Ok((mut read_half, write_half)) = stream.into_split() else {
         return;
     };
-    let Ok((outbound, writer_handle)) = WorkerOutbound::spawn_with_diagnostics(
+    let Ok((outbound, writer_handle)) = WorkerOutbound::spawn_io_with_diagnostics(
         write_half,
         negotiated_version,
         Some(shared.diagnostics.clone()),
@@ -3690,6 +3802,7 @@ fn handle_worker_connection(
                 lease_term,
                 lease_expires_at,
                 draining: false,
+                last_renew_frame_seq: 0,
                 outbound: Arc::clone(&outbound),
             };
             let summary = entry.to_summary(&state.worker_table, &state.reservations);
@@ -3778,7 +3891,7 @@ fn handle_worker_connection(
                     }
                     let _close = ClosePipeline(&pipeline);
                     while pipeline.until(&shared, |s| s.outstanding < MAX_EXIT_BATCH)
-                        && let Some((hdr, payload)) = next_session_frame(&rx, &backlog)
+                        && let Some((frame_seq, hdr, payload)) = next_session_frame(&rx, &backlog)
                     {
                         if !matches!(hdr.msg_type, EXIT_REPORT | TERMINATE_RESPONSE)
                             && !pipeline.until(&shared, |s| s.outstanding == 0)
@@ -3825,7 +3938,14 @@ fn handle_worker_connection(
                                     );
                                 }
                             }
-                            msg => handle_worker_message(&shared, worker_id, lease_term, corr, msg),
+                            msg => handle_worker_message(
+                                &shared,
+                                worker_id,
+                                lease_term,
+                                corr,
+                                frame_seq,
+                                msg,
+                            ),
                         }
                     }
                 });
@@ -3834,10 +3954,11 @@ fn handle_worker_connection(
     let session = session.ok();
     let budget = backlog.budget;
     let mut backlog_wait = BacklogWait::default();
+    let mut frame_seq: u64 = 0;
     while let Some(session) = &session
         && !shared.is_shutdown()
     {
-        let Ok(Some((hdr, payload))) = read_worker_payload_polling(&mut stream, &shared.stop)
+        let Ok(Some((hdr, payload))) = read_worker_payload_polling(&mut read_half, &shared.stop)
         else {
             break;
         };
@@ -3845,9 +3966,12 @@ fn handle_worker_connection(
         let Ok(msg) = decode_worker_payload(&hdr, &payload) else {
             break;
         };
+        frame_seq = frame_seq.saturating_add(1);
         if let WorkerMessage::LeaseRenewRequest(req) = msg {
             let corr = hdr.correlation_id;
-            handle_lease_renew_request(&shared, worker_id, lease_term, &outbound, corr, req);
+            handle_lease_renew_request(
+                &shared, worker_id, lease_term, frame_seq, &outbound, corr, req,
+            );
             if let Some((frames, waited)) = backlog_wait.take() {
                 shared.diagnostics.send(format!(
                     "rvisor-infra-scheduler: worker {worker_id}: a lease renewal was read after {frames} frames ahead of it waited {waited:?} in all for room in its full session backlog of {budget} bytes"
@@ -3869,7 +3993,7 @@ fn handle_worker_connection(
                 break;
             }
         }
-        if tx.send((hdr, payload)).is_err() {
+        if tx.send((frame_seq, hdr, payload)).is_err() {
             break;
         }
         if let Some(full_since) = full_since {
@@ -3950,7 +4074,8 @@ fn arm_departure_sweep(
         .spawn(sweep)
     {
         shared.diagnostics.send(format!(
-            "rvisor-infra-scheduler: cannot arm departure sweep for worker {worker_id}: {err}"
+            "rvisor-infra-scheduler: cannot arm departure sweep for worker {}: {err}",
+            format_worker_id(worker_id)
         ));
     }
 }
@@ -3960,6 +4085,7 @@ fn handle_worker_message(
     worker_id: WorkerId,
     lease_term: LeaseTerm,
     corr: u64,
+    frame_seq: u64,
     msg: WorkerMessage,
 ) {
     match msg {
@@ -4004,7 +4130,7 @@ fn handle_worker_message(
                     })
                     .collect(),
             };
-            let _ = apply_telemetry_internal(shared, batch, tb.pending_exits);
+            let _ = apply_telemetry_internal(shared, batch, tb.pending_exits, Some(frame_seq));
         }
         _ => {
             // Ignore unexpected message directions on an established worker session.
@@ -4016,6 +4142,7 @@ fn apply_telemetry_internal(
     shared: &SchedulerShared,
     batch: WorkerTelemetryBatch,
     pending_exits_count: u32,
+    frame_seq: Option<u64>,
 ) -> TelemetryReconcileOutcome {
     let (outcome, updated_summary, stale_exits) = {
         let reconcile_prior = batch.active_jobs == 0 && pending_exits_count == 0;
@@ -4032,22 +4159,29 @@ fn apply_telemetry_internal(
         };
         let outcome = state.reservations.reconcile_telemetry(&batch, current_lt);
         if matches!(outcome, TelemetryReconcileOutcome::Applied { .. }) {
-            if let Some(w) = state.workers.get_mut(&batch.worker_id) {
-                w.draining = batch.draining;
-            }
+            let effective_draining = if let Some(w) = state.workers.get_mut(&batch.worker_id) {
+                if frame_seq.is_some_and(|seq| seq < w.last_renew_frame_seq) {
+                    w.draining
+                } else {
+                    w.draining = batch.draining;
+                    batch.draining
+                }
+            } else {
+                batch.draining
+            };
             state.worker_table.apply_telemetry_snapshot(
                 batch.worker_id,
                 batch.observed_at_ms,
                 batch.free_cpu_millis,
                 batch.free_memory_mib,
                 batch.active_jobs,
-                batch.draining,
+                effective_draining,
                 batch.reclaim_notice_ms,
             );
 
             // Clear transient `NoCapacity` exclusions early when fresh telemetry shows
             // sufficient free capacity for the job (`Issue #521`). Never clear `InvalidSpec`.
-            if !batch.draining {
+            if !effective_draining {
                 let (free_cpu, free_mem, _) = state.reservations.apply_to_capacity(
                     batch.worker_id,
                     batch.free_cpu_millis,
@@ -4095,7 +4229,8 @@ fn apply_telemetry_internal(
                         let msg = (reason == ExitReason::Failed).then(|| {
                             format!(
                                 "worker {} rejoined under lease {} with zero active jobs",
-                                batch.worker_id, batch.lease_term.0
+                                format_worker_id(batch.worker_id),
+                                batch.lease_term.0
                             )
                         });
                         job.exiting = true;
@@ -4136,6 +4271,7 @@ fn handle_lease_renew_request(
     shared: &SchedulerShared,
     worker_id: WorkerId,
     lease_term: LeaseTerm,
+    frame_seq: u64,
     outbound: &WorkerOutbound,
     correlation_id: u64,
     req: LeaseRenewRequest,
@@ -4165,17 +4301,21 @@ fn handle_lease_renew_request(
         match (worker, expires_at) {
             (Some(worker), Some(expires_at)) => {
                 worker.lease_expires_at = expires_at;
-                let newly_draining = req.draining && !worker.draining;
-                worker.draining |= req.draining;
+                worker.last_renew_frame_seq = frame_seq;
+                let draining_changed = worker.draining != req.draining;
+                worker.draining = req.draining;
                 state
                     .worker_table
                     .set_lease_expires_at(worker_id, expires_at);
                 state.extend_session_lease(worker_id, lease_term, expires_at);
-                if newly_draining {
-                    state.worker_table.set_draining(worker_id, true);
+                if draining_changed {
+                    state.worker_table.set_draining(worker_id, req.draining);
+                    if !req.draining {
+                        shared.placement_cv.notify_all();
+                    }
                 }
                 Some(
-                    newly_draining
+                    draining_changed
                         .then(|| state.worker_summary(worker_id))
                         .flatten(),
                 )
@@ -4374,7 +4514,10 @@ fn handle_spawn_admit_reply(
     }
 
     if let Some((flight, rec, reason)) = refused_for_good {
-        let msg = format!("worker {worker_id} refused the spawn: {reason:?}");
+        let msg = format!(
+            "worker {} refused the spawn: {reason:?}",
+            format_worker_id(worker_id)
+        );
         commit_exit(flight, rec, Some(msg), false);
         return;
     }
@@ -4696,7 +4839,8 @@ fn exit_to_commit(
         if kind == JobKind::ImageBuild || runtime == JobRuntime::Vivid {
             shared.diagnostics.send(format!(
                 "rvisor-infra-scheduler: recording ExitReason::Moved as Failed for non-checkpointable job {} from worker {}",
-                rec.job_id, rec.worker_id
+                rec.job_id,
+                format_worker_id(rec.worker_id)
             ));
             rec.reason = ExitReason::Failed;
             rec.exit_code = -1;
@@ -5070,8 +5214,12 @@ fn finish_departed_placements(
                 } else {
                     ExitReason::Failed
                 };
-                let msg = (reason == ExitReason::Failed)
-                    .then(|| format!("worker {worker_id} departed before the spawn finished"));
+                let msg = (reason == ExitReason::Failed).then(|| {
+                    format!(
+                        "worker {} departed before the spawn finished",
+                        format_worker_id(worker_id)
+                    )
+                });
                 out.push((placement_exit(job_id, a, reason), msg));
                 job.exiting = true;
             }
@@ -5930,6 +6078,7 @@ mod tests {
                     lease_term,
                     lease_expires_at,
                     draining: false,
+                    last_renew_frame_seq: 0,
                     outbound: Arc::clone(&outbound),
                 },
             );

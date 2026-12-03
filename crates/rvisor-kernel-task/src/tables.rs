@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use rvisor_kernel_abi::epoll::{EPOLLHUP, EPOLLIN, EPOLLRDNORM};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
     KernelSigAction, SA_RESETHAND, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK, SIG_UNBLOCK, SIGCHLD,
@@ -23,7 +24,7 @@ use rvisor_kernel_table::{
     DeferredList, DeferredPool, DraftSlot, FrozenColumn, GlobalLock, GuardedColumn, Handle,
     ListHead, ListLinks, LockColumn, OwnerColumn, OwnershipColumn, OwnershipState, ParkedOwner,
     Plain, PrivateColumn, PrivateOwner, QuiescenceDomain, RegisteredThread, RowWriteGuard, Table,
-    TableConfig, TableSet, define_atomic_row, define_plain,
+    TableConfig, TableSet, define_atomic_row, define_plain, held_lock_count,
 };
 
 use crate::caps::{CapSets, TaskCaps};
@@ -283,8 +284,7 @@ struct StwGateState {
 }
 
 /// Callback invoked strictly outside `LockLevel::ThreadGroupSignal` whenever a
-/// signal is queued to a task or thread group, allowing `signalfd` instances in
-/// `rvisor-kernel-fs` to wake `read`/`poll`/`epoll` waiters.
+/// signal is queued to a task or thread group (optional observation hook).
 pub trait SignalFdNotifier: Send + Sync {
     fn on_signal_queued(
         &self,
@@ -293,6 +293,13 @@ pub trait SignalFdNotifier: Send + Sync {
         signo: i32,
         thread: &RegisteredThread,
     );
+}
+
+/// Callback invoked strictly with `held_lock_count() == 0` to drain deferred
+/// epoll wakeups produced by task-tier wait-queue notifications (such as
+/// per-[`SignalHandlers`] signalfd wakes and teardown `wake_up_pollfree`).
+pub trait EpollWakeDrainer: Send + Sync {
+    fn drain_deferred(&self, thread: &RegisteredThread, deferred: &mut DeferredList);
 }
 
 /// Complete columnar task, thread-group, signal, wait-table, and futex subsystem.
@@ -336,6 +343,7 @@ pub struct TaskTables {
     pub(crate) sh_lock: LockColumn<SignalHandlers>,
     sh_refcount: AtomicColumn<SignalHandlers, CachePadded<AtomicU32>>,
     sh_ignored: AtomicColumn<SignalHandlers, CachePadded<AtomicU64>>,
+    sh_signalfd_wq: AtomicColumn<SignalHandlers, AtomicHandle<WaitQueue>>,
     pub(crate) sh_actions: GuardedColumn<SignalHandlers, SignalActionTable>,
 
     // Table-backed pending signal items (`SigInfo`)
@@ -367,7 +375,9 @@ pub struct TaskTables {
 
     pub(crate) next_tid: AtomicU32,
     max_rt_pending: AtomicU32,
+    has_signalfd_notifier: AtomicBool,
     signalfd_notifier: RwLock<Option<Weak<dyn SignalFdNotifier>>>,
+    epoll_drainer: RwLock<Option<Weak<dyn EpollWakeDrainer>>>,
 }
 
 impl TaskTables {
@@ -428,6 +438,7 @@ impl TaskTables {
         let sh_lock = signal_handlers.add_padded_lock_column(LockLevel::SignalHandlers)?;
         let sh_refcount = signal_handlers.add_atomic_column::<CachePadded<AtomicU32>>()?;
         let sh_ignored = signal_handlers.add_atomic_column::<CachePadded<AtomicU64>>()?;
+        let sh_signalfd_wq = signal_handlers.add_atomic_column::<AtomicHandle<WaitQueue>>()?;
         let sh_actions =
             signal_handlers.add_guarded_column::<SignalActionTable>(sh_lock.domain())?;
 
@@ -484,6 +495,7 @@ impl TaskTables {
             sh_lock,
             sh_refcount,
             sh_ignored,
+            sh_signalfd_wq,
             sh_actions,
             signal_items,
             si_owner,
@@ -506,7 +518,9 @@ impl TaskTables {
             stw_cv: Condvar::new(),
             next_tid: AtomicU32::new(1),
             max_rt_pending: AtomicU32::new(DEFAULT_MAX_RT_PENDING),
+            has_signalfd_notifier: AtomicBool::new(false),
             signalfd_notifier: RwLock::new(None),
+            epoll_drainer: RwLock::new(None),
         })
     }
 
@@ -1801,7 +1815,7 @@ impl TaskTables {
         self.wait_table
             .drain_deferred(deferred, thread, |action| match action {
                 DeferredAction::ReleaseSignalHandlers(sh) => {
-                    let _ = self.signal_handlers.free(thread, sh);
+                    self.teardown_signal_handlers(sh, thread, &mut on_action);
                 }
                 other => on_action(other),
             })
@@ -1909,6 +1923,50 @@ impl TaskTables {
         deadline: Deadline,
     ) -> WaitResult {
         self.wait_inner(owner, thread, None, kind, Some(deadline))
+    }
+
+    /// Wait while stopped (job-control or ptrace stop) until woken by an explicit
+    /// event (`SIGCONT` ending the group stop, `PTRACE_CONT`, `PTRACE_DETACH`),
+    /// a stop-the-world / task-stop request, `SIGKILL`, or thread-group exit
+    /// (or an optional `deadline`).
+    ///
+    /// Unlike [`Self::wait_with_ticket`] with [`WaitKind::Interruptible`], ordinary
+    /// catchable signals (including a pending caught, unblocked `SIGCONT`) and
+    /// redundant `SIGSTOP` do **not** interrupt this wait. The caller can therefore
+    /// leave the task's real `blocked_mask` untouched for the entire stop.
+    pub fn wait_while_stopped_with_ticket(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        ticket: WaitTicket,
+        deadline: Option<Deadline>,
+    ) -> WaitResult {
+        let task = owner.handle();
+        let meta = self
+            .task_meta(thread, task)
+            .expect("wait_while_stopped_with_ticket called on stale task");
+        let tg = meta.thread_group;
+        let domain = Arc::clone(thread.domain());
+
+        self.off_cpu(task, || {
+            self.waiters.block_wait(
+                owner,
+                thread,
+                Some(ticket),
+                WaitKind::Interruptible,
+                deadline,
+                &self.clock_rebase,
+                || {
+                    domain.is_park_requested()
+                        || self.is_stw_active()
+                        || self.is_task_stop_requested(task)
+                },
+                || {
+                    self.pending_signals_for_handles(task, tg).contains(SIGKILL)
+                        || self.is_group_exiting(tg)
+                },
+            )
+        })
     }
 
     fn wait_inner(
@@ -2432,6 +2490,8 @@ impl TaskTables {
                 .init(&sh_draft, |rc| rc.store(1, Ordering::Relaxed));
             self.sh_ignored
                 .init(&sh_draft, |ign| ign.store(ignored_mask, Ordering::Relaxed));
+            self.sh_signalfd_wq
+                .init(&sh_draft, |wq| wq.store(Handle::INVALID, Ordering::Relaxed));
             let new_sh = sh_draft.publish();
 
             tg_guard.write(&self.tg_sig_state).signal_handlers = new_sh;
@@ -2592,6 +2652,7 @@ impl TaskTables {
             // unless a tracer supplied it.
             discarded_since = !from_tracer && self.stop_generation(tg) != stops_before;
         }
+        let target_sh = tg_guard.read(&self.tg_sig_state).signal_handlers;
         let queued = if discarded_since {
             drop(tg_guard);
             Ok(false)
@@ -2613,6 +2674,7 @@ impl TaskTables {
             let _ = self.signal_items.free(thread, item);
         }
         if queued == Ok(true) {
+            self.notify_signalfd_wq(target_sh, thread);
             self.notify_signalfd(tg, task, signo, thread);
         }
         queued
@@ -3082,9 +3144,117 @@ impl TaskTables {
         ((task_pend | tg_pend) & !eff_blocked) != 0
     }
 
-    /// Install the `signalfd` wake notifier (wired once by `rvisor-kernel-fs::Vfs`).
+    /// Install an optional signal-queued observation hook.
     pub fn set_signalfd_notifier(&self, notifier: Weak<dyn SignalFdNotifier>) {
         *self.signalfd_notifier.write().unwrap() = Some(notifier);
+        self.has_signalfd_notifier.store(true, Ordering::Release);
+    }
+
+    /// Install the epoll deferred-wake drainer (wired once by `rvisor-kernel-fs::Vfs`).
+    pub fn set_epoll_wake_drainer(&self, drainer: Weak<dyn EpollWakeDrainer>) {
+        *self.epoll_drainer.write().unwrap() = Some(drainer);
+    }
+
+    /// Return the per-[`SignalHandlers`] signalfd [`WaitQueue`] if one has been lazily allocated.
+    #[inline]
+    pub fn signalfd_wait_queue_if_present(
+        &self,
+        sh: Handle<SignalHandlers>,
+    ) -> Option<Handle<WaitQueue>> {
+        let wq = self
+            .sh_signalfd_wq
+            .get_guarded(&self.signal_handlers, sh)?
+            .load(Ordering::Acquire);
+        wq.is_valid().then_some(wq)
+    }
+
+    /// Sentinel stored in `sh_signalfd_wq` during [`Self::teardown_signal_handlers`].
+    ///
+    /// Live `WaitQueue` handles carry odd generations and unallocated cells hold
+    /// [`Handle::INVALID`] (`generation == 0`), so an even non-zero generation
+    /// (`!is_valid() && != Handle::INVALID`) permanently blocks a racing
+    /// [`Self::ensure_signalfd_wait_queue`] from publishing a newly allocated queue
+    /// onto a torn-down `SignalHandlers` row.
+    const SIGNALFD_WQ_CLOSED: Handle<WaitQueue> = Handle::from_raw_parts(0, 2);
+
+    /// Return the per-[`SignalHandlers`] signalfd [`WaitQueue`], lazily allocating it on first use.
+    pub fn ensure_signalfd_wait_queue(
+        &self,
+        sh: Handle<SignalHandlers>,
+        thread: &RegisteredThread,
+    ) -> Result<Handle<WaitQueue>, HostError> {
+        let cell = self
+            .sh_signalfd_wq
+            .get_guarded(&self.signal_handlers, sh)
+            .ok_or(HostError::NotFound)?;
+        let existing = cell.load(Ordering::Acquire);
+        if existing.is_valid() {
+            return Ok(existing);
+        }
+        if existing == Self::SIGNALFD_WQ_CLOSED {
+            return Err(HostError::NotFound);
+        }
+        let new_wq = self.wait_table.create_queue(thread)?;
+        match cell.compare_exchange(Handle::INVALID, new_wq, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(new_wq),
+            Err(winner) => {
+                let _ = self.wait_table.destroy_queue(new_wq, thread);
+                if winner.is_valid() {
+                    Ok(winner)
+                } else {
+                    Err(HostError::NotFound)
+                }
+            }
+        }
+    }
+
+    /// Return the per-[`SignalHandlers`] signalfd [`WaitQueue`] for `task`'s current
+    /// signal-handler table, lazily allocating it on first use.
+    pub fn ensure_task_signalfd_wait_queue(
+        &self,
+        task: Handle<Task>,
+        thread: &RegisteredThread,
+    ) -> Result<Handle<WaitQueue>, HostError> {
+        let sh = self
+            .task_signal_handlers(thread, task)
+            .ok_or(HostError::NotFound)?;
+        self.ensure_signalfd_wait_queue(sh, thread)
+    }
+
+    #[inline]
+    fn notify_signalfd_wq(&self, sh: Handle<SignalHandlers>, thread: &RegisteredThread) {
+        let Some(wq) = self.signalfd_wait_queue_if_present(sh) else {
+            return;
+        };
+        let mut deferred = DeferredList::new();
+        let _ = self
+            .wait_table
+            .notify(wq, EPOLLIN | EPOLLRDNORM, thread, &mut deferred);
+        if !deferred.is_empty() {
+            self.drain_epoll_deferred(thread, &mut deferred);
+        }
+    }
+
+    fn drain_epoll_deferred(&self, thread: &RegisteredThread, deferred: &mut DeferredList) {
+        if deferred.is_empty() {
+            return;
+        }
+        debug_assert_eq!(
+            held_lock_count(),
+            0,
+            "epoll deferred wakes must be drained with zero kernel locks held"
+        );
+        let drainer = self
+            .epoll_drainer
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(d) = drainer {
+            d.drain_deferred(thread, deferred);
+        } else {
+            let _ = self.wait_table.drain_deferred(deferred, thread, |_| {});
+        }
     }
 
     #[inline]
@@ -3095,6 +3265,9 @@ impl TaskTables {
         signo: i32,
         thread: &RegisteredThread,
     ) {
+        if !self.has_signalfd_notifier.load(Ordering::Acquire) {
+            return;
+        }
         let notifier = self
             .signalfd_notifier
             .read()
@@ -3579,6 +3752,8 @@ impl TaskTables {
             .init(&draft, |rc| rc.store(1, Ordering::Relaxed));
         self.sh_ignored
             .init(&draft, |ign| ign.store(ignored_mask, Ordering::Relaxed));
+        self.sh_signalfd_wq
+            .init(&draft, |wq| wq.store(Handle::INVALID, Ordering::Relaxed));
         Ok(draft.publish())
     }
 
@@ -3587,6 +3762,49 @@ impl TaskTables {
         let prev = rc.fetch_add(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "inc_signal_handlers_ref on zero refcount");
         Some(prev + 1)
+    }
+
+    fn teardown_signal_handlers(
+        &self,
+        sh: Handle<SignalHandlers>,
+        thread: &RegisteredThread,
+        on_action: &mut impl FnMut(DeferredAction),
+    ) {
+        let wq = self
+            .sh_signalfd_wq
+            .get_guarded(&self.signal_handlers, sh)
+            .map_or(Handle::INVALID, |cell| {
+                cell.swap(Self::SIGNALFD_WQ_CLOSED, Ordering::AcqRel)
+            });
+        if wq.is_valid() {
+            let mut wake_def = DeferredList::new();
+            // Linux `wake_up_pollfree` (`EPOLLHUP | POLLFREE`): `EPOLLHUP`
+            // unconditionally matches every epoll interest and wakes all task
+            // sleepers before the queue is destroyed.
+            let _ = self.wait_table.notify(wq, EPOLLHUP, thread, &mut wake_def);
+            let _ = self.wait_table.destroy_queue(wq, thread);
+            if !wake_def.is_empty() {
+                debug_assert_eq!(
+                    held_lock_count(),
+                    0,
+                    "signalfd pollfree wakes must be drained with zero kernel locks held"
+                );
+                let drainer = self
+                    .epoll_drainer
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade);
+                if let Some(d) = drainer {
+                    d.drain_deferred(thread, &mut wake_def);
+                } else {
+                    let _ = self
+                        .wait_table
+                        .drain_deferred(&mut wake_def, thread, on_action);
+                }
+            }
+        }
+        let _ = self.signal_handlers.free(thread, sh);
     }
 
     pub(crate) fn release_signal_handlers_direct(
@@ -3598,7 +3816,7 @@ impl TaskTables {
             let prev = rc.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "SignalHandlers refcount underflow");
             if prev == 1 {
-                let _ = self.signal_handlers.free(thread, sh);
+                self.teardown_signal_handlers(sh, thread, &mut |_| {});
             }
         }
     }
@@ -3651,12 +3869,12 @@ mod tests {
         SIGUSR1, SIGUSR2, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet, SignalStack,
     };
     use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, with_scoped_host};
-    use rvisor_kernel_table::QuiescenceDomain;
+    use rvisor_kernel_table::{Handle, QuiescenceDomain};
 
     use super::{TaskHandleSet, TaskTables};
     use crate::process::ForkOptions;
     use crate::resources::{RLIMIT_NOFILE, RLimit};
-    use crate::signal::MINSIGSTKSZ_ARM64;
+    use crate::signal::{MINSIGSTKSZ_ARM64, SignalActionTable};
 
     #[repr(C, align(4096))]
     struct TestPage([AtomicU8; 4096]);
@@ -3974,6 +4192,82 @@ mod tests {
             assert_eq!(
                 tasks.capture_process_snapshot_state(&thread, init.task),
                 Err("the process has child processes it has not reaped")
+            );
+        });
+    }
+
+    #[test]
+    fn signalfd_wq_teardown_tombstone_prevents_concurrent_alloc_leak() {
+        assert!(!TaskTables::SIGNALFD_WQ_CLOSED.is_valid());
+        assert_ne!(TaskTables::SIGNALFD_WQ_CLOSED, Handle::INVALID);
+
+        static HOST: OnceLock<ScopedUnitHost> = OnceLock::new();
+        let host = HOST.get_or_init(ScopedUnitHost::new);
+        with_scoped_host(host, || {
+            let domain = QuiescenceDomain::new();
+            let thread = domain.register();
+            let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+            let baseline_queues = tasks.wait_table().queues_table().stats().live_rows;
+
+            // Deterministic check: once `teardown_signal_handlers` swaps the cell, a
+            // concurrent caller holding the cell (or re-entering before row reclamation)
+            // observes `SIGNALFD_WQ_CLOSED`, fails its `Handle::INVALID` CAS, and
+            // cannot publish a leaked `WaitQueue`.
+            let sh = tasks
+                .alloc_signal_handlers(SignalActionTable::default(), &thread)
+                .unwrap();
+            let cell = tasks
+                .sh_signalfd_wq
+                .get_guarded(&tasks.signal_handlers, sh)
+                .expect("fresh SignalHandlers cell");
+            tasks.teardown_signal_handlers(sh, &thread, &mut |_| {});
+            assert_eq!(cell.load(Ordering::Acquire), TaskTables::SIGNALFD_WQ_CLOSED);
+            let leaked_wq = tasks.wait_table().create_queue(&thread).unwrap();
+            assert_eq!(
+                cell.compare_exchange(
+                    Handle::INVALID,
+                    leaked_wq,
+                    Ordering::AcqRel,
+                    Ordering::Acquire
+                ),
+                Err(TaskTables::SIGNALFD_WQ_CLOSED)
+            );
+            assert!(tasks.wait_table().destroy_queue(leaked_wq, &thread));
+            assert_eq!(
+                tasks.ensure_signalfd_wait_queue(sh, &thread),
+                Err(HostError::NotFound)
+            );
+            assert_eq!(
+                tasks.wait_table().queues_table().stats().live_rows,
+                baseline_queues
+            );
+
+            // Multi-threaded race: hammer `ensure_signalfd_wait_queue` concurrently with
+            // `teardown_signal_handlers` across many rows and verify zero leaked queues.
+            for _ in 0..200 {
+                let sh = tasks
+                    .alloc_signal_handlers(SignalActionTable::default(), &thread)
+                    .unwrap();
+                let barrier = std::sync::Barrier::new(2);
+                std::thread::scope(|s| {
+                    let tasks_ref = &tasks;
+                    let domain_ref = &domain;
+                    let barrier_ref = &barrier;
+                    s.spawn(move || {
+                        with_scoped_host(host, || {
+                            let t2 = domain_ref.register();
+                            barrier_ref.wait();
+                            let _ = tasks_ref.ensure_signalfd_wait_queue(sh, &t2);
+                        });
+                    });
+                    barrier.wait();
+                    tasks.teardown_signal_handlers(sh, &thread, &mut |_| {});
+                });
+            }
+            assert_eq!(
+                tasks.wait_table().queues_table().stats().live_rows,
+                baseline_queues,
+                "concurrent ensure_signalfd_wait_queue vs teardown must never leak a WaitQueue"
             );
         });
     }

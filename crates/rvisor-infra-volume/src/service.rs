@@ -3159,7 +3159,7 @@ impl VolumeService {
 
         let mut paths = Vec::with_capacity(resolved_objs.len());
         let mut conflicts = BTreeMap::new();
-        let mut file_conflicts = BTreeMap::new();
+        let mut file_conflicts: BTreeMap<InodeId, Vec<JobId>> = BTreeMap::new();
 
         for obj in resolved_objs {
             let stripped = obj
@@ -3204,14 +3204,26 @@ impl VolumeService {
                 let Some(child) = child else { break };
                 if last
                     && child.attr.kind == FileKind::Regular
-                    && let Some(holder) = vol.exclusive_file_holder(child.attr.inode)
+                    && let Some(leases) = vol.file_leases.get(&child.attr.inode)
+                    && !leases.is_empty()
                 {
-                    file_conflicts.insert(child.attr.inode, holder);
+                    file_conflicts
+                        .entry(child.attr.inode)
+                        .or_insert_with(|| leases.keys().copied().collect());
                 }
                 node = child;
             }
 
             paths.push((obj, rel_path));
+        }
+        // An empty target directory can have a pending rmdir under the lease
+        // covering its parent entry; recall that lease before populating it.
+        if !paths.is_empty()
+            && target_dir != ROOT_INODE
+            && dir.entries.is_empty()
+            && let Some(lease) = vol.dir_lease_for(dir.attr.parent)
+        {
+            conflicts.insert(lease.dir_inode, lease.job_id);
         }
         if let Some((&dir_inode, &holder_job_id)) = conflicts.first_key_value() {
             let now = self.clock.now_unix_ms();
@@ -3230,14 +3242,17 @@ impl VolumeService {
             });
         }
 
-        if let Some((&inode, &holder_job_id)) = file_conflicts.first_key_value() {
+        if let Some((inode, holder_job_id)) = file_conflicts
+            .first_key_value()
+            .map(|(&inode, holders)| (inode, holders[0]))
+        {
             let now = self.clock.now_unix_ms();
-            for (&ino, &holder) in &file_conflicts {
+            for (ino, targets) in file_conflicts {
                 self.issue_file_recall_locked(
                     state,
                     volume_id,
                     ino,
-                    vec![holder],
+                    targets,
                     RecallReason::TruncateConflict,
                     now,
                 )?;
@@ -4498,7 +4513,9 @@ fn apply_volume_mutation(
             vol.remove_dir_lease(child_ino);
             vol.mark_dirty_inode(*parent);
             vol.mark_dirty_inode(child_ino);
-            Ok(VolumeResponse::Unit)
+            Ok(VolumeResponse::Unlinked {
+                deleted_inode: child_ino,
+            })
         }
         VolumeRequest::Rename {
             old_parent,
@@ -4538,7 +4555,10 @@ fn apply_volume_mutation(
                     .ok_or_else(|| VolumeError::NotFound(format!("inode {src_ino}")))?
                     .attr
                     .clone();
-                return Ok(VolumeResponse::Attr { attr });
+                return Ok(VolumeResponse::Renamed {
+                    attr,
+                    replaced_inode: None,
+                });
             }
 
             let src_kind = vol
@@ -4630,7 +4650,10 @@ fn apply_volume_mutation(
             vol.mark_dirty_inode(*old_parent);
             vol.mark_dirty_inode(*new_parent);
             vol.mark_dirty_inode(src_ino);
-            Ok(VolumeResponse::Attr { attr })
+            Ok(VolumeResponse::Renamed {
+                attr,
+                replaced_inode: dst_existing,
+            })
         }
         VolumeRequest::Setattr {
             inode,
@@ -5527,7 +5550,7 @@ fn apply_volume_mutation(
 pub const VOLUME_RAFT_SNAPSHOT_MAGIC: [u8; 4] = *b"RVVR";
 
 /// Current wire version for [`VOLUME_RAFT_SNAPSHOT_MAGIC`] state-machine snapshots.
-pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 5;
+pub const VOLUME_RAFT_SNAPSHOT_VERSION: u16 = 6;
 
 const SNAPSHOT_MIN_BYTES: usize = 4 + 2 + 8 + 8 + 4;
 const MAX_SNAPSHOT_SYNC_RETRIES: usize = 8;
@@ -7223,8 +7246,14 @@ mod tests {
         )
         .unwrap();
         match resp {
-            VolumeResponse::Attr { attr } => assert_eq!(attr, created),
-            other => panic!("expected Attr on same-inode no-op rename, got {other:?}"),
+            VolumeResponse::Renamed {
+                attr,
+                replaced_inode,
+            } => {
+                assert_eq!(attr, created);
+                assert_eq!(replaced_inode, None);
+            }
+            other => panic!("expected Renamed on same-inode no-op rename, got {other:?}"),
         }
     }
 }

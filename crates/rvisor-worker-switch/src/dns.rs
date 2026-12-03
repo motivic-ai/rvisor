@@ -19,6 +19,7 @@ use crate::address::{
     build_ipv4_udp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet, parse_job_id_label,
     tcp_flags,
 };
+use crate::api_alias::AliasAnswer;
 use crate::location::{MeshNames, MeshSet};
 use crate::policy::{EgressPolicy, LearnedAllowance, normalize_domain};
 
@@ -138,6 +139,25 @@ pub trait AliasDirectory: Send + Sync {
         network_id: u64,
         alias: &str,
     ) -> Option<JobId>;
+
+    /// Non-blocking alias lookup that distinguishes an in-flight background fetch
+    /// ([`AliasAnswer::Pending`]) from an authoritative miss ([`AliasAnswer::Absent`]).
+    ///
+    /// Implementations backed by a synchronous in-memory map inherit the default behavior
+    /// delegating to [`Self::resolve_alias`].
+    fn resolve_alias_or_pending(
+        &self,
+        tenant_id: TenantId,
+        environment_id: u32,
+        network_id: u64,
+        alias: &str,
+        _requester: JobId,
+    ) -> AliasAnswer {
+        match self.resolve_alias(tenant_id, environment_id, network_id, alias) {
+            Some(id) => AliasAnswer::Found(id),
+            None => AliasAnswer::Absent,
+        }
+    }
 }
 
 /// Thread-safe in-memory [`AliasDirectory`] implementation.
@@ -1197,22 +1217,50 @@ impl<'a> DnsProxy<'a> {
     /// Resolve an internal `.rvisor.internal` name (given the prefix before `.rvisor.internal`,
     /// already normalized to lowercase).
     #[allow(clippy::too_many_arguments)]
-    fn resolve_internal<F>(
+    fn resolve_internal<F, P>(
         &self,
         rest: &str,
+        requester: Option<JobId>,
         tenant_id: TenantId,
         environment_id: u32,
         network_id: u64,
         mesh_ids: MeshSet,
         mesh_names: &MeshNames,
+        allow_alias_pending: bool,
         resolve_sandbox_network: &F,
+        on_alias_pending: &P,
     ) -> InternalLookup
     where
         F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
+        P: Fn(u64, &str),
     {
         if rest.is_empty() {
             return InternalLookup::NotFound;
         }
+
+        let lookup_alias = |net_id: u64, alias: &str| -> Option<JobId> {
+            match requester {
+                Some(req) => match self.aliases.resolve_alias_or_pending(
+                    tenant_id,
+                    environment_id,
+                    net_id,
+                    alias,
+                    req,
+                ) {
+                    AliasAnswer::Found(id) => Some(id),
+                    AliasAnswer::Pending => {
+                        if allow_alias_pending {
+                            on_alias_pending(net_id, alias);
+                        }
+                        None
+                    }
+                    AliasAnswer::Absent => None,
+                },
+                None => self
+                    .aliases
+                    .resolve_alias(tenant_id, environment_id, net_id, alias),
+            }
+        };
 
         // 1a. Qualified mesh name: `<alias>.<mesh>.mesh.rvisor.internal`.
         // Exactly two non-empty labels before `.mesh`, `<alias>` must not parse as a job-id
@@ -1234,18 +1282,15 @@ impl<'a> DnsProxy<'a> {
             let Some(mesh_id) = mesh_names.find_mesh_id(mesh_ids, mesh_name) else {
                 return InternalLookup::NotFound;
             };
-            let target = self
-                .aliases
-                .resolve_alias(tenant_id, environment_id, mesh_id, alias)
-                .filter(|&id| {
-                    matches!(
-                        resolve_sandbox_network(id),
-                        Some((dst_tenant, dst_env, _, dst_meshes))
-                            if dst_tenant == tenant_id
-                                && dst_env == environment_id
-                                && dst_meshes.contains(mesh_id)
-                    )
-                });
+            let target = lookup_alias(mesh_id, alias).filter(|&id| {
+                matches!(
+                    resolve_sandbox_network(id),
+                    Some((dst_tenant, dst_env, _, dst_meshes))
+                        if dst_tenant == tenant_id
+                            && dst_env == environment_id
+                            && dst_meshes.contains(mesh_id)
+                )
+            });
             return match target {
                 Some(id) => InternalLookup::Resolved(id),
                 None => InternalLookup::NotFound,
@@ -1279,33 +1324,27 @@ impl<'a> DnsProxy<'a> {
         }
         // Collect candidates across the home network and every mesh the asker holds, each
         // filtered by its existing reachability rule. Answer only if all hits name one job;
-        // if they name different jobs, answer NXDOMAIN and report ambiguity.
-        let mut candidate: Option<JobId> = self
-            .aliases
-            .resolve_alias(tenant_id, environment_id, network_id, rest)
-            .filter(|&id| {
-                matches!(
-                    resolve_sandbox_network(id),
-                    Some((dst_tenant, dst_env, dst_net, _))
-                        if dst_tenant == tenant_id
-                            && dst_env == environment_id
-                            && dst_net == network_id
-                )
-            });
+        // if they name different jobs, answer NXDOMAIN and report ambiguity immediately.
+        let mut candidate: Option<JobId> = lookup_alias(network_id, rest).filter(|&id| {
+            matches!(
+                resolve_sandbox_network(id),
+                Some((dst_tenant, dst_env, dst_net, _))
+                    if dst_tenant == tenant_id
+                        && dst_env == environment_id
+                        && dst_net == network_id
+            )
+        });
 
         for mesh_id in mesh_ids.iter() {
-            let hit = self
-                .aliases
-                .resolve_alias(tenant_id, environment_id, mesh_id, rest)
-                .filter(|&id| {
-                    matches!(
-                        resolve_sandbox_network(id),
-                        Some((dst_tenant, dst_env, _, dst_meshes))
-                            if dst_tenant == tenant_id
-                                && dst_env == environment_id
-                                && dst_meshes.contains(mesh_id)
-                    )
-                });
+            let hit = lookup_alias(mesh_id, rest).filter(|&id| {
+                matches!(
+                    resolve_sandbox_network(id),
+                    Some((dst_tenant, dst_env, _, dst_meshes))
+                        if dst_tenant == tenant_id
+                            && dst_env == environment_id
+                            && dst_meshes.contains(mesh_id)
+                )
+            });
             if let Some(id) = hit {
                 match candidate {
                     None => candidate = Some(id),
@@ -1343,6 +1382,45 @@ impl<'a> DnsProxy<'a> {
     ) -> DnsProxyOutcome
     where
         F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
+    {
+        self.handle_query_with_pending(
+            query_wire,
+            None,
+            tenant_id,
+            environment_id,
+            network_id,
+            mesh_ids,
+            mesh_names,
+            policy,
+            now_ms,
+            false,
+            resolve_sandbox_network,
+            |_, _| {},
+        )
+    }
+
+    /// Like [`Self::handle_query`], calling [`AliasDirectory::resolve_alias_or_pending`] when
+    /// `requester` is `Some` and invoking `on_alias_pending(network_id, alias)` whenever an
+    /// internal alias lookup returns [`AliasAnswer::Pending`] and `allow_alias_pending` is `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_query_with_pending<F, P>(
+        &self,
+        query_wire: &[u8],
+        requester: Option<JobId>,
+        tenant_id: TenantId,
+        environment_id: u32,
+        network_id: u64,
+        mesh_ids: MeshSet,
+        mesh_names: &MeshNames,
+        policy: &EgressPolicy,
+        now_ms: u64,
+        allow_alias_pending: bool,
+        resolve_sandbox_network: F,
+        on_alias_pending: P,
+    ) -> DnsProxyOutcome
+    where
+        F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
+        P: Fn(u64, &str),
     {
         let Ok(req) = DnsMessage::parse(query_wire) else {
             return DnsProxyOutcome {
@@ -1405,12 +1483,15 @@ impl<'a> DnsProxy<'a> {
         if let Some(rest) = qname.strip_suffix(&suffix_dot) {
             let lookup = self.resolve_internal(
                 rest,
+                requester,
                 tenant_id,
                 environment_id,
                 network_id,
                 mesh_ids,
                 mesh_names,
+                allow_alias_pending,
                 &resolve_sandbox_network,
+                &on_alias_pending,
             );
 
             return match lookup {
@@ -1733,6 +1814,7 @@ impl TcpDnsTable {
             parsed,
             raw_pkt,
             proxy,
+            None,
             tenant_id,
             environment_id,
             network_id,
@@ -1740,20 +1822,24 @@ impl TcpDnsTable {
             mesh_names,
             policy,
             now_ms,
+            false,
             resolve_sandbox_network,
+            |_, _| {},
             || false,
         )
     }
 
     /// Like [`Self::handle_tcp_packet`], calling `take_pending()` after each query; if it
-    /// returns `true` (a needed job location was pending), the query is answered with `SERVFAIL`
-    /// instead of a negative answer and counted in [`TcpDnsOutcome::pending_servfails`].
+    /// returns `true` (a needed alias or job location was pending) and the query did not already
+    /// decide an ambiguous alias, the query is answered with `SERVFAIL` instead of a negative
+    /// answer and counted in [`TcpDnsOutcome::pending_servfails`].
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn handle_tcp_packet_with_pending<F, P>(
+    pub(crate) fn handle_tcp_packet_with_pending<F, A, P>(
         &mut self,
         parsed: &crate::address::ParsedIpPacket,
         raw_pkt: &[u8],
         proxy: &DnsProxy<'_>,
+        requester: Option<JobId>,
         tenant_id: TenantId,
         environment_id: u32,
         network_id: u64,
@@ -1761,11 +1847,14 @@ impl TcpDnsTable {
         mesh_names: &MeshNames,
         policy: &EgressPolicy,
         now_ms: u64,
+        allow_alias_pending: bool,
         resolve_sandbox_network: F,
+        on_alias_pending: A,
         mut take_pending: P,
     ) -> TcpDnsOutcome
     where
         F: Fn(JobId) -> Option<(TenantId, u32, u64, MeshSet)>,
+        A: Fn(u64, &str),
         P: FnMut() -> bool,
     {
         let TransportMeta::Tcp {
@@ -1848,8 +1937,9 @@ impl TcpDnsTable {
                 let query_wire = sess.rx_buf[2..2 + msg_len].to_vec();
                 sess.rx_buf.drain(..2 + msg_len);
 
-                let mut outcome = proxy.handle_query(
+                let mut outcome = proxy.handle_query_with_pending(
                     &query_wire,
+                    requester,
                     tenant_id,
                     environment_id,
                     network_id,
@@ -1857,9 +1947,11 @@ impl TcpDnsTable {
                     mesh_names,
                     policy,
                     now_ms,
+                    allow_alias_pending,
                     &resolve_sandbox_network,
+                    &on_alias_pending,
                 );
-                if take_pending() {
+                if take_pending() && !outcome.ambiguous_alias {
                     let (id, question) = match DnsMessage::parse(&query_wire) {
                         Ok(req) => (req.id, req.questions.into_iter().next()),
                         Err(_) => (0, None),

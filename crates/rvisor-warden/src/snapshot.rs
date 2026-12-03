@@ -126,6 +126,8 @@ pub(crate) trait LiveSnapshotOps: Send + Sync {
     fn lineage(&self) -> SnapshotLineage;
 
     fn guest_cpu(&self) -> Option<GuestCpuFeatures>;
+
+    fn fatal_error(&self) -> Option<String>;
 }
 
 /// Concrete platform-typed live snapshot state attached to a [`crate::runtime::RunningSandbox`].
@@ -645,6 +647,11 @@ impl<P: Platform + 'static> LiveSnapshotOps for LiveSnapshotState<P> {
 
     fn guest_cpu(&self) -> Option<GuestCpuFeatures> {
         self.guest_cpu
+    }
+
+    fn fatal_error(&self) -> Option<String> {
+        let kernel = self.kernel.upgrade()?;
+        kernel.fatal_error().map(|err| format!("{err:?}"))
     }
 }
 

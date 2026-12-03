@@ -7,6 +7,7 @@ import argparse
 from contextlib import contextmanager
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -388,8 +389,9 @@ def _run_upload_worker(args: argparse.Namespace) -> int:
     variant = args.variant
     conn_mode = args.conn_mode
     stat_cache = Path(args.stat_cache) if args.stat_cache else None
+    rate_limit_mbps = args.rate_limit_mbps
 
-    with WireClient(url, timeout=600.0) as client:
+    with WireClient(url, timeout=600.0, rate_limit_mbps=rate_limit_mbps) as client:
         cpu_before = (
             client.warm_connection()
             if conn_mode == "warm"
@@ -424,6 +426,7 @@ def _invoke_worker(
     variant: str,
     conn_mode: str,
     stat_cache: Path | None,
+    rate_limit_mbps: float | None = None,
 ) -> UploadResult:
     cmd = [
         sys.executable,
@@ -440,6 +443,8 @@ def _invoke_worker(
     ]
     if stat_cache is not None:
         cmd.extend(["--stat-cache", str(stat_cache)])
+    if rate_limit_mbps is not None:
+        cmd.extend(["--rate-limit-mbps", repr(rate_limit_mbps)])
 
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL
@@ -489,6 +494,27 @@ def _apply_scenario(
         mutated_paths.add(info["path"])
         return new_manifest, False
     raise ValueError(f"unknown scenario: {scenario!r}")
+
+
+def _resolve_scenarios(tree: str, requested: list[str] | None) -> tuple[str, ...]:
+    canonical = SMALL_SCENARIOS if tree == "small" else MIXED_SCENARIOS
+    if requested is None:
+        return canonical
+    if not requested:
+        raise ValueError("--scenarios must name at least one scenario")
+    seen: set[str] = set()
+    for name in requested:
+        if name not in canonical:
+            raise ValueError(
+                f"unknown scenario {name!r} for tree={tree}; expected one of {', '.join(canonical)}"
+            )
+        if name in seen:
+            raise ValueError(f"duplicate scenario {name!r}")
+        seen.add(name)
+    ordered = tuple(s for s in canonical if s in seen)
+    if any(s != "cold" for s in ordered) and "cold" not in seen:
+        raise ValueError("repeat scenarios require 'cold' to populate the store first")
+    return ordered
 
 
 def _resolve_variants(requested: list[str] | None) -> tuple[list[str], dict[str, str]]:
@@ -641,10 +667,14 @@ def format_table(doc: Mapping[str, Any]) -> str:
         if doc.get("store_is_fresh_acknowledged"):
             recv_label += "(one store for every cell, declared fresh)"
 
-    lines = [
+    header_line = (
         f"tree={doc['tree']} scale={doc['scale']} seed={doc['seed']} repeats={repeats} "
-        f"python={doc['python_version']} receiver={recv_label}",
-    ]
+        f"python={doc['python_version']} receiver={recv_label}"
+    )
+    rate_limit = doc.get("rate_limit_mbps")
+    if rate_limit is not None:
+        header_line += f" rate_limit={float(rate_limit):g}Mbps"
+    lines = [header_line]
     for name, reason in (doc.get("unavailable_variants") or {}).items():
         lines.append(f"unavailable: {name} ({reason})")
     lines.append(_fmt_row(headers))
@@ -666,8 +696,13 @@ def run_benchmark(args: argparse.Namespace) -> int:
     if args.repeats < 1:
         print("run.py: --repeats must be >= 1", file=sys.stderr)
         return 2
-    if args.scale <= 0:
-        print("run.py: --scale must be > 0", file=sys.stderr)
+    if args.scale <= 0 or not math.isfinite(args.scale):
+        print("run.py: --scale must be finite and > 0", file=sys.stderr)
+        return 2
+    if args.rate_limit_mbps is not None and (
+        not math.isfinite(args.rate_limit_mbps) or args.rate_limit_mbps <= 0.0
+    ):
+        print("run.py: --rate-limit-mbps must be finite and > 0", file=sys.stderr)
         return 2
 
     explicit_modes = sum(bool(x) for x in (args.server, args.server_bin, args.remote_shell))
@@ -700,6 +735,17 @@ def run_benchmark(args: argparse.Namespace) -> int:
         if c not in ALL_CONN_MODES:
             print(f"run.py: unknown connection mode {c!r} (expected fresh or warm)", file=sys.stderr)
             return 2
+
+    requested_scenarios = (
+        [s.strip() for s in args.scenarios.split(",") if s.strip()]
+        if args.scenarios is not None
+        else None
+    )
+    try:
+        scenarios = _resolve_scenarios(args.tree, requested_scenarios)
+    except ValueError as exc:
+        print(f"run.py: {exc}", file=sys.stderr)
+        return 2
 
     server_url: str | None = None
     server_bin: str | None = None
@@ -764,7 +810,6 @@ def run_benchmark(args: argparse.Namespace) -> int:
         receiver_basename = os.path.basename(server_bin)
         listen_kind = "loopback"
 
-    scenarios = SMALL_SCENARIOS if args.tree == "small" else MIXED_SCENARIOS
     python_version = platform.python_version()
 
     owns_run_dir = args.run_dir is None
@@ -841,6 +886,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                                     variant=variant,
                                     conn_mode=conn_mode,
                                     stat_cache=cache_path,
+                                    rate_limit_mbps=args.rate_limit_mbps,
                                 )
 
                                 listing = verifier.get_listing(result.context_id)
@@ -876,6 +922,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
                                         "receiver": receiver_mode,
                                         "receiver_listen_kind": listen_kind,
                                         "receiver_basename": receiver_basename,
+                                        "rate_limit_mbps": args.rate_limit_mbps,
                                     }
                                 )
                                 all_runs.append(rec)
@@ -904,6 +951,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
             "receiver": receiver_mode,
             "receiver_listen_kind": listen_kind,
             "receiver_basename": receiver_basename,
+            "rate_limit_mbps": args.rate_limit_mbps,
             "external_server": server_url is not None,
             "store_is_fresh_acknowledged": bool(args.store_is_fresh),
             "scenarios": list(scenarios),
@@ -972,6 +1020,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Comma-separated transport variants. Context IDs are compared within each transport.",
     )
     ap.add_argument("--conn", help="Comma-separated subset of connection modes (fresh,warm)")
+    ap.add_argument(
+        "--scenarios",
+        help="Comma-separated subset of scenarios for the tree (canonical cumulative order; repeat scenarios require cold)",
+    )
+    ap.add_argument(
+        "--rate-limit-mbps",
+        type=float,
+        default=None,
+        help="Optional client outbound upload rate limit in decimal Mbit/s (applied after warmup)",
+    )
     ap.add_argument("--run-dir", help="Directory to keep receiver logs and JSON output")
     ap.add_argument("--out", help="Path to write JSON results document")
     return ap
