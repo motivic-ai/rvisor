@@ -477,8 +477,8 @@ jobs:
             EL2_MEM_MIB=2048 EL2_TIMEOUT=900 EL2_REQUIRE="${vivid[*]}" \
             bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --bin rvisor-vivid-monitor --test acceptance_v0_arm64 --test monitor --test guest_agent 2>&1 | tee "$RUNNER_TEMP/el2-vivid.log"
           # Five skips are expected in this guest: the loader's test wants the x86-64 kernel, and
-          # four of the monitor's agent tests edit the root image with debugfs, which the guest
-          # does not have. Any other is a test that did not run.
+          # four of the monitor's agent tests use debugfs, which the guest does not have. Any
+          # other is a test that did not run.
           if grep -F 'skipping' "$RUNNER_TEMP/el2-vivid.log" | grep -v -F \
               -e 'test loader::tests::loads_fixture_vmlinux_if_present ... skipping fixture vmlinux test: no x86-64' \
               -e 'test linux_agent::host_deadline_then_a_late_reply_and_another_exec ... skipping Vivid monitor test: no debugfs' \
