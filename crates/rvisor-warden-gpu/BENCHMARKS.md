@@ -12502,12 +12502,12 @@ the readings of the card and of the host, which a wrapper that is not committed 
 - **Command:** from the repository root, after `cargo build -p rvisor -p rvisor-image -p rvisor-warden
   -p rvisor-worker -p rvisor-infra-scheduler -p rvisor-infra-api -p rvisor-warden-gpuio` (the `dev` profile,
   exit 0): `crates/rvisor-warden-gpu/tools/native_gpu_scrub_worker.sh resume DIR`, once.
-- **Commit:** `1d6a6cc3` on this branch, which adds the case, on `main` at `11e3806f`: the worker, the warden,
+- **Commit:** `13352784` on this branch, which adds the case, on `main` at `11e3806f`: the worker, the warden,
   the API, the scrub command and the checkpoint helper are `main`'s at that commit. The files on the host were
   compared one by one against the commit (2,325 files, none different, none extra).
 - **Machine:** one NVIDIA L40S (driver 615.71.09, persistence mode on) in a shared x86_64 Linux virtual machine
   (AMD EPYC 7R13, 32 virtual CPUs, kernel 7.0.0-1017, Ubuntu 24.04), `rustc 1.100.0`, cc 13.3.0, CUDA toolkit
-  13.4 (`nvcc` 13.4.92), 3 December 2026, 07:56:47 to 07:57:49 UTC, 1-minute load 5.60 before the run. The
+  13.4 (`nvcc` 13.4.92), 3 December 2026, 08:07:57 to 08:08:59 UTC, 1-minute load 3.72 before the run. The
   worker ran as root, configured to start the broker as the calling user. Before and after the run `nvidia-smi`
   read 0 MiB in use and no compute process; after it no cgroup of a run under `/sys/fs/cgroup` and no scratch
   directory of a run under `/tmp` was found.
@@ -12519,7 +12519,7 @@ the readings of the card and of the host, which a wrapper that is not committed 
 
 | exit | the script's lines |
 |---|---|
-| 0 | 11 of 11 `ok`: a first scrub line `success` and one mark; the job `Admitted`; `READY pid=1 mib=64` under epoch 1; the stop snapshot answered in 3,470 ms with a manifest and `captured_parts=7`; the job's record `stopped` with that manifest and `reason=moved exit_code=0`; a second scrub line `success` and one mark; the resume of the same job, submitted after that line was read, `Admitted`; the job `running` under epoch 2 with one line `rvisor-warden: GPU checkpoint resume took 14548 ms`; `state=running` from the helper for pid 1; `VERIFY ok mismatches=0` with no second `READY`; exit code 0 |
+| 0 | 11 of 11 `ok`: a first scrub line `success` and one mark; the job `Admitted`; `READY pid=1 mib=64` under epoch 1; the stop snapshot answered in 3,420 ms with a manifest and `captured_parts=7`; the job's record `stopped` with that manifest and `reason=moved exit_code=0`; a second scrub line `success` and one mark; the resume of the same job, submitted after that line was read, `Admitted`; the job `running` under epoch 2 with one line `rvisor-warden: GPU checkpoint resume took 15735 ms`; `state=running (0)` from `ckpt state`, run in the guest, for pid 1; `VERIFY ok mismatches=0` with no second `READY`; exit code 0 |
 
 - **What the run shows.** On this card, with `main`'s executables: a job that holds device memory was stopped by
   a snapshot asked for through the API and taken by the worker, and the snapshot's answer names the GPU part; the
@@ -12528,8 +12528,9 @@ the readings of the card and of the host, which a wrapper that is not committed 
   did not print it again, launched its kernel and found all 64 MiB of its device memory as that many launches
   leave it. A restart of the program would have printed `READY` again.
 - **Beside it, from the wrapper's samples of the card's total** (one every 0.56 s; they do not say whose memory
-  it was): about 500 MiB in use while the job ran before the stop and again from the resume to the job's exit, 0
-  between the stop and the scrub and after the exit, and 45,539 MiB during each of the three scrubs.
+  it was): 493 to 503 MiB in use at three samples between the guest's start and the stop and at 28 between
+  the resume and the job's exit, 45,539 MiB during each of the three scrubs, and 20 MiB or less at every
+  other sample.
 - **What it does not show.** The comparison is the guest's own: the script reads the guest's lines and never
   the card's memory. One run, 64 MiB, one worker and one card: a device memory large enough to meet the
   worker's 30 s and the API's 45 s snapshot deadlines (issue 1951), a resume placed on another worker or
@@ -12540,22 +12541,23 @@ the readings of the card and of the host, which a wrapper that is not committed 
   around the command and the second the warden's own.
 - **The script's failure paths in this case were not run:** a snapshot that fails or is cut at its deadline, a
   job that does not stop, a scrub that does not come, a resume that is refused, a guest that prints `VERIFY
-  FAIL` or `READY` again, a guest image that lacks a library. Two runs at 07:51 and 07:54 UTC the same day, with
-  earlier versions of the case and `main`'s executables at the same commit, printed the same 11 `ok` lines and
-  exited 0; their output is not recorded here.
+  FAIL` or `READY` again, a guest image that lacks a library. Three runs earlier the same day (07:51, 07:54
+  and 07:56 UTC), with earlier versions of the case and `main`'s executables at the same commit, each printed
+  11 `ok` lines and exited 0; their output is not recorded here. The last of them was at `1d6a6cc3`, whose
+  script differs from this one in the wording of one printed line and of the header.
 
 Raw output: the script's standard output, which writes the card's UUID as `<UUID>`.
 
 ```text
-ok: first scrub line clean, one mark | rvisor-worker: GPU scrub GpuSlotKey { host_minor: 0, uuid: GpuUuid(<UUID>), mig_gi_id: None, mig_ci_id: None }: success; exit status: 0; scrub: clean card=<UUID> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=12732
-ok: CUDA job admitted | request=22f3716870c2d3839bd99653edaf2ba8 job=job-0000000000000001 attempt=1 Admitted payload=22f3716870c2d3839bd99653edaf2ba800000100000000000000010000000000
+ok: first scrub line clean, one mark | rvisor-worker: GPU scrub GpuSlotKey { host_minor: 0, uuid: GpuUuid(<UUID>), mig_gi_id: None, mig_ci_id: None }: success; exit status: 0; scrub: clean card=<UUID> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=12727
+ok: CUDA job admitted | request=dd6ba8e65edbb6c5f2f8c534179297f9 job=job-0000000000000001 attempt=1 Admitted payload=dd6ba8e65edbb6c5f2f8c534179297f900000100000000000000010000000000
 ok: guest ready with 64 MiB of device memory | job-0000000000000001 epoch=1 READY pid=1 mib=64
-ok: stop snapshot answered with the GPU part | job-0000000000000001 manifest=400a84acb149d8d5802136a33ba910866266a45ae1db3f4a52d1156bafc616ad captured_parts=7 answered_in_ms=3470
-ok: job stopped with that snapshot | job-0000000000000001 state: stopped | exit: reason=moved exit_code=0 exit_count=1 exited_at_unix_ms=1796284628029
-ok: second scrub line clean, one mark | rvisor-worker: GPU scrub GpuSlotKey { host_minor: 0, uuid: GpuUuid(<UUID>), mig_gi_id: None, mig_ci_id: None }: success; exit status: 0; scrub: clean card=<UUID> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=12565
-ok: resume of the same job, submitted after that line, admitted | request=de5c6550ce6b14d68b4aa3200eb30655 job=job-0000000000000001 attempt=1 Admitted payload=de5c6550ce6b14d68b4aa3200eb3065500000100000000000000010000000000
-ok: job running under another epoch, one GPU resume line from the warden | job-0000000000000001 epoch=2 | rvisor-warden: GPU checkpoint resume took 14548 ms
-ok: helper reports the restored process running | pid=1 state=running (0)
+ok: stop snapshot answered with the GPU part | job-0000000000000001 manifest=3f62e20c1e1dee8a6592191adfe66ec08198fe421cb82d42165358016ccbcdac captured_parts=7 answered_in_ms=3420
+ok: job stopped with that snapshot | job-0000000000000001 state: stopped | exit: reason=moved exit_code=0 exit_count=1 exited_at_unix_ms=1796285297525
+ok: second scrub line clean, one mark | rvisor-worker: GPU scrub GpuSlotKey { host_minor: 0, uuid: GpuUuid(<UUID>), mig_gi_id: None, mig_ci_id: None }: success; exit status: 0; scrub: clean card=<UUID> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=12708
+ok: resume of the same job, submitted after that line, admitted | request=932e36e3344fc523d4782ed0f87cd4ac job=job-0000000000000001 attempt=1 Admitted payload=932e36e3344fc523d4782ed0f87cd4ac00000100000000000000010000000000
+ok: job running under another epoch, one GPU resume line from the warden | job-0000000000000001 epoch=2 | rvisor-warden: GPU checkpoint resume took 15735 ms
+ok: ckpt state in the guest reports the restored process running | pid=1 state=running (0)
 ok: restored guest verified its device memory after one more launch, no second READY | VERIFY ok mismatches=0
-ok: restored guest exited zero | job-0000000000000001 exit: reason=exited exit_code=0 exit_count=1 exited_at_unix_ms=1796284656572
+ok: restored guest exited zero | job-0000000000000001 exit: reason=exited exit_code=0 exit_count=1 exited_at_unix_ms=1796285327349
 ```
