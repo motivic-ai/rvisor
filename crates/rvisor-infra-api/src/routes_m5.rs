@@ -4,7 +4,7 @@
 
 use rvisor_infra_log::rpc::JobSummary;
 use rvisor_infra_log::{JobQueryStatus, JobState};
-use rvisor_protocol::{JobId, TenantId};
+use rvisor_protocol::{JobId, JobRuntime, TenantId};
 
 use crate::cursor::{
     CursorScope, CursorToken, DEFAULT_PAGE_LIMIT, NextCursor, PageMode, paginate_jobs, parse_limit,
@@ -21,9 +21,9 @@ use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::router::TenantQuotaMode;
 use crate::router_tokens::{RouterTokenScope, router_scope_forbidden};
 use crate::routes::{
-    ApiState, DEFAULT_TENANT_ID, SandboxView, backend_unavailable_response, get_non_null,
-    job_summary_to_json, membership_unavailable_response, membership_worker_to_json, now_unix_ms,
-    parse_job_id, parse_json_u32, worker_summary_to_json,
+    ApiState, DEFAULT_TENANT_ID, SandboxView, VIVID_NO_PORTS, backend_unavailable_response,
+    get_non_null, job_summary_to_json, membership_unavailable_response, membership_worker_to_json,
+    now_unix_ms, parse_job_id, parse_json_u32, worker_summary_to_json,
 };
 use crate::service_auth::ServiceAuthMode;
 use crate::tenancy::{
@@ -1579,6 +1579,13 @@ fn handle_ingress_upsert_route(
                 }
                 unreachable!()
             } else {
+                for rep in patch.replicas.iter().flatten() {
+                    if let Err(resp) =
+                        query_network_job(state, rep.job_id).and_then(|s| refuse_vivid(&s))
+                    {
+                        return resp;
+                    }
+                }
                 match state.ingress.upsert_route_patch_replacing(
                     tenant_id,
                     is_admin,
@@ -1651,7 +1658,25 @@ fn job_owner(
     ))
 }
 
+/// Called once the caller is known to own the job, so the answer tells nobody else its runtime.
+fn refuse_vivid(status: &JobQueryStatus) -> Result<(), HttpResponse> {
+    if status
+        .create_request
+        .is_some_and(|r| r.runtime == JobRuntime::Vivid)
+    {
+        return Err(HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            VIVID_NO_PORTS,
+        ));
+    }
+    Ok(())
+}
+
 fn job_home_network(status: &JobQueryStatus) -> Result<u64, HttpResponse> {
+    refuse_vivid(status)?;
     let home = private_network_id(status.job_id).map_err(|err| map_directory_error(&err))?;
     if status.placement.is_some_and(|p| p.network_id != home) {
         return Err(HttpResponse::error(
@@ -1681,14 +1706,12 @@ fn resolve_ingress_network(
     job_id: JobId,
     network_id: Option<u64>,
 ) -> Result<u64, HttpResponse> {
-    if let Some(id) = network_id
-        && !matches!(auth, AuthIdentity::Tenant(_))
-    {
-        return Ok(id);
-    }
     let status = query_network_job(state, job_id)?;
     if matches!(auth, AuthIdentity::Tenant(_)) {
         job_owner(&status, auth, false)?;
+    } else if let Some(id) = network_id {
+        refuse_vivid(&status)?;
+        return Ok(id);
     }
     let home = job_home_network(&status)?;
     if network_id.is_some_and(|id| id != home) {
