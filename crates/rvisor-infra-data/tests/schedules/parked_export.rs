@@ -759,3 +759,123 @@ fn restoring_before_a_late_add_allows_its_old_label_again() {
     assert_eq!(index, 2);
     assert!(matches!(replay, Ok((1, 7))), "{replay:?}");
 }
+
+fn capture_across_recovery(separate_thread: bool) {
+    use super::abandoned::{publisher_cluster, wait_for};
+    let (nodes, leader, service) = publisher_cluster();
+    let (server, mut client) = serve_without_reaper(service);
+    let service = server.service();
+    let id = client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "export",
+            "recovered",
+        ))
+        .unwrap()
+        .object_id;
+    let index = leader.applied_index();
+    let term = leader.leader_term();
+    for n in nodes.iter().filter(|n| !Arc::ptr_eq(n, &leader)) {
+        n.set_partitioned(true);
+    }
+    let answer = client.counter_add(id, 7, true);
+    for n in &nodes {
+        n.set_partitioned(false);
+    }
+    assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
+    assert_eq!(index, 2);
+    assert!(wait_for(|| nodes.iter().all(|n| n.applied_index() == 3)));
+    service.tick_reaper();
+    assert_eq!(client.counter_get(id, false).unwrap(), 7);
+
+    let (capture, recovered) = if separate_thread {
+        let (hook, frozen, release) = pause();
+        thread::scope(|scope| {
+            let capture = scope.spawn(move || {
+                AFTER_CAPTURE_ENTRY.set(Some(hook));
+                service.encode_snapshot(index, term)
+            });
+            let entered = frozen.recv_timeout(WAIT);
+            let recovered = service.recover_leadership();
+            let _ = release.send(());
+            let result = capture.join().unwrap();
+            entered.unwrap();
+            (result, recovered)
+        })
+    } else {
+        let (tx, rx) = mpsc::channel();
+        let svc = service.clone();
+        AFTER_CAPTURE_ENTRY.set(Some(Box::new(move || {
+            tx.send(svc.recover_leadership()).unwrap();
+        })));
+        (
+            service.encode_snapshot(index, term),
+            rx.recv_timeout(WAIT).unwrap(),
+        )
+    };
+    assert_eq!((recovered.unwrap(), leader.leader_term()), (3, term));
+    let log = service.log().as_ref();
+    let crossed = capture.map(|bytes| replay_counter(bytes, log, id));
+    let fresh = service
+        .encode_snapshot(leader.applied_index(), term)
+        .unwrap();
+    client
+        .create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Dict,
+            "export",
+            "suffix",
+        ))
+        .unwrap();
+    assert_eq!(replay_counter(fresh, log, id), (1, 7));
+    assert!(
+        matches!(&crossed, Err(DataError::Timeout(msg)) if msg == "a parked apply or a restore overlapped the snapshot capture"),
+        "{crossed:?}"
+    );
+}
+
+#[test]
+fn capture_over_same_thread_recovery_refuses_the_old_bodies() {
+    capture_across_recovery(false);
+}
+
+#[test]
+fn capture_over_other_thread_recovery_refuses_the_old_bodies() {
+    capture_across_recovery(true);
+}
+
+#[test]
+fn dirty_collection_over_restore_still_delivers_its_delta() {
+    let (peer, peer_id) = peer();
+    let mut src = Source::new(&peer.bound_addr().to_string());
+    src.client
+        .dict_put(src.dict, &[("seed", "S")], true)
+        .unwrap();
+    let service = src.server.service();
+    let image = src.capture().unwrap();
+    let index = src.nodes[src.leader].applied_index();
+    let svc = service.clone();
+    AFTER_COLLECT.set(Some(Box::new(move || {
+        assert_eq!(svc.restore_snapshot(&image).unwrap().0, index);
+    })));
+    let first = service.sync_cross_region_once();
+    let restored = src.client.dict_get(src.dict, &["seed"], false).unwrap();
+    assert_eq!(restored[0].as_ref().unwrap().value, b"S");
+    let mut reader = DataClient::connect(peer.bound_addr()).unwrap();
+    reader.set_timeouts(Some(WAIT), Some(WAIT)).unwrap();
+    let read = |reader: &mut DataClient| {
+        reader
+            .dict_get(peer_id, &["seed"], false)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .map(|item| item.value)
+    };
+    let before = read(&mut reader);
+    let second = service.sync_cross_region_once();
+    let after = read(&mut reader);
+    assert_eq!(service.log().last_index(), index);
+    assert_eq!(
+        (first, before, second, after),
+        (1, Some(b"S".to_vec()), 0, Some(b"S".to_vec()))
+    );
+}

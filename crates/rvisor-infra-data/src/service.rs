@@ -744,6 +744,7 @@ struct ApplyQueues {
     parked_applies: AtomicU64,
     /// Highest log index of a parked write applied since the last restore.
     parked_index: AtomicU64,
+    restores: AtomicU64,
 }
 
 const PARKED_APPLY_STARTED: u64 = 1 << 32;
@@ -776,12 +777,20 @@ impl ApplyQueues {
         self.parked_applies.fetch_sub(1, Ordering::AcqRel);
     }
 
+    /// A restore replaced the image. A capture that began before it holds the old bodies, so
+    /// the restore is counted before the floor is lowered.
+    fn image_replaced(&self) {
+        self.restores.fetch_add(1, Ordering::AcqRel);
+        self.parked_index.store(0, Ordering::Release);
+    }
+
     /// As `parked_apply_mark`, and refused while any write is parked: its entry may be below the
     /// index the image is labelled with.
-    fn snapshot_mark(&self) -> Result<u64, DataError> {
+    fn snapshot_mark(&self) -> Result<(u64, u64), DataError> {
         let queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
         self.parked_apply_mark()
             .filter(|_| queues.is_empty())
+            .map(|mark| (mark, self.restores.load(Ordering::Acquire)))
             .ok_or_else(|| DataError::Timeout("snapshot deferred for a parked write".into()))
     }
 
@@ -2144,10 +2153,6 @@ impl DataService {
             w.write_u8(WAL_CMD_DELETE_OBJECT);
             w.write_u64(entry.meta.object_id);
             self.commit_wal_bytes(w.as_slice())?;
-        } else if entry.create_append_timed_out.load(Ordering::Relaxed) {
-            return Err(DataError::Timeout(
-                "object creation is not yet decided".into(),
-            ));
         } else {
             UNLOGGED_EFFECT.set(true);
         }
@@ -3077,17 +3082,17 @@ impl DataService {
 
     /// Serialize per-object `WAL_CMD_CREATE_OBJECT` persistence via `entry.wal_create_mu` so no
     /// concurrent thread can ever observe `logged == true` before `WAL_CMD_CREATE_OBJECT` has
-    /// actually been committed to WAL + quorum. Returns whether this call appended CREATE.
-    fn ensure_object_logged(&self, entry: &ObjectEntry) -> Result<bool, DataError> {
+    /// actually been committed to WAL + quorum.
+    fn ensure_object_logged(&self, entry: &ObjectEntry) -> Result<(), DataError> {
         if entry.logged_in_wal_fast.load(Ordering::Acquire) {
-            return Ok(false);
+            return Ok(());
         }
         let mut logged = entry
             .wal_create_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if *logged {
-            return Ok(false);
+            return Ok(());
         }
         let (read_token, write_token) = match &entry.body {
             PrimitiveBody::Future(f) => f.tokens(),
@@ -3109,7 +3114,7 @@ impl DataService {
         })?;
         *logged = true;
         entry.logged_in_wal_fast.store(true, Ordering::Release);
-        Ok(true)
+        Ok(())
     }
 
     fn lookup_object_unchecked(&self, object_id: u64) -> Result<Arc<ObjectEntry>, DataError> {
@@ -4956,36 +4961,29 @@ impl DataService {
             && entry.needs_creation_record(self.log.is_replicated())
     }
 
-    fn open_existing(&self, entry: &ObjectEntry) -> Result<(CreateOrOpenResp, bool), DataError> {
-        let appended = if self.creation_pending(entry) {
-            // Wait at the gate behind the creation, or log it in its place.
-            match self
-                .durable_gate(entry)
-                .and_then(|_gate| self.ensure_object_logged(entry))
-            {
-                Err(DataError::NotFound(_)) if self.log.is_replicated() => {
-                    return Err(self.leadership_error("the object's creation did not commit"));
+    fn open_existing(&self, entry: &ObjectEntry) -> Result<CreateOrOpenResp, DataError> {
+        if self.creation_pending(entry) {
+            // The creation is its publisher's to log: wait for it at the gate.
+            match self.durable_gate(entry).map(drop) {
+                Ok(()) if !self.creation_pending(entry) => {}
+                Err(err) if !matches!(err, DataError::NotFound(_)) || !self.log.is_replicated() => {
+                    return Err(err);
                 }
-                other => other?,
+                _ => return Err(self.leadership_error("the object's creation is not confirmed")),
             }
-        } else {
-            false
-        };
+        }
         let (read_token, write_token) = match &entry.body {
             PrimitiveBody::Future(f) => f.tokens(),
             _ => (0, 0),
         };
-        Ok((
-            CreateOrOpenResp {
-                object_id: entry.meta.object_id,
-                created: false,
-                kind: entry.meta.kind,
-                consistency: entry.meta.consistency,
-                read_token,
-                write_token,
-            },
-            appended,
-        ))
+        Ok(CreateOrOpenResp {
+            object_id: entry.meta.object_id,
+            created: false,
+            kind: entry.meta.kind,
+            consistency: entry.meta.consistency,
+            read_token,
+            write_token,
+        })
     }
 
     pub fn create_or_open_internal(
@@ -5037,7 +5035,7 @@ impl DataService {
             Ok(())
         };
         let open_existing = |entry: &ObjectEntry, home_answered| {
-            let (resp, appended) = self.open_existing(entry).map_err(|err| {
+            let resp = self.open_existing(entry).map_err(|err| {
                 if home_answered {
                     DataError::Timeout(format!(
                         "home answered CREATE before the local open failed: {err}"
@@ -5046,9 +5044,7 @@ impl DataService {
                     err
                 }
             })?;
-            if !appended {
-                confirm_observation(home_answered)?;
-            }
+            confirm_observation(home_answered)?;
             if entry.meta.kind != req.kind {
                 return Err(DataError::KindMismatch(format!(
                     "object '{}/{}' already exists with kind {:?}, requested {:?}",
@@ -8237,7 +8233,7 @@ impl DataService {
         let parked_index = self.apply_queues.parked_index.load(Ordering::Acquire);
         if self.apply_queues.snapshot_mark()? != mark {
             return Err(DataError::Timeout(
-                "parked write applied during snapshot capture".into(),
+                "a parked apply or a restore overlapped the snapshot capture".into(),
             ));
         }
         if last_applied_index < parked_index {
@@ -8496,7 +8492,7 @@ impl DataService {
             base.replayed_through = last_applied_index;
             base.unattached.clear();
         }
-        self.apply_queues.parked_index.store(0, Ordering::Release);
+        self.apply_queues.image_replaced();
         Ok((last_applied_index, last_applied_term))
     }
 

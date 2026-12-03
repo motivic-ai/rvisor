@@ -950,26 +950,29 @@ fn a_failed_create_takes_no_acknowledged_write_with_it() {
     // The entry is in the catalog and its CREATE is in flight. A second create-or-open finds
     // it and queues at its gate.
     let mut writer = client(&server);
+    let waits = server.service().durable_timing().gate_waits;
     let opening = thread::spawn(move || {
-        let res = writer.create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "test", "new"));
-        (res, writer)
+        writer.create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "test", "new"))
     });
-    thread::sleep(Duration::from_millis(200));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.service().durable_timing().gate_waits == waits
+        && !opening.is_finished()
+        && Instant::now() < deadline
+    {
+        thread::yield_now();
+    }
+    let waiting = server.service().durable_timing().gate_waits > waits && !opening.is_finished();
     log.fail_serial.store(true, Ordering::Release);
     log.release.store(true, Ordering::Release);
-    assert!(matches!(join(create), Err(DataError::NotLeader { .. })));
-    let (res, mut writer) = join(opening);
-    match res {
-        // It logged the object itself: the object exists and takes a write.
-        Ok(opened) => {
-            writer
-                .dict_put(opened.object_id, &[("k", "v")], true)
-                .unwrap();
-            assert_eq!(writer.dict_len(opened.object_id, false).unwrap(), 1);
-        }
-        // The creation was rolled back first: no id was handed out.
-        Err(err) => assert!(matches!(err, DataError::NotLeader { .. }), "{err:?}"),
-    }
+    let created = join(create);
+    let opened = join(opening);
+    assert!(waiting);
+    assert!(matches!(created, Err(DataError::NotLeader { .. })));
+    assert!(
+        matches!(&opened, Err(DataError::NotLeader { msg, .. }) if msg == "the object's creation is not confirmed"),
+        "{opened:?}"
+    );
+    assert_eq!(log.last_index(), 1);
     server.shutdown();
 }
 
@@ -1328,7 +1331,7 @@ fn an_open_of_an_existing_name_outside_dispatch_is_confirmed_in_its_term() {
 }
 
 #[test]
-fn publisher_reports_timeout_when_a_different_kind_opener_logged_its_create() {
+fn different_kind_opener_refuses_a_pending_name_before_checking_its_kind() {
     let (log, server, mut client, _) = setup_server(ObjectKind::Counter, true, false);
     let before = log.last_index();
     let svc = server.service().clone();
@@ -1354,16 +1357,26 @@ fn publisher_reports_timeout_when_a_different_kind_opener_logged_its_create() {
         "test",
         "pending",
     ));
-    assert_eq!(log.last_index(), before + 1);
-    let actual = client.open_object("test", "pending", None).unwrap();
+    let pending_index = log.last_index();
+    let hidden = client.open_object("test", "pending", None);
     log.release.store(true, Ordering::Release);
     let created = join(publisher);
-    assert_eq!(actual.kind, ObjectKind::Dict);
-    assert!(matches!(created, Err(DataError::Timeout(_))), "{created:?}");
+    assert_eq!(pending_index, before);
+    assert!(matches!(hidden, Err(DataError::NotFound(_))));
     assert!(
-        matches!(opener, Err(DataError::KindMismatch(_))),
+        matches!(&opener, Err(DataError::NotLeader { msg, .. }) if msg == "the object's creation is not confirmed"),
         "{opener:?}"
     );
+    created.unwrap();
+    assert_eq!(log.last_index(), before + 1);
+    assert!(matches!(
+        client.create_or_open(&CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "test",
+            "pending"
+        )),
+        Err(DataError::KindMismatch(_))
+    ));
 }
 
 #[test]
@@ -1644,7 +1657,7 @@ fn a_direct_remote_open_confirms_its_local_handle() {
     }
 }
 
-/// Once the home has answered, a refused proposal for a racing local name cannot turn the
+/// Once the home has answered, an unconfirmed racing local name cannot turn the
 /// remote create into a clean refusal.
 #[test]
 fn a_refused_pending_open_after_a_home_create_reports_unknown() {
@@ -1657,20 +1670,31 @@ fn a_refused_pending_open_after_a_home_create_reports_unknown() {
     let mut body = BinWriter::new();
     remote.encode(&mut body);
     home_log.hold_serial.store(true, Ordering::Release);
-    let open = prepared_frame(away.clone(), Opcode::CreateOrOpenObject, body.into_vec());
+    let opener = away.clone();
+    let open = thread::spawn(move || {
+        opener
+            .dispatch_frame(
+                Opcode::CreateOrOpenObject,
+                0,
+                1,
+                body.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+    });
     wait_for(&home_log.entered);
     let publisher = thread::Builder::new()
         .name("publishing-create".into())
         .spawn(move || away.create_or_open_internal(local))
         .unwrap();
     wait_for(&log.entered);
-    // The home can now commit. The opener at the second lookup wins the local gate but
-    // its proposal is refused before append.
-    log.fail_serial.store(true, Ordering::Release);
+    let before = log.last_index();
     home_log.release.store(true, Ordering::Release);
     let answer = join(open);
+    let pending = log.last_index();
     log.release.store(true, Ordering::Release);
     join(publisher).unwrap();
+    assert_eq!((pending, log.last_index()), (before, before + 1));
     assert!(matches!(answer, Err(DataError::Timeout(_))), "{answer:?}");
     assert_eq!(
         at_home
@@ -1762,10 +1786,9 @@ fn a_validation_error_survives_same_term_recovery() {
     }
 }
 
-/// A direct opener that logs a published pending name keeps the proposal's success even when
-/// its term ends immediately after append.
+/// A direct opener observes publication and fences its later existing-name answer.
 #[test]
-fn a_direct_opener_that_commits_the_creation_keeps_its_result() {
+fn a_direct_opener_refuses_a_pending_name_and_confirms_after_publication() {
     let (log, server, _, _) = setup_server(ObjectKind::Dict, true, false);
     let before = log.last_index();
     let make = || CreateOrOpenReq::named(ObjectKind::Dict, "test", "pending");
@@ -1777,11 +1800,19 @@ fn a_direct_opener_that_commits_the_creation_keeps_its_result() {
     wait_for(&log.entered);
     log.advance_after_append.store(true, Ordering::Release);
     let answer = server.service().create_or_open_internal(make());
-    assert_eq!(log.last_index(), before + 1, "the opener logged CREATE");
-    assert_eq!(log.leader_term(), LeaderTerm(2));
+    let pending = (log.last_index(), log.leader_term());
     log.release.store(true, Ordering::Release);
     let created = join(creator).unwrap();
-    // This same caller now only observes the name, even though its earlier call appended.
+    assert!(created.created);
+    assert_eq!(pending, (before, LeaderTerm(1)));
+    assert_eq!(
+        (log.last_index(), log.leader_term()),
+        (before + 1, LeaderTerm(2))
+    );
+    assert!(
+        matches!(&answer, Err(DataError::NotLeader { msg, .. }) if msg == "the object's creation is not confirmed"),
+        "{answer:?}"
+    );
     server.service().recover_leadership().unwrap();
     log.advance_at_barrier.store(true, Ordering::Release);
     assert!(matches!(
@@ -1789,9 +1820,6 @@ fn a_direct_opener_that_commits_the_creation_keeps_its_result() {
         Err(DataError::NotLeader { .. })
     ));
     server.shutdown();
-    let opened = answer.unwrap();
-    assert!(!opened.created);
-    assert_eq!(opened.object_id, created.object_id);
 }
 
 /// A forwarded add that commits once at home keeps the home's value when the forwarding
