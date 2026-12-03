@@ -414,7 +414,7 @@ pub fn parse_luid(s: &str) -> Result<WinLuid, String> {
 }
 
 #[cfg(target_os = "linux")]
-pub use install::InstalledSandboxGpus;
+pub use install::{InstalledSandboxGpus, standin_uuid_check};
 
 #[cfg(target_os = "linux")]
 mod install {
@@ -642,6 +642,39 @@ mod install {
             return Err(error(first, format!("RM_FREE status {status:#x}")));
         }
         Ok(())
+    }
+
+    /// What a stand-in driver answers to the root-client calls of [`SandboxGpus::install`],
+    /// for tests whose broker runs a function in place of `ioctl(2)`: the allocation, the
+    /// UUID of `gpu_id` (`uuid` as the flag spells it) and the free. Anything else is `ENOTTY`.
+    pub fn standin_uuid_check(
+        request: u64,
+        block: &mut [u8],
+        gpu_id: u32,
+        uuid: &str,
+    ) -> Result<i32, i32> {
+        const ENOTTY: i32 = 25;
+        const CLIENT: u32 = 1;
+        let iowr = |nr, size| rm::linux_iowr(rm::NV_IOCTL_MAGIC, nr, size);
+        let at = rm::NVOS54_SIZE.next_multiple_of(64);
+        if request == iowr(rm::NV_ESC_RM_ALLOC, rm::NVOS64_SIZE)
+            && block[..] == rm::encode_nvos64_alloc(0, 0, 0, rm::NV01_ROOT_CLIENT, 0, 0)
+        {
+            block[8..12].copy_from_slice(&CLIENT.to_le_bytes());
+        } else if request == iowr(rm::NV_ESC_RM_CONTROL, rm::NVOS54_SIZE)
+            && block.len() == at + rm::GPU_UUID_PARAMS_SIZE
+            && block[8..12] == rm::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID.to_le_bytes()
+            && block[at..] == rm::encode_gpu_uuid_req(gpu_id, rm::UuidFormat::Binary)
+        {
+            let uuid = crate::inventory::parse_gpu_uuid(uuid).ok_or(ENOTTY)?;
+            block[at + 8..at + 24].copy_from_slice(uuid.as_bytes());
+            block[at + 264..].copy_from_slice(&16u32.to_le_bytes());
+        } else if request != iowr(rm::NV_ESC_RM_FREE, rm::NVOS00_SIZE)
+            || block[..] != rm::encode_nvos00_free(CLIENT, CLIENT, CLIENT)
+        {
+            return Err(ENOTTY);
+        }
+        Ok(0)
     }
 
     impl SandboxGpus {

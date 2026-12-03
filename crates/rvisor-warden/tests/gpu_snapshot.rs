@@ -1274,32 +1274,6 @@ fn validate_gpu_manifest_for_restore_enforces_pairing_tamper_and_hardware() {
 }
 
 #[cfg(target_os = "linux")]
-fn standin_root_ioctl(request: u64, block: &mut [u8], uuid: &str) -> Result<i32, i32> {
-    use rvisor_warden_gpuio::nv_query as rm;
-
-    let iowr = |nr, size| rm::linux_iowr(rm::NV_IOCTL_MAGIC, nr, size);
-    if request == iowr(rm::NV_ESC_RM_ALLOC, rm::NVOS64_SIZE)
-        && block[..] == rm::encode_nvos64_alloc(0, 0, 0, rm::NV01_ROOT_CLIENT, 0, 0)
-    {
-        block[8..12].copy_from_slice(&1u32.to_le_bytes());
-    } else if request == iowr(rm::NV_ESC_RM_CONTROL, rm::NVOS54_SIZE)
-        && block.len() == 64 + rm::GPU_UUID_PARAMS_SIZE
-        && block[8..12] == rm::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID.to_le_bytes()
-        && block[64..] == rm::encode_gpu_uuid_req(0x300, rm::UuidFormat::Binary)
-    {
-        let uuid = rvisor_warden_gpu::inventory::parse_gpu_uuid(uuid).unwrap();
-        let params = &mut block[64..];
-        params[8..24].copy_from_slice(uuid.as_bytes());
-        params[264..].copy_from_slice(&16u32.to_le_bytes());
-    } else if request != iowr(rm::NV_ESC_RM_FREE, rm::NVOS00_SIZE)
-        || block[..] != rm::encode_nvos00_free(1, 1, 1)
-    {
-        return Err(25); // ENOTTY
-    }
-    Ok(0)
-}
-
-#[cfg(target_os = "linux")]
 mod linux_fs_guard_tests {
     use std::process::Command;
     use std::sync::Arc;
@@ -1384,9 +1358,10 @@ mod linux_fs_guard_tests {
             return Err(ENOTTY);
         }
         if request != card_info {
-            return super::standin_root_ioctl(
+            return rvisor_warden_gpu::sandbox::standin_uuid_check(
                 request,
                 block,
+                0x300,
                 "GPU-0a0b0c0d-0e0f-1011-1213-141516171819",
             );
         }
@@ -1701,7 +1676,7 @@ mod linux_x86_64_control_socket_tests {
             return Err(ENOTTY);
         }
         if request != card_info {
-            return super::standin_root_ioctl(request, block, UUID);
+            return rvisor_warden_gpu::sandbox::standin_uuid_check(request, block, 0x300, UUID);
         }
         if block.len() != 32 * CARD_INFO_SIZE {
             return Err(ENOTTY);
@@ -2231,9 +2206,10 @@ mod linux_gpu_checkpoint_helper_tests {
             return Err(ENOTTY);
         }
         if request != card_info {
-            return super::standin_root_ioctl(
+            return rvisor_warden_gpu::sandbox::standin_uuid_check(
                 request,
                 block,
+                0x300,
                 if node.ends_with("dev2/nvidiactl") {
                     UUID_B
                 } else {
