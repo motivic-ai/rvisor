@@ -541,6 +541,7 @@ mod bench {
         let baseline = s.store.counts();
         let mut live = None;
         let mut replay_calls = 0;
+        let asked = Arc::new(AtomicU64::new(0));
         let (mut plan_ms, mut prepare_ms) = (None, None);
         let (mut prefetch_ms, mut prefetch_fetches) = (None, None);
         let start = Instant::now();
@@ -590,7 +591,9 @@ mod bench {
                 let r = Arc::new(Mutex::new(r));
                 live = Some(r.clone());
                 prepare_ms = Some(ms(t.elapsed()));
+                let asked = asked.clone();
                 Ok(move |off, len| {
+                    asked.fetch_add(1, Relaxed);
                     r.lock()
                         .unwrap()
                         .on_missing(off, len)
@@ -614,6 +617,12 @@ mod bench {
         let restore = ms(start.elapsed());
         let restored = counters(live.as_ref(), &s.store, baseline, replay_calls);
         if arm == "partial-prefetch" {
+            // A resolve that fails is not counted as a fault resolved: count the asks too.
+            assert_eq!(
+                asked.load(Relaxed),
+                0,
+                "prefetched restore asked its resolver"
+            );
             assert_eq!(
                 restored["demand_faults"],
                 Some(0.),
