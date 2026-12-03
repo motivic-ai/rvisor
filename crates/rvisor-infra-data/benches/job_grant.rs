@@ -7,27 +7,41 @@
 //! cargo bench -p rvisor-infra-data --bench job_grant -- --rounds 60
 //! ```
 //!
-//! Three parts, each comparing its variants in the same run, a round at a time and in an order
+//! Five parts, each comparing its variants in the same run, a round at a time and in an order
 //! that rotates:
 //!
 //! - **(a) the check alone**, in process: one clock read and one `JobGrant::check_object`, for a
-//!   grant of 1 entry and one of 64 (the most a grant holds).
-//! - **(b) a request**, over loopback mTLS: `DictGet` of one key and `RingAppend` of 64 bytes, sent
-//!   by an `api` peer (no grant, no check) and by a `worker` peer under a grant of 1 and of 64
-//!   entries.
+//!   grant of 1 entry and one of 64 (the most a grant holds), and with the look at the job's fence
+//!   that every request under a presented grant also makes.
+//! - **(b) a request**, over loopback mTLS: `DictGet` of one key, non-durable `RingAppend` of 64
+//!   bytes, and durable `RingAppend` of 64 bytes (exercising the per-job WAL handoff lock and
+//!   fence comparison), sent by an `api` peer (no grant, no check) and by a `worker` peer under a
+//!   grant of 2 and of 64 entries.
 //! - **(c) taking up a job**: `GrantPresent` on a connection that is already open, against the
-//!   alternative of one connection per job (a TLS handshake and a `Ping`).
+//!   alternative of one connection per job (a TLS handshake and a `Ping`). Each grant is a job's
+//!   first, so it raises the job's fence, here on a log kept in memory.
+//! - **(d) what the fence costs a presentation**, on a local log that syncs every commit: a job's
+//!   first `GrantPresent` (one commit), the same grant presented again (none), and a durable
+//!   `DictPut` (one commit) for scale.
+//! - **(e) equal-pair admission on a Raft leader**, over an existing mTLS connection.
 
 use std::hint::black_box;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rustls::{ClientConfig, ServerConfig};
+use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
     BoundAddress, Clock, CreateOrOpenReq, DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD,
-    DataClient, DataServer, DataServerHandle, DataService, JobGrant, JobId, ObjectKind, Opcode,
-    SystemClock,
+    DataClient, DataLog, DataRaftStateMachine, DataServer, DataServerHandle, DataService,
+    DataServiceConfig, DurabilityMode, FenceCell, JobGrant, JobId, LocalWalDataLog, ObjectKind,
+    Opcode, RaftDataLog, SystemClock,
+};
+use rvisor_infra_log::raft::{
+    BoundRaftNode, ClusterConfig, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
 };
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, DataGrantIssuer,
@@ -48,6 +62,7 @@ const DEFAULT_ROUNDS: usize = 30;
 const CHECKS_PER_ROUND: u64 = 2_000_000;
 const REQUESTS_PER_ROUND: u64 = 5_000;
 const JOBS_PER_ROUND: u64 = 50;
+const REPEAT_PASSES: u64 = 10;
 
 struct Node {
     authority: TwoLoopAuthority,
@@ -70,8 +85,35 @@ fn server_cfg(authority: &TwoLoopAuthority) -> Arc<ServerConfig> {
     .unwrap()
 }
 
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "rvisor-data-bench-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("create bench dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 impl Node {
     fn start() -> Self {
+        Self::start_on(LocalWalDataLog::in_memory())
+    }
+
+    fn start_on(log: impl DataLog + 'static) -> Self {
         let authority = TwoLoopAuthority::new(
             TRUST_DOMAIN,
             now_unix_secs(),
@@ -80,7 +122,15 @@ impl Node {
         )
         .unwrap();
         let issuer = DataGrantIssuer::new(DataGrantKeyPair::generate(1).unwrap());
-        let svc = Arc::new(DataService::in_memory());
+        let svc = Arc::new(
+            DataService::open(
+                DataServiceConfig::default(),
+                Arc::new(log),
+                Arc::new(MemoryStore::new()),
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        );
         svc.require_grants(
             DataGrantVerifier::new([issuer.active_public_key()]),
             AUDIENCE,
@@ -220,6 +270,26 @@ fn part_a(n_rounds: usize) {
         }
         began.elapsed().as_nanos() as f64 / CHECKS_PER_ROUND as f64
     };
+    let fenced = JobGrant::fenced(grant(1, 10, 11, 1), Arc::new(FenceCell::default()), 0);
+    let time_fenced = || {
+        let began = Instant::now();
+        for _ in 0..CHECKS_PER_ROUND {
+            let now = clock.now_ms();
+            black_box(black_box(&fenced).fence_moves().is_none());
+            black_box(
+                fenced
+                    .check_object(
+                        black_box(Opcode::DictGet),
+                        black_box(10),
+                        ObjectKind::Dict,
+                        NS,
+                        now,
+                    )
+                    .is_ok(),
+            );
+        }
+        began.elapsed().as_nanos() as f64 / CHECKS_PER_ROUND as f64
+    };
     let clock_only = || {
         let began = Instant::now();
         for _ in 0..CHECKS_PER_ROUND {
@@ -236,6 +306,10 @@ fn part_a(n_rounds: usize) {
         (
             "clock + check, grant of 64 entries".into(),
             Box::new(|| time(&full)),
+        ),
+        (
+            "clock + check + fence, grant of 1 entry".into(),
+            Box::new(time_fenced),
         ),
     ];
     print_rows("ns", &mut rounds(n_rounds, &mut variants));
@@ -284,10 +358,19 @@ fn part_b(n_rounds: usize, node: &Node) {
         }
         began.elapsed().as_nanos() as f64 / REQUESTS_PER_ROUND as f64 / 1_000.0
     };
+    let append_durable = |client: &mut DataClient| {
+        let payload = [9u8; 64];
+        let began = Instant::now();
+        for _ in 0..REQUESTS_PER_ROUND {
+            black_box(client.ring_append_batch(ring, &[payload], true).unwrap());
+        }
+        began.elapsed().as_nanos() as f64 / REQUESTS_PER_ROUND as f64 / 1_000.0
+    };
 
     for (name, op) in [
         ("DictGet", &get as &dyn Fn(&mut DataClient) -> f64),
         ("RingAppend", &append),
+        ("RingAppend (durable)", &append_durable),
     ] {
         // Warm every connection before the first measured round.
         for client in [&mut api, &mut one, &mut full] {
@@ -364,6 +447,119 @@ fn part_c(n_rounds: usize, node: &Node) {
     print_rows("us", &mut rounds(n_rounds, &mut variants));
 }
 
+fn part_d(n_rounds: usize) {
+    println!(
+        "(d) what the fence costs a presentation, local log with fdatasync, {JOBS_PER_ROUND} a round"
+    );
+    let dir = TempDirGuard::new("job-grant");
+    let node = Node::start_on(
+        LocalWalDataLog::open(&dir.path, DurabilityMode::WalFdatasyncGroupCommit)
+            .expect("open the bench log"),
+    );
+    let api_cfg = node.client_cfg(&SvidRole::api(REGION, "api-1"));
+    let worker_cfg = node.client_cfg(&SvidRole::worker(REGION, "i-0abc"));
+    let mut api = node.connect(&api_cfg);
+    let dict = api
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, NS, "d"))
+        .unwrap()
+        .object_id;
+    let total = (n_rounds as u64 + 1) * JOBS_PER_ROUND;
+    let signed: Vec<Vec<u8>> = (0..total)
+        .map(|i| {
+            node.issuer
+                .issue(&grant(100 + i, dict, dict + 1, 8))
+                .unwrap()
+        })
+        .collect();
+    let mut next = 0usize;
+    let mut firsts = node.connect(&worker_cfg);
+    let mut repeats = node.connect(&worker_cfg);
+
+    let mut first = || {
+        if next > 0 && next.is_multiple_of(4_000) {
+            firsts = node.connect(&worker_cfg);
+        }
+        let began = Instant::now();
+        for grant in &signed[next..next + JOBS_PER_ROUND as usize] {
+            black_box(firsts.present_grant(grant).unwrap());
+        }
+        next += JOBS_PER_ROUND as usize;
+        began.elapsed().as_nanos() as f64 / JOBS_PER_ROUND as f64 / 1_000.0
+    };
+    // The warm-up round of `first` raised these jobs' fences; presenting them again raises none.
+    let mut again = || {
+        let began = Instant::now();
+        for _ in 0..REPEAT_PASSES {
+            for grant in &signed[..JOBS_PER_ROUND as usize] {
+                black_box(repeats.present_grant(grant).unwrap());
+            }
+        }
+        began.elapsed().as_nanos() as f64 / (REPEAT_PASSES * JOBS_PER_ROUND) as f64 / 1_000.0
+    };
+    let mut put = || {
+        let began = Instant::now();
+        for _ in 0..JOBS_PER_ROUND {
+            black_box(api.dict_put(dict, &[(b"k", [7u8; 64])], true).unwrap());
+        }
+        began.elapsed().as_nanos() as f64 / JOBS_PER_ROUND as f64 / 1_000.0
+    };
+    first();
+    again();
+    put();
+    let mut variants: Vec<Variant<'_>> = vec![
+        (
+            "a job's first GrantPresent (raises its fence)".into(),
+            Box::new(&mut first),
+        ),
+        (
+            format!(
+                "the same grant presented again, {} a round",
+                REPEAT_PASSES * JOBS_PER_ROUND
+            ),
+            Box::new(&mut again),
+        ),
+        ("a durable DictPut, api peer".into(), Box::new(&mut put)),
+    ];
+    print_rows("us", &mut rounds(n_rounds, &mut variants));
+}
+
+fn part_e(n_rounds: usize) {
+    println!("(e) repeated equal-pair presentation on a one-voter Raft leader");
+    let bound = BoundRaftNode::bind_ephemeral().unwrap();
+    let cfg = RaftConfig::new(
+        1,
+        ClusterConfig::voters_only(vec![(1, bound.addr)]),
+        WalDurability::InMemory,
+        None,
+    );
+    let raft =
+        Arc::new(RaftNode::spawn(cfg, DataRaftStateMachine::new(REGION, 1), Some(bound)).unwrap());
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while !raft.is_leader() || raft.read_index().is_err() {
+        assert!(Instant::now() < deadline, "Raft leader election timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let node = Node::start_on(RaftDataLog::from_node(raft.clone()));
+    let mut worker = node.connect(&node.client_cfg(&SvidRole::worker(REGION, "i-0abc")));
+    let signed = node.issuer.issue(&grant(1, 10, 11, 1)).unwrap();
+    worker.present_grant(&signed).unwrap();
+    let mut variants: Vec<Variant<'_>> = vec![(
+        "equal GrantPresent on the Raft leader".into(),
+        Box::new(|| {
+            let began = Instant::now();
+            for _ in 0..JOBS_PER_ROUND {
+                black_box(worker.present_grant(&signed).unwrap());
+            }
+            began.elapsed().as_secs_f64() * 1e6 / JOBS_PER_ROUND as f64
+        }),
+    )];
+    print_rows("us", &mut rounds(n_rounds, &mut variants));
+    drop(variants);
+    drop(worker);
+    drop(node);
+    raft.shutdown();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args()
         .skip(1)
@@ -385,4 +581,6 @@ fn main() {
     let node = Node::start();
     part_b(n_rounds, &node);
     part_c(n_rounds, &node);
+    part_d(n_rounds);
+    part_e(n_rounds);
 }

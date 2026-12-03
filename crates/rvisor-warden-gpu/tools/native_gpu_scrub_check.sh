@@ -129,7 +129,8 @@ echo "######## a card index instead of a UUID"
 expect 1 '^scrub: dirty: usage: native_gpu_scrub\.sh <card UUID>$' 0
 
 echo "######## the command is killed 5 s after its start"
-timeout --foreground -s KILL 5 "$SCRUB" "$UUID" >"$WORK/killed" 2>&1
+# --preserve-status makes GNU coreutils 8.32 (Ubuntu 22.04) and 9.x both exit 128+SIG (137) on KILL.
+timeout --preserve-status --foreground -s KILL 5 "$SCRUB" "$UUID" >"$WORK/killed" 2>&1
 krc=$?
 bytes=$(wc -c <"$WORK/killed") || bytes=unread
 echo "exit=$krc, bytes the killed command had printed: $bytes"

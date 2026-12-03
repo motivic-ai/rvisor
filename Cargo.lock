@@ -1112,8 +1112,10 @@ dependencies = [
 name = "rvisor-infra-api"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "ring",
  "rvisor-blob",
+ "rvisor-image",
  "rvisor-infra-data",
  "rvisor-infra-log",
  "rvisor-infra-membership",
