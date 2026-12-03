@@ -2727,9 +2727,15 @@ fn host_gpu_slots(root: &Path, log: &mut impl Write) -> Vec<rvisor_warden_gpu::s
             None
         }
     };
-    let Some(nv) = nv else {
+    let Some(mut nv) = nv else {
         return Vec::new();
     };
+    if let Err(err) = nv.populate_driver_details() {
+        let _ = writeln!(
+            log,
+            "rvisor-worker: GPU driver query: {err}; slots are those procfs alone gives"
+        );
+    }
     let unreadable = nv
         .gpu_errors
         .iter()
@@ -6806,6 +6812,22 @@ mod tests {
                  rvisor-worker: GPU inventory: card 0000:03:00.0: no usable `GPU UUID`; {restart}\n"
             )
         );
+
+        // A control node that is no device: the query runs, fails and is logged.
+        if cfg!(target_os = "linux") {
+            fs::create_dir(root.join("dev")).unwrap();
+            fs::write(root.join("dev/nvidiactl"), "").unwrap();
+            let mut log = Vec::new();
+            assert_eq!(host_gpu_slots(&root, &mut log), slots);
+            let log = String::from_utf8(log).unwrap();
+            let (query, rest) = log.split_once('\n').unwrap();
+            assert!(
+                query.starts_with("rvisor-worker: GPU driver query: ")
+                    && query.ends_with("; slots are those procfs alone gives"),
+                "{query}"
+            );
+            assert_eq!(rest.lines().count(), 3);
+        }
     }
 
     #[test]
