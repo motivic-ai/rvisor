@@ -1200,6 +1200,7 @@ version = "0.1.0"
 dependencies = [
  "rvisor-infra-svid",
  "rvisor-protocol",
+ "signal-hook",
 ]
 
 [[package]]
