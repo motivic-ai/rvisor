@@ -7272,7 +7272,7 @@ exec sleep 20"#,
                     upper_mib: 1024,
                     monitor_args: vec!["--kernel=/boot/vmlinux".into()],
                 },
-                false,
+                crate::vivid::VividCaps::PLAIN,
             )),
             vec![Arc::new(Seen(Arc::clone(&runtimes)))],
         );
@@ -7553,8 +7553,11 @@ exec sleep 20"#,
         .into_iter()
         .enumerate()
         {
-            let (shared, writer, mut replies) =
-                vivid_test_worker(&tmp, vivid.map(|c| Monitor::new(c, false)), Vec::new());
+            let (shared, writer, mut replies) = vivid_test_worker(
+                &tmp,
+                vivid.map(|c| Monitor::new(c, crate::vivid::VividCaps::PLAIN)),
+                Vec::new(),
+            );
             spawn_one(
                 &shared,
                 &writer,
@@ -7589,6 +7592,9 @@ exec sleep 20"#,
             supervisors: Vec<JoinHandle<()>>,
         }
 
+        /// The probe words of a monitor that runs image jobs.
+        const IMAGES: &str = "overlay=1 agent=1";
+
         fn config(tmp: &TestTempDir) -> VividConfig {
             let initrd = tmp.0.join("initrd.cpio");
             fs::write(&initrd, b"test cpio").unwrap();
@@ -7602,16 +7608,12 @@ exec sleep 20"#,
         }
 
         impl Worker {
-            fn new(tmp: &TestTempDir, config: VividConfig, overlay: bool) -> Self {
+            /// `probe` is what the monitor's probe line says after `kvm=1 userfaultfd=1`.
+            fn new(tmp: &TestTempDir, config: VividConfig, probe: &str) -> Self {
                 let peer = tmp.0.join("peer");
                 if !peer.exists() {
                     std::os::unix::fs::symlink(env::current_exe().unwrap(), peer).unwrap();
                 }
-                let probe = if overlay {
-                    "overlay=1"
-                } else {
-                    "other_overlay=1 overlay=0"
-                };
                 let script = r#"if [ "$1" = --probe ]; then echo 'kvm=1 userfaultfd=1 PROBE'; exit; fi
 touch "$2.started"
 printf '%s\n' "$@" > "$2/argv"
@@ -7798,6 +7800,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                     dir.join("lower.erofs"),
                     "--upper-disk".into(),
                     dir.join("upper.ext4"),
+                    "--agent".into(),
                 ]);
             }
             want.extend(operator_args.iter().map(PathBuf::from));
@@ -7871,6 +7874,35 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                     stream.write_all(&fs::read(exit).unwrap()).unwrap();
                     return;
                 }
+                // An exec comes on a connection of its own; answer it as a monitor with an
+                // agent would, with the command line for output.
+                if let Ok((mut conn, _)) = listener.accept() {
+                    use crate::wire::{FrameRead, write_warden_frame_with_version as write};
+                    use rvisor_protocol::{PROTOCOL_VERSION, WardenExecResult};
+                    conn.set_nonblocking(false).unwrap();
+                    conn.set_read_timeout(Some(WAIT)).unwrap();
+                    let mut reader = crate::wire::WardenFrameReader::new();
+                    let hello = reader.read_next(&mut conn).unwrap();
+                    assert!(matches!(
+                        hello,
+                        FrameRead::Frame(_, WardenControlMessage::Hello { .. })
+                    ));
+                    let ack = WardenControlMessage::HelloAck {
+                        negotiated_protocol_version: PROTOCOL_VERSION,
+                    };
+                    write(&mut conn, PROTOCOL_VERSION, &ack, 1).unwrap();
+                    let FrameRead::Frame(_, WardenControlMessage::Exec(exec)) =
+                        reader.read_next(&mut conn).unwrap()
+                    else {
+                        panic!("not an exec")
+                    };
+                    let result = WardenControlMessage::ExecResult(WardenExecResult::Exited {
+                        exit_code: 7,
+                        stdout: exec.argv.join(" ").into_bytes(),
+                        stderr: Vec::new(),
+                    });
+                    write(&mut conn, PROTOCOL_VERSION, &result, 2).unwrap();
+                }
                 thread::sleep(Duration::from_millis(5));
             }
         }
@@ -7885,7 +7917,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                 "--lower-disk=operator",
             ];
             cfg.monitor_args = operator.map(String::from).to_vec();
-            let mut w = Worker::new(&tmp, cfg.clone(), true);
+            let mut w = Worker::new(&tmp, cfg.clone(), IMAGES);
             let (image, source) = w.image(b"first");
             let cache = cached(&tmp, image);
             let a = item(1, source);
@@ -7948,7 +7980,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         #[test]
         fn vivid_image_builds_once_while_a_different_image_can_start() {
             let tmp = TestTempDir::new("vi-build");
-            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
             let (image, source) = w.image(b"one");
             let (other, different) = w.image(b"two");
             let (a, b, c) = (item(1, source), item(2, source), item(3, different));
@@ -7975,7 +8007,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         fn vivid_job_directory_name_in_use_fails_the_start_and_is_left() {
             for link in [true, false] {
                 let tmp = TestTempDir::new("vi-occupied");
-                let mut w = Worker::new(&tmp, config(&tmp), true);
+                let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
                 let (_, source) = w.image(b"app");
                 let job = item(1, source);
                 let (_, journal) = w.shared.sandbox_paths(job.job_id, job.attempt, job.epoch);
@@ -8012,7 +8044,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         #[test]
         fn vivid_self_fence_before_the_launch_leaves_a_taken_name() {
             let tmp = TestTempDir::new("vi-fenced");
-            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
             let admission = admit_fresh_item(
                 &w.shared,
                 &mut w.shared.state.lock().unwrap(),
@@ -8043,9 +8075,60 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         }
 
         #[test]
+        fn vivid_job_answers_an_exec_through_its_monitor() {
+            use rvisor_protocol::{WardenExec, WardenExecResult, WorkerExecRequest};
+            let tmp = TestTempDir::new("vi-exec");
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
+            let (_, source) = w.image(b"app");
+            let job = item(1, source);
+            w.start(job);
+            w.ready(&[job]);
+            let request = |id: u8| WorkerExecRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                job_id: job.job_id,
+                epoch: job.epoch,
+                request_id: [id; 16],
+                issued_unix_ms: now_unix_ms(),
+                exec: WardenExec {
+                    argv: vec!["/bin/echo".into(), "hi".into()],
+                    env: vec![],
+                    workdir: None,
+                    timeout_ms: 1000,
+                },
+                auth: [0; 32],
+            };
+            assert_eq!(
+                exec::run(&w.shared, request(1), true),
+                WardenExecResult::Exited {
+                    exit_code: 7,
+                    stdout: b"/bin/echo hi".to_vec(),
+                    stderr: Vec::new(),
+                }
+            );
+            // A self-supervised job has nothing to exec in.
+            let mut state = w.shared.state.lock().unwrap();
+            state.sandboxes.get_mut(&job.job_id).unwrap().record.runtime = JobRuntime::Bare;
+            drop(state);
+            assert!(matches!(
+                exec::run(&w.shared, request(2), true),
+                WardenExecResult::Failed { code: -95, .. }
+            ));
+            w.shared
+                .state
+                .lock()
+                .unwrap()
+                .sandboxes
+                .get_mut(&job.job_id)
+                .unwrap()
+                .record
+                .runtime = JobRuntime::Vivid;
+        }
+
+        #[test]
         fn vivid_image_build_counts_against_start_deadline() {
             let tmp = TestTempDir::new("vi-deadline");
-            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
             let (image, source) = w.image(b"slow");
             let lock = hold_build(&tmp, image);
             // An item this thread is kept from handing over for its 500 ms is refused as
@@ -8067,16 +8150,23 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         }
 
         #[test]
-        fn vivid_image_requires_all_three_prerequisites_only_for_an_image() {
-            for why in ["--vivid-cache-dir", "--vivid-initrd", "overlay=1"] {
+        fn vivid_image_requires_all_four_prerequisites_only_for_an_image() {
+            for why in [
+                "--vivid-cache-dir",
+                "--vivid-initrd",
+                "overlay=1",
+                "agent=1",
+            ] {
                 let tmp = TestTempDir::new("vi-cap");
                 let mut cfg = config(&tmp);
+                let mut probe = IMAGES;
                 match why {
                     "--vivid-cache-dir" => cfg.cache_dir = None,
                     "--vivid-initrd" => cfg.initrd = None,
-                    _ => {}
+                    "overlay=1" => probe = "other_overlay=1 overlay=0 agent=1",
+                    _ => probe = "overlay=1 agent=0",
                 }
-                let mut w = Worker::new(&tmp, cfg, why != "overlay=1");
+                let mut w = Worker::new(&tmp, cfg, probe);
                 let (image, source) = w.image(b"app");
                 let dir = w.start(item(1, source));
                 w.failed(&dir, why);
@@ -8093,7 +8183,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         #[test]
         fn vivid_image_missing_content_fails_before_monitor_start() {
             let tmp = TestTempDir::new("vi-missing");
-            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
             let bytes = vec![42; 65536];
             let (image, source) = w.image(&bytes);
             let data = w.store.list(Some(BlobClass::Data)).unwrap()[0].0;
@@ -8140,7 +8230,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                     else {
                         panic!("expected worker");
                     };
-                    let mut w = Worker::new(&tmp, cfg.vivid.unwrap(), true);
+                    let mut w = Worker::new(&tmp, cfg.vivid.unwrap(), IMAGES);
                     let job = item(1, VIVID_COLD_BOOT);
                     let dir = w.start(job);
                     w.ready(&[job]);
@@ -8152,7 +8242,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         #[test]
         fn vivid_image_missing_spec_fails_before_monitor_start() {
             let tmp = TestTempDir::new("vi-no-spec");
-            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
             let (_, source) = w.image(b"app");
             let SpawnSource::ColdBoot { spec } = source else {
                 unreachable!()
@@ -8169,7 +8259,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         #[test]
         fn vivid_image_wrong_spec_kind_fails_before_monitor_start() {
             let tmp = TestTempDir::new("vi-spec-kind");
-            let mut w = Worker::new(&tmp, config(&tmp), true);
+            let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
             let (image, _) = w.image(b"app");
             let dir = w.start(item(1, SpawnSource::ColdBoot { spec: image }));
             let msg = w.failed(&dir, &hex_encode(&image.digest));
@@ -8181,7 +8271,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
             let tmp = TestTempDir::new("vi-cache");
             let cfg = config(&tmp);
             let cache = cfg.cache_dir.clone().unwrap();
-            let mut w = Worker::new(&tmp, cfg, true);
+            let mut w = Worker::new(&tmp, cfg, IMAGES);
             assert!(!cache.exists());
             fs::write(&cache, b"occupied").unwrap();
             let (image, source) = w.image(b"app");
@@ -8201,7 +8291,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         fn vivid_image_restart_reuses_lower_and_restores_read_only_mode() {
             let tmp = TestTempDir::new("vi-hit");
             let cfg = config(&tmp);
-            let mut w = Worker::new(&tmp, cfg.clone(), true);
+            let mut w = Worker::new(&tmp, cfg.clone(), IMAGES);
             let (image, source) = w.image(b"app");
             let first = item(1, source);
             w.start(first);
@@ -8211,7 +8301,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
             assert!(w.store.delete(&image, None).unwrap());
             drop(w);
             fs::set_permissions(&cache, fs::Permissions::from_mode(0o644)).unwrap();
-            let mut w = Worker::new(&tmp, cfg, true);
+            let mut w = Worker::new(&tmp, cfg, IMAGES);
             let job = item(2, source);
             let dir = w.start(job);
             w.ready(&[job]);
@@ -8226,7 +8316,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
         fn vivid_image_cache_symlink_is_rebuilt_without_touching_its_target() {
             for relative in [false, true] {
                 let tmp = TestTempDir::new("vi-symlink");
-                let mut w = Worker::new(&tmp, config(&tmp), true);
+                let mut w = Worker::new(&tmp, config(&tmp), IMAGES);
                 let (image, source) = w.image(b"app");
                 let (other, _) = w.image(b"other app");
                 let outside = tmp.0.join("other.erofs");
@@ -8273,7 +8363,7 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                 return skip();
             }
             cfg.cache_dir = Some(cache.0.clone());
-            let mut w = Worker::new(&tmp, cfg, true);
+            let mut w = Worker::new(&tmp, cfg, IMAGES);
             let (image, source) = w.image(b"link");
             if rvisor_image::ensure_root_lower(&w.store, &image, &cache.0).is_err() {
                 return skip();

@@ -47,9 +47,9 @@ use crate::directory::{DirectoryError, normalize_dns_label, private_network_id};
 use crate::http::trim_ascii_ows;
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
-    DEFAULT_TENANT_ID, NotResumable, SnapshotOpError, TerminateOpError, execute_snapshot,
+    DEFAULT_TENANT_ID, SnapshotOpError, TerminateOpError, VIVID_NO_CHECKPOINT, execute_snapshot,
     execute_terminate, extract_placement_ids, generate_request_id, job_tier_str, manifest_allowed,
-    manifest_not_found, now_unix_ms, resume_target, served_job_policy,
+    manifest_not_found, now_unix_ms, resume_target, served_job_policy, validate_sandbox_create,
 };
 use crate::tenancy::{AuthIdentity, QuotaDenial, scope_request_id_for_tenant};
 
@@ -246,13 +246,17 @@ impl ApiRpcHandler {
                         format!("sandbox {} not found", req.job_id),
                     )
                 })?;
-            job_req = target.apply(job_req).map_err(|refusal| match refusal {
-                NotResumable::NoSnapshot(msg) => RpcError::new(StatusCode::InvalidArgument, msg),
-                NotResumable::UnsupportedRuntime(msg) => {
-                    RpcError::new(StatusCode::Unimplemented, msg)
-                }
-            })?;
+            job_req = target
+                .apply(job_req)
+                .map_err(|msg| RpcError::new(StatusCode::InvalidArgument, msg))?;
         }
+        validate_sandbox_create(
+            job_req.runtime,
+            req.mode == CreateMode::Resume || req.manifest_digest != [0; 32],
+            Some(preemption),
+            normalized_name.as_ref().map(|_| ("name", None)).into_iter(),
+        )
+        .map_err(|msg| RpcError::new(StatusCode::InvalidArgument, msg))?;
         if !manifest_allowed(&self.state, &job_req)
             .map_err(|e| RpcError::new(StatusCode::Unavailable, e.message))?
         {
@@ -304,28 +308,25 @@ impl ApiRpcHandler {
                 .append_create_to_shard(target_shard, job_req, now_ms)
             {
                 Ok(Ok(out)) => {
-                    // Defense-in-depth: on deduplicated creates for a Tenant principal,
-                    // verify fail-closed that the existing job belongs to `auth_tid` BEFORE
-                    // committing quota accounting or returning the job_id.
-                    let dedup_status = if out.deduplicated
-                        && let AuthIdentity::Tenant(auth_tid) = auth
-                    {
+                    let dedup_status = if out.deduplicated {
                         let queried = self
                             .state
                             .backend
                             .query_job(out.job_id)
                             .map_err(|e| RpcError::new(StatusCode::Unavailable, e.message))?;
+                        let other_tenant = matches!(auth, AuthIdentity::Tenant(auth_tid)
                         if !queried.found
-                            || queried
-                                .create_request
-                                .is_none_or(|r| r.tenant_id != auth_tid)
-                        {
+                            || queried.create_request.is_none_or(|r| r.tenant_id != auth_tid));
+                        let other_runtime = queried
+                            .create_request
+                            .is_some_and(|r| r.runtime != job_req.runtime);
+                        if other_tenant || other_runtime {
                             return Err(RpcError::new(
                                 StatusCode::AlreadyExists,
                                 "request_id conflicts with an existing sandbox",
                             ));
                         }
-                        Some(queried)
+                        queried.found.then_some(queried)
                     } else {
                         None
                     };
@@ -468,28 +469,18 @@ impl ApiRpcHandler {
             .encode());
         }
 
-        if outcome.deduplicated {
-            let status_opt = match verified_dedup_status {
-                Some(q) => Some(q),
-                None => match self.state.backend.query_job(outcome.job_id) {
-                    Ok(q) if q.found => Some(q),
-                    Ok(_) => None,
-                    Err(e) => return Err(RpcError::new(StatusCode::Unavailable, e.message)),
-                },
-            };
-            if let Some(q) = status_opt {
-                let (worker_id, attempt, epoch) = extract_placement_ids(q.placement, q.exit);
-                return Ok(CreateSandboxResponse {
-                    job_shard: outcome.job_id.shard,
-                    job_seq: outcome.job_id.sequence,
-                    state: to_rpc_state(q.state, q.exit.map(|e| e.reason)),
-                    deduplicated: true,
-                    worker_id: worker_id.unwrap_or(0),
-                    attempt: attempt.map_or(0, |a| a.0),
-                    epoch: epoch.map_or(0, |e| e.0),
-                }
-                .encode());
+        if let Some(q) = verified_dedup_status {
+            let (worker_id, attempt, epoch) = extract_placement_ids(q.placement, q.exit);
+            return Ok(CreateSandboxResponse {
+                job_shard: outcome.job_id.shard,
+                job_seq: outcome.job_id.sequence,
+                state: to_rpc_state(q.state, q.exit.map(|e| e.reason)),
+                deduplicated: true,
+                worker_id: worker_id.unwrap_or(0),
+                attempt: attempt.map_or(0, |a| a.0),
+                epoch: epoch.map_or(0, |e| e.0),
             }
+            .encode());
         }
 
         Ok(CreateSandboxResponse {
@@ -620,7 +611,7 @@ impl ApiRpcHandler {
                 job_seq: job.job_id.sequence,
                 state: to_rpc_state(job.state, job.exit_reason),
                 tier: edge::JobTier::OnDemand,
-                preemption: edge::PreemptionOutcome::Move,
+                preemption: to_rpc_preemption(crate::routes::default_preemption(job.runtime)),
                 worker_id: job.worker_id,
                 attempt: job.attempt.0,
                 epoch: job.epoch.0,
@@ -713,6 +704,9 @@ impl ApiRpcHandler {
             )
         };
         let ok = execute_snapshot(job_id, mode, auth, &self.state).map_err(|err| match err {
+            SnapshotOpError::NotCheckpointable => {
+                RpcError::new(StatusCode::InvalidArgument, VIVID_NO_CHECKPOINT)
+            }
             SnapshotOpError::NotFound => not_found(),
             SnapshotOpError::NotRunning(st) => RpcError::new(
                 StatusCode::FailedPrecondition,
