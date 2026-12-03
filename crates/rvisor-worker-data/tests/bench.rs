@@ -16,6 +16,10 @@ mod warden_data;
 
 use std::fs;
 use std::hint::black_box;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -26,8 +30,9 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::JobId;
 use rvisor_ring::{RingConfig, RingPairConfig};
 use rvisor_worker_data::{
-    LocalMultiReaderQueue, WorkerDataConfig, WorkerDataDaemon, create_local_shm_queue,
-    default_shm_queue_ring_config,
+    LocalMultiReaderQueue, RVDT_FLAG_RESPONSE, RVDT_HEADER_LEN, RVDT_MAGIC, RVDT_VERSION,
+    SocketDataUpstreamRelay, UpstreamDataRelay, UpstreamEndpoint, WorkerDataConfig,
+    WorkerDataDaemon, create_local_shm_queue, default_shm_queue_ring_config,
 };
 
 use warden_data::{FencingToken, HeldLeaseRecord, LeaseGuardian, LeaseKind, WardenDataClient};
@@ -774,6 +779,125 @@ fn bench_lease_guardian_local_check_latency() {
             "poll_deadlines_at (fast-path)",
             ns_d,
             1_000.0 / ns_d
+        );
+    }
+}
+
+// ===========================================================================
+// Benchmark 4: Upstream forward round trip and the pooled-connection check
+// ===========================================================================
+
+/// Answers every `RVDT` request on one connection with an `Ok` frame of 8 payload bytes.
+fn answer_rvdt_requests(mut conn: impl Read + Write) {
+    const RVDT_FLAG_STREAM_END: u16 = 0x0008;
+    let mut frame = [0u8; RVDT_HEADER_LEN + 16];
+    while conn.read_exact(&mut frame).is_ok() {
+        frame[6..8].copy_from_slice(&(RVDT_FLAG_RESPONSE | RVDT_FLAG_STREAM_END).to_le_bytes());
+        frame[20..24].copy_from_slice(&8u32.to_le_bytes());
+        if conn.write_all(&frame[..RVDT_HEADER_LEN + 8]).is_err() {
+            return;
+        }
+    }
+}
+
+fn counter_add_frame(stream_id: u64) -> [u8; RVDT_HEADER_LEN + 16] {
+    let mut frame = [0u8; RVDT_HEADER_LEN + 16];
+    frame[0..4].copy_from_slice(&RVDT_MAGIC);
+    frame[4..6].copy_from_slice(&RVDT_VERSION.to_le_bytes());
+    frame[8..10].copy_from_slice(&0x0401u16.to_le_bytes());
+    frame[12..20].copy_from_slice(&stream_id.to_le_bytes());
+    frame[20..24].copy_from_slice(&16u32.to_le_bytes());
+    frame[24..32].copy_from_slice(&7u64.to_le_bytes());
+    frame[32..40].copy_from_slice(&1i64.to_le_bytes());
+    frame
+}
+
+/// The check `SocketDataUpstreamRelay` makes on a pooled connection before it reuses it.
+fn peek_ns_per_op(idle: impl AsFd, iters: usize) -> f64 {
+    use rustix::net::{RecvFlags, recv};
+    let mut byte = [0u8; 1];
+    let start = Instant::now();
+    for _ in 0..iters {
+        let res = recv(
+            idle.as_fd(),
+            &mut byte[..],
+            RecvFlags::PEEK | RecvFlags::DONTWAIT,
+        );
+        assert_eq!(
+            black_box(res).err(),
+            Some(rustix::io::Errno::AGAIN),
+            "an idle connection has nothing to read"
+        );
+    }
+    start.elapsed().as_nanos() as f64 / iters as f64
+}
+
+#[test]
+#[ignore = "benchmark: run with cargo test --release -p rvisor-worker-data --test bench -- --ignored --nocapture --test-threads=1"]
+fn bench_upstream_forward_and_pooled_connection_check() {
+    let mode = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let iters: usize = if cfg!(debug_assertions) {
+        2_000
+    } else {
+        200_000
+    };
+
+    println!(
+        "\n=== 4. Upstream forward round trip and the pooled-connection check ({mode}, n={iters}) ==="
+    );
+    println!(
+        "  {:>9} | {:>20} | {:>18} | {:>10}",
+        "transport", "forward ns/op", "check alone ns/op", "share"
+    );
+
+    let dir = BenchTempDir::new("upstream-forward");
+    for transport in ["tcp", "unix"] {
+        let (endpoint, upstream, check_ns) = if transport == "tcp" {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().unwrap();
+            let idle = TcpStream::connect(addr).expect("connect idle");
+            let (_idle_peer, _) = listener.accept().expect("accept idle");
+            let check_ns = peek_ns_per_op(&idle, iters);
+            let upstream = thread::spawn(move || {
+                let (conn, _) = listener.accept().expect("accept");
+                conn.set_nodelay(true).unwrap();
+                answer_rvdt_requests(conn);
+            });
+            (UpstreamEndpoint::Tcp(addr.to_string()), upstream, check_ns)
+        } else {
+            let path = dir.path().join("upstream.sock");
+            let listener = UnixListener::bind(&path).expect("bind");
+            let (idle, _idle_peer) = UnixStream::pair().expect("pair");
+            let check_ns = peek_ns_per_op(&idle, iters);
+            let upstream = thread::spawn(move || {
+                let (conn, _) = listener.accept().expect("accept");
+                answer_rvdt_requests(conn);
+            });
+            (UpstreamEndpoint::Unix(path), upstream, check_ns)
+        };
+
+        let relay = SocketDataUpstreamRelay::new_cluster(vec![endpoint]).expect("relay");
+        let job = JobId::new(0, 1);
+        relay.forward(job, 7, &counter_add_frame(1)).expect("warm");
+        let start = Instant::now();
+        for i in 0..iters {
+            let reply = relay.forward(job, 7, &counter_add_frame(i as u64 + 2));
+            black_box(reply.expect("forward"));
+        }
+        let forward_ns = start.elapsed().as_nanos() as f64 / iters as f64;
+        drop(relay);
+        upstream.join().unwrap();
+
+        println!(
+            "  {:>9} | {:>20.0} | {:>18.0} | {:>9.2}%",
+            transport,
+            forward_ns,
+            check_ns,
+            100.0 * check_ns / forward_ns
         );
     }
 }

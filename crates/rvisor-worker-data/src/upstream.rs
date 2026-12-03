@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -24,6 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::io::Errno;
+use rustix::net::{RecvFlags, recv};
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use rustls_pki_types::ServerName;
 
@@ -228,6 +231,30 @@ enum UpstreamConn {
 }
 
 impl UpstreamConn {
+    /// Whether an idle connection can carry another request: still open, with nothing waiting
+    /// to be read. An upstream that closed it (a restart) shows as end of file, and bytes nobody
+    /// asked for (the drain notice, a TLS alert) leave it just as unusable. rustls may have
+    /// decrypted such bytes along with the last reply, or seen the session closed, and then the
+    /// socket shows nothing.
+    fn is_idle_and_open(&mut self) -> bool {
+        if let Self::TlsTcp(s) = self {
+            let buffered = s.conn.reader().into_first_chunk();
+            if !matches!(buffered, Err(err) if err.kind() == io::ErrorKind::WouldBlock) {
+                return false;
+            }
+        }
+        let fd = match &*self {
+            Self::PlainTcp(s) => s.as_fd(),
+            Self::TlsTcp(s) => s.sock.as_fd(),
+            Self::Unix(s) => s.as_fd(),
+        };
+        let mut byte = [0u8; 1];
+        matches!(
+            recv(fd, &mut byte[..], RecvFlags::PEEK | RecvFlags::DONTWAIT),
+            Err(Errno::AGAIN)
+        )
+    }
+
     fn set_io_timeout(&self, timeout: Duration) -> io::Result<()> {
         match self {
             Self::PlainTcp(s) => {
@@ -409,12 +436,21 @@ impl SocketDataUpstreamRelay {
         self.pool_epoch.load(Ordering::Acquire)
     }
 
+    /// Takes an idle connection to the endpoint out of the pool, dropping the ones the upstream
+    /// has closed or written to since: a request sent on one of those is lost, and for a mutation
+    /// that is an unknown outcome a fresh connection avoids.
     fn take_pooled_conn(&self, endpoint_idx: usize) -> Option<(u64, UpstreamConn)> {
-        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let epoch = self.pool_epoch.load(Ordering::Acquire);
-        pool.iter()
-            .position(|p| p.endpoint_idx == endpoint_idx)
-            .map(|pos| (epoch, pool.swap_remove(pos).conn))
+        loop {
+            let (epoch, mut conn) = {
+                let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                let epoch = self.pool_epoch.load(Ordering::Acquire);
+                let pos = pool.iter().position(|p| p.endpoint_idx == endpoint_idx)?;
+                (epoch, pool.swap_remove(pos).conn)
+            };
+            if conn.is_idle_and_open() {
+                return Some((epoch, conn));
+            }
+        }
     }
 
     fn return_pooled_conn(&self, endpoint_idx: usize, conn_epoch: u64, conn: UpstreamConn) {
@@ -1002,7 +1038,7 @@ mod tests {
             relay.return_pooled_conn(0, 0, UpstreamConn::PlainTcp(c0));
         }
         let c1 = TcpStream::connect(a1).unwrap();
-        let _ = l1.accept().unwrap();
+        let _peer1 = l1.accept().unwrap();
         relay.return_pooled_conn(1, 0, UpstreamConn::PlainTcp(c1));
 
         assert_eq!(relay.pool.lock().unwrap().len(), 4);
