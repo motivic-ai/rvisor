@@ -10926,21 +10926,21 @@ A trial is one machine, one vCPU, 1024 MiB:
 | `exec_ms` | The first exec's round trip, `/busybox true`. |
 | `read_ms` | `/busybox sha256sum` over 259 corpus files chosen by `CorpusSpec::sample_indices`, their first read in this machine. The digests are compared with the corpus's own. |
 | `walk_ms` | `/busybox find / -xdev ! -path /lost+found \| /busybox wc -l`. The count must be at least the corpus's entries and the same in every trial of both arms. |
-| `write_ms` | Write a 4096-byte file, `sync`, read it back and compare. |
+| `write_ms` | Create a 4096-byte file, `sync`, read it back. The host compares the bytes after the clock has stopped. |
 | `stop_ms` | `stop` on the machine. |
 | `private_allocated_bytes` | `st_blocks * 512` of the private disk after the machine has stopped. |
 
-After those the trial checks that PID 1's root is the mount it should be (ext4, or the overlay). The two arms alternate, and the arm that goes first swaps every trial. An invocation ends by comparing the lower's SHA-256 with the one taken before the first trial; a difference fails it. Any failed check or an exec that times out fails the invocation with the guest's console tail.
+Between `prepare_ms` and the start of `ready_ms` nothing is timed: the benchmark opens the disk or the two disks, copies the initial RAM disk's bytes for `lower-upper` (the file was read once in set-up) and opens the kernel. After the timed steps the trial checks that PID 1's root is the mount it should be (ext4, or the overlay). The two arms alternate, and the arm that goes first swaps every trial; `ext4-copy` is first in the first trial of every invocation. An invocation ends by comparing the lower's SHA-256 with the one taken before the first trial. A failed check in a trial, or an exec that times out, fails the invocation with the guest's console tail; a changed lower fails it with one line.
 
 ### Environment
 
-- **Machine:** Intel Xeon 6975P-C, 96 CPUs online (192 CPU ids), 743 GiB RAM, itself a KVM guest (`Hypervisor vendor: KVM`), so every guest here is nested. Shared: other users' builds ran throughout. One-minute `/proc/loadavg` was between 17.20 and 24.46 at the starts and ends of the ten invocations.
-- **This author's other work on the host:** none during the ten invocations. The raw output's line `own cargo or rustc processes at start` counts the processes of the build account, which several users share, so it counts their builds. Read by working directory two minutes into the first sitting, the only ones under this author's directories were the benchmark itself.
+- **Machine:** Intel Xeon 6975P-C, 96 CPUs online (192 CPU ids), 743 GiB RAM, itself a KVM guest (`Hypervisor vendor: KVM`), so every guest here is nested. Shared with other users. One-minute `/proc/loadavg` was between 17.20 and 24.46 at the starts and ends of the ten invocations.
+- **This author's other work on the host:** none during the ten invocations, by the author's own account of what they had started. The raw output's line `own cargo or rustc processes at start` is mislabelled: it counts command lines matching `cargo` or `rustc` under the build account, which several users share, less the benchmark's own, and printed 16 and 21 at the two starts. Read by working directory two minutes into the first sitting, the only matches under this author's directories were the benchmark's. Neither is a continuous trace, and the load figures do not say whose work it was.
 - **OS:** Linux 7.0.0-1017-aws x86_64.
 - **Guest and fixture:** Linux 6.1.193 with ext4, EROFS without compression, overlayfs and quota, built earlier on this host with `cargo xtask fixtures --vivid --vivid-agent built --vivid-initrd --arch x86_64` at #2408's head, `3511d7d6`. `crates/rvisor-guest` and the x86-64 fixture configuration are the same at that commit and at the measured one; `crates/xtask` is not, so a fixture built at the measured commit was not shown to be identical. The fixture's `MANIFEST` is at the top of each sitting's raw output.
 - **Toolchain & build profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, printed inside the checkout; `bench` profile.
 - **Commit:** `de86358b7c75ddf63aca7581a23a9b5bea0bbf00`, which is this change's benchmark on `main` at `7655f85e`. The SHA-256 of `benches/root_layouts.rs` as it ran is in the raw output.
-- **Work directory, two sittings:** `tmpfs` (`/dev/shm`), then `ext4` on the host's NVMe root volume (whether that volume is local or network-attached was not determined). On tmpfs every image file is in memory by construction. On ext4 the images had been written by the same invocation's set-up moments before; their resident pages were not sampled (`fincore` is absent) and `/proc/sys/vm/drop_caches` is not writable, so each `run` line says `host_cache=as_left_by_setup_and_prior_runs` and nothing here is a cold-disk number. The two sittings are labelled apart as #2097 asks.
+- **Work directory, two sittings:** `tmpfs` (`/dev/shm`), then `ext4` on the host's root volume, an NVMe-attached network volume (`lsblk` names its parent Amazon Elastic Block Store; read by this change's reviewer after the series). On tmpfs every image file is in memory (no swap device was listed when the reviewer looked, also after the series). On ext4 the images had been written by the same invocation's set-up moments before; their resident pages were not sampled (`fincore` is absent) and `/proc/sys/vm/drop_caches` is not writable, so each `run` line says `host_cache=as_left_by_setup_and_prior_runs` and nothing here is a cold-disk number. The two sittings are labelled apart as #2097 asks.
 
 ### Command
 
@@ -10952,7 +10952,7 @@ cargo bench -j 8 -p rvisor-vivid --bench root_layouts -- files-50000 --work /pat
 cargo bench -j 8 -p rvisor-vivid --bench root_layouts -- files-2000000 --work /path/to/workdir --trials 5
 ```
 
-Each line twice, back to back, from one script with one binary: first with the work directory on tmpfs (six invocations), then on ext4 (four: the script skipped `files-2000000` there because the volume had 60 GiB free, see "Not measured"). All ten exited 0.
+Each line twice, back to back, from one script with one binary: first with the work directory on tmpfs (six invocations), then on ext4 (four: the script skipped `files-2000000` there because the volume had 60 GiB free). All ten exited 0. A third sitting, `files-2000000` on ext4 alone, was stopped by hand after one trial of one arm; it is in no table and has its own section below.
 
 ### Result
 
@@ -10973,7 +10973,8 @@ Each cell lists the two invocations' medians (ten trials an arm; five at `files-
 
 The private disk's allocated bytes are the same in every trial of a row unless a range is given. On tmpfs the copy of the 17.1 GB disk allocates all of it, though set-up's own file allocates 11,978,166,272 bytes: `fs::copy` there writes the holes.
 
-`prepare` and `ready` added per trial, median (range), in milliseconds:
+The sum of the two timed intervals `prepare_ms` and `ready_ms` in each trial, median (range), in milliseconds. It is not one continuous clock: what lies between the two is not timed.
+
 
 | work directory | corpus | invocation | `ext4-copy` | `lower-upper` |
 |---|---|---|---|---|
@@ -11064,34 +11065,94 @@ Median (minimum–maximum) over the trials of the invocation.
 
 ### What the numbers say
 
-Ninety rounds: ten an invocation at the two smaller corpora, five at `files-2000000`. A round is one trial of each arm.
+Ninety rounds in the two sittings: ten an invocation at the two smaller corpora, five at `files-2000000`. A round is one trial of each arm. "Ranges" are the minimum to the maximum of an arm's trials in one invocation. Where two ranges overlap nothing is decided on that measure. Where they are apart the direction held in that invocation; with two invocations of five or ten trials on a shared host, that is an observation and not a settled size.
 
-- **The copy is the cost that grows with the image.** `prepare` for `ext4-copy` is 17.85 to 24.15 ms at 1,000 files, 150.10 to 169.02 ms at 50,000 and 5.21 and 5.43 s at 2,000,000 (medians of the invocations). The upper is 0.13 to 0.20 ms at the two smaller corpora and 1.23 and 1.30 ms at the largest. The upper was faster in all 90 rounds and the two ranges are apart in all ten invocations. Added to `ready`, a machine with a copied disk answers after 5.37 and 5.59 s at 2,000,000 files, and one with a lower and an upper after 170 and 182 ms.
-- **From `build` to the agent's answer the two are close, and which is ahead depends on the work directory.** On tmpfs `lower-upper` is later by 2.0 to 22.2 ms (the median of the per-round differences in each of the six invocations), it is earlier in 9 of 50 rounds, and the ranges overlap in all six. On ext4 at 1,000 files it is earlier by 1.7 and 2.9 ms with overlapping ranges. On ext4 at 50,000 files it is earlier in 20 of 20 rounds, by 55.7 and 46.3 ms: `ext4-copy` takes 225.1 and 217.9 ms there against 161.9 and 163.6 ms on tmpfs, while `build_ms` and `start_ms` are unchanged, so the difference is after `start` returned, in a guest booting from a disk the host had just written. Why was not examined.
-- **The first exec is the same:** medians of 1.33 to 1.90 ms in both arms, a per-round difference of 0.00 to 0.36 ms, ranges overlapping in all ten invocations.
-- **Reading file data:** at the two smaller corpora the per-round difference is 0.4 to 4.2 ms with overlapping ranges in all eight invocations. At 2,000,000 files `lower-upper` read the sample faster in 10 of 10 rounds, 103.3 and 95.2 ms against 142.5 and 146.7 ms, and the ranges are apart in both invocations.
-- **Walking the tree is where the overlay costs.** At 1,000 files (1,064 entries) `lower-upper` is 0.6 to 1.4 ms faster with overlapping ranges. At 50,000 files (50,779 entries) it is slower in 40 of 40 rounds, by 91.8 to 131.5 ms: medians of 608.5 to 658.9 ms against 500.9 to 519.5 ms, 1.20 to 1.27 times, with the ranges apart in three of the four invocations. At 2,000,000 files (2,029,251 entries, in a 1024 MiB guest) the medians are 48.5 and 40.8 s against 27.2 and 32.4 s, 1.79 and 1.26 times; it is slower in 9 of 10 rounds; the ranges are apart in the first invocation and overlap in the second. Both arms spread widely there: 19.1 to 36.7 s and 31.3 to 81.1 s.
-- **The synced write shows no consistent direction.** `lower-upper` is faster by 1.9 and 2.7 ms at 50,000 files on tmpfs and slower by 2.7 and 3.4 ms at 1,000 files on ext4 (faster in none of 20 rounds); elsewhere the sign changes between rounds. The ranges overlap in all ten invocations.
-- **Private bytes for a machine** after boot, the checks above and one 4096-byte file: the whole image for `ext4-copy` (67,108,864, 469,762,048 and 17,112,760,320 bytes on tmpfs), and 110,592, 163,840 and 1,310,720 bytes for the upper.
-- **The lower was unchanged** after every invocation, and the walk counted the same entries in both arms in every trial.
+- **The copy is the cost that grows with the image.** `prepare` for `ext4-copy` is 17.85 to 24.15 ms at 1,000 files, 150.10 to 169.02 ms at 50,000 and 5.21 and 5.43 s at 2,000,000 (medians of the invocations). The upper is 0.13 to 0.20 ms at the two smaller corpora and 1.23 and 1.30 ms at the largest. The upper was faster in all 90 rounds and the two ranges are apart in all ten invocations. The sum of the two timed intervals, `prepare` and `ready`, has medians of 5.59 and 5.37 s for the copy at 2,000,000 files and 182 and 170 ms for the lower and upper.
+- **From `build` to the agent's answer neither arm is ahead in both sittings.** On tmpfs `lower-upper` is later by 2.0 to 22.2 ms (the median of the per-round differences in each of the six invocations), it is earlier in 9 of 50 rounds, and the ranges overlap in all six. On ext4 at 1,000 files it is earlier by 1.7 and 2.9 ms with overlapping ranges. On ext4 at 50,000 files it is earlier in 20 of 20 rounds, by 55.7 and 46.3 ms; the ranges are apart in the first invocation and overlap in the second, where the first `ext4-copy` trial took 808.9 ms. `ext4-copy` takes 225.1 and 217.9 ms there against 161.9 and 163.6 ms on tmpfs. `build_ms` and `start_ms` are close in all four, and `ready` less `start` still differs by 56.5 and 47.5 ms between the arms, so most of the difference is after `start` returned. The clocks do not say whether it is the volume, writeback, the guest or the host's scheduler. The sittings ran in one order, tmpfs first.
+- **The first trial of an invocation.** `ext4-copy` is the first machine of every invocation. Its first `ready` is above the median of its other trials in 7 of 10 invocations, and the first `lower-upper`'s in 6 of 10. The two largest cases: 286.8 against 165.6 ms (`ext4-copy`, tmpfs, 1,000 files, first invocation) and 808.9 against 217.1 ms (`ext4-copy`, ext4, 50,000 files, second invocation). The first trials are in every figure here.
+- **The first exec is not separated:** medians of 1.33 to 1.90 ms in both arms, the invocations' medians of the per-round difference between 0.00 and 0.36 ms, single rounds from 1.82 ms in favour of `lower-upper` to 3.04 ms against it, ranges overlapping in all ten invocations.
+- **Reading file data:** at the two smaller corpora the invocations' medians of the per-round difference are 0.4 to 4.2 ms against `lower-upper`, single rounds range from 36.2 ms in its favour to 23.0 ms against it, and the ranges overlap in all eight invocations. At 2,000,000 files `lower-upper` read the sample faster in 10 of 10 rounds, 103.3 and 95.2 ms against 142.5 and 146.7 ms, with the ranges apart in both invocations. This is 259 chosen files after boot, not the image's read throughput.
+- **Walking the whole tree favours the copy from 50,000 files up.** At 1,000 files (1,064 entries) `lower-upper` is 0.6 to 1.4 ms faster with overlapping ranges. At 50,000 files (50,779 entries) it is slower in 40 of 40 rounds, by 91.8 to 131.5 ms (medians of the per-round difference): medians of 608.5 to 658.9 ms against 500.9 to 519.5 ms, a ratio of the medians of 1.20 to 1.27. The ranges are apart in three of the four invocations and overlap in the first on tmpfs, where one `lower-upper` walk took 1199.7 ms. At 2,000,000 files (2,029,251 entries, in a 1024 MiB guest, after the sample read) the medians are 48.5 and 40.8 s against 27.2 and 32.4 s, ratios of the medians of 1.79 and 1.26, and `lower-upper` is slower in 9 of 10 rounds. No size of penalty is established there: in the first invocation the `lower-upper` walks span 43.0 s against a difference of 21.3 s between the medians, and in the second the ranges overlap and the medians differ by 8.4 s. Nothing was recorded of the guest's memory, reclaim or directory cache that would explain the spread.
+- **The synced write shows no consistent direction.** The medians of the per-round difference favour `lower-upper` by 2.7 and 1.9 ms at 50,000 files on tmpfs and `ext4-copy` by 3.4 and 2.7 ms at 1,000 files on ext4 (`lower-upper` faster in none of those 20 rounds); elsewhere the sign changes between rounds, and at 2,000,000 files single rounds differ by up to 25.3 ms one way and 12.3 ms the other. The ranges overlap in all ten invocations. The write creates a new file; no file of the lower is overwritten.
+- **Private bytes for a machine**, measured after it has stopped, having booted, run the steps above and created one 4096-byte file: the whole image for `ext4-copy` (67,108,864, 469,762,048 and 17,112,760,320 bytes on tmpfs), and 110,592, 163,840 and 1,310,720 bytes for the upper. Nothing here measures the upper's size before `build`.
+- **The lower's SHA-256 was the same before and after** each of the ten invocations, and in each invocation the walk counted the same number of entries in every trial of both arms. The count is compared, not the names.
 
-Where the ranges overlap, nothing is decided between the arms on that measure: that is `ready` on tmpfs and at 1,000 files, the first exec, the sample read below 2,000,000 files, the write, and the walk at 1,000 files.
+Ranges overlap, so nothing is decided between the arms, on: `ready` on tmpfs, at 1,000 files on ext4 and in the second invocation at 50,000 files on ext4; the first exec; the sample read below 2,000,000 files; the write; and the walk at 1,000 files, in the first invocation at 50,000 files on tmpfs and in the second at 2,000,000.
+
+For a job that walks its whole tree once, the walk outweighs the copy at 2,000,000 files in these runs: the sum of the timed intervals `prepare`, `ready`, first exec, sample read and walk has medians of 32.9 and 38.3 s for `ext4-copy` and 48.8 and 41.1 s for `lower-upper`. These are sums of recorded intervals, not an end-to-end clock, and they inherit the walk's spread.
 
 ### Decision
 
-None is taken here: the layout is #1971's to decide. What this record adds to it, for a Vivid guest on this host:
+None is taken here: the layout is #1971's to decide, and neither arm wins every guest measure. What this record adds, for a Vivid guest on this host:
 
-- Nothing measured in the guest argues for the private copy. Boot to the agent, the first exec and reads are equal within the spread or favour the lower and upper; the synced write differs by a few milliseconds in either direction.
-- The one guest cost of the lower and upper is a walk of the whole tree: about a fifth to a quarter slower at 50,000 files, and 1.3 to 1.8 times at 2,000,000 with a wide spread.
-- The copy costs the host 5.2 to 5.4 s and 17.1 GB for each machine at 2,000,000 files before the machine can be built, on tmpfs. The upper costs 1.3 ms and 1.3 MB.
+- **For the lower and upper:** no per-machine copy (5.2 to 5.4 s of host time for each machine at 2,000,000 files on tmpfs, against 1.2 and 1.3 ms to make the upper), the sample read at 2,000,000 files, and a private disk of 1.3 MB after the trial against 17.1 GB.
+- **For the copy:** a walk of the whole tree, in every round at 50,000 files (ratios of the medians of 1.20 to 1.27) and in 9 of 10 at 2,000,000 files, where the size of the difference is not established.
+- **Not separated by these runs:** boot to the agent's answer, the first exec, reads of the sample below 2,000,000 files and the synced write.
+
+### The stopped third sitting
+
+After the two sittings, this author removed two of their own build directories from the root volume and started `files-2000000` on ext4 alone, with 73,776,353,280 bytes free. It finished set-up and one trial of `ext4-copy`, began the first `lower-upper` trial, and was then stopped by its author with SIGTERM. There is one completed arm, no completed pair, no final SHA-256 of the lower and no summary, so it is in no table above. Its one `run` line: `prepare_ms=22718.449`, `ready_ms=17399.885` (of which `build_ms=320.457`), `read_ms=142.662`, `walk_ms=35478.207`, 2,029,251 entries, `private_allocated_bytes=17113022464`. One trial, the first of its invocation, on a volume this run had just written its images and the copy to: an observation with nothing to compare it with.
+
+The reason for stopping was a misreading by the author, not anything the log shows. Two minutes in, the volume had 29 GiB free and the work directory held 38 GiB. The author took the 38 GiB for set-up alone and expected the private copy to take the host below 20 GiB free. The benchmark had already removed its tar and store and the copy was already there, so 29 GiB was about the low point, and the script's budget of 44 GiB was not shown to be too low.
+
+<details><summary>the stopped sitting's output</summary>
+
+The two paths in cargo's last message are replaced by `<bench binary>` and `<work directory>`; nothing else is changed.
+
+```text
+sitting=ext4
+Thu Dec  3 04:00:01 UTC 2026
+Linux 7.0.0-1017-aws x86_64
+CPU(s):                                  192
+On-line CPU(s) list:                     0-95
+Model name:                              Intel(R) Xeon(R) 6975P-C
+Hypervisor vendor:                       KVM
+Mem:             743          56          70           0         622         687
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+kernel_version=6.1.193
+source_archive_sha256=e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80
+config_fragment_sha256=c624200eb2447c0f6a7d4f931a20b732db5a5bbc9e1ae6102f64c7e3c1658b20
+vmlinux_sha256=ea2a20aff978ca6cb4f0e176433ace825e8e8fffd986049bb280beeed8736717
+bzImage_sha256=e330844d32cf75539ce3716793da6a3fb0e6a8a21e80b134fd5977b9d72070fb
+kernel.config_sha256=d05e9f8ee9a6f3c203f87b19b83e6f9208d5e03ebee664f2f597c28b02c61457
+rootfs.ext4_sha256=df4f0b762eb088d626a8804a9eb5de6b19e419105ea41247e97364b3949d725d
+rootfs-quota.ext4_sha256=57762b87e29ef88d64d614ae0093bafa026e06f674905aeac5034a96b087549f
+vivid_agent_sha256=bb6af439620205bf047920e0498f4f703f4bf0ba38acef9baaeffa0b892377e7
+initrd.cpio_sha256=2c2baff344e6e67858bb2b289f748b6651e8eea4fab20ee57934afa5476b0288
+initrd.cpio_size=1056256
+9349ffe4ec4eb775b633d79b6aeb88f8108345903f3fcb23bd645bec6725b182  crates/rvisor-vivid/benches/root_layouts.rs
+work filesystem: ext4   /dev/nvme0n1p1
+drop_caches: not writable  fincore: absent
+own cargo or rustc processes at start: 20
+space_check corpus=files-2000000 repetition=1 free_bytes=73776353280 budget_bytes=47244640256 reserve_bytes=21474836480
+=== begin utc=2026-12-03T04:00:01Z corpus=files-2000000 trials=5 repetition=1 load="15.64 22.92 21.02"
+corpus=files-2000000 seed=1971 files=2000000 trials=5 guest_mib=1024 vcpus=1 filesystem=ext4
+phase=corpus_tar ms=16414.250 tar_bytes=7592069120 corpus_tar_sha256=2862b6ce12640f6f66ea1223c6183d5b29e97c3f6c9997c95cd99a420f316708
+phase=ingest ms=18013.916 image_id=81529deda1d9ecf141fa83fc1bb3d6c1700b01bbb49a1ab9c286827421335b690c
+phase=build_ext4 ms=9191.418 size_bytes=17112760320 allocated_bytes=11978166272
+phase=build_lower ms=6509.352 size_bytes=11590959104 allocated_bytes=11588952064
+phase=sample files=259 bytes=656346
+phase=lower_before sha256=a69e2aef402b94399a4f4dc11a0a187e53ae90306eac7271889fed9644358b1f
+drop_caches_requested=false drop_caches_open=unavailable
+phase=begin trial=1 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=false build_ms=320.457 exec_ms=1.308 prepare_ms=22718.449 private_allocated_bytes=17113022464.000 read_ms=142.662 ready_ms=17399.885 start_ms=320.669 stop_ms=0.153 walk_ms=35478.207 write_ms=21.232
+phase=begin trial=1 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs
+error: bench failed, to rerun pass `-p rvisor-vivid --bench root_layouts`
+
+Caused by:
+  process didn't exit successfully: `<bench binary> files-2000000 --work <work directory> --trials 5 --bench` (signal: 15, SIGTERM: termination signal)
+```
+
+</details>
 
 ### Not measured
 
-- **`files-2000000` with the work directory on ext4.** The script skipped it: the volume had 60 GiB free and the script wants its 44 GiB budget and a 20 GiB reserve. After this author removed two of their own build directories a third sitting started it and was stopped by hand during set-up, before any trial: set-up alone held 38 GiB there, the private copy adds 16 GiB, and the shared host would have been left with about 13 GiB. The script's budget is too low for that corpus. No row from it exists.
-- **A cold host cache.** `/proc/sys/vm/drop_caches` is not writable on this host, so `--drop-caches` was not used, and the resident pages of the images were not sampled.
-- **More than one machine at a time**, and so what sharing one lower saves or costs when many machines read it together; the host's memory for a machine or for its page cache.
+- **A completed pair at `files-2000000` with the work directory on a disk.** The second sitting skipped it for want of free space and the third was stopped after one arm.
+- **A cold host cache.** `/proc/sys/vm/drop_caches` is not writable on this host, so `--drop-caches` was not used; the resident pages of the images were not sampled, and no device read counters were recorded.
+- **More than one machine at a time**, and so what sharing one lower saves or costs when many machines read it together; the host's memory for a machine or for its page cache; the guest's own memory and CPU during the walk.
 - **A file system that can clone files.** `reflink=false` on ext4 and `unknown` on tmpfs: `prepare` for `ext4-copy` is a full copy in every trial here.
-- **Quota features on the private disk** (`private_quota=false` in every run), a lower over mapped memory, guests of another size or with more vCPUs, and arm64.
+- **Writes over the lower's files** (a copy-up), reopening a stopped private disk, and a second run of any step in a guest that is already warm.
+- **Quota features on the private disk** (`private_quota=false` in every run), a lower over mapped memory, guests of another size or with more vCPUs, images with larger files, and arm64.
 - **Native Linux and `runsc`.** This compares two layouts under one runtime, not the runtime with others.
 
 ### Raw output
