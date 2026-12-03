@@ -108,6 +108,58 @@ pub enum UnresolvedSync {
     Lost,
 }
 
+/// Failure from [`DataLog::append_batch_enqueue`].
+///
+/// When `written_prefix > 0`, the first `written_prefix` records of the batch may already be in
+/// the log and could not be removed; their outcome is unknown (`DataError::Timeout`), while the
+/// remaining records were never written and take `error`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchEnqueueError {
+    pub written_prefix: usize,
+    pub error: DataError,
+}
+
+impl BatchEnqueueError {
+    pub fn all(error: DataError) -> Self {
+        Self {
+            written_prefix: 0,
+            error,
+        }
+    }
+
+    pub fn error_for_record(&self, record_idx: usize) -> DataError {
+        if record_idx < self.written_prefix {
+            match &self.error {
+                DataError::Timeout(_) => self.error.clone(),
+                other => DataError::Timeout(format!(
+                    "WAL batch write failed and written prefix could not be removed, outcome unknown: {other}"
+                )),
+            }
+        } else {
+            self.error.clone()
+        }
+    }
+
+    pub fn into_data_error(self) -> DataError {
+        if self.written_prefix > 0 {
+            match self.error {
+                DataError::Timeout(_) => self.error,
+                other => DataError::Timeout(format!(
+                    "WAL batch write failed and written prefix could not be removed, outcome unknown: {other}"
+                )),
+            }
+        } else {
+            self.error
+        }
+    }
+}
+
+impl From<DataError> for BatchEnqueueError {
+    fn from(error: DataError) -> Self {
+        Self::all(error)
+    }
+}
+
 /// Default object-gate wait budget, matching the Raft node's default proposal wait.
 pub(crate) const DEFAULT_PROPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -211,13 +263,28 @@ pub trait DataLog: Send + Sync {
     /// Enqueue a batch of serialized state-machine commands into the WAL without blocking on disk
     /// sync yet, returning `(log_indices, sync_token)` for [`Self::wait_synced`]. Replicated
     /// enqueues return zero for each index until the batch commits.
-    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+    ///
+    /// On error, `BatchEnqueueError::written_prefix` is the number of leading records that may
+    /// already be in the log and could not be undone (their outcome is unknown).
+    fn append_batch_enqueue(
+        &self,
+        payloads: &[Vec<u8>],
+    ) -> Result<(Vec<u64>, u64), BatchEnqueueError> {
         let mut indices = Vec::with_capacity(payloads.len());
         let mut max_tok = 0u64;
-        for payload in payloads {
-            let (idx, tok) = self.append_enqueue(payload)?;
-            indices.push(idx);
-            max_tok = max_tok.max(tok);
+        for (pos, payload) in payloads.iter().enumerate() {
+            match self.append_enqueue(payload) {
+                Ok((idx, tok)) => {
+                    indices.push(idx);
+                    max_tok = max_tok.max(tok);
+                }
+                Err(error) => {
+                    return Err(BatchEnqueueError {
+                        written_prefix: pos,
+                        error,
+                    });
+                }
+            }
         }
         Ok((indices, max_tok))
     }
@@ -229,7 +296,7 @@ pub trait DataLog: Send + Sync {
         payloads: &[Vec<u8>],
         _expected_term: Option<LeaderTerm>,
         _unless_refused_since: Option<u64>,
-    ) -> Result<(Vec<u64>, u64), DataError> {
+    ) -> Result<(Vec<u64>, u64), BatchEnqueueError> {
         self.append_batch_enqueue(payloads)
     }
 
@@ -464,6 +531,10 @@ struct WalState {
     disk_write_offset: u64,
     buffered_file: Option<File>,
     buffered_poisoned: Option<String>,
+    #[cfg(test)]
+    fail_buffered_write_after: Option<usize>,
+    #[cfg(test)]
+    fail_buffered_truncate: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1036,6 +1107,10 @@ impl LocalWalDataLog {
                 disk_write_offset: 0,
                 buffered_file: None,
                 buffered_poisoned: None,
+                #[cfg(test)]
+                fail_buffered_write_after: None,
+                #[cfg(test)]
+                fail_buffered_truncate: false,
             }),
             group_commit: None,
         }
@@ -1186,6 +1261,10 @@ impl LocalWalDataLog {
                 disk_write_offset,
                 buffered_file,
                 buffered_poisoned: None,
+                #[cfg(test)]
+                fail_buffered_write_after: None,
+                #[cfg(test)]
+                fail_buffered_truncate: false,
             }),
             group_commit,
         })
@@ -1223,6 +1302,16 @@ impl LocalWalDataLog {
     pub(crate) fn fail_next_syncs(&self, n: u32) {
         let gc = self.group_commit.as_ref().expect("group-commit mode");
         gc.fail_syncs.store(n, Ordering::Relaxed);
+    }
+
+    /// Succeed on the next `skip` buffered WAL writes, then fail the following write with an I/O
+    /// error. When `fail_truncate` is true, truncating the written prefix back also fails.
+    #[cfg(test)]
+    pub(crate) fn fail_buffered_write_after(&self, skip: usize, fail_truncate: bool) {
+        assert_eq!(self.mode, DurabilityMode::WalBuffered, "buffered mode");
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.fail_buffered_write_after = Some(skip);
+        guard.fail_buffered_truncate = fail_truncate;
     }
 }
 
@@ -1287,6 +1376,16 @@ fn write_buffered_record_parts(
             "WAL buffered writer poisoned: {err}"
         )));
     }
+    #[cfg(test)]
+    if let Some(remaining) = state.fail_buffered_write_after {
+        if remaining == 0 {
+            state.fail_buffered_write_after = None;
+            let msg = "injected buffered WAL write failure".to_string();
+            state.buffered_poisoned = Some(msg.clone());
+            return Err(DataError::Io(msg));
+        }
+        state.fail_buffered_write_after = Some(remaining - 1);
+    }
     if let Some(ref mut f) = state.buffered_file {
         let hdr = encode_record_header_parts(kind, index, term, prefix, payload);
         let hdr_prefix_len = WAL_RECORD_HEADER_LEN + prefix.len();
@@ -1325,6 +1424,30 @@ fn write_buffered_record_parts(
             state.buffered_poisoned = Some(msg.clone());
             return Err(DataError::Io(msg));
         }
+    }
+    Ok(())
+}
+
+/// Truncate the buffered WAL file back to `len`, seek to `len`, and verify the resulting length.
+fn truncate_buffered_file(state: &mut WalState, len: u64) -> std::io::Result<()> {
+    #[cfg(test)]
+    if state.fail_buffered_truncate {
+        state.fail_buffered_truncate = false;
+        return Err(std::io::Error::other(
+            "injected buffered WAL truncate failure",
+        ));
+    }
+    let file = state
+        .buffered_file
+        .as_mut()
+        .ok_or_else(|| std::io::Error::other("buffered WAL file missing"))?;
+    file.set_len(len)?;
+    file.seek(SeekFrom::Start(len))?;
+    let actual = file.metadata()?.len();
+    if actual != len {
+        return Err(std::io::Error::other(format!(
+            "WAL length after truncate is {actual}, expected {len}"
+        )));
     }
     Ok(())
 }
@@ -1457,16 +1580,19 @@ impl DataLog for LocalWalDataLog {
         Ok((next_idx, sync_seq))
     }
 
-    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+    fn append_batch_enqueue(
+        &self,
+        payloads: &[Vec<u8>],
+    ) -> Result<(Vec<u64>, u64), BatchEnqueueError> {
         if payloads.is_empty() {
             return Ok((Vec::new(), 0));
         }
         for p in payloads {
             if p.len() > MAX_WAL_RECORD_PAYLOAD {
-                return Err(DataError::InvalidArgument(format!(
+                return Err(BatchEnqueueError::all(DataError::InvalidArgument(format!(
                     "WAL record payload {} exceeds max {MAX_WAL_RECORD_PAYLOAD}",
                     p.len()
-                )));
+                ))));
             }
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1492,8 +1618,38 @@ impl DataLog for LocalWalDataLog {
                 0
             }
             DurabilityMode::WalBuffered => {
-                for (&idx, p) in indices.iter().zip(payloads.iter()) {
-                    write_buffered_record(&mut guard, REC_KIND_ENTRY, idx, term.0, p)?;
+                if let Some(ref err) = guard.buffered_poisoned {
+                    return Err(BatchEnqueueError::all(DataError::Io(format!(
+                        "WAL buffered writer poisoned: {err}"
+                    ))));
+                }
+                let start_offset = guard.disk_write_offset;
+                for (pos, (&idx, p)) in indices.iter().zip(payloads.iter()).enumerate() {
+                    if let Err(err) =
+                        write_buffered_record(&mut guard, REC_KIND_ENTRY, idx, term.0, p)
+                    {
+                        for &written_idx in &indices[..pos] {
+                            guard.disk_offsets.remove(&written_idx);
+                        }
+                        guard.disk_write_offset = start_offset;
+                        if pos == 0 {
+                            let _ = truncate_buffered_file(&mut guard, start_offset);
+                            return Err(BatchEnqueueError::all(err));
+                        }
+                        return match truncate_buffered_file(&mut guard, start_offset) {
+                            Ok(()) => Err(BatchEnqueueError::all(err)),
+                            Err(repair) => {
+                                let combined = format!(
+                                    "{err} (cutting the batch off the log failed: {repair})"
+                                );
+                                guard.buffered_poisoned = Some(combined.clone());
+                                Err(BatchEnqueueError {
+                                    written_prefix: pos,
+                                    error: DataError::Io(combined),
+                                })
+                            }
+                        };
+                    }
                     let rec_off = guard.disk_write_offset;
                     guard.disk_offsets.insert(idx, rec_off);
                     guard.disk_write_offset += (WAL_RECORD_HEADER_LEN + p.len()) as u64;
@@ -1532,7 +1688,9 @@ impl DataLog for LocalWalDataLog {
     }
 
     fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
-        let (indices, sync_seq) = self.append_batch_enqueue(payloads)?;
+        let (indices, sync_seq) = self
+            .append_batch_enqueue(payloads)
+            .map_err(BatchEnqueueError::into_data_error)?;
         self.wait_synced(sync_seq)?;
         Ok(indices)
     }
@@ -2234,5 +2392,106 @@ mod tests {
             assert_eq!(log.append(b"after").unwrap(), 3);
         }
         assert_eq!(payloads(&dir), [&whole[..], &[b"after".to_vec()]].concat());
+    }
+
+    #[test]
+    fn buffered_mid_batch_failure_truncates_written_prefix_and_reports_not_applied() {
+        let dir = fresh_dir("buffered-truncate");
+        let log = LocalWalDataLog::open(&*dir, DurabilityMode::WalBuffered).unwrap();
+        log.append(b"kept").unwrap();
+        let wal = dir.join("data.wal");
+        let len_before = fs::metadata(&wal).unwrap().len();
+
+        log.fail_buffered_write_after(1, false);
+        let batch_err = log
+            .append_batch_enqueue(&[b"first".to_vec(), b"second".to_vec()])
+            .unwrap_err();
+        assert_eq!(batch_err.written_prefix, 0);
+        assert!(matches!(batch_err.error, DataError::Io(_)), "{batch_err:?}");
+        assert!(matches!(batch_err.error_for_record(0), DataError::Io(_)));
+        assert!(matches!(batch_err.error_for_record(1), DataError::Io(_)));
+
+        let refused = log.append(b"refused").unwrap_err();
+        assert!(matches!(refused, DataError::Io(_)), "{refused:?}");
+        assert_eq!(fs::metadata(&wal).unwrap().len(), len_before);
+        drop(log);
+
+        assert_eq!(payloads(&dir), [b"kept".to_vec()]);
+    }
+
+    #[test]
+    fn buffered_mid_batch_failure_when_truncate_fails_reports_prefix_timeout() {
+        let dir = fresh_dir("buffered-truncate-fail");
+        let log = LocalWalDataLog::open(&*dir, DurabilityMode::WalBuffered).unwrap();
+        log.append(b"kept").unwrap();
+
+        log.fail_buffered_write_after(1, true);
+        let batch_err = log
+            .append_batch_enqueue(&[b"first".to_vec(), b"second".to_vec()])
+            .unwrap_err();
+        assert_eq!(batch_err.written_prefix, 1);
+        let first_err = batch_err.error_for_record(0);
+        let second_err = batch_err.error_for_record(1);
+        assert!(matches!(first_err, DataError::Timeout(_)), "{first_err:?}");
+        assert!(first_err.outcome_unknown());
+        assert!(matches!(second_err, DataError::Io(_)), "{second_err:?}");
+        assert!(matches!(batch_err.into_data_error(), DataError::Timeout(_)));
+
+        let refused = log.append(b"refused").unwrap_err();
+        assert!(matches!(refused, DataError::Io(_)), "{refused:?}");
+        drop(log);
+
+        assert_eq!(payloads(&dir), [b"kept".to_vec(), b"first".to_vec()]);
+    }
+
+    #[test]
+    fn default_batch_enqueue_reports_written_prefix_on_mid_batch_failure() {
+        struct FailOnSecond {
+            inner: LocalWalDataLog,
+            calls: AtomicU64,
+        }
+        impl DataLog for FailOnSecond {
+            fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                    return Err(DataError::Io("injected second record failure".into()));
+                }
+                self.inner.append(payload)
+            }
+            fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+                self.append_batch_enqueue(payloads)
+                    .map(|(indices, _)| indices)
+                    .map_err(BatchEnqueueError::into_data_error)
+            }
+            fn replay_from(&self, from_index: u64) -> Result<Vec<DataLogEntry>, DataError> {
+                self.inner.replay_from(from_index)
+            }
+            fn leader_term(&self) -> LeaderTerm {
+                self.inner.leader_term()
+            }
+            fn advance_leader_term(&self, term: LeaderTerm) -> Result<LeaderTerm, DataError> {
+                self.inner.advance_leader_term(term)
+            }
+            fn last_index(&self) -> u64 {
+                self.inner.last_index()
+            }
+            fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
+                self.inner.compact_up_to(up_to_index)
+            }
+            fn flush(&self) -> Result<(), DataError> {
+                self.inner.flush()
+            }
+        }
+
+        let log = FailOnSecond {
+            inner: LocalWalDataLog::in_memory(),
+            calls: AtomicU64::new(0),
+        };
+        let err = log
+            .append_batch_enqueue(&[b"a".to_vec(), b"b".to_vec(), b"c".to_vec()])
+            .unwrap_err();
+        assert_eq!(err.written_prefix, 1);
+        assert!(matches!(err.error_for_record(0), DataError::Timeout(_)));
+        assert!(matches!(err.error_for_record(1), DataError::Io(_)));
+        assert!(matches!(err.error_for_record(2), DataError::Io(_)));
     }
 }
