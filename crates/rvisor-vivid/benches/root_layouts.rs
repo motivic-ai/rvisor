@@ -791,6 +791,18 @@ mod bench {
         env::temp_dir().join(format!("rv-p-{}-{id}.sock", std::process::id()))
     }
 
+    // Fields drop in declaration order: shut down daemon before unlinking the Unix socket and
+    // removing the per-trial pager directory.
+    struct LazySetup<'a> {
+        daemon: PagerDaemon,
+        store: Arc<CountingStore>,
+        src: &'a LazySource,
+        pager_path: PathBuf,
+        sock: PathBuf,
+        socket_file: SocketFile,
+        pager_dir: WorkDir,
+    }
+
     struct LazyRun {
         disk: Option<Arc<LazyJobDisk<PagerClient>>>,
         daemon: PagerDaemon,
@@ -824,19 +836,19 @@ mod bench {
             };
             let fetch_unit = arm.fetch_unit_bytes().ok_or("missing fetch unit")?;
             let cfg = pager_config(pager_path.join("cache"), src.tree.total_size(), fetch_unit);
-            let counting = Arc::new(CountingStore::new(Arc::clone(&src.store)));
-            let daemon = PagerDaemon::new(cfg, counting.clone())?;
+            let store = Arc::new(CountingStore::new(Arc::clone(&src.store)));
+            let daemon = PagerDaemon::new(cfg, store.clone())?;
             let sock_path = next_pager_socket_path();
             let sock = daemon.bind_unix(&sock_path)?;
-            Some((
+            Some(LazySetup {
+                daemon,
+                store,
                 src,
                 pager_path,
-                pager_dir,
-                counting,
-                daemon,
                 sock,
-                SocketFile(sock_path),
-            ))
+                socket_file: SocketFile(sock_path),
+                pager_dir,
+            })
         } else {
             None
         };
@@ -856,29 +868,35 @@ mod bench {
                 None
             }
             Arm::Lazy64k | Arm::Lazy8m | Arm::Lazy8mPrefetch => {
-                let (src, pager_path, pager_dir, counting, daemon, sock, socket_file) =
-                    lazy_setup.take().ok_or("missing lazy setup")?;
+                let setup = lazy_setup.take().ok_or("missing lazy setup")?;
                 build_root_upper(image.size, paths.private)?;
                 let job = next_job_id();
-                daemon.register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))?;
+                setup.daemon.register_sandbox(SandboxRegistration::new(
+                    job,
+                    1,
+                    PlacementEpoch(1),
+                ))?;
                 if let LazyMode::Prefetch(ws_blob_id) = lazy_mode {
-                    daemon.apply_working_set_prefetch(&ws_blob_id)?;
+                    setup.daemon.apply_working_set_prefetch(&ws_blob_id)?;
                 }
-                let client = PagerClient::connect_unix(job, &sock)?;
-                let lazy_upper = pager_path.join("lazy-base-upper.img");
-                let lazy_disk =
-                    Arc::new(LazyJobDisk::create(src.tree.clone(), client, lazy_upper)?);
+                let client = PagerClient::connect_unix(job, &setup.sock)?;
+                let lazy_upper = setup.pager_path.join("lazy-base-upper.img");
+                let lazy_disk = Arc::new(LazyJobDisk::create(
+                    setup.src.tree.clone(),
+                    client,
+                    lazy_upper,
+                )?);
                 if opts.keep {
                     lazy_disk.keep();
                 }
                 Some(LazyRun {
                     disk: Some(lazy_disk),
-                    daemon,
-                    store: counting,
+                    daemon: setup.daemon,
+                    store: setup.store,
                     job,
                     record: matches!(lazy_mode, LazyMode::Record),
-                    _socket: socket_file,
-                    _dir: pager_dir,
+                    _socket: setup.socket_file,
+                    _dir: setup.pager_dir,
                 })
             }
         };
