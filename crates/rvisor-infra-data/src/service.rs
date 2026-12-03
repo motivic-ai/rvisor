@@ -22,7 +22,7 @@ use crate::auth::{
 };
 use crate::catalog::{
     BlobSpiller, DEFAULT_BLOB_SPILL_THRESHOLD, DEFAULT_EPHEMERAL_TTL_MS, JobFence, ObjectMeta,
-    SessionTable, StoredValue, parse_session_holder_id,
+    ParsedWalValue, SessionTable, StoredValue, parse_session_holder_id,
 };
 use crate::counter::{CounterCasPreview, CounterObject, FrozenCounter};
 use crate::dict::{
@@ -9732,11 +9732,19 @@ impl DataService {
             WAL_CMD_RING_APPEND => {
                 let object_id = r.read_u64()?;
                 let count = r.read_checked_count(5)?;
-                let mut items = Vec::with_capacity(count);
+                let mut parsed = Vec::with_capacity(count);
                 for _ in 0..count {
-                    items.push(self.spiller.decode_wal_value(&mut r)?);
+                    parsed.push(ParsedWalValue::decode(&mut r)?);
                 }
                 finish(r)?;
+                let mut items = Vec::with_capacity(count);
+                for val in parsed {
+                    items.push(
+                        self.spiller
+                            .materialize_wal_value(val)
+                            .map_err(WalApplyError::Storage)?,
+                    );
+                }
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Ring(ref ring) = entry.body
                 {
@@ -9747,12 +9755,16 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let count = r.read_checked_count(4)?;
                 let mut items = Vec::with_capacity(count);
-                if count <= 1 {
-                    for _ in 0..count {
-                        let bytes = r.read_bytes_slice()?;
-                        items.push(self.spiller.store_slice(bytes)?);
-                    }
+                if count == 0 {
                     finish(r)?;
+                } else if count == 1 {
+                    let bytes = r.read_bytes_slice()?;
+                    finish(r)?;
+                    items.push(
+                        self.spiller
+                            .store_slice(bytes)
+                            .map_err(WalApplyError::Storage)?,
+                    );
                 } else {
                     let threshold = self.spiller.threshold();
                     let mut slices = Vec::with_capacity(count);
@@ -9785,7 +9797,11 @@ impl DataService {
                         }
                     } else {
                         for s in slices {
-                            items.push(self.spiller.store_slice(s)?);
+                            items.push(
+                                self.spiller
+                                    .store_slice(s)
+                                    .map_err(WalApplyError::Storage)?,
+                            );
                         }
                     }
                 }
@@ -9800,15 +9816,23 @@ impl DataService {
                 let first_seq = r.read_u64()?;
                 let expire_at_ms = r.read_u64()?;
                 let count = r.read_checked_count(5)?;
-                let mut items = Vec::with_capacity(count);
+                let mut parsed = Vec::with_capacity(count);
                 for _ in 0..count {
-                    items.push(self.spiller.decode_wal_value(&mut r)?);
+                    parsed.push(ParsedWalValue::decode(&mut r)?);
                 }
                 finish(r)?;
                 if first_seq.checked_add(count as u64).is_none() {
                     return Err(WalApplyError::Rejected(DataError::InvalidArgument(
                         "queue sequence range overflows".into(),
                     )));
+                }
+                let mut items = Vec::with_capacity(count);
+                for val in parsed {
+                    items.push(
+                        self.spiller
+                            .materialize_wal_value(val)
+                            .map_err(WalApplyError::Storage)?,
+                    );
                 }
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Queue(ref q) = entry.body
@@ -9864,13 +9888,22 @@ impl DataService {
                 let object_id = r.read_u64()?;
                 let now_ms = r.read_u64()?;
                 let count = r.read_checked_count(9)?;
-                let mut pairs = Vec::with_capacity(count);
+                let mut parsed = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let k = r.read_bytes_vec()?;
-                    let v = self.spiller.decode_wal_value(&mut r)?;
-                    pairs.push((k, v));
+                    let k = r.read_bytes_slice()?;
+                    let v = ParsedWalValue::decode(&mut r)?;
+                    parsed.push((k, v));
                 }
                 finish(r)?;
+                let mut pairs = Vec::with_capacity(count);
+                for (k, v) in parsed {
+                    pairs.push((
+                        k.to_vec(),
+                        self.spiller
+                            .materialize_wal_value(v)
+                            .map_err(WalApplyError::Storage)?,
+                    ));
+                }
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
                 {
@@ -9931,19 +9964,23 @@ impl DataService {
                 }
             }
             WAL_CMD_DICT_TX => {
+                enum ParsedDictTxOp<'a> {
+                    Put(&'a [u8], ParsedWalValue<'a>),
+                    Delete(&'a [u8]),
+                }
                 let object_id = r.read_u64()?;
                 let now_ms = r.read_u64()?;
                 let count = r.read_checked_count(5)?;
-                let mut ops = Vec::with_capacity(count);
+                let mut parsed = Vec::with_capacity(count);
                 for _ in 0..count {
                     let op = r.read_u8()?;
-                    let k = r.read_bytes_vec()?;
+                    let k = r.read_bytes_slice()?;
                     match op {
                         1 => {
-                            let v = self.spiller.decode_wal_value(&mut r)?;
-                            ops.push(PreparedDictTxWrite::Put(k, v));
+                            let v = ParsedWalValue::decode(&mut r)?;
+                            parsed.push(ParsedDictTxOp::Put(k, v));
                         }
-                        2 => ops.push(PreparedDictTxWrite::Delete(k)),
+                        2 => parsed.push(ParsedDictTxOp::Delete(k)),
                         other => {
                             return Err(DataError::InvalidFrame(format!(
                                 "invalid WAL_CMD_DICT_TX op {other}"
@@ -9953,6 +9990,21 @@ impl DataService {
                     }
                 }
                 finish(r)?;
+                let mut ops = Vec::with_capacity(count);
+                for op in parsed {
+                    match op {
+                        ParsedDictTxOp::Put(k, v) => {
+                            let v = self
+                                .spiller
+                                .materialize_wal_value(v)
+                                .map_err(WalApplyError::Storage)?;
+                            ops.push(PreparedDictTxWrite::Put(k.to_vec(), v));
+                        }
+                        ParsedDictTxOp::Delete(k) => {
+                            ops.push(PreparedDictTxWrite::Delete(k.to_vec()));
+                        }
+                    }
+                }
                 // Apply atomically with a SINGLE version bump!
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Dict(ref d) = entry.body
@@ -10066,8 +10118,12 @@ impl DataService {
                 let resolved_at_ms = r.read_u64()?;
                 let is_error = r.read_bool_u8("is_error")?;
                 let error_code = r.read_u32()?;
-                let payload = self.spiller.decode_wal_value(&mut r)?;
+                let parsed = ParsedWalValue::decode(&mut r)?;
                 finish(r)?;
+                let payload = self
+                    .spiller
+                    .materialize_wal_value(parsed)
+                    .map_err(WalApplyError::Storage)?;
                 if let Ok(entry) = self.lookup_object_unchecked(object_id)
                     && let PrimitiveBody::Future(ref f) = entry.body
                 {
