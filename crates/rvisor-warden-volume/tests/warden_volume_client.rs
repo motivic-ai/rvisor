@@ -15576,7 +15576,7 @@ fn concurrent_mount_rename_and_unlink_evicts_only_server_deleted_inode() {
         mount_a.close(h_a).unwrap();
         let bar_attr = mount_b.lookup(ROOT_INODE, "bar").unwrap();
         assert_eq!(bar_attr.inode, foo_a.inode);
-        let h_b = mount_b.open(bar_attr.inode, OpenFlags::READ).unwrap();
+        let h_b = mount_b.open(bar_attr.inode, OpenFlags::READ_ONLY).unwrap();
         assert_eq!(
             mount_b.read(h_b, 0, 64).unwrap(),
             b"live-data-at-bar",
@@ -15668,7 +15668,7 @@ fn concurrent_mount_rename_and_unlink_evicts_only_server_deleted_inode() {
 
         let bar2_attr = mount_b.lookup(ROOT_INODE, "bar2").unwrap();
         assert_eq!(bar2_attr.inode, foo2_a.inode);
-        let h_b = mount_b.open(bar2_attr.inode, OpenFlags::READ).unwrap();
+        let h_b = mount_b.open(bar2_attr.inode, OpenFlags::READ_ONLY).unwrap();
         assert_eq!(
             mount_b.read(h_b, 0, 64).unwrap(),
             b"deferred-flush-at-bar2",
