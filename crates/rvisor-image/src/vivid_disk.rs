@@ -580,7 +580,8 @@ pub fn build_root_lower<S: BlobStore + ?Sized>(
 pub struct RootLower {
     /// The lower, open for reading. It stays readable if its name is removed.
     pub file: File,
-    /// Its name in the cache directory.
+    /// Its name in the cache directory: a regular file when this was returned, to hard-link
+    /// from.
     pub path: PathBuf,
     /// Whether this call built it.
     pub built: bool,
@@ -590,9 +591,11 @@ pub struct RootLower {
 /// named `<hex of root_lower_key>.erofs`.
 ///
 /// A build holds the key's lock file, so of several callers, in this process or another, one
-/// builds and the others wait for its file. A new lower is synced, and its directory entry
-/// after it, before it is handed out. A file found under the name is taken if its superblock
-/// has the key's UUID and gives the file's length; anything else is built over.
+/// builds and the others wait for its file. A new lower is synced before it gets its name, so
+/// a name found after a crash is a whole lower; the name itself is not synced, so a lower built
+/// just before a crash can be gone, and is built again. A regular file found under the name is
+/// taken if its superblock has the key's UUID and gives the file's length. Any other file, a
+/// link or a FIFO there is built over; a directory there is an error.
 pub fn ensure_root_lower<S: BlobStore + ?Sized>(
     store: &S,
     image_id: &BlobId,
@@ -622,16 +625,23 @@ pub fn ensure_root_lower<S: BlobStore + ?Sized>(
         return Ok(lower);
     }
     write_root_lower(store, image_id, &path, true)?;
-    File::open(cache_dir)?.sync_all()?;
     found(true)?.ok_or_else(|| {
         ImageError::InvalidFormat(format!("lower {} is gone or not its key's", path.display()))
     })
 }
 
 fn open_root_lower(path: &Path, key: &Digest) -> io::Result<Option<File>> {
+    let gone = |err: &io::Error| err.kind() == ErrorKind::NotFound;
+    // Looked at before it is opened: a link is not followed, and a FIFO would block the open.
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(err) if gone(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    }
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if gone(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
     let image_bytes = image_bytes_of(&file, &derive_uuid_bytes(FS_UUID_DOMAIN, key))?;

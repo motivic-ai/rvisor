@@ -58,12 +58,18 @@ upper has real `upper` and `work`. A change to what a lower holds for the same i
 version in `ROOT_LOWER_KEY_DOMAIN`.
 
 A worker keeps lowers in one directory through `ensure_root_lower`, which names a lower
-`<hex of root_lower_key>.erofs` and returns it open. Hand a monitor that descriptor and not the
-name, so that removing a name cannot fail a job that was given the lower. A build holds
-`<key>.lock`, syncs the file before the rename and the directory after it; a file found under the
-name is used when its superblock has the key's UUID and gives the file's length, and built over
-otherwise. Later damage to a lower's contents is not detected. Nothing evicts yet: clear the whole
-directory only while no worker runs, and do not delete single files from it.
+`<hex of root_lower_key>.erofs` and returns its path and the file open. The worker hard-links
+the path into the job's directory and gives the monitor that name (`rvisor-worker` forbids
+`unsafe` and cannot pass a descriptor), so removing the cache's name cannot fail a job that has
+its link. A hard link needs the two directories on one file system. Nothing evicts yet. Once something
+does, a link that fails with `NotFound` means: call again. A build holds `<key>.lock`, which
+stays, and syncs the file before the rename, so a name found after a crash is a whole lower; the
+rename is not synced, and a lower built just before a crash can be gone. A regular file found
+under the name is used when its superblock has the key's UUID and gives the file's length; any
+other file, a link or a FIFO is built over, and a directory is an error. Later damage to a
+lower's contents is not detected. A directory filled by `build_root_lower`, which does not sync,
+is emptied once before this function takes it over. Clear the whole directory only while no
+worker runs, and do not delete single files from it.
 
 What the format asks that a listing does not show:
 

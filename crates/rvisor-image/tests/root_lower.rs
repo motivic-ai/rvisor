@@ -1037,6 +1037,25 @@ fn ensure_builds_once_hands_the_lower_out_open_and_builds_over_what_is_not_the_k
     assert!(rebuilt.built);
     assert_eq!(read(&rebuilt), want);
     assert!(!ensure().built);
+
+    // So is a link under the name, here to a lower of the key: the name handed out is a file
+    // that a hard link of it reads as.
+    fs::remove_file(&first.path).unwrap();
+    std::os::unix::fs::symlink("../../direct.erofs", &first.path).unwrap();
+    assert_eq!(fs::read(&first.path).unwrap(), want);
+    let rebuilt = ensure();
+    assert!(rebuilt.built);
+    assert!(fs::symlink_metadata(&rebuilt.path).unwrap().is_file());
+    let linked = tmp.path.join("linked.erofs");
+    fs::hard_link(&rebuilt.path, &linked).unwrap();
+    assert_eq!(fs::read(&linked).unwrap(), want);
+
+    // A directory under the name is an error, and stays.
+    fs::remove_file(&first.path).unwrap();
+    fs::create_dir(&first.path).unwrap();
+    let refused = ensure_root_lower(&store, &image_id, &cache).unwrap_err();
+    assert!(matches!(refused, ImageError::Io(_)), "{refused:?}");
+    assert!(first.path.is_dir());
 }
 
 #[test]
