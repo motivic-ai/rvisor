@@ -1337,6 +1337,17 @@ impl AliasDirectory for ResolvingAliasDirectory {
             AliasAnswer::Pending | AliasAnswer::Absent => None,
         }
     }
+
+    fn resolve_alias_or_pending(
+        &self,
+        tenant_id: TenantId,
+        environment_id: u32,
+        network_id: u64,
+        alias: &str,
+        requester: JobId,
+    ) -> AliasAnswer {
+        self.resolve_alias_or_pending_for(tenant_id, environment_id, network_id, alias, requester)
+    }
 }
 
 impl Drop for ResolvingAliasDirectory {
