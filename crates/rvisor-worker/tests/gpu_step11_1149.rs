@@ -124,8 +124,15 @@ fn write_file(path: &Path, contents: &str) {
 
 fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, body).expect("write script");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    assert!(
+        Command::new("sh")
+            .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+            .arg(&path)
+            .arg(body)
+            .status()
+            .unwrap()
+            .success()
+    );
     path
 }
 
@@ -211,6 +218,7 @@ enum MockCgroupOp {
 
 #[derive(Clone, Debug, Default)]
 struct MockCgroupFactory {
+    crash_before_spawn: bool,
     ops: Arc<Mutex<Vec<MockCgroupOp>>>,
 }
 
@@ -226,6 +234,7 @@ impl MockCgroupFactory {
 
 #[derive(Debug)]
 struct MockCgroupHandle {
+    crash_before_spawn: bool,
     path: PathBuf,
     ops: Arc<Mutex<Vec<MockCgroupOp>>>,
     released: bool,
@@ -237,6 +246,7 @@ impl DeviceCgroupHandle for MockCgroupHandle {
     }
 
     fn confine(&self, _cmd: &mut Command) -> io::Result<()> {
+        assert!(!self.crash_before_spawn, "simulated crash before spawn");
         self.ops
             .lock()
             .unwrap()
@@ -289,6 +299,7 @@ impl DeviceCgroupFactory for MockCgroupFactory {
             name: name.to_owned(),
         });
         Ok(Box::new(MockCgroupHandle {
+            crash_before_spawn: self.crash_before_spawn,
             path,
             ops: Arc::clone(&self.ops),
             released: false,
@@ -301,6 +312,7 @@ impl DeviceCgroupFactory for MockCgroupFactory {
             .unwrap()
             .push(MockCgroupOp::Adopt(path.clone()));
         Box::new(MockCgroupHandle {
+            crash_before_spawn: self.crash_before_spawn,
             path,
             ops: Arc::clone(&self.ops),
             released: true,
@@ -887,6 +899,34 @@ fn persisted_clean_mark_survives_restart_and_cleanup_waits_for_broker_before_scr
 
 #[test]
 fn worker_gpu_job_bypasses_pool_restarts_broker_on_failed_launch_and_cleans_up_in_order() {
+    run_broker_job(BrokerJob::Gpu);
+}
+
+#[test]
+fn gpu_scrub_no_card_by_accident() {
+    run_broker_job(BrokerJob::Cpu);
+}
+
+#[test]
+fn gpu_scrub_changed_uuid_fails_start_and_releases_dirty() {
+    run_broker_job(BrokerJob::ReplaceUuid);
+}
+
+#[test]
+fn gpu_scrub_disappearing_nvidia_fails_broker_restart() {
+    run_broker_job(BrokerJob::RemoveNvidiaOnRetry);
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BrokerJob {
+    Cpu,
+    Gpu,
+    ReplaceUuid,
+    RemoveNvidiaOnRetry,
+}
+
+fn run_broker_job(case: BrokerJob) {
+    let gpu_every_job = case != BrokerJob::Cpu;
     let dir = TempDir::new("gpu11-e2e");
     let sysfs = dir.path().join("sysfs");
     let (whole_slot, _mig_slot) = setup_synthetic_nvidia_sysfs(&sysfs);
@@ -915,12 +955,24 @@ fn worker_gpu_job_bypasses_pool_restarts_broker_on_failed_launch_and_cleans_up_i
 
     let warden_args_log = dir.path().join("warden-args.log");
     let attempt_file = dir.path().join("warden-attempt.txt");
+    if !gpu_every_job {
+        fs::write(&attempt_file, "1").unwrap();
+    }
     let test_exe = std::env::current_exe().expect("current_exe");
+    let before_warden = if case == BrokerJob::RemoveNvidiaOnRetry {
+        format!(
+            "case \" $* \" in *' --gpu-broker '*) rm -f '{}';; esac",
+            sysfs.join("proc/driver/nvidia/version").display()
+        )
+    } else {
+        String::new()
+    };
     let warden_script = write_executable_script(
         dir.path(),
         "fake-warden.sh",
         &format!(
             "#!/bin/sh\n\
+             {before_warden}\n\
              echo \"ARGS: $*\" >> \"{args_log}\"\n\
              SOCK=\"\"\n\
              PREV=\"\"\n\
@@ -961,6 +1013,17 @@ fn worker_gpu_job_bypasses_pool_restarts_broker_on_failed_launch_and_cleans_up_i
     scrub_adapter.scrub_all_dirty();
     assert!(scrub_adapter.slot_state(&whole_slot).unwrap().is_clean());
 
+    if case == BrokerJob::ReplaceUuid {
+        let info = dir
+            .path()
+            .join("sysfs/proc/driver/nvidia/gpus/0000:01:00.0/information");
+        let text = fs::read_to_string(&info).unwrap().replace(
+            &whole_slot.uuid.to_string(),
+            "GPU-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        );
+        fs::write(info, text).unwrap();
+    }
+
     // Fake control plane TCP listener on ephemeral 127.0.0.1:0.
     let cp_listener = TcpListener::bind("127.0.0.1:0").expect("bind control plane");
     let cp_addr: SocketAddr = cp_listener.local_addr().expect("local_addr");
@@ -980,7 +1043,7 @@ fn worker_gpu_job_bypasses_pool_restarts_broker_on_failed_launch_and_cleans_up_i
         vpc_id: 0,
         imds_endpoint: None,
         imds_poll_interval_ms: DEFAULT_IMDS_POLL_INTERVAL_MS,
-        warden_pool_size: 1, // Non-zero pool size to verify GPU jobs bypass the idle pool!
+        warden_pool_size: usize::from(gpu_every_job), // GPU jobs must bypass the idle pool.
         exposure_reserve_ms: None,
         initial_drain_rate_bps: None,
         pass_interval_ms: 0,
@@ -991,6 +1054,9 @@ fn worker_gpu_job_bypasses_pool_restarts_broker_on_failed_launch_and_cleans_up_i
         data_socket: None,
         data_worker_socket: None,
         data_namespace_prefix: None,
+        gpu_scrub_command: None,
+        gpu_scrub_timeout_ms: 60_000,
+        gpu_every_job,
         gpu_broker_cgroup_parent: None,
         gpu_broker_uid: None,
         gpu_broker_gid: None,
@@ -1004,139 +1070,348 @@ fn worker_gpu_job_bypasses_pool_restarts_broker_on_failed_launch_and_cleans_up_i
         gpu_scrub_adapter: Some(Arc::clone(&scrub_adapter) as Arc<dyn GpuScrubAdapter>),
     };
 
-    let worker_handle = thread::spawn(move || rvisor_worker::worker::run(cfg));
-    let mut cp = accept_and_join(&cp_listener);
-
     let job_id = JobId::new(3, 42);
-    let item = make_spawn_item(job_id, 99, 1);
-    send_worker_msg(
-        &mut cp,
-        &WorkerMessage::SpawnBatch(SpawnBatch {
-            leader_term: LeaderTerm(1),
-            lease_term: LeaseTerm(1),
-            items: vec![item],
-        }),
-        10,
-    );
+    let mut broker_guard = BrokerCleanupGuard::new(broker_mgr.clone());
+    broker_guard.track(job_id);
+    thread::scope(|scope| {
+        let worker_handle = scope.spawn(move || rvisor_worker::worker::run(cfg));
+        let mut cp = accept_and_join(&cp_listener);
 
-    let (_, admit) = recv_worker_msg(&mut cp);
-    assert!(matches!(
-        admit,
-        WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
-    ));
-
-    let outcome = wait_for_ready_or_fail(&mut cp, job_id);
-    assert!(
-        matches!(outcome, ReadyOutcome::Ready { .. }),
-        "expected Ready after broker restart + retry, got {outcome:?}"
-    );
-
-    let exit_rec = wait_for_exit_report(&mut cp, job_id);
-    assert_eq!(exit_rec.reason, ExitReason::Exited);
-    assert_eq!(exit_rec.exit_code, 0);
-
-    // Wait for cleanup hook to finish broker teardown + slot dirty mark.
-    assert!(
-        wait_until(Duration::from_secs(3), || {
-            scrub_adapter.slot_state(&whole_slot).unwrap().is_dirty()
-                && cgroup_factory
-                    .ops()
-                    .iter()
-                    .filter(|op| matches!(op, MockCgroupOp::Remove(_)))
-                    .count()
-                    >= 2
-        }),
-        "timed out waiting for GPU slot cleanup & broker teardown; slot={:?} ops={:?}",
-        scrub_adapter.slot_state(&whole_slot),
-        cgroup_factory.ops()
-    );
-
-    drop(cp);
-    worker_handle
-        .join()
-        .expect("worker thread")
-        .expect("worker exit");
-
-    // Ensure no leaked broker if anything went wrong.
-    let _ = broker_mgr.cleanup_job(job_id);
-
-    // 1. Verify broker was spawned TWICE (initial spawn + restart_for_job before warden retry)
-    //    with distinct PIDs.
-    let broker_lines: Vec<String> = fs::read_to_string(&broker_log)
-        .expect("read broker log")
-        .lines()
-        .map(String::from)
-        .collect();
-    assert_eq!(
-        broker_lines.len(),
-        2,
-        "expected 2 broker spawns (initial + restart before retry), got: {broker_lines:?}"
-    );
-    let pids: HashSet<&str> = broker_lines
-        .iter()
-        .filter_map(|l| l.split_whitespace().next())
-        .collect();
-    assert_eq!(
-        pids.len(),
-        2,
-        "restarted broker must have a fresh PID: {broker_lines:?}"
-    );
-
-    // 2. Verify cgroup ops show 2 creates and >= 2 kills & removes (restart + final cleanup).
-    let ops = cgroup_factory.ops();
-    let create_count = ops
-        .iter()
-        .filter(|op| matches!(op, MockCgroupOp::Create { .. }))
-        .count();
-    let kill_count = ops
-        .iter()
-        .filter(|op| matches!(op, MockCgroupOp::Kill(_)))
-        .count();
-    let remove_count = ops
-        .iter()
-        .filter(|op| matches!(op, MockCgroupOp::Remove(_)))
-        .count();
-    assert_eq!(create_count, 2, "expected 2 cgroup creates: {ops:?}");
-    assert!(
-        kill_count >= 2 && remove_count >= 2,
-        "expected both initial and restarted brokers to be killed and removed: {ops:?}"
-    );
-
-    // 3. Verify warden was invoked with GPU flags (bypassing the idle pool!) on BOTH attempts.
-    let warden_lines: Vec<String> = fs::read_to_string(&warden_args_log)
-        .expect("read warden args log")
-        .lines()
-        .map(String::from)
-        .collect();
-    let gpu_warden_lines: Vec<&String> = warden_lines
-        .iter()
-        .filter(|l| l.contains("--gpu-broker"))
-        .collect();
-    assert_eq!(
-        gpu_warden_lines.len(),
-        2,
-        "expected 2 GPU warden launches (attempt 1 fail + attempt 2 retry), got: {warden_lines:?}"
-    );
-    for line in &gpu_warden_lines {
-        assert!(
-            line.contains("--nvidia-driver 580.196.11"),
-            "missing driver: {line}"
+        let item = make_spawn_item(job_id, 99, 1);
+        send_worker_msg(
+            &mut cp,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(1),
+                items: vec![item],
+            }),
+            10,
         );
+
+        let (_, admit) = recv_worker_msg(&mut cp);
+        assert!(matches!(
+            admit,
+            WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted
+        ));
+
+        let outcome = wait_for_ready_or_fail(&mut cp, job_id);
+        if matches!(
+            case,
+            BrokerJob::ReplaceUuid | BrokerJob::RemoveNvidiaOnRetry
+        ) {
+            let difference = if case == BrokerJob::ReplaceUuid {
+                "GPU-bbbbbbbb"
+            } else {
+                "backend is absent"
+            };
+            assert!(
+                matches!(&outcome, ReadyOutcome::Failed { message, .. } if message.contains(&whole_slot.uuid.to_string()) && message.contains(difference)),
+                "{outcome:?}"
+            );
+            assert!(wait_until(Duration::from_secs(3), || scrub_adapter
+                .slot_state(&whole_slot)
+                .unwrap()
+                .is_dirty()));
+            assert_eq!(
+                fs::read_to_string(&broker_log)
+                    .unwrap_or_default()
+                    .lines()
+                    .count(),
+                usize::from(case == BrokerJob::RemoveNvidiaOnRetry)
+            );
+            return;
+        }
         assert!(
-            line.contains("--nvidia-gpu "),
-            "missing --nvidia-gpu: {line}"
+            matches!(outcome, ReadyOutcome::Ready { .. }),
+            "expected Ready after broker restart + retry, got {outcome:?}"
         );
+
+        let exit_rec = wait_for_exit_report(&mut cp, job_id);
+        assert_eq!(exit_rec.reason, ExitReason::Exited);
+        assert_eq!(exit_rec.exit_code, 0);
+
+        if !gpu_every_job {
+            drop(cp);
+            worker_handle.join().unwrap().unwrap();
+            assert!(scrub_adapter.slot_state(&whole_slot).unwrap().is_clean());
+            assert!(!broker_log.exists(), "CPU job started a broker");
+            let args = fs::read_to_string(warden_args_log).unwrap();
+            assert!(args.contains("--control-socket"), "{args}");
+            assert!(
+                !args.contains("--gpu-") && !args.contains("--nvidia-"),
+                "{args}"
+            );
+            return;
+        }
+
+        // Wait for cleanup hook to finish broker teardown + slot dirty mark.
         assert!(
-            line.contains(&format!("--nvidia-driver-layer {}", driver_layer.display())),
-            "missing --nvidia-driver-layer: {line}"
+            wait_until(Duration::from_secs(3), || {
+                scrub_adapter.slot_state(&whole_slot).unwrap().is_dirty()
+                    && cgroup_factory
+                        .ops()
+                        .iter()
+                        .filter(|op| matches!(op, MockCgroupOp::Remove(_)))
+                        .count()
+                        >= 2
+            }),
+            "timed out waiting for GPU slot cleanup & broker teardown; slot={:?} ops={:?}",
+            scrub_adapter.slot_state(&whole_slot),
+            cgroup_factory.ops()
         );
+
+        drop(cp);
+        worker_handle
+            .join()
+            .expect("worker thread")
+            .expect("worker exit");
+
+        // 1. Verify broker was spawned TWICE (initial spawn + restart_for_job before warden retry)
+        //    with distinct PIDs.
+        let broker_lines: Vec<String> = fs::read_to_string(&broker_log)
+            .expect("read broker log")
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            broker_lines.len(),
+            2,
+            "expected 2 broker spawns (initial + restart before retry), got: {broker_lines:?}"
+        );
+        let pids: HashSet<&str> = broker_lines
+            .iter()
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        assert_eq!(
+            pids.len(),
+            2,
+            "restarted broker must have a fresh PID: {broker_lines:?}"
+        );
+
+        // 2. Verify cgroup ops show 2 creates and >= 2 kills & removes (restart + final cleanup).
+        let ops = cgroup_factory.ops();
+        let create_count = ops
+            .iter()
+            .filter(|op| matches!(op, MockCgroupOp::Create { .. }))
+            .count();
+        let kill_count = ops
+            .iter()
+            .filter(|op| matches!(op, MockCgroupOp::Kill(_)))
+            .count();
+        let remove_count = ops
+            .iter()
+            .filter(|op| matches!(op, MockCgroupOp::Remove(_)))
+            .count();
+        assert_eq!(create_count, 2, "expected 2 cgroup creates: {ops:?}");
+        assert!(
+            kill_count >= 2 && remove_count >= 2,
+            "expected both initial and restarted brokers to be killed and removed: {ops:?}"
+        );
+
+        // 3. Verify warden was invoked with GPU flags (bypassing the idle pool!) on BOTH attempts.
+        let warden_lines: Vec<String> = fs::read_to_string(&warden_args_log)
+            .expect("read warden args log")
+            .lines()
+            .map(String::from)
+            .collect();
+        let gpu_warden_lines: Vec<&String> = warden_lines
+            .iter()
+            .filter(|l| l.contains("--gpu-broker"))
+            .collect();
+        assert_eq!(
+            gpu_warden_lines.len(),
+            2,
+            "expected 2 GPU warden launches (attempt 1 fail + attempt 2 retry), got: {warden_lines:?}"
+        );
+        for line in &gpu_warden_lines {
+            assert!(
+                line.contains("--nvidia-driver 580.196.11"),
+                "missing driver: {line}"
+            );
+            assert!(
+                line.contains("--nvidia-gpu "),
+                "missing --nvidia-gpu: {line}"
+            );
+            assert!(
+                line.contains(&format!("--nvidia-driver-layer {}", driver_layer.display())),
+                "missing --nvidia-driver-layer: {line}"
+            );
+        }
+
+        // 4. After job exit and cleanup hook, the slot is marked Dirty awaiting scrub;
+        //    scrubbing transitions it cleanly back to Clean.
+        assert!(scrub_adapter.slot_state(&whole_slot).unwrap().is_dirty());
+        let after_scrub = scrub_adapter.scrub_slot(&whole_slot).expect("scrub slot");
+        assert!(after_scrub.is_clean());
+    });
+}
+
+/// A worker over the fake inventory under `root/sysfs` that scrubs with `command`.
+#[cfg(target_os = "linux")]
+fn scrub_worker_config(root: &Path, addr: &str, command: &Path, timeout_ms: &str) -> WorkerConfig {
+    fs::create_dir_all(root.join("cg")).unwrap();
+    let (uid, gid) = non_root_uid_gid();
+    let mut broker = GpuBrokerConfig::new(
+        root.join("cg"),
+        root.join("brokers"),
+        root.join("unused"),
+        uid,
+        gid,
+    );
+    broker.sysfs_root = root.join("sysfs");
+    let rvisor_worker::CliAction::RunWorker(mut cfg) = rvisor_worker::parse_args(
+        "rvisor-worker",
+        [
+            "--control-plane",
+            addr,
+            "--listen",
+            "127.0.0.1:0",
+            "--blob-dir",
+            root.join("blobs").to_str().unwrap(),
+            "--journal-dir",
+            root.join("journal").to_str().unwrap(),
+            "--gpu-broker-cgroup-parent",
+            root.join("cg").to_str().unwrap(),
+            "--gpu-broker-uid",
+            "1",
+            "--gpu-broker-gid",
+            "1",
+            "--gpu-scrub-command",
+            command.to_str().unwrap(),
+            "--gpu-scrub-timeout-ms",
+            timeout_ms,
+        ],
+    )
+    .unwrap() else {
+        panic!("worker config")
+    };
+    cfg.gpu_every_job = true;
+    cfg.gpu_broker_manager = Some(Arc::new(GpuBrokerManager::new(broker)));
+    cfg
+}
+
+#[cfg(target_os = "linux")]
+fn run_scrub_worker(cfg: WorkerConfig) -> io::Result<()> {
+    rvisor_worker::worker::run_with_worker_binary(cfg, env!("CARGO_BIN_EXE_rvisor-worker").into())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_runs_again_at_every_worker_start() {
+    check_scrub_restart("gpu_scrub_runs_again_at_every_worker_start", true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_restart_without_command_refuses_old_mark() {
+    check_scrub_restart("gpu_scrub_restart_without_command_refuses_old_mark", false);
+}
+
+#[cfg(target_os = "linux")]
+fn check_scrub_restart(test: &str, second_command: bool) {
+    if run_in_isolated_process(test) {
+        return;
     }
+    let dir = TempDir::new("gpu-restart");
+    let root = dir.path();
+    let (card, _) = setup_synthetic_nvidia_sysfs(&root.join("sysfs"));
+    fs::create_dir(root.join("blobs")).unwrap();
+    let calls = root.join("calls");
+    let command = write_executable_script(
+        root,
+        "scrub",
+        &format!(
+            "#!/bin/sh\necho \"$1\" >> \"{}\"\necho \"scrub: clean card=$1 stub\"\n",
+            calls.display()
+        ),
+    );
+    let scrubs = || {
+        fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == card.uuid.to_string())
+            .count()
+    };
+    // The first start must end with the card marked clean, or the second scrub shows nothing.
+    let mark = root
+        .join("journal/gpu-clean-marks")
+        .join(card.stable_filename());
+    for start in 1..=2 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let mut cfg = scrub_worker_config(root, &addr, &command, "10000");
+        let enabled = start == 1 || second_command;
+        if !enabled {
+            cfg.gpu_scrub_command = None;
+        }
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| run_scrub_worker(cfg));
+            let mut cp = accept_and_join(&listener);
+            let scrubbed = if enabled {
+                wait_until(Duration::from_secs(10), || {
+                    scrubs() == start && mark.exists()
+                })
+            } else {
+                assert_refused(&mut cp);
+                scrubs() == 1 && !mark.exists()
+            };
+            drop(cp);
+            worker.join().unwrap().unwrap();
+            assert!(scrubbed, "start {start}: {} scrubs of the card", scrubs());
+        });
+    }
+}
 
-    // 4. After job exit and cleanup hook, the slot is marked Dirty awaiting scrub;
-    //    scrubbing transitions it cleanly back to Clean.
-    assert!(scrub_adapter.slot_state(&whole_slot).unwrap().is_dirty());
-    let after_scrub = scrub_adapter.scrub_slot(&whole_slot).expect("scrub slot");
-    assert!(after_scrub.is_clean());
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_dirty_worker_refuses_at_admission() {
+    for body in ["exit 9", "exec sleep 60"] {
+        let dir = TempDir::new("gpu-refusal");
+        let root = dir.path();
+        setup_synthetic_nvidia_sysfs(&root.join("sysfs"));
+        fs::create_dir(root.join("blobs")).unwrap();
+        let command = write_executable_script(
+            root,
+            "scrub",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\n{body}\n",
+                root.join("pid").display()
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let cfg = scrub_worker_config(root, &addr, &command, "250");
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| run_scrub_worker(cfg));
+            let mut cp = accept_and_join(&listener);
+            assert!(
+                wait_until(Duration::from_secs(4), || {
+                    fs::read_to_string(root.join("pid"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+                }),
+                "scrub child must have been reaped"
+            );
+            let item = make_spawn_item(JobId::new(1, 1), 1, 1);
+            send_worker_msg(
+                &mut cp,
+                &WorkerMessage::SpawnBatch(SpawnBatch {
+                    leader_term: LeaderTerm(1),
+                    lease_term: LeaseTerm(1),
+                    items: vec![item],
+                }),
+                10,
+            );
+            let (_, reply) = recv_worker_msg(&mut cp);
+            assert!(
+                matches!(reply, WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Refused(rvisor_protocol::RefusalReason::NoCapacity)),
+                "{reply:?}"
+            );
+            drop(cp);
+            worker.join().unwrap().unwrap();
+        });
+    }
 }
 
 #[test]
@@ -1163,4 +1438,327 @@ fn exposure_gpu_bytes_updates_tracker_and_triggers_reclaim_pass() {
     tracker.set_job_gpu_bytes(job, 100);
     assert_eq!(tracker.total_exposure_bytes(), 300);
     assert!(!tracker.should_trigger_pass());
+}
+
+#[cfg(target_os = "linux")]
+struct ChildGuard(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl ChildGuard {
+    fn reap(&mut self) -> std::process::ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "child did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        self.reap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_refused(cp: &mut TcpStream) {
+    send_worker_msg(
+        cp,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![make_spawn_item(JobId::new(3, 2), 1, 1)],
+        }),
+        10,
+    );
+    let (_, reply) = recv_worker_msg(cp);
+    assert!(
+        matches!(reply, WorkerMessage::SpawnAdmitReply(ref r) if r.decision == AdmitDecision::Refused(rvisor_protocol::RefusalReason::NoCapacity)),
+        "{reply:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_pre_spawn_record_holds_after_parent_changes() {
+    let dir = TempDir::new("gpu-pending");
+    let root = dir.path();
+    let (card, _) = setup_synthetic_nvidia_sysfs(&root.join("sysfs"));
+    fs::create_dir(root.join("blobs")).unwrap();
+    write_executable_script(root, "scrub", "#!/bin/sh\necho \"scrub: clean card=$1\"\n");
+    let job = JobId::new(1, 17);
+    let old = root.join("old/gpuio-1-17");
+    fs::create_dir_all(&old).unwrap();
+    let mut stand_in = ChildGuard(
+        Command::new("sleep")
+            .arg("120")
+            .current_dir(&old)
+            .spawn()
+            .unwrap(),
+    );
+    fs::write(old.join("cgroup.procs"), stand_in.0.id().to_string()).unwrap();
+    fs::write(old.join("cgroup.kill"), "").unwrap();
+    let (uid, gid) = non_root_uid_gid();
+    let mut cfg = GpuBrokerConfig::new(
+        root.join("old"),
+        root.join("brokers"),
+        "/bin/false",
+        uid,
+        gid,
+    );
+    cfg.sysfs_root = root.join("sysfs");
+    let manager = GpuBrokerManager::with_cgroup_factory(
+        cfg,
+        Arc::new(MockCgroupFactory {
+            crash_before_spawn: true,
+            ..Default::default()
+        }),
+    );
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        manager.prepare_and_spawn(job, &[card])
+    }));
+    assert!(crash.is_err());
+    let pending = manager.load_record(job).unwrap().expect("pre-spawn record");
+    assert_eq!(pending.pid, None);
+    assert_eq!(pending.cgroup_path, old);
+    drop(manager);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut worker = spawn_scrub_worker(root, &listener);
+    let mut cp = accept_and_join(&listener);
+    assert_refused(&mut cp);
+    drop(cp);
+    assert!(worker.reap().success());
+    assert_eq!(fs::read_to_string(old.join("cgroup.kill")).unwrap(), "1");
+    assert!(stand_in.0.try_wait().unwrap().is_none());
+    assert!(root.join("brokers/broker-1-17.state").is_file());
+    assert!(
+        !root
+            .join("journal/gpu-clean-marks")
+            .join(card.stable_filename())
+            .exists()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_failed_orphan_teardown_holds_two_restarts() {
+    let dir = TempDir::new("gpu-orphan");
+    let root = dir.path();
+    setup_synthetic_nvidia_sysfs(&root.join("sysfs"));
+    fs::create_dir(root.join("blobs")).unwrap();
+    write_executable_script(
+        root,
+        "scrub",
+        &format!("#!/bin/sh\ntouch '{}'\n", root.join("ran").display()),
+    );
+    let mut broker = ChildGuard(Command::new("sleep").arg("120").spawn().unwrap());
+    let job = JobId::new(1, 17);
+    let cgroup = root.join("cg/gpuio-1-17");
+    fs::create_dir_all(&cgroup).unwrap();
+    // On a normal filesystem this file prevents rmdir. The stand-in keeps its access.
+    fs::write(cgroup.join("cgroup.kill"), "").unwrap();
+    let record = root.join("brokers/broker-1-17.state");
+    let socket = root.join("brokers/gpuio-1-17.sock");
+    write_file(
+        &record,
+        &format!(
+            "rvisor-gpu-broker-v1\njob_id={job}\npid={}\ncgroup_path={}\nsocket_path={}\n",
+            broker.0.id(),
+            cgroup.display(),
+            socket.display()
+        ),
+    );
+    for _ in 0..2 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut worker = spawn_scrub_worker(root, &listener);
+        let mut cp = accept_and_join(&listener);
+        assert_refused(&mut cp);
+        drop(cp);
+        assert!(worker.reap().success());
+        assert_eq!(fs::read_to_string(cgroup.join("cgroup.kill")).unwrap(), "1");
+        assert!(record.is_file(), "failed teardown lost its record");
+        assert!(broker.0.try_wait().unwrap().is_none());
+        assert!(!root.join("ran").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_unreadable_inventory_has_no_capacity_without_command() {
+    let dir = TempDir::new("gpu-unknown");
+    let root = dir.path();
+    let sysfs = root.join("sysfs");
+    let (slot, _) = setup_synthetic_nvidia_sysfs(&sysfs);
+    fs::remove_dir_all(sysfs.join("proc/driver/nvidia/gpus/0000:02:00.0")).unwrap();
+    let info = sysfs.join("proc/driver/nvidia/gpus/0000:01:00.0/information");
+    let text = fs::read_to_string(&info)
+        .unwrap()
+        .replace(&slot.uuid.to_string(), "unreadable");
+    fs::write(info, text).unwrap();
+    fs::create_dir(root.join("blobs")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = scrub_worker_config(
+        root,
+        &listener.local_addr().unwrap().to_string(),
+        Path::new("unused"),
+        "10000",
+    );
+    cfg.gpu_scrub_command = None;
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| run_scrub_worker(cfg).unwrap());
+        let mut cp = accept_and_join(&listener);
+        assert_refused(&mut cp);
+        drop(cp);
+        worker.join().unwrap();
+    });
+}
+
+/// Run the worker in a child so the test can kill it through its own handle.
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_worker_child() {
+    let Some(root) = std::env::var_os("SCRUB_TEST_WORKER_ROOT") else {
+        return;
+    };
+    let root = Path::new(&root);
+    let cfg = scrub_worker_config(
+        root,
+        &std::env::var("SCRUB_TEST_ADDR").unwrap(),
+        &root.join("scrub"),
+        "60000",
+    );
+    run_scrub_worker(cfg).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_scrub_worker(root: &Path, listener: &TcpListener) -> ChildGuard {
+    ChildGuard(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "gpu_scrub_worker_child", "--nocapture"])
+            .env("SCRUB_TEST_WORKER_ROOT", root)
+            .env(
+                "SCRUB_TEST_ADDR",
+                listener.local_addr().unwrap().to_string(),
+            )
+            .spawn()
+            .unwrap(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_in_isolated_process(test: &str) -> bool {
+    if std::env::var_os("SCRUB_TEST_ISOLATED").is_none() {
+        let mut helper = ChildGuard(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env("SCRUB_TEST_ISOLATED", "1")
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = helper.0.try_wait().unwrap() {
+                assert!(status.success());
+                return true;
+            }
+            assert!(Instant::now() < deadline, "isolated test did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn check_scrub_lifetime(test: &str, kill_worker: bool) {
+    use rustix::process::{Pid, Signal, WaitOptions, kill_process, set_child_subreaper, waitpid};
+    if run_in_isolated_process(test) {
+        return;
+    }
+
+    set_child_subreaper(Some(Pid::INIT)).unwrap();
+    struct Adopted(Pid);
+    impl Drop for Adopted {
+        fn drop(&mut self) {
+            if let Ok(None) = waitpid(Some(self.0), WaitOptions::NOHANG) {
+                let _ = kill_process(self.0, Signal::KILL);
+                assert!(wait_until(Duration::from_secs(4), || waitpid(
+                    Some(self.0),
+                    WaitOptions::NOHANG
+                )
+                .unwrap()
+                .is_some()));
+            }
+        }
+    }
+
+    let dir = TempDir::new("gpu-lifetime");
+    let root = dir.path();
+    let (card, _) = setup_synthetic_nvidia_sysfs(&root.join("sysfs"));
+    fs::create_dir(root.join("blobs")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let body = if kill_worker {
+        "echo $$ > pid; exec sleep 60"
+    } else {
+        "exec 3>held; flock -x 3 || exit 1; sleep 60 & echo $! > pid; echo \"scrub: clean card=$1 stub\"; exit 0"
+    };
+    write_executable_script(
+        root,
+        "scrub",
+        &format!("#!/bin/sh\ncd '{}' || exit 1\n{body}\n", root.display()),
+    );
+    let mut worker = spawn_scrub_worker(root, &listener);
+    let cp = accept_and_join(&listener);
+    let pid = || {
+        fs::read_to_string(root.join("pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+            .and_then(Pid::from_raw)
+    };
+    assert!(wait_until(Duration::from_secs(4), || pid().is_some()));
+    let adopted = Adopted(pid().unwrap());
+    if kill_worker {
+        worker.0.kill().unwrap();
+        worker.reap();
+    } else {
+        let mark = root
+            .join("journal/gpu-clean-marks")
+            .join(card.stable_filename());
+        assert!(wait_until(Duration::from_secs(4), || mark.exists()));
+        let held = fs::File::open(root.join("held")).unwrap();
+        held.try_lock()
+            .expect("slot marked clean with descendant holding file");
+    }
+    assert!(
+        wait_until(Duration::from_secs(4), || waitpid(
+            Some(adopted.0),
+            WaitOptions::NOHANG
+        )
+        .is_ok_and(|status| status.is_some())),
+        "scrub process survived"
+    );
+    drop(cp);
+    if !kill_worker {
+        assert!(worker.reap().success());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_worker_death_kills_command() {
+    check_scrub_lifetime("gpu_scrub_worker_death_kills_command", true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_clean_exit_kills_descendant_before_mark() {
+    check_scrub_lifetime("gpu_scrub_clean_exit_kills_descendant_before_mark", false);
 }

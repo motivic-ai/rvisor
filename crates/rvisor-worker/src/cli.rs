@@ -99,6 +99,9 @@ impl Personality {
                    --data-socket <path>          Forward sandbox /run/rvisor/data to rvisor-infra-data Unix socket\n\
                    --data-worker-socket <path>   Connect sandbox /run/rvisor/data to local worker-data relay socket\n\
                    --data-namespace-prefix <str> Per-tenant --data-namespace prefix (default: tenant)\n\
+                   --gpu-scrub-command <path>   Run <path> <card UUID> to scrub and health-check a whole card\n\
+                   --gpu-scrub-timeout-ms <n>   Scrub command timeout in milliseconds (default: 60000)\n\
+                   --gpu-every-job              This worker serves GPU jobs only, one card each, until SpawnItem carries the request\n\
                    --gpu-broker-cgroup-parent <dir> Parent cgroup v2 dir for confined gpuio brokers\n\
                    --gpu-broker-uid <uid>        Non-root UID for confined gpuio broker processes\n\
                    --gpu-broker-gid <gid>        Non-root GID for confined gpuio broker processes\n\
@@ -243,6 +246,9 @@ pub struct WorkerConfig {
     /// Optional prefix for per-tenant `--data-namespace` (`--data-namespace-prefix`).
     /// Defaults to `"tenant"`, producing `"{prefix}-{tenant_id}"` (e.g. `"tenant-42"`).
     pub data_namespace_prefix: Option<String>,
+    pub gpu_scrub_command: Option<PathBuf>,
+    pub gpu_scrub_timeout_ms: u64,
+    pub gpu_every_job: bool,
     /// Optional parent cgroup v2 directory for confined `gpuio` brokers
     /// (`--gpu-broker-cgroup-parent`). When set together with non-root
     /// `gpu_broker_uid` / `gpu_broker_gid`, `worker::run` constructs a
@@ -275,7 +281,10 @@ pub struct WorkerConfig {
     /// enabling deterministic testing without root/BPF).
     pub gpu_broker_manager: Option<Arc<GpuBrokerManager>>,
     /// Optional injected [`GpuScrubAdapter`] (overrides default/persisted scrub
-    /// initialization in `worker::run`).
+    /// initialization in `worker::run`). Which of its slots are clean at start is the
+    /// embedder's to decide: the worker neither clears its marks nor scrubs for it, so the
+    /// rule that a slot is clean only once this run has scrubbed it holds for the adapter the
+    /// worker opens itself and not for this one.
     pub gpu_scrub_adapter: Option<Arc<dyn GpuScrubAdapter>>,
 }
 
@@ -308,6 +317,9 @@ impl fmt::Debug for WorkerConfig {
             .field("data_worker_socket", &self.data_worker_socket)
             .field("data_namespace_prefix", &self.data_namespace_prefix)
             .field("gpu_broker_cgroup_parent", &self.gpu_broker_cgroup_parent)
+            .field("gpu_scrub_command", &self.gpu_scrub_command)
+            .field("gpu_scrub_timeout_ms", &self.gpu_scrub_timeout_ms)
+            .field("gpu_every_job", &self.gpu_every_job)
             .field("gpu_broker_uid", &self.gpu_broker_uid)
             .field("gpu_broker_gid", &self.gpu_broker_gid)
             .field("nvidia_driver_layer", &self.nvidia_driver_layer)
@@ -365,6 +377,9 @@ impl PartialEq for WorkerConfig {
             && self.data_worker_socket == other.data_worker_socket
             && self.data_namespace_prefix == other.data_namespace_prefix
             && self.gpu_broker_cgroup_parent == other.gpu_broker_cgroup_parent
+            && self.gpu_scrub_command == other.gpu_scrub_command
+            && self.gpu_scrub_timeout_ms == other.gpu_scrub_timeout_ms
+            && self.gpu_every_job == other.gpu_every_job
             && self.gpu_broker_uid == other.gpu_broker_uid
             && self.gpu_broker_gid == other.gpu_broker_gid
             && self.nvidia_driver_layer == other.nvidia_driver_layer
@@ -384,6 +399,24 @@ impl PartialEq for WorkerConfig {
 impl Eq for WorkerConfig {}
 
 impl WorkerConfig {
+    pub(crate) fn validate_gpu_broker(&self) -> Result<(), String> {
+        if (self.gpu_every_job || self.gpu_scrub_command.is_some())
+            && self.gpu_broker_manager.is_none()
+            && (self.gpu_broker_cgroup_parent.is_none()
+                || !matches!(self.gpu_broker_uid, Some(1..))
+                || self.gpu_broker_gid.is_none())
+        {
+            let flag = if self.gpu_every_job {
+                "--gpu-every-job"
+            } else {
+                "--gpu-scrub-command"
+            };
+            return Err(format!(
+                "{flag} requires --gpu-broker-cgroup-parent, a non-root --gpu-broker-uid and --gpu-broker-gid, or an injected broker manager"
+            ));
+        }
+        Ok(())
+    }
     /// Attach an admission-time [`SpecValidatorHook`].
     pub fn with_spec_validator(mut self, validator: Arc<dyn SpecValidatorHook>) -> Self {
         self.spec_validator = Some(validator);
@@ -567,6 +600,9 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut data_worker_socket: Option<PathBuf> = None;
     let mut data_namespace_prefix: Option<String> = None;
     let mut gpu_broker_cgroup_parent: Option<PathBuf> = None;
+    let mut gpu_scrub_command = None;
+    let mut gpu_scrub_timeout_ms = None;
+    let mut gpu_every_job = false;
     let mut gpu_broker_uid: Option<u32> = None;
     let mut gpu_broker_gid: Option<u32> = None;
     let mut nvidia_driver_layer: Option<PathBuf> = None;
@@ -734,6 +770,14 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                 gpu_broker_cgroup_parent =
                     Some(PathBuf::from(next_val("--gpu-broker-cgroup-parent")?));
             }
+            "--gpu-scrub-command" => gpu_scrub_command = Some(next_val(flag)?.into()),
+            "--gpu-scrub-timeout-ms" => {
+                let n = next_val(flag)?
+                    .parse::<std::num::NonZeroU64>()
+                    .map_err(|e| format!("invalid {flag}: {e}"))?;
+                gpu_scrub_timeout_ms = Some(n.get());
+            }
+            "--gpu-every-job" if inline_val.is_none() => gpu_every_job = true,
             "--gpu-broker-uid" => {
                 let raw = next_val("--gpu-broker-uid")?;
                 let parsed = raw
@@ -861,7 +905,13 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         );
     }
 
-    Ok(WorkerConfig {
+    if gpu_scrub_timeout_ms.is_some() && gpu_scrub_command.is_none() {
+        return Err("--gpu-scrub-timeout-ms requires --gpu-scrub-command".into());
+    }
+    let config = WorkerConfig {
+        gpu_scrub_command,
+        gpu_scrub_timeout_ms: gpu_scrub_timeout_ms.unwrap_or(60_000),
+        gpu_every_job,
         control_plane,
         listen,
         blob_dir,
@@ -898,7 +948,9 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,
-    })
+    };
+    config.validate_gpu_broker()?;
+    Ok(config)
 }
 
 fn parse_egress_block(raw: &str) -> Option<(std::net::Ipv4Addr, u16, u16)> {
@@ -1087,6 +1139,9 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace_prefix: None,
+                gpu_scrub_command: None,
+                gpu_scrub_timeout_ms: 60_000,
+                gpu_every_job: false,
                 gpu_broker_cgroup_parent: None,
                 gpu_broker_uid: None,
                 gpu_broker_gid: None,
@@ -1100,6 +1155,85 @@ mod tests {
                 gpu_scrub_adapter: None,
             })
         );
+    }
+
+    #[test]
+    fn gpu_scrub_flags_validate_timeout_and_broker() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "--control-plane",
+                "127.0.0.1:0",
+                "--listen",
+                "127.0.0.1:0",
+                "--blob-dir",
+                ".",
+                "--journal-dir",
+                ".",
+            ];
+            args.extend_from_slice(extra);
+            parse_worker_args(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
+        };
+        assert!(
+            parse(&["--gpu-scrub-command", "scrub"])
+                .unwrap_err()
+                .contains("--gpu-scrub-command requires")
+        );
+        assert_eq!(parse(&[]).unwrap().gpu_scrub_timeout_ms, 60_000);
+        let mut invalid = parse(&[]).unwrap();
+        invalid.gpu_scrub_command = Some("scrub".into());
+        assert_eq!(
+            crate::worker::run(invalid).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(
+            parse(&[
+                "--gpu-scrub-command",
+                "scrub",
+                "--gpu-scrub-timeout-ms",
+                "0"
+            ])
+            .unwrap_err()
+            .contains("--gpu-scrub-timeout-ms")
+        );
+        assert!(
+            parse(&["--gpu-scrub-timeout-ms", "5"])
+                .unwrap_err()
+                .contains("requires --gpu-scrub-command")
+        );
+        let broker = [
+            "--gpu-broker-cgroup-parent",
+            ".",
+            "--gpu-broker-uid",
+            "1",
+            "--gpu-broker-gid",
+            "1",
+        ];
+        for omitted in 0..3 {
+            let mut args = vec!["--gpu-every-job"];
+            for (i, pair) in broker.chunks(2).enumerate() {
+                if i != omitted {
+                    args.extend_from_slice(pair);
+                }
+            }
+            assert!(
+                parse(&args)
+                    .unwrap_err()
+                    .contains("--gpu-every-job requires")
+            );
+        }
+        let mut args = broker.to_vec();
+        args.extend([
+            "--gpu-every-job",
+            "--gpu-scrub-command",
+            "scrub",
+            "--gpu-scrub-timeout-ms",
+            "42",
+        ]);
+        let config = parse(&args).unwrap();
+        assert!(config.gpu_every_job);
+        assert_eq!(config.gpu_scrub_command, Some("scrub".into()));
+        assert_eq!(config.gpu_scrub_timeout_ms, 42);
+        assert!(!parse(&broker).unwrap().gpu_every_job);
     }
 
     #[test]
@@ -1337,6 +1471,9 @@ mod tests {
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace_prefix: None,
+                gpu_scrub_command: None,
+                gpu_scrub_timeout_ms: 60_000,
+                gpu_every_job: false,
                 gpu_broker_cgroup_parent: None,
                 gpu_broker_uid: None,
                 gpu_broker_gid: None,

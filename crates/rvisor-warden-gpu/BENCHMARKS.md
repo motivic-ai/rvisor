@@ -393,6 +393,7 @@ version: an exact version-tree match; else the newest profile of the same driver
 ("unqualified, nearest-lower fallback": every layout and control size the probe uses is
 identical from 570.133.07 through 620.70.10); else it fails closed with the reason and
 skips the RM/UVM probes. `--abi-profile <tree version>` overrides the choice.
+`--only identity`, which is not part of this script's report, uses no profile.
 The RM sequences follow what gVisor's nvproxy forwards and tinygrad's NV backend issues.
 The Custom Storage test is compiled only against CUDA 13.4+ headers; with older headers the
 script rebuilds without it and the report says so.
