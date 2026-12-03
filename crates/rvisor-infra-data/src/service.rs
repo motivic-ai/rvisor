@@ -3585,13 +3585,15 @@ impl DataService {
         let _view = self.serving_fences()?;
         let cell = self.fence_cell(job_id);
         let order = cell.order.write().unwrap_or_else(|e| e.into_inner());
-        let (highest, committed) = {
+        let (highest, committed, superseded_oids) = {
             let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             (
                 sessions.highest_fence(job_id),
                 sessions.committed_fence(job_id),
+                sessions.superseded_ephemeral_objects(job_id, fence),
             )
         };
+        let entries = self.catalog_entries(&superseded_oids);
         match highest {
             Some(highest) if fence < highest => {
                 self.grant_refused_fenced.fetch_add(1, Ordering::Relaxed);
@@ -3611,6 +3613,11 @@ impl DataService {
                 w.write_u64(now_ms);
                 let _term = (admitted_term != 0).then(|| AdmittedTerm::enter(admitted_term));
                 if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
+                    if err.outcome_unknown() {
+                        for entry in &entries {
+                            entry.retire_if_live(Retirement::DeleteUnconfirmed);
+                        }
+                    }
                     if matches!(err, DataError::Timeout(_)) {
                         self.mark_fence_unconfirmed(&cell, job_id, fence);
                     }
