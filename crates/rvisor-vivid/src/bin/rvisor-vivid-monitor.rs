@@ -294,7 +294,7 @@ Optional:
         };
         if overlay.is_some() && cmdline.as_deref().is_some_and(sets_overlay_disk) {
             return Err(
-                "--cmdline may not set rvisor.lower or rvisor.upper with --lower-disk and --upper-disk"
+                "--cmdline may not name rvisor.lower or rvisor.upper with --lower-disk and --upper-disk"
                     .into(),
             );
         }
@@ -328,14 +328,17 @@ Optional:
         })))
     }
 
-    /// Whether the text names a disk to the runtime's init, which reads up to a bare `--`.
+    /// Whether any piece of the text could reach the runtime's init as one of its two disk
+    /// words. Wider than the init's own reading on purpose: quotes and a bare `--` change what
+    /// the init reads, and this splits at every quote and looks past every `--`.
     fn sets_overlay_disk(cmdline: &str) -> bool {
         cmdline
-            .split_ascii_whitespace()
-            .take_while(|word| *word != "--")
-            .any(|word| {
-                let key = word.trim_start_matches('"').split('=').next();
-                matches!(key, Some("rvisor.lower" | "rvisor.upper"))
+            .split(|c: char| c.is_ascii_whitespace() || c == '\x0b' || c == '"')
+            .any(|piece| {
+                matches!(
+                    piece.split('=').next(),
+                    Some("rvisor.lower" | "rvisor.upper")
+                )
             })
     }
 
@@ -462,7 +465,7 @@ Optional:
                 "lower",
                 "--upper-disk=upper",
                 "--cmdline",
-                "rvisor.lower_opts=dax=always -- rvisor.lower=/dev/x",
+                "rvisor.lower_opts=dax=always rvisor.overlay_opts=index=off -- arg",
             ]))
             .expect("valid overlay");
             let Action::Run(cfg) = action else {
@@ -479,7 +482,7 @@ Optional:
             assert_eq!(cfg.initrd, Some("initrd".into()));
             assert_eq!(
                 cfg.cmdline,
-                "rvisor.lower_opts=dax=always -- rvisor.lower=/dev/x"
+                "rvisor.lower_opts=dax=always rvisor.overlay_opts=index=off -- arg"
             );
         }
 
@@ -506,16 +509,7 @@ Optional:
                         "--cmdline",
                         "quiet rvisor.upper=/dev/vdc",
                     ],
-                    "--cmdline may not set",
-                ),
-                (
-                    &[
-                        "--lower-disk=l",
-                        "--upper-disk=u",
-                        "--initrd=i",
-                        "--cmdline=\"rvisor.lower=/dev/vdc\"",
-                    ],
-                    "--cmdline may not set",
+                    "--cmdline may not name",
                 ),
                 (
                     &["--lower-disk=l", "--lower-disk=m"],
@@ -530,6 +524,49 @@ Optional:
                 argv.extend(args(flags));
                 let err = parse_args(argv).err().unwrap();
                 assert!(err.contains(reason), "{flags:?}: {err}");
+            }
+        }
+
+        #[test]
+        fn overlay_refuses_a_cmdline_that_names_its_disks() {
+            for cmdline in [
+                "rvisor.lower=/dev/vdc",
+                "quiet rvisor.upper=/dev/vdc",
+                "\"rvisor.lower=/dev/vdc\"",
+                "rvisor.upper=\"/dev/vdc\"",
+                "rvisor.lower",
+                "\"rvisor.upper\"",
+                "label=\"a -- b\" rvisor.upper=/dev/vda",
+                "quiet\x0brvisor.lower=/dev/vdb",
+                "quiet\trvisor.lower=/dev/vdb",
+                "-- rvisor.lower=/dev/vdc",
+            ] {
+                let err = parse_args(args(&[
+                    "--job-dir",
+                    "job",
+                    "--kernel",
+                    "kernel",
+                    "--initrd=i",
+                    "--lower-disk=l",
+                    "--upper-disk=u",
+                    "--cmdline",
+                    cmdline,
+                ]))
+                .err()
+                .unwrap_or_else(|| panic!("accepted {cmdline:?}"));
+                assert!(err.contains("--cmdline may not name"), "{cmdline:?}: {err}");
+                assert!(
+                    parse_args(args(&[
+                        "--job-dir",
+                        "job",
+                        "--kernel",
+                        "kernel",
+                        "--cmdline",
+                        cmdline
+                    ]))
+                    .is_ok(),
+                    "refused {cmdline:?} without the pair"
+                );
             }
         }
 
