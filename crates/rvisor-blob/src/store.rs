@@ -735,9 +735,9 @@ mod tests {
         store.put(&id, data).unwrap();
         let path = store.blob_path(&id).unwrap();
         let key = format_key(&id).unwrap();
-        let names_key = |res: Result<(), BlobError>, kind: Option<ErrorKind>| {
+        let names_key = |res: Result<(), BlobError>, kind: ErrorKind| {
             matches!(res, Err(BlobError::Io(err))
-                if err.to_string().contains(&key) && kind.is_none_or(|kind| err.kind() == kind))
+                if err.to_string().contains(&key) && err.kind() == kind)
         };
 
         fs::remove_file(&path).unwrap();
@@ -770,15 +770,12 @@ mod tests {
         let got = reader.join().unwrap();
         assert!(
             got.into_iter()
-                .all(|res| names_key(res, Some(ErrorKind::InvalidInput)))
+                .all(|res| names_key(res, ErrorKind::InvalidInput))
         );
 
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        assert!(names_key(
-            store.get(&id).map(drop),
-            Some(ErrorKind::InvalidInput)
-        ));
+        assert!(names_key(store.get(&id).map(drop), ErrorKind::InvalidInput));
 
         // A socket cannot be opened; the error is the system's, with the key. It is bound
         // under a short name, since a socket's path has a small limit.
@@ -786,8 +783,14 @@ mod tests {
         let short = dir.0.join("s");
         let _socket = std::os::unix::net::UnixListener::bind(&short).unwrap();
         fs::rename(&short, &path).unwrap();
-        assert!(names_key(store.get(&id).map(drop), None));
-        assert!(names_key(store.get_range(&id, 0, 1).map(drop), None));
+        let system = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap_err()
+            .kind();
+        assert!(names_key(store.get(&id).map(drop), system));
+        assert!(names_key(store.get_range(&id, 0, 1).map(drop), system));
     }
 
     #[test]
