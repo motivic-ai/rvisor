@@ -20,7 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_kernel_core::PlatformError;
 use rvisor_protocol::{ExitReason, ExitRecord, RECORD_VERSION, WardenExecResult};
 use rvisor_warden_control::{
-    ControlCommand, ControlError, ControlHandle, ExitJournal, WardenControlServer,
+    ControlCommand, ControlError, ControlHandle, ExitJournal, WardenControlConfig,
+    WardenControlServer,
 };
 
 use crate::block::{Block, BlockBackend, FileBlockBackend};
@@ -47,6 +48,9 @@ const BLOCK_QUEUE_SIZE: u16 = 256;
 const CONSOLE_OUTPUT_RING_BYTES: usize = 64 * 1024;
 const CONSOLE_INPUT_RING_BYTES: usize = 4096;
 const CAPTURED_OUTPUT_BYTES: usize = 4096;
+// Requested `SO_SNDBUF` for accepted control sockets; Linux doubles this to 212,992 bytes,
+// bounding per-client kernel buffering independently of host `net.core.wmem_default`.
+const CONTROL_SEND_BUFFER_BYTES: usize = 106_496;
 
 const IDLE_RECV_TIMEOUT: Duration = Duration::from_millis(50);
 const SUPERVISE_SLICE: Duration = Duration::from_millis(10);
@@ -231,8 +235,14 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
     create_parent_dir(&config.control_socket, "create control socket directory")?;
     create_parent_dir(&config.exit_journal, "create exit journal directory")?;
 
-    let server =
-        WardenControlServer::bind(&config.control_socket).map_err(MonitorError::Control)?;
+    let server = WardenControlServer::bind_with_config(
+        &config.control_socket,
+        WardenControlConfig {
+            send_buffer_size: Some(CONTROL_SEND_BUFFER_BYTES),
+            ..WardenControlConfig::default()
+        },
+    )
+    .map_err(MonitorError::Control)?;
 
     let (start_req, machine, agent_socket) = loop {
         match server.recv_command_timeout(IDLE_RECV_TIMEOUT) {

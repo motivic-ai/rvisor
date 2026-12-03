@@ -2079,22 +2079,12 @@ mod linux_agent {
             return;
         };
         vm.ready();
-        // A result of 983,040 bytes that its client does not read. Where a control socket has
-        // the kernel's default buffer of 212,992 bytes its writer stalls on it, and the server
-        // closes a connection whose write makes no progress for two seconds. Where the buffer
-        // is larger nothing stalls and this test shows order alone; `Answers` has a unit test
-        // with a writer that cannot finish.
+        // A result of 983,040 bytes that its client does not read. The monitor binds its
+        // control server with a 106,496-byte requested send buffer (212,992 bytes effective on
+        // Linux after kernel doubling), so this frame exceeds the socket send buffer regardless
+        // of the host's `net.core.wmem_default` and stalls the client's writer thread until
+        // read (or closed after the server's two-second write timeout).
         const FILL: &str = "dd if=/dev/zero bs=65536 count=15 2>/dev/null";
-        match fs::read_to_string("/proc/sys/net/core/wmem_default") {
-            Ok(size)
-                if size
-                    .trim()
-                    .parse()
-                    .is_ok_and(|size: usize| size < 15 * 65536) => {}
-            size => eprintln!(
-                "a control socket may hold a whole result ({size:?}): stall not exercised"
-            ),
-        }
         let sh = |client: &mut UnixStream, id, script: &str| {
             send_exec(client, id, &["/bin/sh", "-c", script], 10_000)
         };
@@ -2147,6 +2137,35 @@ mod linux_agent {
         };
         assert_eq!((hdr.correlation_id, msg), (12, refusal));
         assert_eq!(result(&mut stalled, 13), exited(0, b"", b""));
+
+        // A peer that never reads must actually stall on the 983,040-byte frame against the
+        // monitor's fixed send buffer and be closed by the server's two-second write timeout
+        // without delaying the healthy client. On Linux, `write_all` takes two `SO_SNDTIMEO`
+        // intervals to error after a partial write (the first `write` queues `SO_SNDBUF`, waits
+        // one timeout, and returns the short count; the second waits one timeout and fails).
+        let mut abandoned = UnixStream::connect(&vm.socket).unwrap();
+        sh(&mut abandoned, 30, FILL);
+        sh(&mut abandoned, 31, "echo 1 >/fourth");
+        await_file(&mut vm, 23, "/fourth");
+        let stall_deadline = Instant::now() + std::time::Duration::from_millis(4600);
+        while Instant::now() < stall_deadline {
+            sh(&mut vm.client, 24, "true");
+            assert_eq!(result(&mut vm.client, 24), exited(0, b"", b""));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        abandoned
+            .set_read_timeout(Some(CONTROL_TIMEOUT))
+            .expect("set abandoned read timeout");
+        let mut partial = Vec::new();
+        std::io::Read::read_to_end(&mut abandoned, &mut partial)
+            .expect("abandoned peer should see EOF after write timeout");
+        assert!(
+            partial.len() < 15 * 65536,
+            "abandoned client received {} bytes (>= {}), so the 983,040-byte frame did not stall",
+            partial.len(),
+            15 * 65536
+        );
+        drop(abandoned);
 
         sh(&mut stalled, 14, FILL);
         sh(&mut stalled, 15, "echo 1 >/third");

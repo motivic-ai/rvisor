@@ -543,6 +543,7 @@ fn malformed_truncated_oversized_and_stalled_frames_handled_gracefully() {
         frame_read_timeout: Duration::from_millis(120),
         write_timeout: Duration::from_secs(2),
         max_clients: 16,
+        ..WardenControlConfig::default()
     };
     let server = WardenControlServer::bind_with_config(&sock_path, cfg).unwrap();
 
@@ -2261,4 +2262,73 @@ fn write_timeout_closes_stalled_client_and_blocks_later_frames() {
         0,
         "bytes followed EOF or truncated frame on stalled client"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn send_buffer_size_stalls_unread_payload_independently_of_host_default() {
+    use rvisor_protocol::{WardenExec, WardenExecResult};
+
+    let tmp = TempDir::new("rvisor-wc-sndbuf-stall");
+    let sock_path = tmp.0.join("warden.sock");
+    let write_timeout = Duration::from_millis(80);
+    let cfg = WardenControlConfig {
+        write_timeout,
+        send_buffer_size: Some(16 * 1024),
+        ..WardenControlConfig::default()
+    };
+    let server = WardenControlServer::bind_with_config(&sock_path, cfg).unwrap();
+
+    let mut client = connect_client(&sock_path);
+    write_frame(
+        &mut client,
+        1,
+        &WardenControlMessage::StartColdBoot(sample_start(30_000)),
+    )
+    .unwrap();
+    let _ = server
+        .recv_command_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    server.notify_ready().unwrap();
+    assert_eq!(recv_msg(&mut client), (1, WardenControlMessage::Ready));
+
+    let exec_req = WardenExec {
+        argv: vec!["/bin/true".into()],
+        env: vec![],
+        workdir: None,
+        timeout_ms: rvisor_protocol::DEFAULT_EXEC_TIMEOUT_MS,
+    };
+    client
+        .write_all(
+            &WardenControlMessage::Exec(exec_req)
+                .encode_frame_with_version(PROTOCOL_VERSION, 2)
+                .unwrap(),
+        )
+        .unwrap();
+    let Some(ControlCommand::Exec { client_id, .. }) =
+        server.recv_command_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("expected Exec command");
+    };
+
+    // With SO_SNDBUF requested at 16 KiB (doubled to 32 KiB on Linux), a single 256 KiB
+    // unread ExecResult must stall and hit write_timeout even on hosts with a multi-MiB
+    // net.core.wmem_default.
+    let payload = WardenExecResult::Exited {
+        exit_code: 0,
+        stdout: vec![b'z'; 256 * 1024],
+        stderr: vec![],
+    };
+    let start = Instant::now();
+    server
+        .handle()
+        .notify_exec_result(client_id, 2, payload)
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(40),
+        "expected single 256 KiB write to stall against 16 KiB send_buffer_size, finished in {elapsed:?}"
+    );
+    wait_connected_clients(&server, 0);
 }
