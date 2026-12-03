@@ -57,6 +57,14 @@ as empty `0755 root:root` directories and leaves one the image has, of any kind,
 upper has real `upper` and `work`. A change to what a lower holds for the same image moves the
 version in `ROOT_LOWER_KEY_DOMAIN`.
 
+A worker keeps lowers in one directory through `ensure_root_lower`, which names a lower
+`<hex of root_lower_key>.erofs` and returns it open. Hand a monitor that descriptor and not the
+name, so that removing a name cannot fail a job that was given the lower. A build holds
+`<key>.lock`, syncs the file before the rename and the directory after it; a file found under the
+name is used when its superblock has the key's UUID and gives the file's length, and built over
+otherwise. Later damage to a lower's contents is not detected. Nothing evicts yet: clear the whole
+directory only while no worker runs, and do not delete single files from it.
+
 What the format asks that a listing does not show:
 
 - The last name of a directory block ends at a zero byte or at the block boundary. Linux reads

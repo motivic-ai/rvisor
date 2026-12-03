@@ -12,12 +12,14 @@ use std::fs;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::thread;
 
 use rvisor_blob::LocalDirStore;
 use rvisor_image::{
-    ImageError, ROOT_LOWER_ALIGN, XATTR_SECURITY_CAPABILITY, build_root_lower, build_root_upper,
-    root_lower_key,
+    ImageError, ROOT_LOWER_ALIGN, RootLower, XATTR_SECURITY_CAPABILITY, build_root_lower,
+    build_root_upper, ensure_root_lower, root_lower_key,
 };
 
 #[allow(dead_code)]
@@ -977,6 +979,100 @@ fn two_builds_are_the_same_bytes_and_the_key_is_the_images() {
     let (other, other_stats) = build("c.erofs", &other_id);
     assert_ne!(other_stats.lower_key, first_stats.lower_key);
     assert_ne!(other[1024 + 48..1024 + 64], first[1024 + 48..1024 + 64]);
+}
+
+#[test]
+fn ensure_builds_once_hands_the_lower_out_open_and_builds_over_what_is_not_the_keys() {
+    let tmp = TempDir::new("ensure");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let (image_id, _, _) = build_rich_image(&store);
+    let direct = tmp.path.join("direct.erofs");
+    build_root_lower(&store, &image_id, &direct).expect("build_root_lower");
+    let want = fs::read(&direct).unwrap();
+    let read = |lower: &RootLower| {
+        let mut bytes = vec![0; want.len()];
+        lower.file.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    };
+    // The directory is made by the first build.
+    let cache = tmp.path.join("cache").join("lowers");
+    let ensure = || ensure_root_lower(&store, &image_id, &cache).expect("ensure_root_lower");
+
+    let first = ensure();
+    assert!(first.built);
+    let key = rvisor_blob::hex_encode(&root_lower_key(&image_id));
+    assert_eq!(first.path, cache.join(format!("{key}.erofs")));
+    assert_eq!(fs::read(&first.path).unwrap(), want);
+
+    let again = ensure();
+    assert!(!again.built);
+    assert_eq!(
+        again.file.metadata().unwrap().ino(),
+        first.file.metadata().unwrap().ino()
+    );
+
+    // With its name removed an open lower still reads, and the next call builds another.
+    fs::remove_file(&first.path).unwrap();
+    assert_eq!(read(&first), want);
+    assert!(ensure().built);
+
+    // A file cut short is built over.
+    let cut = fs::metadata(&first.path).unwrap().len() - BS as u64;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&first.path)
+        .unwrap()
+        .set_len(cut)
+        .unwrap();
+    let rebuilt = ensure();
+    assert!(rebuilt.built);
+    assert_eq!(read(&rebuilt), want);
+
+    // So is another image's lower under this name.
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    let (other_id, _) = b.finish(&store);
+    build_root_lower(&store, &other_id, &first.path).expect("build_root_lower");
+    let rebuilt = ensure();
+    assert!(rebuilt.built);
+    assert_eq!(read(&rebuilt), want);
+    assert!(!ensure().built);
+}
+
+#[test]
+fn of_several_callers_one_builds_and_all_get_its_file() {
+    let tmp = TempDir::new("ensure-many");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let (image_id, _, _) = build_rich_image(&store);
+    let cache = tmp.path.join("cache");
+    let barrier = Barrier::new(8);
+    let lowers: Vec<RootLower> = thread::scope(|scope| {
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    ensure_root_lower(&store, &image_id, &cache).expect("ensure_root_lower")
+                })
+            })
+            .collect();
+        callers.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+    assert_eq!(lowers.iter().filter(|lower| lower.built).count(), 1);
+    let ino = lowers[0].file.metadata().unwrap().ino();
+    assert!(
+        lowers
+            .iter()
+            .all(|lower| lower.file.metadata().unwrap().ino() == ino)
+    );
+
+    // The lower and its lock, and no temporary file.
+    let key = rvisor_blob::hex_encode(&root_lower_key(&image_id));
+    let mut names: Vec<String> = fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [format!("{key}.erofs"), format!("{key}.lock")]);
 }
 
 #[test]
