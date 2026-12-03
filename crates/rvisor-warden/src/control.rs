@@ -222,6 +222,14 @@ fn run_control_socket_inner<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
+    // Validate an explicit `--export-root` before binding `--nic-socket` or creating
+    // directories so a missing or non-directory parent fails without leaving an orphan
+    // NIC socket or directories behind.
+    if let Some(ref path) = args.export_root
+        && !args.export_root_from_job_dir
+    {
+        crate::rootfs::remove_stale_export_file(path)?;
+    }
     // Bound before the control socket, so a worker that reached the control socket can
     // already connect here to hand over the NIC.
     let nic = args
@@ -241,9 +249,10 @@ where
     {
         std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
     }
-    if let Some(ref path) = args.export_root {
-        if args.export_root_from_job_dir
-            && let Some(parent) = path.parent()
+    if let Some(ref path) = args.export_root
+        && args.export_root_from_job_dir
+    {
+        if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(ControlError::Io)?;

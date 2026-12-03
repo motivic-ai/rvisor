@@ -2412,3 +2412,231 @@ fn live_snapshot_restore_abstract_unix_listener() {
     );
     assert_eq!(comp.live_frames_after_teardown, 0);
 }
+
+// ============================================================================
+// Test 9: KVM Delta Snapshot Under Signal Load (#1562)
+// ============================================================================
+
+/// Wait until the qword at `addr` is at least `phase`.
+fn emit_wait_phase_at(a: &mut X86Asm, addr: u64, phase: u64) {
+    let (again, done) = (a.new_label(), a.new_label());
+    a.bind_label(again);
+    a.mov_r64_imm64(7, addr);
+    a.emit(&[0x48, 0x8B, 0x07]); // mov rax, [rdi]
+    a.mov_r64_imm64(1, phase);
+    a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+    a.jcc_rel32(0x83, done); // jae
+    a.emit_nanosleep_ms(1);
+    a.jmp_rel32(again);
+    a.bind_label(done);
+}
+
+/// Guest that maps `num_pages` private anonymous pages, writes pass-1 (`SALT_V0`),
+/// waits for host `SIGUSR1`, overwrites all `num_pages` pages with pass-2 (`SALT_V1`),
+/// waits for host `SIGUSR1`, then verifies every 8-byte word matches `SALT_V1`.
+/// Installs a no-op `SIGUSR2` handler so the host can drive concurrent vCPU kicks
+/// during `snap1` and `snap2`.
+fn build_kvm_signal_load_delta_guest_elf(num_pages: u64) -> Vec<u8> {
+    let mut a = X86Asm::new();
+    let [h_usr1, h_usr2, restorer] = [(); 3].map(|()| a.new_label());
+    let fail_ctrl = a.new_label();
+    let fail_sig = a.new_label();
+    let fail_mmap = a.new_label();
+    let fail_mem = a.new_label();
+
+    // Control page at SIG_ALT for phase word (SIG_DATA) and sigaction buffer (SIG_ACT).
+    a.mov_r64_imm64(0, 9); // SYS_mmap
+    a.mov_r64_imm64(7, SIG_ALT);
+    a.mov_r64_imm64(6, SIG_ALT_SIZE + 0x2000);
+    a.mov_r64_imm64(2, 3); // PROT_READ | PROT_WRITE
+    a.mov_r64_imm64(10, 0x32); // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+    a.mov_r64_imm64(8, u64::MAX);
+    a.mov_r64_imm64(9, 0);
+    a.syscall();
+    a.mov_r64_imm64(1, SIG_ALT);
+    a.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+    a.jcc_rel32(0x85, fail_ctrl);
+
+    emit_store_u64(&mut a, SIG_DATA, 0);
+    emit_sigaction(&mut a, 10, h_usr1, 0, restorer);
+    emit_jump_if_rax_nonzero(&mut a, fail_sig);
+    emit_sigaction(&mut a, 12, h_usr2, 0, restorer);
+    emit_jump_if_rax_nonzero(&mut a, fail_sig);
+
+    a.emit_mmap_anon_to_r12(num_pages, fail_mmap);
+
+    // Pass 1: fill all pages with SALT_V0, signal ready, wait for phase 1.
+    a.emit_fill_pages(0, num_pages, SALT_V0);
+    a.emit_write_stdout(b"P1_READY\n");
+    emit_wait_phase_at(&mut a, SIG_DATA, 1);
+
+    // Pass 2: overwrite all pages with SALT_V1, signal ready, wait for phase 2.
+    a.emit_fill_pages(0, num_pages, SALT_V1);
+    a.emit_write_stdout(b"P2_READY\n");
+    emit_wait_phase_at(&mut a, SIG_DATA, 2);
+
+    // Final verification after restore of snap2.
+    a.emit_verify_pages(0, num_pages, SALT_V1, fail_mem);
+    a.emit_write_stdout(b"PASS2_VERIFIED_OK\n");
+    a.emit_exit_group(0);
+
+    a.bind_label(h_usr1);
+    a.mov_r64_imm64(7, SIG_DATA);
+    a.emit(&[0xF0, 0x48, 0xFF, 0x07]); // lock inc qword [rdi]
+    a.emit(&[0xC3]); // ret
+
+    a.bind_label(h_usr2);
+    a.emit(&[0xC3]); // ret
+
+    a.bind_label(restorer);
+    a.mov_r64_imm64(0, 15); // rt_sigreturn
+    a.syscall();
+
+    a.bind_label(fail_ctrl);
+    a.emit_exit_group(10);
+    a.bind_label(fail_sig);
+    a.emit_exit_group(11);
+    a.bind_label(fail_mmap);
+    a.emit_exit_group(12);
+    a.bind_label(fail_mem);
+    a.emit_exit_group(20);
+
+    a.build_elf64()
+}
+
+#[test]
+fn live_x86_64_kvm_delta_snapshot_under_signal_load() {
+    use std::sync::atomic::AtomicBool;
+
+    if fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_err()
+    {
+        eprintln!("SKIP live_x86_64_kvm_delta_snapshot_under_signal_load: /dev/kvm unavailable");
+        return;
+    }
+
+    const NUM_PAGES: u64 = 1024; // 4 MiB private anonymous working set
+
+    let console = ConsoleTestGuard::install();
+    let dir = TempDirGuard::new("rvisor-kvm-delta-sigload");
+    let store: Arc<dyn BlobStore> =
+        Arc::new(LocalDirStore::open(dir.path().join("blobs")).expect("open LocalDirStore"));
+
+    let elf = build_kvm_signal_load_delta_guest_elf(NUM_PAGES);
+    let mut orig = RunningSandbox::launch_on_backend(PlatformBackend::Kvm, boot_from_elf(elf))
+        .expect("launch KVM guest");
+
+    assert!(
+        console
+            .capture
+            .wait_for("P1_READY\n", Duration::from_secs(5)),
+        "KVM guest never reached P1_READY; console={:?}",
+        console.capture.text()
+    );
+
+    let capture_under_signal_load = |sb: &RunningSandbox, opts: CaptureOptions| {
+        let stop = AtomicBool::new(false);
+        let snapshotter = sb.live_snapshotter();
+        let store_ref = &store;
+        std::thread::scope(|s| {
+            let stop_ref = &stop;
+            let snap_handle = s.spawn(move || {
+                let res = snapshotter.snapshot_live(store_ref, opts);
+                stop_ref.store(true, Ordering::Relaxed);
+                res
+            });
+            let pid = rustix::process::getpid();
+            while !stop.load(Ordering::Relaxed) {
+                // Drive real KVM vCPU SIGUSR1 kicks via guest SIGUSR2 plus host SIGUSR1 load.
+                let _ = sb.send_signal(12);
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::USR1);
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            snap_handle.join().expect("snapshot thread panicked")
+        })
+    };
+
+    // Pass 1 full snapshot under concurrent signal load (exercises KVM_RESET_DIRTY_RINGS).
+    let snap1 = capture_under_signal_load(
+        &orig,
+        CaptureOptions::durable_full(JobId::new(1562, 1), HostArch::X86_64),
+    )
+    .expect("KVM snap1 under signal load");
+    assert_eq!(snap1.manifest.mode, SnapshotMode::Full);
+    assert!(
+        snap1.stats.dirty_pages_committed >= NUM_PAGES,
+        "expected >= {NUM_PAGES} pages committed in snap1, got {:?}",
+        snap1.stats
+    );
+
+    // Advance guest to Pass 2: overwrite all 1024 pages with SALT_V1.
+    orig.send_signal(10).expect("SIGUSR1 to advance to pass 2");
+    assert!(
+        console
+            .capture
+            .wait_for("P2_READY\n", Duration::from_secs(5)),
+        "KVM guest never reached P2_READY; console={:?}",
+        console.capture.text()
+    );
+
+    // Pass 2 delta snapshot under concurrent signal load.
+    let snap2 = capture_under_signal_load(
+        &orig,
+        CaptureOptions::durable_delta(JobId::new(1562, 2), HostArch::X86_64),
+    )
+    .expect("KVM snap2 delta under signal load");
+    assert_eq!(snap2.manifest.mode, SnapshotMode::Delta);
+    assert!(
+        snap2.stats.dirty_pages_scanned >= NUM_PAGES,
+        "expected >= {NUM_PAGES} dirty pages scanned in snap2 (all pass-2 overwrites tracked), got {:?}",
+        snap2.stats
+    );
+    assert!(
+        snap2.stats.dirty_pages_committed >= NUM_PAGES,
+        "expected >= {NUM_PAGES} dirty pages committed in snap2, got {:?}",
+        snap2.stats
+    );
+
+    let _ = orig.send_sigkill();
+    let orig_comp = orig
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("original KVM guest exits");
+    assert_eq!(
+        orig_comp.live_frames_after_teardown, 0,
+        "original KVM sandbox leaked frames"
+    );
+    drop(orig);
+    console.capture.clear();
+
+    // Restore snap2 on KVM and verify every single pass-2 page matches SALT_V1.
+    let (mut restored, _) = RunningSandbox::restore_on_backend(
+        PlatformBackend::Kvm,
+        &store,
+        &snap2.manifest_id,
+        RestoreOptions::resume(1),
+    )
+    .expect("restore KVM snap2");
+    restored
+        .send_signal(10)
+        .expect("SIGUSR1 to trigger pass-2 verification");
+    let comp = restored
+        .recv_completion_timeout(Duration::from_secs(5))
+        .expect("restored KVM guest finishes");
+    let out = console.capture.text();
+    assert_eq!(
+        comp.result,
+        Ok(TaskExit::GroupExited(0)),
+        "restored KVM guest pass-2 verification failed (exit 20 = page mismatch); console={out:?}"
+    );
+    assert!(
+        out.contains("PASS2_VERIFIED_OK\n"),
+        "expected PASS2_VERIFIED_OK, got {out:?}"
+    );
+    assert_eq!(
+        comp.live_frames_after_teardown, 0,
+        "restored KVM sandbox leaked frames"
+    );
+}

@@ -1800,3 +1800,126 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
         assert_eq!(*observed_tty.lock().unwrap(), Some(expected));
     }
 }
+
+#[test]
+fn control_explicit_export_root_missing_parent_fails_before_binding_nic_socket() {
+    let tmp = TempDir::new("rvisor-warden-export-missing");
+    let blob_dir = tmp.0.join("blobs");
+    fs::create_dir_all(&blob_dir).unwrap();
+    let nic_sock = tmp.0.join("nic.sock");
+    let ctrl_dir = tmp.0.join("ctrl-dir");
+    let journal_dir = tmp.0.join("journal-dir");
+    let missing_dir = tmp.0.join("missing-parent");
+    let export_path = missing_dir.join("out.id");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+        .arg("--control-socket")
+        .arg(ctrl_dir.join("warden.sock"))
+        .arg("--exit-journal")
+        .arg(journal_dir.join("exit.journal"))
+        .arg("--blob-dir")
+        .arg(&blob_dir)
+        .arg("--nic-socket")
+        .arg(&nic_sock)
+        .arg("--export-root")
+        .arg(&export_path)
+        .output()
+        .expect("run rvisor-warden with missing --export-root parent");
+
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("does not exist"),
+        "expected missing directory diagnostic, got stderr={stderr:?}"
+    );
+    assert!(
+        !nic_sock.exists(),
+        "--nic-socket must not be bound when explicit --export-root parent is missing"
+    );
+    assert!(
+        !ctrl_dir.exists(),
+        "--control-socket parent dir must not be created when explicit --export-root fails"
+    );
+    assert!(
+        !journal_dir.exists(),
+        "--exit-journal parent dir must not be created when explicit --export-root fails"
+    );
+    assert!(!missing_dir.exists());
+}
+
+#[test]
+fn control_explicit_export_root_non_directory_parent_fails_before_binding_nic_socket() {
+    let tmp = TempDir::new("rvisor-warden-export-notdir");
+    let blob_dir = tmp.0.join("blobs");
+    fs::create_dir_all(&blob_dir).unwrap();
+    let not_a_dir = tmp.0.join("regular-file");
+    fs::write(&not_a_dir, b"not a directory").unwrap();
+    let nic_sock = tmp.0.join("nic.sock");
+    let ctrl_dir = tmp.0.join("ctrl-dir");
+    let journal_dir = tmp.0.join("journal-dir");
+    let export_path = not_a_dir.join("out.id");
+
+    // 1. In-process check verifies exact error variant (WardenError::Io with NotADirectory / ENOTDIR).
+    let args = ControlSocketArgs {
+        control_socket: ctrl_dir.join("warden.sock"),
+        blob_dir: blob_dir.clone(),
+        exit_journal: journal_dir.join("exit.journal"),
+        pager_socket: None,
+        platform: PlatformBackend::Auto,
+        nic_socket: Some(nic_sock.clone()),
+        data_socket: None,
+        data_worker_socket: None,
+        data_namespace: None,
+        guest_cgroup: None,
+        gpus: None,
+        gpu_resume_stall_ms: 180_000,
+        export_root: Some(export_path.clone()),
+        export_root_from_job_dir: false,
+        export_blob_dir: None,
+        volumes: vec![],
+    };
+    let err = run_control_socket_with_launcher(&args, |_| {
+        panic!("launcher must not be called when --export-root parent is a regular file")
+    })
+    .expect_err("explicit --export-root under regular file must fail");
+    match err {
+        rvisor_warden::error::WardenError::Io { context, source } => {
+            assert_eq!(context, "remove stale root export file");
+            assert_eq!(
+                source.kind(),
+                std::io::ErrorKind::NotADirectory,
+                "expected ENOTDIR/NotADirectory, got {source:?}"
+            );
+        }
+        other => panic!("expected WardenError::Io(NotADirectory), got {other:?}"),
+    }
+    assert!(
+        !nic_sock.exists(),
+        "--nic-socket must not be bound when explicit --export-root parent is not a directory"
+    );
+    assert!(!ctrl_dir.exists());
+    assert!(!journal_dir.exists());
+
+    // 2. Black-box CLI check confirms clean exit code 1 and diagnostic without binding --nic-socket.
+    let out = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+        .arg("--control-socket")
+        .arg(ctrl_dir.join("warden.sock"))
+        .arg("--exit-journal")
+        .arg(journal_dir.join("exit.journal"))
+        .arg("--blob-dir")
+        .arg(&blob_dir)
+        .arg("--nic-socket")
+        .arg(&nic_sock)
+        .arg("--export-root")
+        .arg(&export_path)
+        .output()
+        .expect("run rvisor-warden with non-directory --export-root parent");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("remove stale root export file"),
+        "expected export-root error in stderr, got stderr={stderr:?}"
+    );
+    assert!(!nic_sock.exists());
+    assert!(!ctrl_dir.exists());
+}
