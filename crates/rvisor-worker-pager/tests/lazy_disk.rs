@@ -3,6 +3,10 @@
 //! [`LazyJobDisk`]: a job disk whose base is read on first touch, against a local store, against
 //! [`JobDisk`] as the reference, and through a real [`PagerDaemon`].
 
+#[path = "support/counting_store.rs"]
+mod counting_store;
+use counting_store::{CountingStore, Reads};
+
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -12,10 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use rvisor_blob::{
-    BlobClass, BlobId, BlobStore, DEFAULT_LEAF_SIZE, EXTENT_PAGE_SIZE, ExtentSource, ExtentTree,
-    LeafManifest, LocalDirStore,
-};
+use rvisor_blob::{BlobId, EXTENT_PAGE_SIZE, ExtentSource, ExtentTree, LocalDirStore};
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_pager::{
     BaseDiskCache, BlobRangeSource, DiskTreeWriteOptions, JobDisk, LazyJobDisk, PagerBlobStore,
@@ -653,23 +654,32 @@ fn create_refuses_an_existing_path_and_the_upper_is_removed_on_drop_unless_kept(
     assert_eq!(page, [5; 4096]);
 }
 
+fn cold_pager_disk(
+    base: &Base,
+    tmp: &TempDir,
+) -> (PagerDaemon, Arc<CountingStore>, LazyJobDisk<PagerClient>) {
+    let store = Arc::new(CountingStore::new(Arc::clone(&base.store)));
+    let mut cfg = PagerConfig::new(tmp.path().join("pager-cache"));
+    cfg.boot_id_override = Some("test-boot".into());
+    cfg.fetch_unit_bytes = 64 * KIB as usize;
+    let daemon = PagerDaemon::new(cfg, store.clone()).expect("start pager daemon");
+    let sock = tmp.path().join("pager.sock");
+    daemon.bind_unix(&sock).expect("bind unix");
+    let job = JobId::new(101, 1);
+    daemon
+        .register_sandbox(SandboxRegistration::new(job, 9, PlacementEpoch(1)))
+        .expect("register sandbox");
+
+    let client = PagerClient::connect_unix(job, &sock).expect("connect");
+    let disk = LazyJobDisk::create(base.tree.clone(), client, tmp.path().join("job.upper"))
+        .expect("create lazy disk");
+    (daemon, store, disk)
+}
+
 #[test]
 fn a_lazy_disk_reads_its_base_through_the_pager_daemon_and_matches_a_materialised_copy() {
     let tmp = TempDir::new("daemon");
     let base = Base::patterned(&tmp);
-    let mut seen = HashSet::new();
-    for run in base.tree.all_runs() {
-        if let ExtentSource::Blob { blob_id, .. } = run.source
-            && seen.insert(blob_id)
-        {
-            let data = base.store.get(&blob_id).expect("read data blob");
-            let (_, manifest) = LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE)
-                .expect("leaf manifest");
-            base.store
-                .put_leaf_manifest_sidecar(&blob_id, &manifest)
-                .expect("put sidecar");
-        }
-    }
 
     let mut cfg = PagerConfig::new(tmp.path().join("pager-cache"));
     cfg.boot_id_override = Some("test-boot".into());
@@ -719,4 +729,46 @@ fn a_lazy_disk_reads_its_base_through_the_pager_daemon_and_matches_a_materialise
     assert_eq!(lazy_tree.root_blob(), copied_tree.root_blob());
     // The lazy disk holds what it wrote; the copy holds the base's data as well.
     assert!(allocated_bytes(disk.path()) < allocated_bytes(copied.path()));
+}
+
+#[test]
+fn a_cold_page_of_a_written_tree_costs_its_sidecar_and_one_unit_through_the_pager() {
+    let tmp = TempDir::new("sidecar");
+    let base = Base::new(
+        &tmp,
+        8 * MIB,
+        &[
+            (0, 2 * MIB),
+            (4 * MIB - PAGE, 200 * KIB),
+            (8 * MIB - PAGE, PAGE),
+        ],
+        2 * MIB as usize,
+    );
+    let at = MIB + PAGE;
+    let page = &base.bytes[at as usize..(at + PAGE) as usize];
+
+    let (_daemon, store, disk) = cold_pager_disk(&base, &tmp);
+    assert_eq!(read(&disk, at, PAGE), page);
+    assert_eq!(disk.stats().base_resolves, 1);
+    assert_eq!(
+        store.reads(),
+        Reads {
+            sidecar: 1,
+            sidecar_bytes: rvisor_blob::LEAF_MANIFEST_HEADER_LEN as u64
+                + (2 * MIB / (64 * KIB)) * 32,
+            head: 1,
+            range: 1,
+            range_bytes: 64 * KIB,
+            ..Default::default()
+        }
+    );
+
+    // The same page with an empty worker cache once the writer's sidecars are gone.
+    fs::remove_dir_all(base.store.root().join("lm")).expect("remove the sidecars");
+    let cold = TempDir::new("no-sidecars");
+    let (_cold_daemon, cold_store, cold_disk) = cold_pager_disk(&base, &cold);
+    assert_eq!(read(&cold_disk, at, PAGE), page);
+    let without = cold_store.reads();
+    assert_eq!((without.sidecar, without.sidecar_bytes), (1, 0));
+    assert_eq!((without.get, without.get_bytes), (1, 2 * MIB));
 }

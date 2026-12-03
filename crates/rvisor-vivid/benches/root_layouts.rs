@@ -23,7 +23,7 @@ mod bench {
     use std::env;
     use std::error::Error;
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, BufRead, BufReader, BufWriter, Write};
+    use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
     use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ mod bench {
     type Metrics = BTreeMap<&'static str, f64>;
     const MIB: u64 = 1 << 20;
     const USAGE: &str = "root_layouts files-N --work <dir> [--seed N] [--trials N] [--guest-mib N] [--drop-caches] [--keep]";
-    const EXEC_SECONDS: u64 = 600;
+    const EXEC_SECONDS: u64 = 1800;
 
     struct Options {
         corpus: CorpusSpec,
@@ -178,7 +178,103 @@ mod bench {
         size: u64,
         read_args: Vec<String>,
         checksums: Vec<u8>,
-        corpus_entries: u64,
+        entries: u64,
+        tree: Tree,
+    }
+
+    struct Tree {
+        enumerate: String,
+        verify: String,
+        listing: Vec<u8>,
+        files: u64,
+        bytes: u64,
+    }
+
+    struct Listed {
+        group: usize,
+        path: String,
+        dir_len: usize,
+        sha256: String,
+    }
+
+    // The guest hashes every regular file, group by group, directories and then names in the
+    // shell's sorted order, and hashes that listing. Build the same listing from the corpus.
+    fn tree(spec: CorpusSpec) -> Result<Tree> {
+        let mut roots = vec!["empty".to_owned(), "links".to_owned()];
+        let mut groups: Vec<(String, &str)> = Vec::new();
+        let mut files = Vec::new();
+        let mut bytes = 0;
+        let mut buf = vec![0; 64 << 10];
+        for index in 0..spec.file_count() {
+            let file = spec.file(index);
+            let mut content = spec.content(&file);
+            let mut hash = Sha256::new();
+            loop {
+                let len = content.read(&mut buf)?;
+                if len == 0 {
+                    break;
+                }
+                hash.update(&buf[..len]);
+                bytes += len as u64;
+            }
+            let path = format!("/{}", file.path);
+            let dir_len = path.rfind('/').ok_or("corpus path")? + 1;
+            let mut parts = path[1..dir_len].split('/');
+            let root = parts
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or("corpus file in /")?;
+            if !roots.iter().any(|r| r == root) {
+                roots.push(root.to_owned());
+            }
+            let dirs = format!("/{root}/{}", "*/".repeat(parts.count() - 1));
+            let name = &path.as_bytes()[dir_len..];
+            let names = if name[0] == b'f' && name.get(1).is_some_and(u8::is_ascii_digit) {
+                "f[0-9]*"
+            } else {
+                "*"
+            };
+            let group = match groups.iter().position(|g| g.0 == dirs) {
+                Some(group) if groups[group].1 == names => group,
+                Some(_) => return Err(format!("mixed file names under {dirs}").into()),
+                None => {
+                    groups.push((dirs, names));
+                    groups.len() - 1
+                }
+            };
+            files.push(Listed {
+                group,
+                path,
+                dir_len,
+                sha256: hex_encode(&hash.finalize()),
+            });
+        }
+        fn key(f: &Listed) -> (usize, (&str, &str)) {
+            (f.group, f.path.split_at(f.dir_len))
+        }
+        files.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
+        let mut listing = Sha256::new();
+        for file in &files {
+            listing.update(format!("{}  {}\n", file.sha256, file.path));
+        }
+        let loops: String = groups
+            .iter()
+            .map(|(dirs, names)| {
+                format!(r#"for d in {dirs}; do printf '%s\0' "$d"{names}; done; "#)
+            })
+            .collect();
+        Ok(Tree {
+            enumerate: format!(
+                "set -o pipefail; /busybox find /{} | /busybox wc -l",
+                roots.join(" /")
+            ),
+            verify: format!(
+                "set -o pipefail; {{ {loops}}} | /busybox xargs -0 /busybox sha256sum | /busybox sha256sum"
+            ),
+            listing: format!("{}  -\n", hex_encode(&listing.finalize())).into_bytes(),
+            files: spec.file_count(),
+            bytes,
+        })
     }
 
     fn setup(opts: &Options, fixture: &Path, dir: &Path) -> Result<Image> {
@@ -265,6 +361,20 @@ mod bench {
             "phase=sample files={} bytes={sample_bytes}",
             manifest.sample.len()
         );
+        let start = Instant::now();
+        let tree = tree(opts.corpus)?;
+        if tree.bytes != manifest.total_file_bytes {
+            return Err("corpus content and manifest disagree on bytes".into());
+        }
+        println!(
+            "phase=tree ms={:.3} entries={entries} files={} bytes={} listing_sha256={}",
+            ms(start),
+            tree.files,
+            tree.bytes,
+            String::from_utf8_lossy(&tree.listing[..64])
+        );
+        println!("enumerate: {}", tree.enumerate);
+        println!("verify: {}", tree.verify);
         Ok(Image {
             kernel: fixture.join("vmlinux"),
             initrd: fs::read(fixture.join("initrd.cpio"))?,
@@ -273,7 +383,8 @@ mod bench {
             size,
             read_args,
             checksums,
-            corpus_entries: entries,
+            entries,
+            tree,
         })
     }
 
@@ -358,12 +469,26 @@ mod bench {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Workload {
+        Enumerate,
+        Verify,
+    }
+    impl Workload {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Enumerate => "enumerate",
+                Self::Verify => "verify",
+            }
+        }
+    }
+
     fn trial(
         arm: Arm,
+        workload: Workload,
         image: &Image,
         opts: &Options,
         private: &Path,
-        walk_count: &mut Option<u64>,
     ) -> Result<Metrics> {
         let mut row = Metrics::new();
         let start = Instant::now();
@@ -436,24 +561,45 @@ mod bench {
         if digests != image.checksums {
             return Err(format!("sample SHA-256 mismatch\n{}", console(&vm)).into());
         }
-        // Visit all root filesystem entries. Only ext4 synthesizes /lost+found, so omit its
-        // name from the comparable count. pipefail propagates find failures (including OOM).
-        let walk = "set -o pipefail; /busybox find / -xdev ! -path /lost+found | /busybox wc -l";
-        let (elapsed, count) = exec(
-            &vm,
-            &mut client,
-            "walk",
-            args(&["/busybox", "sh", "-c", walk]),
-        )?;
-        row.insert("walk_ms", elapsed);
-        let count: u64 = std::str::from_utf8(&count)?.trim().parse()?;
-        if count < image.corpus_entries || count != *walk_count.get_or_insert(count) {
-            return Err(format!(
-                "walk count {count}, corpus entries {}, prior count {walk_count:?}\n{}",
-                image.corpus_entries,
-                console(&vm)
-            )
-            .into());
+        match workload {
+            // find reads every directory and stats every entry; nothing but the corpus is
+            // under these directories. pipefail propagates find failures (including OOM).
+            Workload::Enumerate => {
+                let (elapsed, count) = exec(
+                    &vm,
+                    &mut client,
+                    "enumerate",
+                    args(&["/busybox", "sh", "-c", &image.tree.enumerate]),
+                )?;
+                row.insert("enumerate_ms", elapsed);
+                let count: u64 = std::str::from_utf8(&count)?.trim().parse()?;
+                if count != image.entries {
+                    return Err(format!(
+                        "enumerated {count}, corpus entries {}\n{}",
+                        image.entries,
+                        console(&vm)
+                    )
+                    .into());
+                }
+            }
+            Workload::Verify => {
+                let (elapsed, listing) = exec(
+                    &vm,
+                    &mut client,
+                    "verify",
+                    args(&["/busybox", "sh", "-c", &image.tree.verify]),
+                )?;
+                row.insert("verify_ms", elapsed);
+                if listing != image.tree.listing {
+                    return Err(format!(
+                        "verify: listing {}, expected {}\n{}",
+                        String::from_utf8_lossy(&listing).trim(),
+                        String::from_utf8_lossy(&image.tree.listing).trim(),
+                        console(&vm)
+                    )
+                    .into());
+                }
+            }
         }
         let data = "0123456789abcdef".repeat(256);
         let write = r#"printf '%s' "$1" > /written && /busybox sync && /busybox cat /written"#;
@@ -494,7 +640,7 @@ mod bench {
             .join(" ")
     }
 
-    fn summary(arm: Arm, samples: &[Metrics]) {
+    fn summary(arm: Arm, workload: Workload, samples: &[Metrics]) {
         let mut rows = [Metrics::new(), Metrics::new(), Metrics::new()];
         for key in samples[0].keys() {
             let mut v: Vec<_> = samples.iter().map(|s| s[key]).collect();
@@ -506,7 +652,12 @@ mod bench {
             }
         }
         for (stat, row) in ["min", "median", "max"].into_iter().zip(rows) {
-            println!("summary arm={} stat={stat} {}", arm.name(), fields(&row));
+            println!(
+                "summary arm={} workload={} stat={stat} {}",
+                arm.name(),
+                workload.name(),
+                fields(&row)
+            );
         }
     }
 
@@ -556,14 +707,17 @@ mod bench {
         );
         let mut drop_caches = opts.drop_caches && probe.is_ok();
         drop(probe);
-        let mut walk_count = None;
-        let mut samples = [Vec::new(), Vec::new()];
+        let arms = [Arm::Copy, Arm::Overlay];
+        let workloads = [Workload::Enumerate, Workload::Verify];
+        let mut samples = [const { Vec::new() }; 4];
         for round in 1..=opts.trials {
-            for pos in 0..2 {
-                let index = (round - 1 + pos) % 2;
-                let arm = [Arm::Copy, Arm::Overlay][index];
-                let name = arm.name();
-                let path = dir.path.join(format!("{round}-{name}.ext4"));
+            // A machine for each arm and workload. Which arm goes first swaps every round, and
+            // so does which workload goes first within an arm.
+            for pos in 0..4 {
+                let index = ((round - 1 + pos / 2) % 2, (round - 1 + pos) % 2);
+                let (arm, workload) = (arms[index.0], workloads[index.1]);
+                let (name, work) = (arm.name(), workload.name());
+                let path = dir.path.join(format!("{round}-{name}-{work}.ext4"));
                 if drop_caches {
                     output(&mut Command::new("sync"))?;
                     if let Err(e) = fs::write(knob, b"3\n") {
@@ -579,19 +733,25 @@ mod bench {
                 } else {
                     "as_left_by_setup_and_prior_runs"
                 };
-                println!("phase=begin trial={round} arm={name} host_cache={cache}");
-                let row = trial(arm, &image, &opts, &path, &mut walk_count)?;
+                println!("phase=begin trial={round} arm={name} workload={work} host_cache={cache}");
+                let row = trial(arm, workload, &image, &opts, &path)?;
                 let reflink = match arm {
                     Arm::Overlay => "na",
                     Arm::Copy => copy_sharing(&path),
                 };
+                let verified = match workload {
+                    Workload::Enumerate => format!("enumerate_entries={}", image.entries),
+                    Workload::Verify => format!(
+                        "verify_files={} verify_bytes={}",
+                        image.tree.files, image.tree.bytes
+                    ),
+                };
                 println!(
-                    "run trial={round} arm={name} host_cache={cache} walk_entries={} private_quota={} reflink={reflink} {}",
-                    walk_count.unwrap(),
+                    "run trial={round} arm={name} workload={work} host_cache={cache} {verified} private_quota={} reflink={reflink} {}",
                     has_quota(&path)?,
                     fields(&row)
                 );
-                samples[index].push(row);
+                samples[index.0 * 2 + index.1].push(row);
                 if !opts.keep {
                     fs::remove_file(path)?;
                 }
@@ -602,8 +762,8 @@ mod bench {
         if before != after {
             return Err("shared lower changed".into());
         }
-        for (arm, rows) in [Arm::Copy, Arm::Overlay].into_iter().zip(samples) {
-            summary(arm, &rows);
+        for (index, rows) in samples.iter().enumerate() {
+            summary(arms[index / 2], workloads[index % 2], rows);
         }
         Ok(())
     }
