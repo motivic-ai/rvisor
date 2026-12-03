@@ -847,6 +847,7 @@ fn on_running_command(
         }
         ControlCommand::Exec {
             request,
+            admitted_at,
             client_id,
             correlation_id,
         } => {
@@ -870,7 +871,7 @@ fn on_running_command(
             match thread::Builder::new()
                 .name("warden-exec".into())
                 .spawn(move || {
-                    let result = executor.exec(request);
+                    let result = executor.exec_at(request, admitted_at, None);
                     let _ = server.notify_exec_result(client_id, correlation_id, result);
                 }) {
                 Ok(thread) => execs.push(thread),
