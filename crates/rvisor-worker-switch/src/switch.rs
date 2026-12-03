@@ -1189,7 +1189,7 @@ impl Switch {
             scheduled: false,
         };
 
-        let mut st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap();
         if st.sandboxes.contains_key(&reg.job_id) {
             return Err(SwitchError::SandboxAlreadyRegistered(reg.job_id));
         }
@@ -1198,8 +1198,6 @@ impl Switch {
                 "sandbox has a prepared move-in; attach it with attach_moved_sandbox",
             ));
         }
-        // Ordinary registration also retires forwarding if wake-fd setup below fails.
-        st.moving_out.remove(&reg.job_id);
         self.insert_sandbox(st, sb, None)?;
         Ok(ipv6)
     }

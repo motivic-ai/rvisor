@@ -2052,6 +2052,61 @@ fn migration_grace_runs_from_install_to_each_frame_check() {
     assert_eq!(clock.now_ms(), 110);
 }
 
+fn move_twice(
+    edge: &EdgePeer,
+    clock: &Arc<ManualClock>,
+    job: JobId,
+) -> (Switch, Switch, Switch, WardenNicHandle) {
+    let switch = |worker, grace| {
+        let mut cfg = SwitchConfig::new(worker, REGION, INTER_KEY, POLICY_KEY);
+        cfg.tunnel_crypto = tunnel_crypto();
+        cfg.authenticated_edges.insert(edge.addr);
+        cfg.straggler_grace_ms = grace;
+        spawn_switch_with_config(cfg, Arc::clone(clock))
+    };
+    // Keep A forwarding long enough to send the same straggler after B's grant expires.
+    let a = switch(1, 30);
+    let b = switch(2, 10);
+    let c = switch(3, 10);
+    register_sandbox(
+        &a,
+        job,
+        55,
+        PlacementEpoch(1),
+        u64::MAX,
+        RateLimits::UNLIMITED,
+    );
+    let move_to = |from: &Switch, to: &Switch, epoch| {
+        to.prepare_move_in(
+            job,
+            epoch,
+            55,
+            0,
+            MeshSet::EMPTY,
+            Some(from.local_tunnel_addr()),
+        )
+        .unwrap();
+        from.begin_move_out(
+            job,
+            0,
+            to.worker_id(),
+            to.local_tunnel_addr(),
+            REGION,
+            epoch,
+        )
+        .unwrap();
+    };
+    move_to(&a, &b, PlacementEpoch(2));
+    let _b_warden = attach_job(&b, job, 0);
+    clock.advance_ms(5);
+    let epoch = PlacementEpoch(3);
+    move_to(&b, &c, epoch);
+    let (port, warden) = InMemoryNicPort::pair(32);
+    c.attach_moved_sandbox(moved_registration(job, epoch, Arc::new(port)))
+        .unwrap();
+    (a, b, c, warden)
+}
+
 #[test]
 fn second_move_forwards_stragglers_only_during_original_grace() {
     for (flag, mark) in [
@@ -2067,54 +2122,8 @@ fn second_move_forwards_stragglers_only_during_original_grace() {
     ] {
         let edge = EdgePeer::bind();
         let clock = Arc::new(ManualClock::new(100));
-        let switch = |worker, grace| {
-            let mut cfg = SwitchConfig::new(worker, REGION, INTER_KEY, POLICY_KEY);
-            cfg.tunnel_crypto = tunnel_crypto();
-            cfg.authenticated_edges.insert(edge.addr);
-            cfg.straggler_grace_ms = grace;
-            spawn_switch_with_config(cfg, Arc::clone(&clock))
-        };
-        // Keep A forwarding long enough to send the same straggler after B's grant expires.
-        let a = switch(1, 30);
-        let b = switch(2, 10);
-        let c = switch(3, 10);
         let job = JobId::new(1, 27);
-        register_sandbox(
-            &a,
-            job,
-            55,
-            PlacementEpoch(1),
-            u64::MAX,
-            RateLimits::UNLIMITED,
-        );
-        let move_to = |from: &Switch, to: &Switch, epoch| {
-            to.prepare_move_in(
-                job,
-                epoch,
-                55,
-                0,
-                MeshSet::EMPTY,
-                Some(from.local_tunnel_addr()),
-            )
-            .unwrap();
-            from.begin_move_out(
-                job,
-                0,
-                to.worker_id(),
-                to.local_tunnel_addr(),
-                REGION,
-                epoch,
-            )
-            .unwrap();
-        };
-        move_to(&a, &b, PlacementEpoch(2));
-        let _b_warden = attach_job(&b, job, 0);
-        clock.set_ms(105);
-        let epoch = PlacementEpoch(3);
-        move_to(&b, &c, epoch);
-        let (port, warden) = InMemoryNicPort::pair(32);
-        c.attach_moved_sandbox(moved_registration(job, epoch, Arc::new(port)))
-            .unwrap();
+        let (a, b, c, warden) = move_twice(&edge, &clock, job);
 
         let packet = build_ipv4_tcp_packet(
             Ipv4Addr::new(198, 51, 100, 1),
@@ -2180,6 +2189,92 @@ fn second_move_forwards_stragglers_only_during_original_grace() {
         assert_eq!(c.poll_tunnel_rx(), 0);
         assert!(recv_one(&warden).is_none());
     }
+}
+
+// Linux epoll rejects a second registration of the same wake fd with EEXIST.
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_registration_preserves_straggler_forwarding() {
+    use rvisor_worker_switch::{SharedMemNicPort, SwitchError};
+
+    let edge = EdgePeer::bind();
+    let clock = Arc::new(ManualClock::new(100));
+    let job = JobId::new(1, 33);
+    let other = JobId::new(1, 34);
+    let (a, b, c, warden) = move_twice(&edge, &clock, job);
+    clock.set_ms(109);
+
+    let (port, _owner) = SharedMemNicPort::pair().unwrap();
+    let nic: Arc<dyn NicPort> = Arc::new(port);
+    let epoch = PlacementEpoch(2);
+    b.register_sandbox(moved_registration(other, epoch, Arc::clone(&nic)))
+        .unwrap();
+    let err = b
+        .register_sandbox(moved_registration(job, epoch, nic))
+        .unwrap_err();
+    assert!(
+        matches!(&err, SwitchError::Io(e) if e.raw_os_error() == Some(nix::libc::EEXIST)),
+        "{err}"
+    );
+    assert_eq!(b.attached_sandbox_metadata(), vec![(other, vec![])]);
+
+    let send = |to: &Switch, epoch, body: &[u8]| {
+        let packet =
+            build_ipv6_udp_packet(edge_ip(1), c.address_config().sandbox_ipv6(job), 1, 2, body);
+        edge.send_frame(
+            to.local_tunnel_addr(),
+            job,
+            55,
+            epoch,
+            TunnelFlags::CONTROL_ENDPOINT,
+            &packet,
+        );
+        packet
+    };
+    for (count, first_hop, next_hop, first_epoch, body) in [
+        (1, &b, &c, epoch, b"direct".as_slice()),
+        (2, &a, &b, PlacementEpoch(1), b"via A".as_slice()),
+    ] {
+        let packet = send(first_hop, first_epoch, body);
+        wait_for_rx(first_hop, 1);
+        wait_for_rx(&b, count);
+        let stats = b.stats();
+        assert_eq!(stats.unauthenticated_control_drops, 0);
+        assert_eq!(stats.move_out_stragglers_forwarded, count);
+        assert_eq!(stats.moved_control_sent, count);
+        wait_for_rx(&c, count);
+        let frame = recv_one(&warden).unwrap();
+        assert_eq!(frame.header.flags, NicFrameFlags::CONTROL_ENDPOINT);
+        assert_eq!(frame.payload, packet);
+        assert_eq!(c.stats().unauthenticated_control_drops, 0);
+
+        let (hdr, payload) = edge.recv(first_hop);
+        assert_eq!(hdr.msg_type, TunnelMessageType::Moved);
+        assert_eq!(hdr.job_id, job);
+        let moved = MovedPayload::decode(&payload).unwrap();
+        assert_eq!(moved.new_worker_addr, next_hop.local_tunnel_addr());
+        assert_eq!(moved.new_epoch, PlacementEpoch(first_epoch.0 + 1));
+    }
+    wait_for_rx(&a, 2);
+    assert_eq!(a.stats().moved_control_received, 1);
+    let location = a.cached_location(job).unwrap();
+    assert_eq!(location.worker_addr, c.local_tunnel_addr());
+    assert_eq!(location.epoch, PlacementEpoch(3));
+    assert_eq!(a.stats().unauthenticated_control_drops, 0);
+
+    // Closing the successful registration would expose any leftover route to C.
+    register_sandbox(
+        &b,
+        job,
+        55,
+        PlacementEpoch(4),
+        u64::MAX,
+        RateLimits::UNLIMITED,
+    );
+    b.close_and_unregister_sandbox(job).unwrap();
+    send(&b, epoch, b"after close");
+    wait_for_rx(&b, 3);
+    assert_eq!(b.stats().move_out_stragglers_forwarded, 2, "after close");
 }
 
 #[test]
