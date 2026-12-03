@@ -320,11 +320,15 @@ no step ever waits on another client.
     candidate write of the returned bytes in that round. An acknowledgement
     rules out ambiguous writes, even ones with identical bytes. The checker
     excludes a write the reader started strictly after the read returned.
-    This comparison uses the reader's own clock. Both start and end records
-    can declare the operation's clock. An omitted or empty name leaves any
-    name on the other record in effect. Local comparisons also work without
-    a name. Two distinct nonempty names anywhere on that client's Future
-    records suppress these comparisons. Equal ticks leave the write possible.
+    Either the start or end record can name the clock. An omitted or empty
+    name leaves the other record's declaration in effect. Local timestamps
+    are comparable, even across streams or without a name, unless the client
+    declares two distinct nonempty names anywhere in its Future records.
+    On a consistent clock, equal ticks leave a candidate write possible.
+    With consistent clock names, overlapping timestamps remain inconclusive
+    regardless of record order. With conflicting names, the checker excludes
+    the reader's own candidate only if its read end record precedes the write
+    start record in the same stream.
   - The checker tests candidates per delivery. With several matching ambiguous
     writes, the writer's identity can remain uncertain. Two clients can each
     read the same bytes before attempting their own write. Both reads can pass
@@ -335,11 +339,11 @@ no step ever waits on another client.
   - A positive primary deadline may expire before the SDK sends an await.
     A successful zero-timeout primary poll that returns pending is a service
     observation. It violates `future_missed_wake` only if that client's valid
-    value read or acknowledged resolve for the round ended strictly before the
-    poll started on its consistent local clock, or if the ticks tie and the
-    evidence end record precedes the poll start record in the same input stream.
-    Overlapping operations, contradictory clocks and equal ticks in separate
-    files leave the poll inconclusive in either file order.
+    value read or acknowledged resolve for the round ended before the poll
+    started. On a consistent clock, the evidence end tick must be strictly
+    earlier, or the ticks must tie and the end record precede the poll start
+    in the same stream. With conflicting names, only an earlier end record
+    in the poll's own stream proves a miss.
     A flattened record list or concatenated file must preserve each
     client's original record order, including the ends of overlapping operations.
     The driver below passes each expected history as a separate path.

@@ -518,6 +518,34 @@ class FutureWakeupTests(unittest.TestCase):
         self.assertEqual(kinds, {"future_missed_wake"})
         self.assertEqual((row["successful_wakeups"], row["timeouts"], row["late_wakes"]), (1, 1, 1))
 
+    @mock.patch("time.monotonic_ns", new=lambda: 5)
+    def test_sdk_zero_timeout_poll_with_conflicting_wait_clocks(self):
+        adapter, client = self.sdk_future()
+        from rvisor import TransportError
+        from rvisor.data_client import RawFutureAwait
+
+        cfg = WorkloadConfig(future_clock_domain="D")
+        resolver_rec, waiter_rec = InMemoryRecorder(), InMemoryRecorder()
+        with mock.patch("data_workloads.workloads.encode_item_payload", return_value=b""):
+            resolver = FutureResolverClient(adapter, cfg, "r", 0, 1)
+        handle = resolver.create(resolver_rec)
+        client.future_resolve.side_effect = TransportError("lost reply")
+        self.assertEqual(resolver.step(resolver_rec), "ambiguous")
+        reader = FutureWaiterClient(adapter, cfg, "w", resolver.key, 1, handle)
+        client.future_await.side_effect = [RawFutureAwait(resolved, False, 0, b"") for resolved in (True, False, True)]
+        self.assertEqual(reader.step(waiter_rec, timeout=0), ("ok", b""))
+        self.assertEqual(reader.step(waiter_rec, timeout=0), ("ok", None))
+        reader.final_read(waiter_rec)
+        self.assertEqual(client.future_await.call_args_list, [mock.call(1, 2, wait_ms=0)] * 3)
+        start, end = waiter_rec.records[:2]
+        end["meta"] = {"clock_domain": "D"}
+        start["meta"]["clock_domain"] = "B"
+        for order, info in enumerate(self.check_file_orders([resolver_rec.records], [waiter_rec.records])):
+            with self.subTest(order=order):
+                self.assertEqual([(v["kind"], v["count"]) for v in info["violations"]], [("future_missed_wake", 1)])
+                row = info["metrics"]["by_waiter_count"]["1"]
+                self.assertEqual((row["successful_wakeups"], row["timeouts"], row["late_wakes"]), (1, 1, 1))
+
     def test_pending_primary_poll_requires_prior_local_evidence(self):
         for evidence in ("read", "ack", "overlap", "other client", "wrong bytes"):
             with self.subTest(evidence=evidence):
@@ -579,6 +607,29 @@ class FutureWakeupTests(unittest.TestCase):
             with self.subTest(order=order):
                 self.assertEqual(info["violation_count"], 0)
                 self.assertEqual(info["metrics"]["by_waiter_count"]["1"]["timeouts"], 1)
+
+    def test_overlapping_local_calls_with_consistent_clocks(self):
+        read = self.op("wait", "ab", client="R", domain="A", start_ns=1, end_ns=5)
+        write = self.op("resolve", "ab", client="R", domain="A", start_ns=4, end_ns=8)
+        # Use separate rounds so the earlier read cannot prove a miss for the poll.
+        ack = self.op("resolve", "ab", client="R", domain="A", key="poll-round", start_ns=4, end_ns=8)
+        poll = self.op("wait", None, client="R", domain="A", key="poll-round", timeout=0, start_ns=7, end_ns=9)
+        for order, info in enumerate(self.check_file_orders([read, write], [ack, poll])):
+            with self.subTest(order=order):
+                self.assertEqual(info["violation_count"], 0)
+                row = info["metrics"]["by_waiter_count"]["1"]
+                self.assertEqual((row["successful_wakeups"], row["timeouts"]), (1, 1))
+
+    def test_pending_poll_after_ack_with_conflict_on_another_key(self):
+        create = self.op("create", None, client="R", key="other", domain="B", meta={"clock_domain": ""},
+                         start_ns=0, end_ns=1)
+        ack = self.op("resolve", "ab", client="R", domain="A", start_ns=2, end_ns=5)
+        for tick in (5, 6):
+            poll = self.op("wait", None, client="R", domain="A", timeout=0, start_ns=tick, end_ns=8)
+            for order, info in enumerate(self.check_file_orders([create, ack, poll], [])):
+                with self.subTest(tick=tick, order=order):
+                    self.assertEqual([(v["kind"], v["count"]) for v in info["violations"]],
+                                     [("future_missed_wake", 1)])
 
     def test_final_read_pending_after_ack(self):
         kinds, _ = self.check(self.op("wait", None), self.op("final_read", None), self.op("resolve", "ab"))
@@ -845,10 +896,36 @@ class FutureWakeupTests(unittest.TestCase):
             [("create", "X", 0, 1, "X", None)],
         )
 
+    def test_read_before_local_write_with_conflicting_clocks(self):
+        create = self.op("create", None, client="R", key="other", domain="B", meta={"clock_domain": ""},
+                         start_ns=0, end_ns=1)
+        peer = self.op("resolve", "ab", client="X", outcome="ambiguous")
+        for on_write, outcome, other_writer in (
+            (True, "ok", False), (False, "ok", False), (False, "ambiguous", False),
+            (False, "unfinished", False), (False, "ambiguous", True),
+        ):
+            read = self.op("wait", "ab", client="R", domain="A", start_ns=3, end_ns=5)
+            write = self.op("resolve", "ab", client="R", start_ns=100, end_ns=101,
+                            domain="B" if on_write else "A", meta={"clock_domain": ""} if on_write else None,
+                            outcome="ok" if outcome == "unfinished" else outcome)
+            history = [read, write] if on_write else [create, read, write[:1] if outcome == "unfinished" else write]
+            for order, info in enumerate(self.check_file_orders(history, [peer] if other_writer else [])):
+                with self.subTest(on_write=on_write, outcome=outcome, other_writer=other_writer, order=order):
+                    self.assertEqual([(v["kind"], v["count"]) for v in info["violations"]],
+                                     [] if other_writer else [("future_wrong_value", 1)])
+                    row = info["metrics"]["by_waiter_count"]["1"]
+                    self.assertEqual((row["errors"], row["successful_wakeups"]), (0, 1) if other_writer else (1, 0))
+
     def test_conflicting_resolve_end_clock_suppresses_latency(self):
         self.check_recorded_clocks(
             [("create", "R", 1, 2, "", None), ("resolve", "R", 3, 4, "B", "A")],
             [("wait", "W", 8, 10, "A", None)],
+        )
+
+    def test_conflicting_wait_end_clock_suppresses_latency(self):
+        self.check_recorded_clocks(
+            [("resolve", "R", 3, 4, "A", None)],
+            [("wait", "W", 8, 10, "B", "A")],
         )
 
     def test_empty_create_end_clock_preserves_latency_contradiction(self):
