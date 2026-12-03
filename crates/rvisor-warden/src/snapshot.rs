@@ -181,7 +181,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
         // Phase 1 (STW): exclude host exec, upgrade Weak<MmManager>, pause guest,
         // resolve all live AddressSpaces *under STW* (preventing races with concurrent
         // exit, clone/fork, or `execve` AS swaps), write-protect & freeze extents,
-        // capture `RVPT0001` task tree + `RVFS0001` VFS/FDs + `/proc` metadata +
+        // capture `RVPT0002` task tree + `RVFS0001` VFS/FDs + `/proc` metadata +
         // `/run/rvisor` guestfs state, resume guest immediately, then drop `mm` and
         // `gate` before hashing/uploading.
         let (frozen, _commit) = 'phase1: {
@@ -386,7 +386,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 frozen.set_volume_mounts(volume_mounts_captured);
             }
 
-            // Capture `RVPT0001` (multi-thread/multi-process task tree) and `RVFS0001`
+            // Capture `RVPT0002` (multi-thread/multi-process task tree) and `RVFS0001`
             // (mutable TmpFs + FsContexts + FdTables + pipes/eventfd/epoll + console FDs +
             // `/proc/<tgid>` metadata) while the world is still stopped under STW.
             let companion_start = rvisor_kernel_core::host().monotonic_nanos();
@@ -402,7 +402,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 let mut fd_tables_owned: Vec<(u32, Arc<FdTable>)> = Vec::new();
                 let mut next_ft_id: u32 = 1;
 
-                // Hold the console pump's `io_lock` once across both `RVPT0001` and
+                // Hold the console pump's `io_lock` once across both `RVPT0002` and
                 // `RVFS0001` capture (flushing any queued resize first) so no pump
                 // event can mutate the PTY or deliver a signal between them.
                 let tty_io_guard = self.fs_guard.quiesce_tty_for_snapshot(&thread);
@@ -448,7 +448,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                     })
                     .map_err(|err| {
                         SnapshotError::InvalidArgument(format!(
-                            "live snapshot RVPT0001 capture failed: {err}"
+                            "live snapshot RVPT0002 capture failed: {err}"
                         ))
                     })?;
 
@@ -1173,7 +1173,7 @@ mod tests {
 
             assert!(
                 task_saw_locked.load(Ordering::SeqCst),
-                "io_lock must already be held during RVPT0001 task tree capture"
+                "io_lock must already be held during RVPT0002 task tree capture"
             );
             assert!(
                 vfs_saw_locked.load(Ordering::SeqCst),
@@ -1184,7 +1184,7 @@ mod tests {
                 "io_lock must be released after snapshot_live finishes"
             );
 
-            // Verify the queued resize (44x123) was applied under io_lock before RVPT0001
+            // Verify the queued resize (44x123) was applied under io_lock before RVPT0002
             // and RVFS0001 capture: both winsize and SIGWINCH must appear in the snapshot.
             let manifest_bytes = store.get_verified(&committed.manifest_id).unwrap();
             let manifest = SnapshotManifest::decode(&manifest_bytes).unwrap();
@@ -1204,18 +1204,18 @@ mod tests {
                 .table_entries
                 .iter()
                 .find(|t| t.table_name == RVPT_TABLE_NAME)
-                .expect("RVPT0001 entry");
+                .expect("RVPT0002 entry");
             let rvpt_bytes = TableImageIndex::load_from(store.as_ref(), &rvpt_ref.image_blob)
-                .expect("load RVPT0001 table index")
+                .expect("load RVPT0002 table index")
                 .load_base_bytes(store.as_ref())
-                .expect("load RVPT0001 base bytes");
-            let rvpt = TaskTreeSnapshot::decode(&rvpt_bytes).expect("decode RVPT0001");
+                .expect("load RVPT0002 base bytes");
+            let rvpt = TaskTreeSnapshot::decode(&rvpt_bytes).expect("decode RVPT0002");
             assert!(
                 rvpt.thread_groups[0]
                     .group_pending
                     .iter()
                     .any(|s| s.signo == SIGWINCH),
-                "expected pending SIGWINCH from flushed resize in RVPT0001, got {:?}",
+                "expected pending SIGWINCH from flushed resize in RVPT0002, got {:?}",
                 rvpt.thread_groups[0].group_pending
             );
 

@@ -2023,8 +2023,9 @@ fn resolve_backing_region(registry: &BackingRegistry, region: RegionId) -> Optio
     registry.dup_backing_fd(region)
 }
 
-/// Manifest `table_entries` name for the `RVPT0001` multi-process/multi-thread
+/// Manifest `table_entries` name for the `RVPT0002` multi-process/multi-thread
 /// `TaskTreeSnapshot` blob.
+/// Keep the lookup key stable so older payloads reach the RVPT magic check.
 pub(crate) const RVPT_TABLE_NAME: &str = "task_tables_rvpt0001";
 /// Manifest `fs_roots` mount path for the `RVFS0001` `VfsSnapshot` blob.
 pub(crate) const RVFS_MOUNT_PATH: &str = "/";
@@ -2679,7 +2680,7 @@ impl FsSnapshotGuard {
     }
 
     /// Acquire the console pump's `io_lock` once under STW and apply any queued
-    /// resize before task (`RVPT0001`) and VFS (`RVFS0001`) capture so the pump
+    /// resize before task (`RVPT0002`) and VFS (`RVFS0001`) capture so the pump
     /// cannot mutate PTY state or queue signals between the two captures.
     pub(crate) fn quiesce_tty_for_snapshot(
         &self,

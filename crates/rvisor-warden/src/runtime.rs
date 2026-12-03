@@ -1062,7 +1062,7 @@ impl RunningSandbox {
             .map(|&(oid, h)| ((oid & OBJECT_ID_RAW_MASK) as u32, h))
             .collect();
 
-        // 1. Restore task/process tree: prefer `RVPT0001` in `manifest.table_entries`,
+        // 1. Restore task/process tree: prefer `RVPT0002` in `manifest.table_entries`,
         //    falling back to legacy single-task `manifest.live_tasks` for backwards compatibility.
         struct ExtraTaskSpec {
             tid: u32,
@@ -1100,7 +1100,7 @@ impl RunningSandbox {
                     cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                     drop(mm);
                     return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                        format!("invalid RVPT0001 task tree snapshot: {err}"),
+                        format!("invalid RVPT0002 task tree snapshot: {err}"),
                     )));
                 }
             };
@@ -1122,7 +1122,7 @@ impl RunningSandbox {
                     cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                     drop(mm);
                     return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                        format!("RVPT0001 task tree restore failed: {err}"),
+                        format!("RVPT0002 task tree restore failed: {err}"),
                     )));
                 }
             };
@@ -1157,7 +1157,7 @@ impl RunningSandbox {
                 cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                 drop(mm);
                 return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                    "RVPT0001 snapshot missing init thread group".into(),
+                    "RVPT0002 snapshot missing init thread group".into(),
                 )));
             };
             let init_tg_snap = task_tree
@@ -1176,7 +1176,7 @@ impl RunningSandbox {
                 cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                 drop(mm);
                 return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                    "RVPT0001 snapshot missing init task".into(),
+                    "RVPT0002 snapshot missing init task".into(),
                 )));
             };
             let init_task_snap = task_tree.tasks.iter().find(|t| t.tid == init_tid).unwrap();
@@ -1248,7 +1248,7 @@ impl RunningSandbox {
                 cleanup_spaces_and_files(mm.as_ref(), &setup_thread);
                 drop(mm);
                 return Err(WardenError::Snapshot(SnapshotError::InvalidManifest(
-                    "snapshot manifest must hold RVPT0001 or exactly one live task".into(),
+                    "snapshot manifest must hold RVPT0002 or exactly one live task".into(),
                 )));
             };
 
@@ -1942,7 +1942,7 @@ impl RunningSandbox {
                         files: Some(init_files),
                         fs_ctx: init_fs_ctx,
                     };
-                    // Spawn all additional restored threads/processes (from `RVPT0001`)
+                    // Spawn all additional restored threads/processes (from `RVPT0002`)
                     // right before entering init's run loop.
                     for extra in extra_tasks {
                         if let Err(t) = kernel.spawn(extra) {

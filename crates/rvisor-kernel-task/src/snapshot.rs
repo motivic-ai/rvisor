@@ -201,7 +201,7 @@ impl TaskTables {
 }
 
 // ============================================================================
-// Multi-Process & Multi-Thread TaskTables Snapshot (`RVPT0001`)
+// Multi-Process & Multi-Thread TaskTables Snapshot (`RVPT0002`)
 // ============================================================================
 
 use core::fmt;
@@ -214,7 +214,7 @@ use rvisor_kernel_core::kind::{FileDescription, SignalHandlers, WaitQueue};
 use rvisor_kernel_table::{DeferredList, QuiescenceDomain, TableConfig, held_lock_count};
 
 use crate::clock::{ClockId, SnapshotClocks};
-use crate::process::{ExitStatus, PROC_STATE_ALIVE, PROC_STATE_ZOMBIE};
+use crate::process::{ExitStatus, PROC_STATE_ALIVE, PROC_STATE_ZOMBIE, WAIT_EVENT_CONTINUED};
 use crate::regs::{TaskFpState, TaskGeneralRegs};
 use crate::restart::{
     RESTART_FLAG_ACTIVE, RESTART_FLAG_BYPASS_SECCOMP, RESTART_FLAG_DEADLINE_ARMED,
@@ -231,8 +231,8 @@ const VALID_RESTART_FLAGS: u32 = RESTART_FLAG_ACTIVE
     | RESTART_FLAG_SAVED_SIGMASK
     | RESTART_FLAG_BYPASS_SECCOMP;
 
-/// Magic header identifying an rvisor multi-process task-tree snapshot (`RVPT0001`).
-pub const TASK_TREE_SNAPSHOT_MAGIC: [u8; 8] = *b"RVPT0001";
+/// Magic header identifying an rvisor multi-process task-tree snapshot (`RVPT0002`).
+pub const TASK_TREE_SNAPSHOT_MAGIC: [u8; 8] = *b"RVPT0002";
 
 /// Strict upper bounds enforced before any `Vec::with_capacity` allocation during decode.
 pub const MAX_SNAPSHOT_SIGNAL_HANDLERS: u32 = 65_536;
@@ -260,7 +260,7 @@ pub enum TaskTreeSnapshotError {
     Host(HostError),
     /// Underlying kernel errno during restore.
     Errno(Errno),
-    /// Binary header magic did not match `RVPT0001`.
+    /// Binary header magic did not match `RVPT0002`.
     InvalidMagic,
     /// Input buffer ended before the record was complete.
     Truncated,
@@ -304,18 +304,18 @@ impl fmt::Display for TaskTreeSnapshotError {
             }
             Self::Host(e) => write!(f, "host/table error during task-tree snapshot: {e:?}"),
             Self::Errno(e) => write!(f, "kernel errno during task-tree snapshot: {}", e.raw()),
-            Self::InvalidMagic => write!(f, "invalid RVPT0001 task-tree snapshot magic"),
-            Self::Truncated => write!(f, "truncated RVPT0001 task-tree snapshot"),
+            Self::InvalidMagic => write!(f, "invalid RVPT0002 task-tree snapshot magic"),
+            Self::Truncated => write!(f, "truncated RVPT0002 task-tree snapshot"),
             Self::TrailingBytes(n) => {
-                write!(f, "unexpected {n} trailing bytes after RVPT0001 snapshot")
+                write!(f, "unexpected {n} trailing bytes after RVPT0002 snapshot")
             }
             Self::BoundExceeded { field, value, max } => {
                 write!(
                     f,
-                    "RVPT0001 bound exceeded for {field}: {value} > max {max}"
+                    "RVPT0002 bound exceeded for {field}: {value} > max {max}"
                 )
             }
-            Self::InvalidEncoding(msg) => write!(f, "invalid RVPT0001 encoding: {msg}"),
+            Self::InvalidEncoding(msg) => write!(f, "invalid RVPT0002 encoding: {msg}"),
             Self::Validation(msg) => write!(f, "task-tree snapshot validation failed: {msg}"),
         }
     }
@@ -403,10 +403,7 @@ pub enum ThreadGroupLifecycleSnapshot {
 
 /// Snapshot of a single [`ThreadGroup`] (either live or unreaped zombie).
 ///
-/// # Scope (Step 3)
-/// `ProcessLifecycleState::{wait_event_flags, parent_task}` (`WCONTINUED` and
-/// `__WNOTHREAD` thread-specific wait filtering) are intentionally outside
-/// Step-3 scope and are not persisted in `RVPT0001`.
+/// `ProcessLifecycleState::parent_task` for `__WNOTHREAD` filtering is outside the snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ThreadGroupSnapshot {
     pub tgid: u32,
@@ -416,6 +413,8 @@ pub struct ThreadGroupSnapshot {
     pub sid: u32,
     pub sighand_id: u32,
     pub lifecycle: ThreadGroupLifecycleSnapshot,
+    /// Uncollected `WAIT_EVENT_CONTINUED` for a live group, or zero.
+    pub wait_event_flags: u32,
     pub exit_signal: i32,
     pub is_child_subreaper: bool,
     pub dumpable: u32,
@@ -444,7 +443,7 @@ pub struct TaskSnapshot {
     pub task_pending: Vec<QueuedSigInfo>,
 }
 
-/// Complete multi-process and multi-thread [`TaskTables`] snapshot (`RVPT0001`).
+/// Complete multi-process and multi-thread [`TaskTables`] snapshot (`RVPT0002`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskTreeSnapshot {
     pub init_tgid: u32,
@@ -555,6 +554,14 @@ impl TaskTreeSnapshot {
             if tg.exit_signal != 0 && !is_valid_signal(tg.exit_signal) {
                 return Err(TaskTreeSnapshotError::Validation(
                     "invalid exit_signal in thread group",
+                ));
+            }
+            if tg.wait_event_flags != 0
+                && (tg.lifecycle != ThreadGroupLifecycleSnapshot::Alive
+                    || tg.wait_event_flags != WAIT_EVENT_CONTINUED)
+            {
+                return Err(TaskTreeSnapshotError::Validation(
+                    "invalid wait_event_flags",
                 ));
             }
             if tg.dumpable > 2 {
@@ -887,10 +894,10 @@ impl TaskTreeSnapshot {
     }
 
     // ------------------------------------------------------------------------
-    // Deterministic `RVPT0001` Binary Codec
+    // Deterministic `RVPT0002` Binary Codec
     // ------------------------------------------------------------------------
 
-    /// Encode this snapshot into the deterministic `RVPT0001` binary wire format.
+    /// Encode this snapshot into the deterministic `RVPT0002` binary wire format.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             60 + self.signal_handlers.len() * 64
@@ -938,6 +945,7 @@ impl TaskTreeSnapshot {
             out.push(u8::from(tg.is_child_subreaper));
             out.extend_from_slice(&[0u8; 2]);
             put_i32(&mut out, wait_status);
+            put_u32(&mut out, tg.wait_event_flags);
             put_i32(&mut out, tg.exit_signal);
             put_u32(&mut out, tg.dumpable);
             for lim in &tg.limits {
@@ -1022,7 +1030,7 @@ impl TaskTreeSnapshot {
         out
     }
 
-    /// Decode and strictly validate an `RVPT0001` binary snapshot.
+    /// Decode and strictly validate an `RVPT0002` binary snapshot.
     ///
     /// Enforces hard upper bounds and remaining-byte checks BEFORE any
     /// `Vec::with_capacity` allocation and rejects trailing bytes.
@@ -1049,7 +1057,7 @@ impl TaskTreeSnapshot {
         // Check bounds AND verify input buffer backs the minimum encoded bytes
         // BEFORE calling `Vec::with_capacity`.
         const MIN_SH_BYTES: usize = 8;
-        const MIN_TG_BYTES: usize = 20 + 4 + 12 + RLIM_NLIMITS * 16 + 12;
+        const MIN_TG_BYTES: usize = 20 + 4 + 16 + RLIM_NLIMITS * 16 + 12;
         const MIN_TASK_BYTES: usize = 40 + 288 + 528 + 72 + 128 + 4;
         const SIGACTION_BYTES: usize = 36;
         const SIGINFO_BYTES: usize = 124;
@@ -1151,6 +1159,7 @@ impl TaskTreeSnapshot {
                     ));
                 }
             };
+            let wait_event_flags = r.take_u32()?;
             let exit_signal = r.take_i32()?;
             let dumpable = r.take_u32()?;
             let mut limits = [RLimit::default(); RLIM_NLIMITS];
@@ -1202,6 +1211,7 @@ impl TaskTreeSnapshot {
                 sid,
                 sighand_id,
                 lifecycle,
+                wait_event_flags,
                 exit_signal,
                 is_child_subreaper,
                 dumpable,
@@ -1346,6 +1356,7 @@ struct TreeNodeCapture {
     pgid: u32,
     sid: u32,
     lifecycle: ThreadGroupLifecycleSnapshot,
+    wait_event_flags: u32,
     exit_signal: i32,
     is_child_subreaper: bool,
     child_tgids: Vec<u32>,
@@ -1581,6 +1592,7 @@ impl TaskTables {
                     pgid: links.pgid,
                     sid: links.sid,
                     lifecycle,
+                    wait_event_flags: lc.wait_event_flags,
                     exit_signal: lc.exit_signal,
                     is_child_subreaper: lc.is_child_subreaper != 0,
                     child_tgids,
@@ -1768,6 +1780,7 @@ impl TaskTables {
                     sid: node.sid,
                     sighand_id,
                     lifecycle: node.lifecycle,
+                    wait_event_flags: node.wait_event_flags,
                     exit_signal: node.exit_signal,
                     is_child_subreaper: node.is_child_subreaper,
                     dumpable: resources.dumpable,
@@ -2076,6 +2089,7 @@ fn apply_tg_attributes(
             .tg_lifecycle
             .write_with(&mut pt_guard, &tables.thread_groups, tg)
             .ok_or(TaskTreeSnapshotError::Host(HostError::NotFound))?;
+        lc.wait_event_flags = snap.wait_event_flags;
         lc.is_child_subreaper = u32::from(snap.is_child_subreaper);
     }
     {
