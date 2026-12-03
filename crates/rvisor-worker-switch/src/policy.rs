@@ -27,7 +27,7 @@ pub const MAX_FIRST_FLIGHT_PACKETS: usize = MAX_FIRST_FLIGHT_BYTES + 16;
 pub const STATE_TOKEN_MAGIC: [u8; 4] = *b"RVST";
 
 /// Current state token wire version.
-pub const STATE_TOKEN_VERSION: u16 = 2;
+pub const STATE_TOKEN_VERSION: u16 = 3;
 
 // ============================================================================
 // Egress Port Blocks & Source Validation
@@ -519,8 +519,9 @@ impl EgressPolicy {
         job_id: JobId,
         network_id: u64,
         key: &[u8; 32],
+        anchor_ms: u64,
     ) -> Result<ExportedSandboxState, StateTokenError> {
-        unseal_sandbox_state(token, job_id, network_id, &self.digest(), key)
+        unseal_sandbox_state(token, job_id, network_id, &self.digest(), key, anchor_ms)
     }
 
     /// Compute a canonical SHA-256 digest of this policy (used to bind sealed
@@ -1481,8 +1482,13 @@ impl core::fmt::Display for StateTokenError {
 impl std::error::Error for StateTokenError {}
 
 /// Serialize and authenticate [`ExportedSandboxState`] with an HMAC-SHA256 tag
-/// keyed by a switch/cluster secret that wardens never possess.
-pub fn seal_sandbox_state(state: &ExportedSandboxState, cluster_secret: &[u8; 32]) -> Vec<u8> {
+/// keyed by a switch/cluster secret that wardens never possess. Each learned allowance
+/// carries its remaining validity at `now_ms` on the sealing switch.
+pub fn seal_sandbox_state(
+    state: &ExportedSandboxState,
+    cluster_secret: &[u8; 32],
+    now_ms: u64,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&STATE_TOKEN_MAGIC);
     out.extend_from_slice(&STATE_TOKEN_VERSION.to_le_bytes());
@@ -1496,7 +1502,7 @@ pub fn seal_sandbox_state(state: &ExportedSandboxState, cluster_secret: &[u8; 32
         encode_ip(&mut out, a.dst_ip);
         out.extend_from_slice(&(a.domain.len() as u16).to_le_bytes());
         out.extend_from_slice(a.domain.as_bytes());
-        out.extend_from_slice(&a.expires_at_ms.to_le_bytes());
+        out.extend_from_slice(&a.expires_at_ms.saturating_sub(now_ms).to_le_bytes());
     }
 
     out.extend_from_slice(&(state.flow_verdicts.len() as u32).to_le_bytes());
@@ -1523,13 +1529,15 @@ pub fn seal_sandbox_state(state: &ExportedSandboxState, cluster_secret: &[u8; 32
 }
 
 /// Verify the HMAC-SHA256 tag and identity/policy bindings of an opaque state token,
-/// returning the authenticated [`ExportedSandboxState`].
+/// returning the authenticated [`ExportedSandboxState`] with allowance expiries relative
+/// to `anchor_ms` on the receiving switch.
 pub fn unseal_sandbox_state(
     token: &[u8],
     expected_job_id: JobId,
     expected_network_id: u64,
     expected_policy_digest: &[u8; SHA256_LEN],
     cluster_secret: &[u8; 32],
+    anchor_ms: u64,
 ) -> Result<ExportedSandboxState, StateTokenError> {
     let min_len = 4 + 2 + 10 + 8 + 8 + 32 + 4 + 4 + SHA256_LEN;
     if token.len() < min_len {
@@ -1573,11 +1581,14 @@ pub fn unseal_sandbox_state(
         let domain = core::str::from_utf8(dom_bytes)
             .map_err(|_| StateTokenError::MalformedBody)?
             .to_owned();
-        let expires_at_ms = u64::from_le_bytes(read_exact::<8>(body, &mut cur)?);
+        let remaining_ms = u64::from_le_bytes(read_exact::<8>(body, &mut cur)?);
+        if remaining_ms == 0 {
+            continue;
+        }
         learned_allowances.push(LearnedAllowance {
             dst_ip,
             domain,
-            expires_at_ms,
+            expires_at_ms: anchor_ms.saturating_add(remaining_ms),
         });
     }
 
@@ -1850,22 +1861,38 @@ mod tests {
         };
 
         let secret = [0xABu8; 32];
-        let token = seal_sandbox_state(&state, &secret);
+        let mut at_seal = state.clone();
+        let mut expired = state.learned_allowances[0].clone();
+        expired.expires_at_ms = 99_980;
+        at_seal.learned_allowances.push(expired);
+        let token = seal_sandbox_state(&at_seal, &secret, 99_990);
         let unsealed =
-            unseal_sandbox_state(&token, state.job_id, 42, &policy.digest(), &secret).unwrap();
-        assert_eq!(unsealed, state);
+            unseal_sandbox_state(&token, state.job_id, 42, &policy.digest(), &secret, 100).unwrap();
+        let mut expected = state.clone();
+        expected.learned_allowances[0].expires_at_ms = 109;
+        assert_eq!(unsealed, expected);
+
+        // Sealing at zero writes the absolute expiry used in v2. Authenticate the v2 header.
+        let mut previous = seal_sandbox_state(&state, &secret, 0);
+        previous.truncate(previous.len() - SHA256_LEN);
+        previous[4..6].copy_from_slice(&2u16.to_le_bytes());
+        previous.extend_from_slice(&hmac_sha256(&secret, &previous));
+        assert_eq!(
+            unseal_sandbox_state(&previous, state.job_id, 42, &policy.digest(), &secret, 100),
+            Err(StateTokenError::UnsupportedVersion(2))
+        );
 
         // Tampered byte fails MAC check
         let mut forged = token.clone();
         forged[12] ^= 0x01;
         assert_eq!(
-            unseal_sandbox_state(&forged, state.job_id, 42, &policy.digest(), &secret),
+            unseal_sandbox_state(&forged, state.job_id, 42, &policy.digest(), &secret, 0),
             Err(StateTokenError::InvalidMac)
         );
 
         // Replay under a different sandbox ID fails identity check
         assert_eq!(
-            unseal_sandbox_state(&token, JobId::new(1, 100), 42, &policy.digest(), &secret),
+            unseal_sandbox_state(&token, JobId::new(1, 100), 42, &policy.digest(), &secret, 0),
             Err(StateTokenError::IdentityMismatch)
         );
 
@@ -1878,13 +1905,20 @@ mod tests {
         let p_all = EgressPolicy::allow_cidrs([cidr]);
         let mut port_state = state.clone();
         port_state.policy_digest = p_443.digest();
-        let port_token = seal_sandbox_state(&port_state, &secret);
+        let port_token = seal_sandbox_state(&port_state, &secret, 0);
         assert_eq!(
-            unseal_sandbox_state(&port_token, port_state.job_id, 42, &p_443.digest(), &secret),
+            unseal_sandbox_state(
+                &port_token,
+                port_state.job_id,
+                42,
+                &p_443.digest(),
+                &secret,
+                0
+            ),
             Ok(port_state)
         );
         assert_eq!(
-            unseal_sandbox_state(&port_token, state.job_id, 42, &p_all.digest(), &secret),
+            unseal_sandbox_state(&port_token, state.job_id, 42, &p_all.digest(), &secret, 0),
             Err(StateTokenError::PolicyMismatch)
         );
     }
