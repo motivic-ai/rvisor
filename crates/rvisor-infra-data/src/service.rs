@@ -1537,8 +1537,6 @@ pub struct DataService {
     #[cfg(test)]
     before_burst_or_add_gate: OnceLock<Box<dyn Fn(u64, bool) + Send + Sync>>,
     #[cfg(test)]
-    before_ordinary_add_apply: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
-    #[cfg(test)]
     before_blocking_burst_gate: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
     #[cfg(test)]
     dispatched_add_streams: OnceLock<Mutex<Vec<u64>>>,
@@ -1606,8 +1604,6 @@ impl DataService {
             durable_timing: DurableTimingCounters::default(),
             #[cfg(test)]
             before_burst_or_add_gate: OnceLock::new(),
-            #[cfg(test)]
-            before_ordinary_add_apply: OnceLock::new(),
             #[cfg(test)]
             before_blocking_burst_gate: OnceLock::new(),
             #[cfg(test)]
@@ -7234,18 +7230,10 @@ impl DataService {
                         c.add(delta)
                     },
                 )?;
-                #[cfg(test)]
-                if let Some(hook) = self.before_ordinary_add_apply.get() {
-                    hook(object_id);
-                }
                 self.finish_pipelined_commit(&entry, enqueued)??
             } else {
                 entry.pending_applies.wait_empty(self)?;
                 counter.validate_add(delta)?;
-                #[cfg(test)]
-                if let Some(hook) = self.before_ordinary_add_apply.get() {
-                    hook(object_id);
-                }
                 self.ensure_object_logged(&entry)?;
                 self.commit_serial(&entry, &mut gate, &wal, move |body| {
                     let PrimitiveBody::Counter(counter) = body else {
@@ -7255,8 +7243,6 @@ impl DataService {
                 })??
             }
         } else {
-            let _gate = self.durable_gate(&entry)?;
-            entry.pending_applies.wait_empty(self)?;
             counter.add(delta)?
         };
         out.write_i64(val);
@@ -7341,8 +7327,6 @@ impl DataService {
                 counter.set(value)
             })??
         } else {
-            let _gate = self.durable_gate(&entry)?;
-            entry.pending_applies.wait_empty(self)?;
             counter.set(value)?
         };
         out.write_i64(prev);
@@ -7412,8 +7396,6 @@ impl DataService {
                 }
             }
         } else {
-            let _gate = self.durable_gate(&entry)?;
-            entry.pending_applies.wait_empty(self)?;
             counter.cas(expected, new_value)?
         };
         out.write_u8(u8::from(resp.swapped));
@@ -8116,20 +8098,9 @@ impl DataService {
                     };
                     counter.merge_delta(&slots)
                 })?
-            } else if self.log.is_replicated() {
-                self.wait_replicated_read_applies(&entry, false)?;
-                counter.merge_delta(&slots)
             } else {
-                let busy = || DataError::TxConflict("counter has a write in flight".into());
-                let gate = match entry.durable_gate.try_lock() {
-                    Ok(gate) => gate,
-                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                    Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
-                };
-                let _gate = self.durable_gate_with(&entry, || gate)?;
-                if entry.pending_applies.pending_count() != 0 {
-                    return Err(busy());
-                }
+                // Nothing to log, but the value returned must not be behind a committed add.
+                self.wait_replicated_read_applies(&entry, false)?;
                 counter.merge_delta(&slots)
             };
         out.write_i64(merged_value);

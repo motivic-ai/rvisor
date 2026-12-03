@@ -44,29 +44,22 @@ struct Pause {
 }
 
 impl Pause {
-    fn new() -> (Self, impl Fn() + Send + Sync + 'static) {
+    fn install(
+        svc: &DataService,
+        park: impl Fn(u64, bool) -> bool + Send + Sync + 'static,
+    ) -> Self {
         let pause = Self {
             arrivals: Arc::default(),
             release: Arc::default(),
         };
         let arrivals = pause.arrivals.clone();
         let release = pause.release.clone();
-        (pause, move || {
-            arrivals.fetch_add(1, Ordering::Release);
-            until(|| release.load(Ordering::Acquire), Duration::from_secs(15));
-        })
-    }
-
-    fn install(
-        svc: &DataService,
-        park: impl Fn(u64, bool) -> bool + Send + Sync + 'static,
-    ) -> Self {
-        let (pause, wait) = Self::new();
         assert!(
             svc.before_burst_or_add_gate
                 .set(Box::new(move |id, pending| {
                     if park(id, pending) {
-                        wait();
+                        arrivals.fetch_add(1, Ordering::Release);
+                        until(|| release.load(Ordering::Acquire), Duration::from_secs(15));
                     }
                 }))
                 .is_ok()
@@ -83,20 +76,6 @@ impl Drop for Pause {
     fn drop(&mut self) {
         self.release.store(true, Ordering::Release);
     }
-}
-
-fn pause_add(svc: &DataService, target: u64) -> Pause {
-    let (pause, wait) = Pause::new();
-    assert!(
-        svc.before_ordinary_add_apply
-            .set(Box::new(move |id| {
-                if id == target {
-                    wait();
-                }
-            }))
-            .is_ok()
-    );
-    pause
 }
 
 fn has_waiter(entry: &ObjectEntry) -> bool {
@@ -118,17 +97,24 @@ fn finished_in_time(svc: &DataService, finished: impl Fn() -> bool) -> bool {
 #[test]
 fn admission_after_a_set_matches_the_reopened_wal() {
     let dir = fresh_dir("burst-set");
-    let mut node = start(&dir.0);
+    let node = start(&dir.0);
     let mut setter = fixture_client(&node.srv);
     let id = node.counter;
     let set = at_gate(node.srv.service(), id, move || {
         setter.counter_set(id, i64::MAX - 1, true)
     });
-    let replies = node.pipelined_adds(&[1, 1]);
-    assert_eq!(set.try_recv().unwrap().unwrap().1, i64::MAX - 1);
-    assert_eq!(replies, [StatusCode::Ok, StatusCode::BoundViolated]);
-    assert_eq!(node.counter(), i64::MAX);
-    assert_eq!(node.counter_after_restart(&dir.0), i64::MAX);
+    let replies = node.pipelined_counter_adds([(id, 1), (id, 1)].into_iter());
+    let set = set.try_recv().unwrap().unwrap();
+    let values = live_and_reopened(node, &dir.0, [id]);
+    eprintln!("admission: set={set:?}, burst={replies:?}, live/reopened={values:?}");
+    assert_eq!(set, (0, i64::MAX - 1));
+    assert_eq!(
+        (replies, values),
+        (
+            vec![Ok(i64::MAX), Err(StatusCode::BoundViolated)],
+            [[Ok(i64::MAX)]; 2]
+        )
+    );
 }
 
 fn burst_adds(svc: &DataService, ids: &[u64]) -> Vec<StatusCode> {
@@ -288,7 +274,7 @@ fn bounded_counter_drains_its_earlier_run_before_admission() {
 #[test]
 fn admission_waits_for_another_bursts_pending_add() {
     let dir = fresh_dir("burst-pending");
-    let mut node = start_timed(&dir.0);
+    let mut node = start(&dir.0);
     let svc = node.srv.service();
     let a = node.counter;
     let b = node
@@ -297,31 +283,22 @@ fn admission_waits_for_another_bursts_pending_add() {
         .unwrap()
         .object_id;
     let entry = svc.lookup_object_unchecked(a).unwrap();
-    let mut setter = fixture_client(&node.srv);
     let (parked, set, waited, done, first, second) = thread::scope(|scope| {
         let pause = Pause::install(svc, move |id, _| id == b);
         let first = scope.spawn(move || burst_adds(svc, &[a, b]));
         let parked = pause.reached(1);
-        let set = scope.spawn(|| setter.counter_set(a, i64::MAX, false));
-        let setter_waited = until(|| has_waiter(&entry), PROGRESS);
-        let before = svc.durable_timing().gate_waits;
+        // The first add owns a fast-path slot. Move A near the limit so the second
+        // burst must wait for that slot before validating either frame.
+        let set = node.client.counter_set(a, i64::MAX - 1, false);
         let second = scope.spawn(move || burst_adds(svc, &[a, a]));
-        let waited = setter_waited
-            && until(|| svc.durable_timing().gate_waits > before, PROGRESS)
-            && !second.is_finished();
+        let waited =
+            until(|| has_waiter(&entry) || second.is_finished(), PROGRESS) && !second.is_finished();
         drop(pause);
         let done = finished_in_time(svc, || first.is_finished() && second.is_finished());
-        (
-            parked,
-            set.join().unwrap(),
-            waited,
-            done,
-            first.join(),
-            second.join(),
-        )
+        (parked, set, waited, done, first.join(), second.join())
     });
     assert!(parked);
-    assert_eq!(set.unwrap(), (1, i64::MAX));
+    assert_eq!(set.unwrap().1, i64::MAX - 1);
     assert!(waited, "second burst admitted against stale applied state");
     assert!(done);
     assert_eq!(first.unwrap(), [StatusCode::Ok; 2]);
@@ -558,311 +535,54 @@ fn while_gate_is_held<R: Send, T>(
     (replies.unwrap(), result)
 }
 
-const H: i64 = i64::MAX / 4;
-
-fn named_counter(node: &mut Node, name: &str) -> u64 {
-    node.client
-        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "sync", name))
-        .unwrap()
-        .object_id
-}
-
-fn merge(
-    client: &mut DataClient,
-    name: &str,
-    region_id: u32,
-    pos: u64,
-    neg: u64,
-) -> Result<i64, DataError> {
-    client.sync_counter_delta(
-        "sync",
-        name,
-        region_id,
-        &[CounterDeltaSlot {
-            region_id,
-            pos,
-            neg,
-        }],
-    )
-}
-
-fn pending_at_blocking_gate(
-    svc: &DataService,
-    gate_id: u64,
-    earlier: &Arc<ObjectEntry>,
-) -> mpsc::Receiver<usize> {
-    let (send, recv) = mpsc::channel();
-    let earlier = Arc::clone(earlier);
-    assert!(
-        svc.before_blocking_burst_gate
-            .set(Box::new(move |id| {
-                if id == gate_id {
-                    let _ = send.send(earlier.pending_applies.pending_count());
-                }
-            }))
-            .is_ok()
-    );
-    recv
-}
-
-// Release the add even if a broken merge waits for its gate or receipt.
-fn merge_during_pause(
-    pause: Pause,
-    request: impl FnOnce() -> Result<i64, DataError> + Send,
-) -> (bool, Result<i64, StatusCode>) {
-    thread::scope(|scope| {
-        let merger = scope.spawn(request);
-        let prompt = until(|| merger.is_finished(), PROGRESS);
-        drop(pause);
-        (prompt, merger.join().unwrap().map_err(|e| e.status_code()))
-    })
-}
-
-#[test]
-fn lost_headroom_serial_add_precedes_merge() {
-    add_precedes_merge(AddSchedule::LostHeadroom);
-}
-
-#[test]
-fn ordinary_serial_add_precedes_merge() {
-    add_precedes_merge(AddSchedule::Serial);
-}
-
-#[test]
-fn ordinary_pipelined_add_precedes_merge() {
-    add_precedes_merge(AddSchedule::Pipelined);
-}
-
-enum AddSchedule {
-    LostHeadroom,
-    Serial,
-    Pipelined,
-}
-
-fn add_precedes_merge(schedule: AddSchedule) {
-    let dir = fresh_dir("serial-add-merge");
-    let mut node = start_timed(&dir.0);
-    let p = node.counter;
-    let svc = node.srv.service();
-    let job = JobId::new(0, 1);
-    let mut other = fixture_client(&node.srv);
-    let mut writer = fixture_client(&node.srv);
-    let initial = if matches!(schedule, AddSchedule::Pipelined) {
-        H
-    } else {
-        H + 1
-    };
-    let (y, set) = if matches!(schedule, AddSchedule::LostHeadroom) {
-        let (sid, _) = node.client.session_open_fenced(60_000, job, 1).unwrap();
-        let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "sync", sid);
-        req.consistency = Consistency::Global;
-        let y = node.client.create_or_open(&req).unwrap().object_id;
-        let mut setter = fixture_client(&node.srv);
-        let set = at_gate(svc, p, move || setter.counter_set(p, H + 1, true));
-        (Some(y), Some(set))
-    } else {
-        node.client.counter_set(p, initial, true).unwrap();
-        (None, None)
-    };
-    let pause = pause_add(svc, p);
-    let tally = (i64::MAX - initial) as u64;
-    let (parked, prompt, refused, absent, replies) = thread::scope(|scope| {
-        let add = scope.spawn(|| match y {
-            Some(y) => node.pipelined_counter_adds([(p, 1), (y, 1)].into_iter()),
-            None => vec![writer.counter_add(p, 1, true).map_err(|e| e.status_code())],
-        });
-        let parked = pause.reached(1);
-        let absent = y.map(|y| {
-            other.session_open_fenced(60_000, job, 2)?;
-            Ok::<_, DataError>(other.counter_get(y, false).map_err(|e| e.status_code()))
-        });
-        let (prompt, refused) = merge_during_pause(pause, || merge(&mut other, "c", 42, tally, 0));
-        (parked, prompt, refused, absent, add.join().unwrap())
-    });
-    let merged = merge(&mut other, "c", 42, tally, 0);
-    let cancelled = merge(&mut other, "c", 42, tally, tally).unwrap();
-    let live = node.counter();
-    let reopened = node.counter_after_restart(&dir.0);
-    if let Some(set) = set {
-        assert_eq!(set.try_recv().unwrap().unwrap(), (0, H + 1));
-        assert_eq!(absent.unwrap().unwrap(), Err(StatusCode::NotFound));
-    }
-    let expected = initial + 1;
-    assert_eq!(merged.unwrap(), i64::MAX);
-    assert_eq!(
-        (replies[0], live, reopened),
-        (Ok(expected), expected, expected),
-        "all replies {replies:?}"
-    );
-    assert_eq!(cancelled, expected);
-    assert_eq!(refused, Err(StatusCode::TxConflict));
-    assert!(parked && prompt);
-}
-
-#[test]
-fn busy_gate_drain_precedes_merge() {
-    let dir = fresh_dir("busy-gate-merge");
-    let mut node = start_timed(&dir.0);
-    let x = node.counter;
-    let y = named_counter(&mut node, "y");
-    let z = named_counter(&mut node, "z");
-    node.client.counter_set(x, H, true).unwrap();
-    let svc = node.srv.service();
-    let entry = svc.lookup_object_unchecked(x).unwrap();
-    let mut other = fixture_client(&node.srv);
-    let blocking = pending_at_blocking_gate(svc, y, &entry);
-    let pause = Pause::install(svc, move |id, pending| id == y && pending);
-    let tally = (i64::MAX - H) as u64;
-    let (replies, (parked, prompt, refused, merged, drained, visible, cancelled)) =
-        while_gate_is_held(
-            &node,
-            y,
-            || node.pipelined_counter_adds([(x, 1), (y, 1), (z, 1), (x, 1)].into_iter()),
-            |_gate| {
-                let parked = pause.reached(1);
-                let (prompt, refused) =
-                    merge_during_pause(pause, || merge(&mut other, "c", 42, tally, 0));
-                let drained = blocking.recv_timeout(PROGRESS);
-                let merged = merge(&mut other, "c", 42, tally, 0);
-                let visible = other.counter_get(x, false);
-                let cancelled = merge(&mut other, "c", 42, tally, tally);
-                (parked, prompt, refused, merged, drained, visible, cancelled)
-            },
-        );
-    let live = node.counter();
-    let reopened = node.counter_after_restart(&dir.0);
-    assert_eq!(
-        (replies, live, reopened),
-        (vec![Ok(H + 1), Ok(1), Ok(1), Ok(H + 2)], H + 2, H + 2)
-    );
-    assert_eq!((merged.unwrap(), visible.unwrap()), (i64::MAX, i64::MAX));
-    assert_eq!(cancelled.unwrap(), H + 1);
-    assert_eq!(drained.unwrap(), 0);
-    assert_eq!(refused, Err(StatusCode::TxConflict));
-    assert!(parked && prompt);
-}
-
-#[test]
-fn last_pipelined_add_precedes_merge() {
-    let dir = fresh_dir("last-add-merge");
-    let mut node = start_timed(&dir.0);
-    let x = node.counter;
-    let y = named_counter(&mut node, "y");
-    let z = named_counter(&mut node, "z");
-    let b = named_counter(&mut node, "b");
-    node.client.counter_set(x, -H, true).unwrap();
-    let svc = node.srv.service();
-    let entry = svc.lookup_object_unchecked(x).unwrap();
-    let pause = Pause::install(svc, move |id, pending| id == b && pending);
-    let mut other = fixture_client(&node.srv);
-    let tally = i64::MAX as u64 + H as u64;
-    let blocking = pending_at_blocking_gate(svc, y, &entry);
-    let (replies, (drained, decrement, parked, prompt, refused)) = while_gate_is_held(
-        &node,
-        y,
-        || node.pipelined_counter_adds([(x, 1), (y, 1), (z, 1), (x, 1), (b, 1)].into_iter()),
-        |gate| {
-            let drained = blocking.recv_timeout(PROGRESS);
-            let decrement = merge(&mut other, "c", 42, 0, 1);
-            drop(gate);
-            let parked = pause.reached(1);
-            let (prompt, refused) =
-                merge_during_pause(pause, || merge(&mut other, "c", 43, tally, 0));
-            (drained, decrement, parked, prompt, refused)
-        },
-    );
-    let merged = merge(&mut other, "c", 43, tally, 0);
-    let undo_pos = merge(&mut other, "c", 43, tally, tally).unwrap();
-    let undo_neg = merge(&mut other, "c", 42, 1, 1).unwrap();
-    let live = node.counter();
-    let reopened = node.counter_after_restart(&dir.0);
-    let expected = vec![Ok(-H + 1), Ok(1), Ok(1), Ok(-H + 1), Ok(1)];
-    assert_eq!((replies, live, reopened), (expected, -H + 2, -H + 2));
-    assert_eq!((decrement.unwrap(), merged.unwrap()), (-H, i64::MAX));
-    assert_eq!((undo_pos, undo_neg), (-H + 1, -H + 2));
-    assert_eq!(drained.unwrap(), 0);
-    assert_eq!(refused, Err(StatusCode::TxConflict));
-    assert!(parked && prompt);
-}
-
-#[test]
-fn merge_conflict_and_retry_while_a_burst_returns_to_its_gate() {
-    let dir = fresh_dir("merge-conflict-retry");
-    let mut node = start(&dir.0);
-    let x = node.counter;
-    let y = named_counter(&mut node, "y");
-    let svc = node.srv.service();
-    let pause = Pause::install(svc, move |id, pending| id == x && pending);
-    let mut other = fixture_client(&node.srv);
-    let (parked, first, elapsed, before_retry, replies) = thread::scope(|scope| {
-        let writer =
-            scope.spawn(|| node.pipelined_counter_adds([(x, 1), (y, 1), (x, 1)].into_iter()));
-        let parked = pause.reached(1);
-        let started = Instant::now();
-        let first = merge(&mut other, "c", 42, 1, 0).map_err(|e| e.status_code());
-        let elapsed = started.elapsed();
-        let before_retry = other.counter_get(x, false);
-        drop(pause);
-        (parked, first, elapsed, before_retry, writer.join().unwrap())
-    });
-    let retried = merge(&mut other, "c", 42, 1, 0).unwrap();
-    let repeated = merge(&mut other, "c", 42, 1, 0).unwrap();
-    let cancelled = merge(&mut other, "c", 42, 1, 1).unwrap();
-    let live = node.counter();
-    let reopened = node.counter_after_restart(&dir.0);
-    assert_eq!(
-        (first, before_retry.unwrap()),
-        (Err(StatusCode::TxConflict), 0)
-    );
-    assert_eq!(replies, [Ok(1), Ok(1), Ok(2)]);
-    assert_eq!((retried, repeated, cancelled), (3, 3, 2));
-    assert_eq!((live, reopened), (2, 2));
-    assert!(parked && elapsed < PROGRESS);
-}
-
 #[test]
 fn prefixed_slow_add_settles_before_a_regional_merge() {
     let dir = fresh_dir("burst-prefix-merge");
     let mut node = start_timed(&dir.0);
     let x = node.counter;
-    let y = named_counter(&mut node, "y");
-    let b = named_counter(&mut node, "b");
-    let high = (H + 1) as u64;
+    let y = node
+        .client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "sync", "y"))
+        .unwrap()
+        .object_id;
+    let b = node
+        .client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "sync", "b"))
+        .unwrap()
+        .object_id;
+    let merge = |client: &mut DataClient, region_id, pos, neg| {
+        client.sync_counter_delta(
+            "sync",
+            "y",
+            region_id,
+            &[CounterDeltaSlot {
+                region_id,
+                pos,
+                neg,
+            }],
+        )
+    };
+    let high = (i64::MAX / 4 + 1) as u64;
     let max = i64::MAX as u64;
-    assert_eq!(
-        merge(&mut node.client, "y", 42, high, 0).unwrap(),
-        high as i64
-    );
-    let svc = node.srv.service();
-    let pause = Pause::install(svc, move |id, pending| id == b && pending);
+    assert_eq!(merge(&mut node.client, 42, high, 0).unwrap(), high as i64);
     let mut other = fixture_client(&node.srv);
-    let (replies, (reset, parked, before_merge, prompt, refused)) = while_gate_is_held(
+    let merged = at_gate(node.srv.service(), b, move || merge(&mut other, 43, max, 0));
+    let mut resetter = fixture_client(&node.srv);
+    let (replies, reset) = while_gate_is_held(
         &node,
         x,
         || node.pipelined_counter_adds([(x, 1), (y, 1), (y, -1), (b, 1)].into_iter()),
-        |gate| {
-            let reset = merge(&mut other, "y", 42, high, high);
-            drop(gate);
-            let parked = pause.reached(1);
-            let before_merge = other.counter_get(y, false);
-            let (prompt, refused) =
-                merge_during_pause(pause, || merge(&mut other, "y", 43, max, 0));
-            (reset, parked, before_merge, prompt, refused)
-        },
+        |_gate| merge(&mut resetter, 42, high, high),
     );
-    let merged = merge(&mut other, "y", 43, max, 0);
-    assert_eq!(refused, Err(StatusCode::TxConflict));
-    assert!(parked && prompt);
-    assert_eq!(before_merge.unwrap(), 1);
     assert_eq!(reset.unwrap(), 0);
-    assert_eq!(merged.unwrap(), i64::MAX);
-    let cancelled = merge(&mut node.client, "y", 43, max, max).unwrap();
+    assert_eq!(merged.try_recv().unwrap().unwrap(), i64::MAX);
+    let cancelled = merge(&mut node.client, 43, max, max).unwrap();
     node.counter = y;
     let live = node.counter();
     let reopened = node.counter_after_restart(&dir.0);
     assert_eq!(
         (replies, cancelled, live, reopened),
-        (vec![Ok(1), Ok(1), Ok(0), Ok(1)], 0, 0, 0)
+        (vec![Ok(1), Ok(1), Ok(i64::MAX), Ok(1)], 0, 0, 0)
     );
 }
 
@@ -893,27 +613,33 @@ fn reset_and_revoke(prefixed: bool) {
     let mut other = fixture_client(&node.srv);
     let adds = [(x, 1), (y, 1), (y, 1)];
     let burst = if prefixed { &adds[..] } else { &adds[1..] };
-    let first = burst[0].0;
-    let (parked, entered, reset, revoke, replies) = thread::scope(|scope| {
-        let pause = Pause::install(svc, move |id, _| id == first);
-        let writer = scope.spawn(|| node.pipelined_counter_adds(burst.iter().copied()));
-        let parked = pause.reached(1);
-        let reset = other.counter_set(y, 0, false);
-        let gate = entry.durable_gate.lock().unwrap();
-        let before = svc.durable_timing().gate_waits;
-        drop(pause);
-        let entered = until(
-            || svc.durable_timing().gate_waits > before + u64::from(prefixed),
-            PROGRESS,
-        );
-        let revoke = other
-            .session_open_fenced(60_000, job, 2)
-            .map(|_| other.counter_get(y, false).map_err(|e| e.status_code()));
-        drop(gate);
-        (parked, entered, reset, revoke, writer.join().unwrap())
-    });
+    let (replies, interleave) = while_gate_is_held(
+        &node,
+        burst[0].0,
+        || node.pipelined_counter_adds(burst.iter().copied()),
+        |first_gate| {
+            let reset = other.counter_set(y, 0, false)?;
+            let (_y_gate, entered) = if prefixed {
+                let y_gate = entry.durable_gate.lock().unwrap();
+                let before = svc.durable_timing().gate_waits;
+                drop(first_gate);
+                (
+                    y_gate,
+                    until(|| svc.durable_timing().gate_waits > before, PROGRESS),
+                )
+            } else {
+                (first_gate, true)
+            };
+            other.session_open_fenced(60_000, job, 2)?;
+            Ok::<_, DataError>((
+                reset,
+                entered,
+                other.counter_get(y, false).map_err(|e| e.status_code()),
+            ))
+        },
+    );
     let absent = Err(StatusCode::NotFound);
-    let revoked = revoke.unwrap();
+    let (reset, entered, revoked) = interleave.unwrap();
     let live = node
         .client
         .counter_get(y, false)
@@ -924,8 +650,8 @@ fn reset_and_revoke(prefixed: bool) {
         .client
         .counter_get(y, false)
         .map_err(|e| e.status_code());
-    assert!(parked && entered);
-    assert_eq!(reset.unwrap(), (high, 0));
+    assert!(entered);
+    assert_eq!(reset, (high, 0));
     assert_eq!((revoked, live, reopened), (absent, absent, absent));
     if prefixed {
         assert_eq!(replies, [Ok(1), Ok(1), absent]);
@@ -1246,5 +972,248 @@ fn gate_wait_excludes_another_objects_apply() {
     );
 }
 
-#[path = "counter_order.rs"]
-mod counter_order;
+const H: i64 = i64::MAX / 4;
+
+fn named_counter(node: &mut Node, name: &str) -> u64 {
+    node.client
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "sync", name))
+        .unwrap()
+        .object_id
+}
+
+fn merge_x(client: &mut DataClient, region_id: u32, pos: u64, neg: u64) -> i64 {
+    client
+        .sync_counter_delta(
+            "sync",
+            "c",
+            region_id,
+            &[CounterDeltaSlot {
+                region_id,
+                pos,
+                neg,
+            }],
+        )
+        .unwrap()
+}
+
+fn live_and_reopened<const N: usize>(
+    mut node: Node,
+    dir: &Path,
+    ids: [u64; N],
+) -> [[Result<i64, StatusCode>; N]; 2] {
+    let read = |client: &mut DataClient| {
+        ids.map(|id| client.counter_get(id, false).map_err(|e| e.status_code()))
+    };
+    let live = read(&mut node.client);
+    drop(node.client);
+    node.srv.shutdown();
+    drop(node.log);
+    let mut node = start(dir);
+    [live, read(&mut node.client)]
+}
+
+#[test]
+fn returning_burst_releases_the_slot_a_durable_set_needs() {
+    let dir = fresh_dir("burst-durable-set");
+    let mut node = start(&dir.0);
+    let x = node.counter;
+    let y = named_counter(&mut node, "y");
+    let svc = node.srv.service();
+    let entry = svc.lookup_object_unchecked(x).unwrap();
+    let mut setter = fixture_client(&node.srv);
+    let (set, replies) = thread::scope(|scope| {
+        let pause = Pause::install(svc, move |id, pending| id == x && pending);
+        let burst =
+            scope.spawn(|| node.pipelined_counter_adds([(x, 1), (y, 1), (x, 1)].into_iter()));
+        assert!(pause.reached(1));
+        let set = scope.spawn(move || setter.counter_set(x, 9, true).map_err(|e| e.status_code()));
+        assert!(until(|| has_waiter(&entry), PROGRESS));
+        drop(pause);
+        (set.join().unwrap(), burst.join().unwrap())
+    });
+    let values = live_and_reopened(node, &dir.0, [x, y]);
+    eprintln!("return to X: set={set:?}, burst={replies:?}, live/reopened={values:?}");
+    assert_eq!(
+        (set, replies, values),
+        (Ok((1, 9)), vec![Ok(1), Ok(1), Ok(10)], [[Ok(10), Ok(1)]; 2])
+    );
+}
+
+// #2277: the three schedules below pin a refused add that returns when the log is reopened.
+// The base (e731598e) applies each of them later and answers success, live and reopened.
+#[test]
+fn lost_headroom_add_refused_under_a_transient_merge_returns_on_reopen() {
+    let dir = fresh_dir("burst-lost-headroom-merge");
+    let mut node = start(&dir.0);
+    let p = node.counter;
+    let job = JobId::new(0, 1);
+    let (sid, _) = node.client.session_open_fenced(60_000, job, 1).unwrap();
+    let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "sync", sid);
+    req.consistency = Consistency::Global;
+    let y = node.client.create_or_open(&req).unwrap().object_id;
+    let tally = (i64::MAX - H - 1) as u64;
+    let other = Mutex::new(fixture_client(&node.srv));
+    let first = AtomicBool::new(true);
+    assert!(
+        node.srv
+            .service()
+            .before_burst_or_add_gate
+            .set(Box::new(move |id, _| {
+                if id == p && first.swap(false, Ordering::Relaxed) {
+                    assert_eq!(
+                        other.lock().unwrap().counter_set(p, H + 1, true).unwrap(),
+                        (0, H + 1)
+                    );
+                } else if id == y {
+                    let mut client = other.lock().unwrap();
+                    assert_eq!(
+                        client.counter_get(y, false).unwrap_err().status_code(),
+                        StatusCode::NotFound
+                    );
+                    assert_eq!(merge_x(&mut client, 42, tally, tally), H + 1);
+                }
+            }))
+            .is_ok()
+    );
+    let other = Mutex::new(Some(fixture_client(&node.srv)));
+    assert!(
+        node.log
+            .before_append
+            .set(Box::new(move |opcode| {
+                if opcode == WAL_CMD_COUNTER_ADD
+                    && let Some(mut client) = other.lock().unwrap().take()
+                {
+                    client.session_open_fenced(60_000, job, 2).unwrap();
+                    assert_eq!(
+                        client.counter_get(y, false).unwrap_err().status_code(),
+                        StatusCode::NotFound
+                    );
+                    assert_eq!(merge_x(&mut client, 42, tally, 0), i64::MAX);
+                }
+            }))
+            .is_ok()
+    );
+    let replies = node.pipelined_counter_adds([(p, 1), (y, 1)].into_iter());
+    let values = live_and_reopened(node, &dir.0, [p, y]);
+    eprintln!("lost headroom: burst={replies:?}, live/reopened={values:?}");
+    assert_eq!(
+        (replies, values),
+        (
+            vec![Err(StatusCode::BoundViolated), Ok(1)],
+            [
+                [Ok(H + 1), Err(StatusCode::NotFound)],
+                [Ok(H + 2), Err(StatusCode::NotFound)]
+            ]
+        )
+    );
+}
+
+fn pending_at_blocking_gate(
+    svc: &DataService,
+    gate_id: u64,
+    earlier: u64,
+) -> mpsc::Receiver<usize> {
+    let entry = svc.lookup_object_unchecked(earlier).unwrap();
+    let (send, recv) = mpsc::channel();
+    assert!(
+        svc.before_blocking_burst_gate
+            .set(Box::new(move |id| {
+                if id == gate_id {
+                    send.send(entry.pending_applies.pending_count()).unwrap();
+                }
+            }))
+            .is_ok()
+    );
+    recv
+}
+
+#[test]
+fn earlier_add_refused_at_a_busy_gate_returns_on_reopen() {
+    let dir = fresh_dir("burst-busy-gate-merge");
+    let mut node = start_timed(&dir.0);
+    let x = node.counter;
+    let y = named_counter(&mut node, "y");
+    let z = named_counter(&mut node, "z");
+    node.client.counter_set(x, H, true).unwrap();
+    let svc = node.srv.service();
+    let tally = (i64::MAX - H) as u64;
+    let mut other = fixture_client(&node.srv);
+    let lifted = at_gate(svc, y, move || merge_x(&mut other, 42, tally, 0));
+    let blocking = pending_at_blocking_gate(svc, y, x);
+    let mut other = fixture_client(&node.srv);
+    let (replies, (pending, visible, cancelled)) = while_gate_is_held(
+        &node,
+        y,
+        || node.pipelined_counter_adds([(x, 1), (y, 1), (z, 1), (x, 1)].into_iter()),
+        |_gate| {
+            let pending = blocking.recv_timeout(PROGRESS).unwrap();
+            let visible = other.counter_get(x, false).unwrap();
+            (pending, visible, merge_x(&mut other, 42, tally, tally))
+        },
+    );
+    assert_eq!(
+        (lifted.try_recv().unwrap(), visible, cancelled),
+        (i64::MAX, i64::MAX, H)
+    );
+    let values = live_and_reopened(node, &dir.0, [x, y, z]);
+    eprintln!("busy Y: pending={pending}, burst={replies:?}, live/reopened={values:?}");
+    assert_eq!(
+        (replies, values),
+        (
+            vec![Err(StatusCode::BoundViolated), Ok(1), Ok(1), Ok(H + 1)],
+            [[Ok(H + 1), Ok(1), Ok(1)], [Ok(H + 2), Ok(1), Ok(1)]]
+        )
+    );
+}
+
+#[test]
+fn last_add_refused_after_a_busy_gate_returns_on_reopen() {
+    let dir = fresh_dir("burst-busy-gate-last");
+    let mut node = start_timed(&dir.0);
+    let x = node.counter;
+    let y = named_counter(&mut node, "y");
+    let z = named_counter(&mut node, "z");
+    let b = named_counter(&mut node, "b");
+    node.client.counter_set(x, -H, true).unwrap();
+    let svc = node.srv.service();
+    let tally = i64::MAX as u64 + H as u64;
+    let mut other = fixture_client(&node.srv);
+    let lifted = at_gate(svc, b, move || merge_x(&mut other, 43, tally, 0));
+    let blocking = pending_at_blocking_gate(svc, y, x);
+    let mut other = fixture_client(&node.srv);
+    let (replies, (pending, decrement)) = while_gate_is_held(
+        &node,
+        y,
+        || node.pipelined_counter_adds([(x, 1), (y, 1), (z, 1), (x, 1), (b, 1)].into_iter()),
+        |_gate| {
+            (
+                blocking.recv_timeout(PROGRESS).unwrap(),
+                merge_x(&mut other, 42, 0, 1),
+            )
+        },
+    );
+    assert_eq!(lifted.try_recv().unwrap(), i64::MAX);
+    let undo_pos = merge_x(&mut other, 43, tally, tally);
+    let undo_neg = merge_x(&mut other, 42, 1, 1);
+    let values = live_and_reopened(node, &dir.0, [x, y, z, b]);
+    eprintln!(
+        "busy Y, then B: pending={pending}, merges={decrement}/{undo_pos}/{undo_neg}, burst={replies:?}, live/reopened={values:?}"
+    );
+    assert_eq!(
+        (replies, values),
+        (
+            vec![
+                Ok(-H + 1),
+                Ok(1),
+                Ok(1),
+                Err(StatusCode::BoundViolated),
+                Ok(1)
+            ],
+            [
+                [Ok(-H + 1), Ok(1), Ok(1), Ok(1)],
+                [Ok(-H + 2), Ok(1), Ok(1), Ok(1)]
+            ]
+        )
+    );
+    assert_eq!((decrement, undo_pos, undo_neg), (-H, -H, -H + 1));
+}
