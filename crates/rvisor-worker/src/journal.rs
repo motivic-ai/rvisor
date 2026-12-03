@@ -12,7 +12,8 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     Attempt, BlobId, ExitRecord, JobId, JobLimits, JobRuntime, LeaderTerm, PlacementEpoch,
@@ -23,6 +24,9 @@ const JOURNAL_MAGIC: [u8; 4] = *b"RVWJ";
 const JOURNAL_VERSION: u16 = 5;
 const JOURNAL_FILENAME: &str = "worker-journal.bin";
 const LOCK_FILENAME: &str = "worker.lock";
+/// How long [`JournalStore::open`] keeps trying a held lock. A child that the last holder
+/// forked keeps a copy of the lock's descriptor until its `exec`.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// Terminal outcome of a completed spawn request persisted until its request
 /// deadline so retries after worker restarts stay idempotent.
@@ -101,27 +105,37 @@ pub struct JournalStore {
 }
 
 impl JournalStore {
-    /// Open or create the journal directory and take its lock, failing at once when
-    /// another store holds it.
+    /// Open or create the journal directory and take its lock, failing when another
+    /// store still holds it after [`LOCK_WAIT`].
     pub fn open(dir: PathBuf) -> io::Result<Self> {
+        Self::open_within(dir, LOCK_WAIT)
+    }
+
+    fn open_within(dir: PathBuf, wait: Duration) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
         let lock = File::options()
             .write(true)
             .create(true)
             .truncate(false)
             .open(dir.join(LOCK_FILENAME))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(io::Error::new(
-                    ErrorKind::ResourceBusy,
-                    format!(
-                        "journal directory `{}` is held by another worker",
-                        dir.display()
-                    ),
-                ));
+        let deadline = Instant::now() + wait;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        ErrorKind::ResourceBusy,
+                        format!(
+                            "journal directory `{}` is held by another worker",
+                            dir.display()
+                        ),
+                    ));
+                }
+                Err(TryLockError::Error(err)) => return Err(err),
             }
-            Err(TryLockError::Error(err)) => return Err(err),
         }
         let file_path = dir.join(JOURNAL_FILENAME);
         Ok(Self {
@@ -583,6 +597,32 @@ mod tests {
                 Err(err) => panic!("the lock is released with the store: {err}"),
             }
         }
+    }
+
+    #[test]
+    fn a_lock_released_within_the_wait_does_not_refuse_the_open() {
+        let tmp = TempDir::new("rvisor-worker-journal-lock-wait");
+        let copy = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(tmp.0.join(LOCK_FILENAME))
+            .unwrap();
+        copy.lock().unwrap();
+        let err = JournalStore::open_within(tmp.0.clone(), Duration::from_millis(20))
+            .err()
+            .expect("a lock held past the wait refuses the open");
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+
+        let (holding, held) = std::sync::mpsc::channel();
+        let holder = thread::spawn(move || {
+            holding.send(()).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            drop(copy);
+        });
+        held.recv().unwrap();
+        JournalStore::open_within(tmp.0.clone(), Duration::from_secs(60)).unwrap();
+        holder.join().unwrap();
     }
 
     #[test]
