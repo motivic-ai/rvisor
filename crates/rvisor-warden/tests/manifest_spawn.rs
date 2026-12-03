@@ -892,6 +892,8 @@ fn worker_config(
         nvidia_driver_layer: None,
         net: None,
         vivid: None,
+        tls: None,
+        upgrade_handover_sock: None,
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,

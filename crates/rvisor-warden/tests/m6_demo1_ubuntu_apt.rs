@@ -748,6 +748,8 @@ impl Worker {
             peer_key_file: None,
             net,
             vivid: None,
+            tls: None,
+            upgrade_handover_sock: None,
             spec_validator: None,
             snapshot_committed_hook: None,
             cgroup_root: None,

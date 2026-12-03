@@ -129,6 +129,12 @@ impl Personality {
                    --egress-uplink <none|host>   Internet egress uplink mode (default: none; requires --net)\n\
                    --egress-uplink-allow <cidr>  CIDR permitted by host uplink (repeatable; requires --egress-uplink host)\n\
                    --egress-uplink-deny <cidr>   CIDR denied by host uplink (repeatable; requires --egress-uplink host)\n\
+                   --tls-cert <pem>              PEM leaf (+ intermediate) X.509-SVID certificate chain\n\
+                   --tls-key <pem>               PEM PKCS#8 Ed25519 private key matching --tls-cert\n\
+                   --tls-trust-bundle <pem>      PEM SPIFFE trust-anchor bundle\n\
+                   --tls-trust-domain <domain>   SPIFFE trust domain (e.g. rvisor.internal)\n\
+                   --tls-region <region>         Expected SPIFFE region for this worker and mesh peers\n\
+                   --upgrade-handover-sock <path> Unix domain socket path for side-by-side live worker handover\n\
                    -h, --help                    Print this help message and exit\n"
             }
             Self::Pager => {
@@ -208,6 +214,21 @@ pub struct VividConfig {
     pub upper_mib: u64,
 }
 
+/// mTLS 1.3 X.509-SVID configuration parsed from `--tls-*` CLI flags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerTlsConfig {
+    /// Path to PEM-encoded leaf (+ intermediate) X.509-SVID certificate chain.
+    pub cert_path: PathBuf,
+    /// Path to PEM-encoded PKCS#8 Ed25519 private key matching `cert_path`.
+    pub key_path: PathBuf,
+    /// Path to PEM-encoded SPIFFE trust-anchor bundle.
+    pub trust_bundle_path: PathBuf,
+    /// Expected SPIFFE trust domain (e.g. `"rvisor.internal"`).
+    pub trust_domain: String,
+    /// Expected SPIFFE region for this worker and mesh peers (e.g. `"us-west"`).
+    pub region: String,
+}
+
 /// Validated runtime configuration for the `worker` personality.
 #[derive(Clone)]
 pub struct WorkerConfig {
@@ -277,6 +298,11 @@ pub struct WorkerConfig {
     /// `--vivid-monitor-bin`: this worker starts a monitor for each `JobRuntime::Vivid` job.
     /// Without it such a job is refused.
     pub vivid: Option<VividConfig>,
+    /// Optional mTLS 1.3 X.509-SVID configuration (`--tls-*`).
+    pub tls: Option<WorkerTlsConfig>,
+    /// Optional Unix domain socket path for side-by-side live worker handover
+    /// (`--upgrade-handover-sock`).
+    pub upgrade_handover_sock: Option<PathBuf>,
     /// Optional admission-time spec validator invoked before reserving capacity
     /// or spawning a warden. When `None`, `worker::run` installs a read-only
     /// `ReadOnlyLocalDirSpecValidator` backed by `blob_dir` to refuse
@@ -336,6 +362,8 @@ impl fmt::Debug for WorkerConfig {
             .field("nvidia_driver_layer", &self.nvidia_driver_layer)
             .field("net", &self.net)
             .field("vivid", &self.vivid)
+            .field("tls", &self.tls)
+            .field("upgrade_handover_sock", &self.upgrade_handover_sock)
             .field(
                 "spec_validator",
                 &self.spec_validator.as_ref().map(|_| CustomHookDebug),
@@ -396,6 +424,8 @@ impl PartialEq for WorkerConfig {
             && self.nvidia_driver_layer == other.nvidia_driver_layer
             && self.net == other.net
             && self.vivid == other.vivid
+            && self.tls == other.tls
+            && self.upgrade_handover_sock == other.upgrade_handover_sock
             && opt_arc_ptr_eq(&self.spec_validator, &other.spec_validator)
             && opt_arc_ptr_eq(
                 &self.snapshot_committed_hook,
@@ -487,6 +517,18 @@ impl WorkerConfig {
     /// Inject a custom [`GpuScrubAdapter`] (e.g. a pre-opened [`crate::PersistedGpuScrubAdapter`]).
     pub fn with_gpu_scrub_adapter(mut self, adapter: Arc<dyn GpuScrubAdapter>) -> Self {
         self.gpu_scrub_adapter = Some(adapter);
+        self
+    }
+
+    /// Configure mTLS 1.3 X.509-SVID mesh credentials (`--tls-*`).
+    pub fn with_tls(mut self, tls: WorkerTlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Configure the live-upgrade handover Unix domain socket (`--upgrade-handover-sock`).
+    pub fn with_upgrade_handover_sock(mut self, path: impl Into<PathBuf>) -> Self {
+        self.upgrade_handover_sock = Some(path.into());
         self
     }
 
@@ -625,6 +667,12 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut net = false;
     let mut net_tunnel_bind_set = false;
     let mut net_config = NetConfig::default();
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut tls_trust_bundle: Option<PathBuf> = None;
+    let mut tls_trust_domain: Option<String> = None;
+    let mut tls_region: Option<String> = None;
+    let mut upgrade_handover_sock: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -898,6 +946,48 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --pass-interval-ms value `{raw}`: {e}"))?;
             }
+            "--tls-cert" => {
+                let raw = next_val("--tls-cert")?;
+                if raw.is_empty() {
+                    return Err("--tls-cert must not be empty".into());
+                }
+                tls_cert = Some(PathBuf::from(raw));
+            }
+            "--tls-key" => {
+                let raw = next_val("--tls-key")?;
+                if raw.is_empty() {
+                    return Err("--tls-key must not be empty".into());
+                }
+                tls_key = Some(PathBuf::from(raw));
+            }
+            "--tls-trust-bundle" => {
+                let raw = next_val("--tls-trust-bundle")?;
+                if raw.is_empty() {
+                    return Err("--tls-trust-bundle must not be empty".into());
+                }
+                tls_trust_bundle = Some(PathBuf::from(raw));
+            }
+            "--tls-trust-domain" => {
+                let raw = next_val("--tls-trust-domain")?;
+                if raw.is_empty() {
+                    return Err("--tls-trust-domain must not be empty".into());
+                }
+                tls_trust_domain = Some(raw);
+            }
+            "--tls-region" => {
+                let raw = next_val("--tls-region")?;
+                if raw.is_empty() {
+                    return Err("--tls-region must not be empty".into());
+                }
+                tls_region = Some(raw);
+            }
+            "--upgrade-handover-sock" => {
+                let raw = next_val("--upgrade-handover-sock")?;
+                if raw.is_empty() {
+                    return Err("--upgrade-handover-sock path must not be empty".into());
+                }
+                upgrade_handover_sock = Some(PathBuf::from(raw));
+            }
             other => return Err(format!("unknown option `{other}` (run with --help)")),
         }
         i += 1;
@@ -955,6 +1045,39 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     if gpu_scrub_timeout_ms.is_some() && gpu_scrub_command.is_none() {
         return Err("--gpu-scrub-timeout-ms requires --gpu-scrub-command".into());
     }
+
+    let any_tls = tls_cert.is_some()
+        || tls_key.is_some()
+        || tls_trust_bundle.is_some()
+        || tls_trust_domain.is_some()
+        || tls_region.is_some();
+    let tls = if any_tls {
+        let cert_path = tls_cert.ok_or_else(|| {
+            "partial TLS configuration: missing --tls-cert (all of --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region are required)".to_owned()
+        })?;
+        let key_path = tls_key.ok_or_else(|| {
+            "partial TLS configuration: missing --tls-key (all of --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region are required)".to_owned()
+        })?;
+        let trust_bundle_path = tls_trust_bundle.ok_or_else(|| {
+            "partial TLS configuration: missing --tls-trust-bundle (all of --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region are required)".to_owned()
+        })?;
+        let trust_domain = tls_trust_domain.ok_or_else(|| {
+            "partial TLS configuration: missing --tls-trust-domain (all of --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region are required)".to_owned()
+        })?;
+        let region = tls_region.ok_or_else(|| {
+            "partial TLS configuration: missing --tls-region (all of --tls-cert, --tls-key, --tls-trust-bundle, --tls-trust-domain, --tls-region are required)".to_owned()
+        })?;
+        Some(WorkerTlsConfig {
+            cert_path,
+            key_path,
+            trust_bundle_path,
+            trust_domain,
+            region,
+        })
+    } else {
+        None
+    };
+
     let config = WorkerConfig {
         gpu_scrub_command,
         gpu_scrub_timeout_ms: gpu_scrub_timeout_ms.unwrap_or(60_000),
@@ -990,6 +1113,8 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
         nvidia_driver_layer,
         net: net.then_some(net_config),
         vivid,
+        tls,
+        upgrade_handover_sock,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),
@@ -1195,6 +1320,8 @@ mod tests {
                 nvidia_driver_layer: None,
                 net: None,
                 vivid: None,
+                tls: None,
+                upgrade_handover_sock: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
                 job_lifecycle_hooks: Vec::new(),
@@ -1647,6 +1774,8 @@ mod tests {
                 nvidia_driver_layer: None,
                 net: None,
                 vivid: None,
+                tls: None,
+                upgrade_handover_sock: None,
                 spec_validator: None,
                 snapshot_committed_hook: None,
                 job_lifecycle_hooks: Vec::new(),
@@ -1994,5 +2123,95 @@ mod tests {
             }
         );
         assert_eq!(Personality::ImageBuild.name(), "image-build");
+    }
+
+    #[test]
+    fn parse_tls_and_upgrade_handover_sock_flags() {
+        let base = [
+            "--control-plane",
+            "127.0.0.1:7000",
+            "--listen",
+            "127.0.0.1:0",
+            "--blob-dir",
+            "/tmp/b",
+            "--journal-dir",
+            "/tmp/j",
+        ];
+
+        // Full TLS + handover socket parses cleanly.
+        let act = parse_args(
+            "rvisor-worker",
+            base.iter().chain(&[
+                "--tls-cert",
+                "/etc/rvisor/worker.crt",
+                "--tls-key=/etc/rvisor/worker.key",
+                "--tls-trust-bundle",
+                "/etc/rvisor/bundle.pem",
+                "--tls-trust-domain",
+                "rvisor.internal",
+                "--tls-region=us-west",
+                "--upgrade-handover-sock",
+                "/run/rvisor/handover.sock",
+            ]),
+        )
+        .expect("full tls and handover sock");
+        match act {
+            CliAction::RunWorker(cfg) => {
+                assert_eq!(
+                    cfg.tls,
+                    Some(WorkerTlsConfig {
+                        cert_path: PathBuf::from("/etc/rvisor/worker.crt"),
+                        key_path: PathBuf::from("/etc/rvisor/worker.key"),
+                        trust_bundle_path: PathBuf::from("/etc/rvisor/bundle.pem"),
+                        trust_domain: "rvisor.internal".into(),
+                        region: "us-west".into(),
+                    })
+                );
+                assert_eq!(
+                    cfg.upgrade_handover_sock,
+                    Some(PathBuf::from("/run/rvisor/handover.sock"))
+                );
+            }
+            other => panic!("expected RunWorker, got {other:?}"),
+        }
+
+        // Partial TLS flags must fail closed.
+        let tls_pairs = [
+            ("--tls-cert", "/tmp/c.pem"),
+            ("--tls-key", "/tmp/k.pem"),
+            ("--tls-trust-bundle", "/tmp/b.pem"),
+            ("--tls-trust-domain", "rvisor.internal"),
+            ("--tls-region", "us-west"),
+        ];
+        for omit in 0..tls_pairs.len() {
+            let mut args: Vec<&str> = base.to_vec();
+            for (idx, (flag, val)) in tls_pairs.iter().enumerate() {
+                if idx != omit {
+                    args.push(flag);
+                    args.push(val);
+                }
+            }
+            let err = parse_args("rvisor-worker", args).expect_err("partial tls must fail");
+            assert!(
+                err.contains("partial TLS configuration"),
+                "omit={omit} err={err}"
+            );
+        }
+
+        // Empty values must fail closed.
+        for (flag, _) in tls_pairs {
+            let mut args: Vec<&str> = base.to_vec();
+            args.push(flag);
+            args.push("");
+            let err = parse_args("rvisor-worker", args).expect_err("empty tls flag must fail");
+            assert!(err.contains("must not be empty"), "flag={flag} err={err}");
+        }
+
+        let err = parse_args(
+            "rvisor-worker",
+            base.iter().chain(&["--upgrade-handover-sock="]),
+        )
+        .expect_err("empty --upgrade-handover-sock must fail");
+        assert!(err.contains("must not be empty"), "err={err}");
     }
 }
