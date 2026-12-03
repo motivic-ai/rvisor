@@ -101,8 +101,8 @@ pub struct JournalStore {
 }
 
 impl Drop for JournalStore {
-    /// Unlocks, where closing alone would leave the lock with a copy of the descriptor: a
-    /// forked child can retain a duplicate until close, successful exec or exit.
+    /// On drop the store calls `unlock`. A forked child can retain a duplicate until close,
+    /// successful exec or exit. If the call succeeds, the duplicate cannot keep this lock held.
     fn drop(&mut self) {
         let _ = self.lock.unlock();
     }
@@ -575,8 +575,8 @@ mod tests {
             )
         );
 
-        // The drop unlocks, so a copy of the descriptor, as a forked child can retain one until
-        // close, successful exec or exit, does not keep the lock.
+        // Keep a duplicate live across the drop and reopen, as a forked child could. The reopen
+        // checks that the drop released the lock while the duplicate was still open.
         let copy = first.lock.try_clone().unwrap();
         drop(first);
         JournalStore::open(tmp.0.clone()).unwrap();
