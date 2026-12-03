@@ -32,17 +32,17 @@ impl ChildGuard {
     }
 
     fn wait_exit(mut self, timeout: Duration) -> std::process::ExitStatus {
-        let mut child = self.0.take().expect("child present");
+        let child = self.0.as_mut().expect("child present");
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = child.try_wait().expect("try_wait child") {
+                self.0.take();
                 return status;
             }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("child did not exit within {timeout:?}");
-            }
+            assert!(
+                Instant::now() < deadline,
+                "child did not exit within {timeout:?}"
+            );
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -116,18 +116,8 @@ fn make_item(req_byte: u8, seq: u64, attempt: u32, cpu_millis: u32, memory_mib: 
 }
 
 #[cfg(unix)]
-#[test]
-fn null_worker_sigterm_prints_step_totals() {
-    use rustix::process::{Pid, Signal, kill_process};
-
-    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut worker = ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_rvisor-bench")).args([
-        "null-worker",
-        "--control-plane",
-        &cp.local_addr().unwrap().to_string(),
-    ]));
-    let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
-    let (hdr, _) = read_frame(&mut conn);
+fn join_worker(conn: &mut TcpStream) {
+    let (hdr, _) = read_frame(conn);
     let join = WorkerMessage::JoinResponse(JoinResponse {
         negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         worker_id: 42,
@@ -139,6 +129,52 @@ fn null_worker_sigterm_prints_step_totals() {
     });
     conn.write_all(&join.encode_frame(hdr.correlation_id).unwrap())
         .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn in_process_null_worker_leaves_signals_uncaught() {
+    use rvisor_bench::{NullWorkerConfig, run_null_worker};
+    use signal_hook::consts::{SIGINT, SIGTERM};
+
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = NullWorkerConfig {
+        control_plane: cp.local_addr().unwrap().to_string(),
+        ..NullWorkerConfig::default()
+    };
+    let peer = thread::spawn(move || {
+        let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+        join_worker(&mut conn);
+    });
+    run_null_worker(config).unwrap();
+    peer.join().unwrap();
+
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let caught = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigCgt:"))
+        .unwrap();
+    let mask = u64::from_str_radix(caught.trim(), 16).unwrap();
+    assert_eq!(
+        mask & ((1 << (SIGTERM - 1)) | (1 << (SIGINT - 1))),
+        0,
+        "SigCgt:{caught}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn null_worker_sigterm_prints_step_totals() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut worker = ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_rvisor-bench")).args([
+        "null-worker",
+        "--control-plane",
+        &cp.local_addr().unwrap().to_string(),
+    ]));
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+    join_worker(&mut conn);
     let drain = WorkerMessage::DrainRequest(DrainRequest {
         lease_term: LeaseTerm(5),
         deadline_ms: 0,

@@ -1489,7 +1489,6 @@ enum InboundEvent {
         reply_tx: mpsc::SyncSender<Vec<OutboundFrame>>,
     },
     Disconnected,
-    Error(io::Error),
 }
 
 fn is_direct_rpc_reply(msg: &WorkerMessage) -> bool {
@@ -1522,31 +1521,23 @@ fn log_diagnostics(stderr: &mut impl Write, state: &mut NullWorkerState, elapsed
     }
 }
 
-#[cfg(unix)]
-#[derive(Default)]
-struct SignalHandlers(Vec<signal_hook::SigId>);
-
-#[cfg(unix)]
-impl Drop for SignalHandlers {
-    fn drop(&mut self) {
-        for id in self.0.drain(..) {
-            signal_hook::low_level::unregister(id);
-        }
-    }
+/// Connect to the control plane, join, and serve control and direct RPCs until disconnect.
+pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
+    run_null_worker_with_shutdown(config, || Ok(Arc::default()))
 }
 
-/// Connect to the control plane, complete one-round-trip `join`, and run the
-/// null-worker protocol loop until SIGTERM, SIGINT, or disconnect. Also serves direct inbound
-/// framed RPCs (such as `TerminateRequest` routed directly from `rvisor-infra-api`)
-/// on `--listen`.
-pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
-    run_null_worker_with_stderr(config, &mut io::stderr(), Arc::default(), || {})
+/// Obtain the caller's shutdown flag after the control plane accepts the join.
+pub fn run_null_worker_with_shutdown(
+    config: NullWorkerConfig,
+    on_join: impl FnOnce() -> Result<Arc<AtomicUsize>, String>,
+) -> Result<(), String> {
+    run_null_worker_with_stderr(config, &mut io::stderr(), on_join, || {})
 }
 
 fn run_null_worker_with_stderr(
     config: NullWorkerConfig,
     stderr: &mut impl Write,
-    signal: Arc<AtomicUsize>,
+    on_join: impl FnOnce() -> Result<Arc<AtomicUsize>, String>,
     reader_finished: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
     let started = Instant::now();
@@ -1603,14 +1594,7 @@ fn run_null_worker_with_stderr(
         };
 
     let mut state = NullWorkerState::new_at(config, bound_listen, &join_resp, join_start)?;
-    #[cfg(unix)]
-    let mut handlers = SignalHandlers::default();
-    #[cfg(unix)]
-    for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
-        let id = signal_hook::flag::register_usize(sig, Arc::clone(&signal), sig as usize)
-            .map_err(|e| format!("register signal {sig}: {e}"))?;
-        handlers.0.push(id);
-    }
+    let signal = on_join()?;
     let joined = Instant::now();
     log_line(
         stderr,
@@ -1639,26 +1623,22 @@ fn run_null_worker_with_stderr(
     let backlog = Arc::new(AtomicUsize::new(0));
     let read_backlog = Arc::clone(&backlog);
     let reader = thread::spawn(move || {
-        loop {
+        let error = loop {
             match read_frame_or_eof(&mut read_stream) {
                 Ok(Some((hdr, msg))) => {
                     read_backlog.fetch_add(1, AtomicOrdering::Relaxed);
                     let event = InboundEvent::Frame(hdr, msg, Instant::now());
                     if cp_tx.send(event).is_err() {
-                        break;
+                        break None;
                     }
                 }
-                Ok(None) => {
-                    let _ = cp_tx.send(InboundEvent::Disconnected);
-                    break;
-                }
-                Err(e) => {
-                    let _ = cp_tx.send(InboundEvent::Error(e));
-                    break;
-                }
+                Ok(None) => break None,
+                Err(e) => break Some(e),
             }
-        }
+        };
+        let _ = cp_tx.send(InboundEvent::Disconnected);
         reader_finished();
+        error
     });
 
     let stop_listener = Arc::new(AtomicBool::new(false));
@@ -1735,7 +1715,6 @@ fn run_null_worker_with_stderr(
                 "direct_rpc_control_write"
             }
             InboundEvent::Disconnected => break ("control_closed", Ok(())),
-            InboundEvent::Error(e) => break ("control_read", Err(e)),
         };
         state.note_sent(&out);
         let result = flush_outbound(
@@ -1749,11 +1728,24 @@ fn run_null_worker_with_stderr(
             break (path, Err(e));
         }
     };
+    let _ = stream.shutdown(Shutdown::Both);
+    let (path, io_result) = match reader.join() {
+        Ok(Some(e)) if io_result.is_ok() || e.kind() == ErrorKind::InvalidData => {
+            ("control_read", Err(e))
+        }
+        _ => (path, io_result),
+    };
     // Socket shutdown in the listener can wake either a blocked write or the control reader.
     #[cfg(unix)]
-    let (path, io_result) = match signal.load(AtomicOrdering::Relaxed) as i32 {
-        signal_hook::consts::SIGTERM => ("sigterm", Ok(())),
-        signal_hook::consts::SIGINT => ("sigint", Ok(())),
+    let (path, io_result) = match (
+        io_result.as_ref().err().is_none_or(|e| {
+            is_disconnect_err(e)
+                || matches!(e.kind(), ErrorKind::WriteZero | ErrorKind::NotConnected)
+        }),
+        signal.load(AtomicOrdering::Relaxed) as i32,
+    ) {
+        (true, signal_hook::consts::SIGTERM) => ("sigterm", Ok(())),
+        (true, signal_hook::consts::SIGINT) => ("sigint", Ok(())),
         _ => (path, io_result),
     };
     let elapsed = started.elapsed();
@@ -1782,8 +1774,6 @@ fn run_null_worker_with_stderr(
     // Drop `rx` before joining listener/peers so any in-flight `DirectRpc` waiting
     // on `reply_rx` disconnects immediately instead of waiting for DIRECT_PEER_TIMEOUT.
     drop(rx);
-    let _ = stream.shutdown(Shutdown::Both);
-    let _ = reader.join();
     let _ = accept_thread.join();
     result
 }
@@ -2330,6 +2320,22 @@ mod tests {
         assert!(totals.ends_with(b" dropped_lines=3\n"));
     }
 
+    fn accept_worker(listener: &TcpListener) -> TcpStream {
+        use rustix::event::{PollFd, PollFlags, poll};
+
+        let timeout = Duration::from_secs(5);
+        let mut fds = [PollFd::new(listener, PollFlags::IN)];
+        assert_eq!(
+            poll(&mut fds, Some(&timeout.try_into().unwrap())).unwrap(),
+            1,
+            "join timed out"
+        );
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
+        stream
+    }
+
     fn accept_worker_join(cp: &mut TcpStream) {
         let (join, _) = read_frame_or_eof(cp).unwrap().unwrap();
         write_frame(
@@ -2350,8 +2356,6 @@ mod tests {
 
     #[test]
     fn stale_reply_arrives_before_stderr_and_clean_exit_reports_its_total() {
-        use rustix::event::{PollFd, PollFlags, poll};
-
         // The join line passes. The stale refusal line blocks until the peer opens the gate.
         struct GatedStderr {
             bytes: Vec<u8>,
@@ -2390,7 +2394,7 @@ mod tests {
                     ..NullWorkerConfig::default()
                 },
                 &mut stderr,
-                Arc::default(),
+                || Ok(Arc::default()),
                 move || {
                     let _ = reader_done.send(());
                 },
@@ -2398,11 +2402,7 @@ mod tests {
             (result, String::from_utf8(stderr.bytes).unwrap())
         });
         let peer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let timeout = Duration::from_secs(5).try_into().unwrap();
-            let mut fds = [PollFd::new(&listener, PollFlags::IN)];
-            assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1, "join timed out");
-            let (mut cp, _) = listener.accept().unwrap();
-            cp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut cp = accept_worker(&listener);
             accept_worker_join(&mut cp);
             let mut received = 0;
             let mut read_post_join = |cp: &mut TcpStream| {
@@ -2510,6 +2510,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn signal_stop_keeps_malformed_control_frame_error() {
+        let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = NullWorkerConfig {
+            control_plane: cp.local_addr().unwrap().to_string(),
+            ..NullWorkerConfig::default()
+        };
+        let peer = thread::spawn(move || {
+            let mut conn = accept_worker(&cp);
+            accept_worker_join(&mut conn);
+            conn.write_all(&[0; FrameHeader::WIRE_LEN]).unwrap();
+        });
+        let signal = Arc::new(AtomicUsize::new(0));
+        let reader_signal = Arc::clone(&signal);
+        let mut stderr = Vec::new();
+        let result = run_null_worker_with_stderr(
+            config,
+            &mut stderr,
+            || Ok(signal),
+            move || {
+                reader_signal.store(
+                    signal_hook::consts::SIGTERM as usize,
+                    AtomicOrdering::Relaxed,
+                );
+            },
+        );
+        peer.join().unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            "read control-plane frame: invalid frame magic: [0, 0, 0, 0]"
+        );
+        let log = String::from_utf8(stderr).unwrap();
+        assert!(log.contains(" exit path=control_read active_jobs=0 error=invalid frame magic: [0, 0, 0, 0] sent_frames=0"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn signal_stop_counts_exit_resends_until_ack() {
         let cp = TcpListener::bind("127.0.0.1:0").unwrap();
         let config = NullWorkerConfig {
@@ -2519,15 +2555,16 @@ mod tests {
         };
         let signal = Arc::new(AtomicUsize::new(0));
         let worker_signal = Arc::clone(&signal);
+        let (done, finished) = mpsc::channel();
         let worker = thread::spawn(move || {
             let mut stderr = Vec::new();
-            run_null_worker_with_stderr(config, &mut stderr, worker_signal, || {}).unwrap();
-            String::from_utf8(stderr).unwrap()
+            run_null_worker_with_stderr(config, &mut stderr, || Ok(worker_signal), || {}).unwrap();
+            done.send(()).unwrap();
+            stderr
         });
 
-        let (mut cp, _) = cp.accept().unwrap();
+        let mut cp = accept_worker(&cp);
         cp.set_nodelay(true).unwrap();
-        cp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         accept_worker_join(&mut cp);
         let item = sample_item(1, 1, 1, 100, 64);
         let terminate = WorkerMessage::TerminateRequest(TerminateRequest {
@@ -2566,7 +2603,9 @@ mod tests {
         // This reply proves the ack was handled. Count any retries already in flight.
         write_frame(&mut cp, 5, &terminate).unwrap();
         let mut resent = 1;
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
+            assert!(Instant::now() < deadline, "no reply after the exit ack");
             let msg = read(&mut cp);
             if msg == first {
                 resent += 1;
@@ -2583,7 +2622,10 @@ mod tests {
         );
         // Keep the connection open: only the flag can wake an otherwise idle worker.
         assert!(read_frame_or_eof(&mut cp).unwrap().is_none());
-        let stderr = worker.join().unwrap();
+        finished
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker did not finish");
+        let stderr = String::from_utf8(worker.join().unwrap()).unwrap();
         let logs: Vec<_> = stderr
             .lines()
             .skip(1)

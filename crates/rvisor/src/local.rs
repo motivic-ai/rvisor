@@ -1137,7 +1137,9 @@ impl LocalStack {
         }
     }
 
-    /// Explicitly shut down simulator/children early (also called automatically on Drop).
+    /// Shut down the stack. On Unix, explicit stop gives null workers a shared 500 ms
+    /// grace period. Foreground `local up` calls stop after SIGTERM, SIGINT, configured
+    /// stdin EOF, or an unexpected child exit. Plain drop kills children without that grace.
     pub fn stop(&mut self) {
         #[cfg(unix)]
         {

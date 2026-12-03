@@ -389,6 +389,10 @@ while True:
                 "real",
                 "--worker",
                 "null",
+                "--workers",
+                "2",
+                "--log-dir",
+                tmp.path().to_str().unwrap(),
                 "--bin-dir",
                 bin_dir.to_str().unwrap(),
                 "--addr-file",
@@ -422,8 +426,8 @@ while True:
             guard.track_pid(pid);
         }
         assert!(
-            matches!(child_pids.len(), 3 | 4),
-            "expected 3 or 4 direct children (scheduler, api, null-worker[, rvisor-infra-data]), found {child_pids:?}"
+            matches!(child_pids.len(), 4 | 5),
+            "expected 4 or 5 direct children (scheduler, api, two null workers[, rvisor-infra-data]), found {child_pids:?}"
         );
 
         send_signal(rvisor_pid, "-TERM");
@@ -450,6 +454,20 @@ while True:
                 !pid_is_alive(pid),
                 "LEAKED real daemon pid={pid} after SIGTERM to rvisor local up"
             );
+        }
+        for idx in 0..2 {
+            let log = fs::read_to_string(
+                tmp.path()
+                    .join(format!("rvisor-bench-null-worker-{idx}.err")),
+            )
+            .unwrap();
+            for marker in [" exit path=sigterm ", " frames "] {
+                assert_eq!(
+                    log.lines().filter(|line| line.contains(marker)).count(),
+                    1,
+                    "worker {idx} missing or duplicate {marker:?}: {log}"
+                );
+            }
         }
         assert!(
             TcpStream::connect_timeout(&bound_addr, Duration::from_millis(200)).is_err(),
