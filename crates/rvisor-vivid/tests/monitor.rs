@@ -1903,7 +1903,10 @@ mod linux {
 }
 
 // CI reruns fully qualified names beginning with linux_ with capture disabled and checks for skips.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod linux_agent {
     use super::linux::*;
     use std::fs;
@@ -2076,33 +2079,85 @@ mod linux_agent {
             return;
         };
         vm.ready();
-        // More unread output than a Unix socket takes: 4 MiB on the host this was written on.
-        let mut stalled = UnixStream::connect(&vm.socket).unwrap();
-        let fill = "dd if=/dev/zero bs=65536 count=15 2>/dev/null";
-        for id in 10..18 {
-            send_exec(&mut stalled, id, &["/bin/sh", "-c", fill], 10_000);
+        // A result of 983,040 bytes that its client does not read. Where a control socket has
+        // the kernel's default buffer of 212,992 bytes its writer stalls on it, and the server
+        // closes a connection whose write makes no progress for two seconds. Where the buffer
+        // is larger nothing stalls and this test shows order alone; `Answers` has a unit test
+        // with a writer that cannot finish.
+        const FILL: &str = "dd if=/dev/zero bs=65536 count=15 2>/dev/null";
+        match fs::read_to_string("/proc/sys/net/core/wmem_default") {
+            Ok(size)
+                if size
+                    .trim()
+                    .parse()
+                    .is_ok_and(|size: usize| size < 15 * 65536) => {}
+            size => eprintln!(
+                "a control socket may hold a whole result ({size:?}): stall not exercised"
+            ),
         }
-        // The server has admitted all eight once it answers this, the last frame read here.
-        send_msg(&mut stalled, 18, &Msg::QueryStatus);
-        while !matches!(recv_msg(&mut stalled, CONTROL_TIMEOUT).1, Msg::Status(_)) {}
-        let start = Instant::now();
-        send_exec(&mut vm.client, 20, &["/bin/echo", "prompt"], 10_000);
-        assert_eq!(result(&mut vm.client, 20), exited(0, b"prompt\n", b""));
-        // The eight have run by now. A refusal owed to the same client waits behind them too.
+        let sh = |client: &mut UnixStream, id, script: &str| {
+            send_exec(client, id, &["/bin/sh", "-c", script], 10_000)
+        };
+        let filled = |client: &mut UnixStream, id| {
+            let ResultMsg::Exited {
+                exit_code: 0,
+                stdout,
+                ..
+            } = result(client, id)
+            else {
+                panic!("exec {id} did not exit 0")
+            };
+            assert_eq!(stdout.len(), 15 * 65536);
+        };
+        // An exec leaves a file once every exec ahead of it on its connection has an answer queued.
+        let await_file = |vm: &mut Monitor, id, file: &str| {
+            let deadline = Instant::now() + CONTROL_TIMEOUT;
+            loop {
+                sh(&mut vm.client, id, &format!("test -e {file}"));
+                if matches!(
+                    result(&mut vm.client, id),
+                    ResultMsg::Exited { exit_code: 0, .. }
+                ) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{file} never appeared");
+            }
+        };
+
+        let mut stalled = UnixStream::connect(&vm.socket).unwrap();
+        sh(&mut stalled, 10, FILL);
+        sh(&mut stalled, 11, "echo 1 >/first");
+        await_file(&mut vm, 20, "/first");
         let snapshot = WardenSnapshot {
             epoch: PlacementEpoch(3),
             mode: SnapshotMode::Fork,
             parts: SnapshotParts::FS_AND_MEMORY,
         };
-        send_msg(&mut stalled, 19, &Msg::Snapshot(snapshot));
-        send_exec(&mut vm.client, 21, &["/bin/echo", "still"], 10_000);
-        assert_eq!(result(&mut vm.client, 21), exited(0, b"still\n", b""));
+        send_msg(&mut stalled, 12, &Msg::Snapshot(snapshot));
+        sh(&mut stalled, 13, "echo 1 >/second");
+        // The supervisor took the Snapshot, unread answers ahead of its refusal or not, before
+        // the exec behind it ran.
+        await_file(&mut vm, 21, "/second");
+        filled(&mut stalled, 10);
+        assert_eq!(result(&mut stalled, 11), exited(0, b"", b""));
+        let (hdr, msg) = recv_msg(&mut stalled, CONTROL_TIMEOUT);
+        let refusal = Msg::Error {
+            code: -95,
+            message: "Snapshot is not supported by rvisor-vivid-monitor".into(),
+        };
+        assert_eq!((hdr.correlation_id, msg), (12, refusal));
+        assert_eq!(result(&mut stalled, 13), exited(0, b"", b""));
+
+        sh(&mut stalled, 14, FILL);
+        sh(&mut stalled, 15, "echo 1 >/third");
+        await_file(&mut vm, 22, "/third");
         vm.terminate();
         let (_, msg) = recv_msg(&mut vm.client, CONTROL_TIMEOUT);
-        let waited = start.elapsed();
         assert!(matches!(msg, Msg::Exited(_)), "{msg:?}");
-        // The control server gives up on a blocked write after two seconds.
-        assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
+        // `Exited` reached the other client with answers for this one unread, and this one's
+        // frames are whole up to its own `Exited`.
+        while !matches!(recv_msg(&mut stalled, CONTROL_TIMEOUT).1, Msg::Exited(_)) {}
+        drop(stalled);
         vm.ended();
     }
 

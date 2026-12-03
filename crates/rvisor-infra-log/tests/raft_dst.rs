@@ -483,6 +483,11 @@ impl Simulator {
                     }
                     if let Some(node) = self.nodes.get_mut(&from) {
                         node.sm = SimSm::decode_snapshot(&snap.data);
+                        if let Some(core) = node.core.as_mut() {
+                            let mut more = Vec::new();
+                            core.on_applied(snap.last_included_index, &mut more);
+                            queue.extend(more);
+                        }
                     }
                 }
                 RaftEffect::ApplyCommitted {

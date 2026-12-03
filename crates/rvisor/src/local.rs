@@ -372,6 +372,7 @@ impl Drop for TempDirGuard {
 /// RAII child process guard. On Unix the child leads its own process group, and [`Drop`]
 /// kills that group (so a worker's wardens go with it) before reaping the tracked PID.
 pub struct ChildGuard {
+    finish_on_term: bool,
     label: String,
     child: Option<Child>,
     _stdin: Option<std::process::ChildStdin>,
@@ -454,6 +455,7 @@ impl ChildGuard {
         }
 
         Ok(Self {
+            finish_on_term: false,
             label,
             child: Some(child),
             _stdin: stdin_pipe,
@@ -475,6 +477,17 @@ impl ChildGuard {
             Some(c) => c.try_wait(),
             None => Ok(None),
         }
+    }
+
+    #[cfg(unix)]
+    fn running_null_worker(&mut self) -> Option<&Child> {
+        if !self.finish_on_term {
+            return None;
+        }
+        if self.child.as_mut()?.try_wait().ok()?.is_some() {
+            self.child = None;
+        }
+        self.child.as_ref()
     }
 
     pub fn stdout_snapshot(&self) -> String {
@@ -1124,8 +1137,32 @@ impl LocalStack {
         }
     }
 
-    /// Explicitly shut down simulator/children early (also called automatically on Drop).
+    /// Shut down the stack. On Unix, explicit stop gives null workers a shared 500 ms
+    /// grace period. Foreground `local up` calls stop after SIGTERM, SIGINT, configured
+    /// stdin EOF, or an unexpected child exit. Plain drop kills children without that grace.
     pub fn stop(&mut self) {
+        #[cfg(unix)]
+        {
+            use rustix::process::{Pid, Signal, kill_process};
+
+            // Give all null workers the same step boundary while the scheduler is still alive.
+            for child in self
+                .children
+                .iter_mut()
+                .filter_map(ChildGuard::running_null_worker)
+            {
+                let _ = kill_process(Pid::from_child(child), Signal::TERM);
+            }
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while self
+                .children
+                .iter_mut()
+                .any(|c| c.running_null_worker().is_some())
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         self.children.clear();
         self._pid_file_guard = None;
         self._data_bridge = None;
@@ -2303,7 +2340,9 @@ fn start_real_components(
                     .arg(opts.null_worker_capacity.to_string())
                     .arg("--identity")
                     .arg(&identity);
-                ChildGuard::spawn(&mut cmd, label, opts.log_dir.as_deref())?
+                let mut child = ChildGuard::spawn(&mut cmd, label, opts.log_dir.as_deref())?;
+                child.finish_on_term = true;
+                child
             }
         };
         children.push(worker_child);

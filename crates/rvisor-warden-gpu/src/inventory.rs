@@ -422,13 +422,25 @@ impl NvidiaHost {
     /// Call once at startup or on topology change, not in a tight polling loop.
     #[cfg(target_os = "linux")]
     pub fn populate_driver_details(&mut self) -> io::Result<usize> {
+        self.populate_driver_details_with(rvisor_warden_gpuio::nv_query::query_nvidia_gpus)
+    }
+
+    /// [`Self::populate_driver_details`] with the driver query supplied by the caller: `query`
+    /// is called once with the directory of the control node (`/dev` when its path names no
+    /// directory), and what it returns is treated as the driver's answer, errors included. For
+    /// a caller's test on a host without a driver.
+    #[cfg(target_os = "linux")]
+    pub fn populate_driver_details_with(
+        &mut self,
+        query: impl FnOnce(&Path) -> io::Result<Vec<QueriedNvidiaGpu>>,
+    ) -> io::Result<usize> {
         let dev_dir = self
             .control
             .path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("/dev"));
-        let queried = match rvisor_warden_gpuio::nv_query::query_nvidia_gpus(dev_dir) {
+        let queried = match query(dev_dir) {
             Ok(gpus) => gpus,
             Err(err)
                 if matches!(

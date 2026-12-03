@@ -316,6 +316,14 @@ pub fn derive_subkey(master_key: &[u8; 32], domain_label: &[u8]) -> [u8; 32] {
     hmac_sha256(master_key, domain_label)
 }
 
+/// Domain label for the same-region tunnel MAC key.
+pub const INTRA_REGION_MAC_LABEL: &[u8] = b"rvisor intra-region tunnel mac";
+
+/// Derive the HMAC-SHA256 key for authenticating same-region tunnel frames.
+pub fn intra_region_mac_key(tunnel_key: &[u8; 32]) -> [u8; 32] {
+    derive_subkey(tunnel_key, INTRA_REGION_MAC_LABEL)
+}
+
 // ============================================================================
 // RFC 8439 ChaCha20
 // ============================================================================
@@ -671,6 +679,19 @@ pub fn aead_open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intra_region_mac_key_fixed_vector() {
+        let tunnel_key = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            intra_region_mac_key(&tunnel_key),
+            [
+                0xbe, 0x8c, 0x3c, 0xbf, 0x86, 0x30, 0x33, 0xdb, 0x51, 0x64, 0x9b, 0x1f, 0xc8, 0x91,
+                0xa1, 0x36, 0x4b, 0x13, 0x57, 0x52, 0x27, 0x81, 0xd5, 0xf1, 0x67, 0xfb, 0x63, 0xf1,
+                0x9f, 0x45, 0xac, 0xfb
+            ]
+        );
+    }
 
     fn hex_decode(s: &str) -> Vec<u8> {
         let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
