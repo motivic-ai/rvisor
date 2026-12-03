@@ -289,6 +289,7 @@ pub struct RunningSandbox {
     data_file: Option<WardenDataFile>,
     exited: Arc<AtomicBool>,
     control: TaskControl,
+    signal_delivery_lock: Arc<Mutex<()>>,
     done_rx: Option<mpsc::Receiver<SandboxCompletion>>,
     runner_thread: Option<JoinHandle<()>>,
     completed: bool,
@@ -1788,11 +1789,13 @@ impl RunningSandbox {
             kernel.set_syscall_trace(trace);
         }
         let vcpus = Arc::clone(kernel.vcpus());
-        guestfs.set_signal_sink(Some(WardenGuestSignalSink::new(
+        let signal_sink = WardenGuestSignalSink::new(
             Arc::downgrade(&tasks),
             Arc::clone(&quiescence),
             Arc::clone(&vcpus),
-        )));
+        );
+        let signal_delivery_lock = Arc::clone(&signal_sink.delivery_lock);
+        guestfs.set_signal_sink(Some(signal_sink));
         // Fire restore/clone event transitions AFTER installing `WardenGuestSignalSink`
         // and restoring `GuestFsSnapshotState` (and before spawning the vCPU runner
         // thread), so restored pending transactions resolve with `resumed`/`cloned`
@@ -2070,6 +2073,7 @@ impl RunningSandbox {
             profile_recorder,
             backings,
             fs_guard,
+            signal_delivery_lock: Arc::clone(&signal_delivery_lock),
             exec_env: saved_exec_env,
             guest_cpu: recorded_guest_cpu,
             #[cfg(test)]
@@ -2086,6 +2090,7 @@ impl RunningSandbox {
             data_file,
             exited,
             control,
+            signal_delivery_lock,
             done_rx: Some(done_rx),
             runner_thread: Some(runner_thread),
             completed: false,
@@ -2186,6 +2191,10 @@ impl RunningSandbox {
 
     /// Queue a signal to the guest thread group and kick the running vCPU.
     pub fn send_signal(&self, signo: i32) -> Result<bool, Errno> {
+        let _delivery = self
+            .signal_delivery_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ctrl_thread = self.quiescence.register();
         self.control
             .send_group_signal(signo, SigInfo::default(), &ctrl_thread)
@@ -2214,6 +2223,7 @@ impl RunningSandbox {
     }
 
     /// Return a cloneable [`TaskControl`] handle to this running sandbox.
+    /// Use [`Self::send_signal`] for job-control delivery concurrent with live snapshots.
     pub fn task_control(&self) -> TaskControl {
         self.control.clone()
     }

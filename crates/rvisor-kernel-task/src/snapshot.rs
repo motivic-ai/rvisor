@@ -1432,6 +1432,7 @@ impl TaskTables {
     /// Capture the entire multi-process and multi-thread process tree rooted at
     /// [`Self::init_thread_group`] while every live task is parked under stop-the-world
     /// (`held_lock_count() == 0`).
+    /// The caller must exclude host job-control senders throughout this capture.
     ///
     /// Unlike [`Self::capture_task_tree_snapshot`], callers do not need to supply
     /// `&PrivateOwner<Task>` references (which remain on each parked task thread's stack);
