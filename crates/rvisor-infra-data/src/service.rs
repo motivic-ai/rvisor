@@ -6570,6 +6570,9 @@ impl DataService {
                 Err(err) => return (Err(err), recycled),
             }
         } else {
+            if let Err(err) = self.wait_replicated_read_applies(&entry, false) {
+                return (Err(err), recycled);
+            }
             let PrimitiveBody::Ring(ref ring) = entry.body else {
                 unreachable!();
             };
@@ -6824,6 +6827,9 @@ impl DataService {
                 Err(err) => return (Err(err), recycled),
             }
         } else {
+            if let Err(err) = self.wait_replicated_read_applies(&entry, false) {
+                return (Err(err), recycled);
+            }
             let had_items = !stored.is_empty();
             let resp = match queue.try_put_batch(stored, max_wait_ms, self.clock.as_ref()) {
                 Ok(resp) => resp,
@@ -6831,6 +6837,7 @@ impl DataService {
             };
             // Even an empty put can reap expired waiting messages.
             UNLOGGED_EFFECT.set(true);
+            OBSERVED.set(!had_items);
             if max_wait_ms > 0 && had_items {
                 self.reaper.register_leader(&entry);
             }
@@ -7402,6 +7409,7 @@ impl DataService {
                 d.put_batch(pairs, now_ms)
             })?
         } else {
+            self.wait_replicated_read_applies(&entry, false)?;
             OBSERVED.set(pairs.is_empty());
             dict.put_batch(pairs, now_ms)
         };
@@ -7461,6 +7469,7 @@ impl DataService {
                 d.delete_batch(&keys, now_ms)
             })?
         } else {
+            self.wait_replicated_read_applies(&entry, false)?;
             OBSERVED.set(keys.is_empty());
             dict.delete_batch(&keys, now_ms)
         };
