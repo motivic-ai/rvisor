@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
-    Consistency, CreateOrOpenReq, DataClient, DataError, DataLog, DataRaftStateMachine, DataServer,
-    DataServerHandle, DataService, DataServiceConfig, DurabilityMode, JobFence, JobId,
-    ListenEndpoint, LocalWalDataLog, LockMode, ManualClock, ObjectKind, RaftDataLog, RegionHealth,
-    SystemClock, session_holder_id,
+    BinWriter, Consistency, CreateOrOpenReq, DataClient, DataError, DataLog, DataRaftStateMachine,
+    DataServer, DataServerHandle, DataService, DataServiceConfig, DurabilityMode, FLAG_DURABLE,
+    JobFence, JobId, ListenEndpoint, LocalWalDataLog, LockMode, MAX_SINGLE_ITEM_PAYLOAD_LEN,
+    ManualClock, ObjectKind, Opcode, RaftDataLog, RegionHealth, SystemClock, session_holder_id,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
@@ -1574,6 +1574,178 @@ fn forwarded_write_whose_answer_is_lost_is_timeout_and_was_applied() {
     west_srv.shutdown();
     drop(relay);
     east_srv.shutdown();
+}
+
+fn direct_dict_put(svc: &DataService, object_id: u64, key: &[u8], value: &[u8], durable: bool) {
+    let mut w = BinWriter::with_capacity(24 + key.len() + value.len());
+    w.write_u64(object_id);
+    w.write_u32(1);
+    w.write_bytes(key);
+    w.write_bytes(value);
+    let flags = if durable { FLAG_DURABLE } else { 0 };
+    let mut out = BinWriter::new();
+    let (res, _) = svc.dispatch_frame(Opcode::DictPut, flags, 1, w.into_vec(), &mut out);
+    res.expect("direct DictPut succeeds");
+}
+
+#[test]
+fn oversized_regional_dict_batches_across_frames_and_converges_on_recovery() {
+    let dir = TempDirGuard::new("oversized-dict-batch");
+    let east_wal = dir.path().join("east-wal");
+    let west_wal = dir.path().join("west-wal");
+    let west_sock = dir.path().join("us-west.sock");
+    let west_uri = format!("unix://{}", west_sock.display());
+
+    let (_west_svc, west_srv) =
+        spawn_wal_region("us-west", 2, &west_wal, &west_sock, HashMap::new(), 3);
+
+    // Open `us-east` without a background reaper so every sync pass is driven explicitly.
+    let east_log = Arc::new(
+        LocalWalDataLog::open(&east_wal, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
+    let east_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: "us-east".into(),
+                region_id: 1,
+                remote_regions: HashMap::from([("us-west".into(), west_uri.clone())]),
+                blackout_failure_threshold: 3,
+                ..DataServiceConfig::default()
+            },
+            east_log as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("open east DataService"),
+    );
+    east_svc.start_serving().unwrap();
+
+    let mut dict_req = CreateOrOpenReq::named(ObjectKind::Dict, "app", "large-dict");
+    dict_req.consistency = Consistency::Regional;
+    dict_req.durable_default = true;
+    let east_dict = east_svc.create_or_open_internal(dict_req.clone()).unwrap();
+
+    // Two 9 MiB values in one regional dict (> 16 MiB MAX_DATA_FRAME_LEN combined).
+    let val_a = vec![0x11u8; 9 * 1024 * 1024];
+    let val_b = vec![0x22u8; 9 * 1024 * 1024];
+    direct_dict_put(&east_svc, east_dict.object_id, b"k1", &val_a, true);
+    direct_dict_put(&east_svc, east_dict.object_id, b"k2", &val_b, true);
+
+    // Phase A: Full-export anti-entropy sync during `Recovering` must split across frames and
+    // complete recovery to `Healthy`.
+    east_svc.set_remote_region_health("us-west", RegionHealth::Recovering);
+    assert_eq!(east_svc.sync_cross_region_once(), 1);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Healthy)
+    );
+    // Dirty markers were cleared once all batches succeeded.
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+
+    let mut west_cli = connect_client(&west_uri);
+    let west_dict = west_cli.create_or_open(&dict_req).unwrap();
+    let got_a = west_cli
+        .dict_get(west_dict.object_id, &[b"k1"], false)
+        .unwrap();
+    assert_eq!(got_a[0].as_ref().map(|i| &i.value), Some(&val_a));
+    let got_b = west_cli
+        .dict_get(west_dict.object_id, &[b"k2"], false)
+        .unwrap();
+    assert_eq!(got_b[0].as_ref().map(|i| &i.value), Some(&val_b));
+
+    // Phase B: Dirty-delta sync while `Healthy` also batches across frames.
+    let val_c = vec![0x33u8; 9 * 1024 * 1024];
+    let val_d = vec![0x44u8; 9 * 1024 * 1024];
+    direct_dict_put(&east_svc, east_dict.object_id, b"k3", &val_c, true);
+    direct_dict_put(&east_svc, east_dict.object_id, b"k4", &val_d, true);
+    assert_eq!(east_svc.sync_cross_region_once(), 1);
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+
+    let got_c = west_cli
+        .dict_get(west_dict.object_id, &[b"k3"], false)
+        .unwrap();
+    assert_eq!(got_c[0].as_ref().map(|i| &i.value), Some(&val_c));
+    let got_d = west_cli
+        .dict_get(west_dict.object_id, &[b"k4"], false)
+        .unwrap();
+    assert_eq!(got_d[0].as_ref().map(|i| &i.value), Some(&val_d));
+
+    drop(west_cli);
+    west_srv.shutdown();
+}
+
+#[test]
+fn recovering_peer_with_only_local_sync_failures_still_probes_to_blackout() {
+    let dir = TempDirGuard::new("local-fail-probe");
+    let east_wal = dir.path().join("east-wal");
+    let west_wal = dir.path().join("west-wal");
+    let west_sock = dir.path().join("us-west.sock");
+    let west_uri = format!("unix://{}", west_sock.display());
+
+    let (_west_svc, west_srv) =
+        spawn_wal_region("us-west", 2, &west_wal, &west_sock, HashMap::new(), 3);
+
+    // Drive `us-east` directly without a background reaper for deterministic per-pass assertions.
+    let east_log = Arc::new(
+        LocalWalDataLog::open(&east_wal, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
+    let east_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: "us-east".into(),
+                region_id: 1,
+                remote_regions: HashMap::from([("us-west".into(), west_uri)]),
+                blackout_failure_threshold: 3,
+                ..DataServiceConfig::default()
+            },
+            east_log as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("open east DataService"),
+    );
+    east_svc.start_serving().unwrap();
+
+    // A single entry with value length = MAX_SINGLE_ITEM_PAYLOAD_LEN (16 MiB - 64) and a 100-byte
+    // dict name fits in DictPut, but its SyncDictDelta frame exceeds MAX_DATA_FRAME_LEN locally
+    // before any connection attempt.
+    let long_name = "x".repeat(100);
+    let mut dict_req = CreateOrOpenReq::named(ObjectKind::Dict, "app", long_name);
+    dict_req.consistency = Consistency::Regional;
+    dict_req.durable_default = false;
+    let east_dict = east_svc.create_or_open_internal(dict_req).unwrap();
+    let max_val = vec![0xABu8; MAX_SINGLE_ITEM_PAYLOAD_LEN];
+    direct_dict_put(&east_svc, east_dict.object_id, b"k", &max_val, false);
+
+    // While the peer is online, a local send failure still prevents false completion to `Healthy`.
+    east_svc.set_remote_region_health("us-west", RegionHealth::Recovering);
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Recovering)
+    );
+
+    // Take `us-west` offline. Even though every send fails locally before connecting, Phase 2 must
+    // still probe `us-west` so it transitions `Recovering -> Degraded -> Blackout` instead of
+    // staying `Recovering` forever.
+    west_srv.shutdown();
+    east_svc.set_remote_region_health("us-west", RegionHealth::Recovering);
+
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Degraded)
+    );
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Degraded)
+    );
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Blackout)
+    );
 }
 
 /// A grant's raise is a committed record: the member that takes over reads the fence from the
