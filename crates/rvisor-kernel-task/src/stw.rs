@@ -239,7 +239,7 @@ impl StopTheWorldCoordinator {
         // 4. Wait until EVERY alive task has reached its safe point, no task is
         //    in WaitKind::Short, and zero tasks are mid-exit mutating tables.
         //    When `caller` is provided, Phase 2 then parks all non-task
-        //    `QuiescenceDomain` threads (now that zero tasks can enter
+        //    `QuiescenceDomain` threads (now that no sampled task can enter
         //    `WaitKind::Short`) and re-verifies that no new task was spawned
         //    before those service threads parked.
         let parked_tasks = loop {
@@ -279,8 +279,8 @@ impl StopTheWorldCoordinator {
                 // A sampled parent can publish a child before we observe the parent parked.
                 let scan_was_quiet = tasks.tasks_created() == created;
                 if let Some(caller_thread) = caller {
-                    // Phase 2: all tasks are parked, so no new `WaitKind::Short`
-                    // wait can start. Now park all `QuiescenceDomain` threads
+                    // Phase 2: the sampled tasks are parked, so none of them can start
+                    // a `WaitKind::Short` wait. Now park all `QuiescenceDomain` threads
                     // (and notify `stw_cv` so tasks parked in Phase 1 enter
                     // `RegisteredThread::park_with` and publish `slot.parked`).
                     if !rollback.quiescence_parked {
@@ -310,9 +310,12 @@ impl StopTheWorldCoordinator {
                         }
                     };
                     if all_threads_parked {
+                        #[cfg(test)]
+                        membership::after_services_parked();
                         // Re-verify that every live task was asked to stop and is
-                        // parked, and that none was created or began exiting while
-                        // this sample was checked.
+                        // parked, that none was created or began exiting while this
+                        // sample was checked, and that no thread registered since the
+                        // wait is still running: it can create a task.
                         let created = tasks.tasks_created();
                         let recheck_alive = tasks.alive_tasks();
                         #[cfg(test)]
@@ -323,7 +326,8 @@ impl StopTheWorldCoordinator {
                                 && tasks.ownership_state(task) == Some(OwnershipState::Parked)
                                 && !tasks.waiters().is_in_short_wait(task)
                         }) && tasks.exiting_in_flight() == 0
-                            && tasks.tasks_created() == created;
+                            && tasks.tasks_created() == created
+                            && quiescence.wait_all_parked(Some(caller_thread), Duration::ZERO);
                         if still_all_parked {
                             break recheck_alive;
                         }

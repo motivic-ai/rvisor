@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 use rvisor_kernel_abi::signal::SigSet;
 use rvisor_kernel_table::{OwnershipState, QuiescenceDomain};
 
-use crate::{StopTheWorldCoordinator, TaskHandleSet, TaskTables};
+use crate::{StopTheWorldCoordinator, StopWorldError, TaskHandleSet, TaskTables};
 
 thread_local! {
     static AFTER_SAMPLE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static AFTER_RECHECK_SAMPLE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    static AFTER_SERVICES_PARKED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 pub(super) fn after_sample() {
@@ -24,6 +25,12 @@ pub(super) fn after_sample() {
 
 pub(super) fn after_recheck_sample() {
     if let Some(f) = AFTER_RECHECK_SAMPLE.take() {
+        f();
+    }
+}
+
+pub(super) fn after_services_parked() {
+    if let Some(f) = AFTER_SERVICES_PARKED.take() {
         f();
     }
 }
@@ -121,7 +128,8 @@ fn fork_after_sample(with_caller: bool) {
 }
 
 /// A thread that registers after the service threads were found parked publishes a task
-/// while the stop checks its second sample. The stop goes round again and returns it.
+/// while the stop checks its second sample, and is gone again before the check ends. The
+/// stop goes round again and returns the task.
 #[test]
 fn stw_membership_spawn_after_recheck_sample() {
     common::test_host();
@@ -149,12 +157,12 @@ fn stw_membership_spawn_after_recheck_sample() {
         });
         s.spawn(move || {
             started.recv_timeout(timeout).unwrap();
-            let mut reg = domain.register();
             let child = tasks
-                .spawn_exec_process(&reg, TaskHandleSet::default())
+                .spawn_exec_process(&domain.register(), TaskHandleSet::default())
                 .unwrap();
             created.send(()).unwrap();
             late_kicked.recv_timeout(timeout).unwrap();
+            let mut reg = domain.register();
             assert!(tasks.park_if_stop_requested(child.owner, &mut reg).1);
         });
         AFTER_RECHECK_SAMPLE.set(Some(Box::new(move || {
@@ -182,5 +190,61 @@ fn stw_membership_spawn_after_recheck_sample() {
             assert!(guard.parked_tasks().contains(&task));
         }
         guard.resume();
+    });
+}
+
+/// A thread that registers after the service threads were found parked creates a task
+/// that exits before the second sample, and stays online: it can create another, so the
+/// stop does not return a guard. From the kernel lead's reviewer.
+#[test]
+fn stw_membership_late_service_outlives_its_task() {
+    common::test_host();
+    let domain = QuiescenceDomain::new();
+    let coord = domain.register();
+    let tasks = Arc::new(TaskTables::new(domain.clone()).unwrap());
+    let parent = tasks
+        .spawn_init_process(&coord, TaskHandleSet::default())
+        .unwrap();
+    let tg = parent.thread_group;
+    let stw = StopTheWorldCoordinator::new();
+    let timeout = Duration::from_secs(3);
+    let (start, started) = mpsc::channel();
+    let (exited, has_exited) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let (kick, kicked) = mpsc::channel();
+
+    thread::scope(|s| {
+        let tasks = &tasks;
+        let domain = &domain;
+        s.spawn(move || {
+            let mut reg = domain.register();
+            kicked.recv_timeout(timeout).unwrap();
+            assert!(tasks.park_if_stop_requested(parent.owner, &mut reg).1);
+        });
+        s.spawn(move || {
+            started.recv_timeout(timeout).unwrap();
+            let reg = domain.register();
+            let child = tasks
+                .clone_thread(tg, SigSet::EMPTY, &reg, TaskHandleSet::default())
+                .unwrap();
+            let _ = tasks.exit_task(child.owner, 0, &reg);
+            exited.send(()).unwrap();
+            released.recv_timeout(timeout).unwrap();
+        });
+        AFTER_SERVICES_PARKED.set(Some(Box::new(move || {
+            start.send(()).unwrap();
+            has_exited.recv_timeout(timeout).unwrap();
+        })));
+        let stopped = stw.stop_the_world_with_caller(
+            tasks,
+            domain,
+            Some(&coord),
+            Duration::from_millis(500),
+            move |_| {
+                let _ = kick.send(());
+            },
+        );
+        assert!(matches!(stopped, Err(StopWorldError::TimedOut)));
+        release.send(()).unwrap();
     });
 }
