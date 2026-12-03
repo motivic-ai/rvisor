@@ -10,7 +10,8 @@ use std::io::{Read, Write};
 
 use rvisor_protocol::{
     Attempt, BlobId, Digest, ExitReason, ExitRecord, HostArch, JobCreateRequest, JobId, JobRuntime,
-    LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
+    JobTier, LeaderTerm, LeaseTerm, PlacementEpoch, PlacementRecord, PreemptionOutcome, ShardId,
+    TenantId, WireError, WorkerId,
 };
 
 use crate::log::{
@@ -162,6 +163,10 @@ pub struct JobSummary {
     pub job_id: JobId,
     pub tenant_id: TenantId,
     pub runtime: JobRuntime,
+    pub tier: JobTier,
+    pub preemption_outcome: PreemptionOutcome,
+    pub cpu_millis: u32,
+    pub memory_mib: u32,
     pub state: JobState,
     pub worker_id: WorkerId,
     pub attempt: Attempt,
@@ -657,6 +662,10 @@ impl ControlMessage {
                     payload.extend_from_slice(&s.job_id.to_le_bytes());
                     put_u64(&mut payload, s.tenant_id);
                     payload.push(s.runtime as u8);
+                    payload.push(s.tier as u8);
+                    payload.push(s.preemption_outcome as u8);
+                    put_u32(&mut payload, s.cpu_millis);
+                    put_u32(&mut payload, s.memory_mib);
                     payload.push(s.state as u8);
                     put_u64(&mut payload, s.worker_id);
                     put_u32(&mut payload, s.attempt.0);
@@ -1133,6 +1142,10 @@ impl ControlMessage {
                     let job_id = JobId::from_le_bytes(cur.get_array::<{ JobId::WIRE_LEN }>()?);
                     let tenant_id = cur.get_u64()?;
                     let runtime = JobRuntime::from_u8(cur.get_u8()?)?;
+                    let tier = decode_job_tier(cur.get_u8()?)?;
+                    let preemption_outcome = decode_preemption_outcome(cur.get_u8()?)?;
+                    let cpu_millis = cur.get_u32()?;
+                    let memory_mib = cur.get_u32()?;
                     let state = JobState::from_u8(cur.get_u8()?)?;
                     let worker_id = cur.get_u64()?;
                     let attempt = Attempt(cur.get_u32()?);
@@ -1162,6 +1175,10 @@ impl ControlMessage {
                         job_id,
                         tenant_id,
                         runtime,
+                        tier,
+                        preemption_outcome,
+                        cpu_millis,
+                        memory_mib,
                         state,
                         worker_id,
                         attempt,
@@ -1366,6 +1383,30 @@ fn decode_worker_summary(cur: &mut Cursor<'_>) -> Result<WorkerSummary, WireErro
         draining,
         active_jobs,
     })
+}
+
+fn decode_job_tier(v: u8) -> Result<JobTier, WireError> {
+    match v {
+        0 => Ok(JobTier::OnDemand),
+        1 => Ok(JobTier::Spot),
+        2 => Ok(JobTier::Batch),
+        _ => Err(WireError::InvalidDiscriminant {
+            field: "job_summary.tier",
+            value: v as u64,
+        }),
+    }
+}
+
+fn decode_preemption_outcome(v: u8) -> Result<PreemptionOutcome, WireError> {
+    match v {
+        0 => Ok(PreemptionOutcome::Move),
+        1 => Ok(PreemptionOutcome::Stop),
+        2 => Ok(PreemptionOutcome::Terminate),
+        _ => Err(WireError::InvalidDiscriminant {
+            field: "job_summary.preemption_outcome",
+            value: v as u64,
+        }),
+    }
 }
 
 fn decode_exit_reason(v: u8) -> Result<ExitReason, WireError> {

@@ -2428,3 +2428,86 @@ fn stream_exec_bounds_infinite_empty_frames_with_resource_exhausted() {
         .expect_err("empty ExecStreamRequest flood must be capped");
     assert_eq!(err.code, StatusCode::ResourceExhausted);
 }
+
+#[test]
+fn list_sandboxes_above_256_jobs_preserves_tier_preemption_and_limits_over_remote_log() {
+    let shared_log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+    let log_server = LogServer::bind("127.0.0.1:0", shared_log).expect("bind remote log");
+
+    let api_cfg = ApiConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        ApiBackend::RemoteLog(log_server.local_addr()),
+    )
+    .with_rpc_listen("127.0.0.1:0".parse().unwrap());
+    let server = ApiServer::start(api_cfg).expect("start ApiServer");
+
+    let conn =
+        ClientConn::connect(server.rpc_addr().unwrap(), ClientConnectConfig::default()).unwrap();
+    let client = EdgeServiceClient::new(conn);
+    let opts = CallOptions::default().with_deadline(Duration::from_secs(30));
+
+    // Create 257 sandboxes (> LIST_ENRICH_QUERY_CAP = 256) with mixed tiers, preemption outcomes,
+    // and requested CPU/memory limits so `ListSandboxes` uses the `JobSummary` list row directly.
+    const TOTAL: usize = 257;
+    let mut expected = Vec::with_capacity(TOTAL);
+    for i in 0..TOTAL {
+        let mut req_id = [0u8; 16];
+        req_id[0] = 0xE1;
+        req_id[8..16].copy_from_slice(&(i as u64).to_le_bytes());
+        let (tier, preemption) = match i % 3 {
+            0 => (
+                rvisor_rpc::edge::JobTier::Spot,
+                rvisor_rpc::edge::PreemptionOutcome::Stop,
+            ),
+            1 => (
+                rvisor_rpc::edge::JobTier::Spot,
+                rvisor_rpc::edge::PreemptionOutcome::Terminate,
+            ),
+            _ => (
+                rvisor_rpc::edge::JobTier::OnDemand,
+                rvisor_rpc::edge::PreemptionOutcome::Move,
+            ),
+        };
+        let cpu_millis = 250 + ((i as u32 % 8) * 250);
+        let memory_mib = 256 + ((i as u32 % 4) * 256);
+        let mut req = base_create_req(req_id, "");
+        req.tier = tier;
+        req.preemption = preemption;
+        req.cpu_millis = cpu_millis;
+        req.memory_mib = memory_mib;
+        let created = client
+            .create_sandbox(&req, &opts)
+            .expect("create sandbox for >256 list test");
+        expected.push((
+            created.job_shard,
+            created.job_seq,
+            tier,
+            preemption,
+            cpu_millis,
+            memory_mib,
+        ));
+    }
+
+    let list = client
+        .list_sandboxes(&ListSandboxesRequest { limit: 0 }, &opts)
+        .expect("list 257 sandboxes");
+    assert_eq!(list.sandboxes.len(), TOTAL);
+    for (rec, &(shard, seq, tier, preemption, cpu_millis, memory_mib)) in
+        list.sandboxes.iter().zip(expected.iter())
+    {
+        assert_eq!((rec.job_shard, rec.job_seq), (shard, seq));
+        assert_eq!(rec.tier, tier, "job {shard}:{seq} tier mismatch");
+        assert_eq!(
+            rec.preemption, preemption,
+            "job {shard}:{seq} preemption mismatch"
+        );
+        assert_eq!(
+            rec.cpu_millis, cpu_millis,
+            "job {shard}:{seq} cpu_millis mismatch"
+        );
+        assert_eq!(
+            rec.memory_mib, memory_mib,
+            "job {shard}:{seq} memory_mib mismatch"
+        );
+    }
+}
