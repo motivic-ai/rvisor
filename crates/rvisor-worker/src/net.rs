@@ -1440,8 +1440,9 @@ mod tests {
         assert_tunnel_counts(&first, 1, 0);
     }
 
-    #[test]
-    fn bind_twice_on_same_address_fails_and_drop_closes_socket() {
+    /// False when the released address stayed taken: another process can bind an ephemeral port
+    /// the moment it is free (#2553).
+    fn second_bind_fails_and_drop_frees_the_address() -> bool {
         let first = WorkerNet::bind(&NetConfig::default()).unwrap();
         let addr = first.tunnel_addr();
         assert_ne!(addr.port(), 0);
@@ -1463,17 +1464,23 @@ mod tests {
         // forked just before holds a copy until its exec, so the address frees a moment later.
         drop(first);
         let deadline = Instant::now() + Duration::from_secs(5);
-        let rebound = loop {
+        loop {
             match WorkerNet::bind(&fixed_cfg) {
-                Ok(rebound) => break rebound,
-                Err(err) => assert!(
-                    Instant::now() < deadline,
-                    "dropping BoundWorkerNet without start must close socket: {err}"
-                ),
+                Ok(rebound) => {
+                    assert_eq!(rebound.tunnel_addr(), addr);
+                    return true;
+                }
+                Err(_) if Instant::now() >= deadline => return false,
+                Err(_) => thread::sleep(Duration::from_millis(5)),
             }
-            thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(rebound.tunnel_addr(), addr);
-        drop(rebound);
+        }
+    }
+
+    #[test]
+    fn bind_twice_on_same_address_fails_and_drop_closes_socket() {
+        assert!(
+            (0..3).any(|_| second_bind_fails_and_drop_frees_the_address()),
+            "dropping BoundWorkerNet without start must close socket"
+        );
     }
 }
