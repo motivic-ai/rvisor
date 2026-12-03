@@ -50,6 +50,8 @@ pub const MAX_OUTBOUND_FRAMES: usize = 256;
 struct OutboundQueue {
     frames: VecDeque<Vec<u8>>,
     closed: bool,
+    // The last entry came from `enqueue_all`, and the next such call joins it.
+    open_run: bool,
 }
 
 /// Non-blocking bounded outbound frame queue backed by a dedicated writer thread.
@@ -89,6 +91,7 @@ impl WorkerOutbound {
             queue: Mutex::new(OutboundQueue {
                 frames: VecDeque::new(),
                 closed: false,
+                open_run: false,
             }),
             cv: Condvar::new(),
         });
@@ -129,8 +132,10 @@ impl WorkerOutbound {
         self.push(msg, correlation_id, true)
     }
 
-    /// [`Self::enqueue`] for several frames as one entry of the queue, written back to back:
-    /// the replies to one batch count once against `MAX_OUTBOUND_FRAMES`, however many.
+    /// [`Self::enqueue`] for several frames as one entry of the queue, written back to back. A
+    /// call made while the entry of the call before it is still the queue's last joins that
+    /// entry, so a burst of acks counts once against `MAX_OUTBOUND_FRAMES`, however many calls
+    /// deliver it.
     pub fn enqueue_all(&self, frames: &[(WorkerMessage, u64)]) -> io::Result<()> {
         if frames.is_empty() {
             return Ok(());
@@ -139,13 +144,13 @@ impl WorkerOutbound {
         for (msg, correlation_id) in frames {
             bytes.extend(self.encode(msg, *correlation_id)?);
         }
-        self.push_bytes(bytes, false)
+        self.push_bytes(bytes, false, true)
     }
 
     /// Queues bytes that are not a frame: a test's way to keep the writer in one write.
     #[cfg(test)]
     pub(crate) fn enqueue_raw(&self, bytes: Vec<u8>) {
-        self.push_bytes(bytes, false).unwrap();
+        self.push_bytes(bytes, false, false).unwrap();
     }
 
     fn encode(&self, msg: &WorkerMessage, correlation_id: u64) -> io::Result<Vec<u8>> {
@@ -154,16 +159,23 @@ impl WorkerOutbound {
     }
 
     fn push(&self, msg: &WorkerMessage, correlation_id: u64, front: bool) -> io::Result<()> {
-        self.push_bytes(self.encode(msg, correlation_id)?, front)
+        self.push_bytes(self.encode(msg, correlation_id)?, front, false)
     }
 
-    fn push_bytes(&self, bytes: Vec<u8>, front: bool) -> io::Result<()> {
+    fn push_bytes(&self, bytes: Vec<u8>, front: bool, run: bool) -> io::Result<()> {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
             return Err(io::Error::new(
                 ErrorKind::BrokenPipe,
                 "worker outbound queue is closed",
             ));
+        }
+        if run
+            && q.open_run
+            && let Some(last) = q.frames.back_mut()
+        {
+            last.extend(bytes);
+            return Ok(());
         }
         if q.frames.len() >= MAX_OUTBOUND_FRAMES {
             q.closed = true;
@@ -180,6 +192,7 @@ impl WorkerOutbound {
             q.frames.push_front(bytes);
         } else {
             q.frames.push_back(bytes);
+            q.open_run = run;
         }
         drop(q);
         self.cv.notify_one();
@@ -198,6 +211,7 @@ fn run_outbound_writer(
             let mut q = outbound.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some(frame) = q.frames.pop_front() {
+                    q.open_run &= !q.frames.is_empty();
                     break frame;
                 }
                 if q.closed {

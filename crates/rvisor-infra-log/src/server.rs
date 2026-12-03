@@ -4401,6 +4401,7 @@ mod group_commit_tests {
         });
         shared.wait_for_queued_writes(2);
         let pending = shared.submit_exit(LeaderTerm(1), moved_exit, Some(m2));
+        drop(shared.submit_exit(LeaderTerm(1), moved_exit, Some(m2)));
 
         release.wait();
 
@@ -4425,6 +4426,7 @@ mod group_commit_tests {
         }
         assert!(matches!(pending.wait(), Err(LogError::Io(_))));
         assert_eq!(shared.completed_len(), 0);
+        assert!(shared.lock_coord().abandoned.is_empty());
 
         // WAL must be poisoned for subsequent group-commit and solo writes.
         let post_create = shared.append_create(Some(LeaderTerm(1)), make_create(99), 300);
@@ -4501,6 +4503,21 @@ mod group_commit_tests {
             cpu_usec_total: 0,
             mem_byte_ms_total: 0,
         }
+    }
+
+    #[test]
+    fn deduplicated_exit_in_a_failed_wal_group_returns_io() {
+        let dir = TempWalDir::new("dedup-failed-wal");
+        let log = SharedShardLog::new(open_durable_shard_log(&dir));
+        let rec = placed_exit(&log, 1);
+        let first = log.submit_exit(LeaderTerm(1), rec, None);
+        let repeat = log.submit_exit(LeaderTerm(1), rec, None);
+        log.set_wal_sync_hook(Some(Arc::new(|| {
+            Err(io::Error::other("injected sync failure"))
+        })));
+        assert!(matches!(first.wait(), Err(LogError::Io(_))));
+        assert!(matches!(repeat.wait(), Err(LogError::Io(_))));
+        assert!(log.query_job(rec.job_id).exit.is_none());
     }
 
     #[test]

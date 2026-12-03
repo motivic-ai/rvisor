@@ -211,6 +211,26 @@ impl ExitWrite<'_> {
             Self::Answer(answer) => answer,
         }
     }
+
+    /// Each take times its embedded waits together, excluding scheduler work between them.
+    pub fn waiter(count: usize) -> impl FnMut(Self) -> ExitAppendResult {
+        let mut remaining = count;
+        let mut elapsed = Duration::ZERO;
+        move |write| match write {
+            Self::Embedded { pending, timer, .. } if count > 1 => {
+                let start = Instant::now();
+                let answer = LogHandle::map_embedded_exit_result(pending.wait());
+                let now = Instant::now();
+                elapsed += now - start;
+                remaining -= 1;
+                if remaining == 0 {
+                    timer.record("append_exits", elapsed, now);
+                }
+                answer
+            }
+            write => write.wait(),
+        }
+    }
 }
 
 enum LogHandleInner {
@@ -390,35 +410,6 @@ impl LogHandle {
                 .map(Self::map_embedded_placement_result)
                 .collect(),
         }
-    }
-
-    /// Measure only the embedded log waits, even when the caller finishes each exit
-    /// before waiting for the next. Remote writes are timed at submission.
-    pub fn wait_exits<'a, T>(
-        &'a self,
-        exits: impl ExactSizeIterator<Item = (T, ExitWrite<'a>)> + 'a,
-    ) -> impl Iterator<Item = (T, ExitAppendResult)> + 'a
-    where
-        T: 'a,
-    {
-        let count = exits.len();
-        let mut elapsed = Duration::ZERO;
-        exits.enumerate().map(move |(index, (item, exit))| {
-            let answer = match exit {
-                ExitWrite::Embedded { pending, timer, .. } if count > 1 => {
-                    let start = Instant::now();
-                    let answer = Self::map_embedded_exit_result(pending.wait());
-                    let now = Instant::now();
-                    elapsed += now - start;
-                    if index + 1 == count {
-                        timer.record("append_exits", elapsed, now);
-                    }
-                    answer
-                }
-                exit => exit.wait(),
-            };
-            (item, answer)
-        })
     }
 
     pub fn submit_exit(
@@ -711,9 +702,8 @@ mod tests {
                 let _ = handle.submit_exit(LeaderTerm(1), exit(job_id), None).wait();
             }),
             ("append_exits", &|| {
-                let exits =
-                    [(); 2].map(|()| ((), handle.submit_exit(LeaderTerm(1), exit(job_id), None)));
-                assert_eq!(handle.wait_exits(exits.into_iter()).count(), 2);
+                let exits = [(); 2].map(|()| handle.submit_exit(LeaderTerm(1), exit(job_id), None));
+                let _ = exits.map(ExitWrite::waiter(2));
             }),
             ("report_ready", &|| {
                 let report = ReadyReport {

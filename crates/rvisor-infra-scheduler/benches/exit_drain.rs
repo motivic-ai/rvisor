@@ -2,7 +2,7 @@
 
 //! How long a burst of `ExitReport`s takes to be acknowledged on one worker session of an
 //! in-process scheduler with a durable embedded log (`SyncMode::Always`), and how many WAL syncs
-//! the log made for it. The jobs are created, admitted and ready before the burst; the burst is
+//! the log made for it. The peer sends admissions and ready events before the burst. The burst is
 //! one write to the socket. In the second arm a `TerminateResponse` precedes every exit report,
 //! as when the jobs were terminated.
 //!
@@ -28,7 +28,7 @@ use rvisor_protocol::{
 };
 
 const EXITS: usize = 2_000;
-const TRIALS: usize = 3;
+const TRIALS: usize = 6;
 /// After the last ready event is sent, for the session thread to have handled them all.
 const SETTLE: Duration = Duration::from_secs(1);
 
@@ -55,7 +55,11 @@ fn now_unix_ms() -> u64 {
 
 fn send(stream: &Mutex<TcpStream>, msg: &WorkerMessage, corr: u64) {
     let bytes = msg.encode_frame(corr).expect("encode");
-    let _ = stream.lock().unwrap().write_all(&bytes);
+    stream
+        .lock()
+        .unwrap()
+        .write_all(&bytes)
+        .expect("write worker frame");
 }
 
 fn read_frame(stream: &mut TcpStream) -> Option<(u64, WorkerMessage)> {
@@ -104,15 +108,16 @@ fn create(tag: u64) -> JobCreateRequest {
 }
 
 /// How long the burst took to be acknowledged, and the WAL syncs the log made meanwhile.
-fn run(arm: Arm, trial: usize) -> (Duration, u64) {
+fn run(arm: Arm, trial: usize, serial: bool) -> (Duration, u64) {
     let dir = std::env::temp_dir().join(format!(
-        "rvisor-bench-exit-drain-{}-{trial}-{}",
+        "rvisor-bench-exit-drain-{}-{trial}-{serial}-{}",
         std::process::id(),
         arm as u8
     ));
     fs::create_dir_all(&dir).unwrap();
     let sched = SchedulerServer::start(SchedulerConfig::embedded("127.0.0.1:0", dir.clone()))
         .expect("start scheduler");
+    sched.set_serial_exits(serial);
     let log = sched.shared_log().expect("embedded log").clone();
 
     let mut stream = TcpStream::connect(sched.local_addr()).unwrap();
@@ -256,15 +261,17 @@ fn run(arm: Arm, trial: usize) -> (Duration, u64) {
 
 fn main() {
     println!("exit_drain: {EXITS} exit reports in one burst, {TRIALS} trials");
-    for trial in 1..=TRIALS {
+    for trial in 0..TRIALS {
         for arm in [Arm::Exits, Arm::RepliesBetween] {
-            let (took, syncs) = run(arm, trial);
-            println!(
-                "trial {trial} {:<30} acknowledged in {:>8.1} ms ({:>8.0} exits/s) wal_syncs={syncs}",
-                arm.name(),
-                took.as_secs_f64() * 1e3,
-                EXITS as f64 / took.as_secs_f64()
-            );
+            for serial in [trial % 2 == 0, trial % 2 != 0] {
+                let (took, syncs) = run(arm, trial, serial);
+                let mode = if serial { "serial" } else { "pipelined" };
+                println!(
+                    "trial {trial} {mode:<9} {:<30} acknowledged in {:>8.1} ms wal_syncs={syncs}",
+                    arm.name(),
+                    took.as_secs_f64() * 1e3
+                );
+            }
         }
     }
 }

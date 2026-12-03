@@ -79,7 +79,7 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// Maximum number of [`SpawnItem`]s packed into a single [`SpawnBatch`] frame
 /// so large backlogs never exceed [`rvisor_protocol::MAX_FRAME_PAYLOAD_LEN`].
 pub const MAX_SPAWN_BATCH_ITEMS: usize = 1024;
-/// The most submitted exits and set-aside terminate replies a session waits for together.
+/// Maximum outstanding exits and terminate replies per session.
 const MAX_EXIT_BATCH: usize = if cfg!(test) { 8 } else { 1024 };
 /// The frame types a session reads past without finishing its submitted exits. `WorkerMessage`
 /// keeps its wire numbers private; a test compares these with encoded frames.
@@ -1535,6 +1535,11 @@ struct SchedulerShared {
     stall_started: Option<mpsc::Sender<Instant>>,
     #[cfg(test)]
     before_session_decode: Option<Box<dyn Fn(u64) + Send + Sync>>,
+    #[cfg(test)]
+    cancel_wait_deadline: Option<Box<dyn Fn(Instant) -> Instant + Send + Sync>>,
+    #[cfg(test)]
+    pipeline_event: Option<Box<dyn Fn(PipelineEvent) + Send + Sync>>,
+    serial_exits: AtomicBool,
     lease_duration_ms: u64,
     fence_margin_ms: u64,
     telemetry_interval_ms: u32,
@@ -2226,6 +2231,11 @@ impl SchedulerServer {
             stall_started: None,
             #[cfg(test)]
             before_session_decode: None,
+            #[cfg(test)]
+            cancel_wait_deadline: None,
+            #[cfg(test)]
+            pipeline_event: None,
+            serial_exits: AtomicBool::new(false),
             lease_duration_ms: config.lease_duration_ms,
             fence_margin_ms: config.fence_margin_ms,
             telemetry_interval_ms: config.telemetry_interval_ms,
@@ -2332,6 +2342,12 @@ impl SchedulerServer {
     /// Return the bound TCP listener address (resolved when bound to port `0`).
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Select serial exit handling for benchmark sessions started after this call.
+    #[doc(hidden)]
+    pub fn set_serial_exits(&self, serial: bool) {
+        self.shared.serial_exits.store(serial, Ordering::Release);
     }
 
     /// Access the colocated [`SharedShardLog`] when running in embedded log mode.
@@ -2870,6 +2886,13 @@ impl SchedulerServer {
                     .enqueue(&WorkerMessage::CancelRequest(req), corr)
                     .is_ok();
 
+                #[cfg(test)]
+                let lease_expires_at =
+                    if send_ok && let Some(hook) = &self.shared.cancel_wait_deadline {
+                        hook(lease_expires_at)
+                    } else {
+                        lease_expires_at
+                    };
                 let wait_deadline = call_deadline.min(lease_expires_at);
                 let status = if send_ok {
                     slot.wait_until(wait_deadline, &self.shared.stop)
@@ -3405,18 +3428,11 @@ impl SessionBacklog {
     }
 }
 
-/// The next of a worker's queued frames, taken off the backlog's count. Waiting, it
-/// is `None` once the reader is gone; not waiting, also when nothing is queued.
 fn next_session_frame(
     rx: &mpsc::Receiver<QueuedFrame>,
     backlog: &SessionBacklog,
-    wait: bool,
 ) -> Option<QueuedFrame> {
-    let (hdr, payload) = if wait {
-        rx.recv().ok()?
-    } else {
-        rx.try_recv().ok()?
-    };
+    let (hdr, payload) = rx.recv().ok()?;
     backlog.remove(queued_bytes(&payload));
     Some((hdr, payload))
 }
@@ -3639,58 +3655,68 @@ fn handle_worker_connection(
         thread::Builder::new()
             .name("rvisor-sched-session".into())
             .spawn(move || {
-                let mut exits = Vec::new();
-                let mut replies = Vec::new();
-                let finish = |exits: &mut Vec<_>, replies: &mut Vec<_>| {
-                    finish_exit_reports(&shared, &outbound, exits);
-                    for (corr, resp) in replies.drain(..) {
-                        handle_terminate_response(&shared, worker_id, lease_term, corr, resp);
-                    }
-                };
-                loop {
-                    let Some((hdr, payload)) = next_session_frame(&rx, &backlog, exits.is_empty())
-                    else {
-                        if exits.is_empty() {
+                let pipeline = ExitPipeline::default();
+                let serial = shared.serial_exits.load(Ordering::Acquire);
+                thread::scope(|scope| {
+                    scope.spawn(|| {
+                        let _close = ClosePipeline(&pipeline);
+                        // Wake an idle reader too if waiting or finishing panics.
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            pipeline.finish(&shared, &outbound, worker_id, lease_term);
+                        }));
+                        if let Err(panic) = result {
+                            outbound.shutdown();
+                            std::panic::resume_unwind(panic);
+                        }
+                    });
+                    let _close = ClosePipeline(&pipeline);
+                    while pipeline.until(&shared, |s| s.outstanding.len() < MAX_EXIT_BATCH)
+                        && let Some((hdr, payload)) = next_session_frame(&rx, &backlog)
+                    {
+                        if !matches!(hdr.msg_type, EXIT_REPORT | TERMINATE_RESPONSE)
+                            && !pipeline.until(&shared, |s| s.outstanding.is_empty())
+                        {
                             break;
                         }
-                        finish(&mut exits, &mut replies);
-                        continue;
-                    };
-                    if !matches!(hdr.msg_type, EXIT_REPORT | TERMINATE_RESPONSE) {
-                        finish(&mut exits, &mut replies);
-                    }
-                    let corr = hdr.correlation_id;
-                    #[cfg(test)]
-                    if let Some(hook) = &shared.before_session_decode {
-                        hook(corr);
-                    }
-                    // The reader decoded these bytes before it queued them.
-                    let Ok(msg) = decode_worker_payload(&hdr, &payload) else {
-                        continue;
-                    };
-                    drop(payload);
-                    match msg {
-                        WorkerMessage::ExitReport(report) => {
-                            if exits
-                                .iter()
-                                .any(|((_, rec), _)| rec.job_id == report.record.job_id)
-                            {
-                                finish(&mut exits, &mut replies);
-                            }
-                            if let Some((rec, result)) = exit_to_commit(&shared, worker_id, report)
-                            {
-                                exits.push(((corr, rec), submit_exit(&shared, rec, result)));
-                            }
+                        let corr = hdr.correlation_id;
+                        #[cfg(test)]
+                        if let Some(hook) = &shared.before_session_decode {
+                            hook(corr);
                         }
-                        WorkerMessage::TerminateResponse(resp) if !exits.is_empty() => {
-                            replies.push((corr, resp));
+                        let Ok(msg) = decode_worker_payload(&hdr, &payload) else {
+                            continue;
+                        };
+                        drop(payload);
+                        match msg {
+                            WorkerMessage::ExitReport(report) => {
+                                if !pipeline.until(&shared, |s| {
+                                    !s.outstanding.contains(&Some(report.record.job_id))
+                                }) {
+                                    break;
+                                }
+                                if let Some((rec, result)) =
+                                    exit_to_commit(&shared, worker_id, report)
+                                {
+                                    let write = submit_exit(&shared, rec, result);
+                                    pipeline.push(SessionItem::Exit(corr, rec, write));
+                                    if (rec.reason == ExitReason::Moved || serial)
+                                        && !pipeline.until(&shared, |s| s.outstanding.is_empty())
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            WorkerMessage::TerminateResponse(resp) => {
+                                if !pipeline.push(SessionItem::Reply(corr, resp)) {
+                                    handle_terminate_response(
+                                        &shared, worker_id, lease_term, corr, resp,
+                                    );
+                                }
+                            }
+                            msg => handle_worker_message(&shared, worker_id, lease_term, corr, msg),
                         }
-                        msg => handle_worker_message(&shared, worker_id, lease_term, corr, msg),
                     }
-                    if exits.len() + replies.len() >= MAX_EXIT_BATCH {
-                        finish(&mut exits, &mut replies);
-                    }
-                }
+                });
             })
     };
     let session = session.ok();
@@ -4353,28 +4379,156 @@ fn handle_spawn_ready_event(
     }
 }
 
-type SubmittedReport<'a> = ((u64, ExitRecord), ExitWrite<'a>);
+enum SessionItem<'a> {
+    Exit(u64, ExitRecord, ExitWrite<'a>),
+    Reply(u64, TerminateResponse),
+}
 
-fn finish_exit_reports(
+#[derive(Default)]
+struct PipelineState<'a> {
+    queued: Vec<SessionItem<'a>>,
+    // Includes the finisher's take until its last ack has been enqueued.
+    outstanding: VecDeque<Option<JobId>>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct ExitPipeline<'a> {
+    state: Mutex<PipelineState<'a>>,
+    changed: Condvar,
+}
+
+struct ClosePipeline<'p, 'a>(&'p ExitPipeline<'a>);
+
+impl Drop for ClosePipeline<'_, '_> {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
+        self.0.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum PipelineEvent {
+    Blocked(usize),
+    BeforeWait(u64),
+    BeforeAcks(u64),
+}
+
+#[cfg(test)]
+impl SchedulerShared {
+    fn pipeline_event(&self, event: PipelineEvent) {
+        if let Some(hook) = &self.pipeline_event {
+            hook(event);
+        }
+    }
+}
+
+impl<'a> ExitPipeline<'a> {
+    fn until(&self, _shared: &SchedulerShared, ready: impl Fn(&PipelineState<'a>) -> bool) -> bool {
+        let state = self.state.lock().unwrap();
+        let state = self
+            .changed
+            .wait_while(state, |s| {
+                let blocked = !s.closed && !ready(s);
+                #[cfg(test)]
+                if blocked {
+                    _shared.pipeline_event(PipelineEvent::Blocked(s.outstanding.len()));
+                }
+                blocked
+            })
+            .unwrap();
+        !state.closed
+    }
+
+    fn push(&self, item: SessionItem<'a>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let job = match &item {
+            SessionItem::Exit(_, rec, _) => Some(rec.job_id),
+            SessionItem::Reply(..) if state.outstanding.is_empty() => return false,
+            SessionItem::Reply(..) => None,
+        };
+        state.outstanding.push_back(job);
+        state.queued.push(item);
+        self.changed.notify_one();
+        true
+    }
+
+    fn finish(
+        &self,
+        shared: &SchedulerShared,
+        outbound: &WorkerOutbound,
+        worker: WorkerId,
+        lease: LeaseTerm,
+    ) {
+        let mut items = Vec::new();
+        loop {
+            let state = self.state.lock().unwrap();
+            let mut state = self
+                .changed
+                .wait_while(state, |s| s.queued.is_empty() && !s.closed)
+                .unwrap();
+            if state.queued.is_empty() {
+                return;
+            }
+            std::mem::swap(&mut items, &mut state.queued);
+            drop(state);
+            let n = items.len();
+            finish_session_items(shared, outbound, worker, lease, &mut items);
+            self.state.lock().unwrap().outstanding.drain(..n);
+            self.changed.notify_all();
+        }
+    }
+}
+
+fn finish_session_items(
     shared: &SchedulerShared,
     outbound: &WorkerOutbound,
-    exits: &mut Vec<SubmittedReport<'_>>,
+    worker: WorkerId,
+    lease: LeaseTerm,
+    items: &mut Vec<SessionItem<'_>>,
 ) {
-    let acks: Vec<_> = shared
-        .log
-        .wait_exits(exits.drain(..))
-        .filter_map(|((corr, rec), answer)| {
-            finish_exit(shared, rec, answer).then_some((
-                WorkerMessage::ExitAck {
-                    job_id: rec.job_id,
-                    attempt: rec.attempt,
-                    epoch: rec.epoch,
-                },
-                corr,
-            ))
-        })
-        .collect();
-    let _ = outbound.enqueue_all(&acks);
+    let exits = items
+        .iter()
+        .filter(|item| matches!(item, SessionItem::Exit(..)))
+        .count();
+    let mut wait = ExitWrite::waiter(exits);
+    let mut acks = Vec::new();
+    let enqueue = |acks: &mut Vec<(WorkerMessage, u64)>| {
+        #[cfg(test)]
+        if let Some((_, corr)) = acks.first() {
+            shared.pipeline_event(PipelineEvent::BeforeAcks(*corr));
+        }
+        let _ = outbound.enqueue_all(acks);
+        acks.clear();
+    };
+    for item in items.drain(..) {
+        match item {
+            SessionItem::Exit(corr, rec, write) => {
+                #[cfg(test)]
+                shared.pipeline_event(PipelineEvent::BeforeWait(corr));
+                if finish_exit(shared, rec, wait(write)) {
+                    acks.push((
+                        WorkerMessage::ExitAck {
+                            job_id: rec.job_id,
+                            attempt: rec.attempt,
+                            epoch: rec.epoch,
+                        },
+                        corr,
+                    ));
+                }
+            }
+            SessionItem::Reply(corr, resp) => {
+                enqueue(&mut acks);
+                handle_terminate_response(shared, worker, lease, corr, resp);
+            }
+        }
+    }
+    enqueue(&mut acks);
 }
 
 /// The record and result to commit for a worker's exit report, if any.
@@ -5509,6 +5663,11 @@ mod tests {
             stall_started: None,
             #[cfg(test)]
             before_session_decode: None,
+            #[cfg(test)]
+            cancel_wait_deadline: None,
+            #[cfg(test)]
+            pipeline_event: None,
+            serial_exits: AtomicBool::new(false),
             lease_duration_ms: 60_000,
             fence_margin_ms: 5_000,
             telemetry_interval_ms: 1_000,

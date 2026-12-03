@@ -70,6 +70,14 @@ fn with_worker<T>(
     shared: &Arc<SchedulerShared>,
     test: impl FnOnce(&mut TcpStream, JoinResponse) -> T,
 ) -> T {
+    with_identity(shared, "", test)
+}
+
+fn with_identity<T>(
+    shared: &Arc<SchedulerShared>,
+    identity: &str,
+    test: impl FnOnce(&mut TcpStream, JoinResponse) -> T,
+) -> T {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     peer.set_read_timeout(Some(LIMIT)).unwrap();
@@ -83,7 +91,7 @@ fn with_worker<T>(
             &WorkerMessage::JoinRequest(JoinRequest {
                 min_protocol_version: PROTOCOL_VERSION,
                 max_protocol_version: PROTOCOL_VERSION,
-                identity: String::new(),
+                identity: identity.into(),
                 listen_addr: String::new(),
                 tunnel_addr: String::new(),
                 probe: test_probe(),
@@ -762,8 +770,43 @@ fn exit_ack(peer: &mut TcpStream, corr: u64, job_id: JobId) {
     );
 }
 
+// Dropping the release sender also opens the gate during assertion unwinding.
+fn gate() -> (
+    mpsc::Receiver<()>,
+    mpsc::Sender<()>,
+    impl Fn() + Send + Sync,
+) {
+    let (at, reached) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    (reached, release, move || {
+        let _ = at.send(());
+        match wait.lock().unwrap().recv_timeout(LIMIT * 2) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("gate was never released"),
+        }
+    })
+}
+
+fn open_gate(release: mpsc::Sender<()>) {
+    release.send(()).unwrap();
+}
+
+fn hold_decode(
+    shared: &mut Arc<SchedulerShared>,
+    corr: u64,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (reached, release, wait) = gate();
+    Arc::get_mut(shared).unwrap().before_session_decode = Some(Box::new(move |id| {
+        if id == corr {
+            wait();
+        }
+    }));
+    (reached, release)
+}
+
 #[test]
-fn queued_exits_share_a_wait_across_replies_until_a_job_repeats() {
+fn repeated_and_foreign_exits_among_replies_receive_only_the_eligible_acks() {
     with_placed_jobs(3, |peer, join, log, jobs, release| {
         // Three exits and a repeat of the first, with terminate replies between them and one
         // exit that names another worker.
@@ -777,12 +820,10 @@ fn queued_exits_share_a_wait_across_replies_until_a_job_repeats() {
         // A renewal is answered by the reader once it has read everything before it.
         renew(peer, join);
         accepted(peer);
-        let syncs = log.wal_sync_count();
         release();
         for (corr, job_id) in [(10, jobs[0]), (11, jobs[1]), (12, jobs[0]), (14, jobs[2])] {
             exit_ack(peer, corr, job_id);
         }
-        assert_eq!(log.wal_sync_count() - syncs, 2);
         for &job_id in jobs {
             assert!(log.query_job(job_id).exit.is_some());
         }
@@ -804,14 +845,24 @@ fn the_acks_of_one_batch_are_one_entry_of_the_outbound_queue() {
     peer.set_read_timeout(Some(LIMIT)).unwrap();
     peer.read_exact(&mut [0]).unwrap();
 
+    // Leave exactly two slots: one for this take and one for the final sentinel.
+    let filler = WorkerMessage::TerminateResponse(RESPONSE);
+    let fillers = crate::wire::MAX_OUTBOUND_FRAMES - 2;
+    for _ in 0..fillers {
+        outbound.enqueue(&filler, 8).unwrap();
+    }
+    // A reply nobody waits for before each exit: every ack is enqueued by a call of its own.
     let mut reports = (10..)
         .zip(&jobs)
-        .map(|(corr, &job_id)| {
+        .flat_map(|(corr, &job_id)| {
             let rec = exited(job_id, LeaseTerm(1), 7).record;
-            ((corr, rec), submit_exit(&shared, rec, None))
+            [
+                SessionItem::Reply(corr, RESPONSE),
+                SessionItem::Exit(corr, rec, submit_exit(&shared, rec, None)),
+            ]
         })
         .collect();
-    finish_exit_reports(&shared, &outbound, &mut reports);
+    finish_session_items(&shared, &outbound, 7, LeaseTerm(1), &mut reports);
     // One more ack than the queue holds frames did not close it as a stalled worker's.
     let last = WorkerMessage::ExitAck {
         job_id: JobId::new(9, 9),
@@ -821,6 +872,9 @@ fn the_acks_of_one_batch_are_one_entry_of_the_outbound_queue() {
     outbound.enqueue(&last, 9).unwrap();
 
     std::io::copy(&mut (&peer).take(stall as u64 - 1), &mut std::io::sink()).unwrap();
+    for _ in 0..fillers {
+        assert_eq!(try_read(&mut peer).unwrap(), (8, filler.clone()));
+    }
     for (corr, &job_id) in (10..).zip(&jobs) {
         exit_ack(&mut peer, corr, job_id);
     }
@@ -829,37 +883,78 @@ fn the_acks_of_one_batch_are_one_entry_of_the_outbound_queue() {
     writer.join().unwrap();
 }
 
-/// The log writes that `exits` exit reports cause, with `replies` terminate replies queued
-/// after the first of them.
-fn syncs_of_a_burst(exits: u16, replies: u64) -> u64 {
-    let mut syncs = 0;
-    with_placed_jobs(exits, |peer, join, log, jobs, release| {
-        for (corr, &job_id) in (10..).zip(jobs) {
-            exit_report(peer, corr, job_id, join, join.worker_id);
-            if corr == 10 {
-                (0..replies).for_each(|_| report(peer, 2));
+#[test]
+fn held_exits_share_one_sync_and_serial_exits_each_sync() {
+    for serial in [false, true] {
+        let dir = TempDir::new();
+        let (log, mut shared) = durable(&dir);
+        let (_, release, wait) = gate();
+        let (blocked, blocking) = mpsc::channel();
+        let state = Arc::get_mut(&mut shared).unwrap();
+        state.serial_exits.store(serial, Ordering::Release);
+        state.pipeline_event = Some(Box::new(move |event| match event {
+            PipelineEvent::BeforeWait(10) => wait(),
+            PipelineEvent::Blocked(n) => {
+                let _ = blocked.send(n);
             }
-        }
-        renew(peer, join);
-        accepted(peer);
-        let before = log.wal_sync_count();
-        release();
-        for (corr, &job_id) in (10..).zip(jobs) {
-            exit_ack(peer, corr, job_id);
-        }
-        syncs = log.wal_sync_count() - before;
-    });
-    syncs
+            _ => {}
+        }));
+        with_worker(&shared, move |peer, join| {
+            let jobs = placed_jobs(&log, join.worker_id, 4);
+            let before = log.wal_sync_count();
+            for (corr, &job) in (10..).zip(&jobs) {
+                exit_report(peer, corr, job, &join, join.worker_id);
+            }
+            write_worker_frame(peer, &telemetry(&join, 0), 20).unwrap();
+            assert_eq!(
+                blocking.recv_timeout(LIMIT).unwrap(),
+                if serial { 1 } else { 4 }
+            );
+            release.send(()).unwrap();
+            for (corr, &job) in (10..).zip(&jobs) {
+                exit_ack(peer, corr, job);
+            }
+            assert_eq!(log.wal_sync_count() - before, if serial { 4 } else { 1 });
+        });
+    }
 }
 
 #[test]
-fn fresh_exits_past_the_cap_require_a_second_sync() {
-    let cap = MAX_EXIT_BATCH as u16;
-    assert_eq!(syncs_of_a_burst(cap, 0), 1);
-    assert_eq!(syncs_of_a_burst(cap + 1, 0), 2);
-    // Set-aside replies count toward the same cap.
-    assert_eq!(syncs_of_a_burst(2, u64::from(cap) - 2), 1);
-    assert_eq!(syncs_of_a_burst(2, u64::from(cap) - 1), 2);
+fn the_cap_counts_the_finishers_take_and_queued_replies() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (_, release, wait) = gate();
+    let (progress, events) = mpsc::channel();
+    let decoded = progress.clone();
+    let state = Arc::get_mut(&mut shared).unwrap();
+    state.before_session_decode = Some(Box::new(move |corr| {
+        if corr == 100 {
+            let _ = decoded.send(false);
+        }
+    }));
+    state.pipeline_event = Some(Box::new(move |event| match event {
+        PipelineEvent::BeforeWait(10) => wait(),
+        PipelineEvent::Blocked(MAX_EXIT_BATCH) => {
+            let _ = progress.send(true);
+        }
+        _ => {}
+    }));
+    with_worker(&shared, move |peer, join| {
+        let jobs = placed_jobs(&log, join.worker_id, MAX_EXIT_BATCH as u16);
+        exit_report(peer, 10, jobs[0], &join, join.worker_id);
+        report(peer, 2);
+        for (corr, &job) in (11..).zip(&jobs[1..jobs.len() - 1]) {
+            exit_report(peer, corr, job, &join, join.worker_id);
+        }
+        let last = *jobs.last().unwrap();
+        exit_report(peer, 100, last, &join, join.worker_id);
+        assert!(events.recv_timeout(LIMIT).unwrap(), "decoded past the cap");
+        release.send(()).unwrap();
+        for (corr, &job) in (10..).zip(&jobs[..jobs.len() - 1]) {
+            exit_ack(peer, corr, job);
+        }
+        exit_ack(peer, 100, last);
+    });
 }
 
 /// The reviewer's probe of #2488: a terminate reply whose delivery blocks must not hold back
@@ -998,6 +1093,232 @@ fn a_refusal_read_after_a_jobs_exit_does_not_replace_the_exit() {
     });
 }
 
+fn stop_report(
+    shared: &SchedulerShared,
+    log: &SharedShardLog,
+    join: &JoinResponse,
+    job: JobId,
+) -> ExitReport {
+    let req = track_placement(shared, log, join, job);
+    let mut stop = exited(job, join.lease_term, join.worker_id);
+    stop.record.reason = ExitReason::Moved;
+    stop.result = BlobId::new(req.blob_tag, [0x44; 32]);
+    stop
+}
+
+fn assert_reopened_stop(dir: &TempDir, stop: ExitReport) {
+    let reopened = SharedShardLog::new(ShardLog::open(&dir.0, 0, LeaderTerm(1)).unwrap());
+    let job = reopened.query_job(stop.record.job_id);
+    assert_eq!(job.exit, Some(stop.record));
+    assert_eq!(job.last_snapshot, Some(stop.result.digest));
+    assert!(reopened.manifest_owned(job.create_request.unwrap().tenant_id, &stop.result.digest));
+}
+
+#[test]
+fn a_due_refusal_retry_cannot_replace_the_stop_before_a_later_logged_exit() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (held, release) = hold_decode(&mut shared, 604);
+    let stop = with_worker(&shared, |peer, join| {
+        let jobs = placed_jobs(&log, join.worker_id, 2);
+        let stop = stop_report(&shared, &log, &join, jobs[0]);
+        let req = log.query_job(jobs[0]).create_request.unwrap();
+        log.advance_leader_term(LeaderTerm(2)).unwrap();
+        let refusal = WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
+            request_id: req.request_id,
+            job_id: jobs[0],
+            attempt: Attempt(1),
+            decision: AdmitDecision::Refused(RefusalReason::Tombstoned),
+        });
+        write_worker_frame(peer, &refusal, 600).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            if let Some(retry) = shared
+                .lock_state()
+                .pending_exits
+                .get_mut(&(jobs[0], PlacementEpoch(1)))
+            {
+                assert_eq!(retry.record.reason, ExitReason::Killed);
+                retry.retry_after = Instant::now();
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing tombstone retry");
+            thread::yield_now();
+        }
+        write_worker_frame(peer, &WorkerMessage::ExitReport(stop), 601).unwrap();
+        exit_report(peer, 603, jobs[1], &join, join.worker_id);
+        report(peer, 604);
+        held.recv_timeout(LIMIT).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        while log.query_job(jobs[1]).exit.is_none() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(log.query_job(jobs[0]).exit, Some(stop.record));
+        retry_pending_exits(&shared);
+        exit_ack(peer, 601, jobs[0]);
+        exit_ack(peer, 603, jobs[1]);
+        open_gate(release);
+        stop
+    });
+    drop((log, shared));
+    assert_reopened_stop(&dir, stop);
+}
+
+#[test]
+fn rejoining_after_a_stop_and_a_later_exit_only_acks_the_sentinel() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (held, release) = hold_decode(&mut shared, 812);
+    let stop = with_identity(&shared, "returning-worker", |peer, join| {
+        let jobs = placed_jobs(&log, join.worker_id, 3);
+        let stop = stop_report(&shared, &log, &join, jobs[0]);
+        write_worker_frame(peer, &WorkerMessage::ExitReport(stop), 810).unwrap();
+        exit_report(peer, 811, jobs[1], &join, join.worker_id);
+        report(peer, 812);
+        held.recv_timeout(LIMIT).unwrap();
+        exit_ack(peer, 810, jobs[0]);
+        exit_ack(peer, 811, jobs[1]);
+        assert_eq!(log.query_job(jobs[0]).exit, Some(stop.record));
+        assert!(log.query_job(jobs[1]).exit.is_some());
+        with_identity(&shared, "returning-worker", |next, rejoin| {
+            assert_eq!(join.worker_id, rejoin.worker_id);
+            assert!(rejoin.lease_term > join.lease_term);
+            let mut kill = stop;
+            kill.lease_term = rejoin.lease_term;
+            kill.record.reason = ExitReason::Killed;
+            kill.record.exit_code = 94;
+            write_worker_frame(next, &WorkerMessage::ExitReport(kill), 813).unwrap();
+            exit_report(next, 814, jobs[2], &rejoin, rejoin.worker_id);
+            exit_ack(next, 814, jobs[2]);
+        });
+        open_gate(release);
+        stop
+    });
+    drop((log, shared));
+    assert_reopened_stop(&dir, stop);
+}
+
+#[test]
+fn dropped_reports_do_not_delay_an_exit_while_later_frames_are_unread() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (held, release, wait) = gate();
+    let (last, resume, final_frame) = gate();
+    Arc::get_mut(&mut shared).unwrap().before_session_decode =
+        Some(Box::new(move |corr| match corr {
+            32 => wait(),
+            52 => final_frame(),
+            _ => {}
+        }));
+    with_held_session(&shared, |peer, join, start| {
+        let jobs = placed_jobs(&log, join.worker_id, 2);
+        exit_report(peer, 10, jobs[0], join, join.worker_id);
+        for i in 0..32 {
+            let mut dropped = exited(JobId::new(0, 999), join.lease_term, join.worker_id);
+            if i % 2 == 0 {
+                dropped.record.worker_id += 1;
+            } else {
+                dropped.record.reason = ExitReason::Moved;
+            }
+            write_worker_frame(peer, &WorkerMessage::ExitReport(dropped), 20 + i).unwrap();
+        }
+        report(peer, 52);
+        exit_report(peer, 53, jobs[1], join, join.worker_id);
+        renew(peer, join);
+        accepted(peer);
+        start();
+        held.recv_timeout(LIMIT).unwrap();
+        exit_ack(peer, 10, jobs[0]);
+        assert!(log.query_job(jobs[0]).exit.is_some());
+        open_gate(release);
+        last.recv_timeout(LIMIT).unwrap();
+        open_gate(resume);
+        exit_ack(peer, 53, jobs[1]);
+    });
+}
+
+#[test]
+fn a_stop_is_finished_and_acked_before_the_next_decode() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (point, events) = mpsc::channel();
+    let decoded = point.clone();
+    let (_, release, wait) = gate();
+    let state = Arc::get_mut(&mut shared).unwrap();
+    state.pipeline_event = Some(Box::new(move |event| match event {
+        PipelineEvent::BeforeWait(10) => wait(),
+        PipelineEvent::Blocked(1) => {
+            let _ = point.send(false);
+        }
+        _ => {}
+    }));
+    let (held, resume, pause) = gate();
+    state.before_session_decode = Some(Box::new(move |corr| {
+        if corr == 20 {
+            let _ = decoded.send(true);
+            pause();
+        }
+    }));
+    with_worker(&shared, |peer, join| {
+        let job = placed_jobs(&log, join.worker_id, 1)[0];
+        let stop = stop_report(&shared, &log, &join, job);
+        write_worker_frame(peer, &WorkerMessage::ExitReport(stop), 10).unwrap();
+        report(peer, 20);
+        assert!(
+            !events.recv_timeout(LIMIT).unwrap(),
+            "read past pending stop"
+        );
+        open_gate(release);
+        held.recv_timeout(LIMIT).unwrap();
+        assert!(!shared.lock_state().jobs.contains_key(&job));
+        exit_ack(peer, 10, job);
+        open_gate(resume);
+    });
+}
+
+#[test]
+fn a_repeat_uses_the_refreshed_term_even_for_a_different_attempt() {
+    for first_attempt in [Attempt(1), Attempt(2)] {
+        let dir = TempDir::new();
+        let (log, mut shared) = durable(&dir);
+        let (_, release, wait) = gate();
+        let (point, events) = mpsc::channel();
+        let decoded = point.clone();
+        let state = Arc::get_mut(&mut shared).unwrap();
+        state.pipeline_event = Some(Box::new(move |event| match event {
+            PipelineEvent::BeforeWait(10) => wait(),
+            PipelineEvent::Blocked(1) => {
+                let _ = point.send(false);
+            }
+            _ => {}
+        }));
+        state.before_session_decode = Some(Box::new(move |corr| {
+            if corr == 12 {
+                let _ = decoded.send(true);
+            }
+        }));
+        with_worker(&shared, |peer, join| {
+            let job = placed_jobs(&log, join.worker_id, 1)[0];
+            track_placement(&shared, &log, &join, job);
+            log.advance_leader_term(LeaderTerm(2)).unwrap();
+            let mut first = exited(job, join.lease_term, join.worker_id);
+            first.record.attempt = first_attempt;
+            write_worker_frame(peer, &WorkerMessage::ExitReport(first), 10).unwrap();
+            exit_report(peer, 11, job, &join, join.worker_id);
+            report(peer, 12);
+            assert!(
+                !events.recv_timeout(LIMIT).unwrap(),
+                "prepared a repeat before refresh"
+            );
+            open_gate(release);
+            exit_ack(peer, 11, job);
+            assert!(!shared.lock_state().jobs.contains_key(&job));
+            assert_eq!(log.query_job(job).exit.unwrap().attempt, Attempt(1));
+        });
+    }
+}
+
 #[test]
 fn a_second_exit_is_prepared_after_the_first_evicts_tracking() {
     let dir = TempDir::new();
@@ -1028,9 +1349,23 @@ fn a_second_exit_is_prepared_after_the_first_evicts_tracking() {
 #[test]
 fn set_aside_replies_reach_live_waiters_in_order_before_ready() {
     let dir = TempDir::new();
-    let (log, shared) = durable(&dir);
-    with_held_session(&shared, |peer, join, release| {
-        let jobs = placed_jobs(&log, join.worker_id, 2);
+    let (log, mut shared) = durable(&dir);
+    let (waiting, release, wait) = gate();
+    let (before_ack, enqueue, hold_ack) = gate();
+    let (boundary, blocked) = mpsc::channel();
+    Arc::get_mut(&mut shared).unwrap().pipeline_event = Some(Box::new(move |event| match event {
+        PipelineEvent::BeforeWait(9) => wait(),
+        PipelineEvent::Blocked(4) => {
+            let _ = boundary.send(());
+        }
+        PipelineEvent::BeforeAcks(10) => hold_ack(),
+        _ => {}
+    }));
+    with_worker(&shared, |peer, join| {
+        let join = &join;
+        let jobs = placed_jobs(&log, join.worker_id, 3);
+        exit_report(peer, 9, jobs[2], join, join.worker_id);
+        waiting.recv_timeout(LIMIT).unwrap();
         track_placement(&shared, &log, join, jobs[0]);
         let req = track_placement(&shared, &log, join, jobs[1]);
         let [first, second] = [20, 21].map(|corr| {
@@ -1044,6 +1379,7 @@ fn set_aside_replies_reach_live_waiters_in_order_before_ready() {
         let deadline = Instant::now() + LIMIT;
         thread::scope(|scope| {
             let pin = second.state.lock().unwrap();
+            let first_pin = first.state.lock().unwrap();
             let first_waiter = scope.spawn(|| first.wait_until(deadline, &shared.stop));
             let second_waiter = scope.spawn(|| second.wait_until(deadline, &shared.stop));
             let already_exited = TerminateResponse {
@@ -1064,10 +1400,17 @@ fn set_aside_replies_reach_live_waiters_in_order_before_ready() {
                 },
             };
             write_worker_frame(peer, &WorkerMessage::SpawnReadyEvent(ready), 22).unwrap();
-            renew(peer, join);
-            accepted(peer);
-            release();
+            blocked
+                .recv_timeout(LIMIT)
+                .expect("session waiting at the ready boundary");
+            open_gate(release);
+            exit_ack(peer, 9, jobs[2]);
+            before_ack
+                .recv_timeout(LIMIT)
+                .expect("ack enqueue before first delivery");
+            open_gate(enqueue);
             exit_ack(peer, 10, jobs[0]);
+            drop(first_pin);
             assert_eq!(first_waiter.join().unwrap(), Some(RESPONSE));
             assert!(!shared.lock_state().jobs.contains_key(&jobs[0]));
             assert!(!log.query_job(jobs[1]).ready);
@@ -1083,23 +1426,141 @@ fn set_aside_replies_reach_live_waiters_in_order_before_ready() {
 }
 
 #[test]
+fn a_take_still_occupies_the_pipeline_until_its_acks_are_enqueued() {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (at_ack, enqueue, pause) = gate();
+    let (point, events) = mpsc::channel();
+    let decoded = point.clone();
+    let state = Arc::get_mut(&mut shared).unwrap();
+    state.pipeline_event = Some(Box::new(move |event| match event {
+        PipelineEvent::BeforeAcks(10) => pause(),
+        PipelineEvent::Blocked(1) => {
+            let _ = point.send(false);
+        }
+        _ => {}
+    }));
+    state.before_session_decode = Some(Box::new(move |corr| {
+        if corr == 20 {
+            let _ = decoded.send(true);
+        }
+    }));
+    with_worker(&shared, |peer, join| {
+        let job = placed_jobs(&log, join.worker_id, 1)[0];
+        exit_report(peer, 10, job, &join, join.worker_id);
+        at_ack.recv_timeout(LIMIT).unwrap();
+        write_worker_frame(peer, &telemetry(&join, 0), 20).unwrap();
+        assert!(
+            !events.recv_timeout(LIMIT).unwrap(),
+            "decoded before ack enqueue"
+        );
+        open_gate(enqueue);
+        exit_ack(peer, 10, job);
+    });
+}
+
+fn drain_while_leaving_session(panic_at_decode: bool) {
+    let dir = TempDir::new();
+    let (log, mut shared) = durable(&dir);
+    let (waiting, release, wait) = gate();
+    let (decoded, passed) = mpsc::channel();
+    let state = Arc::get_mut(&mut shared).unwrap();
+    state.pipeline_event = Some(Box::new(move |event| {
+        if event == PipelineEvent::BeforeWait(10) {
+            wait();
+        }
+    }));
+    state.before_session_decode = Some(Box::new(move |corr| {
+        if corr == 20 {
+            decoded.send(()).unwrap();
+            assert!(!panic_at_decode, "injected session panic");
+        }
+    }));
+    let mut jobs = Vec::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_worker(&shared, |peer, join| {
+            jobs = placed_jobs(&log, join.worker_id, 3);
+            for (corr, &job) in (10..).zip(&jobs) {
+                track_placement(&shared, &log, &join, job);
+                exit_report(peer, corr, job, &join, join.worker_id);
+            }
+            report(peer, 20);
+            waiting.recv_timeout(LIMIT).unwrap();
+            passed.recv_timeout(LIMIT).unwrap();
+            peer.shutdown(Shutdown::Both).unwrap();
+            // Retirement happens before the connection thread joins the session.
+            let deadline = Instant::now() + LIMIT;
+            while shared.lock_state().workers.contains_key(&join.worker_id) {
+                assert!(Instant::now() < deadline, "connection has not retired");
+                thread::yield_now();
+            }
+            open_gate(release);
+        });
+    }));
+    assert_eq!(result.is_err(), panic_at_decode);
+    assert_eq!(jobs.len(), 3);
+    for job in jobs {
+        assert!(log.query_job(job).exit.is_some());
+        assert!(!shared.lock_state().jobs.contains_key(&job));
+    }
+}
+
+#[test]
+fn eof_drains_submitted_exits_and_evicts_tracking() {
+    drain_while_leaving_session(false);
+}
+
+#[test]
+fn unwinding_session_drains_and_joins_its_finisher() {
+    // A broken scope join cannot be cancelled. Contain it in this single-test process.
+    const CHILD: &str = "RVISOR_TEST_SESSION_UNWIND_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        drain_while_leaving_session(true);
+        return;
+    }
+    struct TestChild(std::process::Child);
+    impl Drop for TestChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let scratch = TempDir::new();
+    let name = thread::current().name().unwrap().to_owned();
+    let mut child = TestChild(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .env("TMPDIR", &scratch.0)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + LIMIT * 4;
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success(), "child test failed: {status}");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "connection failed to join the unwinding session"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn a_submitted_exit_fences_expiry_before_the_next_decode() {
     let dir = TempDir::new();
     let (log, mut shared) = durable(&dir);
-    let (at_decode, decoding) = mpsc::channel();
-    let (resume, gate) = mpsc::channel();
-    let gate = Mutex::new(gate);
-    Arc::get_mut(&mut shared).unwrap().before_session_decode = Some(Box::new(move |corr| {
-        if matches!(corr, 20 | 21) {
-            at_decode.send(corr).unwrap();
-            gate.lock()
-                .unwrap()
-                .recv_timeout(LIMIT)
-                .expect("resume decode");
-        }
+    let (at_decode, resume) = hold_decode(&mut shared, 20);
+    let (_, expire, wait) = gate();
+    Arc::get_mut(&mut shared).unwrap().cancel_wait_deadline = Some(Box::new(move |_deadline| {
+        wait();
+        Instant::now()
     }));
-    with_held_session(&shared, |peer, join, release| {
-        with_worker(&shared, |replacement, other| {
+    with_worker(&shared, |peer, join| {
+        with_worker(&shared, |other_peer, other| {
             let server = SchedulerServer {
                 addr: peer.local_addr().unwrap(),
                 shared: shared.clone(),
@@ -1111,61 +1572,64 @@ fn a_submitted_exit_fences_expiry_before_the_next_decode() {
                 membership_bridge: Mutex::new(None),
             };
             let job = placed_jobs(&log, join.worker_id, 1)[0];
-            track_placement(&shared, &log, join, job);
+            track_placement(&shared, &log, &join, job);
             let mut exit = exited(job, join.lease_term, join.worker_id);
-            exit.record.exit_code = 37;
-            write_worker_frame(peer, &WorkerMessage::ExitReport(exit), 10).unwrap();
-            report(peer, 20);
-            let WorkerMessage::TelemetryBatch(mut batch) = telemetry(join, 750_000) else {
-                unreachable!()
-            };
-            batch.lease_term = LeaseTerm(0);
-            write_worker_frame(peer, &WorkerMessage::TelemetryBatch(batch), 21).unwrap();
-            renew(peer, join);
-            accepted(peer);
-            // Start the cancel only after the reader has queued the whole sequence.
-            let expiry = Instant::now() + Duration::from_millis(500);
+            exit.record.exit_code = 47;
+            exit.record.cpu_usec_total = 859;
+            exit.record.mem_byte_ms_total = 6621;
+            let lease = (join.worker_id, join.lease_term);
             shared
                 .lock_state()
                 .session_leases
-                .insert((join.worker_id, join.lease_term), expiry);
+                .insert(lease, Instant::now() + Duration::from_secs(3600));
+            let slot = ReplySlot::new();
+            shared
+                .lock_state()
+                .pending_terminates
+                .insert((join.worker_id, join.lease_term, 20), slot.clone());
             thread::scope(|scope| {
                 let cancel = scope.spawn(|| server.cancel_placement(job, LIMIT).unwrap());
+                // Drop both senders before joining the caller on a failed assertion.
+                let (expire, resume) = (expire, resume);
                 assert!(matches!(
                     try_read(peer).unwrap().1,
                     WorkerMessage::CancelRequest(_)
                 ));
-                release();
-                assert_eq!(decoding.recv_timeout(LIMIT).unwrap(), 20);
-                assert_eq!(
-                    cancel.join().unwrap(),
-                    CancelPlacementOutcome::LeaseExpiredAndRequeued
-                );
+                write_worker_frame(peer, &WorkerMessage::ExitReport(exit), 10).unwrap();
+                report(peer, 20);
+                write_worker_frame(peer, &telemetry(&join, 750_000), 21).unwrap();
+                at_decode.recv_timeout(LIMIT).unwrap();
+                // Publication and eviction are separate. Wait for the independent finish
+                // while the session still cannot decode the terminate response.
+                let (mut state, _) = shared
+                    .commit_cv
+                    .wait_timeout_while(shared.lock_state(), LIMIT, |s| s.jobs.contains_key(&job))
+                    .unwrap();
+                assert!(!state.jobs.contains_key(&job));
+                assert_eq!(log.query_job(job).exit, Some(exit.record));
+                state.session_leases.insert(lease, Instant::now());
+                drop(state);
+                expire.send(()).unwrap();
+                assert_eq!(cancel.join().unwrap(), CancelPlacementOutcome::NotPlaced);
                 let (dispatches, _, _) = shared.lock_state().prepare_dispatches(
                     &shared.plugin_host,
                     &shared.unsupported_kind_refusals,
                     1,
                     Instant::now(),
                 );
-                assert_eq!(
-                    dispatches.len(),
-                    1,
-                    "expiry must really attempt re-placement"
-                );
-                assert_eq!(dispatches[0].worker_id, other.worker_id);
-                shared.execute_dispatches(dispatches);
-                assert_eq!(log.query_job(job).exit, Some(exit.record));
-                // An ordinary entry behind any spawn the placement pass enqueued.
+                assert!(dispatches.is_empty());
                 let marker = WorkerMessage::TerminateResponse(RESPONSE);
                 shared.lock_state().workers[&other.worker_id]
                     .outbound
                     .enqueue(&marker, 22)
                     .unwrap();
-                assert_eq!(try_read(replacement).unwrap(), (22, marker));
-                resume.send(()).unwrap();
-                assert_eq!(decoding.recv_timeout(LIMIT).unwrap(), 21);
+                assert_eq!(try_read(other_peer).unwrap(), (22, marker));
                 exit_ack(peer, 10, job);
                 resume.send(()).unwrap();
+                assert_eq!(
+                    slot.wait_until(Instant::now() + LIMIT, &shared.stop),
+                    Some(RESPONSE)
+                );
             });
         });
     });
