@@ -11500,37 +11500,41 @@ out-3/calibrate: rvisor-infra-scheduler: worker 8: a lease renewal was read afte
 
 ### Follow-up, 2026-12-02: with the reader no longer held at 4,096 frames no worker fenced in 26 steps; the base fenced in two of three
 
-Three more runs of the `res-100k` cell the same evening, around the scheduler change of #2430, which lets a worker's
-reader go on reading while that worker's session thread is behind. On both heads of #2430 no worker fenced: 24
-calibrated steps (six calibrations, eighteen `res-100k` steps) and two steps at the script's fixed rate. On its
-base, run between and beside them, all eight workers fenced in the one calibration and in one of two fixed-rate
-steps. The runs do not say the change raises the rate the cell holds, and they leave one scheduler line of the first
-head unexplained.
+Three calibrated runs of the `res-100k` cell the same evening and a fixed-rate comparison after them, around the
+scheduler change of #2430, which lets a worker's reader go on reading while that worker's session thread is behind.
+On both heads of #2430 no worker fenced: 24 calibrated steps (six calibrations, eighteen `res-100k` steps) and two
+steps at the script's fixed rate. On its base, run between and beside them, all eight workers fenced in the one
+calibration and in one of two fixed-rate steps. The runs do not say the change raises the rate the cell holds, and
+they leave one scheduler line of the first head unexplained.
 
-- **Commits:** one source tree, the scheduler's three changed files (`src/scheduler.rs`,
-  `src/scheduler/tests/renewal_stall.rs`, `src/wire.rs`) swapped and the scheduler rebuilt for each run; the other
+- **Commits:** one source tree, the scheduler's changed files (`src/scheduler.rs`,
+  `src/scheduler/tests/renewal_stall.rs`, and at the second head `src/wire.rs`; the crate's `AGENTS.md`, which also
+  differs there, was left) swapped and the scheduler rebuilt for each run; the other
   five binaries are one build throughout. No run is a clean checkout of one commit.
 - Everything but the scheduler: `main` at `e598f3d6` with `null_worker.rs` of #2413 at `322c2d13` (the fields of the
-  follow-up above; on `main` since as `b8a6b82e`, whose later commits changed a test and this record).
+  follow-up above; #2413's two later commits, before its squash onto `main` as `b8a6b82e`, changed a test and this
+  record).
 - Run D: the scheduler of #2430's first head, `574567f9`. Its reader queues decoded frames up to 262,144 a worker
   and waits beyond that.
 - Run E: the scheduler of `e598f3d6`, #2430's base: the reader waits at 4,096 queued frames.
 - Run F: the scheduler of #2430's second head, `fd945ee5`. Its reader queues undecoded frames up to a share of
-  bytes, 16 MiB a connection at the default connection limit, and waits beyond that. This is the head that was
-  approved and queued.
+  bytes, 16 MiB a connection at the default connection limit, and waits beyond that; a frame larger than the share
+  is admitted to an empty queue. This is the head that was approved and queued.
 - Run G: the same cell without `--calibrate`, one repetition a leg, in the order F's scheduler, E's, E's, F's, the
   scheduler rebuilt before each leg (two binaries by SHA-256, the same one each time a side was rebuilt).
 - **Command:** `cargo build --release -p rvisor -p rvisor-bench -p rvisor-infra-api -p rvisor-infra-scheduler -p
   rvisor-infra-data -p rvisor-worker` once, then `cargo build --release -p rvisor-infra-scheduler` after each swap.
   Runs D and F: three grids each, `bash crates/rvisor-bench/dashboard_load/grid.sh --calibrate target/release <out>
   3 res-100k`. Run E: one such grid. Run G: `bash crates/rvisor-bench/dashboard_load/grid.sh target/release <out> 1
-  res-100k` a leg, which uses the script's fixed rate (175 writes a second, with bursts). A grid whose calibration
-  exits 1 stops there. The table is computed from the driver's status lines, the workers' `self_fence` lines,
-  `<out>/*.logs/rvisor-infra-scheduler.err` and the last record of each `<out>/*.jsonl`, all raw below.
+  res-100k` a leg, which uses the script's fixed rate (100 writes a second for 55 s and 1,000 for 5, which is 175 a
+  second over the window). A grid whose calibration exits 1 stops there. The table is computed from the driver's
+  status lines, the workers' `self_fence` lines, `<out>/*.logs/rvisor-infra-scheduler.err` and the last record of
+  each `<out>/*.jsonl`, all raw below.
 - **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, release; Python 3.12.3.
 - **Machine:** the same as above (192 vCPUs, Intel Xeon 6975P-C, x86-64, Linux 7.0.0), shared. The 1-minute load
   average at the start of a step: 12.5 to 28.1 in run D, 27.8 in run E, 4.3 to 16.7 in run F, 4.5 to 6.6 in run G.
-  Low-priority builds of the author's overlapped grids 2 and 3 of run D and run E.
+  Low-priority builds of the author's overlapped grids 2 and 3 of run D, run E, and the first half minute of run F's
+  first grid.
 - **Stack:** one API, one scheduler (one voter), eight null workers; lease 30,000 ms and fence margin 5,000 ms.
 - **Scheduler peak RSS** is the scheduler process's `VmHWM` from `/proc/<pid>/status`, read every 2 s by a loop
   beside the driver. The loop is not committed, so that column is a claim. It recorded nothing before grid 2's
@@ -11576,32 +11580,39 @@ what was achieved of what was intended.
 - **Run D** (`574567f9`): twelve steps, exit 0, no fence; no worker printed anything after its `join` line. Each
   calibration's failing step failed on the completion rule (achieved under 90 % of intended) with no failed write.
   The scheduler's six lines are five `slow wal batch` lines (102 to 172 ms) and one reader line, in grid 2's
-  calibration about 3 s before the driver saw the step end: 581 frames had waited 8.4 s in all for room in a backlog
-  the line calls full at 262,144 frames. No fence followed. That calibration made 165,101 harness writes (10,000
-  seeded, 155,101 churn) in 177.5 s; the workers of run C's calibrations above handed 34,259 to 84,081 frames each
-  to a flush in steps of 73,241 to 254,976 writes. The control lead's reading is that exit reports re-sent while
-  their acks are late can fill it; these runs have no per-worker count for a step without a fence, so it is open.
+  calibration: 581 frames had waited 8.4 s in all for room in a backlog the line calls full at 262,144 frames. The
+  line carries no time; by the uncommitted watcher's stamp (a claim, as in the follow-up above) it was written about
+  3 s before the driver saw the step end. No fence followed. That calibration seeded 10,000 jobs and then made
+  155,101 churn writes in a measurement window of 177.5 s, 165,101 writes in all, in a step the driver timed at 186
+  s; the workers of run C's calibrations above handed 34,259 to 84,081 frames each to a flush in steps of 73,241 to
+  254,976 writes. The control lead's reading is that exit reports re-sent while their acks are late can fill it;
+  these runs have no per-worker count for a step without a fence, so it is open.
 - **Run E** (the base): the calibration exited 1 at 2,100/s with 2,455 failed writes, all eight workers fenced at
   212.5 to 229.0 s, and the reader line printed 32 times for a backlog of 4,096 frames. No `res-100k` step ran.
 - **Run F** (`fd945ee5`): twelve steps, exit 0, no fence, and nothing at all on the scheduler's standard error. The
   calibrations held 1,702.6 to 1,762.6/s and failed at 1,900/s on the completion rule with no failed write.
 - **Run G:** at the fixed rate the base printed eight reader lines and no fence in one leg, and fenced all eight
-  workers at 125.0 s in the other, which exited 1. `fd945ee5` printed nothing and fenced nobody in either leg.
+  workers at 125.0 s in the other, whose step exited 1 (the grid script itself exited 0). `fd945ee5` printed nothing
+  and fenced nobody in either leg.
 
-**What is decided.** For this cell on this host, a reader that no longer waits at 4,096 frames removes the fences:
-none in 26 steps on the two heads of #2430, against all eight workers in two of the base's three steps the same
-evening, the base's steps run between and beside them, and 12 of 15 steps in runs A to C above.
+**What was observed, and how far it goes.** On this shared host no worker fenced in the 26 steps on the two heads of
+#2430. On the base, all eight workers fenced in its only calibration and in one of its two fixed-rate steps. Runs A
+to C above fenced in 12 of 15 steps, on earlier trees. Nothing is settled by this under this file's rules: every
+tree here is a composite, the base ran three steps, the two heads have different readers, and the load differed
+between runs. Relying on #2430 to keep this cell from fencing is an interim choice until a run at one commit of
+`main` repeats it.
 
 **What is open.**
 
 - The one reader line of run D. Whether 262,144 frames were queued for one worker in a calibration is not
-  established: the workers print `sent_frames` only on a fence or a late renewal, and none printed either. The line
-  did not recur in run F's three calibrations, whose share holds fewer exit reports (115,704 by the figures in
-  #2430), so its absence there is three calibrations and not a bound.
+  established: the workers print `sent_frames` only on a fence or on a sampled renewal reply out of the ordinary,
+  and none printed either. The line did not recur in run F's three calibrations, whose share holds fewer exit
+  reports (115,704 by the figures in #2430), so its absence there is three calibrations and not a bound.
 - The rate. Calibrations held 1,591.6 to 1,973.2/s in run D and 1,702.6 to 1,762.6/s in run F, and 1,845.0/s on the
   base before the step that fenced; runs A to C held 749.4 to 2,022.0/s. The spread within a side is wider than any
   gap between sides, on a shared host whose load differed between runs, so nothing here says the change moves the
-  rate. #2430 does not make the session thread faster and does not claim to.
+  rate. Under #2430 the session thread still handles a worker's reports one at a time; these runs do not isolate its
+  speed.
 - Memory. At the fixed rate the base's two legs peaked at 959 and 1,076 MiB and `fd945ee5`'s at 1,102 and 1,117 MiB:
   the base's own legs differ by more than the gap between the sides, and its larger leg is the one that fenced and
   ran longer. The calibrated `res-100k` steps peaked at 2,219 to 2,511 MiB on both heads and the calibrations, which
