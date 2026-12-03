@@ -1823,7 +1823,7 @@ fn a_direct_opener_refuses_a_pending_name_and_confirms_after_publication() {
 }
 
 /// A forwarded add that commits once at home keeps the home's value when the forwarding
-/// member's own barrier succeeds in a later term.
+/// member's term advances while the request is in flight, without running a local barrier.
 #[test]
 fn a_forwarded_add_keeps_its_home_result_across_a_local_term_change() {
     let (home_log, home, mut at_home, _) = setup_server(ObjectKind::Counter, true, false);
@@ -1837,15 +1837,16 @@ fn a_forwarded_add_keeps_its_home_result_across_a_local_term_change() {
         .unwrap()
         .object_id;
     let before = home_log.last_index();
+    *home_log.next_action.lock().unwrap() = Action::HoldReceipt;
     let mut body = BinWriter::new();
     body.write_u64(proxy);
     body.write_i64(9);
     let add = prepared_frame(away, Opcode::CounterAdd, body.into_vec());
-    wait_for(&log.entered);
-    assert_eq!(at_home.counter_get(id, false).unwrap(), 9);
+    wait_for(&home_log.entered);
     log.term.store(2, Ordering::Release);
-    log.release.store(true, Ordering::Release);
+    home_log.release.store(true, Ordering::Release);
     assert_eq!(join(add).unwrap(), 9i64.to_le_bytes());
+    assert!(!log.entered.load(Ordering::Acquire));
     assert_eq!(
         (
             at_home.counter_get(id, false).unwrap(),
@@ -2090,6 +2091,105 @@ fn a_forwarded_fetch_keeps_its_answer_when_the_term_changes_here() {
     home.shutdown();
     assert!(answer.is_ok(), "{answer:?}");
     assert_eq!(next, 1);
+}
+
+/// A forwarded mutation is proposed, applied, and answered by its home region. Skipping the
+/// forwarding member's local barrier keeps the home region's answer (both `Ok` and a remote
+/// error) when leadership is lost here, while a local unconfirmed mutation still requires the
+/// local barrier.
+#[test]
+fn a_forwarded_add_keeps_its_answer_when_the_barrier_fails_here() {
+    let home = DataServer::bind(
+        ListenEndpoint::Tcp("127.0.0.1:0".into()),
+        Arc::new(DataService::in_memory()),
+    )
+    .unwrap()
+    .with_reaper(false)
+    .spawn();
+    let mut at_home = client(&home);
+    let (log, svc) = forwarding_member(&home);
+    let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .unwrap()
+        .with_reaper(false)
+        .spawn();
+
+    let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "test", "remote-counter");
+    req.consistency = rvisor_infra_data::Consistency::Global;
+    req.home_region = "local".into();
+    req.max_val = Some(10);
+    let counter = client(&server).create_or_open(&req).unwrap().object_id;
+    let counter_at_home = at_home
+        .open_object("test", "remote-counter", None)
+        .unwrap()
+        .object_id;
+
+    log.fail_barrier.store(true, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+
+    // 1. Forwarded mutation succeeds at home: home's Ok answer stands without running a local barrier.
+    let mut add_ok = BinWriter::new();
+    add_ok.write_u64(counter);
+    add_ok.write_i64(5);
+    let ok_answer = join(prepared_frame(
+        server.service().clone(),
+        Opcode::CounterAdd,
+        add_ok.into_vec(),
+    ));
+    let ok_bytes = ok_answer.expect("forwarded CounterAdd must keep home's Ok answer");
+    let mut r = BinReader::new(&ok_bytes);
+    assert_eq!(r.read_i64().unwrap(), 5);
+    r.finish().unwrap();
+    assert!(
+        !log.entered.load(Ordering::Acquire),
+        "forwarded mutation must not run the forwarding member's local barrier"
+    );
+    assert_eq!(at_home.counter_get(counter_at_home, false).unwrap(), 5);
+
+    // 2. Forwarded mutation returns a deterministic error from home: home's error stands.
+    let mut add_oob = BinWriter::new();
+    add_oob.write_u64(counter);
+    add_oob.write_i64(20);
+    let err_answer = join(prepared_frame(
+        server.service().clone(),
+        Opcode::CounterAdd,
+        add_oob.into_vec(),
+    ));
+    assert!(
+        matches!(
+            err_answer,
+            Err(DataError::BoundViolated {
+                current_value: 5,
+                ..
+            })
+        ),
+        "{err_answer:?}"
+    );
+    assert!(
+        !log.entered.load(Ordering::Acquire),
+        "forwarded error must not run the forwarding member's local barrier"
+    );
+    assert_eq!(at_home.counter_get(counter_at_home, false).unwrap(), 5);
+
+    // 3. A local (non-forwarded) unconfirmed mutation still runs the local barrier and is refused.
+    let mut add_missing = BinWriter::new();
+    add_missing.write_u64(u64::MAX);
+    add_missing.write_i64(1);
+    let local_answer = join(prepared_frame(
+        server.service().clone(),
+        Opcode::CounterAdd,
+        add_missing.into_vec(),
+    ));
+    assert!(
+        matches!(local_answer, Err(DataError::NotLeader { .. })),
+        "{local_answer:?}"
+    );
+    assert!(
+        log.entered.load(Ordering::Acquire),
+        "local unconfirmed mutation must still run the local barrier"
+    );
+
+    server.shutdown();
+    home.shutdown();
 }
 
 /// The same fetch on a ring this member holds: the cursor moved here, so the read is not
