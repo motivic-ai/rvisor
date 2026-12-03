@@ -1393,22 +1393,6 @@ impl<P: Platform> MmManager<P> {
         self.mmap_anonymous(thread, as_handle, addr, len, prot, flags)
     }
 
-    /// Convenience wrapper over [`Self::mmap_anonymous_with_origin`] accepting raw Linux `PROT_*` bits.
-    #[allow(clippy::too_many_arguments)]
-    pub fn mmap_anonymous_abi_with_origin(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        addr: u64,
-        len: u64,
-        prot_bits: u32,
-        flags: u32,
-        origin: Option<Arc<VmaOrigin>>,
-    ) -> Result<u64, MmError> {
-        let prot = prot_from_abi(prot_bits)?;
-        self.mmap_anonymous_with_origin(thread, as_handle, addr, len, prot, flags, origin)
-    }
-
     /// Linux `munmap(2)`: unmap `[addr, align_up(addr + len))`, trimming or splitting
     /// overlapping VMAs, releasing `AddressSpaceMapping` before `Platform::unmap`, and
     /// freeing reclaimed extent subranges in `ExtentPool` with zero locks held.
@@ -3417,11 +3401,12 @@ impl<P: Platform> MmManager<P> {
         Ok(idx.to_named_infos())
     }
 
-    /// Attach restored [`VmaOrigin`] metadata to VMAs matching exact `(start, end)` ranges.
+    /// Attach restored [`VmaOrigin`] metadata (and original `file_offset`) to VMAs
+    /// matching exact `(start, end)` ranges.
     pub fn restore_vma_origins(
         &self,
         as_handle: Handle<AddressSpace>,
-        origins: &[(u64, u64, Arc<VmaOrigin>)],
+        origins: &[(u64, u64, u64, Arc<VmaOrigin>)],
     ) -> Result<(), MmError> {
         if origins.is_empty() {
             return Ok(());
@@ -3435,8 +3420,8 @@ impl<P: Platform> MmManager<P> {
             .vma_index
             .try_write()
             .expect("mapping_lock guarantees exclusivity");
-        for (start, end, origin) in origins {
-            let _ = idx.set_origin_exact(*start, *end, Arc::clone(origin));
+        for (start, end, file_offset, origin) in origins {
+            let _ = idx.set_origin_exact(*start, *end, *file_offset, Arc::clone(origin));
         }
         Ok(())
     }

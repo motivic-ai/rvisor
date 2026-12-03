@@ -981,6 +981,7 @@ fn synth_snapshot_with_inodes(inodes: Vec<InodeSnapshot>) -> VfsSnapshot {
         ptys: Vec::new(),
         open_files: Vec::new(),
         fd_tables: Vec::new(),
+        mount_devs: Vec::new(),
     }
 }
 
@@ -2690,4 +2691,72 @@ fn m3_vfs_snapshot_opaque_missing_restore_fails_closed() {
 
     vfs1.close_all_fds(&thread1, &fds1);
     vfs1.unpin_fs_context(&thread1, ctx1);
+}
+
+#[test]
+fn m3_vfs_snapshot_preserves_fs_ids_across_restore() {
+    ensure_host();
+    let q1 = QuiescenceDomain::new();
+    let vfs1 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q1)).unwrap())).unwrap();
+    let thread1 = q1.register();
+    let root1 = TmpFs::new(
+        Arc::clone(&q1),
+        &thread1,
+        TmpFsConfig::default(),
+        Arc::clone(vfs1.mem_store()),
+    )
+    .unwrap();
+    vfs1.mount_root(&thread1, root1.filesystem(), MountFlags::EMPTY)
+        .unwrap();
+    let ctx1 = vfs1.create_root_fs_context(&thread1, 0).unwrap();
+    vfs1.mkdir(&thread1, ctx1, b"/tmp", 0o1777).unwrap();
+    vfs1.mkdir(&thread1, ctx1, b"/dev", 0o755).unwrap();
+    let _tmp1 = vfs1
+        .mount_tmpfs(&thread1, ctx1, b"/tmp", TmpFsConfig::default())
+        .unwrap();
+    let _dev1 = vfs1.mount_devfs(&thread1, ctx1, b"/dev").unwrap();
+
+    let st_root_before = vfs1.stat(&thread1, ctx1, b"/").unwrap();
+    let st_tmp_before = vfs1.stat(&thread1, ctx1, b"/tmp").unwrap();
+    let st_dev_before = vfs1.stat(&thread1, ctx1, b"/dev/zero").unwrap();
+
+    let fds1 = FdTable::new(64);
+    let snap = VfsSnapshot::capture(&vfs1, &thread1, &[(1, ctx1)], &[(1, &fds1)]).unwrap();
+    let decoded = VfsSnapshot::decode(&snap.encode()).unwrap();
+
+    // Burn several FsIds so a naive restore would assign different device numbers.
+    for _ in 0..10 {
+        let _ = rvisor_kernel_fs::FsId::next();
+    }
+
+    let q2 = QuiescenceDomain::new();
+    let vfs2 = Vfs::with_tasks(Arc::new(TaskTables::new(Arc::clone(&q2)).unwrap())).unwrap();
+    let thread2 = q2.register();
+    let restored = decoded
+        .restore_with_post_root(&vfs2, &thread2, |vfs, thread| {
+            let root_ctx = vfs.create_root_fs_context(thread, 0)?;
+            let _ = vfs.mkdir(thread, root_ctx, b"/dev", 0o755);
+            let _ = vfs.mount_devfs(thread, root_ctx, b"/dev")?;
+            vfs.unpin_fs_context(thread, root_ctx);
+            Ok(())
+        })
+        .unwrap();
+    let ctx2 = restored.fs_contexts[&1];
+
+    assert_eq!(
+        vfs2.stat(&thread2, ctx2, b"/").unwrap().dev,
+        st_root_before.dev
+    );
+    assert_eq!(
+        vfs2.stat(&thread2, ctx2, b"/tmp").unwrap().dev,
+        st_tmp_before.dev
+    );
+    assert_eq!(
+        vfs2.stat(&thread2, ctx2, b"/dev/zero").unwrap().dev,
+        st_dev_before.dev
+    );
+
+    vfs1.close_all_fds(&thread1, &fds1);
+    vfs1.unpin_fs_context(&thread1, ctx1);
+    vfs2.unpin_fs_context(&thread2, ctx2);
 }

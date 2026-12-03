@@ -39,7 +39,7 @@ use crate::epoll::EpollEvent;
 use crate::eventfd::EVENTFD_MAX_COUNTER;
 use crate::fd_table::{FdTable, MAX_FD_LIMIT};
 use crate::file::FileDescSpec;
-use crate::fs::{CreateInodeSpec, Filesystem};
+use crate::fs::{CreateInodeSpec, Filesystem, FsId};
 use crate::memfs::MemFs;
 use crate::mount::PathHandle;
 use crate::ops::{FileKind, MAX_FILE_KINDS};
@@ -58,7 +58,7 @@ use crate::walk::LookupFlags;
 pub const VFS_SNAPSHOT_MAGIC: [u8; 8] = *b"RVFS0001";
 
 /// Current wire-format version for [`VfsSnapshot`].
-pub const VFS_SNAPSHOT_VERSION: u32 = 3;
+pub const VFS_SNAPSHOT_VERSION: u32 = 4;
 
 // Strict decode bounds preventing OOM / panics on corrupt or adversarial inputs.
 const MAX_MOUNTS: usize = 4_096;
@@ -340,6 +340,9 @@ pub struct VfsSnapshot {
     pub ptys: Vec<PtySnapshot>,
     pub open_files: Vec<OpenFileSnapshot>,
     pub fd_tables: Vec<FdTableSnapshot>,
+    /// Persisted `(mountpoint, FsId)` device numbers for all mounts present at capture time,
+    /// so `st_dev` and `/proc/<pid>/maps` `major:minor` remain stable across restore.
+    pub mount_devs: Vec<(String, u64)>,
 }
 
 /// Restored kernel handles produced by [`VfsSnapshot::restore`].
@@ -1025,6 +1028,16 @@ impl VfsSnapshot {
             });
         }
 
+        // 6. Record device numbers for all live mounts so `st_dev` survives restore.
+        let mut mount_devs: Vec<(String, u64)> = vfs
+            .mounts()
+            .list_mounts(thread)
+            .into_iter()
+            .filter(|m| m.dev != 0)
+            .map(|m| (m.mountpoint, m.dev))
+            .collect();
+        mount_devs.sort();
+
         Ok(Self {
             mounts,
             fs_contexts: captured_ctxs,
@@ -1035,6 +1048,7 @@ impl VfsSnapshot {
             ptys,
             open_files,
             fd_tables: captured_fd_tables,
+            mount_devs,
         })
     }
 }
@@ -1423,8 +1437,32 @@ impl VfsSnapshot {
             before_objects(vfs, thread, root_ctx)?;
         }
 
+        // Restore persisted `FsId` device numbers onto all matching live mounts
+        // (including `/`, `/dev`, `/tmp`, `/dev/shm`, `ExtentFs`, and mounted volumes)
+        // so `st_dev` and `/proc/<pid>/maps` `major:minor` stay stable across restore.
+        self.apply_mount_devs(vfs, thread);
+
         self.restore_objects(&mut guard, pending_unlinks)?;
         Ok(guard.finish())
+    }
+
+    fn apply_mount_devs(&self, vfs: &Vfs, thread: &RegisteredThread) {
+        if self.mount_devs.is_empty() {
+            return;
+        }
+        let dev_by_path: HashMap<&str, u64> = self
+            .mount_devs
+            .iter()
+            .filter(|(_, dev)| *dev != 0)
+            .map(|(path, dev)| (path.as_str(), *dev))
+            .collect();
+        for m in vfs.mounts().list_mounts(thread) {
+            if let Some(&dev) = dev_by_path.get(m.mountpoint.as_str())
+                && let Some(fs) = vfs.mounts().get_fs_for_thread(thread, m.mount)
+            {
+                fs.set_id(FsId(dev));
+            }
+        }
     }
 
     fn restore_objects(
@@ -2152,7 +2190,9 @@ fn restore_mount_fs(
     }
 
     // Restore exact mode/uid/gid/timestamps on every inode AFTER all child mutations.
+    let mut max_ino = mount_snap.root_ino;
     for inode_snap in &mount_snap.inodes {
+        max_ino = max_ino.max(inode_snap.ino);
         if let Some(&(_, inode_h)) = ino_map.get(&inode_snap.ino) {
             fs.update_inode_meta(inode_h, |m| {
                 m.mode = (m.mode & S_IFMT) | (inode_snap.mode & S_ALLPERMS);
@@ -2164,6 +2204,7 @@ fn restore_mount_fs(
             })?;
         }
     }
+    fs.advance_next_ino_past(max_ino);
 
     let backend_ids = buf_guard.disarm_into_ids();
     Ok((fs, ino_map, pending_unlinks, backend_ids))
@@ -2181,7 +2222,8 @@ fn create_restored_inode(
     let perms = snap.mode & S_ALLPERMS;
     match &snap.payload {
         InodePayload::Directory { .. } => {
-            let spec = CreateInodeSpec::directory(perms);
+            let mut spec = CreateInodeSpec::directory(perms);
+            spec.explicit_ino = Some(snap.ino);
             Ok(fs.create_entry(thread, parent, name, &spec, false)?)
         }
         InodePayload::Regular { data, paged } => {
@@ -2190,6 +2232,7 @@ fn create_restored_inode(
             let backend_id = vfs.mem_store().alloc_buffer();
             let mut spec = CreateInodeSpec::regular(perms, backend_id);
             spec.size = data.len() as u64;
+            spec.explicit_ino = Some(snap.ino);
             let res = vfs
                 .mem_store()
                 .write_initial(backend_id, data)
@@ -2209,11 +2252,13 @@ fn create_restored_inode(
             Ok((d, i))
         }
         InodePayload::Symlink { target } => {
-            let spec = CreateInodeSpec::symlink(target.clone());
+            let mut spec = CreateInodeSpec::symlink(target.clone());
+            spec.explicit_ino = Some(snap.ino);
             Ok(fs.create_entry(thread, parent, name, &spec, false)?)
         }
         InodePayload::Fifo | InodePayload::Special => {
-            let spec = CreateInodeSpec::special(snap.mode, snap.rdev);
+            let mut spec = CreateInodeSpec::special(snap.mode, snap.rdev);
+            spec.explicit_ino = Some(snap.ino);
             Ok(fs.create_entry(thread, parent, name, &spec, false)?)
         }
     }
@@ -3292,6 +3337,13 @@ impl VfsSnapshot {
             }
         }
 
+        // 8. Mount device numbers (`FsId`)
+        e.u32(self.mount_devs.len() as u32);
+        for (mountpoint, dev) in &self.mount_devs {
+            e.str(mountpoint);
+            e.u64(*dev);
+        }
+
         e.buf
     }
 
@@ -3657,6 +3709,15 @@ impl VfsSnapshot {
             });
         }
 
+        // 8. Mount device numbers (`FsId`)
+        let dev_count = d.count(MAX_MOUNTS, "mount_devs")?;
+        let mut mount_devs = Vec::with_capacity(dev_count.min(64));
+        for _ in 0..dev_count {
+            let mountpoint = d.string(MAX_PATH_LEN, "mount_dev mountpoint")?;
+            let dev = d.u64()?;
+            mount_devs.push((mountpoint, dev));
+        }
+
         if d.remaining() != 0 {
             return Err(VfsSnapshotError::Corrupt(format!(
                 "{} trailing bytes after RVFS0001 payload",
@@ -3674,6 +3735,7 @@ impl VfsSnapshot {
             ptys,
             open_files,
             fd_tables,
+            mount_devs,
         };
         snap.validate()?;
         Ok(snap)
