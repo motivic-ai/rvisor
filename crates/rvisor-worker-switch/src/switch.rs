@@ -524,7 +524,7 @@ pub struct SwitchStats {
     pub unauthenticated_control_drops: u64,
     pub unauthenticated_dedicated_ingress_drops: u64,
     pub unauthenticated_egress_return_drops: u64,
-    /// Data carrying an edge-ingress source address without the tunnel flag.
+    /// Data carrying an edge-ingress source address with none of the four edge-only flags.
     pub unflagged_edge_ingress_source_drops: u64,
     pub edge_ingress_delivered: u64,
     pub edge_ingress_unauthenticated_drops: u64,
@@ -620,6 +620,8 @@ struct LocalSandbox {
 }
 
 struct MovingOutEntry {
+    /// Previous worker and its original attach deadline if this job moved twice.
+    migration_source: Option<(SocketAddr, u64)>,
     tenant_id: TenantId,
     environment_id: u32,
     network_id: u64,
@@ -1197,7 +1199,7 @@ impl Switch {
             ));
         }
         st.moving_out.remove(&reg.job_id);
-        self.insert_sandbox(st, sb)?;
+        self.insert_sandbox(st, sb, None)?;
         Ok(ipv6)
     }
 
@@ -1271,6 +1273,7 @@ impl Switch {
         &self,
         mut st: std::sync::MutexGuard<'_, SwitchState>,
         mut sb: LocalSandbox,
+        authorized_source: Option<SocketAddr>,
     ) -> Result<(), SwitchError> {
         let id = sb.job_id;
         if st.sandboxes.contains_key(&id) {
@@ -1292,6 +1295,13 @@ impl Switch {
             st.next_registration_gen = 1;
         }
         sb.registration_gen = st.next_registration_gen;
+        sb.migration_source = authorized_source.map(|source| {
+            let until = self
+                .clock
+                .now_ms()
+                .saturating_add(self.config.straggler_grace_ms);
+            (source, until)
+        });
         st.sandboxes.insert(id, sb);
         drop(st);
         self.on_location_settled(id);
@@ -1537,6 +1547,7 @@ impl Switch {
             st.moving_out.insert(
                 job_id,
                 MovingOutEntry {
+                    migration_source: sb.migration_source,
                     tenant_id,
                     environment_id,
                     network_id: net_id,
@@ -1749,9 +1760,7 @@ impl Switch {
         st.stats.move_in_delivered_frames += delivered as u64;
 
         let sb = LocalSandbox {
-            migration_source: pending
-                .authorized_source
-                .map(|addr| (addr, now.saturating_add(self.config.straggler_grace_ms))),
+            migration_source: None,
             job_id,
             registration_gen: 0,
             tenant_id: reg.tenant_id,
@@ -1774,7 +1783,7 @@ impl Switch {
             token: None,
             scheduled: false,
         };
-        self.insert_sandbox(st, sb)?;
+        self.insert_sandbox(st, sb, pending.authorized_source)?;
 
         Ok(MoveInSummary {
             sandbox_ipv6: ipv6,
@@ -3308,22 +3317,23 @@ impl Switch {
         st: &mut SwitchState,
         header: &TunnelHeader,
         peer_addr: SocketAddr,
-        now: u64,
     ) -> Option<EdgeSender> {
         if self.config.authenticated_edges.contains(&peer_addr) {
             return Some(EdgeSender::ListedEdge);
         }
-        let pending_source = st
-            .pending_move_in
-            .get(&header.job_id)
-            .and_then(|p| p.authorized_source);
-        if pending_source == Some(peer_addr)
-            || st
-                .sandboxes
+        let live_source = |grant: Option<(SocketAddr, u64)>| {
+            grant.is_some_and(|(source, until)| source == peer_addr && self.clock.now_ms() < until)
+        };
+        let authorized = if let Some(sb) = st.sandboxes.get(&header.job_id) {
+            live_source(sb.migration_source)
+        } else if let Some(pending) = st.pending_move_in.get(&header.job_id) {
+            pending.authorized_source == Some(peer_addr)
+        } else {
+            st.moving_out
                 .get(&header.job_id)
-                .and_then(|sb| sb.migration_source)
-                .is_some_and(|(source, until)| source == peer_addr && now < until)
-        {
+                .is_some_and(|moving| live_source(moving.migration_source))
+        };
+        if authorized {
             return Some(EdgeSender::MigrationSource);
         }
         if header.flags.contains(TunnelFlags::EDGE_INGRESS) {
@@ -3426,7 +3436,7 @@ impl Switch {
             let mut st = self.state.lock().unwrap();
 
             let sender = if edge_only {
-                let Some(sender) = self.edge_sender(&mut st, &header, peer_addr, now) else {
+                let Some(sender) = self.edge_sender(&mut st, &header, peer_addr) else {
                     return;
                 };
                 Some(sender)
@@ -3464,7 +3474,7 @@ impl Switch {
                 None
             };
 
-            // Only delivery and move-in buffering require the edge-ingress flag.
+            // Drop an edge source with none of the four edge-only flags before delivery or buffering.
             // Inspect the fixed IPv6 header without parsing the transport header for GRO.
             let unflagged_edge_source = || {
                 !edge_only
