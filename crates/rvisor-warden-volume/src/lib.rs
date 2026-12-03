@@ -71,8 +71,8 @@ pub use transport::{
     VolumeTransport,
 };
 pub use vfs::{
-    DEFAULT_VOLUME_FS_TYPE, VOLUME_FILE_KIND, VolumeFs, VolumeFsConfig, VolumeFsHandle,
-    VolumeFsRegistry, volume_err_to_errno,
+    DEFAULT_RECALL_WAIT_TIMEOUT, DEFAULT_VOLUME_FS_TYPE, VOLUME_FILE_KIND, VolumeFs,
+    VolumeFsConfig, VolumeFsHandle, VolumeFsRegistry, volume_err_to_errno,
 };
 
 /// Kernel lock level corresponding to directory-lease local metadata state.
