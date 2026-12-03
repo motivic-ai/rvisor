@@ -77,6 +77,8 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// Maximum number of [`SpawnItem`]s packed into a single [`SpawnBatch`] frame
 /// so large backlogs never exceed [`rvisor_protocol::MAX_FRAME_PAYLOAD_LEN`].
 pub const MAX_SPAWN_BATCH_ITEMS: usize = 1024;
+/// The most of a worker's queued exit reports committed in one write to the log.
+const MAX_EXIT_BATCH: usize = 1024;
 
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,7 +88,9 @@ const MAX_REMEMBERED_IDENTITIES: usize = 16_384;
 /// The bytes of worker frames that may wait for session threads, over every connection the
 /// scheduler accepts: a connection's share is this over `max_connections`, 16 MiB at the
 /// default. While a worker's queued frames fit its share its reader goes on reading, so a
-/// renewal does not wait for the session thread through a burst of reports that long.
+/// renewal does not wait for the session thread through a burst of reports that long. An empty
+/// queue takes one frame larger than the share, so a connection holds at most the larger of
+/// its share and one frame.
 const SESSION_BACKLOG_TOTAL_BYTES: usize = 4 << 30;
 /// A wait this long on the path of a lease renewal is logged. A worker renews half way through
 /// its lease, so a few of these in a row are a worker that fences itself.
@@ -3336,7 +3340,8 @@ fn queued_bytes(payload: &Vec<u8>) -> usize {
 }
 
 /// The bytes of one worker's frames that wait for its session thread. The frames are in an
-/// unbounded channel, which allocates as it fills; `budget` is its bound.
+/// unbounded channel, which allocates as it fills; `budget` is its bound, but for one frame
+/// larger than it in an empty queue.
 struct SessionBacklog {
     budget: usize,
     bytes: Mutex<usize>,
@@ -3388,6 +3393,24 @@ impl SessionBacklog {
         *self.bytes.lock().unwrap_or_else(|e| e.into_inner()) -= frame;
         self.room.notify_one();
     }
+}
+
+/// The next of a worker's queued frames, decoded and taken off the backlog's count. Waiting, it
+/// is `None` once the reader is gone; not waiting, also when nothing is queued.
+fn next_session_frame(
+    rx: &mpsc::Receiver<QueuedFrame>,
+    backlog: &SessionBacklog,
+    wait: bool,
+) -> Option<(u64, WorkerMessage)> {
+    let (hdr, payload) = if wait {
+        rx.recv().ok()?
+    } else {
+        rx.try_recv().ok()?
+    };
+    backlog.remove(queued_bytes(&payload));
+    let msg = decode_worker_payload(&hdr, &payload)
+        .expect("the reader decoded these bytes before it queued them");
+    Some((hdr.correlation_id, msg))
 }
 
 /// What one worker's reader has waited for room in a full session backlog since the last
@@ -3608,14 +3631,38 @@ fn handle_worker_connection(
         thread::Builder::new()
             .name("rvisor-sched-session".into())
             .spawn(move || {
-                for (hdr, payload) in rx {
-                    backlog.remove(queued_bytes(&payload));
-                    // The reader decoded these bytes before it queued them.
-                    let Ok(msg) = decode_worker_payload(&hdr, &payload) else {
+                // Exit reports in hand go to the log in one write: when nothing more is queued,
+                // when there are `MAX_EXIT_BATCH` of them, or before a frame they may not wait
+                // past. Only then does this thread sleep.
+                let mut exits = Vec::new();
+                loop {
+                    let commit = |exits: &mut Vec<_>| {
+                        handle_exit_reports(&shared, worker_id, &outbound, std::mem::take(exits));
+                    };
+                    let Some((corr, msg)) = next_session_frame(&rx, &backlog, exits.is_empty())
+                    else {
+                        if exits.is_empty() {
+                            break;
+                        }
+                        commit(&mut exits);
                         continue;
                     };
-                    drop(payload);
-                    let corr = hdr.correlation_id;
+                    match msg {
+                        WorkerMessage::ExitReport(report) => {
+                            exits.push((corr, report));
+                            if exits.len() == MAX_EXIT_BATCH {
+                                commit(&mut exits);
+                            }
+                            continue;
+                        }
+                        // Answers and events of single placements: they say nothing of the
+                        // worker as a whole, so an exit read before them may be recorded after.
+                        WorkerMessage::SpawnAdmitReply(_)
+                        | WorkerMessage::SpawnReadyEvent(_)
+                        | WorkerMessage::CancelResponse(_)
+                        | WorkerMessage::TerminateResponse(_) => {}
+                        _ => commit(&mut exits),
+                    }
                     handle_worker_message(&shared, worker_id, lease_term, &outbound, corr, msg);
                 }
             })
@@ -3760,7 +3807,7 @@ fn handle_worker_message(
             handle_spawn_ready_event(shared, worker_id, lease_term, ev);
         }
         WorkerMessage::ExitReport(report) => {
-            handle_exit_report(shared, worker_id, outbound, corr, report);
+            handle_exit_reports(shared, worker_id, outbound, vec![(corr, report)]);
         }
         WorkerMessage::CancelResponse(resp) => {
             handle_cancel_response(shared, worker_id, lease_term, corr, resp);
@@ -4284,19 +4331,56 @@ fn handle_spawn_ready_event(
     }
 }
 
-fn handle_exit_report(
+/// Commits a worker's exit reports in one log write, in order, and acks those it may retire.
+/// Nothing is written for none.
+fn handle_exit_reports(
     shared: &SchedulerShared,
     session_worker_id: WorkerId,
     outbound: &WorkerOutbound,
-    correlation_id: u64,
-    report: ExitReport,
+    reports: Vec<(u64, ExitReport)>,
 ) {
+    if reports.is_empty() {
+        return;
+    }
+    let (correlation_ids, exits): (Vec<u64>, Vec<_>) = reports
+        .into_iter()
+        .filter_map(|(correlation_id, report)| {
+            Some((
+                correlation_id,
+                exit_to_commit(shared, session_worker_id, report)?,
+            ))
+        })
+        .unzip();
+    let acked = commit_exits(shared, &exits);
+    let acks: Vec<_> = correlation_ids
+        .into_iter()
+        .zip(exits)
+        .zip(acked)
+        .filter(|(_, acked)| *acked)
+        .map(|((correlation_id, (rec, _)), _)| {
+            let ack = WorkerMessage::ExitAck {
+                job_id: rec.job_id,
+                attempt: rec.attempt,
+                epoch: rec.epoch,
+            };
+            (ack, correlation_id)
+        })
+        .collect();
+    let _ = outbound.enqueue_all(&acks);
+}
+
+/// The record and result to commit for a worker's exit report, if any.
+fn exit_to_commit(
+    shared: &SchedulerShared,
+    session_worker_id: WorkerId,
+    report: ExitReport,
+) -> Option<(ExitRecord, Option<BlobId>)> {
     let mut rec = report.record;
 
     // Authenticate `ExitReport.record.worker_id` against the authenticated session
     // `worker_id` to prevent cross-worker exit spoofing.
     if rec.worker_id != session_worker_id {
-        return;
+        return None;
     }
 
     let mut result = (!report.result.is_zero()).then_some(report.result);
@@ -4313,9 +4397,7 @@ fn handle_exit_report(
             Some(pair) => pair,
             None => match shared.log.query_job(rec.job_id) {
                 Ok(status) => {
-                    let Some(request) = status.create_request else {
-                        return;
-                    };
+                    let request = status.create_request?;
                     (request.kind, request.runtime)
                 }
                 Err(err) => {
@@ -4323,7 +4405,7 @@ fn handle_exit_report(
                         "rvisor-infra-scheduler: failed to look up moved job {}: {err}",
                         rec.job_id
                     ));
-                    return;
+                    return None;
                 }
             },
         };
@@ -4338,48 +4420,60 @@ fn handle_exit_report(
         }
     }
 
-    if commit_exit(shared, rec, result) {
-        let ack = WorkerMessage::ExitAck {
-            job_id: rec.job_id,
-            attempt: rec.attempt,
-            epoch: rec.epoch,
-        };
-        let _ = outbound.enqueue(&ack, correlation_id);
-    }
+    Some((rec, result))
 }
 
 /// Append `rec` (and optional `result`) to the log and stop tracking the job once its exit is
 /// recorded. Returns whether the worker may retire the exit from its outbox.
 fn commit_exit(shared: &SchedulerShared, rec: ExitRecord, result: Option<BlobId>) -> bool {
-    let (leader_term, kind) = {
+    commit_exits(shared, &[(rec, result)])[0]
+}
+
+/// [`commit_exit`] for each of `exits` in order, as one write to the log.
+fn commit_exits(shared: &SchedulerShared, exits: &[(ExitRecord, Option<BlobId>)]) -> Vec<bool> {
+    let (leader_term, kinds) = {
         let state = shared.lock_state();
-        let kind = state.jobs.get(&rec.job_id).map(|j| j.request.kind);
-        (state.leader_term, kind)
+        let kinds: Vec<_> = exits
+            .iter()
+            .map(|(rec, _)| state.jobs.get(&rec.job_id).map(|j| j.request.kind))
+            .collect();
+        (state.leader_term, kinds)
     };
 
-    let result = if let Some(kind) = kind
-        && kind != JobKind::ImageBuild
-    {
-        match validate_exit_result_for(kind, rec.reason, result) {
-            Ok(()) => result,
-            Err(reason) => {
-                shared.diagnostics.send(format!(
-                    "rvisor-infra-scheduler: dropping unusable exit result for {} ({}): appending exit without result",
-                    rec.job_id, reason
-                ));
-                None
-            }
-        }
-    } else {
-        result
-    };
+    let items = exits
+        .iter()
+        .zip(kinds)
+        .map(|(&(rec, result), kind)| {
+            let result = if let Some(kind) = kind
+                && kind != JobKind::ImageBuild
+            {
+                match validate_exit_result_for(kind, rec.reason, result) {
+                    Ok(()) => result,
+                    Err(reason) => {
+                        shared.diagnostics.send(format!(
+                            "rvisor-infra-scheduler: dropping unusable exit result for {} ({}): appending exit without result",
+                            rec.job_id, reason
+                        ));
+                        None
+                    }
+                }
+            } else {
+                result
+            };
+            (leader_term, rec, result)
+        })
+        .collect();
 
-    let append_res = match result {
-        Some(blob) => shared
-            .log
-            .append_exit_with_result(leader_term, rec, Some(blob)),
-        None => shared.log.append_exit(leader_term, rec),
-    };
+    exits
+        .iter()
+        .zip(shared.log.append_exits(items))
+        .map(|(&(rec, _), append_res)| finish_exit(shared, rec, append_res))
+        .collect()
+}
+
+/// Applies the log's answer to one exit to the scheduler's state. Returns whether the worker
+/// may retire the exit from its outbox.
+fn finish_exit(shared: &SchedulerShared, rec: ExitRecord, append_res: ExitAppendResult) -> bool {
     let (should_ack, updated_summary) = match append_res {
         ExitAppendResult::Recorded { log_index, .. } => {
             stage_trace::emit("exit_committed", rec.job_id);

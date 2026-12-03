@@ -136,6 +136,31 @@ fn full_backlog(shared: &SchedulerShared) -> u64 {
     (shared.session_backlog_bytes / queued_bytes(&payload)) as u64
 }
 
+fn telemetry(join: &JoinResponse, watermarks: usize) -> WorkerMessage {
+    let watermark = rvisor_protocol::ShardWatermark {
+        shard_id: 0,
+        last_applied_sequence: 0,
+    };
+    WorkerMessage::TelemetryBatch(rvisor_protocol::TelemetryBatch {
+        worker_id: join.worker_id,
+        lease_term: join.lease_term,
+        region_id: 0,
+        az_id: 0,
+        vpc_id: 0,
+        free_cpu_millis: 0,
+        free_memory_mib: 0,
+        active_jobs: 0,
+        pending_exits: 0,
+        draining: false,
+        drain_deadline_ms: 0,
+        reclaim_notice_received: false,
+        reclaim_deadline_ms: 0,
+        exposure_bytes: 0,
+        drain_rate_bps: 0,
+        watermarks: vec![watermark; watermarks],
+    })
+}
+
 fn duration_field(text: &str) {
     let seconds: f64 = text.strip_suffix('s').unwrap().parse().unwrap();
     assert!(seconds >= 1.0, "{text}");
@@ -533,37 +558,270 @@ fn a_backlog_is_full_by_its_bytes_however_few_frames_hold_them() {
             );
             thread::yield_now();
         }
-        let watermark = rvisor_protocol::ShardWatermark {
-            shard_id: 0,
-            last_applied_sequence: 0,
-        };
-        let telemetry = WorkerMessage::TelemetryBatch(rvisor_protocol::TelemetryBatch {
-            worker_id: join.worker_id,
-            lease_term: join.lease_term,
-            region_id: 0,
-            az_id: 0,
-            vpc_id: 0,
-            free_cpu_millis: 0,
-            free_memory_mib: 0,
-            active_jobs: 0,
-            pending_exits: 0,
-            draining: false,
-            drain_deadline_ms: 0,
-            reclaim_notice_received: false,
-            reclaim_deadline_ms: 0,
-            exposure_bytes: 0,
-            drain_rate_bps: 0,
-            watermarks: vec![watermark; 6_000],
-        })
-        .encode_frame_with_version(rvisor_protocol::DEFAULT_FRAME_VERSION, 2)
-        .unwrap();
-        // Each is read into 64 KiB; the 16 MiB of a backlog hold 255 of them.
+        let telemetry = telemetry(&join, 6_000)
+            .encode_frame_with_version(rvisor_protocol::DEFAULT_FRAME_VERSION, 2)
+            .unwrap();
+        // Each is read into 64 KiB or 96 KiB; the 16 MiB of a backlog hold 255 at most. The
+        // writer may block on a full socket once the reader has stopped, so it is not this thread.
         assert!((60_000..65_536).contains(&telemetry.len()));
-        for _ in 0..264 {
-            peer.write_all(&telemetry).unwrap();
-        }
+        let mut writer = peer.try_clone().unwrap();
+        let written = thread::spawn(move || {
+            (0..264)
+                .take_while(|_| writer.write_all(&telemetry).is_ok())
+                .count()
+        });
         starts.recv_timeout(LIMIT).expect("reader blocked");
         drop(pin);
+        assert_eq!(written.join().unwrap(), 264);
+    });
+}
+
+#[test]
+fn the_frame_a_session_thread_is_handling_is_off_the_backlog() {
+    let (shared, _lines, _starts) = fixture(|_| {});
+    with_worker(&shared, |peer, join| {
+        let first = ReplySlot::new();
+        shared
+            .lock_state()
+            .pending_terminates
+            .insert((join.worker_id, join.lease_term, 1), first.clone());
+        // The session clones the first waiter, then blocks delivering its reply.
+        let pin = first.state.lock().unwrap();
+        report(peer, 1);
+        let deadline = Instant::now() + LIMIT;
+        while Arc::strong_count(&first) != 3 {
+            assert!(
+                Instant::now() < deadline,
+                "session did not reach first waiter"
+            );
+            thread::yield_now();
+        }
+        // Exactly a backlog's worth behind the frame in hand: the reader gets through them all.
+        for corr in 2..=full_backlog(&shared) + 1 {
+            report(peer, corr);
+        }
+        renew(peer, &join);
+        accepted(peer);
+        drop(pin);
+    });
+}
+
+#[test]
+fn a_queued_frame_is_counted_by_the_capacity_of_its_buffer() {
+    let mut payload = Vec::with_capacity(4096);
+    payload.extend_from_slice(&[0; 11]);
+    assert_eq!(queued_bytes(&payload), size_of::<QueuedFrame>() + 4096);
+}
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-sched-exit-batch-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A scheduler on a durable log, and `n` jobs the log has placed on the worker that `test` is
+/// given. `test` runs with the session thread held at a first frame; it queues frames, and gets
+/// back what releases the session thread.
+/// A scheduler on a durable log in `dir`.
+fn durable(dir: &TempDir) -> (SharedShardLog, Arc<SchedulerShared>) {
+    let log = SharedShardLog::new(ShardLog::open(&dir.0, 0, LeaderTerm(1)).unwrap());
+    let (diagnostics, _lines) = Diagnostics::channel();
+    let shared = Arc::new(test_shared(
+        SchedulerState::new(0, LeaderTerm(1), diagnostics),
+        LogHandle::embedded_log(log.clone()),
+    ));
+    (log, shared)
+}
+
+/// `n` jobs created and placed on `worker_id` in the log.
+fn placed_jobs(log: &SharedShardLog, worker_id: WorkerId, n: u16) -> Vec<JobId> {
+    (1..=n)
+        .map(|i| {
+            let mut request = sample_create_request(JobKind::Sandbox);
+            request.request_id = u128::from(i).to_le_bytes();
+            let job_id = log
+                .append_create(Some(LeaderTerm(1)), request, 100)
+                .unwrap()
+                .job_id;
+            log.append_placement(
+                LeaderTerm(1),
+                PlacementRecord::assigned(
+                    job_id,
+                    worker_id,
+                    Attempt(1),
+                    PlacementEpoch(1),
+                    1,
+                    1,
+                    1_000,
+                ),
+            )
+            .unwrap();
+            job_id
+        })
+        .collect()
+}
+
+fn with_placed_jobs(
+    n: u16,
+    test: impl FnOnce(&mut TcpStream, &JoinResponse, &SharedShardLog, &[JobId], &dyn Fn()),
+) {
+    let dir = TempDir::new();
+    let (log, shared) = durable(&dir);
+    with_worker(&shared, |peer, join| {
+        let jobs = placed_jobs(&log, join.worker_id, n);
+        let first = ReplySlot::new();
+        shared
+            .lock_state()
+            .pending_terminates
+            .insert((join.worker_id, join.lease_term, 1), first.clone());
+        // The session clones the first waiter, then blocks delivering its reply.
+        let pin = Mutex::new(Some(first.state.lock().unwrap()));
+        report(peer, 1);
+        let deadline = Instant::now() + LIMIT;
+        while Arc::strong_count(&first) != 3 {
+            assert!(
+                Instant::now() < deadline,
+                "session did not reach first waiter"
+            );
+            thread::yield_now();
+        }
+        test(peer, &join, &log, &jobs, &|| {
+            pin.lock().unwrap().take();
+        });
+    });
+}
+
+fn exit_report(
+    peer: &mut TcpStream,
+    corr: u64,
+    job_id: JobId,
+    join: &JoinResponse,
+    worker_id: WorkerId,
+) {
+    let report = exited(job_id, join.lease_term, worker_id);
+    write_worker_frame(peer, &WorkerMessage::ExitReport(report), corr).unwrap();
+}
+
+fn exited(job_id: JobId, lease_term: LeaseTerm, worker_id: WorkerId) -> ExitReport {
+    ExitReport {
+        lease_term,
+        record: ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Exited,
+            worker_id,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 300,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        },
+        result: BlobId::ZERO,
+    }
+}
+
+fn exit_ack(peer: &mut TcpStream, corr: u64, job_id: JobId) {
+    let (got, ack) = try_read(peer).expect("exit ack");
+    assert_eq!(got, corr);
+    assert!(
+        matches!(ack, WorkerMessage::ExitAck { job_id: acked, .. } if acked == job_id),
+        "{ack:?}"
+    );
+}
+
+#[test]
+fn queued_exit_reports_are_one_log_write_through_the_replies_between_them() {
+    with_placed_jobs(3, |peer, join, log, jobs, release| {
+        // Three exits and a repeat of the first, with terminate replies between them and one
+        // exit that names another worker.
+        exit_report(peer, 10, jobs[0], join, join.worker_id);
+        report(peer, 2);
+        exit_report(peer, 11, jobs[1], join, join.worker_id);
+        exit_report(peer, 12, jobs[0], join, join.worker_id);
+        exit_report(peer, 13, jobs[2], join, join.worker_id + 1);
+        report(peer, 3);
+        exit_report(peer, 14, jobs[2], join, join.worker_id);
+        // A renewal is answered by the reader once it has read everything before it.
+        renew(peer, join);
+        accepted(peer);
+        let syncs = log.wal_sync_count();
+        release();
+        for (corr, job_id) in [(10, jobs[0]), (11, jobs[1]), (12, jobs[0]), (14, jobs[2])] {
+            exit_ack(peer, corr, job_id);
+        }
+        assert_eq!(log.wal_sync_count() - syncs, 1);
+        for &job_id in jobs {
+            assert!(log.query_job(job_id).exit.is_some());
+        }
+    });
+}
+
+#[test]
+fn the_acks_of_one_batch_are_one_entry_of_the_outbound_queue() {
+    let dir = TempDir::new();
+    let (log, shared) = durable(&dir);
+    let jobs = placed_jobs(&log, 7, crate::wire::MAX_OUTBOUND_FRAMES as u16 + 1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let (outbound, writer) = WorkerOutbound::spawn(stream, PROTOCOL_VERSION).unwrap();
+    // The writer is in a write the peer does not drain, so nothing leaves the queue.
+    let stall = 16 << 20;
+    outbound.enqueue_raw(vec![0; stall]);
+    peer.set_read_timeout(Some(LIMIT)).unwrap();
+    peer.read_exact(&mut [0]).unwrap();
+
+    let reports = (10..)
+        .zip(&jobs)
+        .map(|(corr, &job_id)| (corr, exited(job_id, LeaseTerm(1), 7)))
+        .collect();
+    handle_exit_reports(&shared, 7, &outbound, reports);
+    // One more ack than the queue holds frames did not close it as a stalled worker's.
+    let last = WorkerMessage::ExitAck {
+        job_id: JobId::new(9, 9),
+        attempt: Attempt(1),
+        epoch: PlacementEpoch(1),
+    };
+    outbound.enqueue(&last, 9).unwrap();
+
+    std::io::copy(&mut (&peer).take(stall as u64 - 1), &mut std::io::sink()).unwrap();
+    for (corr, &job_id) in (10..).zip(&jobs) {
+        exit_ack(&mut peer, corr, job_id);
+    }
+    assert_eq!(try_read(&mut peer).unwrap(), (9, last));
+    outbound.shutdown();
+    writer.join().unwrap();
+}
+
+#[test]
+fn an_exit_report_is_recorded_before_the_telemetry_read_after_it() {
+    with_placed_jobs(2, |peer, join, log, jobs, release| {
+        exit_report(peer, 10, jobs[0], join, join.worker_id);
+        write_worker_frame(peer, &telemetry(join, 0), 2).unwrap();
+        exit_report(peer, 11, jobs[1], join, join.worker_id);
+        renew(peer, join);
+        accepted(peer);
+        let syncs = log.wal_sync_count();
+        release();
+        exit_ack(peer, 10, jobs[0]);
+        exit_ack(peer, 11, jobs[1]);
+        assert_eq!(log.wal_sync_count() - syncs, 2);
     });
 }
 

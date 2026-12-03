@@ -364,9 +364,28 @@ impl LogHandle {
         }
     }
 
-    /// Commit an [`ExitRecord`] under strict `leader_term` fencing.
-    pub fn append_exit(&self, leader_term: LeaderTerm, record: ExitRecord) -> ExitAppendResult {
-        self.append_exit_with_result(leader_term, record, None)
+    /// Commit a batch of [`ExitRecord`]s, each with its optional result blob. Embedded logs
+    /// group-commit the batch in a single WAL sync; remote logs fall back to per-record RPCs.
+    pub fn append_exits(
+        &self,
+        items: Vec<(LeaderTerm, ExitRecord, Option<BlobId>)>,
+    ) -> Vec<ExitAppendResult> {
+        match &self.inner {
+            LogHandleInner::Embedded(log) if items.len() > 1 => {
+                self.slow.time("append_exits", || {
+                    log.append_exits(items)
+                        .into_iter()
+                        .map(Self::map_embedded_exit_result)
+                        .collect()
+                })
+            }
+            _ => items
+                .into_iter()
+                .map(|(leader_term, record, result)| {
+                    self.append_exit_with_result(leader_term, record, result)
+                })
+                .collect(),
+        }
     }
 
     /// Commit an [`ExitRecord`] together with an optional result blob under strict `leader_term`
@@ -639,26 +658,30 @@ mod tests {
                     sink_lines.lock().unwrap().push(line.to_owned())
                 }));
         let job_id = JobId::new(0, 1);
-        let calls: [(&str, &dyn Fn()); 5] = [
+        let exit = |job_id| ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Exited,
+            worker_id: 7,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 1,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        };
+        let calls: [(&str, &dyn Fn()); 6] = [
             ("append_placements", &|| {
                 let record =
                     PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 0, 0, 1);
                 let _ = handle.append_placements(vec![(LeaderTerm(1), record)]);
             }),
             ("append_exit", &|| {
-                let record = ExitRecord {
-                    record_version: RECORD_VERSION,
-                    job_id,
-                    reason: ExitReason::Exited,
-                    worker_id: 7,
-                    epoch: PlacementEpoch(1),
-                    attempt: Attempt(1),
-                    exit_code: 0,
-                    exited_at_unix_ms: 1,
-                    cpu_usec_total: 0,
-                    mem_byte_ms_total: 0,
-                };
-                let _ = handle.append_exit(LeaderTerm(1), record);
+                let _ = handle.append_exit_with_result(LeaderTerm(1), exit(job_id), None);
+            }),
+            ("append_exits", &|| {
+                let item = (LeaderTerm(1), exit(job_id), None);
+                let _ = handle.append_exits(vec![item, item]);
             }),
             ("report_ready", &|| {
                 let report = ReadyReport {

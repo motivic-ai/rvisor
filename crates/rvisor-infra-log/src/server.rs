@@ -164,6 +164,9 @@ enum WriteOp {
         record: ExitRecord,
         result: Option<BlobId>,
     },
+    ExitBatch {
+        items: Vec<(LeaderTerm, ExitRecord, Option<BlobId>)>,
+    },
 }
 
 enum WriteOutput {
@@ -171,6 +174,7 @@ enum WriteOutput {
     Placement(Result<PlacementOutcome, LogError>),
     PlacementBatch(Vec<Result<PlacementOutcome, LogError>>),
     Exit(Result<ExitOutcome, LogError>),
+    ExitBatch(Vec<Result<ExitOutcome, LogError>>),
 }
 
 struct WriteCoord {
@@ -311,6 +315,7 @@ enum PendingOpKind {
     Placement,
     PlacementBatch(usize),
     Exit,
+    ExitBatch(usize),
 }
 
 struct BatchLeaderGuard<'a> {
@@ -331,6 +336,7 @@ impl<'a> BatchLeaderGuard<'a> {
                     WriteOp::Placement { .. } => PendingOpKind::Placement,
                     WriteOp::PlacementBatch { items } => PendingOpKind::PlacementBatch(items.len()),
                     WriteOp::Exit { .. } => PendingOpKind::Exit,
+                    WriteOp::ExitBatch { items } => PendingOpKind::ExitBatch(items.len()),
                 };
                 (*id, kind)
             })
@@ -374,6 +380,9 @@ impl Drop for BatchLeaderGuard<'_> {
                     WriteOutput::PlacementBatch((0..count).map(|_| Err(err())).collect())
                 }
                 PendingOpKind::Exit => WriteOutput::Exit(Err(err())),
+                PendingOpKind::ExitBatch(count) => {
+                    WriteOutput::ExitBatch((0..count).map(|_| Err(err())).collect())
+                }
             };
             coord.completed.insert(id, out);
         }
@@ -763,6 +772,11 @@ impl SharedShardLog {
                             WriteOp::Exit { .. } => {
                                 WriteOutput::Exit(Err(clone_wal_io_error(&io_err)))
                             }
+                            WriteOp::ExitBatch { items } => WriteOutput::ExitBatch(
+                                (0..items.len())
+                                    .map(|_| Err(clone_wal_io_error(&io_err)))
+                                    .collect(),
+                            ),
                         };
                         (id, out)
                     })
@@ -819,6 +833,17 @@ impl SharedShardLog {
                             .stage_exit_with_result(leader_term, record, result)
                             .map(|(outcome, _)| outcome),
                     ),
+                    WriteOp::ExitBatch { items } => {
+                        let mut outs = Vec::with_capacity(items.len());
+                        for (leader_term, record, result) in items {
+                            outs.push(
+                                staged
+                                    .stage_exit_with_result(leader_term, record, result)
+                                    .map(|(outcome, _)| outcome),
+                            );
+                        }
+                        WriteOutput::ExitBatch(outs)
+                    }
                 };
                 results.push((id, out));
             }
@@ -860,6 +885,13 @@ impl SharedShardLog {
                             }
                         }
                         WriteOutput::Exit(res @ Ok(_)) => *res = Err(clone_wal_io_error(&io_err)),
+                        WriteOutput::ExitBatch(items) => {
+                            for item in items {
+                                if item.is_ok() {
+                                    *item = Err(clone_wal_io_error(&io_err));
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1109,6 +1141,22 @@ impl SharedShardLog {
         }) {
             WriteOutput::Exit(res) => res,
             _ => unreachable!("Exit op always yields Exit output"),
+        }
+    }
+
+    /// Commit a batch of [`ExitRecord`]s, each with its optional result blob, in a single
+    /// group-commit WAL sync. Each is staged in order against the ones before it, as the same
+    /// calls to [`Self::append_exit_with_result`] one after another would be.
+    pub fn append_exits(
+        &self,
+        items: Vec<(LeaderTerm, ExitRecord, Option<BlobId>)>,
+    ) -> Vec<Result<ExitOutcome, LogError>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        match self.submit_group_write(WriteOp::ExitBatch { items }) {
+            WriteOutput::ExitBatch(res) => res,
+            _ => unreachable!("ExitBatch op always yields ExitBatch output"),
         }
     }
 
@@ -3059,6 +3107,93 @@ mod group_commit_tests {
         assert_eq!(reopened.list_jobs().len(), 7);
         for &job_id in group_a.iter().chain(group_b.iter()) {
             assert!(reopened.query_job(job_id).placement.is_some());
+        }
+    }
+
+    #[test]
+    fn an_exit_batch_is_one_wal_sync_and_answers_as_the_same_appends_one_by_one() {
+        let dir_batched = TempWalDir::new("exit-batch-batched");
+        let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
+        let dir_separate = TempWalDir::new("exit-batch-separate");
+        let separate = SharedShardLog::new(open_durable_shard_log(&dir_separate));
+
+        let seed = |log: &SharedShardLog| -> Vec<JobId> {
+            (1u8..=3)
+                .map(|i| {
+                    let job_id = log
+                        .append_create(Some(LeaderTerm(1)), make_create(i), 100)
+                        .expect("create")
+                        .job_id;
+                    log.append_placement(
+                        LeaderTerm(1),
+                        PlacementRecord::assigned(
+                            job_id,
+                            7,
+                            Attempt(1),
+                            PlacementEpoch(1),
+                            1,
+                            1,
+                            1_000,
+                        ),
+                    )
+                    .expect("placement");
+                    job_id
+                })
+                .collect()
+        };
+        let jobs = seed(&batched);
+        assert_eq!(seed(&separate), jobs);
+
+        let exit = |job_id: JobId, epoch: u64| ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Exited,
+            worker_id: 7,
+            epoch: PlacementEpoch(epoch),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 300,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        };
+        // Two exits, a repeat of the first, an exit of a placement that never was, a third.
+        let items = vec![
+            (LeaderTerm(1), exit(jobs[0], 1), None),
+            (LeaderTerm(1), exit(jobs[1], 1), None),
+            (LeaderTerm(1), exit(jobs[0], 1), None),
+            (LeaderTerm(1), exit(jobs[2], 2), None),
+            (LeaderTerm(1), exit(jobs[2], 1), None),
+        ];
+
+        let syncs = batched.wal_sync_count();
+        let together = batched.append_exits(items.clone());
+        assert_eq!(batched.wal_sync_count() - syncs, 1);
+
+        let syncs = separate.wal_sync_count();
+        let one_by_one: Vec<_> = items
+            .into_iter()
+            .map(|(term, record, result)| separate.append_exit_with_result(term, record, result))
+            .collect();
+        assert_eq!(separate.wal_sync_count() - syncs, 3);
+
+        assert_eq!(format!("{together:?}"), format!("{one_by_one:?}"));
+        assert!(matches!(together[0], Ok(ExitOutcome::Recorded { .. })));
+        assert!(matches!(together[1], Ok(ExitOutcome::Recorded { .. })));
+        assert!(matches!(together[2], Ok(ExitOutcome::Deduplicated { .. })));
+        assert!(matches!(together[3], Err(LogError::StaleExit { .. })));
+        assert!(matches!(together[4], Ok(ExitOutcome::Recorded { .. })));
+        assert!(batched.append_exits(Vec::new()).is_empty());
+
+        drop(batched);
+        drop(separate);
+        let batched = SharedShardLog::new(open_durable_shard_log(&dir_batched));
+        let separate = SharedShardLog::new(open_durable_shard_log(&dir_separate));
+        assert_eq!(
+            format!("{:?}", batched.list_jobs()),
+            format!("{:?}", separate.list_jobs())
+        );
+        for job_id in jobs {
+            assert!(batched.query_job(job_id).exit.is_some());
         }
     }
 

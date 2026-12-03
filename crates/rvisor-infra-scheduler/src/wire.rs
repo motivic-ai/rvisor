@@ -129,11 +129,35 @@ impl WorkerOutbound {
         self.push(msg, correlation_id, true)
     }
 
-    fn push(&self, msg: &WorkerMessage, correlation_id: u64, front: bool) -> io::Result<()> {
-        let bytes = msg
-            .encode_frame_with_version(self.protocol_version, correlation_id)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    /// [`Self::enqueue`] for several frames as one entry of the queue, written back to back:
+    /// the replies to one batch count once against `MAX_OUTBOUND_FRAMES`, however many.
+    pub fn enqueue_all(&self, frames: &[(WorkerMessage, u64)]) -> io::Result<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let mut bytes = Vec::new();
+        for (msg, correlation_id) in frames {
+            bytes.extend(self.encode(msg, *correlation_id)?);
+        }
+        self.push_bytes(bytes, false)
+    }
 
+    /// Queues bytes that are not a frame: a test's way to keep the writer in one write.
+    #[cfg(test)]
+    pub(crate) fn enqueue_raw(&self, bytes: Vec<u8>) {
+        self.push_bytes(bytes, false).unwrap();
+    }
+
+    fn encode(&self, msg: &WorkerMessage, correlation_id: u64) -> io::Result<Vec<u8>> {
+        msg.encode_frame_with_version(self.protocol_version, correlation_id)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))
+    }
+
+    fn push(&self, msg: &WorkerMessage, correlation_id: u64, front: bool) -> io::Result<()> {
+        self.push_bytes(self.encode(msg, correlation_id)?, front)
+    }
+
+    fn push_bytes(&self, bytes: Vec<u8>, front: bool) -> io::Result<()> {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
             return Err(io::Error::new(
