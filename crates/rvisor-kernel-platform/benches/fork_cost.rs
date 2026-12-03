@@ -59,7 +59,7 @@ mod bench {
         Exit, ExtentRun, GuestRange, Host, MapSource, Platform, Prot, RegionId, VcpuConfig,
     };
     #[cfg(target_arch = "x86_64")]
-    use rvisor_kernel_platform::KvmPlatform;
+    use rvisor_kernel_platform::{BackingRegistry, KvmPlatform};
     use rvisor_kernel_platform::{
         LinuxHost, PtracePlatform, SeccompTrapConfig, SeccompTrapPlatform,
     };
@@ -329,6 +329,47 @@ mod bench {
         println!();
     }
 
+    #[cfg(target_arch = "x86_64")]
+    fn print_idle_pooled_ptrace_stub_memory() {
+        let plat = PtracePlatform::with_registry_and_stub_pool_size(BackingRegistry::global(), 1)
+            .expect("PtracePlatform for smaps_rollup");
+        let start = Instant::now();
+        let pid = loop {
+            let pids = plat.debug_pooled_stub_pids();
+            if let Some(&pid) = pids.first() {
+                break pid;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for idle pooled ptrace stub"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        // Give the freshly booted stub a moment to finish settling in recvmsg().
+        std::thread::sleep(Duration::from_millis(20));
+        let path = format!("/proc/{pid}/smaps_rollup");
+        println!("=== Idle pooled ptrace stub memory ({path}) ===");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                for line in text.lines() {
+                    if line.starts_with("Rss:")
+                        || line.starts_with("Pss:")
+                        || line.starts_with("Pss_Anon:")
+                        || line.starts_with("Pss_File:")
+                        || line.starts_with("Pss_Shmem:")
+                        || line.starts_with("Private_Dirty:")
+                        || line.starts_with("Shared_Dirty:")
+                    {
+                        println!("  {line}");
+                    }
+                }
+            }
+            Err(e) => println!("  unavailable: {e}"),
+        }
+        drop(plat);
+        println!();
+    }
+
     fn platform_phases() {
         let iters = env_usize("FORK_COST_ITERS", 200);
         let host = LinuxHost::new();
@@ -349,6 +390,8 @@ mod bench {
         let ids: Vec<RegionId> = regions.iter().map(|r| r.id).collect();
 
         print_idle_pooled_stub_memory();
+        #[cfg(target_arch = "x86_64")]
+        print_idle_pooled_ptrace_stub_memory();
 
         println!("=== Part 1: address-space life cycle per backend, one phase per row ===");
         println!("load average at start: {}", loadavg());
@@ -377,10 +420,33 @@ mod bench {
                     drop(systrap);
                 }
             }
+            #[cfg(target_arch = "x86_64")]
+            for target in POOL_TARGETS {
+                let ptrace = PtracePlatform::with_registry_and_stub_pool_size(
+                    BackingRegistry::global(),
+                    target,
+                )
+                .expect("PtracePlatform");
+                if target > 0 && !pause.is_zero() {
+                    // Let initial pool fill before warmup when measuring paused steady state.
+                    let wait_start = Instant::now();
+                    while ptrace.debug_pooled_stub_pids().len() < target
+                        && wait_start.elapsed() < Duration::from_secs(5)
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                let label = format!("PtracePlatform (pool={target})");
+                bench_platform(&label, &ptrace, &ids, iters, pause);
+                drop(ptrace);
+            }
         }
-        let ptrace = PtracePlatform::new().expect("PtracePlatform::new");
-        bench_platform("PtracePlatform", &ptrace, &ids, iters, Duration::ZERO);
-        drop(ptrace);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let ptrace = PtracePlatform::new().expect("PtracePlatform::new");
+            bench_platform("PtracePlatform", &ptrace, &ids, iters, Duration::ZERO);
+            drop(ptrace);
+        }
         #[cfg(target_arch = "x86_64")]
         match KvmPlatform::new() {
             Ok(kvm) => bench_platform("KvmPlatform", &kvm, &ids, iters, Duration::ZERO),
@@ -553,6 +619,23 @@ mod bench {
                                 let mut c = Command::new(&warden);
                                 c.env("RVISOR_PLATFORM", "systrap")
                                     .env("RVISOR_SYSTRAP_STUB_POOL", target.to_string())
+                                    .args(["--run", argv[0], "--"])
+                                    .args(&argv[1..]);
+                                c
+                            }),
+                        });
+                    }
+                    continue;
+                }
+                if cfg!(target_arch = "x86_64") && backend == "ptrace" {
+                    for target in POOL_TARGETS {
+                        let warden = warden.to_owned();
+                        cols.push(Column {
+                            label: format!("rvisor-warden ptrace p={target}"),
+                            make: Box::new(move |argv| {
+                                let mut c = Command::new(&warden);
+                                c.env("RVISOR_PLATFORM", "ptrace")
+                                    .env("RVISOR_PTRACE_STUB_POOL", target.to_string())
                                     .args(["--run", argv[0], "--"])
                                     .args(&argv[1..]);
                                 c
