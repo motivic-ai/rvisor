@@ -380,7 +380,7 @@ pub struct SessionEntry {
 pub struct SessionTable {
     next_session_id: u64,
     sessions: HashMap<u64, SessionEntry, FastBuildHasher>,
-    highest_fence: HashMap<JobId, JobFence, FastBuildHasher>,
+    highest_fence: HashMap<JobId, (JobFence, u64), FastBuildHasher>,
     /// Local serving floor raised by a timed-out fence proposal whose commit outcome is unknown.
     /// Never encoded in snapshots; cleared once a committed raise reaches it or on snapshot restore.
     unconfirmed_fence: HashMap<JobId, JobFence, FastBuildHasher>,
@@ -452,7 +452,7 @@ impl SessionTable {
         fence: JobFence,
     ) {
         self.next_session_id = self.next_session_id.max(session_id.saturating_add(1));
-        self.raise_fence(job_id, fence);
+        self.raise_fence(job_id, fence, 0);
         let label = format!("{job_id}:epoch:{}", fence.epoch);
         self.sessions.insert(
             session_id,
@@ -478,7 +478,7 @@ impl SessionTable {
     /// The highest serving fence for `job_id`, including any unconfirmed local raise.
     pub fn highest_fence(&self, job_id: JobId) -> Option<JobFence> {
         match (
-            self.highest_fence.get(&job_id).copied(),
+            self.highest_fence.get(&job_id).map(|(f, _)| *f),
             self.unconfirmed_fence.get(&job_id).copied(),
         ) {
             (Some(c), Some(u)) => Some(c.max(u)),
@@ -490,21 +490,28 @@ impl SessionTable {
 
     /// The highest committed fence recorded for `job_id`, excluding unconfirmed local raises.
     pub fn committed_fence(&self, job_id: JobId) -> Option<JobFence> {
-        self.highest_fence.get(&job_id).copied()
+        self.highest_fence.get(&job_id).map(|(f, _)| *f)
+    }
+
+    /// Log index of the record that last raised `job_id`'s committed fence on this member, or 0
+    /// when restored from a snapshot (which leaves nothing ordered before it unapplied).
+    pub fn fence_raised_at(&self, job_id: JobId) -> u64 {
+        self.highest_fence.get(&job_id).map_or(0, |(_, idx)| *idx)
     }
 
     /// Raise `job_id`'s committed fence to `fence` if that is above it, clearing any unconfirmed
     /// local floor at or below `fence`. Returns `true` when the fence moved.
-    pub fn raise_fence(&mut self, job_id: JobId, fence: JobFence) -> bool {
+    pub fn raise_fence(&mut self, job_id: JobId, fence: JobFence, raised_at: u64) -> bool {
         let serving_moved = self.highest_fence(job_id).is_none_or(|cur| fence > cur);
         let committed_moved = match self.highest_fence.get_mut(&job_id) {
-            Some(cur) if fence > *cur => {
+            Some((cur, cur_raised_at)) if fence > *cur => {
                 *cur = fence;
+                *cur_raised_at = (*cur_raised_at).max(raised_at);
                 true
             }
             Some(_) => false,
             None => {
-                self.highest_fence.insert(job_id, fence);
+                self.highest_fence.insert(job_id, (fence, raised_at));
                 true
             }
         };
@@ -531,8 +538,11 @@ impl SessionTable {
 
     /// Every job's fence, sorted by `JobId`.
     pub fn highest_fences(&self) -> Vec<(JobId, JobFence)> {
-        let mut out: Vec<(JobId, JobFence)> =
-            self.highest_fence.iter().map(|(&j, &e)| (j, e)).collect();
+        let mut out: Vec<(JobId, JobFence)> = self
+            .highest_fence
+            .iter()
+            .map(|(&j, &(f, _))| (j, f))
+            .collect();
         out.sort_unstable_by_key(|(j, _)| (j.shard, j.sequence));
         out
     }
@@ -799,15 +809,17 @@ mod tests {
     fn a_fence_rises_by_incarnation_first_and_never_falls() {
         let mut table = SessionTable::new();
         let job = JobId::new(1, 7);
-        assert!(table.raise_fence(job, at_epoch(9)));
-        assert!(!table.raise_fence(job, at_epoch(9)));
-        assert!(!table.raise_fence(job, at_epoch(8)));
+        assert!(table.raise_fence(job, at_epoch(9), 12));
+        assert!(!table.raise_fence(job, at_epoch(9), 15));
+        assert!(!table.raise_fence(job, at_epoch(8), 20));
+        assert_eq!(table.fence_raised_at(job), 12);
         let next = JobFence {
             incarnation: 2,
             epoch: 1,
         };
-        assert!(table.raise_fence(job, next));
-        assert!(!table.raise_fence(job, at_epoch(10)));
+        assert!(table.raise_fence(job, next, 25));
+        assert!(!table.raise_fence(job, at_epoch(10), 30));
+        assert_eq!(table.fence_raised_at(job), 25);
         assert_eq!(table.highest_fence(job), Some(next));
         assert_eq!(table.highest_fence(JobId::new(1, 8)), None);
     }

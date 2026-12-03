@@ -12290,3 +12290,142 @@ this change, round 4 (load average 8.19, 6.51, 5.64)
   CounterAdd 16c P=16 fdatasync          RVRP-worker          30205-30205       ops/s   ratio 0.92-0.92 (median 0.92) ahead 0/1
   exit 0
 ```
+
+## The first read after a handoff (`job_grant`, #1606)
+
+### Command
+
+```bash
+cargo bench -p rvisor-infra-data --bench job_grant
+```
+
+The benchmark of the two sections above with one more part. A request under a grant now waits, the first time it reaches an object after its job's fence rose on the node, until every record the log took for that object before the raise has been applied (the object's gate is taken and released, and the object's apply queue is waited on); the object then remembers the raise's log index, and later requests load one atomic and compare. Part **(f)** measures that in process (`DataService::dispatch_frame_for_caller`, `CounterGet`), 50 handoffs a round, each a higher placement epoch of one job presented with `verify_grant`:
+
+- **Counters nobody writes**, on a log kept in memory: a grant names 64 counters. After each raise the new placement reads all 64 three times over; a round's value is the mean for one read of the first pass, of the second and of the third. A fourth row is the same pass by a caller with no grant, made before the raise on one handoff and after the three passes on the next.
+- **A counter being written**, on a local log that syncs every commit (`WalFdatasyncGroupCommit`, in a fresh directory under the system's temporary directory): one thread keeps a durable `CounterAdd` in flight on one counter throughout. After each raise exactly one read is timed, the first the new placement makes: of the written counter on one handoff, of a counter nobody writes on the next, so both rows are measured in the same position, straight after a raise that slept in `fdatasync`. A round's value is the mean of its 25 such reads. The third row is the writer's own mean time for an add in the same round.
+
+Each row is the median of 30 rounds with the fastest and the slowest. In (f) the variants cannot rotate (a first read is first), which is why the second half alternates which counter takes the first position.
+
+### Environment
+
+- **Commit**: `30709a44` (the tree the three invocations below ran at, but for one sentence of `WIRE_PROTOCOL.md`; this record is the commit after it).
+- **Toolchain and profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (the optimised `release` profile).
+- **Machine**: shared AWS Linux `x86_64` host (`Linux 7.0.0-1017-aws`, `Intel(R) Xeon(R) 6975P-C`, 96 logical CPUs, 743 GiB of memory), load average 10 to 19 while it ran. The log of the second half of (f) is on the host's root volume, ext4 on a non-rotational cloud volume. The host is shared, so the command was run three times back to back and all three outputs are below.
+
+### Decided
+
+1. **The check is made on the read side, on the object, and not by making a raise wait for the job's writes in flight.** On an object nobody is writing, a placement's first read costs 19 to 20 ns more than its second (160.2, 158.8 and 160.8 ns at the median against 140.4, 138.8 and 141.7 ns; the ranges of the rounds do not overlap in any run), once for each object a placement reaches. The second and third reads differ by 0.4 to 1.6 ns, inside the spread of their rounds, so what remains on later reads (one load and a compare) is not measurable here. A caller with no grant takes neither (48.5 to 50.2 ns). The 90 ns between it and a read under a grant is, from the source, the per-request work of a grant that the sections above measure in parts (the clock read, the search of a 64-entry grant, the look at the fence), not this change.
+2. **On the object being written, the first read after a raise is not measurably slower than the same read of an idle object in the same position**: 3.3, 3.6 and 3.8 µs against 2.8, 3.3 and 3.4 µs at the median, with rounds from 0.6 to 4.7 µs for both, so the spread is several times the gap and the gap is not decided. What is decided is the scale: a wait, when there is one, is under a few microseconds against 3.2 to 4.1 ms for the durable add it waits behind. That is what the mechanism predicts: the raise is itself a commit on the same log, so a record ordered before it has synced by the time the raise returns, and the read waits only for the writer's thread to wake and apply.
+3. **A caller without a grant pays nothing, and a raise only stores its log index.** A write under a grant goes through the same object lookup as a read, so it makes the same look.
+
+### Not measured
+
+- **The alternative, a raise that waits for the job's writes in flight.** It was not built: it puts a count on every write under a grant and makes a raise wait as long as the slowest commit the old placement has in flight. With the read-side check at 20 ns once an object and no measurable wait, I did not build it to compare.
+- **How many of the timed first reads found a record still to be applied.** The benchmark does not count them; the two tests that stop a writer between its commit and its apply (`tests/region_blackout.rs`) show the wait happens and ends.
+- **A replicated log.** There a write holds its object's gate from before its proposal until it has applied, so a placement's first read of an object waits for whatever write is in flight on it, up to one quorum commit, whether or not that write was ordered before the raise. The test covers it on three voters; no number was taken. #2007 shortens the gate there and makes every linearizable read wait for the applies in flight on its object, which covers this case by itself.
+- **The same over mTLS.** A first version timed `DictGet` over a loopback connection; a request there takes about 36 µs and the reads after a raise that slept in `fdatasync` got faster by position whichever object they read, so it could not show a 20 ns difference and was replaced before this record.
+- **arm64**, a host that is not shared.
+
+### Raw output
+
+```text
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 1)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               33.6 ns  [33.4 to 33.8]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    36.4 ns  [36.3 to 36.7]  +8.4% of the first row's median
+  clock + check, grant of 64 entries                 54.4 ns  [54.2 to 56.0]  +62.1% of the first row's median
+  clock + check + fence, grant of 1 entry            36.7 ns  [36.6 to 37.6]  +9.3% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        36.3 us  [35.5 to 37.5]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         36.4 us  [35.9 to 37.4]  +0.5% of the first row's median
+  DictGet, worker under a grant of 64 entries        36.8 us  [36.2 to 37.4]  +1.5% of the first row's median
+  RingAppend, api peer, no grant                     36.0 us  [35.5 to 37.0]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       36.4 us  [35.8 to 37.1]  +1.1% of the first row's median
+  RingAppend, worker under a grant of 64 entries       36.4 us  [36.0 to 37.1]  +1.3% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 77.8 us  [75.8 to 94.6]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5089.2 us  [5016.4 to 5114.0]  +6439.3% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     3496.4 us  [3079.8 to 3893.0]  +0.0% of the first row's median
+  the same grant presented again, 500 a round        76.6 us  [75.2 to 79.1]  -97.8% of the first row's median
+  a durable DictPut, api peer                      3515.6 us  [3026.5 to 4211.0]  +0.6% of the first row's median
+(e) repeated equal-pair presentation on a one-voter Raft leader
+  equal GrantPresent on the Raft leader             102.6 us  [101.4 to 105.9]  +0.0% of the first row's median
+(f) the first read after a handoff, CounterGet in process, 50 handoffs a round
+  64 counters nobody writes, log in memory, the mean for a read
+  no grant                                           48.9 ns  [48.3 to 51.6]  +0.0% of the first row's median
+  a placement's first read of a counter             160.2 ns  [156.6 to 162.2]  +227.6% of the first row's median
+  its second read of it                             140.4 ns  [137.9 to 145.5]  +187.2% of the first row's median
+  its third read of it                              139.8 ns  [137.5 to 142.8]  +186.0% of the first row's median
+  one writer on one counter, local log with fdatasync, the read made at once after the raise
+  the first read, a counter nobody writes             2.8 us  [0.7 to 3.8]  +0.0% of the first row's median
+  the first read, the counter being written           3.3 us  [0.9 to 3.8]  +17.3% of the first row's median
+  the writer's durable CounterAdd, for scale       3285.3 us  [2978.8 to 3613.4]  +117549.9% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 2)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               33.6 ns  [33.4 to 33.9]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    36.6 ns  [36.3 to 36.9]  +8.9% of the first row's median
+  clock + check, grant of 64 entries                 54.4 ns  [54.1 to 55.0]  +61.9% of the first row's median
+  clock + check + fence, grant of 1 entry            36.9 ns  [36.6 to 37.2]  +9.8% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        36.8 us  [36.0 to 40.6]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         37.0 us  [36.2 to 39.7]  +0.3% of the first row's median
+  DictGet, worker under a grant of 64 entries        36.8 us  [36.0 to 39.3]  -0.2% of the first row's median
+  RingAppend, api peer, no grant                     36.8 us  [35.9 to 41.5]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       37.0 us  [36.1 to 41.5]  +0.5% of the first row's median
+  RingAppend, worker under a grant of 64 entries       36.8 us  [36.0 to 41.4]  +0.0% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 78.8 us  [76.0 to 97.4]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5085.8 us  [5029.7 to 5119.5]  +6351.6% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     3673.0 us  [3091.1 to 3955.9]  +0.0% of the first row's median
+  the same grant presented again, 500 a round        78.9 us  [75.8 to 88.0]  -97.9% of the first row's median
+  a durable DictPut, api peer                      3750.9 us  [2965.4 to 4670.8]  +2.1% of the first row's median
+(e) repeated equal-pair presentation on a one-voter Raft leader
+  equal GrantPresent on the Raft leader             102.7 us  [101.1 to 110.0]  +0.0% of the first row's median
+(f) the first read after a handoff, CounterGet in process, 50 handoffs a round
+  64 counters nobody writes, log in memory, the mean for a read
+  no grant                                           48.5 ns  [48.3 to 52.2]  +0.0% of the first row's median
+  a placement's first read of a counter             158.8 ns  [156.3 to 162.7]  +227.7% of the first row's median
+  its second read of it                             138.8 ns  [137.5 to 145.2]  +186.5% of the first row's median
+  its third read of it                              138.4 ns  [137.7 to 142.3]  +185.7% of the first row's median
+  one writer on one counter, local log with fdatasync, the read made at once after the raise
+  the first read, a counter nobody writes             3.3 us  [0.6 to 4.7]  +0.0% of the first row's median
+  the first read, the counter being written           3.6 us  [0.6 to 4.3]  +9.7% of the first row's median
+  the writer's durable CounterAdd, for scale       4114.3 us  [3779.0 to 4386.7]  +126297.8% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 3)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               33.7 ns  [33.4 to 33.9]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    36.6 ns  [36.4 to 36.9]  +8.7% of the first row's median
+  clock + check, grant of 64 entries                 54.6 ns  [54.3 to 55.1]  +61.9% of the first row's median
+  clock + check + fence, grant of 1 entry            37.1 ns  [36.7 to 37.2]  +9.8% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        37.6 us  [36.5 to 39.4]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         39.9 us  [38.7 to 41.9]  +6.0% of the first row's median
+  DictGet, worker under a grant of 64 entries        40.0 us  [38.7 to 43.0]  +6.4% of the first row's median
+  RingAppend, api peer, no grant                     37.3 us  [36.5 to 40.6]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       39.8 us  [38.8 to 41.8]  +6.9% of the first row's median
+  RingAppend, worker under a grant of 64 entries       39.7 us  [38.7 to 42.5]  +6.5% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 78.6 us  [76.3 to 92.7]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5100.4 us  [5035.1 to 5229.6]  +6391.6% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     3307.9 us  [2838.4 to 4343.3]  +0.0% of the first row's median
+  the same grant presented again, 500 a round        78.3 us  [75.9 to 82.9]  -97.6% of the first row's median
+  a durable DictPut, api peer                      3373.8 us  [3079.5 to 4717.0]  +2.0% of the first row's median
+(e) repeated equal-pair presentation on a one-voter Raft leader
+  equal GrantPresent on the Raft leader             105.0 us  [104.1 to 124.6]  +0.0% of the first row's median
+(f) the first read after a handoff, CounterGet in process, 50 handoffs a round
+  64 counters nobody writes, log in memory, the mean for a read
+  no grant                                           50.2 ns  [49.6 to 52.7]  +0.0% of the first row's median
+  a placement's first read of a counter             160.8 ns  [157.5 to 166.5]  +220.3% of the first row's median
+  its second read of it                             141.7 ns  [138.6 to 147.9]  +182.1% of the first row's median
+  its third read of it                              140.1 ns  [138.3 to 144.4]  +179.0% of the first row's median
+  one writer on one counter, local log with fdatasync, the read made at once after the raise
+  the first read, a counter nobody writes             3.4 us  [0.6 to 4.4]  +0.0% of the first row's median
+  the first read, the counter being written           3.8 us  [0.9 to 4.7]  +13.9% of the first row's median
+  the writer's durable CounterAdd, for scale       3206.5 us  [2855.7 to 3476.9]  +95183.0% of the first row's median
+```

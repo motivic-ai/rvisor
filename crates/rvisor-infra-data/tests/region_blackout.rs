@@ -1053,6 +1053,10 @@ fn raft_region_blackout_evacuation_with_epoch_fenced_failover() {
 #[derive(PartialEq)]
 enum LogPause {
     Append(u8),
+    /// After a record of this command has committed and before its writer applies it.
+    Appended(u8),
+    /// After a group commit has synced and before the writer that waited for it applies.
+    Synced,
     Replay,
 }
 
@@ -1068,12 +1072,19 @@ struct PauseOnWalCmdLog {
     fail_replay: AtomicBool,
     state: std::sync::Mutex<PauseOnWalCmdState>,
     cv: std::sync::Condvar,
+    /// Last command appended by a thread, paused on the thread's next `is_replicated()` check
+    /// (after the service has released the job's ordering lock and before it finishes apply).
+    appended_by: std::sync::Mutex<Option<(u8, thread::ThreadId)>>,
 }
 
 impl PauseOnWalCmdLog {
     fn new() -> Self {
+        Self::on(LocalWalDataLog::in_memory())
+    }
+
+    fn on(inner: LocalWalDataLog) -> Self {
         Self {
-            inner: LocalWalDataLog::in_memory(),
+            inner,
             snapshot: Default::default(),
             fail_replay: AtomicBool::new(false),
             state: std::sync::Mutex::new(PauseOnWalCmdState {
@@ -1082,12 +1093,17 @@ impl PauseOnWalCmdLog {
                 released: false,
             }),
             cv: std::sync::Condvar::new(),
+            appended_by: Default::default(),
         }
     }
 
     fn arm(&self, cmd: u8) {
+        self.arm_at(LogPause::Append(cmd));
+    }
+
+    fn arm_at(&self, at: LogPause) {
         let mut g = self.state.lock().unwrap();
-        g.pause_at = Some(LogPause::Append(cmd));
+        g.pause_at = Some(at);
         g.paused = false;
         g.released = false;
     }
@@ -1133,7 +1149,40 @@ impl DataLog for PauseOnWalCmdLog {
         if let Some(&cmd) = payload.first() {
             self.pause(LogPause::Append(cmd));
         }
-        self.inner.append(payload)
+        let index = self.inner.append(payload)?;
+        if let Some(&cmd) = payload.first() {
+            *self.appended_by.lock().unwrap() = Some((cmd, thread::current().id()));
+        }
+        Ok(index)
+    }
+
+    fn is_replicated(&self) -> bool {
+        let appended = self
+            .appended_by
+            .lock()
+            .unwrap()
+            .take_if(|(_, by)| *by == thread::current().id());
+        if let Some((cmd, _)) = appended {
+            self.pause(LogPause::Appended(cmd));
+        }
+        false
+    }
+
+    fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
+        if let Some(&cmd) = payload.first() {
+            self.pause(LogPause::Append(cmd));
+        }
+        self.inner.append_enqueue(payload)
+    }
+
+    fn wait_synced(&self, sync_token: u64) -> Result<(), DataError> {
+        self.inner.wait_synced(sync_token)?;
+        self.pause(LogPause::Synced);
+        Ok(())
+    }
+
+    fn synced_token(&self) -> Option<u64> {
+        self.inner.synced_token()
     }
 
     fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
@@ -2909,4 +2958,651 @@ mod undecodable {
         assert_eq!(r.read_bytes_slice().unwrap(), b"value");
         r.finish().unwrap();
     }
+}
+
+const WAL_CMD_COUNTER_ADD: u8 = 12;
+
+/// The first read of a counter under `high`, started while a writer under an older placement is
+/// stopped between its add's commit and its apply. Returns what the read answered and whether
+/// it answered before the writer was let go.
+fn first_read_after_a_handoff(
+    svc: &DataService,
+    oid: u64,
+    low: &rvisor_infra_data::JobGrant,
+    high: impl FnOnce() -> rvisor_infra_data::JobGrant + Send,
+    pause: &PauseOnWalCmdLog,
+) -> (i64, bool) {
+    use rvisor_infra_data::{BinWriter, Caller, FLAG_DURABLE, FLAG_GRANT, Opcode};
+    thread::scope(|scope| {
+        let write = scope.spawn(move || {
+            let mut body = BinWriter::new();
+            body.write_u64(oid);
+            body.write_i64(7);
+            svc.dispatch_frame_for_caller(
+                1,
+                Caller::Job(low),
+                Opcode::CounterAdd,
+                FLAG_GRANT | FLAG_DURABLE,
+                1,
+                body.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+            .unwrap();
+        });
+        pause.wait_until_paused(Duration::from_secs(5));
+        let high = high();
+        let (done, reply) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let mut out = BinWriter::new();
+            svc.dispatch_frame_for_caller(
+                2,
+                Caller::Job(&high),
+                Opcode::CounterGet,
+                FLAG_GRANT,
+                1,
+                oid.to_le_bytes().to_vec(),
+                &mut out,
+            )
+            .0
+            .unwrap();
+            let _ = done.send(i64::from_le_bytes(out.as_slice().try_into().unwrap()));
+        });
+        let early = reply.recv_timeout(Duration::from_millis(250));
+        pause.release();
+        write.join().unwrap();
+        match early {
+            Ok(value) => (value, true),
+            Err(_) => (reply.recv_timeout(Duration::from_secs(5)).unwrap(), false),
+        }
+    })
+}
+
+fn counter_grant_entry(oid: u64) -> Vec<rvisor_protocol::DataGrantEntry> {
+    vec![rvisor_protocol::DataGrantEntry::new(
+        oid,
+        ObjectKind::Counter as u8,
+        rvisor_protocol::DATA_GRANT_OP_BIT0 | rvisor_protocol::DATA_GRANT_OP_BIT1,
+    )]
+}
+
+#[test]
+fn the_new_placements_first_read_waits_for_an_add_the_local_log_took_before_the_raise() {
+    let dir = TempDirGuard::new("grant-handoff-read-local");
+    let log = Arc::new(PauseOnWalCmdLog::on(
+        LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    ));
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ManualClock::new(100)),
+    )
+    .unwrap();
+    let oid = svc
+        .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
+        .unwrap()
+        .object_id;
+    let (_, signed) = placement_grants(&[&svc], counter_grant_entry(oid));
+    let low = svc.verify_grant(&signed(1)).unwrap();
+    log.arm_at(LogPause::Synced);
+    let (first, early) = first_read_after_a_handoff(
+        &svc,
+        oid,
+        &low,
+        || svc.verify_grant(&signed(2)).unwrap(),
+        &log,
+    );
+    assert_eq!((first, early), (7, false));
+    let records = log.replay_from(1).unwrap();
+    let tail = &records[records.len() - 2..];
+    assert_eq!(
+        [tail[0].payload[0], tail[1].payload[0]],
+        [WAL_CMD_COUNTER_ADD, 28]
+    );
+}
+
+/// A Raft log that can stop a writer between its record's commit and its apply: at the first
+/// question the service asks the log once the append has returned, which is after the job's
+/// ordering lock is released and while the object's gate is still held.
+struct PauseAfterRaftAppend {
+    raft: Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>,
+    pause: PauseOnWalCmdLog,
+    appended_by: std::sync::Mutex<Option<(u8, thread::ThreadId)>>,
+}
+
+impl DataLog for PauseAfterRaftAppend {
+    fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
+        let index = self.raft.append(payload)?;
+        if let Some(&cmd) = payload.first() {
+            *self.appended_by.lock().unwrap() = Some((cmd, thread::current().id()));
+        }
+        Ok(index)
+    }
+    fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+        self.raft.append_batch(payloads)
+    }
+    fn replay_from(
+        &self,
+        from_index: u64,
+    ) -> Result<Vec<rvisor_infra_data::DataLogEntry>, DataError> {
+        self.raft.replay_from(from_index)
+    }
+    fn leader_term(&self) -> rvisor_protocol::LeaderTerm {
+        self.raft.leader_term()
+    }
+    fn advance_leader_term(
+        &self,
+        term: rvisor_protocol::LeaderTerm,
+    ) -> Result<rvisor_protocol::LeaderTerm, DataError> {
+        self.raft.advance_leader_term(term)
+    }
+    fn last_index(&self) -> u64 {
+        self.raft.last_index()
+    }
+    fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
+        self.raft.compact_up_to(up_to_index)
+    }
+    fn flush(&self) -> Result<(), DataError> {
+        self.raft.flush()
+    }
+    fn is_replicated(&self) -> bool {
+        let appended = self
+            .appended_by
+            .lock()
+            .unwrap()
+            .take_if(|(_, by)| *by == thread::current().id());
+        if let Some((cmd, _)) = appended {
+            self.pause.pause(LogPause::Appended(cmd));
+        }
+        true
+    }
+    fn is_leader(&self) -> bool {
+        self.raft.is_leader()
+    }
+    fn check_leader(&self) -> Result<(), DataError> {
+        self.raft.check_leader()
+    }
+    fn linearize_barrier(&self) -> Result<u64, DataError> {
+        self.raft.linearize_barrier()
+    }
+    fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
+        self.raft.state_snapshot()
+    }
+}
+
+#[test]
+fn the_new_placements_first_read_waits_for_an_add_the_leader_committed_before_the_raise() {
+    let mut cluster = RaftCluster::start_3node("grant-handoff-read-raft", 2_000_000);
+    let leader = cluster.wait_for_leader(Duration::from_secs(10));
+    let head = cluster.replicas.get_mut(&leader).unwrap();
+    let oid = head
+        .client()
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
+        .unwrap()
+        .object_id;
+    head.server.take().unwrap().shutdown();
+    let log = Arc::new(PauseAfterRaftAppend {
+        raft: head.raft_log.clone(),
+        pause: PauseOnWalCmdLog::new(),
+        appended_by: Default::default(),
+    });
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        cluster.clock.clone(),
+    )
+    .unwrap();
+    let (_, signed) = placement_grants(&[&svc], counter_grant_entry(oid));
+    let low = svc.verify_grant(&signed(1)).unwrap();
+    log.pause.arm_at(LogPause::Appended(WAL_CMD_COUNTER_ADD));
+    let (first, early) = first_read_after_a_handoff(
+        &svc,
+        oid,
+        &low,
+        || svc.verify_grant(&signed(2)).unwrap(),
+        &log.pause,
+    );
+    assert_eq!((first, early), (7, false));
+}
+
+fn counter_get_for_grant(
+    svc: &DataService,
+    oid: u64,
+    grant: &rvisor_infra_data::JobGrant,
+) -> Result<i64, DataError> {
+    use rvisor_infra_data::{BinWriter, Caller, FLAG_GRANT, Opcode};
+    let mut out = BinWriter::new();
+    svc.dispatch_frame_for_caller(
+        2,
+        Caller::Job(grant),
+        Opcode::CounterGet,
+        FLAG_GRANT,
+        1,
+        oid.to_le_bytes().to_vec(),
+        &mut out,
+    )
+    .0?;
+    Ok(i64::from_le_bytes(out.as_slice().try_into().unwrap()))
+}
+
+fn delete_before_raise_scenario(
+    svc: &DataService,
+    oid: u64,
+    low: &rvisor_infra_data::JobGrant,
+    raise: impl FnOnce() -> rvisor_infra_data::JobGrant,
+    pause: &PauseOnWalCmdLog,
+) -> (Result<i64, DataError>, bool) {
+    use rvisor_infra_data::{BinWriter, Caller, FLAG_DURABLE, FLAG_GRANT, Opcode};
+    const WAL_CMD_DELETE_OBJECT: u8 = 2;
+
+    let mut add_body = BinWriter::new();
+    add_body.write_u64(oid);
+    add_body.write_i64(7);
+    svc.dispatch_frame_for_caller(
+        1,
+        Caller::Job(low),
+        Opcode::CounterAdd,
+        FLAG_GRANT | FLAG_DURABLE,
+        1,
+        add_body.into_vec(),
+        &mut BinWriter::new(),
+    )
+    .0
+    .unwrap();
+
+    pause.arm_at(LogPause::Appended(WAL_CMD_DELETE_OBJECT));
+    thread::scope(|scope| {
+        let delete = scope.spawn(move || {
+            let mut out = BinWriter::new();
+            svc.dispatch_frame_for_caller(
+                1,
+                Caller::Job(low),
+                Opcode::DeleteObject,
+                FLAG_GRANT,
+                1,
+                oid.to_le_bytes().to_vec(),
+                &mut out,
+            )
+            .0
+            .unwrap();
+        });
+        pause.wait_until_paused(Duration::from_secs(5));
+        let high = raise();
+        let (done, reply) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = done.send(counter_get_for_grant(svc, oid, &high));
+        });
+        let early = reply.recv_timeout(Duration::from_millis(250));
+        pause.release();
+        delete.join().unwrap();
+        match early {
+            Ok(read) => (read, true),
+            Err(_) => (reply.recv_timeout(Duration::from_secs(5)).unwrap(), false),
+        }
+    })
+}
+
+#[test]
+fn the_new_placements_first_read_waits_for_a_delete_the_local_log_committed_before_the_raise() {
+    const WAL_CMD_DELETE_OBJECT: u8 = 2;
+    const WAL_CMD_FENCE_RAISE: u8 = 28;
+    let dir = TempDirGuard::new("grant-handoff-delete-local");
+    let log = Arc::new(PauseOnWalCmdLog::on(
+        LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    ));
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ManualClock::new(100)),
+    )
+    .unwrap();
+    let oid = svc
+        .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "d"))
+        .unwrap()
+        .object_id;
+    let (_, signed) = placement_grants(
+        &[&svc],
+        vec![rvisor_protocol::DataGrantEntry::new(
+            oid,
+            ObjectKind::Counter as u8,
+            rvisor_protocol::DATA_GRANT_OP_BIT0
+                | rvisor_protocol::DATA_GRANT_OP_BIT1
+                | rvisor_protocol::DATA_GRANT_OP_DELETE,
+        )],
+    );
+    let low = svc.verify_grant(&signed(1)).unwrap();
+    let (read, early) = delete_before_raise_scenario(
+        &svc,
+        oid,
+        &low,
+        || svc.verify_grant(&signed(2)).unwrap(),
+        &log,
+    );
+    assert!(
+        !early,
+        "the new placement's first read returned {read:?} before the deleter finished"
+    );
+    assert!(
+        matches!(read, Err(DataError::NotFound(_))),
+        "expected NotFound for deleted counter, got {read:?}"
+    );
+    let records = log.replay_from(1).unwrap();
+    let tail = &records[records.len() - 2..];
+    assert_eq!(
+        [tail[0].payload[0], tail[1].payload[0]],
+        [WAL_CMD_DELETE_OBJECT, WAL_CMD_FENCE_RAISE]
+    );
+}
+
+#[test]
+fn the_new_placements_first_read_waits_for_a_delete_the_leader_committed_before_the_raise() {
+    let mut cluster = RaftCluster::start_3node("grant-handoff-delete-raft", 2_000_000);
+    let leader = cluster.wait_for_leader(Duration::from_secs(10));
+    let head = cluster.replicas.get_mut(&leader).unwrap();
+    let oid = head
+        .client()
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "ns", "d"))
+        .unwrap()
+        .object_id;
+    head.server.take().unwrap().shutdown();
+    let log = Arc::new(PauseAfterRaftAppend {
+        raft: head.raft_log.clone(),
+        pause: PauseOnWalCmdLog::new(),
+        appended_by: Default::default(),
+    });
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        cluster.clock.clone(),
+    )
+    .unwrap();
+    let (_, signed) = placement_grants(
+        &[&svc],
+        vec![rvisor_protocol::DataGrantEntry::new(
+            oid,
+            ObjectKind::Counter as u8,
+            rvisor_protocol::DATA_GRANT_OP_BIT0
+                | rvisor_protocol::DATA_GRANT_OP_BIT1
+                | rvisor_protocol::DATA_GRANT_OP_DELETE,
+        )],
+    );
+    let low = svc.verify_grant(&signed(1)).unwrap();
+    let (read, early) = delete_before_raise_scenario(
+        &svc,
+        oid,
+        &low,
+        || svc.verify_grant(&signed(2)).unwrap(),
+        &log.pause,
+    );
+    assert!(
+        !early,
+        "the new placement's first read returned {read:?} before the deleter finished"
+    );
+    assert!(
+        matches!(read, Err(DataError::NotFound(_))),
+        "expected NotFound for deleted counter, got {read:?}"
+    );
+}
+
+#[test]
+fn the_new_placements_first_read_waits_for_a_session_close_the_leader_committed_before_the_raise() {
+    use rvisor_infra_data::{BinReader, BinWriter, Caller, FLAG_GRANT, Opcode};
+    const WAL_CMD_SESSION_CLOSE: u8 = 23;
+
+    let mut cluster = RaftCluster::start_3node("grant-handoff-session-close-raft", 2_000_000);
+    let leader = cluster.wait_for_leader(Duration::from_secs(10));
+    let head = cluster.replicas.get_mut(&leader).unwrap();
+    let lock_oid = head
+        .client()
+        .create_or_open(&CreateOrOpenReq::named(ObjectKind::Lock, "ns", "l"))
+        .unwrap()
+        .object_id;
+    head.server.take().unwrap().shutdown();
+    let log = Arc::new(PauseAfterRaftAppend {
+        raft: head.raft_log.clone(),
+        pause: PauseOnWalCmdLog::new(),
+        appended_by: Default::default(),
+    });
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        cluster.clock.clone(),
+    )
+    .unwrap();
+
+    // Open a session, create an ephemeral counter under it, and acquire `lock_oid` for it.
+    let mut open_body = BinWriter::new();
+    open_body.write_u64(30_000);
+    open_body.write_str("sess");
+    let mut open_out = BinWriter::new();
+    svc.dispatch_frame_for_conn(
+        1,
+        Opcode::OpenSession,
+        0,
+        1,
+        open_body.into_vec(),
+        &mut open_out,
+    )
+    .0
+    .unwrap();
+    let sid = BinReader::new(open_out.as_slice()).read_u64().unwrap();
+
+    let eph_req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "ns", sid);
+    let eph_oid = svc.create_or_open_internal(eph_req).unwrap().object_id;
+
+    let holder_id = format!("session:{sid}");
+    let mut acq_body = BinWriter::new();
+    acq_body.write_u64(lock_oid);
+    acq_body.write_str(&holder_id);
+    acq_body.write_u8(rvisor_infra_data::LockMode::Exclusive as u8);
+    acq_body.write_u64(30_000);
+    acq_body.write_u32(0);
+    let mut acq_out = BinWriter::new();
+    svc.dispatch_frame_for_conn(
+        1,
+        Opcode::LockAcquire,
+        0,
+        2,
+        acq_body.into_vec(),
+        &mut acq_out,
+    )
+    .0
+    .unwrap();
+    let fencing_token = BinReader::new(acq_out.as_slice()).read_u64().unwrap();
+
+    let mut grant_entries = vec![
+        rvisor_protocol::DataGrantEntry::new(
+            lock_oid,
+            ObjectKind::Lock as u8,
+            rvisor_protocol::DATA_GRANT_OP_BIT0 | rvisor_protocol::DATA_GRANT_OP_BIT1,
+        ),
+        rvisor_protocol::DataGrantEntry::new(
+            eph_oid,
+            ObjectKind::Counter as u8,
+            rvisor_protocol::DATA_GRANT_OP_BIT0 | rvisor_protocol::DATA_GRANT_OP_BIT1,
+        ),
+    ];
+    grant_entries.sort_by_key(|e| (e.object_id, e.kind));
+    let (_, signed) = placement_grants(&[&svc], grant_entries);
+    let _low = svc.verify_grant(&signed(1)).unwrap();
+
+    log.pause.arm_at(LogPause::Appended(WAL_CMD_SESSION_CLOSE));
+    let ((eph_read, eph_early), (lock_check, lock_early)) = thread::scope(|scope| {
+        let (svc, pause, holder_id) = (&svc, &log.pause, holder_id.as_str());
+        let close = scope.spawn(move || {
+            let mut out = BinWriter::new();
+            svc.dispatch_frame_for_conn(
+                1,
+                Opcode::CloseSession,
+                0,
+                3,
+                sid.to_le_bytes().to_vec(),
+                &mut out,
+            )
+            .0
+            .unwrap();
+        });
+        pause.wait_until_paused(Duration::from_secs(5));
+        let high = Arc::new(svc.verify_grant(&signed(2)).unwrap());
+
+        let (eph_tx, eph_rx) = std::sync::mpsc::channel();
+        let high_eph = Arc::clone(&high);
+        scope.spawn(move || {
+            let _ = eph_tx.send(counter_get_for_grant(svc, eph_oid, &high_eph));
+        });
+
+        let (lock_tx, lock_rx) = std::sync::mpsc::channel();
+        let high_lock = Arc::clone(&high);
+        scope.spawn(move || {
+            let mut body = BinWriter::new();
+            body.write_u64(lock_oid);
+            body.write_str(holder_id);
+            body.write_u64(fencing_token);
+            let mut out = BinWriter::new();
+            let res = svc
+                .dispatch_frame_for_caller(
+                    2,
+                    Caller::Job(&high_lock),
+                    Opcode::LockCheck,
+                    FLAG_GRANT,
+                    2,
+                    body.into_vec(),
+                    &mut out,
+                )
+                .0;
+            let _ = lock_tx.send(res);
+        });
+
+        let eph_first = eph_rx.recv_timeout(Duration::from_millis(250));
+        let lock_first = lock_rx.recv_timeout(Duration::from_millis(50));
+        pause.release();
+        close.join().unwrap();
+
+        let eph_res = match eph_first {
+            Ok(v) => (v, true),
+            Err(_) => (eph_rx.recv_timeout(Duration::from_secs(5)).unwrap(), false),
+        };
+        let lock_res = match lock_first {
+            Ok(v) => (v, true),
+            Err(_) => (lock_rx.recv_timeout(Duration::from_secs(5)).unwrap(), false),
+        };
+        (eph_res, lock_res)
+    });
+
+    assert!(
+        !eph_early,
+        "ephemeral counter read returned {eph_read:?} before session close finished"
+    );
+    assert!(
+        matches!(eph_read, Err(DataError::NotFound(_))),
+        "expected NotFound for closed session's ephemeral counter, got {eph_read:?}"
+    );
+    assert!(
+        !lock_early,
+        "lock check returned {lock_check:?} before session close finished"
+    );
+    assert!(
+        lock_check.is_err(),
+        "lock held by closed session should be released before the new placement's first read, got {lock_check:?}"
+    );
+}
+
+fn ungranted_writer_before_raise(sweep_fence_cell: bool) -> (i64, bool) {
+    use rvisor_infra_data::{BinWriter, FLAG_DURABLE, Opcode};
+    let dir = TempDirGuard::new(if sweep_fence_cell {
+        "grant-handoff-swept-cell"
+    } else {
+        "grant-handoff-ungranted-writer"
+    });
+    let log = Arc::new(PauseOnWalCmdLog::on(
+        LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    ));
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ManualClock::new(100)),
+    )
+    .unwrap();
+    let oid = svc
+        .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "s"))
+        .unwrap()
+        .object_id;
+    let issuer = DataGrantIssuer::new(DataGrantKeyPair::generate(1).unwrap());
+    assert!(svc.require_grants(DataGrantVerifier::new([issuer.active_public_key()]), "aud"));
+    let signed = |job: u64, epoch: u64| {
+        issuer
+            .issue(&DataGrant {
+                kid: 1,
+                job_id: JobId::new(2, job),
+                incarnation: 1,
+                attempt: Attempt(1),
+                epoch: PlacementEpoch(epoch),
+                worker_id: 1,
+                not_after_unix_ms: u64::MAX / 2,
+                ephemeral_kinds: 0,
+                audience: "aud".into(),
+                namespace: "ns".into(),
+                holder: "spiffe://rvisor.test/region/r/worker/w-1".into(),
+                entries: counter_grant_entry(oid),
+            })
+            .unwrap()
+    };
+    if sweep_fence_cell {
+        for job in 1..=1023 {
+            drop(svc.verify_grant(&signed(job, 1)).unwrap());
+        }
+    }
+    drop(svc.verify_grant(&signed(0, 1)).unwrap());
+    log.arm_at(LogPause::Synced);
+    thread::scope(|scope| {
+        let (svc, log) = (&svc, &log);
+        let write = scope.spawn(move || {
+            let mut body = BinWriter::new();
+            body.write_u64(oid);
+            body.write_i64(7);
+            svc.dispatch_frame_for_conn(
+                1,
+                Opcode::CounterAdd,
+                FLAG_DURABLE,
+                1,
+                body.into_vec(),
+                &mut BinWriter::new(),
+            )
+            .0
+            .unwrap();
+        });
+        log.wait_until_paused(Duration::from_secs(5));
+        drop(svc.verify_grant(&signed(0, 2)).unwrap());
+        if sweep_fence_cell {
+            drop(svc.verify_grant(&signed(5000, 1)).unwrap());
+        }
+        let high = svc.verify_grant(&signed(0, 2)).unwrap();
+        let (done, reply) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = done.send(counter_get_for_grant(svc, oid, &high).unwrap());
+        });
+        let early = reply.recv_timeout(Duration::from_millis(250));
+        log.release();
+        write.join().unwrap();
+        match early {
+            Ok(value) => (value, true),
+            Err(_) => (reply.recv_timeout(Duration::from_secs(5)).unwrap(), false),
+        }
+    })
+}
+
+#[test]
+fn the_new_placements_first_read_waits_for_an_ungranted_writer_before_the_raise() {
+    assert_eq!(ungranted_writer_before_raise(false), (7, false));
+}
+
+#[test]
+fn the_new_placements_first_read_waits_after_its_fence_cell_is_swept() {
+    assert_eq!(ungranted_writer_before_raise(true), (7, false));
 }

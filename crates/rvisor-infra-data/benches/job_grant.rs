@@ -7,8 +7,8 @@
 //! cargo bench -p rvisor-infra-data --bench job_grant -- --rounds 60
 //! ```
 //!
-//! Five parts, each comparing its variants in the same run, a round at a time and in an order
-//! that rotates:
+//! Six parts, each comparing its variants in the same run, a round at a time and, in (a) to (e),
+//! in an order that rotates:
 //!
 //! - **(a) the check alone**, in process: one clock read and one `JobGrant::check_object`, for a
 //!   grant of 1 entry and one of 64 (the most a grant holds), and with the look at the job's fence
@@ -24,21 +24,27 @@
 //!   first `GrantPresent` (one commit), the same grant presented again (none), and a durable
 //!   `DictPut` (one commit) for scale.
 //! - **(e) equal-pair admission on a Raft leader**, over an existing mTLS connection.
+//! - **(f) the first read after a handoff**, in process. A placement's first read of an object
+//!   waits for what the log ordered on it before the job's fence rose. On counters nobody
+//!   writes: the first `CounterGet` of each by a new placement against its second and third and
+//!   against a caller with no grant. On a counter with a durable add always in flight, on a
+//!   local log that syncs every commit: the read made at once after the raise, against the same
+//!   read of a counter nobody writes, which takes that position on every other handoff.
 
 use std::hint::black_box;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use rustls::{ClientConfig, ServerConfig};
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
-    BoundAddress, Clock, CreateOrOpenReq, DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD,
-    DataClient, DataLog, DataRaftStateMachine, DataServer, DataServerHandle, DataService,
-    DataServiceConfig, DurabilityMode, FenceCell, JobGrant, JobId, LocalWalDataLog, ObjectKind,
-    Opcode, RaftDataLog, SystemClock,
+    BinWriter, BoundAddress, Caller, Clock, CreateOrOpenReq, DEFAULT_DATA_CLIENT_ROLES,
+    DEFAULT_DATA_SVID_SHARD, DataClient, DataLog, DataRaftStateMachine, DataServer,
+    DataServerHandle, DataService, DataServiceConfig, DurabilityMode, FLAG_DURABLE, FLAG_GRANT,
+    FenceCell, JobGrant, JobId, LocalWalDataLog, ObjectKind, Opcode, RaftDataLog, SystemClock,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
@@ -63,6 +69,7 @@ const CHECKS_PER_ROUND: u64 = 2_000_000;
 const REQUESTS_PER_ROUND: u64 = 5_000;
 const JOBS_PER_ROUND: u64 = 50;
 const REPEAT_PASSES: u64 = 10;
+const HANDOFFS_PER_ROUND: u64 = 50;
 
 struct Node {
     authority: TwoLoopAuthority,
@@ -270,7 +277,7 @@ fn part_a(n_rounds: usize) {
         }
         began.elapsed().as_nanos() as f64 / CHECKS_PER_ROUND as f64
     };
-    let fenced = JobGrant::fenced(grant(1, 10, 11, 1), Arc::new(FenceCell::default()), 0);
+    let fenced = JobGrant::fenced(grant(1, 10, 11, 1), Arc::new(FenceCell::default()), 0, 0);
     let time_fenced = || {
         let began = Instant::now();
         for _ in 0..CHECKS_PER_ROUND {
@@ -560,6 +567,237 @@ fn part_e(n_rounds: usize) {
     raft.shutdown();
 }
 
+/// A service to call in process, and the issuer of the grants it accepts.
+fn handoff_service(log: impl DataLog + 'static) -> (DataService, DataGrantIssuer) {
+    let issuer = DataGrantIssuer::new(DataGrantKeyPair::generate(1).unwrap());
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        Arc::new(log),
+        Arc::new(MemoryStore::new()),
+        Arc::new(SystemClock::new()),
+    )
+    .unwrap();
+    svc.require_grants(
+        DataGrantVerifier::new([issuer.active_public_key()]),
+        AUDIENCE,
+    );
+    (svc, issuer)
+}
+
+fn counter(svc: &DataService, name: &str) -> u64 {
+    svc.create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, NS, name))
+        .unwrap()
+        .object_id
+}
+
+/// One job's grant at `epoch`, naming `counters` with both bits, signed.
+fn placement(issuer: &DataGrantIssuer, epoch: u64, counters: &[u64]) -> Vec<u8> {
+    let both = DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1;
+    let mut grant = grant(9_000_000, 0, 0, 1);
+    grant.epoch = PlacementEpoch(epoch);
+    grant.entries = counters
+        .iter()
+        .map(|&id| DataGrantEntry::new(id, ObjectKind::Counter as u8, both))
+        .collect();
+    grant.entries.sort_by_key(|e| (e.object_id, e.kind));
+    issuer.issue(&grant).unwrap()
+}
+
+/// One request in process, its payload buffer kept from call to call.
+fn call(
+    svc: &DataService,
+    caller: Caller<'_>,
+    opcode: Opcode,
+    flags: u16,
+    body: &[u8],
+    payload: &mut Vec<u8>,
+    out: &mut BinWriter,
+) {
+    payload.clear();
+    payload.extend_from_slice(body);
+    out.clear();
+    let (res, back) =
+        svc.dispatch_frame_for_caller(0, caller, opcode, flags, 1, std::mem::take(payload), out);
+    res.unwrap();
+    *payload = back;
+}
+
+fn part_f(n_rounds: usize) {
+    println!(
+        "(f) the first read after a handoff, CounterGet in process, {HANDOFFS_PER_ROUND} handoffs a round"
+    );
+    part_f_idle(n_rounds);
+    part_f_written(n_rounds);
+}
+
+/// Counters nobody writes: what the first read of each pays for looking, against the reads
+/// after it and against a caller with no grant.
+fn part_f_idle(n_rounds: usize) {
+    let (svc, issuer) = handoff_service(LocalWalDataLog::in_memory());
+    let counters: Vec<u64> = (0..MAX_DATA_GRANT_ENTRIES)
+        .map(|i| counter(&svc, &format!("f-{i}")))
+        .collect();
+    let (mut payload, mut out) = (Vec::new(), BinWriter::new());
+    // One read of every counter; the mean for a read.
+    let mut pass = |caller: Caller<'_>, flags: u16| {
+        let began = Instant::now();
+        for id in &counters {
+            call(
+                &svc,
+                caller,
+                Opcode::CounterGet,
+                flags,
+                &id.to_le_bytes(),
+                &mut payload,
+                &mut out,
+            );
+        }
+        began.elapsed().as_nanos() as f64 / counters.len() as f64
+    };
+    let mut rows: Vec<(String, Vec<f64>)> = [
+        "no grant",
+        "a placement's first read of a counter",
+        "its second read of it",
+        "its third read of it",
+    ]
+    .into_iter()
+    .map(|label| (label.to_string(), Vec::with_capacity(n_rounds)))
+    .collect();
+    let mut epoch = 0u64;
+    // The round before the first measured one warms the paths.
+    for round in 0..=n_rounds {
+        let mut sums = [0f64; 4];
+        for _ in 0..HANDOFFS_PER_ROUND {
+            epoch += 1;
+            // The ungranted pass runs before the raise and after the granted passes in turn.
+            if epoch.is_multiple_of(2) {
+                sums[0] += pass(Caller::None, 0);
+            }
+            let grant = svc
+                .verify_grant(&placement(&issuer, epoch, &counters))
+                .unwrap();
+            for sum in &mut sums[1..] {
+                *sum += pass(Caller::Job(&grant), FLAG_GRANT);
+            }
+            if !epoch.is_multiple_of(2) {
+                sums[0] += pass(Caller::None, 0);
+            }
+        }
+        if round > 0 {
+            for (row, sum) in rows.iter_mut().zip(sums) {
+                row.1.push(sum / HANDOFFS_PER_ROUND as f64);
+            }
+        }
+    }
+    println!(
+        "  {} counters nobody writes, log in memory, the mean for a read",
+        counters.len()
+    );
+    print_rows("ns", &mut rows);
+}
+
+/// A counter with a durable add always in flight: the read made at once after the raise, on
+/// it and, in the same position on every other handoff, on a counter nobody writes.
+fn part_f_written(n_rounds: usize) {
+    let dir = TempDirGuard::new("job-grant-handoff");
+    let (svc, issuer) = handoff_service(
+        LocalWalDataLog::open(&dir.path, DurabilityMode::WalFdatasyncGroupCommit)
+            .expect("open the bench log"),
+    );
+    let (written, idle) = (counter(&svc, "f-written"), counter(&svc, "f-idle"));
+    let add = |id: u64| {
+        let mut body = id.to_le_bytes().to_vec();
+        body.extend_from_slice(&1i64.to_le_bytes());
+        body
+    };
+    let (mut payload, mut out) = (Vec::new(), BinWriter::new());
+    for id in [written, idle] {
+        call(
+            &svc,
+            Caller::None,
+            Opcode::CounterAdd,
+            FLAG_DURABLE,
+            &add(id),
+            &mut payload,
+            &mut out,
+        );
+    }
+    let mut rows: Vec<(String, Vec<f64>)> = [
+        "the first read, a counter nobody writes",
+        "the first read, the counter being written",
+        "the writer's durable CounterAdd, for scale",
+    ]
+    .into_iter()
+    .map(|label| (label.to_string(), Vec::with_capacity(n_rounds)))
+    .collect();
+    let stop = AtomicBool::new(false);
+    let (adds, add_ns) = (AtomicU64::new(0), AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (mut payload, mut out) = (Vec::new(), BinWriter::new());
+            let body = add(written);
+            while !stop.load(Ordering::Relaxed) {
+                let began = Instant::now();
+                call(
+                    &svc,
+                    Caller::None,
+                    Opcode::CounterAdd,
+                    FLAG_DURABLE,
+                    &body,
+                    &mut payload,
+                    &mut out,
+                );
+                add_ns.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                adds.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let mut epoch = 0u64;
+        for round in 0..=n_rounds {
+            let mut sums = [0f64; 2];
+            let before = (adds.load(Ordering::Relaxed), add_ns.load(Ordering::Relaxed));
+            for _ in 0..HANDOFFS_PER_ROUND {
+                epoch += 1;
+                let order = if epoch.is_multiple_of(2) {
+                    [idle, written]
+                } else {
+                    [written, idle]
+                };
+                let grant = svc
+                    .verify_grant(&placement(&issuer, epoch, &order))
+                    .unwrap();
+                let began = Instant::now();
+                call(
+                    &svc,
+                    Caller::Job(&grant),
+                    Opcode::CounterGet,
+                    FLAG_GRANT,
+                    &order[0].to_le_bytes(),
+                    &mut payload,
+                    &mut out,
+                );
+                sums[usize::from(order[0] == written)] +=
+                    began.elapsed().as_nanos() as f64 / 1_000.0;
+            }
+            if round == 0 {
+                continue;
+            }
+            // Each counter is read first on every other handoff.
+            for (row, sum) in rows.iter_mut().zip(sums) {
+                row.1.push(sum / (HANDOFFS_PER_ROUND / 2) as f64);
+            }
+            let done = (adds.load(Ordering::Relaxed) - before.0).max(1);
+            rows[2]
+                .1
+                .push((add_ns.load(Ordering::Relaxed) - before.1) as f64 / done as f64 / 1_000.0);
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    println!(
+        "  one writer on one counter, local log with fdatasync, the read made at once after the raise"
+    );
+    print_rows("us", &mut rows);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args()
         .skip(1)
@@ -583,4 +821,5 @@ fn main() {
     part_c(n_rounds, &node);
     part_d(n_rounds);
     part_e(n_rounds);
+    part_f(n_rounds);
 }
