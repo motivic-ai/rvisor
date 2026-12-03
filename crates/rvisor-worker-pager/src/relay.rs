@@ -31,8 +31,8 @@ use crate::proto::MAX_VOLUME_RELAY_PAYLOAD;
 const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Supported `RVVM` wire protocol version range.
-const MIN_VOLUME_PROTO_VERSION: u16 = 3;
-const MAX_VOLUME_PROTO_VERSION: u16 = 3;
+const MIN_VOLUME_PROTO_VERSION: u16 = 4;
+const MAX_VOLUME_PROTO_VERSION: u16 = 4;
 
 /// Fixed 20-byte `VolumeFrameHeader` size (`magic(4) + version(2) + msg_type(2) + len(4) + corr(8)`).
 const VOLUME_FRAME_HEADER_LEN: usize = 20;
@@ -62,6 +62,7 @@ const REQ_REPORT_RECALL_PROGRESS: u16 = 21;
 const REQ_ANNOUNCE_PAUSE: u16 = 22;
 const REQ_POLL_RECALLS: u16 = 28;
 const REQ_CHECK_WRITABLE_SHARED_MMAP: u16 = 29;
+const REQ_SYMLINK: u16 = 31;
 
 /// `VolumeResponse::SessionOpened` wire discriminant.
 const RESP_SESSION_OPENED: u16 = 4;
@@ -784,7 +785,9 @@ impl SocketVolumeRelayBackend {
                         }
                         Ok(InspectedFrame::PollRecalls)
                     }
-                    REQ_LOOKUP..=REQ_REPORT_RECALL_PROGRESS | REQ_CHECK_WRITABLE_SHARED_MMAP => {
+                    REQ_LOOKUP..=REQ_REPORT_RECALL_PROGRESS
+                    | REQ_CHECK_WRITABLE_SHARED_MMAP
+                    | REQ_SYMLINK => {
                         let owned = self
                             .sessions
                             .read()

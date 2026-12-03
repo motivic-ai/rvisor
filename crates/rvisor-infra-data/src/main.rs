@@ -610,13 +610,16 @@ fn start_raft(
     if let Some(m) = raft_mtls {
         cfg = cfg.with_peer_mtls(m);
     }
+    let proposal_timeout = cfg.default_timeout;
     let node = RaftNode::spawn(
         cfg,
         DataRaftStateMachine::new(cli.region.clone(), cli.region_id),
         Some(bound),
     )
     .map_err(|e| format!("failed to start Raft node {}: {e}", raft.node_id))?;
-    Ok(Arc::new(RaftDataLog::from_node(Arc::new(node))))
+    Ok(Arc::new(
+        RaftDataLog::from_node(Arc::new(node)).with_proposal_timeout(proposal_timeout),
+    ))
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]

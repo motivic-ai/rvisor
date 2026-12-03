@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     ExitRecord, FrameHeader, WardenControlMessage, WardenExec, WardenExecResult, WardenSnapshot,
@@ -37,7 +37,8 @@ const MAX_READ_POLL_SLICE: Duration = Duration::from_millis(100);
 pub struct WardenControlConfig {
     /// Maximum payload length (in bytes) accepted for incoming frames.
     pub max_payload_len: usize,
-    /// Maximum duration to finish reading a frame once its first byte has arrived.
+    /// Once a frame's first byte has arrived, no read for the rest of it starts after this
+    /// long; a read already waiting ends at the socket's receive timeout (100 ms at most).
     ///
     /// Idle connections between frames do not time out.
     pub frame_read_timeout: Duration,
@@ -45,6 +46,8 @@ pub struct WardenControlConfig {
     pub write_timeout: Duration,
     /// Maximum number of concurrently connected control clients.
     pub max_clients: usize,
+    /// Maximum number of Exec and Snapshot commands waiting for the runtime across all clients.
+    pub max_pending_commands: usize,
 }
 
 impl Default for WardenControlConfig {
@@ -54,6 +57,7 @@ impl Default for WardenControlConfig {
             frame_read_timeout: DEFAULT_FRAME_READ_TIMEOUT,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             max_clients: DEFAULT_MAX_CLIENTS,
+            max_pending_commands: 256,
         }
     }
 }
@@ -71,6 +75,7 @@ pub enum ControlCommand {
     /// Run a new program in the active guest and reply on the requesting connection.
     Exec {
         request: WardenExec,
+        admitted_at: Instant,
         client_id: u64,
         correlation_id: u64,
     },
@@ -95,6 +100,21 @@ impl ControlHandle {
     pub fn status(&self) -> WardenStatus {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.lifecycle.status()
+    }
+
+    /// Whether a `Terminate` has been accepted, even if its command is still queued.
+    /// Takes no lock.
+    pub fn terminate_requested(&self) -> bool {
+        self.shared.terminate_requested.load(Ordering::Acquire)
+    }
+
+    /// Stop admitting Exec and Snapshot while the runtime drains commands before exit.
+    /// Has no effect before Ready or after Exited.
+    pub fn close_admission(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(state.lifecycle, LifecycleState::Running) {
+            state.admission_closed = true;
+        }
     }
 
     /// Return the recorded [`ExitRecord`] once [`Self::notify_exited`] has been called.
@@ -413,6 +433,8 @@ impl WardenControlServer {
             config,
             state: Mutex::new(ServerState {
                 shutdown: false,
+                pending_commands: 0,
+                admission_closed: false,
                 lifecycle: LifecycleState::Idle,
                 guest_ready: false,
                 last_terminate_corr_id: None,
@@ -421,6 +443,7 @@ impl WardenControlServer {
                 clients: HashMap::new(),
                 cmd_tx: Some(cmd_tx),
             }),
+            terminate_requested: AtomicBool::new(false),
             shutdown_mu: Mutex::new(false),
             shutdown_cvar: Condvar::new(),
             threads: Mutex::new(BackgroundThreads {
@@ -467,6 +490,11 @@ impl WardenControlServer {
         self.handle().status()
     }
 
+    /// See [`ControlHandle::terminate_requested`].
+    pub fn terminate_requested(&self) -> bool {
+        self.handle().terminate_requested()
+    }
+
     /// Return the recorded [`ExitRecord`] once [`Self::notify_exited`] has been called.
     pub fn exit_record(&self) -> Option<ExitRecord> {
         self.handle().exit_record()
@@ -486,7 +514,9 @@ impl WardenControlServer {
     /// [`ControlError::Shutdown`] if the server shuts down.
     pub fn recv_command(&self) -> Result<ControlCommand, ControlError> {
         let rx = self.cmd_rx.lock().unwrap_or_else(|e| e.into_inner());
-        rx.recv().map_err(|_| ControlError::Shutdown)
+        rx.recv()
+            .map(|cmd| self.command_taken(cmd))
+            .map_err(|_| ControlError::Shutdown)
     }
 
     /// Block for up to `timeout` waiting for the next [`ControlCommand`].
@@ -499,7 +529,7 @@ impl WardenControlServer {
     ) -> Result<Option<ControlCommand>, ControlError> {
         let rx = self.cmd_rx.lock().unwrap_or_else(|e| e.into_inner());
         match rx.recv_timeout(timeout) {
-            Ok(cmd) => Ok(Some(cmd)),
+            Ok(cmd) => Ok(Some(self.command_taken(cmd))),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(ControlError::Shutdown),
         }
@@ -509,10 +539,26 @@ impl WardenControlServer {
     pub fn try_recv_command(&self) -> Result<Option<ControlCommand>, ControlError> {
         let rx = self.cmd_rx.lock().unwrap_or_else(|e| e.into_inner());
         match rx.try_recv() {
-            Ok(cmd) => Ok(Some(cmd)),
+            Ok(cmd) => Ok(Some(self.command_taken(cmd))),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(ControlError::Shutdown),
         }
+    }
+
+    fn command_taken(&self, cmd: ControlCommand) -> ControlCommand {
+        if matches!(
+            cmd,
+            ControlCommand::Exec { .. } | ControlCommand::Snapshot { .. }
+        ) {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending_commands -= 1;
+        }
+        cmd
+    }
+
+    /// See [`ControlHandle::close_admission`].
+    pub fn close_admission(&self) {
+        self.handle().close_admission();
     }
 
     /// Signal that the sandbox is live and reply [`WardenControlMessage::Ready`].
@@ -619,6 +665,7 @@ struct BackgroundThreads {
 struct Shared {
     config: WardenControlConfig,
     state: Mutex<ServerState>,
+    terminate_requested: AtomicBool,
     shutdown_mu: Mutex<bool>,
     shutdown_cvar: Condvar,
     threads: Mutex<BackgroundThreads>,
@@ -632,6 +679,8 @@ impl Shared {
 
 struct ServerState {
     shutdown: bool,
+    pending_commands: usize,
+    admission_closed: bool,
     lifecycle: LifecycleState,
     guest_ready: bool,
     last_terminate_corr_id: Option<u64>,
@@ -1040,52 +1089,19 @@ fn handle_client_message(
             shared,
         ),
         WardenControlMessage::Exec(request) => {
-            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(state.lifecycle, LifecycleState::Running)
-                && let Some(tx) = &state.cmd_tx
-                && tx
-                    .send(ControlCommand::Exec {
-                        request,
-                        client_id,
-                        correlation_id: corr_id,
-                    })
-                    .is_ok()
-            {
-                true
-            } else {
-                drop(state);
-                conn.send_error(
-                    corr_id,
-                    error_codes::INVALID_STATE,
-                    "exec requires a running sandbox",
-                )
-                .is_ok()
-            }
+            admit_command(shared, conn, corr_id, || ControlCommand::Exec {
+                request,
+                admitted_at: Instant::now(),
+                client_id,
+                correlation_id: corr_id,
+            })
         }
         WardenControlMessage::Snapshot(request) => {
-            let err_msg: Option<&'static str> = {
-                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                match (state.lifecycle, state.cmd_tx.as_ref()) {
-                    (LifecycleState::Running, Some(tx)) => tx
-                        .send(ControlCommand::Snapshot {
-                            request,
-                            client_id,
-                            correlation_id: corr_id,
-                        })
-                        .err()
-                        .map(|_| "warden runtime command receiver closed"),
-                    (LifecycleState::Running, None) => {
-                        Some("warden control server is shutting down")
-                    }
-                    _ => Some("snapshot requires a running sandbox"),
-                }
-            };
-            match err_msg {
-                None => true,
-                Some(msg) => conn
-                    .send_error(corr_id, error_codes::INVALID_STATE, msg)
-                    .is_ok(),
-            }
+            admit_command(shared, conn, corr_id, || ControlCommand::Snapshot {
+                request,
+                client_id,
+                correlation_id: corr_id,
+            })
         }
         WardenControlMessage::Terminate(term) => {
             let already_exited = {
@@ -1101,6 +1117,7 @@ fn handle_client_message(
                     | LifecycleState::Starting { .. }
                     | LifecycleState::Running => {
                         state.last_terminate_corr_id = Some(corr_id);
+                        shared.terminate_requested.store(true, Ordering::Release);
                         if let Some(tx) = state.cmd_tx.as_ref() {
                             let _ = tx.send(ControlCommand::Terminate(term));
                         }
@@ -1248,6 +1265,44 @@ fn verify_peer_uid(stream: &UnixStream) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn verify_peer_uid(_stream: &UnixStream) -> bool {
     true
+}
+
+fn admit_command(
+    shared: &Shared,
+    conn: &ClientConn,
+    corr_id: u64,
+    command: impl FnOnce() -> ControlCommand,
+) -> bool {
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    let (code, message) =
+        if state.admission_closed || !matches!(state.lifecycle, LifecycleState::Running) {
+            (
+                error_codes::INVALID_STATE,
+                "command requires a running sandbox with open admission",
+            )
+        } else if let Some(tx) = &state.cmd_tx {
+            if state.pending_commands >= shared.config.max_pending_commands {
+                (
+                    error_codes::COMMAND_QUEUE_FULL,
+                    "runtime command queue is full",
+                )
+            } else if tx.send(command()).is_ok() {
+                state.pending_commands += 1;
+                return true;
+            } else {
+                (
+                    error_codes::INVALID_STATE,
+                    "warden runtime command receiver closed",
+                )
+            }
+        } else {
+            (
+                error_codes::INVALID_STATE,
+                "warden control server is shutting down",
+            )
+        };
+    drop(state);
+    conn.send_error(corr_id, code, message).is_ok()
 }
 
 /// Move an `Idle` warden to `Starting` and hand `command` to the runtime.

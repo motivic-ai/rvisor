@@ -97,7 +97,15 @@ pub struct JournalStore {
     dir: PathBuf,
     file_path: PathBuf,
     tmp_seq: AtomicU64,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for JournalStore {
+    /// On drop the store calls `unlock`. A forked child can retain a duplicate until close,
+    /// successful exec or exit. If the call succeeds, the duplicate cannot keep this lock held.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
 }
 
 impl JournalStore {
@@ -128,7 +136,7 @@ impl JournalStore {
             dir,
             file_path,
             tmp_seq: AtomicU64::new(0),
-            _lock: lock,
+            lock,
         })
     }
 
@@ -567,22 +575,12 @@ mod tests {
             )
         );
 
+        // Keep a duplicate live across the drop and reopen, as a forked child could. The reopen
+        // checks that the drop released the lock while the duplicate was still open.
+        let copy = first.lock.try_clone().unwrap();
         drop(first);
-        // A child that another test's thread has forked and not yet exec'd still holds a copy
-        // of the lock's descriptor, so the release can lag the drop by a moment.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match JournalStore::open(tmp.0.clone()) {
-                Ok(_) => break,
-                Err(err)
-                    if err.kind() == ErrorKind::ResourceBusy
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(err) => panic!("the lock is released with the store: {err}"),
-            }
-        }
+        JournalStore::open(tmp.0.clone()).unwrap();
+        drop(copy);
     }
 
     #[test]
@@ -680,6 +678,17 @@ mod tests {
         raw[last] ^= 0x01;
         fs::write(tmp.0.join(JOURNAL_FILENAME), &raw).unwrap();
         assert!(store.load().is_err());
+    }
+
+    #[test]
+    fn a_store_that_has_saved_still_holds_its_directory() {
+        let tmp = TempDir::new("rvisor-worker-journal-save-lock");
+        let store = JournalStore::open(tmp.0.clone()).unwrap();
+        store.save(&JournalData::default()).unwrap();
+        let err = JournalStore::open(tmp.0.clone())
+            .err()
+            .expect("a save must not give up the directory's lock");
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
     }
 
     #[test]

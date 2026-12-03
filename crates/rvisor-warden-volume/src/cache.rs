@@ -59,7 +59,7 @@ pub struct DirtyPage {
     /// to merge disjoint concurrent writers inside one 4 KiB extent without clobbering.
     pub dirty_ranges: Vec<DirtyRange>,
     /// `true` when `dirty_ranges` tracks the exact set of locally modified bytes in this page;
-    /// `false` for pages restored from `RVVS v1` snapshots where exact sub-page ranges were not
+    /// `false` for pages restored from mount snapshots where exact sub-page ranges were not
     /// persisted (which fail closed on version conflict instead of overwriting the whole page).
     pub subpage_ranges_exact: bool,
     /// Write generation captured by the most recent publish snapshot of this page (`0` before any
@@ -948,6 +948,7 @@ mod tests {
     fn test_entry(size: u64) -> InodeCacheEntry {
         InodeCacheEntry::new(
             InodeAttr {
+                symlink_target: None,
                 inode: 42,
                 parent: 1,
                 kind: FileKind::Regular,

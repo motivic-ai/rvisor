@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
     FIRST_RT_SIGNAL, KernelSigAction, SA_RESTART, SEGV_MAPERR, SIG_BLOCK, SIG_DFL, SIG_IGN,
-    SIGCHLD, SIGKILL, SIGSEGV, SIGTERM, SIGUSR1, SIGUSR2, SS_DISABLE, SS_ONSTACK, SigInfo, SigSet,
-    SignalStack,
+    SIGCHLD, SIGKILL, SIGSEGV, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, SS_DISABLE, SS_ONSTACK,
+    SigInfo, SigSet, SignalStack,
 };
 use rvisor_kernel_arch::arm64::{FpState, Regs, UserPtRegs};
 use rvisor_kernel_core::LockLevel;
@@ -1069,4 +1069,135 @@ fn stress_group_signal_is_not_lost_against_a_waiter_going_to_sleep() {
                 .unwrap();
         });
     }
+}
+
+/// Two threads sleep with `SIGUSR1` unblocked and a group-directed send wakes one of
+/// them. When that one blocks the signal instead of taking it, the other is woken. The
+/// first stays alive until then, so that nothing but the mask change can wake the other.
+#[test]
+fn group_signal_blocked_by_the_woken_thread_reaches_the_other_sleeper() {
+    group_signal_declined_by_the_woken_thread(false);
+}
+
+/// The same when the woken thread exits without taking the signal.
+#[test]
+fn group_signal_reaches_the_other_sleeper_when_the_woken_thread_exits() {
+    group_signal_declined_by_the_woken_thread(true);
+}
+
+fn group_signal_declined_by_the_woken_thread(exits: bool) {
+    const DEADLINE: Duration = Duration::from_secs(20);
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let main_thread = domain.register();
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+    let t0 = tasks
+        .spawn_init_process(&main_thread, TaskHandleSet::default())
+        .unwrap();
+    let tg = t0.thread_group;
+    let t1 = tasks
+        .clone_thread(tg, SigSet::EMPTY, &main_thread, TaskHandleSet::default())
+        .unwrap();
+    let sleepers = [t0.task, t1.task];
+    let blocked_it = Arc::new(AtomicBool::new(false));
+    let taken = Arc::new(AtomicBool::new(false));
+
+    let spawn_sleeper = |mut owner, task| {
+        let tasks = Arc::clone(&tasks);
+        let domain = Arc::clone(&domain);
+        let blocked_it = Arc::clone(&blocked_it);
+        let taken = Arc::clone(&taken);
+        thread::spawn(move || {
+            let mut reg = domain.register();
+            let began = Instant::now();
+            let ticket = tasks.prepare_wait(task);
+            let deadline = tasks
+                .clock_rebase()
+                .deadline_after(ClockId::Monotonic, DEADLINE.as_nanos() as u64);
+            let res = tasks.wait_with_ticket(
+                &owner,
+                &mut reg,
+                ticket,
+                WaitKind::Interruptible,
+                Some(deadline),
+            );
+            assert_eq!(res, WaitResult::InterruptedBySignal);
+            assert!(
+                began.elapsed() < DEADLINE,
+                "left asleep with the signal pending"
+            );
+            let took = if blocked_it.swap(true, Ordering::AcqRel) {
+                taken.store(true, Ordering::Release);
+                tasks
+                    .dequeue_deliverable_signal(&owner, &reg)
+                    .map(|d| d.signo)
+            } else if exits {
+                None
+            } else {
+                tasks.set_blocked_mask(&mut owner, SigSet::of(SIGUSR1));
+                while !taken.load(Ordering::Acquire) && began.elapsed() < 2 * DEADLINE {
+                    thread::yield_now();
+                }
+                None
+            };
+            let _ = tasks.exit_task(owner, 0, &reg);
+            took
+        })
+    };
+    let first = spawn_sleeper(t0.owner, t0.task);
+    let second = spawn_sleeper(t1.owner, t1.task);
+
+    let start = Instant::now();
+    while !sleepers
+        .iter()
+        .all(|&t| tasks.waiters().is_in_interruptible_wait(t))
+    {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::yield_now();
+    }
+    // The flag is set before a waiter parks; one that has not parked yet sees the signal itself.
+    thread::sleep(Duration::from_millis(100));
+    tasks
+        .queue_group_signal(tg, SIGUSR1, SigInfo::default(), &main_thread)
+        .unwrap();
+    let mut took = [first.join().unwrap(), second.join().unwrap()];
+    took.sort();
+    assert_eq!(took, [None, Some(SIGUSR1)]);
+}
+
+/// A thread's exit does not change what the group discards: `SIGWINCH`, ignored by default
+/// and blocked by nobody, is dropped by every send that races the exit of a sibling.
+#[test]
+fn stress_ignored_group_signal_sent_while_a_sibling_exits_is_discarded() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let main_thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let t0 = tasks
+        .spawn_init_process(&main_thread, TaskHandleSet::default())
+        .unwrap();
+    let tg = t0.thread_group;
+    for round in 0..2000 {
+        let t1 = tasks
+            .clone_thread(tg, SigSet::EMPTY, &main_thread, TaskHandleSet::default())
+            .unwrap();
+        let start = Barrier::new(2);
+        thread::scope(|s| {
+            let exiter = s.spawn(|| {
+                let reg = domain.register();
+                start.wait();
+                let _ = tasks.exit_task(t1.owner, 0, &reg);
+            });
+            start.wait();
+            while !exiter.is_finished() {
+                let queued = tasks
+                    .queue_group_signal(tg, SIGWINCH, SigInfo::default(), &main_thread)
+                    .unwrap();
+                assert!(!queued, "round {round}: kept an ignored signal");
+            }
+        });
+        let left = tasks.dequeue_signal_in_set(&t0.owner, &main_thread, SigSet::of(SIGWINCH));
+        assert!(left.is_none(), "round {round}: {left:?}");
+    }
+    let _ = tasks.exit_task(t0.owner, 0, &main_thread);
 }

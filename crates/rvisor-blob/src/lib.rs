@@ -21,6 +21,7 @@ pub mod split;
 pub mod store;
 pub mod tiered;
 pub mod tls;
+pub mod vivid_snapshot;
 
 pub use rvisor_protocol::{BlobClass, BlobId, BlobTag, Digest, HashAlgorithm};
 

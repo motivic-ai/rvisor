@@ -241,7 +241,7 @@ pub struct IoctlRing {
     map_len: usize,
     /// Authoritative process-private revocation flag (never writable by peer processes).
     local_revoked: AtomicBool,
-    /// Client side: the broker connection ended, so nothing will complete a slot again.
+    /// Client side: the connection ended or the client abandoned outstanding slots.
     peer_closed: AtomicBool,
 }
 
@@ -394,6 +394,11 @@ impl IoctlRing {
         if hdr.server_sleepers.load(Ordering::SeqCst) > 0 {
             sys::futex_wake(&hdr.submit_seq, 1);
         }
+    }
+
+    pub(crate) fn close_client(&self) {
+        self.peer_closed.store(true, Ordering::Release);
+        self.local_revoked.store(true, Ordering::SeqCst);
     }
 
     /// Error for a client call on a ring that takes no more work.
@@ -549,7 +554,7 @@ impl IoctlRing {
                 SLOT_CANCELLED => return Err(self.retired_error()),
                 _ => {}
             }
-            // The slot stays allocated: a dead broker's ring is never used again.
+            // The slot stays allocated: this client will never reuse the ring.
             if self.peer_closed.load(Ordering::Acquire) {
                 return Err(BrokerError::Closed);
             }
@@ -594,8 +599,7 @@ impl IoctlRing {
                 && !sys::futex_wait_timeout(&slot.done_futex, WAIT_SLEEPING, PEER_CHECK_INTERVAL)
                 && !peer_alive()
             {
-                self.peer_closed.store(true, Ordering::Release);
-                self.local_revoked.store(true, Ordering::SeqCst);
+                self.close_client();
             }
         }
     }

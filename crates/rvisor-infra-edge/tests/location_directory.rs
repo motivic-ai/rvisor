@@ -138,6 +138,23 @@ fn first_lookup_is_pending_then_finds_the_location_by_display_id() {
 }
 
 #[test]
+fn location_lookup_sends_the_configured_ingress_signer_token() {
+    let (server, requests) = MockApiServer::controlled();
+    let dir = ApiLocationDirectory::new(
+        ApiClientConfig::new(server.addr()).with_ingress_signer_token("test-edge"),
+        LocationDirectoryConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        dir.lookup_location(JobId::new(3, 17)),
+        LookupResult::Pending
+    );
+    let (req, reply) = requests.recv_timeout(WAIT).unwrap();
+    assert_eq!(req.header("authorization"), Some("Bearer test-edge"));
+    reply.send(placed(1)).unwrap();
+}
+
+#[test]
 fn authoritative_404_is_cached_until_the_negative_ttl() {
     let h = Harness::new();
     h.place(1, 42);

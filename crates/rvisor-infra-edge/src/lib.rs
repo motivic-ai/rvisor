@@ -17,6 +17,7 @@ pub mod proxy_tier;
 pub mod router;
 pub mod service_domains;
 pub mod service_router;
+mod service_router_tun;
 pub mod sni_proxy;
 pub mod svid_mtls;
 pub mod tun_uplink;
@@ -369,7 +370,21 @@ fn run_edge_daemon(args: &[String]) -> Result<(), String> {
         .unwrap_or("127.0.0.1:0")
         .parse()
         .map_err(|e| format!("invalid --sni addr: {e}"))?;
-    let run_ms = parse_u64_flag(args, "--run-ms");
+    if args.last().is_some_and(|a| a == "--run-ms") {
+        return Err("--run-ms requires a value".into());
+    }
+    let run_ms = parse_str_flag(args, "--run-ms")
+        .map(str::parse::<u64>)
+        .transpose()
+        .map_err(|e| format!("invalid --run-ms: {e}"))?;
+
+    if !tunnel_bind.ip().is_loopback() {
+        return Err(
+            "run requires a loopback --tunnel address because it has no same-region tunnel key \
+             and accepts unsigned frames. Use service-router --tun --tunnel-key-file for a keyed tunnel."
+                .into(),
+        );
+    }
 
     let mut allocator =
         PortBlockAllocator::new(PoolConfig::default()).map_err(|e| e.to_string())?;
@@ -536,7 +551,113 @@ fn configure_api_client_token(
     client
 }
 
-fn run_service_router_cli(args: &[String]) -> Result<(), String> {
+const SERVICE_ROUTER_VALUE_FLAGS: &[&str] = &[
+    "--api",
+    "--api-token",
+    "--api-token-file",
+    "--auth-poll-ms",
+    "--backend",
+    "--bearer-token",
+    "--cold-start-timeout-ms",
+    "--drain-timeout-ms",
+    "--edge-ingress-addr",
+    "--hash-cookie",
+    "--hash-header",
+    "--host-cache-ttl-ms",
+    "--known-host",
+    "--listen",
+    "--load-bound-pct",
+    "--load-report-ms",
+    "--load-ttl-ms",
+    "--policy",
+    "--region",
+    "--router-token",
+    "--run-ms",
+    "--service-domain",
+    "--service-id",
+    "--tenant-id",
+    "--tls-cert",
+    "--tls-custom-cert",
+    "--tun",
+    "--tunnel-bind",
+    "--tunnel-key-file",
+    "--wakeup-token",
+    "--worker-threads",
+];
+
+struct ServiceRouterOption<'a> {
+    index: usize,
+    flag: &'a str,
+    value: &'a str,
+}
+
+fn service_router_options(args: &[String]) -> Result<Vec<ServiceRouterOption<'_>>, String> {
+    let mut options = Vec::new();
+    let mut words = args.iter().enumerate();
+    while let Some((index, word)) = words.next() {
+        let (flag, inline) = word
+            .split_once('=')
+            .map_or((word.as_str(), None), |(k, v)| (k, Some(v)));
+        if !SERVICE_ROUTER_VALUE_FLAGS.contains(&flag) {
+            continue;
+        }
+        let value = if let Some(value) = inline {
+            value
+        } else {
+            let Some((_, value)) = words.next() else {
+                return Err(format!("{flag} requires a value"));
+            };
+            if value.starts_with("--") {
+                return Err(format!(
+                    "{flag} requires a value (write {flag}=VALUE for a value that starts with --)"
+                ));
+            }
+            value
+        };
+        options.push(ServiceRouterOption { index, flag, value });
+    }
+    Ok(options)
+}
+
+#[derive(Default)]
+struct ServiceRouterCredentials<'a> {
+    router: Option<&'a str>,
+    api: Option<&'a str>,
+    wakeup: Option<&'a str>,
+    bearer: Vec<Vec<u8>>,
+}
+
+impl<'a> ServiceRouterCredentials<'a> {
+    fn redact(options: &[ServiceRouterOption<'a>], masked: &mut [String]) -> Self {
+        let mut credentials = Self::default();
+        for &ServiceRouterOption { index, flag, value } in options {
+            let slot = match flag {
+                "--router-token" => Some(&mut credentials.router),
+                "--api-token" => Some(&mut credentials.api),
+                "--wakeup-token" => Some(&mut credentials.wakeup),
+                "--bearer-token" => None,
+                _ => continue,
+            };
+            if masked[index] == flag {
+                masked[index + 1] = "<redacted>".to_owned();
+            } else {
+                masked[index] = format!("{flag}=<redacted>");
+            }
+            if let Some(slot) = slot {
+                slot.get_or_insert(value);
+            } else {
+                credentials.bearer.push(value.as_bytes().to_vec());
+            }
+        }
+        credentials
+    }
+}
+
+fn run_service_router_cli(original: &[String]) -> Result<(), String> {
+    let options = service_router_options(original)?;
+    let mut masked = original.to_vec();
+    let credentials = ServiceRouterCredentials::redact(&options, &mut masked);
+    let args = masked.as_slice();
     let listen_addr: SocketAddr = parse_str_flag(args, "--listen")
         .unwrap_or("127.0.0.1:0")
         .parse()
@@ -624,10 +745,11 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         "least-loaded" => BalancingPolicy::LeastLoadedReported {
             max_staleness_ms: load_ttl_ms,
         },
-        other => {
-            return Err(format!(
-                "invalid --policy `{other}` (expected round-robin|least-in-flight|bounded-hash|least-loaded)"
-            ));
+        _ => {
+            return Err(
+                "invalid --policy (expected round-robin|least-in-flight|bounded-hash|least-loaded)"
+                    .into(),
+            );
         }
     };
 
@@ -645,10 +767,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let tokens: Vec<Vec<u8>> = parse_all_str_flags(args, "--bearer-token")
-        .into_iter()
-        .map(|t| t.as_bytes().to_vec())
-        .collect();
+    let tokens = credentials.bearer;
     let public = args.iter().any(|a| a == "--public");
     let api_addr = parse_str_flag(args, "--api")
         .map(|raw| {
@@ -663,8 +782,8 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         return Err("--public and --bearer-token contradict each other: pick one".to_owned());
     }
 
-    let router_token_flag = parse_str_flag(args, "--router-token");
-    let api_token_flag = parse_str_flag(args, "--api-token");
+    let router_token_flag = credentials.router;
+    let api_token_flag = credentials.api;
     let api_token_file_flag = parse_str_flag(args, "--api-token-file");
     let token_sources = usize::from(router_token_flag.is_some())
         + usize::from(api_token_flag.is_some())
@@ -706,6 +825,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         );
     }
 
+    let tun_options = service_router_tun::TunOptions::parse(&options)?;
     let api_client_cfg = match api_addr {
         Some(addr) => {
             let client = ApiClientConfig::new(addr);
@@ -733,6 +853,10 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
+    let tun = tun_options
+        .map(|options| options.start(api_client_cfg.as_ref()))
+        .transpose()?;
+    let tun_suffix = tun.as_ref().map_or("", |tun| tun.ready_suffix.as_str());
     let auth_feed = match &api_client_cfg {
         Some(client) => {
             let mut cfg = ServiceAuthFeedConfig::new(client.clone(), &service_id, tenant_id);
@@ -785,7 +909,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
                 .expect("api_directory created for --api-host-check"),
         );
         let addr = api_addr.expect("validated --api required for --scale-from-zero");
-        let wakeup_client = if let Some(wakeup_tok) = parse_str_flag(args, "--wakeup-token") {
+        let wakeup_client = if let Some(wakeup_tok) = credentials.wakeup {
             ApiClientConfig::new(addr).with_bearer_token(wakeup_tok)
         } else {
             api_client_cfg
@@ -889,26 +1013,39 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
 
     let mut router =
         ServiceRouter::start(cfg, pool).map_err(|e| format!("start service-router: {e}"))?;
+    let print_ready = |line: std::fmt::Arguments<'_>| {
+        writeln!(std::io::stdout().lock(), "{line}")
+            .map_err(|e| format!("write service-router ready line: {e}"))
+    };
     if api_host_check {
-        println!(
-            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} members=api",
+        print_ready(format_args!(
+            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} members=api{tun_suffix}",
             service_id,
             router.local_addr(),
             policy_str,
-        );
+        ))?;
     } else {
-        println!(
-            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}",
+        print_ready(format_args!(
+            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}{tun_suffix}",
             service_id,
             router.local_addr(),
             policy_str,
             backends.len()
-        );
+        ))?;
     }
 
     if let Some(ms) = run_ms {
         thread::sleep(Duration::from_millis(ms));
         let _ = router.drain_and_shutdown(drain_timeout);
+        #[cfg(target_os = "linux")]
+        if let Some(mut tun) = tun {
+            tun.node.shutdown();
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "service-router stopped tunnel_auth_drops={}",
+                tun.node.stats().tunnel_auth_drops
+            );
+        }
     } else {
         loop {
             thread::sleep(Duration::from_secs(60));
@@ -1092,7 +1229,13 @@ fn print_usage() {
         "Usage: rvisor-infra-edge <command> [options]\n\n\
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
+         \x20   Development daemon. The unkeyed --tunnel accepts unsigned same-region frames and requires loopback. For a keyed tunnel use service-router --tun --tunnel-key-file.\n\
          \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--auth-poll-ms MS] [--api-host-check [--host-cache-ttl-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS] [--load-report-ms MS]]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
+         \x20   [--tun NAME --tunnel-bind IP:PORT --tunnel-key-file PATH --region ID --edge-ingress-addr IPV6] (requires Linux CAP_NET_ADMIN and --api with a well-formed credential at startup; the key file holds a nonzero key of 64 hex digits with an optional final newline)\n\
+         \x20   Every service-router option that takes a value requires an operand. With or without --tun, write --option=VALUE when VALUE starts with --.\n\
+         \x20   The edge checks the TUN options and API credential before creating the device. Errors in other options can occur later. Every failed start releases the device.\n\
+         \x20   The API's locations route accepts the admin key, the ingress signer token, or a scoped router token for a job in its own service's pool and tenant. Host lookup takes only a bearer token, so give the edge a router token (--router-token; scoped, or the admin key) when both calls are needed.\n\
+         \x20   The edge brings up NAME with the fd00:7276:3::/48 ingress address as a /128. Configure the host route with: ip -6 route add fd00:7276::/48 dev NAME src IPV6\n\
          \x20   (with --api-host-check, the API directory owns pool membership and replaces --policy at the first applied lookup; --backend is refused; --scale-from-zero enables the cold-start coordinator and periodic load reporter, raising --cold-start-timeout-ms ceiling from 60000 ms to 600000 ms; --load-report-ms defaults to 5000, range 1000..=20000 so three periods fit the API's 60 s demand entry)\n\
          \x20 attach-proxy [--listen ADDR] [--ticket-pubkey KID:HEX64 ...] [--ticket-pubkey-file KID:PATH ...] [--route SHARD:SEQ=ADDR[@EPOCH] ...] [--control-prefix HEX12] [--warden-auth-key KEY] [--connect-timeout-ms MS] [--handshake-timeout-ms MS] [--run-ms MS]\n\
          \x20 bench-t10 [--full|--quick]              Run T10 Decision 7 port-block strategy benchmark\n\
@@ -1100,4 +1243,60 @@ fn print_usage() {
          \x20 bench-sni [--connections N] [--payload B] Measure SNI TCP proxy overhead\n\
          \x20 help                                    Show this usage message"
     );
+}
+
+#[cfg(test)]
+mod service_router_option_tests {
+    use super::*;
+
+    #[test]
+    fn value_lookups_have_service_router_option_boundaries() {
+        let source = include_str!("lib.rs")
+            .split_once("fn run_service_router_cli(")
+            .unwrap()
+            .1
+            .split_once("\nfn ")
+            .unwrap()
+            .0;
+        let compact: String = source.split_whitespace().collect();
+        for lookup in ["parse_str_flag(", "parse_all_str_flags(", "parse_u64_flag("] {
+            for call in compact.split(lookup).skip(1) {
+                let flag = call
+                    .split_once(',')
+                    .unwrap()
+                    .1
+                    .strip_prefix('"')
+                    .unwrap()
+                    .split_once('"')
+                    .unwrap()
+                    .0;
+                assert!(SERVICE_ROUTER_VALUE_FLAGS.contains(&flag), "missing {flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn redaction_uses_the_validated_option_boundaries() {
+        let args = [
+            "--service-id=--tun",
+            "--router-token=--policy=secret",
+            "--bearer-token",
+            "second",
+        ]
+        .map(str::to_owned);
+        let options = service_router_options(&args).unwrap();
+        let mut masked = args.clone();
+        let credentials = ServiceRouterCredentials::redact(&options, &mut masked);
+        assert_eq!(credentials.router, Some("--policy=secret"));
+        assert_eq!(credentials.bearer, [b"second"]);
+        assert_eq!(
+            masked,
+            [
+                "--service-id=--tun",
+                "--router-token=<redacted>",
+                "--bearer-token",
+                "<redacted>"
+            ]
+        );
+    }
 }

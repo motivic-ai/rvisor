@@ -9,7 +9,10 @@ another client. `run_workload_threaded` runs all clients locally.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+import os
 import random
+import secrets
 import struct
 import threading
 import time
@@ -22,12 +25,15 @@ from .ports import (
     CAP_COUNTER,
     CAP_DICT,
     CAP_DICT_CAS,
+    CAP_FUTURE,
     CAP_LOCK,
     CAP_QUEUE,
     CAP_RING,
     CounterAdapter,
     CounterPort,
     DictPort,
+    FutureAdapter,
+    FutureControlPort,
     LockAdapter,
     LockPort,
     QueuePort,
@@ -47,6 +53,7 @@ WORKLOAD_QUEUE_REVISIONS = "queue_revisions"
 WORKLOAD_COUNTER_CONTEND = "counter_contend"
 WORKLOAD_LOCK_FENCING = "lock_fencing"
 WORKLOAD_RING_FANOUT = "ring_fanout"
+WORKLOAD_FUTURE_WAKEUP = "future_wakeup"
 
 ALL_WORKLOADS: tuple[str, ...] = (
     WORKLOAD_DICT_RW,
@@ -56,6 +63,7 @@ ALL_WORKLOADS: tuple[str, ...] = (
     WORKLOAD_COUNTER_CONTEND,
     WORKLOAD_LOCK_FENCING,
     WORKLOAD_RING_FANOUT,
+    WORKLOAD_FUTURE_WAKEUP,
 )
 COMPARABLE_WORKLOADS: tuple[str, ...] = (
     WORKLOAD_DICT_RW,
@@ -71,6 +79,7 @@ WORKLOAD_CAPABILITIES: dict[str, frozenset[str]] = {
     WORKLOAD_COUNTER_CONTEND: frozenset({CAP_COUNTER}),
     WORKLOAD_LOCK_FENCING: frozenset({CAP_LOCK, CAP_DICT_CAS}),
     WORKLOAD_RING_FANOUT: frozenset({CAP_RING}),
+    WORKLOAD_FUTURE_WAKEUP: frozenset({CAP_FUTURE}),
 }
 
 
@@ -114,6 +123,9 @@ class WorkloadConfig:
     retry_backoff_s: float = 0.02
     max_retry_backoff_s: float = 0.1
     final_read_timeout_s: float = 30.0
+    waiter_counts: tuple[int, ...] = (1,)
+    future_wait_timeout_s: float = 5.0
+    future_clock_domain: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1046,6 +1058,138 @@ class RingReaderClient:
         _drain_until_idle(drain_step, self._config, "ring_fanout", idle_sleep_s=0.01)
 
 
+# A fork inherits the nonce but gets a different pid. Independent hosts need no shared clock.
+_PROCESS_NONCE = secrets.token_hex(16)
+
+
+def future_labels(adapter: Adapter) -> dict[str, str]:
+    labels = adapter.labels()
+    if labels.get("runtime") == "rvisor" and labels["durability"] == "memory":
+        return {**labels, "durability": "durable"}
+    return labels
+
+
+def _future_meta(config: WorkloadConfig, waiter_count: int) -> dict[str, Any]:
+    if waiter_count < 1:
+        raise ValueError("waiter_count must be positive")
+    return {
+        "waiter_count": waiter_count,
+        "clock_domain": config.future_clock_domain or f"{_PROCESS_NONCE}-{os.getpid()}",
+    }
+
+
+class FutureResolverClient:
+    """Own the control half for one round. Only the bytes returned by create travel."""
+
+    def __init__(self, adapter: FutureAdapter, config: WorkloadConfig, client_id: str,
+                 round_index: int, waiter_count: int) -> None:
+        self.key = f"{config.name_prefix}:{client_id}:{round_index}:{waiter_count}"
+        self._adapter = adapter
+        self._meta = _future_meta(config, waiter_count)
+        self._client_id = client_id
+        self._value = encode_item_payload(self.key, config.payload_bytes)
+        self._control: FutureControlPort | None = None
+
+    def create(self, recorder: Any, *, intended_ns: int | None = None) -> bytes | None:
+        if self._control is not None:
+            raise ValueError("this round already has a future")
+        _, pair = _recorded_op(
+            recorder, WORKLOAD_FUTURE_WAKEUP, self._client_id, "create", self.key, None,
+            self._adapter.create_future, intended_ns=intended_ns, start_meta=self._meta,
+        )
+        if pair is None:
+            return None
+        handle, self._control = pair
+        return handle
+
+    def step(self, recorder: Any, *, intended_ns: int | None = None) -> str:
+        control = self._control
+        if control is None:
+            raise ValueError("create a future before resolving it")
+        outcome, _ = _recorded_op(
+            recorder, WORKLOAD_FUTURE_WAKEUP, self._client_id, "resolve", self.key, self._value.hex(),
+            lambda: control.resolve(self._value), intended_ns=intended_ns, start_meta=self._meta,
+        )
+        return outcome
+
+
+class FutureWaiterClient:
+    def __init__(self, adapter: FutureAdapter, config: WorkloadConfig, client_id: str,
+                 key: str, waiter_count: int, handle: bytes) -> None:
+        self._reader = adapter.open_future(handle)
+        self._key = key
+        self._client_id = client_id
+        self.timed_out = False
+        self._timeout = config.future_wait_timeout_s
+        self._meta = _future_meta(config, waiter_count)
+
+    def step(self, recorder: Any, *, timeout: float | None = None, intended_ns: int | None = None,
+             started: Callable[[], None] | None = None) -> tuple[str, bytes | None]:
+        seconds = self._timeout if timeout is None else timeout
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("future wait timeout must be finite and non-negative")
+
+        def wait() -> bytes | None:
+            if started is not None:
+                started()
+            return self._reader.wait(seconds)
+
+        outcome, value = _recorded_op(
+            recorder, WORKLOAD_FUTURE_WAKEUP, self._client_id, "wait", self._key, None, wait,
+            start_meta={**self._meta, "timeout_s": seconds}, intended_ns=intended_ns,
+            end_value=lambda v: None if v is None else v.hex(),
+        )
+        self.timed_out = outcome == OUTCOME_OK and value is None
+        return outcome, value
+
+    def final_read(self, recorder: Any, *, intended_ns: int | None = None) -> None:
+        """After the resolver and all primary waits finish, read the future once without blocking."""
+        _recorded_op(
+            recorder, WORKLOAD_FUTURE_WAKEUP, self._client_id, "final_read", self._key, None,
+            lambda: self._reader.wait(0.0), intended_ns=intended_ns, start_meta=self._meta,
+            end_value=lambda v: None if v is None else v.hex(),
+        )
+
+
+def run_future_wakeup(adapter: FutureAdapter, config: WorkloadConfig, recorder: Any, *,
+                      stop_event: threading.Event | None = None) -> None:
+    if not config.waiter_counts or min(config.waiter_counts) < 1:
+        raise ValueError("supply positive waiter counts")
+    started_at = time.monotonic()
+    round_index = 0
+    while config.ops_per_client is None or round_index < config.ops_per_client:
+        for i, count in enumerate(config.waiter_counts):
+            deadline = _effective_deadline(started_at, config, recorder)
+            if (stop_event is not None and stop_event.is_set()) or (
+                deadline is not None and time.monotonic() >= deadline
+            ):
+                return
+            index = round_index * len(config.waiter_counts) + i
+            resolver = FutureResolverClient(adapter, config, "future-resolver", index, count)
+            handle = resolver.create(recorder)
+            if handle is None:
+                _backoff_sleep(config.retry_backoff_s, config, deadline)
+                continue
+            ready = threading.Semaphore(0)
+            waiters = [
+                FutureWaiterClient(adapter, config, f"future-w{j}", resolver.key, count, handle)
+                for j in range(count)
+            ]
+
+            def resolve() -> None:
+                until = time.monotonic() + config.final_read_timeout_s
+                for _ in waiters:
+                    if not ready.acquire(timeout=max(0.0, until - time.monotonic())):
+                        raise WorkloadIncomplete("future waiter did not start")
+                resolver.step(recorder)
+
+            _run_parallel([lambda w=w: w.step(recorder, started=ready.release) for w in waiters] + [resolve])
+            for waiter in waiters:
+                if waiter.timed_out:
+                    waiter.final_read(recorder)
+        round_index += 1
+
+
 # ---------------------------------------------------------------------------
 # Local Multi-Thread Orchestrator
 # ---------------------------------------------------------------------------
@@ -1130,6 +1274,10 @@ def run_workload_threaded(
     """Run all clients of `workload` locally in threads against `adapter`."""
     validate_capabilities(adapter, workload)
     n = max(1, int(config.num_clients))
+
+    if workload == WORKLOAD_FUTURE_WAKEUP:
+        run_future_wakeup(adapter, config, recorder, stop_event=stop_event)  # type: ignore[arg-type]
+        return
 
     if workload == WORKLOAD_DICT_RW:
         clients = [DictRwClient(adapter, config, f"dict-c{i}", i) for i in range(n)]

@@ -165,8 +165,12 @@ impl TenantAliasDirectory {
 
     /// Bind an alias on the job's derived private network or on a mesh.
     ///
-    /// Enforces exclusive per-tenant ownership of each `network_id` so one tenant
-    /// can never overwrite or delete another tenant's internal DNS entries.
+    /// Each `network_id` has one owning tenant, so one tenant can never overwrite or delete
+    /// another tenant's internal DNS entries.
+    ///
+    /// The caller must pass the tenant that owns `job_id` according to its create record: this
+    /// directory has no job store to check it against. The first bind on a job's home network
+    /// claims it for the tenant given, so a wrong tenant keeps the job's owner from binding there.
     pub fn set(
         &self,
         tenant_id: TenantId,
@@ -1386,6 +1390,27 @@ impl IngressDirectory {
             Some(r) => (Some(r.target.clone()), ServicePoolVersion(Some(r.version))),
             None => (None, ServicePoolVersion(None)),
         }
+    }
+
+    /// Whether a routable route of `tenant_id` lists `job_id` as a replica of `service_id`'s pool.
+    pub(crate) fn pool_has_replica(
+        &self,
+        tenant_id: TenantId,
+        service_id: &str,
+        job_id: JobId,
+    ) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.service_hosts.get(service_id).is_some_and(|hosts| {
+            hosts.iter().filter_map(|h| guard.routes.get(h)).any(|r| {
+                r.tenant_id == tenant_id
+                    && is_route_routable(r, &guard)
+                    && matches!(
+                        &r.target,
+                        IngressTarget::ReplicaPool { replicas, .. }
+                            if replicas.iter().any(|rep| rep.job_id == job_id)
+                    )
+            })
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

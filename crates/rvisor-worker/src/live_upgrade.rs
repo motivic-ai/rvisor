@@ -1383,7 +1383,9 @@ impl StandbyHandoverSession {
         let net = match (self.standby_net, self.standby_switch_sock) {
             (Some(standby_net), Some(switch_sock)) => {
                 propagate_socket_timeouts(handover_sock, &switch_sock)?;
-                Some(standby_net.commit_from_peer(&switch_sock)?)
+                // Control will stop and report jobs whose NIC was left out in #2522.
+                let (net, _left_out) = standby_net.commit_from_peer(&switch_sock)?;
+                Some(net)
             }
             _ => None,
         };

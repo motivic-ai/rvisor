@@ -12,12 +12,14 @@ use std::fs;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::thread;
 
 use rvisor_blob::LocalDirStore;
 use rvisor_image::{
-    ImageError, ROOT_LOWER_ALIGN, XATTR_SECURITY_CAPABILITY, build_root_lower, build_root_upper,
-    root_lower_key,
+    ImageError, ROOT_LOWER_ALIGN, RootLower, XATTR_SECURITY_CAPABILITY, build_root_lower,
+    build_root_upper, ensure_root_lower, root_lower_key,
 };
 
 #[allow(dead_code)]
@@ -383,8 +385,9 @@ fn rich_image_attributes_content_links_devices_xattrs_and_mtimes() {
 
     let root = fs_.inode(fs_.root);
     assert_eq!((root.mode, root.mtime), (0o040_755, 1_700_000_000));
-    // `.`, `..`, and one more for each of dev, etc, hard, opt and var.
-    assert_eq!(root.links, 7);
+    // `.`, `..`, one more for each of dev, etc, hard, opt and var, and for the added proc, run
+    // and sys.
+    assert_eq!(root.links, 10);
 
     let etc_app = fs_.at("/etc/app");
     assert_eq!(etc_app.mode, 0o040_750);
@@ -743,7 +746,55 @@ fn the_lower_accepts_a_tree_over_the_root_disk_budgets() {
         );
     }
     let stats = build_root_lower(&store, &id, &tmp.path.join("lower")).unwrap();
-    assert_eq!((stats.inode_count, stats.file_bytes), (2, size));
+    assert_eq!((stats.inode_count, stats.file_bytes), (6, size));
+}
+
+#[test]
+fn the_root_has_the_inits_mountpoints_and_keeps_the_images_own() {
+    let tmp = TempDir::new("mountpoints");
+    let (out, stats) = lower_of(&tmp, |store, b| {
+        b.add_dir(&[b"proc"], NodeSpec::dir(0o555).owner(7, 8).mtime(9, 0));
+        b.add_file(store, &[b"proc", b"kept"], b"k", NodeSpec::file(0o644));
+        b.add_symlink(&[b"run"], b"var/run", NodeSpec::symlink());
+    });
+    let fs_ = Erofs::open(&out);
+    let root = fs_.inode(fs_.root);
+    let names: Vec<_> = fs_
+        .readdir(&root)
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .filter(|name| !name.starts_with(b"."))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            b"dev".to_vec(),
+            b"proc".into(),
+            b"run".into(),
+            b"sys".into()
+        ]
+    );
+    assert_eq!(root.links, 5);
+    for added in ["/dev", "/sys"] {
+        let dir = fs_.at(added);
+        assert_eq!(
+            (dir.mode, dir.uid, dir.gid, dir.mtime, dir.nsec, dir.links),
+            (0o040755, 0, 0, 0, 0, 2),
+            "{added}"
+        );
+        assert_eq!(fs_.readdir(&dir).len(), 2, "{added}");
+    }
+    let proc = fs_.at("/proc");
+    assert_eq!(
+        (proc.mode, proc.uid, proc.gid, proc.mtime),
+        (0o040555, 7, 8, 9)
+    );
+    assert_eq!(fs_.data(&fs_.at("/proc/kept")), b"k");
+    let run = fs_.at("/run");
+    assert_eq!(run.mode & 0o170000, 0o120000);
+    assert_eq!(fs_.data(&run), b"var/run");
+    assert_eq!(stats.inode_count, 6);
+    fsck(&out);
 }
 
 #[test]
@@ -793,7 +844,8 @@ fn empty_or_nul_image_symlinks_leave_no_lower_or_temporary_file() {
 fn lookup_zero_fills_the_last_directory_block_after_its_logical_end() {
     let tmp = TempDir::new("dir-tail");
     let (out, _) = lower_of(&tmp, |store, b| {
-        b.add_file(store, &[b"last"], b"", NodeSpec::file(0o644));
+        // Sorts after the added `sys`.
+        b.add_file(store, &[b"tail"], b"", NodeSpec::file(0o644));
     });
     let fs_ = Erofs::open(&out);
     let mut dir = fs_.inode(fs_.root);
@@ -808,9 +860,9 @@ fn lookup_zero_fills_the_last_directory_block_after_its_logical_end() {
         .write_all_at(b"X", fs_.block_at(&dir, 0) as u64 + dir.size)
         .unwrap();
     let dir = fs_.inode(fs_.root);
-    assert!(fs_.lookup(&dir, b"last").is_some());
-    assert!(fs_.lookup(&dir, b"lastX").is_none());
-    assert_eq!(fs_.readdir(&dir).last().unwrap().0, b"last");
+    assert!(fs_.lookup(&dir, b"tail").is_some());
+    assert!(fs_.lookup(&dir, b"tailX").is_none());
+    assert_eq!(fs_.readdir(&dir).last().unwrap().0, b"tail");
 }
 
 #[test]
@@ -927,6 +979,149 @@ fn two_builds_are_the_same_bytes_and_the_key_is_the_images() {
     let (other, other_stats) = build("c.erofs", &other_id);
     assert_ne!(other_stats.lower_key, first_stats.lower_key);
     assert_ne!(other[1024 + 48..1024 + 64], first[1024 + 48..1024 + 64]);
+}
+
+#[test]
+fn ensure_builds_once_hands_the_lower_out_open_and_builds_over_what_is_not_the_keys() {
+    let tmp = TempDir::new("ensure");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let (image_id, _, _) = build_rich_image(&store);
+    let direct = tmp.path.join("direct.erofs");
+    build_root_lower(&store, &image_id, &direct).expect("build_root_lower");
+    let want = fs::read(&direct).unwrap();
+    let read = |lower: &RootLower| {
+        let mut bytes = vec![0; want.len()];
+        lower.file.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    };
+    // The directory is made by the first build.
+    let cache = tmp.path.join("cache").join("lowers");
+    let ensure = || ensure_root_lower(&store, &image_id, &cache).expect("ensure_root_lower");
+
+    let first = ensure();
+    assert!(first.built);
+    let key = rvisor_blob::hex_encode(&root_lower_key(&image_id));
+    assert_eq!(first.path, cache.join(format!("{key}.erofs")));
+    assert_eq!(fs::read(&first.path).unwrap(), want);
+
+    let again = ensure();
+    assert!(!again.built);
+    assert_eq!(
+        again.file.metadata().unwrap().ino(),
+        first.file.metadata().unwrap().ino()
+    );
+
+    // With its name removed an open lower still reads, and the next call builds another.
+    fs::remove_file(&first.path).unwrap();
+    assert_eq!(read(&first), want);
+    assert!(ensure().built);
+
+    // A file cut short is built over.
+    let cut = fs::metadata(&first.path).unwrap().len() - BS as u64;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&first.path)
+        .unwrap()
+        .set_len(cut)
+        .unwrap();
+    let rebuilt = ensure();
+    assert!(rebuilt.built);
+    assert_eq!(read(&rebuilt), want);
+
+    // So is another image's lower under this name.
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    let (other_id, _) = b.finish(&store);
+    build_root_lower(&store, &other_id, &first.path).expect("build_root_lower");
+    let rebuilt = ensure();
+    assert!(rebuilt.built);
+    assert_eq!(read(&rebuilt), want);
+    assert!(!ensure().built);
+
+    // So is a link under the name, here to a lower of the key: the name handed out is a file
+    // that a hard link of it reads as.
+    fs::remove_file(&first.path).unwrap();
+    std::os::unix::fs::symlink("../../direct.erofs", &first.path).unwrap();
+    assert_eq!(fs::read(&first.path).unwrap(), want);
+    let rebuilt = ensure();
+    assert!(rebuilt.built);
+    assert!(fs::symlink_metadata(&rebuilt.path).unwrap().is_file());
+    let linked = tmp.path.join("linked.erofs");
+    fs::hard_link(&rebuilt.path, &linked).unwrap();
+    assert_eq!(fs::read(&linked).unwrap(), want);
+
+    // A directory under the name is an error, and stays.
+    fs::remove_file(&first.path).unwrap();
+    fs::create_dir(&first.path).unwrap();
+    let refused = ensure_root_lower(&store, &image_id, &cache).unwrap_err();
+    assert!(matches!(refused, ImageError::Io(_)), "{refused:?}");
+    assert!(first.path.is_dir());
+}
+
+#[test]
+fn a_build_removes_the_temporary_files_a_crash_left_for_its_key() {
+    let tmp = TempDir::new("ensure-left");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let (image_id, _, _) = build_rich_image(&store);
+    let cache = tmp.path.join("cache");
+    fs::create_dir(&cache).unwrap();
+    let key = rvisor_blob::hex_encode(&root_lower_key(&image_id));
+    // Every temporary name this process could take for the key next, as a worker restarted
+    // under its old process id would find them, and one of another key.
+    let pid = std::process::id();
+    for seq in 0..4096 {
+        fs::write(cache.join(format!(".{key}.erofs.tmp-{pid}-{seq}")), b"").unwrap();
+    }
+    let other = format!(".{}.erofs.tmp-1-0", "0".repeat(key.len()));
+    fs::write(cache.join(&other), b"").unwrap();
+
+    let lower = ensure_root_lower(&store, &image_id, &cache).expect("ensure_root_lower");
+    assert!(lower.built);
+    let mut names: Vec<String> = fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [other, format!("{key}.erofs"), format!("{key}.lock")]
+    );
+}
+
+#[test]
+fn of_several_callers_one_builds_and_all_get_its_file() {
+    let tmp = TempDir::new("ensure-many");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let (image_id, _, _) = build_rich_image(&store);
+    let cache = tmp.path.join("cache");
+    let barrier = Barrier::new(8);
+    let lowers: Vec<RootLower> = thread::scope(|scope| {
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    ensure_root_lower(&store, &image_id, &cache).expect("ensure_root_lower")
+                })
+            })
+            .collect();
+        callers.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+    assert_eq!(lowers.iter().filter(|lower| lower.built).count(), 1);
+    let ino = lowers[0].file.metadata().unwrap().ino();
+    assert!(
+        lowers
+            .iter()
+            .all(|lower| lower.file.metadata().unwrap().ino() == ino)
+    );
+
+    // The lower and its lock, and no temporary file.
+    let key = rvisor_blob::hex_encode(&root_lower_key(&image_id));
+    let mut names: Vec<String> = fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [format!("{key}.erofs"), format!("{key}.lock")]);
 }
 
 #[test]

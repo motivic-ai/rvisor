@@ -376,6 +376,8 @@ pub struct MachineConfig {
     pub ram_bytes: u64,
     /// Number of vCPUs (`1..=MAX_VCPUS` for the target architecture).
     pub vcpus: u8,
+    /// Optional initial RAM disk supplied at boot.
+    pub initrd: Option<Vec<u8>>,
     /// Extra kernel command-line arguments appended after the machine's own arguments.
     pub extra_cmdline: String,
     /// Configuration for the primary virtio console device (`hvc0`).
@@ -662,6 +664,7 @@ mod private {
         pub has_root_disk: bool,
         pub root_read_only: bool,
         pub mmio_devices: &'a [(u64, u32)],
+        pub initrd: Option<&'a [u8]>,
         pub extra_cmdline: &'a str,
     }
 
@@ -681,9 +684,23 @@ mod private {
     {
         const MAX_VCPUS: u8;
         const VIRTIO_MMIO_SIZE: u64;
-        /// Exclusive end of the guest physical addresses device memory may take.
-        const DEVICE_MEMORY_END: u64;
+        /// Upper bound known from the layout alone, before decoding a saved machine view.
+        const LAYOUT_END: u64 = u64::MAX;
         const SNAPSHOT_MAGIC: &'static [u8; 8];
+
+        /// Exclusive end of the guest physical addresses of a built or saved machine view.
+        fn physical_address_end(_view: &[u8]) -> Result<u64, Error> {
+            Ok(Self::LAYOUT_END)
+        }
+
+        /// Guest physical `(address, len)` ranges KVM may access while a saved ISA state is set.
+        fn restore_accesses(
+            _config: &(Self::VmConfig, Vec<Self::VcpuConfig>),
+            _view: &[u8],
+            _state: &[u8],
+        ) -> Result<Vec<(u64, u64)>, PlatformError> {
+            Err(PlatformError::Unsupported)
+        }
 
         fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error>;
 
@@ -1173,6 +1190,10 @@ pub(crate) struct UnbootedMachine<A: private::VividArch> {
 }
 
 impl<A: private::VividArch> UnbootedMachine<A> {
+    pub(crate) fn view_digest(&self) -> [u8; 32] {
+        crate::snapshot::view_digest(A::SNAPSHOT_MAGIC, A::machine_view(&self.machine))
+    }
+
     pub(crate) fn new(config: MachineConfig) -> Result<Self, Error> {
         if config.vcpus == 0 || config.vcpus > A::MAX_VCPUS {
             return Err(Error::InvalidVcpuCount);
@@ -1211,7 +1232,8 @@ fn build_unbooted<A: private::VividArch>(
     machine: KvmMachine<A>,
     mapped_pieces: Option<&[RegionPiece<'_>]>,
 ) -> Result<UnbootedMachine<A>, Error> {
-    let placed = place_mapped::<A>(config.ram_bytes, &config.extra.mapped)?;
+    let limit = physical_address_end::<A>(A::machine_view(&machine), config.ram_bytes, regions)?;
+    let placed = place_mapped::<A>(config.ram_bytes, &config.extra.mapped, limit)?;
     let built_config = BuiltConfig {
         ram_bytes: config.ram_bytes,
         vcpus: config.vcpus,
@@ -1563,10 +1585,38 @@ fn finish_shared<A: private::VividArch>(
     })
 }
 
+/// Checks RAM against the view before allocating backing, and returns the limit for devices.
+fn physical_address_end<A: VividArch>(
+    view: &[u8],
+    ram_bytes: u64,
+    regions: &[(GuestAddress, u64)],
+) -> Result<u64, Error> {
+    let limit = A::physical_address_end(view)?;
+    // ram_regions returns ascending regions and checks their ends for overflow.
+    if regions
+        .last()
+        .is_some_and(|&(base, len)| base.raw() + len > limit)
+    {
+        return Err(Error::RamSizeOverflow { bytes: ram_bytes });
+    }
+    Ok(limit)
+}
+
+fn mapped_end(start: GuestAddress, len: u64, limit: u64) -> Result<u64, Error> {
+    start
+        .raw()
+        .checked_add(len)
+        .filter(|&end| end <= limit)
+        .ok_or(Error::Device(
+            "a mapped file does not fit in the guest's address space",
+        ))
+}
+
 /// Where each mapped device's memory goes and how long it is, in the order given.
 fn place_mapped<A: private::VividArch>(
     ram_bytes: u64,
     mapped: &[Mapped],
+    limit: u64,
 ) -> Result<Vec<(GuestAddress, u64)>, Error> {
     let mut next = A::device_memory_start(ram_bytes);
     let mut placed = Vec::with_capacity(mapped.len());
@@ -1586,14 +1636,7 @@ fn place_mapped<A: private::VividArch>(
         let start = next.ok_or(Error::Device(
             "no guest address available for a mapped file",
         ))?;
-        let end = start
-            .raw()
-            .checked_add(len)
-            .filter(|&end| end <= A::DEVICE_MEMORY_END)
-            .ok_or(Error::Device(
-                "a mapped file does not fit in the guest's address space",
-            ))?;
-        next = Some(GuestAddress(end));
+        next = Some(GuestAddress(mapped_end(start, len, limit)?));
         placed.push((start, len));
     }
     Ok(placed)
@@ -1659,7 +1702,7 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
         return Err(Error::InvalidVcpuCount);
     }
     let regions = A::ram_regions(config.ram_bytes)?;
-    let placed = place_mapped::<A>(config.ram_bytes, &config.extra.mapped)?;
+    let placed = place_mapped::<A>(config.ram_bytes, &config.extra.mapped, A::LAYOUT_END)?;
     let (console_dev, console_handle) = Console::new(
         config.console.output_capacity,
         config.console.input_capacity,
@@ -1672,6 +1715,11 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
 
     let decoded = decode_snapshot(A::SNAPSHOT_MAGIC, A::MAX_VCPUS, state)?;
     check_config_match(&decoded.config, &target_cfg)?;
+    let limit = physical_address_end::<A>(decoded.machine_view, config.ram_bytes, &regions)?;
+    // Devices are contiguous and in ascending order. Checking the last includes them all.
+    if let Some(&(start, len)) = placed.last() {
+        mapped_end(start, len, limit)?;
+    }
 
     let (vm_cfg, vcpu_cfgs) = A::decode_config(decoded.platform_config).map_err(Error::Platform)?;
     if vm_cfg != A::vm_config() {
@@ -1907,6 +1955,7 @@ impl<A: private::VividArch> Machine<A> {
     where
         R: Read + Seek,
     {
+        let initrd = config.initrd.take();
         let extra_cmdline = core::mem::take(&mut config.extra_cmdline);
         let unbooted = UnbootedMachine::<A>::new(config)?;
         let kernel = A::load_kernel(&unbooted.mem, kernel_image)?;
@@ -1920,6 +1969,7 @@ impl<A: private::VividArch> Machine<A> {
                 has_root_disk: unbooted.has_root_disk,
                 root_read_only: unbooted.root_read_only,
                 mmio_devices: &unbooted.mmio_specs,
+                initrd: initrd.as_deref(),
                 extra_cmdline: &extra_cmdline,
             },
         )?;
@@ -1943,10 +1993,11 @@ impl<A: private::VividArch> Machine<A> {
     /// execution from the saved point.
     ///
     /// Refuses any configuration mismatch (reporting the differing field) before opening KVM,
-    /// allocating RAM, or reading from `ram`. `extra_cmdline` and `output_capacity` need not match
-    /// the saved machine. On x86-64 a state from another machine view, an ISA state of the wrong
-    /// structure and a TSC frequency KVM will not set are refused on the fresh KVM machine, before
-    /// RAM is allocated or `ram` is read; a register value KVM rejects is found after.
+    /// allocating RAM, or reading from `ram`. `initrd`, `extra_cmdline` and `output_capacity` need
+    /// not match the saved machine. On x86-64 a state from another machine view, an ISA state of
+    /// the wrong structure and a TSC frequency KVM will not set are refused on the fresh KVM
+    /// machine, before RAM is allocated or `ram` is read; a register value KVM rejects is found
+    /// after.
     pub fn restore(
         config: MachineConfig,
         state: &[u8],
@@ -1999,6 +2050,58 @@ impl<A: private::VividArch> Machine<A> {
         let shared = finish_shared(unbooted, String::new(), None);
         restore_into_shared(&shared, &validated.decoded, None)?;
         Ok(PreparedMachine { shared })
+    }
+
+    /// The RAM image ranges a restore of `state` may itself touch before the guest runs, as
+    /// sorted, merged, page-aligned `(image_offset, len)` pairs in the coordinates of
+    /// [`Self::restore_partial`]'s `missing`. A caller that places these in `prepare` gets a
+    /// restore that returns without calling its resolver. Needs neither KVM nor the RAM image.
+    ///
+    /// On x86-64 KVM may access these pages when the saved registers are set: each vCPU's
+    /// paravirtual wall clock, its enabled system-time page, and the page-directory pointers of
+    /// a vCPU in legacy PAE paging. A source that names no page in RAM adds nothing. Vivid's own
+    /// device restore reads no guest RAM.
+    ///
+    /// The list bounds what a restore touches; a restore need not touch all of it. KVM's setter
+    /// in Linux 5.15 leaves the system-time page until the vCPU runs, where the one in 6.1 and
+    /// 7.0 maps it at once, and a wall clock whose first page cannot be supplied is given up
+    /// before its second. On Linux 7.0, with every page supplied, the pages touched were the
+    /// list.
+    ///
+    /// What the guest and the device threads touch once the machine starts is not listed. The
+    /// state is decoded, not validated: for one that a restore refuses (a configuration that
+    /// does not match, registers KVM rejects) the list says nothing about that restore.
+    ///
+    /// arm64 has not been examined and returns [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)`.
+    pub fn restore_touched_ranges(state: &[u8]) -> Result<Vec<(u64, u64)>, Error> {
+        let decoded = decode_snapshot(A::SNAPSHOT_MAGIC, A::MAX_VCPUS, state)?;
+        let regions = A::ram_regions(decoded.config.ram_bytes)?;
+        let config = A::decode_config(decoded.platform_config).map_err(Error::Platform)?;
+        let accesses = A::restore_accesses(&config, decoded.machine_view, decoded.isa_state)
+            .map_err(Error::Platform)?;
+
+        let page = dirty_page_bytes();
+        let mut pages = Vec::new();
+        let mut image_base = 0;
+        for (base, len) in regions {
+            for &(addr, width) in &accesses {
+                if let Some(off) = addr.checked_sub(base.raw()).filter(|&off| off < len) {
+                    let last = off + width.min(len - off) - 1;
+                    pages.extend((off / page..=last / page).map(|p| image_base + p * page));
+                }
+            }
+            image_base += len;
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for off in pages {
+            match ranges.last_mut() {
+                Some((start, len)) if *start + *len == off => *len += page,
+                _ => ranges.push((off, page)),
+            }
+        }
+        Ok(ranges)
     }
 
     /// Rebuilds an unbooted Vivid machine from `config` and `state` whose guest RAM image is only
@@ -2382,6 +2485,76 @@ mod tests {
     use super::*;
 
     const VIRTIO_MMIO_SIZE: u64 = 0x1000;
+
+    /// A machine view whose CPUID.80000008H:EAX gives `bits` physical and 48 linear address bits.
+    #[cfg(target_arch = "x86_64")]
+    fn view_with_physical_bits(bits: u32) -> Vec<u8> {
+        let max_leaf = [0x8000_0000, 0, 0, 0x8000_0008, 0, 0, 0];
+        let widths = [0x8000_0008, 0, 0, 0x3000 | bits, 0, 0, 0];
+        [[4096, 2].as_slice(), &max_leaf, &widths]
+            .concat()
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mapped_devices_fit_up_to_the_cpuid_limit() {
+        use crate::x86_64::layout::{MIN_RAM_BYTES, MMIO_WINDOW_END};
+        use rvisor_kernel_platform::kvm::x86_64::X86_64;
+
+        let view = view_with_physical_bits(39);
+        let limit = X86_64::physical_address_end(&view).unwrap();
+        let capacity = (1 << 39) - MMIO_WINDOW_END;
+        let base = GuestAddress(MMIO_WINDOW_END);
+        let device = |len| {
+            Mapped::Lazy(LazyMapped {
+                len,
+                missing: None,
+                prepare: None,
+                resolve: Box::new(|_, _, _| unreachable!()),
+            })
+        };
+        let place = |devices: &[Mapped]| place_mapped::<X86_64>(MIN_RAM_BYTES, devices, limit);
+        let refused = Err(Error::Device(
+            "a mapped file does not fit in the guest's address space",
+        ));
+        assert_eq!(place(&[device(capacity)]), Ok(vec![(base, capacity)]));
+        assert_eq!(place(&[device(capacity + PMEM_ALIGN)]), refused);
+
+        let mut devices = vec![device(capacity - PMEM_ALIGN), device(PMEM_ALIGN)];
+        assert_eq!(
+            place(&devices),
+            Ok(vec![
+                (base, capacity - PMEM_ALIGN),
+                (GuestAddress((1 << 39) - PMEM_ALIGN), PMEM_ALIGN),
+            ])
+        );
+        devices.push(device(PMEM_ALIGN));
+        devices.push(device(0)); // The crossing is refused before inspecting the fourth device.
+        assert_eq!(place(&devices), refused);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn high_ram_ends_at_the_cpuid_limit_after_the_mmio_hole() {
+        use crate::x86_64::layout::{MMIO_WINDOW_END, MMIO_WINDOW_START, RAM_ALIGN, ram_regions};
+        use rvisor_kernel_platform::kvm::x86_64::X86_64;
+
+        let view = view_with_physical_bits(39);
+        let limit = 1 << 39;
+        let fits = limit - (MMIO_WINDOW_END - MMIO_WINDOW_START);
+        let check =
+            |bytes| physical_address_end::<X86_64>(&view, bytes, &ram_regions(bytes).unwrap());
+        assert_eq!(check(fits), Ok(limit));
+        assert_eq!(
+            check(fits + RAM_ALIGN),
+            Err(Error::RamSizeOverflow {
+                bytes: fits + RAM_ALIGN
+            })
+        );
+    }
 
     struct JoinOnDrop<T = ()>(Option<JoinHandle<T>>);
 

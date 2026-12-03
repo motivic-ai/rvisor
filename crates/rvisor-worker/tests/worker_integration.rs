@@ -7,7 +7,7 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -102,10 +102,19 @@ fn write_fake_warden_launcher(dir: &Path, mode: &str) -> PathBuf {
          exec \"{}\" --exact fake_warden_helper_mode --nocapture\n",
         exe.display()
     );
-    fs::write(&script_path, script).expect("write fake warden launcher");
-    let mut perms = fs::metadata(&script_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script_path, perms).expect("chmod launcher");
+    assert!(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#,
+                "write-script"
+            ])
+            .arg(&script_path)
+            .arg(script)
+            .status()
+            .unwrap()
+            .success()
+    );
     script_path
 }
 
@@ -1098,6 +1107,15 @@ fn restart_recovers_exit_journal_written_while_worker_down() {
 
 #[test]
 fn restart_reattaches_live_warden_and_terminates() {
+    restart_reattaches_and_terminates(JobRuntime::Rvisor);
+}
+
+#[test]
+fn restart_reattaches_live_vivid_without_a_monitor_configured() {
+    restart_reattaches_and_terminates(JobRuntime::Vivid);
+}
+
+fn restart_reattaches_and_terminates(runtime: JobRuntime) {
     let tmp = TempDir::new("rvisor-n4-reattach-live");
     let blob_dir = tmp.0.join("blobs");
     let journal_dir = tmp.0.join("journal");
@@ -1107,6 +1125,27 @@ fn restart_reattaches_live_warden_and_terminates() {
 
     let cp = TcpListener::bind("127.0.0.1:0").unwrap();
     let cp_addr = cp.local_addr().unwrap();
+
+    /// The fake warden outlives the worker that started it. If the test unwinds before a
+    /// later worker has ended it, end it through its own socket.
+    struct EndFakeWarden(PathBuf);
+    impl Drop for EndFakeWarden {
+        fn drop(&mut self) {
+            if let Ok(mut s) = UnixStream::connect(&self.0) {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                write_warden_msg(
+                    &mut s,
+                    &WardenControlMessage::Terminate(rvisor_protocol::WardenTerminate {
+                        grace_ms: 0,
+                    }),
+                    0,
+                );
+                let _ = read_warden_frame(&mut s);
+            }
+        }
+    }
+    // Declared before the workers, so it drops after them.
+    let mut _end_fake_warden = None;
 
     // 1. Worker 1 spawns sandbox 1 -> Ready.
     let mut worker1 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
@@ -1125,18 +1164,65 @@ fn restart_reattaches_live_warden_and_terminates() {
     );
     let (_, _) = read_worker_frame(&mut conn1);
     let (_, ready) = read_worker_frame(&mut conn1);
-    assert!(matches!(
-        ready,
-        WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
-    ));
+    let WorkerMessage::SpawnReadyEvent(ev) = ready else {
+        panic!("expected a ready event, got {ready:?}")
+    };
+    let ReadyOutcome::Ready { control_endpoint } = ev.outcome else {
+        panic!("expected Ready, got {:?}", ev.outcome)
+    };
+    _end_fake_warden = Some(EndFakeWarden(control_endpoint.into()));
 
     // 2. Kill worker 1 while the fake warden stays alive.
     drop(conn1);
     worker1.kill_and_reap();
 
-    // 3. Restart worker 2; it re-attaches via QueryStatus -> Status(Running).
+    let store = rvisor_worker::journal::JournalStore::open(journal_dir.clone()).unwrap();
+    let mut data = store.load().unwrap();
+    let [active] = data.active_jobs.as_mut_slice() else {
+        panic!("expected one active job")
+    };
+    let vivid_paths = if runtime == JobRuntime::Vivid {
+        active.runtime = JobRuntime::Vivid;
+        let socket = active.control_socket_path.clone();
+        let journal = active.exit_journal_path.clone();
+        let dir = journal.with_extension("d");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(journal_dir.join("s-1-1-0-1.d")).unwrap();
+        fs::write(dir.join("disk"), b"job data").unwrap();
+        store.save(&data).unwrap();
+        Some((socket, journal, dir))
+    } else {
+        None
+    };
+    drop(store);
+
     let mut worker2 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
-    let (mut conn2, _) = accept_and_join(&cp, 31, 2);
+    let (mut conn2, probe) = accept_and_join(&cp, 31, 2);
+
+    if runtime == JobRuntime::Vivid {
+        use rvisor_protocol::{SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus};
+        assert!(!probe.vivid);
+        for mode in [SnapshotMode::Stop, SnapshotMode::Move] {
+            write_worker_msg(
+                &mut conn2,
+                &WorkerMessage::SnapshotRequest(SnapshotRequest {
+                    leader_term: LeaderTerm(2),
+                    lease_term: LeaseTerm(2),
+                    job_id: item.job_id,
+                    epoch: item.epoch,
+                    mode,
+                    parts: SnapshotParts::FS_AND_MEMORY,
+                }),
+                400,
+            );
+            let (_, resp) = read_worker_frame(&mut conn2);
+            assert!(
+                matches!(&resp, WorkerMessage::SnapshotResponse(r)
+                if r.status == SnapshotStatus::Failed && r.message.contains("NotCheckpointable")),
+                "{resp:?}"
+            );
+        }
+    }
 
     // Verify CancelRequest sees the re-attached sandbox as Running.
     write_worker_msg(
@@ -1155,6 +1241,11 @@ fn restart_reattaches_live_warden_and_terminates() {
         cancel_resp,
         WorkerMessage::CancelResponse(r) if r.status == CancelStatus::Running
     ));
+
+    if let Some((_, _, dir)) = &vivid_paths {
+        assert_eq!(fs::read(dir.join("disk")).unwrap(), b"job data");
+        assert!(!journal_dir.join("s-1-1-0-1.d").exists());
+    }
 
     // Terminate the re-attached sandbox through worker 2 -> ExitReport -> ExitAck.
     write_worker_msg(
@@ -1191,8 +1282,183 @@ fn restart_reattaches_live_warden_and_terminates() {
         403,
     );
 
+    if let Some((socket, journal, dir)) = vivid_paths {
+        assert_eq!(
+            fs::read_to_string(blob_dir.join("terminated-1.txt")).unwrap(),
+            "1500"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while socket.exists() || journal.exists() || dir.exists() {
+            assert!(Instant::now() < deadline, "Vivid job files survived exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     drop(conn2);
     worker2.kill_and_reap();
+}
+
+fn finish_worker(mut worker: ChildGuard, conn: TcpStream) -> String {
+    drop(conn);
+    let until = Instant::now() + Duration::from_secs(10);
+    while worker.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+        assert!(Instant::now() < until, "worker did not exit");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let output = worker.wait_with_output();
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{log}");
+    log
+}
+
+#[test]
+fn restart_removes_only_canonical_inactive_job_directories() {
+    let tmp = TempDir::new("rv-job-dirs");
+    let journal = tmp.0.join("journal");
+    fs::create_dir(&journal).unwrap();
+    let survivors = [
+        "s-1-2-3-4.dir",
+        "s-1-2-3-A.d",
+        "s-1-02-3-4.d",
+        "s-1-2-3-4-5.d",
+        "s-10000-0-0-0.d",
+        "s-0-10000000000000000-0-0.d",
+        "s-0-0-100000000-0.d",
+        "s-0-0-0-10000000000000000.d",
+        "s--0-0-0.d",
+        "s-0-0-0.d",
+        "p-0-0-0-0.d",
+    ];
+    for name in survivors {
+        fs::create_dir(journal.join(name)).unwrap();
+    }
+    let file = journal.join("s-1-2-3-4.d");
+    fs::write(&file, b"keep").unwrap();
+    let link = journal.join("s-1-2-3-5.d");
+    symlink(journal.join(survivors[0]), &link).unwrap();
+    let stale = journal.join("s-ffff-ffffffffffffffff-ffffffff-ffffffffffffffff.d");
+    fs::create_dir(&stale).unwrap();
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let worker = spawn_worker(
+        cp.local_addr().unwrap(),
+        &tmp.0.join("blobs"),
+        &journal,
+        &tmp.0.join("unused"),
+        None,
+    );
+    let (conn, _) = accept_and_join(&cp, 31, 1);
+    let log = finish_worker(worker, conn);
+    assert!(!log.contains("failed to remove job directory"), "{log}");
+    assert!(!stale.exists());
+    assert!(link.is_symlink());
+    assert_eq!(fs::read(file).unwrap(), b"keep");
+    for name in survivors {
+        assert!(journal.join(name).is_dir(), "{name}");
+    }
+}
+
+struct RestoreMode(PathBuf);
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn start_logs_a_journal_directory_it_cannot_list_and_serves() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("rv-journal-list");
+    let journal = tmp.0.join("journal");
+    fs::create_dir_all(&journal).unwrap();
+    let _restore = RestoreMode(journal.clone());
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o300)).unwrap();
+    if fs::read_dir(&journal).is_ok() {
+        return;
+    }
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let worker = spawn_worker(
+        cp.local_addr().unwrap(),
+        &tmp.0.join("blobs"),
+        &journal,
+        &tmp.0.join("unused"),
+        None,
+    );
+    let (conn, _) = accept_and_join(&cp, 31, 1);
+    let log = finish_worker(worker, conn);
+    let line = format!("job directories in {} are not swept: ", journal.display());
+    assert_eq!(log.matches(&line).count(), 1, "{log}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restart_retries_job_directory_removal_after_permission_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("rv-job-perm");
+    let journal = tmp.0.join("journal");
+    let dir = journal.join("s-1-1-1-1.d");
+    let protected = dir.join("protected");
+    fs::create_dir_all(&protected).unwrap();
+    for name in ["disk", "probe"] {
+        fs::write(protected.join(name), b"disk").unwrap();
+    }
+    let restore = RestoreMode(protected.clone());
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o555)).unwrap();
+    // The mode refuses this process the removal the worker will try, or the test has no case.
+    match fs::remove_file(protected.join("probe")) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+        _ => return,
+    }
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let start = || {
+        spawn_worker(
+            cp.local_addr().unwrap(),
+            &tmp.0.join("blobs"),
+            &journal,
+            &tmp.0.join("unused"),
+            None,
+        )
+    };
+    let worker = start();
+    let (mut conn, _) = accept_and_join(&cp, 31, 1);
+    let mut item = make_spawn_item([1; 16], 1, 1, 100, 32);
+    item.runtime = JobRuntime::Bare;
+    let SpawnSource::ColdBoot { spec } = item.source else {
+        unreachable!()
+    };
+    item.source = SpawnSource::Bare { spec };
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(2),
+            lease_term: LeaseTerm(1),
+            items: vec![item],
+        }),
+        1,
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, msg) = rvisor_worker::wire::read_worker_frame(&mut conn)
+            .unwrap()
+            .unwrap();
+        if let WorkerMessage::ExitReport(rep) = msg {
+            assert_eq!(rep.record.job_id, item.job_id);
+            break;
+        }
+        assert!(Instant::now() < until);
+    }
+    let log = finish_worker(worker, conn);
+    let diagnostic = format!(
+        "failed to remove job directory {}: Permission denied",
+        dir.display()
+    );
+    assert_eq!(log.matches(&diagnostic).count(), 2, "{log}");
+    assert!(protected.join("disk").is_file());
+    drop(restore);
+    let worker = start();
+    let (conn, _) = accept_and_join(&cp, 31, 2);
+    finish_worker(worker, conn);
+    assert!(!dir.exists());
 }
 
 #[test]

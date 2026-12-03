@@ -209,6 +209,7 @@ pub struct DataServer {
 impl DataServer {
     /// Bind a listener on `endpoint` backed by `service`.
     pub fn bind(endpoint: ListenEndpoint, service: Arc<DataService>) -> Result<Self, DataError> {
+        service.start_serving()?;
         match endpoint {
             ListenEndpoint::Tcp(addr_str) => {
                 let listener = TcpListener::bind(&addr_str)?;
@@ -399,6 +400,7 @@ impl DataServer {
         if let Some(reaper) = reaper {
             let _ = reaper.join();
         }
+        self.service.discard_final_applies();
         res
     }
 
@@ -1145,7 +1147,7 @@ fn handle_connection(
 
         // Pipelined durable-burst fast path: ONLY triggers when >= 2 complete eligible durable
         // frames are ALREADY sitting in `conn.read_buffer()` (zero latency overhead for `P=1` and
-        // zero socket-read stalling per B1!). All frames in the burst share a single `wait_synced`.
+        // zero socket-read stalling per B1!). Uncontended pipelineable runs can share one `wait_synced`.
         if req_payload.len() <= MAX_DURABLE_BURST_BYTES
             && has_complete_buffered_frame(conn.read_buffer())
             && service.is_durable_burst_candidate(hdr.opcode, hdr.flags, &req_payload)

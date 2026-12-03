@@ -114,7 +114,7 @@ pub enum Error {
         /// Required byte alignment.
         align: u64,
     },
-    /// Guest RAM layout calculation overflowed `u64`.
+    /// Guest RAM does not fit in the guest's physical address space, or its layout overflows `u64`.
     RamSizeOverflow {
         /// Requested guest RAM size in bytes.
         bytes: u64,
@@ -183,6 +183,9 @@ pub enum Error {
     Io(io::ErrorKind),
     /// Requested vCPU count was zero or above the architecture's maximum.
     InvalidVcpuCount,
+    /// Initial RAM disk did not fit in low RAM beside the kernel. One that fits can still leave
+    /// the guest kernel too little memory to boot.
+    InitrdTooLarge,
     /// Kernel command line exceeded the maximum permitted byte length.
     CmdlineTooLong {
         /// Byte length of the supplied command line.
@@ -216,7 +219,7 @@ pub enum Error {
     KernelOutsideRam {
         /// Kernel start physical address.
         kernel_start: u64,
-        /// Kernel end physical address.
+        /// Kernel end physical address, exclusive; `u64::MAX` when the end would wrap.
         kernel_end: u64,
     },
     /// Loaded kernel ended above the boot page tables' identity-mapped range.
@@ -494,6 +497,7 @@ impl fmt::Display for Error {
             Self::CmdlineTooLong { len, max } => {
                 write!(f, "kernel command line length {len} exceeds maximum {max}")
             }
+            Self::InitrdTooLarge => write!(f, "initial RAM disk does not fit in low RAM"),
             Self::CmdlineNotAscii => write!(f, "kernel command line must be ASCII"),
             Self::CmdlineContainsNul => write!(f, "kernel command line must not contain NUL"),
             Self::InvalidKernelRange { start, end, entry } => write!(

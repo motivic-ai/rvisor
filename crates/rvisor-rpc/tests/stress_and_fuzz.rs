@@ -520,6 +520,47 @@ fn deterministic_frame_and_codec_decoder_fuzz_50k() {
 }
 
 #[test]
+fn sandbox_record_requires_a_known_exit_reason_byte() {
+    use rvisor_rpc::edge::SandboxExitReason::{Exited, Failed, Killed, Moved, None, Signaled};
+
+    let mut wire = vec![0; 94];
+    wire[..4].copy_from_slice(&90u32.to_le_bytes());
+    for (byte, reason) in [
+        (0, None),
+        (1, Exited),
+        (2, Signaled),
+        (3, Moved),
+        (4, Killed),
+        (5, Failed),
+    ] {
+        wire[93] = byte;
+        let record = SandboxRecord::decode(&wire).unwrap();
+        assert_eq!(record.exit_reason, reason);
+        assert_eq!(record.encode(), wire);
+    }
+    wire[93] = 6;
+    assert!(SandboxRecord::decode(&wire).is_err());
+    wire.pop();
+    wire[..4].copy_from_slice(&89u32.to_le_bytes());
+    assert!(SandboxRecord::decode(&wire).is_err());
+}
+
+#[test]
+fn restore_reply_contains_one_length_prefixed_sandbox_record() {
+    use rvisor_rpc::edge::RestoreSandboxResponse;
+    let mut wire = vec![0; 99];
+    wire[..4].copy_from_slice(&95u32.to_le_bytes());
+    wire[4] = 1;
+    wire[5..9].copy_from_slice(&90u32.to_le_bytes());
+    let reply = RestoreSandboxResponse::decode(&wire).unwrap();
+    assert!(reply.deduplicated);
+    assert_eq!(reply.sandbox, SandboxRecord::decode(&wire[5..]).unwrap());
+    assert_eq!(reply.encode(), wire);
+    wire[5] += 1;
+    assert!(RestoreSandboxResponse::decode(&wire).is_err());
+}
+
+#[test]
 fn generated_edge_stubs_match_schema_byte_for_byte() {
     let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let schema_raw = std::fs::read_to_string(crate_dir.join("schema/rvisor_edge.toml"))
@@ -563,6 +604,7 @@ from rvisor_edge_rvrpc import (
     JobTier,
     ListSandboxesResponse,
     PreemptionOutcome,
+    RestoreSandboxResponse,
 )
 
 def assert_raises_value_error(fn, label):
@@ -588,6 +630,15 @@ assert_raises_value_error(
 assert_raises_value_error(
     lambda: ListSandboxesResponse.decode(struct.pack("<II", 404, 80) + b"\x00" * 400),
     "ListSandboxesResponse nested list amplification",
+)
+
+wire = struct.pack("<IBI", 95, 1, 90) + bytes(90)
+reply = RestoreSandboxResponse.decode(wire)
+assert reply.deduplicated and reply.sandbox.encode() == wire[5:]
+assert reply.encode() == wire
+assert_raises_value_error(
+    lambda: RestoreSandboxResponse.decode(struct.pack("<IBI", 95, 1, 91) + bytes(91)),
+    "nested sandbox extends past restore body_len",
 )
 
 # 4. Blocking #1: invalid bool byte (2 instead of 0/1)

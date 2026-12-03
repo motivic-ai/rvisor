@@ -253,11 +253,15 @@ fn make_worker_config(
         data_socket: None,
         data_worker_socket: None,
         data_namespace_prefix: None,
+        gpu_scrub_command: None,
+        gpu_scrub_timeout_ms: 60_000,
+        gpu_every_job: false,
         gpu_broker_cgroup_parent: None,
         gpu_broker_uid: None,
         gpu_broker_gid: None,
         nvidia_driver_layer: None,
         net: None,
+        vivid: None,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),
@@ -1466,6 +1470,57 @@ fn lifecycle_hook_panic_in_on_exit_committed_is_isolated() {
 }
 
 #[test]
+fn restart_removes_job_dir_for_committed_exit() {
+    use rvisor_worker::journal::{ExitOutboxRecord, JournalData, JournalStore};
+
+    let tmp = TempDir::new("rvisor-outbox");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cfg = make_worker_config(
+        listener.local_addr().unwrap(),
+        &tmp.0,
+        tmp.0.join("unused"),
+        0,
+    );
+    let record = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: JobId::new(11, 1101),
+        worker_id: 7,
+        attempt: Attempt(2),
+        epoch: PlacementEpoch(3),
+        reason: ExitReason::Exited,
+        exit_code: 42,
+        exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+    JournalStore::open(cfg.journal_dir.clone())
+        .unwrap()
+        .save(&JournalData {
+            exit_outbox: vec![ExitOutboxRecord {
+                record,
+                result: BlobId::ZERO,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let dir = cfg.journal_dir.join("s-b-44d-2-3.d");
+    let sibling = cfg.journal_dir.join("s-b-44d-2-4.d");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    fs::write(dir.join("upper.ext4"), b"disk").unwrap();
+
+    let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
+    let mut cp = accept_and_join(&listener);
+    let reported = wait_for_exit_report(&mut cp, record.job_id);
+    drop(cp);
+    assert!(wait_until(Duration::from_secs(10), || worker.is_finished()));
+    worker.join().unwrap().unwrap();
+    assert_eq!(reported, record);
+    assert!(!dir.exists());
+    assert!(!sibling.exists());
+}
+
+#[test]
 fn restart_recovered_exit_cleans_up_exact_stale_cgroup_dir() {
     use rvisor_worker::journal::{ActiveSandboxRecord, JournalData, JournalStore};
 
@@ -1664,33 +1719,40 @@ fn nested_warden_guest_cgroup_layout_limits_pid_placement_and_teardown() {
     assert!(!job_dir.join("cgroup.procs").exists());
     assert!(!guest_dir.join("cgroup.procs").exists());
 
-    // Bare jobs stay flat even when nested_warden_guest is enabled.
-    let bare_job_id = JobId::new(4, 22);
-    let bare_ctx = JobSpawnContext {
-        job_id: bare_job_id,
-        tenant_id: 99,
-        attempt: Attempt(1),
-        epoch: PlacementEpoch(1),
-        pid: 61616,
-        uid: 1000,
-        cpu_millis: 1000,
-        memory_mib: 128,
-        runtime: JobRuntime::Bare,
-        is_prestarted_pool: false,
-    };
-    hook.after_spawn(&bare_ctx).expect("after_spawn bare");
-    let bare_dir = root.join(job_cgroup_dir_name(bare_job_id, 1, PlacementEpoch(1)));
-    assert!(!bare_dir.join("warden").exists());
-    assert!(!bare_dir.join("guest").exists());
-    assert_eq!(
-        hook.guest_cgroup_path(bare_job_id, 1, PlacementEpoch(1)),
-        Some(bare_dir.clone())
-    );
-    assert_eq!(
-        fs::read_to_string(bare_dir.join("cgroup.procs")).unwrap(),
-        "61616\n"
-    );
-    hook.on_exit_committed(bare_job_id, 1, PlacementEpoch(1));
+    // Only a warden has a guest to put in a cgroup of its own: bare and vivid jobs stay
+    // flat even when nested_warden_guest is enabled.
+    for (sequence, runtime) in [(22, JobRuntime::Bare), (23, JobRuntime::Vivid)] {
+        let flat_job_id = JobId::new(4, sequence);
+        let flat_ctx = JobSpawnContext {
+            job_id: flat_job_id,
+            tenant_id: 99,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            pid: 61616,
+            uid: 1000,
+            cpu_millis: 1000,
+            memory_mib: 128,
+            runtime,
+            is_prestarted_pool: false,
+        };
+        hook.after_spawn(&flat_ctx).expect("after_spawn flat");
+        let flat_dir = root.join(job_cgroup_dir_name(flat_job_id, 1, PlacementEpoch(1)));
+        assert!(!flat_dir.join("warden").exists(), "{runtime:?}");
+        assert!(!flat_dir.join("guest").exists(), "{runtime:?}");
+        assert_eq!(
+            hook.guest_cgroup_path(flat_job_id, 1, PlacementEpoch(1)),
+            Some(flat_dir.clone())
+        );
+        assert_eq!(
+            fs::read_to_string(flat_dir.join("cgroup.procs")).unwrap(),
+            "61616\n"
+        );
+        assert_eq!(
+            hook.existing_guest_cgroup_path(flat_job_id, 1, PlacementEpoch(1)),
+            Some(flat_dir)
+        );
+        hook.on_exit_committed(flat_job_id, 1, PlacementEpoch(1));
+    }
 
     // Teardown writes cgroup.kill and removes child sub-cgroups then parent.
     hook.on_exit_committed(job_id, 1, epoch);

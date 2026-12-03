@@ -1,5 +1,7 @@
 //! Versioned binary encoding and decoding for Vivid machine state.
 
+use sha2::{Digest, Sha256};
+
 use crate::agent_channel::AgentChannelConfig;
 use crate::block::MIN_QUEUE_SIZE;
 use crate::error::Error;
@@ -8,11 +10,33 @@ use crate::mmio::MmioTransportState;
 use crate::queue::{MAX_QUEUE_SIZE, QueueState};
 use crate::serial::Serial8250State;
 
-const SNAPSHOT_VERSION: u32 = 2;
+pub(crate) const X86_64_MAGIC: &[u8; 8] = b"RVVMDX64";
+pub(crate) const ARM64_MAGIC: &[u8; 8] = b"RVVMDA64";
+const SNAPSHOT_VERSION: u32 = 3;
+const HEADER_LEN: usize = 44;
 
 const MAX_SNAPSHOT_TRANSPORTS: usize = 32;
 const MAX_SNAPSHOT_QUEUES: usize = 2;
 const QUEUE_ENCODED_BYTES: usize = 34;
+
+/// Reads bytes 12..44 of a current Vivid snapshot header. Only a full decode verifies the digest.
+pub fn snapshot_view_digest(header: &[u8]) -> Option<[u8; 32]> {
+    let magic = header.get(..8)?;
+    if (magic != X86_64_MAGIC && magic != ARM64_MAGIC)
+        || header.get(8..12)? != SNAPSHOT_VERSION.to_le_bytes()
+    {
+        return None;
+    }
+    header.get(12..HEADER_LEN)?.try_into().ok()
+}
+
+pub(crate) fn view_digest(magic: &[u8; 8], view: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(magic)
+        .chain_update(view)
+        .finalize()
+        .into()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DiskSnapshotConfig {
@@ -171,8 +195,7 @@ pub(crate) fn encode_snapshot(
     let dev_sec = encode_devices_section(devices)?;
 
     let mut out = Vec::with_capacity(
-        magic.len()
-            + 4
+        HEADER_LEN
             + 20
             + machine_view.len()
             + cfg_sec.len()
@@ -182,6 +205,7 @@ pub(crate) fn encode_snapshot(
     );
     out.extend_from_slice(magic);
     out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+    out.extend_from_slice(&view_digest(magic, machine_view));
     push_section(&mut out, &cfg_sec)?;
     push_section(&mut out, platform_config)?;
     push_section(&mut out, isa_state)?;
@@ -493,6 +517,7 @@ pub(crate) fn decode_snapshot<'a>(
         return Err(Error::SnapshotUnsupportedVersion(version));
     }
 
+    let digest = r.read_exact(32)?;
     let cfg_sec = r.read_section()?;
     let platform_config = r.read_section()?;
     let isa_state = r.read_section()?;
@@ -500,6 +525,9 @@ pub(crate) fn decode_snapshot<'a>(
     let machine_view = r.read_section()?;
     r.finish("trailing bytes after snapshot sections")?;
 
+    if digest != view_digest(expected_magic, machine_view) {
+        return Err(Error::SnapshotMalformed("machine view digest mismatch"));
+    }
     let config = decode_config_section(cfg_sec, max_vcpus)?;
     let expected_transports = 1
         + usize::from(config.root_disk.is_some())
@@ -734,6 +762,112 @@ mod tests {
         (cfg, platform_cfg, isa, devices)
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn restore_touched_ranges_from_edited_state_without_kvm() {
+        use crate::x86_64::{
+            X86_64Machine,
+            layout::{MMIO_WINDOW_END, MMIO_WINDOW_START, RAM_ALIGN},
+        };
+        use rvisor_kernel_core::PlatformError;
+
+        let (mut cfg, platform, _, devices) = sample_with_disk();
+        cfg.ram_bytes = MMIO_WINDOW_START + RAM_ALIGN;
+        let view: Vec<u8> = [4096u32, 0, 0x4b56_4d00, 0x4b56_4d01]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut isa = b"RVVX0002".to_vec();
+        push_section(&mut isa, &platform).unwrap();
+        push_section(&mut isa, &[0; 48]).unwrap(); // clock
+        push_section(&mut isa, &[0; 112]).unwrap(); // PIT
+        for id in 0..3 {
+            let mut chip = [0; 520];
+            chip[0] = id;
+            push_section(&mut isa, &chip).unwrap();
+        }
+        let mut clocks = Vec::new();
+        let mut sregs = Vec::new();
+        for _ in 0..2 {
+            // mp_state, regs, sregs, xcrs, xsave, lapic, events, debugregs
+            for len in [4, 144, 312, 392, 4096, 1024, 64, 128] {
+                if len == 312 {
+                    sregs.push(isa.len() + 4);
+                }
+                push_section(&mut isa, &vec![0; len]).unwrap();
+            }
+            let mut msrs = 2u32.to_le_bytes().to_vec();
+            for index in [0x4b56_4d00u32, 0x4b56_4d01] {
+                msrs.extend(index.to_le_bytes());
+                clocks.push(isa.len() + 4 + msrs.len());
+                msrs.extend(0u64.to_le_bytes());
+            }
+            push_section(&mut isa, &msrs).unwrap();
+        }
+        push_section(&mut isa, &1u32.to_le_bytes()).unwrap();
+        let encode = |isa: &[u8]| {
+            encode_snapshot(X86_64_MAGIC, &cfg, &platform, isa, &devices, &view).unwrap()
+        };
+        let ranges = |isa: &[u8]| X86_64Machine::restore_touched_ranges(&encode(isa));
+        let high = MMIO_WINDOW_END;
+        let hole = MMIO_WINDOW_START;
+        for (values, expected) in [
+            ([0, 0, 0, 0], vec![]),
+            ([hole, 0x2000, high + RAM_ALIGN, u64::MAX], vec![]),
+            ([0, 1, 0, 0], vec![(0, 4096)]), // enabled system time at GPA zero
+            ([0, 0x6ff1, 0, 0], vec![]),     // system time would straddle
+            ([0, 0x6fe1, 0, 0], vec![(0x6000, 4096)]), // the last address at which it fits
+            ([0, 0x6fe3, 0, 0], vec![]),
+            ([high + 0x1ff8, 0, 0, 0], vec![(hole + 0x1000, 8192)]),
+            (
+                [high + RAM_ALIGN - 1, 0, 0, 0],
+                vec![(hole + RAM_ALIGN - 4096, 4096)],
+            ),
+            (
+                [high + 0x2010, 0x3001, 0x4014, high + 0x2081],
+                vec![(0x3000, 8192), (hole + 0x2000, 4096)],
+            ),
+        ] {
+            for (&pos, value) in clocks.iter().zip(values) {
+                isa[pos..pos + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            assert_eq!(ranges(&isa), Ok(expected), "saved MSRs {values:x?}");
+        }
+
+        for &pos in &clocks {
+            isa[pos..pos + 8].fill(0);
+        }
+        // CR3 is a source only in legacy PAE paging. Exercise the second vCPU alone.
+        let sr = sregs[1];
+        isa[sr + 240..sr + 248].copy_from_slice(&(high + 0x2340).to_le_bytes());
+        for (pg, pae, long, expected) in [
+            (true, true, false, vec![(hole + 0x2000, 4096)]),
+            (true, true, true, vec![]),
+            (false, true, false, vec![]),
+            (true, false, false, vec![]),
+        ] {
+            // CR0.PE stays set: KVM refuses paging without protection.
+            isa[sr + 224..sr + 232].copy_from_slice(&(u64::from(pg) << 31 | 1).to_le_bytes());
+            isa[sr + 248..sr + 256].copy_from_slice(&(u64::from(pae) << 5).to_le_bytes());
+            isa[sr + 264..sr + 272].copy_from_slice(&(u64::from(long) << 10).to_le_bytes());
+            assert_eq!(ranges(&isa), Ok(expected));
+        }
+
+        // The ISA section has a valid envelope but an invalid TSC frequency.
+        let end = isa.len();
+        isa[end - 4..].fill(0);
+        assert_eq!(
+            ranges(&isa),
+            Err(Error::Platform(PlatformError::InvalidArgument))
+        );
+        let mut state = encode(&isa);
+        state[12] ^= 1;
+        assert_eq!(
+            X86_64Machine::restore_touched_ranges(&state),
+            Err(Error::SnapshotMalformed("machine view digest mismatch"))
+        );
+    }
+
     #[test]
     fn snapshot_codec_round_trips_with_and_without_root_disk() {
         let (cfg, platform_cfg, isa, devices) = sample_with_disk();
@@ -771,6 +905,32 @@ mod tests {
             .expect("decode without disk");
         assert_eq!(decoded2.config, cfg_no_disk);
         assert_eq!(decoded2.devices, dev_no_disk);
+    }
+
+    #[test]
+    fn snapshot_header_carries_sha256_of_magic_and_view() {
+        let (cfg, platform_cfg, isa, devices) = sample_with_disk();
+        for (magic, view) in [(X86_64_MAGIC, b"view".as_slice()), (ARM64_MAGIC, &[][..])] {
+            let blob = encode_snapshot(magic, &cfg, &platform_cfg, &isa, &devices, view).unwrap();
+            let expected: [u8; 32] = Sha256::digest([magic.as_slice(), view].concat()).into();
+            assert_eq!(&blob[12..44], expected);
+            assert_eq!(snapshot_view_digest(&blob[..44]), Some(expected));
+        }
+    }
+
+    #[test]
+    fn snapshot_decoder_rejects_changed_digest_or_view() {
+        let (cfg, platform_cfg, isa, devices) = sample_with_disk();
+        let magic = HostArch::SNAPSHOT_MAGIC;
+        let blob = encode_snapshot(magic, &cfg, &platform_cfg, &isa, &devices, b"view").unwrap();
+        for pos in (12..44).chain([blob.len() - 1]) {
+            let mut changed = blob.clone();
+            changed[pos] ^= 1;
+            assert_eq!(
+                decode_snapshot(magic, HostArch::MAX_VCPUS, &changed),
+                Err(Error::SnapshotMalformed("machine view digest mismatch"))
+            );
+        }
     }
 
     #[test]
@@ -817,6 +977,9 @@ mod tests {
         )
         .expect("encode");
 
+        for cut in 0..44 {
+            assert_eq!(snapshot_view_digest(&blob[..cut]), None, "cut={cut}");
+        }
         for cut in 0..blob.len() {
             let err = decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &blob[..cut])
                 .expect_err("truncated must fail");
@@ -836,14 +999,16 @@ mod tests {
 
         let mut bad_magic = blob.clone();
         bad_magic[0] ^= 0xff;
+        assert_eq!(snapshot_view_digest(&bad_magic), None);
         assert_eq!(
             decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &bad_magic),
             Err(Error::SnapshotBadMagic)
         );
 
-        for ver in [0u32, 1, 3, u32::MAX] {
+        for ver in [0u32, 1, 2, 4, u32::MAX] {
             let mut bad_ver = blob.clone();
             bad_ver[8..12].copy_from_slice(&ver.to_le_bytes());
+            assert_eq!(snapshot_view_digest(&bad_ver), None);
             assert_eq!(
                 decode_snapshot(HostArch::SNAPSHOT_MAGIC, HostArch::MAX_VCPUS, &bad_ver),
                 Err(Error::SnapshotUnsupportedVersion(ver))
@@ -865,7 +1030,7 @@ mod tests {
         .expect("encode");
 
         // Oversized top-level section length prefixes (all 5 sections).
-        let mut pos = 12usize;
+        let mut pos = HEADER_LEN;
         for sec_idx in 0..5 {
             let len = u32::from_le_bytes(blob[pos..pos + 4].try_into().expect("u32")) as usize;
             for bad_len in [u32::MAX, u32::MAX - 1, (blob.len() as u32) + 1] {
@@ -883,7 +1048,7 @@ mod tests {
 
         // Oversized transport_count inside device state section.
         let dev_len_pos = {
-            let mut p = 12usize;
+            let mut p = HEADER_LEN;
             for _ in 0..3 {
                 let l = u32::from_le_bytes(blob[p..p + 4].try_into().expect("u32")) as usize;
                 p += 4 + l;
@@ -1172,16 +1337,16 @@ mod tests {
     }
 
     fn config_section(blob: &[u8]) -> &[u8] {
-        let len = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize;
-        &blob[16..16 + len]
+        let len = u32::from_le_bytes(blob[44..48].try_into().unwrap()) as usize;
+        &blob[48..48 + len]
     }
 
     fn with_config_section(blob: &[u8], section: &[u8]) -> Vec<u8> {
         let old_len = config_section(blob).len();
-        let mut out = blob[..12].to_vec();
+        let mut out = blob[..HEADER_LEN].to_vec();
         out.extend_from_slice(&u32::try_from(section.len()).unwrap().to_le_bytes());
         out.extend_from_slice(section);
-        out.extend_from_slice(&blob[16 + old_len..]);
+        out.extend_from_slice(&blob[48 + old_len..]);
         out
     }
 

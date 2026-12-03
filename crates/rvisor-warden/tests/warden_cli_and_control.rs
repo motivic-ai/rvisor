@@ -559,6 +559,19 @@ fn cli_info_flags_and_error_handling() {
         .expect("run mixed flags");
     assert_eq!(mixed.status.code(), Some(2));
 
+    // The worker relay without a job id is refused before anything starts.
+    let relay_without_job = Command::new(bin)
+        .args(["--run", "/bin/foo", "--data-worker-socket", "relay.sock"])
+        .output()
+        .expect("run relay without job id");
+    assert_eq!(relay_without_job.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&relay_without_job.stderr)
+            .contains("`--data-worker-socket` requires `--job-id"),
+        "stderr: {}",
+        String::from_utf8_lossy(&relay_without_job.stderr)
+    );
+
     // --run with missing file exits non-zero with diagnostic on stderr.
     let tmp = TempDir::new("rvisor-warden-missing");
     let missing = tmp.0.join("does-not-exist.elf");
@@ -978,6 +991,7 @@ fn control_lifecycle_raw_elf_sigterm_caught_exits_zero_and_journals_atomically()
         data_namespace: None,
         guest_cgroup: None,
         gpus: None,
+        gpu_resume_stall_ms: 180_000,
         export_root: None,
         export_root_from_job_dir: false,
         export_blob_dir: None,
@@ -1099,6 +1113,7 @@ fn control_lifecycle_rvim_image_exits_with_code_42() {
         data_namespace: None,
         guest_cgroup: None,
         gpus: None,
+        gpu_resume_stall_ms: 180_000,
         export_root: None,
         export_root_from_job_dir: false,
         export_blob_dir: None,
@@ -1211,6 +1226,7 @@ fn control_lifecycle_terminate_grace_expiry_and_zero_grace_escalate_to_sigkill()
             data_namespace: None,
             guest_cgroup: None,
             gpus: None,
+            gpu_resume_stall_ms: 180_000,
             export_root: None,
             export_root_from_job_dir: false,
             export_blob_dir: None,
@@ -1309,6 +1325,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             data_namespace: None,
             guest_cgroup: None,
             gpus: None,
+            gpu_resume_stall_ms: 180_000,
             export_root: None,
             export_root_from_job_dir: false,
             export_blob_dir: None,
@@ -1384,6 +1401,7 @@ fn control_lifecycle_lease_fence_expiry_and_renewal() {
             data_namespace: None,
             guest_cgroup: None,
             gpus: None,
+            gpu_resume_stall_ms: 180_000,
             export_root: None,
             export_root_from_job_dir: false,
             export_blob_dir: None,
@@ -1600,6 +1618,7 @@ fn control_oversized_cold_boot_error_truncates_and_recovers_to_idle() {
         data_namespace: None,
         guest_cgroup: None,
         gpus: None,
+        gpu_resume_stall_ms: 180_000,
         export_root: None,
         export_root_from_job_dir: false,
         export_blob_dir: None,
@@ -1697,6 +1716,7 @@ fn control_cold_boot_propagates_tty_flag_and_accepts_console_resize() {
             data_namespace: None,
             guest_cgroup: None,
             gpus: None,
+            gpu_resume_stall_ms: 180_000,
             export_root: None,
             export_root_from_job_dir: false,
             export_blob_dir: None,
