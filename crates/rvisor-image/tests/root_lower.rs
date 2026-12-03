@@ -1059,6 +1059,36 @@ fn ensure_builds_once_hands_the_lower_out_open_and_builds_over_what_is_not_the_k
 }
 
 #[test]
+fn a_build_removes_the_temporary_files_a_crash_left_for_its_key() {
+    let tmp = TempDir::new("ensure-left");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let (image_id, _, _) = build_rich_image(&store);
+    let cache = tmp.path.join("cache");
+    fs::create_dir(&cache).unwrap();
+    let key = rvisor_blob::hex_encode(&root_lower_key(&image_id));
+    // Every temporary name this process could take for the key next, as a worker restarted
+    // under its old process id would find them, and one of another key.
+    let pid = std::process::id();
+    for seq in 0..4096 {
+        fs::write(cache.join(format!(".{key}.erofs.tmp-{pid}-{seq}")), b"").unwrap();
+    }
+    let other = format!(".{}.erofs.tmp-1-0", "0".repeat(key.len()));
+    fs::write(cache.join(&other), b"").unwrap();
+
+    let lower = ensure_root_lower(&store, &image_id, &cache).expect("ensure_root_lower");
+    assert!(lower.built);
+    let mut names: Vec<String> = fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [other, format!("{key}.erofs"), format!("{key}.lock")]
+    );
+}
+
+#[test]
 fn of_several_callers_one_builds_and_all_get_its_file() {
     let tmp = TempDir::new("ensure-many");
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");

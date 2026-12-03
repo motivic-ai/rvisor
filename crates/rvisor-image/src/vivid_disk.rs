@@ -595,7 +595,8 @@ pub struct RootLower {
 /// a name found after a crash is a whole lower; the name itself is not synced, so a lower built
 /// just before a crash can be gone, and is built again. A regular file found under the name is
 /// taken if its superblock has the key's UUID and gives the file's length. Any other file, a
-/// link or a FIFO there is built over; a directory there is an error.
+/// link or a FIFO there is built over; a directory there is an error. A build first removes
+/// the temporary files a crash left for its key. Nothing else may write in `cache_dir`.
 pub fn ensure_root_lower<S: BlobStore + ?Sized>(
     store: &S,
     image_id: &BlobId,
@@ -623,6 +624,15 @@ pub fn ensure_root_lower<S: BlobStore + ?Sized>(
     lock.lock()?;
     if let Some(lower) = found(false)? {
         return Ok(lower);
+    }
+    // The key's lock is held, so a temporary file of this lower is one a crash left: it holds
+    // space, and its name can be the one this build takes.
+    let tmp_prefix = sibling_tmp_prefix(&format!("{name}.erofs"));
+    for entry in fs::read_dir(cache_dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(&tmp_prefix) {
+            fs::remove_file(entry.path())?;
+        }
     }
     write_root_lower(store, image_id, &path, true)?;
     found(true)?.ok_or_else(|| {
@@ -2574,7 +2584,11 @@ fn unique_sibling_tmp_path(out: &Path) -> Result<PathBuf, ImageError> {
     };
     let pid = std::process::id();
     let seq = UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
-    Ok(parent.join(format!(".{file_name}.tmp-{pid}-{seq}")))
+    Ok(parent.join(format!("{}{pid}-{seq}", sibling_tmp_prefix(file_name))))
+}
+
+fn sibling_tmp_prefix(file_name: &str) -> String {
+    format!(".{file_name}.tmp-")
 }
 
 struct RemoveDirOnDrop(PathBuf);
