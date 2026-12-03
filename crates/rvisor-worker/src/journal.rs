@@ -681,6 +681,17 @@ mod tests {
     }
 
     #[test]
+    fn a_store_that_has_saved_still_holds_its_directory() {
+        let tmp = TempDir::new("rvisor-worker-journal-save-lock");
+        let store = JournalStore::open(tmp.0.clone()).unwrap();
+        store.save(&JournalData::default()).unwrap();
+        let err = JournalStore::open(tmp.0.clone())
+            .err()
+            .expect("a save must not give up the directory's lock");
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+    }
+
+    #[test]
     fn read_exit_journal_rejects_truncated_and_trailing_garbage() {
         let tmp = TempDir::new("rvisor-worker-exit-journal-validate");
         let rec = ExitRecord {

@@ -47,6 +47,19 @@ fn assert_timeout(result: WardenExecResult) {
 }
 
 #[test]
+fn exec_expired_in_admission_queue_times_out_before_launch() {
+    let executor = GuestExecutor::new(
+        Weak::new(),
+        QuiescenceDomain::new(),
+        Arc::new(RwLock::new(true)),
+        vec![],
+        Arc::new(AtomicBool::new(false)),
+    );
+    let admitted_at = Instant::now() - Duration::from_secs(2);
+    assert_timeout(executor.exec_at(cmd("exit 0", 1000), admitted_at, None));
+}
+
+#[test]
 fn exec_watch_progress_extends_deadline() {
     let Some((sandbox, _root)) = sandbox("exec sleep 60") else {
         return;

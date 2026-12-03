@@ -218,8 +218,8 @@ impl Agent {
         })
     }
 
-    pub fn enqueue(&mut self, dest: Destination, request: WardenExec) {
-        let deadline = Instant::now() + Duration::from_millis(request.timeout_ms) + RESULT_MARGIN;
+    pub fn enqueue(&mut self, dest: Destination, request: WardenExec, admitted_at: Instant) {
+        let deadline = admitted_at + Duration::from_millis(request.timeout_ms) + RESULT_MARGIN;
         self.queue.push_back((Pending { dest, deadline }, request));
     }
 
@@ -289,6 +289,8 @@ impl Agent {
 mod tests {
     use std::sync::mpsc;
 
+    use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame};
+
     use super::super::tests::TestDir;
     use super::*;
 
@@ -357,6 +359,66 @@ mod tests {
             });
             assert_eq!(written.recv_timeout(LIVENESS), Ok("after the lane emptied"));
         });
+        server.shutdown();
+    }
+
+    #[test]
+    fn an_exec_expired_before_enqueue_times_out_without_writing_to_the_agent() {
+        let dir = TestDir::new("expired-at-admission");
+        let socket = dir.0.join("control.sock");
+        let server = WardenControlServer::bind(&socket).unwrap();
+        let mut client = UnixStream::connect(&socket).unwrap();
+        client.set_read_timeout(Some(LIVENESS)).unwrap();
+        write_frame(&mut client, 1, &Msg::QueryStatus).unwrap();
+        assert!(matches!(
+            read_frame(&mut client, DEFAULT_MAX_FRAME_PAYLOAD_LEN).unwrap(),
+            Some((_, Msg::Status(_)))
+        ));
+
+        let (writer, outgoing) = mpsc::sync_channel(1);
+        let (_events_tx, events) = mpsc::sync_channel(1);
+        let mut agent = Agent {
+            writer,
+            events,
+            queue: VecDeque::new(),
+            active: None,
+            id: 1,
+        };
+        let expired = Instant::now() - (RESULT_MARGIN + Duration::from_millis(200));
+        agent.enqueue(
+            Destination {
+                client_id: 1,
+                correlation_id: 7,
+            },
+            WardenExec {
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                workdir: None,
+                timeout_ms: 100,
+            },
+            expired,
+        );
+
+        thread::scope(|scope| {
+            let answers = Answers::new(scope, &server);
+            assert_eq!(agent.poll(&answers), Ok(false));
+            answers.flush(LIVENESS);
+        });
+
+        assert!(agent.active.is_none());
+        assert!(agent.queue.is_empty());
+        assert!(matches!(outgoing.try_recv(), Err(TryRecvError::Empty)));
+        let (hdr, msg) = read_frame(&mut client, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hdr.correlation_id, 7);
+        assert_eq!(
+            msg,
+            Msg::ExecResult(WardenExecResult::Failed {
+                code: -110,
+                message: "guest agent exec result timed out".into(),
+            })
+        );
         server.shutdown();
     }
 }

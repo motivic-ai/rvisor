@@ -1580,9 +1580,9 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         if let Some(v) = obj.get("runtime")
             && !v.is_null()
         {
-            let s = v
-                .as_str()
-                .ok_or_else(|| "`runtime` must be a string (`rvisor` or `bare`)".to_owned())?;
+            let s = v.as_str().ok_or_else(|| {
+                "`runtime` must be a string (`rvisor`, `bare`, or `vivid`)".to_owned()
+            })?;
             fields.runtime = parse_job_runtime(s).map_err(|e| e.to_string())?;
         }
         if let Some(s) = obj.get("job_id").and_then(JsonValue::as_str) {
@@ -1738,6 +1738,15 @@ fn handle_create_sandbox(
     }
 
     let mut parsed_spec_digest = None;
+    if fields.runtime == JobRuntime::Vivid {
+        return RawResponse::error(
+            wants_json,
+            501,
+            "Not Implemented",
+            "unsupported_runtime",
+            "runtime `vivid` is not yet supported",
+        );
+    }
     if fields.runtime == JobRuntime::Bare {
         if state.api_key.is_none() {
             return RawResponse::error(

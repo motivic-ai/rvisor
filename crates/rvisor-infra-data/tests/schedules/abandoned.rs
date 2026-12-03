@@ -452,16 +452,21 @@ fn an_abandoned_local_burst_finishes_its_submitted_adds() {
     let mut staged = false;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut drains = Vec::new();
-        let items = [1, 2]
+        let items = [1_i64, 2]
             .into_iter()
             .enumerate()
             .map(|(slot_idx, delta)| PreparedBurstItem {
                 slot_idx,
                 entry: entry.clone(),
-                action: BurstOpAction::CounterAdd { delta },
+                action: BurstOpAction::CounterAdd {
+                    delta,
+                    payload: [id.to_le_bytes(), delta.to_le_bytes()].concat(),
+                },
             })
             .collect();
-        service.enqueue_same_object_burst_run(items, &outputs, &mut drains, &mut 0);
+        service.enqueue_same_object_burst_run(items, &outputs, &mut drains, &mut 0, &mut |_, _| {
+            unreachable!("counter has headroom")
+        });
         staged = drains.len() == 1 && entry.pending_applies.pending_count() == 1;
         panic!("burst abandoned before the shared sync");
     }));
