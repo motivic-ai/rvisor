@@ -935,7 +935,6 @@ impl SniProxyServer {
                                     .lock()
                                     .unwrap()
                                     .connections_registration_failed += 1;
-                                let _ = stream.shutdown(Shutdown::Both);
                                 continue;
                             };
                             shared_bg.active.lock().unwrap().conns.insert(
@@ -961,10 +960,8 @@ impl SniProxyServer {
                                     .lock()
                                     .unwrap()
                                     .connections_handler_start_failed += 1;
-                                let mut reg = shared_bg.active.lock().unwrap();
-                                if let Some(handle) = reg.conns.remove(&conn_id) {
-                                    let _ = handle.client.shutdown(Shutdown::Both);
-                                }
+                                // The failed start dropped the handler's handle; this drops the last.
+                                shared_bg.active.lock().unwrap().conns.remove(&conn_id);
                                 shared_bg.active_cv.notify_all();
                             }
                         }
