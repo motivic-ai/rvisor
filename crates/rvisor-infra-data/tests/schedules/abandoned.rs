@@ -741,7 +741,7 @@ fn ordinary_session_owning_nothing_durable_never_repeats_id_across_restarts() {
 #[test]
 fn snapshot_carries_session_id_floor_across_compaction() {
     let dir = super::tests::fresh_dir("snapshot-session-floor");
-    let (snapshot, s2) = {
+    let (snapshot, s3) = {
         let (log, service) = group_commit_service(&dir.0);
         let s1 = ordinary_session(&service);
         let s2 = ordinary_session(&service);
@@ -752,7 +752,11 @@ fn snapshot_carries_session_id_floor_across_compaction() {
             .encode_snapshot(log.last_index(), log.leader_term())
             .unwrap();
         log.compact_up_to(log.last_index()).unwrap();
-        (snap, s2)
+        // Fast-path ordinary open after snapshot + compaction writes no WAL record; the snapshot's
+        // next_session_id must carry the reserved ceiling so a crash/restart never reuses s3.
+        let s3 = ordinary_session(&service);
+        assert_eq!(s3, 3);
+        (snap, s3)
     };
 
     let (_log, service) = group_commit_service(&dir.0);
@@ -760,8 +764,8 @@ fn snapshot_carries_session_id_floor_across_compaction() {
     service.sync_from_log().unwrap();
     let s_after = ordinary_session(&service);
     assert!(
-        s_after > s2,
-        "post-snapshot session ID {s_after} must exceed pre-snapshot {s2}"
+        s_after > s3,
+        "post-snapshot session ID {s_after} must exceed pre-snapshot {s3}"
     );
     let s_fenced = open_fenced_session(&service);
     assert!(s_fenced > s_after);

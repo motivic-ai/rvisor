@@ -9084,7 +9084,7 @@ impl DataService {
                 }
             }
             FrozenSessions {
-                next_session_id: guard.next_session_id(),
+                next_session_id: guard.next_session_id().max(guard.local_id_ceiling()),
                 entries: frozen_entries,
                 fenced_sessions,
                 highest_epochs: guard.highest_fences(),
