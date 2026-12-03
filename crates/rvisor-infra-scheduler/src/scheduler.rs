@@ -78,7 +78,7 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// so large backlogs never exceed [`rvisor_protocol::MAX_FRAME_PAYLOAD_LEN`].
 pub const MAX_SPAWN_BATCH_ITEMS: usize = 1024;
 /// The most of a worker's queued exit reports committed in one write to the log.
-const MAX_EXIT_BATCH: usize = 1024;
+const MAX_EXIT_BATCH: usize = if cfg!(test) { 8 } else { 1024 };
 
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -3413,6 +3413,29 @@ fn next_session_frame(
     Some((hdr.correlation_id, msg))
 }
 
+/// Whether `msg` may be handled while `exits` wait for their commit: an admission, a ready
+/// event or a terminate reply, of a job none of them names. Those change nothing an exit of
+/// another job depends on. A refusal or a failed start can end or re-place a job, a cancel
+/// reply lets its caller re-place one, and anything else speaks of the worker as a whole: the
+/// exits read before such a frame are recorded before it is handled.
+fn keeps_exits_in_hand(msg: &WorkerMessage, exits: &[(u64, ExitReport)]) -> bool {
+    let job_id = match msg {
+        WorkerMessage::SpawnAdmitReply(reply) if reply.decision == AdmitDecision::Admitted => {
+            reply.job_id
+        }
+        WorkerMessage::SpawnReadyEvent(event)
+            if matches!(event.outcome, ReadyOutcome::Ready { .. }) =>
+        {
+            event.job_id
+        }
+        WorkerMessage::TerminateResponse(reply) => reply.job_id,
+        _ => return false,
+    };
+    exits
+        .iter()
+        .all(|(_, report)| report.record.job_id != job_id)
+}
+
 /// What one worker's reader has waited for room in a full session backlog since the last
 /// renewal it read: a steadily full backlog slows the reader to the session thread's pace
 /// without any one hand-off being slow.
@@ -3633,7 +3656,7 @@ fn handle_worker_connection(
             .spawn(move || {
                 // Exit reports in hand go to the log in one write: when nothing more is queued,
                 // when there are `MAX_EXIT_BATCH` of them, or before a frame they may not wait
-                // past. Only then does this thread sleep.
+                // past (`keeps_exits_in_hand`). Only then does this thread sleep.
                 let mut exits = Vec::new();
                 loop {
                     let commit = |exits: &mut Vec<_>| {
@@ -3647,21 +3670,15 @@ fn handle_worker_connection(
                         commit(&mut exits);
                         continue;
                     };
-                    match msg {
-                        WorkerMessage::ExitReport(report) => {
-                            exits.push((corr, report));
-                            if exits.len() == MAX_EXIT_BATCH {
-                                commit(&mut exits);
-                            }
-                            continue;
+                    if let WorkerMessage::ExitReport(report) = msg {
+                        exits.push((corr, report));
+                        if exits.len() == MAX_EXIT_BATCH {
+                            commit(&mut exits);
                         }
-                        // Answers and events of single placements: they say nothing of the
-                        // worker as a whole, so an exit read before them may be recorded after.
-                        WorkerMessage::SpawnAdmitReply(_)
-                        | WorkerMessage::SpawnReadyEvent(_)
-                        | WorkerMessage::CancelResponse(_)
-                        | WorkerMessage::TerminateResponse(_) => {}
-                        _ => commit(&mut exits),
+                        continue;
+                    }
+                    if !keeps_exits_in_hand(&msg, &exits) {
+                        commit(&mut exits);
                     }
                     handle_worker_message(&shared, worker_id, lease_term, &outbound, corr, msg);
                 }

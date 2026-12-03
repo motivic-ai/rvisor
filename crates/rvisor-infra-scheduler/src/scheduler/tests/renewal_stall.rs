@@ -676,14 +676,12 @@ fn placed_jobs(log: &SharedShardLog, worker_id: WorkerId, n: u16) -> Vec<JobId> 
         .collect()
 }
 
-fn with_placed_jobs(
-    n: u16,
-    test: impl FnOnce(&mut TcpStream, &JoinResponse, &SharedShardLog, &[JobId], &dyn Fn()),
+/// A worker's session held at its first frame until `release` is called.
+fn with_held_session(
+    shared: &Arc<SchedulerShared>,
+    test: impl FnOnce(&mut TcpStream, &JoinResponse, &dyn Fn()),
 ) {
-    let dir = TempDir::new();
-    let (log, shared) = durable(&dir);
-    with_worker(&shared, |peer, join| {
-        let jobs = placed_jobs(&log, join.worker_id, n);
+    with_worker(shared, |peer, join| {
         let first = ReplySlot::new();
         shared
             .lock_state()
@@ -700,9 +698,21 @@ fn with_placed_jobs(
             );
             thread::yield_now();
         }
-        test(peer, &join, &log, &jobs, &|| {
+        test(peer, &join, &|| {
             pin.lock().unwrap().take();
         });
+    });
+}
+
+fn with_placed_jobs(
+    n: u16,
+    test: impl FnOnce(&mut TcpStream, &JoinResponse, &SharedShardLog, &[JobId], &dyn Fn()),
+) {
+    let dir = TempDir::new();
+    let (log, shared) = durable(&dir);
+    with_held_session(&shared, |peer, join, release| {
+        let jobs = placed_jobs(&log, join.worker_id, n);
+        test(peer, join, &log, &jobs, release);
     });
 }
 
@@ -807,6 +817,151 @@ fn the_acks_of_one_batch_are_one_entry_of_the_outbound_queue() {
     assert_eq!(try_read(&mut peer).unwrap(), (9, last));
     outbound.shutdown();
     writer.join().unwrap();
+}
+
+#[test]
+fn queued_exit_reports_past_the_cap_are_a_second_log_write() {
+    let n = MAX_EXIT_BATCH as u16 + 1;
+    with_placed_jobs(n, |peer, join, log, jobs, release| {
+        for (corr, &job_id) in (10..).zip(jobs) {
+            exit_report(peer, corr, job_id, join, join.worker_id);
+        }
+        renew(peer, join);
+        accepted(peer);
+        let syncs = log.wal_sync_count();
+        release();
+        for (corr, &job_id) in (10..).zip(jobs) {
+            exit_ack(peer, corr, job_id);
+        }
+        assert_eq!(log.wal_sync_count() - syncs, 2);
+    });
+}
+
+#[test]
+fn only_a_frame_that_cannot_touch_a_held_exits_job_is_handled_before_the_commit() {
+    let held = JobId::new(1, 1);
+    let other = JobId::new(1, 2);
+    let exits = [(10, exited(held, LeaseTerm(1), 7))];
+    let admit = |job_id, decision| {
+        WorkerMessage::SpawnAdmitReply(SpawnAdmitReply {
+            request_id: [0; 16],
+            job_id,
+            attempt: Attempt(1),
+            decision,
+        })
+    };
+    let ready = |job_id, outcome| {
+        WorkerMessage::SpawnReadyEvent(SpawnReadyEvent {
+            request_id: [0; 16],
+            job_id,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            outcome,
+        })
+    };
+    let terminate = |job_id| {
+        WorkerMessage::TerminateResponse(TerminateResponse {
+            job_id,
+            status: TerminateStatus::Delivered,
+        })
+    };
+    let cancel = |status| {
+        WorkerMessage::CancelResponse(CancelResponse {
+            request_id: [0; 16],
+            attempt: Attempt(1),
+            status,
+        })
+    };
+    let up = || ReadyOutcome::Ready {
+        control_endpoint: String::new(),
+    };
+    let down = ReadyOutcome::Failed {
+        code: -1,
+        message: String::new(),
+    };
+    for msg in [
+        admit(other, AdmitDecision::Admitted),
+        ready(other, up()),
+        terminate(other),
+    ] {
+        assert!(keeps_exits_in_hand(&msg, &exits), "{msg:?}");
+    }
+    for msg in [
+        admit(held, AdmitDecision::Admitted),
+        ready(held, up()),
+        terminate(held),
+        admit(other, AdmitDecision::Refused(RefusalReason::NoCapacity)),
+        admit(other, AdmitDecision::Refused(RefusalReason::Tombstoned)),
+        ready(other, down),
+        cancel(CancelStatus::Cancelled),
+        cancel(CancelStatus::Running),
+        cancel(CancelStatus::Exited),
+    ] {
+        assert!(!keeps_exits_in_hand(&msg, &exits), "{msg:?}");
+    }
+}
+
+/// A worker that reports an attempt's exit and then refuses the same attempt: the exit is
+/// the record, whatever the refusal would have written.
+#[test]
+fn a_refusal_read_after_a_jobs_exit_does_not_replace_the_exit() {
+    let dir = TempDir::new();
+    let (log, shared) = durable(&dir);
+    with_held_session(&shared, |peer, join, release| {
+        let job_id = placed_jobs(&log, join.worker_id, 1)[0];
+        let request = log.query_job(job_id).create_request.unwrap();
+        shared.lock_state().jobs.insert(
+            job_id,
+            TrackedJob {
+                create_log_index: 1,
+                request,
+                next_attempt: 2,
+                next_epoch: PlacementEpoch(2),
+                excluded_workers: HashMap::new(),
+                all_excluded_since: None,
+                last_committed_placement: None,
+                phase: JobPhase::Placed,
+                queued: false,
+                exiting: false,
+                retry_after: None,
+                consecutive_failures: 0,
+                active_placement: Some(ActivePlacement {
+                    worker_id: join.worker_id,
+                    lease_term: join.lease_term,
+                    leader_term: LeaderTerm(1),
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    reserved: false,
+                    reservation_seq: None,
+                    committing: false,
+                    admitted: false,
+                    ready: false,
+                    control_endpoint: None,
+                }),
+                batch_promote_at: None,
+            },
+        );
+        let mut report = exited(job_id, join.lease_term, join.worker_id);
+        report.record.exit_code = 37;
+        write_worker_frame(peer, &WorkerMessage::ExitReport(report), 10).unwrap();
+        let refusal = SpawnAdmitReply {
+            request_id: request.request_id,
+            job_id,
+            attempt: Attempt(1),
+            decision: AdmitDecision::Refused(RefusalReason::Tombstoned),
+        };
+        write_worker_frame(peer, &WorkerMessage::SpawnAdmitReply(refusal), 11).unwrap();
+        renew(peer, join);
+        accepted(peer);
+        release();
+        exit_ack(peer, 10, job_id);
+        let exit = log.query_job(job_id).exit.unwrap();
+        assert_eq!((exit.reason, exit.exit_code), (ExitReason::Exited, 37));
+        assert_eq!(
+            (exit.worker_id, exit.attempt, exit.epoch),
+            (join.worker_id, Attempt(1), PlacementEpoch(1))
+        );
+    });
 }
 
 #[test]
