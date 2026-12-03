@@ -2295,7 +2295,7 @@ mod tests {
         let socket = daemon.bind_unix(dir.0.join("pager.sock")).unwrap();
         let mut client = PagerClient::connect_unix(job, &socket)
             .unwrap()
-            .with_timeout(None);
+            .with_timeout(Some(Duration::from_secs(60)));
         let fd = MemfdRegion::create("reconnect", 1).unwrap();
         client.peer_serve("transfer", &fd, 1).unwrap();
         let active = &daemon.shared.active_sessions;
@@ -2316,7 +2316,7 @@ mod tests {
                 progress.send(()).unwrap();
                 let mut replacement = PagerClient::connect_unix(job, socket)
                     .unwrap()
-                    .with_timeout(None);
+                    .with_timeout(Some(Duration::from_secs(60)));
                 replacement.resolve_blob(healthy, 0, 1).unwrap();
                 progress.send(()).unwrap();
                 replacement
