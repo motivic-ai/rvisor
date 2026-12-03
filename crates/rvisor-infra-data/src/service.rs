@@ -44,7 +44,9 @@ use crate::proto::{
 };
 use crate::queue::{FrozenQueue, QueueObject};
 use crate::raft_log::{DataRaftStateMachine, RaftDataLog, Stopped};
-use crate::replication::{DEFAULT_BLACKOUT_FAILURE_THRESHOLD, RegionHealth, RemoteRegionPool};
+use crate::replication::{
+    DEFAULT_BLACKOUT_FAILURE_THRESHOLD, RegionHealth, RemoteRegionPool, is_connectivity_error,
+};
 use crate::ring::{AsyncRingWaiter, FrozenRing, MAX_LONG_POLL_WAIT_MS, RingObject};
 use crate::util::{
     Clock, FastBuildHasher, SystemClock, crc32c, generate_capability_token, generate_server_id,
@@ -359,6 +361,19 @@ enum PrimitiveBody {
     Counter(CounterObject),
     Lock(LockObject),
     Future(FutureObject),
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum SyncSendOutcome {
+    /// All batches for this object succeeded over the link.
+    Ok,
+    /// Failed after testing the link with a connectivity error (`Io`/`Timeout`/`Draining`).
+    ConnectivityFailed,
+    /// Failed after testing the link with a non-connectivity peer error (or after an earlier batch
+    /// already tested the link).
+    PeerError,
+    /// Failed locally before reaching the peer (e.g. single entry exceeds max frame size).
+    LocalFailed,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -2780,23 +2795,42 @@ impl DataService {
 
         let mut peer_had_sync: HashSet<String> = HashSet::new();
         let mut peer_failed: HashSet<String> = HashSet::new();
+        let mut peer_unreachable: HashSet<String> = HashSet::new();
         let mut synced_ops = 0usize;
         // An object read across the apply of a parked write is left for the next round.
         let mut deferred = false;
 
         for entry in snapshot {
             let mut all_ok = !any_blackout;
-            let mut send = |recovering: bool, to_region: &dyn Fn(&str) -> bool| {
+            let mut send = |recovering: bool, to_region: &dyn Fn(&str) -> SyncSendOutcome| {
                 for region in &active_peers {
                     if recovering_peers.contains(region) != recovering {
                         continue;
                     }
-                    peer_had_sync.insert(region.clone());
-                    if to_region(region) {
-                        synced_ops += 1;
-                    } else {
+                    if peer_unreachable.contains(region) {
                         all_ok = false;
-                        peer_failed.insert(region.clone());
+                        continue;
+                    }
+                    match to_region(region) {
+                        SyncSendOutcome::Ok => {
+                            peer_had_sync.insert(region.clone());
+                            synced_ops += 1;
+                        }
+                        SyncSendOutcome::ConnectivityFailed => {
+                            peer_had_sync.insert(region.clone());
+                            all_ok = false;
+                            peer_failed.insert(region.clone());
+                            peer_unreachable.insert(region.clone());
+                        }
+                        SyncSendOutcome::PeerError => {
+                            peer_had_sync.insert(region.clone());
+                            all_ok = false;
+                            peer_failed.insert(region.clone());
+                        }
+                        SyncSendOutcome::LocalFailed => {
+                            all_ok = false;
+                            peer_failed.insert(region.clone());
+                        }
                     }
                 }
             };
@@ -2805,15 +2839,12 @@ impl DataService {
                     // Dirty incremental deltas for steady-state (`Healthy` / `Degraded`) peers,
                     // and the full anti-entropy set for any `Recovering` peers.
                     let send_dict = |region: &str, deltas: &[DictDeltaEntry]| {
-                        self.remote_regions
-                            .send_dict_delta(
-                                region,
-                                &entry.meta.namespace,
-                                &entry.meta.name,
-                                self.cfg.region_id,
-                                deltas,
-                            )
-                            .is_ok()
+                        self.send_dict_deltas_batched(
+                            region,
+                            &entry.meta.namespace,
+                            &entry.meta.name,
+                            deltas,
+                        )
                     };
                     let Some(dirty) = self.apply_queues.collect_deltas(|| {
                         dict.has_dirty_deltas()
@@ -2846,15 +2877,12 @@ impl DataService {
                 }
                 PrimitiveBody::Counter(counter) => {
                     let send_counter = |region: &str, slots: &[CounterDeltaSlot]| {
-                        self.remote_regions
-                            .send_counter_delta(
-                                region,
-                                &entry.meta.namespace,
-                                &entry.meta.name,
-                                self.cfg.region_id,
-                                slots,
-                            )
-                            .is_ok()
+                        self.send_counter_deltas_batched(
+                            region,
+                            &entry.meta.namespace,
+                            &entry.meta.name,
+                            slots,
+                        )
                     };
                     let Some(dirty) = self.apply_queues.collect_deltas(|| {
                         counter
@@ -2889,8 +2917,9 @@ impl DataService {
             }
         }
 
-        // Phase 2: Probe any active peer that had no CRDT deltas to sync in this pass so blackout
-        // detection works even for global-only or idle regions.
+        // Phase 2: Probe any active peer that had no CRDT deltas to sync in this pass (or whose
+        // sends only failed locally before reaching the peer) so blackout detection works even for
+        // global-only, idle, or locally-failing regions.
         for region in &active_peers {
             if !peer_had_sync.contains(region) && self.remote_regions.probe_region(region).is_err()
             {
@@ -2908,6 +2937,106 @@ impl DataService {
         }
 
         synced_ops
+    }
+
+    fn send_dict_deltas_batched(
+        &self,
+        region: &str,
+        namespace: &str,
+        name: &str,
+        deltas: &[DictDeltaEntry],
+    ) -> SyncSendOutcome {
+        let max_frame = MAX_DATA_FRAME_LEN as usize;
+        let multi_batch_limit = crate::log::MAX_WAL_RECORD_PAYLOAD.min(max_frame);
+        let header_len = 16usize
+            .saturating_add(namespace.len())
+            .saturating_add(name.len());
+        let mut any_sent = false;
+        let mut start = 0;
+        while start < deltas.len() {
+            let first_len = header_len.saturating_add(
+                25usize
+                    .saturating_add(deltas[start].key.len())
+                    .saturating_add(deltas[start].value.len()),
+            );
+            if first_len > max_frame {
+                return if any_sent {
+                    SyncSendOutcome::PeerError
+                } else {
+                    SyncSendOutcome::LocalFailed
+                };
+            }
+            let mut batch_len = first_len;
+            let mut end = start + 1;
+            while end < deltas.len() {
+                let next_len = batch_len.saturating_add(
+                    25usize
+                        .saturating_add(deltas[end].key.len())
+                        .saturating_add(deltas[end].value.len()),
+                );
+                if next_len > multi_batch_limit {
+                    break;
+                }
+                batch_len = next_len;
+                end += 1;
+            }
+            match self.remote_regions.send_dict_delta(
+                region,
+                namespace,
+                name,
+                self.cfg.region_id,
+                &deltas[start..end],
+            ) {
+                Ok(_) => any_sent = true,
+                Err(err) if is_connectivity_error(&err) => {
+                    return SyncSendOutcome::ConnectivityFailed;
+                }
+                Err(DataError::InvalidFrame(_)) if !any_sent => {
+                    return SyncSendOutcome::LocalFailed;
+                }
+                Err(_) => return SyncSendOutcome::PeerError,
+            }
+            start = end;
+        }
+        SyncSendOutcome::Ok
+    }
+
+    fn send_counter_deltas_batched(
+        &self,
+        region: &str,
+        namespace: &str,
+        name: &str,
+        slots: &[CounterDeltaSlot],
+    ) -> SyncSendOutcome {
+        let max_frame = MAX_DATA_FRAME_LEN as usize;
+        let header_len = 16usize
+            .saturating_add(namespace.len())
+            .saturating_add(name.len());
+        if header_len.saturating_add(20) > max_frame {
+            return SyncSendOutcome::LocalFailed;
+        }
+        let multi_batch_limit = crate::log::MAX_WAL_RECORD_PAYLOAD.min(max_frame);
+        let max_slots = ((multi_batch_limit.saturating_sub(header_len)) / 20).max(1);
+        let mut any_sent = false;
+        for chunk in slots.chunks(max_slots) {
+            match self.remote_regions.send_counter_delta(
+                region,
+                namespace,
+                name,
+                self.cfg.region_id,
+                chunk,
+            ) {
+                Ok(_) => any_sent = true,
+                Err(err) if is_connectivity_error(&err) => {
+                    return SyncSendOutcome::ConnectivityFailed;
+                }
+                Err(DataError::InvalidFrame(_)) if !any_sent => {
+                    return SyncSendOutcome::LocalFailed;
+                }
+                Err(_) => return SyncSendOutcome::PeerError,
+            }
+        }
+        SyncSendOutcome::Ok
     }
 
     fn inline_wal_values(&self) -> bool {
@@ -5924,10 +6053,17 @@ impl DataService {
             })?;
             confirm_observation(home_answered)?;
             if entry.meta.kind != req.kind {
-                return Err(DataError::KindMismatch(format!(
+                let err = DataError::KindMismatch(format!(
                     "object '{}/{}' already exists with kind {:?}, requested {:?}",
                     req.namespace, req.name, entry.meta.kind, req.kind
-                )));
+                ));
+                return Err(if home_answered {
+                    DataError::Timeout(format!(
+                        "home answered CREATE before the local open failed: {err}"
+                    ))
+                } else {
+                    err
+                });
             }
             Ok((Arc::clone(entry), resp))
         };
@@ -5955,6 +6091,12 @@ impl DataService {
                     req.home_region, self.cfg.region_name
                 )));
             }
+            if ephemeral && req.session_id != 0 {
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .validate_active_session(req.session_id, now_ms)?;
+            }
             let mut fw = BinWriter::with_capacity(128);
             req.encode(&mut fw);
             let (_hdr, resp_bytes) = self.remote_regions.forward_raw(
@@ -5965,8 +6107,16 @@ impl DataService {
             )?;
             UNLOGGED_EFFECT.set(true);
             let mut rr = BinReader::new(&resp_bytes);
-            let remote_resp = CreateOrOpenResp::decode(&mut rr)?;
-            rr.finish()?;
+            let remote_resp = CreateOrOpenResp::decode(&mut rr).map_err(|err| {
+                DataError::Timeout(format!(
+                    "home answered CREATE with malformed response: {err}"
+                ))
+            })?;
+            rr.finish().map_err(|err| {
+                DataError::Timeout(format!(
+                    "home answered CREATE with malformed response: {err}"
+                ))
+            })?;
             (
                 Some(remote_resp.object_id),
                 Some((remote_resp.read_token, remote_resp.write_token)),
@@ -5989,7 +6139,16 @@ impl DataService {
             (0, 0)
         };
 
-        let body = build_primitive_body(&req, self.cfg.region_id, read_token, write_token)?;
+        let body = build_primitive_body(&req, self.cfg.region_id, read_token, write_token)
+            .map_err(|err| {
+                if is_remote_global {
+                    DataError::Timeout(format!(
+                        "home answered CREATE before local object construction failed: {err}"
+                    ))
+                } else {
+                    err
+                }
+            })?;
 
         // Serialize session-bound ephemeral creation against concurrent session close, expiry,
         // and fenced-session supersession from attachment through WAL_CMD_CREATE_OBJECT commit.
@@ -6029,7 +6188,16 @@ impl DataService {
                 self.sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .attach_ephemeral(req.session_id, object_id, now_ms)?;
+                    .attach_ephemeral(req.session_id, object_id, now_ms)
+                    .map_err(|err| {
+                        if is_remote_global {
+                            DataError::Timeout(format!(
+                                "home answered CREATE before the local attachment failed: {err}"
+                            ))
+                        } else {
+                            err
+                        }
+                    })?;
             }
             cat.next_object_id = next_object_id;
 
@@ -6092,10 +6260,17 @@ impl DataService {
                     .wal_create_mu
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let err = if (logged || entry.create_append_timed_out.load(Ordering::Relaxed))
+                let err = if (logged
+                    || entry.create_append_timed_out.load(Ordering::Relaxed)
+                    || is_remote_global)
                     && !matches!(err, DataError::Timeout(_))
                 {
-                    DataError::Timeout(format!("object creation may already be logged: {err}"))
+                    let reason = if is_remote_global {
+                        "home answered CREATE before local logging failed"
+                    } else {
+                        "object creation may already be logged"
+                    };
+                    DataError::Timeout(format!("{reason}: {err}"))
                 } else {
                     err
                 };
