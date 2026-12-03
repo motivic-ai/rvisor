@@ -1844,7 +1844,7 @@ cargo bench -q -p rvisor-image --bench root_disk_control -- <corpus> --work <dir
 - **OS / Kernel:** Ubuntu 24.04.5 (`Linux 7.0.0-1017-aws x86_64`)
 - **Storage of the work directory, kept apart as #2097 asks:** a memory file system (`tmpfs`, `--work` under `/dev/shm`) for the "memory fs" runs; ext4 on a network block volume for the "volume" runs. Each phase line prints the bytes the benchmark's process read from and wrote to a block device during the phase.
 - **Order and load:** one script, back to back: three rounds of `files-1000`, `files-50000` and `payload` on the memory file system, two runs of `files-2000000` there, then on the volume two rounds of `files-1000` and `files-50000` and one run of `payload`. The second volume run of `payload` is a separate invocation of the same binary 74 seconds after the first ended. The host was shared; the 1-minute load average at the start of each run was between 4.10 and 20.22, highest during the volume runs, when tests of another branch of this crate also ran on the host at low priority.
-- **Not run:** `files-2000000` on the volume. That run keeps about 66 GB in its work directory and the shared host's disk had less than that to spare.
+- **Not run:** `files-2000000` on the volume. That run keeps about 66 GB in its work directory and the shared host's disk had less than that to spare. Run since on another host's 800 GiB volume: "The Two-Million-File Corpus with Every File on One Network Volume" below.
 
 ### Summary (seconds unless a unit is given, every run)
 
@@ -1952,7 +1952,7 @@ Nothing is switched: no caller uses `build_root_lower` or `build_root_upper` out
 
 ### Not measured
 
-- `files-2000000` on the volume (see "Not run").
+- `files-2000000` on the volume (see "Not run"). Run since on another host's 800 GiB volume: "The Two-Million-File Corpus with Every File on One Network Volume" below.
 - A lower built by a tool to set beside this writer's: `mkfs.erofs --tar` of erofs-utils 1.7.1 refuses the corpus tar, which GNU tar reads. The next section has that row, with erofs-utils 1.9.4.
 - Anything in a guest, capture and restore of an upper that a job has written to, arm64, macOS.
 
@@ -2576,7 +2576,7 @@ Nothing is switched. The tool stays a comparator; no code of the crate runs it o
 
 ### Not measured
 
-- `payload` and `files-2000000` on a volume or a local disk (disk space on the shared host): of the two small corpora, `files-50000` on a volume decides nothing.
+- `payload` and `files-2000000` on a volume or a local disk (disk space on the shared host): of the two small corpora, `files-50000` on a volume decides nothing. `files-2000000` was run since on another host's 800 GiB volume: "The Two-Million-File Corpus with Every File on One Network Volume" below.
 - A tar to a lower by this crate with nothing between the two phases.
 - The branches for a host where `/usr/bin/time -f %M -o` does not run (`tool_peak_rss_kib=unavailable`) and without `fsck.erofs` in this option's phases; a fresh process that fails.
 - The tool with other options (`--sort=none`, which its source says writes file data once; its default, which inlines file tails; compression), and a guest mounting the tool's lower.
@@ -3413,6 +3413,169 @@ phase=job_copy seconds=3.831 cpu_seconds=3.83 peak_rss_kib=1072640 device_read_b
 phase=same_bytes seconds=32.446 cpu_seconds=32.41 peak_rss_kib=1072640 device_read_bytes=0 device_write_bytes=0 disk_sha256=7982564f23eaaec97e3ad87cf459f74b1ca2bdc48de90a2c2a0106227106624e
 phase=job_writes seconds=0.002 cpu_seconds=0.00 peak_rss_kib=1072640 device_read_bytes=0 device_write_bytes=0 dirty_pages=1024
 phase=job_capture seconds=0.081 cpu_seconds=0.08 peak_rss_kib=1072640 device_read_bytes=0 device_write_bytes=0 data_bytes_written=4194304 index_bytes_written=1160003 subtrees_reused=22147 store_bytes_added=5354307
+```
+
+## The Two-Million-File Corpus with Every File on One Network Volume, Two Runs (`root_disk_control --mkfs-erofs`, #1971)
+
+The sections on the shared lower and on `mkfs.erofs` above list `files-2000000` on a volume as not run, for lack of free space on the shared host; before them the control row's section ran it there three times and the native writer's once, without a lower. The orchestrator ran the whole benchmark for it twice on another host, on an 800 GiB volume, and posted the command, the environment and the raw output of both invocations on #1971 (<https://github.com/motivic-ai/rvisor/issues/1971#issuecomment-7360456690>), and in a follow-up the host's size, the tools' version, the times and the load (<https://github.com/motivic-ai/rvisor/issues/1971#issuecomment-7365832538>). This section carries that post into the record. The storage lead did not make or repeat the runs: the environment below is as the two posts state it, the raw output is the post's, and every figure in the tables and the reading is taken or computed from that raw output. The benchmark is the committed one, unchanged.
+
+### Command
+
+```sh
+cargo bench --locked -p rvisor-image --bench root_disk_control -- files-2000000 --seed 1971 --jobs 2 --work "$EBS_WORK" --spool "$EBS_WORK" --mkfs-erofs "$MKFS_EROFS"
+```
+
+As posted: `$EBS_WORK` is a directory on the volume and `$MKFS_EROFS` the path of `mkfs.erofs`.
+
+### Environment
+
+- **Commit:** `6c00284e` (`main`), both runs. The benchmark's file differs on the `main` this section is added to in two calls that pass a base file's size to `BaseDiskCache::path_for`.
+- **Toolchain & profile:** Rust 1.100.0, `bench` profile (optimized), `CARGO_BUILD_JOBS=4`
+- **Tools:** `mkfs.erofs` of erofs-utils 1.9.4 (the runs print `mkfs.erofs_(erofs-utils)_1.9.4`); `fsck.erofs` 1.9.4 first on `PATH`; `mke2fs` and `debugfs` from `/usr/sbin`, e2fsprogs 1.47.0 by the follow-up.
+- **Machine:** `x86_64`, Intel Xeon 6975P-C, shared host. By the follow-up: 96 online CPUs, one thread a core (96 more possible CPUs offline), and 743.8 GiB of RAM visible to Linux (779,947,432 KiB). It is not the host of the earlier sections.
+- **OS / Kernel:** Ubuntu 24.04.5 (`Linux 7.0.0-1017-aws`)
+- **Storage (#2097):** every file of a run on one ext4 file system on one network block volume (gp3: 800 GiB, 16,000 provisioned IOPS, 1,000 MiB/s): the tar, the store, the spool, both ext4 disks, both lowers, the cache directory, the jobs' copies and their uppers. The checkout, the build directory and erofs-utils were on the instance's local NVMe. The post says the runs used normal kernel page-cache residency, and the follow-up calls them warm page-cache runs: a phase that reads what an earlier phase wrote can be served from memory, and no run was made deliberately cold. Which pages of the store were resident when a phase began was not sampled. The "bytes read from the device" rows are what the benchmark's process and the children it waited for were accounted during the phase, across all files and devices. The bytes written are `write_bytes` of the same accounting, charged when a page is dirtied; what reached the volume, and when, was not measured.
+- **Order and load:** two invocations of the command, each from the corpus's generation on, one straight after the other on 2026-12-02: by the follow-up 21:46:09 to 22:00:41 UTC and 22:00:41 to 22:15:29 UTC. The post's supervisor, which polled every 8 seconds, saw them end after 872.0 and 888.0 seconds. The host was shared. The follow-up has its 1-minute load average from the host's archived `sar` data, sampled every ten minutes and host-wide (the benchmark and other work): 60.77 at 21:50 and 13.01 at 22:00, in run 1, and 10.72 at 22:10, the one sample in run 2.
+
+### Summary (seconds unless a unit is given, both runs)
+
+| | run 1 | run 2 |
+|---|---|---|
+| corpus tar, wall | 13.756 | 13.952 |
+| **ingest, wall** | 18.774 | 18.199 |
+| ingest, CPU | 17.41 | 17.16 |
+| **ingest, peak memory (KiB)** | 2,370,616 | 2,373,428 |
+| ingest, peak memory (MiB) | 2,315.1 | 2,317.8 |
+| ingest, write bytes accounted | 12,035,457,024 | 12,035,457,024 |
+| **image to ext4, native writer, wall** | 7.327 | 6.541 |
+| image to ext4, native writer, CPU | 6.47 | 6.11 |
+| image to ext4, native writer, bytes read from the device | 94,371,840 | 0 |
+| **image to ext4, tools, wall** | 618.974 | 642.756 |
+| image to ext4, tools, CPU | 523.44 | 526.46 |
+| tools: staging | 43.387 | 49.907 |
+| tools: `mke2fs` | 176.006 | 204.642 |
+| tools: `debugfs` | 369.263 | 360.885 |
+| image to ext4, tools, bytes read from the device | 211,922,944 | 2,121,728 |
+| tools' wall over the native writer's | 84.5 | 98.3 |
+| `e2fsck -fn` and three files, native disk, wall | 6.624 | 11.963 |
+| `e2fsck -fn` and three files, native disk, CPU | 1.49 | 1.69 |
+| `e2fsck -fn` and three files, tool-built disk, wall | 1.259 | 1.268 |
+| **image to EROFS lower, wall** | 7.455 | 6.227 |
+| image to EROFS lower, CPU | 5.91 | 6.13 |
+| image to EROFS lower, bytes read from the device | 201,293,824 | 0 |
+| **tar to lower, this crate: ingest and the lower** | 26.229 | 24.426 |
+| **tar to lower, `mkfs.erofs`, wall** | 28.180 | 29.845 |
+| `mkfs.erofs`, CPU | 29.35 | 30.06 |
+| `mkfs.erofs`, write bytes accounted | 22,966,325,248 | 22,966,325,248 |
+| image to EROFS lower, write bytes accounted | 11,586,859,008 | 11,586,859,008 |
+| image to EROFS lower in a fresh process, wall | 18.763 | 6.272 |
+| image to EROFS lower in a fresh process, CPU | 6.20 | 6.18 |
+| image to EROFS lower in a fresh process, bytes read from the device | 81,793,024 | 0 |
+| **peak memory, the writer in a fresh process (KiB)** | 740,096 | 740,164 |
+| peak memory, the writer in a fresh process (MiB) | 722.8 | 722.8 |
+| **peak memory, `mkfs.erofs` (KiB)** | 1,087,796 | 1,086,216 |
+| peak memory, `mkfs.erofs` (MiB) | 1,062.3 | 1,060.8 |
+| `fsck.erofs` on this crate's lower | 0.866 | 0.874 |
+| `fsck.erofs` on the tool's lower | 0.870 | 0.885 |
+| ext4 disk to extent tree, wall | 11.350 | 11.450 |
+| lower to extent tree, wall | 10.053 | 9.796 |
+| ext4 base file on a worker with an empty cache, wall | 27.089 | 24.022 |
+| ext4 base file on a worker with an empty cache, CPU | 5.66 | 4.66 |
+| lower's file on a worker with an empty cache, wall | 25.173 | 31.566 |
+| lower's file on a worker with an empty cache, CPU | 4.06 | 4.66 |
+| **a job's private copy of the ext4 disk, wall (job 0, job 1)** | 10.181, 13.438 | 4.495, 4.619 |
+| a job's private copy, CPU (job 0, job 1) | 4.38, 4.02 | 3.99, 3.95 |
+| a job's private copy, write bytes accounted, each job | 11,979,878,400 | 11,979,878,400 |
+| **a job's empty upper, wall (job 0, job 1)** | 0.003, 0.002 | 0.002, 0.005 |
+| a job's empty upper, bytes allocated, each job | 1,220,608 | 1,220,608 |
+| 1,024 pages written to one job's copy, wall | 0.089 | 6.128 |
+| capture of that copy, wall | 0.306 | 0.112 |
+| SHA-256 of the built disk, the base and a job's copy, wall | 34.570 | 35.244 |
+
+In both runs: the tar's SHA-256 `2862b6ce12640f6f66ea1223c6183d5b29e97c3f6c9997c95cd99a420f316708`, the image id `812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4`, 2,025,337 inodes, 721 data blobs, 6,038,194,938 unique blob bytes, 6,264,419,305 bytes in the store, and `7982564f23eaaec97e3ad87cf459f74b1ca2bdc48de90a2c2a0106227106624e` for the tool-built disk, the base file and a job's copy. Both ext4 disks are 17,112,760,320 bytes long; the native writer's allocates 11,976,114,176 and 11,976,069,120 and the tools' 12,099,055,616 and 12,099,010,560. This crate's lower is 11,588,861,952 bytes long with 11,586,859,008 allocated, 189,530,112 of it metadata, and 2,025,341 inodes: four more than the image, which by reading #2275 and not by these runs are the `dev`, `proc`, `run` and `sys` a lower's root gets where the image lacks them. The tool's lower is 11,568,992,256 bytes long with 11,569,045,504 and 11,569,004,544 allocated. An upper is 17,112,760,320 bytes long.
+
+### Reading
+
+Both invocations printed every phase through the second job's upper, `e2fsck=clean first_middle_last=match` for both ext4 disks and `fsck_erofs=clean` for both lowers; the post says both exited 0.
+
+- **These are warm page-cache runs, and the store's residency was not sampled.** In run 2 the native ext4 writer, the lower's writer and the fresh process were accounted no read from a device, and the tools' phase 2.1 MB. In run 1 they were accounted 94.4 MB, 201.3 MB, 81.8 MB and 211.9 MB; the store is 6.26 GB. The counter says what a phase was accounted, not which pages were resident before it. No run was a deliberate first read of the image from the volume.
+- **From the ingested image, this crate's ext4 writer took 7.327 and 6.541 s where the tools took 618.974 and 642.756 s**, 84.5 and 98.3 times as long in the same run. Of the tools' time `debugfs` is 369.3 and 360.9 s, `mke2fs -d` 176.0 and 204.6 s and staging 43.4 and 49.9 s. The gap is two orders of magnitude and the two runs of either side are within 13% of each other.
+- **Between the two writers of this crate nothing is decided.** The lower took 7.455 and 6.227 s and the ext4 disk 7.327 and 6.541 s: the lower the slower by 0.128 s in run 1 and the quicker by 0.314 s in run 2.
+- **From the tar, this crate's two phases took less than the tool in both runs**: 26.229 and 24.426 s (ingest and then the lower) against 28.180 and 29.845 s, less by 1.951 and 5.419 s. The two runs of this crate's path are 1.803 s apart and the tool's 1.665 s, so the smaller gap is just above the spread, on two runs. The sum is of two phases that are not next to each other in a run, as in the section on `mkfs.erofs` above, and the two paths leave different things behind (that section, first paragraphs). The tool's CPU time is above its wall time in both runs (29.35 s in 28.180 s, 30.06 s in 29.845 s).
+- **The write bytes accounted to the tool's phase are again 1.985 times its lower's length**: 22,966,325,248 for 11,568,992,256. This crate's writer was accounted its lower's allocation, 11,586,859,008.
+- **Memory.** Ingest peaked at 2,315.1 and 2,317.8 MiB, the writer in a fresh process at 722.8 MiB in both runs, and the tool at 1,062.3 and 1,060.8 MiB. The peak of this crate's path from a tar is ingest's, about 2.2 times the tool's.
+- **The fresh process took 18.763 s in run 1 and 6.272 s in run 2**, with 6.20 and 6.18 s of CPU. In run 1 it read 81.8 MB from the device. The output does not say what the 12.6 s beyond its CPU time waited on.
+- **Laying a file down on a worker with an empty cache is mostly waiting, and nothing is decided between the two files.** The cache that is empty is the worker's directory of base files, not the page cache. The ext4 base took 27.089 and 24.022 s with 5.66 and 4.66 s of CPU; the lower took 25.173 and 31.566 s with 4.06 and 4.66 s. The lower is the quicker by 1.916 s in run 1 and the slower by 7.544 s in run 2.
+- **Per job: a copy of the disk took 4.5 to 13.4 s, an empty upper 2 to 5 ms.** The four copies took 10.181 and 13.438 s in run 1 and 4.495 and 4.619 s in run 2, each accounted 11,979,878,400 bytes written (`reflinked=false`: ext4 has no reflink), with 3.95 to 4.38 s of CPU; the output does not say why run 1's took two to three times as long. The four uppers took 0.003, 0.002, 0.002 and 0.005 s and allocate 1,220,608 bytes each. The smallest ratio between the two is about 900 (4.495 s against 0.005 s), far outside the spread of either.
+- **Two phases waited for something the output does not name.** Checking the native disk, straight after it was written, took 6.624 and 11.963 s with 1.49 and 1.69 s of CPU, where checking the tool-built disk took 1.259 and 1.268 s. Writing 1,024 pages to one job's copy took 0.089 s in run 1 and 6.128 s in run 2.
+
+### What was decided
+
+Nothing is switched by these runs. They are the rows of the largest corpus on a volume that the sections on the shared lower and on `mkfs.erofs` did not have, for the comparison of #1971. The earlier volume runs of this corpus, in the two sections before those, were other invocations at earlier commits on another host and are not compared with these. On this volume, in warm page-cache runs: the native ext4 writer in place of the tools is settled for this corpus as in the earlier records (two orders of magnitude, both runs); a job's part with a shared lower is an upper of 1.22 MB allocated written in milliseconds, in place of a copy of 11.98 GB that took seconds; between the two writers of this crate, and between laying down the base and laying down the lower, two runs decide nothing. From a tar this crate's path was the quicker in both runs by a gap just above the spread; a third run or a quieter host would be needed to call it settled, and it is not compared here with the memory-file-system runs, which were made at an earlier commit, before ingest changed (#2078), on another host.
+
+### Not measured
+
+- Which pages of the store were resident before a phase; a phase run deliberately cold: a first read from the volume, or a host under memory pressure.
+- What reached the volume and when; the host's load between the three ten-minute samples; a third run.
+- `payload` on this volume; a file system with reflink, where a job's copy could share the base's blocks.
+- Anything in a guest (the post says guest boot is measured separately on #1971); arm64; macOS.
+
+### Raw Output (one volume, `files-2000000`, run 1)
+
+```text
+corpus=files-2000000 seed=1971 jobs=2 mke2fs=/usr/sbin/mke2fs debugfs=/usr/sbin/debugfs
+phase=corpus_tar seconds=13.756 cpu_seconds=13.47 peak_rss_kib=4896 device_read_bytes=0 device_write_bytes=7589969920 files=2000000 directories=12787 symlinks=12549 hard_link_names=3907 file_bytes=6038363176 tar_bytes=7589968896 tar_sha256=2862b6ce12640f6f66ea1223c6183d5b29e97c3f6c9997c95cd99a420f316708
+phase=ingest seconds=18.774 cpu_seconds=17.41 peak_rss_kib=2370616 device_read_bytes=0 device_write_bytes=12035457024 inodes=2025337 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721 store_bytes=6264419305 store_files=964 image_id=812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4
+phase=tar_to_lower_mkfs seconds=28.180 cpu_seconds=29.35 peak_rss_kib=1072340 device_read_bytes=0 device_write_bytes=22966325248 size_bytes=11568992256 allocated_bytes=11569045504 tool_version=mkfs.erofs_(erofs-utils)_1.9.4 tool_peak_rss_kib=1087796
+phase=check_lower_mkfs seconds=0.870 cpu_seconds=0.87 peak_rss_kib=1072340 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=image_to_ext4_native seconds=7.327 cpu_seconds=6.47 peak_rss_kib=1574892 device_read_bytes=94371840 device_write_bytes=11976069120 size_bytes=17112760320 allocated_bytes=11976114176 inodes=2025337 xattrs=1954
+phase=check_native_disk seconds=6.624 cpu_seconds=1.49 peak_rss_kib=1072900 device_read_bytes=12288 device_write_bytes=2097152 e2fsck=clean first_middle_last=match
+phase=image_to_ext4 seconds=618.974 cpu_seconds=523.44 peak_rss_kib=1073048 device_read_bytes=211922944 device_write_bytes=24373837824 stage_seconds=43.387 mke2fs_seconds=176.006 debugfs_seconds=369.263 min_size_bytes=13673607168 size_bytes=17112760320 allocated_bytes=12099055616 inodes=2025337 staged_bytes=6038363176 xattrs=1954
+phase=check_disk seconds=1.259 cpu_seconds=1.26 peak_rss_kib=1073052 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=disk_to_tree seconds=11.350 cpu_seconds=10.06 peak_rss_kib=1073052 device_read_bytes=0 device_write_bytes=12075053056 data_bytes_read=11980038144 hole_bytes_skipped=5132722176 zero_bytes_skipped=159744 data_bytes_written=11979878400 index_bytes_written=3316419 data_blobs=1429 index_nodes=23236 store_bytes_added=11983194819
+phase=base_on_empty_cache seconds=27.089 cpu_seconds=5.66 peak_rss_kib=1073052 device_read_bytes=0 device_write_bytes=11982639104 allocated_bytes=11980075008
+phase=base_cached seconds=0.000 cpu_seconds=0.00 peak_rss_kib=1073052 device_read_bytes=0 device_write_bytes=0 
+phase=job_copy seconds=10.181 cpu_seconds=4.38 peak_rss_kib=1073052 device_read_bytes=0 device_write_bytes=11979878400 job=0 reflinked=false allocated_bytes=11980001280
+phase=job_copy seconds=13.438 cpu_seconds=4.02 peak_rss_kib=1073052 device_read_bytes=0 device_write_bytes=11979878400 job=1 reflinked=false allocated_bytes=11979902976
+phase=same_bytes seconds=34.570 cpu_seconds=34.58 peak_rss_kib=1073052 device_read_bytes=0 device_write_bytes=0 disk_sha256=7982564f23eaaec97e3ad87cf459f74b1ca2bdc48de90a2c2a0106227106624e
+phase=job_writes seconds=0.089 cpu_seconds=0.01 peak_rss_kib=1073052 device_read_bytes=0 device_write_bytes=113201152 dirty_pages=1024
+phase=job_capture seconds=0.306 cpu_seconds=0.11 peak_rss_kib=1073052 device_read_bytes=0 device_write_bytes=10514432 data_bytes_written=4194304 index_bytes_written=1160003 subtrees_reused=22147 store_bytes_added=5354307
+phase=image_to_erofs seconds=7.455 cpu_seconds=5.91 peak_rss_kib=1290008 device_read_bytes=201293824 device_write_bytes=11586859008 size_bytes=11588861952 allocated_bytes=11586859008 meta_bytes=189530112 inodes=2025341 xattrs=1954
+phase=image_to_erofs_alone seconds=18.763 cpu_seconds=6.20 peak_rss_kib=740096 device_read_bytes=81793024 device_write_bytes=11586859008 size_bytes=11588861952
+phase=check_lower seconds=0.866 cpu_seconds=0.87 peak_rss_kib=1073052 device_read_bytes=618496 device_write_bytes=0 fsck_erofs=clean
+phase=lower_to_tree seconds=10.053 cpu_seconds=9.01 peak_rss_kib=1073052 device_read_bytes=8192 device_write_bytes=11678830592 data_bytes_read=11586859008 hole_bytes_skipped=2002944 zero_bytes_skipped=0 data_bytes_written=11586859008 index_bytes_written=3166894 data_blobs=1382 index_nodes=22454 store_bytes_added=11590025902
+phase=lower_on_empty_cache seconds=25.173 cpu_seconds=4.06 peak_rss_kib=1073052 device_read_bytes=0 device_write_bytes=11586859008 allocated_bytes=11587264512
+phase=job_upper seconds=0.003 cpu_seconds=0.00 peak_rss_kib=1073052 device_read_bytes=0 device_write_bytes=1220608 job=0 size_bytes=17112760320 allocated_bytes=1220608
+phase=job_upper seconds=0.002 cpu_seconds=0.00 peak_rss_kib=1073052 device_read_bytes=0 device_write_bytes=1220608 job=1 size_bytes=17112760320 allocated_bytes=1220608
+```
+
+### Raw Output (one volume, `files-2000000`, run 2)
+
+```text
+corpus=files-2000000 seed=1971 jobs=2 mke2fs=/usr/sbin/mke2fs debugfs=/usr/sbin/debugfs
+phase=corpus_tar seconds=13.952 cpu_seconds=13.52 peak_rss_kib=4876 device_read_bytes=0 device_write_bytes=7589969920 files=2000000 directories=12787 symlinks=12549 hard_link_names=3907 file_bytes=6038363176 tar_bytes=7589968896 tar_sha256=2862b6ce12640f6f66ea1223c6183d5b29e97c3f6c9997c95cd99a420f316708
+phase=ingest seconds=18.199 cpu_seconds=17.16 peak_rss_kib=2373428 device_read_bytes=0 device_write_bytes=12035457024 inodes=2025337 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721 store_bytes=6264419305 store_files=964 image_id=812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4
+phase=tar_to_lower_mkfs seconds=29.845 cpu_seconds=30.06 peak_rss_kib=1072384 device_read_bytes=0 device_write_bytes=22966325248 size_bytes=11568992256 allocated_bytes=11569004544 tool_version=mkfs.erofs_(erofs-utils)_1.9.4 tool_peak_rss_kib=1086216
+phase=check_lower_mkfs seconds=0.885 cpu_seconds=0.88 peak_rss_kib=1072384 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=image_to_ext4_native seconds=6.541 cpu_seconds=6.11 peak_rss_kib=1577704 device_read_bytes=0 device_write_bytes=11976069120 size_bytes=17112760320 allocated_bytes=11976069120 inodes=2025337 xattrs=1954
+phase=check_native_disk seconds=11.963 cpu_seconds=1.69 peak_rss_kib=1072944 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=image_to_ext4 seconds=642.756 cpu_seconds=526.46 peak_rss_kib=1073092 device_read_bytes=2121728 device_write_bytes=24356745216 stage_seconds=49.907 mke2fs_seconds=204.642 debugfs_seconds=360.885 min_size_bytes=13673607168 size_bytes=17112760320 allocated_bytes=12099010560 inodes=2025337 staged_bytes=6038363176 xattrs=1954
+phase=check_disk seconds=1.268 cpu_seconds=1.26 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=0 e2fsck=clean first_middle_last=match
+phase=disk_to_tree seconds=11.450 cpu_seconds=10.05 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=12075053056 data_bytes_read=11980038144 hole_bytes_skipped=5132722176 zero_bytes_skipped=159744 data_bytes_written=11979878400 index_bytes_written=3316419 data_blobs=1429 index_nodes=23236 store_bytes_added=11983194819
+phase=base_on_empty_cache seconds=24.022 cpu_seconds=4.66 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=11980656640 allocated_bytes=11979915264
+phase=base_cached seconds=0.000 cpu_seconds=0.00 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=0 
+phase=job_copy seconds=4.495 cpu_seconds=3.99 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=11979878400 job=0 reflinked=false allocated_bytes=11979878400
+phase=job_copy seconds=4.619 cpu_seconds=3.95 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=11979878400 job=1 reflinked=false allocated_bytes=11979878400
+phase=same_bytes seconds=35.244 cpu_seconds=35.24 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=0 disk_sha256=7982564f23eaaec97e3ad87cf459f74b1ca2bdc48de90a2c2a0106227106624e
+phase=job_writes seconds=6.128 cpu_seconds=0.55 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=99401728 dirty_pages=1024
+phase=job_capture seconds=0.112 cpu_seconds=0.11 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=10514432 data_bytes_written=4194304 index_bytes_written=1160003 subtrees_reused=22147 store_bytes_added=5354307
+phase=image_to_erofs seconds=6.227 cpu_seconds=6.13 peak_rss_kib=1512964 device_read_bytes=0 device_write_bytes=11586859008 size_bytes=11588861952 allocated_bytes=11586859008 meta_bytes=189530112 inodes=2025341 xattrs=1954
+phase=image_to_erofs_alone seconds=6.272 cpu_seconds=6.18 peak_rss_kib=740164 device_read_bytes=0 device_write_bytes=11586859008 size_bytes=11588861952
+phase=check_lower seconds=0.874 cpu_seconds=0.88 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=0 fsck_erofs=clean
+phase=lower_to_tree seconds=9.796 cpu_seconds=9.15 peak_rss_kib=1073096 device_read_bytes=24576 device_write_bytes=11678830592 data_bytes_read=11586859008 hole_bytes_skipped=2002944 zero_bytes_skipped=0 data_bytes_written=11586859008 index_bytes_written=3166894 data_blobs=1382 index_nodes=22454 store_bytes_added=11590025902
+phase=lower_on_empty_cache seconds=31.566 cpu_seconds=4.66 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=11588825088 allocated_bytes=11586924544
+phase=job_upper seconds=0.002 cpu_seconds=0.00 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=1220608 job=0 size_bytes=17112760320 allocated_bytes=1220608
+phase=job_upper seconds=0.005 cpu_seconds=0.01 peak_rss_kib=1073096 device_read_bytes=0 device_write_bytes=1220608 job=1 size_bytes=17112760320 allocated_bytes=1220608
 ```
 
 ## Build-context commit layouts and the cost of reading the resulting RVIM (#1804)
