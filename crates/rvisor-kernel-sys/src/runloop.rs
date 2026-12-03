@@ -1256,11 +1256,10 @@ fn wait_while_stopped(
     {
         return Ok((owner, None));
     }
-    match tasks.enter_group_stop(thread_group, signo, !is_ptrace, thread) {
+    match tasks.enter_task_group_stop(thread_group, owner.handle(), signo, !is_ptrace, thread) {
         GroupStop::Cancelled => return Ok((owner, None)),
         GroupStop::Joined => {}
         GroupStop::Started => {
-            tasks.stop_other_threads(thread_group, owner.handle());
             if let Some(k) = kernel {
                 k.group_stop_started(thread_group);
             }

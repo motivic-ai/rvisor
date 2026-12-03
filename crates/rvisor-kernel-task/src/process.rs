@@ -1844,18 +1844,33 @@ impl TaskTables {
         dequeued: bool,
         thread: &RegisteredThread,
     ) -> GroupStop {
-        self.group_stop_step(tg, Some((stop_sig, dequeued)), thread)
+        self.group_stop_step(tg, Some((stop_sig, dequeued)), None, thread)
+    }
+
+    /// [`Self::enter_group_stop`] by `task`, a thread of `tg`: when it starts the
+    /// stop, every other thread gets its `SIGSTOP` under the same hold of the
+    /// signal lock, so a `SIGCONT` either precedes the stop or cancels all of it.
+    pub fn enter_task_group_stop(
+        &self,
+        tg: Handle<ThreadGroup>,
+        task: Handle<Task>,
+        stop_sig: i32,
+        dequeued: bool,
+        thread: &RegisteredThread,
+    ) -> GroupStop {
+        self.group_stop_step(tg, Some((stop_sig, dequeued)), Some(task), thread)
     }
 
     /// An exiting thread of `tg` no longer holds up the report of a group stop.
     pub fn exit_group_stop(&self, tg: Handle<ThreadGroup>, thread: &RegisteredThread) {
-        let _ = self.group_stop_step(tg, None, thread);
+        let _ = self.group_stop_step(tg, None, None, thread);
     }
 
     fn group_stop_step(
         &self,
         tg: Handle<ThreadGroup>,
         enter: Option<(i32, bool)>,
+        task: Option<Handle<Task>>,
         thread: &RegisteredThread,
     ) -> GroupStop {
         let one = 1 << GROUP_STOP_COUNT_SHIFT;
@@ -1889,6 +1904,9 @@ impl TaskTables {
                     Some((sig, _)) => {
                         st.stopped = GROUP_STOPPED | (others << GROUP_STOP_COUNT_SHIFT);
                         st.stop_signal = sig;
+                        if let Some(task) = task {
+                            self.stop_other_threads_locked(&mut tg_guard, task);
+                        }
                         (GroupStop::Started, others == 0, sig)
                     }
                 }

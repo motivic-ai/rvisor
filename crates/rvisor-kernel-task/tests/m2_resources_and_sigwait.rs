@@ -13,12 +13,12 @@ use rvisor_kernel_abi::signal::{
     KernelSigAction, SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTSTP, SIGTTOU, SIGUSR1,
     SIGUSR2, SIGWINCH, SigInfo, SigSet,
 };
-use rvisor_kernel_core::kind::AddressSpace;
-use rvisor_kernel_table::{Handle, QuiescenceDomain};
+use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
+use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
     ExitStatus, FUTEX_BITSET_MATCH_ANY, ForkOptions, FutexError, FutexKey, FutexMemError,
     GroupResources, GroupStop, GuestFutexMemory, RLIM_INFINITY, RLIMIT_NOFILE, RLIMIT_STACK,
-    RLimit, TaskHandleSet, TaskTables, ThreadCloneOptions,
+    RLimit, SignalFdNotifier, TaskHandleSet, TaskTables, ThreadCloneOptions,
 };
 
 fn handles() -> TaskHandleSet {
@@ -327,9 +327,11 @@ fn sigcont_generation_continues_the_group_and_cancels_pending_stops() {
     let info = SigInfo::default();
     let pending = |owner| tasks.pending_signals(owner, &thread);
 
-    tasks.notify_group_stopped(tg, SIGSTOP, &thread);
+    assert_eq!(
+        tasks.enter_task_group_stop(tg, init.task, SIGSTOP, false, &thread),
+        GroupStop::Started
+    );
     assert!(tasks.is_group_stopped(tg));
-    tasks.stop_other_threads(tg, init.task);
     assert!(pending(&th.owner).contains(SIGSTOP));
     tasks
         .queue_group_signal(tg, SIGTSTP, info, &thread)
@@ -376,6 +378,130 @@ fn sigcont_generation_continues_the_group_and_cancels_pending_stops() {
         .queue_group_signal(tg, SIGTSTP, info, &thread)
         .unwrap();
     assert!(!pending(&th.owner).contains(SIGCONT));
+}
+
+#[test]
+fn job_control_continue_cancels_sibling_stop() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let sibling = tasks
+        .clone_thread_with_options(&init.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let tg = init.thread_group;
+    tasks
+        .queue_task_signal(init.task, SIGSTOP, SigInfo::default(), &thread)
+        .unwrap();
+    let stop = tasks
+        .dequeue_deliverable_signal(&init.owner, &thread)
+        .unwrap();
+    assert_eq!(stop.signo, SIGSTOP);
+    assert_eq!(
+        tasks.enter_task_group_stop(tg, init.task, stop.signo, true, &thread),
+        GroupStop::Started
+    );
+    assert!(
+        tasks
+            .pending_signals(&sibling.owner, &thread)
+            .contains(SIGSTOP)
+    );
+    tasks
+        .queue_group_signal(tg, SIGCONT, SigInfo::default(), &thread)
+        .unwrap();
+    assert!(
+        !tasks
+            .pending_signals(&sibling.owner, &thread)
+            .contains(SIGSTOP),
+        "sibling still has SIGSTOP after SIGCONT"
+    );
+    assert!(
+        tasks
+            .dequeue_deliverable_signal(&sibling.owner, &thread)
+            .is_none()
+    );
+    assert!(!tasks.is_group_stopped(tg));
+}
+
+#[test]
+fn job_control_opposite_senders_leave_only_the_later_signal() {
+    struct StopOnSigchld {
+        tasks: Arc<TaskTables>,
+        group: Handle<ThreadGroup>,
+        target: Option<Handle<Task>>,
+    }
+    impl SignalFdNotifier for StopOnSigchld {
+        fn on_signal_queued(
+            &self,
+            _: Handle<ThreadGroup>,
+            _: Option<Handle<Task>>,
+            signo: i32,
+            thread: &RegisteredThread,
+        ) {
+            if signo == SIGCHLD {
+                let info = SigInfo::default();
+                if let Some(task) = self.target {
+                    self.tasks
+                        .queue_task_signal(task, SIGSTOP, info, thread)
+                        .unwrap();
+                } else {
+                    self.tasks
+                        .queue_group_signal(self.group, SIGSTOP, info, thread)
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let cont_pending = [true, false].map(|task_directed| {
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+        let mut parent = tasks.spawn_init_process(&thread, handles()).unwrap();
+        let mut child = tasks
+            .fork_process(&parent.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        let tg = child.thread_group;
+        let sibling = tasks
+            .clone_thread_with_options(&child.owner, ThreadCloneOptions::default(), &thread)
+            .unwrap();
+        tasks.notify_group_stopped(tg, SIGSTOP, &thread);
+        tasks.set_blocked_mask(&mut child.owner, SigSet::of(SIGCONT));
+        tasks.set_blocked_mask(&mut parent.owner, SigSet::of(SIGCHLD));
+        let notifier: Arc<dyn SignalFdNotifier> = Arc::new(StopOnSigchld {
+            tasks: Arc::clone(&tasks),
+            group: tg,
+            target: (!task_directed).then_some(sibling.task),
+        });
+        tasks.set_signalfd_notifier(Arc::downgrade(&notifier));
+
+        // The continue report sends a stop before the outer send returns.
+        let info = SigInfo::default();
+        if task_directed {
+            tasks
+                .queue_task_signal(child.task, SIGCONT, info, &thread)
+                .unwrap();
+        } else {
+            tasks
+                .queue_group_signal(tg, SIGCONT, info, &thread)
+                .unwrap();
+        }
+        assert!(
+            tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP)
+        );
+        tasks
+            .pending_signals(&child.owner, &thread)
+            .contains(SIGCONT)
+    });
+    assert_eq!(
+        cont_pending,
+        [false, false],
+        "blocked SIGCONT survived the later SIGSTOP"
+    );
 }
 
 /// Only the first stop of a group reports, and only once every thread stopped.
