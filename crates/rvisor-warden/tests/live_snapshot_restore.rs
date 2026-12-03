@@ -2538,15 +2538,20 @@ fn live_x86_64_kvm_delta_snapshot_under_signal_load() {
     );
 
     let capture_under_signal_load = |sb: &RunningSandbox, opts: CaptureOptions| {
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let stop = AtomicBool::new(false);
         let snapshotter = sb.live_snapshotter();
         let store_ref = &store;
         std::thread::scope(|s| {
             let stop_ref = &stop;
             let snap_handle = s.spawn(move || {
-                let res = snapshotter.snapshot_live(store_ref, opts);
-                stop_ref.store(true, Ordering::Relaxed);
-                res
+                let _stop_guard = StopOnDrop(stop_ref);
+                snapshotter.snapshot_live(store_ref, opts)
             });
             let pid = rustix::process::getpid();
             while !stop.load(Ordering::Relaxed) {

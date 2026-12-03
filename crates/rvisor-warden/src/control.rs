@@ -222,12 +222,27 @@ fn run_control_socket_inner<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    // Validate an explicit `--export-root` before binding `--nic-socket` or creating
-    // directories so a missing or non-directory parent fails without leaving an orphan
-    // NIC socket or directories behind.
-    if let Some(ref path) = args.export_root
-        && !args.export_root_from_job_dir
+    // Create the control-socket and exit-journal parent directories first (which also creates
+    // `--job-dir D` when `--job-dir D --export-root D/custom.id` is passed), then validate
+    // `--export-root` BEFORE binding `--nic-socket` or `--control-socket` so a missing or
+    // non-directory explicit export parent never leaves an orphan NIC socket behind.
+    if let Some(parent) = args.control_socket.parent()
+        && !parent.as_os_str().is_empty()
     {
+        std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+    }
+    if let Some(parent) = args.exit_journal.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+    }
+    if let Some(ref path) = args.export_root {
+        if args.export_root_from_job_dir
+            && let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
+        }
         crate::rootfs::remove_stale_export_file(path)?;
     }
     // Bound before the control socket, so a worker that reached the control socket can
@@ -239,26 +254,6 @@ where
         .transpose()?;
     // Rule: Bind the listening Unix control socket BEFORE booting any guest.
     // The warden NEVER connects out; the worker connects to it.
-    if let Some(parent) = args.control_socket.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
-    }
-    if let Some(parent) = args.exit_journal.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
-    }
-    if let Some(ref path) = args.export_root
-        && args.export_root_from_job_dir
-    {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(ControlError::Io)?;
-        }
-        crate::rootfs::remove_stale_export_file(path)?;
-    }
     let server = Arc::new(WardenControlServer::bind_with_config(
         &args.control_socket,
         control_config,

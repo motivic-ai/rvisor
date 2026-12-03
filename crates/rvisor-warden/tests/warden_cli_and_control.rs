@@ -1836,14 +1836,6 @@ fn control_explicit_export_root_missing_parent_fails_before_binding_nic_socket()
         !nic_sock.exists(),
         "--nic-socket must not be bound when explicit --export-root parent is missing"
     );
-    assert!(
-        !ctrl_dir.exists(),
-        "--control-socket parent dir must not be created when explicit --export-root fails"
-    );
-    assert!(
-        !journal_dir.exists(),
-        "--exit-journal parent dir must not be created when explicit --export-root fails"
-    );
     assert!(!missing_dir.exists());
 }
 
@@ -1897,8 +1889,6 @@ fn control_explicit_export_root_non_directory_parent_fails_before_binding_nic_so
         !nic_sock.exists(),
         "--nic-socket must not be bound when explicit --export-root parent is not a directory"
     );
-    assert!(!ctrl_dir.exists());
-    assert!(!journal_dir.exists());
 
     // 2. Black-box CLI check confirms clean exit code 1 and diagnostic without binding --nic-socket.
     let out = Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
@@ -1921,5 +1911,43 @@ fn control_explicit_export_root_non_directory_parent_fails_before_binding_nic_so
         "expected export-root error in stderr, got stderr={stderr:?}"
     );
     assert!(!nic_sock.exists());
-    assert!(!ctrl_dir.exists());
+}
+
+#[test]
+fn control_job_dir_creates_missing_dir_for_explicit_export_root_inside_it() {
+    let tmp = TempDir::new("rvisor-warden-jobdir-export");
+    let blob_dir = tmp.0.join("blobs");
+    fs::create_dir_all(&blob_dir).unwrap();
+    let job_dir = tmp.0.join("fresh-job-dir");
+    let export_path = job_dir.join("custom.id");
+    let ctrl_sock = job_dir.join("warden.sock");
+    assert!(!job_dir.exists());
+
+    let mut child = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-warden"))
+            .arg("--job-dir")
+            .arg(&job_dir)
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--export-root")
+            .arg(&export_path),
+    );
+    let mut conn = connect_with_retry(&ctrl_sock, Duration::from_secs(5));
+    assert!(
+        job_dir.is_dir(),
+        "--job-dir must be created ahead of explicit --export-root inside it"
+    );
+    conn.write_all(
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 })
+            .encode_frame(1)
+            .unwrap(),
+    )
+    .expect("send Terminate");
+    let status = child
+        .wait_timeout(Duration::from_secs(5))
+        .expect("warden should exit cleanly on Idle Terminate");
+    assert!(
+        status.success(),
+        "warden with --job-dir D --export-root D/custom.id must start and terminate cleanly, got {status:?}"
+    );
 }
