@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
@@ -86,6 +86,9 @@ thread_local! {
     /// Whether the request running on this thread is already backed by the log: it handed an
     /// entry to `DataLog::append`, or confirmed leadership itself.
     static CONFIRMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When the by-name read on this thread was dispatched: its wait for a publisher keeps to
+    /// one proposal timeout from here, the read's barrier included.
+    static READ_STARTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 struct DispatchFrame;
@@ -102,6 +105,7 @@ impl DispatchFrame {
         OBSERVED.set(false);
         FORWARDED.set(false);
         UNLOGGED_EFFECT.set(false);
+        READ_STARTED.set(None);
     }
 }
 
@@ -3112,6 +3116,10 @@ impl DataService {
                 entry.create_append_timed_out.store(true, Ordering::Relaxed);
             }
         })?;
+        #[cfg(test)]
+        if let Some(hook) = abandoned::AFTER_CREATE_COMMIT.take() {
+            hook();
+        }
         *logged = true;
         entry.logged_in_wal_fast.store(true, Ordering::Release);
         Ok(())
@@ -3151,6 +3159,22 @@ impl DataService {
             )?;
         }
         Ok(Arc::clone(entry))
+    }
+
+    /// Whether the catalog still holds, under its number, the entry a by-name request resolved.
+    /// A recovery can have dropped it and given the number to another object, which the
+    /// request must neither log nor change.
+    fn confirm_opened(
+        &self,
+        caller: Caller<'_>,
+        opened: &Arc<ObjectEntry>,
+        opcode: Opcode,
+    ) -> Result<(), DataError> {
+        let current = self.lookup_object(caller, opened.meta.object_id, opcode)?;
+        if !Arc::ptr_eq(&current, opened) {
+            return Err(self.leadership_error("the object was replaced while it was opened"));
+        }
+        Ok(())
     }
 
     /// Start checking job grants: `verifier` holds the signing keys, and a grant must name
@@ -3565,6 +3589,12 @@ impl DataService {
         // In Raft mode every mutation is proposed; a leader-local write would be lost on failover.
         let durable_flag = (flags & FLAG_DURABLE) != 0 || self.log.is_replicated();
         let stale_ok = (flags & FLAG_STALE_OK) != 0;
+        if matches!(
+            opcode,
+            Opcode::ListObjects | Opcode::ObjectScan | Opcode::OpenObject
+        ) {
+            READ_STARTED.set(Some(Instant::now()));
+        }
 
         if self.log.is_replicated() {
             if is_replicated_mutating_opcode(opcode) {
@@ -4961,6 +4991,31 @@ impl DataService {
             && entry.needs_creation_record(self.log.is_replicated())
     }
 
+    /// Waits, within one proposal timeout of the read's dispatch, for the publishers of the
+    /// entries a by-name read met unlogged: a CREATE can be committed before its publisher has
+    /// marked the entry. True if any is logged now.
+    fn settle_pending(&self, pending: &[Arc<ObjectEntry>]) -> Result<bool, DataError> {
+        let started = READ_STARTED.get().unwrap_or_else(Instant::now);
+        let deadline = started + self.log.proposal_timeout();
+        let mut published = false;
+        for entry in pending {
+            #[cfg(test)]
+            let mut waiting = abandoned::ReadWaitTime::default();
+            while matches!(entry.durable_gate.try_lock(), Err(TryLockError::WouldBlock)) {
+                #[cfg(test)]
+                waiting.contended(entry.meta.object_id);
+                if Instant::now() >= deadline {
+                    return Err(DataError::Timeout(
+                        "an object's creation is still being logged".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            published |= !self.creation_pending(entry);
+        }
+        Ok(published)
+    }
+
     fn open_existing(&self, entry: &ObjectEntry) -> Result<CreateOrOpenResp, DataError> {
         if self.creation_pending(entry) {
             // The creation is its publisher's to log: wait for it at the gate.
@@ -4988,8 +5043,17 @@ impl DataService {
 
     pub fn create_or_open_internal(
         &self,
-        mut req: CreateOrOpenReq,
+        req: CreateOrOpenReq,
     ) -> Result<CreateOrOpenResp, DataError> {
+        self.create_or_open_entry(req).map(|(_, resp)| resp)
+    }
+
+    /// Also answers the entry the request resolved: by the time a caller looks its number up
+    /// again, a recovery can have given the number to another object.
+    fn create_or_open_entry(
+        &self,
+        mut req: CreateOrOpenReq,
+    ) -> Result<(Arc<ObjectEntry>, CreateOrOpenResp), DataError> {
         // A caller outside dispatch has no final barrier behind it.
         let unconfirmed = ADMITTED_TERM.get() == 0 && self.log.is_replicated();
         let term = if unconfirmed {
@@ -5034,7 +5098,7 @@ impl DataService {
             }
             Ok(())
         };
-        let open_existing = |entry: &ObjectEntry, home_answered| {
+        let open_existing = |entry: &Arc<ObjectEntry>, home_answered| {
             let resp = self.open_existing(entry).map_err(|err| {
                 if home_answered {
                     DataError::Timeout(format!(
@@ -5051,7 +5115,7 @@ impl DataService {
                     req.namespace, req.name, entry.meta.kind, req.kind
                 )));
             }
-            Ok(resp)
+            Ok((Arc::clone(entry), resp))
         };
 
         // Fast check for existing named object.
@@ -5245,14 +5309,15 @@ impl DataService {
         if is_remote_global {
             confirm_observation(true)?;
         }
-        Ok(CreateOrOpenResp {
+        let resp = CreateOrOpenResp {
             object_id: entry.meta.object_id,
             created,
             kind: entry.meta.kind,
             consistency: entry.meta.consistency,
             read_token,
             write_token,
-        })
+        };
+        Ok((entry, resp))
     }
 
     fn handle_delete_object(
@@ -5361,18 +5426,32 @@ impl DataService {
         };
 
         let allow_reserved = can_read_reserved(caller);
-        let mut items: Vec<ObjectMeta> = {
-            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-            cat.by_id
-                .values()
-                .filter(|e| {
-                    (allow_reserved || !e.meta.reserved_namespace)
-                        && (namespace.is_empty() || e.meta.namespace == namespace)
-                        && filter_kind.is_none_or(|k| e.meta.kind == k)
-                        && !self.creation_pending(e)
-                })
-                .map(|e| e.meta.clone())
-                .collect()
+        let mut settled = false;
+        let mut items: Vec<ObjectMeta> = loop {
+            let mut pending = Vec::new();
+            let items = {
+                let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+                cat.by_id
+                    .values()
+                    .filter(|e| {
+                        (allow_reserved || !e.meta.reserved_namespace)
+                            && (namespace.is_empty() || e.meta.namespace == namespace)
+                            && filter_kind.is_none_or(|k| e.meta.kind == k)
+                    })
+                    .filter(|e| {
+                        let unlogged = self.creation_pending(e);
+                        if unlogged && !settled {
+                            pending.push(Arc::clone(e));
+                        }
+                        !unlogged
+                    })
+                    .map(|e| e.meta.clone())
+                    .collect()
+            };
+            if settled || !self.settle_pending(&pending)? {
+                break items;
+            }
+            settled = true;
         };
         items.sort_unstable_by_key(|m| m.object_id);
 
@@ -5441,6 +5520,27 @@ impl DataService {
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
         let not_found = || DataError::NotFound(format!("object '{namespace}/{name}' not found"));
+        let pending = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            cat.get_by_name(namespace, name)
+                .and_then(|object_id| cat.by_id.get(&object_id))
+                .filter(|e| self.creation_pending(e))
+                .filter(|e| match caller {
+                    Caller::Job(grant) => {
+                        grant.names_object(e.meta.object_id, e.meta.kind, &e.meta.namespace)
+                    }
+                    _ => true,
+                })
+                .cloned()
+        };
+        if let Some(entry) = pending {
+            // A publisher that holds the gate may already have committed the CREATE.
+            self.settle_pending(std::slice::from_ref(&entry))?;
+            #[cfg(test)]
+            if let Some(hook) = abandoned::AFTER_OPEN_SETTLED.take() {
+                hook();
+            }
+        }
         let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
         let entry = cat
             .get_by_name(namespace, name)
@@ -5536,6 +5636,8 @@ impl DataService {
         let mut resume_after = None;
         let mut cursor = None;
         let mut selected = Vec::new();
+        let mut pending = Vec::new();
+        let mut settled = false;
         let done = loop {
             #[cfg(test)]
             if resume_after.is_some() && tests::CHECK_SCAN_HOLDS.get() {
@@ -5574,13 +5676,15 @@ impl DataService {
                 if i + 1 == MAX_OBJECT_SCAN_EXAMINED {
                     batch_end = Some((name, object_id));
                 }
-                let Some(entry) = cat
-                    .by_id
-                    .get(&object_id)
-                    .filter(|e| !self.creation_pending(e))
-                else {
+                let Some(entry) = cat.by_id.get(&object_id) else {
                     continue;
                 };
+                if self.creation_pending(entry) {
+                    if !settled {
+                        pending.push(Arc::clone(entry));
+                    }
+                    continue;
+                }
                 if selected.len() >= limit {
                     done = false;
                     break;
@@ -5631,7 +5735,16 @@ impl DataService {
                     .next_back()
                     .is_some_and(|(_, &last_id)| last_id == last_object_id);
             }
-            break done;
+            drop(cat);
+            if settled || !self.settle_pending(&pending)? {
+                break done;
+            }
+            // A name met unlogged is published now: read the page again, once.
+            settled = true;
+            pending.clear();
+            resume_after = None;
+            cursor = None;
+            selected.clear();
         };
 
         let mut now_ms: Option<u64> = None;
@@ -7922,22 +8035,19 @@ impl DataService {
             ));
         }
 
-        let opened = self.create_or_open_internal(CreateOrOpenReq::named(
-            ObjectKind::Dict,
-            namespace,
-            name,
-        ))?;
-        let entry = self.lookup_object_kind(
-            caller,
-            opened.object_id,
-            ObjectKind::Dict,
-            Opcode::SyncDictDelta,
-        )?;
+        // The entry the open resolved: its number alone can come to name another object.
+        let (entry, _) =
+            self.create_or_open_entry(CreateOrOpenReq::named(ObjectKind::Dict, namespace, name))?;
+        #[cfg(test)]
+        if let Some(hook) = abandoned::AFTER_SYNC_OPEN.take() {
+            hook();
+        }
         if entry.meta.consistency == Consistency::Global {
             return Err(DataError::InvalidArgument(
                 "SyncDictDelta cannot target a Consistency::Global Dict".into(),
             ));
         }
+        self.confirm_opened(caller, &entry, Opcode::SyncDictDelta)?;
         let PrimitiveBody::Dict(ref dict) = entry.body else {
             unreachable!();
         };
@@ -7949,7 +8059,7 @@ impl DataService {
                 self.ensure_object_logged(&entry)?;
                 let mut w = BinWriter::with_capacity(64 + deltas.len() * 32);
                 w.write_u8(WAL_CMD_DICT_MERGE_DELTA);
-                w.write_u64(opened.object_id);
+                w.write_u64(entry.meta.object_id);
                 w.write_u32(deltas.len() as u32);
                 for d in &deltas {
                     w.write_bytes(&d.key);
@@ -8008,22 +8118,21 @@ impl DataService {
             ));
         }
 
-        let opened = self.create_or_open_internal(CreateOrOpenReq::named(
+        let (entry, _) = self.create_or_open_entry(CreateOrOpenReq::named(
             ObjectKind::Counter,
             namespace,
             name,
         ))?;
-        let entry = self.lookup_object_kind(
-            caller,
-            opened.object_id,
-            ObjectKind::Counter,
-            Opcode::SyncCounterDelta,
-        )?;
+        #[cfg(test)]
+        if let Some(hook) = abandoned::AFTER_SYNC_OPEN.take() {
+            hook();
+        }
         if entry.meta.consistency == Consistency::Global {
             return Err(DataError::InvalidArgument(
                 "SyncCounterDelta cannot target a Consistency::Global Counter".into(),
             ));
         }
+        self.confirm_opened(caller, &entry, Opcode::SyncCounterDelta)?;
         let PrimitiveBody::Counter(ref counter) = entry.body else {
             unreachable!();
         };
@@ -8035,7 +8144,7 @@ impl DataService {
                 self.ensure_object_logged(&entry)?;
                 let mut w = BinWriter::with_capacity(24 + slots.len() * 20);
                 w.write_u8(WAL_CMD_COUNTER_MERGE_DELTA);
-                w.write_u64(opened.object_id);
+                w.write_u64(entry.meta.object_id);
                 w.write_u32(slots.len() as u32);
                 for s in &slots {
                     w.write_u32(s.region_id);

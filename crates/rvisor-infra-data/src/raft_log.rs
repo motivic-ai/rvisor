@@ -719,6 +719,11 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
     }
 
     fn linearize_barrier(&self) -> Result<u64, DataError> {
+        #[cfg(test)]
+        if let Some(hook) = AT_READ_INDEX.take() {
+            hook();
+            return self.read_index();
+        }
         if self.log.has_lease() {
             return Ok(self.log.last_index());
         }
@@ -745,6 +750,11 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
             .as_ref()
             .and_then(|p| p())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AT_READ_INDEX: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

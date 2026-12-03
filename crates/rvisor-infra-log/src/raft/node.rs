@@ -236,6 +236,9 @@ pub trait ReplicatedLog: Send + Sync {
     }
     /// Queue a term-pinned batch whose preparation may depend on earlier proposals.
     /// The Raft actor checks the generation in FIFO order before assigning indices.
+    /// The caller reads [`Self::refusal_generation`] once, before it submits the first proposal
+    /// of a chain, and passes that value with every later one: read again mid-chain, it can
+    /// follow a refusal the caller has not heard of, and the dependent batch is accepted.
     fn submit_batch_unless_refused_since(
         &self,
         payloads: Vec<Vec<u8>>,

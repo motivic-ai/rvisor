@@ -841,9 +841,38 @@ fn replay_collects_only_until_the_first_server_takes_the_service() {
 }
 
 thread_local! {
+    pub(super) static AFTER_CREATE_COMMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static WAIT_TIME: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    pub(super) static AFTER_SYNC_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static AFTER_OPEN_SETTLED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static READ_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<u64>>> =
+        const { std::cell::Cell::new(None) };
     pub(super) static AFTER_ADD_LOOKUP: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static AFTER_CATALOG_INSERT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[derive(Default)]
+pub(super) struct ReadWaitTime(Option<Instant>);
+
+impl ReadWaitTime {
+    pub(super) fn contended(&mut self, id: u64) {
+        self.0.get_or_insert_with(Instant::now);
+        if let Some(seen) = READ_WAIT.take() {
+            let _ = seen.send(id);
+        }
+    }
+}
+
+impl Drop for ReadWaitTime {
+    fn drop(&mut self) {
+        if let Some(start) = self.0 {
+            WAIT_TIME.set(WAIT_TIME.get() + start.elapsed());
+        }
+    }
 }
 
 type Voter = Arc<RaftNode<DataRaftStateMachine>>;
@@ -1747,3 +1776,6 @@ fn local_named_opener_waits_for_the_publishers_group_commit() {
     assert_eq!(log.last_index(), 1);
     assert_eq!(create_indices(&service, opened.object_id), [1]);
 }
+
+#[path = "publication.rs"]
+mod publication;

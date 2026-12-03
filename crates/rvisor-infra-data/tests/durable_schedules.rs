@@ -2215,30 +2215,45 @@ fn an_open_is_not_handed_the_id_of_a_creation_that_did_not_commit() {
     let copy = req.clone();
     let creating = thread::spawn(move || first.create_or_open(&copy));
     wait_for(&log.entered);
-    // The name is in the catalog and its CREATE is not in the log.
-    assert!(matches!(
-        c.open_object("test", "provisional", None),
-        Err(DataError::NotFound(_))
-    ));
-    let listed = c.list_objects("test", None).unwrap();
-    assert!(listed.iter().all(|o| o.name != "provisional"));
     let mut opener = client(&server);
     let waits = server.service().durable_timing().gate_waits;
     let opening = thread::spawn(move || opener.create_or_open(&req));
-    // The creator holds the gate. Only the opener can start another gate wait.
-    let until = Instant::now() + Duration::from_secs(5);
-    while server.service().durable_timing().gate_waits == waits && !opening.is_finished() {
-        assert!(
-            Instant::now() < until,
-            "opener did not reach the creation gate"
-        );
+    let until = Instant::now() + Duration::from_secs(2);
+    while server.service().durable_timing().gate_waits == waits && Instant::now() < until {
         thread::sleep(Duration::from_millis(1));
     }
-    let reached_gate = server.service().durable_timing().gate_waits > waits;
+    let reached_gate =
+        server.service().durable_timing().gate_waits == waits + 1 && !opening.is_finished();
+    log.hold_receipt_unresolved.store(true, Ordering::Release);
+    let mut reader = client(&server);
+    let reading = thread::spawn(move || reader.open_object("test", "provisional", None));
+    let mut lister = client(&server);
+    let listing = thread::spawn(move || lister.list_objects("test", None));
+    let until = Instant::now() + Duration::from_millis(300);
+    while (!reading.is_finished() || !listing.is_finished()) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(1));
+    }
     log.term.store(2, Ordering::Release);
     log.release.store(true, Ordering::Release);
-    assert!(matches!(join(creating), Err(DataError::NotLeader { .. })));
+    let listed = join(listing);
+    let created = join(creating);
     let opened = join(opening);
+    let read = join(reading);
+    assert!(matches!(created, Err(DataError::NotLeader { .. })));
+    assert!(
+        matches!(read, Err(DataError::Timeout(ref msg)) if msg == "an object's creation is still being logged"),
+        "{read:?}"
+    );
+    assert!(
+        matches!(&listed, Err(DataError::Timeout(msg)) if msg == "an object's creation is still being logged"),
+        "{listed:?}"
+    );
+    assert!(
+        c.list_objects("test", None)
+            .unwrap()
+            .iter()
+            .all(|o| o.name != "provisional")
+    );
     let replacement = c
         .create_or_open(&CreateOrOpenReq::named(
             ObjectKind::Dict,
@@ -2273,15 +2288,27 @@ fn a_pending_name_does_not_require_another_scan_page() {
         first.create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "test", "zz"))
     });
     wait_for(&log.entered);
-    let page = c.object_scan("test", None, "", None, 1).unwrap();
+    log.hold_receipt_unresolved.store(true, Ordering::Release);
+    let pending = c.object_scan("test", None, "", None, 1);
     log.release.store(true, Ordering::Release);
-    join(creating).unwrap();
+    let published = join(creating).unwrap();
+    let page = c.object_scan("test", None, "", None, 1).unwrap();
+    let last = c
+        .object_scan("test", None, "", Some(&page.cursor), 1)
+        .unwrap();
     server.shutdown();
-
+    assert!(
+        matches!(&pending, Err(DataError::Timeout(msg)) if msg == "an object's creation is still being logged"),
+        "{pending:?}"
+    );
     assert_eq!(page.entries.len(), 1);
     assert_eq!(page.entries[0].object_id, oid);
     assert_eq!(page.cursor, "obj");
-    assert!(page.done, "only the pending name follows the visible row");
+    assert!(!page.done);
+    assert_eq!(last.entries.len(), 1);
+    assert_eq!(last.entries[0].object_id, published.object_id);
+    assert_eq!(last.cursor, "zz");
+    assert!(last.done);
 }
 
 #[test]
