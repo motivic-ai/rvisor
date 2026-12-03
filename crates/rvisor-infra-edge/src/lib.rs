@@ -370,7 +370,21 @@ fn run_edge_daemon(args: &[String]) -> Result<(), String> {
         .unwrap_or("127.0.0.1:0")
         .parse()
         .map_err(|e| format!("invalid --sni addr: {e}"))?;
-    let run_ms = parse_u64_flag(args, "--run-ms");
+    if args.last().is_some_and(|a| a == "--run-ms") {
+        return Err("--run-ms requires a value".into());
+    }
+    let run_ms = parse_str_flag(args, "--run-ms")
+        .map(str::parse::<u64>)
+        .transpose()
+        .map_err(|e| format!("invalid --run-ms: {e}"))?;
+
+    if !tunnel_bind.ip().is_loopback() {
+        return Err(
+            "run requires a loopback --tunnel address because it has no same-region tunnel key \
+             and accepts unsigned frames. Use service-router --tun --tunnel-key-file for a keyed tunnel."
+                .into(),
+        );
+    }
 
     let mut allocator =
         PortBlockAllocator::new(PoolConfig::default()).map_err(|e| e.to_string())?;
@@ -1215,6 +1229,7 @@ fn print_usage() {
         "Usage: rvisor-infra-edge <command> [options]\n\n\
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
+         \x20   Development daemon. The unkeyed --tunnel accepts unsigned same-region frames and requires loopback. For a keyed tunnel use service-router --tun --tunnel-key-file.\n\
          \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--auth-poll-ms MS] [--api-host-check [--host-cache-ttl-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS] [--load-report-ms MS]]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
          \x20   [--tun NAME --tunnel-bind IP:PORT --tunnel-key-file PATH --region ID --edge-ingress-addr IPV6] (requires Linux CAP_NET_ADMIN and --api with a well-formed credential at startup; the key file holds a nonzero key of 64 hex digits with an optional final newline)\n\
          \x20   Every service-router option that takes a value requires an operand. With or without --tun, write --option=VALUE when VALUE starts with --.\n\
