@@ -1394,3 +1394,130 @@ fn ordinary_publication_on_group_commit_wal() {
     let (_log, svc) = group_commit_service(&dir.0);
     ordinary_publication(svc);
 }
+
+#[test]
+fn replay_delete_retires_a_held_entry() {
+    // Issue #2570: one proposer, unchanged term, replay-only adapter (no snapshot provider).
+    // A timed-out DELETE later commits and is applied by replay; a sync that held the entry
+    // across the replay must be refused NotFound without appending behind the DELETE.
+    let (nodes, i) = three_voters();
+    let leader = &nodes[i];
+    let log = Arc::new(
+        RaftDataLog::new(leader.clone()).with_proposal_timeout(Duration::from_millis(250)),
+    );
+    let svc = DataService::with_raft_log(
+        DataServiceConfig::default(),
+        log,
+        Arc::new(MemoryStore::new()),
+        Arc::new(crate::ManualClock::new(1000)),
+    )
+    .unwrap();
+    let (server, mut c) = serve_without_reaper(svc);
+    let svc = server.service();
+
+    let created = c.create_or_open(&named(ObjectKind::Counter, "c")).unwrap();
+    let oid = created.object_id;
+    let create_idx = leader.last_index();
+    let term = leader.leader_term();
+
+    let writer = svc.clone();
+    let syncing = Paused::at(&AFTER_SYNC_OPEN, move || {
+        sync(&writer, ObjectKind::Counter, "c", 7)
+    });
+
+    partition_followers(&nodes, leader, true);
+    let del_err = c.delete_object(oid).unwrap_err();
+    assert!(
+        matches!(del_err, DataError::Timeout(_)),
+        "expected Timeout on partitioned delete, got {del_err:?}"
+    );
+    partition_followers(&nodes, leader, false);
+
+    let delete_idx = create_idx + 1;
+    assert!(wait_for(|| {
+        nodes.iter().all(|n| n.applied_index() >= delete_idx)
+    }));
+    assert_eq!(leader.leader_term(), term);
+
+    // Replay applies WAL_CMD_DELETE_OBJECT at delete_idx in the same term.
+    svc.recover_leadership().unwrap();
+
+    let sync_err = syncing.finish().unwrap_err();
+    assert!(
+        matches!(sync_err, DataError::NotFound(_)),
+        "held writer after replay DELETE must get NotFound, got {sync_err:?}"
+    );
+    assert_eq!(
+        leader.last_index(),
+        delete_idx,
+        "no merge record may be appended behind the replayed DELETE"
+    );
+    assert!(matches!(
+        c.open_object(NS, "c", Some(ObjectKind::Counter)),
+        Err(DataError::NotFound(_))
+    ));
+}
+
+#[test]
+fn timed_out_delete_blocks_a_held_writer_and_allows_delete_retry() {
+    // Issue #2570: even before any replay/resync runs, a DELETE whose append timed out marks the
+    // entry DeleteUnconfirmed so a held writer is refused Timeout (and appends nothing), while a
+    // retried DeleteObject once quorum returns succeeds cleanly and unlinks the object.
+    let (nodes, i) = three_voters();
+    let leader = &nodes[i];
+    let log = Arc::new(
+        RaftDataLog::from_node(leader.clone()).with_proposal_timeout(Duration::from_millis(250)),
+    );
+    let svc = DataService::with_raft_log(
+        DataServiceConfig::default(),
+        log,
+        Arc::new(MemoryStore::new()),
+        Arc::new(crate::ManualClock::new(1000)),
+    )
+    .unwrap();
+    let (server, mut c) = serve_without_reaper(svc);
+    let svc = server.service();
+
+    let oid = c
+        .create_or_open(&named(ObjectKind::Counter, "c2"))
+        .unwrap()
+        .object_id;
+    let create_idx = leader.last_index();
+
+    let writer = svc.clone();
+    let syncing = Paused::at(&AFTER_SYNC_OPEN, move || {
+        sync(&writer, ObjectKind::Counter, "c2", 7)
+    });
+
+    partition_followers(&nodes, leader, true);
+    let del_err = c.delete_object(oid).unwrap_err();
+    assert!(
+        matches!(del_err, DataError::Timeout(_)),
+        "expected Timeout on partitioned delete, got {del_err:?}"
+    );
+    partition_followers(&nodes, leader, false);
+
+    let delete_idx = create_idx + 1;
+    assert!(wait_for(|| {
+        nodes.iter().all(|n| n.applied_index() >= delete_idx)
+    }));
+
+    // Resume the held writer WITHOUT running recover_leadership().
+    let sync_err = syncing.finish().unwrap_err();
+    assert!(
+        matches!(sync_err, DataError::Timeout(_)),
+        "held writer after timed-out DELETE must get Timeout, got {sync_err:?}"
+    );
+    assert_eq!(
+        leader.last_index(),
+        delete_idx,
+        "no merge record may be appended behind the timed-out DELETE"
+    );
+
+    // Retrying DeleteObject on the same leader succeeds and unlinks the object.
+    c.delete_object(oid).unwrap();
+    assert!(matches!(
+        c.open_object(NS, "c2", Some(ObjectKind::Counter)),
+        Err(DataError::NotFound(_))
+    ));
+}
