@@ -1,19 +1,21 @@
-//! The supervisor alone answers control requests. A blocked write or a partial reply on the
-//! guest stream must not hold up the lease fence or prevent a timed-out exec's successor.
+//! The supervisor alone decides what answers a control request, and waits for neither the
+//! guest stream nor a control client: a write blocked on either must not hold up the lease
+//! fence or a timed-out exec's successor.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_guest::agent::Client;
 use rvisor_protocol::{WardenControlMessage as Msg, WardenExec, WardenExecResult};
-use rvisor_warden_control::{WardenControlServer, write_frame};
+use rvisor_warden_control::{ControlHandle, WardenControlServer, write_frame};
 
-use crate::output::ConsoleOutput;
+use crate::output::{ConsoleOutput, lock_unpoison};
 
 // Allow the guest to kill and reap a timed-out child, drain its pipes (50 ms in the agent)
 // and transfer the bounded result over virtio, even when the vCPU is briefly descheduled.
@@ -25,21 +27,81 @@ pub(super) struct Destination {
     pub correlation_id: u64,
 }
 
-impl Destination {
-    fn answer(self, server: &WardenControlServer, result: WardenExecResult) {
-        let _ = server
-            .handle()
-            .notify_exec_result(self.client_id, self.correlation_id, result);
+type Lanes = (
+    Mutex<HashMap<u64, VecDeque<(u64, WardenExecResult)>>>,
+    Condvar,
+);
+
+/// Exec answers on their way to control clients. A control write waits up to the server's
+/// write timeout on a client that has stopped reading, so a thread for each client with
+/// answers pending writes them, in order.
+pub(super) struct Answers<'scope, 'env: 'scope> {
+    scope: &'scope thread::Scope<'scope, 'env>,
+    control: ControlHandle,
+    lanes: Arc<Lanes>,
+}
+
+impl<'scope, 'env: 'scope> Answers<'scope, 'env> {
+    pub fn new(scope: &'scope thread::Scope<'scope, 'env>, server: &WardenControlServer) -> Self {
+        Self {
+            scope,
+            control: server.handle(),
+            lanes: Arc::default(),
+        }
     }
 
-    pub fn fail(self, server: &WardenControlServer, message: &str) {
-        self.answer(
-            server,
+    pub fn send(&self, dest: Destination, result: WardenExecResult) {
+        let client_id = dest.client_id;
+        let mut lanes = lock_unpoison(&self.lanes.0);
+        let writing = lanes.contains_key(&client_id);
+        lanes
+            .entry(client_id)
+            .or_default()
+            .push_back((dest.correlation_id, result));
+        drop(lanes);
+        if writing {
+            return;
+        }
+        let (control, lanes) = (self.control.clone(), self.lanes.clone());
+        let spawned = thread::Builder::new()
+            .name("vivid-exec-answer".into())
+            .spawn_scoped(self.scope, move || write_lane(&control, &lanes, client_id));
+        if spawned.is_err() {
+            write_lane(&self.control, &self.lanes, client_id);
+        }
+    }
+
+    pub fn fail(&self, dest: Destination, message: &str) {
+        self.send(
+            dest,
             WardenExecResult::Failed {
                 code: -5,
                 message: message.into(),
             },
         );
+    }
+
+    /// Returns once every answer sent so far is written, or after `wait`: a client that does
+    /// not read cannot hold what follows for the server's write timeout.
+    pub fn flush(&self, wait: Duration) {
+        let lanes = lock_unpoison(&self.lanes.0);
+        let idle = &self.lanes.1;
+        drop(idle.wait_timeout_while(lanes, wait, |lanes| !lanes.is_empty()));
+    }
+}
+
+fn write_lane(control: &ControlHandle, lanes: &Lanes, client_id: u64) {
+    loop {
+        let (correlation_id, result) = {
+            let mut pending = lock_unpoison(&lanes.0);
+            let Some(next) = pending.get_mut(&client_id).and_then(VecDeque::pop_front) else {
+                pending.remove(&client_id);
+                lanes.1.notify_all();
+                return;
+            };
+            next
+        };
+        let _ = control.notify_exec_result(client_id, correlation_id, result);
     }
 }
 
@@ -50,9 +112,9 @@ struct Pending {
 }
 
 impl Pending {
-    fn timed_out(self, server: &WardenControlServer) {
-        self.dest.answer(
-            server,
+    fn timed_out(self, answers: &Answers<'_, '_>) {
+        answers.send(
+            self.dest,
             WardenExecResult::Failed {
                 code: -110,
                 message: "guest agent exec result timed out".into(),
@@ -106,7 +168,7 @@ impl Agent {
         thread::Builder::new()
             .name("vivid-agent-read".into())
             .spawn_scoped(scope, move || {
-                if !console.wait_for(b"serving on /dev/hvc1", deadline) {
+                if !console.wait_for_line(b"serving on /dev/hvc1", deadline) {
                     return;
                 }
                 let Ok(mut client) = Client::hello(socket, hello_writer) else {
@@ -146,7 +208,7 @@ impl Agent {
     }
 
     /// True once, for the hello acknowledgement. A closed stream fails outstanding requests.
-    pub fn poll(&mut self, server: &WardenControlServer) -> Result<bool, TryRecvError> {
+    pub fn poll(&mut self, answers: &Answers<'_, '_>) -> Result<bool, TryRecvError> {
         match self.events.try_recv() {
             Ok(Event::Hello) => return Ok(true),
             Ok(Event::Result(id, result, received)) if id == self.id => {
@@ -154,7 +216,7 @@ impl Agent {
                     && received < pending.deadline
                 {
                     self.active = None;
-                    pending.dest.answer(server, result);
+                    answers.send(pending.dest, result);
                 }
             }
             Ok(_) | Err(TryRecvError::Empty) => {}
@@ -165,7 +227,7 @@ impl Agent {
             && now >= pending.deadline
         {
             self.active = None;
-            pending.timed_out(server);
+            pending.timed_out(answers);
         }
         // The caller's clock runs while another exec has the port. Never launch a command
         // that already timed out in the queue.
@@ -173,7 +235,7 @@ impl Agent {
             if now < pending.deadline {
                 true
             } else {
-                pending.timed_out(server);
+                pending.timed_out(answers);
                 false
             }
         });
@@ -189,7 +251,7 @@ impl Agent {
             // A writer still blocked after earlier host timeouts can hold only one extra frame.
             // Never wait for space here: the guest may have stopped reading entirely.
             if self.writer.try_send(work).is_err() {
-                pending.dest.fail(server, "guest agent writer unavailable");
+                answers.fail(pending.dest, "guest agent writer unavailable");
             } else {
                 self.active = Some(pending);
             }
@@ -197,12 +259,12 @@ impl Agent {
         Ok(false)
     }
 
-    pub fn fail_pending(self, server: &WardenControlServer, reason: &str) {
+    pub fn fail_pending(self, answers: &Answers<'_, '_>, reason: &str) {
         if let Some(pending) = self.active {
-            pending.dest.fail(server, reason);
+            answers.fail(pending.dest, reason);
         }
         for (pending, _) in self.queue {
-            pending.dest.fail(server, reason);
+            answers.fail(pending.dest, reason);
         }
     }
 }

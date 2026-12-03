@@ -1687,24 +1687,19 @@ mod linux {
         ];
 
         for (args, expected_token) in cases {
-            let output = Command::new(monitor_bin())
-                .args(*args)
-                .stdin(Stdio::null())
-                .output()
-                .expect("run monitor cli");
+            // An invocation wrongly accepted serves its socket until it is killed.
+            let (status, stdout, stderr) =
+                ChildGuard::spawn(args).wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
             assert_eq!(
-                output.status.code(),
+                status.code(),
                 Some(2),
-                "expected exit 2 for {args:?}, got {:?} (stderr: {:?})",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
+                "expected exit 2 for {args:?}, got {:?} (stderr: {stderr:?})",
+                status.code(),
             );
             assert!(
-                output.stdout.is_empty(),
-                "expected empty stdout for {args:?}, got {:?}",
-                String::from_utf8_lossy(&output.stdout)
+                stdout.is_empty(),
+                "expected empty stdout for {args:?}, got {stdout:?}"
             );
-            let stderr = String::from_utf8_lossy(&output.stderr);
             let lines: Vec<&str> = stderr.lines().collect();
             assert_eq!(
                 lines.len(),
@@ -2061,6 +2056,45 @@ mod linux_agent {
     }
 
     const AGENT_INIT: &str = "init=/sbin/rvisor-vivid-agent -- init-argument";
+
+    #[test]
+    fn the_agent_banner_quoted_in_another_argument_is_not_the_agent() {
+        let Some(mut vm) = Monitor::disk(
+            r#"loglevel=8 init=/sbin/rvisor-vivid-agent example="serving on /dev/hvc1""#,
+        ) else {
+            return;
+        };
+        vm.ready();
+        vm.terminate();
+        vm.exited(99, ExitReason::Killed);
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_holds_up_no_other() {
+        let Some(mut vm) = Monitor::disk(AGENT_INIT) else {
+            return;
+        };
+        vm.ready();
+        // More unread output than a Unix socket takes: 4 MiB on the host this was written on.
+        let mut stalled = UnixStream::connect(&vm.socket).unwrap();
+        let fill = "dd if=/dev/zero bs=65536 count=15 2>/dev/null";
+        for id in 10..18 {
+            send_exec(&mut stalled, id, &["/bin/sh", "-c", fill], 10_000);
+        }
+        // The server has admitted all eight once it answers this, the last frame read here.
+        send_msg(&mut stalled, 18, &Msg::QueryStatus);
+        while !matches!(recv_msg(&mut stalled, CONTROL_TIMEOUT).1, Msg::Status(_)) {}
+        let start = Instant::now();
+        send_exec(&mut vm.client, 20, &["/bin/echo", "prompt"], 10_000);
+        assert_eq!(result(&mut vm.client, 20), exited(0, b"prompt\n", b""));
+        vm.terminate();
+        let (_, msg) = recv_msg(&mut vm.client, CONTROL_TIMEOUT);
+        let waited = start.elapsed();
+        assert!(matches!(msg, Msg::Exited(_)), "{msg:?}");
+        // The control server gives up on a blocked write after two seconds.
+        assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
+        vm.ended();
+    }
 
     #[test]
     fn execs_in_order_on_the_requesting_connection() {

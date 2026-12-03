@@ -7,11 +7,12 @@
 
 mod agent;
 
-use agent::{Agent, Destination};
+use agent::{Agent, Answers, Destination};
 use core::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -49,6 +50,9 @@ const IDLE_RECV_TIMEOUT: Duration = Duration::from_millis(50);
 const SUPERVISE_SLICE: Duration = Duration::from_millis(10);
 const START_FAILED_FLUSH_WAIT: Duration = Duration::from_millis(50);
 const EXITED_FLUSH_WAIT: Duration = Duration::from_millis(500);
+const ANSWER_FLUSH_WAIT: Duration = Duration::from_millis(100);
+// Bounds a turn so a busy client cannot starve the fence, the agent or the exit.
+const COMMAND_BATCH: usize = 64;
 const FLUSH_POLL: Duration = Duration::from_millis(2);
 const SIGKILL: i32 = 9;
 const O_NONBLOCK: i32 = 0o4000;
@@ -228,11 +232,11 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
     let server =
         WardenControlServer::bind(&config.control_socket).map_err(MonitorError::Control)?;
 
-    let (start_req, machine) = loop {
+    let (start_req, machine, agent_socket) = loop {
         match server.recv_command_timeout(IDLE_RECV_TIMEOUT) {
             Ok(None) => {}
             Ok(Some(ControlCommand::StartColdBoot(req))) => match open_and_start_machine(config) {
-                Ok(machine) => break (req, machine),
+                Ok((machine, agent_socket)) => break (req, machine, agent_socket),
                 Err(fail) => {
                     let _ = server.notify_start_failed(fail.code, fail.message);
                     wait_for_clients_to_drain(&server, START_FAILED_FLUSH_WAIT);
@@ -255,15 +259,7 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
                 correlation_id,
                 ..
             })) => {
-                if config.agent_timeout.is_some() {
-                    Destination {
-                        client_id,
-                        correlation_id,
-                    }
-                    .fail(&server, "guest agent not ready");
-                } else {
-                    refuse_exec(&server, client_id, correlation_id);
-                }
+                refuse_exec(&server, client_id, correlation_id);
             }
             Ok(Some(ControlCommand::Snapshot {
                 client_id,
@@ -284,7 +280,7 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
         }
     };
 
-    thread::scope(|scope| supervise(scope, config, &server, start_req, machine))
+    thread::scope(|scope| supervise(scope, config, &server, start_req, machine, agent_socket))
 }
 
 fn supervise<'scope>(
@@ -293,26 +289,25 @@ fn supervise<'scope>(
     server: &WardenControlServer,
     start_req: rvisor_protocol::WardenStartColdBoot,
     mut machine: HostMachine,
+    agent_socket: Option<UnixStream>,
 ) -> Result<MonitorOutcome, MonitorError> {
-    let mut startup = config.agent_timeout.map(|timeout| Instant::now() + timeout);
-    let mut agent = if let Some(deadline) = startup {
-        let socket = machine
-            .take_agent_channel()
-            .expect("configured agent channel");
-        match Agent::start(scope, socket, machine.console_output(), deadline) {
-            Ok(agent) => Some(agent),
-            Err(err) => return failed_agent_start(server, &mut machine, &err.to_string()),
+    let answers = Answers::new(scope, server);
+    let (mut startup, mut agent) = (None, None);
+    match config.agent_timeout.zip(agent_socket) {
+        Some((timeout, socket)) => {
+            let deadline = Instant::now() + timeout;
+            match Agent::start(scope, socket, machine.console_output(), deadline) {
+                Ok(started) => (startup, agent) = (Some(deadline), Some(started)),
+                Err(err) => return failed_agent_start(server, &mut machine, &err.to_string()),
+            }
         }
-    } else {
-        notify_ready(server, &mut machine)?;
-        None
-    };
+        None => notify_ready(server, &mut machine)?,
+    }
 
     let mut lease_expired = false;
     let machine_exit = loop {
         let mut stop_now = false;
-        // Bound the command batch so a busy client cannot starve the fence or the agent.
-        for _ in 0..64 {
+        for _ in 0..COMMAND_BATCH {
             match server.try_recv_command() {
                 Ok(Some(ControlCommand::Terminate(_))) => {
                     // Terminate always stops immediately, regardless of grace_ms.
@@ -328,12 +323,11 @@ fn supervise<'scope>(
                         client_id,
                         correlation_id,
                     };
-                    if startup.is_some() {
-                        dest.fail(server, "guest agent not ready");
-                    } else if let Some(agent) = &mut agent {
+                    // The server admits an Exec only after Ready, which follows the hello.
+                    if let Some(agent) = &mut agent {
                         agent.enqueue(dest, request);
                     } else if config.agent_timeout.is_some() {
-                        dest.fail(server, "guest agent disconnected");
+                        answers.fail(dest, "guest agent disconnected");
                     } else {
                         refuse_exec(server, client_id, correlation_id);
                     }
@@ -368,7 +362,7 @@ fn supervise<'scope>(
         }
 
         if let Some(session) = &mut agent {
-            match session.poll(server) {
+            match session.poll(&answers) {
                 Ok(true) => {
                     notify_ready(server, &mut machine)?;
                     startup = None;
@@ -380,7 +374,7 @@ fn supervise<'scope>(
                 Err(_) => agent
                     .take()
                     .unwrap()
-                    .fail_pending(server, "guest agent disconnected"),
+                    .fail_pending(&answers, "guest agent disconnected"),
             }
         }
         if let Some(deadline) = startup {
@@ -399,7 +393,7 @@ fn supervise<'scope>(
     // Every vCPU and device thread is already joined by `wait_exit` or `stop`.
     drop(machine);
     if let Some(agent) = agent {
-        agent.fail_pending(server, "machine ended");
+        agent.fail_pending(&answers, "machine ended");
     }
 
     let (reason, exit_code) = map_exit_outcome(&machine_exit, lease_expired);
@@ -418,11 +412,18 @@ fn supervise<'scope>(
 
     // Persist exit journal atomically before emitting `Exited` so observers never race the rename.
     let journal_res = write_exit_journal(&config.exit_journal, &record);
-    fail_remaining_commands(server, config.agent_timeout.is_some());
+    // Only `notify_exited` closes Exec admission. An Exec admitted after this drain is failed
+    // after `Exited`, which has already ended it for its caller.
+    fail_commands(
+        server,
+        &answers,
+        config.agent_timeout.is_some(),
+        COMMAND_BATCH,
+    );
+    answers.flush(ANSWER_FLUSH_WAIT);
     let _ = server.notify_exited(record);
-    // notify_exited closes admission under the server lock. Catch any Exec admitted
-    // after the first drain and before that transition.
-    fail_remaining_commands(server, config.agent_timeout.is_some());
+    fail_commands(server, &answers, config.agent_timeout.is_some(), usize::MAX);
+    answers.flush(ANSWER_FLUSH_WAIT);
 
     wait_for_clients_to_drain(server, EXITED_FLUSH_WAIT);
     server.shutdown();
@@ -444,8 +445,16 @@ fn notify_ready(
     })
 }
 
-fn fail_remaining_commands(server: &WardenControlServer, agent: bool) {
-    while let Ok(Some(command)) = server.try_recv_command() {
+fn fail_commands(
+    server: &WardenControlServer,
+    answers: &Answers<'_, '_>,
+    agent: bool,
+    limit: usize,
+) {
+    for _ in 0..limit {
+        let Ok(Some(command)) = server.try_recv_command() else {
+            break;
+        };
         match command {
             ControlCommand::Exec {
                 client_id,
@@ -453,11 +462,11 @@ fn fail_remaining_commands(server: &WardenControlServer, agent: bool) {
                 ..
             } => {
                 if agent {
-                    Destination {
+                    let dest = Destination {
                         client_id,
                         correlation_id,
-                    }
-                    .fail(server, "machine ended");
+                    };
+                    answers.fail(dest, "machine ended");
                 } else {
                     refuse_exec(server, client_id, correlation_id);
                 }
@@ -493,7 +502,9 @@ fn failed_agent_start(
     Ok(MonitorOutcome { exit_record: None })
 }
 
-fn open_and_start_machine(config: &MonitorConfig) -> Result<HostMachine, StartFailure> {
+fn open_and_start_machine(
+    config: &MonitorConfig,
+) -> Result<(HostMachine, Option<UnixStream>), StartFailure> {
     if let Some(overlay) = &config.overlay {
         if config.root_disk.is_some() {
             return Err(StartFailure {
@@ -563,7 +574,10 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<HostMachine, StartFa
     };
     let prepared =
         HostMachine::build(machine_cfg, &mut kernel_file).map_err(start_failure_from_vivid)?;
-    prepared.start().map_err(start_failure_from_vivid)
+    // Taken before the vCPUs run: a machine that ends drops the end it still holds.
+    let agent_socket = prepared.take_agent_channel();
+    let machine = prepared.start().map_err(start_failure_from_vivid)?;
+    Ok((machine, agent_socket))
 }
 
 fn open_disk(
@@ -774,42 +788,47 @@ mod tests {
     #[test]
     fn one_file_as_lower_and_upper_fails_before_opening_the_kernel() {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        struct Dir(PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Dir(std::env::temp_dir().join(format!(
             "rvisor-vivid-one-file-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::create_dir(&dir).unwrap();
+        )));
+        let dir = &dir.0;
+        fs::create_dir(dir).unwrap();
         let lower = dir.join("lower");
         fs::write(&lower, [0u8; 512]).unwrap();
         fs::hard_link(&lower, dir.join("link")).unwrap();
         std::os::unix::fs::symlink(&lower, dir.join("symlink")).unwrap();
-        let failures: Vec<_> = ["lower", "link", "symlink"]
-            .map(|upper| {
-                open_and_start_machine(&MonitorConfig {
-                    control_socket: PathBuf::new(),
-                    exit_journal: PathBuf::new(),
-                    kernel: PathBuf::new(),
-                    initrd: Some("initrd".into()),
-                    root_disk: None,
-                    overlay: Some(OverlayDisks {
-                        lower: lower.clone(),
-                        upper: dir.join(upper),
-                    }),
-                    vcpus: DEFAULT_VCPUS,
-                    memory_mib: DEFAULT_MEMORY_MIB,
-                    cmdline: String::new(),
-                    agent_timeout: None,
-                })
-                .err()
-                .map(|failure| (failure.code, failure.message))
-            })
-            .into();
-        fs::remove_dir_all(&dir).unwrap();
-        for failure in failures {
-            let (code, message) = failure.expect("one file as both disks must fail the start");
-            assert_eq!(code, error_codes::RUNTIME_INIT_FAILED);
-            assert!(message.contains("name one file"), "{message}");
+        for upper in ["lower", "link", "symlink"] {
+            let Err(failure) = open_and_start_machine(&MonitorConfig {
+                control_socket: PathBuf::new(),
+                exit_journal: PathBuf::new(),
+                kernel: PathBuf::new(),
+                initrd: Some("initrd".into()),
+                root_disk: None,
+                overlay: Some(OverlayDisks {
+                    lower: lower.clone(),
+                    upper: dir.join(upper),
+                }),
+                vcpus: DEFAULT_VCPUS,
+                memory_mib: DEFAULT_MEMORY_MIB,
+                cmdline: String::new(),
+                agent_timeout: None,
+            }) else {
+                panic!("{upper} as both disks must fail the start");
+            };
+            assert_eq!(failure.code, error_codes::RUNTIME_INIT_FAILED);
+            assert!(
+                failure.message.contains("name one file"),
+                "{}",
+                failure.message
+            );
         }
     }
 
