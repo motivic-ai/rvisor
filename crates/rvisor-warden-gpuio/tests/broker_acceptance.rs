@@ -2256,9 +2256,31 @@ fn unread_ioctl_capacity() -> u64 {
     unreachable!()
 }
 
-#[test]
-#[ignore = "acceptance: issue 2421"]
-fn unread_ioctl_replies_do_not_starve_the_new_active() {
+fn read_ioctl_reply(stream: &mut UnixStream) -> u64 {
+    use rvisor_warden_gpuio::{FrameHeader, IoctlResult, Response};
+
+    let mut header = [0; FrameHeader::WIRE_LEN];
+    stream.read_exact(&mut header).unwrap();
+    let header = FrameHeader::decode(&header).unwrap();
+    let mut payload = vec![0; header.payload_len as usize];
+    stream.read_exact(&mut payload).unwrap();
+    assert_eq!(
+        Response::decode(&header, &payload).unwrap(),
+        Response::Ioctl(IoctlResult { ret: 0 })
+    );
+    header.correlation_id
+}
+
+struct UnreadIoctls {
+    old: UnixStream,
+    standby: UnixStream,
+    fd: rvisor_warden_gpuio::BrokerFd,
+    count: u64,
+    started: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+fn with_unread_ioctls(send_timeout: Duration, check: impl FnOnce(&Path, UnreadIoctls)) {
     use rvisor_warden_gpuio::{Request, Response};
 
     let dir = TempDir::new("unread-ioctls");
@@ -2266,6 +2288,7 @@ fn unread_ioctl_replies_do_not_starve_the_new_active() {
     let mut cfg = BrokerConfig::new(&sock);
     cfg.arena_base = next_test_arena_base();
     cfg.workers = 2;
+    cfg.reply_send_timeout = send_timeout;
     let (exec, started, release) = gated_executor();
     let server = BrokerServer::bind_with_executor(cfg, exec).unwrap();
     let shutdown = server.shutdown_handle();
@@ -2278,7 +2301,7 @@ fn unread_ioctl_replies_do_not_starve_the_new_active() {
             }
         }
         let _stop = Stop(shutdown);
-        let new = raw_warden(&sock, AttachRole::Standby);
+        let standby = raw_warden(&sock, AttachRole::Standby);
         let old = raw_warden(&sock, AttachRole::Active);
         let open = Request::OpenDevice {
             path: "/dev/null".into(),
@@ -2287,23 +2310,103 @@ fn unread_ioctl_replies_do_not_starve_the_new_active() {
         let (Response::Fd(fd), _) = raw_call(&old, &open, PROTOCOL_VERSION, 2) else {
             panic!("expected open descriptor");
         };
-        for i in 0..unread_ioctl_capacity() + 2 {
+        let count = unread_ioctl_capacity() + 2;
+        let deadline = Instant::now() + REPLY_WAIT;
+        for i in 0..count {
+            assert!(Instant::now() < deadline);
             send_socket_ioctl(&old, fd, i + 3);
             started.recv_timeout(REPLY_WAIT).unwrap();
             release.send(()).unwrap();
         }
-        let (reply, _) = raw_call(&new, &Request::CommitActive, PROTOCOL_VERSION, 2);
+        check(
+            &sock,
+            UnreadIoctls {
+                old,
+                standby,
+                fd,
+                count,
+                started,
+                release,
+            },
+        );
+    });
+}
+
+#[test]
+fn unread_ioctl_replies_do_not_starve_the_new_active() {
+    use rvisor_warden_gpuio::{Request, Response};
+
+    with_unread_ioctls(Duration::from_secs(1), |_, mut io| {
+        let (reply, _) = raw_call(&io.standby, &Request::CommitActive, PROTOCOL_VERSION, 2);
         assert!(matches!(reply, Response::Commit(_)));
-        send_socket_ioctl(&new, fd, 3);
-        assert_eq!(started.recv_timeout(REPLY_WAIT), Ok(()), "new active ioctl");
-        release.send(()).unwrap();
-        let _ = raw_recv_frame_with_fds(new.as_raw_fd());
+        send_socket_ioctl(&io.standby, io.fd, 3);
+        send_socket_ioctl(&io.standby, io.fd, 4);
+        assert_eq!(
+            io.started.recv_timeout(REPLY_WAIT),
+            Ok(()),
+            "new active ioctl"
+        );
+        io.started.recv_timeout(REPLY_WAIT).expect("second worker");
+        io.release.send(()).unwrap();
+        io.release.send(()).unwrap();
+        let mut replies = [
+            read_ioctl_reply(&mut io.standby),
+            read_ioctl_reply(&mut io.standby),
+        ];
+        replies.sort_unstable();
+        assert_eq!(replies, [3, 4]);
+    });
+}
+
+#[test]
+fn an_active_with_a_timed_out_reply_frees_its_role() {
+    use rvisor_warden_gpuio::{Request, Response};
+
+    with_unread_ioctls(Duration::from_secs(1), |sock, mut io| {
+        let deadline = Instant::now() + REPLY_WAIT;
+        loop {
+            let (Response::State(state), _) =
+                raw_call(&io.standby, &Request::GetState, PROTOCOL_VERSION, 2)
+            else {
+                panic!("expected broker state");
+            };
+            if !state.has_active {
+                break;
+            }
+            assert!(Instant::now() < deadline, "old active still attached");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut new = raw_warden(sock, AttachRole::Active);
+        send_socket_ioctl(&new, io.fd, 2);
+        io.started.recv_timeout(REPLY_WAIT).unwrap();
+        io.release.send(()).unwrap();
+        assert_eq!(read_ioctl_reply(&mut new), 2);
+        for _ in 0..io.count - 2 {
+            read_ioctl_reply(&mut io.old);
+        }
+        assert_eq!(io.old.read(&mut [0]).unwrap(), 0);
+    });
+}
+
+#[test]
+fn an_active_that_drains_its_full_socket_in_time_keeps_its_connection() {
+    use rvisor_warden_gpuio::{Request, Response};
+
+    with_unread_ioctls(Duration::from_secs(2), |_, mut io| {
+        thread::sleep(Duration::from_millis(25));
+        let mut replies: Vec<_> = (0..io.count)
+            .map(|_| read_ioctl_reply(&mut io.old))
+            .collect();
+        replies.sort_unstable();
+        assert!(replies.into_iter().eq(3..3 + io.count));
+        let (reply, _) = raw_call(&io.old, &Request::GetState, PROTOCOL_VERSION, 3 + io.count);
+        assert!(matches!(reply, Response::State(state) if state.your_role == WardenRole::Active));
     });
 }
 
 #[test]
 fn a_full_old_socket_does_not_hold_up_commit() {
-    use rvisor_warden_gpuio::{FrameHeader, IoctlPatch, MAX_IOCTL_PATCHES, Request};
+    use rvisor_warden_gpuio::{FrameHeader, Request};
     use std::io::ErrorKind;
     use std::os::unix::net::UnixStream;
 
@@ -2314,6 +2417,7 @@ fn a_full_old_socket_does_not_hold_up_commit() {
     cfg.arena_base = next_test_arena_base();
     cfg.workers = 2;
     cfg.commit_drain_timeout = Duration::from_secs(30);
+    cfg.reply_send_timeout = Duration::from_secs(30);
     let (exec, started, release) = gated_executor();
     let server = BrokerServer::bind_with_executor(cfg, exec).unwrap();
     let server_thread = thread::spawn(move || server.run().unwrap());
@@ -2345,19 +2449,11 @@ fn a_full_old_socket_does_not_hold_up_commit() {
         assert!(Instant::now() < deadline);
         thread::yield_now();
     };
-    let ioctl = |request| Request::Ioctl {
-        fd,
-        request,
-        arena_offset: 0,
-        arena_len: 0,
-        flags: 0,
-        patches: [IoctlPatch::NONE; MAX_IOCTL_PATCHES],
-    };
-    send(ioctl(3), 3);
-    send(ioctl(4), 4);
+    send_socket_ioctl(&old, fd, 3);
+    send_socket_ioctl(&old, fd, 4);
     started.recv_timeout(timeout).unwrap();
     started.recv_timeout(timeout).unwrap();
-    send(ioctl(5), 5);
+    send_socket_ioctl(&old, fd, 5);
     // The same handler must enqueue the third ioctl before it can close the fd.
     send(Request::CloseFd { fd }, 6);
     let deadline = Instant::now() + timeout;
