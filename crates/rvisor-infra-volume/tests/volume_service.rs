@@ -5962,3 +5962,451 @@ fn eager_import_rejects_symlink_ancestor_before_staging_data() {
         0
     );
 }
+
+#[test]
+fn rename_directory_updates_parent_nlink_across_all_four_cases() {
+    let dir = TempDir::new("rename-dir-nlink");
+    let clock = Arc::new(ManualClock::new(100));
+    let (_store, _log, svc) = make_service(&dir, clock, None, VolumeServiceConfig::default());
+    let vol = 1u64;
+    svc.create_volume(vol, VolumeConfig::default()).unwrap();
+    let (sid, _, _) = svc
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+
+    let mut seq = 0u64;
+    let mkdir = |seq: &mut u64, parent: InodeId, name: &str| -> InodeId {
+        *seq += 1;
+        match call(
+            &svc,
+            sid,
+            *seq,
+            VolumeRequest::Mkdir {
+                parent,
+                name: name.into(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr.inode,
+            other => panic!("expected Attr from Mkdir, got {other:?}"),
+        }
+    };
+    let nlink_of = |seq: &mut u64, inode: InodeId| -> u32 {
+        *seq += 1;
+        match call(&svc, sid, *seq, VolumeRequest::Getattr { inode }).unwrap() {
+            VolumeResponse::Getattr { attr, .. } => attr.nlink,
+            other => panic!("expected Getattr, got {other:?}"),
+        }
+    };
+
+    let p1 = mkdir(&mut seq, ROOT_INODE, "p1");
+    let p2 = mkdir(&mut seq, ROOT_INODE, "p2");
+    assert_eq!(nlink_of(&mut seq, p1), 2);
+    assert_eq!(nlink_of(&mut seq, p2), 2);
+
+    let a = mkdir(&mut seq, p1, "a");
+    let b = mkdir(&mut seq, p1, "b");
+    let c = mkdir(&mut seq, p1, "c");
+    let d = mkdir(&mut seq, p1, "d");
+    let e = mkdir(&mut seq, p2, "e");
+    assert_eq!(nlink_of(&mut seq, p1), 6); // `.` + `..` + a, b, c, d
+    assert_eq!(nlink_of(&mut seq, p2), 3); // `.` + `..` + e
+
+    // 0. Same-parent, same-name no-op: parent nlink unchanged.
+    seq += 1;
+    call(
+        &svc,
+        sid,
+        seq,
+        VolumeRequest::Rename {
+            old_parent: p1,
+            old_name: "a".into(),
+            new_parent: p1,
+            new_name: "a".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(nlink_of(&mut seq, p1), 6);
+
+    // 1. Same-parent rename to a fresh name: parent nlink unchanged.
+    seq += 1;
+    call(
+        &svc,
+        sid,
+        seq,
+        VolumeRequest::Rename {
+            old_parent: p1,
+            old_name: "a".into(),
+            new_parent: p1,
+            new_name: "a_renamed".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(nlink_of(&mut seq, p1), 6);
+
+    // 2. Same-parent rename onto an empty directory: parent nlink decremented by 1.
+    seq += 1;
+    call(
+        &svc,
+        sid,
+        seq,
+        VolumeRequest::Rename {
+            old_parent: p1,
+            old_name: "a_renamed".into(),
+            new_parent: p1,
+            new_name: "b".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(nlink_of(&mut seq, p1), 5);
+    seq += 1;
+    assert!(matches!(
+        call(&svc, sid, seq, VolumeRequest::Getattr { inode: b }),
+        Err(VolumeError::NotFound(_))
+    ));
+    seq += 1;
+    match call(
+        &svc,
+        sid,
+        seq,
+        VolumeRequest::Lookup {
+            parent: p1,
+            name: "b".into(),
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => assert_eq!(attr.inode, a),
+        other => panic!("expected Attr from Lookup, got {other:?}"),
+    }
+
+    // 3. Cross-parent rename to a fresh name: old parent -1, new parent +1.
+    seq += 1;
+    call(
+        &svc,
+        sid,
+        seq,
+        VolumeRequest::Rename {
+            old_parent: p1,
+            old_name: "c".into(),
+            new_parent: p2,
+            new_name: "c_moved".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(nlink_of(&mut seq, p1), 4);
+    assert_eq!(nlink_of(&mut seq, p2), 4);
+    seq += 1;
+    match call(
+        &svc,
+        sid,
+        seq,
+        VolumeRequest::Lookup {
+            parent: p2,
+            name: "c_moved".into(),
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => {
+            assert_eq!(attr.inode, c);
+            assert_eq!(attr.parent, p2);
+        }
+        other => panic!("expected Attr from Lookup, got {other:?}"),
+    }
+
+    // 4. Cross-parent rename onto an empty directory: old parent -1, new parent unchanged.
+    seq += 1;
+    call(
+        &svc,
+        sid,
+        seq,
+        VolumeRequest::Rename {
+            old_parent: p1,
+            old_name: "d".into(),
+            new_parent: p2,
+            new_name: "e".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(nlink_of(&mut seq, p1), 3);
+    assert_eq!(nlink_of(&mut seq, p2), 4);
+    seq += 1;
+    assert!(matches!(
+        call(&svc, sid, seq, VolumeRequest::Getattr { inode: e }),
+        Err(VolumeError::NotFound(_))
+    ));
+    seq += 1;
+    match call(
+        &svc,
+        sid,
+        seq,
+        VolumeRequest::Lookup {
+            parent: p2,
+            name: "e".into(),
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => {
+            assert_eq!(attr.inode, d);
+            assert_eq!(attr.parent, p2);
+        }
+        other => panic!("expected Attr from Lookup, got {other:?}"),
+    }
+}
+
+#[test]
+fn poll_recalls_is_idempotent_until_lease_released_downgraded_or_revoked() {
+    let dir = TempDir::new("poll-recalls-idempotent");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let cfg = VolumeServiceConfig::default();
+    let (_store, _log, svc) = make_service(&dir, clock.clone(), None, cfg.clone());
+    let vol = 1u64;
+    svc.create_volume(vol, VolumeConfig::default()).unwrap();
+
+    let (sess_a, _, _) = svc
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    let (sess_b, _, _) = svc
+        .open_session(vol, 0, job(2), PlacementEpoch(1), vec![])
+        .unwrap();
+
+    let poll_rpc = |session_id: SessionId, job_id: JobId| -> Vec<RecallNotice> {
+        match call(
+            &svc,
+            session_id,
+            0,
+            VolumeRequest::PollRecalls {
+                volume_id: vol,
+                job_id,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Recalls { notices } => notices,
+            other => panic!("expected Recalls, got {other:?}"),
+        }
+    };
+
+    let file_ino = match call(
+        &svc,
+        sess_a,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "f.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: false,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let dir_ino = match call(
+        &svc,
+        sess_a,
+        2,
+        VolumeRequest::Mkdir {
+            parent: ROOT_INODE,
+            name: "d".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+
+    // Job A acquires both an Exclusive file lease and a directory lease.
+    let file_ep = match call(
+        &svc,
+        sess_a,
+        3,
+        VolumeRequest::AcquireLease {
+            inode: file_ino,
+            mode: LeaseMode::Exclusive,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("expected LeaseGranted, got {other:?}"),
+    };
+    let dir_ep = match call(
+        &svc,
+        sess_a,
+        4,
+        VolumeRequest::AcquireDirLease {
+            dir_inode: dir_ino,
+            reserved_ino_count: 8,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::DirLeaseGranted { epoch, .. } => epoch,
+        other => panic!("expected DirLeaseGranted, got {other:?}"),
+    };
+    assert!(poll_rpc(sess_a, job(1)).is_empty());
+
+    // Job B triggers recalls on both the file lease and the directory lease.
+    assert_eq!(
+        call(
+            &svc,
+            sess_b,
+            1,
+            VolumeRequest::AcquireLease {
+                inode: file_ino,
+                mode: LeaseMode::SharedWrite,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall {
+            holder_job_id: job(1),
+        }
+    );
+    assert!(matches!(
+        call(&svc, sess_b, 2, VolumeRequest::Readdir { dir: dir_ino }),
+        Err(VolumeError::DirLeasePendingRecall { dir_inode, .. }) if dir_inode == dir_ino
+    ));
+
+    let expected_file = RecallNotice::FileRecall {
+        volume_id: vol,
+        inode: file_ino,
+        epoch: file_ep,
+        reason: RecallReason::WriteConflict,
+    };
+    let expected_dir = RecallNotice::DirRecall {
+        volume_id: vol,
+        dir_inode: dir_ino,
+        epoch: dir_ep,
+        reason: RecallReason::DirLookup,
+    };
+    let expected_both = vec![expected_file.clone(), expected_dir.clone()];
+
+    // Calling PollRecalls (and poll_recalls) multiple times before releasing returns the exact
+    // same deterministic list each time (simulating a lost first reply).
+    assert_eq!(poll_rpc(sess_a, job(1)), expected_both);
+    assert_eq!(poll_rpc(sess_a, job(1)), expected_both);
+    assert_eq!(svc.poll_recalls(vol, job(1)), expected_both);
+    assert_eq!(svc.poll_recalls(vol, job(1)), expected_both);
+
+    // Releasing the file lease clears only the file recall; the dir recall stays idempotent.
+    call(
+        &svc,
+        sess_a,
+        5,
+        VolumeRequest::ReleaseLease {
+            inode: file_ino,
+            epoch: file_ep,
+        },
+    )
+    .unwrap();
+    assert_eq!(poll_rpc(sess_a, job(1)), vec![expected_dir.clone()]);
+    assert_eq!(poll_rpc(sess_a, job(1)), vec![expected_dir]);
+
+    // Releasing the directory lease clears the remaining recall.
+    call(
+        &svc,
+        sess_a,
+        6,
+        VolumeRequest::ReleaseDirLease {
+            dir_inode: dir_ino,
+            epoch: dir_ep,
+        },
+    )
+    .unwrap();
+    assert!(poll_rpc(sess_a, job(1)).is_empty());
+
+    // Downgrading a recalled Exclusive file lease to SharedWrite clears its recall.
+    let file_ep2 = match call(
+        &svc,
+        sess_a,
+        7,
+        VolumeRequest::AcquireLease {
+            inode: file_ino,
+            mode: LeaseMode::Exclusive,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("expected LeaseGranted, got {other:?}"),
+    };
+    assert_eq!(
+        call(
+            &svc,
+            sess_b,
+            3,
+            VolumeRequest::AcquireLease {
+                inode: file_ino,
+                mode: LeaseMode::SharedWrite,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall {
+            holder_job_id: job(1),
+        }
+    );
+    assert_eq!(poll_rpc(sess_a, job(1)).len(), 1);
+    let _downgraded_ep = match call(
+        &svc,
+        sess_a,
+        8,
+        VolumeRequest::AcquireLease {
+            inode: file_ino,
+            mode: LeaseMode::SharedWrite,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => {
+            assert_ne!(epoch, file_ep2);
+            epoch
+        }
+        other => panic!("expected downgraded LeaseGranted, got {other:?}"),
+    };
+    assert!(poll_rpc(sess_a, job(1)).is_empty());
+
+    // Revocation on timeout clears pending file and directory recalls.
+    let dir_ep2 = match call(
+        &svc,
+        sess_a,
+        9,
+        VolumeRequest::AcquireDirLease {
+            dir_inode: dir_ino,
+            reserved_ino_count: 4,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::DirLeaseGranted { epoch, .. } => epoch,
+        other => panic!("expected DirLeaseGranted, got {other:?}"),
+    };
+    assert!(matches!(
+        call(&svc, sess_b, 4, VolumeRequest::Readdir { dir: dir_ino }),
+        Err(VolumeError::DirLeasePendingRecall { dir_inode, .. }) if dir_inode == dir_ino
+    ));
+    let expected_dir2 = vec![RecallNotice::DirRecall {
+        volume_id: vol,
+        dir_inode: dir_ino,
+        epoch: dir_ep2,
+        reason: RecallReason::DirLookup,
+    }];
+    assert_eq!(poll_rpc(sess_a, job(1)), expected_dir2);
+    assert_eq!(poll_rpc(sess_a, job(1)), expected_dir2);
+
+    clock.advance_ms(cfg.recall_silence_ms + 1);
+    assert!(poll_rpc(sess_a, job(1)).is_empty());
+}

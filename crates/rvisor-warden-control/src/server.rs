@@ -48,6 +48,13 @@ pub struct WardenControlConfig {
     pub max_clients: usize,
     /// Maximum number of Exec and Snapshot commands waiting for the runtime across all clients.
     pub max_pending_commands: usize,
+    /// Optional per-connection `SO_SNDBUF` size (in bytes) applied to accepted client sockets
+    /// on Linux; `None` leaves the host's default buffer size untouched.
+    ///
+    /// Linux doubles the requested byte count to account for kernel bookkeeping overhead and
+    /// clamps the result below to its socket minimum and above to `net.core.wmem_max`, so the
+    /// configured value must not be read as the exact effective send-buffer budget.
+    pub send_buffer_size: Option<usize>,
 }
 
 impl Default for WardenControlConfig {
@@ -58,6 +65,7 @@ impl Default for WardenControlConfig {
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             max_clients: DEFAULT_MAX_CLIENTS,
             max_pending_commands: 256,
+            send_buffer_size: None,
         }
     }
 }
@@ -402,6 +410,9 @@ pub struct WardenControlServer {
     socket_removed: AtomicBool,
 }
 
+/// Wakeup callback invoked when a control command is queued or the server shuts down.
+pub type CommandWaker = Arc<dyn Fn() + Send + Sync>;
+
 impl WardenControlServer {
     /// Bind a new listening Unix domain socket at `socket_path` with default settings.
     pub fn bind(socket_path: impl AsRef<Path>) -> Result<Self, ControlError> {
@@ -442,6 +453,7 @@ impl WardenControlServer {
                 next_client_id: 1,
                 clients: HashMap::new(),
                 cmd_tx: Some(cmd_tx),
+                command_waker: None,
             }),
             terminate_requested: AtomicBool::new(false),
             shutdown_mu: Mutex::new(false),
@@ -556,6 +568,13 @@ impl WardenControlServer {
         cmd
     }
 
+    /// Set or clear an optional wakeup callback invoked (outside internal locks) whenever
+    /// a new [`ControlCommand`] is queued or the server shuts down.
+    pub fn set_command_waker(&self, waker: Option<CommandWaker>) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.command_waker = waker;
+    }
+
     /// See [`ControlHandle::close_admission`].
     pub fn close_admission(&self) {
         self.handle().close_admission();
@@ -597,18 +616,33 @@ impl WardenControlServer {
             .notify_snapshot_result(client_id, correlation_id, result)
     }
 
+    /// Deliver the guest command's result exclusively to its originating connection.
+    pub fn notify_exec_result(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+        result: WardenExecResult,
+    ) -> Result<(), ControlError> {
+        self.handle()
+            .notify_exec_result(client_id, correlation_id, result)
+    }
+
     /// Stop accepting new clients, close active client connections, join all
     /// background threads, and remove the bound Unix socket path.
     ///
     /// Idempotent; also invoked automatically on [`Drop`].
     pub fn shutdown(&self) {
-        {
+        let waker = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.shutdown = true;
             state.cmd_tx = None;
             for entry in state.clients.values() {
                 entry.conn.shutdown();
             }
+            state.command_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker();
         }
 
         {
@@ -688,6 +722,7 @@ struct ServerState {
     next_client_id: u64,
     clients: HashMap<u64, ClientEntry>,
     cmd_tx: Option<mpsc::Sender<ControlCommand>>,
+    command_waker: Option<CommandWaker>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -919,6 +954,11 @@ fn handle_accepted_stream(stream: UnixStream, shared: &Arc<Shared>) {
     if stream.set_write_timeout(Some(write_timeout)).is_err() {
         return;
     }
+    if let Some(bytes) = shared.config.send_buffer_size
+        && !set_send_buffer_size(&stream, bytes)
+    {
+        return;
+    }
 
     let Ok(write_stream) = stream.try_clone() else {
         return;
@@ -1104,27 +1144,32 @@ fn handle_client_message(
             })
         }
         WardenControlMessage::Terminate(term) => {
-            let already_exited = {
+            let (already_exited, waker) = {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 match state.lifecycle {
                     LifecycleState::Exited { record } => {
                         if let Some(entry) = state.clients.get_mut(&client_id) {
                             entry.exited_sent = true;
                         }
-                        Some(record)
+                        (Some(record), None)
                     }
                     LifecycleState::Idle
                     | LifecycleState::Starting { .. }
                     | LifecycleState::Running => {
                         state.last_terminate_corr_id = Some(corr_id);
                         shared.terminate_requested.store(true, Ordering::Release);
-                        if let Some(tx) = state.cmd_tx.as_ref() {
-                            let _ = tx.send(ControlCommand::Terminate(term));
-                        }
-                        None
+                        let sent = state
+                            .cmd_tx
+                            .as_ref()
+                            .is_some_and(|tx| tx.send(ControlCommand::Terminate(term)).is_ok());
+                        let waker = sent.then(|| state.command_waker.clone()).flatten();
+                        (None, waker)
                     }
                 }
             };
+            if let Some(waker) = waker {
+                waker();
+            }
             match already_exited {
                 None => true,
                 Some(record) => match WardenControlMessage::Exited(record).encode_frame(corr_id) {
@@ -1188,13 +1233,19 @@ fn handle_client_message(
             }
         }
         WardenControlMessage::ConsoleResize { rows, cols } => {
-            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(
-                state.lifecycle,
-                LifecycleState::Starting { .. } | LifecycleState::Running
-            ) && let Some(tx) = state.cmd_tx.as_ref()
-            {
-                let _ = tx.send(ControlCommand::ConsoleResize { rows, cols });
+            let waker = {
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let sent = matches!(
+                    state.lifecycle,
+                    LifecycleState::Starting { .. } | LifecycleState::Running
+                ) && state.cmd_tx.as_ref().is_some_and(|tx| {
+                    tx.send(ControlCommand::ConsoleResize { rows, cols })
+                        .is_ok()
+                });
+                sent.then(|| state.command_waker.clone()).flatten()
+            };
+            if let Some(waker) = waker {
+                waker();
             }
             true
         }
@@ -1267,6 +1318,17 @@ fn verify_peer_uid(_stream: &UnixStream) -> bool {
     true
 }
 
+/// Apply `SO_SNDBUF` on Linux for an accepted client stream.
+#[cfg(target_os = "linux")]
+fn set_send_buffer_size(stream: &UnixStream, bytes: usize) -> bool {
+    rustix::net::sockopt::set_socket_send_buffer_size(stream, bytes).is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_send_buffer_size(_stream: &UnixStream, _bytes: usize) -> bool {
+    true
+}
+
 fn admit_command(
     shared: &Shared,
     conn: &ClientConn,
@@ -1288,6 +1350,11 @@ fn admit_command(
                 )
             } else if tx.send(command()).is_ok() {
                 state.pending_commands += 1;
+                let waker = state.command_waker.clone();
+                drop(state);
+                if let Some(waker) = waker {
+                    waker();
+                }
                 return true;
             } else {
                 (
@@ -1314,7 +1381,7 @@ fn begin_start(
     conn: &ClientConn,
     shared: &Shared,
 ) -> bool {
-    let err_msg: Option<&'static str> = {
+    let (err_msg, waker): (Option<&'static str>, Option<CommandWaker>) = {
         let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let state = &mut *guard;
         match state.lifecycle {
@@ -1329,24 +1396,108 @@ fn begin_start(
                     if tx.send(command).is_err() {
                         state.lifecycle = LifecycleState::Idle;
                         state.lease_fence = None;
-                        Some("warden runtime command receiver closed")
+                        (Some("warden runtime command receiver closed"), None)
                     } else {
-                        None
+                        (None, state.command_waker.clone())
                     }
                 } else {
-                    Some("warden control server is shutting down")
+                    (Some("warden control server is shutting down"), None)
                 }
             }
             LifecycleState::Starting { .. } | LifecycleState::Running => {
-                Some("warden already started")
+                (Some("warden already started"), None)
             }
-            LifecycleState::Exited { .. } => Some("warden already exited"),
+            LifecycleState::Exited { .. } => (Some("warden already exited"), None),
         }
     };
+    if let Some(waker) = waker {
+        waker();
+    }
     match err_msg {
         None => true,
         Some(msg) => conn
             .send_error(corr_id, error_codes::INVALID_STATE, msg)
             .is_ok(),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn accepted_sndbuf(send_buffer_size: Option<usize>) -> usize {
+        let tmp = TempDir::new("rvisor-wc-sndbuf");
+        let sock_path = tmp.0.join("warden.sock");
+        let cfg = WardenControlConfig {
+            send_buffer_size,
+            ..WardenControlConfig::default()
+        };
+        let server = WardenControlServer::bind_with_config(&sock_path, cfg).unwrap();
+        let _client = UnixStream::connect(&sock_path).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let state = server
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = state.clients.values().next() {
+                return rustix::net::sockopt::socket_send_buffer_size(&entry.conn.stream)
+                    .expect("read accepted socket SO_SNDBUF");
+            }
+            drop(state);
+            assert!(Instant::now() < deadline, "client was never accepted");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn send_buffer_size_configures_accepted_socket_sndbuf() {
+        let small_req = 16 * 1024;
+        let large_req = 64 * 1024;
+
+        let small_eff = accepted_sndbuf(Some(small_req));
+        let large_eff = accepted_sndbuf(Some(large_req));
+        let default_eff = accepted_sndbuf(None);
+
+        let (probe_a, _probe_b) = UnixStream::pair().unwrap();
+        let host_default = rustix::net::sockopt::socket_send_buffer_size(&probe_a)
+            .expect("read default socket SO_SNDBUF");
+
+        // Linux doubles the requested SO_SNDBUF for kernel bookkeeping overhead.
+        assert!(
+            small_eff >= small_req && small_eff <= small_req * 2 + 4096,
+            "small effective SO_SNDBUF {small_eff} out of expected range for request {small_req}"
+        );
+        assert!(
+            large_eff > small_eff,
+            "expected larger request ({large_req} -> {large_eff}) to exceed smaller ({small_req} -> {small_eff})"
+        );
+        assert_eq!(
+            default_eff, host_default,
+            "send_buffer_size: None should preserve the host default SO_SNDBUF"
+        );
     }
 }

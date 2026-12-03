@@ -7,15 +7,15 @@
 //! across read/write loops, prompt cancellation of in-flight sockets, and strict HTTP/1.1 +
 //! RFC 8259 JSON validation.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fmt::{self, Write as _};
-use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::fmt;
+use std::net::SocketAddr;
+use std::time::Duration;
 
 use rvisor_protocol::{JobId, PlacementEpoch};
 
+use crate::api_http::{
+    ActiveStreams, json, validate_concrete_socket_addr, validate_http_client_config,
+};
 use crate::location::{LocationEntry, MESH_ID_BIT, MeshSet};
 use crate::location_resolver::{LocationFetch, LocationFetchError};
 
@@ -27,9 +27,6 @@ pub const DEFAULT_API_LOCATION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default maximum HTTP response size (headers + body, 64 KiB) accepted by [`ApiLocationFetch`].
 pub const DEFAULT_API_LOCATION_MAX_RESPONSE_BYTES: usize = 65_536;
-
-/// Maximum JSON nesting depth accepted while parsing a location response.
-const MAX_JSON_DEPTH: usize = 64;
 
 /// Configuration for [`ApiLocationFetch`].
 ///
@@ -81,33 +78,14 @@ impl ApiLocationClientConfig {
 
     /// Validate all configuration fields before constructing [`ApiLocationFetch`].
     pub fn validate(&self) -> Result<(), LocationFetchError> {
-        if self.connect_timeout.is_zero() {
-            return Err(LocationFetchError::new(
-                "connect_timeout must be greater than zero",
-            ));
-        }
-        if self.io_timeout.is_zero() {
-            return Err(LocationFetchError::new(
-                "io_timeout must be greater than zero",
-            ));
-        }
-        if self.max_response_bytes == 0 {
-            return Err(LocationFetchError::new(
-                "max_response_bytes must be greater than zero",
-            ));
-        }
-        validate_concrete_socket_addr(self.base_addr, "base_addr")?;
-        if let Some(tok) = &self.bearer_token {
-            if tok.is_empty() {
-                return Err(LocationFetchError::new("bearer_token must not be empty"));
-            }
-            if tok.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                return Err(LocationFetchError::new(
-                    "bearer_token must not contain ASCII control characters",
-                ));
-            }
-        }
-        Ok(())
+        validate_http_client_config(
+            self.base_addr,
+            self.bearer_token.as_deref(),
+            self.connect_timeout,
+            self.io_timeout,
+            self.max_response_bytes,
+        )
+        .map_err(LocationFetchError::new)
     }
 }
 
@@ -126,17 +104,10 @@ impl fmt::Debug for ApiLocationClientConfig {
     }
 }
 
-#[derive(Default)]
-struct ClientState {
-    cancelled: bool,
-    next_stream_id: u64,
-    active_streams: HashMap<u64, TcpStream>,
-}
-
 /// Blocking HTTP/1.1 [`LocationFetch`] client for `GET /v1/internal/locations/<job_id>`.
 pub struct ApiLocationFetch {
     config: ApiLocationClientConfig,
-    state: Mutex<ClientState>,
+    streams: ActiveStreams,
 }
 
 impl fmt::Debug for ApiLocationFetch {
@@ -154,7 +125,7 @@ impl ApiLocationFetch {
         config.validate()?;
         Ok(Self {
             config,
-            state: Mutex::new(ClientState::default()),
+            streams: ActiveStreams::new("location"),
         })
     }
 
@@ -165,10 +136,7 @@ impl ApiLocationFetch {
 
     /// Returns `true` if [`Self::cancel`] has been called.
     pub fn is_cancelled(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancelled
+        self.streams.is_cancelled()
     }
 
     /// Mark the client cancelled and shut down every in-flight TCP stream so blocked
@@ -176,53 +144,7 @@ impl ApiLocationFetch {
     ///
     /// Subsequent [`LocationFetch::fetch`] calls fail immediately without opening a socket.
     pub fn cancel(&self) {
-        let streams: Vec<TcpStream> = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.cancelled = true;
-            st.active_streams.drain().map(|(_, s)| s).collect()
-        };
-        for stream in streams {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-    }
-
-    fn register_stream(
-        &self,
-        stream: &TcpStream,
-    ) -> Result<ActiveStreamGuard<'_>, LocationFetchError> {
-        let cloned = stream
-            .try_clone()
-            .map_err(|e| LocationFetchError::new(format!("clone location socket: {e}")))?;
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.cancelled {
-            drop(st);
-            let _ = stream.shutdown(Shutdown::Both);
-            return Err(LocationFetchError::new("location client cancelled"));
-        }
-        let id = st.next_stream_id;
-        st.next_stream_id = st.next_stream_id.wrapping_add(1);
-        st.active_streams.insert(id, cloned);
-        Ok(ActiveStreamGuard {
-            state: &self.state,
-            id,
-        })
-    }
-
-    fn build_request(&self, job_id: JobId) -> String {
-        let mut req = String::with_capacity(256);
-        let _ = write!(
-            req,
-            "GET /v1/internal/locations/{job_id} HTTP/1.1\r\n\
-             Host: {}\r\n\
-             Accept: application/json\r\n\
-             Connection: close\r\n",
-            self.config.base_addr
-        );
-        if let Some(tok) = &self.config.bearer_token {
-            let _ = write!(req, "Authorization: Bearer {tok}\r\n");
-        }
-        req.push_str("\r\n");
-        req
+        self.streams.cancel();
     }
 }
 
@@ -232,59 +154,20 @@ impl Drop for ApiLocationFetch {
     }
 }
 
-struct ActiveStreamGuard<'a> {
-    state: &'a Mutex<ClientState>,
-    id: u64,
-}
-
-impl Drop for ActiveStreamGuard<'_> {
-    fn drop(&mut self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.active_streams.remove(&self.id);
-    }
-}
-
 impl LocationFetch for ApiLocationFetch {
     fn fetch(&self, job_id: JobId) -> Result<Option<LocationEntry>, LocationFetchError> {
-        if self.is_cancelled() {
-            return Err(LocationFetchError::new("location client cancelled"));
-        }
-
-        let mut stream =
-            TcpStream::connect_timeout(&self.config.base_addr, self.config.connect_timeout)
-                .map_err(|e| {
-                    if self.is_cancelled() {
-                        LocationFetchError::new("location client cancelled")
-                    } else {
-                        LocationFetchError::new(format!("connect {}: {e}", self.config.base_addr))
-                    }
-                })?;
-
-        let _ = stream.set_nodelay(true);
-        stream
-            .set_read_timeout(Some(self.config.io_timeout))
-            .map_err(|e| LocationFetchError::new(format!("set_read_timeout: {e}")))?;
-        stream
-            .set_write_timeout(Some(self.config.io_timeout))
-            .map_err(|e| LocationFetchError::new(format!("set_write_timeout: {e}")))?;
-
-        // Register before any I/O while checking `cancelled` under the same lock so `cancel()`
-        // cannot race past registration.
-        let _guard = self.register_stream(&stream)?;
-
-        let deadline = Instant::now() + self.config.io_timeout;
-        let req = self.build_request(job_id);
-
-        write_all_with_deadline(&mut stream, req.as_bytes(), deadline, || {
-            self.is_cancelled()
-        })?;
-
-        let resp = read_http_response(
-            &mut stream,
-            self.config.max_response_bytes,
-            deadline,
-            || self.is_cancelled(),
-        )?;
+        let target = format!("/v1/internal/locations/{job_id}");
+        let resp = self
+            .streams
+            .get(
+                self.config.base_addr,
+                self.config.bearer_token.as_deref(),
+                self.config.connect_timeout,
+                self.config.io_timeout,
+                self.config.max_response_bytes,
+                &target,
+            )
+            .map_err(LocationFetchError::new)?;
 
         match resp.status {
             200 => parse_location_entry(job_id, &resp.body).map(Some),
@@ -297,495 +180,40 @@ impl LocationFetch for ApiLocationFetch {
 }
 
 // ===========================================================================
-// HTTP/1.1 Transport & Framing
-// ===========================================================================
-
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
-}
-
-fn remaining_before(
-    deadline: Instant,
-    is_cancelled: &impl Fn() -> bool,
-) -> Result<Duration, LocationFetchError> {
-    if is_cancelled() {
-        return Err(LocationFetchError::new("location client cancelled"));
-    }
-    match deadline.checked_duration_since(Instant::now()) {
-        Some(rem) if !rem.is_zero() => Ok(rem),
-        _ => Err(LocationFetchError::new("location fetch timed out")),
-    }
-}
-
-fn write_all_with_deadline(
-    stream: &mut TcpStream,
-    mut buf: &[u8],
-    deadline: Instant,
-    is_cancelled: impl Fn() -> bool,
-) -> Result<(), LocationFetchError> {
-    while !buf.is_empty() {
-        let rem = remaining_before(deadline, &is_cancelled)?;
-        stream
-            .set_write_timeout(Some(rem))
-            .map_err(|e| LocationFetchError::new(format!("set_write_timeout: {e}")))?;
-        match stream.write(buf) {
-            Ok(0) => {
-                return Err(if is_cancelled() {
-                    LocationFetchError::new("location client cancelled")
-                } else {
-                    LocationFetchError::new("unexpected EOF while writing HTTP request")
-                });
-            }
-            Ok(n) => buf = &buf[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if is_timeout_error(&e) => {
-                return Err(if is_cancelled() {
-                    LocationFetchError::new("location client cancelled")
-                } else {
-                    LocationFetchError::new("location fetch timed out")
-                });
-            }
-            Err(e) => {
-                return Err(if is_cancelled() {
-                    LocationFetchError::new("location client cancelled")
-                } else {
-                    LocationFetchError::new(format!("write HTTP request: {e}"))
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn read_once_with_deadline(
-    stream: &mut TcpStream,
-    buf: &mut [u8],
-    deadline: Instant,
-    is_cancelled: &impl Fn() -> bool,
-) -> Result<usize, LocationFetchError> {
-    loop {
-        let rem = remaining_before(deadline, is_cancelled)?;
-        stream
-            .set_read_timeout(Some(rem))
-            .map_err(|e| LocationFetchError::new(format!("set_read_timeout: {e}")))?;
-        match stream.read(buf) {
-            Ok(n) => {
-                if n == 0 && is_cancelled() {
-                    return Err(LocationFetchError::new("location client cancelled"));
-                }
-                return Ok(n);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if is_timeout_error(&e) => {
-                return Err(if is_cancelled() {
-                    LocationFetchError::new("location client cancelled")
-                } else {
-                    LocationFetchError::new("location fetch timed out")
-                });
-            }
-            Err(e) => {
-                return Err(if is_cancelled() {
-                    LocationFetchError::new("location client cancelled")
-                } else {
-                    LocationFetchError::new(format!("read HTTP response: {e}"))
-                });
-            }
-        }
-    }
-}
-
-fn is_timeout_error(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-    )
-}
-
-fn read_http_response(
-    stream: &mut TcpStream,
-    max_response_bytes: usize,
-    deadline: Instant,
-    is_cancelled: impl Fn() -> bool,
-) -> Result<HttpResponse, LocationFetchError> {
-    let mut raw = Vec::with_capacity(max_response_bytes.min(4096));
-    let mut tmp = [0u8; 4096];
-    let mut total_wire_bytes: usize = 0;
-
-    // 1. Read until `\r\n\r\n` header terminator, bounded by `max_response_bytes`.
-    let header_end = loop {
-        if let Some(pos) = find_crlfcrlf(&raw) {
-            break pos;
-        }
-        if raw.len() >= max_response_bytes {
-            return Err(LocationFetchError::new(
-                "HTTP response headers exceed max_response_bytes",
-            ));
-        }
-        let max_read = (max_response_bytes - raw.len()).min(tmp.len());
-        let n = read_once_with_deadline(stream, &mut tmp[..max_read], deadline, &is_cancelled)?;
-        if n == 0 {
-            return Err(LocationFetchError::new(
-                "unexpected EOF while reading HTTP response headers",
-            ));
-        }
-        raw.extend_from_slice(&tmp[..n]);
-        total_wire_bytes += n;
-    };
-
-    let header_block_len = header_end + 4;
-    if header_block_len > max_response_bytes {
-        return Err(LocationFetchError::new(
-            "HTTP response headers exceed max_response_bytes",
-        ));
-    }
-
-    let header_text = std::str::from_utf8(&raw[..header_end])
-        .map_err(|_| LocationFetchError::new("non-UTF-8 HTTP response headers"))?;
-    let mut lines = header_text.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| LocationFetchError::new("missing HTTP status line"))?;
-    let status = parse_http_status_line(status_line)?;
-
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-
-    for line in lines {
-        if line.is_empty() {
-            return Err(LocationFetchError::new("unexpected empty HTTP header line"));
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            return Err(LocationFetchError::new("malformed HTTP response header"));
-        };
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-        {
-            return Err(LocationFetchError::new("invalid HTTP response header name"));
-        }
-        let value = value.trim_matches(|c| c == ' ' || c == '\t');
-        if name.eq_ignore_ascii_case("content-length") {
-            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(LocationFetchError::new("invalid Content-Length header"));
-            }
-            let parsed = value
-                .parse::<usize>()
-                .map_err(|_| LocationFetchError::new("Content-Length overflow"))?;
-            if let Some(prev) = content_length
-                && prev != parsed
-            {
-                return Err(LocationFetchError::new(
-                    "conflicting Content-Length headers",
-                ));
-            }
-            content_length = Some(parsed);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            let mut saw_any = false;
-            for coding in value.split(',') {
-                let coding = coding.trim_matches(|c| c == ' ' || c == '\t');
-                if coding.is_empty() {
-                    continue;
-                }
-                saw_any = true;
-                if coding.eq_ignore_ascii_case("chunked") {
-                    if is_chunked {
-                        return Err(LocationFetchError::new(
-                            "duplicate chunked Transfer-Encoding",
-                        ));
-                    }
-                    is_chunked = true;
-                } else {
-                    return Err(LocationFetchError::new("unsupported Transfer-Encoding"));
-                }
-            }
-            if !saw_any {
-                return Err(LocationFetchError::new("empty Transfer-Encoding header"));
-            }
-        }
-    }
-
-    if is_chunked && content_length.is_some() {
-        return Err(LocationFetchError::new(
-            "contradictory Content-Length and Transfer-Encoding headers",
-        ));
-    }
-
-    let mut tail = raw[header_block_len..].to_vec();
-
-    let body = if is_chunked {
-        decode_chunked_body(
-            stream,
-            &mut tail,
-            max_response_bytes,
-            &mut total_wire_bytes,
-            deadline,
-            &is_cancelled,
-        )?
-    } else if let Some(expected) = content_length {
-        if expected > max_response_bytes
-            || header_block_len.saturating_add(expected) > max_response_bytes
-        {
-            return Err(LocationFetchError::new(
-                "HTTP response Content-Length exceeds max_response_bytes",
-            ));
-        }
-        if tail.len() > expected {
-            tail.truncate(expected);
-        } else {
-            tail.reserve(expected - tail.len());
-            while tail.len() < expected {
-                let remaining = expected - tail.len();
-                let to_read = remaining.min(tmp.len());
-                let n =
-                    read_once_with_deadline(stream, &mut tmp[..to_read], deadline, &is_cancelled)?;
-                if n == 0 {
-                    return Err(LocationFetchError::new(format!(
-                        "truncated HTTP response body (got {} of {expected} bytes)",
-                        tail.len()
-                    )));
-                }
-                tail.extend_from_slice(&tmp[..n]);
-            }
-        }
-        tail
-    } else {
-        // EOF-delimited `Connection: close` response.
-        loop {
-            if tail.len() > max_response_bytes || total_wire_bytes > max_response_bytes {
-                return Err(LocationFetchError::new(
-                    "HTTP response body exceeds max_response_bytes",
-                ));
-            }
-            let n = read_once_with_deadline(stream, &mut tmp, deadline, &is_cancelled)?;
-            if n == 0 {
-                break;
-            }
-            total_wire_bytes = total_wire_bytes.saturating_add(n);
-            if tail.len().saturating_add(n) > max_response_bytes
-                || total_wire_bytes > max_response_bytes
-            {
-                return Err(LocationFetchError::new(
-                    "HTTP response body exceeds max_response_bytes",
-                ));
-            }
-            tail.extend_from_slice(&tmp[..n]);
-        }
-        tail
-    };
-
-    Ok(HttpResponse { status, body })
-}
-
-fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn parse_http_status_line(line: &str) -> Result<u16, LocationFetchError> {
-    let Some((version, rest)) = line.split_once(' ') else {
-        return Err(LocationFetchError::new("malformed HTTP status line"));
-    };
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err(LocationFetchError::new("unsupported HTTP version"));
-    }
-    let code_str = rest.split_once(' ').map_or(rest, |(code, _)| code);
-    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(LocationFetchError::new("invalid HTTP status code"));
-    }
-    let code = code_str
-        .parse::<u16>()
-        .map_err(|_| LocationFetchError::new("invalid HTTP status code"))?;
-    if !(100..=599).contains(&code) {
-        return Err(LocationFetchError::new("HTTP status code out of range"));
-    }
-    Ok(code)
-}
-
-fn decode_chunked_body(
-    stream: &mut TcpStream,
-    buf: &mut Vec<u8>,
-    max_response_bytes: usize,
-    total_wire_bytes: &mut usize,
-    deadline: Instant,
-    is_cancelled: &impl Fn() -> bool,
-) -> Result<Vec<u8>, LocationFetchError> {
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    let mut tmp = [0u8; 4096];
-
-    let mut fill_until = |buf: &mut Vec<u8>,
-                          total_wire_bytes: &mut usize,
-                          needed_end: usize|
-     -> Result<(), LocationFetchError> {
-        while buf.len() < needed_end {
-            let n = read_once_with_deadline(stream, &mut tmp, deadline, is_cancelled)?;
-            if n == 0 {
-                return Err(LocationFetchError::new(
-                    "unexpected EOF in chunked HTTP response body",
-                ));
-            }
-            *total_wire_bytes = total_wire_bytes.saturating_add(n);
-            if *total_wire_bytes > max_response_bytes {
-                return Err(LocationFetchError::new(
-                    "chunked HTTP response exceeds max_response_bytes",
-                ));
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        Ok(())
-    };
-
-    loop {
-        let line_end = loop {
-            if let Some(rel) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
-                break cursor + rel;
-            }
-            fill_until(buf, total_wire_bytes, buf.len() + 1)?;
-        };
-        let size_line = std::str::from_utf8(&buf[cursor..line_end])
-            .map_err(|_| LocationFetchError::new("non-UTF-8 chunk size line"))?;
-        let hex_part = size_line
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim_matches(|c| c == ' ' || c == '\t');
-        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(LocationFetchError::new("invalid HTTP chunk size"));
-        }
-        let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| LocationFetchError::new("HTTP chunk size overflow"))?;
-        cursor = line_end + 2;
-
-        if chunk_len == 0 {
-            // Consume optional trailer lines terminated by an empty `\r\n` line.
-            loop {
-                let trailer_end = loop {
-                    if let Some(rel) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
-                        break cursor + rel;
-                    }
-                    fill_until(buf, total_wire_bytes, buf.len() + 1)?;
-                };
-                if trailer_end == cursor {
-                    // Reached the terminating empty line (`\r\n`).
-                    break;
-                }
-                cursor = trailer_end + 2;
-            }
-            break;
-        }
-
-        if out.len().saturating_add(chunk_len) > max_response_bytes {
-            return Err(LocationFetchError::new(
-                "decoded chunked body exceeds max_response_bytes",
-            ));
-        }
-
-        let Some(chunk_end) = cursor.checked_add(chunk_len) else {
-            return Err(LocationFetchError::new("HTTP chunk length overflow"));
-        };
-        let Some(after_crlf) = chunk_end.checked_add(2) else {
-            return Err(LocationFetchError::new("HTTP chunk length overflow"));
-        };
-        fill_until(buf, total_wire_bytes, after_crlf)?;
-        if &buf[chunk_end..after_crlf] != b"\r\n" {
-            return Err(LocationFetchError::new("missing CRLF after HTTP chunk"));
-        }
-        out.extend_from_slice(&buf[cursor..chunk_end]);
-        cursor = after_crlf;
-
-        if cursor > 8192 {
-            buf.drain(..cursor);
-            cursor = 0;
-        }
-    }
-
-    Ok(out)
-}
-
-// ===========================================================================
 // Location JSON Decoding & Validation
 // ===========================================================================
-
-fn is_unspecified_addr(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_unspecified(),
-        IpAddr::V6(v6) => {
-            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
-        }
-    }
-}
-
-fn is_multicast_addr(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_multicast(),
-        IpAddr::V6(v6) => {
-            v6.is_multicast() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_multicast())
-        }
-    }
-}
-
-fn is_ipv4_limited_broadcast(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_broadcast(),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| v4.is_broadcast()),
-    }
-}
-
-fn validate_concrete_socket_addr(addr: SocketAddr, label: &str) -> Result<(), LocationFetchError> {
-    if addr.port() == 0 {
-        return Err(LocationFetchError::new(format!(
-            "{label} port must not be 0"
-        )));
-    }
-    if is_unspecified_addr(addr.ip()) {
-        return Err(LocationFetchError::new(format!(
-            "{label} IP must not be unspecified"
-        )));
-    }
-    if is_multicast_addr(addr.ip()) {
-        return Err(LocationFetchError::new(format!(
-            "{label} IP must not be multicast"
-        )));
-    }
-    if is_ipv4_limited_broadcast(addr.ip()) {
-        return Err(LocationFetchError::new(format!(
-            "{label} IP must not be broadcast"
-        )));
-    }
-    Ok(())
-}
 
 fn validate_tunnel_addr(raw: &str) -> Result<SocketAddr, LocationFetchError> {
     let addr = raw
         .parse::<SocketAddr>()
         .map_err(|_| LocationFetchError::new("invalid tunnel_addr socket address"))?;
-    validate_concrete_socket_addr(addr, "tunnel_addr")?;
+    validate_concrete_socket_addr(addr, "tunnel_addr").map_err(LocationFetchError::new)?;
     Ok(addr)
 }
 
 fn parse_location_entry(job_id: JobId, body: &[u8]) -> Result<LocationEntry, LocationFetchError> {
-    let value = json::parse_bytes(body)?;
+    let value = json::parse_bytes(body).map_err(LocationFetchError::new)?;
     let obj = value
         .as_object()
         .ok_or_else(|| LocationFetchError::new("location response must be a JSON object"))?;
 
-    let worker_id = required_u64(obj, "worker_id")?;
-    let tunnel_addr_str = required_str(obj, "tunnel_addr")?;
+    let worker_id = json::required_u64(obj, "worker_id").map_err(LocationFetchError::new)?;
+    let tunnel_addr_str =
+        json::required_str(obj, "tunnel_addr").map_err(LocationFetchError::new)?;
     let worker_addr = validate_tunnel_addr(tunnel_addr_str)?;
 
-    let region_id_u64 = required_u64(obj, "region_id")?;
+    let region_id_u64 = json::required_u64(obj, "region_id").map_err(LocationFetchError::new)?;
     let region_id = u16::try_from(region_id_u64)
         .map_err(|_| LocationFetchError::new("region_id exceeds u16"))?;
 
-    let epoch = PlacementEpoch(required_u64(obj, "epoch")?);
-    let tenant_id = required_u64(obj, "tenant_id")?;
+    let epoch = PlacementEpoch(json::required_u64(obj, "epoch").map_err(LocationFetchError::new)?);
+    let tenant_id = json::required_u64(obj, "tenant_id").map_err(LocationFetchError::new)?;
 
-    let env_id_u64 = required_u64(obj, "environment_id")?;
+    let env_id_u64 = json::required_u64(obj, "environment_id").map_err(LocationFetchError::new)?;
     let environment_id = u32::try_from(env_id_u64)
         .map_err(|_| LocationFetchError::new("environment_id exceeds u32"))?;
 
-    let network_id = required_u64(obj, "network_id")?;
+    let network_id = json::required_u64(obj, "network_id").map_err(LocationFetchError::new)?;
     if (network_id & MESH_ID_BIT) != 0 {
         return Err(LocationFetchError::new(
             "network_id must not have MESH_ID_BIT set",
@@ -819,370 +247,10 @@ fn parse_location_entry(job_id: JobId, body: &[u8]) -> Result<LocationEntry, Loc
     })
 }
 
-fn required_str<'a>(
-    obj: &'a BTreeMap<String, json::JsonValue>,
-    key: &str,
-) -> Result<&'a str, LocationFetchError> {
-    obj.get(key)
-        .and_then(json::JsonValue::as_str)
-        .ok_or_else(|| LocationFetchError::new(format!("missing string field `{key}`")))
-}
-
-fn required_u64(
-    obj: &BTreeMap<String, json::JsonValue>,
-    key: &str,
-) -> Result<u64, LocationFetchError> {
-    obj.get(key)
-        .and_then(json::JsonValue::as_u64)
-        .ok_or_else(|| LocationFetchError::new(format!("missing u64 field `{key}`")))
-}
-
-// ===========================================================================
-// Strict Pure-Std RFC 8259 JSON Parser
-// ===========================================================================
-
-mod json {
-    use std::collections::BTreeMap;
-
-    use super::{LocationFetchError, MAX_JSON_DEPTH};
-
-    #[derive(Clone, Debug, PartialEq)]
-    pub(super) enum JsonNumber {
-        Uint(u64),
-        Other,
-    }
-
-    #[derive(Clone, Debug, PartialEq)]
-    pub(super) enum JsonValue {
-        Null,
-        Bool(bool),
-        Number(JsonNumber),
-        String(String),
-        Array(Vec<JsonValue>),
-        Object(BTreeMap<String, JsonValue>),
-    }
-
-    impl JsonValue {
-        pub(super) fn as_u64(&self) -> Option<u64> {
-            match self {
-                Self::Number(JsonNumber::Uint(v)) => Some(*v),
-                _ => None,
-            }
-        }
-
-        pub(super) fn as_str(&self) -> Option<&str> {
-            match self {
-                Self::String(s) => Some(s.as_str()),
-                _ => None,
-            }
-        }
-
-        pub(super) fn as_array(&self) -> Option<&[JsonValue]> {
-            match self {
-                Self::Array(arr) => Some(arr.as_slice()),
-                _ => None,
-            }
-        }
-
-        pub(super) fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
-            match self {
-                Self::Object(obj) => Some(obj),
-                _ => None,
-            }
-        }
-    }
-
-    pub(super) fn parse_bytes(bytes: &[u8]) -> Result<JsonValue, LocationFetchError> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| LocationFetchError::new("JSON payload is not valid UTF-8"))?;
-        let mut parser = Parser {
-            bytes: text.as_bytes(),
-            pos: 0,
-        };
-        parser.skip_ws();
-        let val = parser.parse_value(0)?;
-        parser.skip_ws();
-        if parser.pos != parser.bytes.len() {
-            return Err(parser.err("trailing bytes after JSON value"));
-        }
-        Ok(val)
-    }
-
-    struct Parser<'a> {
-        bytes: &'a [u8],
-        pos: usize,
-    }
-
-    impl Parser<'_> {
-        fn err(&self, msg: &str) -> LocationFetchError {
-            LocationFetchError::new(format!("JSON error at byte {}: {msg}", self.pos))
-        }
-
-        fn peek(&self) -> Option<u8> {
-            self.bytes.get(self.pos).copied()
-        }
-
-        fn skip_ws(&mut self) {
-            while let Some(b) = self.peek() {
-                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        fn parse_value(&mut self, depth: usize) -> Result<JsonValue, LocationFetchError> {
-            if depth > MAX_JSON_DEPTH {
-                return Err(self.err("JSON nesting depth exceeded"));
-            }
-            self.skip_ws();
-            let Some(b) = self.peek() else {
-                return Err(self.err("unexpected end of JSON input"));
-            };
-            match b {
-                b'n' => {
-                    self.expect_bytes(b"null")?;
-                    Ok(JsonValue::Null)
-                }
-                b't' => {
-                    self.expect_bytes(b"true")?;
-                    Ok(JsonValue::Bool(true))
-                }
-                b'f' => {
-                    self.expect_bytes(b"false")?;
-                    Ok(JsonValue::Bool(false))
-                }
-                b'"' => self.parse_string().map(JsonValue::String),
-                b'[' => self.parse_array(depth + 1),
-                b'{' => self.parse_object(depth + 1),
-                b'-' | b'0'..=b'9' => self.parse_number().map(JsonValue::Number),
-                _ => Err(self.err("unexpected byte in JSON value")),
-            }
-        }
-
-        fn expect_bytes(&mut self, expected: &[u8]) -> Result<(), LocationFetchError> {
-            if self.bytes.get(self.pos..self.pos + expected.len()) == Some(expected) {
-                self.pos += expected.len();
-                Ok(())
-            } else {
-                Err(self.err("unexpected literal token"))
-            }
-        }
-
-        fn parse_array(&mut self, depth: usize) -> Result<JsonValue, LocationFetchError> {
-            self.pos += 1; // '['
-            self.skip_ws();
-            let mut items = Vec::new();
-            if self.peek() == Some(b']') {
-                self.pos += 1;
-                return Ok(JsonValue::Array(items));
-            }
-            loop {
-                items.push(self.parse_value(depth)?);
-                self.skip_ws();
-                match self.peek() {
-                    Some(b',') => {
-                        self.pos += 1;
-                    }
-                    Some(b']') => {
-                        self.pos += 1;
-                        return Ok(JsonValue::Array(items));
-                    }
-                    _ => return Err(self.err("expected `,` or `]` in array")),
-                }
-            }
-        }
-
-        fn parse_object(&mut self, depth: usize) -> Result<JsonValue, LocationFetchError> {
-            self.pos += 1; // '{'
-            self.skip_ws();
-            let mut map = BTreeMap::new();
-            if self.peek() == Some(b'}') {
-                self.pos += 1;
-                return Ok(JsonValue::Object(map));
-            }
-            loop {
-                self.skip_ws();
-                if self.peek() != Some(b'"') {
-                    return Err(self.err("expected string key in object"));
-                }
-                let key = self.parse_string()?;
-                self.skip_ws();
-                if self.peek() != Some(b':') {
-                    return Err(self.err("expected `:` after object key"));
-                }
-                self.pos += 1;
-                let value = self.parse_value(depth)?;
-                if map.insert(key, value).is_some() {
-                    return Err(self.err("duplicate key in JSON object"));
-                }
-                self.skip_ws();
-                match self.peek() {
-                    Some(b',') => {
-                        self.pos += 1;
-                    }
-                    Some(b'}') => {
-                        self.pos += 1;
-                        return Ok(JsonValue::Object(map));
-                    }
-                    _ => return Err(self.err("expected `,` or `}` in object")),
-                }
-            }
-        }
-
-        fn parse_string(&mut self) -> Result<String, LocationFetchError> {
-            self.pos += 1; // opening '"'
-            let mut out = String::new();
-            while let Some(b) = self.peek() {
-                match b {
-                    b'"' => {
-                        self.pos += 1;
-                        return Ok(out);
-                    }
-                    b'\\' => {
-                        self.pos += 1;
-                        let Some(esc) = self.peek() else {
-                            return Err(self.err("unterminated string escape"));
-                        };
-                        self.pos += 1;
-                        match esc {
-                            b'"' => out.push('"'),
-                            b'\\' => out.push('\\'),
-                            b'/' => out.push('/'),
-                            b'b' => out.push('\u{0008}'),
-                            b'f' => out.push('\u{000C}'),
-                            b'n' => out.push('\n'),
-                            b'r' => out.push('\r'),
-                            b't' => out.push('\t'),
-                            b'u' => {
-                                let code_unit = self.parse_hex4()?;
-                                if (0xD800..=0xDBFF).contains(&code_unit) {
-                                    self.expect_bytes(b"\\u")?;
-                                    let low = self.parse_hex4()?;
-                                    if !(0xDC00..=0xDFFF).contains(&low) {
-                                        return Err(self.err("invalid UTF-16 low surrogate"));
-                                    }
-                                    let scalar = 0x10000
-                                        + ((u32::from(code_unit - 0xD800)) << 10)
-                                        + u32::from(low - 0xDC00);
-                                    let ch = char::from_u32(scalar)
-                                        .ok_or_else(|| self.err("invalid Unicode scalar"))?;
-                                    out.push(ch);
-                                } else if (0xDC00..=0xDFFF).contains(&code_unit) {
-                                    return Err(self.err("unpaired UTF-16 low surrogate"));
-                                } else {
-                                    let ch = char::from_u32(u32::from(code_unit))
-                                        .ok_or_else(|| self.err("invalid Unicode scalar"))?;
-                                    out.push(ch);
-                                }
-                            }
-                            _ => return Err(self.err("invalid escape sequence in JSON string")),
-                        }
-                    }
-                    0x00..=0x1F => {
-                        return Err(self.err("unescaped control character in JSON string"));
-                    }
-                    _ => {
-                        let start = self.pos;
-                        while let Some(c) = self.peek() {
-                            if c == b'"' || c == b'\\' || c < 0x20 {
-                                break;
-                            }
-                            self.pos += 1;
-                        }
-                        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-                            .map_err(|_| self.err("invalid UTF-8 in JSON string"))?;
-                        out.push_str(s);
-                    }
-                }
-            }
-            Err(self.err("unterminated JSON string"))
-        }
-
-        fn parse_hex4(&mut self) -> Result<u16, LocationFetchError> {
-            let slice = self
-                .bytes
-                .get(self.pos..self.pos + 4)
-                .ok_or_else(|| self.err("truncated \\uXXXX escape"))?;
-            if !slice.iter().all(u8::is_ascii_hexdigit) {
-                return Err(self.err("invalid hex in \\uXXXX escape"));
-            }
-            let hex =
-                std::str::from_utf8(slice).map_err(|_| self.err("non-ASCII \\uXXXX escape"))?;
-            let v = u16::from_str_radix(hex, 16)
-                .map_err(|_| self.err("invalid hex in \\uXXXX escape"))?;
-            self.pos += 4;
-            Ok(v)
-        }
-
-        fn parse_number(&mut self) -> Result<JsonNumber, LocationFetchError> {
-            let start = self.pos;
-            let negative = if self.peek() == Some(b'-') {
-                self.pos += 1;
-                true
-            } else {
-                false
-            };
-
-            match self.peek() {
-                Some(b'0') => {
-                    self.pos += 1;
-                    if self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                        return Err(self.err("leading zeros not allowed in JSON numbers"));
-                    }
-                }
-                Some(b'1'..=b'9') => {
-                    self.pos += 1;
-                    while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                        self.pos += 1;
-                    }
-                }
-                _ => return Err(self.err("invalid JSON number")),
-            }
-
-            let mut is_float = false;
-            if self.peek() == Some(b'.') {
-                is_float = true;
-                self.pos += 1;
-                if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    return Err(self.err("missing fractional digits in JSON number"));
-                }
-                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    self.pos += 1;
-                }
-            }
-            if matches!(self.peek(), Some(b'e' | b'E')) {
-                is_float = true;
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'+' | b'-')) {
-                    self.pos += 1;
-                }
-                if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    return Err(self.err("missing exponent digits in JSON number"));
-                }
-                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    self.pos += 1;
-                }
-            }
-
-            let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-                .map_err(|_| self.err("invalid UTF-8 in JSON number"))?;
-
-            if negative || is_float {
-                Ok(JsonNumber::Other)
-            } else if let Ok(v) = slice.parse::<u64>() {
-                Ok(JsonNumber::Uint(v))
-            } else {
-                Ok(JsonNumber::Other)
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api_http::{MAX_JSON_DEPTH, parse_http_status_line};
 
     fn valid_json_body() -> String {
         let m1 = MESH_ID_BIT | 11;

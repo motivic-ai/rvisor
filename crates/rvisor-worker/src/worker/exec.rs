@@ -204,8 +204,9 @@ impl Placement {
         if entry.record.epoch != self.epoch {
             return Err(failure(-116, "stale sandbox placement"));
         }
-        if entry.record.runtime != JobRuntime::Rvisor {
-            return Err(failure(-95, "exec requires an rvisor sandbox"));
+        // A Vivid monitor answers for itself: one started without its agent refuses.
+        if entry.record.runtime == JobRuntime::Bare {
+            return Err(failure(-95, "exec requires a sandbox"));
         }
         if !entry.control.can_exec() {
             return Err(gone());
@@ -240,7 +241,7 @@ pub(super) fn run_at(
     }
     if now_ms.abs_diff(req.issued_unix_ms) > EXEC_REQUEST_WINDOW_MS {
         eprintln!(
-            "rvisor-worker: exec rejected for {:?}: issued_unix_ms={} outside {}ms window of now_ms={}",
+            "rvisor-worker: exec rejected for {}: issued_unix_ms={} outside {}ms window of now_ms={}",
             req.job_id, req.issued_unix_ms, EXEC_REQUEST_WINDOW_MS, now_ms
         );
         return failure(-74, "exec request outside the accepted time window");
@@ -270,14 +271,14 @@ pub(super) fn run_at(
         Ok(()) => {}
         Err(ExecReplayError::OutOfWindow) => {
             eprintln!(
-                "rvisor-worker: exec rejected for {:?}: issued_unix_ms={} outside {}ms window of now_ms={}",
+                "rvisor-worker: exec rejected for {}: issued_unix_ms={} outside {}ms window of now_ms={}",
                 req.job_id, req.issued_unix_ms, EXEC_REQUEST_WINDOW_MS, now_ms
             );
             return failure(-74, "exec request outside the accepted time window");
         }
         Err(ExecReplayError::Duplicate) => {
             eprintln!(
-                "rvisor-worker: exec rejected for {:?}: duplicate request_id",
+                "rvisor-worker: exec rejected for {}: duplicate request_id",
                 req.job_id
             );
             return failure(-74, "duplicate exec request");

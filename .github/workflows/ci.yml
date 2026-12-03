@@ -458,11 +458,15 @@ jobs:
             linux_agent::execs_in_order_on_the_requesting_connection
             linux_agent::guest_timeout_then_another_exec
             linux_agent::an_exec_that_expires_in_the_queue_never_runs
+            linux_agent::host_deadline_then_a_late_reply_and_another_exec
+            linux_agent::terminate_fails_running_and_queued_exec
             linux_agent::guest_reboot_fails_running_and_queued_exec
             linux_agent::an_exec_admitted_behind_terminate_is_failed_before_exited
             linux_agent::terminate_and_lease_fence_while_waiting_for_hello
             linux_agent::guest_reboots_before_hello
             linux_agent::no_hello_within_the_timeout_fails_the_start
+            linux_agent::a_banner_without_an_agent_is_not_ready_and_an_early_exec_is_refused
+            linux_agent::overlay_monitors_share_only_the_lower
             guest_agent_serves_on_the_second_console
             pid_one_serves_with_kernel_supplied_arguments
             pid_one_mounts_its_root_and_reaps_orphans
@@ -476,15 +480,10 @@ jobs:
             EL2_GUEST_ENV='RVISOR_VIVID_FIXTURE=/files RVISOR_VIVID_MONITOR=/files/rvisor-vivid-monitor RVISOR_VIVID_BUSYBOX=/bin/busybox' \
             EL2_MEM_MIB=2048 EL2_TIMEOUT=900 EL2_REQUIRE="${vivid[*]}" \
             bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --bin rvisor-vivid-monitor --test acceptance_v0_arm64 --test monitor --test guest_agent 2>&1 | tee "$RUNNER_TEMP/el2-vivid.log"
-          # Five skips are expected in this guest: the loader's test wants the x86-64 kernel, and
-          # four of the monitor's agent tests use debugfs, which the guest does not have. Any
+          # One skip is expected in this guest: the loader's test wants the x86-64 kernel. Any
           # other is a test that did not run.
           if grep -F 'skipping' "$RUNNER_TEMP/el2-vivid.log" | grep -v -F \
-              -e 'test loader::tests::loads_fixture_vmlinux_if_present ... skipping fixture vmlinux test: no x86-64' \
-              -e 'test linux_agent::host_deadline_then_a_late_reply_and_another_exec ... skipping Vivid monitor test: no debugfs' \
-              -e 'test linux_agent::terminate_fails_running_and_queued_exec ... skipping Vivid monitor test: no debugfs' \
-              -e 'test linux_agent::a_banner_without_an_agent_is_not_ready_and_an_early_exec_is_refused ... skipping Vivid monitor test: no debugfs' \
-              -e 'test linux_agent::overlay_monitors_share_only_the_lower ... skipping Vivid monitor test: no debugfs'; then
+              -e 'test loader::tests::loads_fixture_vmlinux_if_present ... skipping fixture vmlinux test: no x86-64'; then
             echo "::error::An arm64 Vivid test skipped in the emulated guest."
             exit 1
           fi
