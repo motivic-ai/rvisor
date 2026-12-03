@@ -288,6 +288,22 @@ pub fn read_worker_frame_after_magic_deadline(
     deadline: Instant,
     stop: &AtomicBool,
 ) -> io::Result<(FrameHeader, WorkerMessage)> {
+    let (hdr, payload) = read_worker_payload_after_magic_deadline(stream, magic, deadline, stop)?;
+    Ok((hdr, decode_worker_payload(&hdr, &payload)?))
+}
+
+/// Decodes the payload of a frame whose header is `hdr`.
+pub fn decode_worker_payload(hdr: &FrameHeader, payload: &[u8]) -> io::Result<WorkerMessage> {
+    WorkerMessage::decode_payload(hdr.version, hdr.msg_type, payload)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))
+}
+
+fn read_worker_payload_after_magic_deadline(
+    stream: &mut TcpStream,
+    magic: [u8; 4],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<(FrameHeader, Vec<u8>)> {
     if magic != FRAME_MAGIC {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -352,24 +368,22 @@ pub fn read_worker_frame_after_magic_deadline(
         }
     }
 
-    let msg = WorkerMessage::decode_payload(hdr.version, hdr.msg_type, &payload)
-        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
-    Ok((hdr, msg))
+    Ok((hdr, payload))
 }
 
-/// Read the next [`WorkerMessage`] frame on an established worker TCP connection,
-/// polling `stop` while idle and enforcing [`ACTIVE_FRAME_DEADLINE`] once a frame begins.
+/// Read the next worker frame on an established worker TCP connection, undecoded, polling
+/// `stop` while idle and enforcing [`ACTIVE_FRAME_DEADLINE`] once a frame begins.
 ///
 /// Returns `Ok(None)` on clean EOF at a frame boundary or when `stop` is signaled.
-pub fn read_worker_frame_polling(
+pub fn read_worker_payload_polling(
     stream: &mut TcpStream,
     stop: &AtomicBool,
-) -> io::Result<Option<(FrameHeader, WorkerMessage)>> {
+) -> io::Result<Option<(FrameHeader, Vec<u8>)>> {
     let Some(magic) = read_leading_magic(stream, stop, None)? else {
         return Ok(None);
     };
     let deadline = Instant::now() + ACTIVE_FRAME_DEADLINE;
-    let frame = read_worker_frame_after_magic_deadline(stream, magic, deadline, stop)?;
+    let frame = read_worker_payload_after_magic_deadline(stream, magic, deadline, stop)?;
     Ok(Some(frame))
 }
 
