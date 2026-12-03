@@ -22,7 +22,7 @@ pub fn send_frame(
         )));
     }
     let hdr_bytes = header.encode();
-    sys::send_with_fds(sock_fd, &hdr_bytes, payload, fds)
+    sys::send_with_fds(sock_fd, &hdr_bytes, payload, fds, sys::SendMode::Retry)
 }
 
 /// Buffered reader for framed `AF_UNIX` control messages with `SCM_RIGHTS` support.
@@ -252,6 +252,7 @@ mod tests {
             &hdr.encode(),
             &0u64.to_le_bytes(),
             &[extra_fd.as_raw_fd()],
+            sys::SendMode::Retry,
         )
         .unwrap();
 
