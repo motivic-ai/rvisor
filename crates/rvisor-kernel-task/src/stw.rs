@@ -275,8 +275,7 @@ impl StopTheWorldCoordinator {
             }
 
             let sample_stopped = all_parked && tasks.exiting_in_flight() == 0;
-            // A sampled parent can publish a child before we observe the parent parked.
-            if sample_stopped && tasks.tasks_created() == created {
+            if sample_stopped {
                 if let Some(caller_thread) = caller {
                     // Phase 2: all tasks are parked, so no new `WaitKind::Short`
                     // wait can start. Now park all `QuiescenceDomain` threads
@@ -310,10 +309,14 @@ impl StopTheWorldCoordinator {
                     }
 
                     // Re-verify that no non-task thread spawned or began exiting
-                    // a task just before parking.
+                    // a task just before parking, that every task was asked to stop,
+                    // and that none published a child between this sample and being
+                    // seen parked.
+                    let created = tasks.tasks_created();
                     let recheck_alive = tasks.alive_tasks();
                     let still_all_parked = recheck_alive.iter().all(|&task| {
-                        tasks.waiters().is_parked_for_stop(task)
+                        tasks.is_task_stop_requested(task)
+                            && tasks.waiters().is_parked_for_stop(task)
                             && tasks.ownership_state(task) == Some(OwnershipState::Parked)
                             && !tasks.waiters().is_in_short_wait(task)
                     }) && tasks.exiting_in_flight() == 0
@@ -326,7 +329,8 @@ impl StopTheWorldCoordinator {
                     // wait while we loop back through Phase 1 to stop it.
                     quiescence.unpark_all();
                     rollback.quiescence_parked = false;
-                } else {
+                } else if tasks.tasks_created() == created {
+                    // A sampled parent can publish a child before we observe the parent parked.
                     break alive;
                 }
             }
