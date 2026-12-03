@@ -9,7 +9,7 @@ standalone correctness checker over crash-safe JSONL operation histories.
 External comparable adapters (including a Modal comparator adapter) implement
 `Adapter` (`open_dict`, `open_queue`) and the port protocols for the
 capabilities they advertise; rvisor-only adapters additionally satisfy
-`CounterAdapter`, `LockAdapter`, `RingAdapter`, and `FullAdapter`. All port
+`CounterAdapter`, `LockAdapter`, `RingAdapter`, `FutureAdapter`, and `FullAdapter`. All port
 payloads use raw `bytes` and `str` keys so serialization never differs between
 runtimes.
 
@@ -62,7 +62,16 @@ runtimes.
     `read(reader, max_items, timeout=0.0, *, server_cursor=False) -> list[tuple[int, bytes]]`
     (raises `RingLagged` when behind `earliest_seq`),
     `seek_earliest(reader) -> int`
-  - `future`: reserved capability name (`future_wakeup` is not implemented yet).
+  - `future` (`FutureAdapter`): `create_future() -> (handle_bytes, control)` creates
+    a fresh write-once future. The resolver keeps the control and calls
+    `control.resolve(value: bytes)`. Send only the serialized read handle to
+    a waiter, which calls `open_future(handle_bytes).wait(timeout)`. A finite
+    timeout is in seconds, with zero for a single read. The result is the
+    original bytes (including empty bytes) or `None` if still pending.
+    rvisor uses `Future(codec="bytes")`, `FutureHandle.serialize/deserialize`,
+    `FutureHandle.get` and `FutureControl.result`. An already-resolved
+    rejection leaves the original bytes intact. A lost resolve reply is
+    ambiguous. A failed read is recorded separately from an SDK wait deadline.
 
 ### Failure Exceptions: `Rejected` vs `Ambiguous`
 
@@ -104,15 +113,15 @@ final partial line:
   line of a file; malformed JSON earlier in a file fails with exit status `2`.
 - `outcome` on `end` records is `"ok"`, `"rejected"`, or `"ambiguous"`.
 - `start_ns`, `end_ns`, and `intended_ns` come from that client's local
-  `time.monotonic_ns()`. The checker never compares timestamps across clients,
-  and reports `latency_ms` (from `start_ns`) plus `intended_latency_ms` (from
+  `time.monotonic_ns()`. Correctness checks use only client-local order. The checker
+  reports `latency_ms` (from `start_ns`) plus `intended_latency_ms` (from
   `intended_ns`) whenever `intended_ns` is recorded.
 
 ## Workloads and Invariants (`workloads.py`, `checker.py`)
 
 Every client exposes a `.step(recorder, ..., intended_ns=None)` method. Steps
 that can block (`QueueConsumerClient`, `QueueRevisionsConsumerClient`,
-`LockFencingClient`, `RingReaderClient`) accept `timeout` from the caller, and
+`LockFencingClient`, `RingReaderClient`, `FutureWaiterClient`) accept `timeout` from the caller, and
 no step ever waits on another client.
 
 - **`dict_rw`** (comparable): disjoint per-client keys (`k:{client_index}:{slot}`),
@@ -266,6 +275,74 @@ no step ever waits on another client.
     not replicated across Raft failover) and counts post-failover re-deliveries
     in `ring_redelivered` (reported, not a violation).
 
+- **`future_wakeup`**: one resolver creates a fresh future for each round.
+  Each of N waiters starts a bounded read. Once all N start records are
+  flushed, the resolver writes round-specific bytes. This establishes client
+  invocation order. A public waiter cannot report when the service parks its RPC.
+  - `--waiter-counts 1,8,64` selects the fanouts (default `1`).
+    Each `--ops` iteration visits each count once. `--duration` and the mark
+    options bound the run as for the other workloads. `--future-wait-timeout`
+    sets the wait deadline in seconds (default `5`). A failed create leaves
+    a recorded attempt and no usable handle for that round.
+  - The history key identifies the round. Each start carries
+    `meta.waiter_count` and `meta.clock_domain`. The `resolve` start and
+    successful `wait` / `final_read` ends carry the entire byte string in
+    lowercase hex. An `ok` read with JSON `null` observed a pending future.
+    The exported capability stays out of the histories. `run` records its
+    argument vector and client placement in the header's `extra` object.
+  - An acknowledged resolve fixes the only legal value. Two acknowledged
+    resolves violate `future_double_resolve`, even for identical bytes. If
+    only ambiguous resolves exist (including unmatched starts), the future may
+    stay pending or expose one of their values. Returning any other bytes, a
+    rejected resolve's value alone, or two different values for a future
+    violates `future_wrong_value`.
+  - A timeout alone cannot establish that a concurrent resolve had already
+    happened. A pending read violates `future_missed_wake` if the same client
+    previously completed a successful value read or resolve on that future.
+    A timed-out waiter can make a non-blocking `final_read` **after the
+    resolver has finished**. An acknowledged resolve followed by a pending
+    final read also proves a miss. A final read that finds the value counts
+    as a late wake. The history cannot say whether the original deadline
+    expired before the resolve or how long the service had the read parked.
+  - `summary.json` and `check` report `metrics.by_waiter_count`. Each bucket
+    gives successful value deliveries, timeouts, errors (rejected, ambiguous,
+    unfinished or incorrect waits), and late wakes on follow-up. Follow-ups
+    never add a second successful delivery. The usual per-operation
+    `latency_ms` gives SDK call round-trip durations, including the resolve.
+    `wait_duration_ms` gives p50/p95/p99 for all completed waits on the
+    waiter's monotonic clock. `resolve_to_wake_ms` uses **resolve invocation
+    to wait return**, since the waiter can return before the resolve reply.
+    It includes only correct deliveries paired with an acknowledged resolve
+    on a shared clock. Sample counts accompany the percentiles. An empty
+    resolve-to-wake cell includes its reason.
+  - The hosted-provider cell stays empty pending devex confirmation of a
+    comparable public standalone, independently resolvable future. The
+    repository's comparator currently exposes Dict and Queue.
+
+### Scheduling future rounds across processes
+
+Use `run_workload_threaded("future_wakeup", adapter, cfg, recorder)` for one
+process. A fleet driver can schedule the following steps independently. Give
+each process its own history file and globally unique client IDs. Include the
+driver command and placement in `HistoryRecorder(..., extra={...})`. Supply
+the same `WorkloadConfig(future_clock_domain=...)` only for processes known
+to share a monotonic clock. The default label is unique to one process.
+
+1. Construct `FutureResolverClient(adapter, cfg, client_id, round_index, waiter_count)`
+   with a fresh round index. Call `create(recorder, intended_ns=...)`. If it
+   returns bytes, send `(resolver.key, waiter_count, handle)` to the waiters
+   through the driver's control channel.
+2. Each `FutureWaiterClient(adapter, cfg, client_id, key, waiter_count, handle)`
+   calls `step(recorder, timeout=..., intended_ns=..., started=...)`. The
+   optional callback signals readiness just after the wait start record is
+   flushed and immediately before the adapter call. The step returns
+   `(outcome, bytes_or_none)`.
+3. After all start signals arrive, call `resolver.step(recorder, intended_ns=...)`
+   once. It returns the recorded outcome. When it has finished and the waits
+   have returned, call `waiter.final_read(recorder, intended_ns=...)` on each
+   timed-out waiter. Run `python3 -m data_workloads check HISTORIES...` over
+   both roles together.
+
 ## Open-Loop Driver Example
 
 An external driver controls the arrival schedule on each client's monotonic
@@ -317,6 +394,10 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads:python/s
   python3 -m data_workloads run --adapter rvisor \
     --urls 127.0.0.1:4001,127.0.0.1:4002,127.0.0.1:4003 \
     --workloads all --ring-cursor-mode both --clients 2 --duration 12 --out-dir /tmp/dw-rvisor
+
+# One round each at 1, 8 and 64 waiters against a live service (RVISOR_DATA_URL set)
+PYTHONPATH=crates/rvisor-infra-data/workloads:python/src python3 -m data_workloads run \
+  --adapter rvisor --workloads future_wakeup --waiter-counts 1,8,64 --ops 1 --out-dir /tmp/dw-future
 
 # Check recorded history files standalone (exit 0=clean, 1=violation, 2=bad input)
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=crates/rvisor-infra-data/workloads \

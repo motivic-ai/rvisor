@@ -166,6 +166,22 @@ class RingAdapter(Adapter, Protocol):
     def open_ring(self, name: str) -> RingPort: ...
 
 
+class FutureControlPort(Protocol):
+    def resolve(self, value: bytes) -> None: ...
+
+
+class FutureWaitPort(Protocol):
+    def wait(self, timeout: float) -> bytes | None: ...
+
+
 @runtime_checkable
-class FullAdapter(CounterAdapter, LockAdapter, RingAdapter, Protocol):
+class FutureAdapter(Adapter, Protocol):
+    """The resolver exports only the read handle to other processes."""
+
+    def create_future(self) -> tuple[bytes, FutureControlPort]: ...
+    def open_future(self, handle: bytes) -> FutureWaitPort: ...
+
+
+@runtime_checkable
+class FullAdapter(CounterAdapter, LockAdapter, RingAdapter, FutureAdapter, Protocol):
     """Adapter implementing both comparable and rvisor-only primitive ports."""

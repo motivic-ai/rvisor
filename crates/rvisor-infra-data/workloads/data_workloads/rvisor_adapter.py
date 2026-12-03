@@ -21,6 +21,7 @@ from .ports import (
     CAP_COUNTER,
     CAP_DICT,
     CAP_DICT_CAS,
+    CAP_FUTURE,
     CAP_LOCK,
     CAP_QUEUE,
     CAP_RING,
@@ -134,7 +135,7 @@ class RvisorAdapter:
         self._sdk_cache: dict[tuple[str, str, int], Any] = {}
 
     def capabilities(self) -> frozenset[str]:
-        return frozenset({CAP_DICT, CAP_DICT_CAS, CAP_QUEUE, CAP_COUNTER, CAP_LOCK, CAP_RING})
+        return frozenset({CAP_DICT, CAP_DICT_CAS, CAP_QUEUE, CAP_COUNTER, CAP_LOCK, CAP_RING, CAP_FUTURE})
 
     def labels(self) -> dict[str, str]:
         return {
@@ -323,6 +324,16 @@ class RvisorAdapter:
             _RvisorCounter,
         )
 
+    def create_future(self) -> tuple[bytes, _RvisorFutureControl]:
+        idx, client = self._current_target()
+        handle, control = self._call_translated(idx, lambda: self._rvisor.Future(
+            namespace=self._namespace, consistency=self._consistency, codec="bytes", data_client=client,
+        ))
+        return handle.serialize(), _RvisorFutureControl(self, idx, control)
+
+    def open_future(self, handle: bytes) -> _RvisorFutureWait:
+        return _RvisorFutureWait(self, handle)
+
     def open_lock(self, name: str) -> _RvisorLock:
         rv = self._rvisor
         holder_id = f"rvisor-holder-{os.getpid()}-{secrets.token_hex(8)}"
@@ -371,6 +382,40 @@ class _RvisorPort:
         return self._adapter._call_translated(
             idx, lambda: fn(obj), idempotent=idempotent, ambig_items=ambig_items
         )
+
+
+class _RvisorFutureControl:
+    def __init__(self, adapter: RvisorAdapter, idx: int, control: Any) -> None:
+        self._adapter = adapter
+        self._idx = idx
+        self._control = control
+
+    def resolve(self, value: bytes) -> None:
+        self._adapter._call_translated(self._idx, lambda: self._control.result(value))
+
+
+class _RvisorFutureWait:
+    def __init__(self, adapter: RvisorAdapter, handle: bytes) -> None:
+        self._adapter = adapter
+        self._handle = handle
+
+    def wait(self, timeout: float) -> bytes | None:
+        idx, client = self._adapter._current_target()
+        rv = self._adapter._rvisor
+        try:
+            reader = rv.FutureHandle.deserialize(self._handle, data_client=client)
+        except ValueError as exc:
+            raise Rejected(str(exc)) from exc
+
+        def get() -> bytes | None:
+            try:
+                return reader.get(timeout=timeout)
+            except rv.DataTimeoutError:
+                raise  # RPC failure, including an I/O timeout.
+            except rv.TimeoutError:
+                return None  # The SDK observed a pending future through the deadline.
+
+        return self._adapter._call_translated(idx, get, idempotent=True)
 
 
 class _RvisorDict(_RvisorPort):

@@ -52,6 +52,8 @@ from data_workloads.workloads import (
     CounterClient,
     DictHotClient,
     DictRwClient,
+    FutureResolverClient,
+    FutureWaiterClient,
     LockFencingClient,
     QueueConsumerClient,
     QueueProducerClient,
@@ -276,6 +278,14 @@ class ReferenceAdapterTests(unittest.TestCase):
             rr.step(rec, timeout=0.01, intended_ns=time.monotonic_ns() - lag_ns)
         rr.drain(rec)
 
+        resolver = FutureResolverClient(adapter, cfg, "resolver", 0, 1)
+        handle = resolver.create(rec, intended_ns=time.monotonic_ns() - lag_ns)
+        assert handle is not None
+        waiter = FutureWaiterClient(adapter, cfg, "waiter", resolver.key, 1, handle)
+        waiter.step(rec, timeout=0, intended_ns=time.monotonic_ns() - lag_ns)
+        resolver.step(rec, intended_ns=time.monotonic_ns() - lag_ns)
+        waiter.final_read(rec, intended_ns=time.monotonic_ns() - lag_ns)
+
         summary = check_history_records(rec.records)
         self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
         self.assertEqual(set(summary["workloads"].keys()), set(ALL_WORKLOADS))
@@ -355,6 +365,165 @@ class ReferenceAdapterTests(unittest.TestCase):
         self.assertTrue(summary["ok"], msg=json.dumps(summary, indent=2))
         metrics = summary["workloads"][WORKLOAD_RING_FANOUT]["metrics"]
         self.assertEqual(metrics["ring_redelivered"], 5)
+
+
+class FutureWakeupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.builder = _PairBuilder()
+
+    def op(self, op, value, *, key="round-0", client=None, count=1, domain=None, **kwargs):
+        meta = {"waiter_count": count}
+        if domain:
+            meta["clock_domain"] = domain
+        return self.builder.op("future_wakeup", client or ("r" if op == "resolve" else "w"),
+                               op, key, value, start_meta=meta, **kwargs)
+
+    def check(self, *pairs):
+        summary = check_history_records([r for pair in pairs for r in pair])
+        info = summary["workloads"]["future_wakeup"]
+        return {v["kind"] for v in info["violations"]}, info["metrics"]["by_waiter_count"]["1"]
+
+    def test_memory_run_sweeps_waiter_counts(self):
+        cfg = WorkloadConfig(waiter_counts=(1, 8, 64), ops_per_client=2)
+        rec = InMemoryRecorder()
+        run_workload_threaded("future_wakeup", MemoryAdapter(), cfg, rec)
+        info = check_history_records(rec.records)["workloads"]["future_wakeup"]
+        self.assertEqual(info["violation_count"], 0)
+        for n in cfg.waiter_counts:
+            row = info["metrics"]["by_waiter_count"][str(n)]
+            self.assertEqual(row["successful_wakeups"], 2 * n)
+            self.assertEqual(row["timeouts"] + row["errors"], 0)
+            self.assertEqual(row["resolve_to_wake_ms"]["count"], 2 * n)
+            self.assertEqual(row["wait_duration_ms"]["count"], 2 * n)
+
+    def test_cli_waiter_counts_and_history_header(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            args = ["run", "--workloads", "future_wakeup", "--ops", "1", "--waiter-counts", "1,3",
+                    "--out-dir", tmp]
+            self.assertEqual(cli_main(args), 0)
+            self.assertEqual(cli_main(["check", tmp]), 0)
+            path = Path(tmp) / "future_wakeup.jsonl"
+            header, *rows = map(json.loads, path.read_text().splitlines())
+            self.assertEqual(header["extra"]["command"][-len(args):], args)
+            self.assertIn("one process", header["extra"]["placement"])
+            self.assertEqual({r["meta"]["waiter_count"] for r in rows if r["type"] == "start"}, {1, 3})
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli_main(["run", "--waiter-counts", "1,0"]), 2)
+
+    def test_wrong_bytes(self):
+        kinds, _ = self.check(self.op("resolve", "0100"), self.op("wait", "0101"))
+        self.assertEqual(kinds, {"future_wrong_value"})
+
+    def test_other_round_value(self):
+        kinds, _ = self.check(self.op("resolve", "ab"), self.op("wait", "ab", key="round-1"))
+        self.assertEqual(kinds, {"future_wrong_value"})
+
+    def test_timeout_after_local_value_is_a_missed_wake(self):
+        kinds, row = self.check(self.op("resolve", "ab"), self.op("wait", "ab"),
+                                self.op("wait", None, start_ns=3000, end_ns=4000))
+        self.assertEqual(kinds, {"future_missed_wake"})
+        self.assertEqual(row["timeouts"], 1)
+
+    def test_timeout_before_resolution_order_is_unknown(self):
+        kinds, row = self.check(self.op("resolve", "ab"), self.op("wait", None, start_ns=4000, end_ns=5000))
+        self.assertFalse(kinds)
+        self.assertEqual(row["timeouts"], 1)
+
+    def test_final_read_pending_after_ack(self):
+        kinds, _ = self.check(self.op("wait", None), self.op("final_read", None), self.op("resolve", "ab"))
+        self.assertEqual(kinds, {"future_missed_wake"})
+
+    def test_late_value_on_final_read(self):
+        kinds, row = self.check(self.op("wait", None), self.op("resolve", "ab"),
+                                self.op("final_read", "ab", start_ns=3000, end_ns=4000))
+        self.assertFalse(kinds)
+        self.assertEqual((row["timeouts"], row["late_wakes"], row["successful_wakeups"]), (1, 1, 0))
+
+    def test_second_resolve_even_with_identical_bytes(self):
+        kinds, _ = self.check(self.op("resolve", "ab"), self.op("resolve", "ab"))
+        self.assertEqual(kinds, {"future_double_resolve"})
+
+    def test_second_resolve_rejected_by_port_and_checker(self):
+        adapter, cfg, rec = MemoryAdapter(), WorkloadConfig(), InMemoryRecorder()
+        resolver = FutureResolverClient(adapter, cfg, "r", 0, 1)
+        handle = resolver.create(rec)
+        self.assertIsNotNone(handle)
+        self.assertEqual(resolver.step(rec), "ok")
+        self.assertEqual(resolver.step(rec), "rejected")
+        w = FutureWaiterClient(adapter, cfg, "w", resolver.key, 1, handle)
+        self.assertEqual(w.step(rec, timeout=0, intended_ns=time.monotonic_ns())[0], "ok")
+        info = check_history_records(rec.records)["workloads"]["future_wakeup"]
+        self.assertEqual(info["violation_count"], 0)
+        self.assertEqual(info["intended_latency_ms"]["wait"]["count"], 1)
+
+    def test_ambiguous_and_unfinished_resolve_in_either_resolution(self):
+        for value in (None, "", "ab"):
+            for unfinished in (False, True):
+                with self.subTest(value=value, unfinished=unfinished):
+                    resolve = self.op("resolve", value or "", outcome="ambiguous")
+                    kinds, _ = self.check(self.op("wait", value), resolve[:1] if unfinished else resolve)
+                    self.assertFalse(kinds)
+
+    def test_multiple_ambiguous_resolves_cannot_deliver_different_values(self):
+        kinds, _ = self.check(self.op("resolve", "01", outcome="ambiguous"),
+                              self.op("resolve", "02", outcome="ambiguous"),
+                              self.op("wait", "01"), self.op("wait", "02", client="w2"))
+        self.assertEqual(kinds, {"future_wrong_value"})
+
+    def test_rejected_resolve_cannot_explain_value(self):
+        kinds, _ = self.check(self.op("resolve", "ab", outcome="rejected"), self.op("wait", "ab"))
+        self.assertEqual(kinds, {"future_wrong_value"})
+
+    def test_wait_errors_and_unfinished_waits(self):
+        kinds, row = self.check(self.op("wait", None, outcome="rejected"),
+                                self.op("wait", None, outcome="ambiguous"), self.op("wait", None)[:1])
+        self.assertFalse(kinds)
+        self.assertEqual(row["errors"], 3)
+        self.assertEqual(row["timeouts"], 0)
+        self.assertEqual(row["wait_duration_ms"]["count"], 2)
+
+    def test_sdk_pending_and_rpc_failures_have_distinct_outcomes(self):
+        class Sdk(_StubSdk):
+            class TimeoutError(Exception):
+                pass
+
+            class DataTimeoutError(_StubSdk.DataError, TimeoutError):
+                pass
+
+        sdk = Sdk()
+        handle, control = mock.Mock(), mock.Mock()
+        sdk.Future = mock.Mock(return_value=(handle, control))
+        handle.serialize.return_value = b"read handle"
+        sdk.FutureHandle = mock.Mock()
+        sdk.FutureHandle.deserialize.return_value = handle
+        adapter = RvisorAdapter("rvdt://example:1", sdk=sdk)
+        try:
+            token, writer = adapter.create_future()
+            reader = adapter.open_future(token)
+            handle.get.side_effect = [sdk.TimeoutError(), sdk.DataTimeoutError(), sdk.DataError()]
+            self.assertIsNone(reader.wait(0.1))
+            with self.assertRaises(Ambiguous):
+                reader.wait(0.1)
+            with self.assertRaises(Rejected):
+                reader.wait(0.1)
+            control.result.side_effect = sdk.TransportError("lost reply")
+            with self.assertRaises(Ambiguous):
+                writer.resolve(b"value")
+            control.result.assert_called_once_with(b"value")
+        finally:
+            adapter.close()
+
+    def test_latency_requires_shared_clock(self):
+        for domain, expected in (("A", 3.0), ("B", None), (None, None)):
+            kinds, row = self.check(self.op("wait", "ab", domain=domain, start_ns=0, end_ns=4_000_000),
+                                    self.op("resolve", "ab", domain="A", start_ns=1_000_000, end_ns=5_000_000))
+            self.assertFalse(kinds)
+            self.assertEqual(row["wait_duration_ms"]["p95_ms"], 4.0)
+            if expected is None:
+                self.assertIsNone(row["resolve_to_wake_ms"])
+                self.assertTrue(row["resolve_to_wake_reason"])
+            else:
+                self.assertEqual(row["resolve_to_wake_ms"]["p95_ms"], expected)
 
 
 class FaultInjectionTests(unittest.TestCase):

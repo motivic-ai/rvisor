@@ -21,7 +21,7 @@ const LEADER_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const PRE_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 const WORKLOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
-const ALL_WORKLOADS: [&str; 7] = [
+const ALL_WORKLOADS: [&str; 8] = [
     "dict_rw",
     "dict_hot",
     "queue_mpmc",
@@ -29,6 +29,7 @@ const ALL_WORKLOADS: [&str; 7] = [
     "counter_contend",
     "lock_fencing",
     "ring_fanout",
+    "future_wakeup",
 ];
 
 // ---------------------------------------------------------------------------
@@ -524,11 +525,7 @@ fn python_workloads_three_node_raft_leader_kill() {
     eprintln!("python_workloads: ring_fanout ring_redelivered={ring_redelivered}");
 }
 
-#[test]
-fn python_workloads_single_node_dict_hot_and_queue_ack_modes() {
-    require_python3();
-
-    let dir = TempDir::new("single-node");
+fn start_single_node(dir: &TempDir) -> (ChildGuard, String) {
     let addr_file = dir.path().join("node-1.addr");
     let mut srv_cmd = Command::new(BIN);
     srv_cmd
@@ -541,6 +538,62 @@ fn python_workloads_single_node_dict_hot_and_queue_ack_modes() {
     let mut server = ChildGuard::spawn_server(srv_cmd, dir.path().join("node-1.stderr"));
     let addr = published_addr(&mut server, &addr_file)
         .unwrap_or_else(|| panic!("single node exited early: {}", server.stderr()));
+    (server, addr)
+}
+
+fn future_wakeup_processes(mode: &str) {
+    let dir = TempDir::new("future-wakeup");
+    let (_server, addr) = start_single_node(&dir);
+    let pythonpath = env::join_paths([workloads_dir(), repo_root().join("python/src")]).unwrap();
+    let spawn = |role: &str| {
+        let mut cmd = python3_cmd();
+        cmd.current_dir(dir.path())
+            .env("PYTHONPATH", &pythonpath)
+            .arg(workloads_dir().join("tests/future_process.py"))
+            .args([role, mode, &addr]);
+        ChildGuard::spawn_logged(
+            cmd,
+            dir.path().join(format!("{role}.stdout")),
+            dir.path().join(format!("{role}.stderr")),
+        )
+    };
+    let finish = |proc: &mut ChildGuard| {
+        let status = proc.wait_exit(WORKLOAD_WAIT_TIMEOUT);
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "future {mode}: {status:?}\n{}\n{}",
+            proc.stdout(),
+            proc.stderr()
+        );
+    };
+    let mut resolver = spawn("resolver");
+    let mut waiters = spawn("waiters");
+    finish(&mut resolver);
+    finish(&mut waiters);
+    let mut checker = spawn("check");
+    finish(&mut checker);
+    eprintln!(
+        "future {mode}: {}",
+        checker.stdout().lines().last().unwrap()
+    );
+}
+
+#[test]
+fn future_wakeup_across_processes() {
+    future_wakeup_processes("resolved");
+}
+
+#[test]
+fn future_wakeup_unresolved_times_out() {
+    future_wakeup_processes("pending");
+}
+
+#[test]
+fn python_workloads_single_node_dict_hot_and_queue_ack_modes() {
+    require_python3();
+
+    let dir = TempDir::new("single-node");
+    let (server, addr) = start_single_node(&dir);
 
     let py_path = env::join_paths([workloads_dir(), repo_root().join("python").join("src")])
         .expect("join PYTHONPATH");

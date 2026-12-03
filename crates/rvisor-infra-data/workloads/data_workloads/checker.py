@@ -27,6 +27,7 @@ from .workloads import (
     WORKLOAD_COUNTER_CONTEND,
     WORKLOAD_DICT_HOT,
     WORKLOAD_DICT_RW,
+    WORKLOAD_FUTURE_WAKEUP,
     WORKLOAD_LOCK_FENCING,
     WORKLOAD_QUEUE_MPMC,
     WORKLOAD_QUEUE_REVISIONS,
@@ -976,6 +977,107 @@ class _LockTracker:
         }
 
 
+class _FutureTracker:
+    def __init__(self) -> None:
+        self.acked: dict[str, Mapping[str, Any]] = {}
+        self.ambiguous: dict[str, set[str]] = defaultdict(set)
+        self.observed: dict[str, str] = {}
+        self.first_resolved: dict[tuple[str, str], tuple[int, int]] = {}
+        self.first_timeout: dict[tuple[str, str], tuple[int, int]] = {}
+        self.fanout: dict[str, int] = {}
+        self.counts: dict[int, dict[str, int]] = {}
+        self.latencies: dict[int, dict[str, array]] = defaultdict(dict)
+
+    def observe(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        key, op, outcome, value = rec["key"], rec["op"], rec["outcome"], rec["value"]
+        count = rec["meta"].get("waiter_count")
+        if not isinstance(key, str) or not key or not _is_int(count) or count < 1:
+            raise BadHistoryError("future_wakeup requires a round key and positive meta.waiter_count")
+        if self.fanout.setdefault(key, count) != count:
+            raise BadHistoryError(f"inconsistent waiter_count for {key!r}")
+        counts = self.counts.setdefault(count, dict(successful_wakeups=0, timeouts=0, errors=0, late_wakes=0))
+        if op == "create":
+            return
+        if op not in ("resolve", "wait", "final_read"):
+            raise BadHistoryError(f"unexpected future_wakeup operation {op!r}")
+        if op == "resolve" or (outcome == OUTCOME_OK and value is not None):
+            if not isinstance(value, str) or len(value) % 2 or any(c not in "0123456789abcdef" for c in value):
+                raise BadHistoryError(f"future_wakeup {op} requires lowercase hex bytes")
+        if op == "resolve":
+            if outcome == OUTCOME_AMBIGUOUS:
+                self.ambiguous[key].add(value)
+            elif outcome == OUTCOME_OK:
+                if key in self.acked:
+                    vt.add("future_double_resolve", f"two acknowledged resolves for {key!r}", rec)
+                else:
+                    self.acked[key] = rec
+        elif op == "wait":
+            if rec["end_ns"] is not None:
+                self.latencies[count].setdefault("wait_duration_ms", array("Q")).append(
+                    rec["end_ns"] - rec["start_ns"]
+                )
+            if outcome != OUTCOME_OK:
+                counts["errors"] += 1
+            elif value is None:
+                counts["timeouts"] += 1
+                ck = (rec["client"], key)
+                end = (rec["end_ns"], rec["seq"])
+                self.first_timeout[ck] = min(self.first_timeout.get(ck, end), end)
+        if outcome == OUTCOME_OK and value is not None:
+            ck = (rec["client"], key)
+            end = (rec["end_ns"], rec["seq"])
+            self.first_resolved[ck] = min(self.first_resolved.get(ck, end), end)
+
+    def observe_pass2(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        op, key, value = rec["op"], rec["key"], rec["value"]
+        if op not in ("wait", "final_read"):
+            return
+        ack = self.acked.get(key)
+        ck = (rec["client"], key)
+        count = self.fanout[key]
+        counts = self.counts[count]
+        if value is None:
+            prior = self.first_resolved.get(ck)
+            seen_locally = prior is not None and prior < (rec["start_ns"], rec["seq"])
+            if seen_locally or (op == "final_read" and ack is not None):
+                vt.add("future_missed_wake", f"{key!r} was already resolved before {op}", rec)
+            return
+        possible = value == ack["value"] if ack is not None else value in self.ambiguous.get(key, ())
+        if not possible or self.observed.setdefault(key, value) != value:
+            vt.add("future_wrong_value", f"{key!r} returned bytes inconsistent with a single resolution", rec)
+            if op == "wait":
+                counts["errors"] += 1
+            return
+        if op == "final_read":
+            prior = self.first_timeout.get(ck)
+            if prior is not None and prior < (rec["start_ns"], rec["seq"]):
+                counts["late_wakes"] += 1
+            return
+        counts["successful_wakeups"] += 1
+        if ack is not None:
+            domain = rec["meta"].get("clock_domain")
+            if rec["client"] == ack["client"] or (domain and domain == ack["meta"].get("clock_domain")):
+                elapsed = rec["end_ns"] - ack["start_ns"]
+                if elapsed >= 0:
+                    self.latencies[count].setdefault("resolve_to_wake_ms", array("Q")).append(elapsed)
+
+    def finalize(self, vt: _ViolationTracker) -> None:
+        pass
+
+    def metrics_dict(self) -> dict[str, Any]:
+        by_count = {}
+        for count, counts in sorted(self.counts.items()):
+            samples = _summarize_latencies(self.latencies[count])
+            row = {**counts, "wait_duration_ms": samples.get("wait_duration_ms"),
+                   "resolve_to_wake_ms": samples.get("resolve_to_wake_ms")}
+            if row["resolve_to_wake_ms"] is None:
+                row["resolve_to_wake_reason"] = (
+                    "no successful wait paired with an acknowledged resolve on a shared monotonic clock"
+                )
+            by_count[str(count)] = row
+        return {"by_waiter_count": by_count}
+
+
 class _RingTracker:
     """Invariant tracker for `ring_fanout`."""
 
@@ -1326,6 +1428,7 @@ def _check_impl(
         WORKLOAD_COUNTER_CONTEND: _CounterTracker(),
         WORKLOAD_LOCK_FENCING: _LockTracker(),
         WORKLOAD_RING_FANOUT: _RingTracker(),
+        WORKLOAD_FUTURE_WAKEUP: _FutureTracker(),
     }
 
     # Pass 1: metadata, counts, latencies, writes, single-pass checks
@@ -1369,7 +1472,7 @@ def _check_impl(
     # Pass 2: validate reads/returns against full Pass 1 state
     pass2_wls = {
         wl
-        for wl in (WORKLOAD_DICT_RW, WORKLOAD_DICT_HOT, WORKLOAD_COUNTER_CONTEND, WORKLOAD_RING_FANOUT)
+        for wl in (WORKLOAD_DICT_RW, WORKLOAD_DICT_HOT, WORKLOAD_COUNTER_CONTEND, WORKLOAD_RING_FANOUT, WORKLOAD_FUTURE_WAKEUP)
         if wl in stats_by_wl
     }
     if pass2_wls:

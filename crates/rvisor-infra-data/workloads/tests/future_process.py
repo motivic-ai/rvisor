@@ -1,0 +1,88 @@
+"""Process roles for the real-service future_wakeup integration tests."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+
+from data_workloads.__main__ import main
+from data_workloads.history import HistoryRecorder
+from data_workloads.rvisor_adapter import RvisorAdapter
+from data_workloads.workloads import FutureResolverClient, FutureWaiterClient, WorkloadConfig
+
+
+def await_file(path):
+    deadline = time.monotonic() + 30
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"waiting for {path.name}")
+        time.sleep(0.005)
+
+
+def run(role, mode, addr):
+    pending = mode == "pending"
+    counts = (8,) if pending else (1, 8, 64)
+    if role == "check":
+        status = main(["check", ".", "--json-out", "summary.json"])
+        if status:
+            return status
+        info = json.loads(Path("summary.json").read_text())["workloads"]["future_wakeup"]
+        rows = info["metrics"]["by_waiter_count"]
+        assert set(rows) == {str(n) for n in counts}, rows
+        for n in counts:
+            row = rows[str(n)]
+            assert row["successful_wakeups"] == (0 if pending else n), row
+            assert row["timeouts"] == (n if pending else 0) and row["errors"] == 0, row
+            assert row["wait_duration_ms"]["count"] == n, row
+            if pending:
+                assert row["resolve_to_wake_ms"] is None, row
+            else:
+                assert row["resolve_to_wake_ms"]["count"] == n, row
+        print(json.dumps({"fanout": rows, "rpc_ms": info["latency_ms"]}, separators=(",", ":")))
+        return 0
+
+    cfg = WorkloadConfig(future_clock_domain="loopback-test", future_wait_timeout_s=0.2 if pending else 10)
+    adapter = RvisorAdapter(addr)
+    try:
+        with HistoryRecorder(
+            f"{role}.jsonl", workload="future_wakeup", adapter=adapter.name, labels=adapter.labels(),
+            extra={"command": sys.argv, "placement": "resolver, waiters and service in separate processes on loopback"},
+        ) as rec:
+            for i, count in enumerate(counts):
+                descriptor, ready = Path(f"{i}.handle"), Path(f"{i}.ready")
+                if role == "resolver":
+                    resolver = FutureResolverClient(adapter, cfg, role, i, count)
+                    handle = resolver.create(rec)
+                    assert handle is not None, "future creation failed"
+                    tmp = descriptor.with_suffix(".tmp")
+                    tmp.write_text(json.dumps([resolver.key, handle.hex()]))
+                    tmp.replace(descriptor)
+                    await_file(ready)
+                    if not pending:
+                        assert resolver.step(rec) == "ok"
+                        if i == 0:
+                            assert resolver.step(rec) == "rejected"
+                else:
+                    await_file(descriptor)
+                    key, handle_hex = json.loads(descriptor.read_text())
+                    started = threading.Semaphore(0)
+                    with ThreadPoolExecutor(max_workers=count) as pool:
+                        steps = []
+                        for j in range(count):
+                            waiter = FutureWaiterClient(adapter, cfg, f"waiter-{j}", key, count, bytes.fromhex(handle_hex))
+                            steps.append(pool.submit(waiter.step, rec, started=started.release))
+                        until = time.monotonic() + 30
+                        for _ in steps:
+                            assert started.acquire(timeout=max(0, until - time.monotonic()))
+                        ready.touch()
+                        for step in steps:
+                            step.result(timeout=15)
+    finally:
+        adapter.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run(*sys.argv[1:]))
