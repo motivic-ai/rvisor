@@ -2147,7 +2147,7 @@ mod linux_agent {
         sh(&mut abandoned, 30, FILL);
         sh(&mut abandoned, 31, "echo 1 >/fourth");
         await_file(&mut vm, 23, "/fourth");
-        let stall_deadline = Instant::now() + std::time::Duration::from_millis(4600);
+        let stall_deadline = Instant::now() + std::time::Duration::from_millis(5500);
         while Instant::now() < stall_deadline {
             sh(&mut vm.client, 24, "true");
             assert_eq!(result(&mut vm.client, 24), exited(0, b"", b""));
