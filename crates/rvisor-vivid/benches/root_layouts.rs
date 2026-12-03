@@ -531,14 +531,13 @@ mod bench {
                 .arg(&dir.path),
         )?)?;
         println!(
-            "corpus={} seed={} files={} trials={} guest_mib={} vcpus=1 filesystem={} work={}",
+            "corpus={} seed={} files={} trials={} guest_mib={} vcpus=1 filesystem={}",
             opts.corpus.name(),
             opts.corpus.seed,
             opts.corpus.file_count(),
             opts.trials,
             opts.ram_bytes / MIB,
-            filesystem.trim(),
-            dir.path.display()
+            filesystem.trim()
         );
         let image = setup(&opts, &fixture, &dir.path)?;
         let before = sha256(&image.lower)?;
