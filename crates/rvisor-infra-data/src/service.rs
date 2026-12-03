@@ -6603,7 +6603,13 @@ impl DataService {
         let wait_ms = r.read_u32()?;
         let visibility_timeout_ms = r.read_u64()?;
         let auto_ack = r.read_bool_u8("auto_ack")?;
+        let max_bytes = if r.remaining() > 0 { r.read_u32()? } else { 0 };
         r.finish()?;
+        if max_bytes > 0 && max_bytes < 4 {
+            return Err(DataError::InvalidFrame(format!(
+                "queue get max_bytes ({max_bytes}) is smaller than the 4-byte response header"
+            )));
+        }
 
         let entry =
             self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueGet)?;
@@ -6652,6 +6658,7 @@ impl DataService {
                     out.clear();
                     let fast_pin = queue.peek_fast_path_tracking_sweep(
                         max_items,
+                        max_bytes,
                         self.clock.as_ref(),
                         &self.spiller,
                         out,
@@ -6757,6 +6764,7 @@ impl DataService {
         let delivery_ids = queue.get_tracking_sweep(
             consumer_id,
             max_items,
+            max_bytes,
             wait_ms,
             visibility_timeout_ms,
             auto_ack,
