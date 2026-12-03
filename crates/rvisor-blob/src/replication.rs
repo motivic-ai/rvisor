@@ -29,7 +29,7 @@ use crate::DEFAULT_LEAF_SIZE;
 use crate::envelope::IndexEnvelope;
 use crate::error::BlobError;
 use crate::frame::{FRAMED_MAGIC, decode_framed_all};
-use crate::hash::hash_blob_with_leaf_size;
+use crate::hash::{LeafManifest, hash_blob_with_leaf_size};
 use crate::store::{BlobMeta, BlobStore};
 
 /// Named cross-region replication groups.
@@ -1305,6 +1305,10 @@ impl BlobStore for ReplicatedRegionStore {
 
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
         self.shared.local_store.list(class)
+    }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        self.shared.local_store.store_leaf_manifest(id, manifest)
     }
 }
 

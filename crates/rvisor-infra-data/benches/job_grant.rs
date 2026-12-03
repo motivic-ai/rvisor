@@ -663,6 +663,9 @@ fn part_f_idle(n_rounds: usize) {
     .into_iter()
     .map(|label| (label.to_string(), Vec::with_capacity(n_rounds)))
     .collect();
+    let holder = SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "i-0abc"))
+        .unwrap()
+        .to_spiffe_uri();
     let mut epoch = 0u64;
     // The round before the first measured one warms the paths.
     for round in 0..=n_rounds {
@@ -674,7 +677,7 @@ fn part_f_idle(n_rounds: usize) {
                 sums[0] += pass(Caller::None, 0);
             }
             let grant = svc
-                .verify_grant(&placement(&issuer, epoch, &counters))
+                .verify_grant(&placement(&issuer, epoch, &counters), &holder)
                 .unwrap();
             for sum in &mut sums[1..] {
                 *sum += pass(Caller::Job(&grant), FLAG_GRANT);
@@ -751,6 +754,9 @@ fn part_f_written(n_rounds: usize) {
                 adds.fetch_add(1, Ordering::Relaxed);
             }
         });
+        let holder = SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, "i-0abc"))
+            .unwrap()
+            .to_spiffe_uri();
         let mut epoch = 0u64;
         for round in 0..=n_rounds {
             let mut sums = [0f64; 2];
@@ -763,7 +769,7 @@ fn part_f_written(n_rounds: usize) {
                     [written, idle]
                 };
                 let grant = svc
-                    .verify_grant(&placement(&issuer, epoch, &order))
+                    .verify_grant(&placement(&issuer, epoch, &order), &holder)
                     .unwrap();
                 let began = Instant::now();
                 call(
