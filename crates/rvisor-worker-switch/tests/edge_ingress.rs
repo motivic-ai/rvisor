@@ -3,9 +3,10 @@
 //! Integration tests for edge-initiated ingress (`TunnelFlags::EDGE_INGRESS`) and stateless
 //! sandbox replies in `rvisor-worker-switch`.
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, PlacementEpoch, TenantId};
@@ -14,10 +15,10 @@ use rvisor_worker_switch::{
     InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort, MAX_EDGE_INGRESS_PEERS,
     ManualClock, MeshSet, MockUpstreamResolver, MonotonicClock, MovedPayload, NicFrame,
     NicFrameFlags, NicPort, NonceGenerator, RateLimits, SandboxRegistration, Switch, SwitchConfig,
-    SwitchStats, TransportMeta, TunnelCrypto, TunnelFlags, TunnelHeader, TunnelMessageType,
-    UdpTunnelTransport, VirtNicFrameHeader, WardenNicHandle, build_ipv4_tcp_packet,
-    build_ipv6_tcp_packet, build_ipv6_udp_packet, decode_tunnel_datagram, encode_tunnel_datagram,
-    parse_ip_packet, tcp_flags, transport_checksum_v6, verify_tcp_checksum,
+    SwitchStats, TransportMeta, TunnelCrypto, TunnelError, TunnelFlags, TunnelHeader,
+    TunnelMessageType, TunnelTransport, UdpTunnelTransport, VirtNicFrameHeader, WardenNicHandle,
+    build_ipv4_tcp_packet, build_ipv6_tcp_packet, build_ipv6_udp_packet, decode_tunnel_datagram,
+    encode_tunnel_datagram, parse_ip_packet, tcp_flags, transport_checksum_v6, verify_tcp_checksum,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -145,6 +146,15 @@ impl EdgePeer {
         self.send_header(dst, hdr, inner);
     }
 
+    fn recv(&self, sw: &Switch) -> (TunnelHeader, Vec<u8>) {
+        let mut datagram = None;
+        poll_until("peer receives tunnel datagram", sw, || {
+            datagram = self.try_recv();
+            datagram.is_some()
+        });
+        datagram.unwrap()
+    }
+
     fn try_recv(&self) -> Option<(TunnelHeader, Vec<u8>)> {
         let mut buf = [0u8; 65_536];
         match self.sock.recv_from(&mut buf) {
@@ -157,6 +167,14 @@ impl EdgePeer {
 
 fn spawn_switch_with_config(cfg: SwitchConfig, clock: Arc<ManualClock>) -> Switch {
     let transport = Arc::new(UdpTunnelTransport::bind("127.0.0.1:0".parse().unwrap()).unwrap());
+    switch_on_transport(cfg, clock, transport)
+}
+
+fn switch_on_transport(
+    cfg: SwitchConfig,
+    clock: Arc<ManualClock>,
+    transport: Arc<dyn TunnelTransport>,
+) -> Switch {
     Switch::new(
         cfg,
         transport,
@@ -213,6 +231,12 @@ fn poll_until(what: &str, sw: &Switch, mut pred: impl FnMut() -> bool) {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+fn wait_for_rx(sw: &Switch, count: u64) {
+    poll_until("switch processes tunnel datagrams", sw, || {
+        sw.stats().tunnel_rx_datagrams == count
+    });
 }
 
 fn recv_one(warden: &WardenNicHandle) -> Option<NicFrame> {
@@ -1934,19 +1958,46 @@ impl NicPort for TickingNic {
     }
 }
 
+struct FifoTransport {
+    peer: SocketAddr,
+    incoming: Mutex<VecDeque<Vec<u8>>>,
+}
+
+impl TunnelTransport for FifoTransport {
+    fn local_addr(&self) -> SocketAddr {
+        (Ipv4Addr::LOCALHOST, 0).into()
+    }
+
+    fn send_to(&self, _dst: SocketAddr, _datagram: &[u8]) -> Result<usize, TunnelError> {
+        panic!("unexpected send during receive-batch test")
+    }
+
+    fn try_recv_from(&self, buf: &mut [u8]) -> Result<Option<(usize, SocketAddr)>, TunnelError> {
+        Ok(self.incoming.lock().unwrap().pop_front().map(|datagram| {
+            buf[..datagram.len()].copy_from_slice(&datagram);
+            (datagram.len(), self.peer)
+        }))
+    }
+}
+
 #[test]
 fn migration_grace_runs_from_install_to_each_frame_check() {
-    let old = EdgePeer::bind();
+    let transport = Arc::new(FifoTransport {
+        peer: ([127, 0, 0, 2], 0).into(),
+        incoming: Mutex::default(),
+    });
     let clock = Arc::new(ManualClock::new(99));
     let mut cfg = SwitchConfig::new(2, REGION, INTER_KEY, POLICY_KEY);
     cfg.tunnel_crypto = tunnel_crypto();
     cfg.straggler_grace_ms = 10;
-    let sw = spawn_switch_with_config(cfg, Arc::clone(&clock));
+    let sw = switch_on_transport(cfg, Arc::clone(&clock), transport.clone());
     let job = JobId::new(1, 26);
     let epoch = PlacementEpoch(2);
-    sw.prepare_move_in(job, epoch, 55, 0, MeshSet::EMPTY, Some(old.addr))
+    sw.prepare_move_in(job, epoch, 55, 0, MeshSet::EMPTY, Some(transport.peer))
         .unwrap();
-    let send = |body: &[u8]| {
+    let crypto = tunnel_crypto();
+    let nonce_gen = NonceGenerator::new();
+    let enqueue = |body: &[u8]| {
         let packet = build_ipv6_udp_packet(
             edge_ip(1),
             sw.address_config().sandbox_ipv6(job),
@@ -1954,17 +2005,20 @@ fn migration_grace_runs_from_install_to_each_frame_check() {
             2,
             body,
         );
-        old.send_frame(
-            sw.local_tunnel_addr(),
+        let header = TunnelHeader::data(
             job,
             55,
             epoch,
+            REGION,
+            REGION,
             TunnelFlags::EGRESS_RETURN,
-            &packet,
+            packet.len() as u32,
         );
+        let wire = encode_tunnel_datagram(header, &packet, &crypto, &nonce_gen).unwrap();
+        transport.incoming.lock().unwrap().push_back(wire);
         packet
     };
-    let buffered = send(b"pending");
+    let buffered = enqueue(b"pending");
     assert_eq!(sw.poll_tunnel_rx(), 1);
     let (port, warden) = InMemoryNicPort::pair(32);
     let nic = TickingNic {
@@ -1978,11 +2032,11 @@ fn migration_grace_runs_from_install_to_each_frame_check() {
     assert_eq!(recv_one(&warden).unwrap().payload, buffered);
     assert_eq!(clock.now_ms(), 100);
 
-    // Both datagrams are waiting on the same socket. Delivering the first one
+    // Both datagrams are queued in receive order. Delivering the first one
     // advances the clock to the deadline before the switch receives the second.
     clock.set_ms(109);
-    let before = send(b"before deadline");
-    send(b"at deadline");
+    let before = enqueue(b"before deadline");
+    enqueue(b"at deadline");
     assert_eq!(sw.poll_tunnel_rx(), 2);
     assert_eq!(
         recv_one(&warden)
@@ -2075,6 +2129,7 @@ fn second_move_forwards_stragglers_only_during_original_grace() {
         );
         let send_via_a = || {
             let forwarded = a.stats().move_out_stragglers_forwarded;
+            let received = b.stats().tunnel_rx_datagrams;
             edge.send_frame(
                 a.local_tunnel_addr(),
                 job,
@@ -2086,7 +2141,7 @@ fn second_move_forwards_stragglers_only_during_original_grace() {
             poll_until("A forwards to B", &a, || {
                 a.stats().move_out_stragglers_forwarded == forwarded + 1
             });
-            assert_eq!(b.poll_tunnel_rx(), 1);
+            wait_for_rx(&b, received + 1);
         };
         let before = b.stats();
         clock.set_ms(109);
@@ -2102,7 +2157,7 @@ fn second_move_forwards_stragglers_only_during_original_grace() {
             },
             "{flag:?} inside the grace"
         );
-        assert_eq!(c.poll_tunnel_rx(), 1);
+        wait_for_rx(&c, 1);
         let frame = recv_one(&warden).unwrap();
         assert_eq!(frame.payload, packet);
         assert_eq!(frame.header.flags, mark);
@@ -2143,6 +2198,7 @@ fn forwarding_source_receives_moved_only_for_its_own_job() {
             .unwrap();
     }
     let send = |id| {
+        let received = sw.stats().tunnel_rx_datagrams;
         let packet = build_ipv6_udp_packet(
             edge_ip(2),
             sw.address_config().sandbox_ipv6(id),
@@ -2158,13 +2214,13 @@ fn forwarding_source_receives_moved_only_for_its_own_job() {
             TunnelFlags::EDGE_INGRESS,
             &packet,
         );
-        assert_eq!(sw.poll_tunnel_rx(), 1);
+        wait_for_rx(&sw, received + 1);
     };
     send(other);
     assert_eq!(sw.stats().edge_ingress_unauthenticated_drops, 1);
     assert!(old.try_recv().is_none());
     send(job);
-    let (hdr, payload) = old.try_recv().expect("Moved reply for the authorized job");
+    let (hdr, payload) = old.recv(&sw);
     assert_eq!(hdr.msg_type, TunnelMessageType::Moved);
     assert_eq!(hdr.job_id, job);
     assert_eq!(
@@ -2196,18 +2252,67 @@ fn move_out_sets_edge_ingress_only_for_the_sandbox_destination() {
             packet,
         );
     }
-    assert_eq!(sw.poll_tunnel_rx(), 2);
+    wait_for_rx(&sw, 2);
     let summary = sw
         .begin_move_out(job, 0, 2, target.addr, REGION, PlacementEpoch(2))
         .unwrap();
     assert_eq!(summary.drained_frames, 2);
-    for (packet, is_edge_ingress) in packets.into_iter().zip([false, true]) {
-        let (hdr, payload) = target.try_recv().expect("drained datagram");
+    let drains = [target.recv(&sw), target.recv(&sw)];
+    for (packet, is_edge_ingress) in packets.iter().zip([false, true]) {
+        let (hdr, _) = drains
+            .iter()
+            .find(|(_, payload)| payload == packet)
+            .expect("captured drain for destination");
         assert_eq!(hdr.msg_type, TunnelMessageType::Data);
-        assert_eq!(payload, packet);
         assert_eq!(
             hdr.flags.contains(TunnelFlags::EDGE_INGRESS),
             is_edge_ingress
         );
     }
+}
+
+#[test]
+fn move_back_retires_old_forwarding_source() {
+    // A and C are keyed tunnel peers. Keep B inside both grace periods throughout.
+    let a = EdgePeer::bind();
+    let c = EdgePeer::bind();
+    let b = spawn_switch(&[], Arc::new(ManualClock::new(100)));
+    let job = JobId::new(1, 32);
+    let first = PlacementEpoch(2);
+    let returned = PlacementEpoch(4);
+    b.prepare_move_in(job, first, 55, 0, MeshSet::EMPTY, Some(a.addr))
+        .unwrap();
+    attach_job(&b, job, 0);
+    b.begin_move_out(job, 0, 3, c.addr, REGION, PlacementEpoch(3))
+        .unwrap();
+    b.prepare_move_in(job, returned, 55, 0, MeshSet::EMPTY, Some(c.addr))
+        .unwrap();
+    let (port, warden) = InMemoryNicPort::pair(32);
+    b.attach_moved_sandbox(moved_registration(job, returned, Arc::new(port)))
+        .unwrap();
+
+    let send_from_a = |epoch| {
+        let received = b.stats().tunnel_rx_datagrams;
+        a.send_frame(
+            b.local_tunnel_addr(),
+            job,
+            55,
+            epoch,
+            TunnelFlags::CONTROL_ENDPOINT,
+            b"old worker",
+        );
+        wait_for_rx(&b, received + 1);
+    };
+    send_from_a(returned);
+    assert_eq!(b.stats().unauthenticated_control_drops, 1, "while attached");
+    assert!(recv_one(&warden).is_none());
+
+    b.close_and_unregister_sandbox(job).unwrap();
+    send_from_a(first);
+    let stats = b.stats();
+    assert_eq!(stats.unauthenticated_control_drops, 2, "after close");
+    assert_eq!(stats.move_out_stragglers_forwarded, 0);
+    assert_eq!(stats.moved_control_sent, 0);
+    assert!(c.try_recv().is_none());
+    assert!(a.try_recv().is_none());
 }

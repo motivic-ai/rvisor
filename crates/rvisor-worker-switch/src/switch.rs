@@ -1198,6 +1198,7 @@ impl Switch {
                 "sandbox has a prepared move-in; attach it with attach_moved_sandbox",
             ));
         }
+        // Ordinary registration also retires forwarding if wake-fd setup below fails.
         st.moving_out.remove(&reg.job_id);
         self.insert_sandbox(st, sb, None)?;
         Ok(ipv6)
@@ -1302,6 +1303,7 @@ impl Switch {
                 .saturating_add(self.config.straggler_grace_ms);
             (source, until)
         });
+        st.moving_out.remove(&id);
         st.sandboxes.insert(id, sb);
         drop(st);
         self.on_location_settled(id);
