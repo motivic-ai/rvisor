@@ -5104,6 +5104,59 @@ fn parse_local_opts(
             "--data-relay" => {
                 opts.data_relay = true;
             }
+            "--vivid" => {
+                opts.vivid = true;
+            }
+            "--vivid-fixture" => {
+                let raw = next_value(args, &mut i, "--vivid-fixture")?;
+                if raw.is_empty() {
+                    return Err(CliExit::usage("--vivid-fixture requires a non-empty path"));
+                }
+                opts.vivid_fixture = Some(PathBuf::from(raw));
+                opts.vivid = true;
+            }
+            arg if arg.starts_with("--vivid-fixture=") => {
+                let raw = &arg["--vivid-fixture=".len()..];
+                if raw.is_empty() {
+                    return Err(CliExit::usage("--vivid-fixture requires a non-empty path"));
+                }
+                opts.vivid_fixture = Some(PathBuf::from(raw));
+                opts.vivid = true;
+            }
+            "--vivid-monitor-bin" => {
+                let raw = next_value(args, &mut i, "--vivid-monitor-bin")?;
+                if raw.is_empty() {
+                    return Err(CliExit::usage(
+                        "--vivid-monitor-bin requires a non-empty path",
+                    ));
+                }
+                opts.vivid_monitor_bin = Some(PathBuf::from(raw));
+                opts.vivid = true;
+            }
+            arg if arg.starts_with("--vivid-monitor-bin=") => {
+                let raw = &arg["--vivid-monitor-bin=".len()..];
+                if raw.is_empty() {
+                    return Err(CliExit::usage(
+                        "--vivid-monitor-bin requires a non-empty path",
+                    ));
+                }
+                opts.vivid_monitor_bin = Some(PathBuf::from(raw));
+                opts.vivid = true;
+            }
+            "--vivid-upper-mib" => {
+                let raw = next_value(args, &mut i, "--vivid-upper-mib")?;
+                let mib = parse_u64(&raw, "--vivid-upper-mib")?;
+                LocalUpOptions::validate_vivid_upper_mib(mib).map_err(CliExit::usage)?;
+                opts.vivid_upper_mib = Some(mib);
+                opts.vivid = true;
+            }
+            arg if arg.starts_with("--vivid-upper-mib=") => {
+                let raw = &arg["--vivid-upper-mib=".len()..];
+                let mib = parse_u64(raw, "--vivid-upper-mib")?;
+                LocalUpOptions::validate_vivid_upper_mib(mib).map_err(CliExit::usage)?;
+                opts.vivid_upper_mib = Some(mib);
+                opts.vivid = true;
+            }
             "--net" => {
                 explicit_net = true;
                 opts.net = true;
@@ -5675,6 +5728,10 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --net-tenant <U64>           Default network tenant ID forwarded to rvisor-worker --net-tenant\n\
              \x20 --net-egress-block <IP:P:N>  Egress port block forwarded to rvisor-worker --net-egress-block (repeatable)\n\
              \x20 --data-relay                 Run local `rvisor-worker --personality data` relay and wire workers with --data-worker-socket (requires --worker real)\n\
+             \x20 --vivid                      Enable Vivid VM runtime on real workers (auto-discovers rvisor-vivid-monitor and target/fixtures/<arch>-vivid)\n\
+             \x20 --vivid-fixture <DIR>        Explicit Vivid fixture directory (implies --vivid)\n\
+             \x20 --vivid-monitor-bin <PATH>   Explicit rvisor-vivid-monitor binary path (implies --vivid)\n\
+             \x20 --vivid-upper-mib <N>        Private Vivid upper ext4 size in MiB (2..=16777215; implies --vivid)\n\
              \x20 --exit-on-stdin-eof          Exit cleanly when stdin reaches EOF\n\
              \x20 --json                       Emit JSON output (for `local smoke`)"
         ),
@@ -6297,5 +6354,90 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(req_upper.runtime, Some(rvisor_sdk::JobRuntime::Vivid));
+    }
+
+    #[test]
+    fn parse_local_vivid_flags_and_reject_invalid() {
+        let parse =
+            |args: &[&str]| parse_local_opts(&mut GlobalOpts::default(), &s(args), "local up");
+
+        let default_opts = parse(&[]).unwrap().unwrap();
+        assert!(!default_opts.vivid);
+        assert_eq!(default_opts.vivid_fixture, None);
+        assert_eq!(default_opts.vivid_monitor_bin, None);
+        assert_eq!(default_opts.vivid_upper_mib, None);
+
+        // Pass `--bin-dir .` so macOS test hosts do not hit macOS Docker rejection.
+        let basic = parse(&["--bin-dir", ".", "--mode", "real", "--vivid"])
+            .unwrap()
+            .unwrap();
+        assert!(basic.vivid);
+        assert!(basic.want_vivid());
+
+        for args in [
+            &[
+                "--bin-dir",
+                ".",
+                "--mode",
+                "real",
+                "--vivid-fixture",
+                "/tmp/vivid-fix",
+                "--vivid-monitor-bin",
+                "/tmp/rvisor-vivid-monitor",
+                "--vivid-upper-mib",
+                "128",
+            ][..],
+            &[
+                "--bin-dir",
+                ".",
+                "--mode",
+                "real",
+                "--vivid-fixture=/tmp/vivid-fix",
+                "--vivid-monitor-bin=/tmp/rvisor-vivid-monitor",
+                "--vivid-upper-mib=128",
+            ],
+        ] {
+            let opts = parse(args).unwrap().unwrap();
+            assert!(opts.vivid);
+            assert_eq!(opts.vivid_fixture, Some(PathBuf::from("/tmp/vivid-fix")));
+            assert_eq!(
+                opts.vivid_monitor_bin,
+                Some(PathBuf::from("/tmp/rvisor-vivid-monitor"))
+            );
+            assert_eq!(opts.vivid_upper_mib, Some(128));
+        }
+
+        for bad in [
+            &["--bin-dir", ".", "--vivid-upper-mib", "0"][..],
+            &["--bin-dir", ".", "--vivid-upper-mib", "1"],
+            &["--bin-dir", ".", "--vivid-upper-mib", "16777216"],
+            &["--bin-dir", ".", "--vivid-upper-mib=0"],
+            &["--bin-dir", ".", "--vivid-upper-mib=abc"],
+            &["--bin-dir", ".", "--vivid-fixture="],
+            &["--bin-dir", ".", "--vivid-monitor-bin="],
+            &["--bin-dir", ".", "--mode", "sim", "--vivid"],
+            &[
+                "--bin-dir",
+                ".",
+                "--mode",
+                "sim",
+                "--vivid-fixture",
+                "/tmp/v",
+            ],
+            &["--bin-dir", ".", "--worker", "null", "--vivid"],
+            &[
+                "--bin-dir",
+                ".",
+                "--mode",
+                "real",
+                "--worker",
+                "null",
+                "--vivid-upper-mib",
+                "128",
+            ],
+        ] {
+            let err = parse(bad).expect_err(&format!("expected usage error for {bad:?}"));
+            assert_eq!(err.code, EXIT_USAGE, "bad args: {bad:?}");
+        }
     }
 }

@@ -34,6 +34,12 @@ pub const DEV_DOCKER_IMAGE: &str = "rvisor-dev:arm64";
 /// Maximum number of local workers allowed via `--workers <N>`.
 pub const MAX_LOCAL_WORKERS: usize = 16;
 
+/// Minimum Vivid private upper ext4 size in MiB, matching `rvisor-worker`.
+pub const MIN_VIVID_UPPER_MIB: u64 = 2;
+
+/// Maximum Vivid private upper ext4 size in MiB (`(16 << 20) - 1`), matching `rvisor-worker`.
+pub const MAX_VIVID_UPPER_MIB: u64 = 16_777_215;
+
 /// Requested local stack mode.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum LocalMode {
@@ -223,6 +229,15 @@ pub struct LocalUpOptions {
     /// Run a local `rvisor-worker --personality data` relay in front of `rvisor-infra-data` and
     /// wire real workers with `--data-worker-socket` instead of `--data-socket`.
     pub data_relay: bool,
+    /// Enable Vivid VM runtime on spawned real workers (auto-discovers `rvisor-vivid-monitor`
+    /// and `target/fixtures/<arch>-vivid/`).
+    pub vivid: bool,
+    /// Optional explicit Vivid fixture directory (implies `vivid`).
+    pub vivid_fixture: Option<PathBuf>,
+    /// Optional explicit `rvisor-vivid-monitor` binary path (implies `vivid`).
+    pub vivid_monitor_bin: Option<PathBuf>,
+    /// Private upper ext4 size in MiB forwarded to `rvisor-worker --vivid-upper-mib` (implies `vivid`).
+    pub vivid_upper_mib: Option<u64>,
 }
 
 impl Default for LocalUpOptions {
@@ -259,6 +274,10 @@ impl Default for LocalUpOptions {
             net_tenant: None,
             net_egress_blocks: Vec::new(),
             data_relay: false,
+            vivid: false,
+            vivid_fixture: None,
+            vivid_monitor_bin: None,
+            vivid_upper_mib: None,
         }
     }
 }
@@ -372,9 +391,51 @@ impl LocalUpOptions {
         Ok(())
     }
 
+    /// Whether any Vivid runtime flag was requested.
+    pub fn want_vivid(&self) -> bool {
+        self.vivid
+            || self.vivid_fixture.is_some()
+            || self.vivid_monitor_bin.is_some()
+            || self.vivid_upper_mib.is_some()
+    }
+
+    /// Validate a `--vivid-upper-mib` value against `rvisor-worker`'s accepted range.
+    pub fn validate_vivid_upper_mib(mib: u64) -> Result<(), String> {
+        if !(MIN_VIVID_UPPER_MIB..=MAX_VIVID_UPPER_MIB).contains(&mib) {
+            return Err(format!(
+                "invalid --vivid-upper-mib `{mib}`: expected {MIN_VIVID_UPPER_MIB}..={MAX_VIVID_UPPER_MIB} MiB"
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_vivid(&self, docker: bool) -> Result<(), String> {
+        if let Some(mib) = self.vivid_upper_mib {
+            Self::validate_vivid_upper_mib(mib)?;
+        }
+        if !self.want_vivid() {
+            return Ok(());
+        }
+        if self.mode == LocalMode::Sim || self.worker == WorkerKind::Null {
+            return Err(
+                "`--vivid` (and `--vivid-fixture`, `--vivid-monitor-bin`, `--vivid-upper-mib`) requires `--mode real --worker real`"
+                    .to_owned(),
+            );
+        }
+        if docker {
+            return Err(
+                "`--vivid` is not supported via macOS Docker delegation; Vivid requires a Linux host with KVM"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     /// Validate all `rvisor local up` / `rvisor local smoke` option combinations fail-fast.
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_edge(cfg!(target_os = "macos") && self.bin_dir.is_none())?;
+        let docker = cfg!(target_os = "macos") && self.bin_dir.is_none();
+        self.validate_edge(docker)?;
+        self.validate_vivid(docker)?;
         if self.data_relay && (self.mode == LocalMode::Sim || self.worker == WorkerKind::Null) {
             return Err(
                 "`--data-relay` requires `--worker real` and real mode (`--mode real` or `--mode auto`); it is not supported with `--mode sim` or `--worker null`"
@@ -787,6 +848,7 @@ pub struct LocalStack {
     data_worker_socket: Option<PathBuf>,
     guest: Option<LocalGuest>,
     shell_guest: Option<LocalShellGuest>,
+    vivid: Option<VividWorkerWiring>,
     api_key_file: Option<PathBuf>,
     /// The API's URL when it serves beyond loopback without a key.
     exposed_without_auth: Option<String>,
@@ -899,6 +961,7 @@ impl LocalStack {
                         data_worker_socket: real_parts.data_worker_socket,
                         guest: real_parts.guest,
                         shell_guest: real_parts.shell_guest,
+                        vivid: real_parts.vivid,
                         api_key_file: None,
                         exposed_without_auth: None,
                         backend: real_parts.backend,
@@ -917,6 +980,7 @@ impl LocalStack {
                     if shutdown.is_some_and(|s| s.load(Ordering::Acquire))
                         || opts.data_relay
                         || opts.edge
+                        || opts.want_vivid()
                     {
                         return Err(reason);
                     }
@@ -965,34 +1029,7 @@ impl LocalStack {
             write_file_atomic(addr_file, &format!("{}\n", stack.api_addr))?;
         }
         if let Some(ref env_file) = opts.env_file {
-            let mut content = format!("RVISOR_API_URL={}\n", stack.api_url);
-            if let Some(ref rpc_url) = stack.rpc_url {
-                content.push_str(&format!("RVISOR_RPC_URL={rpc_url}\n"));
-            }
-            if let Some(ref path) = stack.api_key_file {
-                content.push_str(&format!("RVISOR_API_KEY_FILE={}\n", path.display()));
-            } else if let Some(ref key) = opts.api_key {
-                content.push_str(&format!("RVISOR_API_KEY={key}\n"));
-            }
-            if let Some(ref data_url) = stack.data_url {
-                content.push_str(&format!("RVISOR_DATA_URL={data_url}\n"));
-            }
-            if let Some(ref data_worker_socket) = stack.data_worker_socket {
-                content.push_str(&format!(
-                    "RVISOR_DATA_WORKER_SOCKET={}\n",
-                    data_worker_socket.display()
-                ));
-            }
-            if let Some(ref edge) = stack.edge {
-                content.push_str(&edge.env_lines());
-            }
-            if let Some(ref guest) = stack.guest {
-                content.push_str(&guest.env_lines());
-            }
-            if let Some(ref shell) = stack.shell_guest {
-                content.push_str(&shell.env_lines());
-            }
-            write_file_atomic(env_file, &content)?;
+            write_env_file(env_file, &stack, opts.api_key.as_deref())?;
         }
         if let Some(ref client_env) = opts.client_env {
             let mut content = format!(
@@ -1076,6 +1113,11 @@ impl LocalStack {
         self.shell_guest.as_ref()
     }
 
+    /// Vivid VM runtime wiring configured on spawned real workers (`--vivid` with `--worker real`).
+    pub fn vivid(&self) -> Option<&VividWorkerWiring> {
+        self.vivid.as_ref()
+    }
+
     pub fn strict_g1(&self) -> bool {
         self.strict_g1
     }
@@ -1126,6 +1168,12 @@ impl LocalStack {
         if let Some(edge) = &self.edge {
             eprint!("[rvisor local] {}", edge.summary());
         }
+        if let Some(vivid) = &self.vivid {
+            eprintln!(
+                "[rvisor local] vivid runtime enabled (mode=overlay, monitor={})",
+                vivid.monitor_bin.display()
+            );
+        }
         if let Some(ref url) = self.exposed_without_auth {
             eprintln!(
                 "[rvisor local] WARNING: API at {url} beyond loopback WITHOUT a key (--insecure-no-auth)"
@@ -1152,6 +1200,9 @@ impl LocalStack {
         }
         if let Some(ref shell) = self.shell_guest {
             lines.push_str(&shell.env_lines());
+        }
+        if let Some(ref vivid) = self.vivid {
+            lines.push_str(&vivid.env_lines());
         }
         // A reader that stops after the line it wanted must not take the stack down (EPIPE).
         let mut stdout = io::stdout().lock();
@@ -1290,6 +1341,7 @@ impl LocalStack {
             data_worker_socket: None,
             guest: None,
             shell_guest: None,
+            vivid: None,
             api_key_file: None,
             exposed_without_auth: None,
             backend: EffectiveBackend::Sim,
@@ -1326,6 +1378,7 @@ impl LocalStack {
             data_worker_socket: parts.data_worker_socket,
             guest: parts.guest,
             shell_guest: parts.shell_guest,
+            vivid: parts.vivid,
             api_key_file: None,
             exposed_without_auth: None,
             backend: parts.backend,
@@ -1369,6 +1422,45 @@ struct RealParts {
     docker_cid: Option<DockerCidGuard>,
     guest: Option<LocalGuest>,
     shell_guest: Option<LocalShellGuest>,
+    vivid: Option<VividWorkerWiring>,
+}
+
+fn format_env_file(stack: &LocalStack, api_key: Option<&str>) -> String {
+    let mut content = format!("RVISOR_API_URL={}\n", stack.api_url);
+    if let Some(ref rpc_url) = stack.rpc_url {
+        content.push_str(&format!("RVISOR_RPC_URL={rpc_url}\n"));
+    }
+    if let Some(ref path) = stack.api_key_file {
+        content.push_str(&format!("RVISOR_API_KEY_FILE={}\n", path.display()));
+    } else if let Some(key) = api_key {
+        content.push_str(&format!("RVISOR_API_KEY={key}\n"));
+    }
+    if let Some(ref data_url) = stack.data_url {
+        content.push_str(&format!("RVISOR_DATA_URL={data_url}\n"));
+    }
+    if let Some(ref data_worker_socket) = stack.data_worker_socket {
+        content.push_str(&format!(
+            "RVISOR_DATA_WORKER_SOCKET={}\n",
+            data_worker_socket.display()
+        ));
+    }
+    if let Some(ref edge) = stack.edge {
+        content.push_str(&edge.env_lines());
+    }
+    if let Some(ref guest) = stack.guest {
+        content.push_str(&guest.env_lines());
+    }
+    if let Some(ref shell) = stack.shell_guest {
+        content.push_str(&shell.env_lines());
+    }
+    if let Some(ref vivid) = stack.vivid {
+        content.push_str(&vivid.env_lines());
+    }
+    content
+}
+
+fn write_env_file(path: &Path, stack: &LocalStack, api_key: Option<&str>) -> Result<(), String> {
+    write_file_atomic(path, &format_env_file(stack, api_key))
 }
 
 /// Safe upper bound for `sockaddr_un.sun_path` across macOS (104) and Linux (108).
@@ -1809,6 +1901,161 @@ const UBUNTU_FIXTURE_SUBDIR: &str = "aarch64-linux-gnu";
 #[cfg(not(target_arch = "aarch64"))]
 const UBUNTU_FIXTURE_SUBDIR: &str = "x86_64-linux-gnu";
 
+#[cfg(target_arch = "aarch64")]
+const VIVID_FIXTURE_SUBDIR: &str = "arm64-vivid";
+#[cfg(not(target_arch = "aarch64"))]
+const VIVID_FIXTURE_SUBDIR: &str = "x86_64-vivid";
+
+#[cfg(target_arch = "aarch64")]
+const VIVID_KERNEL_NAME: &str = "Image";
+#[cfg(not(target_arch = "aarch64"))]
+const VIVID_KERNEL_NAME: &str = "vmlinux";
+
+/// Resolved Vivid monitor binary, guest kernel, and overlay image wiring for `rvisor-worker`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VividWorkerWiring {
+    pub monitor_bin: PathBuf,
+    pub kernel: PathBuf,
+    pub cache_dir: PathBuf,
+    pub initrd: PathBuf,
+    pub upper_mib: Option<u64>,
+}
+
+impl VividWorkerWiring {
+    pub fn env_lines(&self) -> String {
+        "RVISOR_VIVID_ENABLED=1\nRVISOR_VIVID_MODE=overlay\n".to_owned()
+    }
+
+    /// Append `--vivid-*` arguments for this wiring onto a `rvisor-worker` command.
+    ///
+    /// Uses overlay image mode (`--vivid-cache-dir` + `--vivid-initrd`, never `--root-disk`,
+    /// which `rvisor-worker` rejects because multiple jobs would share one writable disk).
+    pub fn apply_worker_args(&self, cmd: &mut Command) {
+        cmd.arg("--vivid-monitor-bin")
+            .arg(&self.monitor_bin)
+            .arg("--vivid-cache-dir")
+            .arg(&self.cache_dir)
+            .arg("--vivid-initrd")
+            .arg(&self.initrd)
+            .arg(format!(
+                "--vivid-monitor-arg=--kernel={}",
+                self.kernel.display()
+            ));
+        if let Some(mib) = self.upper_mib {
+            cmd.arg("--vivid-upper-mib").arg(mib.to_string());
+        }
+    }
+}
+
+fn find_vivid_fixture_dir(
+    explicit: Option<&Path>,
+    fixtures_dir: Option<&Path>,
+    worker_bin: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit {
+        if dir.is_dir() {
+            return Ok(dir.to_path_buf());
+        }
+        return Err(format!(
+            "Vivid fixture directory `{}` does not exist or is not a directory (run `cargo xtask fixtures --vivid --vivid-initrd --vivid-agent built`)",
+            dir.display()
+        ));
+    }
+    let candidates = env::var_os("RVISOR_VIVID_FIXTURE")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(
+            fixtures_dir
+                .and_then(Path::parent)
+                .map(|p| p.join(VIVID_FIXTURE_SUBDIR)),
+        )
+        .chain(fixtures_dir.map(|d| d.join(VIVID_FIXTURE_SUBDIR)))
+        .chain(
+            worker_bin
+                .parent()
+                .and_then(Path::parent)
+                .map(|t| t.join("fixtures").join(VIVID_FIXTURE_SUBDIR)),
+        )
+        .chain(
+            find_workspace_root()
+                .map(|r| r.join("target").join("fixtures").join(VIVID_FIXTURE_SUBDIR)),
+        );
+    let mut tried = Vec::new();
+    for dir in candidates {
+        if dir.join(VIVID_KERNEL_NAME).is_file() {
+            return Ok(dir);
+        }
+        tried.push(dir.display().to_string());
+    }
+    Err(format!(
+        "missing Vivid fixture directory (run `cargo xtask fixtures --vivid --vivid-initrd --vivid-agent built` or pass `--vivid-fixture <dir>`; tried {})",
+        tried.join(", ")
+    ))
+}
+
+/// Resolve `rvisor-vivid-monitor` and Vivid guest fixtures into [`VividWorkerWiring`].
+pub fn resolve_vivid_wiring(
+    opts: &LocalUpOptions,
+    worker_bin: &Path,
+    state_dir: &Path,
+) -> Result<VividWorkerWiring, String> {
+    if let Some(mib) = opts.vivid_upper_mib {
+        LocalUpOptions::validate_vivid_upper_mib(mib)?;
+    }
+    let monitor_bin = match &opts.vivid_monitor_bin {
+        Some(path) => {
+            if !path.is_file() {
+                return Err(format!(
+                    "missing `rvisor-vivid-monitor` binary at `{}` (build `cargo build -p rvisor-vivid --bin rvisor-vivid-monitor`)",
+                    path.display()
+                ));
+            }
+            path.clone()
+        }
+        None => find_binary("rvisor-vivid-monitor", opts.bin_dir.as_deref()).ok_or_else(|| {
+            "missing `rvisor-vivid-monitor` binary (build `cargo build -p rvisor-vivid --bin rvisor-vivid-monitor`)"
+                .to_owned()
+        })?,
+    };
+
+    let fixture_dir = find_vivid_fixture_dir(
+        opts.vivid_fixture.as_deref(),
+        opts.fixtures_dir.as_deref(),
+        worker_bin,
+    )?;
+
+    let kernel = fixture_dir.join(VIVID_KERNEL_NAME);
+    if !kernel.is_file() {
+        return Err(format!(
+            "missing Vivid kernel `{VIVID_KERNEL_NAME}` in `{}` (run `cargo xtask fixtures --vivid --vivid-initrd --vivid-agent built`)",
+            fixture_dir.display()
+        ));
+    }
+
+    let initrd = fixture_dir.join("initrd.cpio");
+    if !initrd.is_file() {
+        return Err(format!(
+            "missing Vivid initrd `initrd.cpio` in `{}` (run `cargo xtask fixtures --vivid --vivid-initrd --vivid-agent built`)",
+            fixture_dir.display()
+        ));
+    }
+    let cache_dir = state_dir.join("vivid-cache");
+    fs::create_dir_all(&cache_dir).map_err(|e| {
+        format!(
+            "failed to create Vivid cache directory `{}`: {e}",
+            cache_dir.display()
+        )
+    })?;
+
+    Ok(VividWorkerWiring {
+        monitor_bin,
+        kernel,
+        cache_dir,
+        initrd,
+        upper_mib: opts.vivid_upper_mib,
+    })
+}
+
 fn find_ubuntu_tarball(explicit: Option<&Path>, worker_bin: &Path) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
         if path.is_file() {
@@ -2007,6 +2254,7 @@ pub fn build_worker_command(
     journal_dir: &Path,
     peer_key_file: Option<&Path>,
     data_socket: Option<WorkerDataSocket<'_>>,
+    vivid: Option<&VividWorkerWiring>,
     identity: Option<&str>,
     opts: &LocalUpOptions,
 ) -> Command {
@@ -2035,6 +2283,9 @@ pub fn build_worker_command(
             cmd.arg("--data-worker-socket").arg(sock);
         }
         None => {}
+    }
+    if let Some(vivid) = vivid {
+        vivid.apply_worker_args(&mut cmd);
     }
     if let Some(uplink) = opts.effective_egress_uplink() {
         cmd.arg("--net").arg("--egress-uplink").arg(uplink.as_str());
@@ -2401,10 +2652,12 @@ fn start_real_components(
             docker_cid: Some(docker_cid),
             guest: None,
             shell_guest: None,
+            vivid: None,
         });
     }
 
     // 1. Prefer `rvisor-local-stack` binary when present (and using a single default warden worker).
+    let want_vivid = opts.want_vivid();
     if opts.worker == WorkerKind::Warden
         && opts.workers == 1
         && opts.api_key.is_none()
@@ -2412,6 +2665,7 @@ fn start_real_components(
         && !opts.has_custom_net_config()
         && !opts.data_relay
         && !opts.edge
+        && !want_vivid
         && let Some(local_stack_bin) = find_binary("rvisor-local-stack", opts.bin_dir.as_deref())
     {
         let internal_addr_file = state_dir.join("local-stack.addr");
@@ -2454,6 +2708,7 @@ fn start_real_components(
             docker_cid: None,
             guest: None,
             shell_guest: None,
+            vivid: None,
         });
     }
 
@@ -2492,7 +2747,7 @@ fn start_real_components(
         fs::create_dir_all(d).map_err(|e| format!("failed to create `{}`: {e}", d.display()))?;
     }
 
-    let (guest, shell_guest) = match &worker_bins {
+    let (guest, shell_guest, vivid) = match &worker_bins {
         WorkerBins::Warden { worker_bin, .. } => {
             let dir = find_fixtures_dir(opts.fixtures_dir.as_deref(), worker_bin)?;
             let guest = seed_fixture_blobs(&blob_dir, &dir)?;
@@ -2502,9 +2757,14 @@ fn start_real_components(
             } else {
                 None
             };
-            (Some(guest), shell_guest)
+            let vivid = if want_vivid {
+                Some(resolve_vivid_wiring(opts, worker_bin, state_dir)?)
+            } else {
+                None
+            };
+            (Some(guest), shell_guest, vivid)
         }
-        WorkerBins::Null { .. } => (None, None),
+        WorkerBins::Null { .. } => (None, None, None),
     };
 
     let peer_key_file = if matches!(worker_bins, WorkerBins::Warden { .. }) {
@@ -2689,6 +2949,7 @@ fn start_real_components(
                     &journal_dir,
                     peer_key_file.as_deref(),
                     worker_data_socket,
+                    vivid.as_ref(),
                     identity.as_deref(),
                     opts,
                 );
@@ -2763,6 +3024,7 @@ fn start_real_components(
         docker_cid: None,
         guest,
         shell_guest,
+        vivid,
     })
 }
 
@@ -4241,6 +4503,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &LocalUpOptions::default(),
             );
             if let Some(addr) = peer {
@@ -4330,6 +4593,7 @@ mod tests {
             Some(Path::new("/tmp/peer.key")),
             None,
             None,
+            None,
             &opts,
         );
         let args = cmd_args(&cmd);
@@ -4359,6 +4623,7 @@ mod tests {
             Some(Path::new("/tmp/peer.key")),
             Some(WorkerDataSocket::Direct(Path::new("/tmp/state/data.sock"))),
             None,
+            None,
             &opts,
         );
         let direct_args = cmd_args(&direct_cmd);
@@ -4383,6 +4648,7 @@ mod tests {
             Some(WorkerDataSocket::Relay(Path::new(
                 "/tmp/state/data-worker.sock",
             ))),
+            None,
             None,
             &opts,
         );
@@ -4619,6 +4885,7 @@ mod tests {
             Path::new("/tmp/journal"),
             None,
             None,
+            None,
             Some("local-worker-0"),
             &opts,
         );
@@ -4647,6 +4914,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 7000)),
             Path::new("/tmp/blobs"),
             Path::new("/tmp/journal"),
+            None,
             None,
             None,
             None,
@@ -4681,6 +4949,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 7000)),
             Path::new("/tmp/blobs"),
             Path::new("/tmp/journal"),
+            None,
             None,
             None,
             None,
@@ -4883,5 +5152,212 @@ mod tests {
             .expect("read cold boot spec");
         assert!(spec.tty, "seed_ubuntu_shell_blob must set tty: true");
         assert_eq!(spec.argv, vec!["/bin/bash".to_owned()]);
+    }
+
+    #[test]
+    fn validate_vivid_rejects_sim_null_docker_and_invalid_upper_mib() {
+        let ok_real = LocalUpOptions {
+            mode: LocalMode::Real,
+            worker: WorkerKind::Warden,
+            vivid: true,
+            vivid_upper_mib: Some(128),
+            ..LocalUpOptions::default()
+        };
+        assert!(ok_real.validate_vivid(false).is_ok());
+
+        let docker_err = ok_real
+            .validate_vivid(true)
+            .expect_err("macOS Docker delegation must reject --vivid");
+        assert!(docker_err.contains("macOS Docker") && docker_err.contains("KVM"));
+
+        for bad in [
+            LocalUpOptions {
+                mode: LocalMode::Sim,
+                vivid: true,
+                ..LocalUpOptions::default()
+            },
+            LocalUpOptions {
+                mode: LocalMode::Real,
+                worker: WorkerKind::Null,
+                vivid: true,
+                ..LocalUpOptions::default()
+            },
+            LocalUpOptions {
+                mode: LocalMode::Sim,
+                vivid_fixture: Some(PathBuf::from("/tmp/vivid")),
+                ..LocalUpOptions::default()
+            },
+            LocalUpOptions {
+                mode: LocalMode::Real,
+                worker: WorkerKind::Null,
+                vivid_monitor_bin: Some(PathBuf::from("/tmp/monitor")),
+                ..LocalUpOptions::default()
+            },
+            LocalUpOptions {
+                mode: LocalMode::Sim,
+                vivid_upper_mib: Some(64),
+                ..LocalUpOptions::default()
+            },
+        ] {
+            let err = bad
+                .validate_vivid(false)
+                .expect_err("vivid must fail in sim/null");
+            assert!(err.contains("--vivid"), "unexpected err: {err}");
+        }
+
+        for bad_mib in [0, 1, MAX_VIVID_UPPER_MIB + 1] {
+            let err = LocalUpOptions::validate_vivid_upper_mib(bad_mib)
+                .expect_err("invalid upper_mib must fail");
+            assert!(
+                err.contains("--vivid-upper-mib"),
+                "unexpected err for {bad_mib}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_vivid_wiring_overlay_mode_prefers_initrd_and_omits_root_disk() {
+        let tmp = TempDirGuard::new("rvisor-vivid-overlay").expect("tempdir");
+        let monitor = tmp.path().join("rvisor-vivid-monitor");
+        fs::write(&monitor, b"monitor").expect("write monitor");
+        let fixture_dir = tmp.path().join("fixture");
+        fs::create_dir_all(&fixture_dir).expect("create fixture dir");
+        let kernel = fixture_dir.join(VIVID_KERNEL_NAME);
+        let initrd = fixture_dir.join("initrd.cpio");
+        let rootfs = fixture_dir.join("rootfs.ext4");
+        fs::write(&kernel, b"kernel").expect("write kernel");
+        fs::write(&initrd, b"initrd").expect("write initrd");
+        fs::write(&rootfs, b"rootfs").expect("write rootfs");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).expect("create state dir");
+
+        let opts = LocalUpOptions {
+            mode: LocalMode::Real,
+            worker: WorkerKind::Warden,
+            vivid: true,
+            vivid_fixture: Some(fixture_dir.clone()),
+            vivid_monitor_bin: Some(monitor.clone()),
+            vivid_upper_mib: Some(128),
+            ..LocalUpOptions::default()
+        };
+        let wiring = resolve_vivid_wiring(&opts, Path::new("/bin/rvisor-worker"), &state_dir)
+            .expect("resolve overlay wiring");
+        let cache_dir = state_dir.join("vivid-cache");
+        assert!(cache_dir.is_dir(), "vivid-cache dir must be created");
+        assert_eq!(wiring.cache_dir, cache_dir);
+        assert_eq!(wiring.initrd, initrd);
+        assert_eq!(wiring.upper_mib, Some(128));
+
+        let cmd = build_worker_command(
+            Path::new("/bin/rvisor-worker"),
+            Path::new("/bin/rvisor-warden"),
+            SocketAddr::from(([127, 0, 0, 1], 7000)),
+            Path::new("/tmp/blobs"),
+            Path::new("/tmp/journal"),
+            None,
+            None,
+            Some(&wiring),
+            None,
+            &opts,
+        );
+        let args = cmd_args(&cmd);
+        let monitor_str = monitor.display().to_string();
+        let cache_str = cache_dir.display().to_string();
+        let initrd_str = initrd.display().to_string();
+        let kernel_arg = format!("--vivid-monitor-arg=--kernel={}", kernel.display());
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--vivid-monitor-bin", monitor_str.as_str()]),
+            "missing --vivid-monitor-bin in {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--vivid-cache-dir", cache_str.as_str()]),
+            "missing --vivid-cache-dir in {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--vivid-initrd", initrd_str.as_str()]),
+            "missing --vivid-initrd in {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == &kernel_arg),
+            "missing {kernel_arg} in {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--vivid-upper-mib", "128"]),
+            "missing --vivid-upper-mib 128 in {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains("--root-disk")),
+            "overlay mode must never pass --root-disk: {args:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_vivid_wiring_errors_on_missing_kernel_or_initrd() {
+        let tmp = TempDirGuard::new("rvisor-vivid-missing").expect("tempdir");
+        let monitor = tmp.path().join("rvisor-vivid-monitor");
+        fs::write(&monitor, b"monitor").expect("write monitor");
+        let fixture_dir = tmp.path().join("fixture");
+        fs::create_dir_all(&fixture_dir).expect("create fixture dir");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).expect("create state dir");
+
+        let opts = LocalUpOptions {
+            mode: LocalMode::Real,
+            worker: WorkerKind::Warden,
+            vivid: true,
+            vivid_fixture: Some(fixture_dir.clone()),
+            vivid_monitor_bin: Some(monitor.clone()),
+            ..LocalUpOptions::default()
+        };
+
+        // Missing kernel.
+        let err_kernel = resolve_vivid_wiring(&opts, Path::new("/bin/rvisor-worker"), &state_dir)
+            .expect_err("missing kernel must fail");
+        assert!(
+            err_kernel.contains(VIVID_KERNEL_NAME),
+            "unexpected err: {err_kernel}"
+        );
+
+        // Kernel present (even with rootfs.ext4), but initrd.cpio absent: must fail cleanly
+        // because rvisor-worker rejects shared --root-disk.
+        fs::write(fixture_dir.join(VIVID_KERNEL_NAME), b"kernel").expect("write kernel");
+        fs::write(fixture_dir.join("rootfs.ext4"), b"rootfs").expect("write rootfs");
+        let err_initrd = resolve_vivid_wiring(&opts, Path::new("/bin/rvisor-worker"), &state_dir)
+            .expect_err("missing initrd.cpio must fail");
+        assert!(
+            err_initrd.contains("initrd.cpio"),
+            "unexpected err: {err_initrd}"
+        );
+    }
+
+    #[test]
+    fn write_env_file_emits_vivid_vars_when_active() {
+        let tmp = TempDirGuard::new("rvisor-vivid-env").expect("tempdir");
+        let env_path = tmp.path().join("stack.env");
+        let mut stack = LocalStack::start(&LocalUpOptions {
+            mode: LocalMode::Sim,
+            ..LocalUpOptions::default()
+        })
+        .expect("start sim stack");
+        stack.vivid = Some(VividWorkerWiring {
+            monitor_bin: PathBuf::from("/bin/rvisor-vivid-monitor"),
+            kernel: PathBuf::from("/fixtures/vmlinux"),
+            cache_dir: PathBuf::from("/state/vivid-cache"),
+            initrd: PathBuf::from("/fixtures/initrd.cpio"),
+            upper_mib: Some(128),
+        });
+        write_env_file(&env_path, &stack, None).expect("write env file");
+        let content = fs::read_to_string(&env_path).expect("read env file");
+        assert!(
+            content.contains("RVISOR_VIVID_ENABLED=1\n"),
+            "missing RVISOR_VIVID_ENABLED=1 in:\n{content}"
+        );
+        assert!(
+            content.contains("RVISOR_VIVID_MODE=overlay\n"),
+            "missing RVISOR_VIVID_MODE=overlay in:\n{content}"
+        );
     }
 }
