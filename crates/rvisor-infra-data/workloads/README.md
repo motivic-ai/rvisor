@@ -287,12 +287,17 @@ no step ever waits on another client.
     sets the wait deadline in seconds (default `5`). A failed create leaves
     a recorded attempt and no usable handle for that round. The loopback
     integration uses 25 s waits at fanouts 1, 8 and 64 and requires all 73
-    successful primary deliveries within 5 s of their round's resolve start.
-    Every wait must still have more than 5 s on its timer when resolve starts.
-    Otherwise the run fails as inconclusive about notification. A descheduled
+    successful primary deliveries within 5 s of the acknowledged resolve's start
+    in each round. The fixture checks the required deliveries and latency samples
+    first, so an expired wait that returns pending fails the delivery count.
+    It then checks that every wait had more than 5 s remaining when the
+    acknowledged resolve started. A shorter window, including exactly 5 s,
+    makes the client-completion timing check inconclusive. A descheduled
     caller can miss the client completion deadline even after receiving the bytes.
     The fixture cannot count parked RPCs or attribute a return to a notification.
-    A separate pending control expects eight primary timeouts.
+    The Future service unit tests observe a plain await or a registered
+    subscriber parked before resolving, then check that notification wakes it.
+    A separate loopback pending control expects eight primary timeouts.
   - The history key identifies the round. Each start carries
     `meta.waiter_count` and `meta.clock_domain`. The `resolve` start and
     successful `wait` / `final_read` ends carry the entire byte string in
@@ -312,9 +317,9 @@ no step ever waits on another client.
     candidate write of the returned bytes in that round. An acknowledgement
     rules out ambiguous writes, even ones with identical bytes. The checker
     excludes a write the reader started strictly after the read returned.
-    This comparison uses the reader's own clock even if its domain is omitted
-    or empty. Equal ticks leave the write possible. Contradictory declarations
-    by the reader suppress the comparison.
+    This comparison uses the reader's own clock. Omitted or empty declarations
+    on any operation leave local comparisons available. Two distinct nonempty
+    names from that client suppress them. Equal ticks leave the write possible.
   - The checker tests candidates per delivery. With several matching ambiguous
     writes, the writer's identity can remain uncertain. Two clients can each
     read the same bytes before attempting their own write. Both reads can pass
@@ -326,8 +331,10 @@ no step ever waits on another client.
     A successful zero-timeout primary poll that returns pending is a service
     observation. It violates `future_missed_wake` only if that client's valid
     value read or acknowledged resolve for the round ended strictly before the
-    poll started on its consistent local clock. Overlaps, tied ticks and
-    contradictory clock declarations leave the poll inconclusive.
+    poll started on its consistent local clock, or if the ticks tie and the
+    evidence end record precedes the poll start record in that client's stream.
+    Overlapping operations, ties without that record order, and contradictory
+    clock declarations leave the poll inconclusive.
   - After the resolver and all primary waits finish, each timed-out waiter can
     make one zero-timeout `final_read`. A pending reply violates
     `future_missed_wake` if a resolve was acknowledged or any primary wait
@@ -349,9 +356,10 @@ no step ever waits on another client.
     `wait_duration_ms` gives p50/p95/p99 for all completed waits on the
     waiter's monotonic clock. `resolve_to_wake_ms` uses **resolve invocation
     to wait return**, since the waiter can return before the resolve reply.
-    It includes only correct deliveries paired with an acknowledged resolve
-    with the same nonempty monotonic clock domain. Conflicting domain declarations
-    by either client suppress its samples. Sample counts accompany the percentiles.
+    It includes only valid primary deliveries paired with an acknowledged resolve
+    when both operations explicitly name the same nonempty clock domain.
+    Conflicting domain declarations by either client suppress its samples.
+    Sample counts accompany the percentiles.
     An empty resolve-to-wake cell includes its reason.
   - The hosted-provider cell stays empty pending devex confirmation of a
     comparable public standalone, independently resolvable future. The

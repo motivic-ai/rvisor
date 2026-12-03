@@ -496,6 +496,7 @@ class FutureWakeupTests(unittest.TestCase):
         self.addCleanup(adapter.close)
         return adapter, client
 
+    @mock.patch("time.monotonic_ns", new=lambda: 5)
     def test_sdk_zero_timeout_primary_poll_after_empty_delivery(self):
         adapter, client = self.sdk_future()
         from rvisor import TransportError
@@ -550,6 +551,21 @@ class FutureWakeupTests(unittest.TestCase):
         kinds, row = self.check(rec.records)
         self.assertFalse(kinds)
         self.assertEqual((row["successful_wakeups"], row["timeouts"]), (1, 1))
+
+    def test_pending_poll_after_a_completion_on_the_same_tick(self):
+        for evidence in ("read", "ack"):
+            if evidence == "read":
+                peer = [self.op("resolve", "ab", client="X", outcome="ambiguous", count=2, domain="A",
+                                start_ns=6, end_ns=8)]
+                completed = self.op("wait", "ab", client="R", count=2, domain="A", start_ns=3, end_ns=5)
+            else:
+                peer = []
+                completed = self.op("resolve", "ab", client="R", count=2, domain="A", start_ns=2, end_ns=5)
+            poll = self.op("wait", None, client="R", count=2, domain="A", timeout=0, start_ns=5, end_ns=8)
+            for order, info in enumerate(self.check_file_orders(peer, [completed, poll])):
+                with self.subTest(evidence=evidence, order=order):
+                    self.assertEqual([(v["kind"], v["count"]) for v in info["violations"]],
+                                     [("future_missed_wake", 1)])
 
     def test_timeout_before_resolution_order_is_unknown(self):
         kinds, row = self.check(self.op("resolve", "ab"), self.op("wait", None, start_ns=4000, end_ns=5000))
@@ -768,6 +784,30 @@ class FutureWakeupTests(unittest.TestCase):
         self.assertFalse(kinds)
         self.assertEqual(row["successful_wakeups"], 1)
 
+    def test_missing_domain_preserves_local_read_before_write(self):
+        for missing in (None, ""):
+            create = self.op("create", None, client="R", key="unrelated", domain=missing, start_ns=0, end_ns=1)
+            for prior, rd, wr in (([create], "A", "A"), ([], missing, "A"), ([], "A", missing)):
+                read = self.op("wait", "ab", client="R", domain=rd, start_ns=3, end_ns=5)
+                write = self.op("resolve", "ab", client="R", domain=wr, start_ns=6, end_ns=8, outcome="ambiguous")
+                for order, info in enumerate(self.check_file_orders([*prior, read, write], [])):
+                    with self.subTest(missing=missing, read=rd, write=wr, order=order):
+                        self.assertEqual([(v["kind"], v["count"]) for v in info["violations"]],
+                                         [("future_wrong_value", 1)])
+                        row = info["metrics"]["by_waiter_count"]["1"]
+                        self.assertEqual((row["successful_wakeups"], row["errors"]), (0, 1))
+
+    def test_latency_uses_the_domains_on_the_sampled_operations(self):
+        for resolve_domain, wait_domain in (("A", "A"), (None, "A"), ("A", "")):
+            with self.subTest(resolve=resolve_domain, wait=wait_domain):
+                _, row = self.check(self.op("create", None, client="r", key="other", domain="A"),
+                                    self.op("create", None, client="w", key="other", domain="A"),
+                                    self.op("create", None, client="r", key="unlabelled"),
+                                    self.op("resolve", "ab", domain=resolve_domain),
+                                    self.op("wait", "ab", domain=wait_domain))
+                self.assertEqual((row["resolve_to_wake_ms"] or {}).get("count", 0),
+                                 int(resolve_domain == wait_domain))
+
     def test_conflicting_local_domains_cannot_rule_out_a_resolve(self):
         for unrelated in (False, True):
             with self.subTest(unrelated=unrelated):
@@ -794,12 +834,17 @@ class FutureWakeupTests(unittest.TestCase):
             check_wait_timing(resolver, waits)
 
     def test_fixture_is_inconclusive_when_a_wait_can_expire_within_the_deadline(self):
-        resolve_start = 22_000_000_000
+        resolve_start = 20_000_000_000
         resolver = self.op("resolve", "ab", count=2, start_ns=resolve_start, end_ns=resolve_start + 1)
-        waits = self.op("wait", "ab", count=2, start_ns=0, end_ns=resolve_start + 1)
+        waits = self.op("wait", "ab", count=2, start_ns=resolve_start, end_ns=resolve_start + 1)
         waits += self.op("wait", "ab", client="w2", count=2, start_ns=0, end_ns=25_000_000_000)
         with self.assertRaisesRegex(AssertionError, "inconclusive about notification"):
             check_wait_timing(resolver, waits)
+
+    def test_fixture_ignores_a_delayed_rejected_resolve(self):
+        resolver = self.op("resolve", "ab", start_ns=0, end_ns=1)
+        resolver += self.op("resolve", "ab", outcome="rejected", start_ns=20_000_000_000, end_ns=20_000_000_001)
+        check_wait_timing(resolver, self.op("wait", "ab", start_ns=0, end_ns=1))
 
     def test_resolve_before_all_shared_clock_wait_starts_fails_fixture(self):
         resolver = self.op("resolve", "ab", count=2, start_ns=2, end_ns=4)

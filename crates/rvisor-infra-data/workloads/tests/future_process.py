@@ -33,8 +33,8 @@ def check_wait_timing(resolver_history, waiter_history):
     for kind, rec in _iter_resolved_ops(waiter_history, is_records=True):
         if kind == "op" and rec["op"] == "wait":
             by_round[rec["key"]].append(rec)
-    for rec in resolver_history:
-        if rec["type"] == "start" and rec["op"] == "resolve":
+    for kind, rec in _iter_resolved_ops(resolver_history, is_records=True):
+        if kind == "op" and rec["op"] == "resolve" and rec["outcome"] == "ok":
             waits = by_round[rec["key"]]
             if len(waits) != rec["meta"]["waiter_count"] or any(w["start_ns"] > rec["start_ns"] for w in waits):
                 raise AssertionError(f"{rec['key']}: expected every wait start before resolve")
