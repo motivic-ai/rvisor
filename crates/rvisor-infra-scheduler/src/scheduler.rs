@@ -16,9 +16,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_infra_log::rpc::{CONTROL_FRAME_MAGIC, WorkerSummary};
 use rvisor_infra_log::{
-    ReadyReport, ShardLog, ShardLogConfig, SharedShardLog, SyncMode, handle_control_stream,
-    stage_trace, validate_exit_result_for,
+    LogMtlsConnector, ReadyReport, ShardLog, ShardLogConfig, SharedShardLog, SyncMode,
+    handle_control_stream, handle_control_stream_mtls, stage_trace, validate_exit_result_for,
 };
+use rvisor_infra_membership::MembershipMtlsConnector;
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, CancelRequest, CancelResponse, CancelStatus, CreateMode,
     DrainRequest, DrainResponse, ExitReason, ExitRecord, ExitReport, FRAME_MAGIC, FrameHeader,
@@ -33,7 +34,7 @@ use rvisor_protocol::{
 use crate::batch::{
     BatchBacklog, DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT, DEFAULT_MEMBERSHIP_SHARD_REFRESH_INTERVAL,
     DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT, FleetRoom, batch_promote_at,
-    discover_membership_shard_count, effective_batch_room_shards,
+    discover_membership_shard_count_with_mtls, effective_batch_room_shards,
 };
 use crate::diagnostics::{Diagnostics, write_lines};
 use crate::log_handle::{
@@ -43,6 +44,7 @@ use crate::membership_bridge::{
     MembershipBridgeConfig, MembershipBridgeHandle, MembershipBridgeStats, MembershipWorkerBridge,
     MembershipWorkerSink,
 };
+use crate::mtls::{SchedulerMtlsConfig, SchedulerMtlsListener};
 use crate::plugin::{
     BatchDecisionTrace, BatchPlacementRequest, BatchPlacementResult, PluginError, PluginHost,
     PluginHostConfig, RecordedBatch, ShadowDiffReport, ShadowMetrics,
@@ -55,10 +57,11 @@ use crate::table::{
     DEFAULT_JOIN_SHAPE_CLASS, WorkerHostMeta, WorkerLocality, WorkerRow, WorkerTable,
 };
 use crate::wire::{
-    ACTIVE_FRAME_DEADLINE, HANDSHAKE_TIMEOUT, WorkerOutbound, decode_worker_payload,
+    ACTIVE_FRAME_DEADLINE, HANDSHAKE_TIMEOUT, WorkerIo, WorkerOutbound, decode_worker_payload,
     read_leading_magic, read_worker_frame_after_magic_deadline, read_worker_payload_polling,
     write_worker_frame_sync,
 };
+use rvisor_infra_svid::SvidRoleKind;
 
 /// Default monotonic worker lease duration (30 seconds).
 pub const DEFAULT_LEASE_DURATION_MS: u64 = 30_000;
@@ -202,6 +205,13 @@ pub struct SchedulerConfig {
     /// Cluster dataplane tunnel key issued to every joining worker (`None` draws a fresh
     /// 32-byte key from `/dev/urandom` at startup; must not be all zeros).
     pub tunnel_key: Option<[u8; 32]>,
+    /// Optional server-side SPIFFE X.509-SVID mTLS 1.3 configuration for `--listen`.
+    /// When `Some`, all inbound worker connections must authenticate via mTLS 1.3.
+    pub mtls: Option<SchedulerMtlsConfig>,
+    /// Optional outbound mTLS 1.3 connector for `LogMode::Remote` (`--log`).
+    pub log_mtls: Option<LogMtlsConnector>,
+    /// Optional outbound mTLS 1.3 connector for `--membership-addr` shard discovery.
+    pub membership_mtls: Option<MembershipMtlsConnector>,
 }
 
 impl fmt::Debug for SchedulerConfig {
@@ -225,6 +235,9 @@ impl fmt::Debug for SchedulerConfig {
                 "tunnel_key",
                 &self.tunnel_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("mtls", &self.mtls.is_some())
+            .field("log_mtls", &self.log_mtls.is_some())
+            .field("membership_mtls", &self.membership_mtls.is_some())
             .finish()
     }
 }
@@ -250,6 +263,9 @@ impl SchedulerConfig {
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
             tunnel_key: None,
+            mtls: None,
+            log_mtls: None,
+            membership_mtls: None,
         }
     }
 
@@ -271,6 +287,9 @@ impl SchedulerConfig {
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
             tunnel_key: None,
+            mtls: None,
+            log_mtls: None,
+            membership_mtls: None,
         }
     }
 
@@ -291,6 +310,9 @@ impl SchedulerConfig {
             exclusion_max_backoff_ms: DEFAULT_EXCLUSION_MAX_BACKOFF_MS,
             all_excluded_timeout_ms: DEFAULT_ALL_EXCLUDED_TIMEOUT_MS,
             tunnel_key: None,
+            mtls: None,
+            log_mtls: None,
+            membership_mtls: None,
         }
     }
 
@@ -2195,7 +2217,11 @@ impl SchedulerServer {
                 (LogHandle::embedded_log(shared_log), sid, term)
             }
             LogMode::Remote { addr } => {
-                let (remote, (sid, term, _)) = RemoteLogHandle::connect(&addr)?;
+                let (remote, (sid, term, _)) = if let Some(log_mtls) = config.log_mtls {
+                    RemoteLogHandle::connect_with_mtls(&addr, log_mtls)?
+                } else {
+                    RemoteLogHandle::connect(&addr)?
+                };
                 (LogHandle::remote(remote), sid, term)
             }
         };
@@ -2206,18 +2232,29 @@ impl SchedulerServer {
         let listener = bind_tcp_fast(&config.listen)?;
         let local_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
+        let accept_listener = if let Some(mtls_cfg) = config.mtls {
+            let mtls_listener =
+                SchedulerMtlsListener::from_listener(listener, mtls_cfg).map_err(|e| {
+                    io::Error::other(format!("failed to initialize scheduler mTLS listener: {e}"))
+                })?;
+            AcceptListener::Mtls(Arc::new(mtls_listener))
+        } else {
+            AcceptListener::Plain(listener)
+        };
 
         let membership_addrs = config.membership_addrs;
+        let membership_mtls = config.membership_mtls;
         let probe_limit = DEFAULT_MEMBERSHIP_SHARD_PROBE_LIMIT.max(shard_id.saturating_add(1));
         let mut preferred_leader = 0usize;
         let initial_membership_shards = if membership_addrs.is_empty() {
             0
         } else {
-            discover_membership_shard_count(
+            discover_membership_shard_count_with_mtls(
                 &membership_addrs,
                 &mut preferred_leader,
                 DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT,
                 probe_limit,
+                membership_mtls.as_ref(),
             )
             .unwrap_or(0)
         };
@@ -2358,7 +2395,7 @@ impl SchedulerServer {
         let accept_shared = Arc::clone(&shared);
         let accept_thread = match thread::Builder::new()
             .name("rvisor-sched-accept".into())
-            .spawn(move || run_accept_loop(listener, accept_shared))
+            .spawn(move || run_accept_loop(accept_listener, accept_shared))
         {
             Ok(h) => h,
             Err(err) => {
@@ -2379,6 +2416,7 @@ impl SchedulerServer {
                     run_membership_shard_discovery(
                         discovery_shared,
                         membership_addrs,
+                        membership_mtls,
                         preferred_leader,
                         probe_limit,
                     )
@@ -3278,6 +3316,7 @@ fn wait_until_deadline_or_stop(deadline: Instant, stop: &AtomicBool) {
 fn run_membership_shard_discovery(
     shared: Arc<SchedulerShared>,
     addrs: Vec<SocketAddr>,
+    membership_mtls: Option<MembershipMtlsConnector>,
     mut preferred_leader: usize,
     probe_limit: u16,
 ) {
@@ -3289,11 +3328,12 @@ fn run_membership_shard_discovery(
         if shared.is_shutdown() {
             break;
         }
-        if let Some(count) = discover_membership_shard_count(
+        if let Some(count) = discover_membership_shard_count_with_mtls(
             &addrs,
             &mut preferred_leader,
             DEFAULT_MEMBERSHIP_SHARD_RPC_TIMEOUT,
             probe_limit,
+            membership_mtls.as_ref(),
         ) {
             let prev = shared.membership_shard_count.swap(count, Ordering::AcqRel);
             if prev != count {
@@ -3356,9 +3396,30 @@ fn stop_shared(shared: &SchedulerShared) {
     rpcs.notify_all();
 }
 
-fn run_accept_loop(listener: TcpListener, shared: Arc<SchedulerShared>) {
+enum AcceptListener {
+    Plain(TcpListener),
+    Mtls(Arc<SchedulerMtlsListener>),
+}
+
+impl AcceptListener {
+    fn tcp_listener(&self) -> &TcpListener {
+        match self {
+            Self::Plain(listener) => listener,
+            Self::Mtls(mtls) => mtls.listener(),
+        }
+    }
+
+    fn mtls(&self) -> Option<Arc<SchedulerMtlsListener>> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Mtls(mtls) => Some(Arc::clone(mtls)),
+        }
+    }
+}
+
+fn run_accept_loop(listener: AcceptListener, shared: Arc<SchedulerShared>) {
     while !shared.is_shutdown() {
-        match listener.accept() {
+        match listener.tcp_listener().accept() {
             Ok((stream, _peer)) => {
                 if shared.is_shutdown() {
                     break;
@@ -3375,13 +3436,14 @@ fn run_accept_loop(listener: TcpListener, shared: Arc<SchedulerShared>) {
 
                 let conn_shared = Arc::clone(&shared);
                 let conn_slots = Arc::clone(&shared.active_connections);
+                let conn_mtls = listener.mtls();
                 let spawn_res = thread::Builder::new()
                     .name("rvisor-sched-conn".into())
                     .spawn(move || {
                         let _slot = ConnSlotGuard {
                             active_connections: conn_slots,
                         };
-                        handle_accepted_stream(stream, conn_shared);
+                        handle_accepted_stream_with_mtls(stream, conn_mtls, conn_shared);
                     });
                 if spawn_res.is_err() {
                     let (lock, cv) = &*shared.active_connections;
@@ -3404,17 +3466,26 @@ fn run_accept_loop(listener: TcpListener, shared: Arc<SchedulerShared>) {
     }
 }
 
-fn handle_accepted_stream(mut stream: TcpStream, shared: Arc<SchedulerShared>) {
-    if stream.set_nonblocking(false).is_err() {
+#[cfg(test)]
+fn handle_accepted_stream(tcp: TcpStream, shared: Arc<SchedulerShared>) {
+    handle_accepted_stream_with_mtls(tcp, None, shared);
+}
+
+fn handle_accepted_stream_with_mtls(
+    tcp: TcpStream,
+    mtls: Option<Arc<SchedulerMtlsListener>>,
+    shared: Arc<SchedulerShared>,
+) {
+    if tcp.set_nonblocking(false).is_err() {
         return;
     }
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(ACTIVE_FRAME_DEADLINE));
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_write_timeout(Some(ACTIVE_FRAME_DEADLINE));
 
     // Register socket immediately so `stop_shared()` can shut down silent or stalled
-    // pre-handshake and RVSC peers cleanly.
+    // pre-handshake (including TLS 1.3 handshake) and RVSC peers cleanly.
     let sock_id = shared.next_sock_id.fetch_add(1, Ordering::Relaxed);
-    let Ok(reg_clone) = stream.try_clone() else {
+    let Ok(reg_clone) = tcp.try_clone() else {
         return;
     };
     {
@@ -3433,6 +3504,18 @@ fn handle_accepted_stream(mut stream: TcpStream, shared: Arc<SchedulerShared>) {
         return;
     }
 
+    let (mut stream, verified_peer) = match mtls {
+        Some(ref mtls_listener) => match mtls_listener.accept_stream(tcp) {
+            Ok((tls_stream, peer)) => (WorkerIo::Mtls(Box::new(tls_stream)), Some(peer)),
+            Err(_) => return,
+        },
+        None => (WorkerIo::Plain(tcp), None),
+    };
+
+    if shared.is_shutdown() {
+        return;
+    }
+
     let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let Ok(Some(magic)) = read_leading_magic(&mut stream, &shared.stop, Some(handshake_deadline))
     else {
@@ -3440,11 +3523,34 @@ fn handle_accepted_stream(mut stream: TcpStream, shared: Arc<SchedulerShared>) {
     };
 
     if magic == FRAME_MAGIC {
+        if let Some(peer) = &verified_peer
+            && peer.role != SvidRoleKind::Worker
+        {
+            return;
+        }
         handle_worker_connection(stream, shared, handshake_deadline);
     } else if magic == CONTROL_FRAME_MAGIC
         && let Some(shared_log) = shared.log.embedded()
     {
-        let _ = handle_control_stream(stream, true, shared_log);
+        if let Some(peer) = &verified_peer
+            && !matches!(
+                peer.role,
+                SvidRoleKind::Api
+                    | SvidRoleKind::Scheduler
+                    | SvidRoleKind::Autoscaler
+                    | SvidRoleKind::Log
+            )
+        {
+            return;
+        }
+        match stream {
+            WorkerIo::Plain(plain_tcp) => {
+                let _ = handle_control_stream(plain_tcp, true, shared_log);
+            }
+            WorkerIo::Mtls(tls_stream) => {
+                let _ = handle_control_stream_mtls(*tls_stream, true, shared_log);
+            }
+        }
     }
     // In standalone `--log` mode or on unrecognized magic, drop stream cleanly.
 }
@@ -3546,7 +3652,7 @@ impl BacklogWait {
 }
 
 fn handle_worker_connection(
-    mut stream: TcpStream,
+    mut stream: WorkerIo,
     shared: Arc<SchedulerShared>,
     handshake_deadline: Instant,
 ) {
@@ -3632,10 +3738,10 @@ fn handle_worker_connection(
         return;
     }
 
-    let Ok(write_half) = stream.try_clone() else {
+    let Ok((mut read_half, write_half)) = stream.into_split() else {
         return;
     };
-    let Ok((outbound, writer_handle)) = WorkerOutbound::spawn_with_diagnostics(
+    let Ok((outbound, writer_handle)) = WorkerOutbound::spawn_io_with_diagnostics(
         write_half,
         negotiated_version,
         Some(shared.diagnostics.clone()),
@@ -3852,7 +3958,7 @@ fn handle_worker_connection(
     while let Some(session) = &session
         && !shared.is_shutdown()
     {
-        let Ok(Some((hdr, payload))) = read_worker_payload_polling(&mut stream, &shared.stop)
+        let Ok(Some((hdr, payload))) = read_worker_payload_polling(&mut read_half, &shared.stop)
         else {
             break;
         };
