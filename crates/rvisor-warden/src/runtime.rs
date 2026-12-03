@@ -3,7 +3,7 @@
 //! ELF64 loading, live STW snapshot & lazy restore, `run_task_loop` execution,
 //! and guaranteed leak-free teardown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak, mpsc};
@@ -1418,6 +1418,7 @@ impl RunningSandbox {
                 restored.effective_job_id.shard,
                 restored.effective_job_id.sequence,
             ));
+            let init_table_id = init_resources.fd_table_id.max(1);
             let (fs, restored_vfs) = match SandboxFs::restore_with_image_root(
                 &setup_thread,
                 &tasks,
@@ -1426,7 +1427,7 @@ impl RunningSandbox {
                 fs_cfg,
                 &vfs_snap,
                 init_resources.fs_context_id.max(1),
-                init_resources.fd_table_id.max(1),
+                init_table_id,
                 console_fds.as_ref(),
                 |vfs| net.register_with_vfs(vfs),
             ) {
@@ -1438,10 +1439,12 @@ impl RunningSandbox {
                 }
             };
 
+            let mut used_tables = HashSet::from([init_table_id]);
             // Wire each extra live task's restored FdTable and FsContext (sharing pins).
             let mut extra_tasks = Vec::with_capacity(extra_task_specs.len());
             for spec in extra_task_specs {
                 let _ = spec.tid;
+                used_tables.insert(spec.resources.fd_table_id);
                 let files = restored_vfs
                     .fd_tables
                     .get(&spec.resources.fd_table_id)
@@ -1467,6 +1470,11 @@ impl RunningSandbox {
                 });
             }
 
+            for (id, table) in restored_vfs.fd_tables {
+                if !used_tables.contains(&id) {
+                    fs.vfs().close_all_fds(&setup_thread, &table);
+                }
+            }
             // Release the builder's initial refcount on every restored FsContext now that
             // `SandboxFs` and every live task hold their own pins.
             for (_, ctx_h) in restored_vfs.fs_contexts {

@@ -182,8 +182,8 @@ pub struct EdgeRouterConfig {
     pub edge_ingress_addr: Option<Ipv6Addr>,
     /// Bit partition of the 16-bit `JobId::shard` into `(region_id, local_shard)` for `O(1)` home-region hints.
     pub job_id_region_partition: JobIdRegionPartition,
-    /// Optional 32-byte HMAC-SHA256 key (`JoinResponse.tunnel_key`) for intra-region
-    /// edge <-> worker switch authentication.
+    /// Optional HMAC-SHA256 key derived by [`crate::tunnel::intra_region_mac_key`]
+    /// for same-region authentication between the edge and worker switches.
     pub intra_region_key: Option<[u8; 32]>,
     /// Requested `SO_RCVBUF` size in bytes for [`EdgeUdpNode`] UDP sockets
     /// (default [`DEFAULT_UDP_SOCKET_BUF_BYTES`], `4 MiB`; `0` preserves the OS default).
