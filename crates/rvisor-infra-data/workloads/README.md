@@ -347,9 +347,10 @@ no step ever waits on another client.
     Record order is evidence only inside one stream. An end and a start in
     different files are never ordered by it, even when a third record sits
     between them: a recorder numbers each client's starts from zero, a client
-    can open a fresh recorder, and the checker does not compare sequence
-    numbers. A wrong run whose evidence and target are split across files,
-    on a tie or with conflicting clock names, therefore passes.
+    can open a fresh recorder, and neither the primary missed-wake check nor
+    the candidate-write check uses sequence numbers to order an end and a
+    start. On a tie or with conflicting clock names, these checks can miss a
+    violation when this split is the only evidence of order.
     A flattened record list or concatenated file must preserve each
     client's original record order, including the ends of overlapping operations.
     The driver below passes each expected history as a separate path.
@@ -360,7 +361,11 @@ no step ever waits on another client.
     value was visible before the final reads. In a round with a sole candidate
     write, a valid delivery identifies the winner even if the resolve reply was
     lost. Different clients' final reads have no relative ordering.
-  - A valid final read after the waiter's timeout counts as one late wake.
+  - A valid final read counts as one late wake when the waiter's earliest
+    timeout ended before it started. Equal ticks are decided by sequence
+    number, so on a tie a final read recorded by a fresh recorder, whose
+    numbers start again, can go uncounted. The count is a metric, not a
+    violation.
     The checker rejects a second final read by the same waiter in the same
     round as bad history. The history cannot say whether the original deadline
     expired before the resolve or how long the service had the read parked.
