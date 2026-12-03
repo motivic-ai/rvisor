@@ -1536,6 +1536,12 @@ pub struct DataService {
     durable_timing: DurableTimingCounters,
     #[cfg(test)]
     before_burst_or_add_gate: OnceLock<Box<dyn Fn(u64, bool) + Send + Sync>>,
+    #[cfg(test)]
+    before_ordinary_add_apply: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
+    #[cfg(test)]
+    before_blocking_burst_gate: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
+    #[cfg(test)]
+    dispatched_add_streams: OnceLock<Mutex<Vec<u64>>>,
     log: Arc<dyn DataLog>,
     spiller: BlobSpiller,
     clock: Arc<dyn Clock>,
@@ -1600,6 +1606,12 @@ impl DataService {
             durable_timing: DurableTimingCounters::default(),
             #[cfg(test)]
             before_burst_or_add_gate: OnceLock::new(),
+            #[cfg(test)]
+            before_ordinary_add_apply: OnceLock::new(),
+            #[cfg(test)]
+            before_blocking_burst_gate: OnceLock::new(),
+            #[cfg(test)]
+            dispatched_add_streams: OnceLock::new(),
             local_recovery: Mutex::new((!log.is_replicated()).then(LocalRecovery::default)),
             log,
             spiller,
@@ -3475,6 +3487,12 @@ impl DataService {
         req_payload: Vec<u8>,
         out: &mut BinWriter,
     ) -> (Result<(), DataError>, Vec<u8>) {
+        #[cfg(test)]
+        if opcode == Opcode::CounterAdd
+            && let Some(streams) = self.dispatched_add_streams.get()
+        {
+            streams.lock().unwrap().push(stream_id);
+        }
         let _frame = DispatchFrame::enter();
         if !self.log.is_replicated() {
             return self.dispatch_frame_inner(
@@ -4104,6 +4122,10 @@ impl DataService {
                     Err(std::sync::TryLockError::WouldBlock) => {
                         // Even distinct gates can form a cycle through another burst's slots.
                         self.commit_burst_drains(pending_drains, max_sync_tok, outputs);
+                        #[cfg(test)]
+                        if let Some(hook) = self.before_blocking_burst_gate.get() {
+                            hook(entry.meta.object_id);
+                        }
                     }
                 }
             }
@@ -7212,10 +7234,18 @@ impl DataService {
                         c.add(delta)
                     },
                 )?;
+                #[cfg(test)]
+                if let Some(hook) = self.before_ordinary_add_apply.get() {
+                    hook(object_id);
+                }
                 self.finish_pipelined_commit(&entry, enqueued)??
             } else {
                 entry.pending_applies.wait_empty(self)?;
                 counter.validate_add(delta)?;
+                #[cfg(test)]
+                if let Some(hook) = self.before_ordinary_add_apply.get() {
+                    hook(object_id);
+                }
                 self.ensure_object_logged(&entry)?;
                 self.commit_serial(&entry, &mut gate, &wal, move |body| {
                     let PrimitiveBody::Counter(counter) = body else {
@@ -8080,9 +8110,12 @@ impl DataService {
                     };
                     counter.merge_delta(&slots)
                 })?
-            } else {
-                // Nothing to log, but the value returned must not be behind a committed add.
+            } else if self.log.is_replicated() {
                 self.wait_replicated_read_applies(&entry, false)?;
+                counter.merge_delta(&slots)
+            } else {
+                let _gate = self.durable_gate(&entry)?;
+                entry.pending_applies.wait_empty(self)?;
                 counter.merge_delta(&slots)
             };
         out.write_i64(merged_value);
