@@ -1,8 +1,11 @@
 //! The guest agent (`rvisor-vivid-agent`, from `rvisor-guest`) served over the agent channel of a
-//! booted x86-64 Linux guest. Disk boots need `--vivid-agent`, and the cpio boot needs `--vivid-initrd`.
+//! booted Linux guest. Disk boots need `--vivid-agent`, and the cpio boot needs `--vivid-initrd`.
 
 #![forbid(unsafe_code)]
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -16,11 +19,24 @@ use rvisor_blob::MemoryStore;
 use rvisor_guest::agent::{Client, ClientError};
 use rvisor_image::{build_root_lower, build_root_upper, ingest_single_binary};
 use rvisor_protocol::{LifecycleEvent, WardenExec, WardenExecResult};
+#[cfg(target_arch = "aarch64")]
+use rvisor_vivid::arm64::{
+    Arm64Machine as Machine, ConsoleConfig, ExtraDevices, MachineConfig, MachineExit,
+};
 use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
+#[cfg(target_arch = "x86_64")]
 use rvisor_vivid::x86_64::{
-    ConsoleConfig, ExtraDevices, MachineConfig, MachineExit, X86_64Machine,
+    ConsoleConfig, ExtraDevices, MachineConfig, MachineExit, X86_64Machine as Machine,
 };
 
+#[cfg(target_arch = "aarch64")]
+const FIXTURE: (&str, &str) = ("arm64-vivid", "Image");
+#[cfg(target_arch = "x86_64")]
+const FIXTURE: (&str, &str) = ("x86_64-vivid", "vmlinux");
+
+#[cfg(target_arch = "aarch64")]
+const WAIT: Duration = Duration::from_secs(300); // arm64 EL2 emulation
+#[cfg(target_arch = "x86_64")]
 const WAIT: Duration = Duration::from_secs(20);
 
 struct TempDir(PathBuf);
@@ -49,7 +65,7 @@ fn command(argv: &[&str]) -> WardenExec {
         argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
         env: Vec::new(),
         workdir: None,
-        timeout_ms: 10_000,
+        timeout_ms: WAIT.as_millis() as u64 / 2,
     }
 }
 
@@ -94,12 +110,14 @@ fn fixture() -> Option<PathBuf> {
         std::env::var_os("RVISOR_VIVID_FIXTURE")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures/x86_64-vivid")
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/fixtures")
+                    .join(FIXTURE.0)
             }),
     )
 }
 
-fn boot(cmdline: &str) -> Option<(TempDir, X86_64Machine, UnixStream)> {
+fn boot(cmdline: &str) -> Option<(TempDir, Machine, UnixStream)> {
     let fixture = fixture()?;
     let named = std::env::var_os("RVISOR_VIVID_FIXTURE");
     let manifest = match fs::read_to_string(fixture.join("MANIFEST")) {
@@ -142,7 +160,7 @@ fn start(
     initrd: Option<Vec<u8>>,
     root_disk: Block<Box<dyn BlockBackend>>,
     disks: Vec<Block<Box<dyn BlockBackend>>>,
-) -> (X86_64Machine, UnixStream) {
+) -> (Machine, UnixStream) {
     let config = MachineConfig {
         ram_bytes: 256 << 20,
         vcpus: 1,
@@ -161,20 +179,17 @@ fn start(
             ..Default::default()
         },
     };
-    let mut kernel = File::open(fixture.join("vmlinux")).unwrap();
-    let prepared = X86_64Machine::build(config, &mut kernel).unwrap();
+    let mut kernel = File::open(fixture.join(FIXTURE.1)).unwrap();
+    let prepared = Machine::build(config, &mut kernel).unwrap();
     let socket = prepared.take_agent_channel().unwrap();
     socket.set_read_timeout(Some(WAIT)).unwrap();
     socket.set_write_timeout(Some(WAIT)).unwrap();
     (prepared.start().unwrap(), socket)
 }
 
-fn hello(machine: &X86_64Machine, socket: UnixStream) -> Client<UnixStream, UnixStream> {
+fn hello(machine: &Machine, socket: UnixStream) -> Client<UnixStream, UnixStream> {
     assert!(
-        machine.wait_console(
-            b"serving on /dev/hvc1",
-            Instant::now() + Duration::from_secs(60)
-        ),
+        machine.wait_console(b"serving on /dev/hvc1", Instant::now() + 3 * WAIT),
         "{}",
         String::from_utf8_lossy(&machine.console_output().snapshot())
     );
@@ -208,7 +223,7 @@ fn guest_agent_serves_on_the_second_console() {
     // still be refused for it.
     let deadline = Instant::now() + WAIT;
     loop {
-        match client.quiesce(1, Duration::from_secs(10)) {
+        match client.quiesce(1, WAIT / 2) {
             Ok(()) => break,
             Err(ClientError::Refused { message, .. })
                 if message.contains("an exec is running") && Instant::now() < deadline =>
@@ -350,10 +365,19 @@ fn pid_one_reports_the_failed_mount_and_halts() {
     ) else {
         return;
     };
+    #[cfg(target_arch = "x86_64")]
     assert!(
         machine.wait_serial(b"System halted", Instant::now() + WAIT),
         "{}",
         String::from_utf8_lossy(&machine.serial_output().snapshot())
+    );
+    // PSCI gives an arm64 guest a power-off the monitor sees.
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(
+        machine.wait_exit(Instant::now() + WAIT),
+        Some(MachineExit::PowerOff),
+        "{}",
+        String::from_utf8_lossy(&machine.console_output().snapshot())
     );
     let output = machine.console_output().snapshot();
     let console = String::from_utf8_lossy(&output);
@@ -365,12 +389,15 @@ fn pid_one_reports_the_failed_mount_and_halts() {
         ["rvisor-init: mount lower: /dev/does-not-exist: No such file or directory (os error 2)"],
         "{console}"
     );
-    // Without ACPI this kernel halts in the guest. Only the embedder ends the machine.
-    assert_eq!(
-        machine.wait_exit(Instant::now() + Duration::from_millis(250)),
-        None
-    );
-    assert_eq!(machine.stop(), MachineExit::Stopped);
+    // Without ACPI the x86-64 kernel halts in the guest. Only the embedder ends the machine.
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(
+            machine.wait_exit(Instant::now() + Duration::from_millis(250)),
+            None
+        );
+        assert_eq!(machine.stop(), MachineExit::Stopped);
+    }
 }
 
 fn find_debugfs() -> Option<PathBuf> {
@@ -401,22 +428,28 @@ fn debugfs(tool: &Path, image: &Path, request: &str) -> Vec<u8> {
 fn guest_agent_switches_from_initrd_to_overlay_root() {
     let Some(fixture) = fixture() else { return };
     let named = std::env::var_os("RVISOR_VIVID_FIXTURE").is_some();
-    for name in ["vmlinux", "initrd.cpio"] {
+    for name in [FIXTURE.1, "initrd.cpio"] {
         if !fixture.join(name).try_exists().unwrap() {
             assert!(!named, "the named fixture has no {name}");
             eprintln!("skipping guest agent test: fixture has no {name}");
             return;
         }
     }
-    let Some(tool) = find_debugfs() else {
-        eprintln!("skipping guest agent test: no debugfs found (set RVISOR_VIVID_DEBUGFS)");
-        return;
+    let tool = find_debugfs();
+    let busybox = match (std::env::var_os("RVISOR_VIVID_BUSYBOX"), &tool) {
+        (Some(path), _) => fs::read(path).expect("read RVISOR_VIVID_BUSYBOX"),
+        (None, Some(tool)) => debugfs(tool, &fixture.join("rootfs.ext4"), "cat /bin/busybox"),
+        (None, None) => {
+            eprintln!(
+                "skipping guest agent test: no debugfs found (set RVISOR_VIVID_DEBUGFS or RVISOR_VIVID_BUSYBOX)"
+            );
+            return;
+        }
     };
     let initrd = fs::read(fixture.join("initrd.cpio")).unwrap();
     let tmp = TempDir::new();
     let lower = tmp.0.join("lower.erofs");
     let upper = tmp.0.join("upper.ext4");
-    let busybox = debugfs(&tool, &fixture.join("rootfs.ext4"), "cat /bin/busybox");
     assert!(
         busybox.starts_with(b"\x7fELF"),
         "fixture has no BusyBox binary"
@@ -481,7 +514,25 @@ fn guest_agent_switches_from_initrd_to_overlay_root() {
         exec(&["/busybox", "cat", "/written"]),
         exited(0, b"from-upper\n", b"")
     );
+    // The upper device mounted a second time: what the overlay wrote is on it, BusyBox is not.
+    assert_eq!(
+        exec(&[
+            "/busybox",
+            "sh",
+            "-c",
+            "/busybox mkdir /run/disk && /busybox mount -t ext4 /dev/vdb /run/disk && \
+             /busybox cat /run/disk/upper/written && /busybox ls /run/disk/upper"
+        ]),
+        exited(0, b"from-upper\nwritten\n", b"")
+    );
     assert_eq!(machine.stop(), MachineExit::Stopped);
+    assert!(before == fs::read(&lower).unwrap(), "EROFS lower changed");
+    let Some(tool) = tool else {
+        eprintln!(
+            "cpio /init served from the overlay root; lower exec and ext4 write verified in the guest, and no debugfs to read the upper's file on the host"
+        );
+        return;
+    };
     assert_eq!(
         debugfs(&tool, &upper, "cat /upper/written"),
         b"from-upper\n",
@@ -496,6 +547,5 @@ fn guest_agent_switches_from_initrd_to_overlay_root() {
         !entries.split_whitespace().any(|name| name == "busybox"),
         "BusyBox must exist only on the lower: {entries}"
     );
-    assert!(before == fs::read(&lower).unwrap(), "EROFS lower changed");
     eprintln!("cpio /init served from the overlay root; lower exec and ext4 write verified");
 }

@@ -8,7 +8,9 @@
 # The selectors default to `--test kvm_machine_arm64`. Needs curl, cpio, python3, and either
 # qemu-system-aarch64 on PATH or docker (EL2_QEMU_IMAGE names an Alpine image to install it in).
 # Optional `EL2_PACKAGE` selects the workspace crate whose tests are built (default:
-# `rvisor-kernel-platform`; must match `^[a-z][a-z0-9-]*$`).
+# `rvisor-kernel-platform`; must match `^[a-z][a-z0-9-]*$`). A crate whose tests depend on `ring`
+# (`rvisor-vivid`) needs a C compiler for the target in the environment:
+# `CC_aarch64_unknown_linux_musl=clang AR_aarch64_unknown_linux_musl=llvm-ar`.
 # Optional `EL2_FILES` names a host directory whose regular files directly inside it, other than
 # dotfiles, are copied into the guest at `/files` (a relative path is taken from the repository
 # root; a symlink to a regular file is copied as that file).
