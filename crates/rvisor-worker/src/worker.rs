@@ -2716,6 +2716,38 @@ fn reconcile_gpu_jobs(
     recovery.map(|()| recovered)
 }
 
+fn host_gpu_slots(root: &Path, log: &mut impl Write) -> Vec<rvisor_warden_gpu::scrub::GpuSlotKey> {
+    let nv = match rvisor_warden_gpu::inventory::host_gpu_inventory(root) {
+        Ok(inv) => inv.nvidia,
+        Err(err) => {
+            let _ = writeln!(
+                log,
+                "rvisor-worker: GPU inventory: {err}; no GPU job is served until the worker is restarted"
+            );
+            None
+        }
+    };
+    let Some(nv) = nv else {
+        return Vec::new();
+    };
+    let unreadable = nv
+        .gpu_errors
+        .iter()
+        .map(|card| (&card.bus_location, card.error.as_str()));
+    let unnamed = nv
+        .gpus
+        .iter()
+        .filter(|gpu| !gpu.excluded && gpu.uuid.is_none())
+        .map(|gpu| (&gpu.bus_location, "no usable `GPU UUID`"));
+    for (card, error) in unreadable.chain(unnamed) {
+        let _ = writeln!(
+            log,
+            "rvisor-worker: GPU inventory: card {card}: {error}; it serves no job until the worker is restarted"
+        );
+    }
+    nv.assignable_slots()
+}
+
 fn open_host_gpu_cleanup(
     gpu_count: u16,
     broker_root: Option<&Path>,
@@ -2727,30 +2759,7 @@ fn open_host_gpu_cleanup(
     if gpu_count == 0 && broker_root.is_none() {
         return Ok((GpuCleanupHook::default_for_gpu_count(0), None));
     }
-    let slots = match rvisor_warden_gpu::inventory::host_gpu_inventory(
-        broker_root.unwrap_or(Path::new("/")),
-    ) {
-        Ok(inv) => inv
-            .nvidia
-            .map(|nv| {
-                for card in &nv.gpu_errors {
-                    let _ = writeln!(
-                        log,
-                        "rvisor-worker: GPU inventory: card {}: {}; it serves no job until the worker is restarted",
-                        card.bus_location, card.error
-                    );
-                }
-                nv.assignable_slots()
-            })
-            .unwrap_or_default(),
-        Err(err) => {
-            let _ = writeln!(
-                log,
-                "rvisor-worker: GPU inventory: {err}; no GPU job is served until the worker is restarted"
-            );
-            Vec::new()
-        }
-    };
+    let slots = host_gpu_slots(broker_root.unwrap_or(Path::new("/")), log);
     let stop = command.as_ref().map(|cmd| cmd.stop.clone());
     let adapter = Arc::new(match command {
         Some(cmd) => PersistedGpuScrubAdapter::open_for_worker(
@@ -6753,34 +6762,50 @@ mod tests {
     }
 
     #[test]
-    fn gpu_scrub_card_read_error_names_the_card_once() {
+    fn gpu_scrub_a_card_that_gives_no_slot_is_named_once_and_the_others_serve() {
+        use rvisor_warden_gpu::{inventory::parse_gpu_uuid, scrub::GpuSlotKey};
+
         let tmp = TestTempDir::new("gpu-card-error");
         let root = tmp.0.join("sysfs");
-        let card = root.join("proc/driver/nvidia/gpus/0000:01:00.0");
-        fs::create_dir_all(card.join("information")).unwrap();
+        let gpus = root.join("proc/driver/nvidia/gpus");
+        fs::create_dir_all(&gpus).unwrap();
         fs::write(
             root.join("proc/driver/nvidia/version"),
             "NVRM version: NVIDIA UNIX x86_64 580.105.08",
         )
         .unwrap();
+        let uuid = "GPU-11111111-2222-3333-4444-555555555555";
+        let card = |minor: u32, rest: &str| {
+            let bus = format!("0000:0{minor}:00.0");
+            fs::create_dir(gpus.join(&bus)).unwrap();
+            fs::write(
+                gpus.join(&bus).join("information"),
+                format!("Model: NVIDIA H100\nDevice Minor: {minor}\nBus Location: {bus}\n{rest}"),
+            )
+            .unwrap();
+        };
+        fs::create_dir_all(gpus.join("0000:00:00.0/information")).unwrap();
+        let unreadable = fs::read_to_string(gpus.join("0000:00:00.0/information")).unwrap_err();
+        card(1, &format!("GPU UUID: {uuid}\n"));
+        card(2, "");
+        card(3, "GPU UUID: GPU-????\n");
+        card(4, "GPU Excluded: Yes\n");
+
         let mut log = Vec::new();
-        let (hook, _) = open_host_gpu_cleanup(
-            1,
-            Some(&root),
-            tmp.0.join("marks"),
-            None,
-            Ok(HashSet::new()),
-            &mut log,
-        )
-        .unwrap();
-        let log = String::from_utf8(log).unwrap();
-        assert_eq!(log.lines().count(), 1, "{log}");
-        assert!(
-            log.starts_with("rvisor-worker: GPU inventory: card 0000:01:00.0: ")
-                && log.ends_with("; it serves no job until the worker is restarted\n"),
-            "{log}"
+        let slots = host_gpu_slots(&root, &mut log);
+        assert_eq!(
+            slots,
+            [GpuSlotKey::whole_gpu(1, parse_gpu_uuid(uuid).unwrap())]
         );
-        assert_eq!(hook.clean_slot_count(), 0);
+        let restart = "it serves no job until the worker is restarted";
+        assert_eq!(
+            String::from_utf8(log).unwrap(),
+            format!(
+                "rvisor-worker: GPU inventory: card 0000:00:00.0: {unreadable}; {restart}\n\
+                 rvisor-worker: GPU inventory: card 0000:02:00.0: no usable `GPU UUID`; {restart}\n\
+                 rvisor-worker: GPU inventory: card 0000:03:00.0: no usable `GPU UUID`; {restart}\n"
+            )
+        );
     }
 
     #[test]
