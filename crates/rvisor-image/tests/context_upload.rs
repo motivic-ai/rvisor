@@ -542,6 +542,9 @@ fn copy_step_keys_match_through_the_tar_chunk_cap_and_repeat_per_transport() {
         ("small", b"pack".as_slice()),
         ("at-cap", &[0x11; 16]),
         ("large", &[0x22; 17]),
+        // Tar packs this with `small` in one blob; the digest commit packs each directory
+        // apart. A key made of the pack's id would differ.
+        ("dir/other", b"abc"),
     ];
     let tar = build_tar(&files.map(|(path, data)| TarSpec::File {
         path,
@@ -599,11 +602,12 @@ fn copy_step_keys_match_through_the_tar_chunk_cap_and_repeat_per_transport() {
     };
     let tar_first = tar_keys();
     let digest_first = digest_keys();
-    let [tar_small, tar_at_cap, tar_large] = tar_first;
-    let [digest_small, digest_at_cap, digest_large] = digest_first;
+    let [tar_small, tar_at_cap, tar_large, tar_other] = tar_first;
+    let [digest_small, digest_at_cap, digest_large, digest_other] = digest_first;
     assert_eq!(tar_small, digest_small);
     assert_eq!(tar_at_cap, digest_at_cap);
     assert_ne!(tar_large, digest_large);
+    assert_eq!(tar_other, digest_other);
     assert_eq!(tar_keys(), tar_first);
     assert_eq!(digest_keys(), digest_first);
 }

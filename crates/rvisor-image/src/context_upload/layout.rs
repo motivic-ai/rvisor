@@ -148,12 +148,18 @@ impl ContextLayout {
                 unreachable!()
             };
             let small = size <= opts.pack_limit() as u64;
-            if self == Self::Direct || (self == Self::HybridDirectory && !small) {
-                let len = u32::try_from(size).map_err(|_| {
+            // An extent's length is 32 bits. A longer file is an error only where the layout
+            // has no other way to store it.
+            let direct = match (self, u32::try_from(size)) {
+                (Self::Direct, len) => Some(len.map_err(|_| {
                     ContextUploadError::InvalidInput(format!(
                         "file {path:?} exceeds direct extent length"
                     ))
-                })?;
+                })?),
+                (Self::HybridDirectory, Ok(len)) if !small => Some(len),
+                _ => None,
+            };
+            if let Some(len) = direct {
                 let slices = if len == 0 {
                     Vec::new()
                 } else {
@@ -172,7 +178,7 @@ impl ContextLayout {
                 };
                 groups.entry(group).or_default().push(content);
             }
-            // Large files in the two packed layouts follow the ordinary ingest split path.
+            // The other large files follow the ordinary ingest split path.
         }
         for files in groups.into_values() {
             let mut packer = ExtentPacker::new(store, opts.blob_cap)?;

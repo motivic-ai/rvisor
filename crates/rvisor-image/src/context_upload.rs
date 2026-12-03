@@ -1484,6 +1484,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_hybrid_layout_leaves_a_file_too_long_for_one_extent_to_the_chunker() {
+        let big = || {
+            BTreeMap::from([(
+                "big".to_string(),
+                PreparedEntry {
+                    mode: 0o644,
+                    mtime_sec: 0,
+                    kind: PreparedKind::File(FileContent::DataBlob {
+                        size: u64::from(u32::MAX) + 1,
+                        blob_id: hash_data(b""),
+                    }),
+                },
+            )])
+        };
+        let store = rvisor_blob::MemoryStore::new();
+        let opts = IngestOptions::default();
+
+        let mut entries = big();
+        ContextLayout::HybridDirectory
+            .prepare(&store, &mut entries, &opts)
+            .unwrap();
+        assert!(matches!(
+            entries["big"].kind,
+            PreparedKind::File(FileContent::DataBlob { .. })
+        ));
+        assert!(
+            ContextLayout::Direct
+                .prepare(&store, &mut big(), &opts)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn strict_pax_timestamp_edge_cases() {
         assert_eq!(parse_pax_timestamp_strict("0"), Some((0, 0)));
         assert_eq!(parse_pax_timestamp_strict("-0"), Some((0, 0)));

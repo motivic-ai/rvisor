@@ -11603,7 +11603,7 @@ the receiver process's own CPU time across the upload. "New in store" is what th
 In all 300 uploads the listing fetched back from the receiver matched the tree's manifest, the context id was the
 same across variants for the same scenario, and no connection was re-opened.
 
-Update (2026-12-02). With the hybrid digest layout from #1804, each transport reproduces its own context ID. Both must reproduce the source manifest. [Context ID decision](https://github.com/motivic-ai/rvisor/issues/2445)
+Update (2026-12-02). All 300 uploads above used the previous path-order layout for digest commits. With the hybrid digest layout from #1804, each transport reproduces its own context ID. Both must reproduce the source manifest. [Context ID decision](https://github.com/motivic-ai/rvisor/issues/2445)
 
 ### What Is Decided vs Open
 
