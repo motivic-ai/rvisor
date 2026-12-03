@@ -96,9 +96,12 @@ pub enum SwitchUpgradeError {
     InvalidWire(&'static str),
     /// Unsupported upgrade wire protocol version.
     UnsupportedVersion(u16),
-    /// Phase 2 commit sandbox set did not match Phase 1 prepared descriptors.
+    /// A committed sandbox had no prepared handover state from Phase 1 (for example, it was
+    /// registered on the active switch after the prepare). Reported per-job in
+    /// [`ImportedSwitch::left_out`].
     SandboxMismatch(JobId),
-    /// The sandbox was registered again between the prepare and the commit.
+    /// The sandbox was registered again between the prepare and the commit. Reported per-job in
+    /// [`ImportedSwitch::left_out`].
     RegistrationSuperseded(JobId),
     /// A prepared sandbox is registered on a home network that is not its job's own.
     HomeNetworkMismatch { job_id: JobId, network_id: u64 },
@@ -878,6 +881,11 @@ impl SandboxImport {
     }
 }
 
+enum CommitCandidate {
+    Ready(Box<SandboxImport>),
+    LeftOut(LeftOutJob),
+}
+
 // Hold a reference even when registration consumes the NIC and then fails.
 #[derive(Default)]
 struct ActivatingPorts(Vec<Arc<SharedMemNicPort>>);
@@ -1058,13 +1066,17 @@ impl Switch {
 // Standby Switch Side (Phase 1 Receive + Abort / Phase 2 Commit)
 // ============================================================================
 
-/// The live switch and the jobs whose NICs it could not take over.
+/// The live switch and the jobs left out of the import.
 pub struct ImportedSwitch {
     pub switch: Switch,
     pub left_out: Vec<LeftOutJob>,
 }
 
 /// A committed job omitted from the live switch, with its rings left open.
+///
+/// Includes jobs whose NIC activation or registration failed, jobs registered on the active
+/// switch after the prepare ([`SwitchUpgradeError::SandboxMismatch`]), and jobs registered
+/// again after the prepare ([`SwitchUpgradeError::RegistrationSuperseded`]).
 #[derive(Debug)]
 pub struct LeftOutJob {
     pub job_id: JobId,
@@ -1315,11 +1327,16 @@ impl StandbySwitch {
         ImportAnchor(self.clock.now_ms())
     }
 
-    /// Authenticate the commit and validate every final token before activating any port.
-    /// Import each job independently. Even if every job is left out, return `Ok` with the
-    /// live switch and each omitted job's error. Their rings remain open. A job registered
-    /// again on the active switch after the prepare fails the whole import with
-    /// [`SwitchUpgradeError::RegistrationSuperseded`].
+    /// Authenticate the commit and validate every retained job's final token before activating
+    /// any port. A malformed commit (including duplicate job IDs or mismatched NIC shape) or an
+    /// invalid final token fails the whole import with every ring left open.
+    ///
+    /// Otherwise, import each prepared job independently. A job registered after the prepare
+    /// ([`SwitchUpgradeError::SandboxMismatch`]), registered again after the prepare
+    /// ([`SwitchUpgradeError::RegistrationSuperseded`]), or failing port activation is left out
+    /// on its own with its error in [`ImportedSwitch::left_out`] (in commit order) and its rings
+    /// left open. Even if every job is left out, return `Ok` with the live switch and each
+    /// omitted job's error.
     ///
     /// Pass this standby's [`Self::import_anchor`] taken before telling the active switch
     /// to commit. Using that pre-snapshot sample for every lease and allowance makes
@@ -1349,15 +1366,26 @@ impl StandbySwitch {
             .map(|sb| (sb.meta.job_id, sb))
             .collect();
 
-        // Consume each prepared entry once so duplicate commit IDs also fail before activation.
-        let mut imports = Vec::with_capacity(commit.sandboxes.len());
+        // Validate every retained job's final token before constructing the switch or activating
+        // any port. Jobs added or re-registered after the prepare are recorded as per-job
+        // omissions in commit order.
+        let mut candidates = Vec::with_capacity(commit.sandboxes.len());
         for delta in commit.sandboxes {
-            let prepared = prepared_by_id
-                .remove(&delta.job_id)
-                .ok_or(SwitchUpgradeError::SandboxMismatch(delta.job_id))?;
+            let Some(prepared) = prepared_by_id.remove(&delta.job_id) else {
+                candidates.push(CommitCandidate::LeftOut(LeftOutJob {
+                    job_id: delta.job_id,
+                    error: SwitchUpgradeError::SandboxMismatch(delta.job_id),
+                }));
+                continue;
+            };
             // The prepared NIC and metadata belong to one registration only.
             if prepared.meta.registration_gen != delta.registration_gen {
-                return Err(SwitchUpgradeError::RegistrationSuperseded(delta.job_id));
+                drop(prepared);
+                candidates.push(CommitCandidate::LeftOut(LeftOutJob {
+                    job_id: delta.job_id,
+                    error: SwitchUpgradeError::RegistrationSuperseded(delta.job_id),
+                }));
+                continue;
             }
             let (port, cursors) = match (prepared.standby_port, delta.shm_cursors) {
                 (Some(port), Some(cursors)) => (port, cursors),
@@ -1366,7 +1394,11 @@ impl StandbySwitch {
                         "non-SHM NicPort cannot be committed across switch self-upgrade",
                     ));
                 }
-                _ => return Err(SwitchUpgradeError::SandboxMismatch(delta.job_id)),
+                _ => {
+                    return Err(SwitchUpgradeError::InvalidWire(
+                        "commit NIC shape does not match prepared sandbox",
+                    ));
+                }
             };
             let meta = prepared.meta;
             let state = ImportedSandboxState::WorkerHeld(
@@ -1380,7 +1412,7 @@ impl StandbySwitch {
                     )
                     .map_err(SwitchError::InvalidStateToken)?,
             );
-            imports.push(SandboxImport {
+            candidates.push(CommitCandidate::Ready(Box::new(SandboxImport {
                 meta,
                 port,
                 cursors,
@@ -1390,7 +1422,7 @@ impl StandbySwitch {
                 // decode_commit_body already validated the IDs and aligned names.
                 mesh_ids: delta.mesh_ids,
                 mesh_names: delta.mesh_names,
-            });
+            })));
         }
 
         let switch = Switch::new(
@@ -1405,10 +1437,15 @@ impl StandbySwitch {
 
         let mut activating = ActivatingPorts::default();
         let mut left_out = Vec::new();
-        for import in imports {
-            let job_id = import.meta.job_id;
-            if let Err(error) = import.activate(&switch, anchor.0, &mut activating) {
-                left_out.push(LeftOutJob { job_id, error });
+        for candidate in candidates {
+            match candidate {
+                CommitCandidate::Ready(import) => {
+                    let job_id = import.meta.job_id;
+                    if let Err(error) = import.activate(&switch, anchor.0, &mut activating) {
+                        left_out.push(LeftOutJob { job_id, error });
+                    }
+                }
+                CommitCandidate::LeftOut(job) => left_out.push(job),
             }
         }
         if !left_out.is_empty() && !commit.location_entries.is_empty() {
@@ -1445,8 +1482,14 @@ fn decode_prepare_body(
         ));
     }
     let mut sandboxes = Vec::with_capacity(count);
+    let mut seen_ids = HashSet::with_capacity(count);
     for _ in 0..count {
         let job_id = r.read_job_id()?;
+        if !seen_ids.insert(job_id) {
+            return Err(SwitchUpgradeError::InvalidWire(
+                "duplicate sandbox id in prepare",
+            ));
+        }
         let registration_gen = r.read_u64()?;
         let tenant_id = r.read_u64()?;
         let _environment_id = r.read_u32()?;
@@ -1552,8 +1595,14 @@ fn decode_commit_body(body: &[u8]) -> Result<DecodedCommit, SwitchUpgradeError> 
         ));
     }
     let mut sandboxes = Vec::with_capacity(count);
+    let mut seen_ids = HashSet::with_capacity(count);
     for _ in 0..count {
         let job_id = r.read_job_id()?;
+        if !seen_ids.insert(job_id) {
+            return Err(SwitchUpgradeError::InvalidWire(
+                "duplicate sandbox id in commit",
+            ));
+        }
         let registration_gen = r.read_u64()?;
         let environment_id = r.read_u32()?;
         let mesh_ids = read_mesh_set(&mut r)?;
@@ -1947,5 +1996,85 @@ mod tests {
             read_location_entries(&mut r_bad),
             Err(SwitchUpgradeError::InvalidWire(_))
         ));
+    }
+
+    #[test]
+    fn decode_prepare_body_rejects_duplicate_sandbox_id() {
+        use crate::policy::{ExportedSandboxState, seal_sandbox_state};
+
+        let key = [0x44; 32];
+        let job_id = JobId::new(1, 7);
+        let policy = EgressPolicy::deny_all();
+        let token = seal_sandbox_state(
+            &ExportedSandboxState {
+                job_id,
+                tenant_id: 7,
+                network_id: 55,
+                policy_digest: policy.digest(),
+                learned_allowances: Vec::new(),
+                flow_verdicts: Vec::new(),
+            },
+            &key,
+            0,
+        );
+
+        let mut body = vec![0u8]; // has_tunnel_socket = false
+        body.extend_from_slice(&2u32.to_le_bytes()); // sandbox_count = 2
+        for registration_gen in [1u64, 2u64] {
+            write_job_id(&mut body, job_id);
+            body.extend_from_slice(&registration_gen.to_le_bytes());
+            body.extend_from_slice(&7u64.to_le_bytes()); // tenant_id
+            body.extend_from_slice(&0u32.to_le_bytes()); // environment_id
+            body.extend_from_slice(&55u64.to_le_bytes()); // network_id
+            write_mesh_set(&mut body, MeshSet::EMPTY);
+            write_mesh_names(&mut body, MeshSet::EMPTY, &MeshNames::EMPTY).unwrap();
+            body.extend_from_slice(&1u64.to_le_bytes()); // epoch
+            body.extend_from_slice(&10_000u64.to_le_bytes()); // remaining_lease_ms
+            body.extend_from_slice(&0u32.to_le_bytes()); // egress_blocks
+            body.extend_from_slice(&0u32.to_le_bytes()); // dedicated_ingress_ips
+            write_egress_policy(&mut body, &policy).unwrap();
+            for _ in 0..4 {
+                body.extend_from_slice(&0u64.to_le_bytes()); // rate_limits
+            }
+            write_bytes(&mut body, &token, MAX_STATE_TOKEN_LEN).unwrap();
+            body.push(1u8); // has_shm_nic
+        }
+        body.extend_from_slice(&0u32.to_le_bytes()); // location_count = 0
+
+        let err = decode_prepare_body(&body, &key)
+            .err()
+            .expect("duplicate job_id in prepare must fail");
+        assert!(
+            matches!(err, SwitchUpgradeError::InvalidWire(msg) if msg.contains("duplicate")),
+            "expected duplicate InvalidWire, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_commit_body_rejects_duplicate_sandbox_id() {
+        let job_id = JobId::new(1, 7);
+        let mut body = Vec::new();
+        body.extend_from_slice(&2u32.to_le_bytes()); // sandbox_count = 2
+        for registration_gen in [1u64, 2u64] {
+            write_job_id(&mut body, job_id);
+            body.extend_from_slice(&registration_gen.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes()); // environment_id
+            write_mesh_set(&mut body, MeshSet::EMPTY);
+            write_mesh_names(&mut body, MeshSet::EMPTY, &MeshNames::EMPTY).unwrap();
+            body.extend_from_slice(&10_000u64.to_le_bytes()); // remaining_lease_ms
+            write_bytes(&mut body, &[], MAX_STATE_TOKEN_LEN).unwrap();
+            body.push(1u8); // has shm_cursors
+            body.extend_from_slice(&1u64.to_le_bytes()); // next_seq
+            body.extend_from_slice(&0u64.to_le_bytes()); // drained_up_to
+        }
+        body.extend_from_slice(&0u32.to_le_bytes()); // location_count = 0
+
+        let err = decode_commit_body(&body)
+            .err()
+            .expect("duplicate job_id in commit must fail");
+        assert!(
+            matches!(err, SwitchUpgradeError::InvalidWire(msg) if msg.contains("duplicate")),
+            "expected duplicate InvalidWire, got {err:?}"
+        );
     }
 }

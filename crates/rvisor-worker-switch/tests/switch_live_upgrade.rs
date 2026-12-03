@@ -4011,7 +4011,7 @@ impl TwoJobUpgrade {
         Self::prepare_after(|_, _| {}, send_prepare, standby_clock)
     }
 
-    /// `setup` runs on the active switch before the prepare is sent. The standby refuses a
+    /// `setup` runs on the active switch before the prepare is sent. The standby leaves out a
     /// job that is registered again after it.
     fn prepare_after(
         setup: impl FnOnce(&Switch, &[(Arc<SharedMemNicPort>, WardenShmNicHandle); 2]),
@@ -4102,15 +4102,6 @@ impl TwoJobUpgrade {
         assert!(wardens.iter().all(|warden| !warden.is_closed()));
         (self.standby, anchor, self.rx, wardens)
     }
-
-    fn commit(self) -> (SwitchUpgradeError, [WardenShmNicHandle; 2]) {
-        let (standby, anchor, rx, wardens) = self.hand_off();
-        let err = standby
-            .commit_from_peer(&rx, anchor)
-            .err()
-            .expect("import must fail");
-        (err, wardens)
-    }
 }
 
 fn send_prepare(active: &Switch, tx: &UnixStream) {
@@ -4132,26 +4123,34 @@ enum Changed {
 }
 
 #[test]
-fn registration_superseded_by_another_nic_fails_import_with_rings_open() {
+fn registration_superseded_by_another_nic_leaves_only_that_job_out_with_rings_open() {
     check_superseded_registration(Changed::Nic);
 }
 
 #[test]
-fn registration_superseded_on_another_network_fails_import_with_rings_open() {
+fn registration_superseded_on_another_network_leaves_only_that_job_out_with_rings_open() {
     check_superseded_registration(Changed::Network);
 }
 
 #[test]
-fn registration_superseded_by_tenant_and_epoch_fails_import_with_rings_open() {
+fn registration_superseded_by_tenant_and_epoch_leaves_only_that_job_out_with_rings_open() {
     check_superseded_registration(Changed::TenantAndEpoch);
 }
 
 // The second job is registered again between prepare and commit. Its prepared NIC and
-// metadata are stale, so the import fails before any port is activated.
+// metadata are stale, so the standby leaves only that job out with its rings open while
+// continuing to serve the healthy job.
 fn check_superseded_registration(change: Changed) {
-    use std::io::Read;
-
-    let upgrade = TwoJobUpgrade::prepare(send_prepare);
+    let destination = make_udp_transport();
+    let target = destination.local_addr();
+    let upgrade = TwoJobUpgrade::prepare_after(
+        |active, jobs| {
+            TwoJobUpgrade::cache_then_reregister(active, jobs, 0, target);
+            TwoJobUpgrade::cache_then_reregister(active, jobs, 1, target);
+        },
+        send_prepare,
+        Arc::new(ManualClock::new(0)),
+    );
     let second = TwoJobUpgrade::IDS[1];
     let prepared_nic = upgrade.jobs[1].0.clone();
     upgrade.active.unregister_sandbox(second).unwrap();
@@ -4175,28 +4174,265 @@ fn check_superseded_registration(change: Changed) {
         ),
     }
 
-    // Activation clears the consumer's waiting bit. An armed TX notification surviving the
-    // rejection distinguishes checking every job first from activating and then detaching.
-    let first = &upgrade.jobs[0].0;
-    let (fds, _) = first.try_clone_handover_fds().unwrap();
-    let mut wake = std::fs::File::from(fds.tx_wake_rx_fd);
-    assert!(first.arm_tx_wakeup().unwrap());
-
-    let (err, mut wardens) = upgrade.commit();
+    let (standby, anchor, rx, mut wardens) = upgrade.hand_off();
+    let imported = standby.commit_from_peer(&rx, anchor).unwrap();
+    let [job] = imported.left_out.as_slice() else {
+        panic!("unexpected omissions: {:?}", imported.left_out)
+    };
+    assert_eq!(job.job_id, second);
     assert!(
-        matches!(err, SwitchUpgradeError::RegistrationSuperseded(job) if job == second),
-        "{err:?}"
+        matches!(job.error, SwitchUpgradeError::RegistrationSuperseded(id) if id == second),
+        "{job:?}"
     );
-    assert_wardens_can_send(&mut wardens);
+    assert_one_job_served(&imported.switch, &mut wardens, 1);
     if let Some(mut warden) = other_warden {
         assert!(!warden.is_closed(), "the replacement NIC saw a closed ring");
         warden.tx_send(&NicFrame::new_ip(vec![0x45; 20])).unwrap();
     }
+    assert_eq!(imported.switch.cached_location(second), None);
+    assert!(
+        imported
+            .switch
+            .cached_location(TwoJobUpgrade::IDS[0])
+            .is_some()
+    );
+}
+
+#[test]
+fn job_registered_after_prepare_leaves_only_that_job_out_with_rings_open() {
+    let destination = make_udp_transport();
+    let target = destination.local_addr();
+    let upgrade = TwoJobUpgrade::prepare(send_prepare);
+    let new_job = JobId::new(1, 3);
+    let (new_port, mut new_warden) = SharedMemNicPort::pair().unwrap();
+    let new_port = Arc::new(new_port);
+    TwoJobUpgrade::register(&upgrade.active, new_job, 55, new_port.clone());
+    // Cache a location entry for the post-prepare job so we verify it is excluded on commit.
+    upgrade
+        .active
+        .begin_move_out(new_job, 0, 2, target, 1, PlacementEpoch(2))
+        .unwrap();
+    TwoJobUpgrade::register(&upgrade.active, new_job, 55, new_port);
+    assert!(upgrade.active.cached_location(new_job).is_some());
+
+    let anchor = upgrade.standby.import_anchor();
+    assert_eq!(
+        upgrade
+            .active
+            .commit_upgrade_handover(&upgrade.tx)
+            .unwrap()
+            .shm_port_count,
+        3
+    );
+    let mut wardens = upgrade.jobs.map(|(_, warden)| warden);
+    let imported = upgrade
+        .standby
+        .commit_from_peer(&upgrade.rx, anchor)
+        .unwrap();
+    assert_eq!(imported.switch.registered_sandbox_count(), 2);
+    let [job] = imported.left_out.as_slice() else {
+        panic!("unexpected omissions: {:?}", imported.left_out)
+    };
+    assert_eq!(job.job_id, new_job);
+    assert!(
+        matches!(job.error, SwitchUpgradeError::SandboxMismatch(id) if id == new_job),
+        "{job:?}"
+    );
+    assert_eq!(imported.switch.cached_location(new_job), None);
+    assert!(!new_warden.is_closed());
+    new_warden
+        .tx_send(&NicFrame::new_ip(vec![0x45; 20]))
+        .unwrap();
+    assert_eq!(imported.switch.poll_sandbox_tx(), 0);
+
+    for (idx, &id) in TwoJobUpgrade::IDS.iter().enumerate() {
+        let ip = imported.switch.address_config().sandbox_ipv6(id);
+        let (_, reply) = query_dns_aaaa_wire_shm(
+            &imported.switch,
+            &mut wardens[idx],
+            ip,
+            (idx + 1) as u16,
+            &format_sandbox_internal_name(id),
+        );
+        assert_eq!(parse_single_aaaa_answer(&reply), ip);
+    }
+}
+
+#[test]
+fn all_jobs_superseded_or_unprepared_return_empty_switch_in_commit_order_with_rings_open() {
+    let upgrade = TwoJobUpgrade::prepare(send_prepare);
+    let first = TwoJobUpgrade::IDS[0];
+    let second = TwoJobUpgrade::IDS[1];
+    let new_job = JobId::new(1, 3);
+    // Keep the original active NIC handles alive so dropping them does not close their rings.
+    let _prepared_nics = upgrade.jobs.each_ref().map(|(port, _)| port.clone());
+
+    upgrade.active.unregister_sandbox(first).unwrap();
+    let (new_port0, mut new_warden0) = SharedMemNicPort::pair().unwrap();
+    TwoJobUpgrade::register(&upgrade.active, first, 55, Arc::new(new_port0));
+
+    upgrade.active.unregister_sandbox(second).unwrap();
+
+    let (new_port3, mut new_warden3) = SharedMemNicPort::pair().unwrap();
+    TwoJobUpgrade::register(&upgrade.active, new_job, 55, Arc::new(new_port3));
+
+    let (standby, anchor, rx, mut wardens) = upgrade.hand_off();
+    let imported = standby.commit_from_peer(&rx, anchor).unwrap();
+    assert_eq!(imported.switch.registered_sandbox_count(), 0);
+    let [omitted0, omitted1] = imported.left_out.as_slice() else {
+        panic!("unexpected omissions: {:?}", imported.left_out)
+    };
+    assert_eq!(omitted0.job_id, first);
+    assert!(
+        matches!(omitted0.error, SwitchUpgradeError::RegistrationSuperseded(id) if id == first),
+        "{omitted0:?}"
+    );
+    assert_eq!(omitted1.job_id, new_job);
+    assert!(
+        matches!(omitted1.error, SwitchUpgradeError::SandboxMismatch(id) if id == new_job),
+        "{omitted1:?}"
+    );
+    assert_wardens_can_send(&mut wardens);
+    for warden in [&mut new_warden0, &mut new_warden3] {
+        assert!(!warden.is_closed());
+        warden.tx_send(&NicFrame::new_ip(vec![0x45; 20])).unwrap();
+    }
+}
+
+fn build_signed_commit_envelope(key: &[u8; 32], entries: &[(JobId, u64, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for &(job_id, registration_gen, sealed_state_token) in entries {
+        body.extend_from_slice(&job_id.shard.to_le_bytes());
+        body.extend_from_slice(&job_id.sequence.to_le_bytes());
+        body.extend_from_slice(&registration_gen.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes()); // environment_id
+        body.push(0u8); // empty mesh_ids
+        body.extend_from_slice(&10_000u64.to_le_bytes()); // remaining_lease_ms
+        body.extend_from_slice(&(sealed_state_token.len() as u32).to_le_bytes());
+        body.extend_from_slice(sealed_state_token);
+        body.push(1u8); // has shm_cursors
+        body.extend_from_slice(&1u64.to_le_bytes()); // next_seq
+        body.extend_from_slice(&0u64.to_le_bytes()); // drained_up_to
+    }
+    body.extend_from_slice(&0u32.to_le_bytes()); // location_count
+
+    let mut wire = Vec::with_capacity(8 + body.len() + 32);
+    wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+    wire.extend_from_slice(&SWITCH_UPGRADE_VERSION.to_le_bytes());
+    wire.push(2u8); // MSG_PHASE2_COMMIT
+    wire.push(0u8);
+    wire.extend_from_slice(&body);
+    let tag = hmac_sha256(key, &wire);
+    wire.extend_from_slice(&tag);
+    wire
+}
+
+fn seal_deny_all_state(key: &[u8; 32], job_id: JobId) -> Vec<u8> {
+    let policy = EgressPolicy::deny_all();
+    rvisor_worker_switch::seal_sandbox_state(
+        &rvisor_worker_switch::ExportedSandboxState {
+            job_id,
+            tenant_id: 7,
+            network_id: 55,
+            policy_digest: policy.digest(),
+            learned_allowances: Vec::new(),
+            flow_verdicts: Vec::new(),
+        },
+        key,
+        0,
+    )
+}
+
+#[test]
+fn duplicate_job_id_in_commit_fails_whole_import_with_rings_open() {
+    use std::io::Read;
+
+    let key = [0x52; 32];
+    let upgrade = TwoJobUpgrade::prepare(send_prepare);
+    let first_id = TwoJobUpgrade::IDS[0];
+    let token = seal_deny_all_state(&key, first_id);
+
+    // Arm TX notification on job 0 to verify no port is activated before rejection.
+    let (fds, _) = upgrade.jobs[0].0.try_clone_handover_fds().unwrap();
+    let mut wake = std::fs::File::from(fds.tx_wake_rx_fd);
+    assert!(upgrade.jobs[0].0.arm_tx_wakeup().unwrap());
+
+    let wire = build_signed_commit_envelope(&key, &[(first_id, 1, &token), (first_id, 1, &token)]);
+    let anchor = upgrade.standby.import_anchor();
+    rvisor_ring::send_all_fds(upgrade.tx.as_fd(), &wire, &[]).unwrap();
+
+    let err = upgrade
+        .standby
+        .commit_from_peer(&upgrade.rx, anchor)
+        .err()
+        .expect("duplicate job_id in commit must fail whole import");
+    assert!(
+        matches!(err, SwitchUpgradeError::InvalidWire(msg) if msg.contains("duplicate")),
+        "{err:?}"
+    );
+    let mut wardens = upgrade.jobs.map(|(_, warden)| warden);
+    assert_wardens_can_send(&mut wardens);
     assert!(
         wake.read(&mut [0; 8])
             .expect("first job's TX wake must remain armed")
             > 0
     );
+}
+
+#[test]
+fn invalid_final_token_with_superseded_and_unprepared_jobs_fails_whole_import_with_rings_open() {
+    use rvisor_worker_switch::SwitchError;
+    use std::io::Read;
+
+    let key = [0x52; 32];
+    let first_id = TwoJobUpgrade::IDS[0];
+    let second_id = TwoJobUpgrade::IDS[1];
+    let new_job = JobId::new(1, 3);
+    let valid_first = seal_deny_all_state(&key, first_id);
+    let mut tampered_second = seal_deny_all_state(&key, second_id);
+    *tampered_second.last_mut().unwrap() ^= 0xff;
+
+    // Run once with job 0 superseded and once with job 0 healthy, both alongside an unprepared
+    // job and a tampered final token on job 1. In both cases the entire import must fail before
+    // activating any port, keeping job 0's armed TX wake and all rings intact.
+    for first_gen in [99u64, 1u64] {
+        let upgrade = TwoJobUpgrade::prepare(send_prepare);
+        let (fds, _) = upgrade.jobs[0].0.try_clone_handover_fds().unwrap();
+        let mut wake = std::fs::File::from(fds.tx_wake_rx_fd);
+        assert!(upgrade.jobs[0].0.arm_tx_wakeup().unwrap());
+
+        let wire = build_signed_commit_envelope(
+            &key,
+            &[
+                (first_id, first_gen, &valid_first),
+                (new_job, 1, &valid_first),
+                (second_id, 2, &tampered_second),
+            ],
+        );
+        let anchor = upgrade.standby.import_anchor();
+        rvisor_ring::send_all_fds(upgrade.tx.as_fd(), &wire, &[]).unwrap();
+
+        let err = upgrade
+            .standby
+            .commit_from_peer(&upgrade.rx, anchor)
+            .err()
+            .expect("invalid final token must fail whole import");
+        assert!(
+            matches!(
+                err,
+                SwitchUpgradeError::Switch(SwitchError::InvalidStateToken(_))
+            ),
+            "first_gen={first_gen}: {err:?}"
+        );
+        let mut wardens = upgrade.jobs.map(|(_, warden)| warden);
+        assert_wardens_can_send(&mut wardens);
+        assert!(
+            wake.read(&mut [0; 8])
+                .expect("first job's TX wake must remain armed")
+                > 0
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
