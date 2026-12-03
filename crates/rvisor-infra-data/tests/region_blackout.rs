@@ -1593,16 +1593,18 @@ fn a_fence_raised_by_a_grant_holds_on_the_next_leader() {
         }
     }
     let first = &cluster.replicas[&leader1].svc;
-    first.verify_grant(&signed(1)).expect("the first placement");
     first
-        .verify_grant(&signed(2))
+        .verify_grant(&signed(1), HOLDER)
+        .expect("the first placement");
+    first
+        .verify_grant(&signed(2), HOLDER)
         .expect("the second placement");
 
     cluster.stop_node(leader1);
     let leader2 = cluster.wait_for_leader(Duration::from_secs(10));
     assert_ne!(leader2, leader1);
     let next = &cluster.replicas[&leader2].svc;
-    let err = next.verify_grant(&signed(1)).unwrap_err();
+    let err = next.verify_grant(&signed(1), HOLDER).unwrap_err();
     assert!(matches!(err, DataError::FencingTokenStale(_)), "{err:?}");
     assert_eq!(
         next.highest_fence(job),
@@ -1611,7 +1613,7 @@ fn a_fence_raised_by_a_grant_holds_on_the_next_leader() {
             epoch: 2
         })
     );
-    next.verify_grant(&signed(2))
+    next.verify_grant(&signed(2), HOLDER)
         .expect("the current placement");
 
     let follower = cluster
@@ -1622,10 +1624,12 @@ fn a_fence_raised_by_a_grant_holds_on_the_next_leader() {
         .1;
     for epoch in [1, 2, 3] {
         assert!(
-            matches!(follower.svc.verify_grant(&signed(epoch)), Err(DataError::NotLeader { leader_addr, .. }) if leader_addr == cluster.replicas[&leader2].client_addr)
+            matches!(follower.svc.verify_grant(&signed(epoch), HOLDER), Err(DataError::NotLeader { leader_addr, .. }) if leader_addr == cluster.replicas[&leader2].client_addr)
         );
     }
 }
+
+const HOLDER: &str = "spiffe://rvisor.test/region/r/worker/w-1";
 
 fn signed_grants(cluster: &RaftCluster) -> (JobId, impl Fn(u64) -> Vec<u8> + use<>) {
     placement_grants(
@@ -1647,7 +1651,6 @@ fn placement_grants(
         assert!(svc.require_grants(DataGrantVerifier::new([issuer.active_public_key()]), "aud"));
     }
     let job = JobId::new(2, 9);
-    const HOLDER: &str = "spiffe://rvisor.test/region/r/worker/w-1";
     let signed = move |epoch: u64| {
         issuer
             .issue(&DataGrant {
@@ -1682,7 +1685,7 @@ fn grant_admission_on_an_isolated_follower_redirects_even_an_equal_pair() {
         .find(|(id, _)| **id != leader)
         .unwrap()
         .1;
-    head.svc.verify_grant(&signed(1)).unwrap();
+    head.svc.verify_grant(&signed(1), HOLDER).unwrap();
     wait_until(Duration::from_secs(5), "follower learned epoch one", || {
         follower.svc.sync_from_log().unwrap();
         follower
@@ -1691,10 +1694,10 @@ fn grant_admission_on_an_isolated_follower_redirects_even_an_equal_pair() {
             .is_some_and(|f| f.epoch == 1)
     });
     follower.raft.set_partitioned(true);
-    head.svc.verify_grant(&signed(2)).unwrap();
+    head.svc.verify_grant(&signed(2), HOLDER).unwrap();
     for epoch in [1, 3] {
         assert!(
-            matches!(follower.svc.verify_grant(&signed(epoch)), Err(DataError::NotLeader { leader_addr, .. }) if leader_addr == head.client_addr)
+            matches!(follower.svc.verify_grant(&signed(epoch), HOLDER), Err(DataError::NotLeader { leader_addr, .. }) if leader_addr == head.client_addr)
         );
     }
 }
@@ -1705,7 +1708,7 @@ fn grant_admission_on_a_deposed_leader_requires_a_current_barrier() {
     let (_, signed) = signed_grants(&cluster);
     let leader = cluster.wait_for_leader(Duration::from_secs(10));
     let old = &cluster.replicas[&leader];
-    old.svc.verify_grant(&signed(1)).unwrap();
+    old.svc.verify_grant(&signed(1), HOLDER).unwrap();
     old.raft.set_partitioned(true);
     let mut successor = None;
     wait_until(Duration::from_secs(10), "another majority leader", || {
@@ -1718,10 +1721,14 @@ fn grant_admission_on_a_deposed_leader_requires_a_current_barrier() {
             .map(|(_, member)| member);
         successor.is_some()
     });
-    successor.unwrap().svc.verify_grant(&signed(2)).unwrap();
+    successor
+        .unwrap()
+        .svc
+        .verify_grant(&signed(2), HOLDER)
+        .unwrap();
     assert!(old.raft.is_leader());
     assert!(!old.raft.has_lease());
-    let refused = old.svc.verify_grant(&signed(1));
+    let refused = old.svc.verify_grant(&signed(1), HOLDER);
     old.raft.set_partitioned(false);
     assert!(matches!(
         refused,
@@ -1736,7 +1743,7 @@ fn grant_ping_on_a_follower_after_the_raise_returns_only_liveness() {
     let (job, signed) = signed_grants(&cluster);
     let leader = cluster.wait_for_leader(Duration::from_secs(10));
     let old = &cluster.replicas[&leader];
-    let low = old.svc.verify_grant(&signed(1)).unwrap();
+    let low = old.svc.verify_grant(&signed(1), HOLDER).unwrap();
     let target = *cluster.replicas.keys().find(|id| **id != leader).unwrap();
     old.raft_log
         .transfer_leadership(Some(target), Duration::from_secs(5))
@@ -1744,7 +1751,7 @@ fn grant_ping_on_a_follower_after_the_raise_returns_only_liveness() {
     assert_eq!(cluster.wait_for_leader(Duration::from_secs(10)), target);
     cluster.replicas[&target]
         .svc
-        .verify_grant(&signed(2))
+        .verify_grant(&signed(2), HOLDER)
         .unwrap();
     // The old connection still has its member-local handle after this node becomes a follower.
     wait_until(
@@ -1796,9 +1803,9 @@ fn forced_resync_hides_the_snapshot_fence_until_the_suffix_is_applied() {
     )
     .unwrap();
     let (job, signed) = placement_grants(&[&svc], vec![]);
-    let low = svc.verify_grant(&signed(1)).unwrap();
+    let low = svc.verify_grant(&signed(1), HOLDER).unwrap();
     let snapshot = svc.encode_snapshot(1, log.leader_term()).unwrap();
-    svc.verify_grant(&signed(2)).unwrap();
+    svc.verify_grant(&signed(2), HOLDER).unwrap();
     let read = || {
         svc.dispatch_frame_for_caller(
             1,
@@ -1841,7 +1848,7 @@ fn forced_resync_hides_the_snapshot_fence_until_the_suffix_is_applied() {
     assert!(matches!(svc.recover_leadership(), Err(DataError::Io(_))));
     assert!(matches!(read(), Err(DataError::Draining(_))));
     assert!(matches!(
-        svc.verify_grant(&signed(1)),
+        svc.verify_grant(&signed(1), HOLDER),
         Err(DataError::Draining(_))
     ));
     svc.sync_from_log().unwrap();
@@ -1871,7 +1878,7 @@ fn a_raise_waits_for_an_old_writers_wal_handoff() {
             rvisor_protocol::DATA_GRANT_OP_BIT1,
         )],
     );
-    let low = svc.verify_grant(&signed(1)).unwrap();
+    let low = svc.verify_grant(&signed(1), HOLDER).unwrap();
     let high = signed(2);
     const COUNTER_ADD: u8 = 12;
     log.arm(COUNTER_ADD);
@@ -1898,7 +1905,7 @@ fn a_raise_waits_for_an_old_writers_wal_handoff() {
         let (done, reply) = std::sync::mpsc::channel();
         scope.spawn(move || {
             start.send(()).unwrap();
-            done.send(svc.verify_grant(&high)).unwrap();
+            done.send(svc.verify_grant(&high, HOLDER)).unwrap();
         });
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         let early = reply.recv_timeout(Duration::from_millis(250));
@@ -1938,7 +1945,7 @@ fn review_raise_waits_for_serial_counter_set() {
             rvisor_protocol::DATA_GRANT_OP_BIT1,
         )],
     );
-    let low = svc.verify_grant(&signed(1)).unwrap();
+    let low = svc.verify_grant(&signed(1), HOLDER).unwrap();
     let high = signed(2);
     const COUNTER_SET: u8 = 11;
     log.arm(COUNTER_SET);
@@ -1965,7 +1972,7 @@ fn review_raise_waits_for_serial_counter_set() {
         let (done, reply) = std::sync::mpsc::channel();
         scope.spawn(move || {
             start.send(()).unwrap();
-            done.send(svc.verify_grant(&high)).unwrap();
+            done.send(svc.verify_grant(&high, HOLDER)).unwrap();
         });
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         let early = reply.recv_timeout(Duration::from_millis(250));
@@ -2111,11 +2118,11 @@ fn review_ambiguous_raise_same_term() {
             rvisor_protocol::DATA_GRANT_OP_BIT1,
         )],
     );
-    let old = svc.verify_grant(&signed(1)).unwrap();
+    let old = svc.verify_grant(&signed(1), HOLDER).unwrap();
     let term = log.leader_term();
     log.arm.store(true, Ordering::SeqCst);
     assert!(matches!(
-        svc.verify_grant(&signed(2)),
+        svc.verify_grant(&signed(2), HOLDER),
         Err(DataError::Timeout(_))
     ));
     wait_until(
@@ -2130,7 +2137,7 @@ fn review_ambiguous_raise_same_term() {
         },
     );
     let raised = log.replay_from(1).unwrap().last().unwrap().index;
-    let admitted = svc.verify_grant(&signed(1));
+    let admitted = svc.verify_grant(&signed(1), HOLDER);
     let mut body = BinWriter::new();
     body.write_u64(oid);
     body.write_i64(7);
@@ -2250,13 +2257,13 @@ fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
             rvisor_protocol::DATA_GRANT_OP_BIT1,
         )],
     );
-    let old = svc.verify_grant(&signed(1)).unwrap();
+    let old = svc.verify_grant(&signed(1), HOLDER).unwrap();
     let before = log.last_index();
 
     // First epoch-2 presentation times out WITHOUT committing to the log.
     log.arm(WAL_FENCE_RAISE);
     assert!(matches!(
-        svc.verify_grant(&signed(2)),
+        svc.verify_grant(&signed(2), HOLDER),
         Err(DataError::Timeout(_))
     ));
     assert_eq!(log.last_index(), before);
@@ -2264,7 +2271,7 @@ fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
 
     // Lower pair is immediately refused on both presentation and held handle.
     assert!(matches!(
-        svc.verify_grant(&signed(1)),
+        svc.verify_grant(&signed(1), HOLDER),
         Err(DataError::FencingTokenStale(_))
     ));
     let mut body = BinWriter::new();
@@ -2286,14 +2293,14 @@ fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
     assert_eq!(log.last_index(), before);
 
     // Retrying epoch 2 MUST NOT take the equal-fence shortcut; it must commit the raise record.
-    svc.verify_grant(&signed(2)).unwrap();
+    svc.verify_grant(&signed(2), HOLDER).unwrap();
     assert_eq!(log.last_index(), before + 1);
     let committed = log.replay_from(before + 1).unwrap();
     assert_eq!(committed.len(), 1);
     assert_eq!(committed[0].payload[0], WAL_FENCE_RAISE);
 
     // Now that epoch 2 is confirmed committed, presenting it again takes the equal-fence shortcut.
-    svc.verify_grant(&signed(2)).unwrap();
+    svc.verify_grant(&signed(2), HOLDER).unwrap();
     assert_eq!(log.last_index(), before + 1);
 
     // Second site: SessionOpenFenced timing out without committing also marks the fence unconfirmed.
@@ -2325,7 +2332,7 @@ fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
             })
             .unwrap()
     };
-    svc2.verify_grant(&signed2(1)).unwrap();
+    svc2.verify_grant(&signed2(1), HOLDER).unwrap();
     let before2 = log.last_index();
     let mut fenced_req = BinWriter::new();
     fenced_req.write_u64(60_000);
@@ -2349,10 +2356,10 @@ fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
     ));
     assert_eq!(log.last_index(), before2);
     assert!(matches!(
-        svc2.verify_grant(&signed2(1)),
+        svc2.verify_grant(&signed2(1), HOLDER),
         Err(DataError::FencingTokenStale(_))
     ));
-    svc2.verify_grant(&signed2(2)).unwrap();
+    svc2.verify_grant(&signed2(2), HOLDER).unwrap();
     assert_eq!(log.last_index(), before2 + 1);
     let committed2 = log.replay_from(before2 + 1).unwrap();
     assert_eq!(committed2[0].payload[0], WAL_FENCE_RAISE);
@@ -2537,7 +2544,7 @@ fn three_voter_aba_leadership_rejects_paused_old_write() {
 
     // Term T1 on leader A: admit epoch 1 and pause a durable CounterAdd after the fence check,
     // right before proposing to Raft.
-    let old = svc_a.verify_grant(&signed(1)).unwrap();
+    let old = svc_a.verify_grant(&signed(1), HOLDER).unwrap();
     let term_1 = paused_log_a.leader_term();
     paused_log_a.arm(COUNTER_ADD);
 
@@ -2575,7 +2582,7 @@ fn three_voter_aba_leadership_rejects_paused_old_write() {
         assert!(term_2 > term_1);
         cluster.replicas[&id_b]
             .svc
-            .verify_grant(&signed(2))
+            .verify_grant(&signed(2), HOLDER)
             .unwrap();
 
         // Wait for A's Raft actor to apply epoch 2, then move leadership B -> A (term T3).

@@ -480,20 +480,21 @@ impl BenchService {
                     .unwrap()
                     .children
                     .remove(&old_name);
-                if let Some(replaced) = st
+                let replaced = st
                     .inodes
                     .get_mut(&new_parent)
                     .unwrap()
                     .children
                     .insert(new_name, moved_ino)
-                    && replaced != moved_ino
-                {
-                    st.inodes.remove(&replaced);
+                    .filter(|&r| r != moved_ino);
+                if let Some(replaced_ino) = replaced {
+                    st.inodes.remove(&replaced_ino);
                 }
                 let node = st.inodes.get_mut(&moved_ino).unwrap();
                 node.attr.parent = new_parent;
-                Ok(VolumeResponse::Attr {
+                Ok(VolumeResponse::Renamed {
                     attr: node.attr.clone(),
+                    replaced_inode: replaced,
                 })
             }
             _ => Ok(VolumeResponse::Unit),
