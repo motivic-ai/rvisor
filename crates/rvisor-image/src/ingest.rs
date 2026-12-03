@@ -10,11 +10,12 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use flate2::read::GzDecoder;
 use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobMeta, BlobSlice, BlobStore, DEFAULT_BLOB_CAP,
-    DEFAULT_LEAF_SIZE, ExtentPacker, split_fixed,
+    DEFAULT_LEAF_SIZE, ExtentPacker, PackedRuns, split_fixed,
 };
 use sha2::{Digest as _, Sha256};
 use tar::{Archive, EntryType};
@@ -632,6 +633,345 @@ pub fn ingest_rootfs_tar<S: BlobStore + ?Sized>(
     let mut tree = TreeState::new(opts.max_total_inodes);
     tree.apply_tar_layer(store, bounded, 1, opts, &budget)?;
     tree.finalize(store, config, 1, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Memory Attribution Profiling Diagnostics
+// ---------------------------------------------------------------------------
+
+/// Point-in-time process memory readings from Linux `/proc/self/status` and
+/// `/proc/self/smaps_rollup` (all values in KiB).
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProcMemSnapshot {
+    /// `VmRSS` from `/proc/self/status` (KiB).
+    pub vm_rss_kib: u64,
+    /// `VmHWM` (peak RSS) from `/proc/self/status` (KiB).
+    pub vm_hwm_kib: u64,
+    /// `VmData` from `/proc/self/status` (KiB).
+    pub vm_data_kib: u64,
+    /// `RssAnon` from `/proc/self/status` (KiB).
+    pub rss_anon_kib: u64,
+    /// `VmSize` from `/proc/self/status` (KiB).
+    pub vm_size_kib: u64,
+    /// `Rss` from `/proc/self/smaps_rollup` (KiB), if readable.
+    pub smaps_rss_kib: Option<u64>,
+    /// `Anonymous` from `/proc/self/smaps_rollup` (KiB), if readable.
+    pub smaps_anon_kib: Option<u64>,
+    /// `Private_Dirty` from `/proc/self/smaps_rollup` (KiB), if readable.
+    pub smaps_private_dirty_kib: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_kib(text: &str, prefix: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+}
+
+impl ProcMemSnapshot {
+    /// Capture current process memory counters on Linux; returns `None` on non-Linux hosts or if
+    /// `/proc/self/status` cannot be read.
+    #[cfg(target_os = "linux")]
+    pub fn capture() -> Option<Self> {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        let smaps = fs::read_to_string("/proc/self/smaps_rollup").ok();
+        Some(Self {
+            vm_rss_kib: parse_proc_kib(&status, "VmRSS:").unwrap_or(0),
+            vm_hwm_kib: parse_proc_kib(&status, "VmHWM:").unwrap_or(0),
+            vm_data_kib: parse_proc_kib(&status, "VmData:").unwrap_or(0),
+            rss_anon_kib: parse_proc_kib(&status, "RssAnon:").unwrap_or(0),
+            vm_size_kib: parse_proc_kib(&status, "VmSize:").unwrap_or(0),
+            smaps_rss_kib: smaps.as_deref().and_then(|s| parse_proc_kib(s, "Rss:")),
+            smaps_anon_kib: smaps
+                .as_deref()
+                .and_then(|s| parse_proc_kib(s, "Anonymous:")),
+            smaps_private_dirty_kib: smaps
+                .as_deref()
+                .and_then(|s| parse_proc_kib(s, "Private_Dirty:")),
+        })
+    }
+
+    /// Capture current process memory counters on Linux; returns `None` on non-Linux hosts.
+    #[cfg(not(target_os = "linux"))]
+    pub fn capture() -> Option<Self> {
+        None
+    }
+}
+
+/// Structural heap memory attribution across live ingest data structures at a checkpoint.
+///
+/// Exact backing-buffer capacities (`Vec::capacity() * size_of::<T>()`) are reported for all
+/// `Vec`s and string buffers. Container node overhead for `std::collections::BTreeMap` and
+/// `std::collections::HashMap` is estimated from `len()` / `capacity()` using documented formulas:
+///
+/// - **`BTreeMap<K, V>`** (`dir_btree_est_bytes` and the map portion of `index_xattrs_bytes`):
+///   Rust's `BTreeMap` uses `B = 6` (`CAPACITY = 11` entries per node). An empty map allocates `0`
+///   bytes. Each leaf node occupies `16 + 11 * (size_of::<K>() + size_of::<V>())` bytes (16-byte
+///   header for `parent`, `parent_idx`, `len`, and padding); each internal node adds `12 *
+///   size_of::<usize>()` bytes of child pointers. For `len <= 11`, there is `1` leaf and `0`
+///   internal nodes; for `len > 11`, we estimate `leaves = len.div_ceil(8)` (average fill of 8,
+///   the midpoint of `[5, 11]`) and `internals = (leaves - 1).div_ceil(8)`.
+/// - **`HashMap<K, V>`** (`dfs_node_to_ino_bytes`, `small_dedupe_bytes`,
+///   `small_blob_dedupe_bytes`, `split_blob_dedupe_bytes`, `index_string_intern_bytes`,
+///   `index_ref_map_bytes`): hashbrown backs `capacity()` with `buckets =
+///   (capacity * 8).div_ceil(7).next_power_of_two().max(4)` slots (0 when `capacity == 0`), each
+///   holding `(K, V)` plus 1 control byte, plus 16 trailing SIMD group control bytes:
+///   `buckets * (size_of::<(K, V)>() + 1) + 16`.
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct IngestMemoryBreakdown {
+    pub nodes_vec_bytes: u64,
+    pub nodes_len: u64,
+    pub nodes_cap: u64,
+    pub dir_count: u64,
+    pub dirent_count: u64,
+    pub dir_name_heap_bytes: u64,
+    pub dir_btree_est_bytes: u64,
+    pub in_memory_files: u64,
+    pub in_memory_payload_bytes: u64,
+    pub in_memory_arc_overhead_bytes: u64,
+    pub spooled_files: u64,
+    /// Logical bytes written to the anonymous on-disk spool (not process heap RAM; excluded from
+    /// [`Self::total_accounted_bytes`]).
+    pub spooled_logical_bytes: u64,
+    pub stored_files: u64,
+    pub stored_slices_bytes: u64,
+    pub symlink_bytes: u64,
+    pub xattr_bytes: u64,
+    pub spool_buf_bytes: u64,
+    pub dfs_node_to_ino_bytes: u64,
+    pub dfs_ordered_nodes_bytes: u64,
+    pub dfs_nlinks_bytes: u64,
+    pub small_dedupe_entries: u64,
+    pub small_dedupe_bytes: u64,
+    pub small_file_runs_bytes: u64,
+    pub packed_runs_outer_bytes: u64,
+    pub packed_runs_inner_bytes: u64,
+    pub packed_runs_count: u64,
+    pub file_extents_outer_bytes: u64,
+    pub file_extents_inner_bytes: u64,
+    pub file_extents_count: u64,
+    pub small_blob_dedupe_bytes: u64,
+    pub split_blob_dedupe_bytes: u64,
+    pub index_inodes_bytes: u64,
+    pub index_dirents_bytes: u64,
+    pub index_extents_bytes: u64,
+    pub index_string_pool_bytes: u64,
+    pub index_string_intern_bytes: u64,
+    pub index_refs_bytes: u64,
+    pub index_ref_map_bytes: u64,
+    pub index_xattrs_bytes: u64,
+    pub envelope_bytes: u64,
+}
+
+impl IngestMemoryBreakdown {
+    /// Sum of all live heap byte fields in this breakdown (excluding count fields and on-disk
+    /// `spooled_logical_bytes`).
+    pub fn total_accounted_bytes(&self) -> u64 {
+        self.nodes_vec_bytes
+            + self.dir_name_heap_bytes
+            + self.dir_btree_est_bytes
+            + self.in_memory_payload_bytes
+            + self.in_memory_arc_overhead_bytes
+            + self.stored_slices_bytes
+            + self.symlink_bytes
+            + self.xattr_bytes
+            + self.spool_buf_bytes
+            + self.dfs_node_to_ino_bytes
+            + self.dfs_ordered_nodes_bytes
+            + self.dfs_nlinks_bytes
+            + self.small_dedupe_bytes
+            + self.small_file_runs_bytes
+            + self.packed_runs_outer_bytes
+            + self.packed_runs_inner_bytes
+            + self.file_extents_outer_bytes
+            + self.file_extents_inner_bytes
+            + self.small_blob_dedupe_bytes
+            + self.split_blob_dedupe_bytes
+            + self.index_inodes_bytes
+            + self.index_dirents_bytes
+            + self.index_extents_bytes
+            + self.index_string_pool_bytes
+            + self.index_string_intern_bytes
+            + self.index_refs_bytes
+            + self.index_ref_map_bytes
+            + self.index_xattrs_bytes
+            + self.envelope_bytes
+    }
+
+    fn fill_dfs(
+        &mut self,
+        node_to_ino: &HashMap<usize, ImageInodeId>,
+        ordered_nodes_cap: usize,
+        nlinks_cap: usize,
+    ) {
+        self.dfs_node_to_ino_bytes =
+            estimate_hashmap_bytes::<usize, ImageInodeId>(node_to_ino.capacity());
+        self.dfs_ordered_nodes_bytes = (ordered_nodes_cap * std::mem::size_of::<usize>()) as u64;
+        self.dfs_nlinks_bytes = (nlinks_cap * std::mem::size_of::<u32>()) as u64;
+    }
+
+    fn fill_pack(
+        &mut self,
+        small_run_by_ino_cap: usize,
+        packed_runs: &PackedRuns,
+        split_extents: &HashMap<usize, Vec<BlobSlice>>,
+    ) {
+        self.small_file_runs_bytes = (small_run_by_ino_cap * std::mem::size_of::<u32>()) as u64;
+        self.packed_runs_outer_bytes = packed_runs.heap_bytes() as u64;
+        self.packed_runs_inner_bytes = 0;
+        self.packed_runs_count = packed_runs.len() as u64;
+        self.file_extents_outer_bytes =
+            estimate_hashmap_bytes::<usize, Vec<BlobSlice>>(split_extents.capacity());
+        self.file_extents_inner_bytes = split_extents
+            .values()
+            .map(|v| (v.capacity() * std::mem::size_of::<BlobSlice>()) as u64)
+            .sum();
+        self.file_extents_count = split_extents.values().map(|v| v.len() as u64).sum();
+    }
+
+    fn fill_index(
+        &mut self,
+        index: &ImageIndex,
+        string_intern: Option<&HashMap<&[u8], u32>>,
+        ref_map: Option<&HashMap<BlobId, u32>>,
+    ) {
+        self.index_inodes_bytes =
+            (index.inodes.capacity() * std::mem::size_of::<ImageInode>()) as u64;
+        self.index_dirents_bytes =
+            (index.dirents.capacity() * std::mem::size_of::<ImageDirent>()) as u64;
+        self.index_extents_bytes =
+            (index.extents.capacity() * std::mem::size_of::<ImageExtent>()) as u64;
+        self.index_string_pool_bytes = index.string_pool.capacity() as u64;
+        self.index_string_intern_bytes =
+            string_intern.map_or(0, |m| estimate_hashmap_bytes::<&[u8], u32>(m.capacity()));
+        self.index_refs_bytes = (index.refs.capacity() * std::mem::size_of::<BlobId>()) as u64;
+        self.index_ref_map_bytes =
+            ref_map.map_or(0, |m| estimate_hashmap_bytes::<BlobId, u32>(m.capacity()));
+        let xattr_entries_bytes: u64 = index
+            .xattrs
+            .values()
+            .map(|list| {
+                (list.capacity() * std::mem::size_of::<ImageXattr>()) as u64
+                    + list
+                        .iter()
+                        .map(|x| (x.name.capacity() + x.value.capacity()) as u64)
+                        .sum::<u64>()
+            })
+            .sum();
+        self.index_xattrs_bytes =
+            estimate_btree_bytes::<ImageInodeId, Vec<ImageXattr>>(index.xattrs.len())
+                + xattr_entries_bytes;
+    }
+}
+
+/// Conservative heap byte estimate for a `std::collections::BTreeMap<K, V>` (`B = 6`, `CAPACITY = 11`).
+fn estimate_btree_bytes<K, V>(len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let leaf_node_bytes = (16 + 11 * (std::mem::size_of::<K>() + std::mem::size_of::<V>())) as u64;
+    let internal_node_bytes = leaf_node_bytes + (12 * std::mem::size_of::<usize>()) as u64;
+    let leaves = if len <= 11 { 1 } else { len.div_ceil(8) as u64 };
+    let internals = if leaves <= 1 {
+        0
+    } else {
+        (leaves - 1).div_ceil(8)
+    };
+    leaves * leaf_node_bytes + internals * internal_node_bytes
+}
+
+/// Heap byte estimate for a hashbrown-backed `std::collections::HashMap<K, V>` of `cap` capacity.
+fn estimate_hashmap_bytes<K, V>(cap: usize) -> u64 {
+    if cap == 0 {
+        return 0;
+    }
+    let buckets = (cap * 8).div_ceil(7).next_power_of_two().max(4);
+    (buckets * (std::mem::size_of::<(K, V)>() + 1) + 16) as u64
+}
+
+/// Memory snapshot captured at a named phase of [`ingest_rootfs_tar_profiled`].
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct IngestPhaseSample {
+    pub phase: &'static str,
+    pub elapsed_ms: f64,
+    pub proc_mem: Option<ProcMemSnapshot>,
+    pub breakdown: IngestMemoryBreakdown,
+}
+
+/// Full phase-by-phase memory profile returned by [`ingest_rootfs_tar_profiled`].
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct IngestMemoryProfile {
+    pub phases: Vec<IngestPhaseSample>,
+    pub size_of_node: usize,
+    pub size_of_dir_slot: usize,
+    pub size_of_file_content: usize,
+    pub size_of_blob_slice: usize,
+    pub size_of_resolved_extent: usize,
+    pub size_of_image_inode: usize,
+    pub size_of_image_dirent: usize,
+    pub size_of_image_extent: usize,
+}
+
+impl IngestMemoryProfile {
+    /// Construct a profile carrying the compile-time struct sizes of this build.
+    pub fn new(phases: Vec<IngestPhaseSample>) -> Self {
+        Self {
+            phases,
+            size_of_node: std::mem::size_of::<Node>(),
+            size_of_dir_slot: std::mem::size_of::<DirSlot>(),
+            size_of_file_content: std::mem::size_of::<FileContent>(),
+            size_of_blob_slice: std::mem::size_of::<BlobSlice>(),
+            size_of_resolved_extent: std::mem::size_of::<ResolvedExtent>(),
+            size_of_image_inode: std::mem::size_of::<ImageInode>(),
+            size_of_image_dirent: std::mem::size_of::<ImageDirent>(),
+            size_of_image_extent: std::mem::size_of::<ImageExtent>(),
+        }
+    }
+}
+
+/// Profiled variant of [`ingest_rootfs_tar`] reading from `tar_path` and recording structural
+/// memory attribution and `/proc/self/{status,smaps_rollup}` snapshots at each ingest phase.
+///
+/// Shares the exact same `TreeState`, `apply_tar_layer`, and `finalize_with_profile` code path as
+/// [`ingest_rootfs_tar`] and produces byte-identical images and statistics.
+#[doc(hidden)]
+pub fn ingest_rootfs_tar_profiled<S: BlobStore + ?Sized>(
+    store: &S,
+    tar_path: &Path,
+    config: ImageConfig,
+    opts: &IngestOptions,
+) -> Result<(IngestResult, IngestMemoryProfile), ImageError> {
+    opts.validate()?;
+    let started = Instant::now();
+    let mut phases = Vec::with_capacity(6);
+    phases.push(IngestPhaseSample {
+        phase: "before_walk",
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        proc_mem: ProcMemSnapshot::capture(),
+        breakdown: IngestMemoryBreakdown::default(),
+    });
+
+    let budget = IngestBudget::new(opts);
+    let file = File::open(tar_path)?;
+    let reader = io::BufReader::with_capacity(1024 * 1024, file);
+    let bounded = LimitedReader::archive(reader, "rootfs archive", opts, &budget);
+    let mut tree = TreeState::new(opts.max_total_inodes);
+    tree.apply_tar_layer(store, bounded, 1, opts, &budget)?;
+
+    phases.push(IngestPhaseSample {
+        phase: "after_walk",
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        proc_mem: ProcMemSnapshot::capture(),
+        breakdown: tree.memory_breakdown(),
+    });
+
+    let result =
+        tree.finalize_with_profile(store, config, 1, opts, Some((&mut phases, started)))?;
+    Ok((result, IngestMemoryProfile::new(phases)))
 }
 
 /// Ingest a local host directory tree as a single-layer image into `store`.
@@ -1320,6 +1660,11 @@ pub(crate) enum FileContent {
         size: u64,
         blob_id: BlobId,
     },
+    /// Regular file whose payload was packed (or dropped because it was empty) during finalize
+    /// Phase 2; only its logical byte size is retained for Phase 3.
+    Packed {
+        size: u64,
+    },
 }
 
 impl FileContent {
@@ -1327,7 +1672,9 @@ impl FileContent {
         match self {
             Self::InMemory(bytes) => bytes.len() as u64,
             Self::Spooled { len, .. } => *len as u64,
-            Self::Stored { size, .. } | Self::DataBlob { size, .. } => *size,
+            Self::Stored { size, .. } | Self::DataBlob { size, .. } | Self::Packed { size } => {
+                *size
+            }
         }
     }
 }
@@ -2029,14 +2376,78 @@ impl TreeState {
         Ok(())
     }
 
+    /// Walk live `TreeState` structures to compute exact heap capacities and conservative
+    /// container-node estimates.
+    fn memory_breakdown(&self) -> IngestMemoryBreakdown {
+        let mut b = IngestMemoryBreakdown {
+            nodes_vec_bytes: (self.nodes.capacity() * std::mem::size_of::<Node>()) as u64,
+            nodes_len: self.nodes.len() as u64,
+            nodes_cap: self.nodes.capacity() as u64,
+            spool_buf_bytes: self.spool.as_ref().map_or(0, |w| w.capacity() as u64),
+            ..IngestMemoryBreakdown::default()
+        };
+
+        let arc_overhead = (16 + std::mem::size_of::<Vec<u8>>()) as u64;
+        for node in &self.nodes {
+            b.xattr_bytes += (node.xattrs.capacity() * std::mem::size_of::<ImageXattr>()) as u64;
+            for x in &node.xattrs {
+                b.xattr_bytes += (x.name.capacity() + x.value.capacity()) as u64;
+            }
+            match &node.body {
+                NodeBody::Directory(children) => {
+                    b.dir_count += 1;
+                    b.dirent_count += children.len() as u64;
+                    b.dir_name_heap_bytes +=
+                        children.keys().map(|k| k.capacity() as u64).sum::<u64>();
+                    b.dir_btree_est_bytes +=
+                        estimate_btree_bytes::<Vec<u8>, DirSlot>(children.len());
+                }
+                NodeBody::Regular(content) => match content {
+                    FileContent::InMemory(arc) => {
+                        b.in_memory_files += 1;
+                        b.in_memory_payload_bytes += arc.capacity() as u64;
+                        b.in_memory_arc_overhead_bytes += arc_overhead;
+                    }
+                    FileContent::Spooled { len, .. } => {
+                        b.spooled_files += 1;
+                        b.spooled_logical_bytes += *len as u64;
+                    }
+                    FileContent::Stored { slices, .. } => {
+                        b.stored_files += 1;
+                        b.stored_slices_bytes +=
+                            (slices.capacity() * std::mem::size_of::<BlobSlice>()) as u64;
+                    }
+                    FileContent::DataBlob { .. } | FileContent::Packed { .. } => {}
+                },
+                NodeBody::Symlink(target) => {
+                    b.symlink_bytes += target.capacity() as u64;
+                }
+                NodeBody::Special => {}
+            }
+        }
+
+        b
+    }
+
     /// Assign canonical image-local inode IDs, persist deduplicated/packed file data blobs,
     /// encode the `RVIM` [`ImageIndex`] inside an [`IndexEnvelope`], and store it in `store`.
     pub(crate) fn finalize<S: BlobStore + ?Sized>(
+        self,
+        store: &S,
+        config: ImageConfig,
+        layers_applied: u32,
+        opts: &IngestOptions,
+    ) -> Result<IngestResult, ImageError> {
+        self.finalize_with_profile(store, config, layers_applied, opts, None)
+    }
+
+    fn finalize_with_profile<S: BlobStore + ?Sized>(
         mut self,
         store: &S,
         config: ImageConfig,
         layers_applied: u32,
         opts: &IngestOptions,
+        mut profile: Option<(&mut Vec<IngestPhaseSample>, Instant)>,
     ) -> Result<IngestResult, ImageError> {
         // Phase 1: Deterministic DFS from root to assign image-local inode IDs (`1..=N`)
         // and compute exact POSIX `nlink` counts over the surviving reachable graph.
@@ -2050,10 +2461,21 @@ impl TreeState {
 
         self.assign_inodes_dfs(&mut node_to_ino, &mut ordered_nodes, &mut nlinks)?;
 
+        if let Some((phases, started)) = profile.as_mut() {
+            let mut breakdown = self.memory_breakdown();
+            breakdown.fill_dfs(&node_to_ino, ordered_nodes.capacity(), nlinks.capacity());
+            phases.push(IngestPhaseSample {
+                phase: "after_dfs",
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                proc_mem: ProcMemSnapshot::capture(),
+                breakdown,
+            });
+        }
+
         // Phase 2: Pack surviving small files in canonical order and resolve stored extents.
-        let mut file_extents_by_ino: Vec<Vec<ResolvedExtent>> =
-            vec![Vec::new(); ordered_nodes.len()];
-        let mut small_dedupe = HashMap::<[u8; 32], usize>::new();
+        let mut small_run_by_ino: Vec<u32> = vec![u32::MAX; ordered_nodes.len()];
+        let mut split_extents: HashMap<usize, Vec<BlobSlice>> = HashMap::new();
+        let mut small_dedupe = HashMap::<[u8; 32], u32>::new();
         let mut spool = self
             .spool
             .take()
@@ -2061,9 +2483,8 @@ impl TreeState {
             .transpose()
             .map_err(|e| e.into_error())?;
         let mut scratch = Vec::new();
-        let mut small_blob_dedupe: HashMap<BlobId, usize> = HashMap::new();
+        let mut small_blob_dedupe: HashMap<BlobId, u32> = HashMap::new();
         let mut split_blob_dedupe: HashMap<BlobId, Vec<BlobSlice>> = HashMap::new();
-        let mut small_file_runs: Vec<(usize, usize)> = Vec::new();
         let mut packer = ExtentPacker::new(store, opts.blob_cap)?;
         let effective_pack_limit = opts.pack_limit();
 
@@ -2071,20 +2492,21 @@ impl TreeState {
         let mut logical_bytes = 0u64;
 
         for (ino_idx, &node_idx) in ordered_nodes.iter().enumerate() {
-            let node = &self.nodes[node_idx];
-            let NodeBody::Regular(content) = &node.body else {
+            let node = &mut self.nodes[node_idx];
+            let NodeBody::Regular(content) = &mut node.body else {
                 continue;
             };
+            let size = content.size();
             file_count = file_count
                 .checked_add(1)
                 .ok_or_else(|| ImageError::InvalidFormat("file count exceeds u32".into()))?;
             logical_bytes = logical_bytes
-                .checked_add(content.size())
+                .checked_add(size)
                 .ok_or_else(|| ImageError::InvalidFormat("logical_bytes exceeds u64".into()))?;
 
             match content {
                 FileContent::InMemory(_) | FileContent::Spooled { .. } => {
-                    let bytes = match content {
+                    let bytes = match &*content {
                         FileContent::InMemory(bytes) => bytes.as_slice(),
                         FileContent::Spooled { offset, len } => {
                             let file = spool.as_mut().expect("spooled content has a spool");
@@ -2100,25 +2522,36 @@ impl TreeState {
                         let run = match small_dedupe.entry(key) {
                             std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                             std::collections::hash_map::Entry::Vacant(e) => {
-                                *e.insert(packer.push(bytes)?)
+                                let run = packer.push(bytes)?;
+                                let run_u32 = u32::try_from(run)
+                                    .ok()
+                                    .filter(|&r| r != u32::MAX)
+                                    .ok_or_else(|| {
+                                        ImageError::InvalidFormat(
+                                            "packed run index exceeds u32".into(),
+                                        )
+                                    })?;
+                                *e.insert(run_u32)
                             }
                         };
-                        small_file_runs.push((ino_idx, run));
+                        small_run_by_ino[ino_idx] = run;
                     }
+                    // Release the `Arc<Vec<u8>>` payload (or spool handle) immediately so small
+                    // file contents do not stay resident through packing, Phase 3, and encoding.
+                    *content = FileContent::Packed { size };
                 }
-                FileContent::Stored { slices, .. } => {
-                    file_extents_by_ino[ino_idx] = slices_to_resolved_extents(slices);
-                }
+                FileContent::Stored { .. } => {}
                 FileContent::DataBlob { size, blob_id } => {
                     let size = *size;
+                    let blob_id = *blob_id;
                     if size == 0 {
                         continue;
                     }
                     if size <= effective_pack_limit as u64 {
-                        let run_idx = match small_blob_dedupe.get(blob_id) {
+                        let run_idx = match small_blob_dedupe.get(&blob_id) {
                             Some(&existing) => existing,
                             None => {
-                                let bytes = store.get(blob_id)?;
+                                let bytes = store.get(&blob_id)?;
                                 if bytes.len() as u64 != size {
                                     return Err(ImageError::Blob(BlobError::LengthMismatch {
                                         expected: size,
@@ -2126,21 +2559,29 @@ impl TreeState {
                                     }));
                                 }
                                 let run = packer.push(&bytes)?;
-                                small_blob_dedupe.insert(*blob_id, run);
-                                run
+                                let run_u32 = u32::try_from(run)
+                                    .ok()
+                                    .filter(|&r| r != u32::MAX)
+                                    .ok_or_else(|| {
+                                        ImageError::InvalidFormat(
+                                            "packed run index exceeds u32".into(),
+                                        )
+                                    })?;
+                                small_blob_dedupe.insert(blob_id, run_u32);
+                                run_u32
                             }
                         };
-                        small_file_runs.push((ino_idx, run_idx));
-                    } else if let Some(existing_slices) = split_blob_dedupe.get(blob_id) {
-                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(existing_slices);
+                        small_run_by_ino[ino_idx] = run_idx;
+                    } else if let Some(existing_slices) = split_blob_dedupe.get(&blob_id) {
+                        split_extents.insert(ino_idx, existing_slices.clone());
                     } else if size <= opts.blob_cap as u64 {
                         let slices = vec![BlobSlice {
-                            blob_id: *blob_id,
+                            blob_id,
                             offset: 0,
                             len: size as u32,
                         }];
-                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(&slices);
-                        split_blob_dedupe.insert(*blob_id, slices);
+                        split_extents.insert(ino_idx, slices.clone());
+                        split_blob_dedupe.insert(blob_id, slices);
                     } else {
                         let cap_u64 = opts.blob_cap as u64;
                         let chunk_count = usize::try_from(size.div_ceil(cap_u64)).unwrap_or(0);
@@ -2148,7 +2589,7 @@ impl TreeState {
                         let mut offset = 0u64;
                         while offset < size {
                             let chunk_len = (size - offset).min(opts.blob_cap as u64) as usize;
-                            let chunk = store.get_range(blob_id, offset, chunk_len)?;
+                            let chunk = store.get_range(&blob_id, offset, chunk_len)?;
                             let (chunk_id, _) = store.put_data(&chunk)?;
                             slices.push(BlobSlice {
                                 blob_id: chunk_id,
@@ -2157,16 +2598,36 @@ impl TreeState {
                             });
                             offset += chunk_len as u64;
                         }
-                        file_extents_by_ino[ino_idx] = slices_to_resolved_extents(&slices);
-                        split_blob_dedupe.insert(*blob_id, slices);
+                        split_extents.insert(ino_idx, slices.clone());
+                        split_blob_dedupe.insert(blob_id, slices);
                     }
+                }
+                FileContent::Packed { .. } => {
+                    unreachable!("finalize visits each reachable node at most once");
                 }
             }
         }
 
-        let packed_runs = packer.finish()?;
-        for (ino_idx, run_idx) in small_file_runs {
-            file_extents_by_ino[ino_idx] = slices_to_resolved_extents(&packed_runs[run_idx]);
+        // Release Phase 2 dedupe maps and spool scratch before finalizing the packer and entering
+        // Phase 3.
+        drop(small_dedupe);
+        drop(small_blob_dedupe);
+        drop(split_blob_dedupe);
+        drop(spool);
+        drop(scratch);
+
+        let packed_runs = packer.finish_packed()?;
+
+        if let Some((phases, started)) = profile.as_mut() {
+            let mut breakdown = self.memory_breakdown();
+            breakdown.fill_dfs(&node_to_ino, ordered_nodes.capacity(), nlinks.capacity());
+            breakdown.fill_pack(small_run_by_ino.capacity(), &packed_runs, &split_extents);
+            phases.push(IngestPhaseSample {
+                phase: "after_pack",
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                proc_mem: ProcMemSnapshot::capture(),
+                breakdown,
+            });
         }
 
         // Phase 3: Emit flat `inodes`, `dirents`, `extents`, `string_pool`, and `refs`.
@@ -2225,22 +2686,62 @@ impl TreeState {
                     (0u64, start, count)
                 }
                 NodeBody::Regular(content) => {
-                    let resolved = &file_extents_by_ino[ino_idx];
                     let start = u32::try_from(extents.len()).map_err(|_| {
                         ImageError::InvalidFormat("extent_count exceeds u32".into())
                     })?;
-                    let count = u32::try_from(resolved.len()).map_err(|_| {
-                        ImageError::InvalidFormat("extent_count exceeds u32".into())
-                    })?;
-                    for re in resolved {
-                        let ref_index = intern_ref(&mut refs, &mut ref_map, re.blob_id)?;
-                        extents.push(ImageExtent {
-                            file_offset: re.file_offset,
-                            ref_index,
-                            blob_offset: re.blob_offset,
-                            len: re.len,
-                        });
-                    }
+                    let count = if small_run_by_ino[ino_idx] != u32::MAX {
+                        let run_slices = packed_runs.run_slices(small_run_by_ino[ino_idx] as usize);
+                        let count = u32::try_from(run_slices.len()).map_err(|_| {
+                            ImageError::InvalidFormat("extent_count exceeds u32".into())
+                        })?;
+                        let mut file_offset = 0u64;
+                        for s in run_slices {
+                            let blob_id = packed_runs.blobs()[s.blob_index as usize];
+                            let ref_index = intern_ref(&mut refs, &mut ref_map, blob_id)?;
+                            extents.push(ImageExtent {
+                                file_offset,
+                                ref_index,
+                                blob_offset: s.offset,
+                                len: s.len,
+                            });
+                            file_offset += u64::from(s.len);
+                        }
+                        count
+                    } else if let FileContent::Stored { slices, .. } = content {
+                        let count = u32::try_from(slices.len()).map_err(|_| {
+                            ImageError::InvalidFormat("extent_count exceeds u32".into())
+                        })?;
+                        let mut file_offset = 0u64;
+                        for s in slices {
+                            let ref_index = intern_ref(&mut refs, &mut ref_map, s.blob_id)?;
+                            extents.push(ImageExtent {
+                                file_offset,
+                                ref_index,
+                                blob_offset: s.offset,
+                                len: s.len,
+                            });
+                            file_offset += u64::from(s.len);
+                        }
+                        count
+                    } else if let Some(slices) = split_extents.get(&ino_idx) {
+                        let count = u32::try_from(slices.len()).map_err(|_| {
+                            ImageError::InvalidFormat("extent_count exceeds u32".into())
+                        })?;
+                        let mut file_offset = 0u64;
+                        for s in slices {
+                            let ref_index = intern_ref(&mut refs, &mut ref_map, s.blob_id)?;
+                            extents.push(ImageExtent {
+                                file_offset,
+                                ref_index,
+                                blob_offset: s.offset,
+                                len: s.len,
+                            });
+                            file_offset += u64::from(s.len);
+                        }
+                        count
+                    } else {
+                        0u32
+                    };
                     (content.size(), start, count)
                 }
                 NodeBody::Symlink(target) => {
@@ -2292,7 +2793,49 @@ impl TreeState {
             string_pool,
             xattrs,
         };
+
+        if let Some((phases, started)) = profile.as_mut() {
+            let mut breakdown = self.memory_breakdown();
+            breakdown.fill_dfs(&node_to_ino, ordered_nodes.capacity(), nlinks.capacity());
+            breakdown.fill_pack(small_run_by_ino.capacity(), &packed_runs, &split_extents);
+            breakdown.fill_index(&index, Some(&string_intern), Some(&ref_map));
+            phases.push(IngestPhaseSample {
+                phase: "after_index_tables",
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                proc_mem: ProcMemSnapshot::capture(),
+                breakdown,
+            });
+        }
+
+        // Release all Phase 1, Phase 2, and Phase 3 scratch structures (and the mutable tree
+        // state) before allocating the encoded `IndexEnvelope`.
+        drop(string_intern);
+        drop(ref_map);
+        drop(packed_runs);
+        drop(small_run_by_ino);
+        drop(split_extents);
+        drop(node_to_ino);
+        drop(ordered_nodes);
+        drop(nlinks);
+        drop(self);
+
         let envelope = index.to_envelope()?;
+
+        if let Some((phases, started)) = profile.as_mut() {
+            let mut breakdown = IngestMemoryBreakdown::default();
+            breakdown.fill_index(&index, None, None);
+            breakdown.envelope_bytes = (envelope.refs.capacity() * std::mem::size_of::<BlobId>()
+                + envelope.payload.capacity()) as u64;
+            phases.push(IngestPhaseSample {
+                phase: "after_encode",
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                proc_mem: ProcMemSnapshot::capture(),
+                breakdown,
+            });
+        }
+
+        drop(index);
+
         let (image_id, _) = store.put_index(&envelope)?;
 
         Ok(IngestResult {
@@ -2351,21 +2894,6 @@ impl TreeState {
         }
         Ok(())
     }
-}
-
-fn slices_to_resolved_extents(slices: &[BlobSlice]) -> Vec<ResolvedExtent> {
-    let mut out = Vec::with_capacity(slices.len());
-    let mut file_offset = 0u64;
-    for s in slices {
-        out.push(ResolvedExtent {
-            file_offset,
-            blob_id: s.blob_id,
-            blob_offset: s.offset,
-            len: s.len,
-        });
-        file_offset += u64::from(s.len);
-    }
-    out
 }
 
 fn intern_ref(
@@ -2646,7 +3174,9 @@ pub(crate) fn extract_layer_delta<S: BlobStore + ?Sized>(
                             slices,
                         });
                     }
-                    FileContent::DataBlob { .. } | FileContent::Spooled { .. } => {
+                    FileContent::DataBlob { .. }
+                    | FileContent::Spooled { .. }
+                    | FileContent::Packed { .. } => {
                         unreachable!("read_tar_file_content only returns InMemory or Stored")
                     }
                 }
@@ -3612,5 +4142,156 @@ mod tests {
         let dev =
             ((maj & 0xfff) << 8) | ((maj & !0xfff) << 32) | (min & 0xff) | ((min & !0xff) << 12);
         assert_eq!(decode_rdev(dev), (maj as u32, min as u32));
+    }
+
+    #[test]
+    fn ingest_rootfs_tar_profiled_matches_unprofiled_and_records_all_phases() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-image-profiled-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let tmp = TempDir(dir);
+
+        let tar_path = tmp.0.join("corpus.tar");
+        let spec = crate::corpus::CorpusSpec::parse("files-16", crate::corpus::DEFAULT_CORPUS_SEED)
+            .expect("valid corpus spec");
+        {
+            let mut f = File::create(&tar_path).expect("create tar");
+            spec.write_tar(&mut f).expect("write corpus tar");
+        }
+
+        for (label, budget_bytes) in [("in_memory", 256 * 1024 * 1024usize), ("spooled", 64usize)] {
+            let opts = IngestOptions::default()
+                .with_small_file_memory_budget(budget_bytes)
+                .with_spool_dir(tmp.0.clone());
+
+            let store_a = rvisor_blob::MemoryStore::new();
+            let expected = ingest_rootfs_tar(
+                &store_a,
+                File::open(&tar_path).expect("open tar"),
+                ImageConfig::default(),
+                &opts,
+            )
+            .expect("unprofiled ingest");
+
+            let store_b = rvisor_blob::MemoryStore::new();
+            let (actual, profile) =
+                ingest_rootfs_tar_profiled(&store_b, &tar_path, ImageConfig::default(), &opts)
+                    .expect("profiled ingest");
+
+            assert_eq!(
+                actual, expected,
+                "{label}: profiled ingest must match unprofiled result"
+            );
+
+            assert!(profile.size_of_node > 0);
+            assert!(profile.size_of_dir_slot > 0);
+            assert!(profile.size_of_file_content > 0);
+            assert!(profile.size_of_blob_slice > 0);
+            assert!(profile.size_of_resolved_extent > 0);
+            assert!(profile.size_of_image_inode > 0);
+            assert!(profile.size_of_image_dirent > 0);
+            assert!(profile.size_of_image_extent > 0);
+
+            let phase_names: Vec<&str> = profile.phases.iter().map(|p| p.phase).collect();
+            assert_eq!(
+                phase_names,
+                vec![
+                    "before_walk",
+                    "after_walk",
+                    "after_dfs",
+                    "after_pack",
+                    "after_index_tables",
+                    "after_encode",
+                ],
+                "{label}: unexpected phase list"
+            );
+
+            let after_walk = &profile.phases[1].breakdown;
+            assert!(after_walk.nodes_len > 0, "{label}: nodes_len");
+            assert!(after_walk.nodes_vec_bytes > 0, "{label}: nodes_vec_bytes");
+            assert!(after_walk.dir_count > 0, "{label}: dir_count");
+            assert!(after_walk.dirent_count > 0, "{label}: dirent_count");
+            assert!(
+                after_walk.dir_name_heap_bytes > 0,
+                "{label}: dir_name_heap_bytes"
+            );
+            assert!(
+                after_walk.dir_btree_est_bytes > 0,
+                "{label}: dir_btree_est_bytes"
+            );
+            assert!(after_walk.symlink_bytes > 0, "{label}: symlink_bytes");
+            assert!(after_walk.xattr_bytes > 0, "{label}: xattr_bytes");
+            if budget_bytes == 64 {
+                assert!(after_walk.spooled_files > 0, "{label}: spooled_files");
+                assert!(
+                    after_walk.spooled_logical_bytes > 0,
+                    "{label}: spooled_logical_bytes"
+                );
+                assert!(after_walk.spool_buf_bytes > 0, "{label}: spool_buf_bytes");
+            } else {
+                assert!(after_walk.in_memory_files > 0, "{label}: in_memory_files");
+                assert!(
+                    after_walk.in_memory_payload_bytes > 0,
+                    "{label}: in_memory_payload_bytes"
+                );
+                assert_eq!(after_walk.spooled_files, 0, "{label}: spooled_files");
+            }
+
+            let after_dfs = &profile.phases[2].breakdown;
+            assert!(after_dfs.dfs_node_to_ino_bytes > 0);
+            assert!(after_dfs.dfs_ordered_nodes_bytes > 0);
+            assert!(after_dfs.dfs_nlinks_bytes > 0);
+
+            let after_pack = &profile.phases[3].breakdown;
+            assert_eq!(after_pack.spool_buf_bytes, 0);
+            assert_eq!(after_pack.in_memory_files, 0);
+            assert_eq!(after_pack.in_memory_payload_bytes, 0);
+            assert_eq!(after_pack.spooled_files, 0);
+            assert_eq!(after_pack.small_dedupe_entries, 0);
+            assert_eq!(after_pack.small_dedupe_bytes, 0);
+            assert!(after_pack.small_file_runs_bytes > 0);
+            assert!(after_pack.packed_runs_count > 0);
+            assert!(after_pack.packed_runs_outer_bytes > 0);
+            assert_eq!(after_pack.packed_runs_inner_bytes, 0);
+            assert_eq!(after_pack.file_extents_count, 0);
+            assert_eq!(after_pack.file_extents_outer_bytes, 0);
+            assert_eq!(after_pack.file_extents_inner_bytes, 0);
+
+            let after_index = &profile.phases[4].breakdown;
+            assert!(after_index.nodes_len > 0);
+            assert!(after_index.packed_runs_count > 0);
+            assert!(after_index.index_inodes_bytes > 0);
+            assert!(after_index.index_dirents_bytes > 0);
+            assert!(after_index.index_extents_bytes > 0);
+            assert!(after_index.index_string_pool_bytes > 0);
+            assert!(after_index.index_string_intern_bytes > 0);
+            assert!(after_index.index_refs_bytes > 0);
+            assert!(after_index.index_ref_map_bytes > 0);
+            assert!(after_index.index_xattrs_bytes > 0);
+            assert_eq!(after_index.envelope_bytes, 0);
+
+            let after_encode = &profile.phases[5].breakdown;
+            assert_eq!(after_encode.nodes_len, 0);
+            assert_eq!(after_encode.nodes_vec_bytes, 0);
+            assert_eq!(after_encode.small_dedupe_entries, 0);
+            assert_eq!(after_encode.packed_runs_count, 0);
+            assert_eq!(after_encode.packed_runs_outer_bytes, 0);
+            assert_eq!(after_encode.small_file_runs_bytes, 0);
+            assert_eq!(after_encode.dfs_node_to_ino_bytes, 0);
+            assert_eq!(after_encode.index_string_intern_bytes, 0);
+            assert_eq!(after_encode.index_ref_map_bytes, 0);
+            assert!(after_encode.index_inodes_bytes > 0);
+            assert!(after_encode.envelope_bytes > 0);
+        }
     }
 }

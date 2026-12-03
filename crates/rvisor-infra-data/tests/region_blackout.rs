@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
-    Consistency, CreateOrOpenReq, DataClient, DataError, DataLog, DataRaftStateMachine, DataServer,
-    DataServerHandle, DataService, DataServiceConfig, DurabilityMode, JobFence, JobId,
-    ListenEndpoint, LocalWalDataLog, LockMode, ManualClock, ObjectKind, RaftDataLog, RegionHealth,
-    SystemClock, session_holder_id,
+    BinWriter, Consistency, CreateOrOpenReq, DataClient, DataError, DataLog, DataRaftStateMachine,
+    DataServer, DataServerHandle, DataService, DataServiceConfig, DurabilityMode, FLAG_DURABLE,
+    JobFence, JobId, ListenEndpoint, LocalWalDataLog, LockMode, MAX_SINGLE_ITEM_PAYLOAD_LEN,
+    ManualClock, ObjectKind, Opcode, RaftDataLog, RegionHealth, SystemClock, session_holder_id,
 };
 use rvisor_infra_log::raft::{
     BoundRaftNode, ClusterConfig, NodeId, RaftConfig, RaftNode, ReplicatedLog, WalDurability,
@@ -1576,6 +1576,178 @@ fn forwarded_write_whose_answer_is_lost_is_timeout_and_was_applied() {
     east_srv.shutdown();
 }
 
+fn direct_dict_put(svc: &DataService, object_id: u64, key: &[u8], value: &[u8], durable: bool) {
+    let mut w = BinWriter::with_capacity(24 + key.len() + value.len());
+    w.write_u64(object_id);
+    w.write_u32(1);
+    w.write_bytes(key);
+    w.write_bytes(value);
+    let flags = if durable { FLAG_DURABLE } else { 0 };
+    let mut out = BinWriter::new();
+    let (res, _) = svc.dispatch_frame(Opcode::DictPut, flags, 1, w.into_vec(), &mut out);
+    res.expect("direct DictPut succeeds");
+}
+
+#[test]
+fn oversized_regional_dict_batches_across_frames_and_converges_on_recovery() {
+    let dir = TempDirGuard::new("oversized-dict-batch");
+    let east_wal = dir.path().join("east-wal");
+    let west_wal = dir.path().join("west-wal");
+    let west_sock = dir.path().join("us-west.sock");
+    let west_uri = format!("unix://{}", west_sock.display());
+
+    let (_west_svc, west_srv) =
+        spawn_wal_region("us-west", 2, &west_wal, &west_sock, HashMap::new(), 3);
+
+    // Open `us-east` without a background reaper so every sync pass is driven explicitly.
+    let east_log = Arc::new(
+        LocalWalDataLog::open(&east_wal, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
+    let east_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: "us-east".into(),
+                region_id: 1,
+                remote_regions: HashMap::from([("us-west".into(), west_uri.clone())]),
+                blackout_failure_threshold: 3,
+                ..DataServiceConfig::default()
+            },
+            east_log as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("open east DataService"),
+    );
+    east_svc.start_serving().unwrap();
+
+    let mut dict_req = CreateOrOpenReq::named(ObjectKind::Dict, "app", "large-dict");
+    dict_req.consistency = Consistency::Regional;
+    dict_req.durable_default = true;
+    let east_dict = east_svc.create_or_open_internal(dict_req.clone()).unwrap();
+
+    // Two 9 MiB values in one regional dict (> 16 MiB MAX_DATA_FRAME_LEN combined).
+    let val_a = vec![0x11u8; 9 * 1024 * 1024];
+    let val_b = vec![0x22u8; 9 * 1024 * 1024];
+    direct_dict_put(&east_svc, east_dict.object_id, b"k1", &val_a, true);
+    direct_dict_put(&east_svc, east_dict.object_id, b"k2", &val_b, true);
+
+    // Phase A: Full-export anti-entropy sync during `Recovering` must split across frames and
+    // complete recovery to `Healthy`.
+    east_svc.set_remote_region_health("us-west", RegionHealth::Recovering);
+    assert_eq!(east_svc.sync_cross_region_once(), 1);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Healthy)
+    );
+    // Dirty markers were cleared once all batches succeeded.
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+
+    let mut west_cli = connect_client(&west_uri);
+    let west_dict = west_cli.create_or_open(&dict_req).unwrap();
+    let got_a = west_cli
+        .dict_get(west_dict.object_id, &[b"k1"], false)
+        .unwrap();
+    assert_eq!(got_a[0].as_ref().map(|i| &i.value), Some(&val_a));
+    let got_b = west_cli
+        .dict_get(west_dict.object_id, &[b"k2"], false)
+        .unwrap();
+    assert_eq!(got_b[0].as_ref().map(|i| &i.value), Some(&val_b));
+
+    // Phase B: Dirty-delta sync while `Healthy` also batches across frames.
+    let val_c = vec![0x33u8; 9 * 1024 * 1024];
+    let val_d = vec![0x44u8; 9 * 1024 * 1024];
+    direct_dict_put(&east_svc, east_dict.object_id, b"k3", &val_c, true);
+    direct_dict_put(&east_svc, east_dict.object_id, b"k4", &val_d, true);
+    assert_eq!(east_svc.sync_cross_region_once(), 1);
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+
+    let got_c = west_cli
+        .dict_get(west_dict.object_id, &[b"k3"], false)
+        .unwrap();
+    assert_eq!(got_c[0].as_ref().map(|i| &i.value), Some(&val_c));
+    let got_d = west_cli
+        .dict_get(west_dict.object_id, &[b"k4"], false)
+        .unwrap();
+    assert_eq!(got_d[0].as_ref().map(|i| &i.value), Some(&val_d));
+
+    drop(west_cli);
+    west_srv.shutdown();
+}
+
+#[test]
+fn recovering_peer_with_only_local_sync_failures_still_probes_to_blackout() {
+    let dir = TempDirGuard::new("local-fail-probe");
+    let east_wal = dir.path().join("east-wal");
+    let west_wal = dir.path().join("west-wal");
+    let west_sock = dir.path().join("us-west.sock");
+    let west_uri = format!("unix://{}", west_sock.display());
+
+    let (_west_svc, west_srv) =
+        spawn_wal_region("us-west", 2, &west_wal, &west_sock, HashMap::new(), 3);
+
+    // Drive `us-east` directly without a background reaper for deterministic per-pass assertions.
+    let east_log = Arc::new(
+        LocalWalDataLog::open(&east_wal, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
+    let east_svc = Arc::new(
+        DataService::open(
+            DataServiceConfig {
+                region_name: "us-east".into(),
+                region_id: 1,
+                remote_regions: HashMap::from([("us-west".into(), west_uri)]),
+                blackout_failure_threshold: 3,
+                ..DataServiceConfig::default()
+            },
+            east_log as Arc<dyn DataLog>,
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock::new()),
+        )
+        .expect("open east DataService"),
+    );
+    east_svc.start_serving().unwrap();
+
+    // A single entry with value length = MAX_SINGLE_ITEM_PAYLOAD_LEN (16 MiB - 64) and a 100-byte
+    // dict name fits in DictPut, but its SyncDictDelta frame exceeds MAX_DATA_FRAME_LEN locally
+    // before any connection attempt.
+    let long_name = "x".repeat(100);
+    let mut dict_req = CreateOrOpenReq::named(ObjectKind::Dict, "app", long_name);
+    dict_req.consistency = Consistency::Regional;
+    dict_req.durable_default = false;
+    let east_dict = east_svc.create_or_open_internal(dict_req).unwrap();
+    let max_val = vec![0xABu8; MAX_SINGLE_ITEM_PAYLOAD_LEN];
+    direct_dict_put(&east_svc, east_dict.object_id, b"k", &max_val, false);
+
+    // While the peer is online, a local send failure still prevents false completion to `Healthy`.
+    east_svc.set_remote_region_health("us-west", RegionHealth::Recovering);
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Recovering)
+    );
+
+    // Take `us-west` offline. Even though every send fails locally before connecting, Phase 2 must
+    // still probe `us-west` so it transitions `Recovering -> Degraded -> Blackout` instead of
+    // staying `Recovering` forever.
+    west_srv.shutdown();
+    east_svc.set_remote_region_health("us-west", RegionHealth::Recovering);
+
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Degraded)
+    );
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Degraded)
+    );
+    assert_eq!(east_svc.sync_cross_region_once(), 0);
+    assert_eq!(
+        east_svc.remote_region_health("us-west"),
+        Some(RegionHealth::Blackout)
+    );
+}
+
 /// A grant's raise is a committed record: the member that takes over reads the fence from the
 /// group's log before it admits a grant, and a member that does not lead raises nothing.
 #[test]
@@ -2916,4 +3088,634 @@ mod undecodable {
         assert_eq!(r.read_bytes_slice().unwrap(), b"value");
         r.finish().unwrap();
     }
+
+    fn assert_malformed_record_undecodable_under_broken_store(
+        kind: ObjectKind,
+        expected_reason: &str,
+        prepare: impl FnOnce(&mut BinWriter),
+    ) {
+        let dir = TempDirGuard::new("wal-malformed-broken-store");
+        let root = dir.path().join("blobs");
+        let store = rvisor_blob::LocalDirStore::open(&root).unwrap();
+        let wal = Arc::new(LocalWalDataLog::in_memory());
+        let svc = DataService::open(
+            DataServiceConfig {
+                blob_spill_threshold: 0,
+                ..Default::default()
+            },
+            wal.clone(),
+            Arc::new(store),
+            Arc::new(ManualClock::new(0)),
+        )
+        .unwrap();
+        append_create(&wal, 1, kind);
+        svc.sync_from_log().unwrap();
+
+        let mut record = BinWriter::new();
+        prepare(&mut record);
+        let index = wal.append(record.as_slice()).unwrap();
+
+        // Break the blob store so any premature spill fails with a storage error.
+        let backup = dir.path().join("backup");
+        fs::rename(&root, &backup).unwrap();
+        fs::write(&root, []).unwrap();
+
+        let broken_err = svc.sync_from_log().unwrap_err();
+        let broken_msg = broken_err.to_string();
+        assert!(
+            matches!(broken_err, DataError::InvalidFrame(_))
+                && broken_msg.contains(&format!("index {index}:"))
+                && broken_msg.contains(expected_reason),
+            "expected undecodable InvalidFrame at index {index} ({expected_reason}) under broken blob store, got: {broken_err:?}"
+        );
+
+        // Restore the blob store and confirm the exact same decode error is reported.
+        fs::remove_file(&root).unwrap();
+        fs::rename(backup, &root).unwrap();
+        let restored_err = svc.sync_from_log().unwrap_err();
+        assert_eq!(restored_err, broken_err);
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_ring_append() {
+        // Trailing garbage byte after a 1-item inline value that would spill.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "trailing bytes",
+            |r| {
+                r.write_u8(3); // WAL_CMD_RING_APPEND
+                r.write_u64(1);
+                r.write_u32(1);
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xAA);
+            },
+        );
+
+        // 2-item batch where item 1 would spill and item 2 is truncated.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "truncated",
+            |r| {
+                r.write_u8(3); // WAL_CMD_RING_APPEND
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_u8(0);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u8(0);
+                r.write_u32(10); // claims 10 bytes, provides only 2
+                r.write_raw(b"ab");
+            },
+        );
+
+        // 2-item batch where item 1 would spill and item 2 has an unknown StoredValue tag.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "invalid WAL StoredValue tag 99",
+            |r| {
+                r.write_u8(3); // WAL_CMD_RING_APPEND
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_u8(0);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u8(99);
+            },
+        );
+
+        // 2-item batch where item 1 would spill and item 2 has a spilled tag with invalid BlobTag.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "invalid WAL StoredValue blob tag 255",
+            |r| {
+                r.write_u8(3); // WAL_CMD_RING_APPEND
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_u8(0);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u8(1); // spilled
+                r.write_u8(255); // invalid BlobTag
+                r.write_raw(&[0u8; 32]);
+                r.write_u32(4);
+            },
+        );
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_ring_append_inline() {
+        // count == 1 with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "trailing bytes",
+            |r| {
+                r.write_u8(20); // WAL_CMD_RING_APPEND_INLINE
+                r.write_u64(1);
+                r.write_u32(1);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xFF);
+            },
+        );
+
+        // count == 2 where item 1 would spill and item 2 is truncated.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "truncated",
+            |r| {
+                r.write_u8(20); // WAL_CMD_RING_APPEND_INLINE
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u32(8);
+                r.write_raw(b"hi");
+            },
+        );
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_queue_put_v2() {
+        // Standalone WAL_CMD_QUEUE_PUT_V2 with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Queue,
+            "trailing bytes",
+            |r| {
+                r.write_u8(25); // WAL_CMD_QUEUE_PUT_V2
+                r.write_u64(1);
+                r.write_u64(0);
+                r.write_u64(0);
+                r.write_u32(1);
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xEE);
+            },
+        );
+
+        // Wrapped inside WAL_CMD_QUEUE_WITH_EXPIRY with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Queue,
+            "trailing bytes",
+            |r| {
+                r.write_u8(27); // WAL_CMD_QUEUE_WITH_EXPIRY
+                r.write_u32(1);
+                r.write_u64(42);
+                r.write_u8(25); // WAL_CMD_QUEUE_PUT_V2
+                r.write_u64(1);
+                r.write_u64(0);
+                r.write_u64(0);
+                r.write_u32(1);
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xDD);
+            },
+        );
+
+        // 2-item batch where item 1 would spill and item 2 has an unknown StoredValue tag.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Queue,
+            "invalid WAL StoredValue tag 77",
+            |r| {
+                r.write_u8(25); // WAL_CMD_QUEUE_PUT_V2
+                r.write_u64(1);
+                r.write_u64(0);
+                r.write_u64(0);
+                r.write_u32(2);
+                r.write_u8(0);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u8(77);
+            },
+        );
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_dict_records() {
+        // WAL_CMD_DICT_PUT with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "trailing bytes",
+            |r| {
+                r.write_u8(6); // WAL_CMD_DICT_PUT
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u32(1);
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xCC);
+            },
+        );
+
+        // WAL_CMD_DICT_PUT 2-pair batch where pair 1 would spill and pair 2 is truncated.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "truncated",
+            |r| {
+                r.write_u8(6); // WAL_CMD_DICT_PUT
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u32(2);
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_bytes(b"k2");
+                r.write_u8(0);
+                r.write_u32(10);
+                r.write_raw(b"xy");
+            },
+        );
+
+        // WAL_CMD_DICT_MERGE_DELTA with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "trailing bytes",
+            |r| {
+                r.write_u8(9); // WAL_CMD_DICT_MERGE_DELTA
+                r.write_u64(1);
+                r.write_u32(1);
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_u64(100);
+                r.write_u32(0);
+                r.write_u32(2);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xBB);
+            },
+        );
+
+        // WAL_CMD_DICT_MERGE_DELTA 2-delta batch where delta 2 is truncated after delta 1.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "truncated",
+            |r| {
+                r.write_u8(9); // WAL_CMD_DICT_MERGE_DELTA
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_u64(100);
+                r.write_u32(0);
+                r.write_u32(2);
+                r.write_bytes(b"would-spill");
+                r.write_bytes(b"k2");
+                r.write_u8(0);
+                r.write_u64(101);
+                r.write_u32(0);
+                r.write_u32(2);
+                r.write_u32(10); // claims 10 bytes, provides only 2
+                r.write_raw(b"xy");
+            },
+        );
+
+        // WAL_CMD_DICT_TX: valid Put op followed by invalid op tag.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "invalid WAL_CMD_DICT_TX op 99",
+            |r| {
+                r.write_u8(10); // WAL_CMD_DICT_TX
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u32(2);
+                r.write_u8(1); // Put
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(99); // invalid op
+                r.write_bytes(b"k2");
+            },
+        );
+
+        // WAL_CMD_DICT_TX: valid Put op followed by trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "trailing bytes",
+            |r| {
+                r.write_u8(10); // WAL_CMD_DICT_TX
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u32(1);
+                r.write_u8(1); // Put
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xAA);
+            },
+        );
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_future_resolve() {
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Future,
+            "trailing bytes",
+            |r| {
+                r.write_u8(17); // WAL_CMD_FUTURE_RESOLVE
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u8(0);
+                r.write_u32(0);
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0x99);
+            },
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Remote Global create pre-forward session check and post-home local failure (#2345)
+// ---------------------------------------------------------------------------
+
+type CreateAnswerHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// Relays RVDT v2 frames between a forwarding region and its home peer. When a one-shot hook is
+/// armed, it runs right after the home peer sends a complete `CreateOrOpenObject` (opcode `0x0006`)
+/// response frame and before those bytes are delivered back to the forwarding region.
+struct CreateAnswerInterceptRelay {
+    sock_path: PathBuf,
+    on_create_answer: CreateAnswerHook,
+    stop: Arc<AtomicBool>,
+    accept: Option<thread::JoinHandle<Vec<Pump>>>,
+}
+
+impl CreateAnswerInterceptRelay {
+    fn spawn(sock_path: &Path, upstream: &Path) -> Self {
+        let listener = UnixListener::bind(sock_path).expect("bind intercept relay socket");
+        let on_create_answer: CreateAnswerHook = Arc::new(std::sync::Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept = {
+            let on_create_answer = Arc::clone(&on_create_answer);
+            let stop = Arc::clone(&stop);
+            let upstream = upstream.to_path_buf();
+            thread::spawn(move || {
+                let mut pumps = Vec::new();
+                for down in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(down) = down else { break };
+                    let Ok(up) = UnixStream::connect(&upstream) else {
+                        continue;
+                    };
+                    let clone = |s: &UnixStream| s.try_clone().expect("clone relay stream");
+                    let (mut down_read, mut up_write) = (clone(&down), clone(&up));
+                    pumps.push((
+                        clone(&down),
+                        thread::spawn(move || {
+                            let _ = std::io::copy(&mut down_read, &mut up_write);
+                            let _ = up_write.shutdown(Shutdown::Both);
+                        }),
+                    ));
+                    let on_create_answer = Arc::clone(&on_create_answer);
+                    pumps.push((
+                        clone(&up),
+                        thread::spawn(move || {
+                            let (mut up, mut down) = (up, down);
+                            let mut hdr = [0u8; 24];
+                            while up.read_exact(&mut hdr).is_ok() {
+                                let payload_len =
+                                    u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]])
+                                        as usize;
+                                let mut payload = vec![0u8; payload_len];
+                                if up.read_exact(&mut payload).is_err() {
+                                    break;
+                                }
+                                let opcode = u16::from_le_bytes([hdr[8], hdr[9]]);
+                                if opcode == 0x0006 {
+                                    let cb = on_create_answer
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .take();
+                                    if let Some(cb) = cb {
+                                        cb();
+                                    }
+                                }
+                                if down.write_all(&hdr).is_err()
+                                    || down.write_all(&payload).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            let _ = down.shutdown(Shutdown::Both);
+                            let _ = up.shutdown(Shutdown::Both);
+                        }),
+                    ));
+                }
+                pumps
+            })
+        };
+        Self {
+            sock_path: sock_path.to_path_buf(),
+            on_create_answer,
+            stop,
+            accept: Some(accept),
+        }
+    }
+
+    fn arm_on_create_answer(&self, f: impl FnOnce() + Send + 'static) {
+        *self
+            .on_create_answer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    }
+}
+
+impl Drop for CreateAnswerInterceptRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.sock_path);
+        let pumps = self.accept.take().and_then(|accept| accept.join().ok());
+        let pumps: Vec<Pump> = pumps.into_iter().flatten().collect();
+        for (stream, _) in &pumps {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        for (_, pump) in pumps {
+            let _ = pump.join();
+        }
+        let _ = fs::remove_file(&self.sock_path);
+    }
+}
+
+#[test]
+fn remote_global_ephemeral_create_refuses_missing_local_session_before_forwarding() {
+    let dir = TempDirGuard::new("remote-create-missing-session");
+    let east_sock = dir.path().join("us-east.sock");
+    let west_sock = dir.path().join("us-west.sock");
+    let east_uri = format!("unix://{}", east_sock.display());
+    let west_uri = format!("unix://{}", west_sock.display());
+
+    let (_east_svc, east_srv) = spawn_wal_region(
+        "us-east",
+        1,
+        &dir.path().join("east-wal"),
+        &east_sock,
+        HashMap::new(),
+        3,
+    );
+    let (_west_svc, west_srv) = spawn_wal_region(
+        "us-west",
+        2,
+        &dir.path().join("west-wal"),
+        &west_sock,
+        HashMap::from([("us-east".into(), east_uri.clone())]),
+        3,
+    );
+
+    // Session 1 exists at home (us-east) only, not on away (us-west).
+    let mut east_cli = connect_client(&east_uri);
+    let (east_sid, _) = east_cli.open_session(60_000, "home-only").unwrap();
+    assert_eq!(east_sid, 1);
+
+    let mut west_cli = connect_client(&west_uri);
+    let mut ctr_req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "global-ns", east_sid);
+    ctr_req.consistency = Consistency::Global;
+    ctr_req.home_region = "us-east".into();
+
+    // First and repeated attempts must fail locally with definite NotFound and leave zero objects
+    // at home.
+    for attempt in 1..=2 {
+        let err = west_cli.create_or_open(&ctr_req).unwrap_err();
+        assert!(
+            matches!(err, DataError::NotFound(_)) && !err.outcome_unknown(),
+            "attempt {attempt}: expected definite NotFound, got {err:?}"
+        );
+        let home_objs = east_cli.list_objects("global-ns", None).unwrap();
+        assert!(
+            home_objs.is_empty(),
+            "attempt {attempt}: home must not have created any orphan objects, found {home_objs:?}"
+        );
+    }
+
+    assert_eq!(east_cli.close_session(east_sid).unwrap(), 0);
+    west_srv.shutdown();
+    east_srv.shutdown();
+}
+
+#[test]
+fn remote_global_ephemeral_create_returns_timeout_when_local_session_closes_after_home_creates() {
+    let dir = TempDirGuard::new("remote-create-session-race");
+    let east_sock = dir.path().join("us-east.sock");
+    let west_sock = dir.path().join("us-west.sock");
+    let relay_sock = dir.path().join("relay.sock");
+    let east_uri = format!("unix://{}", east_sock.display());
+    let west_uri = format!("unix://{}", west_sock.display());
+    let relay_uri = format!("unix://{}", relay_sock.display());
+
+    let (_east_svc, east_srv) = spawn_wal_region(
+        "us-east",
+        1,
+        &dir.path().join("east-wal"),
+        &east_sock,
+        HashMap::new(),
+        3,
+    );
+    let relay = CreateAnswerInterceptRelay::spawn(&relay_sock, &east_sock);
+    let (_west_svc, west_srv) = spawn_wal_region(
+        "us-west",
+        2,
+        &dir.path().join("west-wal"),
+        &west_sock,
+        HashMap::from([("us-east".into(), relay_uri)]),
+        u32::MAX,
+    );
+
+    // Open session 1 on both home and away so pre-forward validation succeeds.
+    let mut east_cli = connect_client(&east_uri);
+    let (east_sid, _) = east_cli.open_session(60_000, "shared-session").unwrap();
+    let mut west_cli = connect_client(&west_uri);
+    let (west_sid, _) = west_cli.open_session(60_000, "shared-session").unwrap();
+    assert_eq!(east_sid, 1);
+    assert_eq!(west_sid, 1);
+
+    // Close session 1 on away after home has created the object and answered, before away attaches.
+    let west_uri_cb = west_uri.clone();
+    relay.arm_on_create_answer(move || {
+        let mut killer = connect_client(&west_uri_cb);
+        killer
+            .close_session(west_sid)
+            .expect("close away session before local attach");
+    });
+
+    let mut ctr_req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "global-ns", west_sid);
+    ctr_req.consistency = Consistency::Global;
+    ctr_req.home_region = "us-east".into();
+
+    let err = west_cli.create_or_open(&ctr_req).unwrap_err();
+    assert!(
+        matches!(err, DataError::Timeout(_)) && err.outcome_unknown(),
+        "post-home local attachment failure must be unknown (Timeout), got {err:?}"
+    );
+
+    // Home did create the object before away failed to attach it.
+    let home_objs = east_cli.list_objects("global-ns", None).unwrap();
+    assert_eq!(
+        home_objs.len(),
+        1,
+        "home should hold the created object, found {home_objs:?}"
+    );
+
+    west_srv.shutdown();
+    drop(relay);
+    east_srv.shutdown();
+}
+
+#[test]
+fn remote_global_named_create_returns_timeout_when_local_kind_conflicts_after_home_creates() {
+    let dir = TempDirGuard::new("remote-create-kind-race");
+    let east_sock = dir.path().join("us-east.sock");
+    let west_sock = dir.path().join("us-west.sock");
+    let relay_sock = dir.path().join("relay.sock");
+    let east_uri = format!("unix://{}", east_sock.display());
+    let west_uri = format!("unix://{}", west_sock.display());
+    let relay_uri = format!("unix://{}", relay_sock.display());
+
+    let (_east_svc, east_srv) = spawn_wal_region(
+        "us-east",
+        1,
+        &dir.path().join("east-wal"),
+        &east_sock,
+        HashMap::new(),
+        3,
+    );
+    let relay = CreateAnswerInterceptRelay::spawn(&relay_sock, &east_sock);
+    let (_west_svc, west_srv) = spawn_wal_region(
+        "us-west",
+        2,
+        &dir.path().join("west-wal"),
+        &west_sock,
+        HashMap::from([("us-east".into(), relay_uri)]),
+        u32::MAX,
+    );
+
+    // After home creates the Global Counter, insert a conflicting local Dict of the same name on
+    // away before away receives home's reply.
+    let west_uri_cb = west_uri.clone();
+    relay.arm_on_create_answer(move || {
+        let mut racer = connect_client(&west_uri_cb);
+        let dict_req = CreateOrOpenReq::named(ObjectKind::Dict, "global-ns", "shared");
+        racer
+            .create_or_open(&dict_req)
+            .expect("create conflicting local Dict before remote reply arrives");
+    });
+
+    let mut west_cli = connect_client(&west_uri);
+    let mut ctr_req = CreateOrOpenReq::named(ObjectKind::Counter, "global-ns", "shared");
+    ctr_req.consistency = Consistency::Global;
+    ctr_req.home_region = "us-east".into();
+
+    let err = west_cli.create_or_open(&ctr_req).unwrap_err();
+    assert!(
+        matches!(err, DataError::Timeout(_)) && err.outcome_unknown(),
+        "post-home local KindMismatch must be unknown (Timeout), got {err:?}"
+    );
+
+    let mut east_cli = connect_client(&east_uri);
+    let home_objs = east_cli
+        .list_objects("global-ns", Some(ObjectKind::Counter))
+        .unwrap();
+    assert_eq!(
+        home_objs.len(),
+        1,
+        "home should hold the created Global Counter, found {home_objs:?}"
+    );
+
+    west_srv.shutdown();
+    drop(relay);
+    east_srv.shutdown();
 }

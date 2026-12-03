@@ -51,7 +51,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-pub use backend::{ApiBackend, BackendError, probe_remote_log};
+pub use backend::{ApiBackend, BackendError, probe_remote_log, probe_remote_log_with_mtls};
 pub use cron::{
     CronError, CronExpr, CronTriggerPatch, CronTriggerRecord, CronTriggerSpec, CronTriggerStore,
     MAX_CATCHUP_FIRINGS, MAX_CRON_EXPR_LEN, MAX_CRON_TARGET_LEN, MAX_CRON_TRIGGERS_PER_TENANT,
@@ -215,6 +215,9 @@ pub struct ApiConfig {
     pub log_rpc_timeout: Duration,
     /// Connect/read/write timeout when delivering direct `TerminateRequest` frames to workers.
     pub worker_rpc_timeout: Duration,
+    /// Optional SPIFFE X.509-SVID mTLS 1.3 connector for outbound worker RPCs
+    /// (`terminate`, `snapshot`, `exec`, and console `/output` & `/attach`).
+    pub worker_mtls: Option<Arc<mtls::ApiMtlsConnector>>,
     /// Maximum time `POST /v1/sandboxes/<id>/terminate` waits for a `Pending` job to be placed.
     pub terminate_wait_timeout: Duration,
     /// Default wait timeout (ms) for `POST /v1/sandboxes?wait=true` when caller omits `wait_timeout_ms`.
@@ -308,6 +311,7 @@ impl fmt::Debug for ApiConfig {
             .field("request_read_timeout", &self.request_read_timeout)
             .field("log_rpc_timeout", &self.log_rpc_timeout)
             .field("worker_rpc_timeout", &self.worker_rpc_timeout)
+            .field("worker_mtls", &self.worker_mtls)
             .field("terminate_wait_timeout", &self.terminate_wait_timeout)
             .field("default_wait_timeout_ms", &self.default_wait_timeout_ms)
             .field("peer_key", &self.peer_key.as_ref().map(|_| "<redacted>"))
@@ -360,6 +364,7 @@ impl ApiConfig {
             request_read_timeout: http::DEFAULT_REQUEST_READ_TIMEOUT,
             log_rpc_timeout: DEFAULT_LOG_RPC_TIMEOUT,
             worker_rpc_timeout: DEFAULT_WORKER_RPC_TIMEOUT,
+            worker_mtls: None,
             terminate_wait_timeout: DEFAULT_TERMINATE_WAIT_TIMEOUT,
             default_wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
             peer_key: None,
@@ -577,6 +582,12 @@ impl ApiConfig {
         self
     }
 
+    /// Enable SPIFFE X.509-SVID mTLS 1.3 on all outbound worker RPCs.
+    pub fn with_worker_mtls(mut self, connector: Arc<mtls::ApiMtlsConnector>) -> Self {
+        self.worker_mtls = Some(connector);
+        self
+    }
+
     /// Override the maximum time `terminate` waits for a newly created job to be placed.
     pub fn with_terminate_wait_timeout(mut self, timeout: Duration) -> Self {
         self.terminate_wait_timeout = timeout;
@@ -757,6 +768,7 @@ impl ApiServer {
             membership: config.membership,
             spec_store: config.spec_store,
             worker_rpc_timeout: config.worker_rpc_timeout,
+            worker_mtls: config.worker_mtls,
             terminate_wait_timeout: config.terminate_wait_timeout,
             default_wait_timeout_ms: config.default_wait_timeout_ms,
             enable_batch_tier: config.enable_batch_tier,
