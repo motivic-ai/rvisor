@@ -79,12 +79,20 @@ class Plan(unittest.TestCase):
         self.assertFalse(edge_gpu)
 
     def test_vivid_crates_select_vivid_step(self):
-        for path in ("crates/rvisor-vivid/src/lib.rs", "crates/rvisor-kernel-platform/src/lib.rs"):
+        for path in (
+            "crates/rvisor-vivid/src/lib.rs",
+            "crates/rvisor-kernel-platform/src/lib.rs",
+            "crates/rvisor-guest/src/bin/rvisor-vivid-agent.rs",
+            "crates/rvisor-protocol/src/lib.rs",
+        ):
             check, tests, test_filter, _stack, _warden, _gpu, vivid, _ = ci_plan.plan([path])
             self.assertTrue(check, path)
             self.assertEqual(tests, "--workspace", path)
             self.assertTrue(vivid, path)
             self.assertIn("package(rvisor-vivid)", test_filter, path)
+
+        _, _, _, _, _, _, newc_vivid, _ = ci_plan.plan(["crates/xtask/src/newc.rs"])
+        self.assertTrue(newc_vivid)
 
         _, _, _, _, _, _, lease_vivid, _ = ci_plan.plan(["crates/rvisor-lease/src/lib.rs"])
         self.assertFalse(lease_vivid)

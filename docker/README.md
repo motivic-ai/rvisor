@@ -35,7 +35,7 @@ Why these flags:
 
 `cargo xtask fixtures` downloads its pinned inputs with `curl` (in the image) and checks each one's SHA-256 before use. Without network in the container, seed the cache from the host: put the files at the paths below under the repository's `target/fixtures/`, with the names and digests pinned in `crates/xtask/src/main.rs`; a file whose digest matches is used and nothing is downloaded.
 
-- `downloads/<arch>-busybox-static-1.37.0-r14.apk` (`<arch>` is `aarch64` or `x86_64`)
+- `downloads/<arch>-busybox-static-1.37.0-r15.apk` (`<arch>` is `aarch64` or `x86_64`)
 - `<arch>-linux-gnu/ubuntu-base.tar.gz` for `fixtures --ubuntu`
 
 ## Known Dev-VM Limits on macOS

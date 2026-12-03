@@ -693,6 +693,15 @@ mod private {
             Ok(Self::LAYOUT_END)
         }
 
+        /// Guest physical `(address, len)` ranges KVM may access while a saved ISA state is set.
+        fn restore_accesses(
+            _config: &(Self::VmConfig, Vec<Self::VcpuConfig>),
+            _view: &[u8],
+            _state: &[u8],
+        ) -> Result<Vec<(u64, u64)>, PlatformError> {
+            Err(PlatformError::Unsupported)
+        }
+
         fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error>;
 
         /// Returns the fixed VM-wide KVM configuration Vivid builds and expects on restore.
@@ -2041,6 +2050,58 @@ impl<A: private::VividArch> Machine<A> {
         let shared = finish_shared(unbooted, String::new(), None);
         restore_into_shared(&shared, &validated.decoded, None)?;
         Ok(PreparedMachine { shared })
+    }
+
+    /// The RAM image ranges a restore of `state` may itself touch before the guest runs, as
+    /// sorted, merged, page-aligned `(image_offset, len)` pairs in the coordinates of
+    /// [`Self::restore_partial`]'s `missing`. A caller that places these in `prepare` gets a
+    /// restore that returns without calling its resolver. Needs neither KVM nor the RAM image.
+    ///
+    /// On x86-64 KVM may access these pages when the saved registers are set: each vCPU's
+    /// paravirtual wall clock, its enabled system-time page, and the page-directory pointers of
+    /// a vCPU in legacy PAE paging. A source that names no page in RAM adds nothing. Vivid's own
+    /// device restore reads no guest RAM.
+    ///
+    /// The list bounds what a restore touches; a restore need not touch all of it. KVM's setter
+    /// in Linux 5.15 leaves the system-time page until the vCPU runs, where the one in 6.1 and
+    /// 7.0 maps it at once, and a wall clock whose first page cannot be supplied is given up
+    /// before its second. On Linux 7.0, with every page supplied, the pages touched were the
+    /// list.
+    ///
+    /// What the guest and the device threads touch once the machine starts is not listed. The
+    /// state is decoded, not validated: for one that a restore refuses (a configuration that
+    /// does not match, registers KVM rejects) the list says nothing about that restore.
+    ///
+    /// arm64 has not been examined and returns [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)`.
+    pub fn restore_touched_ranges(state: &[u8]) -> Result<Vec<(u64, u64)>, Error> {
+        let decoded = decode_snapshot(A::SNAPSHOT_MAGIC, A::MAX_VCPUS, state)?;
+        let regions = A::ram_regions(decoded.config.ram_bytes)?;
+        let config = A::decode_config(decoded.platform_config).map_err(Error::Platform)?;
+        let accesses = A::restore_accesses(&config, decoded.machine_view, decoded.isa_state)
+            .map_err(Error::Platform)?;
+
+        let page = dirty_page_bytes();
+        let mut pages = Vec::new();
+        let mut image_base = 0;
+        for (base, len) in regions {
+            for &(addr, width) in &accesses {
+                if let Some(off) = addr.checked_sub(base.raw()).filter(|&off| off < len) {
+                    let last = off + width.min(len - off) - 1;
+                    pages.extend((off / page..=last / page).map(|p| image_base + p * page));
+                }
+            }
+            image_base += len;
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for off in pages {
+            match ranges.last_mut() {
+                Some((start, len)) if *start + *len == off => *len += page,
+                _ => ranges.push((off, page)),
+            }
+        }
+        Ok(ranges)
     }
 
     /// Rebuilds an unbooted Vivid machine from `config` and `state` whose guest RAM image is only

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
     KernelSigAction, SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTSTP, SIGTTOU, SIGUSR1,
-    SIGUSR2, SigInfo, SigSet,
+    SIGUSR2, SIGWINCH, SigInfo, SigSet,
 };
 use rvisor_kernel_core::kind::AddressSpace;
 use rvisor_kernel_table::{Handle, QuiescenceDomain};
@@ -174,6 +174,49 @@ impl GuestFutexMemory for StaleAfterCheck {
     fn still_current(&self) -> bool {
         self.current
     }
+}
+
+#[test]
+fn ignored_signal_is_dropped_only_while_neither_blocked_nor_waited_for() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let (task, tg, mut owner) = (init.task, init.thread_group, init.owner);
+    let set = SigSet::of(SIGWINCH);
+    let info = SigInfo::default();
+    // Whether a `SIGWINCH` (ignored by default) sent now is kept, to the task and to the group.
+    let kept = |owner: &_| {
+        [
+            tasks.queue_task_signal(task, SIGWINCH, info, &thread),
+            tasks.queue_group_signal(tg, SIGWINCH, info, &thread),
+        ]
+        .map(|queued| {
+            let taken = tasks.dequeue_signal_in_set(owner, &thread, set).is_some();
+            assert_eq!(queued, Ok(taken));
+            taken
+        })
+    };
+
+    assert_eq!(kept(&owner), [false, false]);
+    let old = tasks.begin_sigwait(&mut owner, set);
+    assert_eq!(kept(&owner), [true, true], "waited for");
+    tasks.end_sigwait(&mut owner, old);
+    assert_eq!(kept(&owner), [false, false]);
+
+    tasks.set_blocked_mask(&mut owner, set);
+    for wait in 0..2 {
+        assert_eq!(kept(&owner), [true, true], "blocked, before wait {wait}");
+        let old = tasks.begin_sigwait(&mut owner, set);
+        assert_eq!(old, set);
+        assert_eq!(tasks.blocked_mask(&owner), SigSet::EMPTY);
+        assert_eq!(kept(&owner), [true, true], "in wait {wait}");
+        tasks.end_sigwait(&mut owner, old);
+        assert_eq!(tasks.blocked_mask(&owner), set);
+    }
+    assert_eq!(kept(&owner), [true, true], "blocked, after the waits");
+    tasks.exit_task(owner, 0, &thread);
 }
 
 #[test]

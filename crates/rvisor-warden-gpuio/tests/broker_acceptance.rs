@@ -2026,6 +2026,96 @@ fn sealed_memfds_reject_ftruncate_and_hostile_shm_revoked_clear_cannot_revive_ri
 }
 
 #[test]
+fn an_ioctl_of_an_earlier_epoch_does_not_write_into_the_new_actives_lease() {
+    use rvisor_warden_gpuio::FnExecutor;
+
+    let dir = TempDir::new("epoch-lease");
+    let sock = dir.join("broker.sock");
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = next_test_arena_base();
+    cfg.workers = 1;
+    cfg.commit_drain_timeout = Duration::ZERO;
+    let timeout = Duration::from_secs(10);
+    let (entered, started) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let exec = FnExecutor(move |_: RawFd, _: u64, block: &mut [u8]| {
+        entered.send(()).unwrap();
+        gate.lock()
+            .unwrap()
+            .recv_timeout(timeout)
+            .map_err(|_| libc::ETIMEDOUT)?;
+        block.fill(0xa5);
+        Ok(0)
+    });
+    let server = BrokerServer::bind_with_executor(cfg, Arc::new(exec)).unwrap();
+    let server_thread = thread::spawn(move || server.run().unwrap());
+    let old = BrokerClient::connect(&sock).unwrap();
+    let fd = old.open_device("/dev/null", libc::O_RDONLY).unwrap();
+
+    let new = BrokerClient::attach_standby(&sock).unwrap();
+    let (first_commit, bytes) = thread::scope(|scope| {
+        let running = scope.spawn(|| {
+            let lease = old.arena().alloc(64).unwrap();
+            assert_eq!(lease.offset(), 0);
+            old.ioctl_with_lease(fd, 1, &lease).unwrap()
+        });
+        started.recv_timeout(timeout).unwrap();
+        let finish_old = || {
+            release.send(()).unwrap();
+            assert_eq!(running.join().unwrap().ret, 0);
+        };
+        let stage_new = || {
+            let mut lease = new.arena().alloc(64).unwrap();
+            assert_eq!(lease.offset(), 0);
+            lease.write(0, &[0x5a; 64]).unwrap();
+            lease
+        };
+        let first_commit = new.commit_active();
+        let lease = match first_commit {
+            Ok(2) => {
+                let lease = stage_new();
+                finish_old();
+                lease
+            }
+            Err(BrokerError::CommitDrainTimeout) => {
+                finish_old();
+                assert_eq!(new.commit_active().unwrap(), 2);
+                stage_new()
+            }
+            other => panic!("unexpected commit result: {other:?}"),
+        };
+        let mut bytes = [0; 64];
+        lease.read(0, &mut bytes).unwrap();
+        (first_commit, bytes)
+    });
+    old.detach().unwrap();
+    new.detach().unwrap();
+    server_thread.join().unwrap();
+    assert_eq!(bytes, [0x5a; 64]);
+    assert_eq!(first_commit, Err(BrokerError::CommitDrainTimeout));
+}
+
+#[test]
+fn an_idle_epoch_can_commit_with_a_zero_drain_timeout() {
+    let dir = TempDir::new("idle-commit");
+    let sock = dir.join("broker.sock");
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = next_test_arena_base();
+    cfg.commit_drain_timeout = Duration::ZERO;
+    let server = BrokerServer::bind(cfg).unwrap();
+    let server_thread = thread::spawn(move || server.run().unwrap());
+
+    let old = BrokerClient::connect(&sock).unwrap();
+    let new = BrokerClient::attach_standby(&sock).unwrap();
+    assert_eq!(new.commit_active().unwrap(), 2);
+    assert_eq!(old.get_state().unwrap().your_role, WardenRole::Demoted);
+    old.detach().unwrap();
+    new.detach().unwrap();
+    server_thread.join().unwrap();
+}
+
+#[test]
 fn stale_queued_uds_ioctls_are_rejected_with_not_active_on_commit_active() {
     let dir = TempDir::new("stale-uds-ioctl");
     let sock = dir.join("broker.sock");
@@ -2041,6 +2131,7 @@ fn stale_queued_uds_ioctls_are_rejected_with_not_active_on_commit_active() {
     cfg.arena_base = arena_base;
     cfg.arena_size = 2 * 1024 * 1024;
     cfg.workers = 2;
+    cfg.commit_drain_timeout = Duration::from_millis(25);
 
     let server = BrokerServer::bind_with_executor(cfg, Arc::clone(&exec) as Arc<dyn IoctlExecutor>)
         .expect("bind broker");
@@ -2068,13 +2159,19 @@ fn stale_queued_uds_ioctls_are_rejected_with_not_active_on_commit_active() {
     let queued_handle = thread::spawn(move || c3.ioctl_via_uds(null_fd, 12, 0, 0));
     thread::sleep(Duration::from_millis(20));
 
-    // Standby B attaches and commits; the queued epoch-1 UDS ioctl MUST be immediately drained
-    // and rejected with NotActive even while the 2 running ioctls remain blocked!
     let warden_b = BrokerClient::attach_standby(&sock).unwrap();
-    assert_eq!(warden_b.commit_active().unwrap(), 2);
+    assert_eq!(
+        warden_b.commit_active(),
+        Err(BrokerError::CommitDrainTimeout)
+    );
+    let state = warden_b.get_state().unwrap();
+    assert!(!state.has_active);
+    assert_eq!(state.your_role, WardenRole::Standby);
+    assert_eq!(state.epoch, 1);
+    assert_eq!(BrokerClient::connect(&sock).err(), Some(BrokerError::Busy));
     assert_eq!(queued_handle.join().unwrap(), Err(BrokerError::NotActive));
 
-    // Release the 2 running ioctls and verify clean shutdown.
+    // Release the two running ioctls before retrying the commit.
     {
         let (lock, cv) = &*gate;
         *lock.lock().unwrap() = true;
@@ -2083,10 +2180,172 @@ fn stale_queued_uds_ioctls_are_rejected_with_not_active_on_commit_active() {
     let mut rets: Vec<i32> = running.into_iter().map(|h| h.join().unwrap()).collect();
     rets.sort_unstable();
     assert_eq!(rets, vec![10, 11]);
+    assert_eq!(BrokerClient::connect(&sock).err(), Some(BrokerError::Busy));
+    assert_eq!(warden_b.commit_active().unwrap(), 2);
 
     Arc::try_unwrap(warden_a).ok().unwrap().detach().unwrap();
     warden_b.detach().unwrap();
     server_thread.join().unwrap();
+}
+
+fn gated_executor() -> (Arc<dyn IoctlExecutor>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, started) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let exec = rvisor_warden_gpuio::FnExecutor(move |_: RawFd, _: u64, _: &mut [u8]| {
+        entered.send(()).unwrap();
+        gate.lock().unwrap().recv().map_err(|_| libc::EPIPE)?;
+        Ok(0)
+    });
+    (Arc::new(exec), started, release)
+}
+
+#[test]
+fn a_full_old_socket_does_not_hold_up_commit() {
+    use rvisor_warden_gpuio::{FrameHeader, IoctlPatch, MAX_IOCTL_PATCHES, Request};
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+
+    let dir = TempDir::new("stale-reply");
+    let sock = dir.join("broker.sock");
+    let timeout = Duration::from_secs(10);
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = next_test_arena_base();
+    cfg.workers = 2;
+    cfg.commit_drain_timeout = Duration::from_secs(30);
+    let (exec, started, release) = gated_executor();
+    let server = BrokerServer::bind_with_executor(cfg, exec).unwrap();
+    let server_thread = thread::spawn(move || server.run().unwrap());
+    let standby = BrokerClient::attach_standby(&sock).unwrap();
+    let mut old = UnixStream::connect(&sock).unwrap();
+    let send = |req: Request, id| {
+        let (hdr, payload) = req.encode(id).unwrap();
+        write_all_fd(old.as_raw_fd(), &hdr.encode());
+        write_all_fd(old.as_raw_fd(), &payload);
+    };
+    send(
+        Request::Attach {
+            role: AttachRole::Active,
+        },
+        1,
+    );
+    send(
+        Request::OpenDevice {
+            path: "/dev/null".into(),
+            flags: libc::O_RDONLY as u32,
+        },
+        2,
+    );
+    let deadline = Instant::now() + timeout;
+    let fd = loop {
+        if let Some(info) = standby.get_state().unwrap().fds.first() {
+            break info.fd;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    };
+    let ioctl = |request| Request::Ioctl {
+        fd,
+        request,
+        arena_offset: 0,
+        arena_len: 0,
+        flags: 0,
+        patches: [IoctlPatch::NONE; MAX_IOCTL_PATCHES],
+    };
+    send(ioctl(3), 3);
+    send(ioctl(4), 4);
+    started.recv_timeout(timeout).unwrap();
+    started.recv_timeout(timeout).unwrap();
+    send(ioctl(5), 5);
+    // The same handler must enqueue the third ioctl before it can close the fd.
+    send(Request::CloseFd { fd }, 6);
+    let deadline = Instant::now() + timeout;
+    while !standby.get_state().unwrap().fds.is_empty() {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+
+    old.set_nonblocking(true).unwrap();
+    let (mut header, _) = Request::GetState.encode(7).unwrap();
+    let mut offset = 0;
+    let mut blocked = 0;
+    let deadline = Instant::now() + timeout;
+    while blocked < 50 {
+        assert!(Instant::now() < deadline, "old socket never stayed full");
+        match old.write(&header.encode()[offset..]) {
+            Ok(0) => panic!("old socket closed"),
+            Ok(n) => {
+                blocked = 0;
+                offset += n;
+                if offset == FrameHeader::WIRE_LEN {
+                    offset = 0;
+                    header.correlation_id += 1;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                blocked += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => panic!("writing to old socket: {e}"),
+        }
+    }
+
+    let (done, result) = mpsc::channel();
+    let committing = thread::spawn(move || {
+        done.send(standby.commit_active()).unwrap();
+        standby
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match BrokerClient::connect(&sock).err() {
+            Some(BrokerError::Busy) => break,
+            Some(BrokerError::AlreadyActive) => assert!(Instant::now() < deadline),
+            other => panic!("unexpected attach result: {other:?}"),
+        }
+        thread::yield_now();
+    }
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    let committed = result.recv_timeout(timeout);
+    drop(old);
+    committing.join().unwrap().detach().unwrap();
+    server_thread.join().unwrap();
+    assert_eq!(committed.unwrap(), Ok(2));
+}
+
+#[test]
+fn a_commit_waiting_at_shutdown_cannot_activate_its_standby() {
+    let dir = TempDir::new("shutdown-commit");
+    let sock = dir.join("broker.sock");
+    let mut cfg = BrokerConfig::new(&sock);
+    cfg.arena_base = next_test_arena_base();
+    cfg.commit_drain_timeout = Duration::from_secs(30);
+    let (exec, started, release) = gated_executor();
+    let server = BrokerServer::bind_with_executor(cfg, exec).unwrap();
+    let shutdown = server.shutdown_handle();
+    let server_thread = thread::spawn(move || server.run().unwrap());
+    let old = Arc::new(BrokerClient::connect(&sock).unwrap());
+    let fd = old.open_device("/dev/null", libc::O_RDONLY).unwrap();
+    let io = Arc::clone(&old);
+    let running = thread::spawn(move || io.ioctl_via_uds(fd, 1, 0, 0));
+    let timeout = Duration::from_secs(10);
+    started.recv_timeout(timeout).unwrap();
+    let standby = BrokerClient::attach_standby(&sock).unwrap();
+    let pipe = standby.poll_notifier().unwrap();
+    let committing = thread::spawn(move || standby.commit_active());
+    let deadline = Instant::now() + timeout;
+    while old.get_state().unwrap().your_role != WardenRole::Demoted {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    shutdown.shutdown();
+    assert_eq!(committing.join().unwrap(), Err(BrokerError::Closed));
+    assert_eq!(running.join().unwrap(), Err(BrokerError::Closed));
+    release.send(()).unwrap();
+    server_thread.join().unwrap();
+    // Promotion signals the standby pipe even if its control reply cannot be sent.
+    assert_eq!(notified_within(&pipe, 5000), Some(0));
 }
 
 #[test]

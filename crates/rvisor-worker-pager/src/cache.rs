@@ -1405,7 +1405,8 @@ impl PagerCache {
     /// Returns `Ok(None)` if `blob_id` is not cached or has no present unit in
     /// `[offset, offset + len)` (without pinning `blob_id` or charging budgets). When at least
     /// one unit is present, pins `blob_id` for `job_id`, enforces per-job and per-tenant budgets,
-    /// and returns a shared read-only descriptor to the sparse cache file.
+    /// and returns a shared read-only descriptor to the sparse cache file. An empty range names
+    /// the unit at its offset and, at the end of the blob, the last unit, as in a resolve.
     pub fn query_present(
         &self,
         job_id: JobId,
@@ -2963,10 +2964,8 @@ fn compute_unit_range(
         return Ok(None);
     }
     if len == 0 {
-        if offset == total_len {
-            return Ok(None);
-        }
-        let u = (offset / unit_bytes) as u32;
+        // An empty request names the unit at its offset; at the end of the blob, the last unit.
+        let u = (offset.min(total_len - 1) / unit_bytes) as u32;
         return Ok(Some((u, u)));
     }
     let first_unit = (offset / unit_bytes) as u32;
@@ -3364,6 +3363,46 @@ mod tests {
         assert_eq!(fs::metadata(path).unwrap().ino(), ino);
         let second = cache.resolve(job, blob, 0, 4096).unwrap();
         assert_eq!(second.file.metadata().unwrap().ino(), ino);
+    }
+
+    #[test]
+    fn an_empty_request_at_the_end_of_a_blob_resolves_its_last_unit() {
+        let dir = TempDir::new("empty-at-end");
+        let (cache, blob, data) = cache_with_blob(&dir, 2);
+        let job = JobId::new(1, 8);
+        // Cold, then warm.
+        for _ in 0..2 {
+            let resolved = cache.resolve(job, blob, 2 * UNIT, 0).unwrap();
+            assert_eq!(
+                (
+                    resolved.present_offset,
+                    resolved.present_len,
+                    resolved.total_len
+                ),
+                (UNIT, UNIT, 2 * UNIT)
+            );
+            assert_eq!(read(&resolved.file, UNIT, UNIT), data[UNIT as usize..]);
+        }
+        assert!(matches!(
+            cache.resolve(job, blob, 2 * UNIT + 1, 0),
+            Err(PagerError::OutOfBounds { .. })
+        ));
+
+        // The presence question names the same unit: there with unit 1, not there without it.
+        let present = cache
+            .query_present(job, blob, 2 * UNIT, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((present.present_offset, present.present_len), (UNIT, UNIT));
+        let other_dir = TempDir::new("empty-at-end-unit-0");
+        let (other, blob, _) = cache_with_blob(&other_dir, 2);
+        drop(other.resolve(job, blob, 0, 4096).unwrap());
+        assert!(
+            other
+                .query_present(job, blob, 2 * UNIT, 0)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
