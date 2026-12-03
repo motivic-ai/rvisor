@@ -11926,6 +11926,166 @@ out-3/res-100k.2: {"type": "complete", "window_s": 60.0, "seeded_count": 100000,
 out-3/res-100k.3: {"type": "complete", "window_s": 60.0, "seeded_count": 100000, "seed_failures": 0, "churn_intended_rate_per_s": 957.7125, "churn_achieved_rate_per_s": 957.7166666666667, "churn_attempted_events": 57463, "churn_succeeded_events": 57463, "churn_failed_events": 0, "cleanup_all_terminated": true}
 ```
 
+### Follow-up, 2026-12-03: frame totals from workers that did not fence; in `res-100k` three frames in four are exit reports sent again
+
+One calibrated grid of the `res-100k` cell on `main` with #2430, with null workers that print what they sent when
+the grid ends a step. No worker fenced and every step exited 0. "Frames" here are the frames a worker hands to a
+control-plane flush after its join, a flush that fails included; replies sent straight to RPC peers are not in the
+count. In the calibration 1.5% of them were exit reports sent again; in each of the three `res-100k` steps it was 72
+to 74%, about eight re-sends for each exit, and at the end of a step the workers had handled acknowledgements for
+at most 54.9 to 60.6% of the exits. Nothing is decided from this run; it is the count the scheduler's change to how
+it takes exit reports (#2198) will be compared against.
+
+- **Commit:** `c1cae6ae`, the first commit of the pull request that adds this section: `main` at `c576dee5`, which
+  has #2430 as `ab0d0547`, plus the null worker's totals (the `frames` line, `sent_frames` on the exit line, and
+  SIGTERM from `rvisor local up` to its null workers before it kills them). Nothing else differs from `main`.
+- **Command:** `cargo build --release -p rvisor -p rvisor-bench -p rvisor-infra-api -p rvisor-infra-scheduler -p
+  rvisor-infra-data -p rvisor-worker`, then `bash crates/rvisor-bench/dashboard_load/grid.sh --calibrate
+  target/release <out> 3 res-100k`. The table is computed from the driver's status lines, each worker's exit and
+  `frames` lines in `<out>/<step>.logs/rvisor-bench-null-worker-*.err`, `<out>/<step>.logs/rvisor-infra-scheduler.err`
+  and the last record of each `<out>/<step>.jsonl`. The driver's lines, the workers' exit and `frames` lines and the
+  completion fields are raw below. The two zero columns are read from the full logs and have no raw lines to show:
+  no worker's log has a `self_fence` line, and the scheduler's stderr file is empty in every step.
+- **Toolchain and profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, release; Python 3.12.3.
+- **Machine:** the same as above (192 vCPUs, Intel Xeon 6975P-C, x86-64, Linux 7.0.0), shared. The 1-minute load
+  average at the start of each step is in the table; the author's release build had ended as the calibration
+  started, and other users' work ran throughout.
+- **Stack:** one API, one scheduler (one voter), eight null workers; lease 30,000 ms and fence margin 5,000 ms. A
+  null worker sends an exit report again every second until it is acknowledged (its default).
+
+Sums over the eight workers of a step:
+
+| step | rate | exit | workers fenced | scheduler stderr lines | frames sent | renewals | first exits | exits sent again | per first exit | share of frames | exit acks handled | `sent_frames` a worker | load at start |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| calibration | held 1,690.2/s, failed at 1,850/s | 0 | 0 | 0 | 295,260 | 120 | 96,887 | 4,479 | 0.05 | 1.5% | 91,440 | 36,397 to 37,340 | 17.29 |
+| `res-100k` 1 | 950.7 of 950.7/s | 0 | 0 | 0 | 1,415,199 | 80 | 128,522 | 1,029,553 | 8.01 | 72.7% | 73,983 | 176,032 to 177,567 | 10.83 |
+| `res-100k` 2 | 950.7 of 950.7/s | 0 | 0 | 0 | 1,463,391 | 80 | 128,522 | 1,077,745 | 8.39 | 73.6% | 70,542 | 181,149 to 184,054 | 8.48 |
+| `res-100k` 3 | 950.7 of 950.7/s | 0 | 0 | 0 | 1,402,146 | 88 | 128,522 | 1,016,492 | 7.91 | 72.5% | 77,807 | 173,870 to 176,314 | 8.94 |
+
+In every worker the six kinds of frame add up to `sent_frames`, and admits, readies and first exits are equal in
+every step, in every worker. "Exit acks handled" counts acknowledgement frames, duplicates included, so it bounds
+the exits whose acknowledgement a worker has handled from above: at most 57.6%, 54.9% and 60.6% of the first exits
+in the three `res-100k` steps (94.4% in the calibration), which leaves at least 54,539, 57,980 and 50,715 of the
+128,522 (42.4%, 45.1% and 39.4%) with none handled. An acknowledgement that was sent and not yet read counts as not
+handled.
+
+**What the totals cover, and what they do not show.** A worker prints its totals once, at the end of the step, so
+they span the seed, the measurement window and the cleanup. In a `res-100k` step 28,522 terminations are the churn's,
+requested inside the 60 s window, and the other 100,000 are the cleanup's, requested after it as fast as the harness
+issues them; the record does not time a worker's exits against the window. The run does not say in which phase the
+re-sends were sent. The calibration's ramp carried about the same exit rate on average as the
+`res-100k` window (about 470 a second) with 0.05 re-sends an exit, but it held 10,000 live jobs where `res-100k`
+holds 100,000, so the two are not a comparison of one thing. What the run shows is that at the end of a `res-100k`
+step at least 39.4% of the exits have no acknowledgement that a worker has handled, and that over a step the workers
+hand over more re-sent exit reports than all other frames together. The counters are the workers': they do not say
+where between a worker's flush and its handling of the acknowledgement the time goes, in which phase, or what the
+re-sends cost. All three steps achieved their intended rate with no failed write.
+
+**Open.** The split of the re-sends between the window and the cleanup, which needs a totals line at an interval.
+Whether the scheduler's memory in this cell (the peak RSS of the section above) is these queued re-sends. One run
+on a shared host: the counts of jobs are fixed by the workload, the counts of re-sends are not, and their spread
+over three steps is the only repeat here.
+
+Raw driver status lines (the `grid start` and `grid exit` lines are the wrapper's around the command):
+
+```text
+### grid start 2026-12-03T03:09:10Z load=17.29 11.99 9.92
+### calibrate start 03:09:10 load=17.29 11.99 9.92
+calibrate: last_held_rate=1690.20/s (intended=1800.00/s)
+failing_step: step=36 rate=1850.00/s reason=achieved_below_90pct (achieved=1658.60/s, succeeded=8293, failed=0)
+failing_step per-second series:
+sec  c_sent    c_ok  c_fail  t_sent    t_ok  t_fail  in_flt  backlog
+  0     806     796       0     806     799       0      17      238
+  1     817     817       0     816     815       0      18      455
+  2     838     835       0     838     834       0      25      629
+  3     822     829       0     823     829       0      12      834
+  4     869     870       0     868     869       0      10      947
+  5       0       5       0       0       5       0       0      947
+### calibrate exit=0 end 03:12:24
+### calibrate held_rate=1690.20/s
+### res-100k.1 start 03:12:25 load=10.83 10.98 9.89
+### res-100k.1 exit=0 end 03:14:39
+### res-100k.2 start 03:14:40 load=8.48 9.82 9.59
+### res-100k.2 exit=0 end 03:16:54
+### res-100k.3 start 03:16:55 load=8.94 9.40 9.45
+### res-100k.3 exit=0 end 03:19:13
+### GRID DONE
+### grid exit=0 end 2026-12-03T03:19:13Z load=12.49 10.67 9.92
+```
+
+Raw worker lines and the fields of each step's completion record used above (`<step>: line`):
+
+```text
+calibrate: null-worker 3: t_ms=194536 exit path=sigterm active_jobs=0 error=- sent_frames=36540
+calibrate: null-worker 3: t_ms=194536 frames renewals=15 admits=11985 readies=11985 exits_first=11985 exits_resent=570 other=0 exit_acks=11314
+calibrate: null-worker 1: t_ms=194532 exit path=sigterm active_jobs=0 error=- sent_frames=37075
+calibrate: null-worker 1: t_ms=194532 frames renewals=15 admits=12154 readies=12154 exits_first=12154 exits_resent=598 other=0 exit_acks=11459
+calibrate: null-worker 7: t_ms=194533 exit path=sigterm active_jobs=0 error=- sent_frames=37181
+calibrate: null-worker 7: t_ms=194533 frames renewals=15 admits=12199 readies=12199 exits_first=12199 exits_resent=569 other=0 exit_acks=11504
+calibrate: null-worker 2: t_ms=194531 exit path=sigterm active_jobs=0 error=- sent_frames=37178
+calibrate: null-worker 2: t_ms=194531 frames renewals=15 admits=12205 readies=12205 exits_first=12205 exits_resent=548 other=0 exit_acks=11531
+calibrate: null-worker 5: t_ms=194531 exit path=sigterm active_jobs=0 error=- sent_frames=37340
+calibrate: null-worker 5: t_ms=194531 frames renewals=15 admits=12273 readies=12273 exits_first=12273 exits_resent=506 other=0 exit_acks=11607
+calibrate: null-worker 4: t_ms=194532 exit path=sigterm active_jobs=0 error=- sent_frames=36879
+calibrate: null-worker 4: t_ms=194532 frames renewals=15 admits=12099 readies=12099 exits_first=12099 exits_resent=567 other=0 exit_acks=11414
+calibrate: null-worker 6: t_ms=194534 exit path=sigterm active_jobs=0 error=- sent_frames=36397
+calibrate: null-worker 6: t_ms=194534 frames renewals=15 admits=11946 readies=11946 exits_first=11946 exits_resent=544 other=0 exit_acks=11264
+calibrate: null-worker 8: t_ms=194530 exit path=sigterm active_jobs=0 error=- sent_frames=36670
+calibrate: null-worker 8: t_ms=194530 frames renewals=15 admits=12026 readies=12026 exits_first=12026 exits_resent=577 other=0 exit_acks=11347
+calibrate: completion {"churn_achieved_rate_per_s": 934.0822472835082, "churn_attempted_events": 173752, "churn_failed_events": 0, "churn_intended_rate_per_s": 944.8233974865127, "churn_succeeded_events": 173752, "cleanup_all_terminated": true, "cleanup_created_total": 96887, "cleanup_terminated_total": 96887, "seeded_count": 10000, "window_s": 186.01359837991185}
+res-100k.1: null-worker 1: t_ms=134319 exit path=sigterm active_jobs=0 error=- sent_frames=177567
+res-100k.1: null-worker 1: t_ms=134319 frames renewals=10 admits=16013 readies=16013 exits_first=16013 exits_resent=129518 other=0 exit_acks=9233
+res-100k.1: null-worker 2: t_ms=134318 exit path=sigterm active_jobs=0 error=- sent_frames=177037
+res-100k.1: null-worker 2: t_ms=134318 frames renewals=10 admits=15974 readies=15974 exits_first=15974 exits_resent=129105 other=0 exit_acks=9239
+res-100k.1: null-worker 5: t_ms=134318 exit path=sigterm active_jobs=0 error=- sent_frames=176032
+res-100k.1: null-worker 5: t_ms=134318 frames renewals=10 admits=16185 readies=16185 exits_first=16185 exits_resent=127467 other=0 exit_acks=9413
+res-100k.1: null-worker 7: t_ms=134318 exit path=sigterm active_jobs=0 error=- sent_frames=177052
+res-100k.1: null-worker 7: t_ms=134318 frames renewals=10 admits=16081 readies=16081 exits_first=16081 exits_resent=128799 other=0 exit_acks=9173
+res-100k.1: null-worker 3: t_ms=134317 exit path=sigterm active_jobs=0 error=- sent_frames=176754
+res-100k.1: null-worker 3: t_ms=134317 frames renewals=10 admits=16089 readies=16089 exits_first=16089 exits_resent=128477 other=0 exit_acks=9343
+res-100k.1: null-worker 4: t_ms=134317 exit path=sigterm active_jobs=0 error=- sent_frames=176502
+res-100k.1: null-worker 4: t_ms=134317 frames renewals=10 admits=16141 readies=16141 exits_first=16141 exits_resent=128069 other=0 exit_acks=9266
+res-100k.1: null-worker 6: t_ms=134316 exit path=sigterm active_jobs=0 error=- sent_frames=176904
+res-100k.1: null-worker 6: t_ms=134316 frames renewals=10 admits=16024 readies=16024 exits_first=16024 exits_resent=128822 other=0 exit_acks=9217
+res-100k.1: null-worker 8: t_ms=134317 exit path=sigterm active_jobs=0 error=- sent_frames=177351
+res-100k.1: null-worker 8: t_ms=134317 frames renewals=10 admits=16015 readies=16015 exits_first=16015 exits_resent=129296 other=0 exit_acks=9099
+res-100k.1: completion {"churn_achieved_rate_per_s": 950.7333333333333, "churn_attempted_events": 57044, "churn_failed_events": 0, "churn_intended_rate_per_s": 950.7375, "churn_succeeded_events": 57044, "cleanup_all_terminated": true, "cleanup_created_total": 128522, "cleanup_terminated_total": 128522, "seeded_count": 100000, "window_s": 60.0}
+res-100k.2: null-worker 1: t_ms=134787 exit path=sigterm active_jobs=0 error=- sent_frames=182070
+res-100k.2: null-worker 1: t_ms=134787 frames renewals=10 admits=16148 readies=16148 exits_first=16148 exits_resent=133616 other=0 exit_acks=8904
+res-100k.2: null-worker 2: t_ms=134786 exit path=sigterm active_jobs=0 error=- sent_frames=184054
+res-100k.2: null-worker 2: t_ms=134786 frames renewals=10 admits=16009 readies=16009 exits_first=16009 exits_resent=136017 other=0 exit_acks=8726
+res-100k.2: null-worker 3: t_ms=134786 exit path=sigterm active_jobs=0 error=- sent_frames=183531
+res-100k.2: null-worker 3: t_ms=134786 frames renewals=10 admits=16046 readies=16046 exits_first=16046 exits_resent=135383 other=0 exit_acks=8705
+res-100k.2: null-worker 8: t_ms=134785 exit path=sigterm active_jobs=0 error=- sent_frames=183319
+res-100k.2: null-worker 8: t_ms=134785 frames renewals=10 admits=16057 readies=16057 exits_first=16057 exits_resent=135138 other=0 exit_acks=8882
+res-100k.2: null-worker 6: t_ms=134785 exit path=sigterm active_jobs=0 error=- sent_frames=182570
+res-100k.2: null-worker 6: t_ms=134785 frames renewals=10 admits=16097 readies=16097 exits_first=16097 exits_resent=134269 other=0 exit_acks=8827
+res-100k.2: null-worker 7: t_ms=134786 exit path=sigterm active_jobs=0 error=- sent_frames=183872
+res-100k.2: null-worker 7: t_ms=134786 frames renewals=10 admits=16018 readies=16018 exits_first=16018 exits_resent=135808 other=0 exit_acks=8697
+res-100k.2: null-worker 5: t_ms=134784 exit path=sigterm active_jobs=0 error=- sent_frames=182826
+res-100k.2: null-worker 5: t_ms=134784 frames renewals=10 admits=16069 readies=16069 exits_first=16069 exits_resent=134609 other=0 exit_acks=8873
+res-100k.2: null-worker 4: t_ms=134784 exit path=sigterm active_jobs=0 error=- sent_frames=181149
+res-100k.2: null-worker 4: t_ms=134784 frames renewals=10 admits=16078 readies=16078 exits_first=16078 exits_resent=132905 other=0 exit_acks=8928
+res-100k.2: completion {"churn_achieved_rate_per_s": 950.7333333333333, "churn_attempted_events": 57044, "churn_failed_events": 0, "churn_intended_rate_per_s": 950.7375, "churn_succeeded_events": 57044, "cleanup_all_terminated": true, "cleanup_created_total": 128522, "cleanup_terminated_total": 128522, "seeded_count": 100000, "window_s": 60.0}
+res-100k.3: null-worker 1: t_ms=138339 exit path=sigterm active_jobs=0 error=- sent_frames=174624
+res-100k.3: null-worker 1: t_ms=138339 frames renewals=11 admits=16049 readies=16049 exits_first=16049 exits_resent=126466 other=0 exit_acks=9759
+res-100k.3: null-worker 3: t_ms=138338 exit path=sigterm active_jobs=0 error=- sent_frames=175265
+res-100k.3: null-worker 3: t_ms=138338 frames renewals=11 admits=16040 readies=16040 exits_first=16040 exits_resent=127134 other=0 exit_acks=9699
+res-100k.3: null-worker 4: t_ms=138338 exit path=sigterm active_jobs=0 error=- sent_frames=176075
+res-100k.3: null-worker 4: t_ms=138338 frames renewals=11 admits=16055 readies=16055 exits_first=16055 exits_resent=127899 other=0 exit_acks=9663
+res-100k.3: null-worker 5: t_ms=138337 exit path=sigterm active_jobs=0 error=- sent_frames=174761
+res-100k.3: null-worker 5: t_ms=138337 frames renewals=11 admits=16183 readies=16183 exits_first=16183 exits_resent=126201 other=0 exit_acks=9857
+res-100k.3: null-worker 2: t_ms=138337 exit path=sigterm active_jobs=0 error=- sent_frames=176314
+res-100k.3: null-worker 2: t_ms=138337 frames renewals=11 admits=16009 readies=16009 exits_first=16009 exits_resent=128276 other=0 exit_acks=9744
+res-100k.3: null-worker 6: t_ms=138337 exit path=sigterm active_jobs=0 error=- sent_frames=175522
+res-100k.3: null-worker 6: t_ms=138337 frames renewals=11 admits=16019 readies=16019 exits_first=16019 exits_resent=127454 other=0 exit_acks=9660
+res-100k.3: null-worker 8: t_ms=138336 exit path=sigterm active_jobs=0 error=- sent_frames=175715
+res-100k.3: null-worker 8: t_ms=138336 frames renewals=11 admits=16049 readies=16049 exits_first=16049 exits_resent=127557 other=0 exit_acks=9602
+res-100k.3: null-worker 7: t_ms=138336 exit path=sigterm active_jobs=0 error=- sent_frames=173870
+res-100k.3: null-worker 7: t_ms=138336 frames renewals=11 admits=16118 readies=16118 exits_first=16118 exits_resent=125505 other=0 exit_acks=9823
+res-100k.3: completion {"churn_achieved_rate_per_s": 950.7333333333333, "churn_attempted_events": 57044, "churn_failed_events": 0, "churn_intended_rate_per_s": 950.7375, "churn_succeeded_events": 57044, "cleanup_all_terminated": true, "cleanup_created_total": 128522, "cleanup_terminated_total": 128522, "seeded_count": 100000, "window_s": 60.0}
+```
+
 ## Build-context upload: one tar stream against per-file digests, client and receiver on two machines (`context_upload/run.py`)
 
 What it costs to get a build context from a client to the content store, for the two transports #1581 asks about:
