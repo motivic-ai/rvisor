@@ -1906,6 +1906,14 @@ impl RaftCore {
         if self.role != Role::Leader || term != self.current_term {
             return;
         }
+        // A stale-term rejection from an earlier leadership carries our current term
+        // (because the follower had already moved on) with `success == false`, zero
+        // conflict hints, and `read_ctx == 0`. It proves no contact for this leadership
+        // and must not refresh check-quorum (`last_ack_ms`), rewind `next_index`, or
+        // alter peer stop/health state.
+        if !success && read_ctx == 0 && conflict_term.0 == 0 && conflict_index == 0 {
+            return;
+        }
 
         let conflict_term_last = if !success && conflict_term.0 != 0 {
             self.last_index_of_term(conflict_term)
@@ -2339,7 +2347,12 @@ impl RaftCore {
         let mut need_resend = false;
         let mut completed = false;
         if let Some(p) = self.peers.get_mut(&from) {
-            p.last_ack_ms = now_ms;
+            if !success && !p.snapshot_in_flight {
+                return;
+            }
+            if success {
+                p.last_ack_ms = now_ms;
+            }
             p.snapshot_in_flight = false;
             p.inflight_rpcs = 0;
             if success {
@@ -3641,6 +3654,70 @@ mod tests {
             leader.lease_until_ms(),
             expired,
             "old heartbeat renewed the lease"
+        );
+    }
+
+    #[test]
+    fn stale_term_append_rejection_does_not_refresh_check_quorum() {
+        let (mut leader, _, rejection, _, _) = stale_rejection_and_read_round();
+        let elected = leader.leader_elected_ms;
+        let timeout = leader.cfg.check_quorum_timeout_ms;
+        // Three late stale-term append rejections during the check-quorum window must not
+        // refresh `last_ack_ms` and keep an isolated leader in its role past one window.
+        for step in 1..=3u64 {
+            let t = elected + step * (timeout / 4);
+            leader.handle_rpc(rejection.clone(), t, &mut Vec::new());
+            leader.tick(t, &mut Vec::new());
+            assert_eq!(leader.role(), Role::Leader);
+        }
+        leader.tick(elected + timeout + 1, &mut Vec::new());
+        assert_eq!(
+            leader.role(),
+            Role::Follower,
+            "stale-term append rejections kept an isolated leader past check_quorum_timeout_ms"
+        );
+    }
+
+    #[test]
+    fn stale_term_snapshot_rejection_does_not_refresh_check_quorum() {
+        let (mut leader, mut follower, _, _, now) = stale_rejection_and_read_round();
+        let old_snap = RaftRpc::InstallSnapshot {
+            term: LeaderTerm(1),
+            leader_id: leader.id(),
+            last_included_index: 1,
+            last_included_term: LeaderTerm(1),
+            config: leader.config().clone(),
+            offset: 0,
+            done: true,
+            data: Vec::new(),
+        };
+        let mut effects = Vec::new();
+        follower.handle_rpc(old_snap, now, &mut effects);
+        let (_, rejection) = drain_local_effects(&mut follower, effects, now)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            rejection,
+            RaftRpc::InstallSnapshotResp {
+                term: LeaderTerm(2),
+                success: false,
+                ..
+            }
+        ));
+
+        let elected = leader.leader_elected_ms;
+        let timeout = leader.cfg.check_quorum_timeout_ms;
+        for step in 1..=3u64 {
+            let t = elected + step * (timeout / 4);
+            leader.handle_rpc(rejection.clone(), t, &mut Vec::new());
+            leader.tick(t, &mut Vec::new());
+            assert_eq!(leader.role(), Role::Leader);
+        }
+        leader.tick(elected + timeout + 1, &mut Vec::new());
+        assert_eq!(
+            leader.role(),
+            Role::Follower,
+            "stale-term snapshot rejections kept an isolated leader past check_quorum_timeout_ms"
         );
     }
 
