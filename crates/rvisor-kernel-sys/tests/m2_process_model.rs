@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -269,11 +269,19 @@ impl Platform for NullPlatform {
 /// Records spawned tasks instead of running them.
 #[derive(Default)]
 struct CaptureSpawner {
+    refuse: AtomicBool,
     spawned: Mutex<Vec<NewTask>>,
 }
 
 impl TaskSpawner for CaptureSpawner {
-    fn spawn(&self, _kernel: Arc<Kernel>, task: NewTask) -> Result<(), NewTask> {
+    fn spawn(&self, kernel: Arc<Kernel>, task: NewTask) -> Result<(), NewTask> {
+        if self.refuse.swap(false, Ordering::Relaxed) {
+            assert!(Arc::ptr_eq(
+                &kernel.task_fd_table(task.owner.handle()).unwrap(),
+                task.files.as_ref().unwrap()
+            ));
+            return Err(task);
+        }
         self.spawned.lock().unwrap().push(task);
         Ok(())
     }
@@ -374,6 +382,7 @@ impl Env {
             files: Some(FdTable::with_default_limit()),
             fs_ctx: Some(fs_ctx),
         };
+        kernel.adopt_task_files(init.owner.handle(), init.files.as_ref().unwrap());
         let env = Self {
             arch,
             pool,
@@ -1244,6 +1253,202 @@ fn wait_selects_children_by_exit_signal_thread_and_state() {
 }
 
 #[test]
+fn fd_owner_failed_spawn_and_discard_before_run() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        env.put_file(&init, b"/file", b"");
+        let fd = env.open(&init, b"/file", OpenFlags::RDONLY) as u32;
+        env.spawner.refuse.store(true, Ordering::Relaxed);
+        assert_eq!(
+            env.clone(&mut init, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0),
+            SyscallOutcome::Error(Errno::EAGAIN)
+        );
+        let files = init.files.as_ref().unwrap();
+        assert_eq!(env.kernel().fd_table_users(files), 1);
+        assert_eq!(files.get_fd_flags(fd), Ok(0));
+
+        ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+        let child = env.take_spawned();
+        let handle = child.owner.handle();
+        let copy = env.kernel().task_fd_table(handle).unwrap();
+        env.kernel().discard_task(child, &env.thread);
+        assert!(env.kernel().task_fd_table(handle).is_none());
+        assert_eq!(env.kernel().fd_table_users(&copy), 0);
+        assert_eq!(copy.get_fd_flags(fd), Err(Errno::EBADF));
+        assert_eq!(init.files.as_ref().unwrap().get_fd_flags(fd), Ok(0));
+        env.teardown(init);
+    }
+}
+
+#[test]
+fn fd_owner_parent_exits_before_shared_child_starts() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+        let mut parent = env.take_spawned();
+        let fd = env.open(&parent, b"/file", OpenFlags::CREAT) as u32;
+        let files = Arc::clone(parent.files.as_ref().unwrap());
+        ret(env.clone(&mut parent, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0));
+        env.exit(parent, TaskExit::Exited(0));
+
+        let child = env.take_spawned();
+        assert!(Arc::ptr_eq(&files, child.files.as_ref().unwrap()));
+        assert_eq!(files.get_fd_flags(fd), Ok(0), "at child entry");
+        env.exit(child, TaskExit::Exited(0));
+        assert_eq!(files.get_fd_flags(fd), Err(Errno::EBADF));
+        env.teardown(init);
+    }
+}
+
+#[test]
+fn fd_owner_peer_exit_closes_displaced_pipe_writer() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        env.put_file(&init, b"/prog", &proc_model_fixture(arch));
+        let pid = ret(env.clone(&mut init, SIGCHLD as u64, 0, 0, 0, 0));
+        let mut survivor = env.take_spawned();
+        ret(env.clone(&mut survivor, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0));
+        let writer = env.take_spawned();
+        let shared = writer.files.as_ref().unwrap();
+        let (r, w) = env
+            .vfs
+            .create_pipe(&env.thread, shared, OpenFlags::NONBLOCK.bits())
+            .unwrap();
+        shared
+            .set_fd_flags(w, rvisor_kernel_fs::FD_CLOEXEC)
+            .unwrap();
+        assert_eq!(
+            env.execveat(&mut survivor, AT_FDCWD, b"/prog", &[b"/prog"], 0),
+            SyscallOutcome::NoWriteReturn
+        );
+        let active = env.vfs.proc_files(pid as u32).unwrap();
+        assert_eq!(active.get_fd_flags(w), Err(Errno::EBADF));
+        assert_eq!(
+            env.vfs.read(&env.thread, &active, r, &mut [0]),
+            Err(Errno::EAGAIN)
+        );
+        env.exit(writer, TaskExit::Exited(0));
+        assert_eq!(env.vfs.read(&env.thread, &active, r, &mut [0]), Ok(0));
+        env.exit(survivor, TaskExit::Exited(0));
+        env.teardown(init);
+    }
+}
+
+#[test]
+fn fd_owner_reader_across_last_exit_observes_eof() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        env.put_file(&init, b"/prog", &proc_model_fixture(arch));
+        let pid = ret(env.clone(&mut init, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0));
+        let mut child = env.take_spawned();
+        assert_eq!(
+            env.execveat(&mut child, AT_FDCWD, b"/prog", &[b"/prog"], 0),
+            SyscallOutcome::NoWriteReturn
+        );
+        let snapshot = env.kernel().task_fd_table(child.owner.handle()).unwrap();
+        let proc = env.vfs.proc_files(pid as u32).unwrap();
+        let (reader, writer) = env
+            .vfs
+            .create_pipe_files(&env.thread, OpenFlags::NONBLOCK.bits())
+            .unwrap();
+        let r = init
+            .files
+            .as_ref()
+            .unwrap()
+            .alloc_fd(reader.handle(), false)
+            .unwrap();
+        snapshot.alloc_fd(writer.handle(), false).unwrap();
+        env.exit(child, TaskExit::Exited(0));
+        assert_eq!(
+            env.vfs
+                .read(&env.thread, init.files.as_ref().unwrap(), r, &mut [0]),
+            Ok(0)
+        );
+        assert!(snapshot.list_open_fds().is_empty());
+        assert!(proc.list_open_fds().is_empty());
+        env.teardown(init);
+    }
+}
+
+#[test]
+fn fd_owner_exec_by_another_thread_preserves_peer_cloexec() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        env.put_file(&init, b"/prog", &proc_model_fixture(arch));
+        let fd = env.open(&init, b"/prog", OpenFlags::CLOEXEC) as u32;
+        let page = env.mmap(init.address_space, PAGE, MAP_PRIVATE);
+        env.write(init.address_space, page, b"/prog\0");
+        ret(env.clone(
+            &mut init,
+            CLONE_FILES | CLONE_THREAD | CLONE_VM | CLONE_SIGHAND,
+            page + 0x800,
+            0,
+            0,
+            0,
+        ));
+        let mut sibling = env.take_spawned();
+        ret(env.clone(&mut sibling, CLONE_FILES | SIGCHLD as u64, 0, 0, 0, 0));
+        let peer = env.take_spawned();
+        assert_eq!(
+            exec_with_existing_sibling(&mut env, &mut init, page, sibling, || Ok(())),
+            SyscallOutcome::NoWriteReturn
+        );
+        assert_eq!(
+            peer.files.as_ref().unwrap().get_fd_flags(fd),
+            Ok(rvisor_kernel_fs::FD_CLOEXEC)
+        );
+        env.exit(peer, TaskExit::Exited(0));
+        env.teardown(init);
+    }
+}
+
+#[test]
+fn fd_owner_restored_processes_copy_on_first_exec() {
+    for arch in ARCHES {
+        let (mut env, mut init) = Env::new(arch);
+        env.put_file(&init, b"/prog", &proc_model_fixture(arch));
+        let fd = env.open(&init, b"/prog", OpenFlags::CLOEXEC) as u32;
+        let handles = env
+            .tasks
+            .task_handles(&env.thread, init.owner.handle())
+            .unwrap();
+        let space = env
+            .mm
+            .fork_address_space(&env.thread, init.address_space)
+            .unwrap();
+        let peer = env
+            .tasks
+            .spawn_exec_process(
+                &env.thread,
+                TaskHandleSet {
+                    address_space: space,
+                    ..handles
+                },
+            )
+            .unwrap();
+        let peer = NewTask {
+            owner: peer.owner,
+            thread_group: peer.thread_group,
+            address_space: space,
+            files: init.files.clone(),
+            fs_ctx: None,
+        };
+        assert!(env.kernel().spawn(peer).is_ok());
+        let peer = env.take_spawned();
+        assert_eq!(
+            env.execveat(&mut init, AT_FDCWD, b"/prog", &[b"/prog"], 0),
+            SyscallOutcome::NoWriteReturn
+        );
+        assert_eq!(
+            peer.files.as_ref().unwrap().get_fd_flags(fd),
+            Ok(rvisor_kernel_fs::FD_CLOEXEC)
+        );
+        env.exit(peer, TaskExit::Exited(0));
+        env.teardown(init);
+    }
+}
+
+#[test]
 fn task_fd_table_after_exec_unshares_files() {
     for arch in ARCHES {
         let (mut env, mut init) = Env::new(arch);
@@ -1496,6 +1701,16 @@ fn execve_with_sibling(
     let flags = CLONE_FILES | CLONE_THREAD | CLONE_VM | CLONE_SIGHAND;
     ret(env.clone(task, flags, page + 0x800, 0, 0, 0));
     let sibling = env.take_spawned();
+    exec_with_existing_sibling(env, task, page, sibling, before_sibling_exit)
+}
+
+fn exec_with_existing_sibling(
+    env: &mut Env,
+    task: &mut NewTask,
+    page: u64,
+    sibling: NewTask,
+    before_sibling_exit: impl FnOnce() -> Result<(), Errno> + Send,
+) -> SyscallOutcome {
     let kernel = Arc::clone(env.kernel());
     std::thread::scope(|scope| {
         scope.spawn(move || {
