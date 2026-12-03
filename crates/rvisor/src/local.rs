@@ -409,6 +409,10 @@ impl TempDirGuard {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    pub fn remove(mut self) -> io::Result<()> {
+        fs::remove_dir_all(std::mem::take(&mut self.path))
+    }
 }
 
 impl Drop for TempDirGuard {
@@ -2740,8 +2744,8 @@ fn start_real_components(
         shutdown,
         min_workers,
     )?;
-    if let Some(dir) = &edge_secrets {
-        fs::remove_dir_all(dir.path())
+    if let Some(dir) = edge_secrets {
+        dir.remove()
             .map_err(|e| format!("remove edge credential directory: {e}"))?;
     }
 
