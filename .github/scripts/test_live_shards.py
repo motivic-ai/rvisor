@@ -149,6 +149,7 @@ class LiveShards(unittest.TestCase):
         edge = "steps.plan.outputs.edge == 'true'"
         edge_step = "Require both edge network-namespace tests to run"
         self.assertEqual(conditions[edge_step], "if: " + edge)
+        self.assertIn('          RVISOR_REQUIRE_EDGE_NETNS: "1"\n', next(x for x in steps if x.startswith(edge_step)))
         native_steps.add(edge_step)
         for name in ("Install cargo-nextest", "Configure low-memory host linker (ld.lld)"):
             self.assertIn(" || (" + vivid + ")", conditions[name])
