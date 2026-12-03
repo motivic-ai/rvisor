@@ -19,7 +19,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_kernel_core::PlatformError;
 use rvisor_protocol::{ExitReason, ExitRecord, RECORD_VERSION, WardenExecResult};
-use rvisor_warden_control::{ControlCommand, ControlError, ExitJournal, WardenControlServer};
+use rvisor_warden_control::{
+    ControlCommand, ControlError, ControlHandle, ExitJournal, WardenControlServer,
+};
 
 use crate::block::{Block, BlockBackend, FileBlockBackend};
 use crate::console;
@@ -259,14 +261,14 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
                 correlation_id,
                 ..
             })) => {
-                refuse_exec(&server, client_id, correlation_id);
+                refuse_exec(&server.handle(), client_id, correlation_id);
             }
             Ok(Some(ControlCommand::Snapshot {
                 client_id,
                 correlation_id,
                 ..
             })) => {
-                refuse_snapshot(&server, client_id, correlation_id);
+                refuse_snapshot(&server.handle(), client_id, correlation_id);
             }
             Ok(Some(ControlCommand::ConsoleResize { .. })) | Ok(Some(_)) => {}
             Err(ControlError::Shutdown) => {
@@ -329,7 +331,9 @@ fn supervise<'scope>(
                     } else if config.agent_timeout.is_some() {
                         answers.fail(dest, "guest agent disconnected");
                     } else {
-                        refuse_exec(server, client_id, correlation_id);
+                        answers.send(client_id, move |control| {
+                            refuse_exec(control, client_id, correlation_id)
+                        });
                     }
                 }
                 Ok(Some(ControlCommand::Snapshot {
@@ -337,7 +341,9 @@ fn supervise<'scope>(
                     correlation_id,
                     ..
                 })) => {
-                    refuse_snapshot(server, client_id, correlation_id);
+                    answers.send(client_id, move |control| {
+                        refuse_snapshot(control, client_id, correlation_id)
+                    });
                 }
                 Ok(Some(ControlCommand::ConsoleResize { .. })) | Ok(Some(_)) => {}
                 Ok(None) => break,
@@ -423,7 +429,6 @@ fn supervise<'scope>(
     answers.flush(ANSWER_FLUSH_WAIT);
     let _ = server.notify_exited(record);
     fail_commands(server, &answers, config.agent_timeout.is_some(), usize::MAX);
-    answers.flush(ANSWER_FLUSH_WAIT);
 
     wait_for_clients_to_drain(server, EXITED_FLUSH_WAIT);
     server.shutdown();
@@ -468,7 +473,9 @@ fn fail_commands(
                     };
                     answers.fail(dest, "machine ended");
                 } else {
-                    refuse_exec(server, client_id, correlation_id);
+                    answers.send(client_id, move |control| {
+                        refuse_exec(control, client_id, correlation_id)
+                    });
                 }
             }
             ControlCommand::Snapshot {
@@ -476,7 +483,9 @@ fn fail_commands(
                 correlation_id,
                 ..
             } => {
-                refuse_snapshot(server, client_id, correlation_id);
+                answers.send(client_id, move |control| {
+                    refuse_snapshot(control, client_id, correlation_id)
+                });
             }
             _ => {}
         }
@@ -681,8 +690,8 @@ fn start_failure_from_vivid(err: Error) -> StartFailure {
     StartFailure { code, message }
 }
 
-fn refuse_exec(server: &WardenControlServer, client_id: u64, correlation_id: u64) {
-    let _ = server.handle().notify_exec_result(
+fn refuse_exec(control: &ControlHandle, client_id: u64, correlation_id: u64) {
+    let _ = control.notify_exec_result(
         client_id,
         correlation_id,
         WardenExecResult::Failed {
@@ -692,8 +701,8 @@ fn refuse_exec(server: &WardenControlServer, client_id: u64, correlation_id: u64
     );
 }
 
-fn refuse_snapshot(server: &WardenControlServer, client_id: u64, correlation_id: u64) {
-    let _ = server.handle().notify_snapshot_result(
+fn refuse_snapshot(control: &ControlHandle, client_id: u64, correlation_id: u64) {
+    let _ = control.notify_snapshot_result(
         client_id,
         correlation_id,
         Err((
@@ -794,13 +803,14 @@ mod tests {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-        let dir = Dir(std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "rvisor-vivid-one-file-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        )));
-        let dir = &dir.0;
-        fs::create_dir(dir).unwrap();
+        ));
+        // The guard removes only a directory this test made.
+        fs::create_dir(&dir).unwrap();
+        let dir = &Dir(dir).0;
         let lower = dir.join("lower");
         fs::write(&lower, [0u8; 512]).unwrap();
         fs::hard_link(&lower, dir.join("link")).unwrap();

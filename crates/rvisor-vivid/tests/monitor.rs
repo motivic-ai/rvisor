@@ -1916,8 +1916,8 @@ mod linux_agent {
     use rvisor_blob::MemoryStore;
     use rvisor_image::{build_root_lower, build_root_upper, ingest_single_binary};
     use rvisor_protocol::{
-        ExitReason, WardenControlMessage as Msg, WardenExec, WardenExecResult as ResultMsg,
-        WardenTerminate,
+        ExitReason, PlacementEpoch, SnapshotMode, SnapshotParts, WardenControlMessage as Msg,
+        WardenExec, WardenExecResult as ResultMsg, WardenSnapshot, WardenTerminate,
     };
     use rvisor_warden_control::{
         DEFAULT_MAX_FRAME_PAYLOAD_LEN, ExitJournal, error_codes, read_frame,
@@ -2088,6 +2088,15 @@ mod linux_agent {
         let start = Instant::now();
         send_exec(&mut vm.client, 20, &["/bin/echo", "prompt"], 10_000);
         assert_eq!(result(&mut vm.client, 20), exited(0, b"prompt\n", b""));
+        // The eight have run by now. A refusal owed to the same client waits behind them too.
+        let snapshot = WardenSnapshot {
+            epoch: PlacementEpoch(3),
+            mode: SnapshotMode::Fork,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        };
+        send_msg(&mut stalled, 19, &Msg::Snapshot(snapshot));
+        send_exec(&mut vm.client, 21, &["/bin/echo", "still"], 10_000);
+        assert_eq!(result(&mut vm.client, 21), exited(0, b"still\n", b""));
         vm.terminate();
         let (_, msg) = recv_msg(&mut vm.client, CONTROL_TIMEOUT);
         let waited = start.elapsed();
@@ -2386,19 +2395,43 @@ wait
     }
 
     #[test]
-    fn no_agent_times_out_and_refuses_an_early_exec() {
+    fn no_hello_within_the_timeout_fails_the_start() {
+        let Some((kernel, fixture)) = kvm_and_fixture() else {
+            return;
+        };
+        let dir = TempDir::new("no-hello");
+        let root = copy_rootfs_into(&fixture, dir.path());
+        let mut vm = Monitor::start(
+            dir,
+            &kernel,
+            &[
+                "--root-disk",
+                root.to_str().unwrap(),
+                "--agent",
+                "--cmdline",
+                "init=/bin/sh",
+                "--agent-timeout-ms=300",
+            ],
+        );
+        // However far the guest has booted by then.
+        failed_start(&mut vm, "");
+    }
+
+    #[test]
+    fn a_banner_without_an_agent_is_not_ready_and_an_early_exec_is_refused() {
         let Some((kernel, fixture)) = kvm_and_fixture() else {
             return;
         };
         let Some(tool) = debugfs_tool() else { return };
         let dir = TempDir::new("no-agent");
         let root = copy_rootfs_into(&fixture, dir.path());
-        // Let the ordinary fixture init print the agent's banner without starting an agent.
-        // Even with that line on the console there must be no Ready until a protocol reply.
+        // The ordinary fixture init prints the agent's banner without starting an agent, and
+        // ends the guest a second later: with that line on the console there must be no Ready
+        // without a protocol reply. The guest sets the pace, not a timeout.
         let stub = dir.path().join("silent");
         fs::write(
             &stub,
-            b"#!/bin/sh\necho 'serving on /dev/hvc1' >&2\nexec sleep 60\n",
+            b"#!/bin/sh\necho 'serving on /dev/hvc1' >&2\nsleep 1\nreboot -f\nexec sleep 60\n",
         )
         .unwrap();
         debugfs(&tool, &root, true, "rm /sbin/rvisor-vivid-agent");
@@ -2423,7 +2456,6 @@ wait
                 "--agent",
                 "--cmdline",
                 "init=/sbin/vivid-init panic=0",
-                "--agent-timeout-ms=2500",
             ],
         );
         send_exec(&mut vm.client, 2, &["/bin/true"], 5000);

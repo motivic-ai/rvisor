@@ -27,14 +27,12 @@ pub(super) struct Destination {
     pub correlation_id: u64,
 }
 
-type Lanes = (
-    Mutex<HashMap<u64, VecDeque<(u64, WardenExecResult)>>>,
-    Condvar,
-);
+type Answer = Box<dyn FnOnce(&ControlHandle) + Send>;
+type Lanes = (Mutex<HashMap<u64, VecDeque<Answer>>>, Condvar);
 
-/// Exec answers on their way to control clients. A control write waits up to the server's
-/// write timeout on a client that has stopped reading, so a thread for each client with
-/// answers pending writes them, in order.
+/// Answers on their way to control clients. A control write waits up to the server's write
+/// timeout on a client that has stopped reading, so a thread for each client with answers
+/// pending writes them, in order.
 pub(super) struct Answers<'scope, 'env> {
     scope: &'scope thread::Scope<'scope, 'env>,
     control: ControlHandle,
@@ -50,14 +48,13 @@ impl<'scope, 'env> Answers<'scope, 'env> {
         }
     }
 
-    pub fn send(&self, dest: Destination, result: WardenExecResult) {
-        let client_id = dest.client_id;
+    pub fn send(&self, client_id: u64, answer: impl FnOnce(&ControlHandle) + Send + 'static) {
         let mut lanes = lock_unpoison(&self.lanes.0);
         let writing = lanes.contains_key(&client_id);
         lanes
             .entry(client_id)
             .or_default()
-            .push_back((dest.correlation_id, result));
+            .push_back(Box::new(answer));
         drop(lanes);
         if writing {
             return;
@@ -67,12 +64,19 @@ impl<'scope, 'env> Answers<'scope, 'env> {
             .name("vivid-exec-answer".into())
             .spawn_scoped(self.scope, move || write_lane(&control, &lanes, client_id));
         if spawned.is_err() {
-            write_lane(&self.control, &self.lanes, client_id);
+            // Without a thread the answer is lost: a control write never runs on the supervisor.
+            lock_unpoison(&self.lanes.0).remove(&client_id);
         }
     }
 
+    pub fn exec(&self, dest: Destination, result: WardenExecResult) {
+        self.send(dest.client_id, move |control| {
+            let _ = control.notify_exec_result(dest.client_id, dest.correlation_id, result);
+        });
+    }
+
     pub fn fail(&self, dest: Destination, message: &str) {
-        self.send(
+        self.exec(
             dest,
             WardenExecResult::Failed {
                 code: -5,
@@ -92,7 +96,7 @@ impl<'scope, 'env> Answers<'scope, 'env> {
 
 fn write_lane(control: &ControlHandle, lanes: &Lanes, client_id: u64) {
     loop {
-        let (correlation_id, result) = {
+        let answer = {
             let mut pending = lock_unpoison(&lanes.0);
             let Some(next) = pending.get_mut(&client_id).and_then(VecDeque::pop_front) else {
                 pending.remove(&client_id);
@@ -101,7 +105,7 @@ fn write_lane(control: &ControlHandle, lanes: &Lanes, client_id: u64) {
             };
             next
         };
-        let _ = control.notify_exec_result(client_id, correlation_id, result);
+        answer(control);
     }
 }
 
@@ -113,7 +117,7 @@ struct Pending {
 
 impl Pending {
     fn timed_out(self, answers: &Answers<'_, '_>) {
-        answers.send(
+        answers.exec(
             self.dest,
             WardenExecResult::Failed {
                 code: -110,
@@ -216,7 +220,7 @@ impl Agent {
                     && received < pending.deadline
                 {
                     self.active = None;
-                    answers.send(pending.dest, result);
+                    answers.exec(pending.dest, result);
                 }
             }
             Ok(_) | Err(TryRecvError::Empty) => {}
