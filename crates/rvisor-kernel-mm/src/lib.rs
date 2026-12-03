@@ -48,7 +48,9 @@ mod vma;
 
 pub use device::{DeviceIo, DeviceMapping, DeviceRunInfo};
 pub use error::{FaultError, FaultResolution, MmError};
-pub use file_content::{FileBacking, FileContentInfo, FileExtentInit, PageInExtent, RmapEntry};
+pub use file_content::{
+    FileBacking, FileContentInfo, FileExtentInit, PageInExtent, PageInOutcome, RmapEntry,
+};
 pub use guest_word::{ResolvedGuestWord, SharedFutexBacking};
 pub use pinned::PinnedGuestBacking;
 pub use space::{MmConfig, MmManager, VdsoConfig};

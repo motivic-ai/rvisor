@@ -3936,12 +3936,15 @@ impl Switch {
         })
     }
 
-    pub(crate) fn install_upgraded_location_entries(&self, entries: &[(LocationEntry, u64)]) {
-        let now = self.clock.now_ms();
+    pub(crate) fn install_upgraded_location_entries(
+        &self,
+        entries: &[(LocationEntry, u64)],
+        anchor_ms: u64,
+    ) {
         let mut st = self.state.lock().unwrap();
         for &(entry, remaining_ttl_ms) in entries {
             st.location_cache
-                .upsert_with_remaining_ttl(entry, remaining_ttl_ms, now);
+                .upsert_with_remaining_ttl(entry, remaining_ttl_ms, anchor_ms);
         }
     }
 

@@ -4847,40 +4847,249 @@ fn check_dns_allowance_handover(active_start: u64, standby_start: u64) {
 }
 
 #[test]
-fn location_install_panic_keeps_both_jobs_rings_open() {
-    check_location_install_panic(false);
+fn location_entry_expires_at_anchor_when_active_clock_is_ahead() {
+    check_location_entry_handover(3_600_000, 100);
 }
 
 #[test]
-fn location_install_panic_after_omission_keeps_both_jobs_rings_open() {
-    check_location_install_panic(true);
+fn location_entry_expires_at_anchor_when_standby_clock_is_ahead() {
+    check_location_entry_handover(100, 3_600_000);
 }
 
-fn check_location_install_panic(omit_second: bool) {
+fn check_location_entry_handover(active_start: u64, standby_start: u64) {
+    let key = [0x52; 32];
+    let active_clock = Arc::new(ManualClock::new(active_start));
+    let standby_clock = Arc::new(ManualClock::new(standby_start));
+    let locations = Arc::new(InMemoryLocationDirectory::new());
+    let mut cfg = make_switch_config(1, key);
+    let ttl_ms = 30_000;
+    cfg.location_cache_ttl_ms = ttl_ms;
+    let active = Switch::new(
+        cfg.clone(),
+        make_udp_transport(),
+        locations.clone(),
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::new(MockUpstreamResolver::new()),
+        active_clock.clone(),
+        None,
+    )
+    .unwrap();
+    let (port, mut warden) = SharedMemNicPort::pair().unwrap();
+    let job = JobId::new(1, 1);
+    let local_ip = active
+        .register_sandbox(SandboxRegistration {
+            job_id: job,
+            tenant_id: 7,
+            network_id: 55,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: u64::MAX,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(port),
+            imported_state: None,
+        })
+        .unwrap();
+
+    let (tx, rx) = handover_socket_pair();
+    active.send_upgrade_prepare(&tx).unwrap();
+    let standby = StandbySwitch::recv_upgrade_prepare(
+        cfg,
+        make_udp_transport(),
+        Arc::new(InMemoryLocationDirectory::new()),
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::new(MockUpstreamResolver::new()),
+        standby_clock.clone(),
+        None,
+        &rx,
+        DEFAULT_SPIN_ITERS,
+    )
+    .unwrap();
+
+    // Cache after prepare so only the commit carries the entry.
+    let remote_peer = make_udp_transport();
+    let remote_job = JobId::new(1, 99);
+    let remote_loc = LocationEntry {
+        job_id: remote_job,
+        worker_id: 2,
+        worker_addr: remote_peer.local_addr(),
+        region_id: 1,
+        epoch: PlacementEpoch(1),
+        tenant_id: 7,
+        environment_id: 0,
+        network_id: 55,
+        mesh_ids: MeshSet::EMPTY,
+    };
+    locations.upsert(remote_loc);
+    let remote_ip = active.address_config().sandbox_ipv6(remote_job);
+    let pkt = build_ipv6_udp_packet(local_ip, remote_ip, 4100, 5100, b"prime-location");
+    warden.tx_send(&NicFrame::new_ip(pkt)).unwrap();
+    active.poll_once();
+    assert_eq!(active.cached_location(remote_job), Some(remote_loc));
+    locations.remove(remote_job);
+
+    active_clock.advance_ms(ttl_ms - 20);
+    let anchor = standby.import_anchor();
+    active.commit_upgrade_handover(&tx).unwrap();
+
+    // Of the 20 ms remaining, seven have elapsed by the time the queued commit is imported.
+    standby_clock.advance_ms(7);
+    let switch = commit_all_jobs(standby, &rx, anchor);
+    standby_clock.advance_ms(12);
+    assert_eq!(
+        switch.cached_location(remote_job),
+        Some(remote_loc),
+        "present 1 ms before anchor + remaining_ttl_ms"
+    );
+    standby_clock.advance_ms(1);
+    assert_eq!(
+        switch.cached_location(remote_job),
+        None,
+        "expired at anchor + remaining_ttl_ms"
+    );
+}
+
+#[test]
+fn queued_commit_does_not_restart_an_expired_location_entry() {
+    let key = [0x52; 32];
+    let active_clock = Arc::new(ManualClock::new(3_600_000));
+    let standby_clock = Arc::new(ManualClock::new(100));
+    let locations = Arc::new(InMemoryLocationDirectory::new());
+    let mut cfg = make_switch_config(1, key);
+    let ttl_ms = 30_000;
+    cfg.location_cache_ttl_ms = ttl_ms;
+    let active = Switch::new(
+        cfg.clone(),
+        make_udp_transport(),
+        locations.clone(),
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::new(MockUpstreamResolver::new()),
+        active_clock.clone(),
+        None,
+    )
+    .unwrap();
+    let (port, mut warden) = SharedMemNicPort::pair().unwrap();
+    let job = JobId::new(1, 1);
+    let local_ip = active
+        .register_sandbox(SandboxRegistration {
+            job_id: job,
+            tenant_id: 7,
+            network_id: 55,
+            epoch: PlacementEpoch(1),
+            lease_deadline_ms: u64::MAX,
+            egress_blocks: Vec::new(),
+            dedicated_ingress_ips: Vec::new(),
+            egress_policy: EgressPolicy::deny_all(),
+            rate_limits: RateLimits::UNLIMITED,
+            nic: Arc::new(port),
+            imported_state: None,
+        })
+        .unwrap();
+
+    let (tx, rx) = handover_socket_pair();
+    active.send_upgrade_prepare(&tx).unwrap();
+    let standby = StandbySwitch::recv_upgrade_prepare(
+        cfg,
+        make_udp_transport(),
+        Arc::new(InMemoryLocationDirectory::new()),
+        Arc::new(InMemoryAliasDirectory::new()),
+        Arc::new(MockUpstreamResolver::new()),
+        standby_clock.clone(),
+        None,
+        &rx,
+        DEFAULT_SPIN_ITERS,
+    )
+    .unwrap();
+
+    let remote_peer = make_udp_transport();
+    let expired_job = JobId::new(1, 98);
+    let live_job = JobId::new(1, 99);
+    let make_loc = |job_id| LocationEntry {
+        job_id,
+        worker_id: 2,
+        worker_addr: remote_peer.local_addr(),
+        region_id: 1,
+        epoch: PlacementEpoch(1),
+        tenant_id: 7,
+        environment_id: 0,
+        network_id: 55,
+        mesh_ids: MeshSet::EMPTY,
+    };
+    let expired_loc = make_loc(expired_job);
+    let live_loc = make_loc(live_job);
+    locations.upsert(expired_loc);
+    locations.upsert(live_loc);
+
+    let prime = |warden: &mut WardenShmNicHandle, target_job: JobId| {
+        let remote_ip = active.address_config().sandbox_ipv6(target_job);
+        let pkt = build_ipv6_udp_packet(local_ip, remote_ip, 4100, 5100, b"prime-location");
+        warden.tx_send(&NicFrame::new_ip(pkt)).unwrap();
+        active.poll_once();
+    };
+    prime(&mut warden, expired_job);
+    active_clock.advance_ms(15);
+    prime(&mut warden, live_job);
+    assert_eq!(active.cached_location(expired_job), Some(expired_loc));
+    assert_eq!(active.cached_location(live_job), Some(live_loc));
+    locations.remove(expired_job);
+    locations.remove(live_job);
+
+    // At commit, expired_job has 20 ms remaining and live_job has 35 ms remaining.
+    active_clock.advance_ms(ttl_ms - 35);
+    let anchor = standby.import_anchor();
+    active.commit_upgrade_handover(&tx).unwrap();
+
+    // Standby clock advances by 20 ms before reading the commit: expired_job is already expired,
+    // while live_job still has 15 ms remaining.
+    standby_clock.advance_ms(20);
+    let switch = commit_all_jobs(standby, &rx, anchor);
+    assert_eq!(
+        switch.cached_location(expired_job),
+        None,
+        "expired while queued must not be restarted"
+    );
+    assert_eq!(
+        switch.cached_location(live_job),
+        Some(live_loc),
+        "entry with remaining lifetime survives import"
+    );
+    standby_clock.advance_ms(14);
+    assert_eq!(switch.cached_location(live_job), Some(live_loc));
+    standby_clock.advance_ms(1);
+    assert_eq!(switch.cached_location(live_job), None);
+}
+
+#[test]
+fn registration_panic_keeps_both_jobs_rings_open() {
+    check_registration_panic(false);
+}
+
+#[test]
+fn registration_panic_after_omission_keeps_both_jobs_rings_open() {
+    check_registration_panic(true);
+}
+
+fn check_registration_panic(omit_first: bool) {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    // Give each read its ordinal as a timestamp. Verify which read actually started
-    // the imported entry's TTL by looking it up on each side of its expiry.
-    let destination = make_udp_transport();
     let prepare = |clock: Arc<dyn MonotonicClock>| {
-        let target = destination.local_addr();
-        let upgrade = TwoJobUpgrade::prepare_after(
-            |active, jobs| TwoJobUpgrade::cache_then_reregister(active, jobs, 0, target),
-            send_prepare,
-            clock,
-        );
-        let ring = omit_second.then(|| corrupt_tx_head(&upgrade.jobs[1].0));
+        let upgrade = TwoJobUpgrade::prepare_with_clock(send_prepare, clock);
+        let ring = omit_first.then(|| corrupt_tx_head(&upgrade.jobs[0].0));
         (upgrade, ring)
     };
+
+    // Probe the exact clock read ordinal of the second job's `register_sandbox` call.
+    // Read 0 is `import_anchor`; each ready job performs one clock read in `register_sandbox`.
     let clock = ImportClock::new(|read| read as u64);
     let (probe, _ring) = prepare(clock.clone());
     let (standby, anchor, rx, _wardens) = probe.hand_off();
     let imported = standby.commit_from_peer(&rx, anchor).unwrap();
-    if omit_second {
+    if omit_first {
         let [job] = imported.left_out.as_slice() else {
             panic!("unexpected omissions: {:?}", imported.left_out)
         };
-        assert_cursor_error(job, TwoJobUpgrade::IDS[1]);
+        assert_cursor_error(job, TwoJobUpgrade::IDS[0]);
     } else {
         assert!(
             imported.left_out.is_empty(),
@@ -4888,34 +5097,29 @@ fn check_location_install_panic(omit_second: bool) {
             imported.left_out
         );
     }
-    let registered = if omit_second { 1 } else { 2 };
-    assert_eq!(imported.switch.registered_sandbox_count(), registered);
-    let install_read = clock.reads.load(Ordering::Relaxed) - 1;
-    let ttl = make_switch_config(1, [0x52; 32]).location_cache_ttl_ms as usize;
-    clock.reads.store(install_read + ttl - 1, Ordering::Relaxed);
-    assert!(
-        imported
-            .switch
-            .cached_location(TwoJobUpgrade::IDS[0])
-            .is_some()
+    let registered_on_success = if omit_first { 1 } else { 2 };
+    assert_eq!(
+        imported.switch.registered_sandbox_count(),
+        registered_on_success
     );
-    assert!(
-        imported
-            .switch
-            .cached_location(TwoJobUpgrade::IDS[0])
-            .is_none()
-    );
+    let panic_read = clock.reads.load(Ordering::Relaxed) - 1;
+    assert_eq!(panic_read, registered_on_success);
+    #[cfg(target_os = "linux")]
+    let registered_before_panic = registered_on_success - 1;
 
     #[cfg(target_os = "linux")]
     let tunnel = Arc::new(std::sync::OnceLock::new());
     #[cfg(target_os = "linux")]
     let watched = Arc::clone(&tunnel);
     let clock = ImportClock::new(move |read| {
-        if read == install_read {
-            // Waker, tunnel, and one TX descriptor per registered sandbox.
+        if read == panic_read {
+            // Waker, tunnel, and one TX descriptor per sandbox registered before the panic.
             #[cfg(target_os = "linux")]
-            assert_eq!(epoll_watch_count(*watched.get().unwrap()), 2 + registered);
-            panic!("location installation");
+            assert_eq!(
+                epoll_watch_count(*watched.get().unwrap()),
+                2 + registered_before_panic
+            );
+            panic!("sandbox registration");
         }
         read as u64
     });
@@ -4925,8 +5129,8 @@ fn check_location_install_panic(omit_second: bool) {
     let (standby, anchor, rx, mut wardens) = upgrade.hand_off();
     let panic = catch_unwind(AssertUnwindSafe(|| standby.commit_from_peer(&rx, anchor)))
         .err()
-        .expect("location installation must panic");
-    assert_eq!(panic.downcast_ref::<&str>(), Some(&"location installation"));
+        .expect("sandbox registration must panic");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"sandbox registration"));
     if let Some(ring) = ring {
         repair_tx_head(ring);
     }

@@ -3159,7 +3159,7 @@ impl VolumeService {
 
         let mut paths = Vec::with_capacity(resolved_objs.len());
         let mut conflicts = BTreeMap::new();
-        let mut file_conflicts = BTreeMap::new();
+        let mut file_conflicts: BTreeMap<InodeId, Vec<JobId>> = BTreeMap::new();
 
         for obj in resolved_objs {
             let stripped = obj
@@ -3204,14 +3204,26 @@ impl VolumeService {
                 let Some(child) = child else { break };
                 if last
                     && child.attr.kind == FileKind::Regular
-                    && let Some(holder) = vol.exclusive_file_holder(child.attr.inode)
+                    && let Some(leases) = vol.file_leases.get(&child.attr.inode)
+                    && !leases.is_empty()
                 {
-                    file_conflicts.insert(child.attr.inode, holder);
+                    file_conflicts
+                        .entry(child.attr.inode)
+                        .or_insert_with(|| leases.keys().copied().collect());
                 }
                 node = child;
             }
 
             paths.push((obj, rel_path));
+        }
+        // An empty target directory can have a pending rmdir under the lease
+        // covering its parent entry; recall that lease before populating it.
+        if !paths.is_empty()
+            && target_dir != ROOT_INODE
+            && dir.entries.is_empty()
+            && let Some(lease) = vol.dir_lease_for(dir.attr.parent)
+        {
+            conflicts.insert(lease.dir_inode, lease.job_id);
         }
         if let Some((&dir_inode, &holder_job_id)) = conflicts.first_key_value() {
             let now = self.clock.now_unix_ms();
@@ -3230,14 +3242,17 @@ impl VolumeService {
             });
         }
 
-        if let Some((&inode, &holder_job_id)) = file_conflicts.first_key_value() {
+        if let Some((inode, holder_job_id)) = file_conflicts
+            .first_key_value()
+            .map(|(&inode, holders)| (inode, holders[0]))
+        {
             let now = self.clock.now_unix_ms();
-            for (&ino, &holder) in &file_conflicts {
+            for (ino, targets) in file_conflicts {
                 self.issue_file_recall_locked(
                     state,
                     volume_id,
                     ino,
-                    vec![holder],
+                    targets,
                     RecallReason::TruncateConflict,
                     now,
                 )?;
