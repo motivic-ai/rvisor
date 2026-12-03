@@ -5613,7 +5613,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --listen <IP|IP:PORT>        API client-facing address (default: 127.0.0.1:0); everything else stays on loopback\n\
              \x20 --bind-host <IP>             API bind address (default: 127.0.0.1)\n\
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
-             \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL / RVISOR_DATA_WORKER_SOCKET) atomically to PATH\n\
+             \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL / RVISOR_DATA_WORKER_SOCKET / RVISOR_EDGE_*) atomically to PATH\n\
              \x20 --addr-file <PATH>           Write <host:port> atomically to PATH\n\
              \x20 --pid-file <PATH>            Write started child processes as JSON lines ({{\"name\", \"pid\"}}) atomically to PATH\n\
              \x20 --log-dir <DIR>              Append each started process's stdout and stderr to DIR/<name>.out and DIR/<name>.err\n\

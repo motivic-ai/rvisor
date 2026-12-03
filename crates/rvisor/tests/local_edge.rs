@@ -15,6 +15,7 @@ use rvisor_sdk::{Client, ClientConfig, CreateSandboxRequest, JobId, WaitOptions}
 
 const TEST: &str = "local_edge_routes_to_sandbox";
 const WAIT: Duration = Duration::from_secs(15);
+const LIMIT: Duration = Duration::from_secs(120);
 const NAMESPACES: [&str; 3] = ["-Urnpf", "--mount-proc", "--kill-child"];
 
 struct Stack(Child);
@@ -128,14 +129,19 @@ fn local_edge_routes_to_sandbox() {
         if !Path::new("/dev/net/tun").exists() {
             return unavailable("/dev/net/tun");
         }
-        let result = Command::new("unshare")
+        let mut launcher = Command::new("unshare")
             .args(NAMESPACES)
             .arg("--")
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .env("RVISOR_TEST_INSIDE_LOCAL_EDGE_NETNS", "1")
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        let _held = launcher.stdin.take();
+        let result = launcher.wait_with_output().unwrap();
         assert!(
             result.status.success(),
             "{}\n{}",
@@ -151,6 +157,16 @@ fn local_edge_routes_to_sandbox() {
         );
         return;
     }
+    thread::spawn(|| {
+        let _ = std::io::stdin().read(&mut [0]);
+        eprintln!("{TEST}: the outer test is gone");
+        std::process::exit(3);
+    });
+    thread::spawn(|| {
+        thread::sleep(LIMIT);
+        eprintln!("{TEST}: not finished after {LIMIT:?}");
+        std::process::exit(4);
+    });
     assert!(
         Command::new("ip")
             .args(["link", "set", "lo", "up"])
@@ -285,22 +301,24 @@ fn local_edge_routes_to_sandbox() {
             .unwrap()
             .contains("service-router ready ")
     );
-    assert!(!dir.join("edge.token").exists());
+    assert!(!dir.join("edge.token").exists() && !dir.join("tunnel.key").exists());
     let edge = &pids
         .iter()
         .find(|(name, _)| name == "rvisor-infra-edge")
         .unwrap()
         .1;
-    let args = fs::read_to_string(edge.join("cmdline")).unwrap();
-    let vars = fs::read_to_string(edge.join("environ")).unwrap();
+    let args = String::from_utf8_lossy(&fs::read(edge.join("cmdline")).unwrap()).into_owned();
+    let vars = String::from_utf8_lossy(&fs::read(edge.join("environ")).unwrap()).into_owned();
     assert!(args.split('\0').any(|a| a == "--api-token-file"));
     assert!(!args.contains(key.trim()) && !args.contains("rvrt_"));
     assert!(!vars.contains(key.trim()) && !vars.contains("rvrt_"));
-    assert!(
-        !vars
-            .split('\0')
-            .any(|v| v.starts_with("RVISOR_API_KEY") || v.starts_with("RVISOR_ROUTER_TOKEN"))
-    );
+    for name in [
+        "RVISOR_API_KEY=",
+        "RVISOR_API_KEY_FILE=",
+        "RVISOR_ROUTER_TOKEN=",
+    ] {
+        assert!(!vars.split('\0').any(|v| v.starts_with(name)), "{name}");
+    }
 
     let job = client
         .create_sandbox(
