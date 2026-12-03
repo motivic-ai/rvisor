@@ -15,10 +15,10 @@ use crate::error::VolumeError;
 pub const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Current volume wire protocol version.
-pub const VOLUME_PROTO_VERSION: u16 = 4;
+pub const VOLUME_PROTO_VERSION: u16 = 5;
 
 /// Oldest volume wire protocol version accepted by this build.
-pub const MIN_VOLUME_PROTO_VERSION: u16 = 4;
+pub const MIN_VOLUME_PROTO_VERSION: u16 = 5;
 
 /// Maximum permitted wire frame payload size (16 MiB).
 pub const MAX_VOLUME_FRAME_LEN: u32 = 16 * 1024 * 1024;
@@ -848,6 +848,13 @@ pub enum VolumeResponse {
         allowed: bool,
         holder_epoch: Option<LeaseEpoch>,
     },
+    Unlinked {
+        deleted_inode: InodeId,
+    },
+    Renamed {
+        attr: InodeAttr,
+        replaced_inode: Option<InodeId>,
+    },
 }
 
 /// Fixed 20-byte binary frame header preceding every [`VolumeMessage`].
@@ -1515,11 +1522,12 @@ pub(crate) fn validate_response_wire_limits(resp: &VolumeResponse) -> Result<(),
         | VolumeResponse::Snapshot { .. }
         | VolumeResponse::ImportBucket { .. }
         | VolumeResponse::ExportBucket { .. }
-        | VolumeResponse::WritableSharedMmapAllowed { .. } => {}
+        | VolumeResponse::WritableSharedMmapAllowed { .. }
+        | VolumeResponse::Unlinked { .. } => {}
         VolumeResponse::SessionOpened { revoked_leases, .. } => {
             validate_wire_len(revoked_leases.len())?;
         }
-        VolumeResponse::Attr { attr } => {
+        VolumeResponse::Attr { attr } | VolumeResponse::Renamed { attr, .. } => {
             attr.checked_target()?;
         }
         VolumeResponse::Getattr { attr, extents } => {
@@ -2748,6 +2756,18 @@ pub(crate) fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Resul
             w.put_bool(*has_more);
             w.put_u64(*root_set_epoch);
         }
+        VolumeResponse::Unlinked { deleted_inode } => {
+            w.put_u16(23);
+            w.put_u64(*deleted_inode);
+        }
+        VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
+            w.put_u16(24);
+            encode_inode_attr(w, attr)?;
+            w.put_opt_u64(*replaced_inode);
+        }
     }
     Ok(())
 }
@@ -2921,6 +2941,13 @@ pub(crate) fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, W
                 root_set_epoch,
             })
         }
+        23 => Ok(VolumeResponse::Unlinked {
+            deleted_inode: r.get_u64()?,
+        }),
+        24 => Ok(VolumeResponse::Renamed {
+            attr: decode_inode_attr(r)?,
+            replaced_inode: r.get_opt_u64()?,
+        }),
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_response",
             value: u64::from(other),
@@ -2936,13 +2963,14 @@ mod tests {
 
     #[test]
     fn version_negotiation_handles_valid_and_disjoint_ranges() {
-        assert_eq!(negotiate_volume_version(4, 4), Some(VOLUME_PROTO_VERSION));
-        assert_eq!(negotiate_volume_version(3, 4), Some(VOLUME_PROTO_VERSION));
+        assert_eq!(negotiate_volume_version(5, 5), Some(VOLUME_PROTO_VERSION));
         assert_eq!(negotiate_volume_version(4, 5), Some(VOLUME_PROTO_VERSION));
+        assert_eq!(negotiate_volume_version(5, 6), Some(VOLUME_PROTO_VERSION));
+        assert_eq!(negotiate_volume_version(4, 4), None);
         assert_eq!(negotiate_volume_version(3, 3), None);
         assert_eq!(negotiate_volume_version(1, 2), None);
-        assert_eq!(negotiate_volume_version(5, 4), None);
-        assert_eq!(negotiate_volume_version(5, 6), None);
+        assert_eq!(negotiate_volume_version(6, 5), None);
+        assert_eq!(negotiate_volume_version(6, 7), None);
     }
 
     #[test]
@@ -3013,6 +3041,39 @@ mod tests {
                 roots: vec![blob_id],
                 has_more: true,
                 root_set_epoch: 7,
+            })),
+            VolumeMessage::Response(Ok(VolumeResponse::Unlinked { deleted_inode: 55 })),
+            VolumeMessage::Response(Ok(VolumeResponse::Renamed {
+                attr: InodeAttr {
+                    inode: 10,
+                    parent: ROOT_INODE,
+                    kind: FileKind::Regular,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    size: 128,
+                    nlink: 1,
+                    mtime_unix_ms: 1_700_000_000_000,
+                    atime_unix_ms: 1_700_000_000_000,
+                    symlink_target: None,
+                },
+                replaced_inode: Some(20),
+            })),
+            VolumeMessage::Response(Ok(VolumeResponse::Renamed {
+                attr: InodeAttr {
+                    inode: 11,
+                    parent: ROOT_INODE,
+                    kind: FileKind::Regular,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    nlink: 1,
+                    mtime_unix_ms: 1_700_000_000_001,
+                    atime_unix_ms: 1_700_000_000_001,
+                    symlink_target: None,
+                },
+                replaced_inode: None,
             })),
             VolumeMessage::Response(Err(WireVolumeError {
                 code: 11,
