@@ -12481,3 +12481,81 @@ error: worker exited early
 error: the worker's launcher had exited before the relay was stopped
 error: worker exited 7
 ```
+
+## A CUDA job stopped with a snapshot and resumed through the API and one worker (2026-12-03, L40S, driver 615.71.09)
+
+`crates/rvisor-warden-gpu/tools/native_gpu_scrub_worker.sh resume NEW_DIRECTORY` is the fourth case of the harness
+of the section above. It starts the same scheduler, API and one `rvisor-worker` (`--gpu-every-job`,
+`--gpu-scrub-command <native_gpu_scrub.sh>`), and its job is a CUDA program: `native_gpu_probe/ckpt.c` as
+`/bench/ckpt hold 64`, which fills 64 MiB of device memory with a pattern, launches a kernel over it, prints
+`READY` and waits for a line of input. The script stops the job with `rvisor snapshot --mode stop`, waits for the
+scrub line that follows, resumes the same job with `rvisor resume`, and gives the guest its line; the guest then
+launches the kernel once more, compares all of its device memory with what that many launches give, and prints
+`VERIFY`. Issue 1457 tracks the live GPU snapshot path; this run drives it through the API and one worker, where
+the `gpu-snapshot` benchmark drives one warden's control socket. It is a check of behaviour: the two times below
+are single readings in a debug build, and nothing is decided from them.
+
+Everything below except the script's printed lines is the author's account: the build, that the command was
+invoked as written, the comparison of the files, the machine, the exit status, that standard error was empty, and
+the readings of the card and of the host, which a wrapper that is not committed took.
+
+- **Command:** from the repository root, after `cargo build -p rvisor -p rvisor-image -p rvisor-warden
+  -p rvisor-worker -p rvisor-infra-scheduler -p rvisor-infra-api -p rvisor-warden-gpuio` (the `dev` profile,
+  exit 0): `crates/rvisor-warden-gpu/tools/native_gpu_scrub_worker.sh resume DIR`, once.
+- **Commit:** `1d6a6cc3` on this branch, which adds the case, on `main` at `11e3806f`: the worker, the warden,
+  the API, the scrub command and the checkpoint helper are `main`'s at that commit. The files on the host were
+  compared one by one against the commit (2,325 files, none different, none extra).
+- **Machine:** one NVIDIA L40S (driver 615.71.09, persistence mode on) in a shared x86_64 Linux virtual machine
+  (AMD EPYC 7R13, 32 virtual CPUs, kernel 7.0.0-1017, Ubuntu 24.04), `rustc 1.100.0`, cc 13.3.0, CUDA toolkit
+  13.4 (`nvcc` 13.4.92), 3 December 2026, 07:56:47 to 07:57:49 UTC, 1-minute load 5.60 before the run. The
+  worker ran as root, configured to start the broker as the calling user. Before and after the run `nvidia-smi`
+  read 0 MiB in use and no compute process; after it no cgroup of a run under `/sys/fs/cgroup` and no scratch
+  directory of a run under `/tmp` was found.
+- **The guest:** `ckpt`, `ckpt_kernel.ptx` and `rvisor-gpu-checkpoint` under `/bench`, the loader at
+  `/lib64/ld-linux-x86-64.so.2`, and eight libraries under `/lib/x86_64-linux-gnu`, copied from the host as its
+  loader resolved them: `libc.so.6`, `libdl.so.2`, `libpthread.so.0`, `libm.so.6`, `librt.so.1`, `libgcc_s.so.1`,
+  the driver's `libcuda.so.1` and its `libnvidia-ptxjitcompiler.so.1`. Created with `--cpu-millis 1000
+  --memory-mib 2048`.
+
+| exit | the script's lines |
+|---|---|
+| 0 | 11 of 11 `ok`: a first scrub line `success` and one mark; the job `Admitted`; `READY pid=1 mib=64` under epoch 1; the stop snapshot answered in 3,470 ms with a manifest and `captured_parts=7`; the job's record `stopped` with that manifest and `reason=moved exit_code=0`; a second scrub line `success` and one mark; the resume of the same job, submitted after that line was read, `Admitted`; the job `running` under epoch 2 with one line `rvisor-warden: GPU checkpoint resume took 14548 ms`; `state=running` from the helper for pid 1; `VERIFY ok mismatches=0` with no second `READY`; exit code 0 |
+
+- **What the run shows.** On this card, with `main`'s executables: a job that holds device memory was stopped by
+  a snapshot asked for through the API and taken by the worker, and the snapshot's answer names the GPU part; the
+  worker scrubbed the card before it admitted the same job again; the resumed job ran under another epoch, the
+  warden reported one GPU checkpoint resume, and the guest, which had printed `READY` once before the stop and
+  did not print it again, launched its kernel and found all 64 MiB of its device memory as that many launches
+  leave it. A restart of the program would have printed `READY` again.
+- **Beside it, from the wrapper's samples of the card's total** (one every 0.56 s; they do not say whose memory
+  it was): about 500 MiB in use while the job ran before the stop and again from the resume to the job's exit, 0
+  between the stop and the scrub and after the exit, and 45,539 MiB during each of the three scrubs.
+- **What it does not show.** The comparison is the guest's own: the script reads the guest's lines and never
+  the card's memory. One run, 64 MiB, one worker and one card: a device memory large enough to meet the
+  worker's 30 s and the API's 45 s snapshot deadlines (issue 1951), a resume placed on another worker or
+  another card (issue 1778), a live (`Fork`) snapshot through the API, a `Move`, unified memory, MIG and more
+  than one card were not run. The image carries the host's driver libraries; the worker's
+  `--nvidia-driver-layer` was not used. `--gpu-every-job` gives every job the card: a create that asks for a
+  card does not exist yet. The two times are from a debug build and one run, the first by the script's clock
+  around the command and the second the warden's own.
+- **The script's failure paths in this case were not run:** a snapshot that fails or is cut at its deadline, a
+  job that does not stop, a scrub that does not come, a resume that is refused, a guest that prints `VERIFY
+  FAIL` or `READY` again, a guest image that lacks a library. Two runs at 07:51 and 07:54 UTC the same day, with
+  earlier versions of the case and `main`'s executables at the same commit, printed the same 11 `ok` lines and
+  exited 0; their output is not recorded here.
+
+Raw output: the script's standard output, which writes the card's UUID as `<UUID>`.
+
+```text
+ok: first scrub line clean, one mark | rvisor-worker: GPU scrub GpuSlotKey { host_minor: 0, uuid: GpuUuid(<UUID>), mig_gi_id: None, mig_ci_id: None }: success; exit status: 0; scrub: clean card=<UUID> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=12732
+ok: CUDA job admitted | request=22f3716870c2d3839bd99653edaf2ba8 job=job-0000000000000001 attempt=1 Admitted payload=22f3716870c2d3839bd99653edaf2ba800000100000000000000010000000000
+ok: guest ready with 64 MiB of device memory | job-0000000000000001 epoch=1 READY pid=1 mib=64
+ok: stop snapshot answered with the GPU part | job-0000000000000001 manifest=400a84acb149d8d5802136a33ba910866266a45ae1db3f4a52d1156bafc616ad captured_parts=7 answered_in_ms=3470
+ok: job stopped with that snapshot | job-0000000000000001 state: stopped | exit: reason=moved exit_code=0 exit_count=1 exited_at_unix_ms=1796284628029
+ok: second scrub line clean, one mark | rvisor-worker: GPU scrub GpuSlotKey { host_minor: 0, uuid: GpuUuid(<UUID>), mig_gi_id: None, mig_ci_id: None }: success; exit status: 0; scrub: clean card=<UUID> covered_mib=45104 total_mib=45539 ecc_uncorrected=0 retirement_pending=[N/A] wall_ms=12565
+ok: resume of the same job, submitted after that line, admitted | request=de5c6550ce6b14d68b4aa3200eb30655 job=job-0000000000000001 attempt=1 Admitted payload=de5c6550ce6b14d68b4aa3200eb3065500000100000000000000010000000000
+ok: job running under another epoch, one GPU resume line from the warden | job-0000000000000001 epoch=2 | rvisor-warden: GPU checkpoint resume took 14548 ms
+ok: helper reports the restored process running | pid=1 state=running (0)
+ok: restored guest verified its device memory after one more launch, no second READY | VERIFY ok mismatches=0
+ok: restored guest exited zero | job-0000000000000001 exit: reason=exited exit_code=0 exit_count=1 exited_at_unix_ms=1796284656572
+```
