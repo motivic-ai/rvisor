@@ -370,10 +370,6 @@ impl Kernel {
         self.vfs.as_ref()
     }
 
-    pub fn net(&self) -> Option<&NetSubsystem> {
-        self.net.as_deref()
-    }
-
     pub fn vcpus(&self) -> &Arc<VcpuRegistry> {
         &self.vcpus
     }

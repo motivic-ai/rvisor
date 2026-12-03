@@ -393,11 +393,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             let stw_capture_res: Result<(), SnapshotError> = (|| {
                 let thread = self.quiescence.register();
                 let kernel_opt = self.kernel.upgrade();
-                if capture_parts.contains(SnapshotParts::FILESYSTEM)
-                    && let Some(net) = kernel_opt.as_ref().and_then(|k| k.net())
-                {
-                    net.collect_unix_garbage(&thread);
-                }
+
                 let mut fs_ctx_to_id: HashMap<Handle<FsContext>, u32> = HashMap::new();
                 let mut fs_contexts: Vec<(u32, Handle<FsContext>)> = Vec::new();
                 let mut next_ctx_id: u32 = 1;
