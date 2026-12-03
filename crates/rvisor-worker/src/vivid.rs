@@ -28,12 +28,23 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct VividCaps {
     pub partial_restore: bool,
     pub overlay: bool,
+    pub agent: bool,
+}
+
+#[cfg(test)]
+impl VividCaps {
+    /// A monitor that runs no image job.
+    pub(crate) const PLAIN: Self = Self {
+        partial_restore: true,
+        overlay: false,
+        agent: false,
+    };
 }
 
 /// Ask the monitor what this host can do. `Err` says why no Vivid job can run here.
 ///
 /// `<monitor> --probe` exits 0 and prints one line of `key=value` words. The worker reads
-/// `kvm=1` (required) `userfaultfd=1` and `overlay=1`.
+/// `kvm=1` (required), `userfaultfd=1`, `overlay=1` and `agent=1`.
 pub fn probe(
     config: &VividConfig,
     has_kvm: bool,
@@ -60,6 +71,7 @@ pub fn probe(
     Ok(VividCaps {
         partial_restore: says("userfaultfd"),
         overlay: says("overlay"),
+        agent: says("agent"),
     })
 }
 
@@ -80,8 +92,7 @@ pub(crate) fn advertise(
                     "rvisor-worker: this worker will not run vivid jobs: the monitor's probe does not say `userfaultfd=1`"
                 );
             }
-            caps.partial_restore
-                .then(|| Monitor::new(config, caps.overlay))
+            caps.partial_restore.then(|| Monitor::new(config, caps))
         }
         Err(why) => {
             eprintln!("rvisor-worker: this worker will not run vivid jobs: {why}");
@@ -142,7 +153,7 @@ fn link_job_lower(
 }
 
 impl Monitor {
-    pub(crate) fn new(config: VividConfig, overlay: bool) -> Self {
+    pub(crate) fn new(config: VividConfig, caps: VividCaps) -> Self {
         let images = (|| {
             let dir = config.cache_dir.ok_or("missing --vivid-cache-dir")?;
             let initrd = config.initrd.ok_or("missing --vivid-initrd")?;
@@ -151,8 +162,10 @@ impl Monitor {
             }
             fs::File::open(&initrd)
                 .map_err(|e| format!("--vivid-initrd {}: {e}", initrd.display()))?;
-            if !overlay {
-                return Err("the monitor's probe does not say `overlay=1`".into());
+            for (word, said) in [("overlay=1", caps.overlay), ("agent=1", caps.agent)] {
+                if !said {
+                    return Err(format!("the monitor's probe does not say `{word}`"));
+                }
             }
             Ok(ImageCache {
                 dir,
@@ -338,6 +351,8 @@ pub(crate) fn monitor_args(
             disks.lower.into(),
             "--upper-disk".into(),
             disks.upper.into(),
+            // The image's init serves the guest agent, and Ready waits for it.
+            "--agent".into(),
         ]);
     }
     args.extend(monitor.args.iter().map(Into::into));
@@ -513,15 +528,17 @@ mod tests {
             Ok(VividCaps {
                 partial_restore: false,
                 overlay: false,
+                agent: false,
             })
         );
 
-        let (config, dirs) = tmp.host("echo 'userfaultfd=1 kvm=1 overlay=1'");
+        let (config, dirs) = tmp.host("echo 'userfaultfd=1 kvm=1 overlay=1 agent=1 view=00'");
         assert_eq!(
             probe(&config, true, &dirs),
             Ok(VividCaps {
                 partial_restore: true,
                 overlay: true,
+                agent: true,
             })
         );
     }
@@ -707,7 +724,7 @@ echo kvm=1",
             monitor_args: vec!["--kernel=/boot/k".into(), "--vcpus".into(), "2".into()],
         };
         let args = monitor_args(
-            &Monitor::new(config, false),
+            &Monitor::new(config, VividCaps::PLAIN),
             Path::new("/run/j.d"),
             Path::new("/run/j.sock"),
             Path::new("/run/j.exit"),
