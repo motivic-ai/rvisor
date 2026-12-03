@@ -1063,6 +1063,9 @@ fn rpc_round_trips_all_control_messages_and_rejects_malformed_frames() {
             supported_version: SHARD_SM_VERSION_V2,
             effective_version: SHARD_SM_VERSION_V2,
         },
+        ControlMessage::Error {
+            message: "not leader (term=3, hint=Some(2), leader_rpc=127.0.0.1:7002)".into(),
+        },
     ];
 
     for (i, msg) in messages.iter().enumerate() {
