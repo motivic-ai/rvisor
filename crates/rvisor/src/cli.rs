@@ -5060,6 +5060,13 @@ fn parse_local_opts(
             "--exit-on-stdin-eof" => {
                 opts.exit_on_stdin_eof = true;
             }
+            "--edge" if subcommand_name == "local up" => opts.edge = true,
+            "--edge-service-id" if subcommand_name == "local up" => {
+                opts.edge_service_id = Some(next_value(args, &mut i, "--edge-service-id")?);
+            }
+            arg if subcommand_name == "local up" && arg.starts_with("--edge-service-id=") => {
+                opts.edge_service_id = Some(arg["--edge-service-id=".len()..].to_owned());
+            }
             "--data-relay" => {
                 opts.data_relay = true;
             }
@@ -5606,7 +5613,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --listen <IP|IP:PORT>        API client-facing address (default: 127.0.0.1:0); everything else stays on loopback\n\
              \x20 --bind-host <IP>             API bind address (default: 127.0.0.1)\n\
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
-             \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL / RVISOR_DATA_WORKER_SOCKET) atomically to PATH\n\
+             \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL / RVISOR_DATA_WORKER_SOCKET / RVISOR_EDGE_*) atomically to PATH\n\
              \x20 --addr-file <PATH>           Write <host:port> atomically to PATH\n\
              \x20 --pid-file <PATH>            Write started child processes as JSON lines ({{\"name\", \"pid\"}}) atomically to PATH\n\
              \x20 --log-dir <DIR>              Append each started process's stdout and stderr to DIR/<name>.out and DIR/<name>.err\n\
@@ -5625,6 +5632,8 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
              \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\
              \x20 --net                        Enable virtual-switch networking on --worker real (default: enabled)\n\
+             \x20 --edge                       local up only: start a service router (Linux CAP_NET_ADMIN, real networked workers)\n\
+             \x20 --edge-service-id <ID>       local up only: service served by --edge (default: default)\n\
              \x20 --no-net                     Disable virtual-switch networking on --worker real\n\
              \x20 --egress-uplink <none|host>  Internet egress uplink mode on --worker real (default: host)\n\
              \x20 --egress-uplink-allow <CIDR> CIDR permitted by host egress uplink (repeatable; requires --egress-uplink host)\n\
@@ -5645,6 +5654,32 @@ mod tests {
 
     fn s(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn local_edge_options() {
+        let parse =
+            |args: &[&str]| parse_local_opts(&mut GlobalOpts::default(), &s(args), "local up");
+        assert!(!parse(&[]).unwrap().unwrap().edge);
+        for args in [
+            &["--bin-dir", ".", "--edge", "--edge-service-id", "web"][..],
+            &["--bin-dir", ".", "--edge-service-id=web", "--edge"],
+        ] {
+            let opts = parse(args).unwrap().unwrap();
+            assert!(opts.edge);
+            assert_eq!(opts.edge_service_id.as_deref(), Some("web"));
+        }
+        for args in [
+            &["--edge", "--mode", "sim"][..],
+            &["--worker", "null", "--edge"],
+            &["--edge", "--no-net"],
+            &["--edge-service-id", "web"],
+            &["--edge", "--edge-service-id"],
+            &["--edge", "--edge-service-id="],
+            &["--edge", "--edge-service-id=bad/path"],
+        ] {
+            assert_eq!(parse(args).unwrap_err().code, EXIT_USAGE);
+        }
     }
 
     #[test]
