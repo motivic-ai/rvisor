@@ -1254,7 +1254,13 @@ impl StandbySwitchShmNicPort {
         committed_drained_up_to: Option<u64>,
     ) -> Result<SharedMemNicPort, ShmNicError> {
         let to_warden = self.to_warden.commit()?;
-        let from_warden = self.from_warden.commit()?;
+        let from_warden = match self.from_warden.commit() {
+            Ok(consumer) => consumer,
+            Err(err) => {
+                to_warden.detach_for_handover();
+                return Err(err.into());
+            }
+        };
         let next_seq = committed_next_seq
             .unwrap_or(self.meta.next_seq)
             .max(self.meta.next_seq);
@@ -2241,7 +2247,13 @@ impl StandbyWardenShmNic {
     /// `head`/`tail` cursors from shared memory.
     pub fn commit(self) -> Result<WardenShmNicHandle, ShmNicError> {
         let tx = self.tx.commit()?;
-        let rx = self.rx.commit()?;
+        let rx = match self.rx.commit() {
+            Ok(consumer) => consumer,
+            Err(err) => {
+                tx.detach_for_handover();
+                return Err(err.into());
+            }
+        };
         Ok(WardenShmNicHandle::from_parts(tx, rx, self.fd_sock))
     }
 
