@@ -46,6 +46,9 @@ pub struct ControlSocketArgs {
     /// `--nic-socket`: Unix socket the warden listens on; the worker connects and sends
     /// the switch's shared-memory NIC (`eth0`) before its start message.
     pub nic_socket: Option<PathBuf>,
+    /// `--net-policy-enforced`: starter enforces a cold-boot spec's `net_policy` at the NIC
+    /// before sending the start message (requires `--nic-socket`).
+    pub net_policy_enforced: bool,
     /// Optional `--data-socket <path>`: exposes `/run/rvisor/data` forwarding to this host Unix
     /// socket. Mutually exclusive with `--data-worker-socket`. Absent by default; untrusted
     /// multi-tenant jobs must pass `--data-namespace <ns>` or a per-sandbox scoped endpoint.
@@ -207,6 +210,7 @@ where
     let mut pager_socket: Option<PathBuf> = None;
     let mut job_id: Option<PathBuf> = None;
     let mut nic_socket: Option<PathBuf> = None;
+    let mut net_policy_enforced = false;
     let mut export_root: Option<PathBuf> = None;
     let mut export_blob_dir: Option<PathBuf> = None;
     let mut env: Vec<String> = Vec::new();
@@ -314,6 +318,10 @@ where
                 "--nic-socket" => {
                     let val = take_path_value("--nic-socket", iter.next())?;
                     set_once(&mut nic_socket, "--nic-socket", val)?;
+                    continue;
+                }
+                "--net-policy-enforced" => {
+                    net_policy_enforced = true;
                     continue;
                 }
                 "--guest-cgroup" => {
@@ -532,6 +540,9 @@ where
         if nic_socket.is_some() {
             return Err("`--nic-socket` is only valid with `--run <elf-path>`".into());
         }
+        if net_policy_enforced {
+            return Err("`--net-policy-enforced` is only valid in control-socket mode".into());
+        }
         let blobs = match (blob_dir, pager_socket, job_id) {
             (Some(dir), None, None) => {
                 if !volumes.is_empty() {
@@ -615,6 +626,9 @@ where
         }
         if nic_socket.is_some() && job_id.is_none() {
             return Err("`--nic-socket` requires `--job-id <job_id>`".into());
+        }
+        if net_policy_enforced {
+            return Err("`--net-policy-enforced` is only valid in control-socket mode".into());
         }
         let job_id = job_id
             .map(|v| {
@@ -716,6 +730,9 @@ where
     if !volumes.is_empty() && pager_socket.is_none() {
         return Err("`--volume` in control-socket mode requires `--pager-socket <path>`".into());
     }
+    if net_policy_enforced && nic_socket.is_none() {
+        return Err("`--net-policy-enforced` requires `--nic-socket <unix-socket-path>`".into());
+    }
 
     Ok(WardenCommand::ControlSocket(ControlSocketArgs {
         control_socket: control_socket.expect("checked"),
@@ -724,6 +741,7 @@ where
         pager_socket,
         platform,
         nic_socket,
+        net_policy_enforced,
         data_socket,
         data_worker_socket,
         data_namespace,
@@ -911,7 +929,7 @@ fn split_flag_equals(arg: &OsString, prefix: &str) -> Option<PathBuf> {
 /// Human-readable usage message for `--help` and CLI errors.
 pub fn usage_text() -> &'static str {
     "Usage:\n  \
-     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path> [--volume <volume-id>,<guest-path>[,ro]]...] [--nic-socket <unix-socket-path>] [--export-root <file>] [--export-blob-dir <dir>]\n  \
+     rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] (--job-dir <dir> | --control-socket <unix-socket-path> --exit-journal <file-path>) --blob-dir <dir> [--pager-socket <path> [--volume <volume-id>,<guest-path>[,ro]]...] [--nic-socket <unix-socket-path> [--net-policy-enforced]] [--export-root <file>] [--export-blob-dir <dir>]\n  \
      rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] [--tty [--tty-size <rows>x<cols>]] [--rootfs <dir>] --run <elf-path> [--snapshot-roundtrip <blob-dir>] [--job-id <job_id> [--nic-socket <unix-socket-path>]] [-- <guest-args...>]\n  \
      rvisor-warden [--platform <p>] [--guest-cgroup <path>] [(--data-socket <path> | --data-worker-socket <path>) [--data-namespace <ns>]] --image <blob-id-hex> (--blob-dir <dir> | --pager-socket <path> --job-id <job_id> [--volume <volume-id>,<guest-path>[,ro]]... [--volume-epoch <n>]) [--env <KEY=VALUE>]... [--cwd <path>] [--export-root <file> [--export-blob-dir <dir>]] [-- <argv...>]\n  \
      rvisor-warden [--wire-version | --version | --help]\n\n\
@@ -931,7 +949,8 @@ pub fn usage_text() -> &'static str {
      --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\
-     with --run the warden connects to it\n\n\
+     with --run the warden connects to it\n\
+     --net-policy-enforced (control-socket mode, with --nic-socket): starter enforces a cold-boot spec's net_policy at the NIC\n\n\
      Direct-mode exit status (--run, --rootfs, --image): guest exit n&0xFF, guest signal 128+signo,\n\
      CLI usage error 2, warden failure 125\n\n\
      GPUs (any mode): --gpu-broker <socket> with --nvidia-driver <version> and\n  \
@@ -974,6 +993,7 @@ mod tests {
                 pager_socket: None,
                 platform: PlatformBackend::Auto,
                 nic_socket: None,
+                net_policy_enforced: false,
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
@@ -996,6 +1016,55 @@ mod tests {
             panic!("expected control-socket mode");
         };
         assert_eq!(with_nic.nic_socket, Some(PathBuf::from("/tmp/w.nic")));
+        assert!(!with_nic.net_policy_enforced);
+    }
+
+    #[test]
+    fn parses_and_validates_net_policy_enforced_flag() {
+        let cmd = parse_args([
+            "--control-socket=/tmp/w.sock",
+            "--blob-dir=/tmp/blobs",
+            "--exit-journal=/tmp/exit.journal",
+            "--nic-socket=/tmp/w.nic",
+            "--net-policy-enforced",
+        ])
+        .expect("--net-policy-enforced with --nic-socket in control mode must parse");
+        let WardenCommand::ControlSocket(args) = cmd else {
+            panic!("expected control-socket mode");
+        };
+        assert_eq!(args.nic_socket, Some(PathBuf::from("/tmp/w.nic")));
+        assert!(args.net_policy_enforced);
+
+        // Requires --nic-socket in control mode.
+        let err = parse_args([
+            "--control-socket=/tmp/w.sock",
+            "--blob-dir=/tmp/blobs",
+            "--exit-journal=/tmp/exit.journal",
+            "--net-policy-enforced",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--nic-socket"), "{err}");
+
+        // Rejected in --run mode even with --nic-socket.
+        let err = parse_args([
+            "--run=/bin/guest",
+            "--job-id=1:1",
+            "--nic-socket=/tmp/w.nic",
+            "--net-policy-enforced",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--net-policy-enforced"), "{err}");
+
+        // Rejected in --image mode.
+        let hex = "01".repeat(BlobId::WIRE_LEN);
+        let err = parse_args([
+            "--image",
+            &hex,
+            "--blob-dir=/tmp/blobs",
+            "--net-policy-enforced",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--net-policy-enforced"), "{err}");
     }
 
     #[test]
@@ -1569,6 +1638,7 @@ mod tests {
                 pager_socket: None,
                 platform: PlatformBackend::Auto,
                 nic_socket: None,
+                net_policy_enforced: false,
                 data_socket: None,
                 data_worker_socket: None,
                 data_namespace: None,
