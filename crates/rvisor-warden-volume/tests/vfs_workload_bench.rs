@@ -584,7 +584,9 @@ impl BenchVolumeService {
                 }
                 st.inodes.remove(&child_ino);
                 st.file_leases.remove(&child_ino);
-                Ok(VolumeResponse::Unit)
+                Ok(VolumeResponse::Unlinked {
+                    deleted_inode: child_ino,
+                })
             }
 
             VolumeRequest::Rename {
@@ -624,8 +626,9 @@ impl BenchVolumeService {
                     .insert(new_name, src_ino);
                 let src = st.inodes.get_mut(&src_ino).unwrap();
                 src.attr.parent = new_parent;
-                Ok(VolumeResponse::Attr {
+                Ok(VolumeResponse::Renamed {
                     attr: src.attr.clone(),
+                    replaced_inode: replaced.filter(|&r| r != src_ino),
                 })
             }
 

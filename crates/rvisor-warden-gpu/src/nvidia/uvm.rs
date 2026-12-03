@@ -125,7 +125,12 @@ impl<B: BrokerTransport> NvidiaProxy<B> {
             let mut primary = guest.clone();
             for &off in &offsets {
                 let uuid = NvUuid::from_bytes(&guest[off..]).map_err(super::staged::abi_err)?;
-                if uuid.uuid != c::NV_PROCESSOR_UUID_CPU_DEFAULT {
+                // On R550..R580 `uvm_api_unregister_channel` ignores `params->gpuUuid` (removed
+                // in R595) and looks up the channel solely by `(hClient, hChannel)`. `libcuda`
+                // leaves `gpuUuid` zeroed during `cuCheckpointProcessCheckpoint`; pass it through
+                // unchanged while still rejecting any non-zero unassigned UUID.
+                let allow_zero = cmd == c::UVM_UNREGISTER_CHANNEL && uuid.uuid == [0u8; 16];
+                if uuid.uuid != c::NV_PROCESSOR_UUID_CPU_DEFAULT && !allow_zero {
                     let host = self.host_uuid(&uuid)?;
                     primary[off..off + NvUuid::SIZE].copy_from_slice(&host.uuid);
                 }

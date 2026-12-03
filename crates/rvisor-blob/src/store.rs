@@ -88,6 +88,14 @@ pub trait BlobStore: Send + Sync {
     /// List blobs stored in `class` (or both classes when `class` is `None`).
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError>;
 
+    /// Persist a [`LeafManifest`] sidecar beside `id` when supported by the backend.
+    ///
+    /// Backends that do not store sidecars ignore the hint and return `Ok(())`.
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        let _ = (id, manifest);
+        Ok(())
+    }
+
     /// Hash `data` as a [`BlobClass::Data`] blob under [`DEFAULT_LEAF_SIZE`] and store it.
     fn put_data(&self, data: &[u8]) -> Result<(BlobId, BlobMeta), BlobError> {
         let id = hash_data(data);
@@ -204,6 +212,10 @@ impl<S: BlobStore + ?Sized> BlobStore for Arc<S> {
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
         (**self).list(class)
     }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        (**self).store_leaf_manifest(id, manifest)
+    }
 }
 
 impl<S: BlobStore + ?Sized> BlobStore for Box<S> {
@@ -237,6 +249,10 @@ impl<S: BlobStore + ?Sized> BlobStore for Box<S> {
 
     fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
         (**self).list(class)
+    }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        (**self).store_leaf_manifest(id, manifest)
     }
 }
 
@@ -616,6 +632,10 @@ impl BlobStore for LocalDirStore {
         out.sort_by_key(|(id, _)| *id);
         Ok(out)
     }
+
+    fn store_leaf_manifest(&self, id: &BlobId, manifest: &LeafManifest) -> Result<(), BlobError> {
+        self.put_leaf_manifest(id, manifest)
+    }
 }
 
 fn write_atomic(
@@ -828,5 +848,60 @@ mod tests {
             "a put that returned OK was deleted by a delete conditioned on the older copy"
         );
         assert_eq!(collector.get(&id).unwrap(), data);
+    }
+
+    #[test]
+    fn store_leaf_manifest_persists_verified_sidecar_on_local_dir_store() {
+        let dir = TempDir::new("store-leaf-manifest");
+        let store = LocalDirStore::open(&dir.0).unwrap();
+        let data = vec![0xab; 2 * DEFAULT_LEAF_SIZE as usize + 17];
+        let (id, manifest) =
+            LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+
+        // Store only the sidecar via the BlobStore trait method (without putting the blob),
+        // proving get_leaf_manifest reads the persisted sidecar rather than hashing the blob.
+        BlobStore::store_leaf_manifest(&store, &id, &manifest).unwrap();
+        assert!(store.leaf_manifest_path(&id).unwrap().is_file());
+        let loaded = store.get_leaf_manifest(&id).unwrap();
+        assert_eq!(loaded, manifest);
+        loaded.verify_id(&id).unwrap();
+
+        let wrong_id = hash_data(b"mismatched");
+        assert!(matches!(
+            BlobStore::store_leaf_manifest(&store, &wrong_id, &manifest),
+            Err(BlobError::BlobIdMismatch { .. })
+        ));
+
+        let concrete = Arc::new(LocalDirStore::open(dir.0.join("dyn")).unwrap());
+        let dyn_store: Arc<dyn BlobStore> = Arc::clone(&concrete) as Arc<dyn BlobStore>;
+        dyn_store.store_leaf_manifest(&id, &manifest).unwrap();
+        assert!(concrete.leaf_manifest_path(&id).unwrap().is_file());
+        assert_eq!(concrete.get_leaf_manifest(&id).unwrap(), manifest);
+    }
+
+    #[test]
+    fn store_leaf_manifest_persists_verified_sidecar_on_memory_store_and_dyn_arc() {
+        let mem = Arc::new(crate::tiered::MemoryStore::new());
+        let data = vec![0xcd; 3 * DEFAULT_LEAF_SIZE as usize];
+        let (id, manifest) =
+            LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+
+        assert!(matches!(
+            mem.get_leaf_manifest(&id),
+            Err(BlobError::NotFound(_))
+        ));
+
+        let dyn_store: Arc<dyn BlobStore> = Arc::clone(&mem) as Arc<dyn BlobStore>;
+        dyn_store.store_leaf_manifest(&id, &manifest).unwrap();
+        let loaded = mem.get_leaf_manifest(&id).unwrap();
+        assert_eq!(loaded, manifest);
+        loaded.verify_id(&id).unwrap();
+
+        let boxed: Box<dyn BlobStore> = Box::new(Arc::clone(&mem));
+        let data2 = vec![0xef; DEFAULT_LEAF_SIZE as usize + 1];
+        let (id2, manifest2) =
+            LeafManifest::compute(BlobClass::Data, &data2, DEFAULT_LEAF_SIZE).unwrap();
+        boxed.store_leaf_manifest(&id2, &manifest2).unwrap();
+        assert_eq!(mem.get_leaf_manifest(&id2).unwrap(), manifest2);
     }
 }
