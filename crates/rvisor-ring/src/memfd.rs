@@ -316,14 +316,16 @@ fn create_platform_shm_fd(c_name: &CString, _allow_sealing: bool) -> Result<Owne
 }
 
 /// Creates a file in a fresh directory of its own under `parent` and removes both names before
-/// it returns, so only the returned descriptor refers to the file.
+/// it returns, so only the returned descriptor refers to the file. A umask that takes the
+/// owner's search or write bit from a new directory makes this fail, as it does any use of a
+/// directory the process creates.
 #[cfg(any(test, not(target_os = "linux")))]
 fn create_unlinked_file_in(
     parent: &std::path::Path,
     c_name: &CString,
 ) -> Result<OwnedFd, RingError> {
-    use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::fs::{self, DirBuilder, OpenOptions};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -351,17 +353,13 @@ fn create_unlinked_file_in(
             Err(err) => return Err(RingError::Io(err)),
         }
         let path = dir.join("shm");
-        // The umask can take the owner's bits from the directory; chmod is not subject to it.
-        let file = fs::set_permissions(&dir, Permissions::from_mode(0o700)).and_then(|()| {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?;
-            fs::remove_file(&path)?;
-            Ok(file)
-        });
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|file| fs::remove_file(&path).map(|()| file));
         let removed = fs::remove_dir(&dir);
         let file = file.map_err(RingError::Io)?;
         removed.map_err(RingError::Io)?;
@@ -438,12 +436,13 @@ mod tests {
     #[test]
     fn the_fallback_file_is_made_in_its_own_directory_and_leaves_no_name() {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let parent = TempDir(std::env::temp_dir().join(format!(
+        let path = std::env::temp_dir().join(format!(
             "rvisor-ring-fallback-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
-        )));
-        std::fs::create_dir(&parent.0).unwrap();
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let parent = TempDir(path);
         let name = CString::new("a/b").unwrap();
         let fds: Vec<OwnedFd> = (0..2)
             .map(|_| create_unlinked_file_in(&parent.0, &name).unwrap())
@@ -471,7 +470,7 @@ mod tests {
         for meta in &metas {
             assert!(meta.is_file());
             assert_eq!(meta.nlink(), 0);
-            assert_eq!(meta.mode() & 0o177, 0);
+            assert_eq!(meta.mode() & 0o7177, 0);
         }
         assert_ne!(metas[0].ino(), metas[1].ino());
         let region = MemfdRegion::from_fd(files.into_iter().next().unwrap().into()).unwrap();
