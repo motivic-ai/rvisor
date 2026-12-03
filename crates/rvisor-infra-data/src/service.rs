@@ -3176,6 +3176,10 @@ impl DataService {
         }
         *logged = true;
         entry.logged_in_wal_fast.store(true, Ordering::Release);
+        #[cfg(test)]
+        if let Some(hook) = abandoned::AFTER_CREATE_MARKED.take() {
+            hook();
+        }
         Ok(())
     }
 
@@ -3651,7 +3655,10 @@ impl DataService {
         let stale_ok = (flags & FLAG_STALE_OK) != 0;
         if matches!(
             opcode,
-            Opcode::ListObjects | Opcode::ObjectScan | Opcode::OpenObject
+            Opcode::ListObjects
+                | Opcode::ObjectScan
+                | Opcode::OpenObject
+                | Opcode::CreateOrOpenObject
         ) {
             READ_STARTED.set(Some(Instant::now()));
         }
@@ -5100,7 +5107,10 @@ impl DataService {
         for entry in pending {
             #[cfg(test)]
             let mut waiting = abandoned::ReadWaitTime::default();
-            while matches!(entry.durable_gate.try_lock(), Err(TryLockError::WouldBlock)) {
+            // Once the entry is marked, whoever holds its gate is a later writer of the object.
+            while self.creation_pending(entry)
+                && matches!(entry.durable_gate.try_lock(), Err(TryLockError::WouldBlock))
+            {
                 #[cfg(test)]
                 waiting.contended(entry.meta.object_id);
                 if Instant::now() >= deadline {

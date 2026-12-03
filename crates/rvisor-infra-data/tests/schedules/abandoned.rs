@@ -853,6 +853,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     pub(super) static AFTER_OPEN_SETTLED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    pub(super) static AFTER_CREATE_MARKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     pub(super) static READ_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<u64>>> =
         const { std::cell::Cell::new(None) };
     pub(super) static AFTER_ADD_LOOKUP: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
