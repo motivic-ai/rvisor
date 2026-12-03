@@ -115,6 +115,60 @@ fn make_item(req_byte: u8, seq: u64, attempt: u32, cpu_millis: u32, memory_mib: 
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn null_worker_sigterm_prints_step_totals() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut worker = ChildGuard::spawn(Command::new(env!("CARGO_BIN_EXE_rvisor-bench")).args([
+        "null-worker",
+        "--control-plane",
+        &cp.local_addr().unwrap().to_string(),
+    ]));
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(3));
+    let (hdr, _) = read_frame(&mut conn);
+    let join = WorkerMessage::JoinResponse(JoinResponse {
+        negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+        worker_id: 42,
+        lease_term: LeaseTerm(5),
+        lease_duration_ms: 86_400_000,
+        fence_margin_ms: 500,
+        tunnel_key: [0; 32],
+        telemetry_interval_ms: 500,
+    });
+    conn.write_all(&join.encode_frame(hdr.correlation_id).unwrap())
+        .unwrap();
+    let drain = WorkerMessage::DrainRequest(DrainRequest {
+        lease_term: LeaseTerm(5),
+        deadline_ms: 0,
+    });
+    conn.write_all(&drain.encode_frame(2).unwrap()).unwrap();
+    assert!(matches!(
+        read_frame(&mut conn).1,
+        WorkerMessage::DrainResponse(_)
+    ));
+
+    let child = worker.0.as_mut().unwrap();
+    let mut pipe = child.stderr.take().unwrap();
+    kill_process(Pid::from_child(child), Signal::TERM).unwrap();
+    assert!(worker.wait_exit(Duration::from_millis(500)).success());
+    let mut stderr = String::new();
+    pipe.read_to_string(&mut stderr).unwrap();
+    assert!(
+        stderr.contains(" exit path=sigterm active_jobs=0 error=- sent_frames=1\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            " refusals SelfFenced=0 LeaseTerm=0 LeaseExpired=0 LeaderTerm=0 PlacementEpoch=0\n"
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains(" diagnostics renewal_wrong_worker=0 renewal_self_fenced=0 renewal_unknown_correlation=0 renewal_refused=0 renewal_stale_term=0 renewal_invalid_window=0 dropped_lines=0\n"), "{stderr}");
+    assert!(stderr.contains(" frames renewals=0 admits=0 readies=0 exits_first=0 exits_resent=0 other=1 exit_acks=0\n"), "{stderr}");
+}
+
 #[test]
 fn null_worker_fencing_capacity_tombstone_and_exit_retry_over_tcp() {
     let cp = TcpListener::bind("127.0.0.1:0").unwrap();

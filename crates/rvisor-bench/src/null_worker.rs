@@ -277,6 +277,41 @@ fn optional(value: Option<impl fmt::Display>) -> String {
     value.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
+/// Post-join frames handed to control-plane flushes, grouped by wire message.
+#[derive(Debug, Default)]
+struct FrameTotals {
+    /// LeaseRenewRequest frames.
+    renewals: u64,
+    /// SpawnAdmitReply frames, including refusals and duplicate replies.
+    admits: u64,
+    /// SpawnReadyEvent frames.
+    readies: u64,
+    /// ExitReport frames queued when a job exits.
+    exits_first: u64,
+    /// ExitReport frames queued again while awaiting an ack, by the retry timer or a drain.
+    exits_resent: u64,
+    /// All remaining outbound control-plane frames.
+    other: u64,
+    /// Inbound ExitAck frames handled, including duplicates and unmatched acks.
+    exit_acks: u64,
+}
+
+impl fmt::Display for FrameTotals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "frames renewals={} admits={} readies={} exits_first={} exits_resent={} other={} exit_acks={}",
+            self.renewals,
+            self.admits,
+            self.readies,
+            self.exits_first,
+            self.exits_resent,
+            self.other,
+            self.exit_acks,
+        )
+    }
+}
+
 /// In-memory protocol state machine for the null worker.
 ///
 /// Exposed publicly so unit tests can drive fencing, tombstone expiry, capacity
@@ -303,6 +338,7 @@ pub struct NullWorkerState {
     inbound_backlog: usize,
     /// Cumulative post-join frames handed to control-plane flushes.
     sent_frames: u64,
+    frames: FrameTotals,
     diagnostics: Diagnostics,
     highest_leader_term: LeaderTerm,
     draining: bool,
@@ -367,6 +403,7 @@ impl NullWorkerState {
             inbound_wait: Duration::ZERO,
             inbound_backlog: 0,
             sent_frames: 0,
+            frames: FrameTotals::default(),
             diagnostics: Diagnostics::default(),
             highest_leader_term: LeaderTerm(0),
             draining: false,
@@ -481,8 +518,17 @@ impl NullWorkerState {
 
     /// Count the whole batch before encoding and writing it. Each renewal or fence line
     /// records the count before the flush that follows it.
-    pub fn note_sent(&mut self, frames: usize) {
-        self.sent_frames = self.sent_frames.saturating_add(frames as u64);
+    fn note_sent(&mut self, frames: &[OutboundFrame]) {
+        self.sent_frames += frames.len() as u64;
+        for frame in frames {
+            match frame.message {
+                WorkerMessage::LeaseRenewRequest(_) => self.frames.renewals += 1,
+                WorkerMessage::SpawnAdmitReply(_) => self.frames.admits += 1,
+                WorkerMessage::SpawnReadyEvent(_) => self.frames.readies += 1,
+                WorkerMessage::ExitReport(_) => {}
+                _ => self.frames.other += 1,
+            }
+        }
     }
 
     fn trigger_self_fence(&mut self, cause: &str, now: Instant) {
@@ -618,6 +664,7 @@ impl NullWorkerState {
             {
                 let next_retry = now + retry_interval;
                 entry.next_retry_at = next_retry;
+                self.frames.exits_resent += 1;
                 out.push(OutboundFrame {
                     correlation_id: entry.correlation_id,
                     message: WorkerMessage::ExitReport(entry.report),
@@ -680,6 +727,7 @@ impl NullWorkerState {
                 attempt,
                 epoch,
             } => {
+                self.frames.exit_acks += 1;
                 if let Some(pending) = self.exit_outbox.get(&job_id)
                     && pending.report.record.attempt == attempt
                     && pending.report.record.epoch == epoch
@@ -1279,6 +1327,7 @@ impl NullWorkerState {
                 },
             );
             self.exit_retry_heap.push(Reverse((next_retry, sb.job_id)));
+            self.frames.exits_first += 1;
             out.push(OutboundFrame {
                 correlation_id: report_corr,
                 message: WorkerMessage::ExitReport(report),
@@ -1359,6 +1408,7 @@ impl NullWorkerState {
         for (&sid, entry) in &mut self.exit_outbox {
             if entry.next_retry_at <= now {
                 entry.next_retry_at = now + retry_interval;
+                self.frames.exits_resent += 1;
                 out.push(OutboundFrame {
                     correlation_id: entry.correlation_id,
                     message: WorkerMessage::ExitReport(entry.report),
@@ -1472,17 +1522,31 @@ fn log_diagnostics(stderr: &mut impl Write, state: &mut NullWorkerState, elapsed
     }
 }
 
+#[cfg(unix)]
+#[derive(Default)]
+struct SignalHandlers(Vec<signal_hook::SigId>);
+
+#[cfg(unix)]
+impl Drop for SignalHandlers {
+    fn drop(&mut self) {
+        for id in self.0.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
 /// Connect to the control plane, complete one-round-trip `join`, and run the
-/// null-worker protocol loop until EOF/disconnect. Also serves direct inbound
+/// null-worker protocol loop until SIGTERM, SIGINT, or disconnect. Also serves direct inbound
 /// framed RPCs (such as `TerminateRequest` routed directly from `rvisor-infra-api`)
 /// on `--listen`.
 pub fn run_null_worker(config: NullWorkerConfig) -> Result<(), String> {
-    run_null_worker_with_stderr(config, &mut io::stderr(), || {})
+    run_null_worker_with_stderr(config, &mut io::stderr(), Arc::default(), || {})
 }
 
 fn run_null_worker_with_stderr(
     config: NullWorkerConfig,
     stderr: &mut impl Write,
+    signal: Arc<AtomicUsize>,
     reader_finished: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
     let started = Instant::now();
@@ -1530,14 +1594,23 @@ fn run_null_worker_with_stderr(
                     stderr,
                     "unassigned",
                     elapsed,
-                    "exit path=closed_before_join active_jobs=0 error=-",
+                    "exit path=closed_before_join active_jobs=0 error=- sent_frames=0",
                 );
                 Diagnostics::default().log_totals(stderr, "unassigned", elapsed);
+                log_line(stderr, "unassigned", elapsed, FrameTotals::default());
                 return Ok(());
             }
         };
 
     let mut state = NullWorkerState::new_at(config, bound_listen, &join_resp, join_start)?;
+    #[cfg(unix)]
+    let mut handlers = SignalHandlers::default();
+    #[cfg(unix)]
+    for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        let id = signal_hook::flag::register_usize(sig, Arc::clone(&signal), sig as usize)
+            .map_err(|e| format!("register signal {sig}: {e}"))?;
+        handlers.0.push(id);
+    }
     let joined = Instant::now();
     log_line(
         stderr,
@@ -1556,6 +1629,9 @@ fn run_null_worker_with_stderr(
 
     // 2. Spawn dedicated control-plane reader thread and direct `--listen` accept thread.
     let mut read_stream = stream
+        .try_clone()
+        .map_err(|e| format!("clone control-plane socket: {e}"))?;
+    let interrupt_stream = stream
         .try_clone()
         .map_err(|e| format!("clone control-plane socket: {e}"))?;
     let (tx, rx) = mpsc::channel::<InboundEvent>();
@@ -1587,9 +1663,16 @@ fn run_null_worker_with_stderr(
 
     let stop_listener = Arc::new(AtomicBool::new(false));
     let stop_listener_clone = Arc::clone(&stop_listener);
+    let listener_signal = Arc::clone(&signal);
     let direct_tx = tx;
     let accept_thread = thread::spawn(move || {
-        run_direct_listener(listener, direct_tx, stop_listener_clone);
+        run_direct_listener(
+            listener,
+            direct_tx,
+            stop_listener_clone,
+            listener_signal,
+            interrupt_stream,
+        );
     });
 
     // 3. Main actor / timer loop.
@@ -1597,9 +1680,12 @@ fn run_null_worker_with_stderr(
     let mut direct_scratch = Vec::with_capacity(8);
     let mut write_buf = Vec::with_capacity(512);
     let (path, io_result) = loop {
+        if signal.load(AtomicOrdering::Relaxed) != 0 {
+            break ("signal", Ok(()));
+        }
         let now = Instant::now();
         state.poll_timers(now, &mut out);
-        state.note_sent(out.len());
+        state.note_sent(&out);
         let result = flush_outbound(
             &mut stream,
             negotiated_protocol_version,
@@ -1651,7 +1737,7 @@ fn run_null_worker_with_stderr(
             InboundEvent::Disconnected => break ("control_closed", Ok(())),
             InboundEvent::Error(e) => break ("control_read", Err(e)),
         };
-        state.note_sent(out.len());
+        state.note_sent(&out);
         let result = flush_outbound(
             &mut stream,
             negotiated_protocol_version,
@@ -1663,20 +1749,29 @@ fn run_null_worker_with_stderr(
             break (path, Err(e));
         }
     };
+    // Socket shutdown in the listener can wake either a blocked write or the control reader.
+    #[cfg(unix)]
+    let (path, io_result) = match signal.load(AtomicOrdering::Relaxed) as i32 {
+        signal_hook::consts::SIGTERM => ("sigterm", Ok(())),
+        signal_hook::consts::SIGINT => ("sigint", Ok(())),
+        _ => (path, io_result),
+    };
     let elapsed = started.elapsed();
     log_line(
         stderr,
         state.worker_id,
         elapsed,
         format_args!(
-            "exit path={path} active_jobs={} error={}",
+            "exit path={path} active_jobs={} error={} sent_frames={}",
             state.active.len(),
-            optional(io_result.as_ref().err())
+            optional(io_result.as_ref().err()),
+            state.sent_frames,
         ),
     );
     state
         .diagnostics
         .log_totals(stderr, state.worker_id, elapsed);
+    log_line(stderr, state.worker_id, elapsed, &state.frames);
     let result = match io_result {
         Err(e) if path == "control_read" => Err(format!("read control-plane frame: {e}")),
         Err(e) if !is_disconnect_err(&e) => Err(format!("write control-plane frame: {e}")),
@@ -1709,9 +1804,15 @@ fn run_direct_listener(
     listener: TcpListener,
     tx: mpsc::Sender<InboundEvent>,
     stop: Arc<AtomicBool>,
+    signal: Arc<AtomicUsize>,
+    control: TcpStream,
 ) {
     let mut peers: Vec<(TcpStream, thread::JoinHandle<()>)> = Vec::new();
     while !stop.load(AtomicOrdering::Acquire) {
+        if signal.load(AtomicOrdering::Relaxed) != 0 {
+            let _ = control.shutdown(Shutdown::Both);
+            break;
+        }
         reap_finished_peers(&mut peers);
         match listener.accept() {
             Ok((peer, _)) => {
@@ -2128,7 +2229,7 @@ mod tests {
         assert!(!st.is_self_fenced());
         out.clear();
         st.note_inbound(Duration::from_millis(1_234), 7);
-        st.note_sent(3);
+        st.sent_frames = 3;
         st.poll_timers(now + Duration::from_millis(15_010), &mut out);
         assert!(out.is_empty());
         assert_eq!(
@@ -2153,7 +2254,7 @@ mod tests {
         st.poll_timers(fenced, &mut Vec::new());
         st.handle_terminate(1, req, fenced, 0, &mut Vec::new());
         st.note_inbound(Duration::from_millis(13), 5);
-        st.note_sent(8);
+        st.sent_frames = 8;
         for id in 0..40 {
             st.handle_lease_renew_response(id, resp, fenced);
         }
@@ -2229,6 +2330,24 @@ mod tests {
         assert!(totals.ends_with(b" dropped_lines=3\n"));
     }
 
+    fn accept_worker_join(cp: &mut TcpStream) {
+        let (join, _) = read_frame_or_eof(cp).unwrap().unwrap();
+        write_frame(
+            cp,
+            join.correlation_id,
+            &WorkerMessage::JoinResponse(JoinResponse {
+                negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
+                worker_id: 7,
+                lease_term: LeaseTerm(3),
+                lease_duration_ms: 86_400_000,
+                fence_margin_ms: 500,
+                tunnel_key: [0; 32],
+                telemetry_interval_ms: 500,
+            }),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn stale_reply_arrives_before_stderr_and_clean_exit_reports_its_total() {
         use rustix::event::{PollFd, PollFlags, poll};
@@ -2271,6 +2390,7 @@ mod tests {
                     ..NullWorkerConfig::default()
                 },
                 &mut stderr,
+                Arc::default(),
                 move || {
                     let _ = reader_done.send(());
                 },
@@ -2283,21 +2403,7 @@ mod tests {
             assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1, "join timed out");
             let (mut cp, _) = listener.accept().unwrap();
             cp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let (join, _) = read_frame_or_eof(&mut cp).unwrap().unwrap();
-            write_frame(
-                &mut cp,
-                join.correlation_id,
-                &WorkerMessage::JoinResponse(JoinResponse {
-                    negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
-                    worker_id: 7,
-                    lease_term: LeaseTerm(3),
-                    lease_duration_ms: 86_400_000,
-                    fence_margin_ms: 500,
-                    tunnel_key: [0; 32],
-                    telemetry_interval_ms: 500,
-                }),
-            )
-            .unwrap();
+            accept_worker_join(&mut cp);
             let mut received = 0;
             let mut read_post_join = |cp: &mut TcpStream| {
                 let frame = read_frame_or_eof(cp).unwrap().unwrap();
@@ -2396,10 +2502,105 @@ mod tests {
             assert!(waited >= QUEUED.as_millis(), "{line}");
         }
         assert_eq!(received, 5);
-        assert!(stderr.contains(" exit path=control_closed active_jobs=2 error=-\n"));
+        assert!(stderr.contains(" exit path=control_closed active_jobs=2 error=- sent_frames=5\n"));
         assert!(stderr.contains(
             " refusals SelfFenced=0 LeaseTerm=1 LeaseExpired=0 LeaderTerm=0 PlacementEpoch=0\n"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_stop_counts_exit_resends_until_ack() {
+        let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = NullWorkerConfig {
+            control_plane: cp.local_addr().unwrap().to_string(),
+            exit_retry_interval: Duration::from_millis(50),
+            ..NullWorkerConfig::default()
+        };
+        let signal = Arc::new(AtomicUsize::new(0));
+        let worker_signal = Arc::clone(&signal);
+        let worker = thread::spawn(move || {
+            let mut stderr = Vec::new();
+            run_null_worker_with_stderr(config, &mut stderr, worker_signal, || {}).unwrap();
+            String::from_utf8(stderr).unwrap()
+        });
+
+        let (mut cp, _) = cp.accept().unwrap();
+        cp.set_nodelay(true).unwrap();
+        cp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        accept_worker_join(&mut cp);
+        let item = sample_item(1, 1, 1, 100, 64);
+        let terminate = WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(3),
+            job_id: item.job_id,
+            epoch: item.epoch,
+            grace_ms: 0,
+        });
+        let ack = WorkerMessage::ExitAck {
+            job_id: item.job_id,
+            attempt: item.attempt,
+            epoch: item.epoch,
+        };
+        write_frame(
+            &mut cp,
+            2,
+            &WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                items: vec![item],
+            }),
+        )
+        .unwrap();
+        let read = |cp: &mut TcpStream| read_frame_or_eof(cp).unwrap().unwrap().1;
+        assert!(matches!(read(&mut cp), WorkerMessage::SpawnAdmitReply(_)));
+        assert!(matches!(read(&mut cp), WorkerMessage::SpawnReadyEvent(_)));
+        write_frame(&mut cp, 3, &terminate).unwrap();
+        assert!(
+            matches!(read(&mut cp), WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered)
+        );
+        let first = read(&mut cp);
+        assert!(matches!(first, WorkerMessage::ExitReport(_)));
+        assert_eq!(read(&mut cp), first);
+        write_frame(&mut cp, 4, &ack).unwrap();
+        // This reply proves the ack was handled. Count any retries already in flight.
+        write_frame(&mut cp, 5, &terminate).unwrap();
+        let mut resent = 1;
+        loop {
+            let msg = read(&mut cp);
+            if msg == first {
+                resent += 1;
+            } else {
+                assert!(
+                    matches!(msg, WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::AlreadyExited)
+                );
+                break;
+            }
+        }
+        signal.store(
+            signal_hook::consts::SIGINT as usize,
+            AtomicOrdering::Relaxed,
+        );
+        // Keep the connection open: only the flag can wake an otherwise idle worker.
+        assert!(read_frame_or_eof(&mut cp).unwrap().is_none());
+        let stderr = worker.join().unwrap();
+        let logs: Vec<_> = stderr
+            .lines()
+            .skip(1)
+            .map(|line| {
+                line.strip_prefix("null-worker 7: t_ms=")
+                    .unwrap()
+                    .split_once(' ')
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        assert_eq!(logs, [
+            format!("exit path=sigint active_jobs=0 error=- sent_frames={}", 5 + resent),
+            "refusals SelfFenced=0 LeaseTerm=0 LeaseExpired=0 LeaderTerm=0 PlacementEpoch=0".into(),
+            "diagnostics renewal_wrong_worker=0 renewal_self_fenced=0 renewal_unknown_correlation=0 renewal_refused=0 renewal_stale_term=0 renewal_invalid_window=0 dropped_lines=0".into(),
+            format!("frames renewals=0 admits=1 readies=1 exits_first=1 exits_resent={resent} other=2 exit_acks=1"),
+        ]);
     }
 
     #[test]
@@ -3100,6 +3301,7 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(matches!(out[0].message, WorkerMessage::SpawnAdmitReply(_)));
         assert!(matches!(out[1].message, WorkerMessage::SpawnAdmitReply(_)));
+        st.note_sent(&out);
         out.clear();
 
         // Terminate sandbox 1 BEFORE its startup delay expires -> Delivered + ExitReport,
@@ -3126,6 +3328,7 @@ mod tests {
             WorkerMessage::ExitReport(r) if r.record.job_id == JobId::new(0, 1)
         ));
         assert_eq!(st.pending_exits_count(), 1);
+        st.note_sent(&out);
         out.clear();
 
         // At t0 + 45ms: only sandbox 2 emits SpawnReadyEvent (sandbox 1 already exited).
@@ -3137,6 +3340,7 @@ mod tests {
                 if r.job_id == JobId::new(0, 2)
                     && matches!(r.outcome, ReadyOutcome::Ready { .. })
         ));
+        st.note_sent(&out);
         out.clear();
 
         // At t0 + 65ms: ExitReport for sandbox 1 is retried (10ms + 50ms = 60ms).
@@ -3146,6 +3350,7 @@ mod tests {
             out[0].message,
             WorkerMessage::ExitReport(r) if r.record.job_id == JobId::new(0, 1)
         ));
+        st.note_sent(&out);
         out.clear();
 
         // Send ExitAck -> outbox clears and no further retries fire.
@@ -3162,6 +3367,68 @@ mod tests {
         assert_eq!(st.pending_exits_count(), 0);
         st.poll_timers(t0 + Duration::from_millis(500), &mut out);
         assert!(out.is_empty());
+
+        st.poll_timers(
+            st.lease_granted_at() + Duration::from_millis(12_500),
+            &mut out,
+        );
+        st.note_sent(&out);
+        let f = &st.frames;
+        assert_eq!(
+            st.sent_frames,
+            f.renewals + f.admits + f.readies + f.exits_first + f.exits_resent + f.other
+        );
+        let mut stderr = Vec::new();
+        log_line(&mut stderr, st.worker_id, Duration::from_millis(12_500), f);
+        assert_eq!(stderr, b"null-worker 7: t_ms=12500 frames renewals=1 admits=2 readies=1 exits_first=1 exits_resent=1 other=1 exit_acks=1\n");
+    }
+
+    #[test]
+    fn a_drain_that_flushes_a_due_exit_counts_it_as_resent() {
+        let mut st = make_state(NullWorkerConfig {
+            exit_retry_interval: Duration::from_millis(50),
+            ..NullWorkerConfig::default()
+        });
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        st.handle_message(
+            hdr(1),
+            WorkerMessage::SpawnBatch(SpawnBatch {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                items: vec![sample_item(1, 1, 1, 100, 64)],
+            }),
+            t0,
+            &mut out,
+        );
+        st.handle_message(
+            hdr(2),
+            WorkerMessage::TerminateRequest(TerminateRequest {
+                leader_term: LeaderTerm(1),
+                lease_term: LeaseTerm(3),
+                job_id: JobId::new(0, 1),
+                epoch: PlacementEpoch(1),
+                grace_ms: 0,
+            }),
+            t0,
+            &mut out,
+        );
+        st.handle_message(
+            hdr(3),
+            WorkerMessage::DrainRequest(DrainRequest {
+                lease_term: LeaseTerm(3),
+                deadline_ms: 0,
+            }),
+            t0 + Duration::from_millis(60),
+            &mut out,
+        );
+        st.note_sent(&out);
+        let exits = out
+            .iter()
+            .filter(|f| matches!(f.message, WorkerMessage::ExitReport(_)));
+        assert_eq!(exits.count(), 2);
+        assert_eq!((st.frames.exits_first, st.frames.exits_resent), (1, 1));
+        assert_eq!(st.sent_frames, out.len() as u64);
     }
 
     #[test]
