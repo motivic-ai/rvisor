@@ -652,8 +652,9 @@ jobs:
           echo "$bin did not exit after SIGTERM within timeout" >&2
           exit 1
 
-      - name: After a failure, tracked files against the index from memory and from the disk
-        if: failure() && steps.shards.outputs.covered != 'true'
+      - name: At the end, tracked files against the index, and from the disk when they differ
+        if: always() && steps.shards.outputs.covered != 'true'
         run: |
-          bash .github/scripts/verify-tree.sh || true
-          bash .github/scripts/verify-tree.sh --drop
+          bash .github/scripts/verify-tree.sh && exit 0
+          bash .github/scripts/verify-tree.sh --drop || true
+          exit 1

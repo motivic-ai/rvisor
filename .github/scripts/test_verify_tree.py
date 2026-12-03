@@ -31,23 +31,25 @@ class VerifyTree(unittest.TestCase):
             failed = self.run_in(repo)
             self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
             self.assertIn("1 of 2 tracked files differ from the index\n", failed.stdout)
-            self.assertIn("DIFFER dir/torn file.rs: index 13 bytes,", failed.stdout)
+            self.assertRegex(failed.stdout, r"DIFFER dir/torn file\.rs: index [0-9a-f]{40}, 13 bytes; read [0-9a-f]{40}, ")
             self.assertIn(" 0 of them not NUL\n", failed.stdout)
             self.assertNotIn("kept.rs", failed.stdout)
 
             torn.unlink()
             missing = self.run_in(repo)
             self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+            self.assertIn("1 of 2 tracked files differ from the index\n", missing.stdout)
+            self.assertRegex(missing.stdout, r"DIFFER dir/torn file\.rs: index [0-9a-f]{40}, 13 bytes; read nothing, ")
 
-    def test_the_workflow_checks_before_the_tests_and_after_a_failure(self):
+    def test_the_workflow_checks_before_the_tests_and_at_the_end(self):
         steps = WORKFLOW.read_text().split("      - name: ")[1:]
         names = [step.splitlines()[0] for step in steps]
         check = names.index("Tracked files still match the index")
         self.assertEqual(names[check + 1], "Run default workspace tests (main stays green)")
         self.assertIn("run: bash .github/scripts/verify-tree.sh\n", steps[check])
-        self.assertEqual(names[-1], "After a failure, tracked files against the index from memory and from the disk")
-        self.assertIn("        if: failure() && ", steps[-1])
-        self.assertIn("verify-tree.sh --drop\n", steps[-1])
+        self.assertEqual(names[-1], "At the end, tracked files against the index, and from the disk when they differ")
+        self.assertIn("        if: always() && ", steps[-1])
+        self.assertIn("verify-tree.sh --drop || true\n          exit 1\n", steps[-1])
 
 
 if __name__ == "__main__":

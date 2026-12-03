@@ -13,17 +13,20 @@ if [ "${1:-}" = --drop ]; then
   sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
 fi
 
-git -c core.quotePath=false ls-files -s | awk '$1 != "160000" && $1 != "120000"' > "$tmp/index"
-cut -f2 "$tmp/index" > "$tmp/paths"
-awk '{ print $2 }' "$tmp/index" > "$tmp/want"
-git hash-object --stdin-paths < "$tmp/paths" > "$tmp/have" 2> "$tmp/errors"
-paste "$tmp/want" "$tmp/have" "$tmp/paths" | awk -F'\t' '$1 != $2 { print $1 "\t" $3 }' > "$tmp/differ"
+git -c core.quotePath=false ls-files -s |
+  awk -F'\t' '{ split($1, f, " "); if (f[1] != "160000" && f[1] != "120000") print f[2] "\t" $2 }' > "$tmp/want"
+cut -f2 "$tmp/want" | while IFS= read -r path; do [ -f "$path" ] && printf '%s\n' "$path"; done > "$tmp/present"
+git hash-object --stdin-paths < "$tmp/present" > "$tmp/hashes" 2> "$tmp/errors"
+paste "$tmp/hashes" "$tmp/present" > "$tmp/have"
+awk -F'\t' 'NR == FNR { have[$2] = $1; next }
+  { read = ($2 in have) ? have[$2] : "nothing"; if (read != $1) print $1 "\t" read "\t" $2 }' \
+  "$tmp/have" "$tmp/want" > "$tmp/differ"
 
-echo "$(wc -l < "$tmp/differ" | tr -d ' ') of $(wc -l < "$tmp/paths" | tr -d ' ') tracked files differ from the index${1:+ after a page-cache drop}"
+echo "$(wc -l < "$tmp/differ" | tr -d ' ') of $(wc -l < "$tmp/want" | tr -d ' ') tracked files differ from the index${1:+ after a page-cache drop}"
 cat "$tmp/errors"
-while IFS=$'\t' read -r blob path; do
-  echo "DIFFER $path: index $(git cat-file -s "$blob") bytes, disk $(stat -c %s "$path" 2> /dev/null || echo missing) bytes," \
-    "$(tr -d '\000' < "$path" 2> /dev/null | wc -c | tr -d ' ') of them not NUL"
+head -n 40 "$tmp/differ" | while IFS=$'\t' read -r blob read path; do
+  echo "DIFFER $path: index $blob, $(git cat-file -s "$blob") bytes; read $read," \
+    "$(stat -c %s "$path" 2> /dev/null || echo no) bytes, $(tr -d '\000' 2> /dev/null < "$path" | wc -c | tr -d ' ') of them not NUL"
   fincore "$path" 2> /dev/null | tail -n 1
-done < <(head -n 40 "$tmp/differ")
+done
 [ ! -s "$tmp/differ" ] && [ ! -s "$tmp/errors" ]
