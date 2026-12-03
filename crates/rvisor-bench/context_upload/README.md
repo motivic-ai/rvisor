@@ -56,6 +56,19 @@ PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/context_upload/run.py \
   --server http://<host>:<port> --out ./results.json
 ```
 
+Restrict the cumulative scenario list (`--scenarios`, e.g. `--scenarios cold` for first-upload comparisons; any repeat scenario requires `cold`) and/or pace outbound client socket writes to simulate a slower developer upload link (`--rate-limit-mbps <M>` in decimal Mbit/s, i.e. `M * 1_000_000 / 8` bytes/s):
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 crates/rvisor-bench/context_upload/run.py \
+  --tree small --scenarios cold --rate-limit-mbps 50 --repeats 3 \
+  --remote-shell 'ssh -o BatchMode=yes <host>' \
+  --remote-bin /path/to/serve-contexts \
+  --remote-listen <remote-ip> --remote-dir /tmp/rvisor-ctx-remote \
+  --out ./cold-50mbps.json
+```
+
+When `--rate-limit-mbps` is set, pacing applies only to outbound upload writes after connection warmup (not to `GET /listing` verification), charges pacing sleep to the `send` wall phase without adding client CPU, resets across idle `read`/`hash`/`wait` gaps so local work does not bank burst credit, and is recorded in the JSON output (`rate_limit_mbps`) and table header (`rate_limit=...Mbps`). It models outbound upload serialization bandwidth only, not link RTT, TCP congestion control, or packet loss.
+
 All transport variants are compared in one invocation. On Python versions before 3.14 (where `compression.zstd` is absent), `tar/zstd-1` and `tar/zstd-3` are reported as unavailable with the reason and omitted from the table and JSON rows.
 
 ## Synthetic Trees and Scenarios

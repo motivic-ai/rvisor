@@ -3579,8 +3579,8 @@ impl DataService {
             }
         }
         let _gate = self
-            .fenced_session_gate
-            .lock()
+            .session_lifecycle_gate
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let _view = self.serving_fences()?;
         let cell = self.fence_cell(job_id);
@@ -4211,8 +4211,18 @@ impl DataService {
                 );
                 if swept {
                     UNLOGGED_EFFECT.set(true);
+                    match answer {
+                        Err(err) if !matches!(err, DataError::Timeout(_)) => {
+                            out.clear();
+                            Err(DataError::Timeout(format!(
+                                "queue get failed after sweeping expired entries: {err}"
+                            )))
+                        }
+                        other => other,
+                    }
+                } else {
+                    answer
                 }
-                answer
             }
             Opcode::QueueAck => {
                 self.handle_queue_ack(caller, flags, durable_flag, &req_payload, out)
@@ -11700,7 +11710,8 @@ mod tests {
                 for value in [job.sequence, 1, 2, 100] {
                     w.write_u64(value);
                 }
-                svc.apply_wal_command(w.as_slice(), None, None).unwrap();
+                svc.apply_wal_command(w.as_slice(), None, SessionReplayMode::Strict)
+                    .unwrap();
                 let _ = applied.send(());
             });
             BEFORE_SAMPLE.set(Some(Box::new(move || {
@@ -11874,7 +11885,10 @@ mod tests {
         wal.write_u64(7);
         wal.write_u64(9);
         wal.write_u64(100);
-        assert!(svc.apply_wal_command(wal.as_slice(), None, None).is_err());
+        assert!(
+            svc.apply_wal_command(wal.as_slice(), None, SessionReplayMode::Strict)
+                .is_err()
+        );
         let mut raise = BinWriter::new();
         raise.write_u8(WAL_CMD_FENCE_RAISE);
         raise.write_u16(1);
@@ -11883,13 +11897,16 @@ mod tests {
         }
         for n in 0..raise.as_slice().len() {
             assert!(
-                svc.apply_wal_command(&raise.as_slice()[..n], None, None)
+                svc.apply_wal_command(&raise.as_slice()[..n], None, SessionReplayMode::Strict)
                     .is_err(),
                 "prefix {n}"
             );
         }
         raise.write_u8(0);
-        assert!(svc.apply_wal_command(raise.as_slice(), None, None).is_err());
+        assert!(
+            svc.apply_wal_command(raise.as_slice(), None, SessionReplayMode::Strict)
+                .is_err()
+        );
         assert_eq!(svc.highest_fence(job), None);
         let mut snap = svc.encode_snapshot(0, LeaderTerm(1)).unwrap();
         snap[4..6].copy_from_slice(&3u16.to_le_bytes());
