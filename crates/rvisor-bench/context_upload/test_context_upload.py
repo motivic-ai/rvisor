@@ -37,6 +37,7 @@ from run import (
     ServerProcess,
     _listen_url,
     _parse_remote_listen,
+    _resolve_scenarios,
     _verify_listing,
     format_table,
     rotate_cell_order,
@@ -1428,6 +1429,181 @@ class ContextUploadUnitTests(unittest.TestCase):
              "receiver": "external", "store_is_fresh_acknowledged": True, "cells": []}
         ).splitlines()[0]
         self.assertIn("one store for every cell", header)
+        self.assertNotIn("rate_limit=", header)
+
+        header_rl = format_table(
+            {"tree": "small", "scale": 0.01, "seed": 1, "repeats": 1, "python_version": "3.14.0",
+             "receiver": "local", "receiver_basename": "serve-contexts",
+             "rate_limit_mbps": 50.0, "cells": []}
+        ).splitlines()[0]
+        self.assertIn("rate_limit=50Mbps", header_rl)
+
+    def test_rate_limit_pacer_bounds_send_rate_and_skips_warmup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rvisor-ctx-ratelimit-") as td:
+            tree = Path(td) / "tree"
+            tree.mkdir()
+            payload = bytes(range(256)) * 1024  # 256 KiB
+            p = tree / "blob.bin"
+            p.write_bytes(payload)
+            os.utime(p, (BASE_MTIME, BASE_MTIME))
+
+            def _handler(
+                _method: str, path: str, _hdrs: dict[str, str], body: bytes
+            ) -> tuple[int, dict[str, Any], int, bool]:
+                if path == "/v1/contexts/tar":
+                    return 200, {"context": "2" * 64}, len(body), False
+                if path == "/v1/contexts/missing":
+                    doc = json.loads(body.decode("utf-8"))
+                    return 200, {"missing": doc["digests"]}, 0, False
+                if path == "/v1/contexts/files":
+                    return 200, {"stored": 1, "bytes": len(body)}, len(body), False
+                if path == "/v1/contexts/commit":
+                    return 200, {"context": "2" * 64}, 64, False
+                return 404, {"error": "not found"}, 0, False
+
+            with _CountingFakeServer(_handler) as srv:
+                for bad in (0.0, -1.0, float("nan"), float("inf"), float("-inf")):
+                    with self.assertRaises(ValueError):
+                        WireClient(srv.url, rate_limit_mbps=bad)
+
+                # Warmup must remain unthrottled even under a very slow upload limit
+                # (0.0005 Mbit/s = 62.5 B/s: ~150 B warmup headers+body would take >2 s if paced).
+                with WireClient(srv.url, rate_limit_mbps=0.0005) as slow_client:
+                    t0 = time.perf_counter()
+                    slow_client.warm_connection()
+                    self.assertLess(time.perf_counter() - t0, 1.0)
+
+                # 4.0 Mbit/s = 500,000 bytes/s -> >= 262 KiB takes >= ~0.52 s in `send`.
+                with WireClient(srv.url, rate_limit_mbps=4.0) as client:
+                    cpu0 = client.warm_connection()
+                    res = upload_tar(client, tree, codec="none", cpu_us_before=cpu0)
+                    expected_min_s = (res.wire_bytes_sent / 500_000.0) * 0.85
+                    self.assertGreaterEqual(res.phases["send"].wall_s, expected_min_s)
+                    self.assertLess(res.phases["send"].cpu_s, 0.25)
+                    phase_sum = sum(pt.wall_s for pt in res.phases.values())
+                    self.assertAlmostEqual(phase_sum, res.total_wall_s, delta=PHASE_SUM_TOLERANCE_S)
+
+                    # Idle pauses between requests must not accumulate burst credit.
+                    client.request(
+                        "POST",
+                        "/v1/contexts/missing",
+                        body=b'{"digests":[]}',
+                        headers={"Content-Type": "application/json"},
+                    )
+                    time.sleep(0.25)
+                    t_burst = time.perf_counter()
+                    client.request(
+                        "PUT",
+                        "/v1/contexts/tar",
+                        body=b"x" * 131_072,  # 128 KiB -> ~0.262 s at 4 Mbps
+                        headers={"Content-Type": "application/octet-stream"},
+                    )
+                    burst_elapsed = time.perf_counter() - t_burst
+                    self.assertGreaterEqual(burst_elapsed, 0.21)
+
+    def test_scenarios_resolution_and_cli_validation(self) -> None:
+        self.assertEqual(
+            _resolve_scenarios("small", None),
+            ("cold", "unchanged", "small_edit", "mtimes"),
+        )
+        self.assertEqual(_resolve_scenarios("small", ["cold"]), ("cold",))
+        self.assertEqual(
+            _resolve_scenarios("mixed", ["front_grow", "cold", "small_edit"]),
+            ("cold", "small_edit", "front_grow"),
+        )
+        for tree, req in (
+            ("small", []),
+            ("small", ["middle_edit"]),
+            ("small", ["cold", "cold"]),
+            ("small", ["unchanged"]),
+            ("mixed", ["small_edit"]),
+        ):
+            with self.assertRaises(ValueError, msg=f"tree={tree} req={req}"):
+                _resolve_scenarios(tree, req)
+
+        run_py = str(_HERE / "run.py")
+        for extra, expected_err in (
+            (["--rate-limit-mbps", "0"], "--rate-limit-mbps must be finite and > 0"),
+            (["--rate-limit-mbps", "-5"], "--rate-limit-mbps must be finite and > 0"),
+            (["--rate-limit-mbps", "nan"], "--rate-limit-mbps must be finite and > 0"),
+            (["--rate-limit-mbps", "inf"], "--rate-limit-mbps must be finite and > 0"),
+            (["--scenarios", ""], "--scenarios must name at least one scenario"),
+            (["--scenarios", "cold,cold"], "duplicate scenario 'cold'"),
+            (["--scenarios", "unchanged"], "repeat scenarios require 'cold'"),
+            (["--scenarios", "bogus"], "unknown scenario 'bogus'"),
+        ):
+            proc = subprocess.run(
+                [sys.executable, run_py, "--tree", "small", "--scale", "0.001", *extra],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, msg=f"extra={extra} stderr={proc.stderr}")
+            self.assertIn(expected_err, proc.stderr, msg=f"extra={extra} stderr={proc.stderr}")
+
+        # End-to-end run.py with --scenarios cold and --rate-limit-mbps against fake server.
+        with tempfile.TemporaryDirectory(prefix="rvisor-ctx-cli-rl-") as td:
+            base = Path(td)
+            out_json = base / "cold.json"
+            listing_entries: list[dict[str, Any]] = []
+
+            def _handler(
+                method: str, path: str, _hdrs: dict[str, str], body: bytes
+            ) -> tuple[int, dict[str, Any], int, bool]:
+                if path == "/v1/contexts/tar":
+                    return 200, {"context": "3" * 64}, len(body), False
+                if path == "/v1/contexts/missing":
+                    return 200, {"missing": []}, 0, False
+                if method == "GET" and path.endswith("/listing"):
+                    return 200, {"entries": listing_entries}, 0, False
+                return 404, {"error": "not found"}, 0, False
+
+            # Precompute exact listing entries for tree=small scale=0.001 seed=1.
+            ref_manifest = generate_tree("small", base / "ref-tree", seed=1, scale=0.001)
+            listing_entries.extend(e.to_dict() for e in ref_manifest.entries)
+
+            with _CountingFakeServer(_handler) as srv:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        run_py,
+                        "--tree",
+                        "small",
+                        "--scale",
+                        "0.001",
+                        "--seed",
+                        "1",
+                        "--repeats",
+                        "1",
+                        "--scenarios",
+                        "cold",
+                        "--rate-limit-mbps",
+                        "2",
+                        "--variants",
+                        "tar/none",
+                        "--conn",
+                        "fresh",
+                        "--server",
+                        srv.url,
+                        "--out",
+                        str(out_json),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertIn("rate_limit=2Mbps", proc.stdout.splitlines()[0])
+                doc = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(doc["scenarios"], ["cold"])
+                self.assertEqual(doc["rate_limit_mbps"], 2.0)
+                self.assertEqual(len(doc["runs"]), 1)
+                rec = doc["runs"][0]
+                self.assertEqual(rec["scenario"], "cold")
+                self.assertEqual(rec["rate_limit_mbps"], 2.0)
+                # 2 Mbit/s = 250,000 B/s
+                expected_min_s = (rec["wire_bytes_sent"] / 250_000.0) * 0.85
+                self.assertGreaterEqual(rec["phases"]["send"]["wall_s"], expected_min_s)
 
 
 _SERVER_BIN = os.environ.get("RVISOR_CONTEXT_SERVER_BIN")
@@ -1759,6 +1935,48 @@ class LiveReceiverTests(unittest.TestCase):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
             self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_run_py_cold_only_and_rate_limit_against_live_receiver(self) -> None:
+        assert _SERVER_BIN is not None
+        run_py = str(_HERE / "run.py")
+        with tempfile.TemporaryDirectory(prefix="rvisor-ctx-live-rl-") as td:
+            out_json = Path(td) / "cold-rl.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    run_py,
+                    "--tree",
+                    "small",
+                    "--scale",
+                    "0.001",
+                    "--repeats",
+                    "1",
+                    "--scenarios",
+                    "cold",
+                    "--rate-limit-mbps",
+                    "4",
+                    "--variants",
+                    "tar/none,digests/nocache",
+                    "--conn",
+                    "fresh",
+                    "--out",
+                    str(out_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("rate_limit=4Mbps", proc.stdout.splitlines()[0])
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(doc["scenarios"], ["cold"])
+            self.assertEqual(doc["rate_limit_mbps"], 4.0)
+            self.assertEqual(len(doc["runs"]), 2)
+            for rec in doc["runs"]:
+                self.assertEqual(rec["scenario"], "cold")
+                self.assertEqual(rec["rate_limit_mbps"], 4.0)
+                expected_min_s = (rec["wire_bytes_sent"] / 500_000.0) * 0.85
+                self.assertGreaterEqual(rec["phases"]["send"]["wall_s"], expected_min_s)
 
 
 if __name__ == "__main__":
