@@ -390,10 +390,31 @@ jobs:
             restore_partial_failing_resolver_ends_machine_without_hanging
             restore_partial_whole_image_missing_linux_guest
             linux_agent_channel_is_a_second_console_carrying_bytes_both_ways
+            linux_guest_runs_init_from_an_initial_ram_disk
+            linux_guest_runs_init_from_an_initial_ram_disk_before_its_root_disk
+            linux_guest_boots_root_disk_when_initial_ram_disk_has_no_init
+            linux::probe_reports_host_capabilities
+            linux::probe_says_kvm_0_when_it_runs_out_of_descriptors
+            linux::monitor_start_to_ready
+            linux::monitor_terminate_writes_journal_before_exited_and_answers_second_client
+            linux::monitor_guest_self_exit_via_reboot
+            linux::monitor_boots_the_init_of_its_initial_ram_disk
+            linux::monitor_refuses_an_initial_ram_disk_it_cannot_load
+            linux::monitor_start_failure_missing_kernel_and_unreadable_root_disk
+            linux::monitor_refuses_unsupported_commands_without_ending_machine
+            linux::monitor_cli_bad_invocations_exit_2_without_socket
+            linux::monitor_survives_worker_disconnect_and_reconnect
+            linux::monitor_lease_fence_expiry_ends_machine
+            linux::monitor_renewed_lease_outlives_its_first_deadline
+            linux::monitor_terminate_while_idle_ends_the_process_without_a_journal
           )
+          # The monitor's tests start the monitor, which is no test binary: the harness copies it
+          # into the guest through this link, after its own build has made it.
+          ln -sf "$PWD/target/aarch64-unknown-linux-musl/debug/rvisor-vivid-monitor" target/fixtures/arm64-vivid/rvisor-vivid-monitor
           EL2_PACKAGE=rvisor-vivid EL2_FILES=target/fixtures/arm64-vivid \
-            EL2_GUEST_ENV=RVISOR_VIVID_FIXTURE=/files EL2_MEM_MIB=2048 EL2_TIMEOUT=900 EL2_REQUIRE="${vivid[*]}" \
-            bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --test acceptance_v0_arm64 2>&1 | tee "$RUNNER_TEMP/el2-vivid.log"
+            EL2_GUEST_ENV='RVISOR_VIVID_FIXTURE=/files RVISOR_VIVID_MONITOR=/files/rvisor-vivid-monitor' \
+            EL2_MEM_MIB=2048 EL2_TIMEOUT=900 EL2_REQUIRE="${vivid[*]}" \
+            bash crates/rvisor-kernel-platform/tests/arm64_el2.sh --lib --bin rvisor-vivid-monitor --test acceptance_v0_arm64 --test monitor 2>&1 | tee "$RUNNER_TEMP/el2-vivid.log"
           # One skip is expected in this guest: the loader's test wants the x86-64 kernel. Any
           # other is a test that did not run.
           if grep -F 'skipping' "$RUNNER_TEMP/el2-vivid.log" | grep -v -F \
