@@ -315,14 +315,15 @@ fn create_platform_shm_fd(c_name: &CString, _allow_sealing: bool) -> Result<Owne
     create_unlinked_file_in(&std::env::temp_dir(), c_name)
 }
 
-/// Creates a file in a fresh directory of its own under `parent` and removes both names at once,
-/// so only the returned descriptor refers to the file.
+/// Creates a file in a fresh directory of its own under `parent` and removes both names before
+/// it returns, so only the returned descriptor refers to the file.
 #[cfg(any(test, not(target_os = "linux")))]
 fn create_unlinked_file_in(
     parent: &std::path::Path,
     c_name: &CString,
 ) -> Result<OwnedFd, RingError> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -343,22 +344,28 @@ fn create_unlinked_file_in(
 
     for _ in 0..64 {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = parent.join(format!("rvisor-shm-{tag}-{pid}-{seq}"));
-        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        let dir = parent.join(format!("rvisor-{tag}-{pid}-{seq}"));
+        match DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(RingError::Io(err)),
         }
         let path = dir.join("shm");
-        let opened = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
-        return Ok(opened.map_err(RingError::Io)?.into());
+        // The umask can take the owner's bits from the directory; chmod is not subject to it.
+        let file = fs::set_permissions(&dir, Permissions::from_mode(0o700)).and_then(|()| {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            fs::remove_file(&path)?;
+            Ok(file)
+        });
+        let removed = fs::remove_dir(&dir);
+        let file = file.map_err(RingError::Io)?;
+        removed.map_err(RingError::Io)?;
+        return Ok(file.into());
     }
 
     Err(RingError::Io(io::Error::new(
@@ -417,31 +424,56 @@ fn to_off_t(
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
-    fn the_fallback_file_leaves_no_name_under_its_parent() {
+    fn the_fallback_file_is_made_in_its_own_directory_and_leaves_no_name() {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let parent = std::env::temp_dir().join(format!(
+        let parent = TempDir(std::env::temp_dir().join(format!(
             "rvisor-ring-fallback-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&parent).unwrap();
+        )));
+        std::fs::create_dir(&parent.0).unwrap();
         let name = CString::new("a/b").unwrap();
         let fds: Vec<OwnedFd> = (0..2)
-            .map(|_| create_unlinked_file_in(&parent, &name).unwrap())
+            .map(|_| create_unlinked_file_in(&parent.0, &name).unwrap())
             .collect();
-        let left: Vec<_> = std::fs::read_dir(&parent).unwrap().collect();
-        std::fs::remove_dir_all(&parent).unwrap();
-        assert!(left.is_empty(), "names left in the parent: {left:?}");
+        assert_eq!(std::fs::read_dir(&parent.0).unwrap().count(), 0);
+
+        #[cfg(target_os = "linux")]
+        for fd in &fds {
+            let link = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
+            assert_eq!(link.file_name().unwrap(), "shm (deleted)");
+            let dir = link.parent().unwrap();
+            let prefix = format!("rvisor-a_b-{}-", std::process::id());
+            assert!(
+                dir.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(&prefix)
+            );
+            assert_eq!(dir.parent().unwrap(), parent.0.canonicalize().unwrap());
+        }
 
         let files: Vec<std::fs::File> = fds.into_iter().map(Into::into).collect();
-        let (a, b) = (files[0].metadata().unwrap(), files[1].metadata().unwrap());
-        assert!(a.is_file() && b.is_file());
-        assert_eq!((a.nlink(), b.nlink()), (0, 0));
-        assert_ne!(a.ino(), b.ino());
-        assert_eq!(a.mode() & 0o777, 0o600);
+        let metas: Vec<_> = files.iter().map(|f| f.metadata().unwrap()).collect();
+        for meta in &metas {
+            assert!(meta.is_file());
+            assert_eq!(meta.nlink(), 0);
+            assert_eq!(meta.mode() & 0o177, 0);
+        }
+        assert_ne!(metas[0].ino(), metas[1].ino());
         let region = MemfdRegion::from_fd(files.into_iter().next().unwrap().into()).unwrap();
         region.set_len(8192).unwrap();
         region.write_at(4096, b"ring").unwrap();
