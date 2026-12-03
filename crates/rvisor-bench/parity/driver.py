@@ -5,6 +5,11 @@ schedules operations on an open-loop arrival grid (`t0 + phase + k / rate`)
 without shifting late sends, coordinates workload phases over pipes (no sleeps),
 optionally kills one client with `SIGKILL` mid-run, checks the collected crash-safe
 JSONL histories with `data_workloads.checker`, and prints one `RESULT` line.
+
+`--workload future_wakeup` is not on the arrival grid. It runs rounds: a resolver
+process creates a future, the first N waiter processes wait on its handle, the
+resolver resolves once every waiter has signalled that its wait started, and a
+waiter that timed out reads once more after the resolver and all waits are done.
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import secrets
 import select
 import selectors
@@ -269,6 +275,10 @@ def _collect_schedule_stats(history_paths: Sequence[Path]) -> dict[str, Any]:
 
 def _client_roles(workload: str, num_clients: int) -> list[tuple[str, str]]:
     """Return `(role, client_id)` for each client index `0 .. num_clients - 1`."""
+    if workload == "future_wakeup":
+        return [("resolver", "future-resolver")] + [
+            ("waiter", f"future-w{i}") for i in range(num_clients - 1)
+        ]
     if workload == "dict_rw":
         return [("dict", f"dict-c{i}") for i in range(num_clients)]
     if workload == "dict_hot":
@@ -343,6 +353,52 @@ def _start_worker_watchdog(
     t.start()
 
 
+def _run_future_worker(
+    adapter: Any,
+    recorder: Any,
+    wl_config: Any,
+    client_id: str,
+    stdin_reader: _LinePipeReader,
+    deadline: float,
+) -> int:
+    """Answer the driver's round commands until `EXIT`: `CREATE` and `RESOLVE` as the
+    resolver, `WAIT` and `FINAL` as a waiter."""
+    from data_workloads.workloads import FutureResolverClient, FutureWaiterClient
+
+    resolver: Any = None
+    waiter: Any = None
+    while True:
+        line = stdin_reader.wait_line(timeout=max(0.0, deadline - time.monotonic()))
+        if not line:
+            return EXIT_INCOMPLETE
+        verb, _, raw = line.partition(" ")
+        if verb == "EXIT":
+            _emit_ctrl("DONE")
+            return EXIT_CLEAN
+        if verb == "CREATE":
+            round_index, count = json.loads(raw)
+            resolver = FutureResolverClient(adapter, wl_config, client_id, round_index, count)
+            handle = resolver.create(recorder)
+            if handle is None:
+                _emit_ctrl("CREATE_FAILED")
+            else:
+                _emit_ctrl("CREATED " + json.dumps([resolver.key, handle.hex()]))
+        elif verb == "RESOLVE":
+            _emit_ctrl(f"RESOLVED {resolver.step(recorder)}")
+        elif verb == "WAIT":
+            key, count, handle_hex = json.loads(raw)
+            waiter = FutureWaiterClient(
+                adapter, wl_config, client_id, key, count, bytes.fromhex(handle_hex)
+            )
+            outcome, _value = waiter.step(recorder, started=lambda: _emit_ctrl("STARTED"))
+            _emit_ctrl(f"WAITED {outcome} {int(waiter.timed_out)}")
+        elif verb == "FINAL":
+            waiter.final_read(recorder)
+            _emit_ctrl("FINAL_DONE")
+        else:
+            return EXIT_INCOMPLETE
+
+
 def _run_worker(config_path: str) -> int:
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
     workloads_dir = Path(cfg["workloads_dir"])
@@ -359,9 +415,11 @@ def _run_worker(config_path: str) -> int:
         QueueRevisionsProducerClient,
         WORKLOAD_DICT_HOT,
         WORKLOAD_DICT_RW,
+        WORKLOAD_FUTURE_WAKEUP,
         WORKLOAD_QUEUE_MPMC,
         WORKLOAD_QUEUE_REVISIONS,
         WorkloadConfig,
+        future_labels,
         validate_capabilities,
     )
 
@@ -395,6 +453,8 @@ def _run_worker(config_path: str) -> int:
         drain_timeout_s=drain_timeout_s,
         final_read_timeout_s=drain_timeout_s,
         queue_visibility_timeout_s=float(cfg.get("queue_visibility_timeout", 0.0)),
+        future_wait_timeout_s=float(cfg.get("future_wait_timeout", 5.0)),
+        future_clock_domain=cfg.get("future_clock_domain"),
     )
 
     stdin_reader = _LinePipeReader(sys.stdin.fileno())
@@ -404,13 +464,26 @@ def _run_worker(config_path: str) -> int:
         adapter = _build_worker_adapter(cfg)
         validate_capabilities(adapter, workload)
 
+        is_future = workload == WORKLOAD_FUTURE_WAKEUP
         recorder = HistoryRecorder(
             cfg["history_path"],
             workload=workload,
             adapter=adapter.name,
-            labels=adapter.labels(),
+            labels=future_labels(adapter) if is_future else adapter.labels(),
+            extra=cfg.get("history_extra"),
             mark_file=cfg.get("mark_file"),
         )
+
+        if is_future:
+            _emit_ctrl("READY")
+            return _run_future_worker(
+                adapter,
+                recorder,
+                wl_config,
+                client_id,
+                stdin_reader,
+                time.monotonic() + _STARTUP_TIMEOUT_S + float(hard_limit_raw),
+            )
 
         client: Any
         if workload == WORKLOAD_DICT_RW:
@@ -572,6 +645,20 @@ def _validate_args(args: argparse.Namespace) -> str | None:
         if args.adapter != "modal":
             return "--cleanup-namespace is only supported with --adapter modal"
         return None
+    if args.workload == "future_wakeup":
+        if args.adapter == "modal":
+            return (
+                "future_wakeup has no modal column: the provider's public Python API has no "
+                "standalone future that another process resolves (see README, future_wakeup)"
+            )
+        if args.kill_client is not None:
+            return "--kill-client is not supported with future_wakeup"
+        if args.rounds < 1:
+            return "--rounds must be >= 1"
+        if not math.isfinite(args.future_wait_timeout) or args.future_wait_timeout <= 0.0:
+            return "--future-wait-timeout must be finite and > 0"
+        if args.rtt_pings < 0:
+            return "--rtt-pings must be >= 0"
     if args.clients < 1:
         return "--clients must be >= 1"
     if args.hot_keys < 1:
@@ -780,6 +867,223 @@ def _format_result_line(
     return " ".join(parts)
 
 
+def _waiter_counts(raw: str) -> tuple[int, ...]:
+    try:
+        counts = tuple(int(part) for part in raw.split(","))
+    except ValueError:
+        counts = ()
+    if not counts or min(counts) < 1:
+        raise argparse.ArgumentTypeError("expected comma-separated positive waiter counts")
+    return counts
+
+
+def _measure_rtt(urls: Sequence[str], pings: int, timeout: float) -> list[dict[str, Any]]:
+    """Round trips of the data service's Ping from this process to each node, after one ping."""
+    import rvisor
+
+    rows: list[dict[str, Any]] = []
+    for node, url in enumerate(urls):
+        with rvisor.DataClient(url=url, timeout=timeout) as client:
+            client.ping()
+            samples: list[int] = []
+            for _ in range(pings):
+                start_ns = time.perf_counter_ns()
+                client.ping()
+                samples.append(time.perf_counter_ns() - start_ns)
+        samples.sort()
+        rows.append(
+            {
+                "node": node,
+                "url": url,
+                "pings": pings,
+                "p50_us": round(_percentile_ms(samples, 50.0) * 1000.0, 1),
+                "p99_us": round(_percentile_ms(samples, 99.0) * 1000.0, 1),
+                "max_us": round(samples[-1] / 1000.0, 1),
+            }
+        )
+    return rows
+
+
+def _waits_short(
+    rows: Mapping[str, Mapping[str, Any]], expected_waits: Mapping[int, int]
+) -> str | None:
+    """Name a waiter count whose waits in the checked histories are not the ones the rounds ran."""
+    for count, expected in sorted(expected_waits.items()):
+        row = rows.get(str(count)) or {}
+        seen = sum(int(row.get(field, 0)) for field in ("successful_wakeups", "timeouts", "errors"))
+        if seen != expected:
+            return f"{seen} of {expected} waits at {count} waiter(s) are in the histories"
+    return None
+
+
+def _format_future_lines(
+    info: Mapping[str, Any], *, waiter_counts: Sequence[int], rounds: int
+) -> list[str]:
+    labels = info.get("labels") or {}
+    outcomes = info.get("outcomes") or {}
+    rows = info["metrics"]["by_waiter_count"]
+    fields = ("successful_wakeups", "timeouts", "errors", "late_wakes")
+    lines = [
+        " ".join(
+            [
+                "RESULT",
+                "workload=future_wakeup",
+                *(f"{k}={v}" for k, v in sorted(labels.items())),
+                f"waiter_counts={','.join(str(c) for c in waiter_counts)}",
+                f"rounds={rounds}",
+                f"ok={outcomes.get('ok', 0)}",
+                f"rejected={outcomes.get('rejected', 0)}",
+                f"ambiguous={outcomes.get('ambiguous', 0)}",
+                f"violations={info.get('violation_count', 0)}",
+                *(f"{field}={sum(row[field] for row in rows.values())}" for field in fields),
+            ]
+        )
+    ]
+    for count in sorted(set(waiter_counts)):
+        row = rows[str(count)]
+        parts = ["FANOUT", f"waiters={count}", *(f"{field}={row[field]}" for field in fields)]
+        for name in ("wait_duration_ms", "resolve_to_wake_ms"):
+            cell = row.get(name)
+            stem = name[: -len("_ms")]
+            if cell is None:
+                parts.append(f"{stem}_n=0")
+            else:
+                parts.append(f"{stem}_n={cell['count']}")
+                parts.extend(
+                    f"{stem}_{pct}_ms={cell[f'{pct}_ms']:.4f}" for pct in ("p50", "p95", "p99")
+                )
+        lines.append(" ".join(parts))
+    return lines
+
+
+def _run_future(
+    args: argparse.Namespace,
+    *,
+    procs: Sequence[subprocess.Popen[bytes]],
+    readers: Mapping[int, _LinePipeReader],
+    sel: selectors.BaseSelector,
+    stderr_paths: Sequence[Path],
+    history_paths: Sequence[Path],
+    interrupted: Sequence[int],
+    out_dir: Path,
+    round_budget_s: float,
+    driver_info: dict[str, Any],
+) -> int:
+    """Run the rounds with client 0 as the resolver and clients 1.. as waiters, then check."""
+    from data_workloads.checker import check_history_files
+    from data_workloads.history import BadHistoryError
+
+    inbox: list[deque[str]] = [deque() for _ in procs]
+
+    def answers(want: Sequence[int], verb: str, deadline: float) -> dict[int, str] | None:
+        """One control line starting with `verb` from each client in `want`."""
+        got: dict[int, str] = {}
+        while True:
+            for idx in want:
+                if idx not in got and inbox[idx]:
+                    line = inbox[idx].popleft()
+                    if line.split(" ", 1)[0] != verb:
+                        print(
+                            f"error: client {idx} answered {line!r}, expected {verb}",
+                            file=sys.stderr,
+                        )
+                        return None
+                    got[idx] = line
+            if len(got) == len(want):
+                return got
+            if interrupted:
+                return None
+            waiting = [idx for idx in want if idx not in got]
+            for idx in waiting:
+                if readers[idx].eof:
+                    try:
+                        procs[idx].wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    _report_client_failure(idx, procs[idx].returncode, stderr_paths[idx])
+                    return None
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                print(f"error: client(s) {waiting} did not answer {verb} in time", file=sys.stderr)
+                return None
+            for key, _ in sel.select(timeout=min(0.1, rem)):
+                idx = int(key.data)
+                inbox[idx].extend(readers[idx].read_ready())
+                if readers[idx].eof:
+                    sel.unregister(readers[idx].fd)
+
+    counts: Sequence[int] = args.waiter_counts
+    schedule = [
+        (r * len(counts) + i, count) for r in range(args.rounds) for i, count in enumerate(counts)
+    ]
+    for round_index, count in schedule:
+        waiters = list(range(1, count + 1))
+        round_deadline = time.monotonic() + round_budget_s
+        _send_line(procs[0], "CREATE " + json.dumps([round_index, count]))
+        created = answers([0], "CREATED", round_deadline)
+        if created is None:
+            return EXIT_INCOMPLETE
+        key, handle_hex = json.loads(created[0].split(" ", 1)[1])
+        for idx in waiters:
+            _send_line(procs[idx], "WAIT " + json.dumps([key, count, handle_hex]))
+        if answers(waiters, "STARTED", round_deadline) is None:
+            return EXIT_INCOMPLETE
+        _send_line(procs[0], "RESOLVE")
+        if answers([0], "RESOLVED", round_deadline) is None:
+            return EXIT_INCOMPLETE
+        waited = answers(waiters, "WAITED", round_deadline)
+        if waited is None:
+            return EXIT_INCOMPLETE
+        timed_out = [idx for idx in waiters if waited[idx].endswith(" 1")]
+        for idx in timed_out:
+            _send_line(procs[idx], "FINAL")
+        if answers(timed_out, "FINAL_DONE", round_deadline) is None:
+            return EXIT_INCOMPLETE
+
+    for proc in procs:
+        _send_line(proc, "EXIT")
+    if answers(range(len(procs)), "DONE", time.monotonic() + _STARTUP_TIMEOUT_S) is None:
+        return EXIT_INCOMPLETE
+    for idx, proc in enumerate(procs):
+        try:
+            rc = proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            print(f"error: client {idx} did not exit within reap window", file=sys.stderr)
+            return EXIT_INCOMPLETE
+        if rc != 0:
+            _report_client_failure(idx, rc, stderr_paths[idx])
+            return EXIT_INCOMPLETE
+
+    # A result read from fewer files than the run wrote looks like a clean run.
+    missing = [path.name for path in history_paths if not path.is_file()]
+    if missing:
+        print(f"error: incomplete collection: missing history file(s) {missing}", file=sys.stderr)
+        return EXIT_INCOMPLETE
+    try:
+        summary = check_history_files(history_paths)
+    except BadHistoryError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_BAD_HISTORY
+    info = summary["workloads"].get("future_wakeup")
+    rows = info["metrics"]["by_waiter_count"] if info is not None else {}
+    expected_waits = {count: count * counts.count(count) * args.rounds for count in set(counts)}
+    problem = _waits_short(rows, expected_waits)
+    if problem is not None:
+        print(f"error: incomplete collection: {problem}", file=sys.stderr)
+        return EXIT_INCOMPLETE
+
+    summary["driver"] = driver_info
+    if args.out is not None:
+        (out_dir / "summary.json").write_text(
+            json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    for line in _format_future_lines(info, waiter_counts=counts, rounds=args.rounds):
+        print(line)
+    if not summary["ok"]:
+        print(json.dumps(summary, indent=2, sort_keys=True), file=sys.stderr)
+    return EXIT_CLEAN if summary["ok"] else EXIT_VIOLATIONS
+
+
 def run_driver(args: argparse.Namespace) -> int:
     err = _validate_args(args)
     if err is not None:
@@ -895,10 +1199,63 @@ def run_driver(args: argparse.Namespace) -> int:
             + float(args.hard_timeout_margin)
         )
 
-        roles = _client_roles(args.workload, args.clients)
+        is_future = args.workload == "future_wakeup"
+        roles = _client_roles(
+            args.workload, 1 + max(args.waiter_counts) if is_future else args.clients
+        )
+        urls = _parse_urls(args.urls) if args.adapter == "rvisor" else []
+        future_cfg: dict[str, Any] = {}
+        driver_info: dict[str, Any] = {}
+        round_budget_s = 0.0
+        if is_future:
+            # One round: the waits, a create or resolve and a final read, and the margin.
+            round_budget_s = (
+                float(args.future_wait_timeout)
+                + 2.0 * float(args.timeout)
+                + float(args.hard_timeout_margin)
+            )
+            hard_limit_s = args.rounds * len(args.waiter_counts) * round_budget_s
+            rtt: list[dict[str, Any]] | None = None
+            if args.adapter == "rvisor" and args.rtt_pings > 0:
+                try:
+                    rtt = _measure_rtt(urls, args.rtt_pings, float(args.timeout))
+                except Exception as exc:
+                    print(f"error: setup failed: {_one_line_error(exc)}", file=sys.stderr)
+                    return EXIT_INCOMPLETE
+                for row in rtt:
+                    print(
+                        "RTT node={node} pings={pings} p50_us={p50_us} p99_us={p99_us} "
+                        "max_us={max_us}".format(**row),
+                        flush=True,
+                    )
+            placement = (
+                f"1 resolver process and {len(roles) - 1} waiter processes on the driver's host "
+                f"({platform.system()} {platform.machine()}); "
+            ) + (
+                f"data service at {','.join(urls)}"
+                if args.adapter == "rvisor"
+                else "test-only service in the driver process"
+            )
+            if args.placement:
+                placement = f"{placement}; {args.placement}"
+            # Every process is this host's, so one monotonic clock times a resolve and its wakes.
+            clock_domain = f"parity-driver-{namespace}"
+            driver_info = {
+                "command": list(getattr(args, "invocation", [])),
+                "placement": placement,
+                "rtt": rtt,
+                "waiter_counts": list(args.waiter_counts),
+                "rounds": args.rounds,
+                "wait_timeout_s": float(args.future_wait_timeout),
+                "clock_domain": clock_domain,
+            }
+            future_cfg = {
+                "future_wait_timeout": float(args.future_wait_timeout),
+                "future_clock_domain": clock_domain,
+                "history_extra": {key: driver_info[key] for key in ("command", "placement", "rtt")},
+            }
         mark_file = scratch_dir / "kill.mark"
         history_paths: list[Path] = []
-        urls = _parse_urls(args.urls) if args.adapter == "rvisor" else []
         driver_script = str(Path(__file__).resolve())
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -917,7 +1274,7 @@ def run_driver(args: argparse.Namespace) -> int:
                     "role": role,
                     "client_id": client_id,
                     "client_index": idx,
-                    "num_clients": args.clients,
+                    "num_clients": len(roles),
                     "rate": float(args.rate),
                     "duration": float(args.duration),
                     "seed": int(args.seed),
@@ -939,6 +1296,7 @@ def run_driver(args: argparse.Namespace) -> int:
                     "queue_ack": effective_queue_ack,
                     "parent_pid": parent_pid,
                     "hard_limit_s": hard_limit_s,
+                    **future_cfg,
                 }
                 cfg_path.write_text(json.dumps(worker_cfg), encoding="utf-8")
                 err_path = scratch_dir / f"client-{idx}.stderr"
@@ -968,7 +1326,7 @@ def run_driver(args: argparse.Namespace) -> int:
 
             ready_set: set[int] = set()
             startup_deadline = time.monotonic() + _STARTUP_TIMEOUT_S
-            while len(ready_set) < args.clients:
+            while len(ready_set) < len(procs):
                 if interrupted:
                     return EXIT_INCOMPLETE
                 rem = startup_deadline - time.monotonic()
@@ -988,6 +1346,20 @@ def run_driver(args: argparse.Namespace) -> int:
                     if idx not in ready_set and proc.poll() is not None:
                         _report_client_failure(idx, proc.returncode, stderr_paths[idx])
                         return EXIT_INCOMPLETE
+
+            if is_future:
+                return _run_future(
+                    args,
+                    procs=procs,
+                    readers=readers,
+                    sel=sel,
+                    stderr_paths=stderr_paths,
+                    history_paths=history_paths,
+                    interrupted=interrupted,
+                    out_dir=out_dir,
+                    round_budget_s=round_budget_s,
+                    driver_info=driver_info,
+                )
 
             t0_ns = time.monotonic_ns() + _START_LEAD_NS
             hard_deadline = time.monotonic() + hard_limit_s
@@ -1272,9 +1644,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--workload",
-        choices=("dict_rw", "dict_hot", "queue_mpmc", "queue_revisions"),
+        choices=("dict_rw", "dict_hot", "queue_mpmc", "queue_revisions", "future_wakeup"),
         default="dict_rw",
-        help="Comparable workload to execute.",
+        help="Workload to execute. future_wakeup runs rounds, not the arrival grid: "
+        "--clients, --rate and --duration do not apply to it.",
+    )
+    parser.add_argument(
+        "--waiter-counts",
+        type=_waiter_counts,
+        default=(1, 8, 64),
+        metavar="N[,N...]",
+        help="future_wakeup: waiters per round, one round each (default: 1,8,64).",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=1,
+        help="future_wakeup: times to run the --waiter-counts list.",
+    )
+    parser.add_argument(
+        "--future-wait-timeout",
+        type=float,
+        default=30.0,
+        help="future_wakeup: seconds a waiter waits before it counts as a timeout.",
+    )
+    parser.add_argument(
+        "--rtt-pings",
+        type=int,
+        default=100,
+        help="future_wakeup with --adapter rvisor: pings per node for the recorded round-trip "
+        "time (0 skips).",
+    )
+    parser.add_argument(
+        "--placement",
+        default=None,
+        help="future_wakeup: where the service's nodes run, added to the recorded placement.",
     )
     parser.add_argument("--clients", type=int, default=2, help="Number of client processes.")
     parser.add_argument("--rate", type=float, default=20.0, help="Target steps/s per client.")
@@ -1388,6 +1792,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_BAD_HISTORY
     if args.worker_config is not None:
         return _run_worker(args.worker_config)
+    args.invocation = [Path(__file__).name, *(sys.argv[1:] if argv is None else argv)]
     return run_driver(args)
 
 
