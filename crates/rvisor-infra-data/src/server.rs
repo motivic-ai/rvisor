@@ -895,8 +895,9 @@ fn present_grant(
     service: &DataService,
     grants: &mut Vec<JobGrant>,
     bytes: &[u8],
+    presenter: &str,
 ) -> Result<u32, DataError> {
-    let grant = service.decode_grant(bytes)?;
+    let grant = service.decode_grant(bytes, presenter)?;
     let slot = grants
         .iter()
         .position(|held| held.grant().job_id == grant.job_id)
@@ -958,7 +959,7 @@ fn handle_connection(
     stop: Arc<AtomicBool>,
     in_dispatch: Option<DispatchFlag>,
 ) {
-    let (stream, caller) = if let Some(tls_cfg) = tls_config {
+    let (stream, caller, peer_uri) = if let Some(tls_cfg) = tls_config {
         let ConnStream::Tcp(tcp) = stream else {
             return;
         };
@@ -977,9 +978,13 @@ fn handle_connection(
         ) else {
             return;
         };
-        (ConnStream::Tls(Box::new(tls_stream)), caller)
+        (
+            ConnStream::Tls(Box::new(tls_stream)),
+            caller,
+            peer_svid.to_spiffe_uri(),
+        )
     } else {
-        (stream, Caller::None)
+        (stream, Caller::None, String::new())
     };
 
     let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
@@ -1113,7 +1118,7 @@ fn handle_connection(
 
         if hdr.opcode == Opcode::GrantPresent {
             let presented = if caller == Caller::Role(SvidRoleKind::Worker) {
-                present_grant(&service, &mut grants, &req_payload)
+                present_grant(&service, &mut grants, &req_payload, &peer_uri)
             } else {
                 Err(DataError::Unauthorized(
                     "only a worker presents a job's grant".into(),

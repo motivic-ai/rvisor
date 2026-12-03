@@ -3497,12 +3497,17 @@ impl DataService {
         self.grant_check.get().is_some()
     }
 
-    /// Verify the signed grant a connection presented with `GrantPresent`.
-    pub fn verify_grant(&self, bytes: &[u8]) -> Result<JobGrant, DataError> {
-        self.admit_grant(self.decode_grant(bytes)?)
+    /// Verify the signed grant a connection presented with `GrantPresent`. `presenter` is the
+    /// SPIFFE URI of the connection's verified peer.
+    pub fn verify_grant(&self, bytes: &[u8], presenter: &str) -> Result<JobGrant, DataError> {
+        self.admit_grant(self.decode_grant(bytes, presenter)?)
     }
 
-    pub(crate) fn decode_grant(&self, bytes: &[u8]) -> Result<DataGrant, DataError> {
+    pub(crate) fn decode_grant(
+        &self,
+        bytes: &[u8],
+        presenter: &str,
+    ) -> Result<DataGrant, DataError> {
         let Some(check) = self.grant_check.get() else {
             return Err(DataError::InvalidArgument(
                 "this node was not given grant keys".into(),
@@ -3531,6 +3536,12 @@ impl DataService {
             return Err(DataError::Unauthorized(
                 "a grant cannot name a reserved namespace".into(),
             ));
+        }
+        if grant.holder != presenter {
+            return Err(DataError::Unauthorized(format!(
+                "the grant was issued to '{}', not to '{presenter}'",
+                grant.holder
+            )));
         }
         Ok(grant)
     }
