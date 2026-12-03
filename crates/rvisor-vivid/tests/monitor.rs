@@ -1907,6 +1907,7 @@ mod linux {
 mod linux_agent {
     use super::linux::*;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -2289,6 +2290,44 @@ wait
     #[test]
     fn guest_reboot_fails_running_and_queued_exec() {
         interrupted(true);
+    }
+
+    #[test]
+    fn an_exec_admitted_behind_terminate_is_failed_before_exited() {
+        let Some(mut vm) = Monitor::disk(AGENT_INIT) else {
+            return;
+        };
+        vm.ready();
+        // One write: the server admits the Exec while the supervisor is stopping the machine.
+        let mut frames = Msg::Terminate(WardenTerminate { grace_ms: 0 })
+            .encode_frame(99)
+            .unwrap();
+        let exec = Msg::Exec(WardenExec {
+            argv: vec!["/bin/true".into()],
+            env: vec![],
+            workdir: None,
+            timeout_ms: 5000,
+        });
+        frames.extend(exec.encode_frame(5).unwrap());
+        vm.client.write_all(&frames).unwrap();
+        let (hdr, msg) = recv_msg(&mut vm.client, CONTROL_TIMEOUT);
+        if matches!(msg, Msg::Exited(_)) {
+            // The server's reader fell behind the whole stop and refused the Exec itself.
+            let (late, refusal) = recv_msg(&mut vm.client, CONTROL_TIMEOUT);
+            let Msg::Error { code, .. } = refusal else {
+                panic!("an admitted exec was answered after Exited: {refusal:?}")
+            };
+            assert_eq!((late.correlation_id, code), (5, error_codes::INVALID_STATE));
+            eprintln!("exec behind terminate was not admitted: order not exercised");
+            vm.ended();
+            return;
+        }
+        assert_eq!(hdr.correlation_id, 5, "{msg:?}");
+        assert!(
+            matches!(msg, Msg::ExecResult(ResultMsg::Failed { code: -5, .. })),
+            "{msg:?}"
+        );
+        vm.exited(99, ExitReason::Killed);
     }
 
     #[test]
