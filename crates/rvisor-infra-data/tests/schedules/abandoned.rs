@@ -213,6 +213,7 @@ fn open_fenced_session(service: &DataService) -> u64 {
     req.write_u32(1);
     req.write_u64(1);
     req.write_u64(1);
+    req.write_u64(1);
     let mut out = BinWriter::new();
     service
         .handle_session_open_fenced(req.as_slice(), &mut out)
@@ -688,7 +689,7 @@ fn installed_session_survives_restart(aligned: bool) {
         let (log, service) = group_commit_service(&src.0);
         let (server, mut client) = serve_without_reaper(service);
         let (sid, _) = client
-            .session_open_fenced(60_000, JobId::new(1, 1), 1)
+            .session_open_fenced(60_000, JobId::new(1, 1), 1, 1)
             .unwrap();
         assert_eq!((sid, log.last_index()), (1, 1));
         server
@@ -754,7 +755,7 @@ fn recovery_leaves_a_counter_owned_by_a_compacted_fenced_open() {
         let (log, service) = group_commit_service(&dir.0);
         let (server, mut client) = serve_without_reaper(service);
         let (sid, _) = client
-            .session_open_fenced(60_000, JobId::new(1, 1), 1)
+            .session_open_fenced(60_000, JobId::new(1, 1), 1, 1)
             .unwrap();
         assert_eq!((sid, log.last_index()), (1, 1));
         let image = server
