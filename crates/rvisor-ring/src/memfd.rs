@@ -16,7 +16,7 @@
 
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 use crate::error::RingError;
 
@@ -33,7 +33,8 @@ impl MemfdRegion {
     /// Creates a new zero-initialized memory-backed region of `len` bytes.
     ///
     /// On Linux this uses `memfd_create(2)` with `MFD_CLOEXEC`. On non-Linux Unix targets it
-    /// creates an unlinked temporary file under `std::env::temp_dir()` with `O_CLOEXEC`.
+    /// creates a file with `O_CLOEXEC` in a fresh directory of its own under
+    /// `std::env::temp_dir()` and removes the file's name and the directory before returning.
     pub fn create(name: &str, len: usize) -> Result<Self, RingError> {
         let fd = create_anonymous_shm_fd(name, len, false)?;
         Ok(Self { fd })
@@ -259,6 +260,8 @@ pub(crate) fn create_anonymous_shm_fd(
 
 #[cfg(target_os = "linux")]
 fn create_platform_shm_fd(c_name: &CString, allow_sealing: bool) -> Result<OwnedFd, RingError> {
+    use std::os::fd::FromRawFd;
+
     let mut flags = libc::MFD_CLOEXEC;
     if allow_sealing {
         flags |= libc::MFD_ALLOW_SEALING;
@@ -309,12 +312,21 @@ pub(crate) fn verify_ring_size_sealed(_fd: BorrowedFd<'_>) -> Result<(), RingErr
 
 #[cfg(not(target_os = "linux"))]
 fn create_platform_shm_fd(c_name: &CString, _allow_sealing: bool) -> Result<OwnedFd, RingError> {
-    use std::os::unix::ffi::OsStrExt;
+    create_unlinked_file_in(&std::env::temp_dir(), c_name)
+}
+
+/// Creates a file in a fresh directory of its own under `parent` and removes both names at once,
+/// so only the returned descriptor refers to the file.
+#[cfg(any(test, not(target_os = "linux")))]
+fn create_unlinked_file_in(
+    parent: &std::path::Path,
+    c_name: &CString,
+) -> Result<OwnedFd, RingError> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    let dir = std::env::temp_dir();
     let pid = std::process::id();
     let tag: String = c_name
         .to_string_lossy()
@@ -331,35 +343,22 @@ fn create_platform_shm_fd(c_name: &CString, _allow_sealing: bool) -> Result<Owne
 
     for _ in 0..64 {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("rvisor-shm-{tag}-{pid}-{seq}"));
-        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-            return Err(RingError::InvalidConfig(
-                "temporary directory path contains NUL byte",
-            ));
-        };
-
-        // SAFETY: `c_path` is a valid NUL-terminated path; `O_CREAT | O_EXCL` requires a mode arg.
-        let raw = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::AlreadyExists {
-                continue;
-            }
-            return Err(RingError::Io(err));
+        let dir = parent.join(format!("rvisor-shm-{tag}-{pid}-{seq}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(RingError::Io(err)),
         }
-
-        // SAFETY: `open` succeeded and returned a fresh owned file descriptor.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        // Immediately unlink so the backing file leaves no filesystem entry even on crash.
-        // SAFETY: `c_path` is a valid NUL-terminated path that we just created exclusively.
-        let _ = unsafe { libc::unlink(c_path.as_ptr()) };
-        return Ok(fd);
+        let path = dir.join("shm");
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        return Ok(opened.map_err(RingError::Io)?.into());
     }
 
     Err(RingError::Io(io::Error::new(
@@ -412,4 +411,40 @@ fn to_off_t(
         len,
         region_len,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn the_fallback_file_leaves_no_name_under_its_parent() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let parent = std::env::temp_dir().join(format!(
+            "rvisor-ring-fallback-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&parent).unwrap();
+        let name = CString::new("a/b").unwrap();
+        let fds: Vec<OwnedFd> = (0..2)
+            .map(|_| create_unlinked_file_in(&parent, &name).unwrap())
+            .collect();
+        let left: Vec<_> = std::fs::read_dir(&parent).unwrap().collect();
+        std::fs::remove_dir_all(&parent).unwrap();
+        assert!(left.is_empty(), "names left in the parent: {left:?}");
+
+        let files: Vec<std::fs::File> = fds.into_iter().map(Into::into).collect();
+        let (a, b) = (files[0].metadata().unwrap(), files[1].metadata().unwrap());
+        assert!(a.is_file() && b.is_file());
+        assert_eq!((a.nlink(), b.nlink()), (0, 0));
+        assert_ne!(a.ino(), b.ino());
+        assert_eq!(a.mode() & 0o777, 0o600);
+        let region = MemfdRegion::from_fd(files.into_iter().next().unwrap().into()).unwrap();
+        region.set_len(8192).unwrap();
+        region.write_at(4096, b"ring").unwrap();
+        assert_eq!(region.read_at_private(4096, 4).unwrap(), b"ring");
+    }
 }
