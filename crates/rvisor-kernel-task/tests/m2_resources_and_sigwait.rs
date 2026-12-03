@@ -975,6 +975,214 @@ fn group_exit_cancels_a_stop_dequeued_before_it() {
     }
 }
 
+/// Linux `do_signal_stop` checks `group_exec_task` beside `SIGNAL_GROUP_EXIT`:
+/// a sibling that dequeued a stop signal before a multi-threaded `execve` claimed
+/// the group must not start a stop or queue a synthetic `SIGSTOP` on the exec
+/// owner, and normal group stops resume once de-threading completes.
+#[test]
+fn group_exec_cancels_sibling_stop_and_resumes_stops_after_exec() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let handler = KernelSigAction {
+        handler: 0x4000,
+        flags: 0,
+        restorer: 0,
+        mask: SigSet::EMPTY,
+    };
+    tasks
+        .sigaction(init.thread_group, SIGCHLD, Some(handler), &thread)
+        .unwrap();
+
+    // Part 1: sibling dequeues SIGSTOP before exec claims the group, then calls
+    // enter_task_group_stop after begin_group_exec.
+    let child = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let sibling = tasks
+        .clone_thread_with_options(&child.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let tg = child.thread_group;
+
+    tasks
+        .queue_group_signal(tg, SIGSTOP, SigInfo::default(), &thread)
+        .unwrap();
+    let sig = tasks
+        .dequeue_deliverable_signal(&sibling.owner, &thread)
+        .unwrap();
+    assert_eq!(sig.signo, SIGSTOP);
+
+    assert!(tasks.begin_group_exec(tg, child.task));
+    assert!(!tasks.begin_group_exec(tg, sibling.task));
+    assert_eq!(tasks.group_exec_task(tg), Some(child.task));
+
+    assert_eq!(
+        tasks.enter_task_group_stop(tg, sibling.task, SIGSTOP, true, &thread),
+        GroupStop::Cancelled,
+        "a sibling must not start a stop while execve de-threading is in progress"
+    );
+    assert!(!tasks.is_group_stopped(tg));
+    assert!(
+        !tasks
+            .pending_signals(&child.owner, &thread)
+            .contains(SIGSTOP),
+        "a cancelled sibling stop must not queue synthetic SIGSTOP on the exec owner"
+    );
+    assert!(
+        !tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD),
+        "a cancelled sibling stop must not report CLD_STOPPED to parent"
+    );
+
+    // Sibling leaves during de-threading, then exec finishes.
+    assert!(!tasks.exit_task(sibling.owner, 0, &thread));
+    tasks.exit_group_stop(tg, &thread);
+    assert!(tasks.end_group_exec(tg));
+    assert_eq!(tasks.group_exec_task(tg), None);
+
+    // After de-threading finishes, normal group stop works again.
+    tasks
+        .queue_group_signal(tg, SIGSTOP, SigInfo::default(), &thread)
+        .unwrap();
+    let sig = tasks
+        .dequeue_deliverable_signal(&child.owner, &thread)
+        .unwrap();
+    assert_eq!(sig.signo, SIGSTOP);
+    assert_eq!(
+        tasks.enter_task_group_stop(tg, child.task, SIGSTOP, true, &thread),
+        GroupStop::Started,
+        "group stop must work again after end_group_exec"
+    );
+    assert!(tasks.is_group_stopped(tg));
+    assert!(
+        tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD),
+        "parent must receive CLD_STOPPED once the post-exec process stops"
+    );
+
+    // Drain SIGCHLD on init before Part 2.
+    while tasks
+        .dequeue_deliverable_signal(&init.owner, &thread)
+        .is_some()
+    {}
+
+    // Part 2: if a stop already started before begin_group_exec, a sibling
+    // exiting during de-threading must not complete the stop and report CLD_STOPPED.
+    let child2 = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let sibling2 = tasks
+        .clone_thread_with_options(&child2.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let tg2 = child2.thread_group;
+    tasks
+        .queue_group_signal(tg2, SIGSTOP, SigInfo::default(), &thread)
+        .unwrap();
+    let sig = tasks
+        .dequeue_deliverable_signal(&sibling2.owner, &thread)
+        .unwrap();
+    assert_eq!(sig.signo, SIGSTOP);
+    assert_eq!(
+        tasks.enter_task_group_stop(tg2, sibling2.task, SIGSTOP, true, &thread),
+        GroupStop::Started
+    );
+    assert!(
+        !tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD)
+    );
+    assert!(tasks.begin_group_exec(tg2, child2.task));
+    assert!(!tasks.exit_task(sibling2.owner, 0, &thread));
+    tasks.exit_group_stop(tg2, &thread);
+    assert!(
+        !tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD),
+        "sibling exit during execve de-threading must not report CLD_STOPPED"
+    );
+    assert!(tasks.end_group_exec(tg2));
+}
+
+/// If group exit begins between `finish_task`'s unlocked check and
+/// `exit_group_stop`'s signal-lock acquisition (with 1 stop participant
+/// remaining), `exit_group_stop` must not complete the stop or report
+/// `CLD_STOPPED` to the parent.
+#[test]
+fn exit_group_stop_does_not_report_after_group_exit_begins() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let handler = KernelSigAction {
+        handler: 0x4000,
+        flags: 0,
+        restorer: 0,
+        mask: SigSet::EMPTY,
+    };
+    tasks
+        .sigaction(init.thread_group, SIGCHLD, Some(handler), &thread)
+        .unwrap();
+
+    let child = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let sibling = tasks
+        .clone_thread_with_options(&child.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let tg = child.thread_group;
+
+    // One thread starts a group stop, leaving 1 participant (`sibling`) outstanding.
+    tasks
+        .queue_group_signal(tg, SIGSTOP, SigInfo::default(), &thread)
+        .unwrap();
+    let sig = tasks
+        .dequeue_deliverable_signal(&child.owner, &thread)
+        .unwrap();
+    assert_eq!(sig.signo, SIGSTOP);
+    assert_eq!(
+        tasks.enter_task_group_stop(tg, child.task, SIGSTOP, true, &thread),
+        GroupStop::Started
+    );
+    assert!(
+        !tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD),
+        "stop must not report while 1 participant remains"
+    );
+
+    // `sibling` exits, then `initiate_group_exit` runs before `exit_group_stop`
+    // acquires `tg_signal_lock`.
+    assert!(!tasks.exit_task(sibling.owner, 0, &thread));
+    tasks.initiate_group_exit(tg, 0);
+    tasks.exit_group_stop(tg, &thread);
+
+    assert!(
+        !tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD),
+        "exit_group_stop must not report CLD_STOPPED once group exit has begun"
+    );
+    let mut deferred = DeferredList::new();
+    let waited = tasks
+        .wait_for_child(
+            &init.owner,
+            -1,
+            WNOHANG | WUNTRACED,
+            &mut thread,
+            &mut deferred,
+        )
+        .unwrap();
+    assert!(
+        waited.is_none(),
+        "parent must not observe a stopped wait event for an exiting group"
+    );
+}
+
 /// Only the first stop of a group reports, and only once every thread stopped.
 #[test]
 fn group_stop_reports_once_when_every_thread_stopped() {

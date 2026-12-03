@@ -266,9 +266,9 @@ pub struct Kernel {
     /// Parent task -> `CLONE_VFORK` child it waits on.
     vforks: Mutex<HashMap<Handle<Task>, Handle<Task>>>,
     files: Mutex<TaskFiles>,
-    /// Thread group -> the thread running `execve` in it. Every other thread of
-    /// that group, including one cloned during the exec, is being killed.
-    execing: Mutex<HashMap<Handle<ThreadGroup>, Handle<Task>>>,
+    /// Count of thread groups currently running `execve` de-threading (fast-path
+    /// guard for `is_zapped`; authoritative owner is `GroupSignalState::exec_task`
+    /// under `tg_signal_lock`).
     exec_count: AtomicUsize,
     /// One lock for both, taken by every task start and by `kill_all` before it scans: a
     /// start either unlocks first, and its task is in the scan, or finds the sandbox ending.
@@ -338,7 +338,6 @@ impl Kernel {
             itimers,
             vforks: Mutex::new(HashMap::new()),
             files: Mutex::default(),
-            execing: Mutex::new(HashMap::new()),
             exec_count: AtomicUsize::new(0),
             ending: Mutex::default(),
             fatal_error: OnceLock::new(),
@@ -630,35 +629,22 @@ impl Kernel {
     /// `task` must exit because another thread of `tg` is in `execve`.
     pub(crate) fn is_zapped(&self, task: Handle<Task>, tg: Handle<ThreadGroup>) -> bool {
         self.exec_count.load(Ordering::Acquire) != 0
-            && self
-                .execing
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&tg)
-                .is_some_and(|&t| t != task)
+            && self.tasks.group_exec_task(tg).is_some_and(|t| t != task)
     }
 
-    /// Claim `tg` for an `execve` by `task`. `false` if another thread got there first.
+    /// Claim `tg` for an `execve` by `task`. `false` if another thread got there first
+    /// or the group is already exiting.
     fn begin_exec(&self, task: Handle<Task>, tg: Handle<ThreadGroup>) -> bool {
-        let mut map = self.execing.lock().unwrap_or_else(|e| e.into_inner());
-        match map.get(&tg) {
-            Some(&t) => t == task,
-            None => {
-                map.insert(tg, task);
-                self.exec_count.fetch_add(1, Ordering::AcqRel);
-                true
-            }
+        if self.tasks.begin_group_exec(tg, task) {
+            self.exec_count.fetch_add(1, Ordering::AcqRel);
+            true
+        } else {
+            false
         }
     }
 
     fn end_exec(&self, tg: Handle<ThreadGroup>) {
-        if self
-            .execing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&tg)
-            .is_some()
-        {
+        if self.tasks.end_group_exec(tg) {
             self.exec_count.fetch_sub(1, Ordering::AcqRel);
         }
     }
