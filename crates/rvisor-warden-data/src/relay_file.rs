@@ -129,6 +129,8 @@ const LOCAL_OBJECT_ID_BIT: u64 = 1u64 << 62;
 const LOCAL_OBJECT_ID_BASE: u64 = LOCAL_OBJECT_ID_BIT + 1;
 /// `RVDR` `UpstreamRelay` wire overhead (`RVDR_HEADER_LEN` + `object_id: u64` + `len: u32`).
 const RVDR_UPSTREAM_OVERHEAD: usize = RVDR_HEADER_LEN + 8 + 4;
+/// `RVDR` `UpstreamReply` wire overhead (`RVDR_HEADER_LEN` + `reply_len: u32` + `RVDT` header).
+const RVDR_UPSTREAM_REPLY_OVERHEAD: usize = RVDR_HEADER_LEN + 4 + FRAME_HEADER_LEN;
 
 // `RVDT` v2 `ObjectKind` discriminants.
 const OBJECT_KIND_RING: u8 = 1;
@@ -1419,6 +1421,53 @@ fn validate_upstream_reply(request: ParsedHeader, reply: &[u8]) -> bool {
         && FRAME_HEADER_LEN.checked_add(payload_len) == Some(reply.len())
 }
 
+/// Constrain a relayed `QueueGet` request's response payload to what fits in the warden-to-worker
+/// shared-memory ring (`worker_max`), appending or clamping the optional trailing `max_bytes: u32`.
+fn apply_queue_get_ring_budget(raw_frame: &mut Vec<u8>, payload: &[u8], worker_max: usize) {
+    if worker_max == 0 || worker_max >= RVDR_UPSTREAM_REPLY_OVERHEAD + MAX_DATA_FRAME_LEN as usize {
+        return;
+    }
+    let mut r = RvdtReader::new(payload);
+    let parsed = (|| -> WireResult<Option<u32>> {
+        let _object_id = r.get_u64()?;
+        let _consumer_id = r.get_str()?;
+        let _max_items = r.get_u32()?;
+        let _wait_ms = r.get_u32()?;
+        let _visibility_timeout_ms = r.get_u64()?;
+        let _auto_ack = r.get_bool_u8("auto_ack")?;
+        let guest_max_bytes = if r.remaining() > 0 {
+            Some(r.get_u32()?)
+        } else {
+            None
+        };
+        r.expect_eof()?;
+        Ok(guest_max_bytes)
+    })();
+    let Ok(guest_max_bytes) = parsed else {
+        return;
+    };
+    let ring_budget = worker_max
+        .saturating_sub(RVDR_UPSTREAM_REPLY_OVERHEAD)
+        .min(MAX_DATA_FRAME_LEN as usize)
+        .max(1) as u32;
+    match guest_max_bytes {
+        None => {
+            raw_frame.extend_from_slice(&ring_budget.to_le_bytes());
+            let new_payload_len = (payload.len() + 4) as u32;
+            raw_frame[20..24].copy_from_slice(&new_payload_len.to_le_bytes());
+        }
+        Some(0) => {
+            let start = raw_frame.len() - 4;
+            raw_frame[start..].copy_from_slice(&ring_budget.to_le_bytes());
+        }
+        Some(guest) if guest > ring_budget => {
+            let start = raw_frame.len() - 4;
+            raw_frame[start..].copy_from_slice(&ring_budget.to_le_bytes());
+        }
+        Some(_) => {}
+    }
+}
+
 fn handle_upstream_relay(
     st: &mut RelayConnState,
     shared: &RelayShared,
@@ -1456,6 +1505,10 @@ fn handle_upstream_relay(
     };
 
     let worker_max = client.worker_max_msg_len() as usize;
+    if hdr.opcode == OP_QUEUE_GET {
+        apply_queue_get_ring_budget(&mut raw_frame, payload, worker_max);
+    }
+
     if worker_max > 0 && raw_frame.len().saturating_add(RVDR_UPSTREAM_OVERHEAD) > worker_max {
         st.push_error_frame(
             hdr.opcode,
@@ -1467,21 +1520,6 @@ fn handle_upstream_relay(
             ),
         );
         return;
-    }
-
-    // QueueGet has an item count, but no byte budget. Any single service item can
-    // occupy almost the entire service frame. Its reply may still exceed a small ring.
-    if hdr.opcode == OP_QUEUE_GET
-        && worker_max < RVDR_HEADER_LEN + 4 + FRAME_HEADER_LEN + MAX_DATA_FRAME_LEN as usize
-    {
-        let mut r = RvdtReader::new(payload);
-        if r.get_u64().and_then(|_| r.get_str()).is_ok() {
-            let offset = FRAME_HEADER_LEN + r.pos;
-            if let Some(field) = raw_frame.get_mut(offset..offset + 4) {
-                let count = u32::from_le_bytes(field[..].try_into().unwrap());
-                field.copy_from_slice(&count.min(1).to_le_bytes());
-            }
-        }
     }
 
     let reply = match client.upstream_relay(target_object_id, &raw_frame) {
@@ -2204,7 +2242,14 @@ fn handle_queue_get(
         let _wait_ms = r.get_u32()?;
         let visibility_timeout_ms = r.get_u64()?;
         let auto_ack = r.get_bool_u8("auto_ack")?;
+        let max_bytes = if r.remaining() > 0 { r.get_u32()? } else { 0 };
         r.expect_eof()?;
+        if max_bytes != 0 {
+            return Err((
+                STATUS_INVALID_ARGUMENT,
+                "max_bytes is not supported on worker-local shared-memory fast path".into(),
+            ));
+        }
         Ok(QueueGetParsed {
             object_id,
             consumer_id,

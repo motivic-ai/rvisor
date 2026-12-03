@@ -620,6 +620,16 @@ impl QueueInner {
 
 type ResolvedSpilled = (Vec<u64>, HashMap<u64, Vec<u8>, FastBuildHasher>, usize);
 
+#[inline]
+fn effective_frame_budget(max_bytes: u32) -> usize {
+    let cap = MAX_DATA_FRAME_LEN as usize;
+    if max_bytes == 0 {
+        cap
+    } else {
+        (max_bytes as usize).min(cap)
+    }
+}
+
 fn resolve_spilled_batch(
     peeked: Vec<(u64, StoredValue)>,
     spiller: &BlobSpiller,
@@ -631,12 +641,16 @@ fn resolve_spilled_batch(
     let mut actual_wire = 4usize;
     for (seq, val) in peeked {
         let bytes = spiller.resolve_to_vec(&val)?;
-        actual_wire = actual_wire.saturating_add(24).saturating_add(bytes.len());
-        if actual_wire > frame_budget {
+        let item_wire = 24usize.saturating_add(bytes.len());
+        if !resolved_order.is_empty() && actual_wire.saturating_add(item_wire) > frame_budget {
+            break;
+        }
+        if actual_wire.saturating_add(item_wire) > frame_budget {
             return Err(DataError::InvalidFrame(format!(
                 "queue entry {seq} resolved payload exceeds max frame size"
             )));
         }
+        actual_wire = actual_wire.saturating_add(item_wire);
         resolved_order.push(seq);
         resolved_map.insert(seq, bytes);
     }
@@ -1022,19 +1036,20 @@ impl QueueObject {
         spiller: &BlobSpiller,
         out: &mut BinWriter,
     ) -> Result<FastPathPin<'_>, DataError> {
-        self.peek_fast_path_tracking_sweep(max_items, clock, spiller, out, &mut false)
+        self.peek_fast_path_tracking_sweep(max_items, 0, clock, spiller, out, &mut false)
     }
 
     pub(crate) fn peek_fast_path_tracking_sweep(
         &self,
         max_items: u32,
+        max_bytes: u32,
         clock: &dyn Clock,
         spiller: &BlobSpiller,
         out: &mut BinWriter,
         swept: &mut bool,
     ) -> Result<FastPathPin<'_>, DataError> {
         let limit = (max_items as usize).max(1);
-        let frame_budget = MAX_DATA_FRAME_LEN as usize;
+        let frame_budget = effective_frame_budget(max_bytes);
 
         loop {
             let deferred_spilled: Vec<(u64, StoredValue)>;
@@ -1231,6 +1246,7 @@ impl QueueObject {
         self.get_tracking_sweep(
             consumer_id,
             max_items,
+            0,
             wait_ms,
             visibility_timeout_ms,
             auto_ack,
@@ -1248,6 +1264,7 @@ impl QueueObject {
         &self,
         consumer_id: &str,
         max_items: u32,
+        max_bytes: u32,
         wait_ms: u32,
         visibility_timeout_ms: u64,
         auto_ack: bool,
@@ -1259,7 +1276,7 @@ impl QueueObject {
         swept: &mut bool,
     ) -> Result<Vec<u64>, DataError> {
         let limit = (max_items as usize).max(1);
-        let frame_budget = MAX_DATA_FRAME_LEN as usize;
+        let frame_budget = effective_frame_budget(max_bytes);
         let clamped_wait = wait_ms.min(MAX_LONG_POLL_WAIT_MS);
         let deadline = if clamped_wait == 0 {
             None
@@ -3573,7 +3590,7 @@ mod tests {
         let mut out = BinWriter::new();
         let mut swept = false;
         let pin = queue
-            .peek_fast_path_tracking_sweep(2, clock.as_ref(), &spiller, &mut out, &mut swept)
+            .peek_fast_path_tracking_sweep(2, 0, clock.as_ref(), &spiller, &mut out, &mut swept)
             .unwrap();
         assert!(swept);
         assert_eq!(pin.seqs(), &[1]);
@@ -3600,6 +3617,7 @@ mod tests {
             .get_tracking_sweep(
                 "reader",
                 1,
+                0,
                 0,
                 500,
                 false,

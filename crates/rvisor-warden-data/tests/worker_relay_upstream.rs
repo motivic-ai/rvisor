@@ -1309,6 +1309,10 @@ fn a_guest_write_is_timeout_when_the_relay_dies_holding_it() {
 }
 
 fn auto_ack_get(id: u64, max_items: u32) -> Vec<u8> {
+    auto_ack_get_with_budget(id, max_items, None)
+}
+
+fn auto_ack_get_with_budget(id: u64, max_items: u32, max_bytes: Option<u32>) -> Vec<u8> {
     let mut w = BinWriter::new();
     w.write_u64(id);
     w.write_str("reader");
@@ -1316,11 +1320,29 @@ fn auto_ack_get(id: u64, max_items: u32) -> Vec<u8> {
     w.write_u32(0);
     w.write_u64(0);
     w.write_u8(1);
+    if let Some(budget) = max_bytes {
+        w.write_u32(budget);
+    }
     w.into_vec()
 }
 
+fn decode_queue_get_deliveries(body: &[u8]) -> Vec<(u64, u64, u32, Vec<u8>)> {
+    let mut r = rvisor_infra_data::BinReader::new(body);
+    let count = r.read_u32().unwrap() as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let delivery_id = r.read_u64().unwrap();
+        let seq = r.read_u64().unwrap();
+        let attempts = r.read_u32().unwrap();
+        let payload = r.read_bytes_vec().unwrap();
+        out.push((delivery_id, seq, attempts, payload));
+    }
+    r.finish().unwrap();
+    out
+}
+
 #[test]
-fn relayed_queue_get_bounds_the_claim_and_reports_unknown_for_an_oversized_delivery() {
+fn relayed_queue_get_honors_ring_budget_and_preserves_oversized_head() {
     let dir = TempDir::new("oversize-queue");
     let cluster = MtlsRaftCluster::start_3node();
     let relay = cluster.relay();
@@ -1344,7 +1366,7 @@ fn relayed_queue_get_bounds_the_claim_and_reports_unknown_for_an_oversized_deliv
     assert_eq!(status, StatusCode::Ok);
     let id = decode_create(&body).object_id;
 
-    // A producer on a larger ring can put a single item our guest cannot receive.
+    // A producer on a larger ring puts a 600,000-byte item that exceeds the default 512 KiB ring.
     let producer_sock = dir.0.join("producer.sock");
     let config = WorkerDataConfig {
         ring_config: rvisor_ring::RingPairConfig::symmetric(
@@ -1359,6 +1381,7 @@ fn relayed_queue_get_bounds_the_claim_and_reports_unknown_for_an_oversized_deliv
         .unwrap();
     let writer = RelaySandbox::new(&producer_sock, JobId::new(0, 304), None);
     let wfd = writer.open();
+    let oversized = vec![7u8; 600_000];
     assert_eq!(
         writer
             .call(
@@ -1366,46 +1389,139 @@ fn relayed_queue_get_bounds_the_claim_and_reports_unknown_for_an_oversized_deliv
                 Opcode::QueuePut,
                 0,
                 2,
-                &encode_queue_put(id, &[&vec![7; 600_000]])
+                &encode_queue_put(id, &[oversized.as_slice()])
             )
             .0,
         StatusCode::Ok
     );
+
+    // Small-ring consumer must get InvalidFrame (definite refusal, NOT Timeout) and leave the
+    // oversized auto-acked item intact in the queue.
     let get = auto_ack_get(id, 80);
     assert_eq!(
         sbx.call(fd, Opcode::QueueGet, 0, 3, &get).0,
-        StatusCode::Timeout
-    );
-    let (status, body) = sbx.call(fd, Opcode::QueueGet, 0, 4, &get);
-    assert_eq!(status, StatusCode::Ok);
-    assert_eq!(
-        body,
-        0u32.to_le_bytes(),
-        "the auto-ack consumed the oversized item"
+        StatusCode::InvalidFrame
     );
 
-    let item = [42; 8192];
-    for stream in [5, 6] {
+    // Larger-ring consumer recovers the exact oversized item intact with attempts == 1.
+    let (status, body) = writer.call(wfd, Opcode::QueueGet, 0, 4, &get);
+    assert_eq!(status, StatusCode::Ok);
+    let recovered = decode_queue_get_deliveries(&body);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].2, 1, "refused get must not increment attempts");
+    assert_eq!(recovered[0].3, oversized);
+
+    // 80 x 8 KiB items: a batch QueueGet(max_items=80) over the 512 KiB ring packs as many
+    // items as fit per call (63 then 17, not clamped to 1) with zero loss and exact ordering.
+    let payloads: Vec<Vec<u8>> = (0u8..80)
+        .map(|i| {
+            let mut v = vec![42u8; 8192];
+            v[0] = i;
+            v
+        })
+        .collect();
+    let first_half: Vec<&[u8]> = payloads[..40].iter().map(|v| v.as_slice()).collect();
+    let second_half: Vec<&[u8]> = payloads[40..].iter().map(|v| v.as_slice()).collect();
+    for (stream, batch) in [
+        (5u64, first_half.as_slice()),
+        (6u64, second_half.as_slice()),
+    ] {
         assert_eq!(
             sbx.call(
                 fd,
                 Opcode::QueuePut,
                 0,
                 stream,
-                &encode_queue_put(id, &[&item[..]; 40])
+                &encode_queue_put(id, batch)
             )
             .0,
             StatusCode::Ok
         );
     }
+
     let (status, body) = sbx.call(fd, Opcode::QueueGet, 0, 7, &get);
     assert_eq!(status, StatusCode::Ok);
-    assert_eq!(&body[..4], &1u32.to_le_bytes());
-    assert_eq!(&body[28..], &item);
+    let first = decode_queue_get_deliveries(&body);
+    assert_eq!(
+        first.len(),
+        63,
+        "default 512 KiB ring fits 63 x 8 KiB items (4 + 63*8216 = 517612 <= 524240)"
+    );
+
+    // Also verify a tighter guest-supplied max_bytes is preserved (not widened to ring budget).
+    let tight = auto_ack_get_with_budget(id, 80, Some(20_000));
+    let (status, body) = sbx.call(fd, Opcode::QueueGet, 0, 8, &tight);
+    assert_eq!(status, StatusCode::Ok);
+    let middle = decode_queue_get_deliveries(&body);
+    assert_eq!(middle.len(), 2, "20,000-byte budget fits 2 x 8 KiB items");
+
+    let (status, body) = sbx.call(fd, Opcode::QueueGet, 0, 9, &get);
+    assert_eq!(status, StatusCode::Ok);
+    let rest = decode_queue_get_deliveries(&body);
+    assert_eq!(rest.len(), 15);
+
+    let drained: Vec<u8> = first
+        .into_iter()
+        .chain(middle)
+        .chain(rest)
+        .map(|(_, _, _, p)| p[0])
+        .collect();
+    let expected: Vec<u8> = (0u8..80).collect();
+    assert_eq!(drained, expected);
+
+    let (status, body) = sbx.call(fd, Opcode::QueueGet, 0, 10, &get);
+    assert_eq!(status, StatusCode::Ok);
+    assert_eq!(body, 0u32.to_le_bytes());
+
     writer.close(wfd);
     sbx.close(fd);
     producer.shutdown();
     daemon.shutdown();
+}
+
+#[test]
+fn oversized_executed_upstream_reply_still_reports_timeout() {
+    struct OversizedReplyRelay;
+    impl UpstreamDataRelay for OversizedReplyRelay {
+        fn forward(
+            &self,
+            _job_id: JobId,
+            _object_id: u64,
+            request: &[u8],
+        ) -> Result<Vec<u8>, WorkerDataError> {
+            let opcode = u16::from_le_bytes([request[8], request[9]]);
+            let stream_id = u64::from_le_bytes(request[12..20].try_into().unwrap());
+            let body = vec![0x5Au8; 600_000];
+            let hdr = rvisor_infra_data::FrameHeader::response(
+                Opcode::from_u16(opcode).unwrap(),
+                StatusCode::Ok,
+                stream_id,
+                body.len() as u32,
+            );
+            let mut reply = Vec::with_capacity(FRAME_HEADER_LEN + body.len());
+            reply.extend_from_slice(&hdr.encode());
+            reply.extend_from_slice(&body);
+            Ok(reply)
+        }
+    }
+
+    let dir = TempDir::new("oversize-reply-timeout");
+    let sock = dir.0.join("daemon.sock");
+    let handle = WorkerDataDaemon::new(WorkerDataConfig::default())
+        .unwrap()
+        .with_upstream_relay(Arc::new(OversizedReplyRelay))
+        .start_unix(&sock)
+        .unwrap();
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 310), None);
+    let fd = sbx.open();
+    let (status, _) = sbx.call(fd, Opcode::QueueGet, 0, 1, &auto_ack_get(9, 1));
+    assert_eq!(
+        status,
+        StatusCode::Timeout,
+        "defense-in-depth: an already-executed reply larger than the ring is outcome-unknown"
+    );
+    sbx.close(fd);
+    handle.shutdown();
 }
 
 #[test]
@@ -1535,7 +1651,7 @@ fn scripted_daemon(
                 .send_blocking(&response, Some(Duration::from_secs(10)))
                 .unwrap();
         }
-        let _ = stop.recv_timeout(Duration::from_secs(10));
+        let _ = stop.recv();
     });
     (done, server)
 }
