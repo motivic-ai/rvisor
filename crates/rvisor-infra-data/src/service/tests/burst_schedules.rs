@@ -1563,3 +1563,133 @@ fn logged_timeout_can_still_lack_headroom_on_reopen() {
     assert_eq!(live_and_reopened(node, &dir.0, [id]), [[Ok(10)]; 2]);
     assert_eq!(add.status_code(), StatusCode::Timeout);
 }
+
+#[test]
+fn kind_mismatch_behind_fast_counter_add_becomes_not_found_after_delete() {
+    let dir = fresh_dir("burst-kind-mismatch-delete");
+    let mut node = start(&dir.0);
+    let id = named_counter(&mut node, "victim");
+    let mut other = fixture_client(&node.srv);
+    let replaced = at_gate(node.srv.service(), id, move || {
+        assert!(other.delete_object(id)?);
+        let dict_id = other
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Dict, "sync", "victim"))?
+            .object_id;
+        Ok::<_, DataError>(dict_id)
+    });
+
+    let mut add = BinWriter::with_capacity(16);
+    add.write_u64(id);
+    add.write_i64(1);
+
+    let mut dict_put = BinWriter::with_capacity(32);
+    dict_put.write_u64(id);
+    dict_put.write_u32(1);
+    dict_put.write_bytes(b"k");
+    dict_put.write_bytes(b"v");
+
+    let mut dict_del = BinWriter::with_capacity(24);
+    dict_del.write_u64(id);
+    dict_del.write_u32(1);
+    dict_del.write_bytes(b"k");
+
+    let mut ring_append = BinWriter::with_capacity(24);
+    ring_append.write_u64(id);
+    ring_append.write_u32(1);
+    ring_append.write_bytes(b"v");
+
+    let mut queue_put = BinWriter::with_capacity(32);
+    queue_put.write_u64(id);
+    queue_put.write_u64(0);
+    queue_put.write_u32(1);
+    queue_put.write_bytes(b"v");
+
+    let replies: Vec<Result<(), StatusCode>> = node
+        .pipelined_frames(
+            [
+                (Opcode::CounterAdd, add),
+                (Opcode::DictPut, dict_put),
+                (Opcode::DictDelete, dict_del),
+                (Opcode::RingAppend, ring_append),
+                (Opcode::QueuePut, queue_put),
+            ]
+            .into_iter(),
+        )
+        .into_iter()
+        .map(|r| r.map(|_| ()))
+        .collect();
+    let dict_id = replaced.try_recv().unwrap().unwrap();
+    assert_ne!(dict_id, id);
+    assert_eq!(replies, vec![Err(StatusCode::NotFound); 5]);
+
+    let live_old = node
+        .client
+        .counter_get(id, false)
+        .map_err(|e| e.status_code());
+    let live_dict = node.client.dict_len(dict_id, false).unwrap();
+    drop(node.client);
+    node.srv.shutdown();
+    drop(node.log);
+
+    let mut reopened = start(&dir.0);
+    let reopened_old = reopened
+        .client
+        .counter_get(id, false)
+        .map_err(|e| e.status_code());
+    let reopened_dict = reopened.client.dict_len(dict_id, false).unwrap();
+    assert_eq!(
+        (live_old, reopened_old, live_dict, reopened_dict),
+        (Err(StatusCode::NotFound), Err(StatusCode::NotFound), 0, 0)
+    );
+}
+
+#[test]
+fn not_found_behind_pending_run_sees_concurrently_created_object() {
+    let dir = fresh_dir("burst-not-found-create");
+    let node = start(&dir.0);
+    let p = node.counter;
+    let a = p + 1;
+    let h = i64::MAX / 4 + 1;
+
+    let mut setter = fixture_client(&node.srv);
+    let set = at_gate(node.srv.service(), p, move || {
+        setter.counter_set(p, h, true)
+    });
+
+    let creator = Mutex::new(Some(fixture_client(&node.srv)));
+    let (tx, rx) = mpsc::channel();
+    assert!(
+        node.log
+            .before_append
+            .set(Box::new(move |op| {
+                if op == WAL_CMD_COUNTER_ADD
+                    && let Some(mut client) = creator.lock().unwrap().take()
+                {
+                    let res = (|| -> Result<(u64, i64, i64), DataError> {
+                        let created = client
+                            .create_or_open(&CreateOrOpenReq::named(
+                                ObjectKind::Counter,
+                                "sync",
+                                "a",
+                            ))?
+                            .object_id;
+                        let a_val = client.counter_get(created, false)?;
+                        let p_val = client.counter_get(p, false)?;
+                        Ok((created, a_val, p_val))
+                    })();
+                    let _ = tx.send(res);
+                }
+            }))
+            .is_ok()
+    );
+
+    let replies = node.pipelined_counter_adds([(p, 1), (p, 1), (a, 1), (a, 1)].into_iter());
+    let set = set.try_recv().unwrap().unwrap();
+    let created = rx.recv_timeout(PROGRESS).unwrap().unwrap();
+    let values = live_and_reopened(node, &dir.0, [p, a]);
+
+    assert_eq!(set, (0, h));
+    assert_eq!(created, (a, 0, h));
+    assert_eq!(replies, vec![Ok(h + 1), Ok(h + 2), Ok(1), Ok(2)]);
+    assert_eq!(values, [[Ok(h + 2), Ok(2)]; 2]);
+}
