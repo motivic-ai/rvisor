@@ -38,7 +38,7 @@ mod linux {
     use rvisor_kernel_platform::kvm::missing::probe_userfaultfd;
     use rvisor_protocol::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION};
     use rvisor_vivid::monitor::{
-        DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, probe_kvm, run_monitor,
+        DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, MonitorConfig, OverlayDisks, probe_kvm, run_monitor,
     };
     use rvisor_warden_control::{WARDEN_BINARY_VERSION_TAG, WardenJobDir};
 
@@ -56,7 +56,7 @@ mod linux {
         Version,
         WireVersion,
         Probe,
-        Run(MonitorConfig),
+        Run(Box<MonitorConfig>),
     }
 
     pub(super) fn main_impl() -> ExitCode {
@@ -108,7 +108,7 @@ mod linux {
 
     fn probe_line(view: Option<[u8; 32]>, userfaultfd: bool) -> String {
         let mut line = format!(
-            "kvm={} userfaultfd={} arch={ARCH}",
+            "kvm={} userfaultfd={} arch={ARCH} overlay=1",
             u8::from(view.is_some()),
             u8::from(userfaultfd)
         );
@@ -136,6 +136,8 @@ Optional:
                             --exit-journal to <dir>/exit.journal
   --initrd <path>           Uncompressed cpio initial RAM disk
   --root-disk <path>        Writable root disk image (opened read-write, never created)
+  --lower-disk <path>       Open and attach read-only as /dev/vda (requires --upper-disk and --initrd)
+  --upper-disk <path>       Open read-write as /dev/vdb, never created (requires --lower-disk, conflicts with --root-disk)
   --vcpus <n>               Number of vCPUs (default: {DEFAULT_VCPUS}, range: 1..={MAX_VCPUS})
   --memory-mib <n>          Guest RAM in MiB (default: {DEFAULT_MEMORY_MIB}, min: {MIN_MEMORY_MIB}, multiple of {ALIGN_MIB})
   --cmdline <str>           Extra kernel command-line arguments (ASCII, no NUL)
@@ -165,6 +167,8 @@ Optional:
         let mut kernel: Option<PathBuf> = None;
         let mut initrd: Option<PathBuf> = None;
         let mut root_disk: Option<PathBuf> = None;
+        let mut lower_disk: Option<PathBuf> = None;
+        let mut upper_disk: Option<PathBuf> = None;
         let mut vcpus: Option<u8> = None;
         let mut memory_mib: Option<u64> = None;
         let mut cmdline: Option<String> = None;
@@ -213,6 +217,14 @@ Optional:
                 "--root-disk" => {
                     let val = take_path(flag, inline_val, &mut iter)?;
                     set_once(&mut root_disk, val, flag)?;
+                }
+                "--lower-disk" => {
+                    let val = take_path(flag, inline_val, &mut iter)?;
+                    set_once(&mut lower_disk, val, flag)?;
+                }
+                "--upper-disk" => {
+                    let val = take_path(flag, inline_val, &mut iter)?;
+                    set_once(&mut upper_disk, val, flag)?;
                 }
                 "--vcpus" => {
                     let raw_val = take_utf8(flag, inline_val, &mut iter)?;
@@ -267,6 +279,20 @@ Optional:
             }
         }
 
+        let overlay = match (lower_disk, upper_disk) {
+            (None, None) => None,
+            (Some(lower), Some(upper)) => {
+                if root_disk.is_some() {
+                    return Err("--lower-disk and --upper-disk conflict with --root-disk".into());
+                }
+                if initrd.is_none() {
+                    return Err("--lower-disk and --upper-disk require --initrd".into());
+                }
+                Some(OverlayDisks { lower, upper })
+            }
+            _ => return Err("--lower-disk and --upper-disk must be given together".into()),
+        };
+
         if let Some(dir) = job_dir {
             let layout = WardenJobDir::new(dir);
             if control_socket.is_none() {
@@ -283,16 +309,17 @@ Optional:
             exit_journal.ok_or_else(|| String::from("missing required flag: --exit-journal"))?;
         let kernel = kernel.ok_or_else(|| String::from("missing required flag: --kernel"))?;
 
-        Ok(Action::Run(MonitorConfig {
+        Ok(Action::Run(Box::new(MonitorConfig {
             control_socket,
             exit_journal,
             kernel,
             initrd,
             root_disk,
+            overlay,
             vcpus: vcpus.unwrap_or(DEFAULT_VCPUS),
             memory_mib: memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
             cmdline: cmdline.unwrap_or_default(),
-        }))
+        })))
     }
 
     fn take_value<I>(flag: &str, inline: Option<OsString>, iter: &mut I) -> Result<OsString, String>
@@ -362,11 +389,11 @@ Optional:
                 let uffd = u8::from(userfaultfd);
                 assert_eq!(
                     probe_line(None, userfaultfd),
-                    format!("kvm=0 userfaultfd={uffd} arch={ARCH}\n")
+                    format!("kvm=0 userfaultfd={uffd} arch={ARCH} overlay=1\n")
                 );
                 assert_eq!(
                     probe_line(Some(digest), userfaultfd),
-                    format!("kvm=1 userfaultfd={uffd} arch={ARCH} view={hex}\n")
+                    format!("kvm=1 userfaultfd={uffd} arch={ARCH} overlay=1 view={hex}\n")
                 );
             }
         }
@@ -403,6 +430,65 @@ Optional:
             assert_eq!(cfg.vcpus, 2);
             assert_eq!(cfg.memory_mib, 128);
             assert_eq!(cfg.cmdline, "init=/sbin/vivid-init");
+        }
+
+        #[test]
+        fn parses_overlay_disks() {
+            let action = parse_args(args(&[
+                "--job-dir",
+                "job",
+                "--kernel",
+                "kernel",
+                "--initrd",
+                "initrd",
+                "--lower-disk",
+                "lower",
+                "--upper-disk=upper",
+            ]))
+            .expect("valid overlay");
+            let Action::Run(cfg) = action else {
+                panic!("expected Action::Run")
+            };
+            assert_eq!(
+                cfg.overlay,
+                Some(OverlayDisks {
+                    lower: "lower".into(),
+                    upper: "upper".into(),
+                })
+            );
+            assert_eq!(cfg.root_disk, None);
+            assert_eq!(cfg.initrd, Some("initrd".into()));
+        }
+
+        #[test]
+        fn rejects_invalid_overlay_flags() {
+            for (flags, reason) in [
+                (&["--lower-disk=l", "--initrd=i"][..], "--upper-disk"),
+                (&["--upper-disk=u", "--initrd=i"], "--lower-disk"),
+                (
+                    &[
+                        "--lower-disk=l",
+                        "--upper-disk=u",
+                        "--initrd=i",
+                        "--root-disk=r",
+                    ],
+                    "--root-disk",
+                ),
+                (&["--lower-disk=l", "--upper-disk=u"], "--initrd"),
+                (
+                    &["--lower-disk=l", "--lower-disk=m"],
+                    "duplicate flag: --lower-disk",
+                ),
+                (
+                    &["--upper-disk=u", "--upper-disk=v"],
+                    "duplicate flag: --upper-disk",
+                ),
+            ] {
+                let mut argv = args(&["--job-dir", "job", "--kernel", "kernel"]);
+                argv.extend(args(flags));
+                let err = parse_args(argv).err().unwrap();
+                assert!(err.contains(reason), "{flags:?}: {err}");
+            }
         }
 
         #[test]

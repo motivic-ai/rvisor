@@ -156,22 +156,21 @@ mod linux {
         }
     }
 
-    /// Checks a probe's exit status, its line and its reasons, and returns the reason for `kvm`
-    /// and for `userfaultfd` (`None` where the line says 1) and the line's `view`, which is
-    /// there exactly when the line says `kvm=1`. Lines on standard error that are not the
-    /// monitor's (a loader's warning) are passed over.
+    /// Checks the exit status and probe line, including `overlay=1` after the architecture.
+    /// Returns the reasons for `kvm` and `userfaultfd` (`None` where the line says 1) and the
+    /// view reported when `kvm=1`. Ignores lines on standard error from outside the monitor.
     fn probe_report(
         context: &str,
         run: (ExitStatus, String, String),
     ) -> ([Option<String>; 2], Option<String>) {
         let (status, stdout, stderr) = run;
         assert_eq!(status.code(), Some(0), "{context}: {stderr}");
-        let arch = format!(" arch={}", std::env::consts::ARCH);
+        let arch_overlay = format!(" arch={} overlay=1", std::env::consts::ARCH);
         let fields = stdout
             .strip_prefix("kvm=")
             .and_then(|rest| rest.strip_suffix('\n'))
             .and_then(|rest| rest.split_once(" userfaultfd="))
-            .and_then(|(kvm, rest)| Some((kvm, rest.split_once(arch.as_str())?)));
+            .and_then(|(kvm, rest)| Some((kvm, rest.split_once(arch_overlay.as_str())?)));
         let Some((kvm, (userfaultfd, rest))) = fields else {
             panic!("{context}: {stdout:?}")
         };
@@ -700,6 +699,151 @@ mod linux {
         init_elf(&code, 183, 1 << 16) // EM_AARCH64
     }
 
+    const OVERLAY_NAMES: &[u8] =
+        b"devtmpfs\0/dev\0proc\0/proc\0/dev/vdb\0/dev/vda\0/proc/cmdline\0";
+
+    #[cfg(target_arch = "x86_64")]
+    fn overlay_init() -> Vec<u8> {
+        const CODE_LEN: u8 = 196;
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x8d, 0x1d, CODE_LEN - 7, 0x00, 0x00, 0x00]); // lea rbx, [rip + 0xbd] (names)
+        code.extend_from_slice(&[0x48, 0x81, 0xec, 0x00, 0x02, 0x00, 0x00]); // sub rsp, 512
+        code.extend_from_slice(&[0x48, 0x89, 0xdf]); // mov rdi, rbx (devtmpfs)
+        code.extend_from_slice(&[0x48, 0x8d, 0x73, 0x09]); // lea rsi, [rbx + 9] (/dev)
+        code.extend_from_slice(&[0x48, 0x89, 0xfa]); // mov rdx, rdi (devtmpfs)
+        code.extend_from_slice(&[0x45, 0x31, 0xd2]); // xor r10d, r10d
+        code.extend_from_slice(&[0x45, 0x31, 0xc0]); // xor r8d, r8d
+        code.extend_from_slice(&[0xb8, 0xa5, 0x00, 0x00, 0x00]); // mov eax, 165 (mount)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0x48, 0x8d, 0x7b, 0x0e]); // lea rdi, [rbx + 14] (proc)
+        code.extend_from_slice(&[0x48, 0x8d, 0x73, 0x13]); // lea rsi, [rbx + 19] (/proc)
+        code.extend_from_slice(&[0x48, 0x89, 0xfa]); // mov rdx, rdi (proc)
+        code.extend_from_slice(&[0xb8, 0xa5, 0x00, 0x00, 0x00]); // mov eax, 165 (mount)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0x48, 0x8d, 0x7b, 0x19]); // lea rdi, [rbx + 25] (/dev/vdb)
+        code.extend_from_slice(&[0xbe, 0x01, 0x10, 0x10, 0x00]); // mov esi, 0x101001 (O_WRONLY | O_SYNC)
+        code.extend_from_slice(&[0xb8, 0x02, 0x00, 0x00, 0x00]); // mov eax, 2 (open)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0x89, 0xc5]); // mov ebp, eax (upper fd)
+        code.extend_from_slice(&[0x48, 0x8d, 0x7b, 0x22]); // lea rdi, [rbx + 34] (/dev/vda)
+        code.extend_from_slice(&[0x31, 0xf6]); // xor esi, esi (O_RDONLY)
+        code.extend_from_slice(&[0xb8, 0x02, 0x00, 0x00, 0x00]); // mov eax, 2 (open)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0x89, 0xc7]); // mov edi, eax (lower fd)
+        code.extend_from_slice(&[0x48, 0x89, 0xe6]); // mov rsi, rsp
+        code.extend_from_slice(&[0xba, 0x00, 0x02, 0x00, 0x00]); // mov edx, 512
+        code.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax (read)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0x89, 0xef]); // mov edi, ebp
+        code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (write)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0x48, 0x8d, 0x7b, 0x22]); // lea rdi, [rbx + 34] (/dev/vda)
+        code.extend_from_slice(&[0xbe, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1 (O_WRONLY)
+        code.extend_from_slice(&[0xb8, 0x02, 0x00, 0x00, 0x00]); // mov eax, 2 (open)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0x48, 0x89, 0x04, 0x24]); // mov [rsp], rax
+        code.extend_from_slice(&[0x89, 0xef]); // mov edi, ebp
+        code.extend_from_slice(&[0x48, 0x89, 0xe6]); // mov rsi, rsp
+        code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (write)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0x48, 0x8d, 0x7b, 0x2b]); // lea rdi, [rbx + 43] (/proc/cmdline)
+        code.extend_from_slice(&[0x31, 0xf6]); // xor esi, esi (O_RDONLY)
+        code.extend_from_slice(&[0xb8, 0x02, 0x00, 0x00, 0x00]); // mov eax, 2 (open)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0x89, 0xc7]); // mov edi, eax (cmdline fd)
+        code.extend_from_slice(&[0x48, 0x89, 0xe6]); // mov rsi, rsp
+        code.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax (read)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0x89, 0xef]); // mov edi, ebp
+        code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (write)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0xbf, 0xad, 0xde, 0xe1, 0xfe]); // mov edi, 0xfee1dead
+        code.extend_from_slice(&[0xbe, 0x69, 0x19, 0x12, 0x28]); // mov esi, 0x28121969
+        code.extend_from_slice(&[0xba, 0x67, 0x45, 0x23, 0x01]); // mov edx, 0x01234567
+        code.extend_from_slice(&[0xb8, 0xa9, 0x00, 0x00, 0x00]); // mov eax, 169 (reboot)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0xeb, 0xfe]); // jmp .
+        assert_eq!(code.len(), usize::from(CODE_LEN));
+        code.extend_from_slice(OVERLAY_NAMES);
+        init_elf(&code, 62, 4096) // EM_X86_64
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn overlay_init() -> Vec<u8> {
+        const WORDS: usize = 63;
+        let program: [u32; WORDS] = [
+            0x1000_0009 | ((WORDS as u32) << 5), // adr x9, names
+            0xd108_03ff,                         // sub sp, sp, #512
+            0xaa09_03e0,                         // mov x0, x9 (devtmpfs)
+            0x9100_2521,                         // add x1, x9, #9 (/dev)
+            0xaa09_03e2,                         // mov x2, x9 (devtmpfs)
+            0xd280_0003,                         // movz x3, #0
+            0xd280_0004,                         // movz x4, #0
+            0xd280_0508,                         // movz x8, #40 (mount)
+            0xd400_0001,                         // svc #0
+            0x9100_3920,                         // add x0, x9, #14 (proc)
+            0x9100_4d21,                         // add x1, x9, #19 (/proc)
+            0xaa00_03e2,                         // mov x2, x0 (proc)
+            0xd400_0001,                         // svc #0 (mount)
+            0x9280_0c60,                         // movn x0, #99 (AT_FDCWD)
+            0x9100_6521,                         // add x1, x9, #25 (/dev/vdb)
+            0xd282_0022,                         // movz x2, #0x1001
+            0xf2a0_0202,                         // movk x2, #0x10, lsl #16 (O_WRONLY | O_SYNC)
+            0xd280_0708,                         // movz x8, #56 (openat)
+            0xd400_0001,                         // svc #0
+            0xaa00_03ea,                         // mov x10, x0 (upper fd)
+            0x9280_0c60,                         // movn x0, #99 (AT_FDCWD)
+            0x9100_8921,                         // add x1, x9, #34 (/dev/vda)
+            0xd280_0002,                         // movz x2, #0 (O_RDONLY)
+            0xd400_0001,                         // svc #0 (openat)
+            0x9100_03e1,                         // mov x1, sp
+            0xd280_4002,                         // movz x2, #512
+            0xd280_07e8,                         // movz x8, #63 (read)
+            0xd400_0001,                         // svc #0
+            0xaa0a_03e0,                         // mov x0, x10
+            0xd280_0808,                         // movz x8, #64 (write)
+            0xd400_0001,                         // svc #0
+            0x9280_0c60,                         // movn x0, #99 (AT_FDCWD)
+            0x9100_8921,                         // add x1, x9, #34 (/dev/vda)
+            0xd280_0022,                         // movz x2, #1 (O_WRONLY)
+            0xd280_0708,                         // movz x8, #56 (openat)
+            0xd400_0001,                         // svc #0
+            0xf900_03e0,                         // str x0, [sp]
+            0xaa0a_03e0,                         // mov x0, x10
+            0x9100_03e1,                         // mov x1, sp
+            0xd280_4002,                         // movz x2, #512
+            0xd280_0808,                         // movz x8, #64 (write)
+            0xd400_0001,                         // svc #0
+            0x9280_0c60,                         // movn x0, #99 (AT_FDCWD)
+            0x9100_ad21,                         // add x1, x9, #43 (/proc/cmdline)
+            0xd280_0002,                         // movz x2, #0 (O_RDONLY)
+            0xd280_0708,                         // movz x8, #56 (openat)
+            0xd400_0001,                         // svc #0
+            0x9100_03e1,                         // mov x1, sp
+            0xd280_4002,                         // movz x2, #512
+            0xd280_07e8,                         // movz x8, #63 (read)
+            0xd400_0001,                         // svc #0
+            0xaa0a_03e0,                         // mov x0, x10
+            0xd280_0808,                         // movz x8, #64 (write)
+            0xd400_0001,                         // svc #0
+            0x529b_d5a0,                         // movz w0, #0xdead
+            0x72bf_dc20,                         // movk w0, #0xfee1, lsl #16
+            0x5283_2d21,                         // movz w1, #0x1969
+            0x72a5_0241,                         // movk w1, #0x2812, lsl #16
+            0x5288_ace2,                         // movz w2, #0x4567
+            0x72a0_2462,                         // movk w2, #0x0123, lsl #16
+            0xd280_11c8,                         // movz x8, #142 (reboot)
+            0xd400_0001,                         // svc #0
+            0x1400_0000,                         // b .
+        ];
+        let mut code = Vec::new();
+        for word in program {
+            code.extend_from_slice(&word.to_le_bytes());
+        }
+        code.extend_from_slice(OVERLAY_NAMES);
+        init_elf(&code, 183, 1 << 16) // EM_AARCH64
+    }
+
     fn init_elf(code: &[u8], machine: u16, align: u64) -> Vec<u8> {
         let len = u64::from(INIT_CODE_OFF) + code.len() as u64;
         let base = u64::from(INIT_BASE);
@@ -751,37 +895,25 @@ mod linux {
         out.resize(out.len().next_multiple_of(4), 0);
     }
 
-    /// With `--initrd` the guest's first program is the RAM disk's `/init`, root disk or not: the
-    /// program leaves a token on the disk, which nothing else writes, and restarts the machine.
-    #[test]
-    fn monitor_boots_the_init_of_its_initial_ram_disk() {
-        let Some((kernel, _)) = kvm_and_fixture() else {
-            return;
-        };
+    fn initrd_kernel() -> Option<PathBuf> {
+        let (kernel, _) = kvm_and_fixture()?;
         let config = fs::read_to_string(kernel.with_file_name("kernel.config"))
             .expect("read Vivid fixture kernel.config");
         assert!(
             config.lines().any(|line| line == "CONFIG_BLK_DEV_INITRD=y"),
             "Vivid fixture is old: rebuild with CONFIG_BLK_DEV_INITRD=y"
         );
-        let dir = TempDir::new("initrd");
-        let mut archive = Vec::new();
-        newc_entry(
-            &mut archive,
-            "init",
-            0o100755,
-            (0, 0),
-            &token_writing_init(),
-        );
-        newc_entry(&mut archive, "TRAILER!!!", 0, (0, 0), &[]);
-        let initrd = dir.path().join("initrd.cpio");
-        fs::write(&initrd, archive).expect("write initrd");
-        let disk = dir.path().join("disk.img");
-        fs::write(&disk, vec![0; 1 << 20]).expect("write disk");
+        Some(kernel)
+    }
 
-        let sock_path = dir.path().join("warden.sock");
-        let journal_path = dir.path().join("exit.journal");
-        let mut child = ChildGuard::spawn(&[
+    fn boot_initrd(kernel: &Path, dir: &Path, mut archive: Vec<u8>, disk_args: &[&str]) {
+        newc_entry(&mut archive, "TRAILER!!!", 0, (0, 0), &[]);
+        let initrd = dir.join("initrd.cpio");
+        fs::write(&initrd, archive).expect("write initrd");
+
+        let sock_path = dir.join("warden.sock");
+        let journal_path = dir.join("exit.journal");
+        let mut args = vec![
             "--control-socket",
             sock_path.to_str().expect("utf8 sock path"),
             "--exit-journal",
@@ -790,9 +922,9 @@ mod linux {
             kernel.to_str().expect("utf8 kernel path"),
             "--initrd",
             initrd.to_str().expect("utf8 initrd path"),
-            "--root-disk",
-            disk.to_str().expect("utf8 disk path"),
-        ]);
+        ];
+        args.extend_from_slice(disk_args);
+        let mut child = ChildGuard::spawn(&args);
         let mut client =
             connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
         let start = sample_cold_boot(309, BOOT_EXIT_TIMEOUT.as_millis() as u64 + 30_000);
@@ -805,8 +937,88 @@ mod linux {
         };
         assert_eq!(record.reason, ExitReason::Exited);
         assert_eq!(record.exit_code, 0);
+    }
+
+    /// With `--initrd` the guest's first program is the RAM disk's `/init`, root disk or not: the
+    /// program leaves a token on the disk, which nothing else writes, and restarts the machine.
+    #[test]
+    fn monitor_boots_the_init_of_its_initial_ram_disk() {
+        let Some(kernel) = initrd_kernel() else {
+            return;
+        };
+        let dir = TempDir::new("initrd");
+        let mut archive = Vec::new();
+        newc_entry(
+            &mut archive,
+            "init",
+            0o100755,
+            (0, 0),
+            &token_writing_init(),
+        );
+        let disk = dir.path().join("disk.img");
+        fs::write(&disk, vec![0; 1 << 20]).expect("write disk");
+        boot_initrd(
+            &kernel,
+            dir.path(),
+            archive,
+            &["--root-disk", disk.to_str().unwrap()],
+        );
         let written = fs::read(&disk).expect("read disk");
         assert_eq!(&written[..INIT_TOKEN.len()], INIT_TOKEN);
+    }
+
+    /// With the pair the guest has the lower as `/dev/vda`, read-only, and the upper as
+    /// `/dev/vdb`, and the monitor's two words come before `--cmdline`'s text. The RAM disk's
+    /// `/init` writes three sectors to the upper: the lower's first, what opening the lower for
+    /// writing returned, and `/proc/cmdline`.
+    #[test]
+    fn monitor_boots_with_a_lower_and_an_upper_disk() {
+        let Some(kernel) = initrd_kernel() else {
+            return;
+        };
+        let dir = TempDir::new("overlay");
+        let mut archive = Vec::new();
+        newc_entry(&mut archive, "proc", 0o040755, (0, 0), &[]);
+        newc_entry(&mut archive, "init", 0o100755, (0, 0), &overlay_init());
+        let lower = dir.path().join("lower.img");
+        let upper = dir.path().join("upper.img");
+        let mut original = vec![0; 1 << 20];
+        fs::write(&upper, &original).expect("write upper disk");
+        for (i, byte) in original[..512].iter_mut().enumerate() {
+            *byte = (i % 251 + 1) as u8;
+        }
+        fs::write(&lower, &original).expect("write lower disk");
+        fs::set_permissions(&lower, Permissions::from_mode(0o444)).expect("chmod lower disk");
+        boot_initrd(
+            &kernel,
+            dir.path(),
+            archive,
+            &[
+                "--lower-disk",
+                lower.to_str().unwrap(),
+                "--upper-disk",
+                upper.to_str().unwrap(),
+                "--cmdline",
+                "vivid.test=after",
+            ],
+        );
+
+        assert!(
+            fs::read(lower).expect("read lower disk") == original,
+            "lower disk changed"
+        );
+        let written = fs::read(upper).expect("read upper disk");
+        assert_eq!(&written[..512], &original[..512]);
+        let result = i64::from_le_bytes(written[512..520].try_into().unwrap());
+        assert!(result < 0, "open of /dev/vda for writing returned {result}");
+        let cmdline = b"rvisor.lower=/dev/vda rvisor.upper=/dev/vdb vivid.test=after";
+        assert!(
+            written[1024..1536]
+                .windows(cmdline.len())
+                .any(|w| w == cmdline),
+            "unexpected /proc/cmdline: {:?}",
+            String::from_utf8_lossy(&written[1024..1536])
+        );
     }
 
     /// A start fails, without waiting, on an initial RAM disk that is missing, is not a regular
@@ -999,6 +1211,57 @@ mod linux {
         }
     }
 
+    /// A start fails on a lower or an upper that is not there, and the upper is not created.
+    #[test]
+    fn monitor_start_failure_missing_overlay_disk() {
+        for (lower, upper, missing) in [
+            ("missing.img", "present.img", "lower disk"),
+            ("present.img", "missing.img", "upper disk"),
+        ] {
+            let dir = TempDir::new("missing-overlay-disk");
+            let kernel = dir.path().join("dummy-vmlinux");
+            let initrd = dir.path().join("initrd.cpio");
+            let sock_path = dir.path().join("warden.sock");
+            fs::write(&kernel, b"not-an-elf").expect("write dummy kernel");
+            let mut archive = Vec::new();
+            newc_entry(&mut archive, "TRAILER!!!", 0, (0, 0), &[]);
+            fs::write(&initrd, archive).expect("write initial RAM disk");
+            fs::write(dir.path().join("present.img"), [0; 512]).expect("write disk");
+            let mut child = ChildGuard::spawn(&[
+                "--job-dir",
+                dir.path().to_str().unwrap(),
+                "--kernel",
+                kernel.to_str().unwrap(),
+                "--initrd",
+                initrd.to_str().unwrap(),
+                "--lower-disk",
+                dir.path().join(lower).to_str().unwrap(),
+                "--upper-disk",
+                dir.path().join(upper).to_str().unwrap(),
+            ]);
+            let mut client =
+                connect_with_deadline(&sock_path, &mut child, Instant::now() + CONNECT_DEADLINE);
+            send_msg(
+                &mut client,
+                42,
+                &WardenControlMessage::StartColdBoot(sample_cold_boot(403, 60_000)),
+            );
+            let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
+            assert_eq!(hdr.correlation_id, 42);
+            let WardenControlMessage::Error { code, message } = msg else {
+                panic!("expected Error for missing {missing}, got {msg:?}");
+            };
+            assert_eq!(code, error_codes::IMAGE_RESOLVE_FAILED, "{message}");
+            assert!(message.contains(missing), "{message}");
+            drop(client);
+            let (status, stdout, stderr) =
+                child.wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
+            assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+            assert!(stdout.is_empty(), "unexpected stdout: {stdout:?}");
+            assert_dir_entries(dir.path(), &["dummy-vmlinux", "initrd.cpio", "present.img"]);
+        }
+    }
+
     #[test]
     fn monitor_refuses_unsupported_commands_without_ending_machine() {
         let Some((kernel, fixture_rootfs)) = kvm_and_fixture() else {
@@ -1173,12 +1436,59 @@ mod linux {
         let s = sock.to_str().unwrap();
         let j = journal.to_str().unwrap();
         let k = kernel.to_str().unwrap();
+        let job_dir = dir.path().to_str().unwrap();
         let too_many_vcpus = (MAX_VCPUS + 1).to_string();
         let min_mib = MIN_RAM_BYTES >> 20;
         let too_small = (min_mib - 2).to_string();
         let unaligned = (min_mib + 1).to_string();
 
         let cases: &[(&[&str], &str)] = &[
+            (
+                &[
+                    "--job-dir",
+                    job_dir,
+                    "--kernel",
+                    k,
+                    "--initrd=i",
+                    "--lower-disk=l",
+                ],
+                "--upper-disk",
+            ),
+            (
+                &[
+                    "--job-dir",
+                    job_dir,
+                    "--kernel",
+                    k,
+                    "--initrd=i",
+                    "--upper-disk=u",
+                ],
+                "--lower-disk",
+            ),
+            (
+                &[
+                    "--job-dir",
+                    job_dir,
+                    "--kernel",
+                    k,
+                    "--lower-disk=l",
+                    "--upper-disk=u",
+                    "--initrd=i",
+                    "--root-disk=r",
+                ],
+                "--root-disk",
+            ),
+            (
+                &[
+                    "--job-dir",
+                    job_dir,
+                    "--kernel",
+                    k,
+                    "--lower-disk=l",
+                    "--upper-disk=u",
+                ],
+                "--initrd",
+            ),
             (
                 &[
                     "--control-socket",

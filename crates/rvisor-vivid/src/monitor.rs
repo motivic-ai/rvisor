@@ -54,7 +54,7 @@ const SIGKILL: i32 = 9;
 /// Reuses `rvisor-warden`'s `-11..=-16` codes (disjoint from
 /// `rvisor_warden_control::error_codes` `-1..=-6`) and Linux `-EOPNOTSUPP` (`-95`).
 pub mod error_codes {
-    /// Kernel or root-disk file could not be opened.
+    /// Kernel, initial RAM disk, or block disk image could not be opened.
     pub const IMAGE_RESOLVE_FAILED: i32 = -11;
     /// Host KVM backend is unavailable.
     pub const UNSUPPORTED_PLATFORM: i32 = -12;
@@ -83,12 +83,23 @@ pub struct MonitorConfig {
     pub initrd: Option<PathBuf>,
     /// Optional path to a writable root disk image (never created or copied).
     pub root_disk: Option<PathBuf>,
+    /// Optional disks for the initial RAM disk's init to mount as an overlay.
+    pub overlay: Option<OverlayDisks>,
     /// Number of vCPUs, up to the host architecture's limit.
     pub vcpus: u8,
     /// Guest RAM size in MiB, subject to the host architecture's layout.
     pub memory_mib: u64,
     /// Extra kernel command-line arguments appended after the machine defaults.
     pub cmdline: String,
+}
+
+/// Disk images for a guest overlay root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OverlayDisks {
+    /// Read-only lower disk attached as `/dev/vda`.
+    pub lower: PathBuf,
+    /// Existing writable upper disk attached as `/dev/vdb`.
+    pub upper: PathBuf,
 }
 
 /// Result of a clean [`run_monitor`] run.
@@ -347,34 +358,36 @@ pub fn run_monitor(config: &MonitorConfig) -> Result<MonitorOutcome, MonitorErro
 }
 
 fn open_and_start_machine(config: &MonitorConfig) -> Result<HostMachine, StartFailure> {
+    if config.overlay.is_some() {
+        if config.root_disk.is_some() {
+            return Err(StartFailure {
+                code: error_codes::RUNTIME_INIT_FAILED,
+                message: "--lower-disk and --upper-disk conflict with --root-disk".into(),
+            });
+        }
+        if config.initrd.is_none() {
+            return Err(StartFailure {
+                code: error_codes::RUNTIME_INIT_FAILED,
+                message: "--lower-disk and --upper-disk require --initrd".into(),
+            });
+        }
+    }
     let mut kernel_file = File::open(&config.kernel).map_err(|err| StartFailure {
         code: error_codes::IMAGE_RESOLVE_FAILED,
         message: format!("failed to open kernel {}: {err}", config.kernel.display()),
     })?;
 
-    let root_disk = match config.root_disk.as_ref() {
-        Some(path) => {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .map_err(|err| StartFailure {
-                    code: error_codes::IMAGE_RESOLVE_FAILED,
-                    message: format!("failed to open root disk {}: {err}", path.display()),
-                })?;
-            let backend = FileBlockBackend::new(file).map_err(|err| StartFailure {
-                code: error_codes::RUNTIME_INIT_FAILED,
-                message: format!("invalid root disk {}: {err}", path.display()),
-            })?;
-            let block = Block::new(
-                Box::new(backend) as Box<dyn BlockBackend>,
-                false,
-                BLOCK_QUEUE_SIZE,
-            )
-            .map_err(start_failure_from_vivid)?;
-            Some(block)
-        }
-        None => None,
+    let mut extra = ExtraDevices::default();
+    let root_disk = if let Some(overlay) = &config.overlay {
+        let lower = open_disk(&overlay.lower, "lower", true)?;
+        extra.disks.push(open_disk(&overlay.upper, "upper", false)?);
+        Some(lower)
+    } else {
+        config
+            .root_disk
+            .as_deref()
+            .map(|path| open_disk(path, "root", false))
+            .transpose()?
     };
 
     let ram_bytes = config
@@ -393,13 +406,51 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<HostMachine, StartFa
 
     let machine_cfg = MachineConfig {
         initrd,
-        extra_cmdline: config.cmdline.clone(),
+        extra_cmdline: extra_cmdline(config.overlay.is_some(), &config.cmdline),
         root_disk,
+        extra,
         ..machine_config(ram_bytes, config.vcpus)
     };
     let prepared =
         HostMachine::build(machine_cfg, &mut kernel_file).map_err(start_failure_from_vivid)?;
     prepared.start().map_err(start_failure_from_vivid)
+}
+
+fn open_disk(
+    path: &Path,
+    name: &str,
+    read_only: bool,
+) -> Result<Block<Box<dyn BlockBackend>>, StartFailure> {
+    let file = if read_only {
+        File::open(path)
+    } else {
+        OpenOptions::new().read(true).write(true).open(path)
+    }
+    .map_err(|err| StartFailure {
+        code: error_codes::IMAGE_RESOLVE_FAILED,
+        message: format!("failed to open {name} disk {}: {err}", path.display()),
+    })?;
+    let backend = FileBlockBackend::new(file).map_err(|err| StartFailure {
+        code: error_codes::RUNTIME_INIT_FAILED,
+        message: format!("invalid {name} disk {}: {err}", path.display()),
+    })?;
+    Block::new(
+        Box::new(backend) as Box<dyn BlockBackend>,
+        read_only,
+        BLOCK_QUEUE_SIZE,
+    )
+    .map_err(start_failure_from_vivid)
+}
+
+fn extra_cmdline(overlay: bool, cmdline: &str) -> String {
+    const DISKS: &str = "rvisor.lower=/dev/vda rvisor.upper=/dev/vdb";
+    if !overlay {
+        cmdline.to_owned()
+    } else if cmdline.is_empty() {
+        DISKS.to_owned()
+    } else {
+        format!("{DISKS} {cmdline}")
+    }
 }
 
 /// Returns the machine view digest of a minimum-size monitor machine before loading a kernel.
@@ -523,6 +574,43 @@ mod tests {
     use crate::machine::FatalExit;
 
     use super::*;
+
+    #[test]
+    fn overlay_words_precede_the_callers_cmdline() {
+        let disks = "rvisor.lower=/dev/vda rvisor.upper=/dev/vdb";
+        let caller = "rvisor.upper=/dev/other -- init-arg";
+        assert_eq!(extra_cmdline(true, ""), disks);
+        assert_eq!(extra_cmdline(true, caller), format!("{disks} {caller}"));
+        assert_eq!(extra_cmdline(false, caller), caller);
+    }
+
+    #[test]
+    fn invalid_overlay_fails_before_opening_the_kernel() {
+        for (root_disk, initrd, flag) in [
+            (Some("root".into()), Some("initrd".into()), "--root-disk"),
+            (None, None, "--initrd"),
+        ] {
+            let config = MonitorConfig {
+                control_socket: PathBuf::new(),
+                exit_journal: PathBuf::new(),
+                kernel: PathBuf::new(),
+                initrd,
+                root_disk,
+                overlay: Some(OverlayDisks {
+                    lower: "lower".into(),
+                    upper: "upper".into(),
+                }),
+                vcpus: DEFAULT_VCPUS,
+                memory_mib: DEFAULT_MEMORY_MIB,
+                cmdline: String::new(),
+            };
+            let Err(failure) = open_and_start_machine(&config) else {
+                panic!("expected invalid overlay to fail");
+            };
+            assert_eq!(failure.code, error_codes::RUNTIME_INIT_FAILED);
+            assert!(failure.message.contains(flag), "{}", failure.message);
+        }
+    }
 
     #[test]
     fn an_initial_ram_disk_that_grew_is_read_up_to_its_limit() {
