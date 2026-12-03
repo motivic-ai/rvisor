@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use rvisor_infra_log::rpc::{JobSummary, RpcError, WorkerSummary};
 use rvisor_infra_log::{
     CreateOutcome, ExitOutcome, JobQueryStatus, JobReadyStatus, JobState, LogClient,
-    MAX_LONG_POLL_WAIT_MS, SharedShardLog, SlowWriteGate, format_slow_log_call_line,
+    MAX_LONG_POLL_WAIT_MS, SharedShardLog, SlowWriteTimer,
 };
 use rvisor_protocol::{
     BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, ShardId, TenantId,
@@ -32,25 +32,6 @@ const MAX_POOLED_LOG_CLIENTS: usize = 32;
 const WAIT_READY_SLICE_MS: u64 = 500;
 const SLOW_LOG_WRITE_BOUND: Duration = Duration::from_millis(250);
 const SLOW_LOG_PREFIX: &str = "rvisor-infra-api";
-
-fn check_slow_write(
-    gate: &Mutex<SlowWriteGate>,
-    call: &str,
-    elapsed: Duration,
-    now: Instant,
-) -> Option<String> {
-    let emit = {
-        gate.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .check(elapsed, now)
-    }?;
-    Some(format_slow_log_call_line(
-        SLOW_LOG_PREFIX,
-        call,
-        elapsed,
-        emit.suppressed,
-    ))
-}
 
 /// Backend target configured for [`crate::ApiServer`].
 #[derive(Clone)]
@@ -192,10 +173,59 @@ fn is_retryable_stale_rpc(err: &RpcError) -> bool {
     )
 }
 
+pub(crate) type JobAndWorkers = (JobQueryStatus, Vec<WorkerSummary>);
+
+pub(crate) fn check_shard(serving: ShardId, expected: ShardId) -> io::Result<()> {
+    if serving == expected {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        ErrorKind::InvalidData,
+        format!("log serves shard {serving}, not shard {expected}"),
+    ))
+}
+
+pub(crate) fn read_workers_for_shard(
+    c: &mut LogClient,
+    shard_id: ShardId,
+) -> Result<Vec<WorkerSummary>, RpcError> {
+    check_shard(c.ping()?.0, shard_id)?;
+    c.list_workers()
+}
+
+/// Both reads on one connection, once the log on it is known to serve the job's shard: a log
+/// answers "not found" for another shard's job, and a second connection may reach another log.
+/// The workers are listed only for a placed job.
+pub(crate) fn read_job_and_workers(
+    c: &mut LogClient,
+    job_id: JobId,
+) -> Result<JobAndWorkers, RpcError> {
+    check_shard(c.ping()?.0, job_id.shard)?;
+    let status = c.query_job(job_id)?;
+    let workers = match status.placement {
+        Some(_) => c.list_workers()?,
+        None => Vec::new(),
+    };
+    Ok((status, workers))
+}
+
+pub(crate) fn embedded_job_and_workers(
+    log: &SharedShardLog,
+    job_id: JobId,
+) -> Result<JobAndWorkers, BackendError> {
+    check_shard(log.ping().0, job_id.shard).map_err(|e| BackendError::new(e.to_string()))?;
+    let status = log.query_job(job_id);
+    let workers = match status.placement {
+        Some(_) => log.list_workers(),
+        None => Vec::new(),
+    };
+    Ok((status, workers))
+}
+
 /// Internal unified interface over single-shard and multi-shard request logs.
 pub(crate) struct LogBackend {
     inner: LogBackendInner,
-    slow_gate: Mutex<SlowWriteGate>,
+    slow: SlowWriteTimer,
 }
 
 enum LogBackendInner {
@@ -227,21 +257,8 @@ impl LogBackend {
         };
         Ok(Self {
             inner,
-            slow_gate: Mutex::new(SlowWriteGate::new(SLOW_LOG_WRITE_BOUND)),
+            slow: SlowWriteTimer::new(SLOW_LOG_PREFIX, SLOW_LOG_WRITE_BOUND),
         })
-    }
-
-    fn time_write<T>(&self, call: &str, f: impl FnOnce() -> T) -> T {
-        let start = Instant::now();
-        let out = f();
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(start);
-        if elapsed > SLOW_LOG_WRITE_BOUND
-            && let Some(line) = check_slow_write(&self.slow_gate, call, elapsed, now)
-        {
-            eprintln!("{line}");
-        }
-        out
     }
 
     pub(crate) fn shard_count(&self) -> u16 {
@@ -288,7 +305,7 @@ impl LogBackend {
         request: JobCreateRequest,
         now_unix_ms: u64,
     ) -> Result<Result<CreateOutcome, String>, BackendError> {
-        self.time_write("append_create", || match &self.inner {
+        self.slow.time("append_create", || match &self.inner {
             LogBackendInner::Remote(pool) => {
                 pool.execute(|c| c.append_create(None, request, now_unix_ms))
             }
@@ -316,7 +333,7 @@ impl LogBackend {
         record: ExitRecord,
         result: Option<BlobId>,
     ) -> Result<Result<ExitOutcome, String>, BackendError> {
-        self.time_write("append_exit", || {
+        self.slow.time("append_exit", || {
             let mut last = None;
             for _ in 0..2 {
                 let (_, term, _) = self.ping_shard(record.job_id.shard)?;
@@ -346,16 +363,20 @@ impl LogBackend {
         &self,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Result<(), String>, BackendError> {
-        self.time_write("record_manifest_owner", || match &self.inner {
-            LogBackendInner::Remote(pool) => {
-                pool.execute(|c| c.record_manifest_owner(job_id, manifest))
-            }
-            LogBackendInner::Embedded(shared) => Ok(shared
-                .record_manifest_owner(job_id, manifest)
-                .map_err(|e| e.to_string())),
-            LogBackendInner::Multi(ms) => ms.record_manifest_owner(job_id, manifest),
-        })
+        self.slow
+            .time("record_manifest_owner", || match &self.inner {
+                LogBackendInner::Remote(pool) => {
+                    pool.execute(|c| c.record_manifest_owner(job_id, manifest, capture_incarnation))
+                }
+                LogBackendInner::Embedded(shared) => Ok(shared
+                    .record_manifest_owner(job_id, manifest, capture_incarnation)
+                    .map_err(|e| e.to_string())),
+                LogBackendInner::Multi(ms) => {
+                    ms.record_manifest_owner(job_id, manifest, capture_incarnation)
+                }
+            })
     }
 
     /// Whether the log records `manifest` as a snapshot of one of `tenant_id`'s jobs.
@@ -380,15 +401,16 @@ impl LogBackend {
         tenant_id: TenantId,
         manifest_digest: Digest,
     ) -> Result<Result<bool, String>, BackendError> {
-        self.time_write("remove_manifest_owner", || match &self.inner {
-            LogBackendInner::Remote(pool) => {
-                pool.execute(|c| c.remove_manifest_owner(tenant_id, manifest_digest))
-            }
-            LogBackendInner::Embedded(shared) => Ok(shared
-                .remove_manifest_owner(tenant_id, manifest_digest)
-                .map_err(|e| e.to_string())),
-            LogBackendInner::Multi(ms) => ms.remove_manifest_owner(tenant_id, manifest_digest),
-        })
+        self.slow
+            .time("remove_manifest_owner", || match &self.inner {
+                LogBackendInner::Remote(pool) => {
+                    pool.execute(|c| c.remove_manifest_owner(tenant_id, manifest_digest))
+                }
+                LogBackendInner::Embedded(shared) => Ok(shared
+                    .remove_manifest_owner(tenant_id, manifest_digest)
+                    .map_err(|e| e.to_string())),
+                LogBackendInner::Multi(ms) => ms.remove_manifest_owner(tenant_id, manifest_digest),
+            })
     }
 
     /// Query `shard_id`'s supported and effective state-machine versions.
@@ -455,6 +477,15 @@ impl LogBackend {
         }
     }
 
+    /// The job and its shard's workers, read from one log that serves the job's shard.
+    pub(crate) fn job_and_workers(&self, job_id: JobId) -> Result<JobAndWorkers, BackendError> {
+        match &self.inner {
+            LogBackendInner::Remote(pool) => pool.execute(|c| read_job_and_workers(c, job_id)),
+            LogBackendInner::Embedded(shared) => embedded_job_and_workers(shared, job_id),
+            LogBackendInner::Multi(ms) => ms.job_and_workers(job_id),
+        }
+    }
+
     pub(crate) fn list_jobs_for_shard(
         &self,
         shard_id: ShardId,
@@ -479,8 +510,12 @@ impl LogBackend {
         shard_id: ShardId,
     ) -> Result<Vec<WorkerSummary>, BackendError> {
         match &self.inner {
-            LogBackendInner::Remote(pool) => pool.execute(LogClient::list_workers),
-            LogBackendInner::Embedded(shared) => Ok(shared.list_workers()),
+            LogBackendInner::Remote(pool) => pool.execute(|c| read_workers_for_shard(c, shard_id)),
+            LogBackendInner::Embedded(shared) => {
+                check_shard(shared.ping().0, shard_id)
+                    .map_err(|e| BackendError::new(e.to_string()))?;
+                Ok(shared.list_workers())
+            }
             LogBackendInner::Multi(ms) => ms.list_workers_for_shard(shard_id),
         }
     }
@@ -521,35 +556,109 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slow_log_write_decision_and_line_format() {
-        let gate = Mutex::new(SlowWriteGate::new(SLOW_LOG_WRITE_BOUND));
-        let t0 = Instant::now();
+    fn embedded_worker_listing_rejects_another_shard() {
+        let log = SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(3, LeaderTerm(1)));
+        for config in [
+            ApiBackend::EmbeddedLog(log.clone()),
+            ApiBackend::EmbeddedMultiShard(vec![(2, log.clone())]),
+        ] {
+            let backend = LogBackend::from_config(config, Duration::from_secs(1)).unwrap();
+            let err = backend.list_workers_for_shard(2).unwrap_err();
+            assert_eq!(err.message, "log serves shard 3, not shard 2");
+        }
+    }
 
-        assert_eq!(
-            check_slow_write(&gate, "append_create", Duration::from_millis(250), t0),
-            None
-        );
-        assert_eq!(
-            check_slow_write(&gate, "append_create", Duration::from_millis(310), t0),
-            Some("rvisor-infra-api: slow log write append_create: 310 ms".into())
-        );
-        assert_eq!(
-            check_slow_write(
-                &gate,
-                "append_exit",
-                Duration::from_millis(400),
-                t0 + Duration::from_millis(200),
-            ),
-            None
-        );
-        assert_eq!(
-            check_slow_write(
-                &gate,
-                "append_exit",
-                Duration::from_millis(405),
-                t0 + Duration::from_secs(1),
-            ),
-            Some("rvisor-infra-api: slow log write append_exit: 405 ms (suppressed=1)".into())
-        );
+    /// Each write the backend wraps reaches the timer under its own name. The timer here reports
+    /// every call that takes any time at all, and a call is repeated until its line shows.
+    #[test]
+    fn every_wrapped_write_is_timed_under_its_name() {
+        use std::sync::Arc;
+
+        use rvisor_infra_log::{ShardLog, SlowWriteGate};
+        use rvisor_protocol::{
+            AffinityHint, Attempt, BlobClass, BlobTag, CreateFlags, CreateMode, ExitReason,
+            HashAlgorithm, JobKind, JobRuntime, JobTier, PlacementEpoch, PreemptionOutcome,
+            RECORD_VERSION,
+        };
+
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_lines = Arc::clone(&lines);
+        let shared = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let mut backend =
+            LogBackend::from_config(ApiBackend::EmbeddedLog(shared), Duration::from_secs(1))
+                .unwrap();
+        // The timer the backend built, made to report every call.
+        assert_eq!(backend.slow.bound(), Duration::from_millis(250));
+        backend.slow = backend
+            .slow
+            .with_gate(SlowWriteGate::with_interval(Duration::ZERO, Duration::ZERO))
+            .with_sink(Arc::new(move |line: &str| {
+                sink_lines.lock().unwrap().push(line.to_owned())
+            }));
+        let job_id = JobId::new(0, 1);
+        let calls: [(&str, &dyn Fn()); 4] = [
+            ("append_create", &|| {
+                let request = JobCreateRequest {
+                    record_version: RECORD_VERSION,
+                    blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+                    kind: JobKind::Sandbox,
+                    runtime: JobRuntime::Rvisor,
+                    shape_class: 0,
+                    tenant_id: 1,
+                    request_id: [1; 16],
+                    manifest_digest: [0; 32],
+                    spec_digest: [0xaa; 32],
+                    cpu_millis: 1000,
+                    memory_mib: 512,
+                    deadline_unix_ms: u64::MAX,
+                    flags: CreateFlags::new(
+                        CreateMode::Create,
+                        JobTier::OnDemand,
+                        PreemptionOutcome::Move,
+                        false,
+                    ),
+                    policy_id: 0,
+                    affinity_hint: AffinityHint::default(),
+                    job_id: JobId::ZERO,
+                    batch_start_deadline_unix_ms: 0,
+                    expected_incarnation: 0,
+                    environment_id: 0,
+                    mesh_ids: [0; 4],
+                    attribution_id: [0; 16],
+                    origin_request_id: [0; 16],
+                };
+                let _ = backend.append_create_to_shard(0, request, 1);
+            }),
+            ("append_exit", &|| {
+                let record = ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id,
+                    reason: ExitReason::Exited,
+                    worker_id: 7,
+                    epoch: PlacementEpoch(1),
+                    attempt: Attempt(1),
+                    exit_code: 0,
+                    exited_at_unix_ms: 1,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
+                };
+                let _ = backend.append_exit(record);
+            }),
+            ("record_manifest_owner", &|| {
+                let _ = backend.record_manifest_owner(job_id, [7; 32], 1);
+            }),
+            ("remove_manifest_owner", &|| {
+                let _ = backend.remove_manifest_owner(1, [7; 32]);
+            }),
+        ];
+        for (name, call) in calls {
+            let expected = format!("rvisor-infra-api: slow log write {name}: ");
+            let seen = (0..1_000).any(|_| {
+                call();
+                let lines = lines.lock().unwrap();
+                lines.iter().any(|line| line.starts_with(&expected))
+            });
+            assert!(seen, "no line for {name}: {:?}", lines.lock().unwrap());
+        }
     }
 }

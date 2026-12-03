@@ -95,14 +95,17 @@ pub enum LogError {
         expected: JobRuntime,
         got: JobRuntime,
     },
-    /// `CreateMode::Resume` failed its state precondition (incarnation mismatch or
-    /// `RESUME_REQUIRE_STOPPED` when the job's last exit was not a clean stop).
+    /// A resume named a different tenant than the job belongs to.
+    ResumeTenantMismatch(JobId),
+    /// The resume named a stale incarnation or the job's last exit was not a clean stop.
     ResumePreconditionFailed {
         job_id: JobId,
         expected_incarnation: u64,
         actual_incarnation: u64,
         last_exit_reason: Option<ExitReason>,
     },
+    /// A fresh resume of a stopped job named no manifest.
+    ResumeMissingManifest(JobId),
     /// Referenced `JobId` is invalid (for example, sequence 0).
     InvalidJobId(JobId),
     /// Referenced `JobId` does not exist in this shard.
@@ -226,6 +229,12 @@ impl fmt::Display for LogError {
                 "job runtime mismatch for {}: expected={expected:?}, got={got:?}",
                 job_id
             ),
+            Self::ResumeTenantMismatch(id) => {
+                write!(
+                    f,
+                    "resume precondition failed for {id}: job belongs to another tenant"
+                )
+            }
             Self::ResumePreconditionFailed {
                 job_id,
                 expected_incarnation,
@@ -236,6 +245,12 @@ impl fmt::Display for LogError {
                 "resume precondition failed for {}: expected_incarnation={expected_incarnation}, actual_incarnation={actual_incarnation}, last_exit_reason={last_exit_reason:?}",
                 job_id
             ),
+            Self::ResumeMissingManifest(id) => {
+                write!(
+                    f,
+                    "resume precondition failed for {id}: a resume must name its manifest"
+                )
+            }
             Self::InvalidJobId(id) => {
                 write!(f, "invalid job_id {}", id)
             }
@@ -379,6 +394,10 @@ mod tests {
                 "job runtime mismatch for job-001g000000000005: expected=Rvisor, got=Bare",
             ),
             (
+                LogError::ResumeTenantMismatch(id),
+                "resume precondition failed for job-001g000000000005: job belongs to another tenant",
+            ),
+            (
                 LogError::ResumePreconditionFailed {
                     job_id: id,
                     expected_incarnation: 2,
@@ -386,6 +405,10 @@ mod tests {
                     last_exit_reason: Some(ExitReason::Moved),
                 },
                 "resume precondition failed for job-001g000000000005: expected_incarnation=2, actual_incarnation=3, last_exit_reason=Some(Moved)",
+            ),
+            (
+                LogError::ResumeMissingManifest(id),
+                "resume precondition failed for job-001g000000000005: a resume must name its manifest",
             ),
             (
                 LogError::InvalidJobId(id),

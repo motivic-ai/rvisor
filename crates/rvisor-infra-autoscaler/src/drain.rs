@@ -154,15 +154,16 @@ impl HostedJob {
     /// Effective preemption outcome enforcing `spot.md` runtime, tier, and checkpointability rules.
     ///
     /// [`JobRuntime::Bare`] jobs cannot be checkpointed or moved and always take `Terminate`
-    /// regardless of tier. Under a runtime with a snapshot ([`JobRuntime::Rvisor`], and
-    /// [`JobRuntime::Vivid`] once it runs), [`JobTier::OnDemand`] jobs are never
+    /// regardless of tier, and so do [`JobRuntime::Vivid`] jobs until the monitor has a
+    /// snapshot: their worker answers a stop or move request `NotCheckpointable`. Under
+    /// [`JobRuntime::Rvisor`], [`JobTier::OnDemand`] jobs are never
     /// ended by preemption policy and always take `Move` during planned drains, while
     /// non-checkpointable reclaimable ([`JobTier::Spot`] / [`JobTier::Batch`]) jobs can only
     /// take `Terminate`.
     pub fn effective_outcome(&self) -> PreemptionOutcome {
         match self.runtime {
-            JobRuntime::Bare => PreemptionOutcome::Terminate,
-            JobRuntime::Rvisor | JobRuntime::Vivid => match self.tier {
+            JobRuntime::Bare | JobRuntime::Vivid => PreemptionOutcome::Terminate,
+            JobRuntime::Rvisor => match self.tier {
                 JobTier::OnDemand => PreemptionOutcome::Move,
                 JobTier::Spot | JobTier::Batch => {
                     if !self.checkpointable {
@@ -1469,19 +1470,23 @@ mod tests {
     }
 
     #[test]
-    fn bare_runtime_always_terminates_regardless_of_tier() {
-        for tier in [JobTier::OnDemand, JobTier::Spot, JobTier::Batch] {
-            for outcome in [
-                PreemptionOutcome::Move,
-                PreemptionOutcome::Stop,
-                PreemptionOutcome::Terminate,
-            ] {
-                let job = sample_job(JobRuntime::Bare, tier, outcome, true);
-                assert_eq!(
-                    job.effective_outcome(),
+    fn bare_and_vivid_runtimes_always_terminate_regardless_of_tier() {
+        for runtime in [JobRuntime::Bare, JobRuntime::Vivid] {
+            for tier in [JobTier::OnDemand, JobTier::Spot, JobTier::Batch] {
+                for outcome in [
+                    PreemptionOutcome::Move,
+                    PreemptionOutcome::Stop,
                     PreemptionOutcome::Terminate,
-                    "bare job with tier={tier:?} outcome={outcome:?} must always terminate"
-                );
+                ] {
+                    for checkpointable in [true, false] {
+                        let job = sample_job(runtime, tier, outcome, checkpointable);
+                        assert_eq!(
+                            job.effective_outcome(),
+                            PreemptionOutcome::Terminate,
+                            "{runtime:?} job with tier={tier:?} outcome={outcome:?} must always terminate"
+                        );
+                    }
+                }
             }
         }
     }

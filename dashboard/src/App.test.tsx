@@ -166,7 +166,7 @@ describe('App polling and detail fetch hardening', () => {
         jsonResponse(
           JSON.stringify({
             surface: 'frontend_readonly_v1',
-            workers: [{ worker_id: 1, state: 'ready' }],
+            workers: [{ worker_id: 'worker-0000000000001', state: 'ready' }],
             summary: { total: 1, ready: 1, draining: 0, reclaimable: 0 },
           }),
           200,

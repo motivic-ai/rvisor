@@ -2,8 +2,8 @@
 //! snapshots, and the `"RVMB"` TCP RPC wire protocol.
 
 use rvisor_protocol::{
-    GpuClass, GpuSlotClass, HostArch, HostProbe, JoinRequest, JoinResponse, LeaseTerm,
-    MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, WireError, WorkerId,
+    GpuClass, GpuSlotClass, HostArch, HostCapabilities, HostProbe, JoinRequest, JoinResponse,
+    LeaseTerm, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, WireError, WorkerId,
 };
 
 use crate::error::{RpcErrorCode, RpcErrorInfo};
@@ -58,7 +58,7 @@ pub(crate) fn put_host_probe(out: &mut Vec<u8>, probe: &HostProbe) {
     out.extend_from_slice(&probe.cpu_feature_fingerprint);
     put_u32(out, probe.total_memory_mib);
     put_u32(out, probe.total_cpu_millis);
-    out.push(u8::from(probe.has_kvm));
+    out.push(probe.capabilities().to_byte());
     out.push(u8::from(probe.reclaimable));
     put_u32(out, probe.reclaim_notice_ms);
     put_u16(out, probe.gpu_count);
@@ -448,7 +448,7 @@ impl<'a> Cursor<'a> {
         let cpu_feature_fingerprint = self.get_array::<32>()?;
         let total_memory_mib = self.get_u32()?;
         let total_cpu_millis = self.get_u32()?;
-        let has_kvm = self.get_bool("host_probe.has_kvm")?;
+        let capabilities = HostCapabilities::from_byte(self.get_u8()?)?;
         let reclaimable = self.get_bool("host_probe.reclaimable")?;
         let reclaim_notice_ms = self.get_u32()?;
         let gpu_count = self.get_u16()?;
@@ -462,7 +462,9 @@ impl<'a> Cursor<'a> {
             cpu_feature_fingerprint,
             total_memory_mib,
             total_cpu_millis,
-            has_kvm,
+            has_kvm: capabilities.has_kvm,
+            vivid: capabilities.vivid,
+            vivid_partial_restore: capabilities.vivid_partial_restore,
             reclaimable,
             reclaim_notice_ms,
             gpu_count,

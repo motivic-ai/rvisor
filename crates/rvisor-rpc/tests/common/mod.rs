@@ -379,6 +379,7 @@ impl RpcHandler for ConformanceHandler {
                     exit_count: 0,
                     name: req.name,
                     last_snapshot: [0; 32],
+                    exit_reason: rvisor_rpc::edge::SandboxExitReason::None,
                 };
                 self.sandboxes
                     .lock()

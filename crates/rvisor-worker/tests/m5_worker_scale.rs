@@ -27,7 +27,7 @@ use rvisor_blob::{
 };
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, ExitReason,
-    ExitRecord, FrameHeader, HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm,
+    ExitRecord, FrameHeader, HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm,
     LeaseRenewResponse, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
     PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, ShardWatermark, SnapshotMode,
     SnapshotParts, SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
@@ -489,6 +489,7 @@ fn make_item(req_byte: u8, shard: u16, seq: u64, cpu_millis: u32, memory_mib: u3
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis,
             memory_mib,
@@ -2735,11 +2736,15 @@ fn make_in_process_worker_config(
         data_socket: None,
         data_worker_socket: None,
         data_namespace_prefix: None,
+        gpu_scrub_command: None,
+        gpu_scrub_timeout_ms: 60_000,
+        gpu_every_job: false,
         gpu_broker_cgroup_parent: None,
         gpu_broker_uid: None,
         gpu_broker_gid: None,
         nvidia_driver_layer: None,
         net: None,
+        vivid: None,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),

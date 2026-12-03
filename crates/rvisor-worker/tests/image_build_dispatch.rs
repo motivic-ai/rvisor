@@ -302,6 +302,7 @@ fn make_image_build_item(seq: u64, spec: BlobId) -> SpawnItem {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ImageBuild { spec },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 128,
@@ -675,6 +676,7 @@ fn sandbox_job_exit_report_carries_zero_result() {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ColdBoot { spec: spec_id },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis: 500,
             memory_mib: 64,
@@ -1103,6 +1105,7 @@ fn end_to_end_scheduler_and_worker_build_records_exit_with_result() {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     let job_id = log
         .append_create(None, req, now)

@@ -37,16 +37,16 @@ class Plan(unittest.TestCase):
         self.addCleanup(os.chdir, cwd)
 
     def test_docs_only_selects_nothing(self):
-        self.assertEqual(ci_plan.plan(["docs/swaths/devex.md", "crates/rvisor/AGENTS.md", "LICENSE"]), (False, "none", "", False, False, False, False))
-        self.assertEqual(ci_plan.plan([]), (False, "none", "", False, False, False, False))
+        self.assertEqual(ci_plan.plan(["docs/swaths/devex.md", "crates/rvisor/AGENTS.md", "LICENSE"]), (False, "none", "", False, False, False, False, False))
+        self.assertEqual(ci_plan.plan([]), (False, "none", "", False, False, False, False, False))
 
     def test_root_and_workflow_files_select_everything(self):
-        self.assertEqual(ci_plan.ALL, (True, "--workspace", "", True, True, True, True))
+        self.assertEqual(ci_plan.ALL, (True, "--workspace", "", True, True, True, True, True))
         for f in ("Cargo.lock", ".github/workflows/ci.yml", "crates/xtask/src/main.rs", "no/such/place.rs"):
             self.assertEqual(ci_plan.plan([f]), ci_plan.ALL, f)
 
     def test_crate_selects_itself_and_its_users(self):
-        check, tests, test_filter, _, _, _, _ = ci_plan.plan(["crates/rvisor-guest/src/lib.rs"])
+        check, tests, test_filter, _, _, _, _, _ = ci_plan.plan(["crates/rvisor-guest/src/lib.rs"])
         self.assertTrue(check)
         self.assertEqual(tests, "--workspace")
         parts = test_filter.split(" | ")
@@ -56,8 +56,8 @@ class Plan(unittest.TestCase):
         self.assertTrue(all(p.startswith("package(") and p.endswith(")") for p in parts))
 
     def test_python_alone_runs_the_stack_steps_and_the_checks(self):
-        self.assertEqual(ci_plan.plan(["python/src/rvisor/__init__.py"]), (True, "none", "", True, False, False, False))
-        self.assertEqual(ci_plan.plan(["e2e/run_e2e.py"]), (True, "none", "", True, False, False, False))
+        self.assertEqual(ci_plan.plan(["python/src/rvisor/__init__.py"]), (True, "none", "", True, False, False, False, False))
+        self.assertEqual(ci_plan.plan(["e2e/run_e2e.py"]), (True, "none", "", True, False, False, False, False))
 
     def test_ci_workflow_avoids_per_crate_cargo_test_p_rebuilds(self):
         with open(os.path.join(ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
@@ -66,47 +66,66 @@ class Plan(unittest.TestCase):
 
     def test_gpu_crates_and_e2e_select_gpu_step(self):
         for path in ("crates/rvisor-warden-gpu/src/lib.rs", "crates/rvisor-warden-gpuio/src/lib.rs"):
-            check, tests, test_filter, _stack, _warden, gpu, _vivid = ci_plan.plan([path])
+            check, tests, test_filter, _stack, _warden, gpu, _vivid, _ = ci_plan.plan([path])
             self.assertTrue(check, path)
             self.assertEqual(tests, "--workspace", path)
             self.assertTrue(gpu, path)
             self.assertIn("package(rvisor-bench)", test_filter, path)
 
-        self.assertEqual(ci_plan.plan(["e2e/run_gpu_e2e.py"]), (True, "none", "", False, False, True, False))
-        self.assertEqual(ci_plan.plan(["e2e/test_gpu_e2e.py"]), (True, "none", "", False, False, True, False))
+        self.assertEqual(ci_plan.plan(["e2e/run_gpu_e2e.py"]), (True, "none", "", False, False, True, False, False))
+        self.assertEqual(ci_plan.plan(["e2e/test_gpu_e2e.py"]), (True, "none", "", False, False, True, False, False))
 
-        _, _, _, _, _, edge_gpu, _ = ci_plan.plan(["crates/rvisor-infra-edge/src/lib.rs"])
+        _, _, _, _, _, edge_gpu, _, _ = ci_plan.plan(["crates/rvisor-infra-edge/src/lib.rs"])
         self.assertFalse(edge_gpu)
 
     def test_vivid_crates_select_vivid_step(self):
-        for path in ("crates/rvisor-vivid/src/lib.rs", "crates/rvisor-kernel-platform/src/lib.rs"):
-            check, tests, test_filter, _stack, _warden, _gpu, vivid = ci_plan.plan([path])
+        for path in (
+            "crates/rvisor-vivid/src/lib.rs",
+            "crates/rvisor-kernel-platform/src/lib.rs",
+            "crates/rvisor-guest/src/bin/rvisor-vivid-agent.rs",
+            "crates/rvisor-protocol/src/lib.rs",
+        ):
+            check, tests, test_filter, _stack, _warden, _gpu, vivid, _ = ci_plan.plan([path])
             self.assertTrue(check, path)
             self.assertEqual(tests, "--workspace", path)
             self.assertTrue(vivid, path)
             self.assertIn("package(rvisor-vivid)", test_filter, path)
 
-        _, _, _, _, _, _, blob_vivid = ci_plan.plan(["crates/rvisor-blob/src/lib.rs"])
-        self.assertFalse(blob_vivid)
+        _, _, _, _, _, _, newc_vivid, _ = ci_plan.plan(["crates/xtask/src/newc.rs"])
+        self.assertTrue(newc_vivid)
 
-        _, _, _, _, _, _, md_vivid = ci_plan.plan(["README.md"])
+        _, _, _, _, _, _, lease_vivid, _ = ci_plan.plan(["crates/rvisor-lease/src/lib.rs"])
+        self.assertFalse(lease_vivid)
+
+        _, _, _, _, _, _, md_vivid, _ = ci_plan.plan(["README.md"])
         self.assertFalse(md_vivid)
+
+    def test_edge_step_selection(self):
+        for path, expected in (
+            ("crates/rvisor-infra-edge/src/lib.rs", True),
+            ("crates/rvisor-worker-switch/src/lib.rs", True),
+            ("crates/rvisor-sdk/src/lib.rs", False),
+            ("README.md", False),
+        ):
+            with self.subTest(path=path):
+                *_, edge = ci_plan.plan([path])
+                self.assertEqual(edge, expected)
 
     def test_mixed_docs_and_code_is_the_code(self):
         self.assertEqual(ci_plan.plan(["docs/x.md", "crates/rvisor-guest/src/lib.rs"]), ci_plan.plan(["crates/rvisor-guest/src/lib.rs"]))
 
-    def test_main_all_emits_seven_output_lines(self):
+    def test_main_all_emits_eight_output_lines(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             ci_plan.main(["--all"])
-        self.assertEqual(out.getvalue(), "check=true\ntests=--workspace\ntest_filter=\nstack=true\nwarden=true\ngpu=true\nvivid=true\n")
+        self.assertEqual(out.getvalue(), "check=true\ntests=--workspace\ntest_filter=\nstack=true\nwarden=true\ngpu=true\nvivid=true\nedge=true\n")
 
     def test_main_files_emits_test_filter_for_partial_crate_diff(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             ci_plan.main(["--files", "crates/rvisor-guest/src/lib.rs"])
         lines = dict(line.split("=", 1) for line in out.getvalue().splitlines())
-        self.assertEqual(list(lines.keys()), ["check", "tests", "test_filter", "stack", "warden", "gpu", "vivid"])
+        self.assertEqual(list(lines.keys()), ["check", "tests", "test_filter", "stack", "warden", "gpu", "vivid", "edge"])
         self.assertEqual(lines["check"], "true")
         self.assertEqual(lines["tests"], "--workspace")
         self.assertIn("package(rvisor-guest)", lines["test_filter"])
@@ -182,7 +201,7 @@ class Queue(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_EVENT_PATH": event}), contextlib.redirect_stdout(out):
             ci_plan.main(["--event"])
-        self.assertEqual(out.getvalue(), "check=false\ntests=none\ntest_filter=\nstack=false\nwarden=false\ngpu=false\nvivid=false\n")
+        self.assertEqual(out.getvalue(), "check=false\ntests=none\ntest_filter=\nstack=false\nwarden=false\ngpu=false\nvivid=false\nedge=false\n")
 
 
 if __name__ == "__main__":

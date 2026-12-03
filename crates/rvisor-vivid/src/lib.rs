@@ -60,6 +60,11 @@ pub mod mmio;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub mod monitor;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod output;
 #[cfg(all(
     target_os = "linux",
@@ -139,3 +144,8 @@ pub use queue::{Buffer, DescriptorChain, Queue};
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use ram_image::{RamImage, RamPiece};
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub use snapshot::snapshot_view_digest;

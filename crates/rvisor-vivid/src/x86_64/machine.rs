@@ -19,8 +19,8 @@ use crate::x86_64::layout::{
 };
 
 pub use crate::machine::{
-    AgentChannelConfig, ConsoleConfig, ExitCounters, ExtraDevices, FatalExit, MachineConfig,
-    MachineExit,
+    AgentChannelConfig, ConsoleConfig, ExitCounters, ExtraDevices, FatalExit, LazyMapped,
+    MachineConfig, MachineExit, Mapped, MappedMemory, MappedPrepare, MappedResolver, MappedSink,
 };
 pub use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY};
 
@@ -151,7 +151,21 @@ fn handle_pio(
 impl VividArch for X86_64 {
     const MAX_VCPUS: u8 = MAX_VCPUS;
     const VIRTIO_MMIO_SIZE: u64 = VIRTIO_MMIO_SIZE;
-    const SNAPSHOT_MAGIC: &'static [u8; 8] = b"RVVMDX64";
+    const SNAPSHOT_MAGIC: &'static [u8; 8] = crate::snapshot::X86_64_MAGIC;
+
+    fn physical_address_end(view: &[u8]) -> Result<u64, Error> {
+        let bits = Self::gpa_bits(view).map_err(Error::Platform)?;
+        1u64.checked_shl(u32::from(bits))
+            .ok_or(Error::Platform(PlatformError::InvalidArgument))
+    }
+
+    fn restore_accesses(
+        config: &(Self::VmConfig, Vec<Self::VcpuConfig>),
+        view: &[u8],
+        state: &[u8],
+    ) -> Result<Vec<(u64, u64)>, PlatformError> {
+        X86_64::restore_guest_ranges(config, view, state)
+    }
 
     fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
         ram_regions(ram_bytes)
@@ -202,6 +216,7 @@ impl VividArch for X86_64 {
             &BootConfig {
                 ram_bytes: params.ram_bytes,
                 vcpus: params.vcpus,
+                initrd: params.initrd,
                 cmdline: &cmdline,
                 kernel,
             },
@@ -283,6 +298,7 @@ mod tests {
             MachineConfig {
                 ram_bytes: 32 * 1024 * 1024,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 0,
@@ -302,6 +318,7 @@ mod tests {
             MachineConfig {
                 ram_bytes: 32 * 1024 * 1024,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::new(),
                 console: ConsoleConfig {
                     output_capacity: 64,
@@ -322,6 +339,7 @@ mod tests {
                 MachineConfig {
                     ram_bytes: 32 * 1024 * 1024,
                     vcpus: 1,
+                    initrd: None,
                     extra_cmdline: String::new(),
                     console: ConsoleConfig {
                         output_capacity: 64,

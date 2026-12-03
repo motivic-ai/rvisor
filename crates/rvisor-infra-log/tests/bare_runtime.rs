@@ -41,11 +41,12 @@ fn create(runtime: JobRuntime, request_id: u8) -> JobCreateRequest {
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
 /// Create a job with `runtime`, place it and record its exit.
-fn finished_job(log: &mut ShardLog, runtime: JobRuntime) -> JobId {
+fn stopped_job(log: &mut ShardLog, runtime: JobRuntime) -> JobId {
     let term = LeaderTerm(1);
     let jid = log
         .append_create(term, create(runtime, 1), 1_000)
@@ -61,7 +62,7 @@ fn finished_job(log: &mut ShardLog, runtime: JobRuntime) -> JobId {
         ExitRecord {
             record_version: RECORD_VERSION,
             job_id: jid,
-            reason: ExitReason::Exited,
+            reason: ExitReason::Moved,
             worker_id: 7,
             epoch: PlacementEpoch(1),
             attempt: Attempt(1),
@@ -91,7 +92,7 @@ fn resume_of(jid: JobId, runtime: JobRuntime) -> JobCreateRequest {
 fn resume_must_keep_the_runtime_the_job_was_created_with() {
     let mut log = ShardLog::in_memory(0, LeaderTerm(1));
     let term = LeaderTerm(1);
-    let jid = finished_job(&mut log, JobRuntime::Bare);
+    let jid = stopped_job(&mut log, JobRuntime::Bare);
     let resume = resume_of(jid, JobRuntime::Rvisor);
     assert!(matches!(
         log.append_create(term, resume, 3_000).unwrap_err(),
@@ -149,9 +150,10 @@ fn wal_replay_refuses_a_resume_with_another_runtime() {
     let term = LeaderTerm(1);
     {
         let mut log = ShardLog::open(&tmp.0, 0, term).unwrap();
-        let jid = finished_job(&mut log, JobRuntime::Rvisor);
-        log.append_create(term, resume_of(jid, JobRuntime::Rvisor), 3_000)
-            .unwrap();
+        let jid = stopped_job(&mut log, JobRuntime::Rvisor);
+        let mut resume = resume_of(jid, JobRuntime::Rvisor);
+        resume.manifest_digest = [0x33; 32];
+        log.append_create(term, resume, 3_000).unwrap();
         log.sync().unwrap();
     }
     assert!(ShardLog::open(&tmp.0, 0, term).is_ok());

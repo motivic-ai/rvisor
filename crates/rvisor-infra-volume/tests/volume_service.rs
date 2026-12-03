@@ -485,6 +485,7 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
             epoch,
             ino_start,
             ino_count,
+            ..
         } => (epoch, ino_start, ino_count),
         other => panic!("unexpected: {other:?}"),
     };
@@ -516,6 +517,36 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
     let file1_ino = ino_start + 1;
     let file2_ino = ino_start + 2;
     let data1 = b"created-under-dir-lease-nested".to_vec();
+    let link = |inode, name: &str, target: &[u8]| DirBatchOp::Symlink {
+        parent: sub_ino,
+        inode,
+        name: name.into(),
+        target: target.to_vec(),
+        mode: 0o777,
+        uid: 0,
+        gid: 0,
+        mtime_unix_ms: 10_002,
+    };
+    for target in [b"a\0b".to_vec(), vec![b'x'; 4096]] {
+        let bad_batch = VolumeRequest::PublishDirBatch {
+            dir_inode: dir_a,
+            epoch: dir_ep,
+            ops: vec![DirBatchOp::Symlink {
+                parent: dir_a,
+                inode: ino_start,
+                name: "bad-link".into(),
+                target,
+                mode: 0o777,
+                uid: 0,
+                gid: 0,
+                mtime_unix_ms: 10_002,
+            }],
+        };
+        assert!(matches!(
+            call(&svc, sess_a, 31, bad_batch),
+            Err(VolumeError::InvalidArgument(_))
+        ));
+    }
     let batch1 = call(
         &svc,
         sess_a,
@@ -533,6 +564,7 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
                     gid: 0,
                     mtime_unix_ms: 10_002,
                 },
+                link(ino_start + 3, "relative", b"../../x"),
                 DirBatchOp::CreateFile {
                     parent: sub_ino,
                     inode: file1_ino,
@@ -548,7 +580,7 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
         },
     )
     .unwrap();
-    assert_eq!(batch1, VolumeResponse::PublishDirBatch { applied: 2 });
+    assert_eq!(batch1, VolumeResponse::PublishDirBatch { applied: 3 });
 
     // Nested dir `sub` is automatically leased to Job A: Job B's Lookup, Readdir, and Getattr
     // on BOTH `dir_a` and `sub` trigger DirRecall and return DirLeasePendingRecall!
@@ -594,17 +626,20 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
         VolumeRequest::PublishDirBatch {
             dir_inode: dir_a,
             epoch: dir_ep,
-            ops: vec![DirBatchOp::CreateFile {
-                parent: dir_a,
-                inode: file2_ino,
-                name: "top.txt".into(),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                extents: vec![put_extent(&*store, 0, &data2)],
-                size: data2.len() as u64,
-                mtime_unix_ms: 10_005,
-            }],
+            ops: vec![
+                link(ino_start + 4, "absolute", b"/etc/passwd"),
+                DirBatchOp::CreateFile {
+                    parent: dir_a,
+                    inode: file2_ino,
+                    name: "top.txt".into(),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    extents: vec![put_extent(&*store, 0, &data2)],
+                    size: data2.len() as u64,
+                    mtime_unix_ms: 10_005,
+                },
+            ],
         },
     )
     .unwrap();
@@ -628,6 +663,26 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
     assert_eq!(names, vec!["sub", "top.txt"]);
     assert_eq!(svc.read_file_bytes(vol, file1_ino).unwrap(), data1);
     assert_eq!(svc.read_file_bytes(vol, file2_ino).unwrap(), data2);
+
+    for (name, target) in [
+        ("relative", b"../../x".as_slice()),
+        ("absolute", b"/etc/passwd"),
+    ] {
+        let VolumeResponse::Attr { attr } = call(
+            &svc,
+            sess_b,
+            0,
+            VolumeRequest::Lookup {
+                parent: sub_ino,
+                name: name.into(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected symlink")
+        };
+        assert_eq!(attr.kind, rvisor_infra_volume::FileKind::Symlink);
+        assert_eq!(attr.symlink_target.as_deref(), Some(target));
+    }
 
     // Cycle detection on Rename: moving `dir_a` into its own descendant `sub` MUST fail!
     let loop_err = call(
@@ -3887,6 +3942,172 @@ fn open_session_enforces_volume_tenant_isolation_and_replay() {
 }
 
 #[test]
+fn symlink_target_bounds_ownership_quota_snapshot_and_wal_replay() {
+    let dir = TempDir::new("symlink-wal");
+    let clock = Arc::new(ManualClock::new(100));
+    let (store, log, svc) = make_service(&dir, clock.clone(), None, VolumeServiceConfig::default());
+    svc.create_volume(
+        1,
+        VolumeConfig {
+            max_bytes: 4095,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let (session, _, _) = svc
+        .open_session(1, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    let create = |name: &str, target: Vec<u8>| VolumeRequest::Symlink {
+        parent: ROOT_INODE,
+        name: name.into(),
+        target,
+        mode: 0o777,
+        uid: 12,
+        gid: 34,
+    };
+    for (seq, target) in [vec![], vec![b'x'; 4096], b"a\0b".to_vec()]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(matches!(
+            call(&svc, session, seq as u64 + 1, create("link", target)),
+            Err(VolumeError::InvalidArgument(_))
+        ));
+    }
+    let target = vec![0xff; 4095];
+    let VolumeResponse::Attr { attr } =
+        call(&svc, session, 4, create("link", target.clone())).unwrap()
+    else {
+        panic!("expected symlink attributes")
+    };
+    assert_eq!(attr.kind, rvisor_infra_volume::FileKind::Symlink);
+    assert_eq!(
+        (attr.uid, attr.gid, attr.size, attr.nlink),
+        (12, 34, 4095, 1)
+    );
+    for (seq, mode, size) in [(5, Some(0o600), None), (6, None, Some(1))] {
+        assert!(matches!(
+            call(
+                &svc,
+                session,
+                seq,
+                VolumeRequest::Setattr {
+                    inode: attr.inode,
+                    mode,
+                    size,
+                    uid: None,
+                    gid: None,
+                    atime_unix_ms: None,
+                    mtime_unix_ms: None
+                }
+            ),
+            Err(VolumeError::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        call(&svc, session, 7, create("link", vec![1])),
+        Err(VolumeError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        call(&svc, session, 8, create("more", vec![1])),
+        Err(VolumeError::QuotaExceeded { .. })
+    ));
+    for key in ["link", "link/child"] {
+        let result = call(
+            &svc,
+            0,
+            0,
+            VolumeRequest::ImportBucketPrefix {
+                volume_id: 1,
+                grant_id: 1,
+                bucket: "bucket".into(),
+                prefix: String::new(),
+                target_dir: ROOT_INODE,
+                objects: vec![rvisor_infra_volume::ImportedBucketObject {
+                    key: key.into(),
+                    size: 0,
+                    pin: ExternalPin::ETag("empty".into()),
+                    mtime_unix_ms: 100,
+                }],
+                eager: false,
+            },
+        );
+        if key == "link" {
+            assert!(matches!(result, Err(VolumeError::AlreadyExists(_))));
+        } else {
+            assert!(matches!(result, Err(VolumeError::NotDir(_))));
+        }
+    }
+    let VolumeResponse::Attr { attr: expected } = call(
+        &svc,
+        session,
+        9,
+        VolumeRequest::Setattr {
+            inode: attr.inode,
+            mode: None,
+            size: None,
+            uid: Some(56),
+            gid: Some(78),
+            mtime_unix_ms: Some(432),
+            atime_unix_ms: Some(123),
+        },
+    )
+    .unwrap() else {
+        panic!("expected updated symlink attributes")
+    };
+    assert_eq!(
+        (
+            expected.uid,
+            expected.gid,
+            expected.mtime_unix_ms,
+            expected.atime_unix_ms
+        ),
+        (56, 78, 432, 123)
+    );
+    assert_eq!(expected.symlink_target.as_deref(), Some(target.as_slice()));
+    let (_, root, _) = svc.snapshot_volume(1, false).unwrap();
+    let (tree, _) = VolumeTreeSnapshot::load(&*store, root).unwrap();
+    let node = &tree.inodes[&attr.inode];
+    assert_eq!(node.attr, expected);
+    assert!(node.extents.is_empty() && node.entries.is_empty());
+    let mut legacy = store.get_index(&root).unwrap();
+    legacy.payload[..2].copy_from_slice(&1u16.to_le_bytes());
+    let (old_root, _) = store.put_index(&legacy).unwrap();
+    assert!(matches!(
+        VolumeTreeSnapshot::load(&*store, old_root),
+        Err(VolumeError::Wire(WireError::UnsupportedVersion(1)))
+    ));
+    drop((svc, log, store));
+
+    let (_, _, reopened) = make_service(&dir, clock, None, VolumeServiceConfig::default());
+    assert_eq!(
+        call(
+            &reopened,
+            session,
+            10,
+            VolumeRequest::Lookup {
+                parent: ROOT_INODE,
+                name: "link".into(),
+            }
+        )
+        .unwrap(),
+        VolumeResponse::Attr { attr: expected }
+    );
+    call(
+        &reopened,
+        session,
+        11,
+        VolumeRequest::Unlink {
+            parent: ROOT_INODE,
+            name: "link".into(),
+            is_dir: false,
+        },
+    )
+    .unwrap();
+    call(&reopened, session, 12, create("replacement", target)).unwrap();
+}
+
+#[test]
 fn local_wal_refuses_v1_log_command_at_startup() {
     let dir = TempDir::new("local-wal-v1");
     let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).unwrap());
@@ -5445,4 +5666,299 @@ fn announce_pause_lowering_deadline_reschedules_pending_recalls() {
     assert_eq!(svc.tick_timeouts().unwrap(), 0);
     clock.advance_ms(1);
     assert_eq!(svc.tick_timeouts().unwrap(), 1);
+}
+
+fn refused_import_error_after_replay_check(keys: &[&str], max_inodes: u64) -> VolumeError {
+    let dir = TempDir::new("atomic-import");
+    let clock = Arc::new(ManualClock::new(10));
+    let (store, log, svc) = make_service(&dir, clock.clone(), None, VolumeServiceConfig::default());
+    svc.create_volume(
+        1,
+        VolumeConfig {
+            max_inodes,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let before = log.last_index();
+    let result = call(
+        &svc,
+        0,
+        0,
+        VolumeRequest::ImportBucketPrefix {
+            volume_id: 1,
+            grant_id: 1,
+            bucket: "bucket".into(),
+            prefix: String::new(),
+            target_dir: ROOT_INODE,
+            eager: false,
+            objects: keys
+                .iter()
+                .map(|key| rvisor_infra_volume::ImportedBucketObject {
+                    key: (*key).into(),
+                    size: 0,
+                    pin: ExternalPin::ETag("empty".into()),
+                    mtime_unix_ms: 10,
+                })
+                .collect(),
+        },
+    );
+    let error = result.expect_err("import must be refused");
+    assert_eq!(log.last_index(), before);
+    drop((svc, log, store));
+    let (_, _, svc) = make_service(&dir, clock, None, VolumeServiceConfig::default());
+    let (sid, _, _) = svc
+        .open_session(1, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    assert_eq!(
+        call(&svc, sid, 1, VolumeRequest::Readdir { dir: ROOT_INODE }).unwrap(),
+        VolumeResponse::Readdir { entries: vec![] }
+    );
+    error
+}
+
+#[test]
+fn import_rejects_file_directory_conflicts_before_appending() {
+    assert!(matches!(
+        refused_import_error_after_replay_check(&["a", "a/b"], 0),
+        VolumeError::NotDir(_)
+    ));
+    assert!(matches!(
+        refused_import_error_after_replay_check(&["a/b", "a"], 0),
+        VolumeError::IsDir(_)
+    ));
+}
+
+#[test]
+fn import_counts_intermediate_directories_before_appending() {
+    assert!(matches!(
+        refused_import_error_after_replay_check(&["a/b"], 2),
+        VolumeError::QuotaExceeded {
+            kind: QuotaKind::Inodes,
+            used: 3,
+            limit: 2
+        }
+    ));
+}
+
+fn assert_symlink_charge_refused(batch: bool, max_bytes: u64) {
+    let dir = TempDir::new("link-quota");
+    let (_, log, svc) = make_service(
+        &dir,
+        Arc::new(ManualClock::new(1)),
+        None,
+        VolumeServiceConfig::default(),
+    );
+    svc.create_volume(
+        1,
+        VolumeConfig {
+            max_bytes,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let (sid, _, _) = svc
+        .open_session(1, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    let VolumeResponse::Attr { attr } = call(
+        &svc,
+        sid,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "sparse".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap() else {
+        panic!("expected attr")
+    };
+    call(
+        &svc,
+        sid,
+        2,
+        VolumeRequest::Setattr {
+            inode: attr.inode,
+            size: Some(u64::MAX),
+            mode: None,
+            uid: None,
+            gid: None,
+            atime_unix_ms: None,
+            mtime_unix_ms: None,
+        },
+    )
+    .unwrap();
+    let request = if batch {
+        let VolumeResponse::DirLeaseGranted {
+            epoch, ino_start, ..
+        } = call(
+            &svc,
+            sid,
+            3,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: ROOT_INODE,
+                reserved_ino_count: 1,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected lease")
+        };
+        VolumeRequest::PublishDirBatch {
+            dir_inode: ROOT_INODE,
+            epoch,
+            ops: vec![DirBatchOp::Symlink {
+                parent: ROOT_INODE,
+                inode: ino_start,
+                name: "link".into(),
+                mode: 0o777,
+                uid: 1,
+                gid: 2,
+                target: vec![1],
+                mtime_unix_ms: 1,
+            }],
+        }
+    } else {
+        VolumeRequest::Symlink {
+            parent: ROOT_INODE,
+            name: "link".into(),
+            mode: 0o777,
+            uid: 1,
+            gid: 2,
+            target: vec![1],
+        }
+    };
+    let before = log.last_index();
+    assert!(matches!(
+        call(&svc, sid, 4, request),
+        Err(VolumeError::QuotaExceeded {
+            kind: QuotaKind::Bytes,
+            ..
+        })
+    ));
+    assert_eq!(log.last_index(), before);
+    assert!(matches!(
+        call(
+            &svc,
+            sid,
+            5,
+            VolumeRequest::Lookup {
+                parent: ROOT_INODE,
+                name: "link".into()
+            }
+        ),
+        Err(VolumeError::NotFound(_))
+    ));
+}
+
+#[test]
+fn symlink_charge_rejects_byte_counter_overflow() {
+    for limit in [u64::MAX, 0] {
+        assert_symlink_charge_refused(false, limit);
+    }
+}
+
+#[test]
+fn leased_symlink_charge_rejects_byte_counter_overflow() {
+    for limit in [u64::MAX, 0] {
+        assert_symlink_charge_refused(true, limit);
+    }
+}
+
+#[test]
+fn replay_rejects_flushed_roots_with_unsupported_tree_payloads() {
+    let dir = TempDir::new("flushed-root-version");
+    let clock = Arc::new(ManualClock::new(1));
+    let (store, log, svc) = make_service(&dir, clock.clone(), None, VolumeServiceConfig::default());
+    svc.create_volume(1, VolumeConfig::default()).unwrap();
+    let root = svc.flush_volume(1).unwrap();
+    drop(svc);
+    let mut index = store.get_index(&root).unwrap();
+    index.payload[..2].copy_from_slice(&1u16.to_le_bytes());
+    let (old, _) = store.put_index(&index).unwrap();
+    let mut record = 5u16.to_le_bytes().to_vec();
+    record.push(9); // RootFlushed
+    record.extend(1u64.to_le_bytes());
+    record.extend(old.to_bytes());
+    record.extend(log.last_index().to_le_bytes());
+    log.append(&record).unwrap();
+    drop(log);
+    let log = Arc::new(LocalWalVolumeLog::open(dir.path().join("state")).unwrap());
+    assert!(matches!(
+        VolumeService::open(store, log, clock, None, VolumeServiceConfig::default()),
+        Err(VolumeError::Wire(WireError::UnsupportedVersion(1)))
+    ));
+}
+
+#[test]
+fn eager_import_rejects_symlink_ancestor_before_staging_data() {
+    let dir = TempDir::new("import-eager-collision");
+    let bucket = Arc::new(InMemoryBucketStore::new());
+    bucket.create_bucket("b", false);
+    bucket
+        .put_object("b", "link/child", b"twelve bytes", 1)
+        .unwrap();
+    let (store, log, svc) = make_service(
+        &dir,
+        Arc::new(ManualClock::new(10)),
+        Some(bucket),
+        VolumeServiceConfig::default(),
+    );
+    svc.create_volume(1, VolumeConfig::default()).unwrap();
+    let (sid, _, _) = svc
+        .open_session(1, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    call(
+        &svc,
+        sid,
+        1,
+        VolumeRequest::Symlink {
+            parent: ROOT_INODE,
+            name: "link".into(),
+            target: b"s".to_vec(),
+            mode: 0o777,
+            uid: 0,
+            gid: 0,
+        },
+    )
+    .unwrap();
+    let before = log.last_index();
+    for objects in [
+        vec![],
+        vec![rvisor_infra_volume::ImportedBucketObject {
+            key: "link/child".into(),
+            size: 12,
+            pin: ExternalPin::ETag("invalid-if-fetched".into()),
+            mtime_unix_ms: 1,
+        }],
+    ] {
+        assert!(matches!(
+            call(
+                &svc,
+                0,
+                0,
+                VolumeRequest::ImportBucketPrefix {
+                    volume_id: 1,
+                    grant_id: 1,
+                    bucket: "b".into(),
+                    prefix: String::new(),
+                    target_dir: ROOT_INODE,
+                    eager: true,
+                    objects
+                }
+            ),
+            Err(VolumeError::NotDir(_))
+        ));
+    }
+    assert_eq!(log.last_index(), before);
+    assert_eq!(
+        store
+            .list(Some(rvisor_protocol::BlobClass::Data))
+            .unwrap()
+            .len(),
+        0
+    );
 }

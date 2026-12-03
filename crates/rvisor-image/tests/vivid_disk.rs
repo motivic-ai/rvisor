@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{self, Permissions};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 use rvisor_blob::LocalDirStore;
 use rvisor_image::{
     ImageError, ROOT_DISK_BLOCK_SIZE, RootDiskOptions, RootDiskOverlayEntry, RootDiskOverlayKind,
-    RootDiskTools, XATTR_SECURITY_CAPABILITY, build_root_disk, build_root_disk_with_tools,
-    min_root_disk_size, root_disk_key, root_disk_tools, root_disk_tools_in,
+    RootDiskTools, RootDiskWriter, XATTR_SECURITY_CAPABILITY, build_root_disk,
+    build_root_disk_with_tools, min_root_disk_size, root_disk_key, root_disk_tools,
+    root_disk_tools_in,
 };
 
 #[path = "support/vivid_images.rs"]
 mod vivid_images;
-use vivid_images::{ImageTreeBuilder, NodeSpec, build_synthetic_image};
+use vivid_images::{ImageTreeBuilder, NodeSpec, build_rich_image, build_synthetic_image};
 
 struct TempDir {
     path: PathBuf,
@@ -276,127 +277,17 @@ fn dir_entry_count(dir: &Path) -> usize {
 
 /// Build the comprehensive test image covering all inode types, modes, owners, xattrs, hard links,
 /// sparse files, symlinks, and timestamps.
-fn build_rich_image(
-    store: &LocalDirStore,
-) -> (rvisor_blob::BlobId, rvisor_image::ImageIndex, Vec<u8>) {
-    let mut b = ImageTreeBuilder::new();
-    b.root_spec(NodeSpec::dir(0o755).mtime(1_700_000_000, 0));
-
-    // Nested directories with distinct modes, owners, mtimes, and xattrs.
-    b.add_dir(
-        &[b"etc", b"app"],
-        NodeSpec::dir(0o750)
-            .owner(100, 200)
-            .mtime(315_532_800, 0) // 1980-01-01
-            .xattr(b"user.dir.tag", b"nested-dir-value"),
-    );
-    b.add_dir(&[b"var", b"tmp"], NodeSpec::dir(0o1777).owner(0, 0));
-    b.add_dir(&[b"var", b"shared"], NodeSpec::dir(0o2750).owner(500, 600));
-    // Mode 0000 directory: staging must still be readable/removable by the invoking user!
-    b.add_dir(
-        &[b"opt", b"restricted"],
-        NodeSpec::dir(0o000).owner(1234, 5678),
-    );
-    b.add_file(
-        store,
-        &[b"opt", b"restricted", b"secret"],
-        b"inside-0000-dir",
-        NodeSpec::file(0o000).owner(1234, 5678),
-    );
-
-    // Empty file.
-    b.add_file(
-        store,
-        &[b"empty"],
-        b"",
-        NodeSpec::file(0o644).mtime(0, 0), // 1970-01-01
-    );
-
-    // Multi-megabyte file with non-block-aligned size (3 MiB + 137 bytes).
-    let big_len = 3 * 1024 * 1024 + 137;
-    let mut big_bytes = vec![0u8; big_len];
-    for (i, byte) in big_bytes.iter_mut().enumerate() {
-        *byte = ((i.wrapping_mul(131) ^ (i >> 7) ^ 0x5a) as u8) | 1;
-    }
-    b.add_file(
-        store,
-        &[b"big.bin"],
-        &big_bytes,
-        NodeSpec::file(0o640).owner(1000, 1000),
-    );
-
-    // Sparse-looking file of zeros (2 MiB).
-    b.add_sparse_file(
-        store,
-        &[b"zeros.bin"],
-        2 * 1024 * 1024,
-        &[],
-        NodeSpec::file(0o644),
-    );
-
-    // Short symlink (<= 60 bytes) and long symlink (> 60 bytes).
-    b.add_symlink(
-        &[b"short.lnk"],
-        b"/empty",
-        NodeSpec::symlink()
-            .owner(42, 43)
-            .xattr(b"user.sym.tag", b"short-sym"),
-    );
-    let long_target = format!("/etc/app/{}", "target_segment_".repeat(6));
-    assert!(long_target.len() > 60);
-    b.add_symlink(&[b"long.lnk"], long_target.as_bytes(), NodeSpec::symlink());
-
-    // Hard link pair with setuid mode, non-root owner, and xattrs (security.capability + user.*).
-    let vfs_cap_v2: [u8; 20] = [
-        0x01, 0x00, 0x00, 0x02, // VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE
-        0x00, 0x20, 0x00, 0x00, // CAP_NET_RAW
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
-    let hard_node = b.add_file(
-        store,
-        &[b"hard", b"a"],
-        b"shared-hardlink-payload",
-        NodeSpec::file(0o4755)
-            .owner(100_000, 200_000)
-            .mtime(4_102_444_800, 123_456_789) // 2100-01-01 + nsec
-            .xattr(XATTR_SECURITY_CAPABILITY, vfs_cap_v2)
-            .xattr(b"user.rvisor.meta", b"val\x00with\xffbinary"),
-    );
-    b.add_hardlink(&[b"hard", b"b"], hard_node);
-
-    // Pre-epoch mtime (-1 = 1969-12-31 23:59:59).
-    b.add_file(
-        store,
-        &[b"pre_epoch"],
-        b"1969",
-        NodeSpec::file(0o644).mtime(-1, 0),
-    );
-
-    // FIFO + hard-linked FIFO pair + char device + block device.
-    let fifo = b.add_fifo(
-        &[b"dev", b"pipe_a"],
-        NodeSpec::file(0o640)
-            .owner(10, 20)
-            .xattr(b"user.fifo.tag", b"fifo-val"),
-    );
-    b.add_hardlink(&[b"dev", b"pipe_b"], fifo);
-
-    b.add_char_device(
-        &[b"dev", b"null"],
-        1,
-        3,
-        NodeSpec::file(0o666)
-            .owner(0, 5)
-            .xattr(b"user.dev.tag", b"chr-val"),
-    );
-    b.add_block_device(&[b"dev", b"loop0"], 7, 0, NodeSpec::file(0o660).owner(0, 6));
-
-    let (id, index) = b.finish(store);
-    (id, index, big_bytes)
+#[test]
+fn rich_image_attributes_content_links_devices_xattrs_and_mtimes() {
+    rich_image(RootDiskWriter::Tools);
 }
 
 #[test]
-fn rich_image_attributes_content_links_devices_xattrs_and_mtimes() {
+fn native_rich_image_attributes_content_links_devices_xattrs_and_mtimes() {
+    rich_image(RootDiskWriter::Native);
+}
+
+fn rich_image(writer: RootDiskWriter) {
     let tmp = TempDir::new("rich");
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
     let work_dir = tmp.path.join("work");
@@ -409,7 +300,8 @@ fn rich_image_attributes_content_links_devices_xattrs_and_mtimes() {
 
     // Build with a 32 MiB sparse size so we can also observe sparse allocation < apparent size.
     let disk_size = min_size.max(32 * 1024 * 1024);
-    let opts = RootDiskOptions::new(disk_size, work_dir.clone());
+    let mut opts = RootDiskOptions::new(disk_size, work_dir.clone());
+    opts.writer = writer;
     let out = tmp.path.join("rich.ext4");
 
     let stats = build_root_disk(&store, &image_id, &opts, &out).expect("build_root_disk");
@@ -584,6 +476,15 @@ fn rich_image_attributes_content_links_devices_xattrs_and_mtimes() {
 
 #[test]
 fn special_names_and_refused_names() {
+    special_names_and_refused_names_with(RootDiskWriter::Tools);
+}
+
+#[test]
+fn native_special_names_and_refused_names() {
+    special_names_and_refused_names_with(RootDiskWriter::Native);
+}
+
+fn special_names_and_refused_names_with(writer: RootDiskWriter) {
     let tmp = TempDir::new("names");
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
     let work_dir = tmp.path.join("work");
@@ -632,7 +533,7 @@ fn special_names_and_refused_names() {
 
     let (image_id, index) = b.finish(&store);
     let size = min_root_disk_size(&index, &[]).expect("min size");
-    let opts = RootDiskOptions::new(size, work_dir.clone());
+    let opts = options(writer, size, work_dir.clone());
     let out = tmp.path.join("names.ext4");
 
     build_root_disk(&store, &image_id, &opts, &out).expect("build names disk");
@@ -696,7 +597,7 @@ fn special_names_and_refused_names() {
         let err = build_root_disk(
             &store,
             &bad_id,
-            &RootDiskOptions::new(4 * 1024 * 1024, bad_work.clone()),
+            &options(writer, 4 * 1024 * 1024, bad_work.clone()),
             &bad_out,
         )
         .expect_err("refused name must fail");
@@ -719,6 +620,15 @@ fn special_names_and_refused_names() {
 
 #[test]
 fn overlay_add_replace_and_refusals() {
+    overlay_add_replace_and_refusals_with(RootDiskWriter::Tools);
+}
+
+#[test]
+fn native_overlay_add_replace_and_refusals() {
+    overlay_add_replace_and_refusals_with(RootDiskWriter::Native);
+}
+
+fn overlay_add_replace_and_refusals_with(writer: RootDiskWriter) {
     let tmp = TempDir::new("overlay");
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
     let work_dir = tmp.path.join("work");
@@ -785,7 +695,7 @@ fn overlay_add_replace_and_refusals() {
     ];
 
     let size = min_root_disk_size(&index, &overlay).expect("min_root_disk_size");
-    let mut opts = RootDiskOptions::new(size, work_dir.clone());
+    let mut opts = options(writer, size, work_dir.clone());
     opts.overlay = overlay;
     let out = tmp.path.join("overlay.ext4");
 
@@ -916,8 +826,7 @@ fn overlay_add_replace_and_refusals() {
     ];
 
     for (label, bad_entry) in bad_overlays {
-        let mut bad_opts =
-            RootDiskOptions::new(4 * 1024 * 1024, tmp.path.join(format!("w-{label}")));
+        let mut bad_opts = options(writer, 4 * 1024 * 1024, tmp.path.join(format!("w-{label}")));
         let expected_path = bad_entry.path.clone();
         bad_opts.overlay = vec![bad_entry];
         let bad_out = tmp.path.join(format!("{label}.ext4"));
@@ -937,6 +846,15 @@ fn overlay_add_replace_and_refusals() {
 
 #[test]
 fn determinism_and_root_disk_key() {
+    determinism_and_root_disk_key_with(RootDiskWriter::Tools);
+}
+
+#[test]
+fn native_determinism_and_root_disk_key() {
+    determinism_and_root_disk_key_with(RootDiskWriter::Native);
+}
+
+fn determinism_and_root_disk_key_with(writer: RootDiskWriter) {
     let tmp = TempDir::new("det");
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
     let (image_id, index, _) = build_rich_image(&store);
@@ -950,11 +868,11 @@ fn determinism_and_root_disk_key() {
     }];
     let size = min_root_disk_size(&index, &overlay).expect("min size");
 
-    let mut opts_a = RootDiskOptions::new(size, tmp.path.join("work_alpha"));
+    let mut opts_a = options(writer, size, tmp.path.join("work_alpha"));
     opts_a.overlay = overlay.clone();
     opts_a.tool_timeout = Duration::from_secs(120);
 
-    let mut opts_b = RootDiskOptions::new(size, tmp.path.join("work_beta_longer_name"));
+    let mut opts_b = options(writer, size, tmp.path.join("work_beta_longer_name"));
     opts_b.overlay = overlay;
     opts_b.tool_timeout = Duration::from_secs(240);
 
@@ -994,6 +912,7 @@ fn determinism_and_root_disk_key() {
     let out_b = tmp.path.join("b.ext4");
     build_root_disk(&store, &image_id, &opts_a, &out_a).expect("build a");
     build_root_disk(&store, &image_id, &opts_b, &out_b).expect("build b");
+    run_e2fsck(&out_a);
 
     let bytes_a = fs::read(&out_a).expect("read a");
     let bytes_b = fs::read(&out_b).expect("read b");
@@ -1006,6 +925,15 @@ fn determinism_and_root_disk_key() {
 
 #[test]
 fn size_validation_min_size_and_too_small_error() {
+    size_validation_min_size_and_too_small_error_with(RootDiskWriter::Tools);
+}
+
+#[test]
+fn native_size_validation_min_size_and_too_small_error() {
+    size_validation_min_size_and_too_small_error_with(RootDiskWriter::Native);
+}
+
+fn size_validation_min_size_and_too_small_error_with(writer: RootDiskWriter) {
     let tmp = TempDir::new("size");
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
     let (image_id, index, _) = build_rich_image(&store);
@@ -1021,7 +949,7 @@ fn size_validation_min_size_and_too_small_error() {
     let err = build_root_disk(
         &store,
         &image_id,
-        &RootDiskOptions::new(min_size + 1, work.clone()),
+        &options(writer, min_size + 1, work.clone()),
         &out_unaligned,
     )
     .expect_err("unaligned size must fail");
@@ -1035,7 +963,7 @@ fn size_validation_min_size_and_too_small_error() {
     let err = build_root_disk(
         &store,
         &image_id,
-        &RootDiskOptions::new(too_small, work.clone()),
+        &options(writer, too_small, work.clone()),
         &out_small,
     )
     .expect_err("too-small size must fail");
@@ -1058,7 +986,7 @@ fn size_validation_min_size_and_too_small_error() {
     let stats = build_root_disk(
         &store,
         &image_id,
-        &RootDiskOptions::new(min_size, work.clone()),
+        &options(writer, min_size, work.clone()),
         &out_exact,
     )
     .expect("exact min_root_disk_size must succeed");
@@ -1066,7 +994,7 @@ fn size_validation_min_size_and_too_small_error() {
     run_e2fsck(&out_exact);
 
     // Budget refusals: max_inodes and max_staged_bytes.
-    let mut low_inodes = RootDiskOptions::new(min_size, work.clone());
+    let mut low_inodes = options(writer, min_size, work.clone());
     low_inodes.max_inodes = 2;
     let err = build_root_disk(&store, &image_id, &low_inodes, &out_dir.join("ino.ext4"))
         .expect_err("max_inodes exceeded");
@@ -1078,7 +1006,7 @@ fn size_validation_min_size_and_too_small_error() {
         }
     ));
 
-    let mut low_bytes = RootDiskOptions::new(min_size, work);
+    let mut low_bytes = options(writer, min_size, work);
     low_bytes.max_staged_bytes = 1024;
     let err = build_root_disk(&store, &image_id, &low_bytes, &out_dir.join("bytes.ext4"))
         .expect_err("max_staged_bytes exceeded");
@@ -1313,7 +1241,14 @@ fn measure_synthetic_large_images() {
     }
 }
 
+fn options(writer: RootDiskWriter, size_bytes: u64, work_dir: PathBuf) -> RootDiskOptions {
+    let mut opts = RootDiskOptions::new(size_bytes, work_dir);
+    opts.writer = writer;
+    opts
+}
+
 fn small_disk(
+    writer: RootDiskWriter,
     tmp: &TempDir,
     store: &LocalDirStore,
     image_id: &rvisor_blob::BlobId,
@@ -1321,7 +1256,7 @@ fn small_disk(
     name: &str,
 ) -> PathBuf {
     let out = tmp.path.join(name);
-    let opts = RootDiskOptions::new(64 * 1024 * 1024, work_dir.to_path_buf());
+    let opts = options(writer, 64 * 1024 * 1024, work_dir.to_path_buf());
     build_root_disk(store, image_id, &opts, &out).expect("build_root_disk");
     run_e2fsck(&out);
     out
@@ -1329,6 +1264,19 @@ fn small_disk(
 
 #[test]
 fn hard_linked_symlink_is_one_inode_with_its_metadata_under_every_name() {
+    hard_linked_symlink_is_one_inode_with_its_metadata_under_every_name_with(RootDiskWriter::Tools);
+}
+
+#[test]
+fn native_hard_linked_symlink_is_one_inode_with_its_metadata_under_every_name() {
+    hard_linked_symlink_is_one_inode_with_its_metadata_under_every_name_with(
+        RootDiskWriter::Native,
+    );
+}
+
+fn hard_linked_symlink_is_one_inode_with_its_metadata_under_every_name_with(
+    writer: RootDiskWriter,
+) {
     let tmp = TempDir::new("symlink-links");
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
     let scratch = tmp.path.join("scratch");
@@ -1350,7 +1298,14 @@ fn hard_linked_symlink_is_one_inode_with_its_metadata_under_every_name() {
     b.add_hardlink(&[b"sub", b"s3"], link);
     let (image_id, _) = b.finish(&store);
 
-    let out = small_disk(&tmp, &store, &image_id, &tmp.path.join("work"), "a.ext4");
+    let out = small_disk(
+        writer,
+        &tmp,
+        &store,
+        &image_id,
+        &tmp.path.join("work"),
+        "a.ext4",
+    );
     let first = debugfs_stat(&out, b"/s1", &scratch);
     for path in [b"/s1".as_slice(), b"/s2", b"/sub/s3"] {
         let st = debugfs_stat(&out, path, &scratch);
@@ -1370,12 +1325,72 @@ fn hard_linked_symlink_is_one_inode_with_its_metadata_under_every_name() {
 
     // Nothing of the build's own time or user is on the disk: a later build is the same bytes.
     std::thread::sleep(Duration::from_millis(1100));
-    let again = small_disk(&tmp, &store, &image_id, &tmp.path.join("work2"), "b.ext4");
+    let again = small_disk(
+        writer,
+        &tmp,
+        &store,
+        &image_id,
+        &tmp.path.join("work2"),
+        "b.ext4",
+    );
     assert!(fs::read(&out).unwrap() == fs::read(&again).unwrap());
 }
 
 #[test]
+fn work_directory_and_output_may_be_relative_paths() {
+    let tmp = TempDir::new("relative");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    b.add_file(
+        &store,
+        &[b"f"],
+        b"x",
+        NodeSpec::file(0o644).xattr(b"user.a", b"v"),
+    );
+    let (image_id, _) = b.finish(&store);
+
+    // Deeper than the current directory: from a shallower one the `..` below would reach `/`
+    // from inside the work directory as well, and the relative path would mean the same there.
+    let cwd = std::env::current_dir().expect("current directory");
+    let deep = tmp
+        .path
+        .join(cwd.components().map(|_| "d").collect::<PathBuf>());
+    fs::create_dir_all(&deep).unwrap();
+    let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+    let here = up.join(deep.strip_prefix("/").expect("absolute path"));
+    assert!(here.is_relative());
+
+    let out = small_disk(
+        RootDiskWriter::Tools,
+        &tmp,
+        &store,
+        &image_id,
+        &here.join("work"),
+        "a.ext4",
+    );
+    assert_eq!(debugfs_ea_get(&out, b"/f", b"user.a", &scratch), b"v");
+
+    let out = here.join("b.ext4");
+    let opts = RootDiskOptions::new(64 * 1024 * 1024, deep.join("work2"));
+    build_root_disk(&store, &image_id, &opts, &out).expect("build to a relative path");
+    run_e2fsck(&out);
+}
+
+#[test]
 fn names_of_one_inode_in_several_directories_are_all_on_the_disk() {
+    names_of_one_inode_in_several_directories_are_all_on_the_disk_with(RootDiskWriter::Tools);
+}
+
+#[test]
+fn native_names_of_one_inode_in_several_directories_are_all_on_the_disk() {
+    names_of_one_inode_in_several_directories_are_all_on_the_disk_with(RootDiskWriter::Native);
+}
+
+fn names_of_one_inode_in_several_directories_are_all_on_the_disk_with(writer: RootDiskWriter) {
     let tmp = TempDir::new("links-across-dirs");
     let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
     let scratch = tmp.path.join("scratch");
@@ -1402,7 +1417,14 @@ fn names_of_one_inode_in_several_directories_are_all_on_the_disk() {
     let plain = b.add_symlink(&[b"a", b"t"], b"x", NodeSpec::symlink().owner(3, 4));
     b.add_hardlink(&[b"z", b"t"], plain);
     let (image_id, _) = b.finish(&store);
-    let out = small_disk(&tmp, &store, &image_id, &tmp.path.join("work"), "a.ext4");
+    let out = small_disk(
+        writer,
+        &tmp,
+        &store,
+        &image_id,
+        &tmp.path.join("work"),
+        "a.ext4",
+    );
     one_inode(&out, &[b"/a/t", b"/z/t"], 3, 4, "symlink");
 
     let mut b = ImageTreeBuilder::new();
@@ -1422,7 +1444,14 @@ fn names_of_one_inode_in_several_directories_are_all_on_the_disk() {
     let fifo = b.add_fifo(&[b"a", b"p"], NodeSpec::file(0o640).owner(5, 6));
     b.add_hardlink(&[b"z", b"p"], fifo);
     let (image_id, _) = b.finish(&store);
-    let out = small_disk(&tmp, &store, &image_id, &tmp.path.join("work"), "b.ext4");
+    let out = small_disk(
+        writer,
+        &tmp,
+        &store,
+        &image_id,
+        &tmp.path.join("work"),
+        "b.ext4",
+    );
     let names: [&[u8]; 3] = [b"/a/s", b"/m/n/s", b"/z/s"];
     one_inode(&out, &names, 0, 0, "symlink");
     for name in names {
@@ -1488,7 +1517,14 @@ fn attributes_the_host_adds_to_staged_entries_do_not_reach_the_disk() {
     );
     fs::remove_file(&probe).unwrap();
 
-    let with_acl = small_disk(&tmp, &store, &image_id, &acl_dir, "acl.ext4");
+    let with_acl = small_disk(
+        RootDiskWriter::Tools,
+        &tmp,
+        &store,
+        &image_id,
+        &acl_dir,
+        "acl.ext4",
+    );
     for path in [b"/".as_slice(), b"/f", b"/d", b"/d/g", b"/l"] {
         let list = debugfs_ea_list(&with_acl, path, &scratch);
         assert!(
@@ -1504,6 +1540,7 @@ fn attributes_the_host_adds_to_staged_entries_do_not_reach_the_disk() {
     );
 
     let plain = small_disk(
+        RootDiskWriter::Tools,
         &tmp,
         &store,
         &image_id,
@@ -1668,4 +1705,735 @@ fn device_numbers_and_paths_the_tools_cannot_take_are_refused_by_name() {
         other => panic!("unexpected error for a long path: {other}"),
     }
     assert_eq!(dir_entry_count(&tmp.path.join("work")), 0);
+}
+
+fn native_disk(
+    tmp: &TempDir,
+    store: &LocalDirStore,
+    image_id: &rvisor_blob::BlobId,
+    size_bytes: u64,
+    name: &str,
+) -> PathBuf {
+    let out = tmp.path.join(name);
+    let opts = options(RootDiskWriter::Native, size_bytes, tmp.path.join("work"));
+    build_root_disk(store, image_id, &opts, &out).expect("native build");
+    assert!(
+        !tmp.path.join("work").exists(),
+        "the native writer stages nothing"
+    );
+    run_e2fsck(&out);
+    out
+}
+
+/// The flags word of `stat`, where 0x1000 is a hash-tree directory and 0x80000 an extent map.
+fn inode_flags(img: &Path, path: &str) -> u32 {
+    let text = String::from_utf8_lossy(&run_debugfs_r(img, &format!("stat {path}"))).into_owned();
+    let flags = text.split("Flags: 0x").nth(1).expect("Flags");
+    u32::from_str_radix(flags.split_whitespace().next().expect("flags value"), 16).expect("hex")
+}
+
+#[test]
+fn native_directories_past_one_block_are_hash_trees_the_checker_accepts() {
+    let tmp = TempDir::new("native-dirs");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    // One block: 150 entries of 24 bytes and the two dots.
+    for i in 0..150 {
+        let name = format!("s{i:06}");
+        b.add_file(
+            &store,
+            &[b"small", name.as_bytes()],
+            b"",
+            NodeSpec::file(0o644),
+        );
+    }
+    // One index block over 15 leaves.
+    for i in 0..3000 {
+        let name = format!("m{i:06}");
+        b.add_file(
+            &store,
+            &[b"one-level", name.as_bytes()],
+            b"",
+            NodeSpec::file(0o644),
+        );
+    }
+    // 19 names of 208 bytes to a leaf: 632 leaves, more than one index block points to.
+    for i in 0..12_000 {
+        let name = format!("{i:0200}");
+        b.add_file(
+            &store,
+            &[b"two-level", name.as_bytes()],
+            b"",
+            NodeSpec::file(0o644),
+        );
+    }
+    // Bytes past 0x7f, which the signed and the unsigned hash take differently, and directories
+    // among the entries.
+    for i in 0..600u32 {
+        let mut name = vec![0xff, 0x80, 0xc3, 0xa9];
+        name.extend_from_slice(format!("-{i}").as_bytes());
+        if i % 3 == 0 {
+            b.add_dir(&[b"high-bytes", &name], NodeSpec::dir(0o700));
+        } else {
+            b.add_file(&store, &[b"high-bytes", &name], b"x", NodeSpec::file(0o600));
+        }
+    }
+    let (image_id, index) = b.finish(&store);
+    let size = min_root_disk_size(&index, &[]).expect("min size");
+    let out = native_disk(&tmp, &store, &image_id, size, "dirs.ext4");
+
+    assert_eq!(inode_flags(&out, "/small"), 0x8_0000);
+    for dir in ["/one-level", "/two-level", "/high-bytes"] {
+        assert_eq!(inode_flags(&out, dir), 0x8_1000, "{dir}");
+    }
+    let levels = |dir: &str| {
+        let dump = String::from_utf8_lossy(&run_debugfs_r(&out, &format!("htree_dump {dir}")))
+            .into_owned();
+        let line = dump
+            .lines()
+            .find(|l| l.contains("Indirect levels:"))
+            .expect("levels");
+        line.rsplit(' ').next().expect("value").trim().to_owned()
+    };
+    assert_eq!(levels("/one-level"), "0");
+    assert_eq!(levels("/two-level"), "1");
+
+    assert_eq!(debugfs_stat(&out, b"/small", &scratch).size, 4096);
+    assert_eq!(
+        debugfs_stat(&out, b"/one-level/m002999", &scratch).kind,
+        "regular"
+    );
+    let last = format!("/two-level/{:0200}", 11_999);
+    assert_eq!(
+        debugfs_stat(&out, last.as_bytes(), &scratch).kind,
+        "regular"
+    );
+    let high = debugfs_stat(&out, b"/high-bytes", &scratch);
+    assert_eq!(high.links, 2 + 200, "one link per subdirectory");
+    assert_eq!(
+        debugfs_dump(&out, b"/high-bytes/\xff\x80\xc3\xa9-599", &scratch),
+        b"x"
+    );
+    assert_eq!(
+        debugfs_stat(&out, b"/high-bytes/\xff\x80\xc3\xa9-597", &scratch).kind,
+        "directory"
+    );
+}
+
+#[test]
+fn native_files_with_many_runs_and_a_disk_of_many_groups() {
+    let tmp = TempDir::new("native-files");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+
+    // A block of data every other block: as many extents as blocks.
+    let scattered = |runs: u64| -> (u64, Vec<(u64, Vec<u8>)>) {
+        let chunks = (0..runs)
+            .map(|i| (i * 8192 + 5, format!("run {i}").into_bytes()))
+            .collect();
+        (runs * 8192, chunks)
+    };
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    let mut expected = Vec::new();
+    // Four extents fit in the inode; six take a block; 1,500 take five blocks and one above them.
+    for (name, runs, tree_blocks) in [("four", 4u64, 0u64), ("six", 6, 1), ("many", 1500, 6)] {
+        let (size, chunks) = scattered(runs);
+        let refs: Vec<(u64, &[u8])> = chunks
+            .iter()
+            .map(|(at, data)| (*at, data.as_slice()))
+            .collect();
+        b.add_sparse_file(
+            &store,
+            &[name.as_bytes()],
+            size,
+            &refs,
+            NodeSpec::file(0o644),
+        );
+        let mut bytes = vec![0u8; size as usize];
+        for (at, data) in &chunks {
+            bytes[*at as usize..*at as usize + data.len()].copy_from_slice(data);
+        }
+        expected.push((name, bytes, (runs + tree_blocks) * 8));
+    }
+    // Pieces that meet inside a block and a zero block between data.
+    b.add_sparse_file(
+        &store,
+        &[b"joined"],
+        3 * 4096,
+        &[(0, b"head".as_slice()), (4, b"-tail"), (8192, &[7u8; 100])],
+        NodeSpec::file(0o644),
+    );
+    let (image_id, _) = b.finish(&store);
+
+    // 16 GiB: 128 groups, and a 128 MiB journal that runs from the first into the second,
+    // over the copy of the superblock there.
+    let out = native_disk(&tmp, &store, &image_id, 16 << 30, "files.ext4");
+    for (name, bytes, sectors) in &expected {
+        let path = format!("/{name}");
+        let st = debugfs_stat(&out, path.as_bytes(), &scratch);
+        assert_eq!(
+            (st.size, st.blockcount),
+            (bytes.len() as u64, *sectors),
+            "{name}"
+        );
+        assert!(
+            debugfs_dump(&out, path.as_bytes(), &scratch) == *bytes,
+            "{name}"
+        );
+    }
+    let joined = debugfs_dump(&out, b"/joined", &scratch);
+    assert_eq!(&joined[..9], b"head-tail");
+    assert!(joined[9..8192].iter().all(|&b| b == 0));
+    assert_eq!(&joined[8192..8292], &[7u8; 100]);
+    assert_eq!(debugfs_stat(&out, b"/joined", &scratch).blockcount, 16);
+    let journal = String::from_utf8_lossy(&run_debugfs_r(&out, "stat <8>")).into_owned();
+    assert!(journal.contains("Size: 134217728"), "{journal}");
+    // The journal is the size mke2fs gives the same disk.
+    let two = native_disk(&tmp, &store, &image_id, 2 << 30, "two.ext4");
+    let tools = tmp.path.join("two-tools.ext4");
+    let opts = options(RootDiskWriter::Tools, 2 << 30, tmp.path.join("work-tools"));
+    build_root_disk(&store, &image_id, &opts, &tools).expect("tool build");
+    let journal_size = |img: &Path| {
+        let stat = String::from_utf8_lossy(&run_debugfs_r(img, "stat <8>")).into_owned();
+        let size = stat
+            .split("Size: ")
+            .nth(1)
+            .expect("size")
+            .split_whitespace()
+            .next();
+        size.expect("number").parse::<u64>().expect("number")
+    };
+    assert_eq!(
+        (journal_size(&two), journal_size(&tools)),
+        (64 << 20, 64 << 20)
+    );
+
+    // 64 GiB: 512 groups, a 512 MiB journal of more extents than its inode holds, and nothing
+    // written but the metadata.
+    let big = native_disk(&tmp, &store, &image_id, 64 << 30, "big.ext4");
+    assert!(fs::metadata(&big).unwrap().blocks() * 512 < 64 << 20);
+    assert!(debugfs_dump(&big, b"/many", &scratch) == expected[2].1);
+
+    // A size that is not whole groups.
+    let odd = native_disk(&tmp, &store, &image_id, (128 << 20) + (5 << 20), "odd.ext4");
+    assert!(debugfs_dump(&odd, b"/six", &scratch) == expected[1].1);
+
+    // A disk too small for a journal has none.
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    b.add_file(&store, &[b"f"], b"tiny", NodeSpec::file(0o644));
+    let (tiny, _) = b.finish(&store);
+    let features = |img: &Path| {
+        let stats = String::from_utf8_lossy(&run_debugfs_r(img, "stats")).into_owned();
+        let line = stats
+            .lines()
+            .find(|l| l.starts_with("Filesystem features:"));
+        line.expect("features").to_owned()
+    };
+    let small = native_disk(&tmp, &store, &tiny, 6 << 20, "small.ext4");
+    assert!(
+        !features(&small).contains("has_journal"),
+        "{}",
+        features(&small)
+    );
+    assert!(features(&odd).contains("has_journal"), "{}", features(&odd));
+    assert_eq!(debugfs_dump(&small, b"/f", &scratch), b"tiny");
+}
+
+#[test]
+fn native_attributes_past_the_inode_take_a_block_and_acls_read_back() {
+    let tmp = TempDir::new("native-xattrs");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+
+    // user::rw-, user:1000:r--, group::r--, mask::r--, other::---
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (1u16, 6u16, u32::MAX),
+        (2, 4, 1000),
+        (4, 4, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    let attrs: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (b"user.small".to_vec(), b"v".to_vec()),
+        (b"user.empty".to_vec(), Vec::new()),
+        (b"user.long".to_vec(), vec![0x5a; 900]),
+        (b"trusted.t".to_vec(), b"trusted".to_vec()),
+        (
+            b"security.selinux".to_vec(),
+            b"system_u:object_r:usr_t:s0\0".to_vec(),
+        ),
+        (b"system.posix_acl_access".to_vec(), acl.clone()),
+        (b"system.posix_acl_default".to_vec(), acl),
+        (b"user.b".to_vec(), vec![1; 300]),
+        (b"user.a".to_vec(), vec![2; 300]),
+    ];
+    let with = |spec: NodeSpec| {
+        attrs.iter().fold(spec, |spec, (name, value)| {
+            spec.xattr(name.clone(), value.clone())
+        })
+    };
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    b.add_dir(&[b"dir"], with(NodeSpec::dir(0o755)));
+    b.add_file(
+        &store,
+        &[b"dir", b"file"],
+        b"data",
+        with(NodeSpec::file(0o644)),
+    );
+    b.add_file(
+        &store,
+        &[b"one"],
+        b"data",
+        NodeSpec::file(0o644).xattr(b"user.one", b"1"),
+    );
+    let (image_id, _) = b.finish(&store);
+
+    let native = native_disk(&tmp, &store, &image_id, 64 << 20, "native.ext4");
+    let tools = small_disk(
+        RootDiskWriter::Tools,
+        &tmp,
+        &store,
+        &image_id,
+        &tmp.path.join("w"),
+        "tools.ext4",
+    );
+    for path in [b"/dir".as_slice(), b"/dir/file"] {
+        for (name, value) in &attrs {
+            let got = debugfs_ea_get(&native, path, name, &scratch);
+            let mut value = value.clone();
+            if name.starts_with(b"system.posix_acl") {
+                // ext4 keeps no id for an entry that has none, and it reads back as 0.
+                for entry in value[4..].as_chunks_mut::<8>().0 {
+                    if entry[4..] == [0xff; 4] {
+                        entry[4..].fill(0);
+                    }
+                }
+            }
+            assert_eq!(got, value, "{}", String::from_utf8_lossy(name));
+            assert_eq!(got, debugfs_ea_get(&tools, path, name, &scratch));
+        }
+    }
+    // The attributes and their block count against the file: 8 sectors for it, 8 for the data.
+    assert_eq!(debugfs_stat(&native, b"/dir/file", &scratch).blockcount, 16);
+    // What fits in the inode takes no block.
+    assert_eq!(debugfs_stat(&native, b"/one", &scratch).blockcount, 8);
+    assert_eq!(
+        debugfs_ea_get(&native, b"/one", b"user.one", &scratch),
+        b"1"
+    );
+
+    for (label, name, value) in [
+        ("too much", b"user.big".as_slice(), vec![3u8; 4000]),
+        (
+            "not an acl",
+            b"system.posix_acl_access".as_slice(),
+            b"junk".to_vec(),
+        ),
+    ] {
+        let mut b = ImageTreeBuilder::new();
+        b.root_spec(NodeSpec::dir(0o755));
+        b.add_file(
+            &store,
+            &[b"f"],
+            b"",
+            NodeSpec::file(0o644)
+                .xattr(b"user.a", vec![4u8; 200])
+                .xattr(name, value),
+        );
+        let (bad, _) = b.finish(&store);
+        let out = tmp.path.join("bad.ext4");
+        let err = build_root_disk(
+            &store,
+            &bad,
+            &options(RootDiskWriter::Native, 64 << 20, tmp.path.join("work")),
+            &out,
+        )
+        .expect_err(label);
+        assert!(
+            matches!(err, ImageError::InvalidFormat(_)),
+            "{label}: {err}"
+        );
+        assert_eq!(
+            dir_entry_count(&tmp.path),
+            5,
+            "{label}: nothing new beside the output"
+        );
+    }
+}
+
+#[test]
+fn native_lost_and_found_is_the_images_when_it_has_one() {
+    let tmp = TempDir::new("native-lpf");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    b.add_file(&store, &[b"a"], b"a", NodeSpec::file(0o644));
+    let (without, _) = b.finish(&store);
+    let out = native_disk(&tmp, &store, &without, 64 << 20, "without.ext4");
+    let made = debugfs_stat(&out, b"/lost+found", &scratch);
+    assert_eq!(
+        (made.ino, made.mode_octal, made.uid, made.size),
+        (11, 0o700, 0, 16384)
+    );
+    assert_eq!(debugfs_stat(&out, b"/", &scratch).links, 3);
+
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    b.add_dir(&[b"lost+found"], NodeSpec::dir(0o750).owner(7, 8));
+    b.add_file(
+        &store,
+        &[b"lost+found", b"kept"],
+        b"kept",
+        NodeSpec::file(0o644),
+    );
+    b.add_file(&store, &[b"z"], b"z", NodeSpec::file(0o644));
+    let (with, _) = b.finish(&store);
+    let out = native_disk(&tmp, &store, &with, 64 << 20, "with.ext4");
+    let kept = debugfs_stat(&out, b"/lost+found", &scratch);
+    assert_eq!(
+        (kept.ino, kept.mode_octal, kept.uid, kept.gid),
+        (11, 0o750, 7, 8)
+    );
+    assert_eq!(debugfs_dump(&out, b"/lost+found/kept", &scratch), b"kept");
+
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    b.add_file(&store, &[b"lost+found"], b"file", NodeSpec::file(0o644));
+    let (file, _) = b.finish(&store);
+    let out = tmp.path.join("file.ext4");
+    let err = build_root_disk(
+        &store,
+        &file,
+        &options(RootDiskWriter::Native, 64 << 20, tmp.path.join("work")),
+        &out,
+    )
+    .expect_err("a file named lost+found");
+    assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
+
+    // The same when the name is a second one of a file the walk has met already.
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    let a = b.add_file(&store, &[b"a"], b"a", NodeSpec::file(0o644));
+    b.add_hardlink(&[b"lost+found"], a);
+    let (linked, _) = b.finish(&store);
+    let out = tmp.path.join("linked.ext4");
+    let err = build_root_disk(
+        &store,
+        &linked,
+        &options(RootDiskWriter::Native, 64 << 20, tmp.path.join("work")),
+        &out,
+    )
+    .expect_err("a second name lost+found");
+    assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn symlink_targets_a_guest_cannot_read_back_are_refused_by_both_writers() {
+    let tmp = TempDir::new("symlink-targets");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    for (target, name) in [(b"ok\0tail".as_slice(), "nul"), (b"", "empty")] {
+        let mut b = ImageTreeBuilder::new();
+        b.root_spec(NodeSpec::dir(0o755));
+        b.add_symlink(&[b"s"], target, NodeSpec::symlink());
+        let (image_id, _) = b.finish(&store);
+        for writer in [RootDiskWriter::Tools, RootDiskWriter::Native] {
+            let out = tmp.path.join(format!("{name}.ext4"));
+            let opts = options(writer, 64 << 20, tmp.path.join("work"));
+            let err = build_root_disk(&store, &image_id, &opts, &out).expect_err(name);
+            assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
+            assert_eq!(
+                dir_entry_count(&tmp.path),
+                1,
+                "{name}: only the store is left"
+            );
+        }
+    }
+
+    // Such a symlink under an overlay entry is not on the disk, so the disk is built; under a
+    // second name the entry does not cover, it still is, and the build is refused.
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    for (second_name, name) in [(false, "replaced"), (true, "still-linked")] {
+        let mut b = ImageTreeBuilder::new();
+        b.root_spec(NodeSpec::dir(0o755));
+        let bad = b.add_symlink(&[b"s"], b"ok\0tail", NodeSpec::symlink());
+        if second_name {
+            b.add_hardlink(&[b"t"], bad);
+        }
+        let (image_id, _) = b.finish(&store);
+        for writer in [RootDiskWriter::Tools, RootDiskWriter::Native] {
+            let out = tmp.path.join(format!("{name}.ext4"));
+            let mut opts = options(writer, 64 << 20, tmp.path.join("work"));
+            opts.overlay = vec![RootDiskOverlayEntry {
+                path: "/s".into(),
+                kind: RootDiskOverlayKind::File(b"replacement".to_vec()),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            }];
+            let built = build_root_disk(&store, &image_id, &opts, &out);
+            if second_name {
+                let err = built.expect_err(name);
+                assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
+            } else {
+                built.expect(name);
+                run_e2fsck(&out);
+                assert_eq!(debugfs_dump(&out, b"/s", &scratch), b"replacement");
+                fs::remove_file(&out).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn native_refuses_a_file_longer_than_ext4_maps_and_takes_the_longest() {
+    let tmp = TempDir::new("native-longest");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    // The longest file of 4 KiB blocks Linux reads: one block short of 2^32.
+    let longest = u64::from(u32::MAX) * 4096;
+    let build = |size: u64, name: &str| {
+        let mut b = ImageTreeBuilder::new();
+        b.root_spec(NodeSpec::dir(0o755));
+        // One byte in the last block, and a hole before it.
+        b.add_sparse_file(
+            &store,
+            &[b"long"],
+            size,
+            &[(size - 1, b"x".as_slice())],
+            NodeSpec::file(0o644),
+        );
+        let (image_id, _) = b.finish(&store);
+        let out = tmp.path.join(name);
+        let mut opts = options(RootDiskWriter::Native, 64 << 20, tmp.path.join("work"));
+        opts.max_staged_bytes = u64::MAX;
+        (build_root_disk(&store, &image_id, &opts, &out), out)
+    };
+
+    let (built, out) = build(longest, "longest.ext4");
+    built.expect("the longest file");
+    run_e2fsck(&out);
+    let st = debugfs_stat(&out, b"/long", &scratch);
+    assert_eq!((st.size, st.blockcount), (longest, 8));
+
+    let (built, out) = build(longest + 1, "longer.ext4");
+    let err = built.expect_err("one byte more");
+    assert!(matches!(err, ImageError::InvalidFormat(_)), "{err}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn native_symlink_lengths_device_numbers_zero_blocks_and_a_run_past_one_extent() {
+    let tmp = TempDir::new("native-edges");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    // 59 bytes stay in the inode; 60 take a block.
+    let (in_inode, in_block) = ("i".repeat(59), "b".repeat(60));
+    b.add_symlink(&[b"l59"], in_inode.as_bytes(), NodeSpec::symlink());
+    b.add_symlink(&[b"l60"], in_block.as_bytes(), NodeSpec::symlink());
+    // A major or a minor past eight bits takes the wide encoding.
+    b.add_char_device(&[b"c259"], 259, 3, NodeSpec::file(0o600));
+    b.add_block_device(&[b"b8"], 8, 300, NodeSpec::file(0o600));
+    // A block of zeros the image stores is a hole on the disk.
+    let zeros = [vec![1u8; 4096], vec![0u8; 4096], vec![2u8; 4096]].concat();
+    b.add_file(&store, &[b"zeros"], &zeros, NodeSpec::file(0o644));
+    // One block more than an extent holds. On a 4 GiB disk the tables and the journal fill the
+    // first group, so the file starts in the second and runs on into the third.
+    let piece = vec![3u8; 4 << 20];
+    let mut pieces: Vec<(u64, &[u8])> = (0..32).map(|i| (i << 22, piece.as_slice())).collect();
+    pieces.push((32 << 22, &piece[..4096]));
+    let run_bytes = (32 << 22) + 4096;
+    b.add_sparse_file(&store, &[b"run"], run_bytes, &pieces, NodeSpec::file(0o644));
+    let (image_id, _) = b.finish(&store);
+    let out = native_disk(&tmp, &store, &image_id, 4 << 30, "edges.ext4");
+
+    let l59 = debugfs_stat(&out, b"/l59", &scratch);
+    assert_eq!(
+        (l59.fast_link_dest.as_deref(), l59.blockcount),
+        (Some(in_inode.as_str()), 0)
+    );
+    let l60 = debugfs_stat(&out, b"/l60", &scratch);
+    assert_eq!((l60.size, l60.blockcount), (60, 8));
+    assert_eq!(debugfs_dump(&out, b"/l60", &scratch), in_block.as_bytes());
+
+    let c259 = debugfs_stat(&out, b"/c259", &scratch);
+    assert_eq!(c259.device_maj_min, Some((259, 3)));
+    let b8 = debugfs_stat(&out, b"/b8", &scratch);
+    assert_eq!(b8.device_maj_min, Some((8, 300)));
+
+    assert_eq!(debugfs_stat(&out, b"/zeros", &scratch).blockcount, 16);
+    assert!(debugfs_dump(&out, b"/zeros", &scratch) == zeros);
+
+    // The run on the disk is cut at 32,768 blocks: one more in an extent would read as unwritten.
+    let run = String::from_utf8_lossy(&run_debugfs_r(&out, "stat /run")).into_owned();
+    let extents = run.split("EXTENTS:").nth(1).expect("extents").trim();
+    let lengths: Vec<u64> = extents
+        .split(", ")
+        .map(|e| {
+            let range = e.split(':').next().expect("range");
+            let range = range.trim_matches(|c| c == '(' || c == ')');
+            let (from, to) = range.split_once('-').unwrap_or((range, range));
+            to.parse::<u64>().expect("to") - from.parse::<u64>().expect("from") + 1
+        })
+        .collect();
+    assert_eq!(lengths, [32768, 1], "{run}");
+    {
+        let read = debugfs_dump(&out, b"/run", &scratch);
+        assert!(read == vec![3u8; run_bytes as usize]);
+    }
+
+    // The copy of the superblock and the descriptors in the second group opens the disk too.
+    let backup = Command::new(find_e2fsck())
+        .args(["-fn", "-b", "32768", "-B", "4096"])
+        .arg(&out)
+        .output()
+        .expect("spawn e2fsck");
+    assert!(
+        backup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&backup.stdout)
+    );
+
+    // The superblock's copy of the journal's map ends with the journal's size: 16,384 blocks.
+    let mut words = [0u8; 8];
+    let disk = fs::File::open(&out).expect("open disk");
+    disk.read_exact_at(&mut words, 1024 + 0x10C + 15 * 4)
+        .expect("read");
+    assert_eq!(words, ((16384u64 * 4096) << 32).to_le_bytes());
+}
+
+#[test]
+fn native_directory_link_counts_stop_at_65000() {
+    let tmp = TempDir::new("native-nlink");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let scratch = tmp.path.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    // 64,998 subdirectories make 65,000 links, the last count ext4 keeps; one more is 1.
+    for (subdirs, links) in [(64_998u32, 65_000), (64_999, 1)] {
+        let mut b = ImageTreeBuilder::new();
+        b.root_spec(NodeSpec::dir(0o755));
+        b.add_dir(&[b"d"], NodeSpec::dir(0o755));
+        for i in 0..subdirs {
+            let name = format!("{i:05}");
+            b.add_dir(&[b"d", name.as_bytes()], NodeSpec::dir(0o755));
+        }
+        let (image_id, _) = b.finish(&store);
+        let out = native_disk(&tmp, &store, &image_id, 1 << 30, &format!("{subdirs}.ext4"));
+        assert_eq!(
+            debugfs_stat(&out, b"/d", &scratch).links,
+            links,
+            "{subdirs}"
+        );
+        fs::remove_file(&out).unwrap();
+    }
+}
+
+#[test]
+fn native_leaves_a_file_that_has_its_temporary_name_alone() {
+    let tmp = TempDir::new("native-tmp-name");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let mut b = ImageTreeBuilder::new();
+    b.root_spec(NodeSpec::dir(0o755));
+    let (image_id, _) = b.finish(&store);
+    // The temporary sibling is named by a counter of the process; hold every name it can reach.
+    let held = tmp.path.join("held");
+    fs::create_dir(&held).unwrap();
+    let pid = std::process::id();
+    for seq in 0..4096 {
+        fs::write(held.join(format!(".out.ext4.tmp-{pid}-{seq}")), b"theirs").unwrap();
+    }
+    let out = held.join("out.ext4");
+    let opts = options(RootDiskWriter::Native, 64 << 20, tmp.path.join("work"));
+    let err = build_root_disk(&store, &image_id, &opts, &out).expect_err("the name is taken");
+    assert!(matches!(err, ImageError::Io(_)), "{err}");
+    assert_eq!(dir_entry_count(&held), 4096);
+}
+
+#[test]
+fn native_and_tool_disks_have_different_keys_and_the_same_tree() {
+    let tmp = TempDir::new("native-key");
+    let store = LocalDirStore::open(tmp.path.join("store")).expect("open store");
+    let (image_id, index, _) = build_rich_image(&store);
+    let size = min_root_disk_size(&index, &[]).expect("min size");
+    let tools = options(RootDiskWriter::Tools, size, tmp.path.join("work"));
+    let native = options(RootDiskWriter::Native, size, tmp.path.join("work"));
+    assert_ne!(
+        root_disk_key(&image_id, &tools),
+        root_disk_key(&image_id, &native)
+    );
+    assert_eq!(
+        root_disk_key(&image_id, &tools),
+        root_disk_key(&image_id, &RootDiskOptions::new(size, PathBuf::new()))
+    );
+
+    // `ls -l` of every directory: inode kinds and modes, owners, sizes and names, with the inode
+    // numbers and the times of the listing left out.
+    let listing = |writer| {
+        let out = tmp.path.join(format!("{writer:?}.ext4"));
+        build_root_disk(
+            &store,
+            &image_id,
+            &options(writer, size, tmp.path.join("work")),
+            &out,
+        )
+        .expect("build");
+        let mut lines = Vec::new();
+        for dir in [
+            "/",
+            "/etc",
+            "/etc/app",
+            "/var",
+            "/opt",
+            "/opt/restricted",
+            "/hard",
+            "/dev",
+        ] {
+            let text =
+                String::from_utf8_lossy(&run_debugfs_r(&out, &format!("ls -l {dir}"))).into_owned();
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                let (name, size) = (fields[fields.len() - 1], fields[5]);
+                if name == "." || name == ".." || name == "lost+found" {
+                    continue;
+                }
+                // A directory's size is its blocks, which the two lay out differently.
+                let size = if fields[1].starts_with("4") { "" } else { size };
+                lines.push(format!(
+                    "{dir} {} {} {} {size} {name}",
+                    fields[1], fields[3], fields[4]
+                ));
+            }
+        }
+        lines.sort();
+        lines
+    };
+    let (by_tools, by_native) = (
+        listing(RootDiskWriter::Tools),
+        listing(RootDiskWriter::Native),
+    );
+    assert!(by_tools.len() > 20, "{by_tools:?}");
+    assert_eq!(by_tools, by_native);
 }

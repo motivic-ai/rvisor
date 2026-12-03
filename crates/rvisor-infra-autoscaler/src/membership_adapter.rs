@@ -780,6 +780,8 @@ mod tests {
                 total_memory_mib: 8192,
                 total_cpu_millis: 4000,
                 has_kvm: true,
+                vivid: false,
+                vivid_partial_restore: false,
                 reclaimable,
                 reclaim_notice_ms: if reclaimable { 120_000 } else { 0 },
                 gpu_count: 0,

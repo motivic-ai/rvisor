@@ -12,6 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -130,6 +131,7 @@ fn make_cfg(ram_bytes: u64) -> MachineConfig {
     MachineConfig {
         ram_bytes,
         vcpus: 1,
+        initrd: None,
         extra_cmdline: String::new(),
         console: ConsoleConfig {
             output_capacity: 4096,
@@ -293,10 +295,12 @@ fn build_fail_touch_guest_elf(target_addr: u64) -> Vec<u8> {
 }
 
 fn boot_and_save_guest(elf: &[u8], ram_path: &Path) -> Vec<u8> {
-    let mut orig = StopOnDrop(
-        X86_64Machine::start(make_cfg(MIN_RAM_BYTES), &mut Cursor::new(elf))
-            .expect("start setup guest"),
-    );
+    boot_and_save_guest_on(make_cfg(MIN_RAM_BYTES), elf, ram_path)
+}
+
+fn boot_and_save_guest_on(config: MachineConfig, elf: &[u8], ram_path: &Path) -> Vec<u8> {
+    let mut orig =
+        StopOnDrop(X86_64Machine::start(config, &mut Cursor::new(elf)).expect("start setup guest"));
     assert!(
         orig.0.wait_serial(b"R", Instant::now() + DEADLINE),
         "setup guest did not emit ready marker"
@@ -697,6 +701,175 @@ fn wait_console_line(
     }
 }
 
+fn linux_restore_config(disk_file: File, vcpus: u8, cmdline: &str) -> MachineConfig {
+    let backend = FileBlockBackend::new(disk_file).expect("FileBlockBackend::new");
+    let block =
+        Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new");
+    MachineConfig {
+        ram_bytes: GUEST_RAM_BYTES,
+        vcpus,
+        initrd: None,
+        extra_cmdline: cmdline.into(),
+        console: ConsoleConfig {
+            output_capacity: 64 * 1024,
+            input_capacity: 4096,
+            input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
+        },
+        root_disk: Some(block),
+        output_capacity: 0,
+        agent_channel: None,
+        extra: Default::default(),
+    }
+}
+
+/// KVM's system-time setter maps the page at once at Linux 6.1 and 7.0 and defers it to the
+/// vCPU's next run at 5.15. Below 6.1 the test checks a subset, whatever that kernel does.
+fn kvm_maps_system_time_at_restore() -> bool {
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    let mut numbers = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|n| n.parse::<u32>().unwrap_or(0));
+    (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0)) >= (6, 1)
+}
+
+fn check_restore_touched_ranges(vcpus: u8, no_kvmclock: bool) {
+    if !require_kvm() {
+        return;
+    }
+    let Some((kernel, rootfs)) = locate_fixture() else {
+        return;
+    };
+    let tmp = TempDir::new("touched-ranges");
+    let disk = tmp.path().join("rootfs.ext4");
+    fs::copy(rootfs, &disk).unwrap();
+    let config = || {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&disk)
+            .unwrap();
+        let mut cfg = linux_restore_config(
+            file,
+            vcpus,
+            if no_kvmclock {
+                "init=/sbin/vivid-init no-kvmclock"
+            } else {
+                "init=/sbin/vivid-init"
+            },
+        );
+        cfg.agent_channel = Some(Default::default());
+        cfg
+    };
+    let mut machine =
+        StopOnDrop(X86_64Machine::start(config(), &mut File::open(kernel).unwrap()).unwrap());
+    wait_console_after(
+        &mut machine.0,
+        b"VIVID-FIXTURE-READY",
+        b"# ",
+        Instant::now() + BOOT_DEADLINE,
+        "boot",
+    );
+    machine.0.pause().unwrap();
+    let state = machine.0.save_state().unwrap();
+    let ram = tmp.path().join("ram");
+    machine
+        .0
+        .save_ram(&mut File::create(&ram).unwrap())
+        .unwrap();
+    drop(machine);
+
+    let ranges = X86_64Machine::restore_touched_ranges(&state).unwrap();
+    if no_kvmclock {
+        assert!(ranges.is_empty(), "{ranges:x?}");
+    }
+    for place in [false, true] {
+        let resident = if place { &ranges[..] } else { &[] };
+        let mut missing = Vec::new();
+        let mut cursor = 0;
+        for &(off, len) in resident {
+            if cursor < off {
+                missing.push((cursor, off - cursor));
+            }
+            cursor = off + len;
+        }
+        if cursor < GUEST_RAM_BYTES {
+            missing.push((cursor, GUEST_RAM_BYTES - cursor));
+        }
+        let file = File::open(&ram).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let cb = Arc::clone(&calls);
+        let Some(prepared) = restore_partial_or_skip(config(), &state, &missing, |handle| {
+            for &(off, len) in resident {
+                handle
+                    .map_piece(off, file.as_fd(), off, len)
+                    .map_err(io::Error::other)?;
+            }
+            Ok(move |off, len| {
+                cb.lock().unwrap().push((off, len));
+                handle
+                    .map_piece(off, file.as_fd(), off, len)
+                    .map_err(io::Error::other)
+            })
+        }) else {
+            return;
+        };
+        if !place {
+            // The resolver supplied only what it was asked for, so the calls are the pages touched.
+            let mut touched = calls.lock().unwrap().clone();
+            touched.sort_unstable();
+            touched.dedup();
+            let mut merged: Vec<(u64, u64)> = Vec::new();
+            for (off, len) in touched {
+                match merged.last_mut() {
+                    Some((start, size)) if *start + *size == off => *size += len,
+                    _ => merged.push((off, len)),
+                }
+            }
+            if kvm_maps_system_time_at_restore() {
+                assert_eq!(merged, ranges, "a restore with every page missing");
+            } else {
+                eprintln!("this kernel may defer the system-time page: touched {merged:x?}");
+                for (off, len) in merged {
+                    assert!(
+                        ranges.iter().any(|&(o, l)| o <= off && off + len <= o + l),
+                        "restore touched {off:#x}+{len:#x} outside {ranges:x?}"
+                    );
+                }
+            }
+            continue;
+        }
+        assert!(calls.lock().unwrap().is_empty(), "resident restore faulted");
+        let mut restored = StopOnDrop(prepared.start().unwrap());
+        let deadline = Instant::now() + BOOT_DEADLINE;
+        write_console_all(
+            &mut restored.0,
+            b"echo 'RE''PLY:'$(uname -s)':END'\n",
+            deadline,
+            "restore reply",
+        );
+        assert_eq!(
+            wait_console_line(&mut restored.0, "REPLY:", ":END", deadline, "restore reply"),
+            "REPLY:Linux:END"
+        );
+    }
+}
+
+#[test]
+fn restore_partial_touched_ranges_linux_one_vcpu() {
+    check_restore_touched_ranges(1, false);
+}
+
+#[test]
+fn restore_partial_touched_ranges_linux_two_vcpus() {
+    check_restore_touched_ranges(2, false);
+}
+
+#[test]
+fn restore_partial_touched_ranges_linux_without_kvmclock() {
+    check_restore_touched_ranges(1, true);
+    check_restore_touched_ranges(2, true);
+}
+
 /// Boots the Linux guest fixture, writes a file in guest memory, saves, restores with the entire
 /// RAM image missing and resolved in 256 KiB units via `map_piece`, then runs two commands and
 /// reads back the file written before the save.
@@ -714,25 +887,7 @@ fn restore_partial_whole_image_missing_linux_guest() {
     fs::copy(&rootfs_path, &disk_path).expect("copy rootfs.ext4");
     let ram_path = tmp.path().join("ram.img");
 
-    let make_linux_cfg = |disk_file: File| {
-        let backend = FileBlockBackend::new(disk_file).expect("FileBlockBackend::new");
-        let block =
-            Block::new(Box::new(backend) as Box<dyn BlockBackend>, false, 256).expect("Block::new");
-        MachineConfig {
-            ram_bytes: GUEST_RAM_BYTES,
-            vcpus: 1,
-            extra_cmdline: String::from("init=/sbin/vivid-init"),
-            console: ConsoleConfig {
-                output_capacity: 64 * 1024,
-                input_capacity: 4096,
-                input_queue_size: console::DEFAULT_INPUT_QUEUE_SIZE,
-            },
-            root_disk: Some(block),
-            output_capacity: 0,
-            agent_channel: None,
-            extra: Default::default(),
-        }
-    };
+    let make_linux_cfg = |disk_file| linux_restore_config(disk_file, 1, "init=/sbin/vivid-init");
 
     let disk0 = OpenOptions::new()
         .read(true)
@@ -936,6 +1091,348 @@ fn restore_partial_failing_resolver_ends_machine_without_hanging() {
     assert!(
         stop_t0.elapsed() < DEADLINE,
         "stop/drop took unexpectedly long"
+    );
+}
+
+fn emit_store32(code: &mut Vec<u8>, addr: u64, val: u32) {
+    emit_mov_r64_imm64(code, 0xbb, addr); // mov rbx, addr
+    code.extend_from_slice(&[0xc7, 0x03]); // mov dword [rbx], val
+    code.extend_from_slice(&val.to_le_bytes());
+}
+
+const TX_TEXT: &[u8; 4] = b"tx-1";
+
+/// What the hand-assembled virtio guest drives: the device in virtio-mmio slot `slot`, with
+/// `queues` queues, each three pages at [`queue_base`] (descriptors, available ring, used
+/// ring). `stores` are the descriptors and buffers it writes before it waits; queue `notify`
+/// is the one it then makes available, with descriptor 0 as the head, and notifies.
+struct VirtioGuest<'a> {
+    slot: u32,
+    queues: u32,
+    notify: u32,
+    stores: &'a [(u64, u32)],
+}
+
+const fn queue_base(queue: u32) -> u64 {
+    READ_BASE + queue as u64 * 0x3000
+}
+
+/// Hand-assembled guest that drives one virtio device as a driver would. It maps the device's
+/// registers (the boot page tables stop at 1 GiB), readies the queues, writes `stores`, emits
+/// `R` and waits on `[SEG_BASE + TRIGGER_OFF]`. Then it makes one chain available, notifies the
+/// device and spins. After the wait it touches the available ring and the registers only.
+fn build_virtio_guest_elf(guest: &VirtioGuest<'_>) -> Vec<u8> {
+    use rvisor_vivid::mmio::{
+        REG_DRIVER_FEATURES, REG_DRIVER_FEATURES_SEL, REG_QUEUE_DESC_LOW, REG_QUEUE_DEVICE_LOW,
+        REG_QUEUE_DRIVER_LOW, REG_QUEUE_NOTIFY, REG_QUEUE_NUM, REG_QUEUE_READY, REG_QUEUE_SEL,
+        REG_STATUS, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK,
+    };
+    use rvisor_vivid::x86_64::layout::{PDPT_ADDR, virtio_mmio_addr};
+
+    const PAGE_DIRECTORY: u64 = READ_BASE + 0x6000;
+    assert!(guest.queues <= 2 && guest.notify < guest.queues);
+
+    let regs = virtio_mmio_addr(guest.slot).expect("device slot").raw();
+    let mut code = Vec::new();
+
+    // One present, writable 2 MiB page for the registers, under a page directory of its own.
+    emit_store32(
+        &mut code,
+        PAGE_DIRECTORY + ((regs >> 21) & 0x1ff) * 8,
+        (regs & !0x1f_ffff) as u32 | 0x83,
+    );
+    emit_store32(
+        &mut code,
+        PDPT_ADDR.raw() + (regs >> 30) * 8,
+        PAGE_DIRECTORY as u32 | 0x3,
+    );
+
+    let driver = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+    let mut writes = vec![
+        (REG_STATUS, STATUS_ACKNOWLEDGE),
+        (REG_STATUS, driver),
+        (REG_DRIVER_FEATURES_SEL, 1),
+        (REG_DRIVER_FEATURES, 1),
+        (REG_STATUS, driver | STATUS_FEATURES_OK),
+    ];
+    for queue in 0..guest.queues {
+        let desc = queue_base(queue);
+        writes.extend([
+            (REG_QUEUE_SEL, queue),
+            (REG_QUEUE_NUM, 8),
+            (REG_QUEUE_DESC_LOW, desc as u32),
+            (REG_QUEUE_DRIVER_LOW, (desc + 0x1000) as u32),
+            (REG_QUEUE_DEVICE_LOW, (desc + 0x2000) as u32),
+            (REG_QUEUE_READY, 1),
+        ]);
+    }
+    writes.push((REG_STATUS, driver | STATUS_FEATURES_OK | STATUS_DRIVER_OK));
+    for (offset, val) in writes {
+        emit_store32(&mut code, regs + offset, val);
+    }
+    for &(addr, val) in guest.stores {
+        emit_store32(&mut code, addr, val);
+    }
+
+    emit_serial_imm(&mut code, b'R');
+    emit_mov_r64_imm64(&mut code, 0xbb, SEG_BASE + TRIGGER_OFF as u64);
+    code.extend_from_slice(&[0x8a, 0x03]); // mov al, [rbx]
+    code.extend_from_slice(&[0x84, 0xc0]); // test al, al
+    code.extend_from_slice(&[0x74, 0xfa]); // jz -6
+
+    // The available ring's index: its entries are all 0, so the chain is descriptor 0's.
+    emit_mov_r64_imm64(&mut code, 0xbb, queue_base(guest.notify) + 0x1000 + 2);
+    code.extend_from_slice(&[0x66, 0xc7, 0x03, 0x01, 0x00]); // mov word [rbx], 1
+    emit_store32(&mut code, regs + REG_QUEUE_NOTIFY, guest.notify);
+    code.extend_from_slice(&[0xeb, 0xfe]); // jmp -2
+
+    wrap_single_segment_elf(&code)
+}
+
+/// Boots `guest` on a machine of `config`, saves it at its wait, and restores it twice with
+/// the page at `FAIL_ADDR` missing. The guest hands the device a queue buffer in that page and
+/// does not touch the page itself, so the device's thread is the one that reaches it.
+///
+/// With a resolver that supplies the page, `served` checks the device did its work. With one
+/// that fails, the machine must end with `MachineExit::DeviceError` for the device's slot,
+/// carrying the platform error, and `refused` checks the device did none. Both are given the
+/// agent channel's host end, taken before the machine starts, when the machine has one.
+fn device_thread_reaches_a_missing_page(
+    tag: &str,
+    config: &dyn Fn() -> MachineConfig,
+    guest: &VirtioGuest<'_>,
+    served: &dyn Fn(&mut X86_64Machine, Option<UnixStream>),
+    refused: &dyn Fn(&mut X86_64Machine, Option<UnixStream>),
+) {
+    let ps = dirty_page_bytes();
+    let tmp = TempDir::new(tag);
+    let img_path = tmp.path().join("ram.img");
+    let state = boot_and_save_guest_on(config(), &build_virtio_guest_elf(guest), &img_path);
+    let img_file = Arc::new(File::open(&img_path).expect("open ram.img"));
+
+    for fail in [false, true] {
+        let img_p = Arc::clone(&img_file);
+        let asked = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let asked_cb = Arc::clone(&asked);
+        let missing = [(FAIL_ADDR, ps)];
+        let Some(prepared) = restore_partial_or_skip(config(), &state, &missing, move |handle| {
+            handle
+                .map_piece(0, img_p.as_fd(), 0, FAIL_ADDR)
+                .map_err(io::Error::other)?;
+            handle
+                .map_piece(
+                    FAIL_ADDR + ps,
+                    img_p.as_fd(),
+                    FAIL_ADDR + ps,
+                    MIN_RAM_BYTES - (FAIL_ADDR + ps),
+                )
+                .map_err(io::Error::other)?;
+            Ok(move |image_offset: u64, len: u64| {
+                asked_cb.lock().expect("asked lock").push(image_offset);
+                if fail {
+                    return Err(io::Error::other("injected missing-page fetch failure"));
+                }
+                handle
+                    .map_piece(image_offset, img_p.as_fd(), image_offset, len)
+                    .map_err(io::Error::other)
+            })
+        }) else {
+            return;
+        };
+
+        let host = prepared.take_agent_channel();
+        let mut machine = StopOnDrop(prepared.start().expect("start the restored guest"));
+        if !fail {
+            served(&mut machine.0, host);
+            assert_eq!(*asked.lock().expect("asked lock"), vec![FAIL_ADDR]);
+            assert_eq!(machine.0.stop(), MachineExit::Stopped);
+            continue;
+        }
+
+        let exit = machine
+            .0
+            .wait_exit(Instant::now() + DEADLINE)
+            .expect("the machine must end when a device thread reaches the refused page");
+        // 14 is EFAULT, the error `GuestRam` gives for a page its resolver refused.
+        assert_eq!(
+            exit,
+            MachineExit::DeviceError {
+                device: guest.slot,
+                error: PlatformError::Backend(14),
+            }
+        );
+        assert_eq!(*asked.lock().expect("asked lock"), vec![FAIL_ADDR]);
+        refused(&mut machine.0, host);
+        assert_eq!(machine.0.stop(), exit);
+    }
+}
+
+/// The console's transmit buffer is in the missing page: supplied, the console sends the
+/// bytes; refused, the machine ends at the console's thread and nothing was sent.
+#[test]
+fn restore_partial_failing_resolver_ends_machine_at_the_device_thread() {
+    if !require_kvm() {
+        return;
+    }
+    let tx = queue_base(console::TX_QUEUE as u32);
+    let guest = VirtioGuest {
+        slot: 0,
+        queues: 2,
+        notify: console::TX_QUEUE as u32,
+        stores: &[
+            (tx, FAIL_ADDR as u32),
+            (tx + 8, TX_TEXT.len() as u32),
+            (FAIL_ADDR, u32::from_le_bytes(*TX_TEXT)),
+        ],
+    };
+    device_thread_reaches_a_missing_page(
+        "device-thread-console",
+        &|| make_cfg(MIN_RAM_BYTES),
+        &guest,
+        &|machine, _| {
+            assert!(
+                machine
+                    .console_output()
+                    .wait_for(TX_TEXT, Instant::now() + DEADLINE),
+                "the console did not send the buffer"
+            );
+        },
+        &|machine, _| assert!(machine.console_output().snapshot().is_empty()),
+    );
+}
+
+/// The agent channel has a loop of its own. Its transmit buffer is in the missing page:
+/// supplied, the bytes reach the host's end of the channel; refused, the machine ends at the
+/// channel's thread and no byte reached the host's end.
+#[test]
+fn restore_partial_failing_resolver_ends_machine_at_the_agent_channels_thread() {
+    use std::io::Read;
+
+    if !require_kvm() {
+        return;
+    }
+    let tx = queue_base(console::TX_QUEUE as u32);
+    let guest = VirtioGuest {
+        slot: 1,
+        queues: 2,
+        notify: console::TX_QUEUE as u32,
+        stores: &[
+            (tx, FAIL_ADDR as u32),
+            (tx + 8, TX_TEXT.len() as u32),
+            (FAIL_ADDR, u32::from_le_bytes(*TX_TEXT)),
+        ],
+    };
+    device_thread_reaches_a_missing_page(
+        "device-thread-agent",
+        &|| MachineConfig {
+            agent_channel: Some(Default::default()),
+            ..make_cfg(MIN_RAM_BYTES)
+        },
+        &guest,
+        &|_, host| {
+            let mut host = host.expect("the channel's host end");
+            host.set_read_timeout(Some(DEADLINE)).expect("read timeout");
+            let mut got = [0u8; 4];
+            host.read_exact(&mut got)
+                .expect("the agent channel did not send the buffer");
+            assert_eq!(&got, TX_TEXT);
+        },
+        // The machine has ended, so its threads have: whatever was sent is in the socket.
+        &|_, host| {
+            let mut host = host.expect("the channel's host end");
+            host.set_nonblocking(true).expect("nonblocking");
+            match host.read(&mut [0u8; 1]) {
+                Ok(0) => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                other => panic!("the agent channel sent for the refused buffer: {other:?}"),
+            }
+        },
+    );
+}
+
+/// A block request's header is in the missing page: supplied, the device reads the first
+/// sector into the guest's buffer; refused, the machine ends at the block device's thread with
+/// the buffer and the status byte as the guest left them.
+#[test]
+fn restore_partial_failing_resolver_ends_machine_at_the_block_devices_thread() {
+    const DATA: u64 = READ_BASE + 0x7000;
+    const STATUS: u64 = DATA + 0x1000;
+    const SECTOR: usize = 512;
+
+    if !require_kvm() {
+        return;
+    }
+    let tmp = TempDir::new("device-thread-block-disk");
+    let disk_path = tmp.path().join("disk.img");
+    let sector: Vec<u8> = (0..SECTOR).map(|i| (i % 251) as u8 + 1).collect();
+    fs::write(&disk_path, [sector.as_slice(), &[0u8; 7 * SECTOR]].concat()).expect("write disk");
+
+    // The header (a read of sector 0: sixteen bytes of zero), 512 bytes for the device to
+    // write, and the status byte. Only the header is in the missing page.
+    let desc = queue_base(0);
+    let guest = VirtioGuest {
+        slot: 1,
+        queues: 1,
+        notify: 0,
+        stores: &[
+            (desc, FAIL_ADDR as u32),
+            (desc + 8, 16),
+            (desc + 12, 0x0001_0001), // NEXT, next = 1
+            (desc + 16, DATA as u32),
+            (desc + 24, SECTOR as u32),
+            (desc + 28, 0x0002_0003), // NEXT | WRITE, next = 2
+            (desc + 32, STATUS as u32),
+            (desc + 40, 1),
+            (desc + 44, 0x0000_0002), // WRITE
+            (STATUS, 0xff),
+        ],
+    };
+    device_thread_reaches_a_missing_page(
+        "device-thread-block",
+        &|| {
+            let file = File::open(&disk_path).expect("open disk");
+            let backend = FileBlockBackend::new(file).expect("FileBlockBackend::new");
+            MachineConfig {
+                root_disk: Some(
+                    Block::new(Box::new(backend) as Box<dyn BlockBackend>, true, 16)
+                        .expect("Block::new"),
+                ),
+                ..make_cfg(MIN_RAM_BYTES)
+            }
+        },
+        &guest,
+        &|machine, _| {
+            let deadline = Instant::now() + DEADLINE;
+            let mut status = [0xffu8];
+            while status[0] == 0xff {
+                assert!(Instant::now() < deadline, "the block device did not answer");
+                thread::sleep(Duration::from_millis(2));
+                machine
+                    .read_guest_memory(GuestAddress(STATUS), &mut status)
+                    .expect("read the status byte");
+            }
+            assert_eq!(status[0], 0, "the request's status");
+            let mut data = vec![0u8; SECTOR];
+            machine
+                .read_guest_memory(GuestAddress(DATA), &mut data)
+                .expect("read the data buffer");
+            assert!(
+                data == sector,
+                "the first sector was not read into the buffer"
+            );
+        },
+        &|machine, _| {
+            let mut status = [0u8];
+            machine
+                .read_guest_memory(GuestAddress(STATUS), &mut status)
+                .expect("read the status byte");
+            assert_eq!(status[0], 0xff, "the request was answered");
+            let mut data = vec![0xffu8; SECTOR];
+            machine
+                .read_guest_memory(GuestAddress(DATA), &mut data)
+                .expect("read the data buffer");
+            assert!(data == [0u8; SECTOR], "the data buffer was written");
+        },
     );
 }
 

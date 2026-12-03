@@ -16,20 +16,21 @@
 //!   `snapshot_runsc_bench` (snapshot), and `v7_workload_bench` (shared-volume V7) harnesses
 //! - `local-stack [args...]`: runs the one-command local stack (`rvisor local up`)
 //! - `e2e [args...]`: runs the Python SDK and bench workload unit tests and `e2e/run_e2e.py`
-//! - `fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path>]`: builds the
+//! - `fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>] [--vivid-initrd]`: builds the
 //!   musl-static gate test binaries under `target/fixtures/` and fetches a pinned static musl
 //!   `busybox`; `--ubuntu` also fetches and unpacks a pinned Ubuntu 24.04 root filesystem;
 //!   `--vivid` builds the x86-64 and/or arm64 Vivid guest kernel (`vmlinux`/`bzImage` on x86-64,
 //!   `Image` on arm64, plus `kernel.config`), 64 MiB ext4 root filesystem (`rootfs.ext4`, with
-//!   optional `--vivid-agent`), and `MANIFEST` under `target/fixtures/x86_64-vivid/` and
+//!   optional static agent from a path or built for the selected musl target), and `MANIFEST` under `target/fixtures/x86_64-vivid/` and
 //!   `target/fixtures/arm64-vivid/` (choices and costs in `BENCHMARKS.md`)
 //! - `-V`, `--version`, `version`: prints the `vN` binary version tag (`xtask v1`)
 
+mod newc;
 mod untar;
 mod vivid_fixture;
 
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -47,13 +48,17 @@ const DEV_DOCKERFILE: &str = "docker/dev.Dockerfile";
 const MUSL_ARM64_TARGET: &str = "aarch64-unknown-linux-musl";
 const MUSL_X86_64_TARGET: &str = "x86_64-unknown-linux-musl";
 
-/// Alpine's `busybox-static` from v3.21, an end-of-life branch whose mirror no longer changes.
+/// Alpine's `busybox-static` from v3.21, unmodified. Alpine's mirror keeps only the newest
+/// revision of a package, so the two pinned files are kept with their source in a pre-release of
+/// this repository, and the mirror is the second source for the same bytes.
+const BUSYBOX_RELEASE_URL: &str =
+    "https://github.com/motivic-ai/rvisor/releases/download/fixtures-busybox-1.37.0-r15";
 const BUSYBOX_APK_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main";
-const BUSYBOX_APK: &str = "busybox-static-1.37.0-r14.apk";
+const BUSYBOX_APK: &str = "busybox-static-1.37.0-r15.apk";
 const BUSYBOX_APK_SHA256_AARCH64: &str =
-    "6fd7ea97062beb51fa785ba858f823e1dfe4daf6bfa91ff4d5359b1061988c69";
+    "47e3f057ab7742f95245a61d9bd0908f67bcb5660777b9dbab03de1c8eb51b76";
 const BUSYBOX_APK_SHA256_X86_64: &str =
-    "feef45f02f31ee30b6b47eed9b643a0f99e63a21a08a90e7c680066a712405bd";
+    "70b3e33622ef605102f3d0d589ff8bc3aa7f7b10438348f7e78b867225f5f92c";
 /// Canonical's `ubuntu-base` tarball for 24.04.5, the last point release Canonical plans for 24.04.
 const UBUNTU_BASE_URL: &str = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release";
 const UBUNTU_BASE_SHA256_ARM64: &str =
@@ -139,7 +144,7 @@ fn print_usage() {
          \x20 local-stack [up|smoke] [--no-build] [--release] [args...]\n\
          \x20                                        Build fresh binaries and run `rvisor local <up|smoke>`\n\
          \x20 e2e [--no-build] [args...]             Run Python SDK unit tests and `e2e/run_e2e.py`\n\
-         \x20 fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path>]\n\
+         \x20 fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>] [--vivid-initrd]\n\
          \x20                                        Build musl-static gate test fixtures; with --ubuntu, also\n\
          \x20                                        fetch and unpack the pinned Ubuntu 24.04 root filesystem;\n\
          \x20                                        with --vivid, build the x86-64 and/or arm64 Vivid guest kernel\n\
@@ -497,7 +502,7 @@ fn cmd_bench(root: &Path, args: &[String]) -> Result<(), String> {
             "rvisor-warden",
         ]);
         run_checked(&mut build, "build drain-bench binaries (--release)")?;
-    } else if args[0] == "gpu" || args[0] == "gpu-snapshot" {
+    } else if args[0] == "gpu" || args[0] == "gpu-snapshot" || args[0] == "gpu-parity" {
         let pkgs = gpu_bench_packages(&args[0], &args[1..], host_has_nvidia_gpu());
         if !pkgs.is_empty() {
             let mut build = Command::new("cargo");
@@ -614,13 +619,19 @@ fn gpu_bench_packages(subcmd: &str, args: &[String], has_nvidia_gpu: bool) -> Ve
                 pkgs.push("rvisor-image");
             }
         }
+        "gpu-parity" if has_nvidia_gpu => {
+            pkgs.extend(["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]);
+        }
+        "gpu-snapshot" if !has_nvidia_gpu => {}
         "gpu-snapshot" => {
+            let uses_builtin_control = !has_opt("--cuda-probe") || !has_opt("--uvm-probe");
             if !has_opt("--warden") && !has_opt("--warden-bin") {
                 pkgs.push("rvisor-warden");
             }
-            if !has_opt("--gpuio-broker") && !has_opt("--broker-bin") {
+            if (!has_opt("--gpuio-broker") && !has_opt("--broker-bin")) || uses_builtin_control {
                 pkgs.push("rvisor-warden-gpuio");
             }
+            pkgs.push("rvisor-image");
         }
         _ => {}
     }
@@ -841,12 +852,14 @@ struct FixtureArgs {
     ubuntu: bool,
     vivid: bool,
     vivid_agent: Option<PathBuf>,
+    vivid_initrd: bool,
 }
 
 fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String> {
     let mut arch = FixtureArch::Auto;
     let mut ubuntu = false;
     let mut vivid = false;
+    let mut vivid_initrd = false;
     let mut vivid_agent: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -878,10 +891,13 @@ fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String> {
             }
             "--ubuntu" => ubuntu = true,
             "--vivid" => vivid = true,
+            "--vivid-initrd" => vivid_initrd = true,
             "--vivid-agent" => {
                 i += 1;
                 let Some(val) = args.get(i).map(String::as_str) else {
-                    return Err("`--vivid-agent` requires a path to a static executable".into());
+                    return Err(
+                        "`--vivid-agent` requires `built` or a path to a static executable".into(),
+                    );
                 };
                 if val.is_empty() {
                     return Err("`--vivid-agent` requires a non-empty path".into());
@@ -890,16 +906,23 @@ fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String> {
             }
             other => {
                 return Err(format!(
-                    "unknown `fixtures` argument `{other}` (usage: cargo xtask fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path>])"
+                    "unknown `fixtures` argument `{other}` (usage: cargo xtask fixtures [--arch arm64|x86_64|all] [--ubuntu] [--vivid] [--vivid-agent <path|built>] [--vivid-initrd])"
                 ));
             }
         }
         i += 1;
     }
+    if vivid_initrd && !vivid {
+        return Err("`--vivid-initrd` requires `--vivid`".into());
+    }
     if vivid_agent.is_some() && !vivid {
         return Err("`--vivid-agent` requires `--vivid`".into());
     }
-    if vivid_agent.is_some() && arch == FixtureArch::All {
+    if arch == FixtureArch::All
+        && vivid_agent
+            .as_deref()
+            .is_some_and(|p| p != Path::new("built"))
+    {
         return Err(
             "`--vivid-agent` is a single-architecture executable and cannot be combined with `--arch all` (pass `--arch x86_64` or `--arch arm64`)"
                 .into(),
@@ -910,6 +933,7 @@ fn parse_fixture_args(args: &[String]) -> Result<FixtureArgs, String> {
         ubuntu,
         vivid,
         vivid_agent,
+        vivid_initrd,
     })
 }
 
@@ -939,6 +963,30 @@ fn ensure_vivid_busybox(
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     fetch_busybox(root, &dir, apk_arch, sha256, machine)?;
     Ok(dir.join("busybox"))
+}
+
+fn build_vivid_agent(root: &Path, arch: vivid_fixture::VividArch) -> Result<PathBuf, String> {
+    let target = match arch {
+        vivid_fixture::VividArch::Arm64 => MUSL_ARM64_TARGET,
+        vivid_fixture::VividArch::X86_64 => MUSL_X86_64_TARGET,
+    };
+    let target_dir = root.join("target");
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .args([
+            "build",
+            "--release",
+            "-p",
+            "rvisor-guest",
+            "--bin",
+            "rvisor-vivid-agent",
+            "--target",
+            target,
+            "--target-dir",
+        ])
+        .arg(&target_dir);
+    run_checked(&mut cmd, "build musl-static Vivid guest agent")?;
+    Ok(target_dir.join(target).join("release/rvisor-vivid-agent"))
 }
 
 fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
@@ -1019,14 +1067,18 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
             vivid_fixture::VividArch::X86_64 => x86_64_dir.as_deref(),
         };
         let busybox_path = ensure_vivid_busybox(root, existing_dir, vivid_arch)?;
-        let outcome = match vivid_arch {
-            vivid_fixture::VividArch::Arm64 => {
-                vivid_fixture::build_arm64(root, &busybox_path, parsed.vivid_agent.as_deref())?
-            }
-            vivid_fixture::VividArch::X86_64 => {
-                vivid_fixture::build_x86_64(root, &busybox_path, parsed.vivid_agent.as_deref())?
-            }
+        let disk_agent = parsed.vivid_agent.as_deref();
+        let build_agent = disk_agent == Some(Path::new("built"));
+        let built = (parsed.vivid_initrd || build_agent)
+            .then(|| build_vivid_agent(root, vivid_arch))
+            .transpose()?;
+        let agent = if build_agent {
+            built.as_deref()
+        } else {
+            disk_agent
         };
+        let init = built.as_deref().filter(|_| parsed.vivid_initrd);
+        let outcome = vivid_fixture::build_vivid(vivid_arch, root, &busybox_path, agent, init)?;
         if outcome.reused {
             println!(
                 "==> Reusing cached {} Vivid fixture in {} (stamp and artifact digests verified)",
@@ -1038,7 +1090,12 @@ fn cmd_fixtures(root: &Path, args: &[String]) -> Result<(), String> {
                 "==> Built {} Vivid fixture (Linux {}, {}) in {}",
                 vivid_arch.name(),
                 vivid_fixture::VIVID_KERNEL_VERSION,
-                vivid_arch.artifact_names().join(", "),
+                vivid_arch.artifact_names().join(", ")
+                    + if parsed.vivid_initrd {
+                        ", initrd.cpio"
+                    } else {
+                        ""
+                    },
                 outcome.out_dir.display()
             );
         }
@@ -1397,9 +1454,13 @@ fn fetch_busybox(
     machine: u16,
 ) -> Result<(), String> {
     let cache_dir = root.join("target").join("fixtures").join("downloads");
-    let apk = cache_dir.join(format!("{arch}-{BUSYBOX_APK}"));
-    download_pinned(
-        &format!("{BUSYBOX_APK_URL}/{arch}/{BUSYBOX_APK}"),
+    let name = format!("{arch}-{BUSYBOX_APK}");
+    let apk = cache_dir.join(&name);
+    download_pinned_from(
+        &[
+            &format!("{BUSYBOX_RELEASE_URL}/{name}"),
+            &format!("{BUSYBOX_APK_URL}/{arch}/{BUSYBOX_APK}"),
+        ],
         sha256,
         &apk,
     )?;
@@ -1416,19 +1477,69 @@ fn fetch_busybox(
     res
 }
 
+/// Downloads the first of `urls` that yields the pinned digest. An attempt is cut off at one
+/// minute and a source gets at most two, so a source that hangs leaves the next one time within
+/// the fixtures step.
+fn download_pinned_from(urls: &[&str], sha256: &str, dst: &Path) -> Result<(), String> {
+    const LIMITS: [&str; 8] = [
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "60",
+        "--retry",
+        "1",
+        "--retry-max-time",
+        "60",
+    ];
+    let mut errors = Vec::new();
+    for url in urls {
+        match download_pinned_within(url, sha256, dst, &LIMITS) {
+            Ok(()) => return Ok(()),
+            Err(e) => errors.push(e),
+        }
+    }
+    Err(errors.join("; then "))
+}
+
 /// Downloads `url` to `dst` unless `dst` already has the pinned digest.
 fn download_pinned(url: &str, sha256: &str, dst: &Path) -> Result<(), String> {
-    if dst.is_file() && sha256_file(dst)? == sha256 {
+    download_pinned_within(url, sha256, dst, &["--retry", "3", "--max-time", "300"])
+}
+
+/// A `dst` with the pinned digest is used as it is, without writing beside it. One with any other
+/// digest is removed first, so a failed download leaves nothing there; that check, the removal
+/// and the rename run under `dst`'s lock, so one run cannot remove what another has just verified.
+fn download_pinned_within(
+    url: &str,
+    sha256: &str,
+    dst: &Path,
+    limits: &[&str],
+) -> Result<(), String> {
+    // Only a hit counts here: a file that another run removes under this read is settled below.
+    if matches!(has_digest(dst, sha256), Ok(true)) {
         return Ok(());
     }
     if let Some(dir) = dst.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     }
+    let _lock = lock_download(dst)?;
+    fetch_pinned_locked(url, sha256, dst, limits)
+}
+
+fn has_digest(path: &Path, sha256: &str) -> Result<bool, String> {
+    Ok(path.is_file() && sha256_file(path)? == sha256)
+}
+
+fn fetch_pinned_locked(url: &str, sha256: &str, dst: &Path, limits: &[&str]) -> Result<(), String> {
+    if has_digest(dst, sha256)? {
+        return Ok(());
+    }
+    if dst.is_file() {
+        fs::remove_file(dst).map_err(|e| format!("failed to remove {}: {e}", dst.display()))?;
+    }
     let tmp = unique_tmp_path(dst);
     let mut curl = Command::new("curl");
-    curl.args(["-fsSL", "--retry", "3", "--max-time", "300", "-o"])
-        .arg(&tmp)
-        .arg(url);
+    curl.arg("-fsSL").args(limits).arg("-o").arg(&tmp).arg(url);
     let res = run_checked(&mut curl, &format!("download {url}")).and_then(|()| {
         let got = sha256_file(&tmp)?;
         if got != sha256 {
@@ -1442,6 +1553,27 @@ fn download_pinned(url: &str, sha256: &str, dst: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+fn download_lock_path(dst: &Path) -> PathBuf {
+    let name = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("fixture");
+    dst.with_file_name(format!(".{name}.lock"))
+}
+
+fn lock_download(dst: &Path) -> Result<File, String> {
+    let path = download_lock_path(dst);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("failed to lock {}: {e}", path.display()))?;
+    Ok(file)
 }
 
 fn ubuntu_base(arch: &str) -> (&'static str, &'static str) {
@@ -2867,6 +2999,7 @@ mod tests {
                 arch: FixtureArch::Auto,
                 ubuntu: false,
                 vivid: false,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2876,6 +3009,7 @@ mod tests {
                 arch: FixtureArch::Arm64,
                 ubuntu: false,
                 vivid: false,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2885,6 +3019,7 @@ mod tests {
                 arch: FixtureArch::X86_64,
                 ubuntu: false,
                 vivid: false,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2894,6 +3029,7 @@ mod tests {
                 arch: FixtureArch::All,
                 ubuntu: true,
                 vivid: false,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2903,6 +3039,7 @@ mod tests {
                 arch: FixtureArch::Auto,
                 ubuntu: true,
                 vivid: false,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2912,6 +3049,7 @@ mod tests {
                 arch: FixtureArch::X86_64,
                 ubuntu: false,
                 vivid: true,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2921,6 +3059,7 @@ mod tests {
                 arch: FixtureArch::Arm64,
                 ubuntu: false,
                 vivid: true,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2930,6 +3069,7 @@ mod tests {
                 arch: FixtureArch::All,
                 ubuntu: false,
                 vivid: true,
+                vivid_initrd: false,
                 vivid_agent: None,
             }
         );
@@ -2947,6 +3087,7 @@ mod tests {
                 arch: FixtureArch::X86_64,
                 ubuntu: true,
                 vivid: true,
+                vivid_initrd: false,
                 vivid_agent: Some(PathBuf::from("/tmp/agent")),
             }
         );
@@ -2956,9 +3097,13 @@ mod tests {
                 arch: FixtureArch::Auto,
                 ubuntu: false,
                 vivid: true,
+                vivid_initrd: false,
                 vivid_agent: Some(PathBuf::from("/tmp/agent2")),
             }
         );
+        assert!(parse(&["--vivid", "--arch", "all", "--vivid-agent", "built"]).is_ok());
+        assert!(parse(&["--vivid", "--vivid-initrd"]).unwrap().vivid_initrd);
+        assert!(parse(&["--vivid-initrd"]).is_err());
         assert!(parse(&["--vivid-agent", "/tmp/agent"]).is_err());
         assert!(parse(&["--vivid", "--vivid-agent"]).is_err());
         assert!(parse(&["--vivid", "--vivid-agent="]).is_err());
@@ -2969,6 +3114,95 @@ mod tests {
             "unexpected error: {err_all_agent}"
         );
         assert!(parse(&["--arch", "riscv64"]).is_err());
+    }
+
+    #[test]
+    fn download_pinned_from_takes_the_first_source_with_the_pinned_bytes() {
+        let scratch = ScratchDir::new("sources");
+        let dir = &scratch.0;
+        let url = |name: &str| format!("file://{}", dir.join(name).display());
+        fs::write(dir.join("other"), b"other\n").unwrap();
+        fs::write(dir.join("pinned"), b"hello\n").unwrap();
+        let sha256 = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+
+        let dst = dir.join("dst");
+        download_pinned_from(
+            &[&url("missing"), &url("other"), &url("pinned")],
+            sha256,
+            &dst,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"hello\n");
+        download_pinned_from(&[&url("missing")], sha256, &dst).unwrap();
+
+        use std::os::unix::fs::PermissionsExt;
+        struct Writable<'a>(&'a Path);
+        impl Drop for Writable<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let seeded = dir.join("seeded");
+        fs::create_dir(&seeded).unwrap();
+        let cached = seeded.join("cached");
+        fs::write(&cached, b"hello\n").unwrap();
+        let reused = {
+            let _writable_again = Writable(&seeded);
+            fs::set_permissions(&seeded, fs::Permissions::from_mode(0o555)).unwrap();
+            download_pinned_from(&[&url("missing")], sha256, &cached)
+        };
+        reused.unwrap();
+        assert!(!download_lock_path(&cached).exists());
+
+        let none = dir.join("none");
+        fs::write(&none, b"stale\n").unwrap();
+        let err =
+            download_pinned_from(&[&url("missing"), &url("other")], sha256, &none).unwrap_err();
+        assert!(
+            err.contains("missing") && err.contains("; then sha256 mismatch"),
+            "{err}"
+        );
+        assert!(!none.exists());
+        let left: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_stale_download_is_not_removed_while_another_run_holds_its_lock() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        let scratch = ScratchDir::new("repair");
+        let dir = &scratch.0;
+        let sha256 = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+        let dst = &dir.join("dst");
+        fs::write(dst, b"stale\n").unwrap();
+        let missing = format!("file://{}", dir.join("missing").display());
+        let missing = missing.as_str();
+
+        // The lock is taken inside the scope, so a failed assertion lets go of it before the
+        // scope joins the download.
+        thread::scope(|scope| {
+            let held = lock_download(dst).unwrap();
+            let (done, waiter) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = done.send(download_pinned_from(&[missing], sha256, dst));
+            });
+            assert_eq!(
+                waiter.recv_timeout(std::time::Duration::from_millis(250)),
+                Err(RecvTimeoutError::Timeout)
+            );
+
+            let repaired = dir.join("repaired");
+            fs::write(&repaired, b"hello\n").unwrap();
+            fs::rename(&repaired, dst).unwrap();
+            drop(held);
+
+            waiter.recv().unwrap().unwrap();
+        });
+        assert_eq!(fs::read(dst).unwrap(), b"hello\n");
     }
 
     #[test]
@@ -3309,19 +3543,85 @@ mod tests {
             ),
             vec!["rvisor-warden-gpuio"]
         );
-        for has_gpu in [false, true] {
+        assert_eq!(
+            pkgs("gpu-snapshot", &[], true),
+            vec!["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
+        );
+        assert!(pkgs("gpu-snapshot", &["--self-test"], true).is_empty());
+        for args in [
+            &[
+                "--warden",
+                "/w",
+                "--gpuio-broker",
+                "/b",
+                "--cuda-probe",
+                "/c",
+                "--uvm-probe",
+                "/u",
+            ][..],
+            &[
+                "--warden=/w",
+                "--gpuio-broker=/b",
+                "--cuda-probe=/c",
+                "--uvm-probe=/u",
+            ],
+            &[
+                "--warden-bin=/w",
+                "--broker-bin=/b",
+                "--cuda-probe=/c",
+                "--uvm-probe=/u",
+            ],
+        ] {
+            assert_eq!(pkgs("gpu-snapshot", args, true), vec!["rvisor-image"]);
+        }
+    }
+
+    #[test]
+    fn gpu_snapshot_packages_gated_on_nvidia_gpu() {
+        let pkgs = |args: &[&str], has_gpu: bool| {
+            gpu_bench_packages(
+                "gpu-snapshot",
+                &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+                has_gpu,
+            )
+        };
+        assert!(pkgs(&[], false).is_empty());
+        assert!(pkgs(&["--allow-unavailable"], false).is_empty());
+        assert!(pkgs(&["--warden", "/w", "--gpuio-broker", "/b"], false).is_empty());
+        assert!(!pkgs(&[], true).is_empty());
+    }
+
+    #[test]
+    fn gpu_parity_packages_are_built_only_on_a_host_with_a_card() {
+        assert!(gpu_bench_packages("gpu-parity", &[], false).is_empty());
+        assert_eq!(
+            gpu_bench_packages("gpu-parity", &[], true),
+            ["rvisor-warden", "rvisor-warden-gpuio", "rvisor-image"]
+        );
+        assert!(gpu_bench_packages("gpu-parity", &["--help".to_owned()], true).is_empty());
+    }
+
+    #[test]
+    fn gpu_snapshot_packages_builds_gpuio_for_builtin_control_even_with_broker_flag() {
+        let pkgs = |args: &[&str]| {
+            gpu_bench_packages(
+                "gpu-snapshot",
+                &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+                true,
+            )
+        };
+        for args in [
+            &["--warden", "/w", "--gpuio-broker", "/b"][..],
+            &["--warden=/w", "--gpuio-broker=/b"],
+            &["--warden-bin=/w", "--broker-bin=/b"],
+            &["--warden=/w", "--gpuio-broker=/b", "--cuda-probe=/c"],
+            &["--warden=/w", "--gpuio-broker=/b", "--uvm-probe=/u"],
+        ] {
             assert_eq!(
-                pkgs("gpu-snapshot", &[], has_gpu),
-                vec!["rvisor-warden", "rvisor-warden-gpuio"]
+                pkgs(args),
+                vec!["rvisor-warden-gpuio", "rvisor-image"],
+                "args={args:?}"
             );
-            for args in [
-                &["--self-test"][..],
-                &["--warden", "/w", "--gpuio-broker", "/b"],
-                &["--warden=/w", "--gpuio-broker=/b"],
-                &["--warden-bin=/w", "--broker-bin=/b"],
-            ] {
-                assert!(pkgs("gpu-snapshot", args, has_gpu).is_empty());
-            }
         }
     }
 }

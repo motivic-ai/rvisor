@@ -27,6 +27,8 @@ use rvisor_infra_svid::{
     build_mtls_client_config, build_mtls_server_config, now_unix_secs,
 };
 
+const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(crate) const TRUST_DOMAIN: &str = "rvisor.test";
 pub(crate) const REGION: &str = "us-west";
 
@@ -276,7 +278,7 @@ impl DataRaftCluster {
             rcfg.election_timeout_min_ms = ELECTION_MIN_MS;
             rcfg.election_timeout_max_ms = ELECTION_MAX_MS;
             rcfg.check_quorum_timeout_ms = CHECK_QUORUM_MS;
-            rcfg.default_timeout = Duration::from_secs(10);
+            rcfg.default_timeout = PROPOSAL_TIMEOUT;
             rcfg.lease_reads = true;
             if let Some(m) = peer_mtls {
                 rcfg = rcfg.with_peer_mtls(m);
@@ -292,7 +294,9 @@ impl DataRaftCluster {
         let mut peer_client_addrs: HashMap<NodeId, String> = HashMap::new();
         for (id, raft) in spawned {
             let raft_addr = raft.local_addr();
-            let raft_log = Arc::new(RaftDataLog::from_node(Arc::clone(&raft)));
+            let raft_log = Arc::new(
+                RaftDataLog::from_node(Arc::clone(&raft)).with_proposal_timeout(PROPOSAL_TIMEOUT),
+            );
             let svc_cfg = DataServiceConfig {
                 region_name: REGION.into(),
                 region_id: 1,
@@ -472,7 +476,7 @@ impl DataRaftCluster {
         rcfg.election_timeout_min_ms = ELECTION_MIN_MS;
         rcfg.election_timeout_max_ms = ELECTION_MAX_MS;
         rcfg.check_quorum_timeout_ms = CHECK_QUORUM_MS;
-        rcfg.default_timeout = Duration::from_secs(10);
+        rcfg.default_timeout = PROPOSAL_TIMEOUT;
         rcfg.lease_reads = true;
         if let Some(m) = peer_mtls {
             rcfg = rcfg.with_peer_mtls(m);
@@ -482,7 +486,9 @@ impl DataRaftCluster {
             RaftNode::spawn(rcfg, DataRaftStateMachine::new(REGION, 1), Some(bound))
                 .expect("respawn RaftNode"),
         );
-        let raft_log = Arc::new(RaftDataLog::from_node(Arc::clone(&raft)));
+        let raft_log = Arc::new(
+            RaftDataLog::from_node(Arc::clone(&raft)).with_proposal_timeout(PROPOSAL_TIMEOUT),
+        );
         let svc = Arc::new(
             DataService::with_raft_log(
                 DataServiceConfig {

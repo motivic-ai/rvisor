@@ -2,7 +2,9 @@
 
 //! Deterministic integration tests for issue #403: a `TerminateRequest` racing
 //! an in-flight `SnapshotMode::Stop` must never leave the sandbox stopped
-//! (`ExitReason::Moved`) and resumable.
+//! (`ExitReason::Moved`) and resumable. And for issue #2112: a warden that ends a
+//! stopped sandbox by itself while the worker still publishes the commit must not cost
+//! the stop its manifest.
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -12,19 +14,20 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_blob::{BlobStore, ENVELOPE_VERSION, IndexEnvelope, IndexKind, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, DrainRequest, ExitReason, ExitRecord,
-    FrameHeader, HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm,
+    FrameHeader, HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
     PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, SnapshotMode, SnapshotParts,
     SnapshotRequest, SnapshotStatus, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
     TerminateRequest, TerminateStatus, WorkerMessage,
 };
 use rvisor_warden_control::{ControlCommand, WardenControlServer, WardenSnapshotCommitted};
+use rvisor_worker::{SnapshotCommitEvent, SnapshotCommittedHook, WorkerConfig};
 
 struct TempDir(PathBuf);
 
@@ -172,6 +175,37 @@ fn fake_warden_race_helper() {
                         bytes_written: 0,
                     }),
                 );
+                if mode == "end_after_commit" {
+                    // What the warden does when its hold on a stopped sandbox runs out. The
+                    // test ends the hold, once the worker is publishing the commit.
+                    let hold_over =
+                        PathBuf::from(rendezvous.as_ref().unwrap()).with_extension("go");
+                    let held = Instant::now();
+                    while !hold_over.exists() && held.elapsed() < Duration::from_secs(15) {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    let rec = ExitRecord {
+                        record_version: RECORD_VERSION,
+                        job_id: start.job_id,
+                        reason: ExitReason::Moved,
+                        worker_id: start.worker_id,
+                        epoch: start.epoch,
+                        attempt: start.attempt,
+                        exit_code: 0,
+                        exited_at_unix_ms: now_unix_ms(),
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
+                    };
+                    write_exit_journal_atomic(&exit_journal, &rec);
+                    let _ = server.notify_exited(rec);
+                    if let Some(ref rpath) = rendezvous
+                        && let Ok(mut s) = UnixStream::connect(rpath)
+                    {
+                        let _ = s.write_all(b"1");
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                    break;
+                }
             }
             Ok(Some(ControlCommand::Terminate(_t))) => {
                 terminate_count += 1;
@@ -281,8 +315,12 @@ fn spawn_and_join_worker(
         launcher.to_str().unwrap(),
     ]);
     let child = ChildGuard::spawn(&mut cmd);
+    let (cp_stream, listen_addr, lease_term) = accept_join(&cp_listener);
+    (child, cp_stream, listen_addr, lease_term)
+}
 
-    let mut cp_stream = accept_with_timeout(&cp_listener, Duration::from_secs(5));
+fn accept_join(cp_listener: &TcpListener) -> (TcpStream, SocketAddr, LeaseTerm) {
+    let mut cp_stream = accept_with_timeout(cp_listener, Duration::from_secs(5));
     let (hdr, msg) = read_worker_frame(&mut cp_stream);
     let listen_addr: SocketAddr = match msg {
         WorkerMessage::JoinRequest(req) => req.listen_addr.parse().expect("parse worker listen"),
@@ -303,7 +341,7 @@ fn spawn_and_join_worker(
         hdr.correlation_id,
     );
 
-    (child, cp_stream, listen_addr, lease_term)
+    (cp_stream, listen_addr, lease_term)
 }
 
 fn spawn_job(cp_stream: &mut TcpStream, lease_term: LeaseTerm, job_id: JobId) {
@@ -319,6 +357,7 @@ fn spawn_job(cp_stream: &mut TcpStream, lease_term: LeaseTerm, job_id: JobId) {
             epoch: PlacementEpoch(1),
             tenant_id: 1,
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             source: SpawnSource::ColdBoot {
                 spec: BlobId::new(
                     BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -743,4 +782,273 @@ fn stopped_job_exit_outbox_carries_manifest_across_worker_restart() {
         }
         other => panic!("expected replayed ExitReport(Moved) after restart, got {other:?}"),
     }
+}
+
+/// Blocks in the commit hook until the test lets it go.
+struct GatedHook {
+    entered: Mutex<mpsc::Sender<SnapshotCommitEvent>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl SnapshotCommittedHook for GatedHook {
+    fn on_snapshot_committed(&self, event: SnapshotCommitEvent) {
+        let _ = self.entered.lock().unwrap().send(event);
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30));
+    }
+}
+
+struct PublishingStop {
+    _tmp: TempDir,
+    worker: thread::JoinHandle<std::io::Result<()>>,
+    cp_stream: TcpStream,
+    listen_addr: SocketAddr,
+    lease_term: LeaseTerm,
+    job_id: JobId,
+    manifest: BlobId,
+    release: mpsc::Sender<()>,
+    stop: thread::JoinHandle<WorkerMessage>,
+}
+
+/// An in-process worker with one job whose `Stop` snapshot committed: the commit hook is
+/// still running, and the warden's hold has run out, so it has ended the stopped sandbox by
+/// itself and reported it `Moved`.
+fn stop_whose_warden_ended_while_the_commit_is_published(
+    prefix: &str,
+    sequence: u64,
+) -> PublishingStop {
+    let tmp = TempDir::new(prefix);
+    let rendezvous_path = tmp.0.join("rendezvous.sock");
+    let rendezvous = UnixListener::bind(&rendezvous_path).expect("bind rendezvous");
+    rendezvous.set_nonblocking(true).unwrap();
+    let launcher = write_fake_warden_launcher(&tmp.0, "end_after_commit", Some(&rendezvous_path));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let hook = Arc::new(GatedHook {
+        entered: Mutex::new(entered_tx),
+        release: Mutex::new(release_rx),
+    });
+
+    let cp_listener = TcpListener::bind("127.0.0.1:0").expect("bind fake cp");
+    let blob_dir = tmp.0.join("blobs");
+    fs::create_dir_all(&blob_dir).unwrap();
+    let cfg = WorkerConfig {
+        control_plane: cp_listener.local_addr().unwrap().to_string(),
+        listen: "127.0.0.1:0".into(),
+        blob_dir,
+        journal_dir: tmp.0.join("journal"),
+        warden_bin: Some(launcher),
+        identity: Some("inproc-worker".into()),
+        reclaimable: false,
+        reclaim_notice_ms: 0,
+        addr_file: None,
+        region_id: 0,
+        az_id: 0,
+        vpc_id: 0,
+        imds_endpoint: None,
+        imds_poll_interval_ms: rvisor_worker::DEFAULT_IMDS_POLL_INTERVAL_MS,
+        warden_pool_size: 0,
+        exposure_reserve_ms: None,
+        initial_drain_rate_bps: None,
+        pass_interval_ms: 0,
+        inherit_warden_stdout: false,
+        peer_key_file: None,
+        cgroup_root: None,
+        pager_admin_sock: None,
+        data_socket: None,
+        data_worker_socket: None,
+        data_namespace_prefix: None,
+        gpu_scrub_command: None,
+        gpu_scrub_timeout_ms: 60_000,
+        gpu_every_job: false,
+        gpu_broker_cgroup_parent: None,
+        gpu_broker_uid: None,
+        gpu_broker_gid: None,
+        nvidia_driver_layer: None,
+        net: None,
+        vivid: None,
+        spec_validator: None,
+        snapshot_committed_hook: Some(hook as Arc<dyn SnapshotCommittedHook>),
+        job_lifecycle_hooks: Vec::new(),
+        gpu_broker_manager: None,
+        gpu_scrub_adapter: None,
+    };
+    let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
+    let (mut cp_stream, listen_addr, lease_term) = accept_join(&cp_listener);
+
+    let job_id = JobId::new(1, sequence);
+    spawn_job(&mut cp_stream, lease_term, job_id);
+
+    let stop = thread::spawn(move || {
+        send_inbound(
+            listen_addr,
+            &WorkerMessage::SnapshotRequest(SnapshotRequest {
+                leader_term: LeaderTerm(1),
+                lease_term,
+                job_id,
+                epoch: PlacementEpoch(1),
+                mode: SnapshotMode::Stop,
+                parts: SnapshotParts::FS_AND_MEMORY,
+            }),
+            20,
+        )
+    });
+
+    let event = entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the commit hook did not run");
+    assert_eq!(event.job_id, job_id);
+    assert_eq!(event.mode, SnapshotMode::Stop);
+
+    fs::write(rendezvous_path.with_extension("go"), b"").expect("end the warden's hold");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match rendezvous.accept() {
+            Ok((mut s, _)) => {
+                let mut b = [0u8; 1];
+                s.read_exact(&mut b).expect("read rendezvous byte");
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => panic!("fake warden did not end by itself: {e}"),
+        }
+    }
+
+    PublishingStop {
+        _tmp: tmp,
+        worker,
+        cp_stream,
+        listen_addr,
+        lease_term,
+        job_id,
+        manifest: event.manifest_blob_id,
+        release: release_tx,
+        stop,
+    }
+}
+
+fn expect_no_frame_within(stream: &TcpStream, wait: Duration) {
+    stream.set_read_timeout(Some(wait)).unwrap();
+    let got = stream.peek(&mut [0u8; 1]);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    match got {
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+        other => panic!("the worker sent a frame while the commit was published: {other:?}"),
+    }
+}
+
+/// The warden holds a stopped sandbox for a few seconds and then ends it by itself. When
+/// that happens while the worker still publishes the commit, the exit is recorded only
+/// after the hook returns, as `Moved` with the manifest, and the stop answers `Committed`.
+#[test]
+fn a_stop_whose_warden_ends_while_the_commit_is_published_keeps_its_manifest() {
+    let mut t = stop_whose_warden_ended_while_the_commit_is_published("rvisor-stop-publish", 4);
+
+    expect_no_frame_within(&t.cp_stream, Duration::from_millis(300));
+    t.release.send(()).unwrap();
+
+    match t.stop.join().expect("stop thread") {
+        WorkerMessage::SnapshotResponse(r) => {
+            assert_eq!(r.status, SnapshotStatus::Committed, "stop failed: {r:?}");
+            assert_eq!(r.manifest, t.manifest);
+        }
+        other => panic!("expected SnapshotResponse, got {other:?}"),
+    }
+
+    let (hdr, exit_msg) = read_worker_frame(&mut t.cp_stream);
+    match exit_msg {
+        WorkerMessage::ExitReport(rep) => {
+            assert_eq!(rep.record.job_id, t.job_id);
+            assert_eq!(rep.record.reason, ExitReason::Moved);
+            assert_eq!(
+                rep.result, t.manifest,
+                "the Moved exit must carry the manifest the hook was given"
+            );
+            write_worker_msg(
+                &mut t.cp_stream,
+                &WorkerMessage::ExitAck {
+                    job_id: rep.record.job_id,
+                    attempt: rep.record.attempt,
+                    epoch: rep.record.epoch,
+                },
+                hdr.correlation_id,
+            );
+        }
+        other => panic!("expected ExitReport, got {other:?}"),
+    }
+
+    drop(t.cp_stream);
+    t.worker
+        .join()
+        .expect("worker thread")
+        .expect("worker exits cleanly when the control plane closes");
+}
+
+/// A terminate that arrives in the same window takes the exit: it is recorded at once,
+/// while the hook still runs, as `Killed` with no manifest, though the warden's own record
+/// says `Moved`; and the stop answers `AlreadyExited`.
+#[test]
+fn a_terminate_while_the_commit_is_published_ends_the_job_for_good() {
+    let mut t = stop_whose_warden_ended_while_the_commit_is_published("rvisor-stop-publish-t", 5);
+
+    let term_resp = send_inbound(
+        t.listen_addr,
+        &WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(1),
+            lease_term: t.lease_term,
+            job_id: t.job_id,
+            epoch: PlacementEpoch(1),
+            grace_ms: 1_000,
+        }),
+        21,
+    );
+    match term_resp {
+        WorkerMessage::TerminateResponse(r) => {
+            assert_eq!(r.job_id, t.job_id);
+            assert_eq!(r.status, TerminateStatus::AlreadyExited);
+        }
+        other => panic!("expected TerminateResponse, got {other:?}"),
+    }
+
+    let (hdr, exit_msg) = read_worker_frame(&mut t.cp_stream);
+    match exit_msg {
+        WorkerMessage::ExitReport(rep) => {
+            assert_eq!(rep.record.job_id, t.job_id);
+            assert_eq!(rep.record.reason, ExitReason::Killed);
+            assert_eq!(rep.result, BlobId::ZERO);
+            write_worker_msg(
+                &mut t.cp_stream,
+                &WorkerMessage::ExitAck {
+                    job_id: rep.record.job_id,
+                    attempt: rep.record.attempt,
+                    epoch: rep.record.epoch,
+                },
+                hdr.correlation_id,
+            );
+        }
+        other => panic!("expected ExitReport, got {other:?}"),
+    }
+
+    t.release.send(()).unwrap();
+    match t.stop.join().expect("stop thread") {
+        WorkerMessage::SnapshotResponse(r) => {
+            assert_eq!(r.status, SnapshotStatus::AlreadyExited, "{r:?}");
+            assert!(r.manifest.is_zero());
+        }
+        other => panic!("expected SnapshotResponse, got {other:?}"),
+    }
+
+    drop(t.cp_stream);
+    t.worker
+        .join()
+        .expect("worker thread")
+        .expect("worker exits cleanly when the control plane closes");
 }

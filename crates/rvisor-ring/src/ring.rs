@@ -142,8 +142,8 @@ pub struct RingConfig {
     pub capacity: u32,
     /// Maximum payload length of a single framed message (`<= capacity - FRAME_HEADER_SIZE`).
     pub max_msg_len: u32,
-    /// Adaptive busy-spin iterations before sleeping in `poll(2)` on blocking operations.
-    pub spin_iters: u32,
+    /// Busy-spin policy before sleeping in `poll(2)` on blocking operations.
+    pub spin: SpinPolicy,
 }
 
 impl Default for RingConfig {
@@ -151,7 +151,7 @@ impl Default for RingConfig {
         Self {
             capacity: DEFAULT_CAPACITY,
             max_msg_len: DEFAULT_MAX_MSG_LEN,
-            spin_iters: DEFAULT_SPIN_ITERS,
+            spin: SpinPolicy::Iters(DEFAULT_SPIN_ITERS),
         }
     }
 }
@@ -162,15 +162,20 @@ impl RingConfig {
         let cfg = Self {
             capacity,
             max_msg_len,
-            spin_iters: DEFAULT_SPIN_ITERS,
+            spin: SpinPolicy::Iters(DEFAULT_SPIN_ITERS),
         };
         cfg.validate()?;
         Ok(cfg)
     }
 
     /// Returns a copy of this configuration with a custom adaptive busy-spin count.
-    pub const fn with_spin_iters(mut self, spin_iters: u32) -> Self {
-        self.spin_iters = spin_iters;
+    pub const fn with_spin_iters(self, spin_iters: u32) -> Self {
+        self.with_spin(SpinPolicy::Iters(spin_iters))
+    }
+
+    /// Returns a copy of this configuration with a custom pre-sleep spin policy.
+    pub const fn with_spin(mut self, spin: SpinPolicy) -> Self {
+        self.spin = spin;
         self
     }
 
@@ -180,7 +185,7 @@ impl RingConfig {
         Self {
             capacity: crate::nic::NIC_DEFAULT_CAPACITY,
             max_msg_len: crate::nic::NIC_DEFAULT_MAX_MSG_LEN,
-            spin_iters: DEFAULT_SPIN_ITERS,
+            spin: SpinPolicy::Iters(DEFAULT_SPIN_ITERS),
         }
     }
 
@@ -521,13 +526,13 @@ impl ShmRing {
     pub fn split(self) -> (RingProducer, RingConsumer) {
         let cap = self.cfg.capacity;
         let max_msg_len = self.cfg.max_msg_len;
-        let spin_iters = self.cfg.spin_iters;
+        let spin = self.cfg.spin;
 
         let producer = RingProducer::from_parts(
             Arc::clone(&self.shm),
             cap,
             max_msg_len,
-            spin_iters,
+            spin,
             0,
             0,
             self.prod_wake_rx,
@@ -537,7 +542,7 @@ impl ShmRing {
             self.shm,
             cap,
             max_msg_len,
-            spin_iters,
+            spin,
             0,
             0,
             self.cons_wake_rx,
@@ -557,7 +562,7 @@ impl ShmRing {
             ring.shm,
             cfg.capacity,
             cfg.max_msg_len,
-            cfg.spin_iters,
+            cfg.spin,
             0,
             0,
             ring.prod_wake_rx,
@@ -582,7 +587,7 @@ impl ShmRing {
             ring.shm,
             cfg.capacity,
             cfg.max_msg_len,
-            cfg.spin_iters,
+            cfg.spin,
             0,
             0,
             ring.cons_wake_rx,
@@ -637,7 +642,7 @@ impl RingProducer {
         shm: Arc<ShmMapping>,
         capacity: u32,
         max_msg_len: u32,
-        spin_iters: u32,
+        spin: SpinPolicy,
         initial_head: u64,
         initial_tail: u64,
         prod_wake_rx: WakeReceiver,
@@ -648,7 +653,7 @@ impl RingProducer {
             capacity,
             mask: (capacity as usize) - 1,
             max_msg_len,
-            spin_policy: SpinPolicy::Iters(spin_iters),
+            spin_policy: spin,
             local_head: initial_head,
             last_tail: initial_tail,
             local_closed: AtomicBool::new(false),
@@ -668,7 +673,7 @@ impl RingProducer {
         shm_fd: OwnedFd,
         prod_wake_rx_fd: OwnedFd,
         cons_wake_tx_fd: OwnedFd,
-        spin_iters: u32,
+        spin: SpinPolicy,
     ) -> Result<Self, RingError> {
         let (shm, hdr) = attach_and_validate_shm(shm_fd, true)?;
         let prod_wake_rx = WakeReceiver::from_fd(prod_wake_rx_fd)?;
@@ -677,7 +682,7 @@ impl RingProducer {
             shm,
             hdr.capacity,
             hdr.max_msg_len,
-            spin_iters,
+            spin,
             hdr.initial_head,
             hdr.initial_tail,
             prod_wake_rx,
@@ -1168,7 +1173,7 @@ impl RingProducer {
         shm_fd: OwnedFd,
         prod_wake_rx_fd: OwnedFd,
         cons_wake_tx_fd: OwnedFd,
-        spin_iters: u32,
+        spin: SpinPolicy,
     ) -> Result<StandbyRingProducer, RingError> {
         let (shm, hdr) = attach_and_validate_shm(shm_fd, false)?;
         let prod_wake_rx = WakeReceiver::from_fd(prod_wake_rx_fd)?;
@@ -1177,7 +1182,7 @@ impl RingProducer {
             shm,
             capacity: hdr.capacity,
             max_msg_len: hdr.max_msg_len,
-            spin_iters,
+            spin,
             prod_wake_rx,
             cons_wake_tx,
         })
@@ -1194,7 +1199,7 @@ pub struct StandbyRingProducer {
     shm: Arc<ShmMapping>,
     capacity: u32,
     max_msg_len: u32,
-    spin_iters: u32,
+    spin: SpinPolicy,
     prod_wake_rx: WakeReceiver,
     cons_wake_tx: WakeSender,
 }
@@ -1222,7 +1227,7 @@ impl StandbyRingProducer {
             self.shm,
             self.capacity,
             self.max_msg_len,
-            self.spin_iters,
+            self.spin,
             head,
             tail,
             self.prod_wake_rx,
@@ -1275,7 +1280,7 @@ impl RingConsumer {
         shm: Arc<ShmMapping>,
         capacity: u32,
         max_msg_len: u32,
-        spin_iters: u32,
+        spin: SpinPolicy,
         initial_head: u64,
         initial_tail: u64,
         cons_wake_rx: WakeReceiver,
@@ -1286,7 +1291,7 @@ impl RingConsumer {
             capacity,
             mask: (capacity as usize) - 1,
             max_msg_len,
-            spin_policy: SpinPolicy::Iters(spin_iters),
+            spin_policy: spin,
             local_tail: initial_tail,
             last_head: initial_head,
             local_closed: AtomicBool::new(false),
@@ -1306,7 +1311,7 @@ impl RingConsumer {
         shm_fd: OwnedFd,
         cons_wake_rx_fd: OwnedFd,
         prod_wake_tx_fd: OwnedFd,
-        spin_iters: u32,
+        spin: SpinPolicy,
     ) -> Result<Self, RingError> {
         let (shm, hdr) = attach_and_validate_shm(shm_fd, true)?;
         let cons_wake_rx = WakeReceiver::from_fd(cons_wake_rx_fd)?;
@@ -1315,7 +1320,7 @@ impl RingConsumer {
             shm,
             hdr.capacity,
             hdr.max_msg_len,
-            spin_iters,
+            spin,
             hdr.initial_head,
             hdr.initial_tail,
             cons_wake_rx,
@@ -1717,7 +1722,7 @@ impl RingConsumer {
         shm_fd: OwnedFd,
         cons_wake_rx_fd: OwnedFd,
         prod_wake_tx_fd: OwnedFd,
-        spin_iters: u32,
+        spin: SpinPolicy,
     ) -> Result<StandbyRingConsumer, RingError> {
         let (shm, hdr) = attach_and_validate_shm(shm_fd, false)?;
         let cons_wake_rx = WakeReceiver::from_fd(cons_wake_rx_fd)?;
@@ -1726,7 +1731,7 @@ impl RingConsumer {
             shm,
             capacity: hdr.capacity,
             max_msg_len: hdr.max_msg_len,
-            spin_iters,
+            spin,
             cons_wake_rx,
             prod_wake_tx,
         })
@@ -1764,7 +1769,7 @@ pub struct StandbyRingConsumer {
     shm: Arc<ShmMapping>,
     capacity: u32,
     max_msg_len: u32,
-    spin_iters: u32,
+    spin: SpinPolicy,
     cons_wake_rx: WakeReceiver,
     prod_wake_tx: WakeSender,
 }
@@ -1792,7 +1797,7 @@ impl StandbyRingConsumer {
             self.shm,
             self.capacity,
             self.max_msg_len,
-            self.spin_iters,
+            self.spin,
             head,
             tail,
             self.cons_wake_rx,

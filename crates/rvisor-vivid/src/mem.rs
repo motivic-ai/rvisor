@@ -125,6 +125,11 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// The memory of the `index`th device region, in ascending address order.
+    pub(crate) fn device_region(&self, index: usize) -> Option<&GuestRam> {
+        self.device_regions.get(index).map(|r| &*r.ram)
+    }
+
     /// Returns the number of configured guest RAM regions.
     #[inline]
     pub fn region_count(&self) -> usize {

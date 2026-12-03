@@ -16,9 +16,9 @@ use rvisor_sdk::{
     SnapshotMode, SnapshotRequest, StartWorkflowRunRequest, StoreCertificateRequest,
     UpdateCronTriggerRequest, UpdateFunctionPoolRequest, UpsertIngressRouteRequest, WaitOptions,
     WorkerInfo, WorkflowDefinition, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
-    exit_reason_str, job_runtime_str, job_tier_str, parse_create_mode, parse_digest, parse_job_id,
-    parse_job_runtime, parse_job_tier, parse_preemption_outcome, parse_request_id,
-    preemption_outcome_str,
+    exit_reason_str, format_worker_id, job_runtime_str, job_tier_str, parse_create_mode,
+    parse_digest, parse_job_id, parse_job_runtime, parse_job_tier, parse_preemption_outcome,
+    parse_request_id, preemption_outcome_str,
 };
 
 use crate::local::{
@@ -724,21 +724,21 @@ fn cmd_ls(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         println!("(no sandboxes)");
     } else {
         println!(
-            "{:<14} {:<16} {:<8} {:<10} {:<10} {:<10}",
+            "{:<20} {:<16} {:<8} {:<20} {:<10} {:<10}",
             "JOB_ID", "STATE", "RUNTIME", "WORKER", "TIER", "EXIT_CODE"
         );
         for sb in &list {
             let runtime = sb.runtime.map_or("-", job_runtime_str);
             let worker = sb
                 .worker_id
-                .map_or_else(|| "-".to_owned(), |w| w.to_string());
+                .map_or_else(|| "-".to_owned(), |w| format_worker_id(w).to_string());
             let tier = sb.tier.map_or("-", job_tier_str);
             let exit = sb
                 .exit
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), |e| e.exit_code.to_string());
             println!(
-                "{:<14} {:<16} {:<8} {:<10} {:<10} {:<10}",
+                "{:<20} {:<16} {:<8} {:<20} {:<10} {:<10}",
                 sb.id_string(),
                 sb.state,
                 runtime,
@@ -1062,7 +1062,7 @@ fn cmd_shell(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
         )
     } else {
         client
-            .create_with_console(&req, &options)
+            .create_interactive_sandbox(&req, &options)
             .map_err(CliExit::from_sdk)?
     };
     let ephemeral = shell::Ephemeral::new(exit_client, id);
@@ -1715,7 +1715,7 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
         println!("(no workers)");
     } else {
         println!(
-            "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+            "{:<20} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
             "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "REGION", "AZ", "RECLAIMABLE", "ACTIVE"
         );
         for w in &workers {
@@ -1730,8 +1730,15 @@ fn cmd_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit>
                 .active_jobs
                 .map_or_else(|| "-".to_owned(), |n| n.to_string());
             println!(
-                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
-                w.worker_id, w.state, endpoint, arch, region, az, reclaim, active
+                "{:<20} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+                format_worker_id(w.worker_id),
+                w.state,
+                endpoint,
+                arch,
+                region,
+                az,
+                reclaim,
+                active
             );
         }
     }
@@ -1808,7 +1815,7 @@ fn cmd_frontend_sandboxes(global: &mut GlobalOpts, args: &[String]) -> Result<i3
             println!("(no sandboxes)");
         } else {
             println!(
-                "{:<14} {:<16} {:<10} {:<10} {:<10}",
+                "{:<20} {:<16} {:<10} {:<20} {:<10}",
                 "JOB_ID", "STATE", "TENANT", "WORKER", "TIER"
             );
             for item in &resp.sandboxes {
@@ -1818,10 +1825,10 @@ fn cmd_frontend_sandboxes(global: &mut GlobalOpts, args: &[String]) -> Result<i3
                 let worker = item
                     .info
                     .worker_id
-                    .map_or_else(|| "-".to_owned(), |w| w.to_string());
+                    .map_or_else(|| "-".to_owned(), |w| format_worker_id(w).to_string());
                 let tier = item.info.tier.map_or("-", job_tier_str);
                 println!(
-                    "{:<14} {:<16} {:<10} {:<10} {:<10}",
+                    "{:<20} {:<16} {:<10} {:<20} {:<10}",
                     item.info.id_string(),
                     item.info.state,
                     tenant,
@@ -1912,7 +1919,7 @@ fn cmd_frontend_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             println!("(no workers)");
         } else {
             println!(
-                "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+                "{:<20} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
                 "WORKER_ID", "STATE", "ENDPOINT", "ARCH", "REGION", "AZ", "RECLAIMABLE", "ACTIVE"
             );
             for w in &resp.workers {
@@ -1927,8 +1934,15 @@ fn cmd_frontend_workers(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
                     .active_jobs
                     .map_or_else(|| "-".to_owned(), |n| n.to_string());
                 println!(
-                    "{:<10} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
-                    w.worker_id, w.state, endpoint, arch, region, az, reclaim, active
+                    "{:<20} {:<10} {:<24} {:<10} {:<12} {:<12} {:<12} {:<8}",
+                    format_worker_id(w.worker_id),
+                    w.state,
+                    endpoint,
+                    arch,
+                    region,
+                    az,
+                    reclaim,
+                    active
                 );
             }
         }
@@ -2025,12 +2039,12 @@ fn cmd_alias(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
                 println!("(no aliases for tenant {})", resp.tenant_id);
             } else {
                 println!(
-                    "{:<24} {:<14} {:<10} {:<10}",
+                    "{:<24} {:<20} {:<10} {:<10}",
                     "ALIAS", "JOB_ID", "TENANT", "NETWORK"
                 );
                 for a in &resp.aliases {
                     println!(
-                        "{:<24} {:<14} {:<10} {:<10}",
+                        "{:<24} {:<20} {:<10} {:<10}",
                         a.alias, a.job_id, a.tenant_id, a.network_id
                     );
                 }
@@ -5046,6 +5060,13 @@ fn parse_local_opts(
             "--exit-on-stdin-eof" => {
                 opts.exit_on_stdin_eof = true;
             }
+            "--edge" if subcommand_name == "local up" => opts.edge = true,
+            "--edge-service-id" if subcommand_name == "local up" => {
+                opts.edge_service_id = Some(next_value(args, &mut i, "--edge-service-id")?);
+            }
+            arg if subcommand_name == "local up" && arg.starts_with("--edge-service-id=") => {
+                opts.edge_service_id = Some(arg["--edge-service-id=".len()..].to_owned());
+            }
             "--data-relay" => {
                 opts.data_relay = true;
             }
@@ -5213,7 +5234,7 @@ fn print_sandbox(info: &SandboxInfo, json: bool) {
         println!("runtime: {}", job_runtime_str(rt));
     }
     if let Some(w) = info.worker_id {
-        println!("worker_id: {w}");
+        println!("worker_id: {}", format_worker_id(w));
     }
     if let Some(a) = info.attempt {
         println!("attempt: {}", a.0);
@@ -5592,7 +5613,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --listen <IP|IP:PORT>        API client-facing address (default: 127.0.0.1:0); everything else stays on loopback\n\
              \x20 --bind-host <IP>             API bind address (default: 127.0.0.1)\n\
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
-             \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL / RVISOR_DATA_WORKER_SOCKET) atomically to PATH\n\
+             \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL / RVISOR_DATA_WORKER_SOCKET / RVISOR_EDGE_*) atomically to PATH\n\
              \x20 --addr-file <PATH>           Write <host:port> atomically to PATH\n\
              \x20 --pid-file <PATH>            Write started child processes as JSON lines ({{\"name\", \"pid\"}}) atomically to PATH\n\
              \x20 --log-dir <DIR>              Append each started process's stdout and stderr to DIR/<name>.out and DIR/<name>.err\n\
@@ -5611,6 +5632,8 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
              \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\
              \x20 --net                        Enable virtual-switch networking on --worker real (default: enabled)\n\
+             \x20 --edge                       local up only: start a service router (Linux CAP_NET_ADMIN, real networked workers)\n\
+             \x20 --edge-service-id <ID>       local up only: service served by --edge (default: default)\n\
              \x20 --no-net                     Disable virtual-switch networking on --worker real\n\
              \x20 --egress-uplink <none|host>  Internet egress uplink mode on --worker real (default: host)\n\
              \x20 --egress-uplink-allow <CIDR> CIDR permitted by host egress uplink (repeatable; requires --egress-uplink host)\n\
@@ -5631,6 +5654,32 @@ mod tests {
 
     fn s(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn local_edge_options() {
+        let parse =
+            |args: &[&str]| parse_local_opts(&mut GlobalOpts::default(), &s(args), "local up");
+        assert!(!parse(&[]).unwrap().unwrap().edge);
+        for args in [
+            &["--bin-dir", ".", "--edge", "--edge-service-id", "web"][..],
+            &["--bin-dir", ".", "--edge-service-id=web", "--edge"],
+        ] {
+            let opts = parse(args).unwrap().unwrap();
+            assert!(opts.edge);
+            assert_eq!(opts.edge_service_id.as_deref(), Some("web"));
+        }
+        for args in [
+            &["--edge", "--mode", "sim"][..],
+            &["--worker", "null", "--edge"],
+            &["--edge", "--no-net"],
+            &["--edge-service-id", "web"],
+            &["--edge", "--edge-service-id"],
+            &["--edge", "--edge-service-id="],
+            &["--edge", "--edge-service-id=bad/path"],
+        ] {
+            assert_eq!(parse(args).unwrap_err().code, EXIT_USAGE);
+        }
     }
 
     #[test]

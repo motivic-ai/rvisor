@@ -236,6 +236,8 @@ pub fn filter_candidate(
         arch: candidate.probe.arch,
         page_size_bytes: candidate.probe.page_size_bytes,
         user_va_bits: candidate.probe.user_va_bits,
+        vivid: candidate.probe.vivid,
+        vivid_partial_restore: candidate.probe.vivid_partial_restore,
         connected: candidate.connected,
         lease_expired: now >= candidate.lease_expires_at,
         effective_free_cpu_millis: candidate.free_cpu_millis,
@@ -363,7 +365,7 @@ mod tests {
 
     use rvisor_protocol::{
         AffinityHint, BlobClass, BlobTag, CreateFlags, CreateMode, HashAlgorithm, HostArch, JobId,
-        JobKind, PreemptionOutcome, RECORD_VERSION,
+        JobKind, JobRuntime, PreemptionOutcome, RECORD_VERSION,
     };
 
     fn base_probe(arch: HostArch, reclaimable: bool) -> HostProbe {
@@ -373,6 +375,8 @@ mod tests {
             total_memory_mib: 8192,
             total_cpu_millis: 4000,
             has_kvm: false,
+            vivid: false,
+            vivid_partial_restore: false,
             reclaimable,
             reclaim_notice_ms: if reclaimable { 60_000 } else { 0 },
             gpu_count: 0,
@@ -411,6 +415,7 @@ mod tests {
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         }
     }
 
@@ -622,17 +627,100 @@ mod tests {
             None
         );
 
-        let mut vivid_req = base_request(JobTier::OnDemand, 500, 256);
-        vivid_req.runtime = rvisor_protocol::JobRuntime::Vivid;
-        let candidate = make_candidate();
+        for kind in [JobKind::Function, JobKind::ImageBuild] {
+            let req = JobCreateRequest {
+                kind,
+                runtime: JobRuntime::Vivid,
+                ..wf_req
+            };
+            assert_eq!(
+                filter_candidate(&make_candidate(), &req, &HashSet::new(), now),
+                Err(FilterReject::UnsupportedRuntime)
+            );
+            assert_eq!(
+                select_worker([make_candidate()], &req, &HashSet::new(), now),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn vivid_placement_filters_capabilities_before_scoring_or_sticky_affinity() {
+        let now = Instant::now();
+        let plain = HostProbe {
+            has_kvm: true,
+            ..base_probe(HostArch::Arm64, false)
+        };
+        let vivid_only = HostProbe {
+            vivid: true,
+            ..plain.clone()
+        };
+        let capable = HostProbe {
+            vivid_partial_restore: true,
+            ..vivid_only.clone()
+        };
+        let candidate = |worker_id, probe| PlacementCandidate {
+            worker_id,
+            probe,
+            connected: true,
+            draining: false,
+            lease_expires_at: now + Duration::from_secs(30),
+            free_cpu_millis: 4000,
+            free_memory_mib: 8192,
+            active_jobs: 0,
+        };
+        let workers = [
+            candidate(1, &plain),
+            candidate(2, &vivid_only),
+            candidate(3, &capable),
+        ];
+        let excluded = HashSet::new();
+        let mut req = base_request(JobTier::OnDemand, 500, 256);
+        req.runtime = JobRuntime::Vivid;
+        req.affinity_hint.worker_id = 1;
         assert_eq!(
-            filter_candidate(&candidate, &vivid_req, &HashSet::new(), now),
-            Err(FilterReject::UnsupportedRuntime)
+            filter_candidate(&workers[0], &req, &excluded, now),
+            Err(FilterReject::VividUnavailable)
         );
-        assert_eq!(
-            select_worker(vec![candidate], &vivid_req, &HashSet::new(), now),
-            None
+        req.affinity_hint.worker_id = 2;
+        for digest in [[0; 32], [1; 32]] {
+            req.manifest_digest = digest;
+            assert_eq!(
+                filter_candidate(&workers[1], &req, &excluded, now),
+                Err(FilterReject::VividLazyMemoryUnavailable)
+            );
+            assert_eq!(
+                select_worker(workers.iter().cloned(), &req, &excluded, now),
+                Some(3)
+            );
+        }
+        for kind in [JobKind::Function, JobKind::ImageBuild] {
+            assert_eq!(
+                filter_candidate(
+                    &workers[2],
+                    &JobCreateRequest { kind, ..req },
+                    &excluded,
+                    now
+                ),
+                Err(FilterReject::UnsupportedRuntime)
+            );
+        }
+        req.manifest_digest = [0; 32];
+        req.flags = CreateFlags::new(
+            CreateMode::Create,
+            JobTier::OnDemand,
+            PreemptionOutcome::Terminate,
+            false,
         );
+        for runtime in [JobRuntime::Rvisor, JobRuntime::Bare] {
+            req.runtime = runtime;
+            for worker in &workers {
+                assert_eq!(
+                    select_worker([worker.clone()], &req, &excluded, now),
+                    Some(worker.worker_id)
+                );
+            }
+        }
     }
 
     #[test]

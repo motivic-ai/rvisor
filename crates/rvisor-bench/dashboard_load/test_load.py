@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -311,6 +312,10 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
             if fault == "503_empty":
                 self._send_raw(503, "Service Unavailable", b"", record_path=record_path)
                 return True
+            if fault in ("202", "202_bigint"):
+                body = b'{"x":' + b"9" * 5000 + b"}" if fault == "202_bigint" else b"{}"
+                self._send_raw(202, "Accepted", body, record_path=record_path)
+                return True
             if fault == "drop":
                 self.close_connection = True
                 return True
@@ -380,6 +385,8 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     "503_raw_secret",
                     "503_prose",
                     "503_empty",
+                    "202",
+                    "202_bigint",
                     "drop",
                 ):
                     if state.on_create is not None:
@@ -399,7 +406,7 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                             "job_id": jid,
                             "state": "running",
                             "runtime": "rvisor",
-                            "worker_id": 1,
+                            "worker_id": "worker-0000000000001",
                             "attempt": 1,
                             "epoch": 1,
                             "tier": str(body.get("tier", "on_demand")),
@@ -751,7 +758,7 @@ def _make_handler(state: _FakeApiState) -> type[http.server.BaseHTTPRequestHandl
                     "surface": "frontend_readonly_v1",
                     "workers": [
                         {
-                            "worker_id": 1,
+                            "worker_id": "worker-0000000000001",
                             "state": "ready",
                             "endpoint": "127.0.0.1:0",
                             "arch": "arm64",
@@ -1681,7 +1688,135 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertGreater(comp4["cleanup_in_doubt"], 0)
                 self.assertFalse(comp4["cleanup_all_terminated"])
                 self.assertGreater(comp4["cleanup_errors"], 0)
+                resolve = comp4["error_breakdown"]["cleanup"]["resolve"]
+                self.assertEqual(sum(resolve["by_transport"].values()), comp4["cleanup_errors"])
                 self.assertEqual(_dashboard_threads(), [])
+
+    def test_cleanup_failures_are_broken_down_by_status_and_code(self) -> None:
+        # Three refusals in a row use up one sandbox's terminate attempts; the other one terminates.
+        state = _FakeApiState(api_key="k", terminate_failures=["503", "503", "503"])
+        with _FakeApiServer(state) as srv, tempfile.TemporaryDirectory() as tmp:
+            cfg = load_mod.LoadConfig(
+                out=str(Path(tmp) / "cleanup.jsonl"),
+                resources=2,
+                viewers=0,
+                duration=0.1,
+                interval=0.02,
+                detail_per_poll=0,
+                seed_concurrency=1,
+            )
+            comp = load_mod.run_load(cfg, api_url=srv.url, api_key="k")
+            self.assertEqual(
+                (comp["cleanup_errors"], comp["cleanup_remaining"], comp["cleanup_all_terminated"]),
+                (1, 1, False),
+            )
+            cleanup = comp["error_breakdown"]["cleanup"]["terminate"]
+            self.assertEqual(cleanup["by_status"], {"503": 1})
+            self.assertEqual(sum(cleanup["by_status_code"].values()), 1)
+            (samples,) = cleanup["samples"].values()
+            self.assertEqual((len(samples), samples[0]["status"]), (1, 503))
+            self.assertEqual(comp["error_breakdown"]["churn"], {})
+            rendered = report_mod.format_report(report_mod.summarize_file(Path(cfg.out)))
+            self.assertIn("cleanup", rendered)
+            self.assertEqual(_dashboard_threads(), [])
+
+    def test_in_doubt_cleanup_records_last_failure(self) -> None:
+        digit_limit = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(4300)
+        self.addCleanup(sys.set_int_max_str_digits, digit_limit)
+        for route, resolve_failures, terminate_failures, status, code in (
+            ("terminate", [], ["503"] * 3, 503, "log_unavailable"),
+            ("resolve", ["401", "401", "503"], [], 503, "log_unavailable"),
+            ("resolve", ["503", "503", "202"], [], 202, "(other)"),
+            ("resolve", ["202_bigint"] * 3, [], 202, "(none)"),
+        ):
+            state = _FakeApiState(
+                api_key="k",
+                create_failures=["drop_after_commit", "401", *resolve_failures],
+                terminate_failures=terminate_failures,
+            )
+            with (
+                self.subTest(route=route, failures=resolve_failures),
+                _FakeApiServer(state) as srv,
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                out = Path(tmp) / "cleanup.jsonl"
+                cfg = load_mod.LoadConfig(out=str(out), resources=1, viewers=0, seed_concurrency=1)
+                with self.assertRaises(Exception) as ctx:
+                    load_mod.run_load(cfg, api_url=srv.url, api_key="k")
+                self.assertEqual(getattr(ctx.exception, "status", None), 401)
+                comp = next(r for r in _read_jsonl(out) if r["type"] == "complete")
+                self.assertEqual(comp["cleanup_in_doubt"], int(route == "resolve"))
+                self.assertEqual(comp["cleanup_errors"], 1)
+                cleanup = comp["error_breakdown"]["cleanup"]
+                self.assertEqual(set(cleanup), {route})
+                self.assertEqual(cleanup[route]["by_status_code"], {f"{status}:{code}": 1})
+                self.assertEqual(cleanup[route]["by_transport"], {})
+                (sample,) = cleanup[route]["samples"][f"{status}:{code}"]
+                self.assertEqual(sample["message"], "" if status == 202 else "log temporarily unavailable")
+                rendered = report_mod.format_report(report_mod.summarize_file(out))
+                self.assertRegex(rendered, rf"cleanup\s+{route}\s+http_{status}\s+{re.escape(code)}")
+
+    def test_run_closes_everything_when_cleanup_or_a_close_fails(self) -> None:
+        client_cls = load_mod._import_rvisor()[0]
+        client_init, client_close = client_cls.__init__, client_cls.close
+        writer_close = load_mod._JsonlWriter.close
+        stop_close = load_mod._StopEvent.close
+
+        def full_disk(writer: Any) -> None:
+            writer_close(writer)
+            raise OSError("disk full")
+
+        for cleanup_fails, close_fails, create_failures, expected, context_status in (
+            (True, False, [], "LookupError('cleanup')", None),
+            (False, True, ["drop_after_commit", "401", "503", "503", "503"], "OSError('disk full')", 401),
+            (False, True, [], "OSError('disk full')", None),
+        ):
+            state = _FakeApiState(api_key="k", create_failures=create_failures)
+            handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+            with (
+                self.subTest(expected=expected, context_status=context_status),
+                _FakeApiServer(state) as srv,
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(client_cls, "__init__", autospec=True, side_effect=client_init) as opened,
+                mock.patch.object(client_cls, "close", autospec=True, side_effect=client_close) as closed,
+                mock.patch.object(load_mod._StopEvent, "close", autospec=True, side_effect=stop_close) as stopped,
+                mock.patch.object(
+                    load_mod._JsonlWriter,
+                    "close",
+                    autospec=True,
+                    side_effect=full_disk if close_fails else writer_close,
+                ) as written,
+                mock.patch.object(
+                    load_mod.LifecycleTracker,
+                    "unterminated_ids",
+                    autospec=True,
+                    side_effect=LookupError("cleanup") if cleanup_fails else load_mod.LifecycleTracker.unterminated_ids,
+                ),
+            ):
+                cfg = load_mod.LoadConfig(
+                    out=str(Path(tmp) / "run.jsonl"), resources=1, viewers=0, seed_concurrency=1, duration=0.2
+                )
+                try:
+                    with self.assertRaises(Exception) as ctx:
+                        load_mod.run_load(cfg, api_url=srv.url, api_key="k", install_signal_handlers=True)
+                finally:
+                    # A leaked client would block the fake server's shutdown; a leaked handler outlives the test.
+                    leaked = [
+                        call.args[0]
+                        for call in opened.call_args_list
+                        if mock.call(call.args[0]) not in closed.call_args_list
+                    ]
+                    for client in leaked:
+                        client_close(client)
+                    installed = {sig: signal.getsignal(sig) for sig in handlers}
+                    for sig, prev in handlers.items():
+                        signal.signal(sig, prev)
+                self.assertEqual(repr(ctx.exception), expected)
+                self.assertEqual(getattr(ctx.exception.__context__, "status", None), context_status)
+                self.assertEqual(leaked, [])
+                self.assertEqual((written.call_count, stopped.call_count), (1, 1))
+                self.assertEqual(installed, handlers)
 
     def test_churn_401_counts_in_auth_errors(self) -> None:
         for op_kind in ("create", "terminate"):
@@ -3160,6 +3295,7 @@ class DashboardLoadTests(unittest.TestCase):
                 self.assertTrue(comp3["cleanup_all_terminated"])
                 self.assertEqual(comp3["cleanup_in_doubt"], 0)
                 self.assertGreaterEqual(comp3["cleanup_resolved_in_doubt"], 1)
+                self.assertEqual(comp3["error_breakdown"]["cleanup"], {})
                 rendered3 = report_mod.format_report(report_mod.summarize_file(out3))
                 self.assertIn("resolved_at_cleanup=", rendered3)
 
@@ -3325,6 +3461,11 @@ class DashboardLoadTests(unittest.TestCase):
 
         # 1b. Short-key floor, scheme-before-key ordering, and exact vs substring code filtering.
         self.assertEqual(load_mod._filter_message("Bad raft socket", "B"), "Bad raft socket")
+        self.assertEqual(
+            load_mod._parse_http_error(b'{"error":{"code":"bad","message":"lone \\ud800 surrogate"}}'),
+            ("bad", "lone ? surrogate"),
+        )
+        self.assertEqual(load_mod._filter_message("key fixture\ud800token end", "fixture?token"), "key [redacted] end")
         one_char_bearer = load_mod._filter_message("Authorization: Bearer supersecret", "B")
         self.assertEqual(one_char_bearer, "Authorization: Bearer [redacted]")
         self.assertNotIn("supersecret", one_char_bearer)

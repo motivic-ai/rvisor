@@ -135,6 +135,7 @@ fn allow_all_cannot_reach_a_denied_address_and_port_over_tcp_or_udp() {
     assert_eq!(world.egress(&warden, udp(CONTROL, CONTROL_PORT)), 0);
     assert_eq!(world.switch.stats().egress_denied_destination_drops, 2);
 
+    let drops_before = world.switch.stats().egress_no_route_drops;
     // The entry names one port of one address: the rest of the range stays the tenant's call.
     assert_eq!(world.egress(&warden, syn(CONTROL, CONTROL_PORT + 1)), 1);
     assert_eq!(
@@ -143,6 +144,7 @@ fn allow_all_cannot_reach_a_denied_address_and_port_over_tcp_or_udp() {
     );
     assert_eq!(world.switch.stats().egress_denied_destination_drops, 2);
     assert_eq!(world.switch.stats().egress_policy_drops, 0);
+    assert_eq!(world.switch.stats().egress_no_route_drops, drops_before);
 }
 
 #[test]

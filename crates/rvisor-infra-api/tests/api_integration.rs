@@ -417,7 +417,11 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
     assert_eq!(r_wait.status, 201, "body={}", r_wait.body);
     assert!(r_wait.body.contains(r#""job_id":"job-0000000000000003""#));
     assert!(r_wait.body.contains(r#""state":"running""#));
-    assert!(r_wait.body.contains(r#""worker_id":7"#));
+    assert!(
+        r_wait
+            .body
+            .contains(r#""worker_id":"worker-0000000000007""#)
+    );
     assert!(r_wait.body.contains(r#""attempt":1"#));
     assert!(r_wait.body.contains(r#""epoch":1"#));
     assert!(
@@ -524,13 +528,18 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
         resume_old_form.body
     );
 
+    // A stop: the only exit a resume comes back from. Its manifest is recorded as the
+    // tenant's through another job, so the stopped job's own view does not change.
+    shared_log
+        .record_manifest_owner(JobId::new(0, 1), [0xA1; 32], 1)
+        .expect("record a manifest the tenant owns");
     shared_log
         .append_exit(
             LeaderTerm(3),
             ExitRecord {
                 record_version: RECORD_VERSION,
                 job_id: JobId::new(0, 3),
-                reason: ExitReason::Exited,
+                reason: ExitReason::Moved,
                 worker_id: 7,
                 epoch: PlacementEpoch(1),
                 attempt: Attempt(1),
@@ -544,7 +553,8 @@ fn remote_log_create_resume_idempotency_and_wait_ready_json_and_text() {
 
     let resume_req_id = "202122232425262728292a2b2c2d2e2f";
     let resume_body = format!(
-        r#"{{"request_id":"{resume_req_id}","mode":"resume","job_id":"job-0000000000000003"}}"#
+        r#"{{"request_id":"{resume_req_id}","mode":"resume","job_id":"job-0000000000000003","manifest_digest":"{}"}}"#,
+        "a1".repeat(32)
     );
     let r_res1 = http_send(
         addr,
@@ -716,6 +726,7 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     assert_eq!(get_txt.status, 200, "body={}", get_txt.body);
     assert!(get_txt.body.contains("job_id=job-0000000000000001\n"));
     assert!(get_txt.body.contains("state=exited\n"));
+    assert!(get_txt.body.contains("worker_id=worker-000000000001a\n"));
     assert!(get_txt.body.contains("exit_reason=exited\n"));
     assert!(get_txt.body.contains("exit_code=0\n"));
     assert!(get_txt.body.contains("exit_count=1\n"));
@@ -732,6 +743,11 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     assert_eq!(get_json.status, 200, "body={}", get_json.body);
     assert!(get_json.body.contains(r#""job_id":"job-0000000000000001""#));
     assert!(get_json.body.contains(r#""state":"exited""#));
+    assert!(
+        get_json
+            .body
+            .contains(r#""worker_id":"worker-000000000001a""#)
+    );
     assert!(get_json.body.contains(
         r#""exit":{"exit_code":0,"exit_count":1,"exited_at_unix_ms":1700000123456,"reason":"exited"}"#
     ));
@@ -768,6 +784,13 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
             .body
             .contains(r#""job_id":"job-0000000000000001""#)
     );
+    assert!(
+        list_json
+            .body
+            .contains(r#""worker_id":"worker-000000000001a""#),
+        "body={}",
+        list_json.body
+    );
 
     let list_txt = http_send(addr, "GET", "/v1/sandboxes", &[], "");
     assert_eq!(list_txt.status, 200);
@@ -776,6 +799,11 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
         list_txt
             .body
             .contains("job_id=job-0000000000000001 state=exited")
+    );
+    assert!(
+        list_txt.body.contains(" worker_id=worker-000000000001a"),
+        "body={}",
+        list_txt.body
     );
 
     // GET /v1/workers (JSON matching all rvisor-sdk WorkerInfo fields + plain text)
@@ -789,7 +817,7 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     assert_eq!(workers_json.status, 200, "body={}", workers_json.body);
     for expected in [
         r#""workers":["#,
-        r#""worker_id":42"#,
+        r#""worker_id":"worker-000000000001a""#,
         r#""state":"ready""#,
         &format!(r#""endpoint":"{}""#, worker.addr),
         r#""arch":"arm64""#,
@@ -813,7 +841,11 @@ fn direct_terminate_routing_exit_status_and_list_endpoints() {
     let workers_txt = http_send(addr, "GET", "/v1/workers", &[], "");
     assert_eq!(workers_txt.status, 200);
     assert_eq!(workers_txt.body.lines().count(), 1);
-    assert!(workers_txt.body.contains("worker_id=42 state=ready"));
+    assert!(
+        workers_txt
+            .body
+            .contains("worker_id=worker-000000000001a state=ready")
+    );
 }
 
 #[test]
