@@ -11,16 +11,16 @@ use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
-    KernelSigAction, SIG_IGN, SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTSTP, SIGTTOU,
-    SIGUSR1, SIGUSR2, SIGWINCH, SigInfo, SigSet,
+    KernelSigAction, SIG_IGN, SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTRAP, SIGTSTP,
+    SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, SigInfo, SigSet,
 };
 use rvisor_kernel_core::kind::{AddressSpace, Task, ThreadGroup};
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{
-    ExitStatus, FUTEX_BITSET_MATCH_ANY, ForkOptions, FutexError, FutexKey, FutexMemError,
-    GroupResources, GroupStop, GuestFutexMemory, RLIM_INFINITY, RLIMIT_NOFILE, RLIMIT_STACK,
-    RLimit, SignalFdNotifier, SpawnedTask, TaskHandleSet, TaskTables, ThreadCloneOptions,
-    WCONTINUED, WNOHANG, WUNTRACED, wifcontinued, wifstopped,
+    ClockId, Deadline, ExitStatus, FUTEX_BITSET_MATCH_ANY, ForkOptions, FutexError, FutexKey,
+    FutexMemError, GroupResources, GroupStop, GuestFutexMemory, RLIM_INFINITY, RLIMIT_NOFILE,
+    RLIMIT_STACK, RLimit, SignalFdNotifier, SpawnedTask, TaskHandleSet, TaskTables,
+    ThreadCloneOptions, WCONTINUED, WNOHANG, WUNTRACED, WaitResult, wifcontinued, wifstopped,
 };
 
 fn handles() -> TaskHandleSet {
@@ -1204,5 +1204,172 @@ fn kill_orphaned_pgrp_on_setpgid() {
     tasks.exit_task(child.owner, 0, &thread);
     tasks.exit_task(mid.owner, 0, &thread);
     tasks.exit_task(leader.owner, 0, &thread);
+    tasks.exit_task(init.owner, 0, &thread);
+}
+
+#[test]
+fn wait_while_stopped_ignores_caught_sigcont_and_sigstop_and_wakes_on_stop_exit_or_sigkill() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).unwrap());
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+
+    // 1. Ptrace-stopped child with two threads: caught, unblocked SIGCONT + SIGSTOP both pending.
+    let child = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let tg = child.thread_group;
+    tasks.ptrace_traceme(tg).unwrap();
+    let initial_mask = SigSet::of(SIGUSR2);
+    let t2 = tasks
+        .clone_thread(tg, initial_mask, &thread, handles())
+        .unwrap();
+    tasks
+        .sigaction(
+            tg,
+            SIGCONT,
+            Some(KernelSigAction {
+                handler: 0x0040_5000,
+                flags: 0,
+                restorer: 0,
+                mask: SigSet::EMPTY,
+            }),
+            &thread,
+        )
+        .unwrap();
+
+    // Queue caught, unblocked SIGCONT to t2, then leader enters ptrace stop (which also
+    // sets SIGSTOP on sibling t2 via `stop_other_threads_locked` without discarding SIGCONT).
+    tasks
+        .queue_task_signal(t2.task, SIGCONT, SigInfo::default(), &thread)
+        .unwrap();
+    assert_eq!(
+        tasks.enter_task_group_stop(tg, child.task, SIGTRAP, false, &thread),
+        GroupStop::Started
+    );
+    assert!(tasks.is_group_stopped(tg));
+    let pending = tasks.pending_signals(&t2.owner, &thread);
+    assert!(pending.contains(SIGCONT));
+    assert!(pending.contains(SIGSTOP));
+
+    // Two consecutive fresh tickets MUST block until the deadline (never spin with
+    // `InterruptedBySignal`), leave `SIGCONT` pending, and keep `blocked_mask` untouched.
+    for _ in 0..2 {
+        let ticket = tasks.prepare_wait(t2.task);
+        let dl = Deadline::new(
+            ClockId::Monotonic,
+            ClockId::Monotonic.now_nanos().saturating_add(15_000_000),
+        );
+        let res = tasks.wait_while_stopped_with_ticket(&t2.owner, &mut thread, ticket, Some(dl));
+        assert_eq!(
+            res,
+            WaitResult::TimedOut,
+            "wait_while_stopped_with_ticket must block instead of spinning on caught SIGCONT/SIGSTOP"
+        );
+    }
+    assert_eq!(tasks.blocked_mask(&t2.owner), initial_mask);
+    assert!(tasks.pending_signals(&t2.owner, &thread).contains(SIGCONT));
+
+    // STW park request wakes `wait_while_stopped_with_ticket` with `InterruptedByStop`.
+    tasks.request_stop_all();
+    let ticket = tasks.prepare_wait(t2.task);
+    assert_eq!(
+        tasks.wait_while_stopped_with_ticket(&t2.owner, &mut thread, ticket, None),
+        WaitResult::InterruptedByStop
+    );
+    tasks.unpark_all();
+
+    // `PTRACE_CONT` wakes `wait_while_stopped_with_ticket` with `Woken`.
+    let tasks_bg = Arc::clone(&tasks);
+    let domain_bg = Arc::clone(&domain);
+    let init_tg = init.thread_group;
+    let t2_handle = t2.task;
+    let wake_res = std::thread::scope(|s| {
+        let h = s.spawn(move || {
+            let bg_thread = domain_bg.register();
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !tasks_bg.waiters().is_in_interruptible_wait(t2_handle) {
+                assert!(Instant::now() < dl);
+                std::thread::yield_now();
+            }
+            tasks_bg
+                .ptrace_cont(init_tg, tg, 0, false, &bg_thread)
+                .unwrap();
+        });
+        let ticket = tasks.prepare_wait(t2.task);
+        let r = tasks.wait_while_stopped_with_ticket(&t2.owner, &mut thread, ticket, None);
+        h.join().unwrap();
+        r
+    });
+    assert_eq!(wake_res, WaitResult::Woken);
+    assert!(!tasks.is_group_stopped(tg));
+    assert!(tasks.pending_signals(&t2.owner, &thread).contains(SIGCONT));
+
+    // 2. Job-control stop wakes immediately on `SIGCONT` (`Woken`) and on `SIGKILL` (`InterruptedBySignal`).
+    let child2 = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let tg2 = child2.thread_group;
+    assert_eq!(
+        tasks.enter_task_group_stop(tg2, child2.task, SIGSTOP, false, &thread),
+        GroupStop::Started
+    );
+    let tasks_bg = Arc::clone(&tasks);
+    let domain_bg = Arc::clone(&domain);
+    let c2_handle = child2.task;
+    let sigcont_res = std::thread::scope(|s| {
+        let h = s.spawn(move || {
+            let bg_thread = domain_bg.register();
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !tasks_bg.waiters().is_in_interruptible_wait(c2_handle) {
+                assert!(Instant::now() < dl);
+                std::thread::yield_now();
+            }
+            tasks_bg
+                .queue_group_signal(tg2, SIGCONT, SigInfo::default(), &bg_thread)
+                .unwrap();
+        });
+        let ticket = tasks.prepare_wait(child2.task);
+        let r = tasks.wait_while_stopped_with_ticket(&child2.owner, &mut thread, ticket, None);
+        h.join().unwrap();
+        r
+    });
+    assert_eq!(sigcont_res, WaitResult::Woken);
+
+    // Re-stop `child2` and wake with `SIGKILL`.
+    assert_eq!(
+        tasks.enter_task_group_stop(tg2, child2.task, SIGSTOP, false, &thread),
+        GroupStop::Started
+    );
+    let tasks_bg = Arc::clone(&tasks);
+    let domain_bg = Arc::clone(&domain);
+    let sigkill_res = std::thread::scope(|s| {
+        let h = s.spawn(move || {
+            let bg_thread = domain_bg.register();
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !tasks_bg.waiters().is_in_interruptible_wait(c2_handle) {
+                assert!(Instant::now() < dl);
+                std::thread::yield_now();
+            }
+            tasks_bg
+                .queue_group_signal(tg2, SIGKILL, SigInfo::default(), &bg_thread)
+                .unwrap();
+        });
+        let ticket = tasks.prepare_wait(child2.task);
+        let r = tasks.wait_while_stopped_with_ticket(&child2.owner, &mut thread, ticket, None);
+        h.join().unwrap();
+        r
+    });
+    assert_eq!(sigkill_res, WaitResult::InterruptedBySignal);
+    assert!(
+        tasks
+            .pending_signals(&child2.owner, &thread)
+            .contains(SIGKILL)
+    );
+
+    tasks.exit_task(child2.owner, 0, &thread);
+    tasks.exit_task(t2.owner, 0, &thread);
+    tasks.exit_task(child.owner, 0, &thread);
     tasks.exit_task(init.owner, 0, &thread);
 }
