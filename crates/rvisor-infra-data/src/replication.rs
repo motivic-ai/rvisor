@@ -237,6 +237,8 @@ struct PersistentRpcConn {
     io: Option<BufferedConn<PeerTransport>>,
     next_stream_id: u64,
     read_buf: Vec<u8>,
+    /// Whether the last call ended in a frame the peer sent.
+    answered: bool,
 }
 
 impl PersistentRpcConn {
@@ -252,6 +254,7 @@ impl PersistentRpcConn {
             io: None,
             next_stream_id: 1,
             read_buf: Vec::with_capacity(64 * 1024),
+            answered: false,
         }
     }
 
@@ -298,6 +301,7 @@ impl PersistentRpcConn {
         payload: &[u8],
         read_timeout: Duration,
     ) -> Result<(FrameHeader, Vec<u8>), DataError> {
+        self.answered = false;
         if payload.len() > MAX_DATA_FRAME_LEN as usize {
             return Err(DataError::InvalidFrame(format!(
                 "outgoing payload {} exceeds max {MAX_DATA_FRAME_LEN}",
@@ -345,6 +349,7 @@ impl PersistentRpcConn {
                 })
             })();
 
+            self.answered = exchange.is_ok();
             match exchange {
                 Ok(Ok(res)) => return Ok(res),
                 Ok(Err(peer_err)) => {
@@ -629,20 +634,17 @@ impl RemoteRegionPool {
         let timeout = read_timeout_for_request(opcode, payload);
         let mut conn = pool.checkout();
         let res = conn.call_raw_with_timeout(opcode, flags, payload, timeout);
+        // An error status the peer itself sent shows it reachable, unless it is leaving.
+        let failed = match &res {
+            Ok(_) => false,
+            Err(DataError::Draining(_)) => true,
+            Err(err) => !conn.answered && is_connectivity_error(err),
+        };
         pool.checkin(conn);
-        match &res {
-            Ok(_) => {
-                if pool.health() == RegionHealth::Degraded {
-                    pool.record_reachable();
-                }
-            }
-            Err(err) => {
-                if is_connectivity_error(err) {
-                    pool.record_failure();
-                } else if pool.health() == RegionHealth::Degraded {
-                    pool.record_reachable();
-                }
-            }
+        if failed {
+            pool.record_failure();
+        } else if pool.health() == RegionHealth::Degraded {
+            pool.record_reachable();
         }
         res
     }
@@ -818,6 +820,79 @@ mod tests {
             assert_eq!(err.to_string(), refusal.to_string());
             assert_eq!(peer.join().unwrap(), 1);
         }
+    }
+
+    fn pool_of_one(addr: String) -> RemoteRegionPool {
+        RemoteRegionPool::with_blackout_threshold(HashMap::from([("home".to_owned(), addr)]), 3)
+    }
+
+    fn forward_add(pool: &RemoteRegionPool) -> DataError {
+        pool.forward_raw("home", Opcode::CounterAdd, 0, &1u64.to_le_bytes())
+            .unwrap_err()
+    }
+
+    #[test]
+    fn a_peers_own_timeout_reply_does_not_count_towards_blackout() {
+        let reply = error_frame(Opcode::CounterAdd, &DataError::Timeout("proposal".into()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut requests = 0;
+            while matches!(read_raw_frame(&mut stream, &mut buf), Ok(Some(_))) {
+                requests += 1;
+                stream.write_all(&reply).unwrap();
+            }
+            requests
+        });
+        let pool = pool_of_one(addr);
+        for _ in 0..4 {
+            let err = forward_add(&pool);
+            assert!(matches!(err, DataError::Timeout(_)), "{err:?}");
+        }
+        assert_eq!(pool.region_health("home"), Some(RegionHealth::Healthy));
+        drop(pool);
+        assert_eq!(peer.join().unwrap(), 4, "one connection");
+    }
+
+    #[test]
+    fn a_failed_exchange_and_a_draining_peer_count_towards_blackout() {
+        let draining = || {
+            Answer::Send(error_frame(
+                Opcode::CounterAdd,
+                &DataError::Draining("leaving".into()),
+            ))
+        };
+        for (what, answers) in [
+            ("closed", vec![Answer::Close, Answer::Close, Answer::Close]),
+            ("draining", vec![draining(), draining(), draining()]),
+        ] {
+            let (addr, peer) = scripted_peer(answers);
+            let pool = pool_of_one(addr);
+            for health in [
+                RegionHealth::Degraded,
+                RegionHealth::Degraded,
+                RegionHealth::Blackout,
+            ] {
+                forward_add(&pool);
+                assert_eq!(pool.region_health("home"), Some(health), "{what}");
+            }
+            assert!(matches!(forward_add(&pool), DataError::Io(_)), "{what}");
+            assert_eq!(peer.join().unwrap(), 3, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_peers_reply_brings_a_degraded_region_back() {
+        let timeout = error_frame(Opcode::CounterAdd, &DataError::Timeout("proposal".into()));
+        let (addr, peer) = scripted_peer(vec![Answer::Close, Answer::Send(timeout)]);
+        let pool = pool_of_one(addr);
+        forward_add(&pool);
+        assert_eq!(pool.region_health("home"), Some(RegionHealth::Degraded));
+        forward_add(&pool);
+        assert_eq!(pool.region_health("home"), Some(RegionHealth::Recovering));
+        assert_eq!(peer.join().unwrap(), 2);
     }
 
     #[test]
