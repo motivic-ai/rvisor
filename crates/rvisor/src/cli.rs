@@ -5104,10 +5104,10 @@ fn parse_local_opts(
             "--data-relay" => {
                 opts.data_relay = true;
             }
-            "--vivid" => {
+            "--vivid" if subcommand_name == "local up" => {
                 opts.vivid = true;
             }
-            "--vivid-fixture" => {
+            "--vivid-fixture" if subcommand_name == "local up" => {
                 let raw = next_value(args, &mut i, "--vivid-fixture")?;
                 if raw.is_empty() {
                     return Err(CliExit::usage("--vivid-fixture requires a non-empty path"));
@@ -5115,7 +5115,7 @@ fn parse_local_opts(
                 opts.vivid_fixture = Some(PathBuf::from(raw));
                 opts.vivid = true;
             }
-            arg if arg.starts_with("--vivid-fixture=") => {
+            arg if subcommand_name == "local up" && arg.starts_with("--vivid-fixture=") => {
                 let raw = &arg["--vivid-fixture=".len()..];
                 if raw.is_empty() {
                     return Err(CliExit::usage("--vivid-fixture requires a non-empty path"));
@@ -5123,7 +5123,7 @@ fn parse_local_opts(
                 opts.vivid_fixture = Some(PathBuf::from(raw));
                 opts.vivid = true;
             }
-            "--vivid-monitor-bin" => {
+            "--vivid-monitor-bin" if subcommand_name == "local up" => {
                 let raw = next_value(args, &mut i, "--vivid-monitor-bin")?;
                 if raw.is_empty() {
                     return Err(CliExit::usage(
@@ -5133,7 +5133,7 @@ fn parse_local_opts(
                 opts.vivid_monitor_bin = Some(PathBuf::from(raw));
                 opts.vivid = true;
             }
-            arg if arg.starts_with("--vivid-monitor-bin=") => {
+            arg if subcommand_name == "local up" && arg.starts_with("--vivid-monitor-bin=") => {
                 let raw = &arg["--vivid-monitor-bin=".len()..];
                 if raw.is_empty() {
                     return Err(CliExit::usage(
@@ -5143,14 +5143,14 @@ fn parse_local_opts(
                 opts.vivid_monitor_bin = Some(PathBuf::from(raw));
                 opts.vivid = true;
             }
-            "--vivid-upper-mib" => {
+            "--vivid-upper-mib" if subcommand_name == "local up" => {
                 let raw = next_value(args, &mut i, "--vivid-upper-mib")?;
                 let mib = parse_u64(&raw, "--vivid-upper-mib")?;
                 LocalUpOptions::validate_vivid_upper_mib(mib).map_err(CliExit::usage)?;
                 opts.vivid_upper_mib = Some(mib);
                 opts.vivid = true;
             }
-            arg if arg.starts_with("--vivid-upper-mib=") => {
+            arg if subcommand_name == "local up" && arg.starts_with("--vivid-upper-mib=") => {
                 let raw = &arg["--vivid-upper-mib=".len()..];
                 let mib = parse_u64(raw, "--vivid-upper-mib")?;
                 LocalUpOptions::validate_vivid_upper_mib(mib).map_err(CliExit::usage)?;
@@ -6373,6 +6373,24 @@ mod tests {
             .unwrap();
         assert!(basic.vivid);
         assert!(basic.want_vivid());
+
+        // `local smoke` must reject Vivid flags rather than silently running a non-Vivid smoke.
+        for smoke_args in [
+            &["--bin-dir", ".", "--vivid"][..],
+            &["--bin-dir", ".", "--vivid-fixture", "/tmp/vivid-fix"],
+            &["--bin-dir", ".", "--vivid-fixture=/tmp/vivid-fix"],
+            &["--bin-dir", ".", "--vivid-monitor-bin", "/tmp/monitor"],
+            &["--bin-dir", ".", "--vivid-monitor-bin=/tmp/monitor"],
+            &["--bin-dir", ".", "--vivid-upper-mib", "128"],
+            &["--bin-dir", ".", "--vivid-upper-mib=128"],
+        ] {
+            let err = parse_local_opts(&mut GlobalOpts::default(), &s(smoke_args), "local smoke")
+                .unwrap_err();
+            assert_eq!(
+                err.code, EXIT_USAGE,
+                "expected usage error for {smoke_args:?}"
+            );
+        }
 
         for args in [
             &[

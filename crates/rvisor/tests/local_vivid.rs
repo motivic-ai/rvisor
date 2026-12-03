@@ -78,20 +78,13 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn find_disk_tool(name: &str) -> Option<PathBuf> {
+fn find_disk_tool_on_path(name: &str) -> Option<PathBuf> {
     let is_exec = |p: &Path| {
         p.is_file() && fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
     };
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            let candidate = dir.join(name);
-            if is_exec(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    for dir in ["/usr/sbin", "/sbin"] {
-        let candidate = Path::new(dir).join(name);
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
         if is_exec(&candidate) {
             return Some(candidate);
         }
@@ -112,13 +105,14 @@ fn probe_monitor(monitor_bin: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let line = String::from_utf8_lossy(&output.stdout);
-    let words: Vec<&str> = line.split_whitespace().collect();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first_line = stdout.lines().next().unwrap_or("");
+    let words: Vec<&str> = first_line.split_whitespace().collect();
     for required in ["kvm=1", "userfaultfd=1", "overlay=1", "agent=1"] {
         if !words.contains(&required) {
             return Err(format!(
                 "monitor probe missing `{required}` (got `{}`)",
-                line.trim()
+                first_line.trim()
             ));
         }
     }
@@ -127,6 +121,7 @@ fn probe_monitor(monitor_bin: &Path) -> Result<(), String> {
 
 fn find_vivid_fixture(bin_dir: &Path) -> Option<PathBuf> {
     let candidates = env::var_os("RVISOR_VIVID_FIXTURE")
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .into_iter()
         .chain(
@@ -198,6 +193,7 @@ fn local_vivid_create_exec_terminate() {
     }
 
     let monitor_bin = env::var_os("RVISOR_VIVID_MONITOR")
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| bin_dir.join("rvisor-vivid-monitor"));
     if !monitor_bin.is_file() {
@@ -212,8 +208,8 @@ fn local_vivid_create_exec_terminate() {
     }
 
     for tool in ["mke2fs", "debugfs"] {
-        if find_disk_tool(tool).is_none() {
-            return skip_or_fail(&format!("missing `{tool}` on PATH / /usr/sbin / /sbin"));
+        if find_disk_tool_on_path(tool).is_none() {
+            return skip_or_fail(&format!("missing `{tool}` on PATH"));
         }
     }
 

@@ -418,7 +418,7 @@ impl LocalUpOptions {
         }
         if self.mode == LocalMode::Sim || self.worker == WorkerKind::Null {
             return Err(
-                "`--vivid` (and `--vivid-fixture`, `--vivid-monitor-bin`, `--vivid-upper-mib`) requires `--mode real --worker real`"
+                "`--vivid` (and `--vivid-fixture`, `--vivid-monitor-bin`, `--vivid-upper-mib`) requires `--worker real` and real mode (`--mode real` or `--mode auto`); it is not supported with `--mode sim` or `--worker null`"
                     .to_owned(),
             );
         }
@@ -1962,6 +1962,7 @@ fn find_vivid_fixture_dir(
         ));
     }
     let candidates = env::var_os("RVISOR_VIVID_FIXTURE")
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .into_iter()
         .chain(
