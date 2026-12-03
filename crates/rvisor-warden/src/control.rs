@@ -1990,10 +1990,18 @@ mod gpu_fence_tests {
         const CARD_INFO_SIZE: usize = 72;
         let node = fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| Errno::ENOTTY.raw())?;
         let card_info = (3 << 30) | ((32 * CARD_INFO_SIZE as u64) << 16) | (0x46 << 8) | 0xC8;
-        if !node.ends_with("nvidiactl")
-            || request != card_info
-            || block.len() != 32 * CARD_INFO_SIZE
-        {
+        if !node.ends_with("nvidiactl") {
+            return Err(Errno::ENOTTY.raw());
+        }
+        if request != card_info {
+            return rvisor_warden_gpu::sandbox::standin_uuid_check(
+                request,
+                block,
+                0x300,
+                "GPU-0a0b0c0d-0e0f-1011-1213-141516171819",
+            );
+        }
+        if block.len() != 32 * CARD_INFO_SIZE {
             return Err(Errno::ENOTTY.raw());
         }
         block.fill(0);
