@@ -2836,7 +2836,6 @@ impl DataService {
         Ok(idx)
     }
 
-
     /// Replicate any locally-expired sequences for a WAL-tracked queue in bounded batches so the
     /// replicated state machine and snapshots do not retain expired messages indefinitely.
     fn flush_queue_expired_seqs(&self, entry: &Arc<ObjectEntry>, queue: &QueueObject) {
@@ -3017,11 +3016,8 @@ impl DataService {
             let expected_term = self.expected_entry_term(entry);
             let submit_res = self.order_job_write(|| {
                 if wal.prefix.is_empty() {
-                    self.log.append_enqueue_for_term(
-                        wal.payload,
-                        expected_term,
-                        gate.dependency,
-                    )
+                    self.log
+                        .append_enqueue_for_term(wal.payload, expected_term, gate.dependency)
                 } else {
                     self.log.append_enqueue_prefixed_for_term(
                         wal.prefix,
@@ -3329,12 +3325,15 @@ impl DataService {
             incarnation: grant.incarnation,
             epoch: grant.epoch.0,
         };
+        let mut admitted_term = 0u64;
         if self.log.is_replicated() {
             self.log.check_leader()?;
-            self.ensure_leader_synced()?;
+            admitted_term = self.ensure_leader_synced()?;
             self.log.linearize_barrier()?;
             // A barrier in a later term cannot certify the serving state synced in an earlier one.
-            if self.synced_leader_term.load(Ordering::Acquire) != self.log.leader_term().0 {
+            if self.synced_leader_term.load(Ordering::Acquire) != self.log.leader_term().0
+                || self.log.leader_term().0 != admitted_term
+            {
                 return Err(DataError::Timeout(
                     "leader term changed during grant admission".into(),
                 ));
@@ -3347,11 +3346,13 @@ impl DataService {
         let _view = self.serving_fences()?;
         let cell = self.fence_cell(job_id);
         let order = cell.order.write().unwrap_or_else(|e| e.into_inner());
-        let highest = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .highest_fence(job_id);
+        let (highest, committed) = {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                sessions.highest_fence(job_id),
+                sessions.committed_fence(job_id),
+            )
+        };
         match highest {
             Some(highest) if fence < highest => {
                 self.grant_refused_fenced.fetch_add(1, Ordering::Relaxed);
@@ -3359,7 +3360,7 @@ impl DataService {
                     "{job_id} {fence} < active {highest}"
                 )));
             }
-            Some(highest) if fence == highest => {}
+            Some(_) if committed == Some(fence) => {}
             _ => {
                 let now_ms = self.clock.now_ms();
                 let mut w = BinWriter::with_capacity(40);
@@ -3369,7 +3370,13 @@ impl DataService {
                 w.write_u64(fence.incarnation);
                 w.write_u64(fence.epoch);
                 w.write_u64(now_ms);
-                self.commit_wal_bytes(w.as_slice())?;
+                let _term = (admitted_term != 0).then(|| AdmittedTerm::enter(admitted_term));
+                if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
+                    if matches!(err, DataError::Timeout(_)) {
+                        self.mark_fence_unconfirmed(&cell, job_id, fence);
+                    }
+                    return Err(err);
+                }
                 self.apply_fence_raise(&cell, job_id, fence, now_ms);
             }
         }
@@ -4949,7 +4956,12 @@ impl DataService {
         w.write_u64(fence.incarnation);
         w.write_u64(fence.epoch);
         w.write_u64(now_ms);
-        self.commit_wal_bytes(w.as_slice())?;
+        if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
+            if matches!(err, DataError::Timeout(_)) {
+                self.mark_fence_unconfirmed(&cell, job_id, fence);
+            }
+            return Err(err);
+        }
 
         self.apply_session_open_fenced(sid, eff_ttl_ms, exp, (job_id, fence, &cell), now_ms);
 
@@ -4977,6 +4989,20 @@ impl DataService {
             cell.moved();
         }
         self.drop_revoked(revoked, now_ms);
+    }
+
+    /// Raises `job_id`'s serving fence locally without marking it committed, after an ambiguous
+    /// fence-raise append error (`Timeout`). Any lower placement is refused immediately, while a
+    /// retry of the same pair must still commit the raise record before succeeding.
+    fn mark_fence_unconfirmed(&self, cell: &FenceCell, job_id: JobId, fence: JobFence) {
+        let moved = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .raise_fence_unconfirmed(job_id, fence);
+        if moved {
+            cell.moved();
+        }
     }
 
     /// Raises `job_id`'s fence without opening a session, revoking what a fenced open would.

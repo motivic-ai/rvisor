@@ -13,9 +13,10 @@
 //! - **(a) the check alone**, in process: one clock read and one `JobGrant::check_object`, for a
 //!   grant of 1 entry and one of 64 (the most a grant holds), and with the look at the job's fence
 //!   that every request under a presented grant also makes.
-//! - **(b) a request**, over loopback mTLS: `DictGet` of one key and `RingAppend` of 64 bytes, sent
-//!   by an `api` peer (no grant, no check) and by a `worker` peer under a grant of 1 and of 64
-//!   entries.
+//! - **(b) a request**, over loopback mTLS: `DictGet` of one key, non-durable `RingAppend` of 64
+//!   bytes, and durable `RingAppend` of 64 bytes (exercising the per-job WAL handoff lock and
+//!   fence comparison), sent by an `api` peer (no grant, no check) and by a `worker` peer under a
+//!   grant of 2 and of 64 entries.
 //! - **(c) taking up a job**: `GrantPresent` on a connection that is already open, against the
 //!   alternative of one connection per job (a TLS handshake and a `Ping`). Each grant is a job's
 //!   first, so it raises the job's fence, here on a log kept in memory.
@@ -357,10 +358,19 @@ fn part_b(n_rounds: usize, node: &Node) {
         }
         began.elapsed().as_nanos() as f64 / REQUESTS_PER_ROUND as f64 / 1_000.0
     };
+    let append_durable = |client: &mut DataClient| {
+        let payload = [9u8; 64];
+        let began = Instant::now();
+        for _ in 0..REQUESTS_PER_ROUND {
+            black_box(client.ring_append_batch(ring, &[payload], true).unwrap());
+        }
+        began.elapsed().as_nanos() as f64 / REQUESTS_PER_ROUND as f64 / 1_000.0
+    };
 
     for (name, op) in [
         ("DictGet", &get as &dyn Fn(&mut DataClient) -> f64),
         ("RingAppend", &append),
+        ("RingAppend (durable)", &append_durable),
     ] {
         // Warm every connection before the first measured round.
         for client in [&mut api, &mut one, &mut full] {

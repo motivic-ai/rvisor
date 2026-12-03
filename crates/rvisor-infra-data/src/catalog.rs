@@ -380,6 +380,9 @@ pub struct SessionTable {
     next_session_id: u64,
     sessions: HashMap<u64, SessionEntry, FastBuildHasher>,
     highest_fence: HashMap<JobId, JobFence, FastBuildHasher>,
+    /// Local serving floor raised by a timed-out fence proposal whose commit outcome is unknown.
+    /// Never encoded in snapshots; cleared once a committed raise reaches it or on snapshot restore.
+    unconfirmed_fence: HashMap<JobId, JobFence, FastBuildHasher>,
     /// Session IDs explicitly revoked by a higher `placement_epoch` for the same `JobId`,
     /// bounded at [`MAX_REVOKED_SESSIONS`] via FIFO eviction in `revoked_sessions_order`.
     revoked_sessions: HashSet<u64, FastBuildHasher>,
@@ -398,6 +401,7 @@ impl SessionTable {
             next_session_id: 1,
             sessions: HashMap::with_hasher(FastBuildHasher::new()),
             highest_fence: HashMap::with_hasher(FastBuildHasher::new()),
+            unconfirmed_fence: HashMap::with_hasher(FastBuildHasher::new()),
             revoked_sessions: HashSet::with_hasher(FastBuildHasher::new()),
             revoked_sessions_order: VecDeque::new(),
         }
@@ -470,14 +474,29 @@ impl SessionTable {
         }
     }
 
-    /// The highest fence ever recorded for `job_id`, if any.
+    /// The highest serving fence for `job_id`, including any unconfirmed local raise.
     pub fn highest_fence(&self, job_id: JobId) -> Option<JobFence> {
+        match (
+            self.highest_fence.get(&job_id).copied(),
+            self.unconfirmed_fence.get(&job_id).copied(),
+        ) {
+            (Some(c), Some(u)) => Some(c.max(u)),
+            (Some(c), None) => Some(c),
+            (None, Some(u)) => Some(u),
+            (None, None) => None,
+        }
+    }
+
+    /// The highest committed fence recorded for `job_id`, excluding unconfirmed local raises.
+    pub fn committed_fence(&self, job_id: JobId) -> Option<JobFence> {
         self.highest_fence.get(&job_id).copied()
     }
 
-    /// Raise `job_id`'s fence to `fence` if that is above it. `true` when it moved.
+    /// Raise `job_id`'s committed fence to `fence` if that is above it, clearing any unconfirmed
+    /// local floor at or below `fence`. Returns `true` when the fence moved.
     pub fn raise_fence(&mut self, job_id: JobId, fence: JobFence) -> bool {
-        match self.highest_fence.get_mut(&job_id) {
+        let serving_moved = self.highest_fence(job_id).is_none_or(|cur| fence > cur);
+        let committed_moved = match self.highest_fence.get_mut(&job_id) {
             Some(cur) if fence > *cur => {
                 *cur = fence;
                 true
@@ -487,6 +506,25 @@ impl SessionTable {
                 self.highest_fence.insert(job_id, fence);
                 true
             }
+        };
+        if self
+            .unconfirmed_fence
+            .get(&job_id)
+            .is_some_and(|&u| fence >= u)
+        {
+            self.unconfirmed_fence.remove(&job_id);
+        }
+        serving_moved || committed_moved
+    }
+
+    /// Raise `job_id`'s local serving fence without marking it committed, after an ambiguous
+    /// fence-raise append error (`Timeout`). Returns `true` when the serving fence moved.
+    pub fn raise_fence_unconfirmed(&mut self, job_id: JobId, fence: JobFence) -> bool {
+        if self.highest_fence(job_id).is_none_or(|cur| fence > cur) {
+            self.unconfirmed_fence.insert(job_id, fence);
+            true
+        } else {
+            false
         }
     }
 
@@ -560,7 +598,7 @@ impl SessionTable {
             .get(&session_id)
             .ok_or_else(|| DataError::NotFound(format!("session {session_id} not found")))?;
         if let Some((job_id, fence)) = entry.fencing
-            && let Some(&highest) = self.highest_fence.get(&job_id)
+            && let Some(highest) = self.highest_fence(job_id)
             && fence < highest
         {
             return Err(DataError::FencingTokenStale(format!(

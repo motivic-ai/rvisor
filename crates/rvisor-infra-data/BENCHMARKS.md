@@ -11060,6 +11060,118 @@ job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
   a durable DictPut, api peer                      4314.7 us  [4107.6 to 4684.6]  -1.5% of the first row's median
 ```
 
+### WAL handoff lock and equal-pair Raft admission (`job_grant`, #1606)
+
+#### Command
+
+```bash
+cargo bench -p rvisor-infra-data --bench job_grant
+```
+
+Extends `job_grant` with two measurements in the same rotating-round invocation:
+
+- **In (b)**, `RingAppend (durable)` over loopback mTLS on the in-memory log, comparing an `api` peer (no grant, skips `order_job_write`) against a `worker` peer under a grant of 2 and 64 entries (acquires `fences_ready.read()`, `grant_fences`, per-job `FenceCell::order.read()`, and `sessions` to re-compare the fence at the WAL handoff).
+- **(e)**, repeated equal-pair `GrantPresent` on a one-voter Raft leader (which runs the leadership barrier before taking the equal-pair path).
+
+#### Environment
+
+- **Tree**: fix-round tree on top of merge `2a8b147d7` (recorded in the same commit).
+- **Toolchain and profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (optimised `release` profile).
+- **Machine**: shared Linux `x86_64` host (`Linux 6.18.58.1-microsoft-standard-WSL2`, `AMD Ryzen 9 9950X3D 16-Core Processor`, 32 logical CPUs, 78 GiB memory). Run three times back to back; all three outputs are below.
+
+#### Observed
+
+1. **WAL handoff lock (`RingAppend (durable)` in (b)).** Across the three runs, the medians for `api` vs `worker` (2 entries / 64 entries) are 97.1 vs 98.9 / 100.2 µs (run 1), 92.1 vs 93.3 / 92.0 µs (run 2), and 28.1 vs 43.5 / 61.4 µs (run 3), with round ranges overlapping completely in every run (`[24.6 to 113.7]` vs `[23.7 to 125.7]` in run 1; `[83.9 to 110.4]` vs `[32.4 to 105.7]` in run 2; `[20.6 to 98.7]` vs `[20.3 to 99.6]` in run 3). On this shared host, loopback mTLS scheduling jitter is wider than the uncontended `order_job_write` lock and fence comparison overhead, so no extra latency above the transport noise floor is resolved.
+2. **Equal-pair Raft admission ((e)).** Repeated equal-pair `GrantPresent` on a one-voter in-memory Raft leader takes 169.5 to 263.8 µs at the median across the three runs (`[165.1 to 326.0]` across all rounds).
+
+#### Not measured
+
+- Contended multi-job admission or raise-vs-writer contention on `fenced_session_gate` / `FenceCell::order`.
+- Multi-voter Raft quorum latency for (e), arm64, or a dedicated unshared host.
+
+#### Raw output
+
+```text
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 1) ===
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               27.7 ns  [26.4 to 40.7]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    30.8 ns  [29.4 to 44.7]  +11.1% of the first row's median
+  clock + check, grant of 64 entries                 36.3 ns  [34.6 to 50.8]  +31.0% of the first row's median
+  clock + check + fence, grant of 1 entry            32.0 ns  [30.2 to 50.1]  +15.3% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        23.4 us  [20.0 to 108.0]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         23.9 us  [19.3 to 104.1]  +2.3% of the first row's median
+  DictGet, worker under a grant of 64 entries        24.7 us  [19.2 to 105.7]  +5.7% of the first row's median
+  RingAppend, api peer, no grant                    107.8 us  [80.5 to 131.1]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries      113.6 us  [89.9 to 129.6]  +5.4% of the first row's median
+  RingAppend, worker under a grant of 64 entries      113.4 us  [52.3 to 130.7]  +5.2% of the first row's median
+  RingAppend (durable), api peer, no grant           97.1 us  [24.6 to 113.7]  +0.0% of the first row's median
+  RingAppend (durable), worker under a grant of 2 entries       98.9 us  [23.7 to 125.7]  +1.8% of the first row's median
+  RingAppend (durable), worker under a grant of 64 entries      100.2 us  [33.8 to 126.0]  +3.1% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                135.0 us  [121.1 to 179.2]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5169.6 us  [5099.5 to 5194.4]  +3730.3% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     2247.7 us  [1858.8 to 5296.4]  +0.0% of the first row's median
+  the same grant presented again, 500 a round       168.3 us  [152.9 to 178.3]  -92.5% of the first row's median
+  a durable DictPut, api peer                      2261.1 us  [1760.4 to 21405.4]  +0.6% of the first row's median
+(e) repeated equal-pair presentation on a one-voter Raft leader
+  equal GrantPresent on the Raft leader             263.8 us  [229.1 to 326.0]  +0.0% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 2) ===
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               29.3 ns  [27.3 to 44.5]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    33.1 ns  [30.6 to 59.6]  +13.1% of the first row's median
+  clock + check, grant of 64 entries                 40.7 ns  [36.1 to 98.7]  +39.1% of the first row's median
+  clock + check + fence, grant of 1 entry            34.1 ns  [31.5 to 67.3]  +16.6% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        93.0 us  [88.3 to 125.2]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         92.8 us  [56.7 to 119.0]  -0.2% of the first row's median
+  DictGet, worker under a grant of 64 entries        94.2 us  [65.6 to 120.8]  +1.3% of the first row's median
+  RingAppend, api peer, no grant                     89.2 us  [85.8 to 106.4]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       90.2 us  [84.5 to 105.9]  +1.1% of the first row's median
+  RingAppend, worker under a grant of 64 entries       92.1 us  [87.0 to 107.4]  +3.2% of the first row's median
+  RingAppend (durable), api peer, no grant           92.1 us  [83.9 to 110.4]  +0.0% of the first row's median
+  RingAppend (durable), worker under a grant of 2 entries       93.3 us  [32.4 to 105.7]  +1.3% of the first row's median
+  RingAppend (durable), worker under a grant of 64 entries       92.0 us  [42.2 to 107.3]  -0.2% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                126.3 us  [115.9 to 150.9]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5153.1 us  [5093.1 to 5180.3]  +3978.7% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     1177.8 us  [1067.7 to 1316.8]  +0.0% of the first row's median
+  the same grant presented again, 500 a round       117.5 us  [115.2 to 121.5]  -90.0% of the first row's median
+  a durable DictPut, api peer                      1158.1 us  [1060.9 to 1378.1]  -1.7% of the first row's median
+(e) repeated equal-pair presentation on a one-voter Raft leader
+  equal GrantPresent on the Raft leader             174.2 us  [167.2 to 191.6]  +0.0% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 3) ===
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               26.3 ns  [25.9 to 29.5]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    29.1 ns  [28.7 to 31.8]  +10.6% of the first row's median
+  clock + check, grant of 64 entries                 34.6 ns  [33.9 to 43.4]  +31.3% of the first row's median
+  clock + check + fence, grant of 1 entry            30.0 ns  [29.6 to 35.6]  +14.0% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        88.0 us  [76.4 to 101.7]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         88.3 us  [86.5 to 92.8]  +0.3% of the first row's median
+  DictGet, worker under a grant of 64 entries        87.9 us  [85.8 to 95.3]  -0.1% of the first row's median
+  RingAppend, api peer, no grant                     94.5 us  [87.7 to 113.2]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       92.4 us  [69.2 to 107.0]  -2.2% of the first row's median
+  RingAppend, worker under a grant of 64 entries       93.2 us  [24.5 to 117.0]  -1.3% of the first row's median
+  RingAppend (durable), api peer, no grant           28.1 us  [20.6 to 98.7]  +0.0% of the first row's median
+  RingAppend (durable), worker under a grant of 2 entries       43.5 us  [20.3 to 99.6]  +55.0% of the first row's median
+  RingAppend (durable), worker under a grant of 64 entries       61.4 us  [20.4 to 103.4]  +118.7% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                121.8 us  [62.1 to 146.0]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5304.6 us  [5107.7 to 6197.4]  +4255.1% of the first row's median
+(d) what the fence costs a presentation, local log with fdatasync, 50 a round
+  a job's first GrantPresent (raises its fence)     1241.1 us  [1105.7 to 1859.3]  +0.0% of the first row's median
+  the same grant presented again, 500 a round       120.2 us  [115.2 to 138.8]  -90.3% of the first row's median
+  a durable DictPut, api peer                      1200.7 us  [1061.8 to 2533.7]  -3.2% of the first row's median
+(e) repeated equal-pair presentation on a one-voter Raft leader
+  equal GrantPresent on the Raft leader             169.5 us  [165.1 to 179.6]  +0.0% of the first row's median
+```
+
 ## One object, many clients: a write whose wait ran out keeps its place (#1991)
 
 The change this measures: a durable write whose wait for the Raft commit runs out is parked in its object's apply queue instead of dropped, and the reaper's tick asks the log what became of it. On the acknowledged path that adds one status comparison per drained slot and `PendingProposal::wait_or_keep` in place of `wait`. The question is whether writes that do not time out pay for it.
