@@ -904,6 +904,9 @@ impl DirLeaseManager {
     }
 
     /// Update local overlays after a cross-directory or same-directory atomic service `Rename`.
+    ///
+    /// Returns the replaced destination inode if `new_parent` was covered by an active directory
+    /// lease that had a distinct entry at `new_name`.
     pub fn record_rename_completed(
         &self,
         old_parent: InodeId,
@@ -911,11 +914,12 @@ impl DirLeaseManager {
         new_parent: InodeId,
         new_name: &str,
         moved_attr: &InodeAttr,
-    ) {
+    ) -> Option<InodeId> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let old_root = st.dir_to_root.get(&old_parent).copied();
         let new_root = st.dir_to_root.get(&new_parent).copied();
         let mut detached_dirs = Vec::new();
+        let mut replaced_inode = None;
 
         if let Some(old_root) = old_root
             && let Some(entry) = st.leases.get_mut(&old_root)
@@ -936,10 +940,12 @@ impl DirLeaseManager {
                 LocalDirEntry::Present(moved_attr.clone()),
             );
             if let Some(LocalDirEntry::Present(prev_attr)) = replaced
-                && prev_attr.kind == FileKind::Directory
                 && prev_attr.inode != moved_attr.inode
             {
-                detached_dirs.extend(entry.detach_dir_subtree(prev_attr.inode));
+                replaced_inode = Some(prev_attr.inode);
+                if prev_attr.kind == FileKind::Directory {
+                    detached_dirs.extend(entry.detach_dir_subtree(prev_attr.inode));
+                }
             }
         }
 
@@ -947,6 +953,7 @@ impl DirLeaseManager {
             st.dir_to_root.remove(&dir_ino);
             st.unpublished_dirs.remove(&dir_ino);
         }
+        replaced_inode
     }
 
     /// Drain up to `max_batch_ops` pending ops for `root_dir`, returning a [`DrainedDirBatch`]

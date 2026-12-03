@@ -15001,3 +15001,465 @@ fn published_root_getattr_accepts_reply_overlapping_flush() {
     );
     assert_eq!(attr, before);
 }
+
+#[test]
+fn publish_ephemeral_lease_released_on_upload_error_and_unexpected_response() {
+    // (a) Dirty-snapshot upload failure after acquiring an ephemeral lease releases the lease,
+    //     while a pre-existing lease held before publish is NOT released on upload failure.
+    {
+        let srv = MockVolumeServer::new(470);
+        let blobs = MockBlobStore::new();
+        let uploader = FailingBlobUploader::new(Arc::clone(&blobs));
+
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(470, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&uploader),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let f = mount_a
+            .create(ROOT_INODE, "ephemeral_upload_fail.bin", 0o644, 0, 0)
+            .unwrap();
+        let ha = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        mount_a.write(ha, 0, b"ephemeral-dirty-payload").unwrap();
+
+        // Snapshot dirty state into a clone mount (which holds NO lease for `f.inode`).
+        let snap = mount_a.export_mount_state();
+        let clone = SharedVolumeMount::restore_clone(
+            &snap,
+            JobId::new(2, 1),
+            PlacementEpoch(2),
+            Arc::clone(&srv),
+            Arc::clone(&uploader),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        // First verify that when `mount_a` ALREADY holds a lease, an upload failure during
+        // `publish_dirty` does NOT release `mount_a`'s existing lease.
+        let held_before = mount_a
+            .file_lease(f.inode)
+            .expect("mount_a must hold write lease");
+        uploader.set_fail_uploads(true);
+        let err_existing = mount_a.publish_dirty(f.inode).unwrap_err();
+        assert!(matches!(err_existing, VolumeClientError::BlobIo(_)));
+        assert_eq!(
+            mount_a.file_lease(f.inode),
+            Some(held_before),
+            "pre-existing lease must not be released on upload error"
+        );
+
+        // Revoke `mount_a`'s lease on the service without publishing (so extent version stays 0)
+        // so `clone` can acquire an ephemeral lease and reach `upload_dirty_snapshots`.
+        srv.force_revoke_file_lease(f.inode, JobId::new(1, 1));
+
+        // Attempt an unleased publish from `clone` while uploads fail.
+        let log_start = srv.rpc_log().len();
+        let err = clone.publish_dirty(f.inode).unwrap_err();
+        assert!(
+            matches!(err, VolumeClientError::BlobIo(_)),
+            "expected BlobIo error, got {err:?}"
+        );
+
+        let rpcs = &srv.rpc_log()[log_start..];
+        assert!(
+            rpcs.iter()
+                .any(|r| matches!(r.request, VolumeRequest::AcquireLease { inode, .. } if inode == f.inode)),
+            "expected ephemeral AcquireLease RPC, got {rpcs:?}"
+        );
+        assert!(
+            rpcs.iter()
+                .any(|r| matches!(r.request, VolumeRequest::ReleaseLease { inode, .. } if inode == f.inode)),
+            "ephemeral lease must be released when dirty upload fails, got {rpcs:?}"
+        );
+        assert!(
+            clone.file_lease(f.inode).is_none(),
+            "clone must not retain ephemeral lease after upload failure"
+        );
+        assert!(
+            !clone.may_hold_any_lease(),
+            "clone session must not keep tracking released ephemeral lease"
+        );
+
+        // Service must immediately grant a fresh lease to another mount with no conflict/recall.
+        uploader.set_fail_uploads(false);
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(470, JobId::new(1, 2), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let hb = mount_b
+            .open(f.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .expect("service must grant lease immediately after ephemeral release");
+        mount_b.close(hb).unwrap();
+    }
+
+    // (b) Unexpected `VolumeResponse` variant for `Publish` after acquiring an ephemeral lease
+    //     also releases the ephemeral lease instead of leaking it until recall expiry.
+    {
+        struct UnexpectedPublishTransport {
+            inner: Arc<MockVolumeServer>,
+            inject_unexpected: AtomicBool,
+        }
+
+        impl VolumeTransport for UnexpectedPublishTransport {
+            fn send_request(
+                &self,
+                envelope: VolumeRequestEnvelope,
+            ) -> Result<VolumeResponse, VolumeClientError> {
+                if self.inject_unexpected.load(Ordering::Acquire)
+                    && matches!(envelope.request, VolumeRequest::Publish { .. })
+                {
+                    return Ok(VolumeResponse::Unit);
+                }
+                self.inner.send_request(envelope)
+            }
+        }
+
+        let srv = MockVolumeServer::new(471);
+        let blobs = MockBlobStore::new();
+        let transport = Arc::new(UnexpectedPublishTransport {
+            inner: Arc::clone(&srv),
+            inject_unexpected: AtomicBool::new(false),
+        });
+
+        let mount_a = SharedVolumeMount::mount(
+            MountConfig::new(471, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let f = mount_a
+            .create(ROOT_INODE, "ephemeral_unexpected_resp.bin", 0o644, 0, 0)
+            .unwrap();
+        let ha = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        mount_a.write(ha, 0, b"unexpected-resp-dirty").unwrap();
+
+        let snap = mount_a.export_mount_state();
+        srv.force_revoke_file_lease(f.inode, JobId::new(1, 1));
+
+        let clone = SharedVolumeMount::restore_clone(
+            &snap,
+            JobId::new(2, 1),
+            PlacementEpoch(2),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        transport.inject_unexpected.store(true, Ordering::Release);
+        let log_start = srv.rpc_log().len();
+        let err = clone.publish_dirty(f.inode).unwrap_err();
+        assert!(
+            matches!(err, VolumeClientError::UnexpectedResponse("Publish")),
+            "expected UnexpectedResponse(\"Publish\"), got {err:?}"
+        );
+
+        let rpcs = &srv.rpc_log()[log_start..];
+        assert!(
+            rpcs.iter()
+                .any(|r| matches!(r.request, VolumeRequest::AcquireLease { inode, .. } if inode == f.inode)),
+            "expected ephemeral AcquireLease RPC, got {rpcs:?}"
+        );
+        assert!(
+            rpcs.iter()
+                .any(|r| matches!(r.request, VolumeRequest::ReleaseLease { inode, .. } if inode == f.inode)),
+            "ephemeral lease must be released on unexpected Publish response, got {rpcs:?}"
+        );
+        assert!(clone.file_lease(f.inode).is_none());
+        assert!(!clone.may_hold_any_lease());
+
+        // Another mount can immediately acquire the lease without conflict/recall.
+        let mount_b = SharedVolumeMount::mount(
+            MountConfig::new(471, JobId::new(1, 2), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+        let hb = mount_b
+            .open(f.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .expect("service must grant lease immediately after ephemeral release");
+        mount_b.close(hb).unwrap();
+    }
+}
+
+#[test]
+fn rename_evicts_replaced_destination_inode_and_tracked_lease() {
+    // (a) Replacing a cached & leased file (with no open handles) evicts its cached attributes
+    //     and untracks its file lease so `getattr(dst)` returns `NotFound` and recall polling stops.
+    {
+        let srv = MockVolumeServer::new(472);
+        let blobs = MockBlobStore::new();
+        let transport = FaultHookTransport::new(Arc::clone(&srv));
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(472, JobId::new(1, 1), PlacementEpoch(1))
+                .with_max_reconnect_retries(0),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let dst = mount.create(ROOT_INODE, "dst.txt", 0o644, 0, 0).unwrap();
+        let src = mount.create(ROOT_INODE, "src.txt", 0o644, 0, 0).unwrap();
+
+        let h = mount.open(dst.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        mount.write(h, 0, b"stale-dst-data").unwrap();
+
+        // Fail `close(h)` during `Publish` so `dst` remains cached with an active exclusive lease
+        // and zero open handles.
+        let fail_publish = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_publish);
+        transport.state.lock().unwrap().fault_decider = Some(Box::new(move |req| {
+            if fail_flag.load(Ordering::Acquire) && matches!(req, VolumeRequest::Publish { .. }) {
+                return Some((
+                    FaultMode::BeforeApply,
+                    VolumeClientError::Disconnected("publish failed".into()),
+                ));
+            }
+            None
+        }));
+        assert!(matches!(
+            mount.close(h),
+            Err(VolumeClientError::Disconnected(_))
+        ));
+        fail_publish.store(false, Ordering::Release);
+
+        assert!(mount.cached_attr(dst.inode).is_some());
+        assert!(mount.file_lease(dst.inode).is_some());
+        assert!(mount.may_hold_any_lease());
+
+        // Rename `src.txt` over `dst.txt`.
+        let moved = mount
+            .rename(ROOT_INODE, "src.txt", ROOT_INODE, "dst.txt")
+            .unwrap();
+        assert_eq!(moved.inode, src.inode);
+
+        assert!(
+            mount.cached_attr(dst.inode).is_none(),
+            "replaced destination must be evicted from inode cache"
+        );
+        assert!(
+            mount.file_lease(dst.inode).is_none(),
+            "replaced destination lease must be cleared"
+        );
+        assert!(
+            !mount.may_hold_any_lease(),
+            "replaced destination lease must be untracked from session"
+        );
+        assert!(mount.export_mount_state().held_file_leases.is_empty());
+        assert!(
+            matches!(
+                mount.getattr(dst.inode),
+                Err(VolumeClientError::NotFound(_))
+            ),
+            "getattr on replaced destination must hit service and return NotFound"
+        );
+
+        let poll_start = srv.rpc_log().len();
+        mount.poll_and_handle_recalls(true).unwrap();
+        assert!(
+            !srv.rpc_log()[poll_start..]
+                .iter()
+                .any(|r| matches!(r.request, VolumeRequest::PollRecalls { .. })),
+            "must not send spurious PollRecalls for deleted destination lease"
+        );
+
+        // Self-rename must NOT evict `src`.
+        let same = mount
+            .rename(ROOT_INODE, "dst.txt", ROOT_INODE, "dst.txt")
+            .unwrap();
+        assert_eq!(same.inode, src.inode);
+        assert!(mount.cached_attr(src.inode).is_some());
+    }
+
+    // (b) Replacing an empty directory that held its own root dir lease evicts its cached attr
+    //     and untracks its directory lease.
+    {
+        let srv = MockVolumeServer::new(473);
+        let blobs = MockBlobStore::new();
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(473, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let dst_dir = mount.mkdir(ROOT_INODE, "dst_dir", 0o755, 0, 0).unwrap();
+        let src_dir = mount.mkdir(ROOT_INODE, "src_dir", 0o755, 0, 0).unwrap();
+        mount.acquire_dir_lease(dst_dir.inode).unwrap();
+        assert!(mount.dir_lease(dst_dir.inode).is_some());
+        assert!(mount.may_hold_any_lease());
+
+        let moved = mount
+            .rename(ROOT_INODE, "src_dir", ROOT_INODE, "dst_dir")
+            .unwrap();
+        assert_eq!(moved.inode, src_dir.inode);
+
+        assert!(mount.cached_attr(dst_dir.inode).is_none());
+        assert!(mount.dir_lease(dst_dir.inode).is_none());
+        assert!(!mount.may_hold_any_lease());
+        assert!(mount.export_mount_state().held_dir_leases.is_empty());
+        assert!(matches!(
+            mount.getattr(dst_dir.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+
+        let poll_start = srv.rpc_log().len();
+        mount.poll_and_handle_recalls(true).unwrap();
+        assert!(
+            !srv.rpc_log()[poll_start..]
+                .iter()
+                .any(|r| matches!(r.request, VolumeRequest::PollRecalls { .. })),
+            "must not send spurious PollRecalls for deleted destination dir lease"
+        );
+    }
+}
+
+#[test]
+fn unlink_evicts_unreferenced_inode_and_lease_while_preserving_open_handle() {
+    // (a) Unlinking a cached & leased file with no open handles evicts its cache entry and
+    //     untracks its lease so `getattr` returns `NotFound` and recall polling stops.
+    {
+        let srv = MockVolumeServer::new(474);
+        let blobs = MockBlobStore::new();
+        let transport = FaultHookTransport::new(Arc::clone(&srv));
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(474, JobId::new(1, 1), PlacementEpoch(1))
+                .with_max_reconnect_retries(0),
+            Arc::clone(&transport),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let victim = mount.create(ROOT_INODE, "victim.txt", 0o644, 0, 0).unwrap();
+        let h = mount
+            .open(victim.inode, OpenFlags::EXCLUSIVE_WRITE)
+            .unwrap();
+        mount.write(h, 0, b"unlinked-stale").unwrap();
+
+        let fail_publish = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_publish);
+        transport.state.lock().unwrap().fault_decider = Some(Box::new(move |req| {
+            if fail_flag.load(Ordering::Acquire) && matches!(req, VolumeRequest::Publish { .. }) {
+                return Some((
+                    FaultMode::BeforeApply,
+                    VolumeClientError::Disconnected("publish failed".into()),
+                ));
+            }
+            None
+        }));
+        assert!(matches!(
+            mount.close(h),
+            Err(VolumeClientError::Disconnected(_))
+        ));
+        fail_publish.store(false, Ordering::Release);
+
+        assert!(mount.cached_attr(victim.inode).is_some());
+        assert!(mount.file_lease(victim.inode).is_some());
+        assert!(mount.may_hold_any_lease());
+
+        mount.unlink(ROOT_INODE, "victim.txt", false).unwrap();
+
+        assert!(mount.cached_attr(victim.inode).is_none());
+        assert!(mount.file_lease(victim.inode).is_none());
+        assert!(!mount.may_hold_any_lease());
+        assert!(mount.export_mount_state().held_file_leases.is_empty());
+        assert!(matches!(
+            mount.getattr(victim.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+
+        let poll_start = srv.rpc_log().len();
+        mount.poll_and_handle_recalls(true).unwrap();
+        assert!(
+            !srv.rpc_log()[poll_start..]
+                .iter()
+                .any(|r| matches!(r.request, VolumeRequest::PollRecalls { .. })),
+            "must not send spurious PollRecalls for unlinked file lease"
+        );
+    }
+
+    // (b) Unlinking an empty directory that held a root dir lease evicts it and untracks the lease.
+    {
+        let srv = MockVolumeServer::new(475);
+        let blobs = MockBlobStore::new();
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(475, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let dir = mount.mkdir(ROOT_INODE, "victim_dir", 0o755, 0, 0).unwrap();
+        mount.acquire_dir_lease(dir.inode).unwrap();
+        assert!(mount.dir_lease(dir.inode).is_some());
+
+        mount.unlink(ROOT_INODE, "victim_dir", true).unwrap();
+
+        assert!(mount.cached_attr(dir.inode).is_none());
+        assert!(mount.dir_lease(dir.inode).is_none());
+        assert!(!mount.may_hold_any_lease());
+        assert!(matches!(
+            mount.getattr(dir.inode),
+            Err(VolumeClientError::NotFound(_))
+        ));
+    }
+
+    // (c) Unlinking a file that still has an open handle keeps the handle, dirty overlay, and
+    //     lease intact until `close`, while suppressing `Publish` on flush/close.
+    {
+        let srv = MockVolumeServer::new(476);
+        let blobs = MockBlobStore::new();
+        let mount = SharedVolumeMount::mount(
+            MountConfig::new(476, JobId::new(1, 1), PlacementEpoch(1)),
+            Arc::clone(&srv),
+            Arc::clone(&blobs),
+            Arc::clone(&blobs),
+        )
+        .unwrap();
+
+        let f = mount
+            .create(ROOT_INODE, "open_victim.txt", 0o644, 0, 0)
+            .unwrap();
+        let h = mount.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+        mount.write(h, 0, b"still-open-after-unlink").unwrap();
+
+        mount.unlink(ROOT_INODE, "open_victim.txt", false).unwrap();
+
+        assert!(
+            mount.file_lease(f.inode).is_some(),
+            "lease must stay held while open handle remains"
+        );
+        assert_eq!(
+            mount.read(h, 0, 64).unwrap(),
+            b"still-open-after-unlink",
+            "dirty data must remain readable on open handle after unlink"
+        );
+
+        let log_start = srv.rpc_log().len();
+        mount.flush_all_and_release_idle().unwrap();
+        assert!(
+            !srv.rpc_log()[log_start..].iter().any(
+                |r| matches!(r.request, VolumeRequest::Publish { inode, .. } if inode == f.inode)
+            ),
+            "unlinked open inode must not publish on flush"
+        );
+
+        mount.close(h).unwrap();
+        assert_eq!(mount.dirty_bytes(f.inode), 0);
+        assert!(mount.file_lease(f.inode).is_none());
+        assert!(!mount.may_hold_any_lease());
+    }
+}
