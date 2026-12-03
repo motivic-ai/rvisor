@@ -8,15 +8,17 @@
 //! through the switch's DNS proxy and talk TCP over `eth0`; a clone from a manifest gets a
 //! NIC of its own.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -566,13 +568,14 @@ fn put_guest_spec(store: &LocalDirStore, image: BlobId, program: &str, argv: &[&
 struct ControlPlane {
     conn: TcpStream,
     lease_term: LeaseTerm,
+    tunnel_addr: String,
     backlog: Vec<WorkerMessage>,
     /// Spawned jobs not yet seen to exit or fail, terminated when the test ends.
     live: Vec<JobId>,
 }
 
 impl ControlPlane {
-    fn accept(listener: &TcpListener) -> Self {
+    fn accept(listener: &TcpListener, worker_id: u64, tunnel_key: [u8; 32]) -> Self {
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let conn = loop {
@@ -590,24 +593,32 @@ impl ControlPlane {
         let mut cp = Self {
             conn,
             lease_term: LeaseTerm(1),
+            tunnel_addr: String::new(),
             backlog: Vec::new(),
             live: Vec::new(),
         };
         let (corr, msg) = cp.read();
-        assert!(matches!(msg, WorkerMessage::JoinRequest(_)), "{msg:?}");
+        let WorkerMessage::JoinRequest(req) = msg else {
+            panic!("expected JoinRequest, got {msg:?}");
+        };
+        cp.tunnel_addr = req.tunnel_addr;
         cp.send(
             &WorkerMessage::JoinResponse(JoinResponse {
                 negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
-                worker_id: 41,
+                worker_id,
                 lease_term: cp.lease_term,
                 lease_duration_ms: 120_000,
                 fence_margin_ms: 5_000,
-                tunnel_key: [0x41; 32],
+                tunnel_key,
                 telemetry_interval_ms: 60_000,
             }),
             corr,
         );
         cp
+    }
+
+    fn tunnel_addr(&self) -> &str {
+        &self.tunnel_addr
     }
 
     fn send(&mut self, msg: &WorkerMessage, corr: u64) {
@@ -846,6 +857,16 @@ impl Worker {
     }
 
     fn start_with_pool(label: &str, net: Option<NetConfig>, warden_pool_size: usize) -> Self {
+        Self::start_with(label, net, warden_pool_size, 41, [0x41; 32])
+    }
+
+    fn start_with(
+        label: &str,
+        net: Option<NetConfig>,
+        warden_pool_size: usize,
+        worker_id: u64,
+        tunnel_key: [u8; 32],
+    ) -> Self {
         let tmp = TempDir::new(label);
         let journal_dir = tmp.0.join("journal");
         fs::create_dir_all(&journal_dir).unwrap();
@@ -893,7 +914,7 @@ impl Worker {
             gpu_scrub_timeout_ms: 60_000,
         };
         let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
-        let cp = ControlPlane::accept(&listener);
+        let cp = ControlPlane::accept(&listener, worker_id, tunnel_key);
         Self {
             tmp,
             cp: Some(cp),
@@ -903,6 +924,10 @@ impl Worker {
 
     fn cp(&mut self) -> &mut ControlPlane {
         self.cp.as_mut().unwrap()
+    }
+
+    fn tunnel_addr(&self) -> &str {
+        self.cp.as_ref().unwrap().tunnel_addr()
     }
 
     fn blob_dir(&self) -> PathBuf {
@@ -1527,4 +1552,606 @@ fn the_warden_takes_a_nic_only_from_its_parent() {
         let _ = c.kill();
         c.wait()
     }));
+}
+
+#[derive(Clone)]
+struct LocationRecord {
+    job_id: JobId,
+    worker_id: u64,
+    tunnel_addr: String,
+    region_id: u16,
+    epoch: u64,
+    tenant_id: u64,
+    environment_id: u32,
+    network_id: u64,
+    mesh_ids: Vec<u64>,
+}
+
+#[derive(Clone)]
+struct AliasEntry {
+    tenant_id: u64,
+    job_id: JobId,
+}
+
+#[derive(Default)]
+struct InternalApiState {
+    locations: HashMap<JobId, LocationRecord>,
+    aliases: HashMap<(u64, String), AliasEntry>,
+}
+
+struct InternalApiStats {
+    location_fetches: AtomicU64,
+    alias_fetches: AtomicU64,
+    unauthorized_requests: AtomicU64,
+}
+
+impl InternalApiStats {
+    fn new() -> Self {
+        Self {
+            location_fetches: AtomicU64::new(0),
+            alias_fetches: AtomicU64::new(0),
+            unauthorized_requests: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Minimal pure-std HTTP/1.1 stand-in for `rvisor-infra-api`'s internal location and alias
+/// lookup endpoints (`/v1/internal/locations/<job_id>` and `/v1/internal/aliases`).
+struct InternalApiServer {
+    addr: SocketAddr,
+    state: Arc<Mutex<InternalApiState>>,
+    stats: Arc<InternalApiStats>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl InternalApiServer {
+    fn start(bearer_token: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind internal API test server");
+        let addr = listener.local_addr().expect("internal API local_addr");
+        let state = Arc::new(Mutex::new(InternalApiState::default()));
+        let stats = Arc::new(InternalApiStats::new());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let expected_auth = format!("Bearer {bearer_token}");
+        let state_bg = Arc::clone(&state);
+        let stats_bg = Arc::clone(&stats);
+        let stop_bg = Arc::clone(&stop);
+
+        let thread = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = incoming else {
+                    break;
+                };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                handle_internal_api_conn(stream, &expected_auth, &state_bg, &stats_bg);
+            }
+        });
+
+        Self {
+            addr,
+            state,
+            stats,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    fn register_location(
+        &self,
+        job_id: JobId,
+        worker_id: u64,
+        tunnel_addr: &str,
+        tenant_id: u64,
+        environment_id: u32,
+        mesh_ids: [u64; 4],
+    ) {
+        let network_id = job_id
+            .private_network_id()
+            .expect("job_id must have a private_network_id");
+        let rec = LocationRecord {
+            job_id,
+            worker_id,
+            tunnel_addr: tunnel_addr.to_owned(),
+            region_id: 0,
+            epoch: 1,
+            tenant_id,
+            environment_id,
+            network_id,
+            mesh_ids: mesh_ids.into_iter().filter(|&id| id != 0).collect(),
+        };
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .locations
+            .insert(job_id, rec);
+    }
+
+    fn register_alias(&self, network_id: u64, alias: &str, tenant_id: u64, job_id: JobId) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .aliases
+            .insert(
+                (network_id, alias.to_ascii_lowercase()),
+                AliasEntry { tenant_id, job_id },
+            );
+    }
+
+    fn location_fetches(&self) -> u64 {
+        self.stats.location_fetches.load(Ordering::Acquire)
+    }
+
+    fn alias_fetches(&self) -> u64 {
+        self.stats.alias_fetches.load(Ordering::Acquire)
+    }
+
+    fn unauthorized_requests(&self) -> u64 {
+        self.stats.unauthorized_requests.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for InternalApiServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_internal_api_conn(
+    mut stream: TcpStream,
+    expected_auth: &str,
+    state: &Mutex<InternalApiState>,
+    stats: &InternalApiStats,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut req_buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if req_buf.len() >= 8192 {
+            write_json_response(&mut stream, 400, "Bad Request", r#"{"error":"too_large"}"#);
+            return;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                req_buf.extend_from_slice(&chunk[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+
+    let Ok(req_text) = std::str::from_utf8(&req_buf) else {
+        write_json_response(&mut stream, 400, "Bad Request", r#"{"error":"bad_utf8"}"#);
+        return;
+    };
+    let mut lines = req_text.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return;
+    };
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        write_json_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            r#"{"error":"bad_request"}"#,
+        );
+        return;
+    };
+
+    let mut auth_ok = false;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("authorization")
+            && val.trim() == expected_auth
+        {
+            auth_ok = true;
+        }
+    }
+
+    if !auth_ok {
+        stats.unauthorized_requests.fetch_add(1, Ordering::AcqRel);
+        write_json_response(
+            &mut stream,
+            401,
+            "Unauthorized",
+            r#"{"error":"unauthorized"}"#,
+        );
+        return;
+    }
+
+    if method != "GET" {
+        write_json_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            r#"{"error":"method_not_allowed"}"#,
+        );
+        return;
+    }
+
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+    if let Some(raw_job_id) = path.strip_prefix("/v1/internal/locations/") {
+        stats.location_fetches.fetch_add(1, Ordering::AcqRel);
+        let Ok(job_id) = JobId::from_str(raw_job_id) else {
+            write_json_response(&mut stream, 400, "Bad Request", r#"{"error":"bad_job_id"}"#);
+            return;
+        };
+        let rec = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .locations
+            .get(&job_id)
+            .cloned();
+        if let Some(rec) = rec {
+            let meshes = rec
+                .mesh_ids
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let body = format!(
+                r#"{{"job_id":"{}","worker_id":{},"tunnel_addr":"{}","region_id":{},"epoch":{},"tenant_id":{},"environment_id":{},"network_id":{},"mesh_ids":[{}]}}"#,
+                rec.job_id,
+                rec.worker_id,
+                rec.tunnel_addr,
+                rec.region_id,
+                rec.epoch,
+                rec.tenant_id,
+                rec.environment_id,
+                rec.network_id,
+                meshes,
+            );
+            write_json_response(&mut stream, 200, "OK", &body);
+        } else {
+            write_json_response(&mut stream, 404, "Not Found", r#"{"error":"not_found"}"#);
+        }
+        return;
+    }
+
+    if path == "/v1/internal/aliases" {
+        stats.alias_fetches.fetch_add(1, Ordering::AcqRel);
+        let mut network_id: Option<u64> = None;
+        let mut alias: Option<String> = None;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                match k {
+                    "network_id" => network_id = v.parse().ok(),
+                    "alias" => alias = Some(v.to_ascii_lowercase()),
+                    _ => {}
+                }
+            }
+        }
+        let (Some(network_id), Some(alias)) = (network_id, alias) else {
+            write_json_response(&mut stream, 400, "Bad Request", r#"{"error":"bad_query"}"#);
+            return;
+        };
+        let entry = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .aliases
+            .get(&(network_id, alias.clone()))
+            .cloned();
+        if let Some(entry) = entry {
+            let body = format!(
+                r#"{{"network_id":{network_id},"alias":"{alias}","tenant_id":{},"job_id":"{}"}}"#,
+                entry.tenant_id, entry.job_id,
+            );
+            write_json_response(&mut stream, 200, "OK", &body);
+        } else {
+            write_json_response(&mut stream, 404, "Not Found", r#"{"error":"not_found"}"#);
+        }
+        return;
+    }
+
+    write_json_response(&mut stream, 404, "Not Found", r#"{"error":"not_found"}"#);
+}
+
+#[test]
+fn two_workers_real_wardens_resolve_cold_alias_and_talk_tcp_across_tunnel() {
+    let _serial = serial();
+    const TOKEN: &str = "rvisor-warden-two-worker-cross-host-token";
+    const TUNNEL_KEY: [u8; 32] = [0x42; 32];
+
+    let key_dir = TempDir::new("rvisor-worker-net-two-worker-key");
+    let key_file = key_dir.0.join("api.key");
+    fs::write(&key_file, format!("{TOKEN}\n")).expect("write API key file");
+
+    let api = InternalApiServer::start(TOKEN);
+    let make_net_cfg = || NetConfig {
+        api_addr: Some(api.addr()),
+        api_key_file: Some(key_file.clone()),
+        ..NetConfig::default()
+    };
+
+    let mut worker_a = Worker::start_with(
+        "rvisor-worker-net-two-a",
+        Some(make_net_cfg()),
+        0,
+        1,
+        TUNNEL_KEY,
+    );
+    let mut worker_b = Worker::start_with(
+        "rvisor-worker-net-two-b",
+        Some(make_net_cfg()),
+        0,
+        2,
+        TUNNEL_KEY,
+    );
+    assert!(
+        !worker_a.tunnel_addr().is_empty() && !worker_b.tunnel_addr().is_empty(),
+        "both workers must report bound UDP tunnel addresses"
+    );
+
+    let (server, client) = (JobId::new(21, 1), JobId::new(21, 2));
+    api.register_location(server, 2, worker_b.tunnel_addr(), 1, 0, MESH);
+    api.register_location(client, 1, worker_a.tunnel_addr(), 1, 0, MESH);
+    api.register_alias(MESH[0], "peer", 1, server);
+
+    let server_spec = put_spec(&worker_b.blob_dir(), &["serve", PORT]);
+    let client_spec = put_spec(
+        &worker_a.blob_dir(),
+        &["dial", "peer.rvisor.internal", PORT],
+    );
+
+    worker_b.cp().spawn_in(
+        1,
+        0,
+        MESH,
+        server,
+        SpawnSource::ColdBoot { spec: server_spec },
+        SpawnMode::Clone,
+    );
+    assert!(matches!(
+        worker_b.cp().ready(server),
+        ReadyOutcome::Ready { .. }
+    ));
+
+    worker_a.cp().spawn_in(
+        1,
+        0,
+        MESH,
+        client,
+        SpawnSource::ColdBoot { spec: client_spec },
+        SpawnMode::Clone,
+    );
+    assert!(matches!(
+        worker_a.cp().ready(client),
+        ReadyOutcome::Ready { .. }
+    ));
+
+    let client_exit = worker_a.cp().exit_of(client);
+    let server_exit = worker_b.cp().exit_of(server);
+    assert_exit_ok(
+        &client_exit,
+        &format!(
+            "cross-worker client (server exited with {})",
+            server_exit.exit_code
+        ),
+    );
+    assert_exit_ok(&server_exit, "cross-worker server");
+
+    assert!(
+        api.location_fetches() >= 1,
+        "expected at least 1 authorized location fetch, got {}",
+        api.location_fetches()
+    );
+    assert!(
+        api.alias_fetches() >= 1,
+        "expected at least 1 authorized alias fetch, got {}",
+        api.alias_fetches()
+    );
+    assert_eq!(
+        api.unauthorized_requests(),
+        0,
+        "every worker HTTP request must carry the valid bearer token"
+    );
+    assert_eq!(worker_a.leftover_nic_sockets(), Vec::<PathBuf>::new());
+    assert_eq!(worker_b.leftover_nic_sockets(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn two_workers_real_wardens_isolate_unshared_mesh_and_other_tenant_across_tunnel() {
+    let _serial = serial();
+    const TOKEN: &str = "rvisor-warden-two-worker-isolation-token";
+    const TUNNEL_KEY: [u8; 32] = [0x43; 32];
+
+    let key_dir = TempDir::new("rvisor-worker-net-two-worker-iso-key");
+    let key_file = key_dir.0.join("api.key");
+    fs::write(&key_file, format!("{TOKEN}\n")).expect("write API key file");
+
+    let api = InternalApiServer::start(TOKEN);
+    let make_net_cfg = || NetConfig {
+        api_addr: Some(api.addr()),
+        api_key_file: Some(key_file.clone()),
+        ..NetConfig::default()
+    };
+
+    let mut worker_a = Worker::start_with(
+        "rvisor-worker-net-iso-a",
+        Some(make_net_cfg()),
+        0,
+        1,
+        TUNNEL_KEY,
+    );
+    let mut worker_b = Worker::start_with(
+        "rvisor-worker-net-iso-b",
+        Some(make_net_cfg()),
+        0,
+        2,
+        TUNNEL_KEY,
+    );
+    assert!(
+        !worker_a.tunnel_addr().is_empty() && !worker_b.tunnel_addr().is_empty(),
+        "both workers must report bound UDP tunnel addresses"
+    );
+
+    let server = JobId::new(22, 1);
+    let no_mesh_client = JobId::new(22, 2);
+    let no_mesh_prober = JobId::new(22, 3);
+    let other_tenant_client = JobId::new(22, 4);
+    let other_tenant_prober = JobId::new(22, 5);
+
+    api.register_location(server, 2, worker_b.tunnel_addr(), 1, 0, MESH);
+    api.register_location(no_mesh_client, 1, worker_a.tunnel_addr(), 1, 0, NO_MESH);
+    api.register_location(no_mesh_prober, 1, worker_a.tunnel_addr(), 1, 0, NO_MESH);
+    api.register_location(other_tenant_client, 1, worker_a.tunnel_addr(), 2, 0, MESH);
+    api.register_location(other_tenant_prober, 1, worker_a.tunnel_addr(), 2, 0, MESH);
+    api.register_alias(MESH[0], "peer", 1, server);
+
+    let server_ip = AddressConfig::default().sandbox_ipv6(server).to_string();
+    let serve_spec = put_spec(&worker_b.blob_dir(), &["serve", PORT]);
+    let dial_alias_spec = put_spec(
+        &worker_a.blob_dir(),
+        &["dial", "peer.rvisor.internal", PORT],
+    );
+    let probe_ip_spec = put_spec(&worker_a.blob_dir(), &["unreachable", &server_ip, PORT]);
+
+    worker_b.cp().spawn_in(
+        1,
+        0,
+        MESH,
+        server,
+        SpawnSource::ColdBoot { spec: serve_spec },
+        SpawnMode::Clone,
+    );
+    assert!(matches!(
+        worker_b.cp().ready(server),
+        ReadyOutcome::Ready { .. }
+    ));
+
+    // Client 1: same tenant (1), no shared mesh -> NXDOMAIN on alias and unreachable on direct IPv6.
+    worker_a.cp().spawn_in(
+        1,
+        0,
+        NO_MESH,
+        no_mesh_client,
+        SpawnSource::ColdBoot {
+            spec: dial_alias_spec,
+        },
+        SpawnMode::Clone,
+    );
+    assert!(matches!(
+        worker_a.cp().ready(no_mesh_client),
+        ReadyOutcome::Ready { .. }
+    ));
+    assert_no_such_name(
+        &worker_a.cp().exit_of(no_mesh_client),
+        "same-tenant sandbox without shared mesh must get NXDOMAIN for peer.rvisor.internal",
+    );
+
+    worker_a.cp().spawn_in(
+        1,
+        0,
+        NO_MESH,
+        no_mesh_prober,
+        SpawnSource::ColdBoot {
+            spec: probe_ip_spec,
+        },
+        SpawnMode::Clone,
+    );
+    assert!(matches!(
+        worker_a.cp().ready(no_mesh_prober),
+        ReadyOutcome::Ready { .. }
+    ));
+    assert_exit_ok(
+        &worker_a.cp().exit_of(no_mesh_prober),
+        "same-tenant sandbox without shared mesh must not reach server IPv6 across tunnel",
+    );
+
+    // Client 2: other tenant (2), same mesh id -> NXDOMAIN on alias and unreachable on direct IPv6.
+    worker_a.cp().spawn_in(
+        2,
+        0,
+        MESH,
+        other_tenant_client,
+        SpawnSource::ColdBoot {
+            spec: dial_alias_spec,
+        },
+        SpawnMode::Clone,
+    );
+    assert!(matches!(
+        worker_a.cp().ready(other_tenant_client),
+        ReadyOutcome::Ready { .. }
+    ));
+    assert_no_such_name(
+        &worker_a.cp().exit_of(other_tenant_client),
+        "other-tenant sandbox on same mesh id must get NXDOMAIN for peer.rvisor.internal",
+    );
+
+    worker_a.cp().spawn_in(
+        2,
+        0,
+        MESH,
+        other_tenant_prober,
+        SpawnSource::ColdBoot {
+            spec: probe_ip_spec,
+        },
+        SpawnMode::Clone,
+    );
+    assert!(matches!(
+        worker_a.cp().ready(other_tenant_prober),
+        ReadyOutcome::Ready { .. }
+    ));
+    assert_exit_ok(
+        &worker_a.cp().exit_of(other_tenant_prober),
+        "other-tenant sandbox must not reach server IPv6 across tunnel",
+    );
+
+    assert!(
+        api.alias_fetches() >= 1,
+        "expected at least 1 authorized alias fetch, got {}",
+        api.alias_fetches()
+    );
+    assert!(
+        api.location_fetches() >= 1,
+        "expected at least 1 authorized location fetch, got {}",
+        api.location_fetches()
+    );
+    assert_eq!(
+        api.unauthorized_requests(),
+        0,
+        "every worker HTTP request must carry the valid bearer token"
+    );
+
+    worker_b.cp().terminate(server);
+    worker_b.cp().exit_of(server);
+    assert_eq!(worker_a.leftover_nic_sockets(), Vec::<PathBuf>::new());
+    assert_eq!(worker_b.leftover_nic_sockets(), Vec::<PathBuf>::new());
 }
