@@ -538,7 +538,19 @@ fn start_single_node(dir: &TempDir) -> (ChildGuard, String) {
     let mut server = ChildGuard::spawn_server(srv_cmd, dir.path().join("node-1.stderr"));
     let addr = published_addr(&mut server, &addr_file)
         .unwrap_or_else(|| panic!("single node exited early: {}", server.stderr()));
+    // The address is published before the node has elected itself.
+    find_leader(std::slice::from_ref(&addr), LEADER_WAIT_TIMEOUT);
     (server, addr)
+}
+
+#[test]
+fn a_started_single_node_accepts_a_create() {
+    let dir = TempDir::new("single-node-ready");
+    let (_server, addr) = start_single_node(&dir);
+    let mut cli = DataClient::connect_str(&addr).expect("connect to the single node");
+    let req = CreateOrOpenReq::named(ObjectKind::Counter, "ready", "first");
+    cli.create_or_open(&req)
+        .expect("a create right after start");
 }
 
 fn future_wakeup_processes(mode: &str) {
