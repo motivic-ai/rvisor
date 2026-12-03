@@ -20,8 +20,9 @@ use std::time::Duration;
 
 use rvisor_infra_log::rpc::WorkerSummary;
 use rvisor_infra_membership::{
-    GroupId, GroupKind, MembershipClient, MembershipError, MembershipNode,
-    ReplicaEndpoint as MembershipReplicaEndpoint, ReplicaRole, WorkerRecord,
+    DEFAULT_MEMBERSHIP_TLS_SERVER_NAME, GroupId, GroupKind, MembershipClient, MembershipError,
+    MembershipMtlsConnector, MembershipNode, ReplicaEndpoint as MembershipReplicaEndpoint,
+    ReplicaRole, WorkerRecord,
 };
 use rvisor_protocol::{HostArch, LeaseTerm, ShardId, WorkerId};
 
@@ -70,7 +71,7 @@ impl fmt::Display for MembershipApiError {
 impl std::error::Error for MembershipApiError {}
 
 /// Configuration for [`MembershipApiBridge`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct MembershipApiBridgeConfig {
     /// Candidate C0 membership `"RVMB"` TCP replica addresses.
     pub addrs: Vec<SocketAddr>,
@@ -83,6 +84,8 @@ pub struct MembershipApiBridgeConfig {
     pub max_leader_attempts: usize,
     /// Initial backoff between failover passes (grows exponentially up to 250ms).
     pub retry_backoff: Duration,
+    /// Optional SPIFFE X.509-SVID mTLS 1.3 connector for `"RVMB"` membership RPCs.
+    pub mtls: Option<Arc<MembershipMtlsConnector>>,
 }
 
 impl MembershipApiBridgeConfig {
@@ -93,7 +96,13 @@ impl MembershipApiBridgeConfig {
             max_shard_probe: DEFAULT_MAX_SHARD_PROBE,
             max_leader_attempts: DEFAULT_MAX_LEADER_ATTEMPTS,
             retry_backoff: DEFAULT_RETRY_BACKOFF,
+            mtls: None,
         }
+    }
+
+    pub fn with_mtls(mut self, connector: Arc<MembershipMtlsConnector>) -> Self {
+        self.mtls = Some(connector);
+        self
     }
 
     pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
@@ -212,6 +221,7 @@ enum BridgeBackend {
         max_shard_probe: u16,
         max_leader_attempts: usize,
         retry_backoff: Duration,
+        mtls: Option<Arc<MembershipMtlsConnector>>,
     },
     InProcess {
         node: Arc<MembershipNode>,
@@ -259,6 +269,7 @@ impl MembershipApiBridge {
                 max_shard_probe: config.max_shard_probe,
                 max_leader_attempts: config.max_leader_attempts,
                 retry_backoff: config.retry_backoff,
+                mtls: config.mtls,
             }),
         })
     }
@@ -445,6 +456,7 @@ impl MembershipApiBridge {
             rpc_timeout,
             max_leader_attempts,
             retry_backoff,
+            mtls,
             ..
         } = &*self.backend
         else {
@@ -460,7 +472,16 @@ impl MembershipApiBridge {
             for offset in 0..n {
                 let idx = (start_idx + offset) % n;
                 let addr = addrs[idx];
-                let mut client = match MembershipClient::connect_timeout(addr, *rpc_timeout) {
+                let connect_res = match mtls {
+                    Some(connector) => MembershipClient::connect_with_mtls(
+                        addr,
+                        *rpc_timeout,
+                        connector,
+                        DEFAULT_MEMBERSHIP_TLS_SERVER_NAME,
+                    ),
+                    None => MembershipClient::connect_timeout(addr, *rpc_timeout),
+                };
+                let mut client = match connect_res {
                     Ok(c) => c,
                     Err(err) => {
                         last_err = Some(format!("connect {addr}: {err}"));
