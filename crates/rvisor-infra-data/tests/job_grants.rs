@@ -409,6 +409,124 @@ fn a_grant_is_refused_at_presentation_for_its_signature_audience_namespace_or_ag
     assert!(is_not_found(&job.dict_len(dict, false).unwrap_err()));
 }
 
+/// The grant names its holder's whole identity (#2116): another worker that has the bytes gets
+/// no handle from them and moves nothing, however current the grant is.
+#[test]
+fn a_grant_is_of_no_use_to_a_worker_other_than_its_holder() {
+    let node = Node::start();
+    let mut api = node.api();
+    let dict = named(&mut api, ObjectKind::Dict, NS, "d");
+    api.dict_put(dict, &[(b"k", b"v")], false).unwrap();
+    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)];
+
+    let first = node.grant(&read);
+    assert_eq!(first.holder, worker_uri(REGION, WORKER));
+    let mut holder = node.job(&first);
+    let fence = node.svc.highest_fence(first.job_id);
+
+    // The job's next placement is the same worker's; the bytes reach two others first.
+    let mut next = node.grant(&read);
+    next.epoch = PlacementEpoch(2);
+    let signed = node.issuer.issue(&next).unwrap();
+    for (region, id) in [(REGION, "i-0abcd"), ("eu-west", WORKER)] {
+        let mut other = node.connect(&SvidRole::worker(region, id));
+        let err = other.present_grant(&signed).unwrap_err();
+        assert!(is_unauthorized(&err), "{region}/{id}: {err:?}");
+        let text = err.to_string();
+        assert!(
+            text.contains(&next.holder) && text.contains(&worker_uri(region, id)),
+            "{text}"
+        );
+        other.act_under_grant(Some(0));
+        assert!(is_unauthorized(
+            &other.dict_get(dict, &[b"k"], false).unwrap_err()
+        ));
+    }
+    // Refused ahead of the fence: the placement that holds a handle keeps it.
+    assert_eq!(node.svc.highest_fence(first.job_id), fence);
+    holder.dict_get(dict, &[b"k"], false).unwrap();
+    assert_eq!(node.svc.grant_refusals(), GrantRefusals::default());
+
+    let handle = holder.present_grant(&signed).unwrap();
+    holder.act_under_grant(Some(handle));
+    holder.dict_get(dict, &[b"k"], false).unwrap();
+}
+
+/// The whole identity is compared, trust domain included: a grant for the same region and
+/// instance under another domain is not this worker's.
+#[test]
+fn a_grant_for_the_same_worker_name_in_another_trust_domain_is_refused() {
+    let node = Node::start();
+    let mut api = node.api();
+    let dict = named(&mut api, ObjectKind::Dict, NS, "d");
+    api.dict_put(dict, &[(b"k", b"v")], false).unwrap();
+    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)];
+
+    let first = node.grant(&read);
+    let mut worker = node.job(&first);
+    let fence = node.svc.highest_fence(first.job_id);
+
+    let mut foreign = node.grant(&read);
+    foreign.epoch = PlacementEpoch(2);
+    foreign.holder = first.holder.replace(TRUST_DOMAIN, "rvisor.other");
+    assert_ne!(foreign.holder, first.holder);
+    let err = worker
+        .present_grant(&node.issuer.issue(&foreign).unwrap())
+        .unwrap_err();
+    assert!(is_unauthorized(&err), "{err:?}");
+
+    assert_eq!(node.svc.highest_fence(first.job_id), fence);
+    assert_eq!(node.svc.grant_refusals(), GrantRefusals::default());
+    worker.dict_get(dict, &[b"k"], false).unwrap();
+}
+
+/// The holder is an identity and not a certificate: the same grant is presented again from a
+/// connection made with the worker's next certificate.
+#[test]
+fn the_holder_presents_its_grant_again_after_its_certificate_rotates() {
+    let node = Node::start();
+    let mut api = node.api();
+    let dict = named(&mut api, ObjectKind::Dict, NS, "d");
+    api.dict_put(dict, &[(b"k", b"v")], false).unwrap();
+    let signed = node
+        .issuer
+        .issue(&node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]))
+        .unwrap();
+
+    let svid = SvidId::from_role(TRUST_DOMAIN, &SvidRole::worker(REGION, WORKER)).unwrap();
+    let issue = || {
+        node.authority
+            .issue_leaf(&svid, now_unix_secs(), DEFAULT_LEAF_TTL_SECS)
+            .unwrap()
+    };
+    let (before, after) = (issue(), issue());
+    assert_ne!(before.cert_chain_der[0], after.cert_chain_der[0]);
+    assert_ne!(before.private_key_pkcs8_der, after.private_key_pkcs8_der);
+
+    // A client configuration per certificate, so the second connection resumes nothing of the
+    // first and the node sees the new certificate.
+    let present = |leaf| {
+        let cfg = build_mtls_client_config(
+            Arc::new(RotatingSvidStore::new(leaf).unwrap()),
+            node.authority.trust_bundle_store(),
+            PeerPolicy::roles_in_trust_domain(TRUST_DOMAIN, [SvidRoleKind::Log]),
+        )
+        .unwrap();
+        let mut worker = DataClient::connect_tcp_tls_default_name(node.addr, cfg).unwrap();
+        let handle = worker.present_grant(&signed).expect("present grant");
+        worker.act_under_grant(Some(handle));
+        worker
+    };
+
+    let mut old_conn = present(&before);
+    old_conn.dict_get(dict, &[b"k"], false).unwrap();
+    let mut new_conn = present(&after);
+    new_conn.dict_get(dict, &[b"k"], false).unwrap();
+    // The connection made before the rotation keeps its handle.
+    old_conn.dict_get(dict, &[b"k"], false).unwrap();
+    assert_eq!(node.svc.grant_refusals(), GrantRefusals::default());
+}
+
 #[test]
 fn a_newer_grant_for_a_job_takes_the_handle_and_an_older_one_is_refused() {
     let node = Node::start();
