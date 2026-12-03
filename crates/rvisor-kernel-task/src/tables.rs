@@ -1879,6 +1879,50 @@ impl TaskTables {
         self.wait_inner(owner, thread, None, kind, Some(deadline))
     }
 
+    /// Wait while stopped (job-control or ptrace stop) until woken by an explicit
+    /// event (`SIGCONT` ending the group stop, `PTRACE_CONT`, `PTRACE_DETACH`),
+    /// a stop-the-world / task-stop request, `SIGKILL`, or thread-group exit
+    /// (or an optional `deadline`).
+    ///
+    /// Unlike [`Self::wait_with_ticket`] with [`WaitKind::Interruptible`], ordinary
+    /// catchable signals (including a pending caught, unblocked `SIGCONT`) and
+    /// redundant `SIGSTOP` do **not** interrupt this wait. The caller can therefore
+    /// leave the task's real `blocked_mask` untouched for the entire stop.
+    pub fn wait_while_stopped_with_ticket(
+        &self,
+        owner: &PrivateOwner<Task>,
+        thread: &mut RegisteredThread,
+        ticket: WaitTicket,
+        deadline: Option<Deadline>,
+    ) -> WaitResult {
+        let task = owner.handle();
+        let meta = self
+            .task_meta(thread, task)
+            .expect("wait_while_stopped_with_ticket called on stale task");
+        let tg = meta.thread_group;
+        let domain = Arc::clone(thread.domain());
+
+        self.off_cpu(task, || {
+            self.waiters.block_wait(
+                owner,
+                thread,
+                Some(ticket),
+                WaitKind::Interruptible,
+                deadline,
+                &self.clock_rebase,
+                || {
+                    domain.is_park_requested()
+                        || self.is_stw_active()
+                        || self.is_task_stop_requested(task)
+                },
+                || {
+                    self.pending_signals_for_handles(task, tg).contains(SIGKILL)
+                        || self.is_group_exiting(tg)
+                },
+            )
+        })
+    }
+
     fn wait_inner(
         &self,
         owner: &PrivateOwner<Task>,
