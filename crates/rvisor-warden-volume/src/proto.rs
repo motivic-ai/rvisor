@@ -10,10 +10,10 @@ use rvisor_protocol::{BlobId, JobId, LeaderTerm, PlacementEpoch, TenantId, WireE
 pub const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Current volume wire protocol version.
-pub const VOLUME_PROTO_VERSION: u16 = 4;
+pub const VOLUME_PROTO_VERSION: u16 = 5;
 
 /// Oldest volume wire protocol version accepted by this build.
-pub const MIN_VOLUME_PROTO_VERSION: u16 = 4;
+pub const MIN_VOLUME_PROTO_VERSION: u16 = 5;
 
 /// Maximum permitted wire frame payload size (16 MiB).
 pub const MAX_VOLUME_FRAME_LEN: u32 = 16 * 1024 * 1024;
@@ -696,6 +696,13 @@ pub enum VolumeResponse {
     WritableSharedMmapAllowed {
         allowed: bool,
         holder_epoch: Option<LeaseEpoch>,
+    },
+    Unlinked {
+        deleted_inode: InodeId,
+    },
+    Renamed {
+        attr: InodeAttr,
+        replaced_inode: Option<InodeId>,
     },
 }
 
@@ -2239,6 +2246,18 @@ fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Result<(), WireE
             w.put_bool(*allowed);
             w.put_opt_u64(*holder_epoch);
         }
+        VolumeResponse::Unlinked { deleted_inode } => {
+            w.put_u16(23);
+            w.put_u64(*deleted_inode);
+        }
+        VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
+            w.put_u16(24);
+            encode_inode_attr(w, attr)?;
+            w.put_opt_u64(*replaced_inode);
+        }
     }
     Ok(())
 }
@@ -2334,6 +2353,13 @@ fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, WireError> {
         21 => Ok(VolumeResponse::WritableSharedMmapAllowed {
             allowed: r.get_bool()?,
             holder_epoch: r.get_opt_u64()?,
+        }),
+        23 => Ok(VolumeResponse::Unlinked {
+            deleted_inode: r.get_u64()?,
+        }),
+        24 => Ok(VolumeResponse::Renamed {
+            attr: decode_inode_attr(r)?,
+            replaced_inode: r.get_opt_u64()?,
         }),
         other => Err(WireError::InvalidDiscriminant {
             field: "volume_response",

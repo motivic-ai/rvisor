@@ -327,16 +327,19 @@ fn session_close_while_the_deadline_retry_waits_for_the_gate_appends_no_ack() {
         );
         assert!(matches!(put, Err(DataError::Timeout(_))), "{put:?}");
         assert_eq!(leader.leader_term(), term);
+        assert!(
+            matches!(items, Err(DataError::NotFound(_))),
+            "retired queue entry must refuse the waiting retry with NotFound, got {items:?}"
+        );
         assert_eq!(
             (
                 before,
                 settled,
                 closed.unwrap(),
                 after_close,
-                items.unwrap().len(),
                 leader.applied_index()
             ),
-            (3, 4, 1, 5, 0, 5)
+            (3, 4, 1, 5, 5)
         );
     });
 }

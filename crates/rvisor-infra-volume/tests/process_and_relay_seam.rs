@@ -1476,13 +1476,17 @@ fn real_volume_process_dropped_reply_create_rename_unlink_replayed_exactly_once(
     let swallowed_rename = transport.take_swallowed_replies();
     assert_eq!(swallowed_rename.len(), 1);
     match &swallowed_rename[0] {
-        rvisor_warden_volume::VolumeResponse::Attr { attr } => {
+        rvisor_warden_volume::VolumeResponse::Renamed {
+            attr,
+            replaced_inode,
+        } => {
             assert_eq!(*attr, moved);
+            assert_eq!(*replaced_inode, None);
             assert_eq!(moved.inode, created.inode);
             assert_eq!(moved.parent, dir_b.inode);
             assert_eq!(moved.nlink, 1);
         }
-        other => panic!("expected swallowed Attr for Rename, got {other:?}"),
+        other => panic!("expected swallowed Renamed for Rename, got {other:?}"),
     }
     assert!(matches!(
         mount.lookup(ROOT_INODE, "only_once.txt"),
@@ -1510,7 +1514,8 @@ fn real_volume_process_dropped_reply_create_rename_unlink_replayed_exactly_once(
     assert_eq!(swallowed_unlink.len(), 1);
     assert!(matches!(
         swallowed_unlink[0],
-        rvisor_warden_volume::VolumeResponse::Unit
+        rvisor_warden_volume::VolumeResponse::Unlinked { deleted_inode }
+            if deleted_inode == created.inode
     ));
     assert!(matches!(
         mount.lookup(dir_b.inode, "moved_once.txt"),
