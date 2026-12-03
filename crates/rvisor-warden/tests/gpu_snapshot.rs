@@ -1354,10 +1354,18 @@ mod linux_fs_guard_tests {
     fn standin_card_info(fd: i32, request: u64, block: &mut [u8]) -> Result<i32, i32> {
         let node = std::fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| ENOTTY)?;
         let card_info = (3 << 30) | ((32 * CARD_INFO_SIZE as u64) << 16) | (0x46 << 8) | 0xC8;
-        if !node.ends_with("nvidiactl")
-            || request != card_info
-            || block.len() != 32 * CARD_INFO_SIZE
-        {
+        if !node.ends_with("nvidiactl") {
+            return Err(ENOTTY);
+        }
+        if request != card_info {
+            return rvisor_warden_gpu::sandbox::standin_uuid_check(
+                request,
+                block,
+                0x300,
+                "GPU-0a0b0c0d-0e0f-1011-1213-141516171819",
+            );
+        }
+        if block.len() != 32 * CARD_INFO_SIZE {
             return Err(ENOTTY);
         }
         block.fill(0);
@@ -1664,10 +1672,13 @@ mod linux_x86_64_control_socket_tests {
     fn standin_driver(fd: i32, request: u64, block: &mut [u8]) -> Result<i32, i32> {
         let node = fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| ENOTTY)?;
         let card_info = (3 << 30) | ((32 * CARD_INFO_SIZE as u64) << 16) | (0x46 << 8) | 0xC8;
-        if !node.ends_with("nvidiactl")
-            || request != card_info
-            || block.len() != 32 * CARD_INFO_SIZE
-        {
+        if !node.ends_with("nvidiactl") {
+            return Err(ENOTTY);
+        }
+        if request != card_info {
+            return rvisor_warden_gpu::sandbox::standin_uuid_check(request, block, 0x300, UUID);
+        }
+        if block.len() != 32 * CARD_INFO_SIZE {
             return Err(ENOTTY);
         }
         block.fill(0);
@@ -2191,10 +2202,22 @@ mod linux_gpu_checkpoint_helper_tests {
     fn standin_driver(fd: i32, request: u64, block: &mut [u8]) -> Result<i32, i32> {
         let node = fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| ENOTTY)?;
         let card_info = (3 << 30) | ((32 * CARD_INFO_SIZE as u64) << 16) | (0x46 << 8) | 0xC8;
-        if !node.ends_with("nvidiactl")
-            || request != card_info
-            || block.len() != 32 * CARD_INFO_SIZE
-        {
+        if !node.ends_with("nvidiactl") {
+            return Err(ENOTTY);
+        }
+        if request != card_info {
+            return rvisor_warden_gpu::sandbox::standin_uuid_check(
+                request,
+                block,
+                0x300,
+                if node.ends_with("dev2/nvidiactl") {
+                    UUID_B
+                } else {
+                    UUID_A
+                },
+            );
+        }
+        if block.len() != 32 * CARD_INFO_SIZE {
             return Err(ENOTTY);
         }
         block.fill(0);
