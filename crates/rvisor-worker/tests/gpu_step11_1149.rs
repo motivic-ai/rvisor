@@ -1466,7 +1466,7 @@ impl Drop for ChildGuard {
 }
 
 #[cfg(target_os = "linux")]
-fn assert_refused(cp: &mut TcpStream) {
+fn send_gpu_spawn(cp: &mut TcpStream) {
     send_worker_msg(
         cp,
         &WorkerMessage::SpawnBatch(SpawnBatch {
@@ -1476,11 +1476,76 @@ fn assert_refused(cp: &mut TcpStream) {
         }),
         10,
     );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_refused(cp: &mut TcpStream) {
+    send_gpu_spawn(cp);
     let (_, reply) = recv_worker_msg(cp);
     assert!(
         matches!(reply, WorkerMessage::SpawnAdmitReply(ref r) if r.decision == AdmitDecision::Refused(rvisor_protocol::RefusalReason::NoCapacity)),
         "{reply:?}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_disconnect_while_reading_the_driver_report() {
+    use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+
+    let dir = TempDir::new("gpu-report");
+    let root = dir.path();
+    let sysfs = root.join("sysfs");
+    setup_synthetic_nvidia_sysfs(&sysfs);
+    fs::create_dir(root.join("blobs")).unwrap();
+    let version = sysfs.join("proc/driver/nvidia/version");
+    let contents = fs::read(&version).unwrap();
+    fs::remove_file(&version).unwrap();
+    let fifo = || mkfifoat(CWD, &version, Mode::RUSR | Mode::WUSR).unwrap();
+    let writer = || {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            match open(&version, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+                Ok(fd) => return fs::File::from(fd),
+                Err(rustix::io::Errno::NXIO) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("waiting for inventory reader: {e}"),
+            }
+        }
+    };
+
+    fifo();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut worker = spawn_scrub_worker(root, &listener);
+    let mut cp = accept_and_join(&listener);
+    let mut manager = writer();
+    // Replace the FIFO before letting the manager finish its own inventory read.
+    fs::remove_file(&version).unwrap();
+    fifo();
+    manager.write_all(&contents).unwrap();
+    drop(manager);
+    let report = writer();
+
+    send_gpu_spawn(&mut cp);
+    cp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let (mut refused, mut renewed) = (false, false);
+    while !refused || !renewed {
+        match recv_worker_msg(&mut cp).1 {
+            WorkerMessage::SpawnAdmitReply(r) => {
+                assert_eq!(
+                    r.decision,
+                    AdmitDecision::Refused(rvisor_protocol::RefusalReason::NoCapacity)
+                );
+                refused = true;
+            }
+            WorkerMessage::LeaseRenewRequest(_) => renewed = true,
+            other => panic!("unexpected worker frame {other:?}"),
+        }
+    }
+    drop(cp);
+    assert!(worker.reap().success());
+    drop(report);
 }
 
 #[cfg(target_os = "linux")]

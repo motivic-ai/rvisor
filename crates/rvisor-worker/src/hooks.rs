@@ -1389,16 +1389,39 @@ struct ScrubChecks {
     health_checker: Box<dyn GpuHealthChecker + Send>,
 }
 
+enum ScrubWake {
+    Scan,
+    Report(Option<Vec<GpuSlotKey>>),
+}
+
+fn read_scrub_report(
+    eligible: Arc<impl Fn() -> Vec<GpuSlotKey> + Send + Sync + 'static>,
+    wake: mpsc::SyncSender<ScrubWake>,
+    rx: &mpsc::Receiver<ScrubWake>,
+    stopping: &AtomicBool,
+) -> Option<Vec<GpuSlotKey>> {
+    thread::spawn(move || {
+        let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eligible())).ok();
+        let _ = wake.send(ScrubWake::Report(report));
+    });
+    while !stopping.load(Ordering::Acquire) {
+        if let ScrubWake::Report(report) = rx.recv().ok()? {
+            return report;
+        }
+    }
+    None
+}
+
 pub(crate) struct ScrubThread {
     stop: Arc<AtomicBool>,
-    wake: mpsc::SyncSender<()>,
+    wake: mpsc::SyncSender<ScrubWake>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for ScrubThread {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = self.wake.try_send(());
+        let _ = self.wake.try_send(ScrubWake::Scan);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -1434,7 +1457,7 @@ impl CleanMarkStore for WorkerCleanMarks {
 struct PersistedGpuScrubState {
     manager: GpuScrubManager<WorkerCleanMarks>,
     hold: Option<String>,
-    scrub_wake: Option<mpsc::SyncSender<()>>,
+    scrub_wake: Option<mpsc::SyncSender<ScrubWake>>,
     recovered_brokers: HashSet<JobId>,
     minor_to_slots: BTreeMap<u32, Vec<GpuSlotKey>>,
     /// Slots actively leased to handed-over jobs whose clean mark was already
@@ -1486,7 +1509,7 @@ impl PersistedGpuScrubState {
 
     fn wake(&self) {
         if let Some(wake) = &self.scrub_wake {
-            let _ = wake.try_send(());
+            let _ = wake.try_send(ScrubWake::Scan);
         }
     }
 }
@@ -1614,12 +1637,11 @@ impl PersistedGpuScrubAdapter {
         }
     }
 
-    /// Starts the thread that scrubs dirty slots. It calls `eligible` once, first, and never
-    /// scrubs a slot that is not among what it returns.
+    /// Each pass lists dirty slots, then scrubs those that a fresh report gives.
     pub(crate) fn start_scrubbing(
         self: &Arc<Self>,
         stop: Arc<AtomicBool>,
-        eligible: impl FnOnce() -> Vec<GpuSlotKey> + Send + 'static,
+        eligible: impl Fn() -> Vec<GpuSlotKey> + Send + Sync + 'static,
     ) -> io::Result<ScrubThread> {
         self.start_scrubbing_with_log(stop, eligible, io::stderr())
     }
@@ -1627,7 +1649,7 @@ impl PersistedGpuScrubAdapter {
     fn start_scrubbing_with_log(
         self: &Arc<Self>,
         stop: Arc<AtomicBool>,
-        eligible: impl FnOnce() -> Vec<GpuSlotKey> + Send + 'static,
+        eligible: impl Fn() -> Vec<GpuSlotKey> + Send + Sync + 'static,
         mut log: impl Write + Send + 'static,
     ) -> io::Result<ScrubThread> {
         let (wake, rx) = mpsc::sync_channel(1);
@@ -1637,6 +1659,8 @@ impl PersistedGpuScrubAdapter {
             .scrub_wake = Some(wake.clone());
         let adapter = Arc::clone(self);
         let stopping = Arc::clone(&stop);
+        let report_wake = wake.clone();
+        let eligible = Arc::new(eligible);
         let thread = thread::Builder::new()
             .name("gpu-scrub".into())
             .spawn(move || {
@@ -1652,22 +1676,33 @@ impl PersistedGpuScrubAdapter {
                 }
                 let _hold = HoldOnExit(&adapter, &stopping);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let eligible = eligible();
                     let mut failed = BTreeSet::new();
-                    while !stopping.load(Ordering::Acquire) {
-                        for slot in adapter.dirty_slots() {
+                    let mut refused = BTreeSet::new();
+                    let mut rescan = true;
+                    while (rescan || rx.recv().is_ok()) && !stopping.load(Ordering::Acquire) {
+                        rescan = false;
+                        let mut listed = adapter.dirty_slots();
+                        listed.retain(|slot| !failed.contains(slot));
+                        if listed.is_empty() {
+                            continue;
+                        }
+                        let Some(report) = read_scrub_report(
+                            eligible.clone(), report_wake.clone(), &rx, &stopping,
+                        ) else {
+                            return;
+                        };
+                        refused.retain(|slot| !report.contains(slot));
+                        for &slot in &listed {
                             if stopping.load(Ordering::Acquire) {
                                 return;
                             }
-                            if failed.contains(&slot) {
-                                continue;
-                            }
-                            if !eligible.contains(&slot) {
-                                let _ = writeln!(
-                                    log,
-                                    "rvisor-worker: GPU slot {slot:?}: the driver's report at start does not give it; it serves no job until the worker is restarted"
-                                );
-                                failed.insert(slot);
+                            if !report.contains(&slot) {
+                                if refused.insert(slot) {
+                                    let _ = writeln!(
+                                        log,
+                                        "rvisor-worker: GPU slot {slot:?}: the driver's report does not give it; it is not scrubbed"
+                                    );
+                                }
                                 continue;
                             }
                             match adapter.scrub_slot(&slot) {
@@ -1683,9 +1718,10 @@ impl PersistedGpuScrubAdapter {
                                 }
                             }
                         }
-                        if rx.recv().is_err() {
-                            return;
-                        }
+                        // Waiting for the report may have consumed a release wake.
+                        rescan = adapter.dirty_slots().iter().any(|slot| {
+                            !listed.contains(slot) && !failed.contains(slot)
+                        });
                     }
                 }));
             })?;
