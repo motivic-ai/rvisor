@@ -1336,6 +1336,22 @@ impl Switch {
         Some(sb)
     }
 
+    /// Mesh memberships of a sandbox the standby import has just registered, as decoded
+    /// and validated from the commit.
+    pub(crate) fn set_imported_mesh_memberships(
+        &self,
+        job_id: JobId,
+        environment_id: u32,
+        mesh_ids: MeshSet,
+        mesh_names: MeshNames,
+    ) {
+        if let Some(sb) = self.state.lock().unwrap().sandboxes.get_mut(&job_id) {
+            sb.environment_id = environment_id;
+            sb.mesh_ids = mesh_ids;
+            sb.mesh_names = mesh_names;
+        }
+    }
+
     /// Unregister a sandbox from this switch, returning its exported learned state.
     pub fn unregister_sandbox(&self, job_id: JobId) -> Option<ExportedSandboxState> {
         let now = self.clock.now_ms();
