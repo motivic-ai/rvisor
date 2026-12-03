@@ -1374,6 +1374,13 @@ fn replay_without_volatile_headroom_can_refuse_an_acknowledged_add() {
 
 #[test]
 fn regional_recovery_preserves_the_add_acknowledged_after_reopen() {
+    // The second delta is past what the pipelined add admits, so it takes the serial arm.
+    for delta in [100, (1 << 36) + 1] {
+        acknowledged_add_survives_regional_recovery(delta);
+    }
+}
+
+fn acknowledged_add_survives_regional_recovery(delta: i64) {
     let dir = fresh_dir("pn-reuse");
     let start_region = |name: &str, region_id, peer: &str| {
         let dir = &dir.0;
@@ -1436,7 +1443,7 @@ fn regional_recovery_preserves_the_add_acknowledged_after_reopen() {
     east.log.fail_next_syncs(1);
     let failed = east
         .client
-        .counter_add(east.counter, 100, true)
+        .counter_add(east.counter, delta, true)
         .map_err(|e| e.status_code());
     let early_pass = rx.recv_timeout(PROGRESS).unwrap();
     let early = (east.counter(), west.counter());
@@ -1455,14 +1462,14 @@ fn regional_recovery_preserves_the_add_acknowledged_after_reopen() {
     let final_pair = (east.counter(), west.counter());
     let health = west.srv.service().remote_region_health("east");
     eprintln!(
-        "+100={failed:?}, early pass={early_pass}, east/west={early:?}, reopened={reopened}, +1={confirmed}, passes={forward}/{back}, east/west={final_pair:?}, health={health:?}"
+        "+{delta}={failed:?}, early pass={early_pass}, east/west={early:?}, reopened={reopened}, +1={confirmed}, passes={forward}/{back}, east/west={final_pair:?}, health={health:?}"
     );
     assert_eq!(
         (reopened, confirmed, forward, back, health),
         (0, 1, 1, 1, Some(RegionHealth::Healthy))
     );
     assert!(
-        matches!(final_pair, (1, 1) | (101, 101)),
+        [(1, 1), (delta + 1, delta + 1)].contains(&final_pair),
         "missing acknowledged +1: {final_pair:?}"
     );
 }

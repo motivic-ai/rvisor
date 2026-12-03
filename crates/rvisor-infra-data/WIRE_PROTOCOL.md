@@ -245,7 +245,7 @@ Requests refused after the WAL has failed (anything written once the server has 
 
 ### Counter (`0x04xx`)
 
-On a local WAL, a counter write refused before append is definite. On a counter that also accepts unlogged writes, a durable add, Regional set or matched Regional CAS answers `Timeout` if the live counter refuses it after append. Reopening the WAL applies the logged write if it fits without the unlogged state.
+On a local WAL, a counter write refused before append is definite. On a counter that also accepts unlogged writes, a durable add, Regional set or matched Regional CAS answers `Timeout` if the live counter refuses it after append. Replay checks the entire WAL record against the recovered counter, without the unlogged state. Consecutive same-sign adds can share that record.
 
 - `0x0401` `CounterAdd`:
   - Req: `object_id: u64, delta: i64`
