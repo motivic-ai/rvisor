@@ -31,6 +31,10 @@ name = "lease_renew"
 harness = false
 
 [[bench]]
+name = "exit_drain"
+harness = false
+
+[[bench]]
 name = "batch_backlog"
 harness = false
 

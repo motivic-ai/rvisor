@@ -8,9 +8,9 @@
 //! 1. Modified `TmpFs` + open file with non-zero seek offset + pipe with unread
 //!    buffered bytes + `cwd` + `umask` (`RVFS0001`).
 //! 2. `/proc/self/{comm,cmdline,exe,limits}` round-trip (`proc_meta_v2` +
-//!    `RVPT0001` rlimits).
-//! 3. Multi-thread (`clone`) live snapshot/restore (`RVPT0001`).
-//! 4. Multi-process (`fork`) live snapshot/restore (`RVPT0001` + multi-space).
+//!    `RVPT0002` rlimits).
+//! 3. Multi-thread (`clone`) live snapshot/restore (`RVPT0002`).
+//! 4. Multi-process (`fork`) live snapshot/restore (`RVPT0002` + multi-space).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -450,7 +450,7 @@ fn run_live_snapshot_round_trip(
             .table_entries
             .iter()
             .any(|t| t.table_name == "task_tables_rvpt0001"),
-        "expected RVPT0001 in manifest.table_entries"
+        "expected RVPT0002 in manifest.table_entries"
     );
     assert!(
         committed
@@ -527,7 +527,7 @@ fn live_snapshot_restore_preserves_proc_self_comm_cmdline_exe_and_limits() {
 }
 
 #[test]
-fn live_snapshot_restore_preserves_multithread_clone_via_rvpt0001() {
+fn live_snapshot_restore_preserves_multithread_clone_via_rvpt() {
     run_live_snapshot_round_trip(
         "multithread",
         &[],
@@ -538,7 +538,7 @@ fn live_snapshot_restore_preserves_multithread_clone_via_rvpt0001() {
 }
 
 #[test]
-fn live_snapshot_restore_preserves_multiprocess_fork_via_rvpt0001() {
+fn live_snapshot_restore_preserves_multiprocess_fork_via_rvpt() {
     run_live_snapshot_round_trip(
         "fork",
         &[],

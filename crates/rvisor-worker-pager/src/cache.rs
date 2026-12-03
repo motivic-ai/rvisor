@@ -2239,7 +2239,7 @@ impl PagerCache {
                 let probe_len = head.size.min(8192) as usize;
                 let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
                 if prefix.starts_with(&FRAMED_MAGIC)
-                    && let Ok(header) = self.read_framed_header(&blob_id, prefix)
+                    && let Ok(header) = self.read_framed_header(&blob_id, prefix, head.size)
                     && header.manifest.verify_id(&blob_id).is_ok()
                 {
                     return Ok(BlobMetadata {
@@ -2291,7 +2291,7 @@ impl PagerCache {
             let probe_len = head.size.min(8192) as usize;
             let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
             if prefix.starts_with(&FRAMED_MAGIC)
-                && let Ok(header) = self.read_framed_header(&blob_id, prefix)
+                && let Ok(header) = self.read_framed_header(&blob_id, prefix, head.size)
                 && header.manifest.verify_id(&blob_id).is_ok()
             {
                 let _ = write_file_atomic(&self.manifests_dir, &lm_path, &header.manifest.encode());
@@ -2337,7 +2337,7 @@ impl PagerCache {
             let probe_len = head.size.min(8192) as usize;
             let prefix = self.store.get_range(blob_id, 0, probe_len)?;
             if prefix.starts_with(&FRAMED_MAGIC) {
-                let header = self.read_framed_header(blob_id, prefix)?;
+                let header = self.read_framed_header(blob_id, prefix, head.size)?;
                 if let Err(err) = header.manifest.verify_id(blob_id) {
                     self.verify_failures.fetch_add(1, Ordering::Relaxed);
                     return Err(PagerError::VerificationFailed(err.to_string()));
@@ -2359,15 +2359,26 @@ impl PagerCache {
     fn read_framed_header(
         &self,
         blob_id: &BlobId,
-        prefix: Vec<u8>,
+        mut prefix: Vec<u8>,
+        stored_len: u64,
     ) -> Result<FramedHeader, PagerError> {
-        match decode_framed_header(&prefix) {
-            Ok(h) => Ok(h),
-            Err(BlobError::BufferTooShort { expected, .. }) => {
-                let full_hdr = self.store.get_range(blob_id, 0, expected)?;
-                Ok(decode_framed_header(&full_hdr)?)
+        loop {
+            match decode_framed_header(&prefix) {
+                Err(BlobError::BufferTooShort { expected, .. })
+                    if expected > prefix.len() && expected as u64 <= stored_len =>
+                {
+                    let longer = self.store.get_range(blob_id, 0, expected)?;
+                    if longer.len() <= prefix.len() {
+                        return Err(BlobError::BufferTooShort {
+                            expected,
+                            actual: longer.len(),
+                        }
+                        .into());
+                    }
+                    prefix = longer;
+                }
+                header => return Ok(header?),
             }
-            Err(err) => Err(err.into()),
         }
     }
 

@@ -774,6 +774,8 @@ impl GpuBrokerManager {
                 ),
             })?;
         check_nvidia_gpu_errors(nv, slots)?;
+        // Best-effort RM driver enrichment (silently returns Ok(0) when /dev/nvidiactl is absent).
+        let _ = nv.populate_driver_details();
         let current = nv.assignable_slots();
         for slot in slots {
             if !current.contains(slot) {
@@ -784,8 +786,6 @@ impl GpuBrokerManager {
                 });
             }
         }
-        // Best-effort RM driver enrichment (silently returns Ok(0) when /dev/nvidiactl is absent).
-        let _ = nv.populate_driver_details();
 
         let driver_profile = resolve_nvidia_driver_profile(&nv.driver_version)?;
         let nodes = nv

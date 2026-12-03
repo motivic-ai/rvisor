@@ -1,9 +1,9 @@
-"""Test-only linearizable Dict/Queue adapter shared across processes over a Unix socket.
+"""Test-only linearizable Dict/Queue/Future adapter shared across processes over a Unix socket.
 
 This adapter exists solely for unit tests and trying `driver.py` locally without
 an external service. One server thread per connection shares a single lock and
-condition variable for all Dicts and Queues, plus optional fault injection for
-negative driver tests.
+condition variable for all Dicts, Queues and Futures, plus optional fault
+injection for negative driver tests.
 """
 
 from __future__ import annotations
@@ -14,12 +14,13 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
 import socket
 import threading
 import time
 from typing import Any, Sequence
 
-from data_workloads.ports import Ambiguous, CAP_DICT, CAP_QUEUE, Rejected
+from data_workloads.ports import Ambiguous, CAP_DICT, CAP_FUTURE, CAP_QUEUE, Rejected
 
 FAULT_DROP_ACKED_QUEUE_ITEM = "drop_acked_queue_item"
 FAULT_STALE_DICT_VALUE = "stale_dict_value"
@@ -27,6 +28,7 @@ FAULT_CLIENT_FATAL = "client_fatal"
 FAULT_REJECT_GET = "reject_get"
 FAULT_REJECT_DICT_PUT = "reject_dict_put"
 FAULT_STUCK_CALL = "stuck_call"
+FAULT_FUTURE_LOSE_WAKE = "future_lose_wake"
 
 ALL_SHARED_FAULTS: frozenset[str] = frozenset(
     {
@@ -36,6 +38,7 @@ ALL_SHARED_FAULTS: frozenset[str] = frozenset(
         FAULT_REJECT_GET,
         FAULT_REJECT_DICT_PUT,
         FAULT_STUCK_CALL,
+        FAULT_FUTURE_LOSE_WAKE,
     }
 )
 
@@ -49,7 +52,7 @@ def _b64d(text: str) -> bytes:
 
 
 class SharedMemoryServer:
-    """Tiny multi-connection Unix-socket Dict/Queue server with one lock."""
+    """Tiny multi-connection Unix-socket Dict/Queue/Future server with one lock."""
 
     def __init__(self, socket_path: str | Path, *, fault: str | None = None) -> None:
         if fault is not None and fault not in ALL_SHARED_FAULTS:
@@ -60,6 +63,7 @@ class SharedMemoryServer:
         self._cond = threading.Condition(self._lock)
         self._dicts: dict[str, dict[str, bytes]] = {}
         self._queues: dict[str, deque[bytes]] = {}
+        self._futures: dict[str, bytes | None] = {}
         self._first_dict_value: dict[tuple[str, str], bytes] = {}
         self._stale_pinned_key: tuple[str, str] | None = None
         self._dropped_once = False
@@ -255,6 +259,29 @@ class SharedMemoryServer:
                     out.append(_b64e(q.popleft()))
                 return {"ok": True, "items_b64": out}
 
+            if op == "future_create":
+                handle = secrets.token_hex(16)
+                self._futures[handle] = None
+                return {"ok": True, "handle": handle}
+
+            if op in ("future_resolve", "future_wait"):
+                handle = str(req["handle"])
+                if handle not in self._futures:
+                    return {"ok": False, "rejected": True, "error": "unknown future"}
+                if op == "future_resolve":
+                    if self._futures[handle] is not None:
+                        return {"ok": False, "rejected": True, "error": "future already resolved"}
+                    self._futures[handle] = _b64d(str(req["value_b64"]))
+                    self._cond.notify_all()
+                    return {"ok": True}
+                lost = self._fault == FAULT_FUTURE_LOSE_WAKE
+                self._cond.wait_for(
+                    lambda: self._stop.is_set() or (not lost and self._futures[handle] is not None),
+                    timeout=float(req["timeout"]),
+                )
+                value = None if lost else self._futures[handle]
+                return {"ok": True, "value_b64": None if value is None else _b64e(value)}
+
             return {"ok": False, "rejected": True, "error": f"unknown op {op!r}"}
 
 
@@ -323,6 +350,20 @@ class _SharedQueue:
         return [_b64d(str(x)) for x in resp.get("items_b64", [])]
 
 
+class _SharedFuture:
+    def __init__(self, adapter: SharedMemoryAdapter, handle: str) -> None:
+        self._adapter = adapter
+        self._handle = handle
+
+    def resolve(self, value: bytes) -> None:
+        self._adapter._rpc({"op": "future_resolve", "handle": self._handle, "value_b64": _b64e(value)})
+
+    def wait(self, timeout: float) -> bytes | None:
+        resp = self._adapter._rpc({"op": "future_wait", "handle": self._handle, "timeout": float(timeout)})
+        raw_b64 = resp.get("value_b64")
+        return None if raw_b64 is None else _b64d(str(raw_b64))
+
+
 class SharedMemoryAdapter:
     """Client `Adapter` connected to a `SharedMemoryServer` over a Unix socket."""
 
@@ -343,7 +384,7 @@ class SharedMemoryAdapter:
         self._wfile = sock.makefile("wb")
 
     def capabilities(self) -> frozenset[str]:
-        return frozenset({CAP_DICT, CAP_QUEUE})
+        return frozenset({CAP_DICT, CAP_QUEUE, CAP_FUTURE})
 
     def labels(self) -> dict[str, str]:
         return {
@@ -357,6 +398,13 @@ class SharedMemoryAdapter:
 
     def open_queue(self, name: str) -> _SharedQueue:
         return _SharedQueue(self, name)
+
+    def create_future(self) -> tuple[bytes, _SharedFuture]:
+        handle = str(self._rpc({"op": "future_create"})["handle"])
+        return handle.encode("ascii"), _SharedFuture(self, handle)
+
+    def open_future(self, handle: bytes) -> _SharedFuture:
+        return _SharedFuture(self, handle.decode("ascii"))
 
     def _rpc(self, req: dict[str, Any], *, ambig_items: Sequence[bytes] | None = None) -> dict[str, Any]:
         payload = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")

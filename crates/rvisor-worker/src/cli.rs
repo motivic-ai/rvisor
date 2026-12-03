@@ -107,6 +107,9 @@ impl Personality {
                    --gpu-broker-gid <gid>        Non-root GID for confined gpuio broker processes\n\
                    --nvidia-driver-layer <dir>   Host-matching NVIDIA userspace driver layer directory\n\
                    --vivid-monitor-bin <path>    Monitor binary for jobs of the vivid runtime (without it they are refused)\n\
+                   --vivid-cache-dir <dir>       Directory of shared Vivid image lowers (requires --vivid-monitor-bin)\n\
+                   --vivid-initrd <path>         Runtime cpio for Vivid image jobs (requires --vivid-monitor-bin)\n\
+                   --vivid-upper-mib <n>         Private upper size in MiB (default 1024; requires --vivid-monitor-bin)\n\
                    --vivid-monitor-arg <arg>     Argument passed to every monitor (repeatable; requires --vivid-monitor-bin)\n\
                    --net                         Give every sandbox an eth0 on this worker's virtual switch\n\
                    --net-tenant <u64>            Tenant of sandboxes whose spawn names none (default: 0)\n\
@@ -199,6 +202,9 @@ pub struct VividConfig {
     pub monitor_bin: PathBuf,
     /// Arguments handed to every monitor after the worker's own (`--vivid-monitor-arg`).
     pub monitor_args: Vec<String>,
+    pub cache_dir: Option<PathBuf>,
+    pub initrd: Option<PathBuf>,
+    pub upper_mib: u64,
 }
 
 /// Validated runtime configuration for the `worker` personality.
@@ -599,6 +605,9 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     let mut gpu_broker_uid: Option<u32> = None;
     let mut gpu_broker_gid: Option<u32> = None;
     let mut nvidia_driver_layer: Option<PathBuf> = None;
+    let mut vivid_cache_dir = None;
+    let mut vivid_initrd = None;
+    let mut vivid_upper_mib = None;
     let mut vivid_monitor_bin: Option<PathBuf> = None;
     let mut vivid_monitor_args: Vec<String> = Vec::new();
     let mut net = false;
@@ -645,12 +654,24 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
             "--vivid-monitor-bin" => {
                 vivid_monitor_bin = Some(PathBuf::from(next_val("--vivid-monitor-bin")?));
             }
+            "--vivid-cache-dir" => vivid_cache_dir = Some(PathBuf::from(next_val(flag)?)),
+            "--vivid-initrd" => vivid_initrd = Some(PathBuf::from(next_val(flag)?)),
+            "--vivid-upper-mib" => {
+                let raw = next_val(flag)?;
+                // ext4_writer uses 4 KiB blocks with 32-bit block numbers.
+                let size = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| (2..(16 << 20)).contains(n))
+                    .ok_or_else(|| format!("invalid {flag}: {raw} (expected 2..=16777215 MiB)"))?;
+                vivid_upper_mib = Some(size);
+            }
             "--vivid-monitor-arg" => {
                 let arg = next_val("--vivid-monitor-arg")?;
                 let flag = arg.split('=').next().unwrap();
                 match flag {
                     "--root-disk" => {
-                        return Err("every Vivid job would write the same --root-disk. Per-job disks are not supported yet".into());
+                        return Err("every Vivid job would write the same --root-disk".into());
                     }
                     "--job-dir" | "--control-socket" | "--exit-journal" => {
                         return Err(format!(
@@ -892,14 +913,25 @@ fn parse_worker_args(args: &[String]) -> Result<WorkerConfig, String> {
     if data_socket.is_some() && data_worker_socket.is_some() {
         return Err("`--data-socket` and `--data-worker-socket` are mutually exclusive".into());
     }
-    let vivid = match vivid_monitor_bin {
-        Some(monitor_bin) => Some(VividConfig {
-            monitor_bin,
-            monitor_args: vivid_monitor_args,
-        }),
-        None if vivid_monitor_args.is_empty() => None,
-        None => return Err("--vivid-monitor-arg needs --vivid-monitor-bin".into()),
-    };
+    if vivid_monitor_bin.is_none() {
+        for (present, flag) in [
+            (vivid_cache_dir.is_some(), "--vivid-cache-dir"),
+            (vivid_initrd.is_some(), "--vivid-initrd"),
+            (vivid_upper_mib.is_some(), "--vivid-upper-mib"),
+            (!vivid_monitor_args.is_empty(), "--vivid-monitor-arg"),
+        ] {
+            if present {
+                return Err(format!("{flag} needs --vivid-monitor-bin"));
+            }
+        }
+    }
+    let vivid = vivid_monitor_bin.map(|monitor_bin| VividConfig {
+        monitor_bin,
+        monitor_args: vivid_monitor_args,
+        cache_dir: vivid_cache_dir,
+        initrd: vivid_initrd,
+        upper_mib: vivid_upper_mib.unwrap_or(1024),
+    });
     if data_namespace_prefix.is_some() && data_socket.is_none() && data_worker_socket.is_none() {
         return Err(
             "`--data-namespace-prefix` requires `--data-socket <path>` or `--data-worker-socket <path>`"
@@ -1710,11 +1742,19 @@ mod tests {
             Ok(Some(VividConfig {
                 monitor_bin: PathBuf::from("/opt/monitor"),
                 monitor_args: Vec::new(),
+                cache_dir: None,
+                initrd: None,
+                upper_mib: 1024,
             }))
         );
         // An argument is passed on as written, with its own `=` and in the order given.
         assert_eq!(
             vivid(&[
+                "--vivid-initrd",
+                "/boot/cpio",
+                "--vivid-upper-mib=2",
+                "--vivid-cache-dir",
+                "/cache",
                 "--vivid-monitor-arg=--kernel=/boot/k",
                 "--vivid-monitor-bin=/opt/monitor",
                 "--vivid-monitor-arg",
@@ -1724,8 +1764,20 @@ mod tests {
             ]),
             Ok(Some(VividConfig {
                 monitor_bin: PathBuf::from("/opt/monitor"),
+                cache_dir: Some("/cache".into()),
+                initrd: Some("/boot/cpio".into()),
+                upper_mib: 2,
                 monitor_args: vec!["--kernel=/boot/k".into(), "--vcpus".into(), "2".into()],
             }))
+        );
+
+        let monitor = "--vivid-monitor-bin=/opt/monitor";
+        assert_eq!(
+            vivid(&[monitor, "--vivid-upper-mib=16777215"])
+                .unwrap()
+                .unwrap()
+                .upper_mib,
+            16_777_215
         );
 
         for flag in [
@@ -1742,9 +1794,26 @@ mod tests {
                 ])
                 .unwrap_err();
                 assert!(err.contains(flag), "{err}");
+                if flag != "--root-disk" {
+                    assert!(err.contains("worker already supplies"), "{err}");
+                }
             }
         }
 
+        for flag in [
+            "--vivid-cache-dir=x",
+            "--vivid-initrd=x",
+            "--vivid-upper-mib=2",
+        ] {
+            assert!(vivid(&[flag]).unwrap_err().contains("--vivid-monitor-bin"));
+        }
+        for n in ["1", "0", "16777216", "no", "18446744073709551615"] {
+            assert!(
+                vivid(&["--vivid-monitor-bin=m", "--vivid-upper-mib", n])
+                    .unwrap_err()
+                    .contains("--vivid-upper-mib")
+            );
+        }
         let err = vivid(&["--vivid-monitor-arg=--vcpus=2"]).unwrap_err();
         assert!(err.contains("--vivid-monitor-bin"), "{err}");
         let err = vivid(&["--vivid-monitor-bin"]).unwrap_err();

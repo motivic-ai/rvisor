@@ -113,6 +113,12 @@ pub(crate) const DEFAULT_PROPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Abstract append-only replicated log mirroring `rvisor-infra-log::raft::ReplicatedLog`.
 pub trait DataLog: Send + Sync {
+    /// Check whether this member's state machine can still serve requests.
+    /// After open, direct ring responders also use this check on the connection thread.
+    fn check_state(&self) -> Result<(), DataError> {
+        Ok(())
+    }
+
     /// Append a single serialized state-machine command and return its 1-based index.
     fn append(&self, payload: &[u8]) -> Result<u64, DataError>;
 
@@ -986,6 +992,8 @@ impl Drop for GroupCommitHandle {
 /// Durable local CRC32C WAL implementing [`DataLog`] with in-memory, buffered, and group-commit
 /// `fdatasync` modes.
 pub struct LocalWalDataLog {
+    #[cfg(test)]
+    pub(crate) before_append: std::sync::OnceLock<Box<dyn Fn(u8) + Send + Sync>>,
     mode: DurabilityMode,
     state_dir: Option<PathBuf>,
     wal_path: Option<PathBuf>,
@@ -1014,6 +1022,8 @@ impl LocalWalDataLog {
     /// Create a pure in-memory [`LocalWalDataLog`].
     pub fn in_memory() -> Self {
         Self {
+            #[cfg(test)]
+            before_append: Default::default(),
             mode: DurabilityMode::InMemory,
             state_dir: None,
             wal_path: None,
@@ -1162,6 +1172,8 @@ impl LocalWalDataLog {
         };
 
         Ok(Self {
+            #[cfg(test)]
+            before_append: Default::default(),
             mode,
             state_dir: Some(dir),
             wal_path: Some(wal_path),
@@ -1376,6 +1388,10 @@ impl DataLog for LocalWalDataLog {
     }
 
     fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
+        #[cfg(test)]
+        if let (Some(hook), Some(&opcode)) = (self.before_append.get(), payload.first()) {
+            hook(opcode);
+        }
         self.append_enqueue_prefixed(&[], payload)
     }
 

@@ -1058,6 +1058,9 @@ pub struct LeftOutJob {
     pub error: SwitchUpgradeError,
 }
 
+/// A sample of the standby clock taken before the active switch snapshots the commit.
+pub struct ImportAnchor(u64);
+
 /// Read-only standby switch prepared to take over all live sandboxes from a running [`Switch`].
 ///
 /// Dropping a [`StandbySwitch`] or calling [`StandbySwitch::abort`] before
@@ -1292,11 +1295,26 @@ impl StandbySwitch {
         drop(self);
     }
 
+    /// Sample this standby's clock before telling the active switch to commit. The sample
+    /// precedes the sender's snapshot, so imported lease and allowance deadlines fall
+    /// at or before their deadlines on the sender, to the clocks' millisecond precision.
+    pub fn import_anchor(&self) -> ImportAnchor {
+        ImportAnchor(self.clock.now_ms())
+    }
+
     /// Authenticate the commit and validate every final token before activating any port.
     /// Import each job independently. Even if every job is left out, return `Ok` with the
     /// live switch and each omitted job's error. Their rings remain open.
-    pub fn commit_from_peer(self, sock: impl AsFd) -> Result<ImportedSwitch, SwitchUpgradeError> {
-        let now = self.clock.now_ms();
+    ///
+    /// Pass this standby's [`Self::import_anchor`] taken before telling the active switch
+    /// to commit. Using that pre-snapshot sample for every lease and allowance makes
+    /// each imported deadline equal to or earlier than the sender's, to millisecond
+    /// precision. Process-relative clocks can round on different millisecond boundaries.
+    pub fn commit_from_peer(
+        self,
+        sock: impl AsFd,
+        anchor: ImportAnchor,
+    ) -> Result<ImportedSwitch, SwitchUpgradeError> {
         let sock = sock.as_fd();
         let _ = verify_peer_cred(sock, self.peer_policy)?;
 
@@ -1339,6 +1357,7 @@ impl StandbySwitch {
                         meta.job_id,
                         meta.network_id,
                         &self.config.policy_token_key,
+                        anchor.0,
                     )
                     .map_err(SwitchError::InvalidStateToken)?,
             );
@@ -1369,7 +1388,7 @@ impl StandbySwitch {
         let mut left_out = Vec::new();
         for import in imports {
             let job_id = import.meta.job_id;
-            if let Err(error) = import.activate(&switch, now, &mut activating) {
+            if let Err(error) = import.activate(&switch, anchor.0, &mut activating) {
                 left_out.push(LeftOutJob { job_id, error });
             }
         }
@@ -1466,8 +1485,9 @@ fn decode_prepare_body(
         };
 
         let sealed_state_token = r.read_bytes(MAX_STATE_TOKEN_LEN)?;
+        // Prepare validates and discards this state. Only the final token supplies deadlines.
         egress_policy
-            .unseal_state(&sealed_state_token, job_id, network_id, policy_token_key)
+            .unseal_state(&sealed_state_token, job_id, network_id, policy_token_key, 0)
             .map_err(SwitchError::InvalidStateToken)?;
 
         let has_shm_nic = match r.read_u8()? {

@@ -254,6 +254,9 @@ pub fn encode_framed(
 ///
 /// `bytes` may be either a complete framed blob or just a prefix containing the full header
 /// (useful when fetching the header before range-reading individual frames).
+/// A prefix that is too short fails with [`BlobError::BufferTooShort`], whose `expected` is a
+/// length from the start of the blob that lets the decoder get further: the end of the embedded
+/// manifest while that is incomplete, then the end of the header.
 pub fn decode_framed_header(bytes: &[u8]) -> Result<FramedHeader, BlobError> {
     if bytes.len() < FRAMED_PREFIX_LEN {
         return Err(BlobError::BufferTooShort {
@@ -287,7 +290,20 @@ pub fn decode_framed_header(bytes: &[u8]) -> Result<FramedHeader, BlobError> {
         });
     }
 
-    let (manifest, manifest_len) = LeafManifest::decode_prefix(&bytes[FRAMED_PREFIX_LEN..])?;
+    // A short manifest reports its own length; callers read from the start of the blob.
+    let (manifest, manifest_len) = LeafManifest::decode_prefix(&bytes[FRAMED_PREFIX_LEN..])
+        .map_err(|err| match err {
+            BlobError::BufferTooShort { expected, .. } => {
+                match FRAMED_PREFIX_LEN.checked_add(expected) {
+                    Some(total) => BlobError::BufferTooShort {
+                        expected: total,
+                        actual: bytes.len(),
+                    },
+                    None => BlobError::InvalidFormat("framed header size overflow".into()),
+                }
+            }
+            err => err,
+        })?;
     let table_start = FRAMED_PREFIX_LEN + manifest_len;
     let leaf_count = manifest.leaf_digests.len();
     let table_bytes = leaf_count

@@ -11250,15 +11250,14 @@ What it adds for #1971, on this host: where the work directory's file system clo
 
 ### Two invocations at `files-2000000` on ext4 on a network volume, run by the orchestrator on a second host
 
-The orchestrator ran `files-2000000` twice, five trials an arm, on a second host with the work directory on ext4 on an Amazon Elastic Block Store volume, and posted the result on #1971 ([the post](https://github.com/motivic-ai/rvisor/issues/1971#issuecomment-7368332735)). It is a case this record's own sittings do not have: completed pairs with a full copy on a disk at that size. This record's author did not run or observe it. This section holds the post's per-trial rows, the figures computed from them here, and the host conditions as the post states them. Its figures are in no table above and are not pooled with them.
+The orchestrator ran `files-2000000` twice, five trials an arm, on a second host with the work directory on ext4 on an Amazon Elastic Block Store volume, and posted the result on #1971 ([first post](https://github.com/motivic-ai/rvisor/issues/1971#issuecomment-7368332735), [recovered transcript](https://github.com/motivic-ai/rvisor/issues/1971#issuecomment-7370685758)). It is a case this record's own sittings do not have: completed pairs with a full copy on a disk at that size. This record's author did not run or observe it. This section holds the per-trial CSV and recovered transcript from those two posts, the figures computed from them here, and the host conditions as the posts state them. Its figures are in no table above and are not pooled with them.
 
-- **In the post, and under "Raw output" as posted:** twenty trials in ten pairs, each with `prepare_ms`, `ready_ms`, `exec_ms`, `read_ms`, `walk_ms`, `write_ms`, `private_allocated_bytes` and a column `to_walk_end`. That column is the sum of the first five in every row, to within 0.002 ms.
-- **Not in the post, so not in this record, among other things:** the benchmark's own output (its header, `phase`, `run` and summary lines, and with them the tar and ingest timings, the image sizes, the sample's bytes and the lower's digests), `build_ms`, `start_ms` and `stop_ms`, the walk's entry count, the `reflink`, `host_cache` and `private_quota` fields, the fixture's `MANIFEST`, the times of the invocations, `/proc/loadavg`, what else ran on the host, the toolchain, the build profile's settings, and where and at which commit the binary was built.
-- **Stated by the post and not shown by the rows:** both invocations exited 0; each arm checked the sample digests, the tree count and the synced write; the lower was hash-checked across the trials; both invocations produced the same image id; "the original interrupted trial is excluded", and the one `run` line of the stopped third sitting above is not among the rows. Set-up, per invocation: the ext4 disk in 9.23 and 7.52 s, the lower in 12.70 and 7.23 s.
-- **Host, as the post states it:** a shared Intel Xeon 6975P-C x86-64 KVM host, 192 logical CPUs, 371 GiB RAM, Ubuntu 24.04, Linux 7.0.0-1017-aws. Each guest one vCPU, 1 GiB, Linux 6.1.193. All image and private disk files on the ext4 volume. Host cache as set-up and earlier trials left it, with no forced eviction.
-- **Binary:** the post says a copied release executable was invoked twice as `root_layouts-d855d4da65f402fc files-2000000 --work "$work" --trials 5` with `RVISOR_VIVID_FIXTURE` set, gives the executable's SHA-256 as `5c7d81d12d272ccd66c525eb83986c9c1c220e3d05b36ba26143c3c7cb5c88c7` and the benchmark source's as `9349ffe4ec4eb775b633d79b6aeb88f8108345903f3fcb23bd645bec6725b182`. The second is the SHA-256 of `benches/root_layouts.rs` in the raw output of the sittings above. This author's binary on the first host had that file name; its SHA-256 was not taken before its build directory was removed, so the record does not show the two are one file, and a source digest does not say how a binary was built. The third line under "Command" runs the same benchmark, corpus and trial count from a checkout.
+- **In the posts, and under "Raw output" as posted:** twenty trials in ten pairs in the CSV, and the recovered 92-line benchmark transcript (`Thu Dec 3 04:37:28 UTC 2026` to `Thu Dec 3 05:03:27 UTC 2026`, `returncode=0`). All twenty `run` lines match the CSV's `prepare_ms`, `ready_ms`, `exec_ms`, `read_ms`, `walk_ms`, `write_ms` and `private_allocated_bytes` exactly, and the CSV's `to_walk_end` is the sum of the first five to within 0.002 ms. The transcript supplies the fixture `MANIFEST` (matching the first host's digests), invocation loads (`11.05, 9.94, 10.97` before invocation 1; `13.43, 13.62, 12.84` between invocations 1 and 2; `18.14, 14.01, 13.80` after invocation 2), free bytes before each invocation (`88,331,149,312` and `71,534,620,672`), set-up timings (`corpus_tar` `60.03` and `17.92 s`, `ingest` `36.71` and `24.98 s`, `build_ext4` `9.23` and `7.52 s` for `17,112,760,320` bytes / `11,978,166,272` allocated, `build_lower` `12.70` and `7.23 s` for `11,590,959,104` bytes / `11,588,980,736` and `11,588,956,160` allocated), `sample` (`259` files, `656,346` bytes), `image_id`, `lower_before` and `lower_after` SHA-256 (`a69e2aef402b94399a4f4dc11a0a187e53ae90306eac7271889fed9644358b1f`, unchanged in both invocations), `drop_caches_requested=false drop_caches_open=unavailable`, `walk_entries=2029251`, `private_quota=false`, `reflink=false` (`ext4-copy`) / `na` (`lower-upper`), `build_ms`, `start_ms`, `stop_ms`, and per-invocation wall/CPU/RSS (`700.07 s` and `858.46 s`).
+- **Not in either post, so not in this record:** what else ran on the host, the toolchain (`rustc --version`), the build profile's settings, and a Git revision recorded at build time. The original interrupted trial is excluded, and the one `run` line of the stopped third sitting above is not among the rows.
+- **Host, as the first post states it:** a shared Intel Xeon 6975P-C x86-64 KVM host, 192 logical CPUs, 371 GiB RAM, Ubuntu 24.04, Linux 7.0.0-1017-aws. Each guest one vCPU, 1 GiB, Linux 6.1.193. All image and private disk files on the ext4 volume. Host cache as set-up and earlier trials left it, with no forced eviction.
+- **Binary:** the posts say a copied release executable was invoked twice as `root_layouts-d855d4da65f402fc files-2000000 --work "$work" --trials 5` with `RVISOR_VIVID_FIXTURE` set, give the executable's SHA-256 as `5c7d81d12d272ccd66c525eb83986c9c1c220e3d05b36ba26143c3c7cb5c88c7` and the benchmark source's as `9349ffe4ec4eb775b633d79b6aeb88f8108345903f3fcb23bd645bec6725b182`. The second is the SHA-256 of `benches/root_layouts.rs` in the raw output of the sittings above, and the second post reports that the retained source directory on the build host matched all 2,312 tracked paths at `#2509` head `d60d190462` by Git blob hash and file mode (though the original build did not record a Git revision or toolchain). The third line under "Command" runs the same benchmark, corpus and trial count from a checkout.
 
-The rows alternate the arm that goes first, `ext4-copy` first in pairs 1, 3 and 5 of each invocation, as the benchmark does. Each timing cell lists the two invocations' medians (five trials an arm).
+The rows alternate the arm that goes first, `ext4-copy` first in pairs 1, 3 and 5 of each invocation, as the benchmark does. Each timing cell lists the two invocations' medians (five trials an arm). Every trial walked `2,029,251` entries.
 
 | work directory | corpus | arm | prepare (ms) | ready (ms) | first exec (ms) | sample read (ms) | walk (ms) | write (ms) | private disk allocated after the trial (bytes) |
 |---|---|---|---|---|---|---|---|---|---|
@@ -11273,6 +11272,15 @@ Median (minimum–maximum) over the five trials of each invocation, in milliseco
 | 1 | lower-upper | 1.40 (1.17–21.78) | 174.4 (167.0–181.9) | 9.61 (1.71–13.81) | 519.5 (216.6–715.3) | 38282.5 (35601.3–52877.3) | 29.3 (21.8–44.8) | 178.4 (174.3–188.8) | 38990.1 (36103.8–53273.0) |
 | 2 | ext4-copy | 57143.74 (20339.19–105658.10) | 9544.2 (5458.6–14670.1) | 11.32 (1.68–13.42) | 1209.8 (240.2–1319.6) | 32003.8 (18773.8–46061.0) | 22.1 (16.2–29.3) | 66687.9 (32293.6–112116.9) | 102118.4 (65518.5–140715.0) |
 | 2 | lower-upper | 4.97 (3.48–9.53) | 175.4 (167.7–232.5) | 11.24 (1.33–13.57) | 485.1 (185.3–877.9) | 40542.4 (35752.2–68677.5) | 31.3 (24.3–35.6) | 180.4 (171.8–238.8) | 41389.9 (36322.3–69500.1) |
+
+From the recovered transcript, the cumulative VM-construction intervals (`build_ms`, `start_ms`, `ready_ms`, all measured from immediately before `X86_64Machine::build`), the derived guest-boot wait (`ready_ms - start_ms`, computed per trial), and `stop_ms`, median (minimum–maximum) in milliseconds:
+
+| invocation | arm | build | start | ready − start (guest boot to agent) | stop |
+|---|---|---|---|---|---|
+| 1 | ext4-copy | 64.80 (63.28–67.09) | 65.02 (63.43–68.62) | 13827.8 (11125.4–22260.6) | 0.48 (0.13–0.75) |
+| 1 | lower-upper | 10.94 (10.44–11.58) | 11.12 (10.64–11.78) | 163.3 (156.3–170.1) | 0.36 (0.23–0.57) |
+| 2 | ext4-copy | 66.91 (65.09–70.73) | 67.08 (65.27–70.91) | 9477.1 (5393.3–14601.3) | 0.44 (0.33–0.56) |
+| 2 | lower-upper | 12.11 (10.12–67.57) | 12.30 (10.71–67.74) | 162.0 (157.0–168.3) | 0.66 (0.37–0.73) |
 
 The first exec and the sample read of each machine, by its place in its pair, in milliseconds:
 
@@ -11294,13 +11302,13 @@ The first exec and the sample read of each machine, by its place in its pair, in
 Ten pairs, read as the rounds above are: overlapping ranges decide nothing, and ranges apart in two invocations of five trials on a shared host are an observation.
 
 - **Preparation.** The copy took 24.6 and 57.1 s (medians of the invocations; 15.2 to 28.1 s and 20.3 to 105.7 s), the upper 1.40 and 4.97 ms (1.17 to 21.78 ms and 3.48 to 9.53 ms). The upper was faster in 10 of 10 pairs and the ranges are apart in both invocations. In the second invocation the copy's preparations span 85.3 s against 57.1 s between the medians, so the rows give a direction there and not a size.
-- **From `build` to the agent's answer** the copy took 13.9 and 9.5 s (11.2 to 22.3 s and 5.5 to 14.7 s) and the lower and upper 174.4 and 175.4 ms (167.0 to 181.9 ms and 167.7 to 232.5 ms): faster in 10 of 10 pairs, the ranges apart in both invocations. The rows have no `build_ms` or `start_ms`, so they do not say where in the interval the copy's seconds lie, and the post says the runs did not isolate whether writeback from preparing the copy affected it.
+- **From `build` to the agent's answer** the copy took 13.9 and 9.5 s (11.2 to 22.3 s and 5.5 to 14.7 s) and the lower and upper 174.4 and 175.4 ms (167.0 to 181.9 ms and 167.7 to 232.5 ms): faster in 10 of 10 pairs, the ranges apart in both invocations. The recovered transcript shows `build_ms` medians of 64.8 and 66.9 ms (`ext4-copy`) against 10.9 and 12.1 ms (`lower-upper`), and `start_ms` medians of 65.0 and 67.1 ms against 11.1 and 12.3 ms (in invocation 2, `lower-upper` pairs 3 and 4 also had `build_ms` of 64.0 and 67.6 ms, while their `ready_ms - start_ms` remained 168.3 and 162.0 ms). Subtracting `start_ms` from `ready_ms` within each trial gives guest-boot waits of 13.83 s (11.13–22.26 s) and 9.48 s (5.39–14.60 s) on `ext4-copy` against 163.3 ms (156.3–170.1 ms) and 162.0 ms (157.0–168.3 ms) on `lower-upper`, placing almost all of the copy's seconds after vCPU start; the runs still did not isolate whether writeback from preparing the copy affected that wait.
 - **The first exec follows a machine's place in its pair.** The second machine of a pair took 9.61 to 22.55 ms in all ten pairs. The first took 1.33 to 3.98 ms in seven and 11.32 to 12.55 ms in three, all three `ext4-copy`; it was the faster of the pair in 9 of 10. Between the arms `lower-upper` was faster in 3 of 5 and 2 of 5 pairs and the ranges overlap in both invocations.
 - **The sample read is not separated from that order either.** `lower-upper` read the sample faster in 3 of 5 and 4 of 5 pairs, medians of 519.5 and 485.1 ms against 1192.6 and 1209.8 ms, with the ranges overlapping in both invocations. The first machine of a pair read faster in 7 of 10. In the four pairs `lower-upper` began, it read in 185.3 to 333.3 ms and the copy after it in 1201.0 to 1319.6 ms. In the six the copy began, `lower-upper` read in 485.1 to 877.9 ms, and the copy in 201.2 to 255.7 ms in three and 1151.8 to 1209.8 ms in three. Nothing in the rows says why.
 - **Walking the whole tree favours the copy.** `lower-upper` was slower in 5 of 5 and 4 of 5 pairs: medians of 38.3 and 40.5 s against 25.1 and 32.0 s, ratios of the medians of 1.53 and 1.27. In the first invocation the ranges are apart (18.2 to 26.9 s against 35.6 to 52.9 s) and the per-pair difference, `lower-upper` less `ext4-copy`, runs from 11.3 to 26.1 s. In the second they overlap (18.8 to 46.1 s against 35.8 to 68.7 s) and it runs from 5.8 s in favour of `lower-upper` to 49.9 s against it. No size of penalty is established.
 - **The synced write:** the copy was faster in 4 of 5 and 5 of 5 pairs, by 4.9 and 3.3 ms (medians of the per-pair difference); the ranges overlap in both invocations.
 - **Private bytes after the trial:** 17,113,047,040 to 17,113,382,912 for the copy and 1,314,816 for the upper in every trial.
-- **The first pair of each invocation.** The copy that opens an invocation had the slowest `ready` of its invocation (22.3 and 14.7 s) and the fastest walk (18.2 and 18.8 s). The opening pairs are in every figure here. Without them the counts keep their direction: `lower-upper` ahead in 8 of 8 pairs on preparation, on `ready` and on the sum below, and the copy ahead in 7 of 8 walks.
+- **The first pair of each invocation.** The copy that opens an invocation had the slowest `ready` of its invocation (22.3 and 14.7 s) and the fastest walk (18.2 and 18.8 s). The opening pairs are included in the medians, ranges and counts of this section above. Without them the counts keep their direction: `lower-upper` ahead in 8 of 8 pairs on preparation, on `ready` and on the sum below, and the copy ahead in 7 of 8 walks.
 
 For a job that walks its whole tree once, the sum within each trial of `prepare`, `ready`, first exec, sample read and walk has medians of 64.7 and 102.1 s for `ext4-copy` and 39.0 and 41.4 s for `lower-upper`. `lower-upper` has the lower sum in 10 of 10 pairs, by 12.5 to 28.6 s in the first invocation and 11.0 to 88.1 s in the second. The ranges are apart in the first (56.0 to 66.7 s against 36.1 to 53.3 s) and overlap in the second (65.5 to 140.7 s against 36.3 to 69.5 s). These are sums of recorded intervals, not an end-to-end clock.
 
@@ -11424,7 +11432,7 @@ What it adds for #2561, on this host at 50,000 files: the two commands run on bo
 - **More than one machine at a time**, and so what sharing one lower saves or costs when many machines read it together; the host's memory for a machine or for its page cache; the guest's own memory and CPU during the walk.
 - **Exclusive storage after guest writes, and concurrent clones.** `reflink=false` on ext4 and `unknown` on tmpfs, where `prepare` for `ext4-copy` is a full copy in every trial; on XFS it is a clone, and how many of its blocks a machine makes private, and what many clones of one image cost the volume, were not measured.
 - **Writes over the lower's files** (a copy-up), reopening a stopped private disk, and a second run of any step in a guest that is already warm.
-- **Quota features on the private disk** (`private_quota=false` in every run on this record's own host; the second host's rows do not carry the field), a lower over mapped memory, guests of another size or with more vCPUs, images with larger files, and arm64.
+- **Quota features on the private disk** (`private_quota=false` in every run, including all twenty trials in the second host's recovered transcript), a lower over mapped memory, guests of another size or with more vCPUs, images with larger files, and arm64.
 - **Native Linux and `runsc`.** This compares two layouts under one runtime, not the runtime with others.
 
 ### Raw output
@@ -12380,7 +12388,7 @@ SERIES-DONE
 
 <details><summary>rows posted by the orchestrator for the second host (ext4 on a network volume)</summary>
 
-The per-trial CSV of the post linked in that section, as posted; times in milliseconds. `repetition` is the invocation and `trial` the pair. It is not the benchmark's own output, which the post does not carry.
+The per-trial CSV of the first post linked in that section, as posted; times in milliseconds. `repetition` is the invocation and `trial` the pair. The benchmark's own output follows in the next block.
 
 ```csv
 repetition,trial,arm,prepare_ms,ready_ms,exec_ms,read_ms,walk_ms,write_ms,private_allocated_bytes,to_walk_end
@@ -12408,9 +12416,110 @@ repetition,trial,arm,prepare_ms,ready_ms,exec_ms,read_ms,walk_ms,write_ms,privat
 
 </details>
 
+<details><summary>recovered transcript posted by the orchestrator for the second host (ext4 on a network volume)</summary>
+
+The benchmark output, fixture manifest and invocation loads as posted in the follow-up comment linked in that section (`#1971`, comment `7370685758`).
+
+```text
+Thu Dec  3 04:37:28 UTC 2026
+kernel_version=6.1.193
+source_archive_sha256=e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80
+config_fragment_sha256=c624200eb2447c0f6a7d4f931a20b732db5a5bbc9e1ae6102f64c7e3c1658b20
+vmlinux_sha256=ea2a20aff978ca6cb4f0e176433ace825e8e8fffd986049bb280beeed8736717
+bzImage_sha256=e330844d32cf75539ce3716793da6a3fb0e6a8a21e80b134fd5977b9d72070fb
+kernel.config_sha256=d05e9f8ee9a6f3c203f87b19b83e6f9208d5e03ebee664f2f597c28b02c61457
+rootfs.ext4_sha256=df4f0b762eb088d626a8804a9eb5de6b19e419105ea41247e97364b3949d725d
+rootfs-quota.ext4_sha256=57762b87e29ef88d64d614ae0093bafa026e06f674905aeac5034a96b087549f
+vivid_agent_sha256=bb6af439620205bf047920e0498f4f703f4bf0ba38acef9baaeffa0b892377e7
+initrd.cpio_sha256=2c2baff344e6e67858bb2b289f748b6651e8eea4fab20ee57934afa5476b0288
+initrd.cpio_size=1056256
+repetition=1 bytes_free_before=88331149312
+loadavg_1m_5m_15m=11.05,9.94,10.97
+corpus=files-2000000 seed=1971 files=2000000 trials=5 guest_mib=1024 vcpus=1 filesystem=ext4
+phase=corpus_tar ms=60033.793 tar_bytes=7592069120 corpus_tar_sha256=2862b6ce12640f6f66ea1223c6183d5b29e97c3f6c9997c95cd99a420f316708
+phase=ingest ms=36714.239 image_id=81529deda1d9ecf141fa83fc1bb3d6c1700b01bbb49a1ab9c286827421335b690c
+phase=build_ext4 ms=9231.190 size_bytes=17112760320 allocated_bytes=11978166272
+phase=build_lower ms=12699.277 size_bytes=11590959104 allocated_bytes=11588980736
+phase=sample files=259 bytes=656346
+phase=lower_before sha256=a69e2aef402b94399a4f4dc11a0a187e53ae90306eac7271889fed9644358b1f
+drop_caches_requested=false drop_caches_open=unavailable
+phase=begin trial=1 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=false build_ms=67.091 exec_ms=1.353 prepare_ms=15155.861 private_allocated_bytes=17113128960.000 read_ms=255.714 ready_ms=22329.200 start_ms=68.622 stop_ms=0.377 walk_ms=18241.637 write_ms=24.386
+phase=begin trial=1 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=na build_ms=11.519 exec_ms=13.812 prepare_ms=1.396 private_allocated_bytes=1314816.000 read_ms=605.584 ready_ms=181.864 start_ms=11.745 stop_ms=0.361 walk_ms=42207.378 write_ms=29.301
+phase=begin trial=2 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=na build_ms=10.940 exec_ms=1.712 prepare_ms=3.083 private_allocated_bytes=1314816.000 read_ms=216.560 ready_ms=174.380 start_ms=11.117 stop_ms=0.252 walk_ms=52877.264 write_ms=21.820
+phase=begin trial=2 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=false build_ms=63.642 exec_ms=12.374 prepare_ms=26594.934 private_allocated_bytes=17113374720.000 read_ms=1200.998 ready_ms=11189.184 start_ms=63.832 stop_ms=0.481 walk_ms=26749.305 write_ms=33.808
+phase=begin trial=3 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=false build_ms=64.797 exec_ms=1.424 prepare_ms=18216.360 private_allocated_bytes=17113382912.000 read_ms=201.179 ready_ms=15424.456 start_ms=65.023 stop_ms=0.129 walk_ms=25092.363 write_ms=23.127
+phase=begin trial=3 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=na build_ms=10.437 exec_ms=11.525 prepare_ms=21.783 private_allocated_bytes=1314816.000 read_ms=715.326 ready_ms=166.970 start_ms=10.636 stop_ms=0.225 walk_ms=37954.241 write_ms=23.270
+phase=begin trial=4 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=na build_ms=10.654 exec_ms=3.983 prepare_ms=1.166 private_allocated_bytes=1314816.000 read_ms=324.200 ready_ms=173.169 start_ms=10.830 stop_ms=0.386 walk_ms=35601.299 write_ms=44.769
+phase=begin trial=4 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=false build_ms=63.276 exec_ms=22.549 prepare_ms=28102.677 private_allocated_bytes=17113341952.000 read_ms=1258.061 ready_ms=11278.058 start_ms=63.432 stop_ms=0.593 walk_ms=24068.476 write_ms=36.865
+phase=begin trial=5 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=false build_ms=64.966 exec_ms=12.549 prepare_ms=24639.476 private_allocated_bytes=17113346048.000 read_ms=1192.613 ready_ms=13892.988 start_ms=65.141 stop_ms=0.745 walk_ms=26940.379 write_ms=13.745
+phase=begin trial=5 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=na build_ms=11.580 exec_ms=9.611 prepare_ms=1.299 private_allocated_bytes=1314816.000 read_ms=519.488 ready_ms=177.142 start_ms=11.775 stop_ms=0.565 walk_ms=38282.521 write_ms=39.310
+phase=lower_after sha256=a69e2aef402b94399a4f4dc11a0a187e53ae90306eac7271889fed9644358b1f
+summary arm=ext4-copy stat=min build_ms=63.276 exec_ms=1.353 prepare_ms=15155.861 private_allocated_bytes=17113128960.000 read_ms=201.179 ready_ms=11189.184 start_ms=63.432 stop_ms=0.129 walk_ms=18241.637 write_ms=13.745
+summary arm=ext4-copy stat=median build_ms=64.797 exec_ms=12.374 prepare_ms=24639.476 private_allocated_bytes=17113346048.000 read_ms=1192.613 ready_ms=13892.988 start_ms=65.023 stop_ms=0.481 walk_ms=25092.363 write_ms=24.386
+summary arm=ext4-copy stat=max build_ms=67.091 exec_ms=22.549 prepare_ms=28102.677 private_allocated_bytes=17113382912.000 read_ms=1258.061 ready_ms=22329.200 start_ms=68.622 stop_ms=0.745 walk_ms=26940.379 write_ms=36.865
+summary arm=lower-upper stat=min build_ms=10.437 exec_ms=1.712 prepare_ms=1.166 private_allocated_bytes=1314816.000 read_ms=216.560 ready_ms=166.970 start_ms=10.636 stop_ms=0.225 walk_ms=35601.299 write_ms=21.820
+summary arm=lower-upper stat=median build_ms=10.940 exec_ms=9.611 prepare_ms=1.396 private_allocated_bytes=1314816.000 read_ms=519.488 ready_ms=174.380 start_ms=11.117 stop_ms=0.361 walk_ms=38282.521 write_ms=29.301
+summary arm=lower-upper stat=max build_ms=11.580 exec_ms=13.812 prepare_ms=21.783 private_allocated_bytes=1314816.000 read_ms=715.326 ready_ms=181.864 start_ms=11.775 stop_ms=0.565 walk_ms=52877.264 write_ms=44.769
+elapsed_s=700.07 cpu_user_s=318.60 cpu_sys_s=96.19 rss_kib=2364432
+loadavg_1m_5m_15m=13.43,13.62,12.84
+repetition=2 bytes_free_before=71534620672
+loadavg_1m_5m_15m=13.43,13.62,12.84
+corpus=files-2000000 seed=1971 files=2000000 trials=5 guest_mib=1024 vcpus=1 filesystem=ext4
+phase=corpus_tar ms=17915.531 tar_bytes=7592069120 corpus_tar_sha256=2862b6ce12640f6f66ea1223c6183d5b29e97c3f6c9997c95cd99a420f316708
+phase=ingest ms=24979.196 image_id=81529deda1d9ecf141fa83fc1bb3d6c1700b01bbb49a1ab9c286827421335b690c
+phase=build_ext4 ms=7517.397 size_bytes=17112760320 allocated_bytes=11978166272
+phase=build_lower ms=7226.858 size_bytes=11590959104 allocated_bytes=11588956160
+phase=sample files=259 bytes=656346
+phase=lower_before sha256=a69e2aef402b94399a4f4dc11a0a187e53ae90306eac7271889fed9644358b1f
+drop_caches_requested=false drop_caches_open=unavailable
+phase=begin trial=1 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=false build_ms=67.468 exec_ms=1.679 prepare_ms=46816.057 private_allocated_bytes=17113325568.000 read_ms=240.180 ready_ms=14670.075 start_ms=68.748 stop_ms=0.368 walk_ms=18773.811 write_ms=29.269
+phase=begin trial=1 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=na build_ms=10.777 exec_ms=11.238 prepare_ms=9.528 private_allocated_bytes=1314816.000 read_ms=631.885 ready_ms=169.930 start_ms=11.031 stop_ms=0.475 walk_ms=68677.533 write_ms=31.317
+phase=begin trial=2 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=na build_ms=10.120 exec_ms=1.330 prepare_ms=4.111 private_allocated_bytes=1314816.000 read_ms=185.261 ready_ms=167.707 start_ms=10.710 stop_ms=0.733 walk_ms=52283.229 write_ms=30.256
+phase=begin trial=2 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=false build_ms=70.732 exec_ms=13.423 prepare_ms=105658.095 private_allocated_bytes=17113051136.000 read_ms=1319.557 ready_ms=6458.850 start_ms=70.908 stop_ms=0.481 walk_ms=27265.110 write_ms=26.917
+phase=begin trial=3 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=false build_ms=65.086 exec_ms=11.376 prepare_ms=64930.547 private_allocated_bytes=17113047040.000 read_ms=1151.839 ready_ms=5458.609 start_ms=65.273 stop_ms=0.330 walk_ms=46061.016 write_ms=22.069
+phase=begin trial=3 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=na build_ms=64.028 exec_ms=13.574 prepare_ms=6.252 private_allocated_bytes=1314816.000 read_ms=877.885 ready_ms=232.504 start_ms=64.231 stop_ms=0.368 walk_ms=40259.732 write_ms=24.251
+phase=begin trial=4 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=na build_ms=67.569 exec_ms=3.541 prepare_ms=3.485 private_allocated_bytes=1314816.000 read_ms=333.310 ready_ms=229.766 start_ms=67.743 stop_ms=0.663 walk_ms=35752.173 write_ms=35.451
+phase=begin trial=4 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=false build_ms=66.905 exec_ms=11.223 prepare_ms=57143.736 private_allocated_bytes=17113059328.000 read_ms=1220.441 ready_ms=9544.179 start_ms=67.083 stop_ms=0.562 walk_ms=34198.855 write_ms=19.062
+phase=begin trial=5 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=false build_ms=66.247 exec_ms=11.316 prepare_ms=20339.187 private_allocated_bytes=17113088000.000 read_ms=1209.816 ready_ms=11954.404 start_ms=66.389 stop_ms=0.436 walk_ms=32003.752 write_ms=16.162
+phase=begin trial=5 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper host_cache=as_left_by_setup_and_prior_runs walk_entries=2029251 private_quota=false reflink=na build_ms=12.113 exec_ms=13.271 prepare_ms=4.970 private_allocated_bytes=1314816.000 read_ms=485.076 ready_ms=175.403 start_ms=12.303 stop_ms=0.685 walk_ms=40542.448 write_ms=35.650
+phase=lower_after sha256=a69e2aef402b94399a4f4dc11a0a187e53ae90306eac7271889fed9644358b1f
+summary arm=ext4-copy stat=min build_ms=65.086 exec_ms=1.679 prepare_ms=20339.187 private_allocated_bytes=17113047040.000 read_ms=240.180 ready_ms=5458.609 start_ms=65.273 stop_ms=0.330 walk_ms=18773.811 write_ms=16.162
+summary arm=ext4-copy stat=median build_ms=66.905 exec_ms=11.316 prepare_ms=57143.736 private_allocated_bytes=17113059328.000 read_ms=1209.816 ready_ms=9544.179 start_ms=67.083 stop_ms=0.436 walk_ms=32003.752 write_ms=22.069
+summary arm=ext4-copy stat=max build_ms=70.732 exec_ms=13.423 prepare_ms=105658.095 private_allocated_bytes=17113325568.000 read_ms=1319.557 ready_ms=14670.075 start_ms=70.908 stop_ms=0.562 walk_ms=46061.016 write_ms=29.269
+summary arm=lower-upper stat=min build_ms=10.120 exec_ms=1.330 prepare_ms=3.485 private_allocated_bytes=1314816.000 read_ms=185.261 ready_ms=167.707 start_ms=10.710 stop_ms=0.368 walk_ms=35752.173 write_ms=24.251
+summary arm=lower-upper stat=median build_ms=12.113 exec_ms=11.238 prepare_ms=4.970 private_allocated_bytes=1314816.000 read_ms=485.076 ready_ms=175.403 start_ms=12.303 stop_ms=0.663 walk_ms=40542.448 write_ms=31.317
+summary arm=lower-upper stat=max build_ms=67.569 exec_ms=13.574 prepare_ms=9.528 private_allocated_bytes=1314816.000 read_ms=877.885 ready_ms=232.504 start_ms=67.743 stop_ms=0.733 walk_ms=68677.533 write_ms=35.650
+elapsed_s=858.46 cpu_user_s=376.19 cpu_sys_s=102.07 rss_kib=2354496
+loadavg_1m_5m_15m=18.14,14.01,13.80
+Thu Dec  3 05:03:27 UTC 2026
+returncode=0
+```
+
+</details>
+
 <details><summary>sitting on tmpfs with `enumerate` and `verify`, files-50000</summary>
 
-The script's output as written, except that a block device's name on the `work filesystem` line is replaced by `<block device>`.
+The script's output as written.
 
 ```text
 sitting=tmpfs

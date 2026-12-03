@@ -14,7 +14,7 @@ use rvisor_warden_snapshot::SnapshotError;
 
 /// Stable negative error codes emitted in `WardenControlMessage::Error` by `rvisor-warden`.
 ///
-/// Kept disjoint from `rvisor_warden_control::error_codes` (`-1..=-6`).
+/// Kept disjoint from `rvisor_warden_control::error_codes` (`-1..=-7`).
 pub mod warden_error_codes {
     /// Failed to open the blob store or load/verify a required blob.
     pub const BLOB_LOAD_FAILED: i32 = -10;
