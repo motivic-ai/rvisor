@@ -1235,6 +1235,22 @@ impl ObjectEntry {
         }
     }
 
+    fn logged_counter_error(&self, replicated: bool, err: DataError) -> DataError {
+        if !replicated
+            && !self.meta.durable_default
+            && matches!(
+                err,
+                DataError::BoundViolated { .. } | DataError::InvalidArgument(_)
+            )
+        {
+            DataError::Timeout(format!(
+                "write is logged but the live counter could not take it: {err}"
+            ))
+        } else {
+            err
+        }
+    }
+
     fn needs_creation_record(&self, replicated: bool) -> bool {
         self.meta.remote_object_id.is_none()
             && (replicated || !self.meta.ephemeral || self.meta.durable_default)
@@ -4424,7 +4440,10 @@ impl DataService {
                             enc.write_i64(val);
                             enc.as_slice().to_vec()
                         });
-                        results.push((slot_idx, r));
+                        results.push((
+                            slot_idx,
+                            r.map_err(|err| entry_ref.logged_counter_error(false, err)),
+                        ));
                     }
                     ApplyTask::DictPut {
                         slot_idx,
@@ -7230,7 +7249,8 @@ impl DataService {
                         c.add(delta)
                     },
                 )?;
-                self.finish_pipelined_commit(&entry, enqueued)??
+                self.finish_pipelined_commit(&entry, enqueued)?
+                    .map_err(|err| entry.logged_counter_error(self.log.is_replicated(), err))?
             } else {
                 entry.pending_applies.wait_empty(self)?;
                 counter.validate_add(delta)?;
@@ -7240,7 +7260,8 @@ impl DataService {
                         unreachable!()
                     };
                     counter.add(delta)
-                })??
+                })?
+                .map_err(|err| entry.logged_counter_error(self.log.is_replicated(), err))?
             }
         } else {
             counter.add(delta)?
@@ -7325,7 +7346,8 @@ impl DataService {
                     unreachable!()
                 };
                 counter.set(value)
-            })??
+            })?
+            .map_err(|err| entry.logged_counter_error(self.log.is_replicated(), err))?
         } else {
             counter.set(value)?
         };
@@ -7382,13 +7404,14 @@ impl DataService {
                     w.write_u8(WAL_CMD_COUNTER_SET);
                     w.write_u64(object_id);
                     w.write_i64(checked);
-                    let (_, val) =
-                        self.commit_serial(&entry, &mut gate, w.as_slice(), move |body| {
+                    let (_, val) = self
+                        .commit_serial(&entry, &mut gate, w.as_slice(), move |body| {
                             let PrimitiveBody::Counter(counter) = body else {
                                 unreachable!()
                             };
                             counter.set(checked)
-                        })??;
+                        })?
+                        .map_err(|err| entry.logged_counter_error(self.log.is_replicated(), err))?;
                     crate::proto::CounterCasResp {
                         swapped: true,
                         current_value: val,

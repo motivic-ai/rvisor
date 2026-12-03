@@ -1039,10 +1039,10 @@ fn returning_burst_releases_the_slot_a_durable_set_needs() {
     );
 }
 
-// #2277: the three schedules below pin a refused add that returns when the log is reopened.
-// The base (e731598e) applies each of them later and answers success, live and reopened.
+// An unlogged merge can use headroom after admission. The logged add then answers
+// Timeout at apply and takes effect when the WAL reopens without the merge.
 #[test]
-fn lost_headroom_add_refused_under_a_transient_merge_returns_on_reopen() {
+fn lost_headroom_add_times_out_under_a_transient_merge_returns_on_reopen() {
     let dir = fresh_dir("burst-lost-headroom-merge");
     let mut node = start(&dir.0);
     let p = node.counter;
@@ -1099,7 +1099,7 @@ fn lost_headroom_add_refused_under_a_transient_merge_returns_on_reopen() {
     assert_eq!(
         (replies, values),
         (
-            vec![Err(StatusCode::BoundViolated), Ok(1)],
+            vec![Err(StatusCode::Timeout), Ok(1)],
             [
                 [Ok(H + 1), Err(StatusCode::NotFound)],
                 [Ok(H + 2), Err(StatusCode::NotFound)]
@@ -1128,7 +1128,7 @@ fn pending_at_blocking_gate(
 }
 
 #[test]
-fn earlier_add_refused_at_a_busy_gate_returns_on_reopen() {
+fn earlier_add_times_out_at_a_busy_gate_returns_on_reopen() {
     let dir = fresh_dir("burst-busy-gate-merge");
     let mut node = start_timed(&dir.0);
     let x = node.counter;
@@ -1160,14 +1160,14 @@ fn earlier_add_refused_at_a_busy_gate_returns_on_reopen() {
     assert_eq!(
         (replies, values),
         (
-            vec![Err(StatusCode::BoundViolated), Ok(1), Ok(1), Ok(H + 1)],
+            vec![Err(StatusCode::Timeout), Ok(1), Ok(1), Ok(H + 1)],
             [[Ok(H + 1), Ok(1), Ok(1)], [Ok(H + 2), Ok(1), Ok(1)]]
         )
     );
 }
 
 #[test]
-fn last_add_refused_after_a_busy_gate_returns_on_reopen() {
+fn last_add_times_out_after_a_busy_gate_returns_on_reopen() {
     let dir = fresh_dir("burst-busy-gate-last");
     let mut node = start_timed(&dir.0);
     let x = node.counter;
@@ -1202,13 +1202,7 @@ fn last_add_refused_after_a_busy_gate_returns_on_reopen() {
     assert_eq!(
         (replies, values),
         (
-            vec![
-                Ok(-H + 1),
-                Ok(1),
-                Ok(1),
-                Err(StatusCode::BoundViolated),
-                Ok(1)
-            ],
+            vec![Ok(-H + 1), Ok(1), Ok(1), Err(StatusCode::Timeout), Ok(1)],
             [
                 [Ok(-H + 1), Ok(1), Ok(1), Ok(1)],
                 [Ok(-H + 2), Ok(1), Ok(1), Ok(1)]
@@ -1216,4 +1210,347 @@ fn last_add_refused_after_a_busy_gate_returns_on_reopen() {
         )
     );
     assert_eq!((decrement, undo_pos, undo_neg), (-H, -H, -H + 1));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum VolatileWriter {
+    Set,
+    Add,
+    Cas,
+    Merge,
+}
+
+fn ordinary_append_window(initial: i64, writer: VolatileWriter) {
+    let dir = fresh_dir("ordinary-append-window");
+    let mut node = start(&dir.0);
+    let id = node.counter;
+    let mut setter = fixture_client(&node.srv);
+    let initial_set = at_gate(node.srv.service(), id, move || {
+        setter.counter_set(id, initial, true)
+    });
+    let mut other = fixture_client(&node.srv);
+    let other = Mutex::new(move || -> Result<i64, DataError> {
+        match writer {
+            VolatileWriter::Set => other.counter_set(id, i64::MAX, false).map(|pair| pair.0),
+            VolatileWriter::Add => other.counter_add(id, i64::MAX - initial, false),
+            VolatileWriter::Cas => other.counter_cas(id, initial, i64::MAX, false).map(|res| {
+                assert!(res.swapped);
+                res.current_value
+            }),
+            VolatileWriter::Merge => Ok(merge_x(&mut other, 42, (i64::MAX - initial) as u64, 0)),
+        }
+    });
+    let (tx, rx) = mpsc::channel();
+    assert!(
+        node.log
+            .before_append
+            .set(Box::new(move |opcode| {
+                if opcode == WAL_CMD_COUNTER_ADD {
+                    let _ = tx.send(other.lock().unwrap()().map_err(|e| e.status_code()));
+                }
+            }))
+            .is_ok()
+    );
+    let add = node
+        .client
+        .counter_add(id, 1, true)
+        .map_err(|e| e.status_code());
+    let other = rx.recv_timeout(PROGRESS).unwrap();
+    assert_eq!(
+        initial_set.recv_timeout(PROGRESS).unwrap().unwrap(),
+        (0, initial)
+    );
+    match writer {
+        VolatileWriter::Set | VolatileWriter::Cas => {
+            node.client.counter_set(id, initial, false).unwrap();
+        }
+        VolatileWriter::Add => {
+            node.client
+                .counter_add(id, -(i64::MAX - initial), false)
+                .unwrap();
+        }
+        VolatileWriter::Merge => {
+            let tally = (i64::MAX - initial) as u64;
+            merge_x(&mut node.client, 42, tally, tally);
+        }
+    }
+    let values = live_and_reopened(node, &dir.0, [id]);
+    eprintln!("initial={initial}, {writer:?}={other:?}, add={add:?}, live/reopened={values:?}");
+    let competing = match writer {
+        VolatileWriter::Set => Ok(initial),
+        _ => Ok(i64::MAX),
+    };
+    assert_eq!(
+        (add, other, values),
+        (
+            Err(StatusCode::Timeout),
+            competing,
+            [[Ok(initial)], [Ok(initial + 1)]]
+        )
+    );
+}
+
+macro_rules! append_window {
+    ($name:ident, $initial:expr, $writer:ident) => {
+        #[test]
+        fn $name() {
+            ordinary_append_window($initial, VolatileWriter::$writer);
+        }
+    };
+}
+append_window!(serial_append_window_set, H + 1, Set);
+append_window!(serial_append_window_add, H + 1, Add);
+append_window!(serial_append_window_cas, H + 1, Cas);
+append_window!(serial_append_window_merge, H + 1, Merge);
+append_window!(pipeline_append_window_set, H, Set);
+append_window!(pipeline_append_window_add, H, Add);
+append_window!(pipeline_append_window_cas, H, Cas);
+append_window!(pipeline_append_window_merge, H, Merge);
+
+fn regional_set_append_window(cas: bool) {
+    let dir = fresh_dir("pn-set-window");
+    let mut node = start(&dir.0);
+    let id = node.counter;
+    for v in [i64::MAX, 0, i64::MAX, 0] {
+        node.client.counter_set(id, v, true).unwrap();
+    }
+    let other = Mutex::new(fixture_client(&node.srv));
+    let (tx, rx) = mpsc::channel();
+    assert!(
+        node.log
+            .before_append
+            .set(Box::new(move |opcode| {
+                if opcode == WAL_CMD_COUNTER_SET {
+                    let _ = tx.send(merge_x(&mut other.lock().unwrap(), 42, 0, 1));
+                }
+            }))
+            .is_ok()
+    );
+    let write = if cas {
+        node.client
+            .counter_cas(id, 0, 1, true)
+            .map(|r| (r.swapped, r.current_value))
+    } else {
+        node.client
+            .counter_set(id, 1, true)
+            .map(|(prev, v)| (prev == 0, v))
+    }
+    .map_err(|e| e.status_code());
+    let merge = rx.recv_timeout(PROGRESS).unwrap();
+    let undo = merge_x(&mut node.client, 42, 1, 1);
+    let values = live_and_reopened(node, &dir.0, [id]);
+    eprintln!("cas={cas}, write={write:?}, merge={merge}, undo={undo}, live/reopened={values:?}");
+    assert_eq!(
+        (write, merge, undo, values),
+        (Err(StatusCode::Timeout), -1, 0, [[Ok(0)], [Ok(1)]])
+    );
+}
+
+#[test]
+fn regional_append_window_set() {
+    regional_set_append_window(false);
+}
+
+#[test]
+fn regional_append_window_cas() {
+    regional_set_append_window(true);
+}
+
+#[test]
+fn replay_without_volatile_headroom_can_refuse_an_acknowledged_add() {
+    // This is a successful add that depends on volatile headroom, not #2277.
+    let dir = fresh_dir("volatile-headroom");
+    let mut node = start(&dir.0);
+    let id = bounded_counter(
+        &mut node,
+        CreateOrOpenReq::named(ObjectKind::Counter, "sync", "limit"),
+        10,
+    );
+    assert_eq!(node.client.counter_set(id, 10, true).unwrap(), (0, 10));
+    assert_eq!(node.client.counter_add(id, -5, false).unwrap(), 5);
+    assert_eq!(node.client.counter_add(id, 3, true).unwrap(), 8);
+    assert_eq!(live_and_reopened(node, &dir.0, [id]), [[Ok(8)], [Ok(10)]]);
+}
+
+#[test]
+fn regional_recovery_preserves_the_add_acknowledged_after_reopen() {
+    let dir = fresh_dir("pn-reuse");
+    let start_region = |name: &str, region_id, peer: &str| {
+        let dir = &dir.0;
+        let cfg = DataServiceConfig {
+            region_name: name.into(),
+            region_id,
+            remote_regions: HashMap::from([(
+                peer.into(),
+                format!("unix://{}", dir.join(peer).display()),
+            )]),
+            ..Default::default()
+        };
+        let log = Arc::new(
+            LocalWalDataLog::open(
+                dir.join(format!("{name}-wal")),
+                DurabilityMode::WalFdatasyncGroupCommit,
+            )
+            .unwrap(),
+        );
+        let service = Arc::new(
+            DataService::open(
+                cfg,
+                log.clone(),
+                Arc::new(MemoryStore::new()),
+                Arc::new(SystemClock::new()),
+            )
+            .unwrap(),
+        );
+        let srv = DataServer::bind(ListenEndpoint::Unix(dir.join(name)), service)
+            .unwrap()
+            .with_reaper(false)
+            .with_shutdown_timeout(PROGRESS)
+            .spawn();
+        let mut client = fixture_client(&srv);
+        let counter = client
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Counter, "sync", "c"))
+            .unwrap()
+            .object_id;
+        Node {
+            log,
+            srv,
+            client,
+            counter,
+        }
+    };
+    let mut west = start_region("west", 2, "east");
+    let mut east = start_region("east", 1, "west");
+    let svc = Arc::downgrade(east.srv.service());
+    let (tx, rx) = mpsc::channel();
+    assert!(
+        east.log
+            .before_append
+            .set(Box::new(move |op| {
+                if op == WAL_CMD_COUNTER_ADD {
+                    let _ = tx.send(svc.upgrade().unwrap().sync_cross_region_once());
+                }
+            }))
+            .is_ok()
+    );
+    east.log.fail_next_syncs(1);
+    let failed = east
+        .client
+        .counter_add(east.counter, 100, true)
+        .map_err(|e| e.status_code());
+    let early_pass = rx.recv_timeout(PROGRESS).unwrap();
+    let early = (east.counter(), west.counter());
+    drop(east.client);
+    east.srv.shutdown();
+    drop(east.log);
+
+    let mut east = start_region("east", 1, "west");
+    let reopened = east.counter();
+    let confirmed = east.client.counter_add(east.counter, 1, true).unwrap();
+    let forward = east.srv.service().sync_cross_region_once();
+    west.srv
+        .service()
+        .set_remote_region_health("east", RegionHealth::Recovering);
+    let back = west.srv.service().sync_cross_region_once();
+    let final_pair = (east.counter(), west.counter());
+    let health = west.srv.service().remote_region_health("east");
+    eprintln!(
+        "+100={failed:?}, early pass={early_pass}, east/west={early:?}, reopened={reopened}, +1={confirmed}, passes={forward}/{back}, east/west={final_pair:?}, health={health:?}"
+    );
+    assert_eq!(
+        (reopened, confirmed, forward, back, health),
+        (0, 1, 1, 1, Some(RegionHealth::Healthy))
+    );
+    assert!(
+        matches!(final_pair, (1, 1) | (101, 101)),
+        "missing acknowledged +1: {final_pair:?}"
+    );
+}
+
+#[test]
+fn refusal_before_append_leaves_the_log_at_its_last_index() {
+    let dir = fresh_dir("counter-before-append");
+    let mut node = start(&dir.0);
+    let id = node.counter;
+    node.client.counter_set(id, i64::MAX, true).unwrap();
+    let before = node.log.last_index();
+    let single = node.client.counter_add(id, 1, true).unwrap_err();
+    assert_eq!(single.status_code(), StatusCode::BoundViolated);
+    assert_eq!(node.log.last_index(), before);
+    let burst = node.pipelined_counter_adds([(id, 1), (id, 1)].into_iter());
+    assert_eq!(burst, [Err(StatusCode::BoundViolated); 2]);
+    assert_eq!(node.log.last_index(), before);
+    let cas = node.client.counter_cas(id, 0, 1, true).unwrap();
+    assert_eq!((cas.swapped, cas.current_value), (false, i64::MAX));
+    assert_eq!(node.log.last_index(), before);
+    assert_eq!(live_and_reopened(node, &dir.0, [id]), [[Ok(i64::MAX)]; 2]);
+}
+
+#[test]
+fn coalesced_adds_keep_their_replies_around_a_logged_timeout() {
+    let dir = fresh_dir("counter-burst-timeout");
+    let mut node = start(&dir.0);
+    let id = node.counter;
+    let tally = (i64::MAX - 2) as u64;
+    let other = Mutex::new(Some(fixture_client(&node.srv)));
+    let (tx, rx) = mpsc::channel();
+    assert!(
+        node.log
+            .before_append
+            .set(Box::new(move |op| {
+                if op == WAL_CMD_COUNTER_ADD
+                    && let Some(mut client) = other.lock().unwrap().take()
+                {
+                    let _ = tx.send(merge_x(&mut client, 42, tally, 0));
+                }
+            }))
+            .is_ok()
+    );
+    let before = node.log.last_index();
+    let replies = node.pipelined_counter_adds([(id, 1), (id, 2), (id, 1)].into_iter());
+    let after = node.log.last_index();
+    let lifted = rx.recv_timeout(PROGRESS).unwrap();
+    let cancelled = merge_x(&mut node.client, 42, tally, tally);
+    let later = node.client.counter_add(id, 4, true).unwrap();
+    let values = live_and_reopened(node, &dir.0, [id]);
+    assert_eq!(
+        (after, lifted, cancelled, later),
+        (before + 1, i64::MAX - 2, 2, 6)
+    );
+    assert_eq!(values, [[Ok(6)], [Ok(8)]]);
+    assert_eq!(
+        replies,
+        [Ok(i64::MAX - 1), Err(StatusCode::Timeout), Ok(i64::MAX)]
+    );
+}
+
+#[test]
+fn logged_timeout_can_still_lack_headroom_on_reopen() {
+    let dir = fresh_dir("counter-timeout-at-bound");
+    let mut node = start(&dir.0);
+    let id = bounded_counter(
+        &mut node,
+        CreateOrOpenReq::named(ObjectKind::Counter, "sync", "full"),
+        10,
+    );
+    assert_eq!(node.client.counter_set(id, 10, true).unwrap(), (0, 10));
+    assert_eq!(node.client.counter_set(id, 9, false).unwrap(), (10, 9));
+    let other = Mutex::new(fixture_client(&node.srv));
+    let (tx, rx) = mpsc::channel();
+    assert!(
+        node.log
+            .before_append
+            .set(Box::new(move |op| {
+                if op == WAL_CMD_COUNTER_ADD {
+                    let _ = tx.send(other.lock().unwrap().counter_set(id, 10, false));
+                }
+            }))
+            .is_ok()
+    );
+    let before = node.log.last_index();
+    let add = node.client.counter_add(id, 1, true).unwrap_err();
+    assert_eq!(rx.recv_timeout(PROGRESS).unwrap().unwrap(), (9, 10));
+    assert_eq!(node.log.last_index(), before + 1);
+    assert_eq!(live_and_reopened(node, &dir.0, [id]), [[Ok(10)]; 2]);
+    assert_eq!(add.status_code(), StatusCode::Timeout);
 }
