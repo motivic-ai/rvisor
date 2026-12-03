@@ -1423,6 +1423,100 @@ fn an_unrelated_not_leader_does_not_resend_a_mutation() {
     );
 }
 
+fn encode_mock_refusal(stream_id: u64, opcode: u16, status: u16, payload: &[u8]) -> Vec<u8> {
+    let mut frame = encode_mock_ok_reply(stream_id, opcode, payload);
+    frame[10..12].copy_from_slice(&status.to_le_bytes());
+    frame
+}
+
+#[test]
+fn a_malformed_refusal_does_not_resend_a_mutation() {
+    let job = JobId::new(0, 1);
+    let add = build_counter_add_frame(1, 7, 1);
+    let opcode = u16::from_le_bytes([add[8], add[9]]);
+    let ok = encode_mock_ok_reply(1, opcode, &1i64.to_le_bytes());
+    let str_bytes = |s: &[u8]| [&(s.len() as u32).to_le_bytes()[..], s].concat();
+    let ping = Opcode::Ping as u16;
+
+    for (what, stream_id, reply_opcode, status, payload) in [
+        (
+            "NotLeader, no body",
+            1,
+            opcode,
+            RVDT_STATUS_NOT_LEADER,
+            vec![],
+        ),
+        (
+            "NotLeader, no message",
+            1,
+            opcode,
+            RVDT_STATUS_NOT_LEADER,
+            str_bytes(b""),
+        ),
+        (
+            "NotLeader, trailing byte",
+            1,
+            opcode,
+            RVDT_STATUS_NOT_LEADER,
+            [str_bytes(b""), str_bytes(b"not leader"), vec![0]].concat(),
+        ),
+        (
+            "NotLeader, hint not UTF-8",
+            1,
+            opcode,
+            RVDT_STATUS_NOT_LEADER,
+            [str_bytes(&[0xff]), str_bytes(b"not leader")].concat(),
+        ),
+        ("Draining, no body", 1, opcode, RVDT_STATUS_DRAINING, vec![]),
+        (
+            "Draining, short message",
+            1,
+            opcode,
+            RVDT_STATUS_DRAINING,
+            vec![9, 0, 0, 0, b'x'],
+        ),
+        (
+            "drain notice, no body",
+            0,
+            ping,
+            RVDT_STATUS_DRAINING,
+            vec![],
+        ),
+    ] {
+        let (backup_addr, done, backup) = spawn_backup_upstream(ok.clone());
+        let refusal = encode_mock_refusal(stream_id, reply_opcode, status, &payload);
+        let (addr, requests, upstream) = spawn_upstream_answering(refusal);
+
+        let result = relay_to_pair(addr, backup_addr).forward(job, 7, &add);
+        let _ = done.send(());
+        upstream.join().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "{what}");
+        assert!(
+            !backup.join().unwrap(),
+            "{what}: the second endpoint received a copy of the mutation; result={result:?}"
+        );
+        assert!(
+            matches!(result, Err(WorkerDataError::UpstreamOutcomeUnknown(_))),
+            "{what}: {result:?}"
+        );
+    }
+
+    // A read is not answered with a refusal the relay could not decode.
+    let (backup_addr, done, backup) = spawn_backup_upstream(ok);
+    let get = build_dict_get_frame(2, 7, b"k");
+    let get_opcode = u16::from_le_bytes([get[8], get[9]]);
+    let refusal = encode_mock_refusal(2, get_opcode, RVDT_STATUS_NOT_LEADER, &[]);
+    let (addr, _requests, upstream) = spawn_upstream_answering(refusal);
+    let result = relay_to_pair(addr, backup_addr).forward(job, 7, &get);
+    let _ = done.send(());
+    upstream.join().unwrap();
+    backup.join().unwrap();
+    assert!(
+        matches!(result, Err(WorkerDataError::Protocol(_))),
+        "{result:?}"
+    );
+}
+
 #[test]
 fn a_drain_notice_resends_a_mutation_and_a_draining_frame_for_another_stream_does_not() {
     let job = JobId::new(0, 1);

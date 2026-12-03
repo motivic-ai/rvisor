@@ -593,7 +593,8 @@ impl UpstreamDataRelay for SocketDataUpstreamRelay {
                     if status == RVDT_STATUS_NOT_LEADER {
                         // Case B1: clean NotLeader rejection (request guaranteed NOT applied).
                         self.return_pooled_conn(current_idx, conn_epoch, conn);
-                        let hint = decode_not_leader_hint(&reply[RVDT_HEADER_LEN..]);
+                        let hint =
+                            decode_strs::<2>(&reply[RVDT_HEADER_LEN..]).map(|[hint, _]| hint);
                         if hops >= self.max_redirect_hops || Instant::now() >= deadline {
                             // Exhausted redirect budget: return the NotLeader reply frame directly.
                             return Ok(reply);
@@ -813,33 +814,43 @@ fn read_rvdt_response_frame(conn: &mut UpstreamConn) -> Result<Vec<u8>, FrameExc
 /// A reply answers a request when it carries the request's opcode and stream id. The one frame a
 /// server sends unasked is the drain notice (`Draining`, opcode `Ping`, stream id `0`): every
 /// request it executed on the connection was answered before it, so the outstanding one did not
-/// run. Any other frame says nothing about the request, a refusal included.
+/// run. Any other frame says nothing about the request, a refusal included, and neither does a
+/// `NotLeader` or `Draining` whose body is not the one the protocol gives it.
 fn check_reply_answers(request: &[u8], reply: &[u8]) -> Result<(), FrameExchangeError> {
-    if reply[8..10] == request[8..10] && reply[12..20] == request[12..20] {
-        return Ok(());
-    }
     let opcode = u16::from_le_bytes([reply[8], reply[9]]);
     let status = u16::from_le_bytes([reply[10], reply[11]]);
     let stream_id = u64::from_le_bytes(reply[12..20].try_into().expect("8 bytes"));
-    if status == RVDT_STATUS_DRAINING && opcode == RVDT_OPCODE_PING && stream_id == 0 {
-        return Ok(());
+    let notice = status == RVDT_STATUS_DRAINING && opcode == RVDT_OPCODE_PING && stream_id == 0;
+    if !notice && (reply[8..10] != request[8..10] || reply[12..20] != request[12..20]) {
+        return Err(FrameExchangeError::Protocol(format!(
+            "RVDT response for opcode 0x{opcode:04x} stream {stream_id} (status {status}) does not answer the request"
+        )));
     }
-    Err(FrameExchangeError::Protocol(format!(
-        "RVDT response for opcode 0x{opcode:04x} stream {stream_id} (status {status}) does not answer the request"
-    )))
+    let body = &reply[RVDT_HEADER_LEN..];
+    let whole = match status {
+        RVDT_STATUS_NOT_LEADER => decode_strs::<2>(body).is_some(),
+        RVDT_STATUS_DRAINING => decode_strs::<1>(body).is_some(),
+        _ => true,
+    };
+    if !whole {
+        return Err(FrameExchangeError::Protocol(format!(
+            "RVDT refusal with status {status} has a malformed body"
+        )));
+    }
+    Ok(())
 }
 
-/// Decodes `leader_addr: str` (`len: u32` LE + UTF-8 bytes) from a `NotLeader` response payload.
-fn decode_not_leader_hint(payload: &[u8]) -> Option<&str> {
-    if payload.len() < 4 {
-        return None;
+/// Decodes `N` strings (`len: u32` LE + UTF-8 bytes each) that fill `payload` exactly.
+fn decode_strs<const N: usize>(payload: &[u8]) -> Option<[&str; N]> {
+    let mut rest = payload;
+    let mut strs = [""; N];
+    for s in &mut strs {
+        let (len, tail) = rest.split_first_chunk::<4>()?;
+        let (bytes, tail) = tail.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+        *s = std::str::from_utf8(bytes).ok()?;
+        rest = tail;
     }
-    let len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    let end = 4usize.checked_add(len)?;
-    if end > payload.len() {
-        return None;
-    }
-    std::str::from_utf8(&payload[4..end]).ok()
+    rest.is_empty().then_some(strs)
 }
 
 fn sleep_bounded(dur: Duration, deadline: Instant) {
