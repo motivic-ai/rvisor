@@ -13,17 +13,26 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn main() {
-    println!("mapped_cold: requires x86-64 Linux");
+    println!("mapped_cold: requires x86-64 or arm64 Linux");
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn main() {
     bench::run();
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod bench {
     use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::collections::BTreeSet;
@@ -37,12 +46,25 @@ mod bench {
 
     use rvisor_kernel_core::PlatformError;
     use rvisor_kernel_platform::Kvm;
+    #[cfg(target_arch = "aarch64")]
+    use rvisor_vivid::arm64::{
+        Arm64Machine as Machine, ConsoleConfig, ExtraDevices, LazyMapped, MachineConfig, Mapped,
+        MappedMemory,
+    };
     use rvisor_vivid::block::{Block, BlockBackend, FileBlockBackend};
     use rvisor_vivid::console;
     use rvisor_vivid::pmem::PMEM_ALIGN;
+    #[cfg(target_arch = "x86_64")]
     use rvisor_vivid::x86_64::{
-        ConsoleConfig, ExtraDevices, LazyMapped, MachineConfig, Mapped, MappedMemory, X86_64Machine,
+        ConsoleConfig, ExtraDevices, LazyMapped, MachineConfig, Mapped, MappedMemory,
+        X86_64Machine as Machine,
     };
+
+    /// The fixture's directory under `target/fixtures` and the kernel file in it.
+    #[cfg(target_arch = "x86_64")]
+    const FIXTURE: (&str, &str) = ("target/fixtures/x86_64-vivid", "vmlinux");
+    #[cfg(target_arch = "aarch64")]
+    const FIXTURE: (&str, &str) = ("target/fixtures/arm64-vivid", "Image");
 
     const TRIALS_ENV: &str = "RVISOR_VIVID_TRIALS";
     const VCPUS_ENV: &str = "RVISOR_VIVID_VCPUS";
@@ -105,7 +127,7 @@ mod bench {
         }
     }
 
-    struct StopOnDrop(X86_64Machine);
+    struct StopOnDrop(Machine);
 
     impl Drop for StopOnDrop {
         fn drop(&mut self) {
@@ -190,9 +212,9 @@ mod bench {
     fn locate_fixture() -> Option<(PathBuf, PathBuf)> {
         let dir = std::env::var_os("RVISOR_VIVID_FIXTURE")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("target/fixtures/x86_64-vivid"));
-        let (vmlinux, rootfs) = (dir.join("vmlinux"), dir.join("rootfs.ext4"));
-        (vmlinux.is_file() && rootfs.is_file()).then_some((vmlinux, rootfs))
+            .unwrap_or_else(|| PathBuf::from(FIXTURE.0));
+        let (kernel, rootfs) = (dir.join(FIXTURE.1), dir.join("rootfs.ext4"));
+        (kernel.is_file() && rootfs.is_file()).then_some((kernel, rootfs))
     }
 
     fn open(path: &Path, writable: bool) -> File {
@@ -207,7 +229,7 @@ mod bench {
         Block::new(Box::new(backend) as Box<dyn BlockBackend>, read_only, 256).expect("Block::new")
     }
 
-    fn type_line(machine: &X86_64Machine, line: &str) {
+    fn type_line(machine: &Machine, line: &str) {
         let deadline = Instant::now() + DEADLINE;
         let bytes = format!("{line}\n");
         let mut sent = 0usize;
@@ -221,7 +243,7 @@ mod bench {
         }
     }
 
-    fn wait_for(machine: &X86_64Machine, needle: &str) {
+    fn wait_for(machine: &Machine, needle: &str) {
         if !machine.wait_console(needle.as_bytes(), Instant::now() + DEADLINE) {
             let text = String::from_utf8_lossy(&machine.console_output().snapshot()).into_owned();
             panic!("the guest did not print {needle}\n--- hvc0 ---\n{text}");
@@ -270,7 +292,7 @@ mod bench {
             }
             Err(err) => panic!("Kvm::open: {err:?}"),
         }
-        let Some((vmlinux_path, rootfs_path)) = locate_fixture() else {
+        let Some((kernel_path, rootfs_path)) = locate_fixture() else {
             println!("mapped_cold: no guest fixture (set RVISOR_VIVID_FIXTURE)");
             return;
         };
@@ -299,12 +321,12 @@ mod bench {
         let image = open(&image_path, false);
         let resolve_image = {
             let (armed, held_pages) = (Arc::clone(&armed), Arc::clone(&held_pages));
-            move |memory: &MappedMemory, offset: u64, _: u64| {
+            move |memory: &MappedMemory, offset: u64, len: u64| {
                 if armed.load(Ordering::Acquire) {
                     held_pages.fetch_add(1, Ordering::AcqRel);
                     thread::sleep(EXEC_PAGE_DELAY);
                 }
-                let mut page = [0u8; PAGE as usize];
+                let mut page = vec![0u8; len as usize];
                 image
                     .read_exact_at(&mut page, offset)
                     .map_err(|_| PlatformError::InvalidArgument)?;
@@ -315,14 +337,15 @@ mod bench {
         let (disk_cold, pmem_cold) = (Arc::<ColdUnits>::default(), Arc::<ColdUnits>::default());
         let resolve_cold = {
             let cold = Arc::clone(&pmem_cold);
-            move |memory: &MappedMemory, offset: u64, _: u64| {
+            move |memory: &MappedMemory, offset: u64, len: u64| {
                 cold.wait_if_first(offset);
-                memory.fill(offset, &[0u8; PAGE as usize])
+                let page = vec![0u8; len as usize];
+                memory.fill(offset, &page)
             }
         };
 
-        let mut kernel = File::open(&vmlinux_path).expect("open vmlinux");
-        let machine = match X86_64Machine::start(
+        let mut kernel = File::open(&kernel_path).expect("open the kernel");
+        let machine = match Machine::start(
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus,
@@ -371,7 +394,7 @@ mod bench {
                 println!("mapped_cold: no kernel-mode userfaultfd on this host");
                 return;
             }
-            Err(err) => panic!("X86_64Machine::start: {err:?}"),
+            Err(err) => panic!("Machine::start: {err:?}"),
         };
         let m = &machine.0;
 
@@ -387,7 +410,8 @@ mod bench {
 
         type_line(
             m,
-            "hyp() { while read n c rest; do [ \"$n\" = HYP: ] && echo $c; done < /proc/interrupts; }",
+            "hyp() { h=0; while read n c rest; do [ \"$n\" = HYP: ] && h=$c; done < /proc/interrupts; \
+             echo $h; }",
         );
         type_line(m, "up() { read u rest < /proc/uptime; echo $u; }");
         // The loop reads the clock each time round and keeps the longest step between two
