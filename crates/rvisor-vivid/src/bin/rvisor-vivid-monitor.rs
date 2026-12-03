@@ -34,6 +34,7 @@ mod linux {
     use std::fmt::Write;
     use std::path::PathBuf;
     use std::process::ExitCode;
+    use std::time::Duration;
 
     use rvisor_kernel_platform::kvm::missing::probe_userfaultfd;
     use rvisor_protocol::{MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, RECORD_VERSION};
@@ -108,7 +109,7 @@ mod linux {
 
     fn probe_line(view: Option<[u8; 32]>, userfaultfd: bool) -> String {
         let mut line = format!(
-            "kvm={} userfaultfd={} arch={ARCH} overlay=1",
+            "kvm={} userfaultfd={} arch={ARCH} overlay=1 agent=1",
             u8::from(view.is_some()),
             u8::from(userfaultfd)
         );
@@ -140,6 +141,8 @@ Optional:
   --upper-disk <path>       Open read-write as /dev/vdb, never created (requires --lower-disk, conflicts with --root-disk)
   --vcpus <n>               Number of vCPUs (default: {DEFAULT_VCPUS}, range: 1..={MAX_VCPUS})
   --memory-mib <n>          Guest RAM in MiB (default: {DEFAULT_MEMORY_MIB}, min: {MIN_MEMORY_MIB}, multiple of {ALIGN_MIB})
+  --agent                   Wait for the guest agent on /dev/hvc1 and serve Exec
+  --agent-timeout-ms <n>    Time allowed for the agent to answer hello (default: 60000, requires --agent)
   --cmdline <str>           Extra kernel command-line arguments (ASCII, no NUL)
   -h, --help                Print this help and exit
   -V, --version             Print binary version and exit
@@ -171,6 +174,8 @@ Optional:
         let mut upper_disk: Option<PathBuf> = None;
         let mut vcpus: Option<u8> = None;
         let mut memory_mib: Option<u64> = None;
+        let mut agent = None;
+        let mut agent_timeout = None;
         let mut cmdline: Option<String> = None;
 
         while let Some(raw) = iter.next() {
@@ -261,6 +266,16 @@ Optional:
                     }
                     set_once(&mut memory_mib, parsed, flag)?;
                 }
+                "--agent" if inline_val.is_none() => set_once(&mut agent, (), flag)?,
+                "--agent" => return Err("--agent takes no value".into()),
+                "--agent-timeout-ms" => {
+                    let ms = take_utf8(flag, inline_val, &mut iter)?
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&ms| ms > 0)
+                        .ok_or_else(|| format!("{flag} needs a positive millisecond count"))?;
+                    set_once(&mut agent_timeout, Duration::from_millis(ms), flag)?;
+                }
                 "--cmdline" => {
                     let val = take_utf8(flag, inline_val, &mut iter)?;
                     if !val.is_ascii() || val.as_bytes().contains(&0) {
@@ -315,6 +330,17 @@ Optional:
             exit_journal.ok_or_else(|| String::from("missing required flag: --exit-journal"))?;
         let kernel = kernel.ok_or_else(|| String::from("missing required flag: --kernel"))?;
 
+        let cmdline = cmdline.unwrap_or_default();
+        if agent.is_none() && agent_timeout.is_some() {
+            return Err("--agent-timeout-ms requires --agent".into());
+        }
+        if agent.is_some()
+            && cmdline
+                .split(|c: char| c.is_ascii_whitespace() || c == '\x0b' || c == '"')
+                .any(|word| word.split('=').next() == Some("rvisor.agent"))
+        {
+            return Err("--agent conflicts with rvisor.agent in --cmdline".into());
+        }
         Ok(Action::Run(Box::new(MonitorConfig {
             control_socket,
             exit_journal,
@@ -324,7 +350,8 @@ Optional:
             overlay,
             vcpus: vcpus.unwrap_or(DEFAULT_VCPUS),
             memory_mib: memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
-            cmdline: cmdline.unwrap_or_default(),
+            agent_timeout: agent.map(|()| agent_timeout.unwrap_or(Duration::from_secs(60))),
+            cmdline,
         })))
     }
 
@@ -409,11 +436,11 @@ Optional:
                 let uffd = u8::from(userfaultfd);
                 assert_eq!(
                     probe_line(None, userfaultfd),
-                    format!("kvm=0 userfaultfd={uffd} arch={ARCH} overlay=1\n")
+                    format!("kvm=0 userfaultfd={uffd} arch={ARCH} overlay=1 agent=1\n")
                 );
                 assert_eq!(
                     probe_line(Some(digest), userfaultfd),
-                    format!("kvm=1 userfaultfd={uffd} arch={ARCH} overlay=1 view={hex}\n")
+                    format!("kvm=1 userfaultfd={uffd} arch={ARCH} overlay=1 agent=1 view={hex}\n")
                 );
             }
         }
