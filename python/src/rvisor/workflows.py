@@ -8,7 +8,7 @@ from enum import Enum
 from typing import Any, Mapping, Sequence
 
 from .errors import TransportError
-from .types import JobRuntime, JobTier
+from .types import JobRuntime, JobTier, validate_job_id
 
 # ============================================================================
 # Constants (matching crates/rvisor-infra-api/src/workflows.rs)
@@ -360,11 +360,36 @@ class WorkflowStepRecord:
     updated_at_unix_ms: int
     output_digest: str | None = None
     error: str | None = None
+    job_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "step_key": self.step_key,
+            "attempt": self.attempt,
+            "status": self.status.value,
+            "updated_at_unix_ms": self.updated_at_unix_ms,
+        }
+        if self.output_digest is not None:
+            out["output_digest"] = self.output_digest
+        if self.error is not None:
+            out["error"] = self.error
+        if self.job_id is not None:
+            out["job_id"] = self.job_id
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WorkflowStepRecord:
         if not isinstance(data, Mapping):
             raise TransportError("expected JSON object for WorkflowStepRecord")
+        raw_job_id = data.get("job_id")
+        job_id: str | None = None
+        if raw_job_id is not None:
+            if not isinstance(raw_job_id, str):
+                raise TransportError("WorkflowStepRecord.job_id must be a string")
+            try:
+                job_id = validate_job_id(raw_job_id)
+            except ValueError as err:
+                raise TransportError(f"invalid WorkflowStepRecord.job_id: {err}") from None
         return cls(
             step_key=str(data["step_key"]),
             attempt=int(data["attempt"]),
@@ -373,6 +398,7 @@ class WorkflowStepRecord:
                 str(data["output_digest"]) if data.get("output_digest") is not None else None
             ),
             error=str(data["error"]) if data.get("error") is not None else None,
+            job_id=job_id,
             updated_at_unix_ms=int(data["updated_at_unix_ms"]),
         )
 
@@ -390,7 +416,29 @@ class WorkflowRunRecord:
     updated_at_unix_ms: int
     idempotency_key: str | None = None
     completed_at_unix_ms: int | None = None
+    runner_job_id: str | None = None
+    runner_attempt: int = 0
     steps: tuple[WorkflowStepRecord, ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "run_id": self.run_id,
+            "tenant_id": self.tenant_id,
+            "workflow_name": self.workflow_name,
+            "workflow_generation": self.workflow_generation,
+            "status": self.status.value,
+            "created_at_unix_ms": self.created_at_unix_ms,
+            "updated_at_unix_ms": self.updated_at_unix_ms,
+            "steps": [step.to_dict() for step in self.steps],
+        }
+        if self.idempotency_key is not None:
+            out["idempotency_key"] = self.idempotency_key
+        if self.completed_at_unix_ms is not None:
+            out["completed_at_unix_ms"] = self.completed_at_unix_ms
+        if self.runner_job_id is not None:
+            out["runner_job_id"] = self.runner_job_id
+            out["runner_attempt"] = self.runner_attempt
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WorkflowRunRecord:
@@ -399,6 +447,27 @@ class WorkflowRunRecord:
         raw_steps = data.get("steps", [])
         if not isinstance(raw_steps, list):
             raise TransportError("WorkflowRunRecord.steps must be a list")
+        raw_runner_job_id = data.get("runner_job_id")
+        runner_job_id: str | None = None
+        if raw_runner_job_id is not None:
+            if not isinstance(raw_runner_job_id, str):
+                raise TransportError("WorkflowRunRecord.runner_job_id must be a string")
+            try:
+                runner_job_id = validate_job_id(raw_runner_job_id)
+            except ValueError as err:
+                raise TransportError(f"invalid WorkflowRunRecord.runner_job_id: {err}") from None
+        raw_runner_attempt = data.get("runner_attempt")
+        if raw_runner_attempt is None:
+            runner_attempt = 0
+        elif (
+            isinstance(raw_runner_attempt, bool)
+            or not isinstance(raw_runner_attempt, int)
+            or raw_runner_attempt < 0
+            or raw_runner_attempt > _U32_MAX
+        ):
+            raise TransportError("invalid WorkflowRunRecord.runner_attempt")
+        else:
+            runner_attempt = raw_runner_attempt
         return cls(
             run_id=str(data["run_id"]),
             tenant_id=int(data["tenant_id"]),
@@ -415,6 +484,8 @@ class WorkflowRunRecord:
                 if data.get("completed_at_unix_ms") is not None
                 else None
             ),
+            runner_job_id=runner_job_id,
+            runner_attempt=runner_attempt,
             steps=tuple(WorkflowStepRecord.from_dict(item) for item in raw_steps),
         )
 
@@ -704,6 +775,50 @@ class WorkflowsMixin:
             )
         return WorkflowRunRecord.from_dict(parsed)
 
+    def claim_workflow_runner(
+        self,
+        name: str,
+        run_id: str,
+        *,
+        job_id: str,
+        attempt: int,
+        tenant_id: int | None = None,
+    ) -> WorkflowRunRecord:
+        """Claim runner ownership for a workflow run
+        (`POST /v1/workflows/<name>/runs/<run_id>/runner`)."""
+        validated_name = validate_workflow_name(name)
+        validated_run_id = validate_run_id(run_id)
+        validated_job_id = validate_job_id(job_id)
+        if (
+            isinstance(attempt, bool)
+            or not isinstance(attempt, int)
+            or attempt < 1
+            or attempt > _U32_MAX
+        ):
+            raise ValueError("`attempt` must be an integer >= 1")
+        tid = _validate_non_zero_tenant_id(tenant_id)
+
+        payload: dict[str, Any] = {
+            "job_id": validated_job_id,
+            "attempt": attempt,
+        }
+        if tid is not None:
+            payload["tenant_id"] = tid
+
+        path = _append_tenant_query(
+            f"/v1/workflows/{validated_name}/runs/{validated_run_id}/runner",
+            tid,
+        )
+        resp = self._request(  # type: ignore[attr-defined]
+            "POST", path, json_body=payload, idempotent=False
+        )
+        parsed = self._try_parse_json(resp)  # type: ignore[attr-defined]
+        if not isinstance(parsed, dict):
+            raise TransportError(
+                "expected JSON object from POST /v1/workflows/<name>/runs/<id>/runner"
+            )
+        return WorkflowRunRecord.from_dict(parsed)
+
     def record_workflow_step(
         self,
         name: str,
@@ -716,6 +831,7 @@ class WorkflowsMixin:
         error: str | None = None,
         attempt: int | None = None,
         complete_run: WorkflowRunRecordStatus | str | None = None,
+        job_id: str | None = None,
     ) -> WorkflowStepCheckpointResponse:
         """Record or advance a durable step checkpoint
         (`POST /v1/workflows/<name>/runs/<run_id>/steps/<step_key>`)."""
@@ -741,6 +857,8 @@ class WorkflowsMixin:
             if target not in (WorkflowRunRecordStatus.SUCCEEDED, WorkflowRunRecordStatus.FAILED):
                 raise ValueError("`complete_run` must be `succeeded` or `failed`")
             payload["complete_run"] = target.value
+        if job_id is not None:
+            payload["job_id"] = validate_job_id(job_id)
 
         path = _append_tenant_query(
             f"/v1/workflows/{validated_name}/runs/{validated_run_id}/steps/{validated_step_key}",

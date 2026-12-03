@@ -28,6 +28,7 @@ from rvisor import (
     MAX_WORKFLOW_RETRIES,
     MAX_WORKFLOW_TIMEOUT_MS,
     NotFoundError,
+    TransportError,
     Workflow,
     WorkflowDefinition,
     WorkflowListResponse,
@@ -50,6 +51,7 @@ from rvisor import (
     validate_workflow_retries,
     validate_workflow_timeout_ms,
 )
+from rvisor.ids import format_job_id
 
 
 class _MockApiServer:
@@ -247,6 +249,201 @@ class WorkflowsUnitTest(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_step_and_run_job_id_roundtrip(self) -> None:
+        runner_job = format_job_id(1, 42)
+        step_job = format_job_id(1, 99)
+
+        step = WorkflowStepRecord(
+            step_key="extract",
+            attempt=1,
+            status=WorkflowStepStatus.SUCCEEDED,
+            updated_at_unix_ms=1005,
+            output_digest="ab" * 32,
+            job_id=step_job,
+        )
+        step_dict = step.to_dict()
+        self.assertEqual(step_dict["job_id"], step_job)
+        self.assertEqual(WorkflowStepRecord.from_dict(step_dict), step)
+
+        step_no_job = WorkflowStepRecord(
+            step_key="extract",
+            attempt=1,
+            status=WorkflowStepStatus.RUNNING,
+            updated_at_unix_ms=1004,
+        )
+        step_no_job_dict = step_no_job.to_dict()
+        self.assertNotIn("job_id", step_no_job_dict)
+        self.assertEqual(WorkflowStepRecord.from_dict(step_no_job_dict), step_no_job)
+
+        run = WorkflowRunRecord(
+            run_id="wfr-0000000000000001",
+            tenant_id=10,
+            workflow_name="etl",
+            workflow_generation=1,
+            status=WorkflowRunRecordStatus.RUNNING,
+            created_at_unix_ms=1000,
+            updated_at_unix_ms=1010,
+            runner_job_id=runner_job,
+            runner_attempt=2,
+            steps=(step,),
+        )
+        run_dict = run.to_dict()
+        self.assertEqual(run_dict["runner_job_id"], runner_job)
+        self.assertEqual(run_dict["runner_attempt"], 2)
+        self.assertEqual(WorkflowRunRecord.from_dict(run_dict), run)
+
+        unclaimed = WorkflowRunRecord(
+            run_id="wfr-0000000000000002",
+            tenant_id=10,
+            workflow_name="etl",
+            workflow_generation=1,
+            status=WorkflowRunRecordStatus.RUNNING,
+            created_at_unix_ms=1000,
+            updated_at_unix_ms=1000,
+        )
+        unclaimed_dict = unclaimed.to_dict()
+        self.assertNotIn("runner_job_id", unclaimed_dict)
+        self.assertNotIn("runner_attempt", unclaimed_dict)
+        parsed_unclaimed = WorkflowRunRecord.from_dict(unclaimed_dict)
+        self.assertIsNone(parsed_unclaimed.runner_job_id)
+        self.assertEqual(parsed_unclaimed.runner_attempt, 0)
+        self.assertEqual(parsed_unclaimed, unclaimed)
+
+        # Malformed server payloads raise TransportError.
+        with self.assertRaises(TransportError):
+            WorkflowStepRecord.from_dict({**step_dict, "job_id": "not-a-job-id"})
+        with self.assertRaises(TransportError):
+            WorkflowRunRecord.from_dict({**run_dict, "runner_job_id": "not-a-job-id"})
+        with self.assertRaises(TransportError):
+            WorkflowRunRecord.from_dict({**run_dict, "runner_attempt": True})
+
+    def test_mock_claim_runner_and_step_job_id(self) -> None:
+        runner_job = format_job_id(2, 100)
+        step_job = format_job_id(2, 101)
+
+        def handler(
+            method: str,
+            path: str,
+            headers: dict[str, str],
+            body: dict[str, Any] | None,
+        ) -> tuple[int, dict[str, Any]]:
+            if (method, path) == (
+                "POST",
+                "/v1/workflows/etl/runs/wfr-0000000000000001/runner",
+            ):
+                if (body or {}).get("attempt") == 1:
+                    return (
+                        200,
+                        {
+                            "run_id": "wfr-0000000000000001",
+                            "tenant_id": 10,
+                            "workflow_name": "etl",
+                            "workflow_generation": 1,
+                            "status": "running",
+                            "created_at_unix_ms": 1,
+                            "updated_at_unix_ms": 2,
+                            "runner_job_id": runner_job,
+                            "runner_attempt": 1,
+                            "steps": [],
+                        },
+                    )
+                return (
+                    409,
+                    {"error": "runner_conflict", "message": "already claimed"},
+                )
+            if (method, path) == (
+                "POST",
+                "/v1/workflows/etl/runs/wfr-0000000000000001/steps/extract",
+            ):
+                return (
+                    200,
+                    {
+                        "run_id": "wfr-0000000000000001",
+                        "tenant_id": 10,
+                        "workflow_name": "etl",
+                        "run_status": "running",
+                        "step": {
+                            "step_key": "extract",
+                            "attempt": 1,
+                            "status": "running",
+                            "job_id": step_job,
+                            "updated_at_unix_ms": 3,
+                        },
+                    },
+                )
+            return (404, {"error": "not_found"})
+
+        srv = _MockApiServer(handler)
+        try:
+            client = Client(srv.url, api_key="k")
+            # Client-side validation rejects invalid inputs before network I/O.
+            with self.assertRaises(ValueError):
+                client.claim_workflow_runner(
+                    "../bad", "wfr-0000000000000001", job_id=runner_job, attempt=1
+                )
+            with self.assertRaises(ValueError):
+                client.claim_workflow_runner("etl", "..", job_id=runner_job, attempt=1)
+            with self.assertRaises(ValueError):
+                client.claim_workflow_runner(
+                    "etl", "wfr-0000000000000001", job_id="bad-job", attempt=1
+                )
+            with self.assertRaises(ValueError):
+                client.claim_workflow_runner(
+                    "etl", "wfr-0000000000000001", job_id=runner_job, attempt=0
+                )
+            with self.assertRaises(ValueError):
+                client.claim_workflow_runner(
+                    "etl", "wfr-0000000000000001", job_id=runner_job, attempt=True
+                )
+            with self.assertRaises(ValueError):
+                client.claim_workflow_runner(
+                    "etl", "wfr-0000000000000001", job_id=runner_job, attempt=1, tenant_id=0
+                )
+            with self.assertRaises(ValueError):
+                client.record_workflow_step(
+                    "etl",
+                    "wfr-0000000000000001",
+                    "extract",
+                    status=WorkflowStepStatus.RUNNING,
+                    job_id="bad-job",
+                )
+            self.assertEqual(len(srv.requests), 0)
+
+            claimed = client.claim_workflow_runner(
+                "etl", "wfr-0000000000000001", job_id=runner_job, attempt=1
+            )
+            self.assertEqual(claimed.runner_job_id, runner_job)
+            self.assertEqual(claimed.runner_attempt, 1)
+
+            with self.assertRaises(ApiError) as ctx:
+                client.claim_workflow_runner(
+                    "etl", "wfr-0000000000000001", job_id=runner_job, attempt=2
+                )
+            self.assertEqual(ctx.exception.status, 409)
+
+            ckpt = client.record_workflow_step(
+                "etl",
+                "wfr-0000000000000001",
+                "extract",
+                status=WorkflowStepStatus.RUNNING,
+                attempt=1,
+                job_id=step_job,
+            )
+            self.assertEqual(ckpt.step.job_id, step_job)
+            client.close()
+
+            self.assertEqual(len(srv.requests), 3)
+            self.assertEqual(
+                srv.requests[0][3],
+                {"job_id": runner_job, "attempt": 1},
+            )
+            self.assertEqual(
+                srv.requests[2][3],
+                {"status": "running", "attempt": 1, "job_id": step_job},
+            )
+        finally:
+            srv.close()
+
 
 class WorkflowsLiveApiTest(unittest.TestCase):
     def test_live_api_workflows_end_to_end(self) -> None:
@@ -340,12 +537,52 @@ class WorkflowsLiveApiTest(unittest.TestCase):
 
                     client_a.patch_workflow("nightly-etl", enabled=True)
 
-                    # 3. Start run with idempotency_key deduplication & durable steps
+                    # 3. Start run with idempotency_key deduplication, runner claim & durable steps
                     run1 = client_a.start_workflow_run("nightly-etl", idempotency_key="py-idem-1")
+                    self.assertIsNone(run1.runner_job_id)
+                    self.assertEqual(run1.runner_attempt, 0)
                     run1_dup = client_a.start_workflow_run(
                         "nightly-etl", idempotency_key="py-idem-1"
                     )
                     self.assertEqual(run1.run_id, run1_dup.run_id)
+
+                    runner_a = format_job_id(1, 3001)
+                    runner_b = format_job_id(1, 3002)
+                    step_job = format_job_id(1, 4001)
+
+                    claimed_a1 = client_a.claim_workflow_runner(
+                        "nightly-etl", run1.run_id, job_id=runner_a, attempt=1
+                    )
+                    self.assertEqual(claimed_a1.runner_job_id, runner_a)
+                    self.assertEqual(claimed_a1.runner_attempt, 1)
+
+                    # Idempotent retry succeeds.
+                    claimed_a1_retry = client_a.claim_workflow_runner(
+                        "nightly-etl", run1.run_id, job_id=runner_a, attempt=1
+                    )
+                    self.assertEqual(claimed_a1_retry.runner_job_id, runner_a)
+                    self.assertEqual(claimed_a1_retry.runner_attempt, 1)
+
+                    # Different runner at same attempt -> 409 runner_conflict.
+                    with self.assertRaises(ApiError) as ctx:
+                        client_a.claim_workflow_runner(
+                            "nightly-etl", run1.run_id, job_id=runner_b, attempt=1
+                        )
+                    self.assertEqual(ctx.exception.status, 409)
+
+                    # Takeover at attempt 2 succeeds.
+                    claimed_b2 = client_a.claim_workflow_runner(
+                        "nightly-etl", run1.run_id, job_id=runner_b, attempt=2
+                    )
+                    self.assertEqual(claimed_b2.runner_job_id, runner_b)
+                    self.assertEqual(claimed_b2.runner_attempt, 2)
+
+                    # Stale attempt 1 -> 409 stale_runner_attempt.
+                    with self.assertRaises(ApiError) as ctx:
+                        client_a.claim_workflow_runner(
+                            "nightly-etl", run1.run_id, job_id=runner_a, attempt=1
+                        )
+                    self.assertEqual(ctx.exception.status, 409)
 
                     digest = "0123456789abcdef" * 4
                     ckpt = client_a.record_workflow_step(
@@ -355,9 +592,16 @@ class WorkflowsLiveApiTest(unittest.TestCase):
                         status=WorkflowStepStatus.SUCCEEDED,
                         attempt=1,
                         output_digest=digest,
+                        job_id=step_job,
                     )
                     self.assertEqual(ckpt.step.output_digest, digest)
+                    self.assertEqual(ckpt.step.job_id, step_job)
                     self.assertEqual(ckpt.run_status, WorkflowRunRecordStatus.RUNNING)
+
+                    fetched_run = client_a.get_workflow_run("nightly-etl", run1.run_id)
+                    self.assertEqual(fetched_run.runner_job_id, runner_b)
+                    self.assertEqual(fetched_run.runner_attempt, 2)
+                    self.assertEqual(fetched_run.steps[0].job_id, step_job)
 
                     done = client_a.record_workflow_step(
                         "nightly-etl",
@@ -368,6 +612,13 @@ class WorkflowsLiveApiTest(unittest.TestCase):
                         complete_run=WorkflowRunRecordStatus.SUCCEEDED,
                     )
                     self.assertEqual(done.run_status, WorkflowRunRecordStatus.SUCCEEDED)
+
+                    # Terminal run refuses further runner claims (409).
+                    with self.assertRaises(ApiError) as ctx:
+                        client_a.claim_workflow_runner(
+                            "nightly-etl", run1.run_id, job_id=runner_b, attempt=3
+                        )
+                    self.assertEqual(ctx.exception.status, 409)
 
                     # 4. Tenant isolation & admin /v1/internal/workflows
                     with self.assertRaises(NotFoundError):

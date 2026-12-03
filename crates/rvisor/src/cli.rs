@@ -4825,6 +4825,16 @@ fn cmd_workflow(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit
                 .map_err(CliExit::from_sdk)?;
             if global.json {
                 println!("{}", resp.to_json_value().to_json_string());
+            } else if let Some(job_id) = resp.step.job_id {
+                println!(
+                    "step {} attempt={} status={} job_id={} run={} run_status={}",
+                    resp.step.step_key,
+                    resp.step.attempt,
+                    resp.step.status.as_str(),
+                    job_id,
+                    resp.run_id,
+                    resp.run_status.as_str()
+                );
             } else {
                 println!(
                     "step {} attempt={} status={} run={} run_status={}",
@@ -4885,13 +4895,28 @@ fn print_workflow_run(run: &WorkflowRun, json: bool) {
         if let Some(ref idem) = run.idempotency_key {
             println!("  idempotency_key: {idem}");
         }
-        for step in &run.steps {
+        if let Some(runner_job_id) = run.runner_job_id {
             println!(
-                "  step {}: attempt={} status={}",
-                step.step_key,
-                step.attempt,
-                step.status.as_str()
+                "  runner_job_id: {runner_job_id} (attempt={})",
+                run.runner_attempt
             );
+        }
+        for step in &run.steps {
+            if let Some(job_id) = step.job_id {
+                println!(
+                    "  step {}: attempt={} status={} job_id={job_id}",
+                    step.step_key,
+                    step.attempt,
+                    step.status.as_str()
+                );
+            } else {
+                println!(
+                    "  step {}: attempt={} status={}",
+                    step.step_key,
+                    step.attempt,
+                    step.status.as_str()
+                );
+            }
         }
     }
 }
