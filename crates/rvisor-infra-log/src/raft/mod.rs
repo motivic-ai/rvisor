@@ -7,7 +7,7 @@
 //!   Raft §6 dynamic membership changes, and log compaction / `InstallSnapshot`).
 //! - [`wal`]: Dedicated async group-commit WAL writer thread + atomic snapshot
 //!   persistence (`RVLW` / `RVLS` CRC-32 framed format).
-//! - [`wire`] & [`transport`]: Stream-safe `RVRF` v1 binary wire framing and
+//! - [`wire`] & [`transport`]: Stream-safe `RVRF` v3 binary wire framing and
 //!   persistent `TCP_NODELAY` transport with bounded per-peer outbound queues.
 //! - [`node`]: Generic reusable [`RaftNode<S>`] and [`ReplicatedLog`] trait shared
 //!   across request-log shards (C1), worker membership (C0), and volumes (M9).
@@ -32,8 +32,8 @@ pub use core::{
     Role, Snapshot,
 };
 pub use node::{
-    BoundRaftNode, CommitReceipt, NoopStateMachine, RaftConfig, RaftNode, ReplicatedLog,
-    StateMachine,
+    BoundRaftNode, CommitReceipt, NoopStateMachine, PendingProposal, RaftConfig, RaftNode,
+    ReplicatedLog, StateMachine,
 };
 pub use shard::{
     CreateBatchItem, CreateBatchOutcome, ReplicatedShardLog, ShardCommand, ShardStateMachine,
@@ -41,7 +41,7 @@ pub use shard::{
 pub use transport::{
     DEFAULT_RAFT_TLS_SERVER_NAME, PartitionControl, RaftPeerMtlsConfig, TcpTransport,
 };
-pub use wal::{RaftWal, WalDurability, WalWriter};
+pub use wal::{RaftWal, WAL_EXTENT, WalDurability, WalGrowth, WalWriter};
 pub use wire::{
     ClusterConfig, ConfChange, DEFAULT_SNAPSHOT_CHUNK_BYTES, EntryKind, LogEntry,
     MAX_APPEND_ENTRIES_BYTES, MAX_PROPOSAL_BYTES, MAX_RAFT_FRAME_PAYLOAD, MAX_SNAPSHOT_BYTES,

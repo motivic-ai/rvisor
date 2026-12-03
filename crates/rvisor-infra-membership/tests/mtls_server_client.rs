@@ -84,16 +84,19 @@ fn bootstrap_authority(trust_domain: &str, now: i64) -> TwoLoopAuthority {
 
 fn sample_join_request(identity: &str, listen_addr: &str) -> JoinRequest {
     JoinRequest {
-        min_protocol_version: 1,
-        max_protocol_version: 1,
+        min_protocol_version: rvisor_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+        max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
         identity: identity.to_owned(),
         listen_addr: listen_addr.to_owned(),
+        tunnel_addr: String::new(),
         probe: HostProbe {
             arch: HostArch::X86_64,
             cpu_feature_fingerprint: [0x11; 32],
             total_memory_mib: 16_384,
             total_cpu_millis: 4_000,
             has_kvm: true,
+            vivid: false,
+            vivid_partial_restore: false,
             reclaimable: false,
             reclaim_notice_ms: 0,
             gpu_count: 0,

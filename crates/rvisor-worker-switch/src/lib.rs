@@ -11,7 +11,9 @@ pub mod cli;
 pub mod crypto;
 pub mod dns;
 pub mod gso;
+mod hold;
 pub mod location;
+pub mod location_resolver;
 pub mod nic;
 pub mod policy;
 pub mod policy_spec;
@@ -32,27 +34,34 @@ pub use address::{
 };
 pub use cli::run_cli;
 pub use crypto::{
-    AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN, CryptoError, SHA256_LEN, Sha256, aead_open,
-    aead_open_in_place, aead_seal, aead_seal_in_place, chacha20_block, chacha20_xor_in_place,
-    ct_eq, derive_subkey, hmac_sha256, hmac_sha256_parts, poly1305_mac, sha256, verify_hmac_sha256,
-    verify_hmac_sha256_parts,
+    AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_TAG_LEN, CryptoError, INTRA_REGION_MAC_LABEL, SHA256_LEN,
+    Sha256, aead_open, aead_open_in_place, aead_seal, aead_seal_in_place, chacha20_block,
+    chacha20_xor_in_place, ct_eq, derive_subkey, hmac_sha256, hmac_sha256_parts,
+    intra_region_mac_key, poly1305_mac, sha256, verify_hmac_sha256, verify_hmac_sha256_parts,
 };
 pub use dns::{
     AliasDirectory, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_AAAA, DNS_TYPE_ANY, DNS_TYPE_CNAME,
-    DNS_TYPE_HTTPS, DNS_TYPE_OPT, DNS_TYPE_SVCB, DnsError, DnsMessage, DnsProxy, DnsProxyOutcome,
+    DNS_TYPE_DNAME, DNS_TYPE_HTTPS, DNS_TYPE_MX, DNS_TYPE_NS, DNS_TYPE_OPT, DNS_TYPE_PTR,
+    DNS_TYPE_SOA, DNS_TYPE_SRV, DNS_TYPE_SVCB, DnsError, DnsMessage, DnsProxy, DnsProxyOutcome,
     DnsQuestion, DnsRecord, EDNS0_UDP_PAYLOAD_SIZE, InMemoryAliasDirectory, MockUpstreamResolver,
-    RCODE_FORMERR, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL, SVC_PARAM_KEY_ECH,
-    SystemUpstreamResolver, TcpDnsTable, UdpUpstreamResolver, UpstreamResolver, build_dns_query,
-    build_svcb_rdata, build_udp_dns_reply, encode_dns_name, parse_resolv_conf,
-    strip_ech_from_svcb_rdata, svcb_rdata_has_ech,
+    RCODE_FORMERR, RCODE_NOERROR, RCODE_NOTIMP, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL,
+    SVC_PARAM_KEY_ECH, SystemUpstreamResolver, TcpDnsOutcome, TcpDnsTable, UdpUpstreamResolver,
+    UpstreamResolver, build_dns_query, build_svcb_rdata, build_udp_dns_reply, encode_dns_name,
+    parse_resolv_conf, strip_ech_from_svcb_rdata, svcb_rdata_has_ech,
 };
 pub use gso::{
     DEFAULT_IPV4_MSS, DEFAULT_IPV6_MSS, GroTable, MAX_GRO_IPV4_TOTAL, MAX_GRO_IPV6_PAYLOAD,
     segment_tcp_gso, segment_tcp_packet,
 };
 pub use location::{
-    InMemoryLocationDirectory, LocationCache, LocationEntry, LocationLookup, MAX_MESH_MEMBERSHIPS,
-    MESH_ID_BIT, MeshSet, MeshSetError,
+    InMemoryLocationDirectory, LocationAnswer, LocationCache, LocationEntry, LocationLookup,
+    MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, MeshMemberships, MeshNames, MeshSet, MeshSetError,
+};
+pub use location_resolver::{
+    DEFAULT_ERROR_BACKOFF, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_PENDING,
+    DEFAULT_MAX_PENDING_PER_REQUESTER, DEFAULT_MAX_STALE, DEFAULT_NEGATIVE_TTL,
+    DEFAULT_REFRESH_AFTER, DEFAULT_WORKERS, LocationFetch, LocationFetchError,
+    LocationResolverConfig, LocationResolverStats, ResolvingLocationDirectory,
 };
 pub use nic::{
     DEFAULT_RING_CAPACITY, InMemoryNicPort, MAX_NIC_PAYLOAD_LEN, MIN_NIC_PROTOCOL_VERSION,
@@ -86,7 +95,9 @@ pub use shm_nic::{
     nic_frame_to_meta,
 };
 pub use switch::{
-    CaptureEgressSink, EgressPacket, EgressRefusal, EgressReturn, EgressSink, EgressUplink,
+    CaptureEgressSink, DEFAULT_LOCATION_HOLD_BYTES_PER_SANDBOX, DEFAULT_LOCATION_HOLD_BYTES_TOTAL,
+    DEFAULT_LOCATION_HOLD_FRAMES_PER_SANDBOX, DEFAULT_LOCATION_HOLD_FRAMES_TOTAL,
+    DEFAULT_LOCATION_HOLD_MS, EgressPacket, EgressRefusal, EgressReturn, EgressSink, EgressUplink,
     ImportedSandboxState, MAX_EDGE_INGRESS_PEERS, ManualClock, MonotonicClock, MoveInSummary,
     MoveOutSummary, ReturnError, SandboxRegistration, Switch, SwitchConfig, SwitchError,
     SwitchStats, SystemMonotonicClock,
@@ -101,8 +112,8 @@ pub use tunnel::{
     encode_unknown_sandbox_frame, is_supported_tunnel_version, negotiate_tunnel_version,
 };
 pub use upgrade::{
-    SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION, StandbySwitch, SwitchUpgradeError,
-    UpgradeCommitSummary, UpgradePeerPolicy, UpgradePrepareSummary, decode_egress_policy,
-    encode_egress_policy,
+    ImportedSwitch, LeftOutJob, SWITCH_UPGRADE_MAGIC, SWITCH_UPGRADE_VERSION, StandbySwitch,
+    SwitchUpgradeError, UpgradeCommitSummary, UpgradePeerPolicy, UpgradePrepareSummary,
+    decode_egress_policy, encode_egress_policy,
 };
 pub use uplink::{HostSocketUplink, HostUplinkConfig, HostUplinkStats};

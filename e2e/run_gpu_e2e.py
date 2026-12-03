@@ -77,6 +77,12 @@ CARD_INFO_SIZE = 72
 CARD_INFO_COUNT = 32
 CARD_INFO_LEN = CARD_INFO_COUNT * CARD_INFO_SIZE
 NV_ESC_CARD_INFO_IOWR = (3 << 30) | (CARD_INFO_LEN << 16) | (0x46 << 8) | 0xC8
+NV_ESC_RM_FREE_IOWR = (3 << 30) | (16 << 16) | (0x46 << 8) | 0x29
+NV_ESC_RM_CONTROL_IOWR = (3 << 30) | (32 << 16) | (0x46 << 8) | 0x2A
+NV_ESC_RM_ALLOC_IOWR = (3 << 30) | (48 << 16) | (0x46 << 8) | 0x2B
+NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID = 0x275
+UUID_PARAMS_OFFSET = 64  # the control's parameters follow NVOS54_PARAMETERS, 64-byte aligned
+UUID_PARAMS_LEN = 268
 
 # ELF64 constants
 ELF_ET_EXEC = 2
@@ -267,7 +273,7 @@ def _build_card_info_table() -> bytes:
 
 
 class ScriptedGpuBroker:
-    """In-process scripted RVGI broker answering `NV_ESC_CARD_INFO` over UDS (no SHM ring)."""
+    """In-process scripted RVGI broker answering the warden's start checks over UDS (no SHM ring)."""
 
     def __init__(self, socket_path: str, dev_dir: str) -> None:
         self.socket_path = socket_path
@@ -295,6 +301,7 @@ class ScriptedGpuBroker:
         self.open_paths: list[str] = []
         self.ioctl_count = 0
         self.card_info_served = 0
+        self.uuid_served = 0
         self.detached = False
         self.disconnected = threading.Event()
         self.errors: list[str] = []
@@ -352,6 +359,34 @@ class ScriptedGpuBroker:
         detail_bytes = detail.encode("utf-8")
         payload = struct.pack("<IiI", code, err_no, len(detail_bytes)) + detail_bytes
         _send_rvgi_frame(conn, MSG_ERROR, payload, corr_id)
+
+    def _serve_uuid_check(self, request: int, off: int, length: int) -> bool:
+        """The root-client calls of the warden's start: allocate, the card's UUID, free."""
+        if (
+            request == NV_ESC_RM_ALLOC_IOWR
+            and length == 48
+            and struct.unpack_from("<IIII", self.arena_mm, off) == (0, 0, 0, 0x41)  # NV01_ROOT_CLIENT
+        ):
+            struct.pack_into("<I", self.arena_mm, off + 8, 1)  # hObjectNew
+        elif (
+            request == NV_ESC_RM_CONTROL_IOWR
+            and length == UUID_PARAMS_OFFSET + UUID_PARAMS_LEN
+            and struct.unpack_from("<III", self.arena_mm, off) == (1, 1, NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID)
+            and struct.unpack_from("<Q", self.arena_mm, off + 16)[0] == DEFAULT_ARENA_BASE + off + UUID_PARAMS_OFFSET
+            and struct.unpack_from("<I", self.arena_mm, off + 24)[0] == UUID_PARAMS_LEN
+            and struct.unpack_from("<II", self.arena_mm, off + UUID_PARAMS_OFFSET) == (0x100, 2)  # gpuId, binary
+        ):
+            params = off + UUID_PARAMS_OFFSET
+            self.arena_mm[params + 8 : params + 24] = bytes.fromhex(SCRIPTED_HOST_UUID[4:].replace("-", ""))
+            struct.pack_into("<I", self.arena_mm, params + 264, 16)  # uuidStrLen
+            self.uuid_served += 1
+        elif not (
+            request == NV_ESC_RM_FREE_IOWR
+            and length == 16
+            and struct.unpack_from("<III", self.arena_mm, off) == (1, 1, 1)
+        ):
+            return False
+        return True
 
     def _handle_conn(self, conn: socket.socket) -> None:
         conn.settimeout(0.2)
@@ -427,6 +462,12 @@ class ScriptedGpuBroker:
                 ):
                     self.arena_mm[arena_offset : arena_offset + arena_len] = card_table
                     self.card_info_served += 1
+                    _send_rvgi_frame(conn, MSG_IOCTL_RESULT, struct.pack("<i", 0), corr_id)
+                elif (
+                    path.endswith("/nvidiactl")
+                    and arena_offset + arena_len <= SCRIPTED_ARENA_SIZE
+                    and self._serve_uuid_check(request, arena_offset, arena_len)
+                ):
                     _send_rvgi_frame(conn, MSG_IOCTL_RESULT, struct.pack("<i", 0), corr_id)
                 else:
                     self._send_error(conn, corr_id, BROKER_ERR_OS, errno.ENOTTY, "unsupported scripted ioctl")
@@ -1072,6 +1113,8 @@ def case_warden_live_broker_and_driver_layer(
                 )
             if broker.card_info_served < 1:
                 raise AssertionError(f"expected NV_ESC_CARD_INFO ioctl on broker, got {broker.card_info_served}")
+            if broker.uuid_served < 1:
+                raise AssertionError("the warden did not ask the broker for the card's UUID")
             opened_names = {os.path.basename(p) for p in broker.open_paths}
             for req_dev in ("nvidiactl", "nvidia-uvm", "nvidia0"):
                 if req_dev not in opened_names:

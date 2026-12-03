@@ -255,6 +255,7 @@ impl BenchServiceState {
             ROOT_INODE,
             BenchInode {
                 attr: InodeAttr {
+                    symlink_target: None,
                     inode: ROOT_INODE,
                     parent: ROOT_INODE,
                     kind: FileKind::Directory,
@@ -473,6 +474,7 @@ impl BenchVolumeService {
                 let ino = st.next_ino;
                 st.next_ino += 1;
                 let attr = InodeAttr {
+                    symlink_target: None,
                     inode: ino,
                     parent,
                     kind: FileKind::Regular,
@@ -522,6 +524,7 @@ impl BenchVolumeService {
                 let ino = st.next_ino;
                 st.next_ino += 1;
                 let attr = InodeAttr {
+                    symlink_target: None,
                     inode: ino,
                     parent,
                     kind: FileKind::Directory,
@@ -736,6 +739,7 @@ impl BenchVolumeService {
                 st.dir_leases
                     .insert(dir_inode, (job_id, epoch, BTreeSet::new()));
                 Ok(VolumeResponse::DirLeaseGranted {
+                    ownership: Default::default(),
                     epoch,
                     ino_start,
                     ino_count: reserved_ino_count,
@@ -770,6 +774,7 @@ impl BenchVolumeService {
                                 inode,
                                 BenchInode {
                                     attr: InodeAttr {
+                                        symlink_target: None,
                                         inode,
                                         parent,
                                         kind: FileKind::Regular,
@@ -806,6 +811,7 @@ impl BenchVolumeService {
                                 inode,
                                 BenchInode {
                                     attr: InodeAttr {
+                                        symlink_target: None,
                                         inode,
                                         parent,
                                         kind: FileKind::Directory,
@@ -829,6 +835,9 @@ impl BenchVolumeService {
                                 nested.insert(inode);
                             }
                             applied += 1;
+                        }
+                        DirBatchOp::Symlink { .. } => {
+                            unreachable!("benchmark does not create symlinks")
                         }
                         DirBatchOp::Unlink { parent, name, .. } => {
                             if let Some(ino) = st
@@ -927,8 +936,8 @@ impl VolumeBackendHarness {
 
         assert_eq!(
             transport.handshake().expect("RVVM handshake"),
-            1,
-            "expected RVVM protocol v1"
+            rvisor_warden_volume::VOLUME_PROTO_VERSION,
+            "expected current RVVM protocol version"
         );
 
         let blobs = Arc::new(LocalDirBlobBridge { store });

@@ -13,8 +13,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,8 +24,8 @@ use rvisor_ring::{
     HEADER_OFF_MAX_MSG_LEN, HEADER_OFF_TAIL, HEADER_OFF_VERSION, MAX_CAPACITY, MAX_FDS_PER_MSG,
     MIN_CAPACITY, MemfdRegion, NIC_FLAG_DEDICATED_INGRESS, NIC_FLAG_EGRESS, NIC_FLAG_GSO,
     NIC_FLAG_TX_CSUM, NIC_MAX_GSO_PAYLOAD_LEN, NicFrameMeta, RING_VERSION, RingConfig,
-    RingConsumer, RingError, RingPair, RingPairConfig, RingProducer, ShmRing, peer_cred,
-    recv_all_fds, recv_fds, send_all_fds, send_fds,
+    RingConsumer, RingError, RingPair, RingPairConfig, RingProducer, ShmRing, SpinPolicy,
+    peer_cred, recv_all_fds, recv_fds, send_all_fds, send_fds,
 };
 
 /// Unique per-test temporary directory removed automatically on drop.
@@ -498,7 +498,7 @@ fn adversarial_corrupted_header_rejected_on_attach() {
         let (_p, _c, attach_fd, region, wrx, wtx) = make_corruptible();
         region.write_at(HEADER_OFF_MAGIC, b"XXXX").unwrap();
         assert!(matches!(
-            RingConsumer::attach(attach_fd, wrx, wtx, 0),
+            RingConsumer::attach(attach_fd, wrx, wtx, SpinPolicy::Iters(0)),
             Err(RingError::Corrupted(_))
         ));
     }
@@ -510,7 +510,7 @@ fn adversarial_corrupted_header_rejected_on_attach() {
             .write_at(HEADER_OFF_VERSION, &bad_ver.to_le_bytes())
             .unwrap();
         assert!(matches!(
-            RingConsumer::attach(attach_fd, wrx, wtx, 0),
+            RingConsumer::attach(attach_fd, wrx, wtx, SpinPolicy::Iters(0)),
             Err(RingError::UnsupportedVersion { found, .. }) if found == bad_ver
         ));
     }
@@ -522,7 +522,7 @@ fn adversarial_corrupted_header_rejected_on_attach() {
             .write_at(HEADER_OFF_FLAGS, &1u16.to_le_bytes())
             .unwrap();
         assert!(matches!(
-            RingConsumer::attach(attach_fd, wrx, wtx, 0),
+            RingConsumer::attach(attach_fd, wrx, wtx, SpinPolicy::Iters(0)),
             Err(RingError::Corrupted(_))
         ));
     }
@@ -534,7 +534,7 @@ fn adversarial_corrupted_header_rejected_on_attach() {
             .write_at(HEADER_OFF_CAPACITY, &5000u32.to_le_bytes())
             .unwrap();
         assert!(matches!(
-            RingConsumer::attach(attach_fd, wrx, wtx, 0),
+            RingConsumer::attach(attach_fd, wrx, wtx, SpinPolicy::Iters(0)),
             Err(RingError::Corrupted(_))
         ));
     }
@@ -546,7 +546,7 @@ fn adversarial_corrupted_header_rejected_on_attach() {
             .write_at(HEADER_OFF_CAPACITY, &(MIN_CAPACITY * 4).to_le_bytes())
             .unwrap();
         assert!(matches!(
-            RingConsumer::attach(attach_fd, wrx, wtx, 0),
+            RingConsumer::attach(attach_fd, wrx, wtx, SpinPolicy::Iters(0)),
             Err(RingError::Corrupted(_))
         ));
     }
@@ -558,7 +558,7 @@ fn adversarial_corrupted_header_rejected_on_attach() {
             .write_at(HEADER_OFF_MAX_MSG_LEN, &MIN_CAPACITY.to_le_bytes())
             .unwrap();
         assert!(matches!(
-            RingConsumer::attach(attach_fd, wrx, wtx, 0),
+            RingConsumer::attach(attach_fd, wrx, wtx, SpinPolicy::Iters(0)),
             Err(RingError::Corrupted(_))
         ));
     }
@@ -570,7 +570,7 @@ fn adversarial_corrupted_header_rejected_on_attach() {
             .write_at(HEADER_OFF_DATA_OFFSET, &192u32.to_le_bytes())
             .unwrap();
         assert!(matches!(
-            RingConsumer::attach(attach_fd, wrx, wtx, 0),
+            RingConsumer::attach(attach_fd, wrx, wtx, SpinPolicy::Iters(0)),
             Err(RingError::Corrupted(_))
         ));
     }
@@ -582,7 +582,7 @@ fn adversarial_corrupted_header_rejected_on_attach() {
             .write_at(HEADER_OFF_TAIL, &64u64.to_ne_bytes())
             .unwrap();
         assert!(matches!(
-            RingConsumer::attach(attach_fd, wrx, wtx, 0),
+            RingConsumer::attach(attach_fd, wrx, wtx, SpinPolicy::Iters(0)),
             Err(RingError::Corrupted(_))
         ));
     }
@@ -612,7 +612,7 @@ fn adversarial_corrupted_header_rejected_on_attach() {
                 unsealed.into_fd(),
                 w1.as_fd().try_clone_to_owned().unwrap(),
                 w2.as_fd().try_clone_to_owned().unwrap(),
-                0
+                SpinPolicy::Iters(0)
             ),
             Err(RingError::Corrupted(_))
         ));
@@ -942,7 +942,9 @@ fn ring_pair_create_and_handshake_over_unix_socket() {
     let (server_sock, _) = listener.accept().unwrap();
 
     let server_thread = thread::spawn(move || {
-        let mut ep = RingPair::attach_from_peer(&server_sock, DEFAULT_SPIN_ITERS).unwrap();
+        let mut ep =
+            RingPair::attach_from_peer(&server_sock, SpinPolicy::Iters(DEFAULT_SPIN_ITERS))
+                .unwrap();
         assert_eq!(ep.rx().capacity(), 8 * 1024);
         assert_eq!(ep.tx().capacity(), 16 * 1024);
         assert_eq!(ep.peer_cred().unwrap().pid, std::process::id() as i32);
@@ -996,7 +998,8 @@ fn cross_process_helper() {
     };
 
     let stream = UnixStream::connect(&sock_path).expect("child connect to parent socket");
-    let mut ep = RingPair::attach_from_peer(&stream, 0).expect("child attach_from_peer");
+    let mut ep =
+        RingPair::attach_from_peer(&stream, SpinPolicy::Iters(0)).expect("child attach_from_peer");
 
     // Echo 50 messages over the shared-memory rings with spin_iters=0 (real cross-process eventfd).
     let mut buf = Vec::new();
@@ -1353,8 +1356,9 @@ fn standby_attach_rollback_leaves_ring_untouched_and_commit_hands_over_cleanly()
 
     // 1. Standby consumer attaches, then dies/drops BEFORE commit -> active ring is untouched!
     let (shm_fd, w_rx, w_tx) = rx.try_clone_handover_fds().unwrap();
-    let failed_standby = RingConsumer::attach_standby(shm_fd, w_rx, w_tx, DEFAULT_SPIN_ITERS)
-        .expect("attach standby consumer");
+    let failed_standby =
+        RingConsumer::attach_standby(shm_fd, w_rx, w_tx, SpinPolicy::Iters(DEFAULT_SPIN_ITERS))
+            .expect("attach standby consumer");
     drop(failed_standby);
     assert!(
         !tx.is_closed() && !rx.is_closed(),
@@ -1369,8 +1373,9 @@ fn standby_attach_rollback_leaves_ring_untouched_and_commit_hands_over_cleanly()
     // 2. Successful blue-green commit: standby attaches, old consumer retires via
     // `detach_for_handover`, standby commits and picks up msg-3 + msg-4 seamlessly!
     let (shm_fd, w_rx, w_tx) = rx.try_clone_handover_fds().unwrap();
-    let standby_rx = RingConsumer::attach_standby(shm_fd, w_rx, w_tx, DEFAULT_SPIN_ITERS)
-        .expect("attach standby consumer 2");
+    let standby_rx =
+        RingConsumer::attach_standby(shm_fd, w_rx, w_tx, SpinPolicy::Iters(DEFAULT_SPIN_ITERS))
+            .expect("attach standby consumer 2");
     rx.detach_for_handover();
     let mut new_rx = standby_rx.commit().expect("commit standby consumer");
 
@@ -1382,12 +1387,16 @@ fn standby_attach_rollback_leaves_ring_untouched_and_commit_hands_over_cleanly()
 
     // 3. Producer standby rollback + commit works symmetrically.
     let (p_shm, p_rx, p_tx) = tx.try_clone_handover_fds().unwrap();
-    let aborted_prod = RingProducer::attach_standby(p_shm, p_rx, p_tx, DEFAULT_SPIN_ITERS).unwrap();
+    let aborted_prod =
+        RingProducer::attach_standby(p_shm, p_rx, p_tx, SpinPolicy::Iters(DEFAULT_SPIN_ITERS))
+            .unwrap();
     drop(aborted_prod);
     assert!(!tx.is_closed() && !new_rx.is_closed());
 
     let (p_shm, p_rx, p_tx) = tx.try_clone_handover_fds().unwrap();
-    let standby_prod = RingProducer::attach_standby(p_shm, p_rx, p_tx, DEFAULT_SPIN_ITERS).unwrap();
+    let standby_prod =
+        RingProducer::attach_standby(p_shm, p_rx, p_tx, SpinPolicy::Iters(DEFAULT_SPIN_ITERS))
+            .unwrap();
     tx.detach_for_handover();
     let mut new_tx = standby_prod.commit().expect("commit standby producer");
     new_tx.try_push(b"msg-5-from-new-tx").unwrap();
@@ -1438,6 +1447,170 @@ fn endpoint_blocking_calls_fail_fast_when_peer_dies_without_closing_rings() {
     assert!(
         t0.elapsed() < Duration::from_secs(2),
         "took {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn spin_iters_builder_sets_iteration_policy() {
+    let cfg = RingConfig::default();
+    assert_eq!(
+        cfg.with_spin_iters(37),
+        cfg.with_spin(SpinPolicy::Iters(37))
+    );
+}
+
+#[test]
+fn created_and_attached_rings_use_their_configured_spin_policies() {
+    let policy = SpinPolicy::Duration(Duration::from_micros(20));
+    let cfg = RingConfig::default().with_spin(policy);
+    let (prod, mut cons) = ShmRing::create_pair(cfg).unwrap();
+    assert_eq!(prod.spin_policy(), policy);
+    assert_eq!(cons.spin_policy(), policy);
+
+    let (sender, receiver) = UnixStream::pair().unwrap();
+    let resp_policy = SpinPolicy::Iters(7);
+    let pair = RingPairConfig::new(cfg, cfg.with_spin(resp_policy)).unwrap();
+    let local = RingPair::send_to_peer(&sender, pair).unwrap();
+    let peer_policy = SpinPolicy::Duration(Duration::from_micros(5));
+    let mut peer = RingPair::attach_from_peer(&receiver, peer_policy).unwrap();
+    assert_eq!(local.tx().spin_policy(), policy);
+    assert_eq!(local.rx().spin_policy(), resp_policy);
+    assert_eq!(peer.tx().spin_policy(), peer_policy);
+    assert_eq!(peer.rx().spin_policy(), peer_policy);
+
+    // Each empty consumer exhausts its timeout within its configured spin budget.
+    for rx in [&mut cons, peer.rx_mut()] {
+        let timeout = Duration::from_micros(3);
+        let start = Instant::now();
+        assert!(matches!(
+            rx.pop_blocking(&mut Vec::new(), Some(timeout)),
+            Err(RingError::TimedOut)
+        ));
+        assert!(start.elapsed() >= timeout);
+        assert_eq!(rx.wake_count(), 0);
+    }
+}
+
+#[test]
+fn spin_duration_zero_behaves_like_spin_iters_zero() {
+    let cfg = RingConfig::new(MIN_CAPACITY, 1024).unwrap();
+    let (mut prod, mut cons) = ShmRing::create_pair(cfg).unwrap();
+    assert_eq!(cons.spin_policy(), SpinPolicy::Iters(DEFAULT_SPIN_ITERS));
+    assert_eq!(prod.spin_policy(), SpinPolicy::Iters(DEFAULT_SPIN_ITERS));
+
+    cons.set_spin_duration(Duration::ZERO);
+    prod.set_spin_duration(Duration::ZERO);
+    assert_eq!(cons.spin_policy(), SpinPolicy::Duration(Duration::ZERO));
+    assert_eq!(prod.spin_policy(), SpinPolicy::Duration(Duration::ZERO));
+
+    let mut out = Vec::new();
+    assert!(matches!(
+        cons.pop_blocking(&mut out, Some(Duration::ZERO)),
+        Err(RingError::TimedOut)
+    ));
+    assert_eq!(cons.wake_count(), 0);
+
+    let t0 = Instant::now();
+    assert!(matches!(
+        cons.pop_blocking(&mut out, Some(Duration::from_millis(20))),
+        Err(RingError::TimedOut)
+    ));
+    assert!(t0.elapsed() >= Duration::from_millis(15));
+    assert_eq!(cons.wake_count(), 0);
+
+    // Consumer sleeps immediately in poll() with Duration::ZERO and is woken via eventfd/pipe.
+    let cons_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        cons.pop_blocking(&mut buf, Some(Duration::from_secs(5)))
+            .expect("consumer woken");
+        assert_eq!(buf, b"zero-budget-wake");
+        cons
+    });
+    thread::sleep(Duration::from_millis(30));
+    prod.try_push(b"zero-budget-wake").unwrap();
+    let mut cons = cons_handle.join().unwrap();
+    assert_eq!(cons.wake_count(), 1);
+
+    // Fill ring and verify producer with Duration::ZERO also sleeps immediately and wakes.
+    let chunk = vec![0x3Cu8; 1016]; // 4 * 1024 == 4096.
+    for _ in 0..4 {
+        prod.try_push(&chunk).unwrap();
+    }
+    let chunk_bg = chunk.clone();
+    let prod_handle = thread::spawn(move || {
+        prod.push_blocking(&chunk_bg, Some(Duration::from_secs(5)))
+            .expect("producer woken");
+        prod
+    });
+    thread::sleep(Duration::from_millis(30));
+    cons.try_pop(&mut out).unwrap();
+    let prod = prod_handle.join().unwrap();
+    assert_eq!(prod.wake_count(), 1);
+}
+
+#[test]
+fn spin_duration_avoids_wake_inside_budget_and_wakes_after_budget() {
+    let cfg = RingConfig::new(MIN_CAPACITY, 1024).unwrap();
+    let (mut prod, mut cons) = ShmRing::create_pair(cfg).unwrap();
+
+    // Part A: message arrives well inside the spin budget -> returns without an eventfd wake.
+    cons.set_spin_duration(Duration::from_millis(200));
+    let barrier = Arc::new(Barrier::new(2));
+    let b_cons = Arc::clone(&barrier);
+    let cons_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        b_cons.wait();
+        cons.pop_blocking(&mut buf, Some(Duration::from_secs(5)))
+            .expect("in-budget pop");
+        assert_eq!(buf, b"inside-budget");
+        cons
+    });
+    barrier.wait();
+    let spin_t0 = Instant::now();
+    while spin_t0.elapsed() < Duration::from_micros(50) {
+        core::hint::spin_loop();
+    }
+    prod.try_push(b"inside-budget").unwrap();
+    let mut cons = cons_handle.join().unwrap();
+    assert_eq!(
+        cons.wake_count(),
+        0,
+        "message arriving inside spin budget must not take a kernel wake"
+    );
+
+    // Part B: message arrives long after the spin budget expires -> takes a kernel wake.
+    cons.set_spin_duration(Duration::from_micros(200));
+    let b2 = Arc::new(Barrier::new(2));
+    let b2_cons = Arc::clone(&b2);
+    let cons_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        b2_cons.wait();
+        cons.pop_blocking(&mut buf, Some(Duration::from_secs(5)))
+            .expect("after-budget pop");
+        assert_eq!(buf, b"after-budget");
+        cons
+    });
+    b2.wait();
+    thread::sleep(Duration::from_millis(30));
+    prod.try_push(b"after-budget").unwrap();
+    let mut cons = cons_handle.join().unwrap();
+    assert!(
+        cons.wake_count() >= 1,
+        "message arriving after spin budget must take a kernel wake"
+    );
+
+    // Part C: spin budget larger than timeout must still respect the shorter timeout.
+    cons.set_spin_duration(Duration::from_secs(10));
+    let mut out = Vec::new();
+    let t0 = Instant::now();
+    assert!(matches!(
+        cons.pop_blocking(&mut out, Some(Duration::from_millis(20))),
+        Err(RingError::TimedOut)
+    ));
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "spin budget must not overrun shorter timeout: {:?}",
         t0.elapsed()
     );
 }

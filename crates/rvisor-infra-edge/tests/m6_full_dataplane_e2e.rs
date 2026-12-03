@@ -59,7 +59,7 @@ use rvisor_kernel_net::abi::{
 };
 use rvisor_kernel_net::addr::{
     DEFAULT_CONTROL_PREFIX, DEFAULT_LOCAL_IPV4, DEFAULT_PRIVATE_PREFIX, JobId as NetJobId,
-    SandboxId, SandboxNetworkIdentity,
+    SandboxNetworkIdentity,
 };
 use rvisor_kernel_net::nat::{DomainPolicy, EgressPortBlock, build_test_tls_client_hello};
 use rvisor_kernel_net::stack::{NetStack, SnapshotMode};
@@ -287,7 +287,7 @@ impl InternetPeerNode {
             EDGE_DEFAULT_UDP_SOCKET_BUF_BYTES,
         );
         let ident = SandboxNetworkIdentity::new(
-            SandboxId::new(99, 1),
+            NetJobId::new(99, 1),
             DEFAULT_PRIVATE_PREFIX,
             DEFAULT_CONTROL_PREFIX,
             peer_ipv4,
@@ -447,6 +447,7 @@ impl TestCluster {
             region_id: sw.region_id(),
             epoch,
             tenant_id,
+            environment_id: 0,
             network_id,
             mesh_ids: MeshSet::EMPTY,
         });
@@ -1306,7 +1307,7 @@ fn m6_demo_1_cross_worker_ipv6_tcp_dns_and_64k_gso_gro() {
     // Register tenant-scoped alias "backend.rvisor.internal" -> job_b.
     cluster
         .aliases
-        .set_alias(tenant_id, network_id, "backend", job_b);
+        .set_alias(tenant_id, 0, network_id, "backend", job_b);
 
     // 1. Sandbox A resolves "backend.rvisor.internal" through Switch 1's DNS proxy (`fd00:7276:0002::53`).
     let dns_sock = node_a.stack.udp_socket(AF_INET6).unwrap();
@@ -2298,6 +2299,7 @@ fn m6_demo_3_live_migration_cutover_tcp_and_tls13_with_key_update() {
         job_a,
         PlacementEpoch(2),
         network_id,
+        0,
         MeshSet::EMPTY,
         Some(sw1.local_tunnel_addr()),
     )
@@ -2706,7 +2708,7 @@ fn m6_demo_4_clone_semantics_durable_secret_strip_and_epoll_wake() {
 
     // eth0 IPv6 & MAC renumbered to `clone_id`; bound UDP & listener survived!
     let clone_ident = clone_stack.identity();
-    assert_eq!(clone_ident.sandbox_id, to_net_job_id(clone_id));
+    assert_eq!(clone_ident.job_id, to_net_job_id(clone_id));
     assert_ne!(clone_ident.ipv6_addr, orig_v6);
     assert_ne!(clone_ident.mac, orig_mac);
     assert_eq!(clone_ident.local_ipv4, DEFAULT_LOCAL_IPV4);
@@ -2835,7 +2837,6 @@ fn m6_demo_5_ingress_tls_split_sni_proxy_and_proxy_v2() {
         SniTarget {
             job_id,
             backend_addr: term_addr,
-            network_id: 1,
         },
     );
     sni_dir.insert(
@@ -2843,7 +2844,6 @@ fn m6_demo_5_ingress_tls_split_sni_proxy_and_proxy_v2() {
         SniTarget {
             job_id,
             backend_addr: pass_addr,
-            network_id: 1,
         },
     );
 

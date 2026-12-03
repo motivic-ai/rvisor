@@ -140,6 +140,7 @@ fn expected_v1_no_tasks_manifest() -> SnapshotManifest {
         live_tasks: Vec::new(),
         guest_cpu: None,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     }
 }
 
@@ -287,6 +288,7 @@ fn expected_v2_live_task_manifest() -> SnapshotManifest {
         }],
         guest_cpu: None,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     }
 }
 
@@ -372,7 +374,7 @@ fn expected_v3_image_root_manifest() -> SnapshotManifest {
     };
 
     SnapshotManifest {
-        format_version: SNAPSHOT_MANIFEST_VERSION,
+        format_version: 3,
         schema_epoch: 3,
         min_build: 1,
         arch: HostArch::X86_64,
@@ -443,6 +445,7 @@ fn expected_v3_image_root_manifest() -> SnapshotManifest {
         }],
         guest_cpu: None,
         guestfs_state: None,
+        volume_mounts: Vec::new(),
     }
 }
 
@@ -954,7 +957,7 @@ fn u2_corpus_v3_image_root_loads_and_roundtrips_with_inline_parent() {
     let env = store.get_index(&blob_id).expect("get_index v3 manifest");
     assert_eq!(&env.payload[0..4], &SNAPSHOT_MANIFEST_MAGIC);
     let wire_ver = u16::from_le_bytes([env.payload[4], env.payload[5]]);
-    assert_eq!(wire_ver, SNAPSHOT_MANIFEST_VERSION);
+    assert_eq!(wire_ver, 3);
     let parent_id = expected
         .parent_manifest
         .expect("v3 corpus has inline parent_manifest");
@@ -985,7 +988,7 @@ fn u2_corpus_v3_image_root_loads_and_roundtrips_with_inline_parent() {
     let loaded =
         SnapshotManifest::load(&store, &blob_id).expect("v3 image-root manifest must load on HEAD");
     assert_eq!(loaded, expected);
-    assert_eq!(loaded.format_version, SNAPSHOT_MANIFEST_VERSION);
+    assert_eq!(loaded.format_version, 3);
     assert_eq!(loaded.parent_manifest, Some(parent_id));
     assert_eq!(loaded.fs_roots.len(), 1);
     assert_eq!(loaded.fs_roots[0].fs_kind, RVIM_FS_KIND);
@@ -1209,7 +1212,7 @@ fn u2_corpus_v3_version_bounds_and_optional_image_root() {
 
     // 2. Version 3 with no RVIM root and no image-file VMAs is valid and round-trips.
     let mut v3_no_image = expected_v2_live_task_manifest();
-    v3_no_image.format_version = SNAPSHOT_MANIFEST_VERSION;
+    v3_no_image.format_version = 3;
     let wire_no_image = v3_no_image
         .encode()
         .expect("v3 manifest without image root or image VMAs must encode");
@@ -1848,6 +1851,7 @@ mod live_warden {
                 argv: vec!["spinloop".into()],
                 env: Vec::new(),
                 tty: false,
+                options: Default::default(),
             })
             .expect("store ColdBootSpec");
 

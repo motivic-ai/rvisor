@@ -40,13 +40,15 @@ use rvisor_kernel_fs::{
 };
 use rvisor_kernel_table::{DeferredList, Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
+use rvisor_protocol::JobId;
+use rvisor_ring::SpinPolicy;
 
 use super::client::WardenDataClient;
 use super::error::WardenDataError;
 use super::guardian::LeaseGuardian;
 use super::guest_file::{DATA_FILE_KIND, DATA_FILE_NAME, DATA_FILE_RDEV, MAX_CONNS};
 use super::proto::{
-    DEFAULT_WARDEN_SPIN_ITERS, MAX_BATCH_ITEMS, MAX_NAME_LEN, RVDR_HEADER_LEN, SeekTarget,
+    DEFAULT_WARDEN_SPIN_BUDGET, MAX_BATCH_ITEMS, MAX_NAME_LEN, RVDR_HEADER_LEN, SeekTarget,
 };
 use super::scope::{
     DataScope, ScopeState, UpstreamFrameFilter, is_guest_opcode, is_object_prefixed_opcode,
@@ -268,10 +270,10 @@ impl RelayConnState {
 
         let deadline = Instant::now() + RECONNECT_RETRY_BUDGET;
         loop {
-            let last_err = match WardenDataClient::connect_unix_with_config(
+            let last_err = match WardenDataClient::connect_unix_with_spin_policy(
                 &shared.relay_sock,
-                shared.sandbox_id,
-                DEFAULT_WARDEN_SPIN_ITERS,
+                shared.job_id,
+                SpinPolicy::Duration(DEFAULT_WARDEN_SPIN_BUDGET),
                 Some(RECONNECT_CONNECT_TIMEOUT),
             ) {
                 Ok(mut client) => {
@@ -735,7 +737,7 @@ struct RelayShared {
     tasks: Arc<TaskTables>,
     epoll: Arc<EpollRegistry>,
     relay_sock: PathBuf,
-    sandbox_id: u64,
+    job_id: JobId,
     /// Optional per-sandbox isolation scope (pinned namespace, upstream object/session grants,
     /// and optional `LeaseGuardian`). Present whenever `namespace` or a `DataScope` is configured.
     scope: Option<Arc<ScopeState>>,
@@ -946,10 +948,10 @@ impl WorkerRelayDataFile {
         fs_ctx: Handle<FsContext>,
         dir: &[u8],
         relay_sock: impl Into<PathBuf>,
-        sandbox_id: u64,
+        job_id: JobId,
         namespace: Option<String>,
     ) -> Result<Arc<Self>, Errno> {
-        let file = Self::new(vfs, relay_sock, sandbox_id, namespace);
+        let file = Self::new(vfs, relay_sock, job_id, namespace);
         Self::register_in_vfs(vfs, thread, fs_ctx, dir, file)
     }
 
@@ -961,10 +963,10 @@ impl WorkerRelayDataFile {
         fs_ctx: Handle<FsContext>,
         dir: &[u8],
         relay_sock: impl Into<PathBuf>,
-        sandbox_id: u64,
+        job_id: JobId,
         scope: DataScope,
     ) -> Result<Arc<Self>, Errno> {
-        let file = Self::new_scoped(vfs, relay_sock, sandbox_id, scope);
+        let file = Self::new_scoped(vfs, relay_sock, job_id, scope);
         Self::register_in_vfs(vfs, thread, fs_ctx, dir, file)
     }
 
@@ -1002,11 +1004,11 @@ impl WorkerRelayDataFile {
     pub fn new(
         vfs: &Vfs,
         relay_sock: impl Into<PathBuf>,
-        sandbox_id: u64,
+        job_id: JobId,
         namespace: Option<String>,
     ) -> Arc<Self> {
         let scope = namespace.map(|ns| ScopeState::new(DataScope::new(ns)));
-        Self::build(vfs, relay_sock.into(), sandbox_id, scope)
+        Self::build(vfs, relay_sock.into(), job_id, scope)
     }
 
     /// Construct a scoped [`WorkerRelayDataFile`] with an explicit [`DataScope`] (including
@@ -1014,28 +1016,23 @@ impl WorkerRelayDataFile {
     pub fn new_scoped(
         vfs: &Vfs,
         relay_sock: impl Into<PathBuf>,
-        sandbox_id: u64,
+        job_id: JobId,
         scope: DataScope,
     ) -> Arc<Self> {
-        Self::build(
-            vfs,
-            relay_sock.into(),
-            sandbox_id,
-            Some(ScopeState::new(scope)),
-        )
+        Self::build(vfs, relay_sock.into(), job_id, Some(ScopeState::new(scope)))
     }
 
     fn build(
         vfs: &Vfs,
         relay_sock: PathBuf,
-        sandbox_id: u64,
+        job_id: JobId,
         scope: Option<Arc<ScopeState>>,
     ) -> Arc<Self> {
         let shared = Arc::new(RelayShared {
             tasks: Arc::clone(vfs.tasks()),
             epoll: Arc::clone(vfs.epoll_registry()),
             relay_sock: relay_sock.clone(),
-            sandbox_id,
+            job_id,
             scope,
             conns: RwLock::new(HashMap::new()),
             active_conns: AtomicUsize::new(0),
@@ -1072,9 +1069,9 @@ impl WorkerRelayDataFile {
         &self.relay_sock
     }
 
-    /// Sandbox identifier passed to `WorkerDataDaemon` during `RVDR` `Hello`.
-    pub fn sandbox_id(&self) -> u64 {
-        self.shared.sandbox_id
+    /// Job identifier passed to `WorkerDataDaemon` during `RVDR` `Hello`.
+    pub fn job_id(&self) -> JobId {
+        self.shared.job_id
     }
 
     /// Pinned namespace, if configured.
@@ -1172,11 +1169,11 @@ impl WorkerRelayDataFile {
     pub fn clone_for_new_sandbox(
         &self,
         vfs: &Vfs,
-        new_sandbox_id: u64,
+        new_job_id: JobId,
         new_namespace: Option<String>,
     ) -> Arc<Self> {
         let namespace = new_namespace.or_else(|| self.namespace().map(str::to_owned));
-        Self::new(vfs, self.relay_sock.clone(), new_sandbox_id, namespace)
+        Self::new(vfs, self.relay_sock.clone(), new_job_id, namespace)
     }
 
     fn conn(&self, ctx: &FileOpContext<'_>) -> Result<Arc<RelayConn>, Errno> {
@@ -1227,7 +1224,7 @@ impl FileOps for WorkerRelayDataFile {
         if self.shared.reserved_conns.load(Ordering::Acquire) >= MAX_CONNS {
             return Err(Errno::ENFILE);
         }
-        let client = WardenDataClient::connect_unix(&self.relay_sock, self.shared.sandbox_id)
+        let client = WardenDataClient::connect_unix(&self.relay_sock, self.shared.job_id)
             .map_err(warden_err_to_errno)?;
         let waits = self.shared.tasks.wait_table();
         let queue = waits.create_queue(thread).map_err(|_| Errno::ENOMEM)?;
@@ -1476,7 +1473,9 @@ fn handle_hello(st: &mut RelayConnState, shared: &RelayShared, hdr: ParsedHeader
     st.rx
         .extend_from_slice(&(region_name.len() as u32).to_le_bytes());
     st.rx.extend_from_slice(region_name);
-    st.rx.extend_from_slice(&shared.sandbox_id.to_le_bytes());
+    // Local shm relay has no regional server_id (matching region_id = 0); do not fold or truncate
+    // job_id into this u64 — the guest reads the full 80-bit JobId from meta/job_id.
+    st.rx.extend_from_slice(&0u64.to_le_bytes());
     st.rx.extend_from_slice(&max_frame_bytes.to_le_bytes());
 }
 

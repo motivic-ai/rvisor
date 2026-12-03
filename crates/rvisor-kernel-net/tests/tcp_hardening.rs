@@ -13,7 +13,7 @@ use std::thread;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_net::abi::{AF_INET, IPPROTO_TCP, SOL_SOCKET};
-use rvisor_kernel_net::addr::{SandboxId, SandboxNetworkIdentity};
+use rvisor_kernel_net::addr::{JobId, SandboxNetworkIdentity};
 use rvisor_kernel_net::stack::{NetStack, PeerConnState, TestNet};
 use rvisor_kernel_net::tcp::{DEFAULT_DELACK_US, SocketAddr, TcpConfig, TcpSocketId, TcpState};
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
@@ -581,7 +581,7 @@ fn concurrent_loopback_drainers_preserve_strict_per_flow_ordering() {
     //    earlier ones, causing duplicate ACKs / OOO segments.
     for round in 0..16u16 {
         let stack = Arc::new(NetStack::new(
-            SandboxNetworkIdentity::new_default(SandboxId::new(0, 100 + round as u64)),
+            SandboxNetworkIdentity::new_default(JobId::new(0, 100 + round as u64)),
             16,
             cfg,
         ));
@@ -682,7 +682,7 @@ fn concurrent_loopback_drainers_preserve_strict_per_flow_ordering() {
     // 2. Concurrent multi-thread live loopback stream (writer + reader + background drainers)
     //    verifying zero deadlocks and exact byte integrity.
     let stack = Arc::new(NetStack::new(
-        SandboxNetworkIdentity::new_default(SandboxId::new(0, 200)),
+        SandboxNetworkIdentity::new_default(JobId::new(0, 200)),
         16,
         TcpConfig::default(),
     ));
@@ -748,7 +748,7 @@ fn loopback_queued_frames_survive_snapshot_and_restore() {
     let dst_t = 3_000_000u64;
 
     let stack = NetStack::new(
-        SandboxNetworkIdentity::new_default(SandboxId::new(0, 300)),
+        SandboxNetworkIdentity::new_default(JobId::new(0, 300)),
         8,
         cfg,
     );

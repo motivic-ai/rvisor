@@ -557,8 +557,10 @@ pub struct ServiceRouterConfig {
     /// dispatch require the directory to resolve the hostname to this `service_id` and
     /// `tenant_id`, and fail closed on unknown, unverified and revoked hosts. In production
     /// this is [`crate::api_client::ApiIngressDirectory`], so the router's view is the API's
-    /// `/v1/ingress/lookup` answer and cannot disagree with it. The resolved pool's hold
-    /// timeout and queue bound are copied onto the router's pool on every request.
+    /// `/v1/ingress/lookup` answer and cannot disagree with it. When the router's pool was
+    /// adopted by [`crate::api_client::ApiIngressDirectory::adopt_service_pool`], lookups
+    /// reconcile that same pool directly; if a separate pool was passed, hold settings are
+    /// copied onto it on every request.
     pub service_hosts: Option<Arc<dyn IngressDirectory>>,
     /// Default graceful drain timeout for replica scale-down and router shutdown (default: 30s).
     pub drain_timeout: Duration,
@@ -570,6 +572,8 @@ pub struct ServiceRouterConfig {
     pub upstream_h2_prior_knowledge: bool,
     /// Optional per-request/per-stream scale-from-zero hold coordinator and wakeup hook.
     pub scale_from_zero: Option<(Arc<ScaleFromZeroCoordinator>, Arc<dyn ReplicaWakeup>)>,
+    /// Optional periodic load reporter stopped and joined when the router shuts down or drops.
+    pub load_reporter: Option<Arc<crate::load_report::LoadReporter>>,
     /// Freshness TTL for [`BalancingPolicy::LeastLoadedReported`] scores before falling back
     /// to [`BalancingPolicy::LeastInFlight`] (default: 30s).
     pub load_ttl: Duration,
@@ -637,6 +641,7 @@ impl Default for ServiceRouterConfig {
             upstream_connect_timeout: Duration::from_secs(3),
             upstream_h2_prior_knowledge: false,
             scale_from_zero: None,
+            load_reporter: None,
             load_ttl: Duration::from_secs(30),
             host_lookups_per_sec: 50,
             known_hosts: Vec::new(),
@@ -663,6 +668,7 @@ impl fmt::Debug for ServiceRouterConfig {
                 &self.upstream_h2_prior_knowledge,
             )
             .field("scale_from_zero_enabled", &self.scale_from_zero.is_some())
+            .field("load_reporter_enabled", &self.load_reporter.is_some())
             .field("load_ttl", &self.load_ttl)
             .field("host_lookups_per_sec", &self.host_lookups_per_sec)
             .field("known_hosts", &self.known_hosts)
@@ -1786,8 +1792,12 @@ impl RouterCore {
         if let Some(ref hosts) = self.config.service_hosts {
             match check_request_domain(hosts.as_ref(), &self.config, &req, &meta) {
                 Ok(resolved) => {
-                    self.pool
-                        .set_hold_settings(resolved.pool.hold_timeout(), resolved.pool.max_held());
+                    if !Arc::ptr_eq(&resolved.pool, &self.pool) {
+                        self.pool.set_hold_settings(
+                            resolved.pool.hold_timeout(),
+                            resolved.pool.max_held(),
+                        );
+                    }
                 }
                 Err(err) => {
                     let reason = match err {
@@ -3318,6 +3328,9 @@ impl ServiceRouter {
         if let Some(h) = self.runtime_thread.take() {
             let _ = h.join();
         }
+        if let Some(ref reporter) = self.core.config.load_reporter {
+            reporter.stop();
+        }
         report
     }
 
@@ -3349,6 +3362,9 @@ impl ServiceRouter {
         if let Some(h) = self.runtime_thread.take() {
             let _ = tokio::task::spawn_blocking(move || h.join()).await;
         }
+        if let Some(reporter) = self.core.config.load_reporter.clone() {
+            let _ = tokio::task::spawn_blocking(move || reporter.stop()).await;
+        }
         report
     }
 }
@@ -3364,6 +3380,9 @@ impl Drop for ServiceRouter {
         }
         if let Some(h) = self.runtime_thread.take() {
             let _ = h.join();
+        }
+        if let Some(ref reporter) = self.core.config.load_reporter {
+            reporter.stop();
         }
     }
 }
@@ -3775,7 +3794,6 @@ mod tests {
         Ok(ResolvedService {
             service_id: service_id.into(),
             tenant_id: 10,
-            network_id: 1,
             exposure: crate::proxy_tier::ExposureMode::SharedProxy,
             matched_hostname: String::new(),
             is_custom_domain: false,
@@ -3783,7 +3801,6 @@ mod tests {
             pool: Arc::new(ServicePool::new(
                 service_id.into(),
                 10,
-                1,
                 BalancingPolicy::LeastInFlight,
                 false,
             )),

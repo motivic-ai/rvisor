@@ -15,11 +15,13 @@ use std::time::{Duration, Instant};
 
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use rvisor_infra_log::raft::{RaftNode, StateMachine};
+use rvisor_infra_svid::{SvidRoleKind, peer_svid_from_server_conn};
 
+use crate::auth::{Caller, GrantRule, JobGrant, grant_rule};
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
-    BinWriter, FLAG_CANCEL, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_FRAME_LEN, Opcode,
-    RawFrameHeader, read_raw_frame, write_frame, write_raw_error_frame,
+    BinWriter, FLAG_CANCEL, FLAG_GRANT, FRAME_HEADER_LEN, FrameHeader, GRANT_HANDLE_LEN,
+    MAX_DATA_FRAME_LEN, Opcode, RawFrameHeader, read_raw_frame, write_frame, write_raw_error_frame,
 };
 use crate::raft_log::RaftDataLog;
 use crate::service::{BufferedBurstFrame, DataService};
@@ -30,6 +32,10 @@ use crate::tls::{
 
 /// Default upper bound on concurrent accepted client connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+/// Most grants one connection holds at a time. A grant presented again for the same job takes
+/// the place of the one before it.
+pub const MAX_GRANTS_PER_CONNECTION: usize = 4096;
 
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(5);
 const IDLE_READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -176,6 +182,12 @@ fn leadership_transfer_budget(remaining: Option<Duration>) -> Duration {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct TlsPeerIdentityConfig {
+    trust_domain: Option<String>,
+    expected_shard: Option<String>,
+}
+
 /// Pipelined binary `RVDT` v2 server exposing a [`DataService`] over TCP or Unix domain sockets.
 ///
 /// Shutdown (the `stop` flag of [`Self::serve_until`]) is a drain: new requests are refused
@@ -187,14 +199,17 @@ pub struct DataServer {
     bound: BoundAddress,
     service: Arc<DataService>,
     tls_config: Option<Arc<ServerConfig>>,
+    tls_peer_identity: TlsPeerIdentityConfig,
     max_connections: usize,
     shutdown_timeout: Option<Duration>,
     on_writes_stopped: Option<ShutdownHook>,
+    reaper_enabled: bool,
 }
 
 impl DataServer {
     /// Bind a listener on `endpoint` backed by `service`.
     pub fn bind(endpoint: ListenEndpoint, service: Arc<DataService>) -> Result<Self, DataError> {
+        service.start_serving()?;
         match endpoint {
             ListenEndpoint::Tcp(addr_str) => {
                 let listener = TcpListener::bind(&addr_str)?;
@@ -205,9 +220,11 @@ impl DataServer {
                     bound: BoundAddress::Tcp(local),
                     service,
                     tls_config: None,
+                    tls_peer_identity: TlsPeerIdentityConfig::default(),
                     max_connections: DEFAULT_MAX_CONNECTIONS,
                     shutdown_timeout: None,
                     on_writes_stopped: None,
+                    reaper_enabled: true,
                 })
             }
             #[cfg(unix)]
@@ -227,9 +244,11 @@ impl DataServer {
                     bound: BoundAddress::Unix(path),
                     service,
                     tls_config: None,
+                    tls_peer_identity: TlsPeerIdentityConfig::default(),
                     max_connections: DEFAULT_MAX_CONNECTIONS,
                     shutdown_timeout: None,
                     on_writes_stopped: None,
+                    reaper_enabled: true,
                 })
             }
         }
@@ -257,6 +276,23 @@ impl DataServer {
         Ok(self)
     }
 
+    /// Configure the SPIFFE trust domain and `SvidRole::Log` shard used to recognize peer
+    /// `rvisor-infra-data` nodes on accepted mTLS connections.
+    ///
+    /// Without this call, no peer is classified as [`Caller::DataNode`] (every `SvidRole::Log`
+    /// peer is treated as `Caller::Role(Log)` and refused on reserved namespaces).
+    pub fn with_tls_peer_identity(
+        mut self,
+        trust_domain: impl Into<String>,
+        expected_shard: impl Into<String>,
+    ) -> Self {
+        self.tls_peer_identity = TlsPeerIdentityConfig {
+            trust_domain: Some(trust_domain.into()),
+            expected_shard: Some(expected_shard.into()),
+        };
+        self
+    }
+
     /// Configure the maximum number of concurrent accepted client connections (default: `1024`).
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.max(1);
@@ -272,6 +308,14 @@ impl DataServer {
     /// [`Self::serve_until`] gives up on them and returns `Timeout` (default: wait for all).
     pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = Some(timeout);
+        self
+    }
+
+    /// Enable or disable the background reaper thread (default: `true`). Tests with a manual
+    /// clock disable it so wall-clock ticks do not race scripted clock advances.
+    #[doc(hidden)]
+    pub fn with_reaper(mut self, enabled: bool) -> Self {
+        self.reaper_enabled = enabled;
         self
     }
 
@@ -332,22 +376,31 @@ impl DataServer {
 
     /// Run the accept loop and background reaper until `stop` becomes `true`, then drain.
     pub fn serve_until(self, stop: Arc<AtomicBool>) -> Result<(), DataError> {
-        let reaper_svc = Arc::clone(&self.service);
-        let reaper_stop = Arc::clone(&stop);
-        let reaper = spawn_reaper_thread(reaper_svc, reaper_stop);
+        let reaper = if self.reaper_enabled {
+            Some(spawn_reaper_thread(
+                Arc::clone(&self.service),
+                Arc::clone(&stop),
+            ))
+        } else {
+            None
+        };
         let res = run_accept_loop(
             self.listener,
             Arc::clone(&self.service),
             self.tls_config,
+            Arc::new(self.tls_peer_identity),
             Arc::clone(&stop),
             self.max_connections,
             self.shutdown_timeout,
             self.on_writes_stopped,
-            &reaper,
+            reaper.as_ref(),
         );
         stop.store(true, Ordering::SeqCst);
         self.service.signal_shutdown();
-        let _ = reaper.join();
+        if let Some(reaper) = reaper {
+            let _ = reaper.join();
+        }
+        self.service.discard_final_applies();
         res
     }
 
@@ -489,7 +542,7 @@ impl Drop for InDispatch<'_> {
 /// up is logged: the requests still running may be cut off with an unknown outcome.
 fn wait_for_dispatches(
     workers: &[(JoinHandle<()>, Option<DispatchFlag>)],
-    reaper: &JoinHandle<()>,
+    reaper: Option<&JoinHandle<()>>,
     until: Option<Instant>,
 ) {
     let began = Instant::now();
@@ -500,9 +553,10 @@ fn wait_for_dispatches(
             .filter(|&op| op != 0)
             .collect()
     };
+    let reaper_done = || reaper.is_none_or(JoinHandle::is_finished);
     loop {
         let ops = running();
-        if ops.is_empty() && reaper.is_finished() {
+        if ops.is_empty() && reaper_done() {
             return;
         }
         if until.is_some_and(|d| Instant::now() >= d) {
@@ -516,7 +570,7 @@ fn wait_for_dispatches(
                 began.elapsed().as_millis(),
                 ops.len(),
                 names.join(", "),
-                if reaper.is_finished() {
+                if reaper_done() {
                     ""
                 } else {
                     " and the reaper still running"
@@ -533,11 +587,12 @@ fn run_accept_loop(
     listener: Listener,
     service: Arc<DataService>,
     tls_config: Option<Arc<ServerConfig>>,
+    tls_peer_identity: Arc<TlsPeerIdentityConfig>,
     stop: Arc<AtomicBool>,
     max_connections: usize,
     shutdown_timeout: Option<Duration>,
     mut on_writes_stopped: Option<ShutdownHook>,
-    reaper: &JoinHandle<()>,
+    reaper: Option<&JoinHandle<()>>,
 ) -> Result<(), DataError> {
     static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
     let active_conns = Arc::new(AtomicUsize::new(0));
@@ -547,12 +602,13 @@ fn run_accept_loop(
         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
         let svc = Arc::clone(&service);
         let tls_cfg = tls_config.clone();
+        let peer_id_cfg = Arc::clone(&tls_peer_identity);
         let stop_conn = Arc::clone(&stop);
         thread::Builder::new()
             .name("rvisor-data-conn".into())
             .spawn(move || {
                 let _slot = slot;
-                handle_connection(conn_id, stream, tls_cfg, svc, stop_conn, flag);
+                handle_connection(conn_id, stream, tls_cfg, peer_id_cfg, svc, stop_conn, flag);
             })
             .ok()
     };
@@ -834,15 +890,74 @@ fn try_pop_buffered_durable_frame(
     Some(BufferedBurstFrame { hdr, payload })
 }
 
+/// Keep a verified grant for this connection and answer its handle. A newer grant for a job
+/// replaces the older one under the same handle; an older one is refused.
+fn store_grant(grants: &mut Vec<JobGrant>, presented: JobGrant) -> Result<u32, DataError> {
+    let new = presented.grant();
+    if let Some(slot) = grants.iter().position(|g| g.grant().job_id == new.job_id) {
+        let held = grants[slot].grant();
+        if (new.incarnation, new.epoch.0) < (held.incarnation, held.epoch.0) {
+            return Err(DataError::FencingTokenStale(format!(
+                "a grant for {} at incarnation {} epoch {} was already presented here",
+                new.job_id, held.incarnation, held.epoch.0
+            )));
+        }
+        grants[slot] = presented;
+        return Ok(slot as u32);
+    }
+    if grants.len() == MAX_GRANTS_PER_CONNECTION {
+        return Err(DataError::InvalidArgument(format!(
+            "this connection already holds {MAX_GRANTS_PER_CONNECTION} grants"
+        )));
+    }
+    grants.push(presented);
+    Ok((grants.len() - 1) as u32)
+}
+
+/// Who a request frame acts for: the job whose grant handle ends its payload, or the peer.
+/// Once the node checks grants, a `worker` peer may run without one only what touches no object.
+fn frame_caller<'g>(
+    service: &DataService,
+    peer: Caller<'g>,
+    grants: &'g [JobGrant],
+    hdr: &FrameHeader,
+    payload: &mut Vec<u8>,
+) -> Result<Caller<'g>, DataError> {
+    if (hdr.flags & FLAG_GRANT) != 0 {
+        let Some(at) = payload.len().checked_sub(GRANT_HANDLE_LEN) else {
+            return Err(DataError::InvalidFrame(
+                "FLAG_GRANT on a payload shorter than a grant handle".into(),
+            ));
+        };
+        let handle = u32::from_le_bytes(payload[at..].try_into().expect("four bytes"));
+        payload.truncate(at);
+        return grants
+            .get(handle as usize)
+            .map(Caller::Job)
+            .ok_or_else(|| DataError::Unauthorized(format!("unknown grant handle {handle}")));
+    }
+    if service.grants_required()
+        && peer == Caller::Role(SvidRoleKind::Worker)
+        && grant_rule(hdr.opcode) != GrantRule::Free
+    {
+        return Err(DataError::Unauthorized(format!(
+            "a worker needs a job's grant to run {:?}",
+            hdr.opcode
+        )));
+    }
+    Ok(peer)
+}
+
 fn handle_connection(
     conn_id: u64,
     stream: ConnStream,
     tls_config: Option<Arc<ServerConfig>>,
+    tls_peer_identity: Arc<TlsPeerIdentityConfig>,
     service: Arc<DataService>,
     stop: Arc<AtomicBool>,
     in_dispatch: Option<DispatchFlag>,
 ) {
-    let stream = if let Some(tls_cfg) = tls_config {
+    let (stream, caller) = if let Some(tls_cfg) = tls_config {
         let ConnStream::Tcp(tcp) = stream else {
             return;
         };
@@ -851,9 +966,19 @@ fn handle_connection(
         else {
             return;
         };
-        ConnStream::Tls(Box::new(tls_stream))
+        let Ok(peer_svid) = peer_svid_from_server_conn(&tls_stream.conn) else {
+            return;
+        };
+        let Ok(caller) = Caller::from_verified_svid(
+            &peer_svid,
+            tls_peer_identity.trust_domain.as_deref(),
+            tls_peer_identity.expected_shard.as_deref(),
+        ) else {
+            return;
+        };
+        (ConnStream::Tls(Box::new(tls_stream)), caller)
     } else {
-        stream
+        (stream, Caller::None)
     };
 
     let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
@@ -865,6 +990,7 @@ fn handle_connection(
     let mut err_writer = BinWriter::with_capacity(512);
     let mut burst_frames: Vec<BufferedBurstFrame> = Vec::new();
     let mut burst_results: Vec<(FrameHeader, Result<Vec<u8>, DataError>)> = Vec::new();
+    let mut grants: Vec<JobGrant> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         // NEVER block on socket reads while buffered responses (or TLS ciphertext) are waiting!
@@ -965,6 +1091,60 @@ fn handle_connection(
             continue;
         }
 
+        if hdr.opcode == Opcode::GrantPresent {
+            let presented = if caller == Caller::Role(SvidRoleKind::Worker) {
+                service
+                    .verify_grant(&req_payload)
+                    .and_then(|grant| store_grant(&mut grants, grant))
+            } else {
+                Err(DataError::Unauthorized(
+                    "only a worker presents a job's grant".into(),
+                ))
+            };
+            let written = match presented {
+                Ok(handle) => {
+                    let resp_hdr = FrameHeader::response(
+                        hdr.opcode,
+                        StatusCode::Ok,
+                        hdr.stream_id,
+                        GRANT_HANDLE_LEN as u32,
+                    );
+                    write_frame(&mut conn, &resp_hdr, &handle.to_le_bytes())
+                }
+                Err(err) => write_raw_error_frame(
+                    &mut conn,
+                    hdr.opcode as u16,
+                    hdr.stream_id,
+                    &err,
+                    &mut err_writer,
+                ),
+            };
+            if written.is_err()
+                || (!has_complete_buffered_frame(conn.read_buffer()) && conn.flush().is_err())
+            {
+                break;
+            }
+            continue;
+        }
+        let caller = match frame_caller(&service, caller, &grants, &hdr, &mut req_payload) {
+            Ok(caller) => caller,
+            Err(err) => {
+                if write_raw_error_frame(
+                    &mut conn,
+                    hdr.opcode as u16,
+                    hdr.stream_id,
+                    &err,
+                    &mut err_writer,
+                )
+                .is_err()
+                    || (!has_complete_buffered_frame(conn.read_buffer()) && conn.flush().is_err())
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
         // Pipelined durable-burst fast path: ONLY triggers when >= 2 complete eligible durable
         // frames are ALREADY sitting in `conn.read_buffer()` (zero latency overhead for `P=1` and
         // zero socket-read stalling per B1!). All frames in the burst share a single `wait_synced`.
@@ -994,7 +1174,12 @@ fn handle_connection(
                     burst_frames.push(next_frame);
                 }
 
-                service.dispatch_durable_burst(conn_id, &mut burst_frames, &mut burst_results);
+                service.dispatch_durable_burst(
+                    conn_id,
+                    caller,
+                    &mut burst_frames,
+                    &mut burst_results,
+                );
 
                 let mut write_failed = false;
                 for (bhdr, bres) in burst_results.drain(..) {
@@ -1055,8 +1240,9 @@ fn handle_connection(
         let (result, recycled_buf) = if raised.is_some() && service.is_shutdown() {
             (Err(draining()), req_payload)
         } else {
-            service.dispatch_frame_for_conn(
+            service.dispatch_frame_for_caller(
                 conn_id,
+                caller,
                 hdr.opcode,
                 hdr.flags,
                 hdr.stream_id,

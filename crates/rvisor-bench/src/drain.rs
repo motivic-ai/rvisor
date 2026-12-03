@@ -21,9 +21,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, DrainRequest, ExitReason, FrameHeader,
-    HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm,
-    PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason, SpawnBatch,
-    SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WorkerMessage, negotiate_protocol_version,
+    HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse,
+    LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome, ReadyOutcome, RefusalReason,
+    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WorkerMessage,
+    negotiate_protocol_version,
 };
 
 use crate::null_worker::{NullWorkerConfig, NullWorkerState, OutboundFrame};
@@ -33,11 +34,15 @@ use crate::runtime::{ProbeArtifact, RuntimeBenchConfig, prepare_probe_binary};
 /// or early returns never leak background processes on shared machines.
 pub(crate) struct ChildGuard {
     child: Option<Child>,
+    reap_timeout: Option<Duration>,
 }
 
 impl ChildGuard {
     pub(crate) fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+        Self {
+            child: Some(child),
+            reap_timeout: None,
+        }
     }
 
     pub(crate) fn inner_mut(&mut self) -> &mut Child {
@@ -51,6 +56,30 @@ impl ChildGuard {
         }
     }
 
+    /// Kills the child and waits up to `timeout` for it. A child that was not reaped is an error
+    /// that names its pid; the guard keeps it, and from then on its drop waits `timeout` too.
+    pub(crate) fn kill_and_wait_for(&mut self, timeout: Duration) -> Result<(), String> {
+        let Some(c) = self.child.as_mut() else {
+            return Ok(());
+        };
+        self.reap_timeout = Some(timeout);
+        let pid = c.id();
+        let _ = c.kill();
+        let deadline = Instant::now() + timeout;
+        loop {
+            match c.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) => {
+                    return Err(format!("pid {pid} still running {timeout:?} after SIGKILL"));
+                }
+                Err(e) => return Err(format!("try_wait on pid {pid} after SIGKILL: {e}")),
+            }
+        }
+        self.child = None;
+        Ok(())
+    }
+
     pub(crate) fn mark_reaped(&mut self) {
         self.child = None;
     }
@@ -58,7 +87,12 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        self.kill_and_wait();
+        match self.reap_timeout {
+            Some(timeout) => {
+                let _ = self.kill_and_wait_for(timeout);
+            }
+            None => self.kill_and_wait(),
+        }
     }
 }
 
@@ -546,12 +580,15 @@ fn run_simulated_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: spec_blob },
             mode: SpawnMode::Resume,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
             },
             deadline_unix_ms: 0,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         });
     }
 
@@ -917,6 +954,7 @@ fn run_live_drain(cfg: &DrainConfig) -> Result<DrainReport, String> {
                 argv: vec!["probe".into(), "sleep".into(), sleep_ms.to_string()],
                 env: Vec::new(),
                 tty: false,
+                options: Default::default(),
             };
             let (spec_blob, _) = store
                 .put_cold_boot_spec(&spec)
@@ -1238,12 +1276,15 @@ fn run_mock_drain_cp(
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: spec_blob },
             mode: SpawnMode::Resume,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
             },
             deadline_unix_ms: spawn_deadline_unix_ms,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         });
     }
     send_worker_frame(
@@ -1358,12 +1399,15 @@ fn run_mock_drain_cp(
                 epoch: PlacementEpoch(1),
                 source: SpawnSource::ColdBoot { spec: spec_blob },
                 mode: SpawnMode::Resume,
+                runtime: JobRuntime::Rvisor,
                 limits: JobLimits {
                     cpu_millis: 100,
                     memory_mib: 64,
                 },
                 deadline_unix_ms: spawn_deadline_unix_ms,
                 tenant_id: 0,
+                environment_id: 0,
+                mesh_ids: [0; 4],
             }],
         }),
     )?;

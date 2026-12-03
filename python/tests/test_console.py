@@ -37,8 +37,8 @@ def _read_exact(conn: socket.socket, n: int) -> bytes | None:
 
 
 class _ConsoleStub:
-    """Answers `GET /v1/sandboxes/0:1` and its `attach` and `output`; `0:2` has no console,
-    `0:3` drops the stream after `Start`. The console echoes stdin, reports a resize as a
+    """Answers `GET /v1/sandboxes/job-0000000000000001` and its `attach` and `output`; `job-0000000000000002` has no
+    console, `job-0000000000000003` drops the stream after `Start`. The console echoes stdin, reports a resize as a
     line, and ends with exit code 3 on `StdinEof` or a Ctrl-D byte."""
 
     def __init__(self) -> None:
@@ -81,14 +81,14 @@ class _ConsoleStub:
             path, _, query = target.partition("?")
             if headers.get("authorization") != f"Bearer {API_KEY}":
                 return self._reply(conn, 401, b'{"error":"unauthorized","message":"bad key"}')
-            if path == "/v1/sandboxes/0:1":
-                return self._reply(conn, 200, json.dumps({"job_id": "0:1", "state": "running"}).encode())
-            if path == "/v1/sandboxes/0:1/output":
+            if path == "/v1/sandboxes/job-0000000000000001":
+                return self._reply(conn, 200, json.dumps({"job_id": "job-0000000000000001", "state": "running"}).encode())
+            if path == "/v1/sandboxes/job-0000000000000001/output":
                 offset = int(dict(kv.split("=") for kv in query.split("&"))["offset"])
                 data = self.output[offset:]
                 extra = f"X-Rvisor-Output-Offset: {offset}\r\nX-Rvisor-Output-Next: {offset + len(data)}\r\n"
                 return self._reply(conn, 200, data, "application/octet-stream", extra)
-            if path == "/v1/sandboxes/0:6/attach":
+            if path == "/v1/sandboxes/job-0000000000000006/attach":
                 # Armed by a heartbeat, then not reading for a while: the client's sends wait.
                 conn.sendall(
                     b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
@@ -109,12 +109,12 @@ class _ConsoleStub:
                         conn.sendall(_frame(18, struct.pack("<Bi", 0, 0)))
                         return None
                     self.stdin_bytes += length
-            if path in ("/v1/sandboxes/0:4/attach", "/v1/sandboxes/0:5/attach"):
+            if path in ("/v1/sandboxes/job-0000000000000004/attach", "/v1/sandboxes/job-0000000000000005/attach"):
                 conn.sendall(
                     b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
                     b"Upgrade: rvisor-console/1\r\n\r\n" + _frame(16, struct.pack("<Q", 0))
                 )
-                if path.startswith("/v1/sandboxes/0:4"):
+                if path.startswith("/v1/sandboxes/job-0000000000000004"):
                     # A heartbeat between two outputs, another, then silence on an open stream.
                     conn.sendall(_frame(17, b"a") + _frame(17) + _frame(17, b"b") + _frame(17))
                     conn.recv(1)
@@ -123,9 +123,9 @@ class _ConsoleStub:
                     time.sleep(0.6)
                     conn.sendall(_frame(18, struct.pack("<Bi", 0, 0)))
                 return None
-            if path == "/v1/sandboxes/0:2/attach":
+            if path == "/v1/sandboxes/job-0000000000000002/attach":
                 return self._reply(conn, 409, b'{"error":"no_console","message":"no console"}')
-            if path == "/v1/sandboxes/0:1/attach" or path == "/v1/sandboxes/0:3/attach":
+            if path == "/v1/sandboxes/job-0000000000000001/attach" or path == "/v1/sandboxes/job-0000000000000003/attach":
                 offset = int(dict(kv.split("=") for kv in query.split("&"))["offset"])
                 conn.sendall(
                     b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
@@ -134,7 +134,7 @@ class _ConsoleStub:
                     + _frame(99, b"from the future")
                     + _frame(17, b"hello$ ")
                 )
-                if path.startswith("/v1/sandboxes/0:1"):
+                if path.startswith("/v1/sandboxes/job-0000000000000001"):
                     self._console(conn)
                 return None
             return self._reply(conn, 404, b'{"error":"not_found","message":"sandbox not found"}')
@@ -177,9 +177,9 @@ class ConsoleTests(unittest.TestCase):
         self.stub.close()
 
     def test_attach_carries_bytes_both_ways_and_ends_with_the_exit(self) -> None:
-        with self.client.attach_console("0:1", offset=5, kill_on_close=True) as session:
+        with self.client.attach_console("job-0000000000000001", offset=5, kill_on_close=True) as session:
             target, headers = self.stub.requests[-1]
-            self.assertEqual(target, "/v1/sandboxes/0:1/attach?offset=5&kill_on_close=1")
+            self.assertEqual(target, "/v1/sandboxes/job-0000000000000001/attach?offset=5&kill_on_close=1")
             self.assertEqual(headers["upgrade"], "rvisor-console/1")
             self.assertEqual(headers["connection"], "Upgrade")
             self.assertEqual(session.recv(), ConsoleStart(5))
@@ -205,28 +205,28 @@ class ConsoleTests(unittest.TestCase):
 
     def test_attach_errors_are_the_servers_answers(self) -> None:
         with self.assertRaises(NotFoundError):
-            self.client.attach_console("9:9")
+            self.client.attach_console("job-004g000000000009")
         with self.assertRaises(ApiError) as caught:
-            self.client.attach_console("0:2")
+            self.client.attach_console("job-0000000000000002")
         self.assertEqual(caught.exception.status, 409)
         with self.assertRaises(ApiError) as caught:
-            Client(self.stub.url, api_key="wrong").attach_console("0:1")
+            Client(self.stub.url, api_key="wrong").attach_console("job-0000000000000001")
         self.assertEqual(caught.exception.status, 401)
 
     def test_attach_needs_the_http_api(self) -> None:
         with Client("rvrp://127.0.0.1:9", api_key=API_KEY) as rpc_only:
             with self.assertRaises(ConfigurationError):
-                rpc_only.attach_console("0:1")
+                rpc_only.attach_console("job-0000000000000001")
 
     def test_a_stream_that_ends_without_an_exit_is_an_error(self) -> None:
-        with self.client.attach_console("0:3") as session:
+        with self.client.attach_console("job-0000000000000003") as session:
             self.assertEqual(session.recv(), ConsoleStart(0))
             self.assertEqual(session.recv(), b"hello$ ")
             with self.assertRaises(TransportError):
                 session.recv()
 
     def test_a_heartbeat_is_no_bytes_and_arms_the_liveness_timeout(self) -> None:
-        with self.client.attach_console("0:4", heartbeat_timeout=0.3) as session:
+        with self.client.attach_console("job-0000000000000004", heartbeat_timeout=0.3) as session:
             self.assertEqual(session.recv(), ConsoleStart(0))
             self.assertEqual(session.recv(), b"a")
             self.assertFalse(session.heartbeat_armed)
@@ -240,7 +240,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_sends_after_the_timeout_is_armed_still_wait_for_the_server(self) -> None:
         big = b"y" * (8 << 20)
-        with self.client.attach_console("0:6", heartbeat_timeout=0.2) as session:
+        with self.client.attach_console("job-0000000000000006", heartbeat_timeout=0.2) as session:
             self.assertEqual(session.recv(), ConsoleStart(0))
             self.assertEqual(session.recv(), b"go")
             self.assertTrue(session.heartbeat_armed)
@@ -250,7 +250,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.stub.stdin_bytes, len(big))
 
     def test_a_server_without_heartbeats_is_not_declared_dead_for_being_quiet(self) -> None:
-        with self.client.attach_console("0:5", heartbeat_timeout=0.2) as session:
+        with self.client.attach_console("job-0000000000000005", heartbeat_timeout=0.2) as session:
             self.assertEqual(session.recv(), ConsoleStart(0))
             self.assertEqual(session.recv(), ConsoleExit(0, 0))
 
@@ -263,10 +263,10 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(ConsoleExit(4, 0).status, 1)
 
     def test_output_returns_bytes_and_offsets(self) -> None:
-        sb = Sandbox.from_id("0:1", client=self.client)
+        sb = Sandbox.from_id("job-0000000000000001", client=self.client)
         out = sb.output(offset=4)
         self.assertEqual((out.offset, out.next, out.data), (4, 10, b"456789"))
-        self.assertEqual(self.stub.requests[-1][0], "/v1/sandboxes/0:1/output?offset=4")
+        self.assertEqual(self.stub.requests[-1][0], "/v1/sandboxes/job-0000000000000001/output?offset=4")
 
     def test_interact_without_a_terminal_forwards_stdin_and_its_end(self) -> None:
         in_r, in_w = os.pipe()
@@ -275,7 +275,7 @@ class ConsoleTests(unittest.TestCase):
             os.write(in_w, b"abc")
             os.close(in_w)
             in_w = -1
-            with self.client.attach_console("0:1") as session:
+            with self.client.attach_console("job-0000000000000001") as session:
                 status = interact(session, stdin_fd=in_r, stdout_fd=out_w)
             self.assertEqual(status, 3)
             os.close(out_w)
@@ -368,7 +368,7 @@ class InteractOnATerminalTests(unittest.TestCase):
             os.write(self.master, b"\x04")
 
         driver = self._drive(steps)
-        with self.client.attach_console("0:1") as session:
+        with self.client.attach_console("job-0000000000000001") as session:
             status = interact(session, stdin_fd=self.slave, stdout_fd=self.slave)
         driver.join(WAIT)
         if self.failure:
@@ -388,7 +388,7 @@ class InteractOnATerminalTests(unittest.TestCase):
 
         driver = self._drive(steps)
         with self.assertRaises(SystemExit) as caught:
-            with self.client.attach_console("0:1") as session:
+            with self.client.attach_console("job-0000000000000001") as session:
                 interact(session, stdin_fd=self.slave, stdout_fd=self.slave)
         driver.join(WAIT)
         if self.failure:

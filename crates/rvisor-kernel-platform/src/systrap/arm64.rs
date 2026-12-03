@@ -4,8 +4,22 @@
 //! - Each guest [`SpaceId`] owns an isolated stub child process: an MM thread,
 //!   a register-only spawner thread, and one vCPU thread per bound vCPU slot
 //!   (up to `MAX_VCPU_SLOTS`), each vCPU thread its own thread group sharing the
-//!   stub's mm (`CLONE_VM` without `CLONE_THREAD | CLONE_SIGHAND`, so traps on
-//!   different vCPUs never share a `siglock`). vCPUs in one space run truly
+//!   stub's mm (`CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SETTLS | SIGCHLD`,
+//!   without `CLONE_THREAD | CLONE_SIGHAND`, so traps on different vCPUs never
+//!   share a `siglock`). Each slot is a child of the stub, so the kernel kills
+//!   it when its stub dies (`PR_SET_PDEATHSIG(SIGKILL)`, in both normal and
+//!   lifeline modes), and the stub ignores `SIGCHLD`, so the kernel reaps a
+//!   slot that exits while its stub lives (`do_notify_parent`) without the
+//!   stub waiting. On teardown the warden kills every slot and waits, bounded,
+//!   for every slot's `pidfd` to report exit before it kills the stub
+//!   (`terminate_and_reap`, `revoke_guest_memory_and_kill`): a slot still
+//!   exiting when its stub dies is reparented instead. Not covered: a stub that
+//!   dies before its slots without the warden having killed it (its slots that
+//!   exit after its last thread are reparented to PID 1 or the nearest
+//!   subreaper), and whatever a warden that itself dies leaves behind. Because
+//!   exited slots are reaped at once, a slot's tid can be reused while its stub
+//!   lives: a tid read from `spawn_ret` names a candidate only. vCPUs in one
+//!   space run truly
 //!   concurrently; MM RPCs serialize only against each other. The entire runtime
 //!   footprint (sealed RX PIC assembly text, read-only MM request page and
 //!   per-slot user-notif handoff, RW shared-memory control pages, `PROT_NONE`
@@ -111,17 +125,18 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
 };
 use rvisor_kernel_abi::signal::{
-    SEGV_ACCERR, SEGV_MAPERR, SIG_SETMASK, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGSYS,
-    SIGTRAP,
+    SEGV_ACCERR, SEGV_MAPERR, SIG_SETMASK, SIGBUS, SIGCHLD, SIGFPE, SIGILL, SIGKILL, SIGSEGV,
+    SIGSYS, SIGTRAP,
 };
 use rvisor_kernel_abi::time::{CLOCK_MONOTONIC, Timespec};
 use rvisor_kernel_arch::arm64::{
@@ -157,7 +172,8 @@ const STUB_BASE_SLOT_MASK: u64 = STUB_BASE_SLOTS - 1;
 /// Probe every 256 MiB slot before giving up.
 const STUB_BASE_PROBES: u64 = STUB_BASE_SLOTS;
 
-/// Maximum vCPU threads (slots) per stub; a slot is bound to one vCPU until `destroy_vcpu`.
+/// Maximum vCPU threads (slots) per stub; a slot is bound to one vCPU until `destroy_vcpu` or
+/// `reset_vcpu`.
 const MAX_VCPU_SLOTS: u64 = 1024;
 
 /// Sealed read+exec PIC stub code mapping (`+0x00000..+0x04000`, 16 KiB).
@@ -226,13 +242,15 @@ const CLONE_THREAD_FLAGS: usize = sys::CLONE_VM
     | sys::CLONE_SIGHAND
     | sys::CLONE_THREAD
     | sys::CLONE_SETTLS;
-/// Exact `clone` flags the stub spawner thread uses for vCPU threads (`movz/movk 0x0008_0700`):
-/// `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SETTLS`, exit signal 0. Without
+/// Exact `clone` flags the stub spawner thread uses for vCPU threads (`movz/movk 0x0008_0711`):
+/// `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SETTLS | SIGCHLD`. Without
 /// `CLONE_THREAD | CLONE_SIGHAND` every vCPU thread is its own thread group with its own
-/// `sighand`, so SIGSYS delivery and `rt_sigreturn` never contend on one `siglock`.
+/// `sighand`, so SIGSYS delivery and `rt_sigreturn` never contend on one `siglock`; with
+/// exit signal `SIGCHLD` and the stub ignoring `SIGCHLD`, Linux auto-reaps each exited slot
+/// (`do_notify_parent`) without the stub ever waiting.
 const CLONE_VCPU_FLAGS: usize =
-    sys::CLONE_VM | sys::CLONE_FS | sys::CLONE_FILES | sys::CLONE_SETTLS;
-const _: () = assert!(CLONE_VCPU_FLAGS == 0x0008_0700);
+    sys::CLONE_VM | sys::CLONE_FS | sys::CLONE_FILES | sys::CLONE_SETTLS | (SIGCHLD as usize);
+const _: () = assert!(CLONE_VCPU_FLAGS == 0x0008_0711);
 
 // Exhaustively verify every candidate slot inside `ARM64_LAYOUT.stub_reserved` at compile time:
 // - strictly within `stub_reserved` and below `LINUX_TASK_SIZE_MAX`,
@@ -350,6 +368,7 @@ const FUTEX_POLL_NS: i64 = 50_000_000;
 /// `mm_ack_seq`). Internal RPCs normally finish in ~2 µs; exceeding 500 ms
 /// indicates a compromised or wedged stub, which warden kills and reaps fail-closed.
 const INTERNAL_RPC_TIMEOUT_NS: u64 = 500_000_000;
+const MAX_MM_RANGE_RPC_LEN: u64 = 64 * 1024 * 1024;
 
 /// Adaptive spin: after `n` consecutive timed-out spins a waiter skips spinning for
 /// its next `2^min(n, SPIN_MAX_LEVEL) - 1` waits.
@@ -863,7 +882,7 @@ global_asm!(
     // (inherited by Thread 1 and all vCPU children), and immediately raw-clones
     // Thread 1 (spawner) so Thread 1's `seccomp(NEW_LISTENER, vcpu_bpf)` runs
     // in parallel with Thread 0's `munmap` outside `[stub_base, stub_base +
-    // STUB_REGION_SIZE)` and 69 `rt_sigaction` syscalls. Thread 0 then waits
+    // STUB_REGION_SIZE)` and 70 `rt_sigaction` syscalls. Thread 0 then waits
     // for `boot_notif_fd` from Thread 1, publishes `STATE_STUB_READY` once all
     // invariants hold, sends `notif_fd` to warden via `SCM_RIGHTS` over
     // `STUB_SOCK_FD` and closes it, installs Thread 0's MM-only seccomp BPF
@@ -913,7 +932,7 @@ global_asm!(
 
     // 3. Immediately raw-clone Thread 1 (spawner thread) BEFORE `munmap` / `rt_sigaction`
     //    and BEFORE installing Thread 0's MM seccomp filter, so Thread 1's `seccomp(vcpu_bpf)`
-    //    overlaps with Thread 0's `munmap` + 69 `rt_sigaction` syscalls. Thread 1 starts with
+    //    overlaps with Thread 0's `munmap` + 70 `rt_sigaction` syscalls. Thread 1 starts with
     //    `NO_NEW_PRIVS = 1`, `PAC = 0`, `rseq == NULL`, `tpidr_el0 == 0`, all maskable signals
     //    blocked, and its stack/PC/`vcpu_bpf_fprog` strictly inside `[stub_base, stub_base + STUB_REGION_SIZE)`.
     "movz x0, #0x0F00",                     // CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND
@@ -966,6 +985,14 @@ global_asm!(
     "add w22, w22, #1",
     "b .Lst_arm64_reset_sig_loop",
     ".Lst_arm64_reset_sig_done:",
+
+    // 6b. Ignore SIGCHLD (17) so Linux auto-reaps exited vCPU slot children (`do_notify_parent`:
+    //     `sig == SIGCHLD` and parent `sa_handler == SIG_IGN` sets `autoreap = true` and `sig = 0`,
+    //     queuing no signal and interrupting neither Thread 0 nor Thread 1).
+    "mov x9, #1",                           // SIG_IGN
+    "str x9, [sp, #0]",                     // sa_handler = SIG_IGN; flags/restorer/mask stay 0
+    "mov w0, #{SIGCHLD}",                   // SIGCHLD (17)
+    "bl .Lst_arm64_install_sigact",
 
     // 7. Install process-wide rt_sigaction for the 7 trapped signals.
     //    `sa_mask = -1` blocks all maskable signals while handler & restorer execute.
@@ -1551,7 +1578,7 @@ global_asm!(
     "add x1, x19, x1",
     "add x1, x1, x25, lsl #{ALTSTACK_SHIFT}",
     "add x1, x1, #{ALTSTACK_STRIDE}",       // child sp = top of slot altstack
-    "movz x0, #0x0700",                     // CLONE_VM|CLONE_FS|CLONE_FILES, exit signal 0
+    "movz x0, #0x0711",                     // CLONE_VM|CLONE_FS|CLONE_FILES|SIGCHLD
     "movk x0, #0x0008, lsl #16",            // |CLONE_SETTLS (tls = 0); own thread group
     "mov x2, #0",
     "mov x3, #0",
@@ -2387,6 +2414,7 @@ global_asm!(
     SECCOMP_SET_MODE_FILTER = const SECCOMP_SET_MODE_FILTER,
     SECCOMP_FILTER_FLAG_NEW_LISTENER = const SECCOMP_FILTER_FLAG_NEW_LISTENER,
     SYS_SECCOMP = const SYS_SECCOMP,
+    SIGCHLD = const SIGCHLD,
     KICK_SIG = const KICK_SIG,
     GUEST_MASK_H0 = const GUEST_MASK_H0,
     GUEST_MASK_H1 = const GUEST_MASK_H1,
@@ -3423,7 +3451,7 @@ fn pidfd_exited(pidfd: &OwnedFd) -> bool {
     poll_in(pidfd.as_raw_fd(), 0)
 }
 
-/// Wait up to `timeout_ns` for `fd` to become readable.
+/// Wait up to `timeout_ns` for `fd` to become readable, retrying on `EINTR`.
 fn poll_in(fd: i32, timeout_ns: u64) -> bool {
     const SYS_PPOLL: usize = 73;
     const POLLIN: i16 = 1;
@@ -3433,26 +3461,47 @@ fn poll_in(fd: i32, timeout_ns: u64) -> bool {
         events: i16,
         revents: i16,
     }
-    let mut pfd = PollFd {
-        fd,
-        events: POLLIN,
-        revents: 0,
-    };
-    let ts = Timespec {
-        tv_sec: (timeout_ns / 1_000_000_000) as _,
-        tv_nsec: (timeout_ns % 1_000_000_000) as _,
-    };
-    // SAFETY: `pfd` and `ts` are valid for the duration of the call.
-    let r = sys::decode_ret(unsafe {
-        sys::syscall4(
-            SYS_PPOLL,
-            (&raw mut pfd) as usize,
-            1,
-            (&raw const ts) as usize,
-            0,
-        )
-    });
-    matches!(r, Ok(n) if n > 0) && (pfd.revents & POLLIN) != 0
+    let deadline = (timeout_ns > 0).then(|| monotonic_nanos().saturating_add(timeout_ns));
+    loop {
+        let rem = deadline.map_or(0, |d| d.saturating_sub(monotonic_nanos()));
+        let mut pfd = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        let ts = Timespec {
+            tv_sec: (rem / 1_000_000_000) as _,
+            tv_nsec: (rem % 1_000_000_000) as _,
+        };
+        // SAFETY: `pfd` and `ts` are valid for the duration of the call.
+        match sys::decode_ret(unsafe {
+            sys::syscall4(
+                SYS_PPOLL,
+                (&raw mut pfd) as usize,
+                1,
+                (&raw const ts) as usize,
+                0,
+            )
+        }) {
+            Ok(n) => return n > 0 && (pfd.revents & POLLIN) != 0,
+            Err(e) if e == Errno::EINTR.raw() => {
+                if deadline.is_none_or(|d| monotonic_nanos() >= d) {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Wait until every process in `pidfds` has exited, or until `deadline`.
+fn wait_all_exited<'a>(pidfds: impl Iterator<Item = &'a OwnedFd>, deadline: u64) {
+    for pidfd in pidfds {
+        let rem = deadline.saturating_sub(monotonic_nanos());
+        if !pidfd_exited(pidfd) && (rem == 0 || !poll_in(pidfd.as_raw_fd(), rem)) {
+            return;
+        }
+    }
 }
 
 fn create_socketpair() -> Result<(OwnedFd, OwnedFd), PlatformError> {
@@ -4232,11 +4281,13 @@ struct MmInner {
     mm_seq: u32,
     /// Monotonic sequence number of the last spawn submitted to the spawner thread.
     spawn_seq: u32,
-    /// Slot 0's spawn (sequence [`SLOT0_SPAWN_SEQ`]) was kicked by `StubProcess::spawn`
-    /// and its thread is not adopted yet; the first `bind_slot` adopts it. While set, no
-    /// slot exists and no guest code has run in this stub. If the stub dies first, the
-    /// thread (if cloned at all) dies with it: `PR_SET_PDEATHSIG(SIGKILL)`, or the
-    /// `getppid() == stub_pid` check right after it when the stub died before the `prctl`.
+    /// Slot 0's spawn (sequence [`SLOT0_SPAWN_SEQ`]) was kicked by `StubProcess::kick_slot0`
+    /// (during inline `StubProcess::spawn` or when `new_address_space` takes a pooled stub)
+    /// and its thread is not adopted yet; the first `bind_slot`, export, or teardown adopts
+    /// it. While set, no slot exists and no guest code has run in this stub. On orderly
+    /// teardown, warden adopts (or waits bounded for) slot 0 and lets the stub auto-reap it
+    /// before killing the stub; if the stub dies unexpectedly first, slot 0 dies with it via
+    /// `PR_SET_PDEATHSIG(SIGKILL)` or its immediate `getppid() == stub_pid` check.
     slot0_pending: bool,
     fd_cache: Vec<Option<CachedFd>>,
     next_victim: usize,
@@ -4284,6 +4335,9 @@ struct StubProcess {
     /// `terminate_and_reap()` can never race on or signal a reaped PID. vCPU threads are
     /// signalled through their own `Slot::pidfd`.
     reap_lock: Mutex<bool>,
+    /// `true` from `kick_slot0` until slot 0 is pushed into `slots`: `terminate_and_reap()`
+    /// reads it to find a pending slot 0 without `mm_lock`, which its caller may hold.
+    slot0_unadopted: AtomicBool,
     notif_watcher: Arc<NotifWatcherShared>,
     /// Monotonic token registered with `NotifWatcherShared` (`NOTIF_TOKEN_NONE = 0` when unregistered).
     notif_token: AtomicU64,
@@ -4317,7 +4371,8 @@ impl StubProcess {
     fn spawn(
         config: SeccompTrapConfig,
         notif_watcher: Arc<NotifWatcherShared>,
-    ) -> Result<Arc<Self>, PlatformError> {
+        kick_slot0: bool,
+    ) -> Result<Self, PlatformError> {
         let code_fd = stub_code_memfd()?;
         let spawner = global_spawner()?;
         let reply_fd = create_memfd(
@@ -4442,6 +4497,7 @@ impl StubProcess {
             lifeline_ns: config.handover_lifeline_ns,
             pidfd,
             reap_lock: Mutex::new(false),
+            slot0_unadopted: AtomicBool::new(false),
             notif_watcher,
             notif_token: AtomicU64::new(NOTIF_TOKEN_NONE),
             notif_fd: None,
@@ -4489,17 +4545,12 @@ impl StubProcess {
         stub.stub_base = stub_base;
         stub.write_noclone_filter();
 
-        // Kick slot 0's spawn now (its altstack is already RW from the bootstrap), so the
-        // spawner clones it while Thread 0 finishes booting and the caller maps; the first
-        // `bind_slot` adopts it. Any failure below kills the stub, and slot 0 with it.
-        {
-            let mut mm = stub
-                .mm_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let seq = stub.kick_spawn_locked(&mut mm, 0);
-            debug_assert_eq!(seq, SLOT0_SPAWN_SEQ);
-            mm.slot0_pending = true;
+        // Kick slot 0's spawn now when spawning inline (its altstack is already RW from
+        // the bootstrap), so the spawner clones it while Thread 0 finishes booting and the
+        // caller maps; the first `bind_slot` adopts it. Pooled stubs defer this kick until
+        // `new_address_space` takes them so idle pooled stubs carry no extra vCPU process.
+        if kick_slot0 {
+            stub.kick_slot0();
         }
 
         // Thread 0 (MM) sends `notif_fd` over `STUB_SOCK_FD`, closes `notif_fd`, installs
@@ -4518,23 +4569,35 @@ impl StubProcess {
                 return Err(e);
             }
         };
-        stub.notif_fd = Some(Arc::clone(&notif_fd));
+        stub.notif_fd = Some(notif_fd);
 
-        let stub_arc = Arc::new(stub);
-        match stub_arc
+        Ok(stub)
+    }
+
+    /// Kick slot 0's vCPU clone without waiting so the spawner thread clones it in
+    /// parallel with subsequent setup and mapping; the first `bind_slot` or export adopts it.
+    fn kick_slot0(&self) {
+        let mut mm = self
+            .mm_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = self.kick_spawn_locked(&mut mm, 0);
+        debug_assert_eq!(seq, SLOT0_SPAWN_SEQ);
+        mm.slot0_pending = true;
+        self.slot0_unadopted.store(true, Ordering::Release);
+    }
+
+    /// Register this stub's `notif_fd` with `NotifWatcherShared` and store its token.
+    fn register_notif(self: &Arc<Self>) -> Result<(), PlatformError> {
+        let notif_fd = self
+            .notif_fd
+            .as_ref()
+            .ok_or(PlatformError::InvalidArgument)?;
+        let token = self
             .notif_watcher
-            .register(notif_fd, Arc::downgrade(&stub_arc))
-        {
-            Ok(token) => {
-                stub_arc.notif_token.store(token, Ordering::Release);
-            }
-            Err(e) => {
-                stub_arc.terminate_and_reap();
-                return Err(e);
-            }
-        }
-
-        Ok(stub_arc)
+            .register(Arc::clone(notif_fd), Arc::downgrade(self))?;
+        self.notif_token.store(token, Ordering::Release);
+        Ok(())
     }
 
     /// Publish the no-clone filter (absolute IP window and `fprog.filter`) in stub-RO memory.
@@ -5155,6 +5218,34 @@ impl StubProcess {
         Ok(())
     }
 
+    fn rpc_mm_range_locked(
+        &self,
+        mm: &mut MmInner,
+        cmd: u32,
+        mut addr: u64,
+        mut rem: u64,
+        prot: u64,
+    ) -> Result<(), PlatformError> {
+        // Always send at least one RPC: `activate_live_space` probes with `mprotect(0, 0, 0)`.
+        let start = addr;
+        loop {
+            let chunk = rem.min(MAX_MM_RANGE_RPC_LEN);
+            self.rpc_mm_prepare_locked(mm, cmd, [addr, chunk, prot, 0, 0, 0]);
+            if let Err(err) = self.rpc_mm_submit_locked(mm) {
+                // Earlier pieces succeeded: no caller may see that with the stub alive.
+                if addr != start {
+                    self.terminate_and_reap();
+                }
+                return Err(err);
+            }
+            rem -= chunk;
+            if rem == 0 {
+                return Ok(());
+            }
+            addr += chunk;
+        }
+    }
+
     fn rpc_mprotect_locked(
         &self,
         mm: &mut MmInner,
@@ -5162,8 +5253,7 @@ impl StubProcess {
         len: u64,
         prot: u64,
     ) -> Result<(), PlatformError> {
-        self.rpc_mm_prepare_locked(mm, CMD_MPROTECT, [addr, len, prot, 0, 0, 0]);
-        self.rpc_mm_submit_locked(mm)
+        self.rpc_mm_range_locked(mm, CMD_MPROTECT, addr, len, prot)
     }
 
     fn rpc_munmap_locked(
@@ -5172,8 +5262,7 @@ impl StubProcess {
         addr: u64,
         len: u64,
     ) -> Result<(), PlatformError> {
-        self.rpc_mm_prepare_locked(mm, CMD_MUNMAP, [addr, len, 0, 0, 0, 0]);
-        self.rpc_mm_submit_locked(mm)?;
+        self.rpc_mm_range_locked(mm, CMD_MUNMAP, addr, len, 0)?;
         // Backings are released after their last unmap. The unmap already took effect, so a
         // failed close (stub already killed) is not its error.
         let _ = self.close_dead_fds_locked(mm);
@@ -5247,17 +5336,16 @@ impl StubProcess {
             return Err(PlatformError::Backend(Errno::EBUSY.raw()));
         }
         if mm.slot0_pending {
-            // First bind in this stub: slot 0 was kicked by `StubProcess::spawn` and no slot
-            // has been adopted since, so no guest code has ever run here and only sealed stub
-            // code has written `spawn_ret`.
+            // First bind in this stub: slot 0 was kicked by `StubProcess::kick_slot0` and no
+            // slot has been adopted since, so no guest code has ever run here and only sealed
+            // stub code has written `spawn_ret`.
             mm.slot0_pending = false;
             let slot = self.adopt_kicked_locked(SLOT0_SPAWN_SEQ, 0, false)?;
             let mut table = self
                 .slots
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            debug_assert!(table.slots.is_empty() && table.by_vcpu.is_empty());
-            table.slots.push(Arc::clone(&slot));
+            debug_assert!(table.slots.len() == 1 && table.by_vcpu.is_empty());
             table.by_vcpu.insert(vcpu, 0);
             return Ok(slot);
         }
@@ -5279,23 +5367,23 @@ impl StubProcess {
             table.slots.len() as u32
         };
         let slot = self.spawn_slot_locked(&mut mm, index, true)?;
-        let mut table = self
-            .slots
+        self.slots
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        table.slots.push(Arc::clone(&slot));
-        table.by_vcpu.insert(vcpu, index);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_vcpu
+            .insert(vcpu, index);
         Ok(slot)
     }
 
     /// Make slot `index`'s altstack RW, ask the spawner thread to clone its vCPU thread,
     /// and wait until that thread parks in its command loop.
     ///
-    /// Once guest code may have run in this stub (`guest_may_have_run`), `spawn_ret` in RW
-    /// memory is untrusted so the kernel must confirm via `/proc/<tid>/status` that `tid` is
-    /// a live child vCPU of this stub. Before any guest code has run (slot 0, kicked in
-    /// `StubProcess::spawn` and adopted on the first bind), only sealed stub code has written
-    /// `spawn_ret`, so `pidfd_open` plus `STATE_STUB_READY` suffices.
+    /// The kernel confirms via `/proc/<tid>/status` that the `tid` in `spawn_ret` is a live
+    /// child vCPU of this stub: once guest code may have run in this stub
+    /// (`guest_may_have_run`), `spawn_ret` in RW memory is untrusted; before that (slot 0,
+    /// kicked by `StubProcess::kick_slot0` and adopted on the first bind or export) only
+    /// sealed stub code has written it, but a slot 0 that died since was reaped at once and
+    /// its tid may have been reused, which is then reported as `ESRCH`.
     fn spawn_slot_locked(
         &self,
         mm: &mut MmInner,
@@ -5391,15 +5479,11 @@ impl StubProcess {
         let pidfd = if guest_may_have_run {
             self.verify_vcpu_process(tid).ok_or(eio)?
         } else {
-            let pidfd = try_pidfd_open(tid).ok_or(eio)?;
-            // Slot 0 is a child of the stub spawner (which never reaps), so `tid`
-            // cannot be recycled while the stub is still alive. Checking stub liveness
-            // *after* opening `pidfd` closes any PID-recycling TOCTOU if the stub died
-            // while slot 0 sat unadopted, and `pidfd_exited` rejects an already-dead slot 0.
-            if self.poll_stub_exited() || pidfd_exited(&pidfd) {
-                return Err(PlatformError::Backend(Errno::ESRCH.raw()));
-            }
-            pidfd
+            // Only sealed stub code has written `spawn_ret`, so a `tid` that is not (or no
+            // longer) a vCPU process of this stub means slot 0 or the stub has died. A slot
+            // 0 that died was reaped at once and its tid may name another process by now.
+            self.verify_vcpu_process(tid)
+                .ok_or(PlatformError::Backend(Errno::ESRCH.raw()))?
         };
         let slot = Arc::new(Slot {
             index,
@@ -5413,6 +5497,19 @@ impl StubProcess {
             notif_mu: Mutex::new(()),
             backoff: SpinBackoff::default(),
         });
+        // In the table before the wait, so that a teardown from here on kills this vCPU
+        // process and waits for it before the stub. The caller adds it to `by_vcpu` or `free`.
+        {
+            let mut table = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            debug_assert_eq!(table.slots.len(), index as usize);
+            table.slots.push(Arc::clone(&slot));
+        }
+        if index == 0 {
+            self.slot0_unadopted.store(false, Ordering::Release);
+        }
         self.wait_for_state_inner(
             self.slot_hdr(index),
             STATE_STUB_READY,
@@ -5424,7 +5521,8 @@ impl StubProcess {
 
     /// Ask the kernel whether `tid` is a vCPU process of this stub that is not a slot yet:
     /// its own thread group, a child of the stub (only the spawner clones), and still alive
-    /// after `/proc` was read, so the pidfd and the `/proc` entry name the same process.
+    /// after `/proc` was read, so the pidfd and the `/proc` entry name the same process; and
+    /// the stub still unreaped after that, so its pid named the stub when `/proc` was read.
     fn verify_vcpu_process(&self, tid: i32) -> Option<OwnedFd> {
         let pidfd = try_pidfd_open(tid)?;
         let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
@@ -5438,7 +5536,8 @@ impl StubProcess {
         let ours = field("Tgid:") == Some(tid)
             && field("PPid:") == Some(self.pid)
             && self.slot_by_tid(tid).is_none()
-            && !pidfd_exited(&pidfd);
+            && !pidfd_exited(&pidfd)
+            && !self.poll_stub_exited();
         ours.then_some(pidfd)
     }
 
@@ -5490,31 +5589,127 @@ impl StubProcess {
         )
     }
 
-    /// Unmap everything below the stub window (`[0, stub_base)`) on Thread 0, then send
-    /// `SIGKILL` to every vCPU process and the stub without waiting for `wait4`.
+    /// Non-blocking adoption of a pipelined slot 0 whose spawner ack has already landed.
+    /// Returns `true` once slot 0 is in `self.slots` (or its `clone` failed); returns `false`
+    /// if the clone is still in flight or slot 0 has already died, so that the caller falls
+    /// back to synchronous [`Self::terminate_and_reap`].
+    fn try_adopt_completed_slot0_nonblock(&self, mm: &mut MmInner) -> bool {
+        let shm = self.shm();
+        // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
+        let ack = unsafe { raw_atomic(&raw const (*shm).spawn_ack_seq) }.load(Ordering::Acquire);
+        if ack != SLOT0_SPAWN_SEQ {
+            return false;
+        }
+        // SAFETY: Sealed stub code wrote `spawn_ret` before Release-storing `spawn_ack_seq`,
+        // and no guest code has ever run while `mm.slot0_pending` is true.
+        let ret = unsafe { core::ptr::read_volatile(&raw const (*shm).spawn_ret) };
+        if ret < 0 {
+            mm.slot0_pending = false;
+            self.slot0_unadopted.store(false, Ordering::Release);
+            return true;
+        }
+        // A slot 0 that already died (and whose tid may have been reused) fails this check;
+        // the synchronous path then finds nothing to wait for.
+        let Some((tid, pidfd)) = i32::try_from(ret)
+            .ok()
+            .and_then(|tid| Some((tid, self.verify_vcpu_process(tid)?)))
+        else {
+            return false;
+        };
+        let slot = Arc::new(Slot {
+            index: 0,
+            tid,
+            pidfd,
+            kicked_at: AtomicU64::new(0),
+            run: Mutex::new(SlotRun {
+                fp_owner: None,
+                run_gen: 0,
+            }),
+            notif_mu: Mutex::new(()),
+            backoff: SpinBackoff::default(),
+        });
+        {
+            let mut table = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if table.slots.is_empty() {
+                table.slots.push(slot);
+            }
+        }
+        mm.slot0_pending = false;
+        self.slot0_unadopted.store(false, Ordering::Release);
+        true
+    }
+
+    /// Wait up to `deadline` for a kicked, unadopted slot 0 (`SLOT0_SPAWN_SEQ`) to publish
+    /// its tid without touching `mm_lock` (which the caller may already hold).
+    fn collect_pending_slot0_pidfd(&self, deadline: u64) -> Option<OwnedFd> {
+        let shm = self.shm();
+        // SAFETY: `shm_ptr` stays mapped and page-aligned for the lifetime of `StubProcess`.
+        let ack = unsafe { raw_atomic(&raw const (*shm).spawn_ack_seq) };
+        let request = self.spawn_seq();
+        loop {
+            if ack.load(Ordering::Acquire) == SLOT0_SPAWN_SEQ {
+                break;
+            }
+            if self.global_state().load(Ordering::Acquire) == STATE_STUB_DEAD
+                || self.poll_stub_exited()
+            {
+                return None;
+            }
+            let rem = deadline.saturating_sub(monotonic_nanos());
+            if rem == 0 {
+                return None;
+            }
+            let cur = ack.load(Ordering::Acquire);
+            if cur == SLOT0_SPAWN_SEQ {
+                break;
+            }
+            let err = futex_wait_timeout(ack, cur, rem.min(FUTEX_POLL_NS as u64) as i64);
+            if err == Errno::ETIMEDOUT.raw() || err == Errno::EINTR.raw() {
+                futex_wake_shared(request, 1);
+            }
+        }
+        // SAFETY: Sealed stub code wrote `spawn_ret` before Release-storing `spawn_ack_seq`;
+        // no guest code has ever run while `slot0_unadopted` was set.
+        let ret = unsafe { core::ptr::read_volatile(&raw const (*shm).spawn_ret) };
+        self.verify_vcpu_process(i32::try_from(ret).ok().filter(|&t| t > 0)?)
+    }
+
+    /// `SIGKILL` every vCPU process, unmap everything below the stub window
+    /// (`[0, stub_base)`) on Thread 0, wait until the vCPU processes have exited (the
+    /// `munmap` round trip covers most of that; see [`Self::terminate_and_reap`] for why and
+    /// for the bound), then send `SIGKILL` to the stub without waiting for `wait4`.
     ///
     /// `munmap` returns only after every CPU running the stub's mm has flushed its TLB, so
-    /// no stub thread can touch any guest page afterwards. Returns `false` if either step
-    /// fails or if this stub is `Committed`/`Staged` (caller falls back to synchronous
-    /// [`Self::terminate_and_reap`]).
+    /// no stub thread can touch any guest page afterwards. Returns `false` if a step fails,
+    /// if a pipelined slot 0 is still being cloned, or if this stub is `Committed`/`Staged`
+    /// (caller falls back to synchronous [`Self::terminate_and_reap`]).
     fn revoke_guest_memory_and_kill(&self) -> bool {
         if self.skips_teardown() {
             return false;
         }
-        let revoked = {
+        let deadline = monotonic_nanos().saturating_add(INTERNAL_RPC_TIMEOUT_NS);
+        let slots = {
             let mut mm = self
                 .mm_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if mm.slot0_pending && !self.try_adopt_completed_slot0_nonblock(&mut mm) {
+                return false;
+            }
+            let slots = self.all_slots();
+            for slot in &slots {
+                let _ = slot.signal(SIGKILL);
+            }
             self.rpc_mm_prepare_locked(&mm, CMD_MUNMAP, [0, self.stub_base, 0, 0, 0, 0]);
-            self.rpc_mm_submit_locked(&mut mm).is_ok()
+            if self.rpc_mm_submit_locked(&mut mm).is_err() {
+                return false;
+            }
+            slots
         };
-        if !revoked {
-            return false;
-        }
-        for slot in self.all_slots() {
-            let _ = slot.signal(SIGKILL);
-        }
+        wait_all_exited(slots.iter().map(|s| &s.pidfd), deadline);
         if let Some(ref pidfd) = self.pidfd {
             pidfd_send_signal(pidfd.as_raw_fd(), SIGKILL).is_ok()
         } else if self.is_child {
@@ -5524,15 +5719,42 @@ impl StubProcess {
         }
     }
 
-    /// Kill (`SIGKILL`) every vCPU process and the stub, and synchronously reap (`wait4`)
-    /// the stub child under `reap_lock` (or wait via bounded `pidfd` `POLLIN` for an adopted
-    /// non-child stub). Idempotent, and a no-op when `Committed` or `Staged`.
+    /// Kill (`SIGKILL`) every vCPU process and wait until each has exited, then kill the
+    /// stub and synchronously reap (`wait4`) the stub child under `reap_lock` (or wait via
+    /// bounded `pidfd` `POLLIN` for an adopted non-child stub). Idempotent, and a no-op when
+    /// `Committed` or `Staged`.
+    ///
+    /// The order matters: the stub reaps a vCPU process that exits while the stub lives, and
+    /// one still exiting when the stub dies goes to process 1. The wait is bounded by
+    /// `INTERNAL_RPC_TIMEOUT_NS` for all of them: past it an orphan beats a hang.
     fn terminate_and_reap(&self) {
         if self.skips_teardown() {
             return;
         }
         for slot in self.all_slots() {
             let _ = slot.signal(SIGKILL);
+        }
+        if !self.poll_stub_exited() {
+            let deadline = monotonic_nanos().saturating_add(INTERNAL_RPC_TIMEOUT_NS);
+            let slot0 = self
+                .slot0_unadopted
+                .load(Ordering::Acquire)
+                .then(|| self.collect_pending_slot0_pidfd(deadline))
+                .flatten();
+            if let Some(ref pidfd) = slot0 {
+                let _ = pidfd_send_signal(pidfd.as_raw_fd(), SIGKILL);
+            }
+            // The table is read after the flag: a slot 0 adopted in between is in it (and
+            // `collect_pending_slot0_pidfd` refuses a tid that is), as is any slot whose
+            // bootstrap a concurrent `bind_slot` has started.
+            let slots = self.all_slots();
+            for slot in &slots {
+                let _ = slot.signal(SIGKILL);
+            }
+            wait_all_exited(
+                slots.iter().map(|s| &s.pidfd).chain(slot0.as_ref()),
+                deadline,
+            );
         }
         let mut reaped = self
             .reap_lock
@@ -5638,6 +5860,240 @@ impl DyingStubs {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+/// Initial and maximum backoff when the pool refill thread hits a spawn error.
+const REFILL_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
+const REFILL_BACKOFF_MAX: Duration = Duration::from_secs(2);
+
+struct StubPoolState {
+    ready: VecDeque<StubProcess>,
+    shutdown: bool,
+    last_failed: bool,
+    take_gen: u64,
+    #[cfg(test)]
+    in_flight: bool,
+    #[cfg(test)]
+    fail_next_spawns: usize,
+    #[cfg(test)]
+    refill_attempts: u64,
+    #[cfg(test)]
+    refill_successes: u64,
+    #[cfg(test)]
+    take_hits: u64,
+    #[cfg(test)]
+    take_misses: u64,
+}
+
+struct StubPoolShared {
+    /// Leaf lock: never held across `StubProcess::spawn`, `StubProcess::drop`, or any other
+    /// platform/stub lock.
+    state: Mutex<StubPoolState>,
+    cv: Condvar,
+    target: usize,
+    config: SeccompTrapConfig,
+    notif_watcher: Arc<NotifWatcherShared>,
+}
+
+impl StubPoolShared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, StubPoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Small pool of pre-booted, never-used stub processes refilled off the caller's path.
+struct StubPool {
+    shared: Arc<StubPoolShared>,
+    refill_thread: Option<JoinHandle<()>>,
+}
+
+impl StubPool {
+    fn new(
+        target: usize,
+        config: SeccompTrapConfig,
+        notif_watcher: Arc<NotifWatcherShared>,
+    ) -> Option<Self> {
+        let target = target.min(SeccompTrapConfig::MAX_STUB_POOL_SIZE);
+        if target == 0 {
+            return None;
+        }
+        let shared = Arc::new(StubPoolShared {
+            state: Mutex::new(StubPoolState {
+                ready: VecDeque::with_capacity(target),
+                shutdown: false,
+                last_failed: false,
+                take_gen: 0,
+                #[cfg(test)]
+                in_flight: false,
+                #[cfg(test)]
+                fail_next_spawns: 0,
+                #[cfg(test)]
+                refill_attempts: 0,
+                #[cfg(test)]
+                refill_successes: 0,
+                #[cfg(test)]
+                take_hits: 0,
+                #[cfg(test)]
+                take_misses: 0,
+            }),
+            cv: Condvar::new(),
+            target,
+            config,
+            notif_watcher,
+        });
+        let bg = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("rvisor-systrap-pool".into())
+            .spawn(move || refill_loop(bg))
+            .ok()?;
+        Some(Self {
+            shared,
+            refill_thread: Some(handle),
+        })
+    }
+
+    /// Take one ready stub without ever waiting for a refill.
+    fn take(&self) -> Option<StubProcess> {
+        let mut st = self.shared.lock();
+        st.take_gen = st.take_gen.wrapping_add(1);
+        st.last_failed = false;
+        let stub = st.ready.pop_front();
+        #[cfg(test)]
+        {
+            if stub.is_some() {
+                st.take_hits += 1;
+            } else {
+                st.take_misses += 1;
+            }
+        }
+        let should_wake = !st.shutdown && st.ready.len() < self.shared.target;
+        drop(st);
+        if should_wake {
+            self.shared.cv.notify_one();
+        }
+        stub
+    }
+
+    fn pooled_pids(&self) -> Vec<i32> {
+        self.shared.lock().ready.iter().map(|s| s.pid).collect()
+    }
+}
+
+impl Drop for StubPool {
+    fn drop(&mut self) {
+        let drained: Vec<StubProcess> = {
+            let mut st = self.shared.lock();
+            st.shutdown = true;
+            st.ready.drain(..).collect()
+        };
+        self.shared.cv.notify_all();
+        drop(drained);
+        if let Some(handle) = self.refill_thread.take() {
+            let _ = handle.join();
+        }
+        let leftover: Vec<StubProcess> = self.shared.lock().ready.drain(..).collect();
+        drop(leftover);
+    }
+}
+
+fn spawn_for_pool(shared: &StubPoolShared) -> Result<StubProcess, PlatformError> {
+    #[cfg(test)]
+    {
+        let mut st = shared.lock();
+        st.refill_attempts += 1;
+        if st.fail_next_spawns > 0 {
+            st.fail_next_spawns -= 1;
+            return Err(PlatformError::Backend(Errno::EAGAIN.raw()));
+        }
+    }
+    StubProcess::spawn(shared.config, Arc::clone(&shared.notif_watcher), false)
+}
+
+fn refill_loop(shared: Arc<StubPoolShared>) {
+    let mut backoff = REFILL_BACKOFF_INITIAL;
+    let mut seen_take_gen = 0u64;
+    loop {
+        {
+            let mut st = shared.lock();
+            loop {
+                if st.shutdown {
+                    return;
+                }
+                if st.take_gen != seen_take_gen {
+                    seen_take_gen = st.take_gen;
+                    backoff = REFILL_BACKOFF_INITIAL;
+                }
+                if st.ready.len() < shared.target && !st.last_failed {
+                    #[cfg(test)]
+                    {
+                        st.in_flight = true;
+                    }
+                    break;
+                }
+                if st.ready.len() < shared.target && st.last_failed {
+                    let (guard, timeout) = shared
+                        .cv
+                        .wait_timeout(st, backoff)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st = guard;
+                    if st.shutdown {
+                        return;
+                    }
+                    if st.take_gen != seen_take_gen {
+                        seen_take_gen = st.take_gen;
+                        st.last_failed = false;
+                        backoff = REFILL_BACKOFF_INITIAL;
+                    } else if timeout.timed_out() {
+                        st.last_failed = false;
+                        backoff = (backoff * 2).min(REFILL_BACKOFF_MAX);
+                    }
+                    continue;
+                }
+                st = shared
+                    .cv
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+
+        // Spawn outside `shared.state` so `take()` and `drop()` never wait on a spawn.
+        let spawned = spawn_for_pool(&shared);
+
+        let mut st = shared.lock();
+        #[cfg(test)]
+        {
+            st.in_flight = false;
+        }
+        match spawned {
+            Ok(stub) => {
+                backoff = REFILL_BACKOFF_INITIAL;
+                st.last_failed = false;
+                #[cfg(test)]
+                {
+                    st.refill_successes += 1;
+                }
+                if st.shutdown || st.ready.len() >= shared.target {
+                    drop(st);
+                    drop(stub);
+                } else {
+                    st.ready.push_back(stub);
+                }
+            }
+            Err(_) => {
+                st.last_failed = true;
+            }
+        }
     }
 }
 
@@ -6411,10 +6867,13 @@ pub struct SeccompTrapPlatform {
     config: SeccompTrapConfig,
     notif_watcher: NotifWatcher,
     dying: DyingStubs,
+    stub_pool: Option<StubPool>,
     next_space_id: AtomicU64,
     next_vcpu_id: AtomicU32,
     spaces: ShardedMap<SpaceId, StubProcess>,
     vcpus: ShardedMap<VcpuId, VcpuState>,
+    #[cfg(test)]
+    destroy_fast_count: AtomicU64,
 }
 
 impl SeccompTrapPlatform {
@@ -6449,15 +6908,24 @@ impl SeccompTrapPlatform {
         let _ = global_spawner()?;
         let notif_watcher = NotifWatcher::start()?;
 
+        let mut config = config;
+        config.stub_pool_size = config
+            .stub_pool_size
+            .min(SeccompTrapConfig::MAX_STUB_POOL_SIZE);
+        let stub_pool = StubPool::new(config.stub_pool_size, config, notif_watcher.shared());
+
         Ok(Self {
             registry,
             config,
             notif_watcher,
             dying: DyingStubs::default(),
+            stub_pool,
             next_space_id: AtomicU64::new(1),
             next_vcpu_id: AtomicU32::new(1),
             spaces: ShardedMap::new(),
             vcpus: ShardedMap::new(),
+            #[cfg(test)]
+            destroy_fast_count: AtomicU64::new(0),
         })
     }
 
@@ -6474,6 +6942,15 @@ impl SeccompTrapPlatform {
     /// Return the OS PID of the stub process backing `space`, if it is still alive.
     pub fn stub_pid(&self, space: SpaceId) -> Option<i32> {
         self.spaces.get(space, space.0 as usize).map(|s| s.pid)
+    }
+
+    /// Return the OS PIDs of stubs currently sitting ready in the stub pool.
+    #[doc(hidden)]
+    pub fn debug_pooled_stub_pids(&self) -> Vec<i32> {
+        self.stub_pool
+            .as_ref()
+            .map(StubPool::pooled_pids)
+            .unwrap_or_default()
     }
 
     /// Return the exact stub virtual layout and PIC section boundaries for `space`.
@@ -6586,14 +7063,13 @@ impl SeccompTrapPlatform {
 
             // Adopt pending slot 0 so Green always sees `slot0_pending == false`.
             if mm.slot0_pending {
-                let slot = stub.adopt_kicked_locked(SLOT0_SPAWN_SEQ, 0, false)?;
                 mm.slot0_pending = false;
+                stub.adopt_kicked_locked(SLOT0_SPAWN_SEQ, 0, false)?;
                 let mut table = stub
                     .slots
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                debug_assert!(table.slots.is_empty());
-                table.slots.push(slot);
+                debug_assert!(table.slots.len() == 1);
                 table.free.push(0);
             }
 
@@ -7018,6 +7494,7 @@ impl SeccompTrapPlatform {
             lifeline_ns: imported_lifeline_ns,
             pidfd: Some(pidfd),
             reap_lock: Mutex::new(false),
+            slot0_unadopted: AtomicBool::new(false),
             notif_watcher: self.notif_watcher.shared(),
             notif_token: AtomicU64::new(NOTIF_TOKEN_NONE),
             notif_fd: Some(Arc::new(notif_fd)),
@@ -7137,6 +7614,9 @@ impl SeccompTrapPlatform {
 
 impl Drop for SeccompTrapPlatform {
     fn drop(&mut self) {
+        // Stop and join the refill thread and reap all pooled stubs first so no new
+        // stub is spawned while live and dying spaces are torn down.
+        drop(self.stub_pool.take());
         // Kill and synchronously reap all remaining non-handed-off stub processes before
         // joining `NotifWatcher`.
         let remaining = self.spaces.drain_values();
@@ -7170,7 +7650,17 @@ impl Platform for SeccompTrapPlatform {
 
     fn new_address_space(&self) -> Result<SpaceId, PlatformError> {
         drop(self.dying.sweep(None));
-        let stub = StubProcess::spawn(self.config, self.notif_watcher.shared())?;
+        let stub = if let Some(pooled) = self.stub_pool.as_ref().and_then(StubPool::take) {
+            pooled.kick_slot0();
+            pooled
+        } else {
+            StubProcess::spawn(self.config, self.notif_watcher.shared(), true)?
+        };
+        let stub = Arc::new(stub);
+        if let Err(e) = stub.register_notif() {
+            stub.terminate_and_reap();
+            return Err(e);
+        }
         let id = SpaceId(self.next_space_id.fetch_add(1, Ordering::Relaxed));
         self.spaces.insert(id, id.0 as usize, stub);
         Ok(id)
@@ -7261,11 +7751,15 @@ impl Platform for SeccompTrapPlatform {
             }
         }
 
-        // Fast path: if no concurrent `run()` still holds `stub`, synchronously unmap all
-        // guest memory (flushing TLBs across all CPUs), send `SIGKILL`, and leave `wait4`
-        // reaping to a later sweep. Otherwise fall back to synchronous reap.
+        // Fast path: if no concurrent `run()` still holds `stub` and slot 0 is not still
+        // being cloned, kill the vCPU processes, synchronously unmap all guest memory
+        // (flushing TLBs across all CPUs), wait until the vCPU processes have exited, send
+        // `SIGKILL` to the stub, and leave `wait4` reaping to a later sweep. Otherwise fall
+        // back to synchronous reap.
         match Arc::try_unwrap(stub) {
             Ok(stub) if stub.revoke_guest_memory_and_kill() => {
+                #[cfg(test)]
+                self.destroy_fast_count.fetch_add(1, Ordering::Relaxed);
                 drop(self.dying.sweep(Some(stub)));
             }
             Ok(stub) => drop(stub),
@@ -7298,34 +7792,20 @@ impl Platform for SeccompTrapPlatform {
         let Some(state) = self.vcpus.remove(vcpu, vcpu.0 as usize) else {
             return Err(PlatformError::InvalidArgument);
         };
+        self.release_vcpu(vcpu, &state);
+        Ok(())
+    }
+
+    fn reset_vcpu(&self, vcpu: VcpuId) -> Result<(), PlatformError> {
+        let state = self.get_vcpu(vcpu)?;
+        self.release_vcpu(vcpu, &state);
         {
-            let mut vi = state
-                .inner
+            let mut ks = state
+                .kick_mu
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            vi.live = None;
-            state.live_space.store(0, Ordering::Release);
-        }
-        let spaces = core::mem::take(
-            &mut *state
-                .binding
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-        .spaces;
-        for space in spaces {
-            let Ok(stub) = self.get_space(space) else {
-                continue;
-            };
-            if let Some(slot) = stub.unbind_slot(vcpu) {
-                let mut run = slot
-                    .run
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if run.fp_owner == Some(vcpu) {
-                    run.fp_owner = None;
-                }
-            }
+            ks.pending = false;
+            state.kick_pending.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -7573,6 +8053,43 @@ impl Platform for SeccompTrapPlatform {
 }
 
 impl SeccompTrapPlatform {
+    /// Drop `vcpu`'s FP state and return every slot it holds across spaces to its free list.
+    /// Shared by `destroy_vcpu` and `reset_vcpu`.
+    fn release_vcpu(&self, vcpu: VcpuId, state: &VcpuState) {
+        {
+            let mut vi = state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            vi.fp = FpState::default();
+            vi.fp_dirty_to_stub = false;
+            vi.live = None;
+            state.fp_dirty.store(false, Ordering::Release);
+            state.live_space.store(0, Ordering::Release);
+        }
+        let spaces = core::mem::take(
+            &mut *state
+                .binding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .spaces;
+        for space in spaces {
+            let Ok(stub) = self.get_space(space) else {
+                continue;
+            };
+            if let Some(slot) = stub.unbind_slot(vcpu) {
+                let mut run = slot
+                    .run
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if run.fp_owner == Some(vcpu) {
+                    run.fp_owner = None;
+                }
+            }
+        }
+    }
+
     /// Return `vcpu`'s slot in `space`, hitting the per-vCPU cache on the hot path.
     fn slot_for(
         &self,
@@ -7922,8 +8439,8 @@ impl SeccompTrapPlatform {
             return Ok(());
         }
 
-        // A slot is rebound only after its previous vCPU was destroyed, so a foreign owner's
-        // state is discarded; `vcpu`'s state is pushed cleanly over `__reserved`.
+        // A slot is rebound only after its previous vCPU had `destroy_vcpu` or `reset_vcpu`, so a
+        // foreign owner's state is discarded; `vcpu`'s state is pushed cleanly over `__reserved`.
         stub.rpc_set_fp_locked(index, run, &fp_to_load)?;
         run.fp_owner = Some(vcpu);
         let mut vi = vcpu_state
@@ -8339,7 +8856,8 @@ mod tests {
                 flags | (1 << 32),
                 flags | (sys::CLONE_THREAD | sys::CLONE_SIGHAND) as u64,
                 flags & !(sys::CLONE_VM as u64),
-                flags | SIGKILL as u64,
+                flags & !0xff,
+                (flags & !0xff) | SIGKILL as u64,
                 0x11,
             ] {
                 assert_eq!(
@@ -8688,5 +9206,2319 @@ mod tests {
             LiveStubExportV1::from_bytes(&zero_spawn_seq.to_bytes()),
             Err(PlatformError::InvalidArgument)
         );
+    }
+
+    fn is_our_child(pid: i32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let rest = stat.rsplit_once(')')?.1.to_owned();
+                rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+            })
+            .is_some_and(|ppid| ppid == std::process::id())
+    }
+
+    // Read-only on purpose: a `wait4` here could reap another test's child if the pid was reused.
+    fn assert_pid_fully_reaped(pid: i32) {
+        assert!(
+            !is_our_child(pid),
+            "stub pid {pid} still has our pid as ppid in /proc/{pid}/stat"
+        );
+    }
+
+    struct TestChildGuard(Option<std::process::Child>);
+
+    impl Drop for TestChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn wait_for_pool_ready(plat: &SeccompTrapPlatform, target: usize, timeout: Duration) {
+        let start = std::time::Instant::now();
+        while plat.debug_pooled_stub_pids().len() < target {
+            assert!(
+                start.elapsed() < timeout,
+                "timed out waiting for pool to reach {target} (got {})",
+                plat.debug_pooled_stub_pids().len()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn max_backoff_attempts(elapsed: Duration) -> u64 {
+        const EXPECTED_INITIAL: Duration = Duration::from_millis(50);
+        const EXPECTED_MAX: Duration = Duration::from_secs(2);
+        let mut remaining = elapsed;
+        let mut delay = EXPECTED_INITIAL;
+        // +2 slack for an already-waking retry at measurement start plus timer jitter.
+        let mut allowed = 2u64;
+        while remaining >= delay {
+            remaining -= delay;
+            allowed += 1;
+            delay = (delay * 2).min(EXPECTED_MAX);
+        }
+        allowed
+    }
+
+    fn wait_child_bounded(
+        guard: &mut TestChildGuard,
+        timeout: Duration,
+    ) -> std::process::ExitStatus {
+        let start = std::time::Instant::now();
+        let child = guard.0.as_mut().expect("child present");
+        loop {
+            match child.try_wait().expect("try_wait") {
+                Some(status) => {
+                    guard.0 = None;
+                    return status;
+                }
+                None => {
+                    assert!(
+                        start.elapsed() < timeout,
+                        "helper child timed out after {timeout:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// `mov x8, #172; svc #0` (arm64 Linux `getpid`).
+    const ARM64_GETPID_INSNS: [u8; 8] = [0x88, 0x15, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+
+    #[test]
+    fn stub_pool_no_leak_on_drop_right_after_creation_and_during_refill() {
+        const HELPER_ENV: &str = "RVISOR_SYSTRAP_ARM64_POOL_LEAK_HELPER";
+        const PR_SET_CHILD_SUBREAPER: c_int = 36;
+        unsafe extern "C" {
+            fn prctl(option: c_int, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> c_int;
+            fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+        }
+
+        if std::env::var_os(HELPER_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let child = std::process::Command::new(exe)
+                .env(HELPER_ENV, "1")
+                .args([
+                    "--exact",
+                    "systrap::arm64::tests::stub_pool_no_leak_on_drop_right_after_creation_and_during_refill",
+                    "--nocapture",
+                ])
+                .spawn()
+                .expect("spawn subreaper helper");
+            let mut guard = TestChildGuard(Some(child));
+            let status = wait_child_bounded(&mut guard, Duration::from_secs(60));
+            assert!(status.success(), "pool leak helper failed: {status}");
+            return;
+        }
+
+        fn count_self_fds() -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .expect("read /proc/self/fd")
+                .filter_map(Result::ok)
+                .count()
+        }
+
+        fn count_self_tasks() -> usize {
+            std::fs::read_dir("/proc/self/task")
+                .expect("read /proc/self/task")
+                .filter_map(Result::ok)
+                .count()
+        }
+
+        fn wait_for_task_count(expected: usize, timeout: Duration) -> usize {
+            let start = std::time::Instant::now();
+            loop {
+                let count = count_self_tasks();
+                if count == expected || start.elapsed() >= timeout {
+                    return count;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)` takes integer arguments.
+        let rc = unsafe { prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+        assert_eq!(rc, 0, "PR_SET_CHILD_SUBREAPER failed");
+
+        let pre_warmup_tasks = count_self_tasks();
+        // Warm up process-global singletons (sealed code memfd, raw spawner) before baseline.
+        drop(
+            SeccompTrapPlatform::with_config(SeccompTrapConfig::default().with_stub_pool_size(0))
+                .expect("warmup platform"),
+        );
+        // Wait for warmup's joined `NotifWatcher` thread to unlink from `/proc/self/task`;
+        // `global_spawner` remains alive (+1 permanent thread).
+        let tasks_before = wait_for_task_count(pre_warmup_tasks + 1, Duration::from_secs(10));
+        assert_eq!(
+            tasks_before,
+            pre_warmup_tasks + 1,
+            "unexpected baseline task count after warmup: pre={pre_warmup_tasks}, after={tasks_before}"
+        );
+        let fds_before = count_self_fds();
+
+        // 1. Drop immediately after creation.
+        for _ in 0..16 {
+            let plat = SeccompTrapPlatform::with_config(
+                SeccompTrapConfig::default().with_stub_pool_size(2),
+            )
+            .expect("platform");
+            drop(plat);
+        }
+
+        // 2. Drop while a refill spawn is actively in flight (or has just populated).
+        for _ in 0..16 {
+            let plat = SeccompTrapPlatform::with_config(
+                SeccompTrapConfig::default().with_stub_pool_size(4),
+            )
+            .expect("platform");
+            let pool = plat.stub_pool.as_ref().expect("pool enabled");
+            let start = std::time::Instant::now();
+            loop {
+                let st = pool.shared.lock();
+                if st.in_flight || !st.ready.is_empty() {
+                    break;
+                }
+                drop(st);
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "refill thread never started spawning within 20s"
+                );
+                if start.elapsed() < Duration::from_millis(10) {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            drop(plat);
+        }
+
+        // Unused pooled stubs never kick slot 0, so zero children or reparented vCPUs remain.
+        let mut status: c_int = 0;
+        // SAFETY: `waitpid(-1, &mut status, WNOHANG | __WALL)` checks for any remaining child.
+        let wrc = unsafe { waitpid(-1, &raw mut status, 1 | sys::__WALL as c_int) };
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        assert!(
+            wrc == -1 && err == Errno::ECHILD.raw(),
+            "leaked child/zombie after unused pool drops: waitpid(-1)={wrc}, errno={err}"
+        );
+
+        // 3. Drop after full pool, takes, and partial destroys.
+        let taken_pids = {
+            let plat = SeccompTrapPlatform::with_config(
+                SeccompTrapConfig::default().with_stub_pool_size(3),
+            )
+            .expect("platform");
+            wait_for_pool_ready(&plat, 3, Duration::from_secs(20));
+            // Wait for any already-joined threads from step 2 to unlink from `/proc/self/task`.
+            // Alive platform owns `NotifWatcher` + refill thread (+2 threads).
+            let tasks_during = wait_for_task_count(tasks_before + 2, Duration::from_secs(10));
+            assert_eq!(
+                tasks_during,
+                tasks_before + 2,
+                "expected NotifWatcher + refill thread while pool is alive: before={tasks_before}, during={tasks_during}"
+            );
+            let s1 = plat.new_address_space().expect("s1");
+            let s2 = plat.new_address_space().expect("s2");
+            let s3 = plat.new_address_space().expect("s3");
+            let s4 = plat.new_address_space().expect("s4");
+            let pids = [
+                plat.stub_pid(s1).expect("p1"),
+                plat.stub_pid(s2).expect("p2"),
+                plat.stub_pid(s3).expect("p3"),
+                plat.stub_pid(s4).expect("p4"),
+            ];
+            plat.destroy_address_space(s1).expect("destroy s1");
+            plat.destroy_address_space(s2).expect("destroy s2");
+            drop(plat);
+            pids
+        };
+
+        for &pid in &taken_pids {
+            assert_pid_fully_reaped(pid);
+        }
+
+        // Every stub auto-reaped its slot-0 process before exiting, and the platform reaped
+        // every stub: zero children and zero reparented slot processes may remain.
+        // SAFETY: `waitpid(-1, &mut status, WNOHANG | __WALL)` checks for any remaining child.
+        let wrc = unsafe { waitpid(-1, &raw mut status, 1 | sys::__WALL as c_int) };
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        assert!(
+            wrc == -1 && err == Errno::ECHILD.raw(),
+            "leaked child/slot/orphan after pool drop: waitpid(-1)={wrc}, errno={err}"
+        );
+
+        let fds_after = count_self_fds();
+        assert_eq!(
+            fds_after, fds_before,
+            "fd leak after pool drops: before={fds_before}, after={fds_after}"
+        );
+        let tasks_after = wait_for_task_count(tasks_before, Duration::from_secs(10));
+        assert_eq!(
+            tasks_after, tasks_before,
+            "thread leak after pool drops: before={tasks_before}, after={tasks_after}"
+        );
+    }
+
+    #[test]
+    fn stub_pool_lifeline_kills_unused_pooled_stubs_on_warden_sigkill() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::Stdio;
+
+        const HELPER_ENV: &str = "RVISOR_SYSTRAP_ARM64_POOL_LIFELINE_NS";
+
+        if let Ok(ns_str) = std::env::var(HELPER_ENV) {
+            let lifeline_ns: u64 = ns_str.parse().expect("parse lifeline_ns");
+            let plat = SeccompTrapPlatform::with_config(
+                SeccompTrapConfig::default()
+                    .with_stub_pool_size(2)
+                    .with_handover_lifeline_ns(lifeline_ns),
+            )
+            .expect("helper platform");
+            wait_for_pool_ready(&plat, 2, Duration::from_secs(20));
+            let pids = plat.debug_pooled_stub_pids();
+            assert_eq!(pids.len(), 2);
+            println!("{} {}", pids[0], pids[1]);
+            std::io::stdout().flush().expect("flush");
+            // Keep platform alive until parent sends SIGKILL; bounded to prevent orphans.
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+
+        for lifeline_ns in [0u64, 50_000_000u64] {
+            let exe = std::env::current_exe().expect("current_exe");
+            let child = std::process::Command::new(exe)
+                .env(HELPER_ENV, lifeline_ns.to_string())
+                .args([
+                    "--exact",
+                    "systrap::arm64::tests::stub_pool_lifeline_kills_unused_pooled_stubs_on_warden_sigkill",
+                    "--nocapture",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn lifeline helper");
+            let mut guard = TestChildGuard(Some(child));
+            let stdout = guard
+                .0
+                .as_mut()
+                .expect("child")
+                .stdout
+                .take()
+                .expect("piped stdout");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let parts: Vec<i32> = line
+                        .split_whitespace()
+                        .filter_map(|t| t.parse().ok())
+                        .collect();
+                    if parts.len() == 2 {
+                        let _ = tx.send(parts);
+                        return;
+                    }
+                    line.clear();
+                }
+            });
+            let pids = rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("timed out reading pooled stub pids from helper");
+
+            let pidfds: Vec<OwnedFd> = pids
+                .iter()
+                .map(|&p| try_pidfd_open(p).expect("pidfd_open pooled stub"))
+                .collect();
+            for (&pid, pidfd) in pids.iter().zip(&pidfds) {
+                assert!(
+                    !poll_in(pidfd.as_raw_fd(), 0),
+                    "pooled stub {pid} (lifeline_ns={lifeline_ns}) exited before warden SIGKILL"
+                );
+            }
+
+            // SIGKILL the helper warden and reap it; unused pooled stubs must die via lifeline.
+            let mut child = guard.0.take().expect("child");
+            child.kill().expect("SIGKILL helper warden");
+            let _ = child.wait();
+            let _ = reader.join();
+
+            for (&pid, pidfd) in pids.iter().zip(&pidfds) {
+                assert!(
+                    poll_in(pidfd.as_raw_fd(), 15_000_000_000),
+                    "pooled stub {pid} (lifeline_ns={lifeline_ns}) survived warden SIGKILL"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stub_pool_is_bounded_and_never_runs_ahead_of_target() {
+        // Target 0: no pool, no refill thread, inline spawn works.
+        let plat0 =
+            SeccompTrapPlatform::with_config(SeccompTrapConfig::default().with_stub_pool_size(0))
+                .expect("plat0");
+        assert!(plat0.stub_pool.is_none());
+        assert!(plat0.debug_pooled_stub_pids().is_empty());
+        let s0 = plat0.new_address_space().expect("s0");
+        let p0 = plat0.stub_pid(s0).expect("p0");
+        plat0.destroy_address_space(s0).expect("destroy s0");
+        drop(plat0);
+        assert_pid_fully_reaped(p0);
+
+        // Cap at MAX_STUB_POOL_SIZE even if struct field is set directly past the cap.
+        let over = SeccompTrapConfig {
+            stub_pool_size: 20,
+            ..SeccompTrapConfig::default()
+        };
+        let plat_cap = SeccompTrapPlatform::with_config(over).expect("plat_cap");
+        assert_eq!(
+            plat_cap.config().stub_pool_size,
+            SeccompTrapConfig::MAX_STUB_POOL_SIZE
+        );
+        assert_eq!(
+            plat_cap.stub_pool.as_ref().expect("pool").shared.target,
+            SeccompTrapConfig::MAX_STUB_POOL_SIZE
+        );
+        drop(plat_cap);
+
+        // Target 2: stops at target, sleeps without extra attempts, and stays bounded.
+        const TARGET: usize = 2;
+        let plat = SeccompTrapPlatform::with_config(
+            SeccompTrapConfig::default().with_stub_pool_size(TARGET),
+        )
+        .expect("plat");
+        wait_for_pool_ready(&plat, TARGET, Duration::from_secs(20));
+        let pool = plat.stub_pool.as_ref().expect("pool");
+        let attempts_at_full = {
+            let st = pool.shared.lock();
+            assert_eq!(st.ready.len(), TARGET);
+            assert!(!st.in_flight);
+            st.refill_attempts
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        {
+            let st = pool.shared.lock();
+            assert_eq!(st.ready.len(), TARGET);
+            assert!(!st.in_flight);
+            assert_eq!(
+                st.refill_attempts, attempts_at_full,
+                "refill thread ran ahead of target while pool was full"
+            );
+        }
+
+        let count_live_spaces = || -> usize {
+            plat.spaces
+                .shards
+                .iter()
+                .map(|s| {
+                    s.0.read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .len()
+                })
+                .sum()
+        };
+
+        let mut all_pids = plat.debug_pooled_stub_pids();
+        for _ in 0..24 {
+            let space = plat.new_address_space().expect("new_address_space");
+            all_pids.push(plat.stub_pid(space).expect("stub_pid"));
+            let live = count_live_spaces();
+            assert_eq!(live, 1, "expected 1 live space after create");
+            let (ready, in_flight) = {
+                let st = pool.shared.lock();
+                (st.ready.len(), usize::from(st.in_flight))
+            };
+            let dying = plat.dying.len();
+            assert!(
+                ready + in_flight <= TARGET,
+                "ready+in_flight={} > target={TARGET}",
+                ready + in_flight
+            );
+            assert!(dying <= MAX_DYING_STUBS);
+            assert!(
+                live + ready + in_flight + dying <= 1 + TARGET + MAX_DYING_STUBS,
+                "total tracked stubs {} exceeded bound",
+                live + ready + in_flight + dying
+            );
+
+            plat.destroy_address_space(space)
+                .expect("destroy_address_space");
+            let live = count_live_spaces();
+            assert_eq!(live, 0, "expected 0 live spaces after destroy");
+            let (ready, in_flight) = {
+                let st = pool.shared.lock();
+                (st.ready.len(), usize::from(st.in_flight))
+            };
+            let dying = plat.dying.len();
+            assert!(ready + in_flight <= TARGET);
+            assert!(dying <= MAX_DYING_STUBS);
+            assert!(
+                live + ready + in_flight + dying <= TARGET + MAX_DYING_STUBS,
+                "total tracked stubs {} exceeded bound",
+                live + ready + in_flight + dying
+            );
+        }
+        all_pids.extend(plat.debug_pooled_stub_pids());
+        drop(plat);
+        all_pids.sort_unstable();
+        all_pids.dedup();
+        for pid in all_pids {
+            assert_pid_fully_reaped(pid);
+        }
+    }
+
+    #[test]
+    fn stub_pool_refill_failure_backs_off_and_inline_fallback_works() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&registry),
+            SeccompTrapConfig::default().with_stub_pool_size(2),
+        )
+        .expect("plat");
+        let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("backing");
+        // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ARM64_GETPID_INSNS.as_ptr(),
+                code_reg.base as *mut u8,
+                ARM64_GETPID_INSNS.len(),
+            );
+        }
+
+        wait_for_pool_ready(&plat, 2, Duration::from_secs(20));
+        let pool = plat.stub_pool.as_ref().expect("pool");
+        {
+            let mut st = pool.shared.lock();
+            st.fail_next_spawns = 100;
+        }
+
+        // Drain both ready stubs so refill attempts fail.
+        let s1 = plat.new_address_space().expect("s1");
+        let s2 = plat.new_address_space().expect("s2");
+        let mut pids = vec![
+            plat.stub_pid(s1).expect("p1"),
+            plat.stub_pid(s2).expect("p2"),
+        ];
+
+        // Wait for the refill thread to observe failure and enter backoff.
+        let start = std::time::Instant::now();
+        let attempts_after_fail = loop {
+            let st = pool.shared.lock();
+            if st.last_failed {
+                break st.refill_attempts;
+            }
+            drop(st);
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "refill thread never recorded injected failure"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+
+        // Must back off rather than spin while failing.
+        let sleep_start = std::time::Instant::now();
+        std::thread::sleep(Duration::from_millis(180));
+        let attempts_after_sleep = pool.shared.lock().refill_attempts;
+        let elapsed = sleep_start.elapsed();
+        let max_allowed = max_backoff_attempts(elapsed);
+        assert!(
+            attempts_after_sleep - attempts_after_fail <= max_allowed,
+            "refill thread spun during failure: {} extra attempts in {elapsed:?} (max {max_allowed})",
+            attempts_after_sleep - attempts_after_fail
+        );
+
+        // Inline spawn still works while refill is failing.
+        let s3 = plat.new_address_space().expect("inline s3");
+        pids.push(plat.stub_pid(s3).expect("p3"));
+        plat.map(
+            s3,
+            GuestRange::new(0x0040_0000, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map s3");
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+        let mut regs = Arm64::init_user_regs(0x0040_0000, 0x7eff_ff00_0000);
+        assert_eq!(plat.run(vcpu, s3, &mut regs), Ok(Exit::Syscall));
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+
+        // Clear fault injection; the next take wakes refill immediately and fills the pool.
+        pool.shared.lock().fail_next_spawns = 0;
+        let s4 = plat.new_address_space().expect("s4 triggers retry");
+        pids.push(plat.stub_pid(s4).expect("p4"));
+        wait_for_pool_ready(&plat, 2, Duration::from_secs(20));
+
+        let hits_before = pool.shared.lock().take_hits;
+        let s5 = plat.new_address_space().expect("s5 from recovered pool");
+        pids.push(plat.stub_pid(s5).expect("p5"));
+        assert_eq!(pool.shared.lock().take_hits, hits_before + 1);
+
+        for s in [s1, s2, s3, s4, s5] {
+            plat.destroy_address_space(s).expect("destroy");
+        }
+        pids.extend(plat.debug_pooled_stub_pids());
+        drop(plat);
+        pids.sort_unstable();
+        pids.dedup();
+        for pid in pids {
+            assert_pid_fully_reaped(pid);
+        }
+        host.release_region(code_reg.id).expect("release");
+    }
+
+    #[test]
+    fn stub_pool_real_emfile_failure_propagates_inline_error_and_recovers() {
+        const HELPER_ENV: &str = "RVISOR_SYSTRAP_ARM64_POOL_EMFILE_HELPER";
+        const RLIMIT_NOFILE: c_int = 7;
+
+        #[repr(C)]
+        struct Rlimit {
+            rlim_cur: u64,
+            rlim_max: u64,
+        }
+        unsafe extern "C" {
+            fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
+            fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
+        }
+
+        if std::env::var_os(HELPER_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let child = std::process::Command::new(exe)
+                .env(HELPER_ENV, "1")
+                .args([
+                    "--exact",
+                    "systrap::arm64::tests::stub_pool_real_emfile_failure_propagates_inline_error_and_recovers",
+                    "--nocapture",
+                ])
+                .spawn()
+                .expect("spawn emfile helper");
+            let mut guard = TestChildGuard(Some(child));
+            let status = wait_child_bounded(&mut guard, Duration::from_secs(60));
+            assert!(status.success(), "emfile helper failed: {status}");
+            return;
+        }
+
+        let plat =
+            SeccompTrapPlatform::with_config(SeccompTrapConfig::default().with_stub_pool_size(1))
+                .expect("plat");
+        wait_for_pool_ready(&plat, 1, Duration::from_secs(20));
+        let pool = plat.stub_pool.as_ref().expect("pool");
+
+        // Tighten soft RLIMIT_NOFILE (per-process only) and fill up to 2 FDs short of the limit.
+        let mut rlim = Rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `rlim` is a valid out-pointer to `Rlimit`.
+        assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &raw mut rlim) }, 0);
+        let cur_open = std::fs::read_dir("/proc/self/fd")
+            .expect("read /proc/self/fd")
+            .count() as u64;
+        let new_soft = (cur_open + 32).min(rlim.rlim_cur);
+        let tight = Rlimit {
+            rlim_cur: new_soft,
+            rlim_max: rlim.rlim_max,
+        };
+        // SAFETY: `tight` lowers only the soft limit within `rlim_max`.
+        assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &raw const tight) }, 0);
+
+        let mut fillers = Vec::new();
+        while let Ok(f) = std::fs::File::open("/dev/null") {
+            fillers.push(f);
+        }
+        // Leave 2 FDs free (not enough for the 6+ FDs `StubProcess::spawn` needs).
+        fillers.pop();
+        fillers.pop();
+
+        // Taking the already-booted pooled stub succeeds even at EMFILE (`epoll_ctl` needs 0 FDs).
+        let s1 = plat.new_address_space().expect("pooled s1 under EMFILE");
+        let pid1 = plat.stub_pid(s1).expect("pid1");
+
+        // Second space misses the empty pool and propagates the inline EMFILE error.
+        let err = plat
+            .new_address_space()
+            .expect_err("inline spawn must fail with EMFILE");
+        assert_eq!(err, PlatformError::Backend(Errno::EMFILE.raw()));
+
+        // Wait for refill to fail and confirm it backs off without spinning.
+        let start = std::time::Instant::now();
+        let attempts_after_fail = loop {
+            let st = pool.shared.lock();
+            if st.last_failed {
+                break st.refill_attempts;
+            }
+            drop(st);
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let sleep_start = std::time::Instant::now();
+        std::thread::sleep(Duration::from_millis(150));
+        let attempts_after_sleep = pool.shared.lock().refill_attempts;
+        let elapsed = sleep_start.elapsed();
+        let max_allowed = max_backoff_attempts(elapsed);
+        assert!(
+            attempts_after_sleep - attempts_after_fail <= max_allowed,
+            "refill thread spun under EMFILE: {} attempts in {elapsed:?} (max {max_allowed})",
+            attempts_after_sleep - attempts_after_fail
+        );
+
+        // Restore FD headroom; inline spawn works again and wakes the refill thread to recover.
+        drop(fillers);
+        // SAFETY: restoring original `rlim` read from `getrlimit`.
+        let _ = unsafe { setrlimit(RLIMIT_NOFILE, &raw const rlim) };
+
+        let s2 = plat.new_address_space().expect("s2 after EMFILE recovery");
+        let pid2 = plat.stub_pid(s2).expect("pid2");
+        wait_for_pool_ready(&plat, 1, Duration::from_secs(20));
+        let pooled_pid = plat.debug_pooled_stub_pids()[0];
+
+        plat.destroy_address_space(s1).expect("destroy s1");
+        plat.destroy_address_space(s2).expect("destroy s2");
+        drop(plat);
+        assert_pid_fully_reaped(pid1);
+        assert_pid_fully_reaped(pid2);
+        assert_pid_fully_reaped(pooled_pid);
+    }
+
+    #[test]
+    fn stub_pool_taken_space_supports_live_handover_and_pooled_stubs_are_not_exported() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        const LIFELINE_NS: u64 = 100_000_000;
+        let reg_blue = Arc::new(BackingRegistry::new());
+        let host_blue = LinuxHost::with_registry(Arc::clone(&reg_blue));
+        let plat_blue = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&reg_blue),
+            SeccompTrapConfig::default()
+                .with_handover_lifeline_ns(LIFELINE_NS)
+                .with_stub_pool_size(2),
+        )
+        .expect("plat_blue");
+
+        wait_for_pool_ready(&plat_blue, 2, Duration::from_secs(20));
+        let initial_pooled = plat_blue.debug_pooled_stub_pids();
+
+        let space_blue = plat_blue.new_address_space().expect("space_blue");
+        let handed_pid = plat_blue.stub_pid(space_blue).expect("handed_pid");
+        assert!(
+            initial_pooled.contains(&handed_pid),
+            "expected space_blue pid {handed_pid} to come from pool {initial_pooled:?}"
+        );
+        wait_for_pool_ready(&plat_blue, 2, Duration::from_secs(20));
+        let unused_blue_pooled = plat_blue.debug_pooled_stub_pids();
+        assert!(!unused_blue_pooled.contains(&handed_pid));
+
+        let code_reg = host_blue.alloc_backing(PAGE_SIZE as usize).expect("code");
+        // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ARM64_GETPID_INSNS.as_ptr(),
+                code_reg.base as *mut u8,
+                ARM64_GETPID_INSNS.len(),
+            );
+        }
+        plat_blue
+            .map(
+                space_blue,
+                GuestRange::new(0x0040_0000, PAGE_SIZE),
+                MapSource::Extents(ExtentRun {
+                    region: code_reg.id,
+                    offset: 0,
+                    len: PAGE_SIZE,
+                }),
+                Prot::READ.union(Prot::EXEC),
+            )
+            .expect("map");
+        let vcpu_blue = plat_blue.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+        let mut regs = Arm64::init_user_regs(0x0040_0000, 0x7eff_ff00_0000);
+        assert_eq!(
+            plat_blue.run(vcpu_blue, space_blue, &mut regs),
+            Ok(Exit::Syscall)
+        );
+
+        let (export, export_fds) = plat_blue
+            .export_space_live(space_blue)
+            .expect("export_space_live");
+        assert_eq!(export.stub_pid, handed_pid);
+        assert_eq!(export.old_space_id, space_blue.0);
+
+        let plat_green = SeccompTrapPlatform::with_registry_and_config(
+            Arc::new(BackingRegistry::new()),
+            SeccompTrapConfig::default()
+                .with_handover_lifeline_ns(LIFELINE_NS)
+                .with_stub_pool_size(2),
+        )
+        .expect("plat_green");
+        let staged = plat_green
+            .import_space_live(&export, export_fds)
+            .expect("import_space_live");
+        plat_blue
+            .commit_space_handoff(space_blue)
+            .expect("commit_space_handoff");
+        let space_green = staged.activate(&plat_green).expect("activate");
+        let handed_pidfd = try_pidfd_open(handed_pid).expect("pidfd_open handed stub");
+
+        // Dropping Blue reaps its unused pooled stubs without harming the handed-off stub.
+        drop(plat_blue);
+        for pid in unused_blue_pooled {
+            assert_pid_fully_reaped(pid);
+        }
+        assert!(
+            !poll_in(handed_pidfd.as_raw_fd(), 0),
+            "handed-off stub died when Blue dropped"
+        );
+
+        let vcpu_green = plat_green
+            .new_vcpu(&VcpuConfig::default())
+            .expect("vcpu_green");
+        let mut regs_green = Arm64::init_user_regs(0x0040_0000, 0x7eff_ff00_0000);
+        assert_eq!(
+            plat_green.run(vcpu_green, space_green, &mut regs_green),
+            Ok(Exit::Syscall)
+        );
+
+        plat_green.destroy_vcpu(vcpu_green).expect("destroy_vcpu");
+        plat_green
+            .destroy_address_space(space_green)
+            .expect("destroy_address_space");
+        let green_pooled = plat_green.debug_pooled_stub_pids();
+        drop(plat_green);
+        assert!(
+            poll_in(handed_pidfd.as_raw_fd(), 15_000_000_000),
+            "handed-off stub did not exit after Green dropped"
+        );
+        for pid in green_pooled {
+            assert_pid_fully_reaped(pid);
+        }
+        host_blue.release_region(code_reg.id).expect("release");
+    }
+
+    #[test]
+    fn stub_pool_concurrent_multithreaded_create_run_destroy() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        const THREADS: usize = 4;
+        const ITERS_PER_THREAD: usize = 16;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = Arc::new(
+            SeccompTrapPlatform::with_registry_and_config(
+                Arc::clone(&registry),
+                SeccompTrapConfig::default().with_stub_pool_size(2),
+            )
+            .expect("plat"),
+        );
+        let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("backing");
+        // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ARM64_GETPID_INSNS.as_ptr(),
+                code_reg.base as *mut u8,
+                ARM64_GETPID_INSNS.len(),
+            );
+        }
+
+        wait_for_pool_ready(&plat, 2, Duration::from_secs(20));
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let plat = Arc::clone(&plat);
+            let barrier = Arc::clone(&barrier);
+            let region = code_reg.id;
+            handles.push(std::thread::spawn(move || {
+                let mut pids = Vec::with_capacity(ITERS_PER_THREAD);
+                barrier.wait();
+                for _ in 0..ITERS_PER_THREAD {
+                    let space = plat.new_address_space().expect("new_address_space");
+                    pids.push(plat.stub_pid(space).expect("stub_pid"));
+                    plat.map(
+                        space,
+                        GuestRange::new(0x0040_0000, PAGE_SIZE),
+                        MapSource::Extents(ExtentRun {
+                            region,
+                            offset: 0,
+                            len: PAGE_SIZE,
+                        }),
+                        Prot::READ.union(Prot::EXEC),
+                    )
+                    .expect("map");
+                    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+                    let mut regs = Arm64::init_user_regs(0x0040_0000, 0x7eff_ff00_0000);
+                    assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+                    plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+                    plat.destroy_address_space(space)
+                        .expect("destroy_address_space");
+                }
+                pids
+            }));
+        }
+
+        let mut all_pids = Vec::new();
+        for h in handles {
+            all_pids.extend(h.join().expect("worker thread"));
+        }
+        assert_eq!(
+            plat.destroy_fast_count.load(Ordering::Relaxed),
+            (THREADS * ITERS_PER_THREAD) as u64
+        );
+        all_pids.extend(plat.debug_pooled_stub_pids());
+        drop(plat);
+        all_pids.sort_unstable();
+        all_pids.dedup();
+        for pid in all_pids {
+            assert_pid_fully_reaped(pid);
+        }
+        host.release_region(code_reg.id).expect("release");
+    }
+
+    #[test]
+    fn stub_pool_pooled_space_handles_user_notif_fp_and_export_space_id() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        const CODE_VA: u64 = 0x0100_0000;
+        const SYS_GETPID: u64 = 172;
+        const LIFELINE_NS: u64 = 100_000_000;
+        // Non-trivial upper 32 bits of `-516` and `-514` route through `SECCOMP_RET_USER_NOTIF`.
+        const NOTIF_X0_A: u64 = 0x0000_7EFD_FFFF_FDFC;
+        const NOTIF_X0_B: u64 = 0x1234_5678_FFFF_FDFE;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&registry),
+            SeccompTrapConfig::default()
+                .with_handover_lifeline_ns(LIFELINE_NS)
+                .with_stub_pool_size(1),
+        )
+        .expect("plat");
+
+        wait_for_pool_ready(&plat, 1, Duration::from_secs(20));
+        let pooled_pids = plat.debug_pooled_stub_pids();
+        let space = plat.new_address_space().expect("pooled space");
+        let pid = plat.stub_pid(space).expect("stub pid");
+        assert!(
+            pooled_pids.contains(&pid),
+            "expected pooled stub hit: pid {pid} not in {pooled_pids:?}"
+        );
+        let stub = plat.get_space(space).expect("get_space");
+        assert_ne!(
+            stub.notif_token.load(Ordering::Acquire),
+            NOTIF_TOKEN_NONE,
+            "pooled stub must be registered with NotifWatcher at take time"
+        );
+        drop(stub);
+
+        let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+        // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ARM64_GETPID_INSNS.as_ptr(),
+                code_reg.base as *mut u8,
+                ARM64_GETPID_INSNS.len(),
+            );
+        }
+
+        plat.map(
+            space,
+            GuestRange::new(CODE_VA, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+
+        // 1. Normal `SECCOMP_RET_TRAP` syscall (adopts pipelined slot 0 kicked at take time).
+        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+        regs.pt.x[0] = 42;
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.pt.x[8], SYS_GETPID);
+        assert_eq!(regs.pt.x[0], 42);
+        assert_eq!(regs.pt.pc, CODE_VA + 8);
+
+        // 2. `SECCOMP_RET_USER_NOTIF` syscall: requires live `NotifWatcher` registration.
+        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+        regs.pt.x[0] = NOTIF_X0_A;
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.pt.x[8], SYS_GETPID);
+        assert_eq!(regs.pt.x[0], NOTIF_X0_A);
+        assert_eq!(regs.pt.pc, CODE_VA + 8);
+
+        // 3. Lazy FP state round-trip and migration away from the pooled space's `SpaceId`.
+        let mut fp = FpState::default();
+        fp.vregs[0] = [0x99aa_bbcc_ddee_ff00, 0x1122_3344_5566_7788];
+        fp.vregs[31] = [0x0123_4567_89ab_cdef, 0xdead_beef_cafe_babe];
+        fp.fpsr = 0x1f;
+        let fp_bytes = fp.to_le_bytes();
+        plat.set_fp_state(vcpu, &fp_bytes).expect("set_fp_state");
+        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        let mut got_fp = [0u8; FpState::SIZE];
+        plat.get_fp_state(vcpu, &mut got_fp).expect("get_fp_state");
+        assert_eq!(got_fp, fp_bytes);
+
+        let other = plat.new_address_space().expect("other space");
+        let other_pid = plat.stub_pid(other).expect("other pid");
+        plat.map(
+            other,
+            GuestRange::new(CODE_VA, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map other");
+        let mut regs_other = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+        assert_eq!(plat.run(vcpu, other, &mut regs_other), Ok(Exit::Syscall));
+        let mut migrated_fp = [0u8; FpState::SIZE];
+        plat.get_fp_state(vcpu, &mut migrated_fp)
+            .expect("get_fp_state after migration");
+        assert_eq!(migrated_fp, fp_bytes);
+
+        // 4. `export_space_live` records assigned `SpaceId` and `abort_space_handoff`
+        //    re-registers `notif_fd` so `USER_NOTIF` continues working afterwards.
+        let (export, export_fds) = plat.export_space_live(space).expect("export_space_live");
+        assert_eq!(export.old_space_id, space.0);
+        assert_eq!(export.stub_pid, pid);
+        drop(export_fds);
+        plat.abort_space_handoff(space)
+            .expect("abort_space_handoff");
+
+        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+        regs.pt.x[0] = NOTIF_X0_B;
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.pt.x[8], SYS_GETPID);
+        assert_eq!(regs.pt.x[0], NOTIF_X0_B);
+        assert_eq!(regs.pt.pc, CODE_VA + 8);
+
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        plat.destroy_address_space(other).expect("destroy other");
+        plat.destroy_address_space(space).expect("destroy space");
+        let mut pids = vec![pid, other_pid];
+        pids.extend(plat.debug_pooled_stub_pids());
+        drop(plat);
+        pids.sort_unstable();
+        pids.dedup();
+        for p in pids {
+            assert_pid_fully_reaped(p);
+        }
+        host.release_region(code_reg.id).expect("release");
+    }
+
+    #[test]
+    fn stub_pool_taken_space_exports_before_first_run() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        const CODE_VA: u64 = 0x0100_0000;
+        const SYS_GETPID: u64 = 172;
+        const LIFELINE_NS: u64 = 100_000_000;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&registry),
+            SeccompTrapConfig::default()
+                .with_handover_lifeline_ns(LIFELINE_NS)
+                .with_stub_pool_size(1),
+        )
+        .expect("plat");
+
+        wait_for_pool_ready(&plat, 1, Duration::from_secs(20));
+        let pooled_pids = plat.debug_pooled_stub_pids();
+
+        let space = plat.new_address_space().expect("pooled space");
+        let pid = plat.stub_pid(space).expect("stub pid");
+        assert!(
+            pooled_pids.contains(&pid),
+            "expected pooled stub hit: pid {pid} not in {pooled_pids:?}"
+        );
+        {
+            let stub = plat.get_space(space).expect("get_space");
+            assert!(
+                stub.mm_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .slot0_pending,
+                "expected deferred slot 0 kick to still be pending before export"
+            );
+        }
+
+        // Export before any `run()` so `export_space_live` adopts the deferred slot-0 kick.
+        let (export, export_fds) = plat
+            .export_space_live(space)
+            .expect("export_space_live before first run");
+        assert_eq!(export_fds.len(), LIVE_STUB_FD_COUNT);
+        assert_eq!(export.old_space_id, space.0);
+        assert_eq!(export.stub_pid, pid);
+        assert_eq!(export.spawn_seq, SLOT0_SPAWN_SEQ);
+        assert_eq!(export.slots.len(), 1);
+        assert_eq!(export.slots[0].index, 0);
+        assert!(export.slots[0].tid > 0);
+        assert_ne!(export.slots[0].tid, pid);
+        assert!(
+            verify_adopted_vcpu_process(pid, export.slots[0].tid).is_some(),
+            "exported slot 0 tid {} is not a live child vCPU of stub {pid}",
+            export.slots[0].tid
+        );
+        assert_eq!(LiveStubExportV1::from_bytes(&export.to_bytes()), Ok(export));
+        {
+            let stub = plat.get_space(space).expect("get_space");
+            assert!(
+                !stub
+                    .mm_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .slot0_pending,
+                "export_space_live must clear slot0_pending after adopting slot 0"
+            );
+        }
+        drop(export_fds);
+
+        plat.abort_space_handoff(space)
+            .expect("abort_space_handoff");
+
+        let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+        // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ARM64_GETPID_INSNS.as_ptr(),
+                code_reg.base as *mut u8,
+                ARM64_GETPID_INSNS.len(),
+            );
+        }
+        plat.map(
+            space,
+            GuestRange::new(CODE_VA, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+        regs.pt.x[0] = 42;
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        assert_eq!(regs.pt.x[8], SYS_GETPID);
+        assert_eq!(regs.pt.x[0], 42);
+        assert_eq!(regs.pt.pc, CODE_VA + 8);
+
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        plat.destroy_address_space(space).expect("destroy space");
+        let mut pids = vec![pid];
+        pids.extend(plat.debug_pooled_stub_pids());
+        drop(plat);
+        pids.sort_unstable();
+        pids.dedup();
+        for p in pids {
+            assert_pid_fully_reaped(p);
+        }
+        host.release_region(code_reg.id).expect("release");
+    }
+
+    // -----------------------------------------------------------------------
+    // Subreaper tests for stub-auto-reaped vCPU slots (zero orphans)
+    // -----------------------------------------------------------------------
+
+    fn run_in_subreaper_child(
+        test_path: &str,
+        env_key: &str,
+        timeout: Duration,
+        body: impl FnOnce(),
+    ) {
+        const PR_SET_CHILD_SUBREAPER: c_int = 36;
+        unsafe extern "C" {
+            fn prctl(option: c_int, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> c_int;
+        }
+        if std::env::var_os(env_key).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let child = std::process::Command::new(exe)
+                .env(env_key, "1")
+                .args(["--exact", test_path, "--nocapture"])
+                .spawn()
+                .expect("spawn subreaper child");
+            let mut guard = TestChildGuard(Some(child));
+            let status = wait_child_bounded(&mut guard, timeout);
+            assert!(
+                status.success(),
+                "subreaper child for {test_path} failed: {status}"
+            );
+            return;
+        }
+        // SAFETY: `prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)` takes plain integer arguments.
+        assert_eq!(
+            unsafe { prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+            0,
+            "PR_SET_CHILD_SUBREAPER failed"
+        );
+        body();
+    }
+
+    fn children_of_pid(parent: i32) -> Vec<i32> {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|&pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(|s| {
+                        let rest = s.rsplit_once(')')?.1.to_owned();
+                        rest.split_whitespace().nth(1)?.parse::<i32>().ok()
+                    })
+                    == Some(parent)
+            })
+            .collect()
+    }
+
+    fn zombie_children_of_self() -> Vec<i32> {
+        let my_pid = sys::getpid();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut zombies = Vec::new();
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            let Ok(st) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+                continue;
+            };
+            let mut ppid = None;
+            let mut is_zombie = false;
+            for line in st.lines() {
+                if let Some(v) = line.strip_prefix("PPid:") {
+                    ppid = v.trim().parse::<i32>().ok();
+                } else if let Some(v) = line.strip_prefix("State:") {
+                    is_zombie = v.trim().starts_with('Z');
+                }
+            }
+            if ppid == Some(my_pid) && is_zombie {
+                zombies.push(pid);
+            }
+        }
+        zombies
+    }
+
+    fn waitpid_any_nowait_all() -> (c_int, i32) {
+        unsafe extern "C" {
+            fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+        }
+        let mut status: c_int = 0;
+        // SAFETY: `waitpid(-1, &mut status, WNOHANG | __WALL)` polls any exited child without blocking.
+        let rc = unsafe { waitpid(-1, &raw mut status, 1 | sys::__WALL as c_int) };
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        (rc, err)
+    }
+
+    fn wait_proc_gone(pid: i32, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let st = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            if st.is_empty() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "process {pid} still present after {timeout:?}:\n{st}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn assert_no_zombies_or_orphans_while_alive(plat: &SeccompTrapPlatform, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while plat.dying.len() > 0 {
+            drop(plat.dying.sweep(None));
+            if plat.dying.len() == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dying stubs did not finish reaping within {timeout:?}: {} remaining",
+                plat.dying.len()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let zombies = zombie_children_of_self();
+        assert!(
+            zombies.is_empty(),
+            "zombie children remained while platform is alive: {zombies:?}"
+        );
+        let (rc, err) = waitpid_any_nowait_all();
+        assert!(
+            rc == 0 || (rc == -1 && err == Errno::ECHILD.raw()),
+            "unexpected exited/reparented child while platform is alive: waitpid(-1)={rc}, errno={err}"
+        );
+    }
+
+    fn assert_echild_after_drop() {
+        let (rc, err) = waitpid_any_nowait_all();
+        assert!(
+            rc == -1 && err == Errno::ECHILD.raw(),
+            "leaked child/slot/orphan after platform drop: waitpid(-1)={rc}, errno={err}"
+        );
+    }
+
+    #[test]
+    fn slot_reap_fast_destroy_many_cycles_zero_orphans() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        run_in_subreaper_child(
+            "systrap::arm64::tests::slot_reap_fast_destroy_many_cycles_zero_orphans",
+            "RVISOR_SYSTRAP_ARM64_SLOT_REAP_T1",
+            Duration::from_secs(120),
+            || {
+                const CODE_VA: u64 = 0x0040_0000;
+                const SYS_GETPID: u64 = 172;
+                const CYCLES: usize = MAX_DYING_STUBS * 4;
+
+                let host = LinuxHost::new();
+                let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+                // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        ARM64_GETPID_INSNS.as_ptr(),
+                        code_reg.base as *mut u8,
+                        ARM64_GETPID_INSNS.len(),
+                    );
+                }
+
+                let plat = SeccompTrapPlatform::new().expect("platform");
+                for i in 0..CYCLES {
+                    let space = plat.new_address_space().expect("space");
+                    plat.map(
+                        space,
+                        GuestRange::new(CODE_VA, PAGE_SIZE),
+                        MapSource::Extents(ExtentRun {
+                            region: code_reg.id,
+                            offset: 0,
+                            len: PAGE_SIZE,
+                        }),
+                        Prot::READ.union(Prot::EXEC),
+                    )
+                    .expect("map code");
+                    let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+                    let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                    regs.pt.x[0] = i as u64;
+                    assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+                    assert_eq!(regs.pt.x[8], SYS_GETPID);
+                    assert_eq!(regs.pt.x[0], i as u64);
+                    plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+                    plat.destroy_address_space(space).expect("destroy_space");
+
+                    // Only stubs still held in `DyingStubs` may be zombies of this process;
+                    // auto-reaped slots are never reparented here.
+                    let z = zombie_children_of_self();
+                    assert!(
+                        z.len() <= MAX_DYING_STUBS + 1,
+                        "unbounded zombie growth at cycle {i}: {} zombies ({z:?})",
+                        z.len()
+                    );
+                }
+                assert_eq!(
+                    plat.destroy_fast_count.load(Ordering::Relaxed),
+                    CYCLES as u64,
+                    "all cycles should use the fast path"
+                );
+                assert_no_zombies_or_orphans_while_alive(&plat, Duration::from_secs(10));
+                drop(plat);
+                assert_echild_after_drop();
+                host.release_region(code_reg.id).expect("release");
+            },
+        );
+    }
+
+    #[test]
+    fn slot_reap_multi_vcpu_fast_destroy_zero_orphans() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        run_in_subreaper_child(
+            "systrap::arm64::tests::slot_reap_multi_vcpu_fast_destroy_zero_orphans",
+            "RVISOR_SYSTRAP_ARM64_SLOT_REAP_T2",
+            Duration::from_secs(120),
+            || {
+                const CODE_VA: u64 = 0x0040_0000;
+                const CYCLES: usize = MAX_DYING_STUBS + 4;
+
+                let host = LinuxHost::new();
+                let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+                // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        ARM64_GETPID_INSNS.as_ptr(),
+                        code_reg.base as *mut u8,
+                        ARM64_GETPID_INSNS.len(),
+                    );
+                }
+
+                let plat = SeccompTrapPlatform::new().expect("platform");
+                for i in 0..CYCLES {
+                    let space = plat.new_address_space().expect("space");
+                    plat.map(
+                        space,
+                        GuestRange::new(CODE_VA, PAGE_SIZE),
+                        MapSource::Extents(ExtentRun {
+                            region: code_reg.id,
+                            offset: 0,
+                            len: PAGE_SIZE,
+                        }),
+                        Prot::READ.union(Prot::EXEC),
+                    )
+                    .expect("map code");
+
+                    let v0 = plat.new_vcpu(&VcpuConfig::default()).expect("v0");
+                    let v1 = plat.new_vcpu(&VcpuConfig::default()).expect("v1");
+                    let v2 = plat.new_vcpu(&VcpuConfig::default()).expect("v2");
+                    for (idx, v) in [v0, v1, v2].into_iter().enumerate() {
+                        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                        regs.pt.x[0] = idx as u64;
+                        assert_eq!(plat.run(v, space, &mut regs), Ok(Exit::Syscall));
+                    }
+                    let s0 = plat.debug_vcpu_slot(space, v0).expect("slot 0");
+                    let s1 = plat.debug_vcpu_slot(space, v1).expect("slot 1");
+                    let s2 = plat.debug_vcpu_slot(space, v2).expect("slot 2");
+                    assert_ne!(s0.tid, s1.tid);
+                    assert_ne!(s1.tid, s2.tid);
+                    assert_ne!(s0.tid, s2.tid);
+
+                    if i % 2 == 0 {
+                        // Unbind v1 and reuse its slot with v3, then destroy all vCPUs BEFORE space.
+                        plat.destroy_vcpu(v1).expect("destroy v1");
+                        let v3 = plat.new_vcpu(&VcpuConfig::default()).expect("v3");
+                        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                        assert_eq!(plat.run(v3, space, &mut regs), Ok(Exit::Syscall));
+                        let s3 = plat.debug_vcpu_slot(space, v3).expect("slot 3");
+                        assert_eq!(s3.tid, s1.tid, "v3 should reuse unbound slot 1");
+                        plat.destroy_vcpu(v0).expect("destroy v0");
+                        plat.destroy_vcpu(v2).expect("destroy v2");
+                        plat.destroy_vcpu(v3).expect("destroy v3");
+                        plat.destroy_address_space(space).expect("destroy space");
+                    } else {
+                        // Destroy space BEFORE destroying any of the 3 bound vCPUs.
+                        plat.destroy_address_space(space).expect("destroy space");
+                        plat.destroy_vcpu(v0).expect("destroy v0");
+                        plat.destroy_vcpu(v1).expect("destroy v1");
+                        plat.destroy_vcpu(v2).expect("destroy v2");
+                    }
+                }
+                assert_eq!(
+                    plat.destroy_fast_count.load(Ordering::Relaxed),
+                    CYCLES as u64,
+                    "all multi-vCPU cycles should use the fast path"
+                );
+                assert_no_zombies_or_orphans_while_alive(&plat, Duration::from_secs(10));
+                drop(plat);
+                assert_echild_after_drop();
+                host.release_region(code_reg.id).expect("release");
+            },
+        );
+    }
+
+    #[test]
+    fn slot_reap_synchronous_destroy_multi_vcpu_zero_orphans() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        run_in_subreaper_child(
+            "systrap::arm64::tests::slot_reap_synchronous_destroy_multi_vcpu_zero_orphans",
+            "RVISOR_SYSTRAP_ARM64_SLOT_REAP_T3",
+            Duration::from_secs(90),
+            || {
+                const CODE_VA: u64 = 0x0040_0000;
+
+                let host = LinuxHost::new();
+                let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+                // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        ARM64_GETPID_INSNS.as_ptr(),
+                        code_reg.base as *mut u8,
+                        ARM64_GETPID_INSNS.len(),
+                    );
+                }
+
+                let plat = SeccompTrapPlatform::new().expect("platform");
+                for n_vcpus in [1usize, 3, 3, 3, 3] {
+                    let space = plat.new_address_space().expect("space");
+                    let stub_pid = plat.stub_pid(space).expect("stub_pid");
+                    plat.map(
+                        space,
+                        GuestRange::new(CODE_VA, PAGE_SIZE),
+                        MapSource::Extents(ExtentRun {
+                            region: code_reg.id,
+                            offset: 0,
+                            len: PAGE_SIZE,
+                        }),
+                        Prot::READ.union(Prot::EXEC),
+                    )
+                    .expect("map code");
+
+                    let mut vcpus = Vec::with_capacity(n_vcpus);
+                    let mut slot_tids = Vec::with_capacity(n_vcpus);
+                    for _ in 0..n_vcpus {
+                        let v = plat.new_vcpu(&VcpuConfig::default()).expect("vcpu");
+                        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                        assert_eq!(plat.run(v, space, &mut regs), Ok(Exit::Syscall));
+                        slot_tids.push(plat.debug_vcpu_slot(space, v).expect("slot").tid);
+                        vcpus.push(v);
+                    }
+
+                    // Holding an extra `Arc<StubProcess>` forces `Arc::try_unwrap` to return
+                    // `Err(stub)` inside `destroy_address_space`, taking `terminate_and_reap`.
+                    let held = plat.get_space(space).expect("hold Arc<StubProcess>");
+                    plat.destroy_address_space(space).expect("sync destroy");
+                    assert_eq!(
+                        plat.destroy_fast_count.load(Ordering::Relaxed),
+                        0,
+                        "expected synchronous destroy path, not DyingStubs fast path"
+                    );
+
+                    // Immediately upon return, stub is reaped and every slot was auto-reaped.
+                    assert_pid_fully_reaped(stub_pid);
+                    for tid in slot_tids {
+                        wait_proc_gone(tid, Duration::from_secs(5));
+                    }
+                    assert!(
+                        zombie_children_of_self().is_empty(),
+                        "zombie child remained after synchronous destroy"
+                    );
+                    let (rc, err) = waitpid_any_nowait_all();
+                    assert!(
+                        rc == 0 || (rc == -1 && err == Errno::ECHILD.raw()),
+                        "orphan left after synchronous destroy: waitpid(-1)={rc}, errno={err}"
+                    );
+
+                    drop(held);
+                    for v in vcpus {
+                        plat.destroy_vcpu(v).expect("destroy vcpu");
+                    }
+                }
+                drop(plat);
+                assert_echild_after_drop();
+                host.release_region(code_reg.id).expect("release");
+            },
+        );
+    }
+
+    #[test]
+    fn slot_reap_destroy_before_run_and_pooled_stubs_zero_orphans() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        run_in_subreaper_child(
+            "systrap::arm64::tests::slot_reap_destroy_before_run_and_pooled_stubs_zero_orphans",
+            "RVISOR_SYSTRAP_ARM64_SLOT_REAP_T4",
+            Duration::from_secs(120),
+            || {
+                const CODE_VA: u64 = 0x0040_0000;
+
+                let host = LinuxHost::new();
+                let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+                // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        ARM64_GETPID_INSNS.as_ptr(),
+                        code_reg.base as *mut u8,
+                        ARM64_GETPID_INSNS.len(),
+                    );
+                }
+
+                // Part A: spaces destroyed before their first `run` (slot 0 kicked, never adopted).
+                {
+                    let plat = SeccompTrapPlatform::new().expect("platform");
+                    // 16 immediate destroys (some slot-0 clones still in flight -> sync fallback).
+                    for _ in 0..16 {
+                        let s = plat.new_address_space().expect("space");
+                        plat.destroy_address_space(s).expect("immediate destroy");
+                    }
+                    // 8 destroys after slot 0's clone ack has landed -> non-blocking adoption.
+                    let fast_before = plat.destroy_fast_count.load(Ordering::Relaxed);
+                    for _ in 0..8 {
+                        let s = plat.new_address_space().expect("space");
+                        let stub = plat.get_space(s).expect("get_space");
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        loop {
+                            // SAFETY: `shm_ptr` stays mapped while `stub` is alive.
+                            let ack = unsafe { raw_atomic(&raw const (*stub.shm()).spawn_ack_seq) }
+                                .load(Ordering::Acquire);
+                            if ack == SLOT0_SPAWN_SEQ {
+                                break;
+                            }
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "slot 0 spawn ack did not land within 5s"
+                            );
+                            std::thread::sleep(Duration::from_micros(200));
+                        }
+                        drop(stub);
+                        plat.destroy_address_space(s)
+                            .expect("destroy completed unadopted slot 0");
+                    }
+                    let fast_after = plat.destroy_fast_count.load(Ordering::Relaxed);
+                    assert_eq!(
+                        fast_after - fast_before,
+                        8,
+                        "completed unadopted slot 0 should use the fast path"
+                    );
+                    assert_no_zombies_or_orphans_while_alive(&plat, Duration::from_secs(10));
+                    drop(plat);
+                    assert_echild_after_drop();
+                }
+
+                // Part B: pooled stubs taken (run and never-run) and unused pool drop.
+                {
+                    let plat = SeccompTrapPlatform::with_config(
+                        SeccompTrapConfig::default().with_stub_pool_size(2),
+                    )
+                    .expect("platform");
+                    wait_for_pool_ready(&plat, 2, Duration::from_secs(20));
+
+                    let pooled_before = plat.debug_pooled_stub_pids();
+                    assert_eq!(pooled_before.len(), 2);
+                    for &stub_pid in &pooled_before {
+                        assert!(
+                            children_of_pid(stub_pid).is_empty(),
+                            "unused pooled stub {stub_pid} must not spawn slot 0"
+                        );
+                    }
+
+                    // Take 1st pooled stub: map, run 2 vCPUs, destroy.
+                    let s1 = plat.new_address_space().expect("pooled s1");
+                    let p1 = plat.stub_pid(s1).expect("p1");
+                    assert!(pooled_before.contains(&p1), "expected pool hit for s1");
+                    plat.map(
+                        s1,
+                        GuestRange::new(CODE_VA, PAGE_SIZE),
+                        MapSource::Extents(ExtentRun {
+                            region: code_reg.id,
+                            offset: 0,
+                            len: PAGE_SIZE,
+                        }),
+                        Prot::READ.union(Prot::EXEC),
+                    )
+                    .expect("map code");
+                    let v0 = plat.new_vcpu(&VcpuConfig::default()).expect("v0");
+                    let v1 = plat.new_vcpu(&VcpuConfig::default()).expect("v1");
+                    for v in [v0, v1] {
+                        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                        assert_eq!(plat.run(v, s1, &mut regs), Ok(Exit::Syscall));
+                    }
+                    plat.destroy_vcpu(v0).expect("destroy v0");
+                    plat.destroy_vcpu(v1).expect("destroy v1");
+                    plat.destroy_address_space(s1).expect("destroy s1");
+
+                    // Take 2nd pooled stub: destroy immediately before first `run`.
+                    let s2 = plat.new_address_space().expect("pooled s2");
+                    let p2 = plat.stub_pid(s2).expect("p2");
+                    assert!(pooled_before.contains(&p2), "expected pool hit for s2");
+                    plat.destroy_address_space(s2).expect("destroy s2");
+
+                    wait_for_pool_ready(&plat, 2, Duration::from_secs(20));
+                    assert_no_zombies_or_orphans_while_alive(&plat, Duration::from_secs(10));
+
+                    // Drop platform with 2 unused stubs ready in the pool.
+                    drop(plat);
+                    assert_echild_after_drop();
+                }
+
+                host.release_region(code_reg.id).expect("release");
+            },
+        );
+    }
+
+    #[test]
+    fn slot_reap_external_stub_sigkill_leaves_at_most_its_slots() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        run_in_subreaper_child(
+            "systrap::arm64::tests::slot_reap_external_stub_sigkill_leaves_at_most_its_slots",
+            "RVISOR_SYSTRAP_ARM64_SLOT_REAP_T6",
+            Duration::from_secs(60),
+            || {
+                const CODE_VA: u64 = 0x0040_0000;
+
+                let host = LinuxHost::new();
+                let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+                // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        ARM64_GETPID_INSNS.as_ptr(),
+                        code_reg.base as *mut u8,
+                        ARM64_GETPID_INSNS.len(),
+                    );
+                }
+
+                let plat = SeccompTrapPlatform::new().expect("platform");
+                let space = plat.new_address_space().expect("space");
+                let stub_pid = plat.stub_pid(space).expect("stub_pid");
+                plat.map(
+                    space,
+                    GuestRange::new(CODE_VA, PAGE_SIZE),
+                    MapSource::Extents(ExtentRun {
+                        region: code_reg.id,
+                        offset: 0,
+                        len: PAGE_SIZE,
+                    }),
+                    Prot::READ.union(Prot::EXEC),
+                )
+                .expect("map code");
+
+                let v0 = plat.new_vcpu(&VcpuConfig::default()).expect("v0");
+                let v1 = plat.new_vcpu(&VcpuConfig::default()).expect("v1");
+                for v in [v0, v1] {
+                    let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                    assert_eq!(plat.run(v, space, &mut regs), Ok(Exit::Syscall));
+                }
+                let s0 = plat.debug_vcpu_slot(space, v0).expect("slot 0");
+                let s1 = plat.debug_vcpu_slot(space, v1).expect("slot 1");
+                assert_ne!(s0.tid, s1.tid);
+
+                // Abnormal path: kill ONLY the stub externally. Its slots die via kernel
+                // `PR_SET_PDEATHSIG(SIGKILL)`; `kill` returns before any of that has happened,
+                // and a slot can still run until it has.
+                sys::kill(stub_pid, SIGKILL).expect("kill stub_pid");
+                let slots = plat.get_space(space).expect("stub").all_slots();
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !slots.iter().all(|s| s.exited()) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "slots outlived their killed stub"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                drop(slots);
+
+                let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                assert_eq!(
+                    plat.run(v0, space, &mut regs),
+                    Err(PlatformError::Backend(Errno::ESRCH.raw()))
+                );
+                assert_eq!(
+                    plat.run(v1, space, &mut regs),
+                    Err(PlatformError::Backend(Errno::ESRCH.raw()))
+                );
+
+                plat.destroy_vcpu(v0).expect("destroy v0");
+                plat.destroy_vcpu(v1).expect("destroy v1");
+                plat.destroy_address_space(space).expect("destroy space");
+                drop(plat);
+
+                // The platform reaped the stub itself. A slot that exits while a stub thread
+                // is still alive is auto-reaped; one that exits after the last stub thread is
+                // reparented here. Which happens depends on the order the stub's threads die
+                // in, so the residue is some subset of the 2 slots and nothing else.
+                assert_pid_fully_reaped(stub_pid);
+                let mut reaped = Vec::new();
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    let (rc, err) = waitpid_any_nowait_all();
+                    if rc > 0 {
+                        reaped.push(rc);
+                        continue;
+                    }
+                    if rc == -1 && err == Errno::ECHILD.raw() {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "reparented slots did not exit within 10s: reaped={reaped:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                reaped.sort_unstable();
+                reaped.dedup();
+                assert!(
+                    reaped.iter().all(|t| [s0.tid, s1.tid].contains(t)),
+                    "reparented residue {reaped:?} must hold only the 2 slots \
+                     ({}, {}), never stub {stub_pid}",
+                    s0.tid,
+                    s1.tid
+                );
+                wait_proc_gone(s0.tid, Duration::from_secs(5));
+                wait_proc_gone(s1.tid, Duration::from_secs(5));
+                assert_echild_after_drop();
+                host.release_region(code_reg.id).expect("release");
+            },
+        );
+    }
+
+    #[test]
+    fn slot_reap_handover_abort_and_adopted_second_slot() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        run_in_subreaper_child(
+            "systrap::arm64::tests::slot_reap_handover_abort_and_adopted_second_slot",
+            "RVISOR_SYSTRAP_ARM64_SLOT_REAP_T7",
+            Duration::from_secs(60),
+            || {
+                const CODE_VA: u64 = 0x0040_0000;
+                const LIFELINE_NS: u64 = 100_000_000;
+
+                let host = LinuxHost::new();
+                let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+                // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        ARM64_GETPID_INSNS.as_ptr(),
+                        code_reg.base as *mut u8,
+                        ARM64_GETPID_INSNS.len(),
+                    );
+                }
+
+                // Subcase A: handover abort in lifeline mode — Blue retains `is_child == true`,
+                // stub auto-reaps both slots, Blue reaps the stub -> zero orphans.
+                {
+                    let cfg = SeccompTrapConfig::default()
+                        .with_handover_lifeline_ns(LIFELINE_NS)
+                        .with_stub_pool_size(0);
+                    let blue = SeccompTrapPlatform::with_config(cfg).expect("blue");
+                    let green = SeccompTrapPlatform::with_config(cfg).expect("green");
+
+                    let space = blue.new_address_space().expect("space");
+                    blue.map(
+                        space,
+                        GuestRange::new(CODE_VA, PAGE_SIZE),
+                        MapSource::Extents(ExtentRun {
+                            region: code_reg.id,
+                            offset: 0,
+                            len: PAGE_SIZE,
+                        }),
+                        Prot::READ.union(Prot::EXEC),
+                    )
+                    .expect("map code");
+                    let v0 = blue.new_vcpu(&VcpuConfig::default()).expect("v0");
+                    let v1 = blue.new_vcpu(&VcpuConfig::default()).expect("v1");
+                    for v in [v0, v1] {
+                        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                        assert_eq!(blue.run(v, space, &mut regs), Ok(Exit::Syscall));
+                    }
+
+                    let (export, fds) = blue.export_space_live(space).expect("export");
+                    assert_eq!(export.slots.len(), 2);
+                    let staged = green.import_space_live(&export, fds).expect("import");
+                    drop(staged);
+                    blue.abort_space_handoff(space).expect("abort");
+
+                    let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                    assert_eq!(blue.run(v0, space, &mut regs), Ok(Exit::Syscall));
+
+                    blue.destroy_vcpu(v0).expect("destroy v0");
+                    blue.destroy_vcpu(v1).expect("destroy v1");
+                    blue.destroy_address_space(space).expect("destroy space");
+                    drop(green);
+                    drop(blue);
+                    assert_echild_after_drop();
+                }
+
+                // Subcase B: committed handover — Green (`is_child == false`) adopts slot 0 and
+                // spawns a new slot 1 after adoption. On teardown the adopted stub auto-reaps
+                // both slot 0 and slot 1 before Green kills the stub; only `stub_pid` itself
+                // remains for this process (its original parent, matching `main`) to reap.
+                {
+                    let cfg = SeccompTrapConfig::default()
+                        .with_handover_lifeline_ns(LIFELINE_NS)
+                        .with_stub_pool_size(0);
+                    let blue = SeccompTrapPlatform::with_config(cfg).expect("blue");
+                    let green = SeccompTrapPlatform::with_config(cfg).expect("green");
+
+                    let space_b = blue.new_address_space().expect("space_b");
+                    let stub_pid = blue.stub_pid(space_b).expect("stub_pid");
+                    blue.map(
+                        space_b,
+                        GuestRange::new(CODE_VA, PAGE_SIZE),
+                        MapSource::Extents(ExtentRun {
+                            region: code_reg.id,
+                            offset: 0,
+                            len: PAGE_SIZE,
+                        }),
+                        Prot::READ.union(Prot::EXEC),
+                    )
+                    .expect("map code");
+                    let vb0 = blue.new_vcpu(&VcpuConfig::default()).expect("vb0");
+                    let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                    assert_eq!(blue.run(vb0, space_b, &mut regs), Ok(Exit::Syscall));
+                    let slot0_tid = blue.debug_vcpu_slot(space_b, vb0).expect("slot 0").tid;
+
+                    let (export, fds) = blue.export_space_live(space_b).expect("export");
+                    let staged = green.import_space_live(&export, fds).expect("import");
+                    let space_g = green.activate_live_space(staged).expect("activate");
+                    blue.commit_space_handoff(space_b).expect("commit");
+                    blue.destroy_vcpu(vb0).expect("destroy vb0");
+                    drop(blue);
+
+                    // Green runs adopted slot 0 and spawns a second slot (slot 1) on the stub.
+                    let vg0 = green.new_vcpu(&VcpuConfig::default()).expect("vg0");
+                    let vg1 = green.new_vcpu(&VcpuConfig::default()).expect("vg1");
+                    let mut r0 = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                    let mut r1 = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+                    assert_eq!(green.run(vg0, space_g, &mut r0), Ok(Exit::Syscall));
+                    assert_eq!(green.run(vg1, space_g, &mut r1), Ok(Exit::Syscall));
+                    let slot1_tid = green.debug_vcpu_slot(space_g, vg1).expect("slot 1").tid;
+                    assert_ne!(slot0_tid, slot1_tid);
+                    let mut stub_kids = children_of_pid(stub_pid);
+                    stub_kids.sort_unstable();
+                    let mut both_slots = vec![slot0_tid, slot1_tid];
+                    both_slots.sort_unstable();
+                    assert_eq!(stub_kids, both_slots);
+
+                    green.destroy_vcpu(vg0).expect("destroy vg0");
+                    green.destroy_vcpu(vg1).expect("destroy vg1");
+                    green
+                        .destroy_address_space(space_g)
+                        .expect("destroy space_g");
+                    drop(green);
+
+                    // Both slots were auto-reaped by `stub_pid` before Green killed `stub_pid`.
+                    wait_proc_gone(slot0_tid, Duration::from_secs(5));
+                    wait_proc_gone(slot1_tid, Duration::from_secs(5));
+
+                    // Green has `is_child == false` so it never calls `wait4(stub_pid)`,
+                    // leaving ONLY `stub_pid` (same as `main`) and ZERO slots for this process.
+                    let mut reaped = Vec::new();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        let (rc, err) = waitpid_any_nowait_all();
+                        if rc > 0 {
+                            reaped.push(rc);
+                            continue;
+                        }
+                        if rc == -1 && err == Errno::ECHILD.raw() {
+                            break;
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "adopted stub still alive after Green teardown: reaped={reaped:?}"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(
+                        reaped,
+                        vec![stub_pid],
+                        "only stub_pid may remain for its parent; slots must be auto-reaped"
+                    );
+                }
+
+                host.release_region(code_reg.id).expect("release");
+            },
+        );
+    }
+
+    #[test]
+    fn reset_vcpu_releases_slot_and_does_not_accumulate_past_max_slots() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::Arch;
+        use rvisor_kernel_arch::arm64::{Arm64, PAGE_SIZE};
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        const CODE_VA: u64 = 0x0040_0000;
+        const SYS_GETPID: u64 = 172;
+        const ITERS: u64 = MAX_VCPU_SLOTS + 16;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&registry),
+            SeccompTrapConfig::default(),
+        )
+        .expect("plat");
+        let space = plat.new_address_space().expect("new_address_space");
+        let pid = plat.stub_pid(space).expect("stub_pid");
+
+        let code_reg = host.alloc_backing(PAGE_SIZE as usize).expect("code");
+        // SAFETY: `code_reg.base` is a fresh writable page of `PAGE_SIZE` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ARM64_GETPID_INSNS.as_ptr(),
+                code_reg.base as *mut u8,
+                ARM64_GETPID_INSNS.len(),
+            );
+        }
+        plat.map(
+            space,
+            GuestRange::new(CODE_VA, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: code_reg.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::EXEC),
+        )
+        .expect("map code");
+
+        let vcpu = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu");
+        let vcpu2 = plat.new_vcpu(&VcpuConfig::default()).expect("new_vcpu 2");
+        let stub = plat.get_space(space).expect("get_space");
+
+        // Run once, reset, confirm the slot is back on the free list and handed to `vcpu2`.
+        let mut regs = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+        assert_eq!(plat.run(vcpu, space, &mut regs), Ok(Exit::Syscall));
+        let slot1 = plat
+            .debug_vcpu_slot(space, vcpu)
+            .expect("vcpu bound before reset");
+        plat.reset_vcpu(vcpu).expect("reset_vcpu");
+        assert!(plat.debug_vcpu_slot(space, vcpu).is_none());
+        {
+            let table = stub
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(table.by_vcpu.is_empty());
+            assert_eq!(table.slots.len(), 1);
+            assert_eq!(table.free, vec![slot1.index]);
+        }
+
+        let mut regs2 = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+        assert_eq!(plat.run(vcpu2, space, &mut regs2), Ok(Exit::Syscall));
+        let slot2 = plat
+            .debug_vcpu_slot(space, vcpu2)
+            .expect("vcpu2 bound after reset");
+        assert_eq!(slot2.index, slot1.index);
+        assert_eq!(slot2.tid, slot1.tid);
+        plat.reset_vcpu(vcpu2).expect("reset_vcpu 2");
+
+        // One vCPU id, one long-lived space: run + reset > MAX_VCPU_SLOTS times.
+        for iter in 0..ITERS {
+            let mut r = Arm64::init_user_regs(CODE_VA, 0x7eff_ff00_0000);
+            r.pt.x[0] = iter;
+            assert_eq!(
+                plat.run(vcpu, space, &mut r),
+                Ok(Exit::Syscall),
+                "run failed at iter {iter}"
+            );
+            assert!(
+                plat.debug_vcpu_slot(space, vcpu).is_some(),
+                "vcpu must be bound in space after run at iter {iter}"
+            );
+            assert_eq!(r.pt.x[8], SYS_GETPID);
+            assert_eq!(r.pt.x[0], iter);
+            assert_eq!(r.pt.pc, CODE_VA + 8);
+            plat.reset_vcpu(vcpu).expect("reset_vcpu in loop");
+            let table = stub
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                table.by_vcpu.is_empty(),
+                "bound map must be empty after reset at iter {iter}"
+            );
+            assert_eq!(
+                table.slots.len(),
+                1,
+                "slot count must not grow at iter {iter}"
+            );
+            assert_eq!(
+                table.free,
+                vec![slot1.index],
+                "slot must return to free list at iter {iter}"
+            );
+        }
+
+        drop(stub);
+        plat.destroy_vcpu(vcpu2).expect("destroy_vcpu 2");
+        plat.destroy_vcpu(vcpu).expect("destroy_vcpu");
+        plat.destroy_address_space(space).expect("destroy space");
+        drop(plat);
+        assert_pid_fully_reaped(pid);
+        host.release_region(code_reg.id).expect("release");
+    }
+
+    #[test]
+    fn mm_range_unmap_and_protect_chunk_rpc_counts() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::arm64::PAGE_SIZE;
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        const BASE: u64 = 0x1000_0000;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&registry),
+            SeccompTrapConfig::default(),
+        )
+        .expect("plat");
+        let space = plat.new_address_space().expect("new_address_space");
+        let pid = plat.stub_pid(space).expect("stub_pid");
+        let stub = plat.get_space(space).expect("get_space");
+
+        let read_seq = || {
+            let mm = stub
+                .mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let seq = mm.mm_seq;
+            assert_eq!(stub.mm_req_seq().load(Ordering::Acquire), seq);
+            seq
+        };
+
+        let cases = [
+            (PAGE_SIZE, 1u32),
+            (MAX_MM_RANGE_RPC_LEN - PAGE_SIZE, 1),
+            (MAX_MM_RANGE_RPC_LEN, 1),
+            (MAX_MM_RANGE_RPC_LEN + PAGE_SIZE, 2),
+            (3 * MAX_MM_RANGE_RPC_LEN, 3),
+            (3 * MAX_MM_RANGE_RPC_LEN + 2 * PAGE_SIZE, 4),
+        ];
+        for (len, want_rpcs) in cases {
+            let before = read_seq();
+            plat.unmap(space, GuestRange::new(BASE, len))
+                .expect("unmap range");
+            let after = read_seq();
+            assert_eq!(
+                after.wrapping_sub(before),
+                want_rpcs,
+                "unmap len={len:#x} should send {want_rpcs} RPCs"
+            );
+        }
+
+        let map_len = 2 * MAX_MM_RANGE_RPC_LEN + PAGE_SIZE;
+        let big_reg = host
+            .alloc_backing(map_len as usize)
+            .expect("alloc sparse backing");
+        plat.map(
+            space,
+            GuestRange::new(BASE, map_len),
+            MapSource::Extents(ExtentRun {
+                region: big_reg.id,
+                offset: 0,
+                len: map_len,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map sparse range");
+
+        let prot_cases = [
+            (MAX_MM_RANGE_RPC_LEN, 1u32),
+            (MAX_MM_RANGE_RPC_LEN + PAGE_SIZE, 2),
+            (map_len, 3),
+        ];
+        for (len, want_rpcs) in prot_cases {
+            let before = read_seq();
+            plat.protect(space, GuestRange::new(BASE, len), Prot::READ)
+                .expect("protect range");
+            let after = read_seq();
+            assert_eq!(
+                after.wrapping_sub(before),
+                want_rpcs,
+                "protect len={len:#x} should send {want_rpcs} RPCs"
+            );
+        }
+
+        // Release the backing so its cached fd becomes dead: 3 `CMD_MUNMAP` pieces and one
+        // `CMD_CLOSE` (the count does not show where in the walk the close ran).
+        host.release_region(big_reg.id).expect("release big_reg");
+        let before = read_seq();
+        plat.unmap(space, GuestRange::new(BASE, map_len))
+            .expect("unmap sparse range");
+        let after = read_seq();
+        assert_eq!(
+            after.wrapping_sub(before),
+            4,
+            "multi-piece unmap should run 3 CMD_MUNMAP RPCs plus 1 CMD_CLOSE"
+        );
+        {
+            let mm = stub
+                .mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(mm.fd_cache.iter().all(Option::is_none));
+        }
+
+        drop(stub);
+        plat.destroy_address_space(space).expect("destroy space");
+        drop(plat);
+        assert_pid_fully_reaped(pid);
+    }
+
+    #[test]
+    fn rpc_mprotect_zero_len_probe_sends_one_rpc() {
+        let plat = SeccompTrapPlatform::new().expect("plat");
+        let space = plat.new_address_space().expect("new_address_space");
+        let pid = plat.stub_pid(space).expect("stub_pid");
+        let stub = plat.get_space(space).expect("get_space");
+
+        {
+            let mut mm = stub
+                .mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = mm.mm_seq;
+            stub.rpc_mprotect_locked(&mut mm, 0, 0, 0)
+                .expect("zero-length mprotect probe must succeed");
+            let after = before.wrapping_add(1);
+            assert_eq!(mm.mm_seq, after);
+            assert_eq!(stub.mm_req_seq().load(Ordering::Acquire), after);
+            assert_eq!(stub.shm_mm_ack_seq().load(Ordering::Acquire), after);
+
+            let err = stub
+                .rpc_munmap_locked(&mut mm, 0, 0)
+                .expect_err("zero-length munmap must reach stub and return EINVAL");
+            assert_eq!(err, PlatformError::InvalidArgument);
+            let after_unmap = after.wrapping_add(1);
+            assert_eq!(mm.mm_seq, after_unmap);
+            assert_eq!(stub.mm_req_seq().load(Ordering::Acquire), after_unmap);
+            assert_eq!(stub.shm_mm_ack_seq().load(Ordering::Acquire), after_unmap);
+        }
+
+        drop(stub);
+        plat.destroy_address_space(space).expect("destroy space");
+        drop(plat);
+        assert_pid_fully_reaped(pid);
+    }
+
+    #[test]
+    fn rpc_mprotect_error_after_the_first_piece_stops_walk_and_ends_the_stub() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::arm64::PAGE_SIZE;
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        const BASE: u64 = 0x1000_0000;
+        const PIECE1_LEN: u64 = MAX_MM_RANGE_RPC_LEN;
+        const PIECE3_VA: u64 = BASE + 2 * MAX_MM_RANGE_RPC_LEN;
+        const TOTAL_LEN: u64 = 2 * MAX_MM_RANGE_RPC_LEN + PAGE_SIZE;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&registry),
+            SeccompTrapConfig::default(),
+        )
+        .expect("plat");
+        let space = plat.new_address_space().expect("new_address_space");
+        let pid = plat.stub_pid(space).expect("stub_pid");
+        let stub = plat.get_space(space).expect("get_space");
+
+        let reg1 = host
+            .alloc_backing(PIECE1_LEN as usize)
+            .expect("alloc piece 1");
+        let reg3 = host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("alloc piece 3");
+
+        // Piece 1 mapped RW, piece 2 left unmapped (host mprotect returns ENOMEM), piece 3 RW.
+        plat.map(
+            space,
+            GuestRange::new(BASE, PIECE1_LEN),
+            MapSource::Extents(ExtentRun {
+                region: reg1.id,
+                offset: 0,
+                len: PIECE1_LEN,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map piece 1");
+        plat.map(
+            space,
+            GuestRange::new(PIECE3_VA, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: reg3.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map piece 3");
+
+        let mm_seq = || {
+            stub.mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .mm_seq
+        };
+
+        // A failure on the first piece leaves the stub alive.
+        let before = mm_seq();
+        let res = plat.protect(
+            space,
+            GuestRange::new(BASE + MAX_MM_RANGE_RPC_LEN, TOTAL_LEN),
+            Prot::READ,
+        );
+        assert_eq!(res, Err(PlatformError::OutOfMemory));
+        assert_eq!(mm_seq().wrapping_sub(before), 1);
+        assert!(!stub.poll_stub_exited());
+        plat.protect(space, GuestRange::new(PIECE3_VA, PAGE_SIZE), Prot::READ)
+            .expect("the stub still answers after a failed first piece");
+
+        // A failure on the second piece stops the walk and ends the stub.
+        let before = mm_seq();
+        let res = plat.protect(space, GuestRange::new(BASE, TOTAL_LEN), Prot::READ);
+        assert_eq!(res, Err(PlatformError::OutOfMemory));
+        assert_eq!(
+            mm_seq().wrapping_sub(before),
+            2,
+            "walk must stop after piece 2 fails and not issue piece 3"
+        );
+        assert!(stub.poll_stub_exited());
+        assert!(
+            plat.protect(space, GuestRange::new(PIECE3_VA, PAGE_SIZE), Prot::READ)
+                .is_err()
+        );
+
+        drop(stub);
+        plat.destroy_address_space(space).expect("destroy space");
+        drop(plat);
+        assert_pid_fully_reaped(pid);
+        host.release_region(reg3.id).expect("release reg3");
+        host.release_region(reg1.id).expect("release reg1");
     }
 }

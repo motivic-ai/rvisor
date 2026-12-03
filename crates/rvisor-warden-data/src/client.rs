@@ -11,11 +11,12 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use rvisor_ring::{RingEndpoint, RingPair};
+use rvisor_protocol::JobId;
+use rvisor_ring::{RingEndpoint, RingPair, SpinPolicy};
 
 use super::error::WardenDataError;
 use super::proto::{
-    BatchSliceIter, DEFAULT_WARDEN_SPIN_ITERS, MAX_BATCH_ITEMS, MIN_WORKER_DATA_PROTO_VERSION,
+    BatchSliceIter, DEFAULT_WARDEN_SPIN_BUDGET, MAX_BATCH_ITEMS, MIN_WORKER_DATA_PROTO_VERSION,
     MSG_KIND_RESPONSE, OP_ERROR, OP_HELLO_ACK, OP_PONG, OP_QUEUE_ACKED, OP_QUEUE_DELIVERIES,
     OP_QUEUE_NACKED, OP_QUEUE_OPENED, OP_QUEUE_PUT_ACK, OP_RING_APPENDED, OP_RING_FETCHED,
     OP_RING_LAGGED, OP_RING_OPENED, OP_RING_SEEKED, OP_UPSTREAM_RELAY_REPLY, QueueDelivery,
@@ -92,7 +93,7 @@ pub struct QueuePutAck {
 /// Shared-memory IPC client connecting a warden sandbox to its local `WorkerDataDaemon`.
 #[derive(Debug)]
 pub struct WardenDataClient {
-    sandbox_id: u64,
+    job_id: JobId,
     endpoint: RingEndpoint,
     negotiated_version: u16,
     hello_done: bool,
@@ -119,12 +120,12 @@ impl WardenDataClient {
     /// `rvisor_ring::RingPair` transferred over `SCM_RIGHTS`, and negotiate the `RVDR` version.
     pub fn connect_unix(
         socket_path: impl AsRef<Path>,
-        sandbox_id: u64,
+        job_id: JobId,
     ) -> Result<Self, WardenDataError> {
-        Self::connect_unix_with_config(
+        Self::connect_unix_with_spin_policy(
             socket_path,
-            sandbox_id,
-            DEFAULT_WARDEN_SPIN_ITERS,
+            job_id,
+            SpinPolicy::Duration(DEFAULT_WARDEN_SPIN_BUDGET),
             Some(DEFAULT_RPC_TIMEOUT),
         )
     }
@@ -133,39 +134,55 @@ impl WardenDataClient {
     /// RPC timeout.
     pub fn connect_unix_with_config(
         socket_path: impl AsRef<Path>,
-        sandbox_id: u64,
+        job_id: JobId,
         spin_iters: u32,
+        timeout: Option<Duration>,
+    ) -> Result<Self, WardenDataError> {
+        Self::connect_unix_with_spin_policy(
+            socket_path,
+            job_id,
+            SpinPolicy::Iters(spin_iters),
+            timeout,
+        )
+    }
+
+    /// Connect to `WorkerDataDaemon` over Unix socket with an explicit pre-sleep [`SpinPolicy`]
+    /// and RPC timeout.
+    pub fn connect_unix_with_spin_policy(
+        socket_path: impl AsRef<Path>,
+        job_id: JobId,
+        spin_policy: SpinPolicy,
         timeout: Option<Duration>,
     ) -> Result<Self, WardenDataError> {
         let stream = UnixStream::connect(socket_path.as_ref())?;
         let sock_timeout = timeout.map(|d| d.max(Duration::from_micros(1)));
         stream.set_read_timeout(sock_timeout)?;
         stream.set_write_timeout(sock_timeout)?;
-        let endpoint = RingPair::attach_from_peer(&stream, spin_iters)?;
+        let endpoint = RingPair::attach_from_peer(&stream, spin_policy)?;
         let _ = stream.set_read_timeout(None);
         let _ = stream.set_write_timeout(None);
         drop(stream);
-        Self::connect_endpoint_with_timeout(endpoint, sandbox_id, timeout)
+        Self::connect_endpoint_with_timeout(endpoint, job_id, timeout)
     }
 
     /// Wrap an already-established [`RingEndpoint`] (e.g. from [`RingPair::create`]) and run the
     /// `Hello` / `HelloAck` handshake.
     pub fn connect_endpoint(
         endpoint: RingEndpoint,
-        sandbox_id: u64,
+        job_id: JobId,
     ) -> Result<Self, WardenDataError> {
-        Self::connect_endpoint_with_timeout(endpoint, sandbox_id, Some(DEFAULT_RPC_TIMEOUT))
+        Self::connect_endpoint_with_timeout(endpoint, job_id, Some(DEFAULT_RPC_TIMEOUT))
     }
 
     /// Wrap an already-established [`RingEndpoint`] with an explicit per-RPC timeout.
     pub fn connect_endpoint_with_timeout(
         endpoint: RingEndpoint,
-        sandbox_id: u64,
+        job_id: JobId,
         timeout: Option<Duration>,
     ) -> Result<Self, WardenDataError> {
         let prealloc = (endpoint.tx().max_msg_len() as usize).min(64 * 1024);
         let mut client = Self {
-            sandbox_id,
+            job_id,
             endpoint,
             negotiated_version: WORKER_DATA_PROTO_VERSION,
             hello_done: false,
@@ -188,9 +205,28 @@ impl WardenDataClient {
         self.timeout = timeout;
     }
 
-    /// Return this client's sandbox identifier.
-    pub const fn sandbox_id(&self) -> u64 {
-        self.sandbox_id
+    /// Return the active pre-sleep [`SpinPolicy`] on this client's `(tx, rx)` ring halves.
+    pub fn spin_policy(&self) -> (SpinPolicy, SpinPolicy) {
+        (
+            self.endpoint.tx().spin_policy(),
+            self.endpoint.rx().spin_policy(),
+        )
+    }
+
+    /// How many times this client slept in the kernel for a reply.
+    pub fn rx_wake_count(&self) -> u64 {
+        self.endpoint.rx().wake_count()
+    }
+
+    /// Override the pre-sleep [`SpinPolicy`] on both halves of this client's ring endpoint.
+    pub fn set_spin_policy(&mut self, policy: SpinPolicy) {
+        self.endpoint.tx_mut().set_spin_policy(policy);
+        self.endpoint.rx_mut().set_spin_policy(policy);
+    }
+
+    /// Return this client's job identifier.
+    pub const fn job_id(&self) -> JobId {
+        self.job_id
     }
 
     /// Return the negotiated `RVDR` wire protocol version.
@@ -636,6 +672,10 @@ impl WardenDataClient {
     }
 
     /// Forward a binary payload to the daemon's configured upstream relay hook for a remote object.
+    ///
+    /// Because the reply must traverse an upstream network round trip (`>= 100 µs`), this
+    /// temporarily disables the RX pre-sleep spin (`SpinPolicy::Iters(0)`) while awaiting the
+    /// reply and restores the client's previous RX spin policy on return.
     pub fn upstream_relay(
         &mut self,
         object_id: u64,
@@ -649,7 +689,11 @@ impl WardenDataClient {
             object_id,
             payload,
         )?;
-        let (op, _ver) = self.exchange(req_id)?;
+        let saved_rx_policy = self.endpoint.rx().spin_policy();
+        self.endpoint.rx_mut().set_spin_policy(SpinPolicy::Iters(0));
+        let exchange_res = self.exchange(req_id);
+        self.endpoint.rx_mut().set_spin_policy(saved_rx_policy);
+        let (op, _ver) = exchange_res?;
         match op {
             OP_UPSTREAM_RELAY_REPLY => {
                 let mut r = WireReader::new(&self.rx_buf[20..]);
@@ -744,7 +788,7 @@ impl WardenDataClient {
             req_id,
             MIN_WORKER_DATA_PROTO_VERSION,
             WORKER_DATA_PROTO_VERSION,
-            self.sandbox_id,
+            self.job_id,
         )?;
         let (op, header_version) = self.exchange(req_id)?;
         match op {

@@ -22,9 +22,9 @@ use rvisor_protocol::console::{
 };
 use rvisor_protocol::{
     AdmitDecision, Attempt, ConsoleAttachRequest, ConsoleReadRequest, ConsoleStatus, ExitReason,
-    FrameHeader, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm,
-    PROTOCOL_VERSION, PlacementEpoch, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    WorkerMessage,
+    FrameHeader, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse,
+    LeaseTerm, PROTOCOL_VERSION, PlacementEpoch, ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnSource, WorkerMessage,
 };
 use rvisor_worker::WorkerConfig;
 
@@ -154,6 +154,7 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
             argv: vec!["/bin/probe".into(), "noroot".into(), "stdin".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -203,9 +204,13 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
         gpu_broker_gid: None,
         nvidia_driver_layer: None,
         net: None,
+        vivid: None,
         job_lifecycle_hooks: Vec::new(),
         gpu_broker_manager: None,
         gpu_scrub_adapter: None,
+        gpu_scrub_command: None,
+        gpu_scrub_timeout_ms: 60_000,
+        gpu_every_job: false,
     };
     let worker = thread::spawn(move || rvisor_worker::worker::run(cfg));
 
@@ -260,12 +265,15 @@ fn guest_stdio_reaches_an_attached_client_through_the_worker() {
                 epoch: EPOCH,
                 source: SpawnSource::ColdBoot { spec },
                 mode: SpawnMode::Clone,
+                runtime: JobRuntime::Rvisor,
                 limits: JobLimits {
                     cpu_millis: 100,
                     memory_mib: 64,
                 },
                 deadline_unix_ms: 4_000_000_000_000,
                 tenant_id: 0,
+                environment_id: 0,
+                mesh_ids: [0; 4],
             }],
         }),
         7,

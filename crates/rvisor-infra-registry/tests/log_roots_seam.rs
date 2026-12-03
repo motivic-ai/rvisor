@@ -84,6 +84,10 @@ fn cold_boot_create_req(
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -133,6 +137,7 @@ fn shard_log_and_log_client_protect_live_cold_boot_graph_and_fail_closed() {
         argv: vec!["/bin/app".into()],
         env: vec!["PATH=/bin".into()],
         tty: false,
+        options: Default::default(),
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
     let (orphan_id, _) = store.put_data(b"unreferenced-orphan-blob").unwrap();
@@ -203,7 +208,8 @@ fn shard_log_and_log_client_protect_live_cold_boot_graph_and_fail_closed() {
     assert!(store.head(&orphan_2).unwrap().is_none());
 
     // 3. Place and exit the job -> live roots become empty -> GC reclaims spec + image + data!
-    let placement = PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0);
+    let placement =
+        PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0, 1_000);
     log_client
         .append_placement(term, placement)
         .unwrap()
@@ -217,6 +223,8 @@ fn shard_log_and_log_client_protect_live_cold_boot_graph_and_fail_closed() {
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: 2_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     log_client
         .append_exit(term, exit_rec)
@@ -261,6 +269,7 @@ fn real_registry_binary_stays_alive_on_null_stdin_and_queries_log_addr() {
         argv: vec!["/bin/true".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (spec_id, _) = store.put_cold_boot_spec(&spec).unwrap();
     let (orphan_id, orphan_meta) = store.put_data(b"orphan-to-reclaim").unwrap();
@@ -408,6 +417,7 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
             argv: vec!["/bin/worker-1".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -425,6 +435,7 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
             argv: vec!["/bin/worker-2".into()],
             env: vec![],
             tty: false,
+            options: Default::default(),
         })
         .unwrap();
 
@@ -451,12 +462,12 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
     log_client
         .append_placement(
             term,
-            PlacementRecord::assigned(job1, 1, Attempt(1), PlacementEpoch(1), 1, 0),
+            PlacementRecord::assigned(job1, 1, Attempt(1), PlacementEpoch(1), 1, 0, 1_000),
         )
         .unwrap()
         .expect("place job1");
     log_client
-        .record_manifest_owner(job1, stop_manifest.digest)
+        .record_manifest_owner(job1, stop_manifest.digest, 1)
         .unwrap()
         .expect("record stop_manifest owner");
     log_client
@@ -471,6 +482,8 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap()
@@ -489,12 +502,12 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
     log_client
         .append_placement(
             term,
-            PlacementRecord::assigned(job2, 2, Attempt(1), PlacementEpoch(1), 1, 0),
+            PlacementRecord::assigned(job2, 2, Attempt(1), PlacementEpoch(1), 1, 0, 1_000),
         )
         .unwrap()
         .expect("place job2");
     log_client
-        .record_manifest_owner(job2, fork_manifest.digest)
+        .record_manifest_owner(job2, fork_manifest.digest, 1)
         .unwrap()
         .expect("record fork_manifest owner");
     log_client
@@ -509,6 +522,8 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2_500,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap()
@@ -641,7 +656,7 @@ fn stopped_job_and_owner_snapshot_manifests_survive_gc_and_reclaim_on_owner_remo
     let (protected_manifest, _, protected_page) =
         put_snapshot_closure(&store, b"protected-during-outage", b"OUTAGE");
     log_client
-        .record_manifest_owner(job1, protected_manifest.digest)
+        .record_manifest_owner(job1, protected_manifest.digest, 1)
         .unwrap()
         .expect("re-record owner");
     log_server.shutdown();
@@ -691,6 +706,7 @@ fn real_registry_binary_protects_stopped_and_owned_snapshots_over_log_addr() {
         argv: vec!["/bin/true".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let (dummy_spec_id, dummy_spec_meta) = store.put_cold_boot_spec(&dummy_spec).unwrap();
 
@@ -706,12 +722,12 @@ fn real_registry_binary_protects_stopped_and_owned_snapshots_over_log_addr() {
     log_client
         .append_placement(
             term,
-            PlacementRecord::assigned(job1, 1, Attempt(1), PlacementEpoch(1), 1, 0),
+            PlacementRecord::assigned(job1, 1, Attempt(1), PlacementEpoch(1), 1, 0, 1_000),
         )
         .unwrap()
         .expect("place job1");
     log_client
-        .record_manifest_owner(job1, stop_manifest.digest)
+        .record_manifest_owner(job1, stop_manifest.digest, 1)
         .unwrap()
         .expect("record stop_manifest");
     log_client
@@ -726,6 +742,8 @@ fn real_registry_binary_protects_stopped_and_owned_snapshots_over_log_addr() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap()
@@ -743,12 +761,12 @@ fn real_registry_binary_protects_stopped_and_owned_snapshots_over_log_addr() {
     log_client
         .append_placement(
             term,
-            PlacementRecord::assigned(job2, 2, Attempt(1), PlacementEpoch(1), 1, 0),
+            PlacementRecord::assigned(job2, 2, Attempt(1), PlacementEpoch(1), 1, 0, 1_000),
         )
         .unwrap()
         .expect("place job2");
     log_client
-        .record_manifest_owner(job2, fork_manifest.digest)
+        .record_manifest_owner(job2, fork_manifest.digest, 1)
         .unwrap()
         .expect("record fork_manifest");
     log_client
@@ -763,6 +781,8 @@ fn real_registry_binary_protects_stopped_and_owned_snapshots_over_log_addr() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2_500,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .unwrap()
@@ -966,19 +986,28 @@ fn image_build_create_req(spec_id: Option<BlobId>, req_seq: u64, now_ms: u64) ->
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
-fn image_build_resume_req(job_id: JobId, req_seq: u64, now_ms: u64) -> JobCreateRequest {
+fn image_build_resume_req(
+    job_id: JobId,
+    manifest: BlobId,
+    req_seq: u64,
+    now_ms: u64,
+) -> JobCreateRequest {
     JobCreateRequest {
         record_version: RECORD_VERSION,
-        blob_tag: BlobTag(0),
+        blob_tag: manifest.tag,
         kind: JobKind::ImageBuild,
         runtime: JobRuntime::Rvisor,
         shape_class: 1,
         tenant_id: 7,
         request_id: [req_seq as u8; 16],
-        manifest_digest: [0u8; 32],
+        manifest_digest: manifest.digest,
         spec_digest: [0u8; 32],
         cpu_millis: 1000,
         memory_mib: 256,
@@ -994,6 +1023,10 @@ fn image_build_resume_req(job_id: JobId, req_seq: u64, now_ms: u64) -> JobCreate
         job_id,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -1029,7 +1062,7 @@ fn finished_image_build_receipt_graph_survives_gc_via_shard_log() {
     shared_log
         .append_placement(
             term,
-            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0),
+            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0, 1_000),
         )
         .unwrap();
     shared_log
@@ -1044,6 +1077,8 @@ fn finished_image_build_receipt_graph_survives_gc_via_shard_log() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(graph.receipt_id),
         )
@@ -1119,7 +1154,7 @@ fn result_root_alone_without_manifest_or_spec_survives_gc() {
     shared_log
         .append_placement(
             term,
-            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0),
+            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0, 1_000),
         )
         .unwrap();
     shared_log
@@ -1134,6 +1169,8 @@ fn result_root_alone_without_manifest_or_spec_survives_gc() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(graph.receipt_id),
         )
@@ -1182,9 +1219,10 @@ fn result_root_alone_without_manifest_or_spec_survives_gc() {
     assert!(store.head(&orphan_id).unwrap().is_none());
 }
 
-/// Issue #1477: Over TCP (`LogClientLiveRootSource` against a live `LogServer`), a finished
-/// build's `result_blob` graph survives GC, fails closed if the log server stops, and is
-/// collected once a resume clears `result_blob` and the GC grace period elapses.
+/// Issue #1477: Over TCP (`LogClientLiveRootSource` against a live `LogServer`), the
+/// `result_blob` graph of a build's exit survives GC, fails closed if the log server stops, and
+/// is collected once a resume clears `result_blob` and the GC grace period elapses. The first
+/// exit is a stop, the only exit the log resumes.
 #[test]
 fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
     let tmp = TempDir::new("result-rpc-1477");
@@ -1208,7 +1246,7 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
     log_client
         .append_placement(
             term,
-            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0),
+            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0, 1_000),
         )
         .unwrap()
         .expect("append_placement");
@@ -1218,12 +1256,14 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
             ExitRecord {
                 record_version: RECORD_VERSION,
                 job_id,
-                reason: ExitReason::Exited,
+                reason: ExitReason::Moved,
                 worker_id: 1,
                 epoch: PlacementEpoch(1),
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 2_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(graph.receipt_id),
         )
@@ -1269,8 +1309,19 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
     assert!(store.head(&orphan_id).unwrap().is_none());
 
     // 2. Resuming the job clears `result` in the shard log.
+    let (manifest, _) = store
+        .put_index(&IndexEnvelope::new(
+            IndexKind::Manifest,
+            vec![],
+            b"resume".to_vec(),
+        ))
+        .unwrap();
     log_client
-        .append_create(Some(term), image_build_resume_req(job_id, 33, 3_000), 3_000)
+        .append_create(
+            Some(term),
+            image_build_resume_req(job_id, manifest, 33, 3_000),
+            3_000,
+        )
         .unwrap()
         .expect("resume job");
     assert_eq!(log_client.query_job(job_id).unwrap().result, None);
@@ -1278,7 +1329,7 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
         log_client.live_job_roots().unwrap(),
         vec![LiveJobRoot {
             job_id,
-            manifest_blob: None,
+            manifest_blob: Some(manifest),
             spec_blob: None,
             result_blob: None,
         }]
@@ -1287,7 +1338,8 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
     // 3. Within the grace period after release, all 4 blobs stay protected as fresh.
     clock.set(graph.min_written_unix_ms.saturating_add(500));
     let report_within_grace = rpc_gc.collect().unwrap();
-    assert_eq!(report_within_grace.root_count, 0);
+    assert_eq!(report_within_grace.root_count, 1);
+    assert_eq!(report_within_grace.marked_count, 1);
     assert_eq!(report_within_grace.deleted_count, 0);
     assert_eq!(report_within_grace.skipped_fresh_count, 4);
     for blob in graph.all_blobs() {
@@ -1297,9 +1349,10 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
     // 4. Once the grace period elapses, the entire released receipt graph is collected.
     clock.set(future_ms);
     let report_reclaimed = rpc_gc.collect().unwrap();
-    assert_eq!(report_reclaimed.root_count, 0);
-    assert_eq!(report_reclaimed.marked_count, 0);
+    assert_eq!(report_reclaimed.root_count, 1);
+    assert_eq!(report_reclaimed.marked_count, 1);
     assert_eq!(report_reclaimed.deleted_count, 4);
+    assert!(store.head(&manifest).unwrap().is_some());
     for blob in graph.all_blobs() {
         assert!(
             store.head(&blob).unwrap().is_none(),
@@ -1313,7 +1366,7 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
     log_client
         .append_placement(
             term,
-            PlacementRecord::assigned(job_id, 1, Attempt(2), PlacementEpoch(2), 1, 0),
+            PlacementRecord::assigned(job_id, 1, Attempt(2), PlacementEpoch(2), 1, 0, 1_000),
         )
         .unwrap()
         .expect("place resumed job");
@@ -1329,6 +1382,8 @@ fn log_client_protects_result_root_graph_over_tcp_and_reclaims_after_resume() {
                 attempt: Attempt(2),
                 exit_code: 0,
                 exited_at_unix_ms: 4_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             Some(protected.receipt_id),
         )

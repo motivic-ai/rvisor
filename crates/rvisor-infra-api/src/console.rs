@@ -21,8 +21,8 @@ use rvisor_protocol::{
 use crate::http::{HttpRequest, HttpResponse};
 use crate::routes::{
     ApiState, DEFAULT_TERMINATE_GRACE_MS, TerminateWait, WorkerLookupError,
-    backend_unavailable_response, execute_terminate_at_epoch, format_job_id, parse_job_id,
-    resolve_worker, wait_for_placement_for_terminate,
+    backend_unavailable_response, execute_terminate_at_epoch, parse_job_id, resolve_worker,
+    wait_for_placement_for_terminate,
 };
 use crate::tenancy::AuthIdentity;
 use crate::worker_rpc::{WorkerRpcError, open_console, read_console};
@@ -80,11 +80,11 @@ pub(crate) struct ConsoleUpgrade {
     _slot: AttachSlot,
 }
 
-struct Target {
-    listen_addr: String,
-    leader_term: LeaderTerm,
-    lease_term: LeaseTerm,
-    epoch: PlacementEpoch,
+pub(crate) struct Target {
+    pub(crate) listen_addr: String,
+    pub(crate) leader_term: LeaderTerm,
+    pub(crate) lease_term: LeaseTerm,
+    pub(crate) epoch: PlacementEpoch,
 }
 
 fn error(
@@ -103,7 +103,7 @@ fn not_found(job_id: JobId, wants_json: bool) -> HttpResponse {
         404,
         "Not Found",
         "not_found",
-        &format!("sandbox {} not found", format_job_id(job_id)),
+        &format!("sandbox {} not found", job_id),
     )
 }
 
@@ -128,6 +128,7 @@ fn placement_from_exit(exit: ExitRecord) -> Option<PlacementRecord> {
         exit.epoch,
         0,
         0,
+        0,
     ))
 }
 
@@ -138,6 +139,16 @@ fn locate(
     auth: AuthIdentity,
     state: &ApiState,
     wants_json: bool,
+) -> Result<Target, HttpResponse> {
+    locate_worker(job_id, auth, state, wants_json, false)
+}
+
+pub(crate) fn locate_worker(
+    job_id: JobId,
+    auth: AuthIdentity,
+    state: &ApiState,
+    wants_json: bool,
+    require_running: bool,
 ) -> Result<Target, HttpResponse> {
     let status = state
         .backend
@@ -151,7 +162,42 @@ fn locate(
     {
         return Err(not_found(job_id, wants_json));
     }
-    let placement = match status.placement {
+    let placement = if require_running {
+        if status.exit.is_some() {
+            return Err(error(
+                wants_json,
+                409,
+                "Conflict",
+                "sandbox_exited",
+                "sandbox has exited",
+            ));
+        }
+        if status.ready {
+            status.placement
+        } else {
+            let ready = state
+                .backend
+                .wait_ready(job_id, state.default_wait_timeout_ms, &state.stop)
+                .map_err(|err| backend_unavailable_response(&err, wants_json))?;
+            if !ready.ready {
+                return Err(error(
+                    wants_json,
+                    409,
+                    "Conflict",
+                    "sandbox_not_ready",
+                    if ready.failed_message.is_empty() {
+                        "sandbox did not become ready"
+                    } else {
+                        &ready.failed_message
+                    },
+                ));
+            }
+            ready.placement
+        }
+    } else {
+        status.placement
+    };
+    let placement = match placement {
         Some(p) => p,
         None => match status.exit {
             Some(exit) => match placement_from_exit(exit) {
@@ -573,6 +619,8 @@ mod tests {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 0,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         }
     }
 

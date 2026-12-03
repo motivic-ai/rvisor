@@ -26,16 +26,19 @@ pub(super) const EAGAIN: i32 = 11;
 pub(super) const ENOMEM: i32 = 12;
 pub(super) const EACCES: i32 = 13;
 pub(super) const EFAULT: i32 = 14;
+pub(super) const EEXIST: i32 = 17;
 pub(super) const ENODEV: i32 = 19;
 pub(super) const EINVAL: i32 = 22;
 pub(super) const ENOSYS: i32 = 38;
 
+pub(super) const PROT_NONE: usize = 0x0;
 pub(super) const PROT_READ: c_int = 0x1;
 pub(super) const PROT_WRITE: c_int = 0x2;
 pub(super) const MAP_SHARED: c_int = 0x01;
 pub(super) const MAP_PRIVATE: c_int = 0x02;
 pub(super) const MAP_ANONYMOUS: c_int = 0x20;
 pub(super) const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+pub(super) const MADV_POPULATE_READ: usize = 22;
 
 // ---------------------------------------------------------------------------
 // KVM UAPI constants (verified against `/usr/include/linux/kvm.h` & `asm/kvm.h`)
@@ -66,6 +69,8 @@ pub(super) const KVM_CAP_READONLY_MEM: c_long = 81;
 pub(super) const KVM_CAP_IMMEDIATE_EXIT: c_long = 136;
 pub(super) const KVM_CAP_VCPU_ATTRIBUTES: c_long = 127;
 pub(super) const KVM_CAP_DIRTY_LOG_RING: c_long = 192;
+pub(super) const KVM_CAP_DIRTY_LOG_RING_ACQ_REL: c_long = 223;
+pub(super) const KVM_CAP_DIRTY_LOG_RING_WITH_BITMAP: c_long = 225;
 
 pub(super) const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1 << 0;
 pub(super) const KVM_MEM_READONLY: u32 = 1 << 1;
@@ -83,6 +88,8 @@ pub(super) const KVM_EXIT_FAIL_ENTRY: u32 = 9;
 pub(super) const KVM_EXIT_INTR: u32 = 10;
 pub(super) const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
 pub(super) const KVM_EXIT_SYSTEM_EVENT: u32 = 24;
+#[cfg(target_arch = "aarch64")]
+pub(super) const KVM_EXIT_ARM_NISV: u32 = 28;
 pub(super) const KVM_EXIT_DIRTY_RING_FULL: u32 = 31;
 
 pub(super) const KVM_EXIT_IO_IN: u8 = 0;
@@ -107,6 +114,10 @@ pub(super) const KVM_RUN_OFF_MMIO_IS_WRITE: usize = 52;
 pub(super) const KVM_RUN_OFF_SYSTEM_EVENT_TYPE: usize = 32;
 pub(super) const KVM_RUN_OFF_FAIL_ENTRY_REASON: usize = 32;
 pub(super) const KVM_RUN_OFF_INTERNAL_SUBERROR: usize = 32;
+#[cfg(target_arch = "aarch64")]
+pub(super) const KVM_RUN_OFF_ARM_NISV_ESR_ISS: usize = 32;
+#[cfg(target_arch = "aarch64")]
+pub(super) const KVM_RUN_OFF_ARM_NISV_FAULT_IPA: usize = 40;
 pub(super) const KVM_RUN_MIN_MMAP_SIZE: usize = KVM_RUN_OFF_MMIO_IS_WRITE + 1;
 
 // ---------------------------------------------------------------------------

@@ -8,10 +8,14 @@
 //! flat, fixed-layout inode/dirent/extent tables with image-local inode IDs (`1..=N`, root `1`).
 
 pub mod build;
+pub mod context_upload;
+pub mod corpus;
 pub mod delta;
 pub mod dockerfile;
+mod erofs_writer;
 pub mod error;
 pub mod executor;
+mod ext4_writer;
 pub mod format;
 pub mod gpu_layer;
 pub mod ingest;
@@ -21,6 +25,7 @@ pub mod reader;
 pub mod receipt;
 pub mod registry;
 pub mod spec;
+pub mod vivid_disk;
 
 pub use build::{
     BUILD_INDEX_HEADER_LEN, BUILD_INDEX_MAGIC, BUILD_INDEX_VERSION, BUILD_STEP_ENTRY_LEN,
@@ -29,6 +34,19 @@ pub use build::{
     MAX_STAGE_ENV_BYTES, MAX_STAGE_ENV_VARS, MAX_STAGE_WORKDIR_BYTES, MIN_BUILD_INDEX_VERSION,
     STEP_CACHE_KEY_DOMAIN, StepCacheKey, StepParent, compute_step_cache_key, ingest_build_context,
     ingest_build_context_with_ignore,
+};
+pub use context_upload::{
+    CommitResult, ContextEntry, ContextEntryKind, ContextReceiver, ContextUploadError,
+    ContextUploadOptions, CountingStore, MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS,
+    MAX_PUT_FILE_BYTES, MAX_PUT_FILES_COUNT, MAX_PUT_FILES_TOTAL_BYTES, PutFilesResult,
+    TarContextResult, commit as commit_context, data_blob_id, index_blob_id,
+    ingest_tar as ingest_context_tar, listing as context_listing,
+    missing as missing_context_digests, put_files as put_context_files,
+};
+pub use corpus::{
+    CORPUS_MANIFEST_FORMAT, CORPUS_MTIME_EPOCH, CORPUS_SAMPLE_FILES, CORPUS_XATTR_NAME,
+    CorpusContent, CorpusDigest, CorpusFile, CorpusKind, CorpusManifest, CorpusSpec, CorpusSymlink,
+    DEFAULT_CORPUS_SEED,
 };
 pub use delta::{
     DeltaContent, DeltaInode, DeltaInodeMap, DeltaNode, ImageDelta, commit_delta_with_inode_map,
@@ -78,6 +96,13 @@ pub use registry::{
 pub use spec::{
     IMAGE_BUILD_FLAG_NO_CACHE, IMAGE_BUILD_SPEC_HEADER_LEN, IMAGE_BUILD_SPEC_MAGIC,
     IMAGE_BUILD_SPEC_VERSION, ImageBuildBase, ImageBuildSpec, MIN_IMAGE_BUILD_SPEC_VERSION,
+};
+pub use vivid_disk::{
+    DEFAULT_ROOT_DISK_TOOL_TIMEOUT, ROOT_DISK_BLOCK_SIZE, ROOT_LOWER_ALIGN, RootDiskOptions,
+    RootDiskOverlayEntry, RootDiskOverlayKind, RootDiskStats, RootDiskTools, RootDiskWriter,
+    RootLower, RootLowerStats, build_root_disk, build_root_disk_with_tools, build_root_lower,
+    build_root_upper, ensure_root_lower, min_root_disk_size, root_disk_key, root_disk_tools,
+    root_disk_tools_in, root_lower_key,
 };
 
 #[cfg(test)]

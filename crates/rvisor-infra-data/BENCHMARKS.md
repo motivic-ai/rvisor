@@ -1,5 +1,32 @@
 # `rvisor-infra-data` Benchmarks
 
+> **Benchmark commands changed in #1836 (#1451).** Records made before it keep the exact
+> `cargo test --release ... -- --ignored` commands they were run with. Every benchmark in this crate
+> is now a `[[bench]]` (`harness = false`) target under `benches/`, invoked with
+> `cargo bench -p rvisor-infra-data --bench <target> [-- <case>]` (omitting `<case>` runs the cases
+> that need nothing outside the local machine and fit its soft file descriptor limit, and prints
+> `SKIP <case>: <reason>` for the others; a case named explicitly always runs).
+>
+> `cargo bench` builds with the `bench` profile. Neither the workspace root `Cargo.toml` nor
+> `.cargo/config.toml` overrides `[profile.release]` or `[profile.bench]`, so both use Cargo's
+> built-in defaults (`opt-level = 3`, `debug = false`, `debug-assertions = false`,
+> `overflow-checks = false`, `lto = false`, `codegen-units = 16`, `panic = "unwind"`). The only
+> build difference is that `cargo bench` compiles `[[bench]]` targets without `#[cfg(test)]` and
+> runs the binary directly (`harness = false`) instead of through `libtest`.
+>
+> | Old command (before #1836) | New command |
+> |---|---|
+> | `cargo test --release -p rvisor-infra-data --test bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench loopback [-- <case>]` (`bench_tcp_loopback_scoreboard`, `bench_queue_max_wait`) |
+> | `cargo test --release -p rvisor-infra-data --test comparator_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench comparator [-- <case>]` (`bench_1_dict_vs_valkey`, `bench_2_counter_vs_valkey`, `bench_3_lock_vs_valkey`, `bench_4_ring_and_queue_vs_nats`, `bench_5_durable_writes`, `bench_5_commit_counters`) |
+> | `cargo test --release -p rvisor-infra-data --test mtls_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench mtls [-- <case>]` (`mtls_vs_plaintext_workloads`, `mtls_vs_plaintext_connection_scaling`) |
+> | `cargo test --release -p rvisor-infra-data --test multiraft_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench multiraft [-- bench_multiraft_1_vs_16_shards_durable]` |
+> | `cargo test --release -p rvisor-infra-data --test raft_rss_bench -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench raft_rss [-- bench_3node_raft_ring_append_rss_and_compaction]` |
+> | `cargo test --release -p rvisor-infra-data --test replication_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench replication [-- <case>]` (`bench_3node_raft`, `bench_3node_raft_leader_reads_lease_vs_read_index`) |
+> | `cargo test --release -p rvisor-infra-data --test rvrp_bench [case] -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench rvrp [-- <case>]` (`rvdt_vs_rvrp_same_run`, `rvdt_vs_rvrp_fanout_scaling`, `rvdt_vs_rvrp_longpoll_stages`) |
+> | `cargo test --release -p rvisor-infra-data --test multihost -- --ignored --exact --nocapture <role>` | `cargo bench -p rvisor-infra-data --bench multihost -- <role>` (`multihost_local`, `multihost_node`, `multihost_driver`) |
+> | `cargo test --release -p rvisor-infra-data --test raft_peer_mtls bench_raft_3node_plaintext_vs_full_mtls -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench raft_peer_mtls [-- bench_raft_3node_plaintext_vs_full_mtls]` |
+> | `cargo test --release -p rvisor-infra-data --test shutdown bench_leader_sigterm_vs_sigkill_gap -- --ignored --nocapture --test-threads=1` | `cargo bench -p rvisor-infra-data --bench shutdown [-- bench_leader_sigterm_vs_sigkill_gap]` |
+
 ## `RVDT` v1 server vs `RVRP` v2 (`rvisor_rpc::RvrpServer`) — roadmap decision 4
 
 **Decision: stay on `RVDT` v1.** `RvrpServer` with the PR #231 hooks was not shown level with the
@@ -7919,4 +7946,3910 @@ ok
 (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2725259 msgs/s | drain(put_total)=   2729201 msgs/s | drain(live)=    682300 msgs/s (live=25600, expired=76800)
 ok
 load average: 6.12, 5.75, 6.70
+```
+
+## `DictScan` (`0x0309`) lazy ordered key index vs full-pass scan under `RwLock` and in-process models (#1580)
+
+- **Commands:**
+  - Indexed service (3 runs):
+    ```sh
+    cargo bench -p rvisor-infra-data --bench dict_scan
+    ```
+  - Smoke run at small size:
+    ```sh
+    DICT_SCAN_BENCH_KEYS=10000 DICT_SCAN_BENCH_PAGES=20 DICT_SCAN_BENCH_WRITER_SECS=1 cargo bench -p rvisor-infra-data --bench dict_scan
+    ```
+  - Back-to-back alternating comparison (2 pairs: `b9c1be13` full-pass binary built in `bench` profile and copied to `target/dict_scan_b9c1be13` before edits, alternated against this tree's `bench`-profile binary copied to `target/dict_scan_indexed`, without `git stash`):
+    ```sh
+    ./target/dict_scan_b9c1be13 && ./target/dict_scan_indexed && ./target/dict_scan_b9c1be13 && ./target/dict_scan_indexed
+    ```
+- **Commits:**
+  - Full-pass design: `b9c1be13`
+  - Lazy ordered key index design: `0c3d0bf0` (the tree that ran was this commit's, before it was committed). Changed after these runs, and run once more at the end of this entry (not part of the ranges): the branch was rebased over #1717 (one role check per request), the out-of-lock build is attempted once instead of three times before the build under the write lock, the unreachable per-page cap on keys examined is gone, and the time of the last scan is kept with `fetch_max`.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` (`release` optimised) profile.
+- **Machine:** Linux `7.0.0-1014-aws`, x86-64, Intel Xeon Platinum 8488C (32 cores / 64 logical CPUs), 247 GiB RAM. Shared host with concurrent background load; 1-minute load average ranged from `8.82` to `10.61` across the 3 standalone indexed runs and `7.36` to `10.35` across the 2 alternating back-to-back pairs.
+- **What runs:** standalone `DataServer` + `DataService::in_memory()` (no Raft, equivalent to `--durability memory`) over loopback TCP (`127.0.0.1:0`), seeded with 1,000,000 keys (24-byte keys across 4 prefixes, 64-byte inline values). `limit = 200`, `preview_bytes = 4096`, 200 measured pages per cursor bucket after 5 warmup pages, 4 writer threads over 5 s windows. Phase 4 measures bulk loading 1,000,000 shuffled new keys in 1,000-key batches with no index vs with a warm index, plus a cold build with no writers. Phase 5 measures in-process data-structure models (`HashMap` alone, `HashMap` + `BTreeSet<Vec<u8>>`, `BTreeMap` alone; the maps use the service's `FastBuildHasher`, and the model's set holds `Vec<u8>` keys, a 24-byte header per key where the service's index holds a 16-byte `Box<[u8]>`; plus full-pass vs `BTreeSet` page models; no `RwLock`, wire framing, or TCP).
+
+### Shared rows: full-pass (`b9c1be13`) vs lazy index (`0c3d0bf0`), alternating back-to-back pairs
+
+| Shared metric (1,000,000 keys) | `b9c1be13` Pair 1 | `b9c1be13` Pair 2 | `b9c1be13` spread | Indexed Pair 1 | Indexed Pair 2 | Indexed spread (Pairs 1–2) |
+|---|---:|---:|---|---:|---:|---|
+| Seed 1,000,000 keys (keys/s) | 803,183 | 815,377 | 803,183–815,377 | 804,464 | 852,639 | 804,464–852,639 |
+| `scan_no_writers` start p50 / p99 / max (ms) | 67.221 / 70.903 / 75.873 | 65.545 / 77.018 / 82.977 | p50 65.545–67.221; p99 70.903–77.018 | 0.093 / 0.364 / 0.506 | 0.087 / 0.517 / 0.531 | p50 0.087–0.093; p99 0.364–0.517 |
+| `scan_no_writers` middle p50 / p99 / max (ms) | 60.638 / 63.671 / 64.117 | 60.812 / 63.064 / 64.226 | p50 60.638–60.812; p99 63.064–63.671 | 0.089 / 0.478 / 0.499 | 0.083 / 0.098 / 0.099 | p50 0.083–0.089; p99 0.098–0.478 |
+| `scan_no_writers` end p50 / p99 / max (ms) | 48.717 / 49.541 / 50.455 | 49.291 / 50.074 / 50.604 | p50 48.717–49.291; p99 49.541–50.074 | 0.405 / 0.648 / 0.713 | 0.082 / 0.096 / 0.098 | p50 0.082–0.405; p99 0.096–0.648 |
+| `scan_with_writers` start p50 / p99 / max (ms) | 66.951 / 77.535 / 109.942 | 67.534 / 86.092 / 91.488 | p50 66.951–67.534; p99 77.535–86.092 | 0.094 / 0.623 / 0.687 | 0.083 / 0.106 / 0.129 | p50 0.083–0.094; p99 0.106–0.623 |
+| `scan_with_writers` middle p50 / p99 / max (ms) | 60.783 / 63.366 / 63.592 | 60.718 / 63.618 / 65.706 | p50 60.718–60.783; p99 63.366–63.618 | 0.089 / 0.112 / 0.215 | 0.083 / 0.102 / 0.118 | p50 0.083–0.089; p99 0.102–0.112 |
+| `scan_with_writers` end p50 / p99 / max (ms) | 49.206 / 50.931 / 55.220 | 49.673 / 70.756 / 87.885 | p50 49.206–49.673; p99 50.931–70.756 | 0.090 / 0.106 / 0.274 | 0.083 / 0.104 / 0.120 | p50 0.083–0.090; p99 0.104–0.106 |
+| `writers_no_viewer` throughput (ops/s) | 140,033 | 142,726 | 140,033–142,726 | 144,296 | 153,892 | 144,296–153,892 |
+| `writers_no_viewer` p50 / p99 / max (ms) | 0.027 / 0.045 / 0.884 | 0.026 / 0.045 / 4.833 | p50 0.026–0.027; p99 0.045 | 0.026 / 0.043 / 2.525 | 0.025 / 0.042 / 0.702 | p50 0.025–0.026; p99 0.042–0.043 |
+| `writers_with_1_viewer` throughput (ops/s) | 54 | 83 | 54–83 (75 viewer pages) | 62,185 | 51,584 | 51,584–62,185 (37,364–49,377 pages) |
+| `writers_with_1_viewer` p50 / p99 / max (ms) | 66.997 / 267.067 / 332.341 | 0.070 / 268.241 / 402.970 | p99 267.067–268.241; max 332.341–402.970 | 0.027 / 0.552 / 2.652 | 0.030 / 0.612 / 5.658 | p50 0.027–0.030; p99 0.552–0.612 |
+
+### Lazy ordered key index (`0c3d0bf0`): 3 standalone runs and spread
+
+| Metric (1,000,000 keys) | Run 1 | Run 2 | Run 3 | Spread (Runs 1–3) |
+|---|---:|---:|---:|---|
+| Seed 1,000,000 keys (keys/s) | 809,317 | 795,676 | 844,081 | 795,676–844,081 keys/s |
+| `first_page_build_with_writers` (ms) | 255.993 | 257.834 | 265.496 | 255.993–265.496 ms |
+| `writers_during_first_page` p50 / p99 / max (ms) | 0.026 / 0.044 / 46.598 | 0.026 / 0.050 / 49.542 | 0.026 / 0.368 / 48.401 | p50 0.026; p99 0.044–0.368; max 46.598–49.542 |
+| `scan_no_writers` start p50 / p99 / max (ms) | 0.121 / 0.675 / 0.763 | 0.092 / 0.122 / 0.128 | 0.095 / 0.128 / 0.323 | p50 0.092–0.121; p99 0.122–0.675 |
+| `scan_no_writers` middle p50 / p99 / max (ms) | 0.097 / 0.130 / 0.135 | 0.091 / 0.152 / 0.483 | 0.092 / 0.110 / 0.113 | p50 0.091–0.097; p99 0.110–0.152 |
+| `scan_no_writers` end p50 / p99 / max (ms) | 0.111 / 0.627 / 0.701 | 0.115 / 0.366 / 0.385 | 0.091 / 0.109 / 0.114 | p50 0.091–0.115; p99 0.109–0.627 |
+| `scan_with_writers` start p50 / p99 / max (ms) | 0.366 / 0.675 / 0.737 | 0.120 / 0.162 / 0.171 | 0.095 / 0.630 / 0.699 | p50 0.095–0.366; p99 0.162–0.675 |
+| `scan_with_writers` middle p50 / p99 / max (ms) | 0.092 / 0.114 / 0.118 | 0.103 / 0.537 / 0.768 | 0.096 / 0.563 / 0.612 | p50 0.092–0.103; p99 0.114–0.563 |
+| `scan_with_writers` end p50 / p99 / max (ms) | 0.092 / 0.113 / 0.117 | 0.126 / 0.626 / 0.750 | 0.094 / 0.112 / 0.121 | p50 0.092–0.126; p99 0.112–0.626 |
+| `writers_no_viewer` (no index, overwrite) (ops/s; p99 ms) | 145,163 (0.043) | 141,736 (0.048) | 145,308 (0.045) | 141,736–145,308 ops/s; p99 0.043–0.048 ms |
+| `writers_warm_index_overwrite` (ops/s; ratio; p99 ms) | 144,672 (1.00x; 0.045) | 144,685 (1.02x; 0.045) | 141,025 (0.97x; 0.046) | 141,025–144,685 ops/s (0.97x–1.02x); p99 0.045–0.046 ms |
+| `writers_with_1_viewer` (ops/s; ratio; p99 ms; pages) | 53,260 (0.37x; 0.677; 38,654) | 67,352 (0.48x; 0.467; 35,578) | 76,961 (0.53x; 0.468; 29,008) | 53,260–76,961 ops/s; p99 0.467–0.677 ms; 29,008–38,654 pages |
+| `writers_warm_index_churn` (put+del RPCs; ratio; p99 ms) | 145,064 (1.00x; 0.043) | 142,394 (1.00x; 0.047) | 144,009 (0.99x; 0.044) | 142,394–145,064 ops/s (0.99x–1.00x); p99 0.043–0.047 ms |
+| `writers_warm_index_insert` (new keys; ratio; p99 / max ms) | 123,439 (0.85x; 0.051 / 425.288) | 127,033 (0.90x; 0.048 / 417.655) | 125,477 (0.86x; 0.048 / 419.536) | 123,439–127,033 ops/s (0.85x–0.90x); p99 0.048–0.051 ms |
+| `bulk_load_no_index` (s; keys/s) | 1.125 (889,268) | 1.144 (874,489) | 1.246 (802,355) | 1.125–1.246 s (802,355–889,268 keys/s) |
+| `first_page_build_no_writers` (ms) | 265.612 | 219.308 | 199.736 | 199.736–265.612 ms (Pair 2B: 427.127 ms) |
+| `bulk_load_warm_index` (s; keys/s; time ratio) | 2.149 (465,239; 1.91x) | 2.101 (475,997; 1.84x) | 2.091 (478,145; 1.68x) | 2.091–2.149 s (465,239–478,145 keys/s; 1.68x–1.91x) |
+| `model_insert HashMap alone` (ms; ns/key) | 239.15 (239.1) | 250.00 (250.0) | 236.64 (236.6) | 236.64–250.00 ms (236.6–250.0 ns/key) |
+| `model_insert HashMap + BTreeSet` (ms; ns/key; ratio) | 882.84 (882.8; 3.69x) | 943.47 (943.5; 3.77x) | 930.84 (930.8; 3.93x) | 882.84–943.47 ms (882.8–943.5 ns/key; 3.69x–3.93x) |
+| `model_insert BTreeMap alone` (ms; ns/key; ratio) | 810.96 (811.0; 3.39x) | 862.61 (862.6; 3.45x) | 816.25 (816.2; 3.45x) | 810.96–862.61 ms (811.0–862.6 ns/key; 3.39x–3.45x) |
+| `model_get HashMap alone` (ms; ns/key) | 95.23 (95.2) | 97.60 (97.6) | 95.28 (95.3) | 95.23–97.60 ms (95.2–97.6 ns/key) |
+| `model_get BTreeMap alone` (ms; ns/key; ratio) | 931.16 (931.2; 9.78x) | 943.54 (943.5; 9.67x) | 928.72 (928.7; 9.75x) | 928.72–943.54 ms (928.7–943.5 ns/key; 9.67x–9.78x) |
+| `model_overwrite HashMap alone` (ms; ns/key) | 110.31 (110.3) | 115.37 (115.4) | 111.50 (111.5) | 110.31–115.37 ms (110.3–115.4 ns/key) |
+| `model_overwrite BTreeMap alone` (ms; ns/key; ratio) | 902.17 (902.2; 8.18x) | 923.47 (923.5; 8.00x) | 919.95 (920.0; 8.25x) | 902.17–923.47 ms (902.2–923.5 ns/key; 8.00x–8.25x) |
+| `model_fullpass_page` start / mid / end p50 (ms) | 48.366 / 46.908 / 32.275 | 49.795 / 48.999 / 33.485 | 48.574 / 47.192 / 32.554 | start 48.366–49.795; mid 46.908–48.999; end 32.275–33.485 |
+| `model_btree_page` start / mid / end p50 (µs) | 76.16 / 74.70 / 74.32 | 85.16 / 82.69 / 81.34 | 80.92 / 80.20 / 80.46 | start 76.16–85.16; mid 74.70–82.69; end 74.32–81.34 |
+
+### What these numbers show and what they do not
+
+What they show:
+- In the back-to-back alternating pairs on 1,000,000 keys, the lazy `BTreeSet<Box<[u8]>>` index cuts warm `DictScan` page latency from `48.7–67.5 ms` p50 (`49.5–86.1 ms` p99) down to `0.082–0.405 ms` p50 (`0.096–0.648 ms` p99), independent of cursor position.
+- Under 4 continuous `DictPut` writer threads and 1 continuous `DictScan` viewer over 5 s, writer throughput rises from `54–83 ops/s` (`p99 = 267.1–268.2 ms`, `max = 332.3–403.0 ms`, `75` viewer pages) at `b9c1be13` to `51,584–62,185 ops/s` (`53,260–76,961 ops/s` in the 3 standalone runs; `p99 = 0.467–0.677 ms`, `max = 2.652–5.658 ms`, `29,008–49,377` viewer pages).
+- Building the index on the first scan of a 1,000,000-key dict takes `249.7–265.5 ms` with 4 concurrent writers (`194.3–427.1 ms` without writers). During that build, writers continue executing (`25,782–30,351` puts completed during the build; `p50 = 0.025–0.026 ms`, `p99 = 0.044–0.368 ms`), while the longest single `DictPut` latency observed is `45.3–49.5 ms` (corresponding to the Phase 2 read-lock key-copy pass; sorting and `BTreeSet` construction run outside any lock).
+- Standing write cost with a warm index and no viewer:
+  - Overwrites of existing keys (`141,025–156,117 ops/s`, `0.97x–1.02x` of no-index `writers_no_viewer`) show no measurable slowdown because overwrites do not touch the `BTreeSet`.
+  - Unbatched single-key put-then-delete churn (`142,394–155,657 ops/s`, `0.99x–1.01x` of `writers_no_viewer`, which overwrites existing keys with no index; there is no unindexed churn row) is dominated by per-RPC loopback TCP overhead rather than the ~1 µs `BTreeSet` insert/remove.
+  - Unbatched single-key inserts of new keys (`123,439–135,506 ops/s`, `0.85x–0.90x` of the same overwrite row; there is no unindexed insert row, `p99 = 0.045–0.051 ms`, `max = 412.6–425.3 ms` from a single 1M→2M `HashMap` table resize during the 5 s window).
+  - Batched bulk load of 1,000,000 shuffled new keys (`batch = 1,000`), where per-RPC overhead is amortized: `1.125–1.277 s` (`783k–889k keys/s`) without an index vs `2.053–2.154 s` (`464k–487k keys/s`, `1.68x–1.91x` wall time, `0.85–1.02 µs` extra per new key, taking each run's own difference) with a warm index.
+- In-process data-structure models on 1,000,000 keys (24 B key, 64 B value):
+  - Replacing `HashMap` with `BTreeMap` as the sole map costs `809–863 ns/key` vs `234–250 ns/key` for inserts (`3.39x–3.62x`, +`~575–615 ns/key`), `923–944 ns/key` vs `92.5–97.6 ns/key` for random point reads (`9.67x–9.99x`, +`~830–846 ns/op`), and `892–923 ns/key` vs `109–115 ns/key` for random overwrites (`8.00x–8.37x`, +`~782–808 ns/op`).
+  - Maintaining `HashMap + BTreeSet<Vec<u8>>` costs `879–943 ns/key` for new-key inserts (`3.69x–4.01x`, +`~644–703 ns/key` over `HashMap` alone, each run's own difference), while keeping `HashMap` point-read (`~95 ns/key`) and overwrite (`~112 ns/key`) speeds unchanged.
+  - Full-pass `HashMap` page scan in-process takes `32.3–49.8 ms` p50 vs `74.3–85.2 µs` p50 for `BTreeSet` range + `HashMap` lookup.
+
+What they do not show:
+- Shared host under concurrent background load (1-minute load average `7.36–10.61` on 64 logical CPUs); occasional scheduler preemptions show up in p99/max spikes (e.g. `scan_no_writers` p99 occasionally jumping from `~0.11 ms` to `~0.65 ms`, and `first_page_build_no_writers` hitting `427 ms` in Pair 2B vs `194–266 ms` in the other 4 runs). Not an idle host, and not arm64.
+- Loopback TCP only, standalone (`--durability memory`, no WAL `fdatasync`, no Raft `ReadIndex` or quorum replication).
+- One key size (24 B) and one inline value size (64 B); no spilled blobs (`BlobStore::get_range` I/O), no large tombstone populations in the benchmark dict, and no RSS/memory profiling of the server process.
+- In `writers_warm_index_insert`, the max latency (`412–425 ms`) reflects a single `HashMap` rehash across the 1M-entry threshold during the 5 s window; the unindexed baseline (`writers_no_viewer`) overwrites existing keys and does not trigger a table resize.
+- Phase 5 is an in-process data-structure model, not an implementation of `BTreeMap` in `DataService` (no `RwLock`, wire framing, or TCP).
+
+### Decision
+
+- **Adopted: the ordered key index built on a dict's first scan and dropped when idle (`0c3d0bf0`).** One pass per page (`b9c1be13`) is rejected: at 1,000,000 keys a page takes 48.7 to 67.5 ms (p50) and four writers fall to 54 to 83 ops/s while one viewer walks, against 0.08 to 0.4 ms and 51,584 to 62,185 ops/s with the index in the same alternating runs (53,260 to 76,961 ops/s in three more runs of the index alone). The two ranges are two to three orders of magnitude apart on both rows, far more than either varies between runs, so the shared host does not put the ordering in doubt.
+- **Rejected: keeping every dict ordered all the time** (an ordered map as the only map). The model puts a point read at 923 to 944 ns against 92.5 to 97.6 ns and an overwrite at 892 to 923 ns against 109 to 115 ns per key, on every dict whether anyone browses it or not. It is a model in one process, not the service, so it does not say what a request would lose; it says the cost falls on the read and overwrite paths of all dicts, where the index built on demand costs nothing (overwrites with a warm index: 0.97x to 1.02x). It was not built into the service to confirm.
+- **Accepted costs of the adopted design**, each measured above: the first page of a 1,000,000-key dict takes 250 to 265 ms with four writers running (194 to 427 ms with none) across the five runs and holds writers out once for 45 to 50 ms; while the index is warm, inserting new keys is slower (0.85x to 0.90x of unindexed overwrites, unbatched; 1.68x to 1.91x wall time for a batched bulk load of new keys) and the dict holds a second copy of its keys; both end 60 s after the last scan.
+- **Not decided here:** the 60 s idle period and the 200-entry and 4096-byte maxima are first values, not measured choices. Raft, a durable WAL, spilled values and arm64 were not run.
+
+### Raw output, indexed standalone runs 1–3 (`0c3d0bf0`)
+
+```text
+===== INDEXED FULL RUN 1 (before: 8.82 16.01 17.79 6/7159 1381024) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.24s (809317 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        255.993 ms
+  writers_during_first_page           p50=   0.026 ms  p99=   0.044 ms  max=  46.598 ms  (samples=30351)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.121 ms  p99=   0.675 ms  max=   0.763 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.097 ms  p99=   0.130 ms  max=   0.135 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.111 ms  p99=   0.627 ms  max=   0.701 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.366 ms  p99=   0.675 ms  max=   0.737 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.092 ms  p99=   0.114 ms  max=   0.118 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.092 ms  p99=   0.113 ms  max=   0.117 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       145163 ops/s  p50=   0.026 ms  p99=   0.043 ms  max=   4.278 ms  (no index, overwrite)
+  writers_warm_index_overwrite            144672 ops/s  p50=   0.026 ms  p99=   0.045 ms  max=   3.924 ms  (ratio=1.00x)
+  writers_with_1_viewer                    53260 ops/s  p50=   0.028 ms  p99=   0.677 ms  max=   3.038 ms  (viewer_pages=38654, tput_ratio=0.37x)
+  writers_warm_index_churn                145064 ops/s  p50=   0.026 ms  p99=   0.043 ms  max=   3.184 ms  (put+del RPCs, ratio=1.00x)
+  writers_warm_index_insert               123439 ops/s  p50=   0.027 ms  p99=   0.051 ms  max= 425.288 ms  (new keys, ratio=0.85x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     1.125 s   (    889268 keys/s)
+  first_page_build_no_writers          265.612 ms
+  bulk_load_warm_index                   2.149 s   (    465239 keys/s, time_ratio=1.91x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         239.15 ms  (  239.1 ns/key,    4181558 keys/s)
+  model_insert    HashMap + BTreeSet    882.84 ms  (  882.8 ns/key,    1132714 keys/s)  ratio=3.69x
+  model_insert    BTreeMap alone        810.96 ms  (  811.0 ns/key,    1233109 keys/s)  ratio=3.39x
+  model_get       HashMap alone          95.23 ms  (   95.2 ns/key,   10501233 keys/s)
+  model_get       BTreeMap alone        931.16 ms  (  931.2 ns/key,    1073926 keys/s)  ratio=9.78x
+  model_overwrite HashMap alone         110.31 ms  (  110.3 ns/key,    9065375 keys/s)
+  model_overwrite BTreeMap alone        902.17 ms  (  902.2 ns/key,    1108444 keys/s)  ratio=8.18x
+  model_fullpass_page cursor=start    p50=  48.366 ms  p99=  51.869 ms  max=  52.354 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  46.908 ms  p99=  47.576 ms  max=  49.021 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  32.275 ms  p99=  32.913 ms  max=  34.036 ms  (pages=20)
+  model_btree_page cursor=start       p50=   76.16 us  p99=   93.83 us  max=  111.62 us  (pages=200)
+  model_btree_page cursor=middle      p50=   74.70 us  p99=   86.20 us  max=   86.88 us  (pages=200)
+  model_btree_page cursor=end         p50=   74.32 us  p99=   87.49 us  max=   88.64 us  (pages=200)
+===== END INDEXED FULL RUN 1 (after: 10.54 15.49 17.53 14/7717 1394741) =====
+
+===== INDEXED FULL RUN 2 (before: 10.54 15.49 17.53 10/7717 1394742) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.26s (795676 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        257.834 ms
+  writers_during_first_page           p50=   0.026 ms  p99=   0.050 ms  max=  49.542 ms  (samples=28916)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.092 ms  p99=   0.122 ms  max=   0.128 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.091 ms  p99=   0.152 ms  max=   0.483 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.115 ms  p99=   0.366 ms  max=   0.385 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.120 ms  p99=   0.162 ms  max=   0.171 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.103 ms  p99=   0.537 ms  max=   0.768 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.126 ms  p99=   0.626 ms  max=   0.750 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       141736 ops/s  p50=   0.026 ms  p99=   0.048 ms  max=   4.100 ms  (no index, overwrite)
+  writers_warm_index_overwrite            144685 ops/s  p50=   0.026 ms  p99=   0.045 ms  max=   3.019 ms  (ratio=1.02x)
+  writers_with_1_viewer                    67352 ops/s  p50=   0.027 ms  p99=   0.467 ms  max=   2.992 ms  (viewer_pages=35578, tput_ratio=0.48x)
+  writers_warm_index_churn                142394 ops/s  p50=   0.026 ms  p99=   0.047 ms  max=   4.609 ms  (put+del RPCs, ratio=1.00x)
+  writers_warm_index_insert               127033 ops/s  p50=   0.027 ms  p99=   0.048 ms  max= 417.655 ms  (new keys, ratio=0.90x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     1.144 s   (    874489 keys/s)
+  first_page_build_no_writers          219.308 ms
+  bulk_load_warm_index                   2.101 s   (    475997 keys/s, time_ratio=1.84x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         250.00 ms  (  250.0 ns/key,    3999997 keys/s)
+  model_insert    HashMap + BTreeSet    943.47 ms  (  943.5 ns/key,    1059914 keys/s)  ratio=3.77x
+  model_insert    BTreeMap alone        862.61 ms  (  862.6 ns/key,    1159271 keys/s)  ratio=3.45x
+  model_get       HashMap alone          97.60 ms  (   97.6 ns/key,   10245714 keys/s)
+  model_get       BTreeMap alone        943.54 ms  (  943.5 ns/key,    1059835 keys/s)  ratio=9.67x
+  model_overwrite HashMap alone         115.37 ms  (  115.4 ns/key,    8667995 keys/s)
+  model_overwrite BTreeMap alone        923.47 ms  (  923.5 ns/key,    1082868 keys/s)  ratio=8.00x
+  model_fullpass_page cursor=start    p50=  49.795 ms  p99=  50.604 ms  max=  53.006 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  48.999 ms  p99=  49.472 ms  max=  49.506 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  33.485 ms  p99=  34.026 ms  max=  34.298 ms  (pages=20)
+  model_btree_page cursor=start       p50=   85.16 us  p99=  115.54 us  max=  134.57 us  (pages=200)
+  model_btree_page cursor=middle      p50=   82.69 us  p99=  103.21 us  max=  107.90 us  (pages=200)
+  model_btree_page cursor=end         p50=   81.34 us  p99=  100.73 us  max=  110.73 us  (pages=200)
+===== END INDEXED FULL RUN 2 (after: 10.61 14.87 17.23 24/8184 1409619) =====
+
+===== INDEXED FULL RUN 3 (before: 10.61 14.87 17.23 17/8184 1409620) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.18s (844081 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        265.496 ms
+  writers_during_first_page           p50=   0.026 ms  p99=   0.368 ms  max=  48.401 ms  (samples=25782)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.095 ms  p99=   0.128 ms  max=   0.323 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.092 ms  p99=   0.110 ms  max=   0.113 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.091 ms  p99=   0.109 ms  max=   0.114 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.095 ms  p99=   0.630 ms  max=   0.699 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.096 ms  p99=   0.563 ms  max=   0.612 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.094 ms  p99=   0.112 ms  max=   0.121 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       145308 ops/s  p50=   0.026 ms  p99=   0.045 ms  max=   4.566 ms  (no index, overwrite)
+  writers_warm_index_overwrite            141025 ops/s  p50=   0.026 ms  p99=   0.046 ms  max=   2.181 ms  (ratio=0.97x)
+  writers_with_1_viewer                    76961 ops/s  p50=   0.027 ms  p99=   0.468 ms  max=   4.756 ms  (viewer_pages=29008, tput_ratio=0.53x)
+  writers_warm_index_churn                144009 ops/s  p50=   0.026 ms  p99=   0.044 ms  max=   3.176 ms  (put+del RPCs, ratio=0.99x)
+  writers_warm_index_insert               125477 ops/s  p50=   0.027 ms  p99=   0.048 ms  max= 419.536 ms  (new keys, ratio=0.86x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     1.246 s   (    802355 keys/s)
+  first_page_build_no_writers          199.736 ms
+  bulk_load_warm_index                   2.091 s   (    478145 keys/s, time_ratio=1.68x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         236.64 ms  (  236.6 ns/key,    4225756 keys/s)
+  model_insert    HashMap + BTreeSet    930.84 ms  (  930.8 ns/key,    1074301 keys/s)  ratio=3.93x
+  model_insert    BTreeMap alone        816.25 ms  (  816.2 ns/key,    1225116 keys/s)  ratio=3.45x
+  model_get       HashMap alone          95.28 ms  (   95.3 ns/key,   10494980 keys/s)
+  model_get       BTreeMap alone        928.72 ms  (  928.7 ns/key,    1076748 keys/s)  ratio=9.75x
+  model_overwrite HashMap alone         111.50 ms  (  111.5 ns/key,    8968409 keys/s)
+  model_overwrite BTreeMap alone        919.95 ms  (  920.0 ns/key,    1087021 keys/s)  ratio=8.25x
+  model_fullpass_page cursor=start    p50=  48.574 ms  p99=  49.281 ms  max=  49.429 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  47.192 ms  p99=  48.323 ms  max=  48.725 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  32.554 ms  p99=  33.298 ms  max=  34.104 ms  (pages=20)
+  model_btree_page cursor=start       p50=   80.92 us  p99=  110.42 us  max=  112.12 us  (pages=200)
+  model_btree_page cursor=middle      p50=   80.20 us  p99=   96.42 us  max=  111.97 us  (pages=200)
+  model_btree_page cursor=end         p50=   80.46 us  p99=   98.25 us  max=  112.00 us  (pages=200)
+===== END INDEXED FULL RUN 3 (after: 10.13 14.24 16.92 13/8498 1421753) =====
+```
+
+### Raw output, alternating back-to-back pairs (`b9c1be13` vs `0c3d0bf0`)
+
+```text
+===== ALTERNATING PAIR 1 A: b9c1be13 (before: 9.89 13.91 16.74 12/8317 1428945) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.25s (803183 keys/s)
+
+--- Phase 1: DictScan page latency (no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=  67.221 ms  p99=  70.903 ms  max=  75.873 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=  60.638 ms  p99=  63.671 ms  max=  64.117 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=  48.717 ms  p99=  49.541 ms  max=  50.455 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=  66.951 ms  p99=  77.535 ms  max= 109.942 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=  60.783 ms  p99=  63.366 ms  max=  63.592 ms  (pages=200)
+  scan_with_writers cursor=end        p50=  49.206 ms  p99=  50.931 ms  max=  55.220 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       140033 ops/s  p50=   0.027 ms  p99=   0.045 ms  max=   0.884 ms
+  writers_with_1_viewer                       54 ops/s  p50=  66.997 ms  p99= 267.067 ms  max= 332.341 ms  (viewer_pages=75, tput_ratio=0.00x)
+
+=== Model of ordered-index alternative (in-process model, NOT the service) ===
+NOTE: Measures HashMap alone vs HashMap + BTreeSet<Vec<u8>> in-process on the same 1000000 keys (no RwLock, wire framing, or TCP).
+  model_insert HashMap alone            233.42 ms  (  233.4 ns/key,    4284133 keys/s)
+  model_insert HashMap + BTreeSet      1251.94 ms  ( 1251.9 ns/key,     798760 keys/s)  ratio=5.36x
+  model_btree_page cursor=start       p50=   57.01 us  p99=   76.33 us  max=  122.64 us  (pages=200)
+  model_btree_page cursor=middle      p50=   54.80 us  p99=   69.48 us  max=   70.08 us  (pages=200)
+  model_btree_page cursor=end         p50=   54.22 us  p99=   69.34 us  max=   70.94 us  (pages=200)
+===== END PAIR 1 A: b9c1be13 (after: 7.36 12.10 15.85 9/7355 1460641) =====
+
+===== ALTERNATING PAIR 1 B: indexed (before: 7.36 12.10 15.85 7/7355 1460642) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.24s (804464 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        256.403 ms
+  writers_during_first_page           p50=   0.026 ms  p99=   0.211 ms  max=  46.320 ms  (samples=27770)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.093 ms  p99=   0.364 ms  max=   0.506 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.089 ms  p99=   0.478 ms  max=   0.499 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.405 ms  p99=   0.648 ms  max=   0.713 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.094 ms  p99=   0.623 ms  max=   0.687 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.089 ms  p99=   0.112 ms  max=   0.215 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.090 ms  p99=   0.106 ms  max=   0.274 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       144296 ops/s  p50=   0.026 ms  p99=   0.043 ms  max=   2.525 ms  (no index, overwrite)
+  writers_warm_index_overwrite            144621 ops/s  p50=   0.026 ms  p99=   0.042 ms  max=   2.879 ms  (ratio=1.00x)
+  writers_with_1_viewer                    62185 ops/s  p50=   0.027 ms  p99=   0.552 ms  max=   2.652 ms  (viewer_pages=37364, tput_ratio=0.43x)
+  writers_warm_index_churn                145784 ops/s  p50=   0.026 ms  p99=   0.044 ms  max=   1.438 ms  (put+del RPCs, ratio=1.01x)
+  writers_warm_index_insert               124237 ops/s  p50=   0.027 ms  p99=   0.049 ms  max= 413.130 ms  (new keys, ratio=0.86x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     1.277 s   (    783164 keys/s)
+  first_page_build_no_writers          194.286 ms
+  bulk_load_warm_index                   2.154 s   (    464156 keys/s, time_ratio=1.69x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         235.28 ms  (  235.3 ns/key,    4250267 keys/s)
+  model_insert    HashMap + BTreeSet    879.28 ms  (  879.3 ns/key,    1137290 keys/s)  ratio=3.74x
+  model_insert    BTreeMap alone        851.75 ms  (  851.7 ns/key,    1174059 keys/s)  ratio=3.62x
+  model_get       HashMap alone          92.52 ms  (   92.5 ns/key,   10808400 keys/s)
+  model_get       BTreeMap alone        924.73 ms  (  924.7 ns/key,    1081397 keys/s)  ratio=9.99x
+  model_overwrite HashMap alone         109.31 ms  (  109.3 ns/key,    9148061 keys/s)
+  model_overwrite BTreeMap alone        914.46 ms  (  914.5 ns/key,    1093547 keys/s)  ratio=8.37x
+  model_fullpass_page cursor=start    p50=  48.212 ms  p99=  48.779 ms  max=  49.576 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  47.041 ms  p99=  48.027 ms  max=  48.904 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  32.435 ms  p99=  32.680 ms  max=  32.742 ms  (pages=20)
+  model_btree_page cursor=start       p50=   75.87 us  p99=  101.31 us  max=  123.56 us  (pages=200)
+  model_btree_page cursor=middle      p50=   74.86 us  p99=   87.59 us  max=   88.75 us  (pages=200)
+  model_btree_page cursor=end         p50=   74.64 us  p99=   91.88 us  max=  111.62 us  (pages=200)
+===== END PAIR 1 B: indexed (after: 7.76 11.57 15.50 6/7376 1472326) =====
+
+===== ALTERNATING PAIR 2 A: b9c1be13 (before: 7.76 11.57 15.50 8/7376 1472327) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.23s (815377 keys/s)
+
+--- Phase 1: DictScan page latency (no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=  65.545 ms  p99=  77.018 ms  max=  82.977 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=  60.812 ms  p99=  63.064 ms  max=  64.226 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=  49.291 ms  p99=  50.074 ms  max=  50.604 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=  67.534 ms  p99=  86.092 ms  max=  91.488 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=  60.718 ms  p99=  63.618 ms  max=  65.706 ms  (pages=200)
+  scan_with_writers cursor=end        p50=  49.673 ms  p99=  70.756 ms  max=  87.885 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       142726 ops/s  p50=   0.026 ms  p99=   0.045 ms  max=   4.833 ms
+  writers_with_1_viewer                       83 ops/s  p50=   0.070 ms  p99= 268.241 ms  max= 402.970 ms  (viewer_pages=75, tput_ratio=0.00x)
+
+=== Model of ordered-index alternative (in-process model, NOT the service) ===
+NOTE: Measures HashMap alone vs HashMap + BTreeSet<Vec<u8>> in-process on the same 1000000 keys (no RwLock, wire framing, or TCP).
+  model_insert HashMap alone            235.39 ms  (  235.4 ns/key,    4248301 keys/s)
+  model_insert HashMap + BTreeSet      1315.84 ms  ( 1315.8 ns/key,     759970 keys/s)  ratio=5.59x
+  model_btree_page cursor=start       p50=   59.28 us  p99=   78.63 us  max=  111.81 us  (pages=200)
+  model_btree_page cursor=middle      p50=   57.97 us  p99=   74.52 us  max=   99.40 us  (pages=200)
+  model_btree_page cursor=end         p50=   57.72 us  p99=   76.87 us  max=   91.79 us  (pages=200)
+===== END PAIR 2 A: b9c1be13 (after: 10.35 11.56 15.15 6/7351 1509062) =====
+
+===== ALTERNATING PAIR 2 B: indexed (before: 10.35 11.56 15.15 6/7351 1509063) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.17s (852639 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        249.721 ms
+  writers_during_first_page           p50=   0.025 ms  p99=   0.057 ms  max=  45.325 ms  (samples=28854)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.087 ms  p99=   0.517 ms  max=   0.531 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.083 ms  p99=   0.098 ms  max=   0.099 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.082 ms  p99=   0.096 ms  max=   0.098 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.083 ms  p99=   0.106 ms  max=   0.129 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.083 ms  p99=   0.102 ms  max=   0.118 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.083 ms  p99=   0.104 ms  max=   0.120 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       153892 ops/s  p50=   0.025 ms  p99=   0.042 ms  max=   0.702 ms  (no index, overwrite)
+  writers_warm_index_overwrite            156117 ops/s  p50=   0.025 ms  p99=   0.041 ms  max=   4.738 ms  (ratio=1.01x)
+  writers_with_1_viewer                    51584 ops/s  p50=   0.030 ms  p99=   0.612 ms  max=   5.658 ms  (viewer_pages=49377, tput_ratio=0.34x)
+  writers_warm_index_churn                155657 ops/s  p50=   0.025 ms  p99=   0.041 ms  max=   3.503 ms  (put+del RPCs, ratio=1.01x)
+  writers_warm_index_insert               135506 ops/s  p50=   0.026 ms  p99=   0.045 ms  max= 412.559 ms  (new keys, ratio=0.88x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     1.150 s   (    869274 keys/s)
+  first_page_build_no_writers          427.127 ms
+  bulk_load_warm_index                   2.053 s   (    487119 keys/s, time_ratio=1.78x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         233.95 ms  (  234.0 ns/key,    4274411 keys/s)
+  model_insert    HashMap + BTreeSet    937.06 ms  (  937.1 ns/key,    1067173 keys/s)  ratio=4.01x
+  model_insert    BTreeMap alone        808.66 ms  (  808.7 ns/key,    1236612 keys/s)  ratio=3.46x
+  model_get       HashMap alone          93.00 ms  (   93.0 ns/key,   10753060 keys/s)
+  model_get       BTreeMap alone        923.28 ms  (  923.3 ns/key,    1083100 keys/s)  ratio=9.93x
+  model_overwrite HashMap alone         109.74 ms  (  109.7 ns/key,    9112611 keys/s)
+  model_overwrite BTreeMap alone        891.67 ms  (  891.7 ns/key,    1121487 keys/s)  ratio=8.13x
+  model_fullpass_page cursor=start    p50=  47.517 ms  p99=  48.282 ms  max=  48.772 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  46.852 ms  p99=  47.918 ms  max=  48.067 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  32.271 ms  p99=  32.808 ms  max=  32.967 ms  (pages=20)
+  model_btree_page cursor=start       p50=   81.68 us  p99=  108.88 us  max=  137.53 us  (pages=200)
+  model_btree_page cursor=middle      p50=   79.18 us  p99=   92.61 us  max=   93.30 us  (pages=200)
+  model_btree_page cursor=end         p50=   78.17 us  p99=   93.26 us  max=   94.88 us  (pages=200)
+===== END PAIR 2 B: indexed (after: 10.05 11.35 14.93 11/7260 1536082) =====
+```
+
+### One run after the review changes
+
+One run of the same command at the tree that carries the changes listed under **Commits** above (same host and toolchain; 1-minute load `8.49` before and `9.57` after). It is not part of the ranges above. Against the five-run ranges: `writers_with_1_viewer` is lower (`46,253 ops/s` against `51,584–76,961`, with the viewer's `49,558` pages just above its range `29,008–49,377` and the writers' p99 `0.766 ms` above `0.467–0.677 ms`), `bulk_load_warm_index` is `1.97x` the wall time of `bulk_load_no_index` (against `1.68x–1.91x`; both loads were faster than in the five runs), and the other rows are inside the ranges or within a few percent of them. One run on a shared host does not separate these from the spread.
+
+```text
+===== INDEXED FULL RUN AFTER REVIEW (before: 8.49 7.07 6.74 8/4912 2823874) =====
+=== rvisor-infra-data: DictScan benchmark (standalone TCP loopback, --durability memory) ===
+config: keys=1000000 (24B key, 4 prefixes, 64B value), limit=200, preview_bytes=4096, pages/cursor=200, writers=4, writer_window=5s
+seeded 1000000 keys in 1.16s (861736 keys/s)
+
+--- Phase 0: Cold first page (index build) with 4 writer threads running DictPut ---
+  first_page_build_with_writers        236.740 ms
+  writers_during_first_page           p50=   0.024 ms  p99=   0.046 ms  max=  47.357 ms  (samples=28134)
+
+--- Phase 1: DictScan page latency (warm index, no writers, limit=200, preview=4096) ---
+  scan_no_writers  cursor=start       p50=   0.084 ms  p99=   0.124 ms  max=   0.346 ms  (pages=200)
+  scan_no_writers  cursor=middle      p50=   0.081 ms  p99=   0.098 ms  max=   0.103 ms  (pages=200)
+  scan_no_writers  cursor=end         p50=   0.080 ms  p99=   0.095 ms  max=   0.102 ms  (pages=200)
+
+--- Phase 2: DictScan page latency (warm index, 4 writer threads running DictPut) ---
+  scan_with_writers cursor=start      p50=   0.083 ms  p99=   0.618 ms  max=   0.748 ms  (pages=200)
+  scan_with_writers cursor=middle     p50=   0.084 ms  p99=   0.634 ms  max=   0.716 ms  (pages=200)
+  scan_with_writers cursor=end        p50=   0.082 ms  p99=   0.098 ms  max=   0.102 ms  (pages=200)
+
+--- Phase 3: Writer throughput & latency (4 writer threads, 5s window) ---
+  writers_no_viewer                       157692 ops/s  p50=   0.025 ms  p99=   0.039 ms  max=   3.272 ms  (no index, overwrite)
+  writers_warm_index_overwrite            157731 ops/s  p50=   0.025 ms  p99=   0.039 ms  max=   3.786 ms  (ratio=1.00x)
+  writers_with_1_viewer                    46253 ops/s  p50=   0.026 ms  p99=   0.766 ms  max=   2.820 ms  (viewer_pages=49558, tput_ratio=0.29x)
+  writers_warm_index_churn                161173 ops/s  p50=   0.024 ms  p99=   0.038 ms  max=   4.784 ms  (put+del RPCs, ratio=1.02x)
+  writers_warm_index_insert               139260 ops/s  p50=   0.025 ms  p99=   0.042 ms  max= 418.645 ms  (new keys, ratio=0.88x)
+
+--- Phase 4: Bulk load of 1000000 shuffled new keys (batch=1000) + cold build without writers ---
+  bulk_load_no_index                     0.993 s   (   1006904 keys/s)
+  first_page_build_no_writers          187.070 ms
+  bulk_load_warm_index                   1.954 s   (    511808 keys/s, time_ratio=1.97x)
+
+=== In-process data-structure models (model ONLY, NOT the service) ===
+NOTE: Measures raw data structures in-process on 1000000 keys (24B key, 64B value; no RwLock, wire framing, or TCP).
+  model_insert    HashMap alone         245.96 ms  (  246.0 ns/key,    4065755 keys/s)
+  model_insert    HashMap + BTreeSet    876.36 ms  (  876.4 ns/key,    1141082 keys/s)  ratio=3.56x
+  model_insert    BTreeMap alone        765.64 ms  (  765.6 ns/key,    1306099 keys/s)  ratio=3.11x
+  model_get       HashMap alone          97.23 ms  (   97.2 ns/key,   10285039 keys/s)
+  model_get       BTreeMap alone        880.72 ms  (  880.7 ns/key,    1135428 keys/s)  ratio=9.06x
+  model_overwrite HashMap alone         108.32 ms  (  108.3 ns/key,    9231829 keys/s)
+  model_overwrite BTreeMap alone        854.48 ms  (  854.5 ns/key,    1170303 keys/s)  ratio=7.89x
+  model_fullpass_page cursor=start    p50=  47.760 ms  p99=  63.939 ms  max=  75.832 ms  (pages=20)
+  model_fullpass_page cursor=middle   p50=  47.164 ms  p99=  63.129 ms  max=  64.621 ms  (pages=20)
+  model_fullpass_page cursor=end      p50=  31.252 ms  p99=  32.429 ms  max=  38.962 ms  (pages=20)
+  model_btree_page cursor=start       p50=   73.89 us  p99=   93.42 us  max=  101.88 us  (pages=200)
+  model_btree_page cursor=middle      p50=   71.86 us  p99=   85.34 us  max=   91.61 us  (pages=200)
+  model_btree_page cursor=end         p50=   71.46 us  p99=   86.09 us  max=  111.70 us  (pages=200)
+===== END INDEXED FULL RUN AFTER REVIEW (after: 9.57 7.52 6.91 8/4914 2834254) =====
+```
+
+## `OpenObject` / `ObjectScan` and ordered `CatalogState.by_name` (`benches/object_scan.rs`)
+
+- **Commands:**
+  - Full run (3 times):
+    ```sh
+    cargo bench -p rvisor-infra-data --bench object_scan
+    ```
+  - Smoke run:
+    ```sh
+    cargo bench -p rvisor-infra-data --bench object_scan -- --smoke
+    ```
+  - Alternating base-vs-new comparison on `CreateOrOpenObject` existing names (3 pairs, back to back):
+    built the `object_scan` bench binary against the uncommitted tree and copied it to `target/object_scan_new`; temporarily checked out `e7ba0803`'s `crates/rvisor-infra-data/src/` with `open_object`/`object_scan` branches stubbed in `benches/object_scan.rs` (same `target/` directory, no second target dir), built and copied to `target/object_scan_base`, restored the tree, then ran:
+    ```sh
+    ./target/object_scan_base --only-create-or-open
+    ./target/object_scan_new  --only-create-or-open
+    ./target/object_scan_new  --only-create-or-open
+    ./target/object_scan_base --only-create-or-open
+    ./target/object_scan_base --only-create-or-open
+    ./target/object_scan_new  --only-create-or-open
+    ```
+- **Commits:** base `e7ba0803`; change `07ffef4f`. The tree that ran the alternating pairs and the first three full runs was this commit's before it was committed, without the reaper and small-catalog rows of the bench; the three further runs ran the bench as committed there. The three runs after the first review ran at `944a276a`, which changes how the bench measures those rows (below) and includes `main` up to `f725b5fc`.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`bench` profile, optimized).
+- **Machine:** x86-64 Intel(R) Xeon(R) Platinum 8488C (1 socket, 32 cores / 64 threads), 247 GiB RAM, Linux `7.0.0-1014-aws`. **Shared host:** 1-minute load average 11.00–12.34 during the alternating pairs and 7.69–10.62 during the three full runs, 4.39–8.89 during the three further runs, 6.32–7.61 during the three runs after the first review.
+- **What runs:** standalone in-memory `DataService` behind `DataServer` over loopback TCP (`127.0.0.1:0`).
+  - Phase 1 seeds 1,000,000 named objects across 1,000 namespaces (1,000 objects per namespace; 50% `Dict`, 25% `Counter`, 25% `Ring` with `capacity = 1`). Seeding took `1,407.2–1,713.5 ms` over all runs and pairs, so the full 1,000,000-object default is kept.
+  - Phase 2 seeds 500,000 named objects in `"ns500k"` (7-byte names so all 500,000 rows fit in one 16 MiB `ListObjects` frame: `16,000,004 <= 16,777,216` bytes) plus 500,000 objects across 500 other namespaces (`1,102.8–1,210.4 ms` to seed over all runs).
+  - Phase 3 is an in-process model (not the service): 1,000,000 random lookups over 1,000,000 entries (1,000 namespaces x 1,000 names) comparing `HashMap<(String, String), u64, FastBuildHasher>` (clone lookup as in `main`, and zero-alloc borrowed lookup), `HashMap<String, BTreeMap<String, u64>, FastBuildHasher>` (chosen), and `BTreeMap<(String, String), u64>` (alternative not chosen, borrowed and clone).
+
+### Shared-row comparison (`CreateOrOpenObject` existing names, 4t, random over 1,000,000 objects)
+
+| Pair / order | Base (`HashMap<(String, String), u64>`) | New (`HashMap<String, BTreeMap<String, u64>>`) | New / Base (ops/s) |
+|---|---:|---:|---:|
+| Pair 1 (`base`, `new`) | 134,901 ops/s (p50 25.3 us, p99 45.2 us) | 150,327 ops/s (p50 25.3 us, p99 39.0 us) | 1.114 |
+| Pair 2 (`new`, `base`) | 158,004 ops/s (p50 24.5 us, p99 38.3 us) | 143,711 ops/s (p50 25.1 us, p99 39.9 us) | 0.910 |
+| Pair 3 (`base`, `new`) | 151,544 ops/s (p50 24.5 us, p99 39.7 us) | 150,932 ops/s (p50 25.3 us, p99 39.4 us) | 0.996 |
+| **Spread (min–max, med)** | **134,901–158,004 (med 151,544)**; p99 38.3–45.2 us | **143,711–150,932 (med 150,327)**; p99 39.0–39.9 us | **0.910–1.114 (med 0.996)** |
+
+### Summary across the 3 full runs (`07ffef4f`)
+
+| Workload | Run 1 | Run 2 | Run 3 | Spread (min–max) |
+|---|---|---|---|---|
+| Seed 1,000,000 objects (1,000 ns) | 1,456.5 ms | 1,489.5 ms | 1,500.7 ms | 1,456.5–1,500.7 ms |
+| `CreateOrOpenObject` existing (4t, rand) | 145,528 ops/s (p99 40.3 us) | 148,723 ops/s (p99 39.9 us) | 154,587 ops/s (p99 39.4 us) | 145,528–154,587 ops/s (p99 39.4–40.3 us) |
+| `OpenObject` existing (4t, rand) | 146,566 ops/s (p99 39.0 us) | 153,403 ops/s (p99 39.1 us) | 149,550 ops/s (p99 38.7 us) | 146,566–153,403 ops/s (p99 38.7–39.1 us) |
+| `ObjectScan` 1k ns, start (300 pg) | p50 40.8 / p99 529.9 / max 611.5 us | p50 39.3 / p99 68.3 / max 379.3 us | p50 39.6 / p99 75.5 / max 327.3 us | p50 39.3–40.8 us, p99 68.3–529.9 us |
+| `ObjectScan` 1k ns, middle (300 pg) | p50 39.6 / p99 54.6 / max 60.3 us | p50 39.2 / p99 53.2 / max 59.1 us | p50 39.4 / p99 52.7 / max 62.0 us | p50 39.2–39.6 us, p99 52.7–54.6 us |
+| `ObjectScan` 1k ns, end (300 pg) | p50 39.6 / p99 54.2 / max 55.4 us | p50 39.1 / p99 53.7 / max 61.1 us | p50 39.5 / p99 52.6 / max 55.4 us | p50 39.1–39.6 us, p99 52.6–54.2 us |
+| `Create+Delete` churn (4t, no viewer) | 62,945 ops/s (p99 367.7 us, max 29.8 ms) | 50,933 ops/s (p99 418.1 us, max 28.8 ms) | 45,343 ops/s (p99 438.1 us, max 25.7 ms) | 45,343–62,945 ops/s (p99 367.7–438.1 us) |
+| `Create+Delete` churn (4t + 1 viewer) | 27,994 ops/s (p99 686.7 us, max 30.4 ms) | 26,058 ops/s (p99 734.1 us, max 29.6 ms) | 27,218 ops/s (p99 631.2 us, max 26.6 ms) | 26,058–27,994 ops/s (p99 631.2–734.1 us) |
+| Viewer during churn | 1,431 pg/s (p50 415.6 us, p99 26.4 ms) | 2,055 pg/s (p50 123.0 us, p99 888.0 us) | 2,484 pg/s (p50 105.0 us, p99 702.8 us) | 1,431–2,484 pg/s (p50 105.0–415.6 us) |
+| `ObjectScan` 500k ns, start (300 pg) | p50 344.8 / p99 597.1 / max 790.1 us | p50 37.6 / p99 238.4 / max 450.2 us | p50 354.3 / p99 574.1 / max 690.2 us | p50 37.6–354.3 us, p99 238.4–597.1 us |
+| `ObjectScan` 500k ns, middle (300 pg) | p50 37.3 / p99 58.1 / max 173.6 us | p50 37.9 / p99 51.4 / max 70.5 us | p50 37.7 / p99 51.3 / max 59.7 us | p50 37.3–37.9 us, p99 51.3–58.1 us |
+| `ObjectScan` 500k ns, end (300 pg) | p50 38.0 / p99 50.7 / max 53.8 us | p50 38.2 / p99 48.0 / max 56.7 us | p50 37.9 / p99 48.9 / max 55.0 us | p50 37.9–38.2 us, p99 48.0–50.7 us |
+| `ListObjects` 500k ns (1 frame, 5 runs) | med 488.51 ms (457.72–499.08) | med 483.46 ms (454.38–487.20) | med 494.84 ms (460.81–514.44) | med 483.46–494.84 ms |
+| **MODEL** `HashMap<(String,String),u64>` (clone) | 431.9 ns/op (2.32 M/s) | 421.7 ns/op (2.37 M/s) | 435.8 ns/op (2.29 M/s) | 421.7–435.8 ns/op |
+| **MODEL** `HashMap<(String,String),u64>` (zero-alloc) | 420.9 ns/op (2.38 M/s) | 408.1 ns/op (2.45 M/s) | 421.2 ns/op (2.37 M/s) | 408.1–421.2 ns/op |
+| **MODEL** `HashMap<String,BTreeMap<String,u64>>` (chosen) | 598.7 ns/op (1.67 M/s) | 597.1 ns/op (1.67 M/s) | 594.5 ns/op (1.68 M/s) | 594.5–598.7 ns/op |
+| **MODEL** `BTreeMap<(String,String),u64>` (alt, zero-alloc) | 900.5 ns/op (1.11 M/s) | 868.2 ns/op (1.15 M/s) | 917.1 ns/op (1.09 M/s) | 868.2–917.1 ns/op |
+| **MODEL** `BTreeMap<(String,String),u64>` (alt, clone) | 913.7 ns/op (1.09 M/s) | 904.8 ns/op (1.11 M/s) | 932.4 ns/op (1.07 M/s) | 904.8–932.4 ns/op |
+
+### What the numbers show and do not show
+
+- **Existing-name lookup (`CreateOrOpenObject` and `OpenObject`):** In the in-process model at 1,000,000 cold-cache random entries, over the nine full runs in this entry, `HashMap<String, BTreeMap<String, u64>>` costs `592–653 ns/op` versus `422–458 ns/op` for `HashMap<(String, String), u64>` (clone) and `408–478 ns/op` (zero-alloc): `158–198 ns` more than the clone lookup, run by run. `BTreeMap<(String, String), u64>` costs `855–941 ns/op`. Through the loopback TCP service, a single RPC round-trip is ~25 us, so the map difference disappears into transport and shared-host variance: across three alternating base/new pairs, `new / base` is `0.910–1.114` (median `0.996`), and p99 is `39.0–39.9 us` vs `38.3–45.2 us`. `OpenObject` matches `CreateOrOpenObject` existing (`146.6–153.4k ops/s`, p50 `24.7–24.9 us`, p99 `38.7–39.1 us` in the first three runs).
+- **Page latency vs `ListObjects`:** Over the nine full runs, an `ObjectScan` page of 200 objects takes `37.1–50.4 us` p50 at the middle and end of a 500,000-object namespace and `28.1–59.0 us` at any cursor of a 1,000-object namespace. At the start cursor of the large namespace, which is the first phase after seeding, three runs show `345–356 us` and six `37.6–46.6 us`; whole phases shift like this on this shared host in the crate's other loopback benchmarks. On the same 500,000-object namespace in a 1,000,000-object catalog, `ListObjects` takes `483–543 ms` median, because it scans all 1,000,000 `by_id` entries and ships ~16 MiB in one frame.
+- **Writer contention during continuous scanning:** Four writer threads doing creates and deletes drop from `45.3–62.9k ops/s` (p50 `25.1–25.2 us`, p99 `367.7–438.1 us`) without a viewer to `26.1–28.0k ops/s` (p50 `25.5–26.0 us`, p99 `631.2–734.1 us`) while one viewer continuously walks `ObjectScan` at `1,431–2,484 pages/s`. Writers stay sub-millisecond at p99. Both rows carry a `max` of ~26–30 ms. The later runs below look at where it comes from.
+- **Not shown:** durability (`fdatasync` WAL or Raft quorum commits), mTLS overhead, worst-case kind-filter pages hitting the 4,096-examined cap on every page, queues with large numbers of unswept expired messages, arm64, or an idle host.
+
+### Three further runs: the reaper's pass, and the churn rows on a small catalog
+
+Added to the bench after the three runs above, and run three more times with the same command at the same tree (1-minute load `4.39–8.89`): the time of one `DataService::tick_reaper` call, which the server's reaper thread makes every 25 ms, and the two churn rows repeated on a 10,000-object catalog. The other rows of these runs are in the raw output at the end of this entry and are not in the table above.
+
+| Row | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| Reaper tick, 1,000,000-object catalog (median of 5 calls) | 86.650 ms | 92.377 ms | 94.691 ms |
+| Reaper tick, 10,000-object catalog | 0.311 ms | 0.243 ms | 0.270 ms |
+| Churn, 1,000,000 objects, no viewer | 43,604 ops/s (p99 425.6 us, max 28.6 ms) | 75,000 ops/s (p99 68.5 us, max 39.3 ms) | 66,641 ops/s (p99 71.6 us, max 32.2 ms) |
+| Churn, 1,000,000 objects, one viewer | 30,699 ops/s (p99 672.9 us, max 29.2 ms) | 34,916 ops/s (p99 316.1 us, max 41.2 ms) | 34,781 ops/s (p99 501.6 us, max 30.8 ms) |
+| Churn, 10,000 objects, no viewer | 150,215 ops/s (p99 56.6 us, max 3.1 ms) | 147,407 ops/s (p99 46.6 us, max 4.3 ms) | 130,297 ops/s (p99 61.9 us, max 4.3 ms) |
+| Churn, 10,000 objects, one viewer | 121,654 ops/s (p99 70.5 us, max 5.0 ms) | 134,230 ops/s (p99 59.7 us, max 1.2 ms) | 127,410 ops/s (p99 61.3 us, max 5.1 ms) |
+| Viewer during churn, 10,000 objects | 15,660 pages/s (p50 58.2 us) | 10,527 pages/s (p50 38.8 us) | 21,188 pages/s (p50 41.3 us) |
+
+These rows are kept as they ran. The first review found three things wrong with how they were measured: the tick was timed while the server's own reaper thread was also running, so calls collided (the `131.753 ms` maximum in run 3); the small catalog had 100 objects per namespace, so its viewer read half pages; and the viewer started before the writers. The statements below rest on the runs of the next section instead.
+
+### Three runs after the first review (`944a276a`)
+
+The bench now times the reaper tick before the server and its reaper thread start, gives the small catalog 10 namespaces of 1,000 objects so the viewer reads pages of 200, and starts the viewer on the same barrier as the writers. Same command, three runs (1-minute load `6.32–7.61`). The other rows are in the raw output at the end of this entry.
+
+| Row | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| Reaper tick alone, 1,000,000-object catalog (median of 5 calls; range) | 107.394 ms (105.901–111.812) | 108.329 ms (105.040–112.571) | 109.847 ms (107.911–114.796) |
+| Reaper tick alone, 10,000-object catalog | 0.294 ms (0.285–0.525) | 0.326 ms (0.301–0.519) | 0.300 ms (0.277–0.551) |
+| Churn, 1,000,000 objects, no viewer | 35,312 ops/s (p99 469.9 us, max 41.5 ms) | 45,443 ops/s (p99 419.5 us, max 41.2 ms) | 52,862 ops/s (p99 411.9 us, max 41.4 ms) |
+| Churn, 1,000,000 objects, one viewer | 25,134 ops/s (p99 654.1 us, max 43.7 ms) | 27,639 ops/s (p99 665.6 us, max 44.9 ms) | 23,514 ops/s (p99 665.5 us, max 42.0 ms) |
+| Viewer / no viewer, 1,000,000 objects | 0.71 | 0.61 | 0.44 |
+| Churn, 10,000 objects, no viewer | 127,206 ops/s (p99 146.5 us, max 5.3 ms) | 141,919 ops/s (p99 49.4 us, max 5.2 ms) | 123,577 ops/s (p99 152.8 us, max 5.8 ms) |
+| Churn, 10,000 objects, one viewer | 114,790 ops/s (p99 308.9 us, max 5.3 ms) | 97,451 ops/s (p99 368.1 us, max 1.6 ms) | 109,745 ops/s (p99 338.7 us, max 1.1 ms) |
+| Viewer / no viewer, 10,000 objects | 0.90 | 0.69 | 0.89 |
+| Viewer during churn, 10,000 objects | 6,279 pages/s (p50 51.7 us) | 4,410 pages/s (p50 81.4 us) | 2,642 pages/s (p50 405.8 us) |
+
+- **The reaper's tick.** Timed alone, one `tick_reaper` call takes `105–115 ms` at 1,000,000 objects (medians `107.4–109.8 ms`), four times the 25 ms between ticks, and `0.28–0.55 ms` at 10,000. It makes two passes over the catalog under its read lock (one collects the rings and, since #1752, reads a flag in every dict to find those holding a scan index; one clones every entry) and then visits every cloned entry outside the lock; the time under the lock was not measured separately. This is the service as it is on `main`, not part of this change. The reviewer timed the same call alone on this branch before `main` was merged into it and got medians of `86.8–88.8 ms`; those runs and these were not made back to back, so the difference is not attributed here (#1802).
+- **The viewer's cost, small catalog.** With full pages, one viewer walking continuously leaves creates and deletes at `0.90`, `0.69` and `0.89` of their throughput (`97.5–114.8k` against `123.6–141.9k ops/s`; the ranges do not overlap) and raises their p99 from `49–153 us` to `309–368 us`. A fourth run, by the second reviewer at a lower load (`5.4–5.8`; its output is in the review on the pull request, not here), gave `0.89` with a p99 of `65 us` beside `53 us`: the ratio holds, the p99 moves with the host. The half-page rows of the previous section (`0.81–0.98`, overlapping ranges) understated it.
+- **At 1,000,000 objects** creates and deletes do `35.3–52.9k ops/s` without a viewer and `23.5–27.6k` with one (`0.44–0.71`), with a `max` of `41–45 ms` either way against `1–6 ms` on the small catalog. No run has the reaper off, so these runs do not separate the reaper's passes, the viewer's read lock and the larger working set of the catalog from one another.
+
+### Decision
+
+- **Adopted: `CatalogState.by_name` as a map from namespace to an ordered map of names**, replacing the hash map keyed by `(namespace, name)`. Opening an existing name through the service is unchanged within the spread (`new / base` `0.910`, `0.996`, `1.114` over three alternating pairs), and the model's extra `158–198 ns` per lookup is under 1 percent of a 25 us request. One structure owns the names; `ObjectScan` reads a page from it in `37–50 us` p50 at the middle and end of a 500,000-object namespace, where `ListObjects` takes `483–543 ms`.
+- **Rejected: one ordered map keyed by `(namespace, name)`.** In the model it costs `855–941 ns` per lookup against `592–653 ns`, and a lookup has to build an owned key or go through a borrow wrapper.
+- **Accepted cost:** one viewer walking full pages continuously takes a tenth to a third of create and delete throughput on a 10,000-object catalog (ratios `0.69–0.90`) and raises their p99 from `49–153 us` to `309–368 us` in these runs (to `65 us` in a run at lower load). That is the worst case of the read, a walk that never pauses; a dashboard asks for a page when a person does.
+- **Not decided here, and not caused by this change:** the reaper's pass over the whole catalog on every tick, `105–115 ms` at 1,000,000 objects. Creates and deletes at that size do `35–53k ops/s` against `124–142k` on the small catalog, with maxima of `41–45 ms`; how much of that is the reaper was not isolated. It is tracked in #1802.
+
+### Raw output, alternating base vs new pairs (`--only-create-or-open`)
+
+```text
+ 01:19:00 up 29 days,  7:36, 13 users,  load average: 12.34, 10.13, 8.24
+=== PAIR 1 (base then new) ===
+[base]
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=true) ===
+seed_uniform (1000000 objects in 1000 ns): 1710.5 ms
+CreateOrOpenObject existing (4t, rand)           134901 ops/s  p50=   25.3us  p99=   45.2us  max=   667.4us  (n=100000)
+[new]
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=true) ===
+seed_uniform (1000000 objects in 1000 ns): 1713.5 ms
+CreateOrOpenObject existing (4t, rand)           150327 ops/s  p50=   25.3us  p99=   39.0us  max=   633.1us  (n=100000)
+=== PAIR 2 (new then base) ===
+[new]
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=true) ===
+seed_uniform (1000000 objects in 1000 ns): 1480.8 ms
+CreateOrOpenObject existing (4t, rand)           143711 ops/s  p50=   25.1us  p99=   39.9us  max=   659.3us  (n=100000)
+[base]
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=true) ===
+seed_uniform (1000000 objects in 1000 ns): 1667.8 ms
+CreateOrOpenObject existing (4t, rand)           158004 ops/s  p50=   24.5us  p99=   38.3us  max=   638.0us  (n=100000)
+=== PAIR 3 (base then new) ===
+[base]
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=true) ===
+seed_uniform (1000000 objects in 1000 ns): 1689.8 ms
+CreateOrOpenObject existing (4t, rand)           151544 ops/s  p50=   24.5us  p99=   39.7us  max=   768.0us  (n=100000)
+[new]
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=true) ===
+seed_uniform (1000000 objects in 1000 ns): 1480.0 ms
+CreateOrOpenObject existing (4t, rand)           150932 ops/s  p50=   25.3us  p99=   39.4us  max=   664.9us  (n=100000)
+ 01:19:24 up 29 days,  7:37, 13 users,  load average: 11.00, 10.02, 8.26
+```
+
+### Raw output, 3 full runs + smoke run (`07ffef4f`)
+
+```text
+ 01:19:36 up 29 days,  7:37, 12 users,  load average: 10.62, 9.97, 8.26
+=== FULL RUN 1/3 ===
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1456.5 ms
+CreateOrOpenObject existing (4t, rand)           145528 ops/s  p50=   25.2us  p99=   40.3us  max=   613.3us  (n=100000)
+OpenObject existing (4t, rand)                   146566 ops/s  p50=   24.8us  p99=   39.0us  max=   652.6us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   40.8us  p99=  529.9us  max=   611.5us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   39.6us  p99=   54.6us  max=    60.3us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.6us  p99=   54.2us  max=    55.4us  (pages=300)
+Create+Delete churn (4t, no viewer)               62945 ops/s  p50=   25.1us  p99=  367.7us  max= 29821.7us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               27994 ops/s  p50=   25.5us  p99=  686.7us  max= 30406.9us  (n=40000)
+  viewer while writers ran                         1431 pg/s   p50=  415.6us  p99=26446.2us  max= 29830.2us  (pages=2045)
+
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1106.1 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=  344.8us  p99=  597.1us  max=   790.1us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.3us  p99=   58.1us  max=   173.6us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   38.0us  p99=   50.7us  max=    53.8us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 457.72ms  med= 488.51ms  max= 499.08ms  (runs=5)
+
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     431.88 ms   431.9 ns/op    2.32 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       420.91 ms   420.9 ns/op    2.38 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   598.69 ms   598.7 ns/op    1.67 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  900.54 ms   900.5 ns/op    1.11 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      913.73 ms   913.7 ns/op    1.09 M/s
+=== FULL RUN 2/3 ===
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1489.5 ms
+CreateOrOpenObject existing (4t, rand)           148723 ops/s  p50=   25.2us  p99=   39.9us  max=   594.1us  (n=100000)
+OpenObject existing (4t, rand)                   153403 ops/s  p50=   24.9us  p99=   39.1us  max=   389.3us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   39.3us  p99=   68.3us  max=   379.3us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   39.2us  p99=   53.2us  max=    59.1us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.1us  p99=   53.7us  max=    61.1us  (pages=300)
+Create+Delete churn (4t, no viewer)               50933 ops/s  p50=   25.2us  p99=  418.1us  max= 28839.3us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               26058 ops/s  p50=   25.7us  p99=  734.1us  max= 29562.8us  (n=40000)
+  viewer while writers ran                         2055 pg/s   p50=  123.0us  p99=  888.0us  max= 28908.0us  (pages=3155)
+
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1106.1 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   37.6us  p99=  238.4us  max=   450.2us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.9us  p99=   51.4us  max=    70.5us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   38.2us  p99=   48.0us  max=    56.7us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 454.38ms  med= 483.46ms  max= 487.20ms  (runs=5)
+
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     421.67 ms   421.7 ns/op    2.37 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       408.12 ms   408.1 ns/op    2.45 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   597.09 ms   597.1 ns/op    1.67 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  868.20 ms   868.2 ns/op    1.15 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      904.82 ms   904.8 ns/op    1.11 M/s
+=== FULL RUN 3/3 ===
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1500.7 ms
+CreateOrOpenObject existing (4t, rand)           154587 ops/s  p50=   25.0us  p99=   39.4us  max=   645.0us  (n=100000)
+OpenObject existing (4t, rand)                   149550 ops/s  p50=   24.7us  p99=   38.7us  max=   638.3us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   39.6us  p99=   75.5us  max=   327.3us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   39.4us  p99=   52.7us  max=    62.0us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.5us  p99=   52.6us  max=    55.4us  (pages=300)
+Create+Delete churn (4t, no viewer)               45343 ops/s  p50=   25.1us  p99=  438.1us  max= 25690.8us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               27218 ops/s  p50=   26.0us  p99=  631.2us  max= 26637.4us  (n=40000)
+  viewer while writers ran                         2484 pg/s   p50=  105.0us  p99=  702.8us  max= 26205.0us  (pages=3650)
+
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1104.1 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=  354.3us  p99=  574.1us  max=   690.2us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.7us  p99=   51.3us  max=    59.7us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   37.9us  p99=   48.9us  max=    55.0us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 460.81ms  med= 494.84ms  max= 514.44ms  (runs=5)
+
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     435.83 ms   435.8 ns/op    2.29 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       421.23 ms   421.2 ns/op    2.37 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   594.45 ms   594.5 ns/op    1.68 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  917.09 ms   917.1 ns/op    1.09 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      932.37 ms   932.4 ns/op    1.07 M/s
+=== SMOKE RUN ===
+=== rvisor-infra-data object_scan bench (total=10000, namespaces=100, per_ns=100, big_ns=5000, big_ns_other=5000, only_create_or_open=false) ===
+seed_uniform (10000 objects in 100 ns): 12.7 ms
+CreateOrOpenObject existing (4t, rand)           108928 ops/s  p50=   24.1us  p99=   55.5us  max=   521.1us  (n=4000)
+OpenObject existing (4t, rand)                    57483 ops/s  p50=   23.8us  p99=  462.3us  max=   655.9us  (n=4000)
+ObjectScan 100-obj ns (start)                rows=100  p50=   33.1us  p99=   71.3us  max=    71.3us  (pages=20)
+ObjectScan 100-obj ns (middle)               rows=49   p50=   27.9us  p99=   43.1us  max=    43.1us  (pages=20)
+ObjectScan 100-obj ns (end)                  rows=19   p50=   24.7us  p99=   29.2us  max=    29.2us  (pages=20)
+Create+Delete churn (4t, no viewer)               91491 ops/s  p50=   24.8us  p99=  323.1us  max=  5220.0us  (n=2000)
+Create+Delete churn (4t + 1 viewer)               97464 ops/s  p50=   25.4us  p99=  135.7us  max=  3557.4us  (n=2000)
+  viewer while writers ran                        19980 pg/s   p50=   40.6us  p99=   64.7us  max=  3307.9us  (pages=410)
+
+seed_big_ns (5000 in ns500k + 5000 in other ns): 10.7 ms
+ObjectScan 5000-obj ns (start)               rows=200  p50=   38.6us  p99=   47.2us  max=    47.2us  (pages=20)
+ObjectScan 5000-obj ns (middle)              rows=200  p50=   39.5us  p99=  272.0us  max=   272.0us  (pages=20)
+ObjectScan 5000-obj ns (end)                 rows=199  p50=  277.8us  p99=  473.5us  max=   473.5us  (pages=20)
+ListObjects (5000-obj ns, 1 frame)           rows=5000  min=   2.05ms  med=   2.07ms  max=   2.55ms  (runs=3)
+
+--- MODEL (in-process, NOT the service): 50000 random lookups over 10000 entries (100 namespaces x 100) ---
+MODEL HashMap<(String,String),u64> (clone lookup)       3.92 ms    78.4 ns/op   12.76 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)         2.81 ms    56.2 ns/op   17.79 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]     4.75 ms    95.0 ns/op   10.53 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]    8.26 ms   165.2 ns/op    6.05 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]        8.36 ms   167.2 ns/op    5.98 M/s
+ 01:20:37 up 29 days,  7:38, 13 users,  load average: 7.69, 9.37, 8.17
+```
+
+### Raw output, the three further runs (with the reaper and small-catalog rows)
+
+```text
+===== FURTHER FULL RUN 1 (before: 4.39 5.65 6.24 5/4145 3904362) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1407.2 ms
+CreateOrOpenObject existing (4t, rand)           150140 ops/s  p50=   25.1us  p99=   39.0us  max=   712.5us  (n=100000)
+OpenObject existing (4t, rand)                   145015 ops/s  p50=   24.7us  p99=   39.7us  max=   727.1us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   40.0us  p99=  330.6us  max=   378.1us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   40.0us  p99=   52.6us  max=    55.0us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.9us  p99=   52.6us  max=    57.5us  (pages=300)
+Reaper tick, 1000000-object catalog              med   86.650 ms  (82.966-92.751, 5 calls)
+Create+Delete churn (4t, no viewer)               43604 ops/s  p50=   24.8us  p99=  425.6us  max= 28632.2us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               30699 ops/s  p50=   25.8us  p99=  672.9us  max= 29194.3us  (n=40000)
+  viewer while writers ran                         2580 pg/s   p50=   81.9us  p99=  731.2us  max= 29009.1us  (pages=3362)
+Reaper tick, 10k catalog                         med    0.311 ms  (0.247-0.958, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     150215 ops/s  p50=   23.8us  p99=   56.6us  max=  3068.0us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     121654 ops/s  p50=   25.8us  p99=   70.5us  max=  5040.5us  (n=40000)
+  viewer while writers ran                        15660 pg/s   p50=   58.2us  p99=  123.6us  max=  4549.8us  (pages=5149)
+
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1210.2 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   44.5us  p99=  375.7us  max=   455.8us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   49.7us  p99=   87.0us  max=   172.4us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   50.4us  p99=  130.1us  max=   147.0us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 481.07ms  med= 519.87ms  max= 545.33ms  (runs=5)
+
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     434.79 ms   434.8 ns/op    2.30 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       422.94 ms   422.9 ns/op    2.36 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   603.29 ms   603.3 ns/op    1.66 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  884.08 ms   884.1 ns/op    1.13 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      923.88 ms   923.9 ns/op    1.08 M/s
+===== END FURTHER FULL RUN 1 exit=0 (after: 7.55 6.28 6.44 4/4130 3911072) =====
+===== FURTHER FULL RUN 2 (before: 7.55 6.28 6.44 4/4130 3911073) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1506.1 ms
+CreateOrOpenObject existing (4t, rand)           146270 ops/s  p50=   25.5us  p99=   40.6us  max=   708.6us  (n=100000)
+OpenObject existing (4t, rand)                   150786 ops/s  p50=   24.9us  p99=   40.5us  max=   621.4us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   40.3us  p99=  331.6us  max=   355.3us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   40.9us  p99=   57.6us  max=    60.3us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   41.0us  p99=   51.9us  max=    55.4us  (pages=300)
+Reaper tick, 1000000-object catalog              med   92.377 ms  (90.191-96.442, 5 calls)
+Create+Delete churn (4t, no viewer)               75000 ops/s  p50=   25.0us  p99=   68.5us  max= 39269.3us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               34916 ops/s  p50=   36.1us  p99=  316.1us  max= 41218.9us  (n=40000)
+  viewer while writers ran                         3985 pg/s   p50=  120.1us  p99=  407.8us  max= 41223.8us  (pages=4565)
+Reaper tick, 10k catalog                         med    0.243 ms  (0.223-0.447, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     147407 ops/s  p50=   24.6us  p99=   46.6us  max=  4254.8us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     134230 ops/s  p50=   25.8us  p99=   59.7us  max=  1249.2us  (n=40000)
+  viewer while writers ran                        10527 pg/s   p50=   38.8us  p99=  550.1us  max=   970.4us  (pages=3137)
+
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1102.8 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   46.6us  p99=  590.7us  max=   632.4us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   38.3us  p99=   51.1us  max=    53.9us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   38.2us  p99=   51.2us  max=    53.6us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 471.24ms  med= 501.60ms  max= 506.78ms  (runs=5)
+
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     455.76 ms   455.8 ns/op    2.19 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       435.38 ms   435.4 ns/op    2.30 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   653.38 ms   653.4 ns/op    1.53 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  903.33 ms   903.3 ns/op    1.11 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      931.51 ms   931.5 ns/op    1.07 M/s
+===== END FURTHER FULL RUN 2 exit=0 (after: 7.53 6.37 6.46 8/4196 3921837) =====
+===== FURTHER FULL RUN 3 (before: 7.53 6.37 6.46 8/4196 3921838) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1517.1 ms
+CreateOrOpenObject existing (4t, rand)           145755 ops/s  p50=   25.5us  p99=   43.0us  max=   628.2us  (n=100000)
+OpenObject existing (4t, rand)                   151038 ops/s  p50=   25.3us  p99=   44.6us  max=   752.9us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   29.4us  p99=   54.1us  max=    94.6us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   28.8us  p99=   41.7us  max=    44.7us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   28.1us  p99=   40.9us  max=    66.2us  (pages=300)
+Reaper tick, 1000000-object catalog              med   94.691 ms  (88.884-131.753, 5 calls)
+Create+Delete churn (4t, no viewer)               66641 ops/s  p50=   26.1us  p99=   71.6us  max= 32175.3us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               34781 ops/s  p50=   29.1us  p99=  501.6us  max= 30844.0us  (n=40000)
+  viewer while writers ran                         4450 pg/s   p50=   83.6us  p99=  576.5us  max= 30530.1us  (pages=5118)
+Reaper tick, 10k catalog                         med    0.270 ms  (0.233-0.431, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     130297 ops/s  p50=   24.8us  p99=   61.9us  max=  4262.7us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     127410 ops/s  p50=   26.1us  p99=   61.3us  max=  5149.6us  (n=40000)
+  viewer while writers ran                        21188 pg/s   p50=   41.3us  p99=   91.1us  max=  4736.9us  (pages=6652)
+
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1210.4 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   44.3us  p99=  708.1us  max=   767.3us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   39.9us  p99=  520.0us  max=   744.5us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   38.8us  p99=  483.2us  max=   513.1us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 525.18ms  med= 542.59ms  max= 566.97ms  (runs=5)
+
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     457.81 ms   457.8 ns/op    2.18 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       478.20 ms   478.2 ns/op    2.09 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   628.38 ms   628.4 ns/op    1.59 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  940.87 ms   940.9 ns/op    1.06 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      926.53 ms   926.5 ns/op    1.08 M/s
+===== END FURTHER FULL RUN 3 exit=0 (after: 8.89 6.78 6.60 7/4219 3928525) =====
+```
+
+### Raw output, the three runs after the first review (`944a276a`)
+
+```text
+===== REVIEW-FIX FULL RUN 1 (before: 7.57 7.16 6.68 8/4136 389681) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1460.3 ms
+Reaper tick, 1000000-object catalog              med  107.394 ms  (105.901-111.812, 5 calls)
+CreateOrOpenObject existing (4t, rand)           149907 ops/s  p50=   25.1us  p99=   39.2us  max=   606.6us  (n=100000)
+OpenObject existing (4t, rand)                   152567 ops/s  p50=   24.9us  p99=   38.5us  max=   553.4us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   39.8us  p99=   87.7us  max=   441.1us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   39.5us  p99=   53.1us  max=    55.7us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.4us  p99=   58.8us  max=   411.3us  (pages=300)
+Create+Delete churn (4t, no viewer)               35312 ops/s  p50=   25.1us  p99=  469.9us  max= 41531.8us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               25134 ops/s  p50=   25.7us  p99=  654.1us  max= 43725.6us  (n=40000)
+  viewer while writers ran                         1235 pg/s   p50=  415.3us  p99=29358.8us  max= 42897.8us  (pages=1965)
+Reaper tick, 10k catalog                         med    0.294 ms  (0.285-0.525, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     127206 ops/s  p50=   24.6us  p99=  146.5us  max=  5310.7us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     114790 ops/s  p50=   24.8us  p99=  308.9us  max=  5337.7us  (n=40000)
+  viewer while writers ran                         6279 pg/s   p50=   51.7us  p99=  609.3us  max=  4682.7us  (pages=2188)
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1108.5 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=  355.6us  p99=  633.6us  max=   703.1us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.5us  p99=   50.8us  max=    54.5us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   37.1us  p99=   48.9us  max=    63.2us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 461.10ms  med= 490.52ms  max= 505.47ms  (runs=5)
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     438.96 ms   439.0 ns/op    2.28 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       410.07 ms   410.1 ns/op    2.44 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   620.20 ms   620.2 ns/op    1.61 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  934.28 ms   934.3 ns/op    1.07 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      941.27 ms   941.3 ns/op    1.06 M/s
+===== END REVIEW-FIX FULL RUN 1 exit=0 (after: 7.61 7.23 6.71 11/4180 398110) =====
+===== REVIEW-FIX FULL RUN 2 (before: 7.61 7.23 6.71 19/4180 398111) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1465.4 ms
+Reaper tick, 1000000-object catalog              med  108.329 ms  (105.040-112.571, 5 calls)
+CreateOrOpenObject existing (4t, rand)           146298 ops/s  p50=   25.3us  p99=   40.2us  max=   638.6us  (n=100000)
+OpenObject existing (4t, rand)                   150120 ops/s  p50=   24.9us  p99=   39.0us  max=   574.1us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   59.0us  p99=  512.4us  max=   581.4us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   47.8us  p99=   64.0us  max=    68.1us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   48.3us  p99=   65.1us  max=    69.0us  (pages=300)
+Create+Delete churn (4t, no viewer)               45443 ops/s  p50=   25.1us  p99=  419.5us  max= 41209.2us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               27639 ops/s  p50=   25.6us  p99=  665.6us  max= 44902.6us  (n=40000)
+  viewer while writers ran                         1709 pg/s   p50=  301.4us  p99=  812.1us  max= 44868.5us  (pages=2474)
+Reaper tick, 10k catalog                         med    0.326 ms  (0.301-0.519, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     141919 ops/s  p50=   24.6us  p99=   49.4us  max=  5158.5us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)      97451 ops/s  p50=   24.8us  p99=  368.1us  max=  1649.6us  (n=40000)
+  viewer while writers ran                         4410 pg/s   p50=   81.4us  p99=  642.6us  max=  1514.8us  (pages=1810)
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1108.0 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   40.8us  p99=  563.7us  max=   715.4us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.3us  p99=   51.7us  max=    54.0us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   37.4us  p99=   50.9us  max=    53.0us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 463.04ms  med= 501.07ms  max= 509.54ms  (runs=5)
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     433.92 ms   433.9 ns/op    2.30 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       415.49 ms   415.5 ns/op    2.41 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   591.81 ms   591.8 ns/op    1.69 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  854.52 ms   854.5 ns/op    1.17 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      896.07 ms   896.1 ns/op    1.12 M/s
+===== END REVIEW-FIX FULL RUN 2 exit=0 (after: 6.93 7.10 6.68 12/4146 403220) =====
+===== REVIEW-FIX FULL RUN 3 (before: 6.93 7.10 6.68 19/4145 403224) =====
+=== rvisor-infra-data object_scan bench (total=1000000, namespaces=1000, per_ns=1000, big_ns=500000, big_ns_other=500000, only_create_or_open=false) ===
+seed_uniform (1000000 objects in 1000 ns): 1478.6 ms
+Reaper tick, 1000000-object catalog              med  109.847 ms  (107.911-114.796, 5 calls)
+CreateOrOpenObject existing (4t, rand)           145395 ops/s  p50=   25.2us  p99=   39.2us  max=   585.5us  (n=100000)
+OpenObject existing (4t, rand)                   152032 ops/s  p50=   24.9us  p99=   39.2us  max=   602.9us  (n=100000)
+ObjectScan 1000-obj ns (start)               rows=200  p50=   39.9us  p99=   53.0us  max=   226.7us  (pages=300)
+ObjectScan 1000-obj ns (middle)              rows=200  p50=   40.0us  p99=   57.0us  max=   107.5us  (pages=300)
+ObjectScan 1000-obj ns (end)                 rows=199  p50=   39.9us  p99=   55.6us  max=    57.8us  (pages=300)
+Create+Delete churn (4t, no viewer)               52862 ops/s  p50=   25.0us  p99=  411.9us  max= 41373.4us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               23514 ops/s  p50=   25.7us  p99=  665.5us  max= 41985.8us  (n=40000)
+  viewer while writers ran                         1243 pg/s   p50=  415.0us  p99=28302.6us  max= 42131.5us  (pages=2115)
+Reaper tick, 10k catalog                         med    0.300 ms  (0.277-0.551, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     123577 ops/s  p50=   24.7us  p99=  152.8us  max=  5779.7us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     109745 ops/s  p50=   24.6us  p99=  338.7us  max=  1062.2us  (n=40000)
+  viewer while writers ran                         2642 pg/s   p50=  405.8us  p99=  664.5us  max=  1221.8us  (pages=963)
+seed_big_ns (500000 in ns500k + 500000 in other ns): 1124.1 ms
+ObjectScan 500000-obj ns (start)             rows=200  p50=   37.9us  p99=  306.0us  max=   399.0us  (pages=300)
+ObjectScan 500000-obj ns (middle)            rows=200  p50=   37.4us  p99=   49.4us  max=    51.3us  (pages=300)
+ObjectScan 500000-obj ns (end)               rows=199  p50=   37.4us  p99=   50.0us  max=    50.8us  (pages=300)
+ListObjects (500000-obj ns, 1 frame)         rows=500000  min= 457.38ms  med= 492.28ms  max= 493.47ms  (runs=5)
+--- MODEL (in-process, NOT the service): 1000000 random lookups over 1000000 entries (1000 namespaces x 1000) ---
+MODEL HashMap<(String,String),u64> (clone lookup)     433.89 ms   433.9 ns/op    2.30 M/s
+MODEL HashMap<(String,String),u64> (zero-alloc)       410.53 ms   410.5 ns/op    2.44 M/s
+MODEL HashMap<String,BTreeMap<String,u64>> [chosen]   612.48 ms   612.5 ns/op    1.63 M/s
+MODEL BTreeMap<(String,String),u64> [alt, zero-alloc]  886.64 ms   886.6 ns/op    1.13 M/s
+MODEL BTreeMap<(String,String),u64> [alt, clone]      903.26 ms   903.3 ns/op    1.11 M/s
+===== END REVIEW-FIX FULL RUN 3 exit=0 (after: 6.32 6.95 6.64 4/4134 408356) =====
+```
+
+## `QueuePeek` (`0x0207`) at 1,000,000 messages (standalone TCP loopback, in-memory)
+
+- **Commands:**
+  - Full `queue_peek` run (final tree, 3 runs):
+    ```sh
+    cargo bench -p rvisor-infra-data --bench queue_peek
+    ```
+  - Smoke `queue_peek` run (smaller sizes):
+    ```sh
+    QUEUE_PEEK_BENCH_MSGS=10000 QUEUE_PEEK_BENCH_IN_FLIGHT=1000 QUEUE_PEEK_BENCH_REDELIVERED=500 \
+      QUEUE_PEEK_BENCH_SHUFFLED_LARGE=2000 QUEUE_PEEK_BENCH_PAGES=20 QUEUE_PEEK_BENCH_WINDOW_SECS=1 \
+      cargo bench -p rvisor-infra-data --bench queue_peek
+    ```
+  - Alternating comparison of A (`5c8d90eb`, both on-demand indexes) vs. final tree (`2b83ba9f`, in-flight index only, direct bounded-heap pass for front): two back-to-back alternating pairs (`A`, `final`, `A`, `final`) using the compiled `bench`-profile binaries (`target/qp_A` and `target/qp_final`).
+  - Unpeeked queue cost (`tests/bench.rs`, release profile; `tests/mtls_bench.rs` has no queue rows): built `cargo test --release -p rvisor-infra-data --test bench --no-run` from the final tree and copied the binary aside to `target/bench_final`; reverse-patched `Cargo.toml` and `src/` to `main` (`6d7595a6`) in the same build directory (no second target directory), built `--test bench --no-run`, copied to `target/bench_main`, restored the final tree, and ran three alternating pairs of `--ignored --nocapture --test-threads=1` (`bench_queue_max_wait` and `bench_tcp_loopback_scoreboard`) followed by three alternating pairs of `bench_queue_max_wait --ignored --nocapture --test-threads=1`.
+- **Commits:**
+  - `main` base (unpeeked queue rows): `6d7595a6`
+  - A (round 1, both `front_by_seq` and `in_flight_by_seq`): `5c8d90eb`
+  - Final tree (round 2, `in_flight_by_seq` only, bounded-heap `limit + 1` direct pass): `2b83ba9f` (the tree that ran was this commit's, before it was committed). Changed after these runs: the comparison that decides when the idle in-flight index is dropped after the clock steps back (`e8933864`), and the changes of the first review (`17f2e9e3`, on `main` at `31d84c74`), which were run three more times; see "After the first review".
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `bench` / `release` profile (`opt-level = 3`, release-optimized).
+- **Machine:** x86-64 Linux (`7.0.0-1014-aws`), Intel Xeon Platinum 8488C (1 socket, 32 cores / 64 threads, 105 MiB L3), 247 GiB RAM. **Shared host:** other jobs were active throughout; 1-minute / 5-minute / 15-minute load averages are recorded with every raw run below (`6.17–13.07` 1-minute load across 64 logical CPUs). On this host, idle TCP loopback series intermittently show whole phases around ~340–425 µs p50 where the same work takes ~53 µs when warm; the same host-level scheduler effect appears across both A and the final tree and in `bench_tcp_loopback_scoreboard`.
+- **Prior one-line variant note:** A prior uncommitted one-line variant B (`5c8d90eb` with `PEEK_INDEX_BUILD_THRESHOLD = usize::MAX`, never building either index) measured 60.8–62.8 µs p50 on the 10,000-redelivered front and 566–2,770 µs p50 on 100,000 in flight; it was uncommitted and is superseded below by the committed alternating A-vs-final runs and the committed in-process `HashMap` model rows.
+
+### Final tree (`2b83ba9f`): 3 full runs and spread
+
+| Scenario | Run 1 | Run 2 | Run 3 | Spread (min–max) |
+|---|---|---|---|---|
+| `mr_waiting` idle p50 (start / mid / end) | 53.00 / 53.49 / 53.26 µs | 340.31 / 76.63 / 53.38 µs | 61.91 / 52.88 / 52.71 µs | 52.71–340.31 µs |
+| `sr_waiting` idle p50 (start / mid / end) | 351.78 / 54.04 / 53.10 µs | 56.02 / 53.71 / 53.53 µs | 344.73 / 52.68 / 52.84 µs | 52.68–351.78 µs |
+| `mr_inflight` (100k in flight) first page (index build) | 4.520 ms | 4.874 ms | 4.746 ms | 4.520–4.874 ms |
+| `mr_inflight` idle p50 (start / mid / end) | 411.24 / 55.73 / 53.35 µs | 93.66 / 53.66 / 53.81 µs | 405.56 / 347.12 / 355.62 µs | 53.35–411.24 µs |
+| `inflight_no_viewer` 4P+4C: prod / cons ops/s (p99 ms) | 161,241 (0.038) / 81,443 (0.068) | 159,936 (0.039) / 79,741 (0.068) | 161,967 (0.038) / 80,277 (0.067) | prod 160k–162k; cons 80k–81k |
+| `inflight_with_1_viewer` 4P+4C: prod / cons ops/s (p99 ms) | 125,693 (0.122) / 62,144 (0.356) | 136,753 (0.106) / 66,518 (0.152) | 126,207 (0.123) / 62,455 (0.234) | `tput_ratio` 0.77x–0.85x |
+| `inflight` continuous viewer (pages / 5s, p50 / p99 µs) | 62,966 (58.19 / 508.14 µs) | 39,979 (59.16 / 599.17 µs) | 49,693 (61.19 / 559.53 µs) | 7,996–12,593 pages/s |
+| `mr` 4P+4C no viewer: prod / cons ops/s (p99 ms) | 160,007 (0.039) / 81,773 (0.066) | 173,249 (0.038) / 81,076 (0.067) | 164,112 (0.038) / 80,395 (0.068) | prod 160k–173k; cons 80k–82k |
+| `mr` 4P+4C + 1 viewer: prod / cons ops/s (p99 ms) | 139,603 (0.066) / 69,159 (0.105) | 138,983 (0.064) / 71,516 (0.099) | 142,404 (0.063) / 70,705 (0.101) | `tput_ratio` 0.83x–0.87x |
+| `sr` 4P+4C no viewer: prod / cons ops/s (p99 ms) | 162,061 (0.038) / 164,781 (0.037) | 164,038 (0.038) / 164,443 (0.038) | 163,230 (0.038) / 164,553 (0.038) | prod 162k–164k; cons 164k–165k |
+| `sr` 4P+4C + 1 viewer: prod / cons ops/s (p99 ms) | 140,322 (0.065) / 141,563 (0.064) | 143,473 (0.061) / 140,610 (0.062) | 143,454 (0.061) / 144,413 (0.061) | `tput_ratio` 0.86x–0.88x |
+| `mr_redelivered` (10k ordered front) first page | 0.419 ms | 0.414 ms | 0.104 ms | 0.104–0.419 ms |
+| `mr_redelivered` idle p50 (start / mid / end) | 365.02 / 64.23 / 64.27 µs | 346.41 / 63.40 / 63.69 µs | 64.30 / 63.62 / 63.44 µs | 63.40–365.02 µs (warm 63.4–64.3 µs) |
+| `redel` 4P+4C + 1 viewer `tput_ratio` (front drain time) | 0.87x (183.2 ms / 3.7%) | 0.83x (162.6 ms / 3.3%) | 0.85x (171.3 ms / 3.4%) | 0.83x–0.87x (162.6–183.2 ms) |
+| `mr_shuf_10000` (10k shuffled front) idle p50 (start / mid / end) | 385.94 / 64.94 / 64.67 µs | 69.54 / 65.70 / 65.51 µs | 65.14 / 63.48 / 63.50 µs | 63.48–385.94 µs (warm 63.5–69.5 µs) |
+| `mr_shuf_100000` (100k shuffled front) idle p50 (start / mid / end) | 815.50 / 591.60 / 579.74 µs | 816.24 / 569.92 / 525.90 µs | 816.89 / 544.09 / 588.22 µs | start 815.5–816.9 µs; mid/end 525.9–591.6 µs |
+| `mr_shuf_100000` idle p99 (start / mid / end) | 1158.1 / 779.4 / 786.0 µs | 1207.4 / 808.4 / 774.3 µs | 1212.7 / 804.8 / 798.6 µs | start 1158–1213 µs; mid/end 774–808 µs |
+| Model: naive `VecDeque` 1M pass p50 (start / mid / end) | 5.835 / 5.500 / 4.625 ms | 5.900 / 5.332 / 4.569 ms | 5.636 / 5.085 / 4.679 ms | 4.569–5.900 ms |
+| Model: unindexed `HashMap` 100k pass p50 (start / mid / end) | 0.842 / 0.890 / 0.779 ms | 0.831 / 0.877 / 0.762 ms | 0.808 / 0.866 / 0.743 ms | 0.743–0.890 ms |
+| Model: unindexed `HashMap` 1M pass p50 (start / mid / end) | 18.249 / 21.291 / 13.072 ms | 18.121 / 20.875 / 12.511 ms | 17.378 / 20.505 / 12.227 ms | 12.227–21.291 ms |
+| Model: threshold sweep `n=64 / 256 / 1024 / 4096 / 16384 / 100k` direct p50 | 1.77 / 7.11 / 12.28 / 22.99 / 96.82 / 606.11 µs | 1.82 / 6.64 / 12.27 / 21.82 / 93.35 / 595.64 µs | 1.80 / 6.84 / 12.29 / 21.77 / 90.99 / 567.60 µs | indexed p50 0.58–2.08 µs; breakeven 0.6–5.4 pages |
+
+### Alternating pairs: A (`5c8d90eb`, both indexes) vs. Final (`2b83ba9f`, in-flight index only)
+
+| Shared row | A Pair 1 | Final Pair 1 | A Pair 2 | Final Pair 2 | Spread (A vs. Final) |
+|---|---|---|---|---|---|
+| `mr_waiting` p50 (start / mid / end) | 53.86 / 53.60 / 54.03 µs | 54.44 / 52.99 / 52.74 µs | 55.34 / 53.85 / 53.75 µs | 355.47 / 53.56 / 53.28 µs | A 53.6–55.3 µs; Final 52.7–355.5 µs |
+| `sr_waiting` p50 (start / mid / end) | 53.84 / 53.27 / 53.30 µs | 352.09 / 355.72 / 364.19 µs | 355.77 / 54.74 / 53.54 µs | 345.13 / 354.21 / 53.99 µs | A 53.3–355.8 µs; Final 54.0–364.2 µs |
+| `mr_inflight` first page (index build) | 4.720 ms | 5.277 ms | 4.999 ms | 4.706 ms | A 4.72–5.00 ms; Final 4.71–5.28 ms |
+| `mr_inflight` p50 (start / mid / end) | 416.16 / 355.19 / 345.37 µs | 420.44 / 52.93 / 52.70 µs | 426.04 / 357.24 / 359.72 µs | 424.67 / 342.22 / 52.88 µs | A 345.4–426.0 µs; Final 52.7–424.7 µs |
+| `mr_redelivered` (10k front) first page | 0.393 ms (builds index) | 0.084 ms (direct pass) | 0.116 ms (builds index) | 0.102 ms (direct pass) | A 0.116–0.393 ms; Final 0.084–0.102 ms |
+| `mr_redelivered` (10k front) p50 (start / mid / end) | 53.17 / 53.17 / 53.06 µs | 64.00 / 62.56 / 62.77 µs | 34.48 / 34.76 / 34.51 µs | 64.92 / 64.19 / 64.26 µs | A 34.5–53.2 µs; Final 62.6–64.9 µs |
+| `mr` 4P+4C `tput_ratio` (prod / cons p99 ms w/ viewer) | 0.88x (0.064 / 0.101) | 0.87x (0.062 / 0.101) | 0.89x (0.061 / 0.097) | 0.87x (0.066 / 0.109) | A 0.88–0.89x; Final 0.87x |
+| `sr` 4P+4C `tput_ratio` (prod / cons p99 ms w/ viewer) | 0.89x (0.059 / 0.059) | 0.87x (0.061 / 0.061) | 0.88x (0.064 / 0.064) | 0.87x (0.065 / 0.065) | A 0.88–0.89x; Final 0.87x |
+| `redel` 4P+4C `tput_ratio` (prod / cons p99 ms w/ viewer) | 0.88x (0.062 / 0.099) | 0.86x (0.065 / 0.105) | 0.88x (0.062 / 0.102) | 0.91x (0.065 / 0.108) | A 0.88x; Final 0.86–0.91x |
+| `model_naive_pass` p50 (start / mid / end) | 5.389 / 5.067 / 4.718 ms | 5.499 / 4.826 / 5.011 ms | 5.552 / 4.921 / 4.871 ms | 5.762 / 5.003 / 4.157 ms | A 4.72–5.55 ms; Final 4.16–5.76 ms |
+
+### Unpeeked queue cost (`tests/bench.rs`, release): `main` (`6d7595a6`) vs. Final (`2b83ba9f`)
+
+`QueueEntry` size is `64` bytes on both `main` and the final tree. Three alternating pairs of full `--test bench` (load avg `10.35–10.98`) plus three alternating pairs of `bench_queue_max_wait` (load avg `11.46–13.07`):
+
+| Row (`tests/bench.rs`, 64B, B=256) | `main` (`6d7595a6`) spread (min–max) | Final (`2b83ba9f`) spread (min–max) |
+|---|---|---|
+| `bench_queue_max_wait` (a) no waits SR put+get (6 runs each) | 1,696,466–3,810,810 msgs/s (median 3,037k) | 2,838,028–3,005,715 msgs/s (median 2,970k) |
+| `bench_queue_max_wait` (a) no waits MR put+get+ack (6 runs each) | 1,451,514–2,004,464 msgs/s (median 1,911k) | 1,298,507–1,885,107 msgs/s (median 1,871k) |
+| `bench_queue_max_wait` (b) unexpired waits SR put+get (6 runs each) | 2,428,801–2,896,006 msgs/s (median 2,812k) | 1,088,963–2,734,140 msgs/s (median 2,700k) |
+| `bench_queue_max_wait` (b) unexpired waits MR put+get+ack (6 runs each) | 1,399,268–1,879,431 msgs/s (median 1,736k) | 1,601,105–1,778,889 msgs/s (median 1,738k) |
+| `bench_queue_max_wait` (c) deep 75%-expiring put (6 runs each) | 2,657,294–3,307,153 msgs/s (median 2,672k) | 2,485,294–2,710,606 msgs/s (median 2,643k) |
+| `bench_queue_max_wait` (c) deep 75%-expiring drain(put_total) (6 runs each) | 2,626,211–9,304,609 msgs/s (median 2,758k) | 2,516,157–3,381,808 msgs/s (median 2,715k) |
+| `bench_tcp_loopback_scoreboard` Queue MR put+get+ack (3 runs each) | 1,873,994–1,927,471 msgs/s | 1,797,746–1,866,192 msgs/s |
+| `bench_tcp_loopback_scoreboard` Queue SR put+get (3 runs each, un-warmed 200 iters) | 507,115–2,056,875 msgs/s (2/3 panicked on `sr > mr`) | 522,883–1,801,159 msgs/s (3/3 panicked on `sr > mr`) |
+
+### What the numbers show and do not show
+
+- **What they show:**
+  - **Removing the front index (`A` vs. `Final`):** on an idle 10,000-entry ordered redelivered front (`mr_redelivered`), the direct bounded-heap pass adds ~10 µs over the ~53 µs warm TCP loopback floor (`62.6–64.9 µs` p50 vs. `34.5–53.2 µs` for A) while removing the first-page front-index build (`0.084–0.102 ms` vs. `0.116–0.393 ms`). Under 4P+4C traffic (`redel_with_1_viewer`), consumers drain the 10,000-message front in `162.6–183.2 ms` (`3.3–3.7%` of the 5-second window), and throughput ratios overlap (`0.86–0.91x` Final vs. `0.88x` A).
+  - **Shuffled front worst case (`mr_shuf_10000`, `mr_shuf_100000`):** at 10,000 shuffled redelivered entries, warm idle page p50 is `45.6–69.5 µs` (indistinguishable from ordered at this size, with shared-host scheduler spikes to `360–386 µs`). At 100,000 shuffled entries, idle page p50 is `544.6–816.9 µs` (`p99` `723–1266 µs`) at `cursor = start` and `267.7–591.6 µs` at `middle`/`end`.
+  - **Keeping `in_flight_by_seq` under live traffic (`Phase 2b` + `HashMap` models):** with 100,000 messages held in flight under long leases while 4 producers and 4 consumers run on the rest, a continuous viewer walking `8,000–12,600 pages/s` (`p50 58.2–61.2 µs`) keeps combined producer+consumer throughput at `0.77x–0.85x` and producer/consumer p99 at `0.106–0.124 ms` / `0.152–0.388 ms` (vs. `0.038–0.040 ms` / `0.067–0.069 ms` with no viewer). By contrast, even an in-process full scan over a `HashMap` of `100,000` `InFlightEntry`-sized structs keeping the 201 smallest `seq > cursor` (with no mutex, framing, or TCP) costs `0.74–0.90 ms` p50 per page, and `11.1–21.3 ms` p50 at `1,000,000` in flight.
+  - **Threshold crossover model (`model_threshold`):** in-process, the `BTreeMap` range page stays flat at `0.58–2.46 µs` p50 while the direct `HashMap` scan grows from `1.77 µs` (`n=64`) and `6.64–7.11 µs` (`n=256`) to `12.3–12.6 µs` (`n=1024`), `21.7–23.0 µs` (`n=4096`), `91.0–96.8 µs` (`n=16384`), and `567.6–606.1 µs` (`n=100,000`) over the five full runs of this tree. Amortizing the `BTreeMap` build takes `0.6–0.8` pages at `n=64..256`, `1.5–1.8` pages at `n=1024`, `3.1–3.4` pages at `n=4096`, and `4.6–5.4` pages at `n=16384..100000`. Relative to a ~53 µs TCP RTT, the direct scan at `n=256` (`~7 µs`) is small (~13% of RTT) and avoids allocating/maintaining a `BTreeMap` for small in-flight sets; at `n >= 4096` (`>= 22 µs`) the direct scan becomes comparable to TCP RTT and lock hold times under contention.
+  - **Unpeeked queue cost (`main` vs. Final):** not resolved. On `bench_tcp_loopback_scoreboard`, the multi-reader row is lower on the final tree in all three alternating pairs and the ranges do not overlap (`1,797,746–1,866,192` against `1,873,994–1,927,471 msgs/s`, medians 2.7 percent apart). Across the six alternating pairs of `bench_queue_max_wait` the ranges overlap on every row, and five of the six medians are lower on the final tree, by 1 to 4 percent (load average `10.4–13.1`). A second comparison after the first review is below; it does not resolve it either.
+- **What they do not show:**
+  - Spilled blobs (`> 64 KiB` payloads) reading from disk/object storage (`get_range` I/O runs outside the queue mutex).
+  - Replicated Raft `ReadIndex` round-trip latency, WAL durability (`fdatasync`), TLS, or cross-region forwarding.
+  - Performance on an idle dedicated host or on arm64 (shared-host load `6.2–13.1` caused bimodal `~53 µs` vs. `~350 µs` idle cursor phases and made the short un-warmed `bench_tcp_loopback_scoreboard` single-reader row unstable on both `main` and the final tree).
+  - The worst-case wall of dead/unswept-expired entries (`PEEK_MAX_SCAN_STEPS = 4,096` per lock hold) or a queue whose `front_unsorted` was expanded by the mixed durable/non-durable put race.
+
+### After the first review (`17f2e9e3`)
+
+What changed in the code that these rows can see: the counts of overdue, unswept messages are computed once per page instead of on every lock hold; a message returned to the front below the entry already there no longer counts as out of order, so the ordered front of `mr_redelivered` is now read by the binary search and only the shuffled rows use the direct pass; the idle check also runs on a multi-reader get. Same command, three full runs (1-minute load `11.1–14.3`, higher than in the runs above).
+
+| Row | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| `mr_waiting` idle p50 (start / mid / end) | 53.67 / 53.55 / 53.38 µs | 54.15 / 53.72 / 53.85 µs | 310.37 / 54.01 / 53.93 µs |
+| `sr_waiting` idle p50 (start / mid / end) | 53.85 / 53.91 / 53.91 µs | 55.52 / 53.52 / 53.43 µs | 53.33 / 53.46 / 53.22 µs |
+| `mr_inflight` first page (index build) | 4.406 ms | 4.749 ms | 5.271 ms |
+| `mr_inflight` idle p50 (start / mid / end) | 90.04 / 53.99 / 54.04 µs | 418.33 / 355.70 / 54.02 µs | 433.06 / 367.06 / 361.35 µs |
+| `inflight_with_1_viewer` `tput_ratio` (viewer p50) | 0.76x (62.46 µs) | 0.75x (60.63 µs) | 0.87x (59.10 µs) |
+| `mr` / `sr` / `redel` with one viewer, `tput_ratio` | 0.88x / 0.87x / 0.88x | 0.86x / 0.89x / 0.89x | 0.86x / 0.90x / 0.85x |
+| `mr_redelivered` (10,000 returned in `seq` order) idle p50 | 53.13 / 52.60 / 52.82 µs | 53.47 / 53.65 / 57.90 µs | 52.65 / 52.57 / 52.56 µs |
+| `mr_shuf_10000` idle p50 | 332.19 / 62.67 / 61.54 µs | 61.52 / 61.68 / 60.25 µs | 62.29 / 61.64 / 62.12 µs |
+| `mr_shuf_100000` idle p50 | 786.91 / 564.60 / 468.49 µs | 805.29 / 581.35 / 521.88 µs | 775.08 / 443.83 / 453.26 µs |
+| Model: full pass over 1,000,000 entries, p50 | 4.756 / 4.405 / 4.330 ms | 4.856 / 4.298 / 4.100 ms | 4.802 / 4.374 / 4.044 ms |
+| Model: unindexed in-flight pass at 100,000, p50 | 0.815 / 0.868 / 0.749 ms | 0.824 / 0.889 / 0.753 ms | 0.807 / 0.864 / 0.736 ms |
+| Model: unindexed in-flight pass at 1,000,000, p50 | 17.054 / 20.279 / 11.540 ms | 16.994 / 21.796 / 13.184 ms | 16.597 / 20.138 / 10.883 ms |
+
+- The ordered redelivered front now reads at the plain page cost (`52.6–57.9 µs`, against `62.6–64.9 µs` before the change and `34.5–53.2 µs` with the front index of `5c8d90eb`). The direct pass is left for a front out of put order: `60.3–62.7 µs` at 10,000 (one phase at `332 µs`) and `0.44–0.81 ms` at 100,000.
+- The other rows moved by a few percent in both directions against the five earlier runs, at a higher load: the first page with 100,000 in flight was `4.406 ms` in one run (five-run range `4.520–5.277 ms`), `mr` and `sr` with one viewer reached `0.88x` and `0.90x` (five-run ranges `0.83x–0.87x` and `0.86x–0.88x`), `inflight_with_1_viewer` widened to `0.75x–0.87x`, and the model rows found new minima (`4.044 ms`, `0.736 ms`, `10.883 ms`). The table above and the eight-run ranges in the decision are exact.
+- Over the eight full runs the threshold model's direct pass costs `1.75–1.85 µs` at 64 in flight, `6.64–7.11 µs` at 256, `12.27–12.99 µs` at 1,024, `21.22–22.99 µs` at 4,096, `90.1–96.8 µs` at 16,384 and `561–606 µs` at 100,000.
+- The models are heavier than the service's structures and say so here: the model's waiting entry is 88 bytes against 64, its in-flight entry 128 against 104, its map uses the standard hasher, the full-pass model keeps 200 entries where the service keeps 201, and the threshold model has no warm-up. None of it changes an order of magnitude.
+
+**Unpeeked queue cost, second comparison.** Three builds of `tests/bench.rs` in the release profile, run back to back in six rounds with the order rotated (`ABC`, `BCA`, `CAB`, `ACB`, `BAC`, `CBA`): A is `main`'s sources of the crate at `31d84c74`, B this tree, C this tree with `PrimitiveBody::Queue` holding the `QueueObject` directly instead of in a `Box` (a one-line variant that is not committed). 1-minute load `11.4–13.6`. Medians in thousands of messages per second, with the range of the per-round ratio to A:
+
+| Row | A (`main`) median (min–max) | B (this tree) median (min–max) | C (unboxed) median (min–max) | B / A median (per round) | C / A median (per round) |
+|---|---|---|---|---|---|
+| scoreboard, single-reader put+get | 2,711 (464–2,998) | 2,733 (2,662–2,960) | 2,744 (2,503–2,959) | 1.008 (0.888–6.316) | 1.012 (0.868–5.790) |
+| scoreboard, multi-reader put+get+ack | 1,765 (992–1,886) | 1,714 (1,471–1,866) | 1,730 (1,488–1,829) | 0.971 (0.780–1.853) | 0.980 (0.881–1.674) |
+| (a) no waits, single-reader | 2,964 (2,254–3,035) | 2,607 (2,215–2,986) | 2,796 (1,537–3,021) | 0.879 (0.802–1.204) | 0.943 (0.516–1.340) |
+| (a) no waits, multi-reader | 1,773 (1,555–1,875) | 1,631 (1,477–1,779) | 1,702 (1,434–1,891) | 0.920 (0.794–1.077) | 0.960 (0.851–1.183) |
+| (b) unexpired waits, single-reader | 2,713 (2,457–2,742) | 2,609 (2,404–2,775) | 2,573 (1,761–2,782) | 0.962 (0.882–1.089) | 0.948 (0.647–1.110) |
+| (b) unexpired waits, multi-reader | 1,708 (1,263–1,771) | 1,437 (998–1,799) | 1,800 (1,579–1,827) | 0.841 (0.570–1.424) | 1.054 (0.928–1.447) |
+| (c) deep, 75% expiring, put | 2,630 (2,582–2,723) | 2,541 (1,682–2,655) | 2,634 (2,460–2,677) | 0.966 (0.640–0.989) | 1.002 (0.935–1.020) |
+| (c) deep, 75% expiring, drain | 2,528 (2,441–8,985) | 3,371 (2,432–7,435) | 2,850 (2,416–7,688) | 1.334 (0.280–3.046) | 1.128 (0.298–3.019) |
+
+Every row's ranges overlap for all three builds, and the per-round ratios run from `0.52` to `1.45` on the five rows of `bench_queue_max_wait` other than the drain row, from `0.78` to `1.85` on the scoreboard's multi-reader row, and from `0.28` to `6.3` on the scoreboard's single-reader row and the drain row: at this load the host cannot resolve a difference of a few percent. What can be said: the medians of this tree are below `main`'s on six of the eight rows in this comparison and on six of seven in the first one (its eighth, the scoreboard's single-reader row, was unstable on both trees), by 3 percent on the scoreboard's multi-reader row both times. The unboxed build's ranges overlap the boxed one's on every row, so it is not shown to differ; it does lean ahead: its median is higher on six of the eight rows, and on the multi-reader row with unexpired waits it is ahead in all six rounds (B / C `0.58–0.99`, median `0.80`), as `main` is ahead of this tree in all six rounds on the deep put row. One round of A panicked on the scoreboard's assertion that the single-reader row beats the multi-reader row (its single-reader row read `464k`); that assertion is #1451.
+
+### Decision
+
+- **Adopted.** A page is found without a pass over the queue: a binary search over the ascending part of `ready`, one direct pass over the redelivered messages at its front, and for in-flight messages one direct pass up to 256 of them and an ordered index built on the first peek above that. At 1,000,000 waiting messages a page takes `52.7–56.0 µs` p50 at any cursor in most phases (two phases at `61.9` and `76.6 µs`, and whole phases at `310–364 µs` on this shared host, on both trees; the three runs after the review are inside this), against `4.0–5.9 ms` for a full pass as a model.
+- **Rejected: an index for the front** (`5c8d90eb`). It saves about 10 µs per page at a 10,000-message front (`34.5–53.2 µs` with it, `62.6–64.9 µs` without, alternating pairs) and needs a position per entry that every removal from the middle of `ready` and every compaction invalidates. Without it a front of 100,000 messages in arbitrary order costs `0.27–0.82 ms` per page; `5c8d90eb` was not run at that size. Since the first review a front returned in put order does not use the pass at all.
+- **Rejected: no index for in-flight messages.** As a model, with no lock, framing or TCP, the pass costs `0.74–0.90 ms` per page at 100,000 in flight and `10.9–21.8 ms` at 1,000,000, all of it under the queue's lock in the service. With the index, the first page at 100,000 in flight takes `4.4–5.3 ms` once and later pages are a range read.
+- **Accepted costs, each measured above:** one viewer walking continuously leaves four producers and four consumers at `0.83–0.91` of their throughput, and at `0.75–0.87` while 100,000 messages are in flight and the index is live; a front widened by the mixed durable and non-durable put race is read by the direct pass until it drains.
+- **Not decided here: what a queue nobody peeks pays.** Two comparisons against `main` lean lower on most rows (by 1 to 4 percent in the first; by 3 to 16 percent on six rows of the second, at a higher load) and 3 percent lower on the scoreboard's multi-reader row both times, with spreads wider than that. The change adds to those paths one or two predictable branches per message, one field update per pop, and a `Box` around the queue object. It merges as an interim choice on that evidence and is to be measured again on a quiet host (#1832). Holding the queue object without the `Box` was tried: its ranges overlap this tree's and it leans ahead on the multi-reader rows. The `Box` stays for now, since without it every object of every kind grows to the queue's size; moving only the peek fields behind a pointer, so that the queue object needs no `Box`, is the variant to measure with the rest (#1832).
+- **Also not decided here:** the threshold of 256, the 30 s idle period and the cap of 4,096 entries examined per lock hold are first values; the model's crossover table says only that 256 is not too high. Keeping `ready` ascending in the put race by inserting the committed batch at its `seq` position was considered and not taken: it changes the order consumers see in that race.
+
+### Raw output, final tree full run 1 (`2b83ba9f`, load avg `6.17 6.13 6.42`)
+
+```text
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.39s (2585618 msgs/s)
+  mr_waiting        cursor=start      p50=  53.00 us  p99=  73.49 us  max= 404.27 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  53.49 us  p99=  63.80 us  max=  66.50 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.26 us  p99=  64.49 us  max=  68.92 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.43s (2349847 msgs/s)
+  sr_waiting        cursor=start      p50= 351.78 us  p99= 620.98 us  max= 794.94 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  54.04 us  p99= 469.86 us  max= 491.91 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.10 us  p99=  65.70 us  max=  72.03 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.07s
+  mr_inflight       first_page (builds on-demand index):   4.520 ms
+  mr_inflight       cursor=start      p50= 411.24 us  p99= 664.93 us  max= 771.34 us  (pages=200)
+  mr_inflight       cursor=middle     p50=  55.73 us  p99= 489.82 us  max= 619.55 us  (pages=200)
+  mr_inflight       cursor=end        p50=  53.35 us  p99=  65.56 us  max=  68.73 us  (pages=200)
+
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  161241 ops/s (p50= 0.024 ms p99= 0.038 ms max=13.326 ms) | cons=   81443 ops/s (p50= 0.047 ms p99= 0.068 ms max=12.920 ms)
+  inflight_with_1_viewer   prod=  125693 ops/s (p50= 0.024 ms p99= 0.122 ms max= 6.623 ms) | cons=   62144 ops/s (p50= 0.051 ms p99= 0.356 ms max=11.516 ms)  tput_ratio=0.77x
+    viewer                 pages=62966    p50=  58.19 us  p99= 508.14 us  max=9369.47 us
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  160007 ops/s (p50= 0.024 ms p99= 0.039 ms max= 5.012 ms) | cons=   81773 ops/s (p50= 0.047 ms p99= 0.066 ms max= 4.162 ms)
+  mr_with_1_viewer         prod=  139603 ops/s (p50= 0.025 ms p99= 0.066 ms max= 0.970 ms) | cons=   69159 ops/s (p50= 0.052 ms p99= 0.105 ms max= 9.327 ms)  tput_ratio=0.86x
+    viewer                 pages=75545    p50=  59.81 us  p99=  90.61 us  max=9138.55 us
+  sr_no_viewer             prod=  162061 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.202 ms) | cons=  164781 ops/s (p50= 0.023 ms p99= 0.037 ms max= 3.640 ms)
+  sr_with_1_viewer         prod=  140322 ops/s (p50= 0.024 ms p99= 0.065 ms max= 4.176 ms) | cons=  141563 ops/s (p50= 0.024 ms p99= 0.064 ms max= 4.177 ms)  tput_ratio=0.86x
+    viewer                 pages=76752    p50=  58.92 us  p99=  82.17 us  max=4267.20 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.03s
+  mr_redelivered    first_page (direct front pass):   0.419 ms
+  mr_redelivered    cursor=start      p50= 365.02 us  p99= 610.11 us  max= 675.95 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  64.23 us  p99=  87.22 us  max= 510.37 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  64.27 us  p99=  77.20 us  max=  78.99 us  (pages=200)
+  redel_no_viewer          prod=  161365 ops/s (p50= 0.024 ms p99= 0.039 ms max= 4.811 ms) | cons=   80200 ops/s (p50= 0.048 ms p99= 0.068 ms max= 3.351 ms)
+  redel_with_1_viewer      prod=  139457 ops/s (p50= 0.024 ms p99= 0.063 ms max= 4.120 ms) | cons=   70311 ops/s (p50= 0.051 ms p99= 0.100 ms max= 4.697 ms)  tput_ratio=0.87x
+    viewer                 pages=71546    p50=  60.25 us  p99= 386.41 us  max=4417.51 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 183.2 ms (3.7% of 5s window), so this row is mostly the plain multi-reader case
+
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.04s
+  mr_shuf_10000     cursor=start      p50= 385.94 us  p99= 619.72 us  max= 716.00 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  64.94 us  p99=  77.16 us  max=  80.32 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  64.67 us  p99=  75.70 us  max=  80.30 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.27s
+  mr_shuf_100000    cursor=start      p50= 815.50 us  p99=1158.09 us  max=1201.59 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 591.60 us  p99= 779.40 us  max= 789.04 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 579.74 us  p99= 785.96 us  max= 863.55 us  (front=100000, pages=200)
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.835 ms  p99=   7.291 ms  max=   7.438 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   5.500 ms  p99=   6.278 ms  max=   6.304 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.625 ms  p99=   5.226 ms  max=   5.258 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.842 ms  p99=   1.061 ms  max=   1.072 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.890 ms  p99=   1.108 ms  max=   1.150 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.779 ms  p99=   1.037 ms  max=   1.068 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  18.249 ms  p99=  18.864 ms  max=  18.869 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  21.291 ms  p99=  21.873 ms  max=  22.055 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  13.072 ms  p99=  14.014 ms  max=  14.058 ms  (pages=200)
+
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.77 us  indexed_p50=  0.58 us  build_p50=    0.70 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   7.11 us  indexed_p50=  1.76 us  build_p50=    3.67 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.28 us  indexed_p50=  1.79 us  build_p50=   18.77 us  breakeven=1.8 pages
+  model_threshold   n=4096    direct_p50=  22.99 us  indexed_p50=  1.89 us  build_p50=   64.85 us  breakeven=3.1 pages
+  model_threshold   n=16384   direct_p50=  96.82 us  indexed_p50=  1.92 us  build_p50=  440.13 us  breakeven=4.6 pages
+  model_threshold   n=100000  direct_p50= 606.11 us  indexed_p50=  2.04 us  build_p50= 3065.38 us  breakeven=5.1 pages
+```
+
+### Raw output, final tree full run 2 (`2b83ba9f`, load avg `8.35 7.65 6.99`)
+
+```text
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.41s (2453860 msgs/s)
+  mr_waiting        cursor=start      p50= 340.31 us  p99= 653.53 us  max= 665.00 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  76.63 us  p99= 579.24 us  max= 594.98 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.38 us  p99=  65.11 us  max=  73.86 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.41s (2458903 msgs/s)
+  sr_waiting        cursor=start      p50=  56.02 us  p99= 604.19 us  max= 622.84 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  53.71 us  p99=  66.07 us  max=  86.30 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.53 us  p99=  65.37 us  max=  67.66 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.10s
+  mr_inflight       first_page (builds on-demand index):   4.874 ms
+  mr_inflight       cursor=start      p50=  93.66 us  p99= 449.26 us  max= 628.30 us  (pages=200)
+  mr_inflight       cursor=middle     p50=  53.66 us  p99=  64.24 us  max= 410.47 us  (pages=200)
+  mr_inflight       cursor=end        p50=  53.81 us  p99=  65.56 us  max=  67.50 us  (pages=200)
+
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  159936 ops/s (p50= 0.024 ms p99= 0.039 ms max=13.346 ms) | cons=   79741 ops/s (p50= 0.048 ms p99= 0.068 ms max=13.235 ms)
+  inflight_with_1_viewer   prod=  136753 ops/s (p50= 0.024 ms p99= 0.106 ms max= 6.686 ms) | cons=   66518 ops/s (p50= 0.049 ms p99= 0.152 ms max=11.749 ms)  tput_ratio=0.85x
+    viewer                 pages=39979    p50=  59.16 us  p99= 599.17 us  max=10716.59 us
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  173249 ops/s (p50= 0.023 ms p99= 0.038 ms max= 4.994 ms) | cons=   81076 ops/s (p50= 0.048 ms p99= 0.067 ms max= 5.758 ms)
+  mr_with_1_viewer         prod=  138983 ops/s (p50= 0.025 ms p99= 0.064 ms max= 9.299 ms) | cons=   71516 ops/s (p50= 0.050 ms p99= 0.099 ms max= 1.204 ms)  tput_ratio=0.83x
+    viewer                 pages=79142    p50=  58.56 us  p99=  78.10 us  max=1039.93 us
+  sr_no_viewer             prod=  164038 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.581 ms) | cons=  164443 ops/s (p50= 0.023 ms p99= 0.038 ms max= 1.285 ms)
+  sr_with_1_viewer         prod=  143473 ops/s (p50= 0.024 ms p99= 0.061 ms max= 0.936 ms) | cons=  140610 ops/s (p50= 0.024 ms p99= 0.062 ms max= 1.353 ms)  tput_ratio=0.86x
+    viewer                 pages=77904    p50=  59.43 us  p99=  76.53 us  max=1051.48 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.03s
+  mr_redelivered    first_page (direct front pass):   0.414 ms
+  mr_redelivered    cursor=start      p50= 346.41 us  p99= 569.30 us  max= 630.90 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  63.40 us  p99=  74.24 us  max=  77.63 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  63.69 us  p99=  73.75 us  max=  75.79 us  (pages=200)
+  redel_no_viewer          prod=  164704 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.723 ms) | cons=   81350 ops/s (p50= 0.048 ms p99= 0.066 ms max= 3.959 ms)
+  redel_with_1_viewer      prod=  136858 ops/s (p50= 0.024 ms p99= 0.066 ms max= 2.166 ms) | cons=   67691 ops/s (p50= 0.053 ms p99= 0.108 ms max= 2.286 ms)  tput_ratio=0.83x
+    viewer                 pages=78682    p50=  59.88 us  p99=  78.69 us  max=2319.72 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 162.6 ms (3.3% of 5s window), so this row is mostly the plain multi-reader case
+
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.04s
+  mr_shuf_10000     cursor=start      p50=  69.54 us  p99= 664.64 us  max= 784.84 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  65.70 us  p99=  79.72 us  max=  83.41 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  65.51 us  p99=  80.81 us  max=  83.08 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.32s
+  mr_shuf_100000    cursor=start      p50= 816.24 us  p99=1207.44 us  max=1240.48 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 569.92 us  p99= 808.38 us  max= 940.65 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 525.90 us  p99= 774.33 us  max= 844.08 us  (front=100000, pages=200)
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.900 ms  p99=   6.553 ms  max=   6.646 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   5.332 ms  p99=   6.002 ms  max=   6.072 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.569 ms  p99=   5.664 ms  max=   5.779 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.831 ms  p99=   1.074 ms  max=   1.105 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.877 ms  p99=   1.111 ms  max=   1.138 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.762 ms  p99=   1.024 ms  max=   1.071 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  18.121 ms  p99=  18.602 ms  max=  18.617 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  20.875 ms  p99=  21.829 ms  max=  21.973 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  12.511 ms  p99=  13.961 ms  max=  14.059 ms  (pages=200)
+
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.82 us  indexed_p50=  0.60 us  build_p50=    0.73 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   6.64 us  indexed_p50=  1.77 us  build_p50=    3.39 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.27 us  indexed_p50=  1.77 us  build_p50=   15.49 us  breakeven=1.5 pages
+  model_threshold   n=4096    direct_p50=  21.82 us  indexed_p50=  2.19 us  build_p50=   65.14 us  breakeven=3.3 pages
+  model_threshold   n=16384   direct_p50=  93.35 us  indexed_p50=  1.93 us  build_p50=  434.60 us  breakeven=4.8 pages
+  model_threshold   n=100000  direct_p50= 595.64 us  indexed_p50=  2.07 us  build_p50= 3110.61 us  breakeven=5.2 pages
+```
+
+### Raw output, final tree full run 3 (`2b83ba9f`, load avg `9.31 7.42 6.87`)
+
+```text
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.38s (2626023 msgs/s)
+  mr_waiting        cursor=start      p50=  61.91 us  p99= 532.08 us  max= 552.87 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  52.88 us  p99=  64.41 us  max=  66.39 us  (pages=200)
+  mr_waiting        cursor=end        p50=  52.71 us  p99=  65.12 us  max=  66.28 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.42s (2368960 msgs/s)
+  sr_waiting        cursor=start      p50= 344.73 us  p99= 603.26 us  max= 713.77 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  52.68 us  p99=  62.35 us  max=  68.37 us  (pages=200)
+  sr_waiting        cursor=end        p50=  52.84 us  p99=  61.51 us  max=  63.02 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.12s
+  mr_inflight       first_page (builds on-demand index):   4.746 ms
+  mr_inflight       cursor=start      p50= 405.56 us  p99= 714.34 us  max= 746.13 us  (pages=200)
+  mr_inflight       cursor=middle     p50= 347.12 us  p99= 534.71 us  max= 562.35 us  (pages=200)
+  mr_inflight       cursor=end        p50= 355.62 us  p99= 576.74 us  max= 621.74 us  (pages=200)
+
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  161967 ops/s (p50= 0.024 ms p99= 0.038 ms max=13.111 ms) | cons=   80277 ops/s (p50= 0.048 ms p99= 0.067 ms max=13.707 ms)
+  inflight_with_1_viewer   prod=  126207 ops/s (p50= 0.024 ms p99= 0.123 ms max= 8.672 ms) | cons=   62455 ops/s (p50= 0.052 ms p99= 0.234 ms max= 9.755 ms)  tput_ratio=0.78x
+    viewer                 pages=49693    p50=  61.19 us  p99= 559.53 us  max=8185.40 us
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  164112 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.233 ms) | cons=   80395 ops/s (p50= 0.048 ms p99= 0.068 ms max= 4.019 ms)
+  mr_with_1_viewer         prod=  142404 ops/s (p50= 0.024 ms p99= 0.063 ms max= 3.963 ms) | cons=   70705 ops/s (p50= 0.050 ms p99= 0.101 ms max= 4.381 ms)  tput_ratio=0.87x
+    viewer                 pages=79040    p50=  58.39 us  p99=  77.90 us  max=3985.79 us
+  sr_no_viewer             prod=  163230 ops/s (p50= 0.024 ms p99= 0.038 ms max= 0.759 ms) | cons=  164553 ops/s (p50= 0.023 ms p99= 0.038 ms max= 1.899 ms)
+  sr_with_1_viewer         prod=  143454 ops/s (p50= 0.024 ms p99= 0.061 ms max= 3.816 ms) | cons=  144413 ops/s (p50= 0.024 ms p99= 0.061 ms max= 3.703 ms)  tput_ratio=0.88x
+    viewer                 pages=72269    p50=  60.24 us  p99= 375.97 us  max=3878.71 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.02s
+  mr_redelivered    first_page (direct front pass):   0.104 ms
+  mr_redelivered    cursor=start      p50=  64.30 us  p99=  77.31 us  max=  83.45 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  63.62 us  p99=  75.48 us  max=  79.17 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  63.44 us  p99=  74.28 us  max=  79.68 us  (pages=200)
+  redel_no_viewer          prod=  161967 ops/s (p50= 0.024 ms p99= 0.039 ms max= 4.212 ms) | cons=   81393 ops/s (p50= 0.048 ms p99= 0.067 ms max= 4.793 ms)
+  redel_with_1_viewer      prod=  138691 ops/s (p50= 0.024 ms p99= 0.066 ms max= 4.759 ms) | cons=   68493 ops/s (p50= 0.051 ms p99= 0.107 ms max= 5.390 ms)  tput_ratio=0.85x
+    viewer                 pages=74675    p50=  59.44 us  p99=  96.16 us  max=4620.47 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 171.3 ms (3.4% of 5s window), so this row is mostly the plain multi-reader case
+
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.03s
+  mr_shuf_10000     cursor=start      p50=  65.14 us  p99= 144.17 us  max= 150.68 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  63.48 us  p99=  75.34 us  max=  78.11 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  63.50 us  p99=  74.63 us  max=  77.03 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.24s
+  mr_shuf_100000    cursor=start      p50= 816.89 us  p99=1212.74 us  max=1226.27 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 544.09 us  p99= 804.83 us  max= 839.36 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 588.22 us  p99= 798.57 us  max= 827.32 us  (front=100000, pages=200)
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.636 ms  p99=   6.308 ms  max=   6.617 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   5.085 ms  p99=   5.995 ms  max=   6.050 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.679 ms  p99=   5.589 ms  max=   5.623 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.808 ms  p99=   1.073 ms  max=   1.092 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.866 ms  p99=   1.126 ms  max=   1.150 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.743 ms  p99=   1.009 ms  max=   1.024 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  17.378 ms  p99=  18.430 ms  max=  18.599 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  20.505 ms  p99=  21.628 ms  max=  21.792 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  12.227 ms  p99=  13.558 ms  max=  14.549 ms  (pages=200)
+
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.80 us  indexed_p50=  0.59 us  build_p50=    0.70 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   6.84 us  indexed_p50=  1.83 us  build_p50=    3.41 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.29 us  indexed_p50=  1.86 us  build_p50=   16.16 us  breakeven=1.5 pages
+  model_threshold   n=4096    direct_p50=  21.77 us  indexed_p50=  1.89 us  build_p50=   67.08 us  breakeven=3.4 pages
+  model_threshold   n=16384   direct_p50=  90.99 us  indexed_p50=  1.99 us  build_p50=  447.18 us  breakeven=5.0 pages
+  model_threshold   n=100000  direct_p50= 567.60 us  indexed_p50=  2.08 us  build_p50= 3060.14 us  breakeven=5.4 pages
+```
+
+### Raw output, final tree smoke run (`2b83ba9f`, load avg `6.25 6.14 6.43`)
+
+```text
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=10000 (64B payload), in_flight=1000, redelivered=500, shuffled_large=2000, limit=200, preview_bytes=4096, pages/cursor=20, producers=4, consumers=4, window=1s
+
+--- Phase 1: QueuePeek page latency (10000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  10000 msgs in 0.00s (2346289 msgs/s)
+  mr_waiting        cursor=start      p50=  54.19 us  p99=  57.41 us  max=  79.63 us  (pages=20)
+  mr_waiting        cursor=middle     p50=  54.20 us  p99=  58.28 us  max=  60.27 us  (pages=20)
+  mr_waiting        cursor=end        p50=  54.19 us  p99=  55.94 us  max=  56.85 us  (pages=20)
+  seeded single-reader 10000 msgs in 0.00s (2216864 msgs/s)
+  sr_waiting        cursor=start      p50= 354.69 us  p99= 438.61 us  max= 523.37 us  (pages=20)
+  sr_waiting        cursor=middle     p50= 386.70 us  p99= 457.28 us  max= 458.24 us  (pages=20)
+  sr_waiting        cursor=end        p50= 346.03 us  p99= 552.39 us  max= 564.11 us  (pages=20)
+
+--- Phase 2: QueuePeek page latency (10000 msgs, 1000 in flight under long leases, idle) ---
+  claimed 1000 in-flight msgs in 0.00s
+  mr_inflight       first_page (builds on-demand index):   0.349 ms
+  mr_inflight       cursor=start      p50=  55.25 us  p99= 395.73 us  max= 412.71 us  (pages=20)
+  mr_inflight       cursor=middle     p50=  54.61 us  p99=  59.46 us  max=  62.25 us  (pages=20)
+  mr_inflight       cursor=end        p50=  55.46 us  p99=  57.41 us  max=  62.67 us  (pages=20)
+
+--- Phase 2b: In flight with traffic (1000 in flight held under long leases, 4P + 4C on rest, 1s window) ---
+  inflight_no_viewer       prod=  156095 ops/s (p50= 0.024 ms p99= 0.041 ms max= 4.132 ms) | cons=   78245 ops/s (p50= 0.048 ms p99= 0.071 ms max= 4.899 ms)
+  inflight_with_1_viewer   prod=  136554 ops/s (p50= 0.024 ms p99= 0.067 ms max= 2.952 ms) | cons=   67714 ops/s (p50= 0.050 ms p99= 0.107 ms max= 5.413 ms)  tput_ratio=0.87x
+    viewer                 pages=12408    p50=  61.19 us  p99= 478.82 us  max=2475.45 us
+
+--- Phase 3: Producers & consumers (4P + 4C, 1s window, 10000 msgs seeded) ---
+  mr_no_viewer             prod=  163878 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.869 ms) | cons=   81155 ops/s (p50= 0.047 ms p99= 0.068 ms max= 4.307 ms)
+  mr_with_1_viewer         prod=  144944 ops/s (p50= 0.024 ms p99= 0.062 ms max= 3.850 ms) | cons=   70361 ops/s (p50= 0.050 ms p99= 0.100 ms max= 4.807 ms)  tput_ratio=0.88x
+    viewer                 pages=9357     p50=  62.52 us  p99= 549.60 us  max=3803.62 us
+  sr_no_viewer             prod=  163285 ops/s (p50= 0.024 ms p99= 0.038 ms max= 2.250 ms) | cons=  162827 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.314 ms)
+  sr_with_1_viewer         prod=  148926 ops/s (p50= 0.025 ms p99= 0.053 ms max= 3.129 ms) | cons=  151362 ops/s (p50= 0.024 ms p99= 0.053 ms max= 3.592 ms)  tput_ratio=0.92x
+    viewer                 pages=11777    p50=  55.94 us  p99= 500.47 us  max=3642.29 us
+
+--- Phase 4: Front of 500 redelivered (nacked) msgs on 10000 msgs (multi-reader) ---
+  nacked 500 msgs to front in 0.00s
+  mr_redelivered    first_page (direct front pass):   0.068 ms
+  mr_redelivered    cursor=start      p50=  54.53 us  p99=  68.77 us  max=  69.59 us  (pages=20)
+  mr_redelivered    cursor=middle     p50=  55.40 us  p99=  59.70 us  max=  70.72 us  (pages=20)
+  mr_redelivered    cursor=end        p50=  54.80 us  p99=  63.52 us  max=  65.87 us  (pages=20)
+  redel_no_viewer          prod=  157443 ops/s (p50= 0.024 ms p99= 0.040 ms max= 1.954 ms) | cons=   78866 ops/s (p50= 0.048 ms p99= 0.070 ms max= 2.295 ms)
+  redel_with_1_viewer      prod=  141333 ops/s (p50= 0.024 ms p99= 0.064 ms max= 1.868 ms) | cons=   69539 ops/s (p50= 0.050 ms p99= 0.102 ms max= 2.362 ms)  tput_ratio=0.89x
+    viewer                 pages=12400    p50=  61.90 us  p99= 478.23 us  max=1726.91 us
+    note: in redel_with_1_viewer, consumers drained the 500-msg front in 9.2 ms (0.9% of 1s window), so this row is mostly the plain multi-reader case
+
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 10000 msgs ---
+  nacked 500 msgs in shuffled order in 0.00s
+  mr_shuf_500       cursor=start      p50=  58.04 us  p99= 392.40 us  max= 446.22 us  (front=500, pages=20)
+  mr_shuf_500       cursor=middle     p50=  52.10 us  p99=  56.01 us  max=  64.47 us  (front=500, pages=20)
+  mr_shuf_500       cursor=end        p50=  52.31 us  p99=  57.50 us  max=  64.34 us  (front=500, pages=20)
+  nacked 2000 msgs in shuffled order in 0.00s
+  mr_shuf_2000      cursor=start      p50=  64.28 us  p99=  93.42 us  max=  98.91 us  (front=2000, pages=20)
+  mr_shuf_2000      cursor=middle     p50=  54.25 us  p99=  59.77 us  max=  63.67 us  (front=2000, pages=20)
+  mr_shuf_2000      cursor=end        p50=  54.42 us  p99=  66.66 us  max=  70.49 us  (front=2000, pages=20)
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 10000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   0.021 ms  p99=   0.027 ms  max=   0.037 ms  (pages=20)
+  model_naive_pass  cursor=middle     p50=   0.017 ms  p99=   0.019 ms  max=   0.020 ms  (pages=20)
+  model_naive_pass  cursor=end        p50=   0.017 ms  p99=   0.018 ms  max=   0.028 ms  (pages=20)
+
+=== Model of unindexed in_flight HashMap scan at 1000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000    cursor=start      p50=   0.017 ms  p99=   0.023 ms  max=   0.024 ms  (pages=20)
+  model_inflight_1000    cursor=middle     p50=   0.009 ms  p99=   0.017 ms  max=   0.022 ms  (pages=20)
+  model_inflight_1000    cursor=end        p50=   0.008 ms  p99=   0.010 ms  max=   0.015 ms  (pages=20)
+
+=== Model of unindexed in_flight HashMap scan at 10000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 10000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_10000   cursor=start      p50=   0.088 ms  p99=   0.102 ms  max=   0.111 ms  (pages=20)
+  model_inflight_10000   cursor=middle     p50=   0.085 ms  p99=   0.111 ms  max=   0.115 ms  (pages=20)
+  model_inflight_10000   cursor=end        p50=   0.070 ms  p99=   0.101 ms  max=   0.117 ms  (pages=20)
+
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.80 us  indexed_p50=  0.59 us  build_p50=    0.67 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   7.16 us  indexed_p50=  1.78 us  build_p50=    3.35 us  breakeven=0.6 pages
+  model_threshold   n=1024    direct_p50=  12.77 us  indexed_p50=  1.79 us  build_p50=   15.52 us  breakeven=1.4 pages
+  model_threshold   n=4096    direct_p50=  21.56 us  indexed_p50=  1.92 us  build_p50=   66.59 us  breakeven=3.4 pages
+```
+
+### Raw output, alternating pair 1: A (`5c8d90eb`, load avg `8.08 7.78 7.09`) and Final (`2b83ba9f`, load avg `8.87 7.97 7.18`)
+
+```text
+=== ALT PAIR 1: A (5c8d90eb, both indexes) ===
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.37s (2694653 msgs/s)
+  mr_waiting        cursor=start      p50=  53.86 us  p99=  67.30 us  max=  70.44 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  53.60 us  p99=  66.79 us  max=  71.74 us  (pages=200)
+  mr_waiting        cursor=end        p50=  54.03 us  p99=  64.38 us  max=  66.52 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.38s (2597887 msgs/s)
+  sr_waiting        cursor=start      p50=  53.84 us  p99=  66.59 us  max=  70.30 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  53.27 us  p99=  63.21 us  max=  66.53 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.30 us  p99=  66.94 us  max=  71.14 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.08s
+  mr_inflight       first_page (builds on-demand index):   4.720 ms
+  mr_inflight       cursor=start      p50= 416.16 us  p99= 743.91 us  max= 769.81 us  (pages=200)
+  mr_inflight       cursor=middle     p50= 355.19 us  p99= 576.15 us  max= 701.18 us  (pages=200)
+  mr_inflight       cursor=end        p50= 345.37 us  p99= 558.53 us  max= 628.28 us  (pages=200)
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  160057 ops/s (p50= 0.024 ms p99= 0.039 ms max= 4.082 ms) | cons=   79176 ops/s (p50= 0.048 ms p99= 0.070 ms max= 4.479 ms)
+  mr_with_1_viewer         prod=  140444 ops/s (p50= 0.024 ms p99= 0.064 ms max= 0.753 ms) | cons=   70448 ops/s (p50= 0.050 ms p99= 0.101 ms max= 1.549 ms)  tput_ratio=0.88x
+    viewer                 pages=78515    p50=  58.60 us  p99=  78.08 us  max= 906.42 us
+  sr_no_viewer             prod=  161124 ops/s (p50= 0.024 ms p99= 0.038 ms max= 5.631 ms) | cons=  166605 ops/s (p50= 0.023 ms p99= 0.037 ms max= 5.374 ms)
+  sr_with_1_viewer         prod=  146436 ops/s (p50= 0.024 ms p99= 0.059 ms max= 2.606 ms) | cons=  144718 ops/s (p50= 0.024 ms p99= 0.059 ms max= 2.869 ms)  tput_ratio=0.89x
+    viewer                 pages=70580    p50=  57.90 us  p99= 426.96 us  max=2641.89 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.04s
+  mr_redelivered    first_page (builds on-demand index):   0.393 ms
+  mr_redelivered    cursor=start      p50=  53.17 us  p99=  65.35 us  max=  71.92 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  53.17 us  p99=  62.34 us  max=  65.95 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  53.06 us  p99=  63.57 us  max=  64.83 us  (pages=200)
+  redel_no_viewer          prod=  161440 ops/s (p50= 0.024 ms p99= 0.039 ms max= 2.353 ms) | cons=   80475 ops/s (p50= 0.048 ms p99= 0.068 ms max= 2.371 ms)
+  redel_with_1_viewer      prod=  140166 ops/s (p50= 0.025 ms p99= 0.062 ms max= 2.995 ms) | cons=   73843 ops/s (p50= 0.049 ms p99= 0.099 ms max= 3.466 ms)  tput_ratio=0.88x
+    viewer                 pages=73348    p50=  59.41 us  p99= 365.21 us  max=3085.26 us
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.389 ms  p99=   6.984 ms  max=   7.203 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   5.067 ms  p99=   5.936 ms  max=   6.000 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.718 ms  p99=   5.511 ms  max=   5.570 ms  (pages=200)
+
+=== ALT PAIR 1: FINAL (in-flight index only) ===
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.42s (2403677 msgs/s)
+  mr_waiting        cursor=start      p50=  54.44 us  p99= 500.31 us  max= 635.70 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  52.99 us  p99=  65.92 us  max=  77.10 us  (pages=200)
+  mr_waiting        cursor=end        p50=  52.74 us  p99=  63.68 us  max=  64.73 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.40s (2473985 msgs/s)
+  sr_waiting        cursor=start      p50= 352.09 us  p99= 633.47 us  max= 676.91 us  (pages=200)
+  sr_waiting        cursor=middle     p50= 355.72 us  p99= 594.94 us  max= 705.96 us  (pages=200)
+  sr_waiting        cursor=end        p50= 364.19 us  p99= 638.05 us  max= 767.67 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.18s
+  mr_inflight       first_page (builds on-demand index):   5.277 ms
+  mr_inflight       cursor=start      p50= 420.44 us  p99= 648.80 us  max= 693.79 us  (pages=200)
+  mr_inflight       cursor=middle     p50=  52.93 us  p99= 218.54 us  max= 367.91 us  (pages=200)
+  mr_inflight       cursor=end        p50=  52.70 us  p99=  63.68 us  max=  66.64 us  (pages=200)
+
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  158353 ops/s (p50= 0.024 ms p99= 0.040 ms max=13.309 ms) | cons=   81567 ops/s (p50= 0.048 ms p99= 0.068 ms max=13.197 ms)
+  inflight_with_1_viewer   prod=  126002 ops/s (p50= 0.024 ms p99= 0.124 ms max= 5.830 ms) | cons=   60810 ops/s (p50= 0.051 ms p99= 0.388 ms max= 8.219 ms)  tput_ratio=0.78x
+    viewer                 pages=55936    p50=  58.91 us  p99= 561.01 us  max=7062.89 us
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  163016 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.690 ms) | cons=   81093 ops/s (p50= 0.048 ms p99= 0.066 ms max= 3.855 ms)
+  mr_with_1_viewer         prod=  142204 ops/s (p50= 0.024 ms p99= 0.062 ms max= 3.197 ms) | cons=   70991 ops/s (p50= 0.051 ms p99= 0.101 ms max= 3.692 ms)  tput_ratio=0.87x
+    viewer                 pages=77118    p50=  59.21 us  p99=  82.62 us  max=3176.41 us
+  sr_no_viewer             prod=  164421 ops/s (p50= 0.024 ms p99= 0.037 ms max= 3.098 ms) | cons=  166425 ops/s (p50= 0.023 ms p99= 0.037 ms max= 2.994 ms)
+  sr_with_1_viewer         prod=  143746 ops/s (p50= 0.024 ms p99= 0.061 ms max= 4.528 ms) | cons=  144016 ops/s (p50= 0.024 ms p99= 0.061 ms max=13.451 ms)  tput_ratio=0.87x
+    viewer                 pages=79882    p50=  58.55 us  p99=  74.30 us  max=5131.69 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.01s
+  mr_redelivered    first_page (direct front pass):   0.084 ms
+  mr_redelivered    cursor=start      p50=  64.00 us  p99=  79.23 us  max=  86.79 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  62.56 us  p99=  75.58 us  max=  77.82 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  62.77 us  p99=  75.98 us  max=  78.85 us  (pages=200)
+  redel_no_viewer          prod=  161720 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.337 ms) | cons=   80880 ops/s (p50= 0.047 ms p99= 0.067 ms max= 3.639 ms)
+  redel_with_1_viewer      prod=  140058 ops/s (p50= 0.024 ms p99= 0.065 ms max= 4.296 ms) | cons=   69112 ops/s (p50= 0.050 ms p99= 0.105 ms max= 5.562 ms)  tput_ratio=0.86x
+    viewer                 pages=75904    p50=  59.60 us  p99=  89.73 us  max=4692.52 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 172.3 ms (3.4% of 5s window), so this row is mostly the plain multi-reader case
+
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.01s
+  mr_shuf_10000     cursor=start      p50=  46.99 us  p99= 129.71 us  max= 131.99 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  45.95 us  p99=  61.21 us  max=  64.94 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  45.55 us  p99=  60.87 us  max=  61.96 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.08s
+  mr_shuf_100000    cursor=start      p50= 544.55 us  p99= 723.35 us  max= 742.09 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 268.60 us  p99= 292.93 us  max= 302.96 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 267.65 us  p99= 304.42 us  max= 307.70 us  (front=100000, pages=200)
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.499 ms  p99=   6.182 ms  max=   6.413 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   4.826 ms  p99=   5.727 ms  max=   5.845 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   5.011 ms  p99=   5.810 ms  max=   5.861 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.825 ms  p99=   1.094 ms  max=   1.106 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.895 ms  p99=   1.103 ms  max=   1.106 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.771 ms  p99=   1.024 ms  max=   1.056 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  17.613 ms  p99=  18.395 ms  max=  18.487 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  21.042 ms  p99=  21.777 ms  max=  21.878 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  12.465 ms  p99=  13.682 ms  max=  13.783 ms  (pages=200)
+
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.77 us  indexed_p50=  0.58 us  build_p50=    0.71 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   6.77 us  indexed_p50=  1.77 us  build_p50=    3.45 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.63 us  indexed_p50=  1.77 us  build_p50=   15.79 us  breakeven=1.5 pages
+  model_threshold   n=4096    direct_p50=  22.38 us  indexed_p50=  1.87 us  build_p50=   64.73 us  breakeven=3.2 pages
+  model_threshold   n=16384   direct_p50=  94.87 us  indexed_p50=  2.33 us  build_p50=  434.71 us  breakeven=4.7 pages
+  model_threshold   n=100000  direct_p50= 599.83 us  indexed_p50=  2.15 us  build_p50= 3085.28 us  breakeven=5.2 pages
+```
+
+### Raw output, alternating pair 2: A (`5c8d90eb`, load avg `8.74 8.22 7.33`) and Final (`2b83ba9f`, load avg `10.58 8.74 7.53`)
+
+```text
+=== ALT PAIR 2: A (5c8d90eb, both indexes) ===
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.40s (2530509 msgs/s)
+  mr_waiting        cursor=start      p50=  55.34 us  p99= 495.21 us  max= 680.05 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  53.85 us  p99=  65.78 us  max=  67.54 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.75 us  p99=  67.58 us  max=  72.78 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.39s (2548308 msgs/s)
+  sr_waiting        cursor=start      p50= 355.77 us  p99= 539.95 us  max= 579.30 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  54.74 us  p99= 527.66 us  max= 564.37 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.54 us  p99=  64.75 us  max=  66.41 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.16s
+  mr_inflight       first_page (builds on-demand index):   4.999 ms
+  mr_inflight       cursor=start      p50= 426.04 us  p99= 702.35 us  max= 704.61 us  (pages=200)
+  mr_inflight       cursor=middle     p50= 357.24 us  p99= 566.33 us  max= 581.26 us  (pages=200)
+  mr_inflight       cursor=end        p50= 359.72 us  p99= 576.10 us  max= 663.05 us  (pages=200)
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  161015 ops/s (p50= 0.024 ms p99= 0.038 ms max= 3.702 ms) | cons=   80743 ops/s (p50= 0.048 ms p99= 0.067 ms max= 4.651 ms)
+  mr_with_1_viewer         prod=  145093 ops/s (p50= 0.024 ms p99= 0.061 ms max= 1.083 ms) | cons=   71157 ops/s (p50= 0.049 ms p99= 0.097 ms max= 1.680 ms)  tput_ratio=0.89x
+    viewer                 pages=78158    p50=  58.45 us  p99=  81.10 us  max=1697.41 us
+  sr_no_viewer             prod=  158638 ops/s (p50= 0.024 ms p99= 0.039 ms max= 3.313 ms) | cons=  161947 ops/s (p50= 0.024 ms p99= 0.038 ms max= 2.509 ms)
+  sr_with_1_viewer         prod=  140960 ops/s (p50= 0.024 ms p99= 0.064 ms max= 4.584 ms) | cons=  139580 ops/s (p50= 0.024 ms p99= 0.064 ms max=12.701 ms)  tput_ratio=0.88x
+    viewer                 pages=77339    p50=  60.63 us  p99=  80.88 us  max=4183.76 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.01s
+  mr_redelivered    first_page (builds on-demand index):   0.116 ms
+  mr_redelivered    cursor=start      p50=  34.48 us  p99=  46.75 us  max=  49.26 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  34.76 us  p99=  46.56 us  max=  47.26 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  34.51 us  p99=  46.26 us  max=  46.99 us  (pages=200)
+  redel_no_viewer          prod=  160690 ops/s (p50= 0.024 ms p99= 0.038 ms max= 9.040 ms) | cons=   80557 ops/s (p50= 0.048 ms p99= 0.067 ms max= 9.225 ms)
+  redel_with_1_viewer      prod=  141233 ops/s (p50= 0.024 ms p99= 0.062 ms max= 4.696 ms) | cons=   70483 ops/s (p50= 0.050 ms p99= 0.102 ms max= 5.396 ms)  tput_ratio=0.88x
+    viewer                 pages=91996    p50=  48.68 us  p99=  76.10 us  max=4339.95 us
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.552 ms  p99=   6.829 ms  max=   7.171 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   4.921 ms  p99=   5.871 ms  max=   5.993 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.871 ms  p99=   5.588 ms  max=   5.640 ms  (pages=200)
+
+=== ALT PAIR 2: FINAL (in-flight index only) ===
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.43s (2347278 msgs/s)
+  mr_waiting        cursor=start      p50= 355.47 us  p99= 628.84 us  max= 685.19 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  53.56 us  p99= 373.51 us  max= 402.95 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.28 us  p99=  63.27 us  max=  65.48 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.42s (2396107 msgs/s)
+  sr_waiting        cursor=start      p50= 345.13 us  p99= 671.12 us  max= 739.59 us  (pages=200)
+  sr_waiting        cursor=middle     p50= 354.21 us  p99= 558.55 us  max= 584.09 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.99 us  p99= 518.22 us  max= 598.85 us  (pages=200)
+
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.06s
+  mr_inflight       first_page (builds on-demand index):   4.706 ms
+  mr_inflight       cursor=start      p50= 424.67 us  p99= 690.67 us  max= 825.90 us  (pages=200)
+  mr_inflight       cursor=middle     p50= 342.22 us  p99= 564.57 us  max= 615.13 us  (pages=200)
+  mr_inflight       cursor=end        p50=  52.88 us  p99=  65.23 us  max=  66.22 us  (pages=200)
+
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  157339 ops/s (p50= 0.024 ms p99= 0.039 ms max=13.385 ms) | cons=   78541 ops/s (p50= 0.049 ms p99= 0.069 ms max=13.580 ms)
+  inflight_with_1_viewer   prod=  129072 ops/s (p50= 0.026 ms p99= 0.114 ms max= 8.485 ms) | cons=   64145 ops/s (p50= 0.051 ms p99= 0.154 ms max= 8.975 ms)  tput_ratio=0.82x
+    viewer                 pages=56082    p50=  58.87 us  p99= 546.50 us  max=7435.81 us
+
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  159122 ops/s (p50= 0.024 ms p99= 0.042 ms max= 3.909 ms) | cons=   79727 ops/s (p50= 0.048 ms p99= 0.073 ms max= 3.872 ms)
+  mr_with_1_viewer         prod=  138976 ops/s (p50= 0.024 ms p99= 0.066 ms max= 1.024 ms) | cons=   68374 ops/s (p50= 0.052 ms p99= 0.109 ms max= 8.876 ms)  tput_ratio=0.87x
+    viewer                 pages=74431    p50=  61.01 us  p99=  92.67 us  max= 770.30 us
+  sr_no_viewer             prod=  156784 ops/s (p50= 0.024 ms p99= 0.040 ms max= 5.515 ms) | cons=  159089 ops/s (p50= 0.024 ms p99= 0.040 ms max= 6.305 ms)
+  sr_with_1_viewer         prod=  137271 ops/s (p50= 0.025 ms p99= 0.065 ms max= 1.826 ms) | cons=  138302 ops/s (p50= 0.025 ms p99= 0.065 ms max=10.214 ms)  tput_ratio=0.87x
+    viewer                 pages=72991    p50=  61.03 us  p99=  97.00 us  max=1364.58 us
+
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.02s
+  mr_redelivered    first_page (direct front pass):   0.102 ms
+  mr_redelivered    cursor=start      p50=  64.92 us  p99=  83.28 us  max=  85.81 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  64.19 us  p99= 426.45 us  max= 571.12 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  64.26 us  p99=  90.06 us  max= 254.42 us  (pages=200)
+  redel_no_viewer          prod=  155538 ops/s (p50= 0.025 ms p99= 0.041 ms max= 3.189 ms) | cons=   78491 ops/s (p50= 0.049 ms p99= 0.071 ms max= 2.993 ms)
+  redel_with_1_viewer      prod=  145066 ops/s (p50= 0.024 ms p99= 0.065 ms max= 2.226 ms) | cons=   67836 ops/s (p50= 0.053 ms p99= 0.108 ms max= 2.997 ms)  tput_ratio=0.91x
+    viewer                 pages=70046    p50=  60.87 us  p99= 390.26 us  max= 843.27 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 174.2 ms (3.5% of 5s window), so this row is mostly the plain multi-reader case
+
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.02s
+  mr_shuf_10000     cursor=start      p50= 360.14 us  p99= 639.30 us  max= 660.02 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50= 365.90 us  p99= 557.38 us  max= 620.11 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  64.05 us  p99=  77.65 us  max=  78.97 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.38s
+  mr_shuf_100000    cursor=start      p50= 799.72 us  p99=1266.46 us  max=1317.84 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 562.05 us  p99= 804.45 us  max= 893.75 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 561.24 us  p99= 880.01 us  max= 923.11 us  (front=100000, pages=200)
+
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   5.762 ms  p99=   6.944 ms  max=   7.052 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   5.003 ms  p99=   6.715 ms  max=   6.912 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.157 ms  p99=   5.180 ms  max=   5.221 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.819 ms  p99=   1.078 ms  max=   1.126 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.875 ms  p99=   1.102 ms  max=   1.124 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.745 ms  p99=   1.023 ms  max=   1.029 ms  (pages=200)
+
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  17.185 ms  p99=  18.134 ms  max=  18.306 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  20.131 ms  p99=  21.158 ms  max=  21.212 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  11.063 ms  p99=  13.361 ms  max=  13.450 ms  (pages=200)
+
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.78 us  indexed_p50=  0.58 us  build_p50=    0.74 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   6.67 us  indexed_p50=  1.76 us  build_p50=    3.32 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.32 us  indexed_p50=  1.79 us  build_p50=   15.76 us  breakeven=1.5 pages
+  model_threshold   n=4096    direct_p50=  21.66 us  indexed_p50=  1.90 us  build_p50=   66.11 us  breakeven=3.3 pages
+  model_threshold   n=16384   direct_p50=  92.38 us  indexed_p50=  1.99 us  build_p50=  438.37 us  breakeven=4.8 pages
+  model_threshold   n=100000  direct_p50= 584.29 us  indexed_p50=  2.46 us  build_p50= 3082.16 us  breakeven=5.3 pages
+```
+
+### Raw output, unpeeked queue cost (`tests/bench.rs`, release): `main` (`6d7595a6`) vs. Final (`2b83ba9f`)
+
+```text
+=== BENCH PAIR 1: MAIN (6d7595a6), load avg 10.98 9.61 8.00 ===
+test bench_queue_max_wait ... QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    1696466 msgs/s | MR put+get+ack:    1936528 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2864699 msgs/s (1.689x) | MR put+get+ack:    1780456 msgs/s (0.919x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2684660 msgs/s | drain(put_total)=   2866897 msgs/s | drain(live)=    716724 msgs/s (live=25600, expired=76800)
+ok
+test bench_tcp_loopback_scoreboard ...
+Queue put+get single-reader (64B, batch=256):    2056875 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1909191 msgs/s (single-reader speedup: 1.08x)
+ok
+
+=== BENCH PAIR 1: FINAL (5c8d90eb + uncommitted), load avg 10.98 9.61 8.00 ===
+test bench_queue_max_wait ... QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    2958815 msgs/s | MR put+get+ack:    1868921 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    1088963 msgs/s (0.368x) | MR put+get+ack:    1775538 msgs/s (0.950x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2635955 msgs/s | drain(put_total)=   2827085 msgs/s | drain(live)=    706771 msgs/s (live=25600, expired=76800)
+ok
+test bench_tcp_loopback_scoreboard ...
+Queue put+get single-reader (64B, batch=256):     964670 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1857408 msgs/s (single-reader speedup: 0.52x)
+FAILED (panicked at bench.rs:227: single-reader fast path (964670) should beat competing multi-reader (1857408))
+
+=== BENCH PAIR 2: MAIN (6d7595a6), load avg 10.35 9.50 7.97 ===
+test bench_queue_max_wait ... QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    3059726 msgs/s | MR put+get+ack:    1805077 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2848682 msgs/s (0.931x) | MR put+get+ack:    1879431 msgs/s (1.041x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2658943 msgs/s | drain(put_total)=   2649809 msgs/s | drain(live)=    662452 msgs/s (live=25600, expired=76800)
+ok
+test bench_tcp_loopback_scoreboard ...
+Queue put+get single-reader (64B, batch=256):     507115 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1927471 msgs/s (single-reader speedup: 0.26x)
+FAILED (panicked at bench.rs:227: single-reader fast path (507115) should beat competing multi-reader (1927471))
+
+=== BENCH PAIR 2: FINAL (5c8d90eb + uncommitted), load avg 10.35 9.50 7.97 ===
+test bench_queue_max_wait ... QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    3003600 msgs/s | MR put+get+ack:    1874682 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2734140 msgs/s (0.910x) | MR put+get+ack:    1778889 msgs/s (0.949x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2650966 msgs/s | drain(put_total)=   2556596 msgs/s | drain(live)=    639149 msgs/s (live=25600, expired=76800)
+ok
+test bench_tcp_loopback_scoreboard ...
+Queue put+get single-reader (64B, batch=256):    1801159 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1866192 msgs/s (single-reader speedup: 0.97x)
+FAILED (panicked at bench.rs:227: single-reader fast path (1801159) should beat competing multi-reader (1866192))
+
+=== BENCH PAIR 3: MAIN (6d7595a6), load avg 10.40 9.52 7.99 ===
+test bench_queue_max_wait ... QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    3111562 msgs/s | MR put+get+ack:    1966277 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2896006 msgs/s (0.931x) | MR put+get+ack:    1399268 msgs/s (0.712x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2657294 msgs/s | drain(put_total)=   2626211 msgs/s | drain(live)=    656553 msgs/s (live=25600, expired=76800)
+ok
+test bench_tcp_loopback_scoreboard ...
+Queue put+get single-reader (64B, batch=256):    1177941 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1873994 msgs/s (single-reader speedup: 0.63x)
+FAILED (panicked at bench.rs:227: single-reader fast path (1177941) should beat competing multi-reader (1873994))
+
+=== BENCH PAIR 3: FINAL (5c8d90eb + uncommitted), load avg 10.40 9.52 7.99 ===
+test bench_queue_max_wait ... QueueEntry size: 64 bytes (clock: ManualClock)
+(a) no waits          SR put+get (64B, B=256):    2870855 msgs/s | MR put+get+ack:    1873163 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2732248 msgs/s (0.952x) | MR put+get+ack:    1747885 msgs/s (0.933x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2485294 msgs/s | drain(put_total)=   3269635 msgs/s | drain(live)=    817409 msgs/s (live=25600, expired=76800)
+ok
+test bench_tcp_loopback_scoreboard ...
+Queue put+get single-reader (64B, batch=256):     522883 msgs/s
+Queue put+get+ack multi-reader (64B, batch=256):    1797746 msgs/s (single-reader speedup: 0.29x)
+FAILED (panicked at bench.rs:227: single-reader fast path (522883) should beat competing multi-reader (1797746))
+
+=== MAX_WAIT PAIR 1: MAIN (6d7595a6), load avg 11.46 9.83 8.12 ===
+(a) no waits          SR put+get (64B, B=256):    3810810 msgs/s | MR put+get+ack:    2004464 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2774913 msgs/s (0.728x) | MR put+get+ack:    1692391 msgs/s (0.844x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   3307153 msgs/s | drain(put_total)=   9304609 msgs/s | drain(live)=   2326152 msgs/s (live=25600, expired=76800)
+ok
+
+=== MAX_WAIT PAIR 1: FINAL (5c8d90eb + uncommitted), load avg 12.47 10.07 8.20 ===
+(a) no waits          SR put+get (64B, B=256):    2838028 msgs/s | MR put+get+ack:    1298507 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2683502 msgs/s (0.946x) | MR put+get+ack:    1729038 msgs/s (1.332x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2564666 msgs/s | drain(put_total)=   2602118 msgs/s | drain(live)=    650530 msgs/s (live=25600, expired=76800)
+ok
+
+=== MAX_WAIT PAIR 2: MAIN (6d7595a6), load avg 12.47 10.07 8.20 ===
+(a) no waits          SR put+get (64B, B=256):    3014395 msgs/s | MR put+get+ack:    1451514 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2707453 msgs/s (0.898x) | MR put+get+ack:    1807651 msgs/s (1.245x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2658391 msgs/s | drain(put_total)=   3175743 msgs/s | drain(live)=    793936 msgs/s (live=25600, expired=76800)
+ok
+
+=== MAX_WAIT PAIR 2: FINAL (5c8d90eb + uncommitted), load avg 12.47 10.07 8.20 ===
+(a) no waits          SR put+get (64B, B=256):    3005715 msgs/s | MR put+get+ack:    1538165 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2685141 msgs/s (0.893x) | MR put+get+ack:    1601105 msgs/s (1.041x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2673318 msgs/s | drain(put_total)=   2516157 msgs/s | drain(live)=    629039 msgs/s (live=25600, expired=76800)
+ok
+
+=== MAX_WAIT PAIR 3: MAIN (6d7595a6), load avg 12.47 10.07 8.20 ===
+(a) no waits          SR put+get (64B, B=256):    1994298 msgs/s | MR put+get+ack:    1885156 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2428801 msgs/s (1.218x) | MR put+get+ack:    1677907 msgs/s (0.890x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2689816 msgs/s | drain(put_total)=   2630832 msgs/s | drain(live)=    657708 msgs/s (live=25600, expired=76800)
+ok
+
+=== MAX_WAIT PAIR 3: FINAL (5c8d90eb + uncommitted), load avg 13.07 10.23 8.27 ===
+(a) no waits          SR put+get (64B, B=256):    2980739 msgs/s | MR put+get+ack:    1885107 msgs/s
+(b) unexpired waits   SR put+get (64B, B=256):    2715092 msgs/s (0.911x) | MR put+get+ack:    1620794 msgs/s (0.860x)
+(c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2710606 msgs/s | drain(put_total)=   3381808 msgs/s | drain(live)=    845452 msgs/s (live=25600, expired=76800)
+ok
+```
+
+### Raw output, three full runs after the first review (`17f2e9e3`)
+
+```text
+===== REVIEW-FIX FULL RUN 1 (before: 13.59 10.97 8.06 6/4231 729793) =====
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.33s (3032794 msgs/s)
+  mr_waiting        cursor=start      p50=  53.67 us  p99=  68.44 us  max=  71.12 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  53.55 us  p99=  66.96 us  max=  67.53 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.38 us  p99=  66.27 us  max=  69.69 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.29s (3409026 msgs/s)
+  sr_waiting        cursor=start      p50=  53.85 us  p99=  61.94 us  max=  68.04 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  53.91 us  p99=  64.13 us  max=  67.28 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.91 us  p99=  66.02 us  max=  73.89 us  (pages=200)
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.06s
+  mr_inflight       first_page (builds on-demand index):   4.406 ms
+  mr_inflight       cursor=start      p50=  90.04 us  p99= 469.41 us  max= 621.77 us  (pages=200)
+  mr_inflight       cursor=middle     p50=  53.99 us  p99=  70.85 us  max=  74.51 us  (pages=200)
+  mr_inflight       cursor=end        p50=  54.04 us  p99=  63.69 us  max=  64.90 us  (pages=200)
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  157768 ops/s (p50= 0.024 ms p99= 0.039 ms max=12.912 ms) | cons=   78009 ops/s (p50= 0.049 ms p99= 0.069 ms max=12.582 ms)
+  inflight_with_1_viewer   prod=  119283 ops/s (p50= 0.025 ms p99= 0.124 ms max=10.917 ms) | cons=   58759 ops/s (p50= 0.055 ms p99= 0.254 ms max=11.413 ms)  tput_ratio=0.76x
+    viewer                 pages=63370    p50=  62.46 us  p99= 306.89 us  max=10138.91 us
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  166595 ops/s (p50= 0.024 ms p99= 0.041 ms max= 3.092 ms) | cons=   78977 ops/s (p50= 0.048 ms p99= 0.071 ms max= 2.737 ms)
+  mr_with_1_viewer         prod=  143573 ops/s (p50= 0.024 ms p99= 0.061 ms max= 0.853 ms) | cons=   72694 ops/s (p50= 0.050 ms p99= 0.097 ms max= 1.289 ms)  tput_ratio=0.88x
+    viewer                 pages=65586    p50=  59.91 us  p99= 446.05 us  max= 908.49 us
+  sr_no_viewer             prod=  163251 ops/s (p50= 0.023 ms p99= 0.038 ms max= 1.135 ms) | cons=  163479 ops/s (p50= 0.023 ms p99= 0.038 ms max= 3.262 ms)
+  sr_with_1_viewer         prod=  141696 ops/s (p50= 0.024 ms p99= 0.064 ms max= 1.759 ms) | cons=  143897 ops/s (p50= 0.024 ms p99= 0.063 ms max= 1.770 ms)  tput_ratio=0.87x
+    viewer                 pages=67344    p50=  59.42 us  p99= 439.13 us  max=9819.39 us
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.03s
+  mr_redelivered    first_page (redelivered in seq order):   0.220 ms
+  mr_redelivered    cursor=start      p50=  53.13 us  p99= 476.59 us  max= 511.28 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  52.60 us  p99=  64.47 us  max=  66.80 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  52.82 us  p99=  68.35 us  max=  68.97 us  (pages=200)
+  redel_no_viewer          prod=  160603 ops/s (p50= 0.024 ms p99= 0.039 ms max= 4.774 ms) | cons=   79817 ops/s (p50= 0.048 ms p99= 0.069 ms max= 5.305 ms)
+  redel_with_1_viewer      prod=  141865 ops/s (p50= 0.024 ms p99= 0.064 ms max= 3.939 ms) | cons=   69759 ops/s (p50= 0.051 ms p99= 0.104 ms max= 4.697 ms)  tput_ratio=0.88x
+    viewer                 pages=65561    p50=  61.48 us  p99= 436.89 us  max=4261.73 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 147.8 ms (3.0% of 5s window), so this row is mostly the plain multi-reader case
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.01s
+  mr_shuf_10000     cursor=start      p50= 332.19 us  p99= 562.64 us  max= 639.70 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  62.67 us  p99= 524.88 us  max= 682.82 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  61.54 us  p99=  73.63 us  max=  80.27 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.20s
+  mr_shuf_100000    cursor=start      p50= 786.91 us  p99=1180.82 us  max=1279.57 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 564.60 us  p99= 744.69 us  max= 815.83 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 468.49 us  p99= 724.14 us  max= 777.72 us  (front=100000, pages=200)
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   4.756 ms  p99=   5.627 ms  max=   6.152 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   4.405 ms  p99=   5.421 ms  max=   5.471 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.330 ms  p99=   5.198 ms  max=   5.235 ms  (pages=200)
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.815 ms  p99=   1.069 ms  max=   1.092 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.868 ms  p99=   1.103 ms  max=   1.119 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.749 ms  p99=   0.999 ms  max=   1.020 ms  (pages=200)
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  17.054 ms  p99=  18.046 ms  max=  18.207 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  20.279 ms  p99=  21.343 ms  max=  21.380 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  11.540 ms  p99=  13.426 ms  max=  13.596 ms  (pages=200)
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.85 us  indexed_p50=  0.57 us  build_p50=    0.68 us  breakeven=0.5 pages
+  model_threshold   n=256     direct_p50=   6.82 us  indexed_p50=  1.79 us  build_p50=    3.40 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.99 us  indexed_p50=  1.78 us  build_p50=   15.73 us  breakeven=1.4 pages
+  model_threshold   n=4096    direct_p50=  22.22 us  indexed_p50=  1.87 us  build_p50=   67.40 us  breakeven=3.3 pages
+  model_threshold   n=16384   direct_p50=  95.99 us  indexed_p50=  1.98 us  build_p50=  441.11 us  breakeven=4.7 pages
+  model_threshold   n=100000  direct_p50= 581.73 us  indexed_p50=  2.07 us  build_p50= 3046.56 us  breakeven=5.3 pages
+===== END REVIEW-FIX FULL RUN 1 exit=0 (after: 11.14 10.97 8.27 5/4149 750314) =====
+===== REVIEW-FIX FULL RUN 2 (before: 11.14 10.97 8.27 4/4149 750315) =====
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.40s (2516391 msgs/s)
+  mr_waiting        cursor=start      p50=  54.15 us  p99= 472.04 us  max= 517.80 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  53.72 us  p99=  66.32 us  max=  67.49 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.85 us  p99=  65.45 us  max=  72.80 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.32s (3125071 msgs/s)
+  sr_waiting        cursor=start      p50=  55.52 us  p99= 581.41 us  max= 627.55 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  53.52 us  p99=  66.42 us  max=  68.11 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.43 us  p99=  64.30 us  max=  69.72 us  (pages=200)
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.09s
+  mr_inflight       first_page (builds on-demand index):   4.749 ms
+  mr_inflight       cursor=start      p50= 418.33 us  p99= 699.96 us  max= 752.55 us  (pages=200)
+  mr_inflight       cursor=middle     p50= 355.70 us  p99= 575.31 us  max= 641.11 us  (pages=200)
+  mr_inflight       cursor=end        p50=  54.02 us  p99= 454.17 us  max= 555.37 us  (pages=200)
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  159455 ops/s (p50= 0.024 ms p99= 0.041 ms max=11.970 ms) | cons=   78666 ops/s (p50= 0.049 ms p99= 0.071 ms max=12.284 ms)
+  inflight_with_1_viewer   prod=  120990 ops/s (p50= 0.025 ms p99= 0.114 ms max= 9.349 ms) | cons=   58549 ops/s (p50= 0.053 ms p99= 0.431 ms max=11.098 ms)  tput_ratio=0.75x
+    viewer                 pages=64546    p50=  60.63 us  p99= 477.66 us  max=8691.86 us
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  159232 ops/s (p50= 0.024 ms p99= 0.040 ms max= 3.083 ms) | cons=   78736 ops/s (p50= 0.049 ms p99= 0.070 ms max= 3.610 ms)
+  mr_with_1_viewer         prod=  135776 ops/s (p50= 0.026 ms p99= 0.067 ms max= 5.138 ms) | cons=   69396 ops/s (p50= 0.052 ms p99= 0.105 ms max= 5.646 ms)  tput_ratio=0.86x
+    viewer                 pages=59901    p50=  60.31 us  p99= 476.57 us  max=13308.19 us
+  sr_no_viewer             prod=  152685 ops/s (p50= 0.025 ms p99= 0.044 ms max= 3.805 ms) | cons=  153849 ops/s (p50= 0.025 ms p99= 0.043 ms max= 5.257 ms)
+  sr_with_1_viewer         prod=  136482 ops/s (p50= 0.026 ms p99= 0.063 ms max= 0.689 ms) | cons=  136686 ops/s (p50= 0.026 ms p99= 0.063 ms max= 0.744 ms)  tput_ratio=0.89x
+    viewer                 pages=73566    p50=  60.06 us  p99=  92.46 us  max=8995.57 us
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.01s
+  mr_redelivered    first_page (redelivered in seq order):   0.066 ms
+  mr_redelivered    cursor=start      p50=  53.47 us  p99=  71.91 us  max= 118.24 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  53.65 us  p99=  74.08 us  max=  92.84 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  57.90 us  p99=  82.58 us  max=  91.97 us  (pages=200)
+  redel_no_viewer          prod=  152109 ops/s (p50= 0.026 ms p99= 0.041 ms max= 2.966 ms) | cons=   75954 ops/s (p50= 0.051 ms p99= 0.073 ms max= 3.059 ms)
+  redel_with_1_viewer      prod=  135268 ops/s (p50= 0.025 ms p99= 0.067 ms max= 2.216 ms) | cons=   67711 ops/s (p50= 0.052 ms p99= 0.110 ms max= 2.826 ms)  tput_ratio=0.89x
+    viewer                 pages=76957    p50=  60.50 us  p99=  83.90 us  max=1934.98 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 138.8 ms (2.8% of 5s window), so this row is mostly the plain multi-reader case
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.02s
+  mr_shuf_10000     cursor=start      p50=  61.52 us  p99= 386.79 us  max= 486.37 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  61.68 us  p99=  76.85 us  max=  81.40 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  60.25 us  p99=  74.75 us  max=  75.69 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.20s
+  mr_shuf_100000    cursor=start      p50= 805.29 us  p99=1130.82 us  max=1224.87 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 581.35 us  p99= 823.53 us  max= 997.13 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 521.88 us  p99= 803.78 us  max= 883.42 us  (front=100000, pages=200)
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   4.856 ms  p99=   5.654 ms  max=   6.265 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   4.298 ms  p99=   5.563 ms  max=   5.596 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.100 ms  p99=   5.133 ms  max=   5.149 ms  (pages=200)
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.824 ms  p99=   1.061 ms  max=   1.073 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.889 ms  p99=   1.091 ms  max=   1.130 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.753 ms  p99=   1.016 ms  max=   1.041 ms  (pages=200)
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  16.994 ms  p99=  19.058 ms  max=  19.251 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  21.796 ms  p99=  23.744 ms  max=  24.358 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  13.184 ms  p99=  14.915 ms  max=  16.614 ms  (pages=200)
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.79 us  indexed_p50=  0.68 us  build_p50=    0.85 us  breakeven=0.8 pages
+  model_threshold   n=256     direct_p50=   6.81 us  indexed_p50=  1.74 us  build_p50=    3.44 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.97 us  indexed_p50=  1.78 us  build_p50=   16.05 us  breakeven=1.4 pages
+  model_threshold   n=4096    direct_p50=  21.22 us  indexed_p50=  1.86 us  build_p50=   67.87 us  breakeven=3.5 pages
+  model_threshold   n=16384   direct_p50=  90.53 us  indexed_p50=  1.99 us  build_p50=  447.57 us  breakeven=5.1 pages
+  model_threshold   n=100000  direct_p50= 565.92 us  indexed_p50=  2.05 us  build_p50= 3045.10 us  breakeven=5.4 pages
+===== END REVIEW-FIX FULL RUN 2 exit=0 (after: 14.31 11.83 8.73 6/4165 771200) =====
+===== REVIEW-FIX FULL RUN 3 (before: 14.31 11.83 8.73 8/4167 771203) =====
+=== rvisor-infra-data: QueuePeek benchmark (standalone TCP loopback, --durability memory) ===
+config: msgs=1000000 (64B payload), in_flight=100000, redelivered=10000, shuffled_large=100000, limit=200, preview_bytes=4096, pages/cursor=200, producers=4, consumers=4, window=5s
+--- Phase 1: QueuePeek page latency (1000000 waiting msgs, idle, limit=200, preview=4096) ---
+  seeded multi-reader  1000000 msgs in 0.38s (2658668 msgs/s)
+  mr_waiting        cursor=start      p50= 310.37 us  p99= 581.31 us  max= 613.53 us  (pages=200)
+  mr_waiting        cursor=middle     p50=  54.01 us  p99=  63.94 us  max=  70.80 us  (pages=200)
+  mr_waiting        cursor=end        p50=  53.93 us  p99=  67.41 us  max=  70.38 us  (pages=200)
+  seeded single-reader 1000000 msgs in 0.44s (2290565 msgs/s)
+  sr_waiting        cursor=start      p50=  53.33 us  p99=  69.12 us  max=  70.48 us  (pages=200)
+  sr_waiting        cursor=middle     p50=  53.46 us  p99=  61.77 us  max=  66.89 us  (pages=200)
+  sr_waiting        cursor=end        p50=  53.22 us  p99=  65.92 us  max=  68.70 us  (pages=200)
+--- Phase 2: QueuePeek page latency (1000000 msgs, 100000 in flight under long leases, idle) ---
+  claimed 100000 in-flight msgs in 0.13s
+  mr_inflight       first_page (builds on-demand index):   5.271 ms
+  mr_inflight       cursor=start      p50= 433.06 us  p99= 686.56 us  max= 711.13 us  (pages=200)
+  mr_inflight       cursor=middle     p50= 367.06 us  p99= 647.18 us  max= 693.09 us  (pages=200)
+  mr_inflight       cursor=end        p50= 361.35 us  p99= 595.28 us  max= 633.82 us  (pages=200)
+--- Phase 2b: In flight with traffic (100000 in flight held under long leases, 4P + 4C on rest, 5s window) ---
+  inflight_no_viewer       prod=  156939 ops/s (p50= 0.024 ms p99= 0.040 ms max=12.935 ms) | cons=   78746 ops/s (p50= 0.048 ms p99= 0.069 ms max=12.941 ms)
+  inflight_with_1_viewer   prod=  134646 ops/s (p50= 0.025 ms p99= 0.113 ms max= 6.978 ms) | cons=   69556 ops/s (p50= 0.050 ms p99= 0.149 ms max= 9.493 ms)  tput_ratio=0.87x
+    viewer                 pages=49777    p50=  59.10 us  p99= 569.15 us  max=8159.64 us
+--- Phase 3: Producers & consumers (4P + 4C, 5s window, 1000000 msgs seeded) ---
+  mr_no_viewer             prod=  160721 ops/s (p50= 0.024 ms p99= 0.039 ms max= 4.921 ms) | cons=   79970 ops/s (p50= 0.048 ms p99= 0.069 ms max= 5.596 ms)
+  mr_with_1_viewer         prod=  139395 ops/s (p50= 0.024 ms p99= 0.065 ms max= 2.976 ms) | cons=   68722 ops/s (p50= 0.053 ms p99= 0.106 ms max=11.774 ms)  tput_ratio=0.86x
+    viewer                 pages=79150    p50=  58.56 us  p99=  78.48 us  max=2965.86 us
+  sr_no_viewer             prod=  164264 ops/s (p50= 0.024 ms p99= 0.038 ms max= 2.747 ms) | cons=  162426 ops/s (p50= 0.024 ms p99= 0.039 ms max= 2.302 ms)
+  sr_with_1_viewer         prod=  148674 ops/s (p50= 0.024 ms p99= 0.061 ms max= 4.547 ms) | cons=  144290 ops/s (p50= 0.024 ms p99= 0.061 ms max=12.864 ms)  tput_ratio=0.90x
+    viewer                 pages=79277    p50=  57.36 us  p99=  77.80 us  max=4844.34 us
+--- Phase 4: Front of 10000 redelivered (nacked) msgs on 1000000 msgs (multi-reader) ---
+  nacked 10000 msgs to front in 0.01s
+  mr_redelivered    first_page (redelivered in seq order):   0.059 ms
+  mr_redelivered    cursor=start      p50=  52.65 us  p99=  63.84 us  max=  72.44 us  (pages=200)
+  mr_redelivered    cursor=middle     p50=  52.57 us  p99=  65.55 us  max=  66.08 us  (pages=200)
+  mr_redelivered    cursor=end        p50=  52.56 us  p99=  63.65 us  max=  68.81 us  (pages=200)
+  redel_no_viewer          prod=  159501 ops/s (p50= 0.024 ms p99= 0.039 ms max= 3.217 ms) | cons=   79231 ops/s (p50= 0.048 ms p99= 0.069 ms max= 3.772 ms)
+  redel_with_1_viewer      prod=  136472 ops/s (p50= 0.025 ms p99= 0.065 ms max= 4.931 ms) | cons=   67380 ops/s (p50= 0.053 ms p99= 0.109 ms max= 5.423 ms)  tput_ratio=0.85x
+    viewer                 pages=74855    p50=  59.60 us  p99= 227.46 us  max=5189.89 us
+    note: in redel_with_1_viewer, consumers drained the 10000-msg front in 152.5 ms (3.0% of 5s window), so this row is mostly the plain multi-reader case
+--- Phase 4b: Front in arbitrary shuffled order (seed=0x5eedf00d12345678, idle) on 1000000 msgs ---
+  nacked 10000 msgs in shuffled order in 0.01s
+  mr_shuf_10000     cursor=start      p50=  62.29 us  p99= 312.36 us  max= 347.43 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=middle     p50=  61.64 us  p99=  72.74 us  max=  77.54 us  (front=10000, pages=200)
+  mr_shuf_10000     cursor=end        p50=  62.12 us  p99=  79.51 us  max=  85.64 us  (front=10000, pages=200)
+  nacked 100000 msgs in shuffled order in 0.17s
+  mr_shuf_100000    cursor=start      p50= 775.08 us  p99=1181.45 us  max=1219.45 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=middle     p50= 443.83 us  p99= 814.95 us  max= 948.11 us  (front=100000, pages=200)
+  mr_shuf_100000    cursor=end        p50= 453.26 us  p99= 858.50 us  max= 936.30 us  (front=100000, pages=200)
+=== Model of naive full-pass scan (in-process model, NOT the service) ===
+NOTE: Full pass over a VecDeque of 1000000 entries keeping the 200 smallest seq > cursor in a BinaryHeap (no Mutex, wire framing, or TCP).
+  model_naive_pass  cursor=start      p50=   4.802 ms  p99=   5.801 ms  max=   5.961 ms  (pages=200)
+  model_naive_pass  cursor=middle     p50=   4.374 ms  p99=   5.150 ms  max=   5.206 ms  (pages=200)
+  model_naive_pass  cursor=end        p50=   4.044 ms  p99=   5.100 ms  max=   5.158 ms  (pages=200)
+=== Model of unindexed in_flight HashMap scan at 100000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 100000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_100000  cursor=start      p50=   0.807 ms  p99=   1.046 ms  max=   1.068 ms  (pages=200)
+  model_inflight_100000  cursor=middle     p50=   0.864 ms  p99=   1.086 ms  max=   1.144 ms  (pages=200)
+  model_inflight_100000  cursor=end        p50=   0.736 ms  p99=   0.983 ms  max=   1.057 ms  (pages=200)
+=== Model of unindexed in_flight HashMap scan at 1000000 entries (in-process model, NOT the service) ===
+NOTE: Full pass over a HashMap of 1000000 InFlightEntry values keeping the 201 smallest seq > cursor in a BinaryHeap (what a page would do under the lock without in_flight_by_seq; no Mutex, wire framing, or TCP).
+  model_inflight_1000000 cursor=start      p50=  16.597 ms  p99=  17.717 ms  max=  17.761 ms  (pages=200)
+  model_inflight_1000000 cursor=middle     p50=  20.138 ms  p99=  21.218 ms  max=  21.648 ms  (pages=200)
+  model_inflight_1000000 cursor=end        p50=  10.883 ms  p99=  12.270 ms  max=  12.549 ms  (pages=200)
+=== Model of PEEK_INDEX_BUILD_THRESHOLD crossover (in-process model, NOT the service) ===
+NOTE: Direct HashMap scan (keeping 201 smallest seq > cursor) vs BTreeMap index build + range page (limit=200) at cursor=start.
+  model_threshold   n=64      direct_p50=   1.75 us  indexed_p50=  0.58 us  build_p50=    0.67 us  breakeven=0.6 pages
+  model_threshold   n=256     direct_p50=   6.80 us  indexed_p50=  1.76 us  build_p50=    3.54 us  breakeven=0.7 pages
+  model_threshold   n=1024    direct_p50=  12.80 us  indexed_p50=  1.78 us  build_p50=   16.29 us  breakeven=1.5 pages
+  model_threshold   n=4096    direct_p50=  22.28 us  indexed_p50=  1.90 us  build_p50=   66.32 us  breakeven=3.3 pages
+  model_threshold   n=16384   direct_p50=  90.06 us  indexed_p50=  2.36 us  build_p50=  429.52 us  breakeven=4.9 pages
+  model_threshold   n=100000  direct_p50= 561.35 us  indexed_p50=  2.09 us  build_p50= 3042.00 us  breakeven=5.4 pages
+===== END REVIEW-FIX FULL RUN 3 exit=0 (after: 11.99 11.65 8.85 4/4126 786505) =====
+```
+
+### Raw output, unpeeked queue cost, second comparison (A = `main` at `31d84c74`, B = `17f2e9e3`, C = B without the `Box`)
+
+Each line is one printed row of `bench_tcp_loopback_scoreboard` or `bench_queue_max_wait`, prefixed with the round, the build and the 1-minute load when that build's turn started.
+
+```text
+round=1 bin=A load=13.55 | Queue put+get single-reader (64B, batch=256):    2884829 msgs/s
+round=1 bin=A load=13.55 | Queue put+get+ack multi-reader (64B, batch=256):    1705616 msgs/s (single-reader speedup: 1.69x)
+round=1 bin=A load=13.55 | (a) no waits          SR put+get (64B, B=256):    3035418 msgs/s | MR put+get+ack:    1555486 msgs/s
+round=1 bin=A load=13.55 | (b) unexpired waits   SR put+get (64B, B=256):    2723033 msgs/s (0.897x) | MR put+get+ack:    1262867 msgs/s (0.812x)
+round=1 bin=A load=13.55 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2697139 msgs/s | drain(put_total)=   2662501 msgs/s | drain(live)=    665625 msgs/s (live=25600, expired=76800)
+round=1 bin=B load=13.35 | Queue put+get single-reader (64B, batch=256):    2678041 msgs/s
+round=1 bin=B load=13.35 | Queue put+get+ack multi-reader (64B, batch=256):    1591506 msgs/s (single-reader speedup: 1.68x)
+round=1 bin=B load=13.35 | (a) no waits          SR put+get (64B, B=256):    2986076 msgs/s | MR put+get+ack:    1508068 msgs/s
+round=1 bin=B load=13.35 | (b) unexpired waits   SR put+get (64B, B=256):    2774698 msgs/s (0.929x) | MR put+get+ack:    1798730 msgs/s (1.193x)
+round=1 bin=B load=13.35 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2654675 msgs/s | drain(put_total)=   2431553 msgs/s | drain(live)=    607888 msgs/s (live=25600, expired=76800)
+round=1 bin=C load=13.64 | Queue put+get single-reader (64B, batch=256):    2503401 msgs/s
+round=1 bin=C load=13.64 | Queue put+get+ack multi-reader (64B, batch=256):    1829433 msgs/s (single-reader speedup: 1.37x)
+round=1 bin=C load=13.64 | (a) no waits          SR put+get (64B, B=256):    2976923 msgs/s | MR put+get+ack:    1538713 msgs/s
+round=1 bin=C load=13.64 | (b) unexpired waits   SR put+get (64B, B=256):    1760703 msgs/s (0.591x) | MR put+get+ack:    1826833 msgs/s (1.187x)
+round=1 bin=C load=13.64 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2676699 msgs/s | drain(put_total)=   2416248 msgs/s | drain(live)=    604062 msgs/s (live=25600, expired=76800)
+round=2 bin=B load=13.35 | Queue put+get single-reader (64B, batch=256):    2960066 msgs/s
+round=2 bin=B load=13.35 | Queue put+get+ack multi-reader (64B, batch=256):    1866083 msgs/s (single-reader speedup: 1.59x)
+round=2 bin=B load=13.35 | (a) no waits          SR put+get (64B, B=256):    2214833 msgs/s | MR put+get+ack:    1779042 msgs/s
+round=2 bin=B load=13.35 | (b) unexpired waits   SR put+get (64B, B=256):    2746969 msgs/s (1.240x) | MR put+get+ack:    1738283 msgs/s (0.977x)
+round=2 bin=B load=13.35 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2596825 msgs/s | drain(put_total)=   2519813 msgs/s | drain(live)=    629953 msgs/s (live=25600, expired=76800)
+round=2 bin=C load=12.84 | Queue put+get single-reader (64B, batch=256):    2751411 msgs/s
+round=2 bin=C load=12.84 | Queue put+get+ack multi-reader (64B, batch=256):    1488412 msgs/s (single-reader speedup: 1.85x)
+round=2 bin=C load=12.84 | (a) no waits          SR put+get (64B, B=256):    2220195 msgs/s | MR put+get+ack:    1433710 msgs/s
+round=2 bin=C load=12.84 | (b) unexpired waits   SR put+get (64B, B=256):    2781950 msgs/s (1.253x) | MR put+get+ack:    1808907 msgs/s (1.262x)
+round=2 bin=C load=12.84 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2624626 msgs/s | drain(put_total)=   2681090 msgs/s | drain(live)=    670272 msgs/s (live=25600, expired=76800)
+round=2 bin=A load=12.37 | Queue put+get single-reader (64B, batch=256):    2676623 msgs/s
+round=2 bin=A load=12.37 | Queue put+get+ack multi-reader (64B, batch=256):    1649218 msgs/s (single-reader speedup: 1.62x)
+round=2 bin=A load=12.37 | (a) no waits          SR put+get (64B, B=256):    2763350 msgs/s | MR put+get+ack:    1685255 msgs/s
+round=2 bin=A load=12.37 | (b) unexpired waits   SR put+get (64B, B=256):    2523589 msgs/s (0.913x) | MR put+get+ack:    1601740 msgs/s (0.950x)
+round=2 bin=A load=12.37 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2722796 msgs/s | drain(put_total)=   8984616 msgs/s | drain(live)=   2246154 msgs/s (live=25600, expired=76800)
+round=3 bin=C load=12.98 | Queue put+get single-reader (64B, batch=256):    2736446 msgs/s
+round=3 bin=C load=12.98 | Queue put+get+ack multi-reader (64B, batch=256):    1797084 msgs/s (single-reader speedup: 1.52x)
+round=3 bin=C load=12.98 | (a) no waits          SR put+get (64B, B=256):    1536787 msgs/s | MR put+get+ack:    1792581 msgs/s
+round=3 bin=C load=12.98 | (b) unexpired waits   SR put+get (64B, B=256):    2726083 msgs/s (1.774x) | MR put+get+ack:    1791266 msgs/s (0.999x)
+round=3 bin=C load=12.98 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2632469 msgs/s | drain(put_total)=   3018465 msgs/s | drain(live)=    754616 msgs/s (live=25600, expired=76800)
+round=3 bin=A load=12.58 | Queue put+get single-reader (64B, batch=256):    2998413 msgs/s
+round=3 bin=A load=12.58 | Queue put+get+ack multi-reader (64B, batch=256):    1836960 msgs/s (single-reader speedup: 1.63x)
+round=3 bin=A load=12.58 | (a) no waits          SR put+get (64B, B=256):    2980555 msgs/s | MR put+get+ack:    1861376 msgs/s
+round=3 bin=A load=12.58 | (b) unexpired waits   SR put+get (64B, B=256):    2456985 msgs/s (0.824x) | MR put+get+ack:    1715075 msgs/s (0.921x)
+round=3 bin=A load=12.58 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2582070 msgs/s | drain(put_total)=   2508760 msgs/s | drain(live)=    627190 msgs/s (live=25600, expired=76800)
+round=3 bin=B load=12.22 | Queue put+get single-reader (64B, batch=256):    2663898 msgs/s
+round=3 bin=B load=12.22 | Queue put+get+ack multi-reader (64B, batch=256):    1791457 msgs/s (single-reader speedup: 1.49x)
+round=3 bin=B load=12.22 | (a) no waits          SR put+get (64B, B=256):    2481180 msgs/s | MR put+get+ack:    1477414 msgs/s
+round=3 bin=B load=12.22 | (b) unexpired waits   SR put+get (64B, B=256):    2403871 msgs/s (0.969x) | MR put+get+ack:    1294906 msgs/s (0.876x)
+round=3 bin=B load=12.22 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2079237 msgs/s | drain(put_total)=   7269276 msgs/s | drain(live)=   1817319 msgs/s (live=25600, expired=76800)
+round=4 bin=A load=11.40 | Queue put+get single-reader (64B, batch=256):     464346 msgs/s
+round=4 bin=A load=11.40 | Queue put+get+ack multi-reader (64B, batch=256):     991540 msgs/s (single-reader speedup: 0.47x)
+round=4 bin=A load=11.40 | thread 'bench_tcp_loopback_scoreboard' (807225) panicked at crates/rvisor-infra-data/tests/bench.rs:227:9:
+round=4 bin=A load=11.40 | (a) no waits          SR put+get (64B, B=256):    3030561 msgs/s | MR put+get+ack:    1871557 msgs/s
+round=4 bin=A load=11.40 | (b) unexpired waits   SR put+get (64B, B=256):    2722639 msgs/s (0.898x) | MR put+get+ack:    1769254 msgs/s (0.945x)
+round=4 bin=A load=11.40 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2605027 msgs/s | drain(put_total)=   2501433 msgs/s | drain(live)=    625358 msgs/s (live=25600, expired=76800)
+round=4 bin=C load=11.40 | Queue put+get single-reader (64B, batch=256):    2688365 msgs/s
+round=4 bin=C load=11.40 | Queue put+get+ack multi-reader (64B, batch=256):    1659811 msgs/s (single-reader speedup: 1.62x)
+round=4 bin=C load=11.40 | (a) no waits          SR put+get (64B, B=256):    2925096 msgs/s | MR put+get+ack:    1891188 msgs/s
+round=4 bin=C load=11.40 | (b) unexpired waits   SR put+get (64B, B=256):    2757591 msgs/s (0.943x) | MR put+get+ack:    1815487 msgs/s (0.960x)
+round=4 bin=C load=11.40 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2639353 msgs/s | drain(put_total)=   3376508 msgs/s | drain(live)=    844127 msgs/s (live=25600, expired=76800)
+round=4 bin=B load=12.17 | Queue put+get single-reader (64B, batch=256):    2932673 msgs/s
+round=4 bin=B load=12.17 | Queue put+get+ack multi-reader (64B, batch=256):    1837085 msgs/s (single-reader speedup: 1.60x)
+round=4 bin=B load=12.17 | (a) no waits          SR put+get (64B, B=256):    2557969 msgs/s | MR put+get+ack:    1691590 msgs/s
+round=4 bin=B load=12.17 | (b) unexpired waits   SR put+get (64B, B=256):    2595295 msgs/s (1.015x) | MR put+get+ack:    1580002 msgs/s (0.934x)
+round=4 bin=B load=12.17 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2485354 msgs/s | drain(put_total)=   3937616 msgs/s | drain(live)=    984404 msgs/s (live=25600, expired=76800)
+round=5 bin=B load=12.23 | Queue put+get single-reader (64B, batch=256):    2788772 msgs/s
+round=5 bin=B load=12.23 | Queue put+get+ack multi-reader (64B, batch=256):    1470650 msgs/s (single-reader speedup: 1.90x)
+round=5 bin=B load=12.23 | (a) no waits          SR put+get (64B, B=256):    2655154 msgs/s | MR put+get+ack:    1570909 msgs/s
+round=5 bin=B load=12.23 | (b) unexpired waits   SR put+get (64B, B=256):    2417789 msgs/s (0.911x) | MR put+get+ack:     998373 msgs/s (0.636x)
+round=5 bin=B load=12.23 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2600856 msgs/s | drain(put_total)=   2803712 msgs/s | drain(live)=    700928 msgs/s (live=25600, expired=76800)
+round=5 bin=A load=12.46 | Queue put+get single-reader (64B, batch=256):    2593564 msgs/s
+round=5 bin=A load=12.46 | Queue put+get+ack multi-reader (64B, batch=256):    1885848 msgs/s (single-reader speedup: 1.38x)
+round=5 bin=A load=12.46 | (a) no waits          SR put+get (64B, B=256):    2946828 msgs/s | MR put+get+ack:    1874875 msgs/s
+round=5 bin=A load=12.46 | (b) unexpired waits   SR put+get (64B, B=256):    2742474 msgs/s (0.931x) | MR put+get+ack:    1701765 msgs/s (0.908x)
+round=5 bin=A load=12.46 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2630598 msgs/s | drain(put_total)=   2546274 msgs/s | drain(live)=    636568 msgs/s (live=25600, expired=76800)
+round=5 bin=C load=11.78 | Queue put+get single-reader (64B, batch=256):    2959033 msgs/s
+round=5 bin=C load=11.78 | Queue put+get+ack multi-reader (64B, batch=256):    1662353 msgs/s (single-reader speedup: 1.78x)
+round=5 bin=C load=11.78 | (a) no waits          SR put+get (64B, B=256):    2666778 msgs/s | MR put+get+ack:    1610759 msgs/s
+round=5 bin=C load=11.78 | (b) unexpired waits   SR put+get (64B, B=256):    2288866 msgs/s (0.858x) | MR put+get+ack:    1578636 msgs/s (0.980x)
+round=5 bin=C load=11.78 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2460178 msgs/s | drain(put_total)=   7687721 msgs/s | drain(live)=   1921930 msgs/s (live=25600, expired=76800)
+round=6 bin=C load=12.28 | Queue put+get single-reader (64B, batch=256):    2938173 msgs/s
+round=6 bin=C load=12.28 | Queue put+get+ack multi-reader (64B, batch=256):    1824739 msgs/s (single-reader speedup: 1.61x)
+round=6 bin=C load=12.28 | (a) no waits          SR put+get (64B, B=256):    3021223 msgs/s | MR put+get+ack:    1883131 msgs/s
+round=6 bin=C load=12.28 | (b) unexpired waits   SR put+get (64B, B=256):    2419833 msgs/s (0.801x) | MR put+get+ack:    1737584 msgs/s (0.923x)
+round=6 bin=C load=12.28 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2635355 msgs/s | drain(put_total)=   2431453 msgs/s | drain(live)=    607863 msgs/s (live=25600, expired=76800)
+round=6 bin=B load=12.28 | Queue put+get single-reader (64B, batch=256):    2662034 msgs/s
+round=6 bin=B load=12.28 | Queue put+get+ack multi-reader (64B, batch=256):    1635932 msgs/s (single-reader speedup: 1.63x)
+round=6 bin=B load=12.28 | (a) no waits          SR put+get (64B, B=256):    2713544 msgs/s | MR put+get+ack:    1713376 msgs/s
+round=6 bin=B load=12.28 | (b) unexpired waits   SR put+get (64B, B=256):    2622953 msgs/s (0.967x) | MR put+get+ack:    1008885 msgs/s (0.589x)
+round=6 bin=B load=12.28 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   1682313 msgs/s | drain(put_total)=   7435246 msgs/s | drain(live)=   1858812 msgs/s (live=25600, expired=76800)
+round=6 bin=A load=11.85 | Queue put+get single-reader (64B, batch=256):    2746328 msgs/s
+round=6 bin=A load=11.85 | Queue put+get+ack multi-reader (64B, batch=256):    1824536 msgs/s (single-reader speedup: 1.51x)
+round=6 bin=A load=11.85 | (a) no waits          SR put+get (64B, B=256):    2254140 msgs/s | MR put+get+ack:    1591599 msgs/s
+round=6 bin=A load=11.85 | (b) unexpired waits   SR put+get (64B, B=256):    2703452 msgs/s (1.199x) | MR put+get+ack:    1770710 msgs/s (1.113x)
+round=6 bin=A load=11.85 | (c) deep 75%-expiring (128-msg interleaved batches, +10ms/get across 100 gets) put=   2629291 msgs/s | drain(put_total)=   2441124 msgs/s | drain(live)=    610281 msgs/s (live=25600, expired=76800)
+```
+
+---
+
+## One object, many clients: where a durable write's time goes (#1941)
+
+`replication` gives every client its own object. This is the other case: every client writes to the same queue, dict or counter, which is what a function's input queue is.
+
+- **Command:**
+  ```sh
+  cargo bench -p rvisor-infra-data --bench shared_object
+  ```
+  Three invocations back to back in one sitting.
+- **Commit:** `de33a2e7` (the benchmark and the timers it reads arrive in that commit; the write path is that of `1939b81e`). The benchmark has since been changed to read the timers while every client is parked between its warm-up and the measured window; in these runs it read them just after releasing the clients, so up to one write per client is in a row's latencies and not in its timer sums.
+- **Toolchain / profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Cargo `bench` profile.
+- **Machine:** Linux `7.0.0-1014-aws` x86-64, Intel Xeon Platinum 8488C, 64 logical CPUs. A shared host under heavy load from other work: 1-minute load 8.6 before the first invocation, 23.0 before the second, 11.8 before the third, 32.9 after it. The three Raft logs are under the system temporary directory, here ext4 (`relatime`) on the NVMe root volume, so every `fdatasync` reaches a disk; on a host whose temporary directory is tmpfs the commit would cost far less and mean something else.
+- **What runs:** three nodes with Raft and `fdatasync` in one process, loopback, one durable object, closed-loop clients on the leader, 2 s per row after a 0.3 s warm-up. The leader runs with `time_durable_writes` and reports, per durable write, the wait for the object's gate (`gate_us`) and the time in `DataLog::append` / `append_batch`, which in Raft mode is the whole replicated commit (`commit_us`). `rest_us` is the client's mean minus the two. The timers cover `DataLog::append` and `append_batch`, which is every durable write these clients send; writes the service enqueues to the log without waiting (the local group-commit path and a pipelined burst on one object) are in neither `commits` nor `commit_us`, and no row goes that way. `counter_add_own_object` is the control: one counter per client, as in `replication`. The two `queue_get` rows run against a queue preloaded with 400,000 messages.
+
+### Summary (range over the three invocations)
+
+| operation | clients | ops/s | client mean, ms | gate wait, ms | commit, ms | rest, ms |
+|---|---:|---:|---:|---:|---:|---:|
+| `counter_add` | 1 | 203 to 215 | 4.6 to 4.9 | 0.0 to 0.0 | 4.5 to 4.6 | 0.2 to 0.3 |
+| `counter_add` | 4 | 182 to 213 | 18.8 to 22.0 | 14.0 to 16.3 | 4.7 to 5.4 | 0.2 to 0.3 |
+| `counter_add` | 8 | 186 to 216 | 37.0 to 42.9 | 32.3 to 37.4 | 4.6 to 5.3 | 0.1 to 0.4 |
+| `counter_add` | 16 | 196 to 239 | 66.8 to 81.4 | 62.5 to 76.2 | 4.2 to 5.1 | 0.1 to 0.2 |
+| `counter_add` | 64 | 222 to 257 | 248.9 to 289.5 | 245.1 to 285.0 | 4.0 to 4.8 | -0.4 to -0.2 |
+| `counter_add_own_object` | 1 | 192 to 214 | 4.7 to 5.2 | 0.0 to 0.0 | 4.4 to 4.9 | 0.2 to 0.3 |
+| `counter_add_own_object` | 4 | 488 to 540 | 7.4 to 8.2 | 0.0 to 0.0 | 7.1 to 8.0 | 0.2 to 0.3 |
+| `counter_add_own_object` | 8 | 938 to 962 | 8.3 to 8.5 | 0.0 to 0.0 | 8.0 to 8.2 | 0.3 to 0.3 |
+| `counter_add_own_object` | 16 | 1,790 to 2,147 | 7.5 to 8.9 | 0.0 to 0.0 | 7.2 to 8.6 | 0.3 to 0.3 |
+| `counter_add_own_object` | 64 | 6,206 to 7,845 | 8.2 to 10.3 | 0.0 to 0.0 | 8.0 to 10.2 | 0.1 to 0.2 |
+| `dict_put` | 1 | 174 to 205 | 4.9 to 5.7 | 0.0 to 0.0 | 4.5 to 5.4 | 0.3 to 0.4 |
+| `dict_put` | 4 | 186 to 229 | 17.5 to 21.5 | 12.9 to 16.0 | 4.3 to 5.4 | 0.2 to 0.4 |
+| `dict_put` | 8 | 202 to 228 | 35.1 to 39.6 | 30.5 to 34.4 | 4.3 to 4.9 | 0.2 to 0.3 |
+| `dict_put` | 16 | 214 to 223 | 71.9 to 74.7 | 67.3 to 69.7 | 4.5 to 4.6 | 0.1 to 0.3 |
+| `dict_put` | 64 | 227 to 250 | 255.7 to 282.1 | 251.3 to 277.3 | 4.1 to 4.7 | -0.3 to 0.3 |
+| `queue_put` | 1 | 193 to 205 | 4.9 to 5.2 | 0.0 to 0.0 | 4.7 to 4.9 | 0.2 to 0.4 |
+| `queue_put` | 4 | 138 to 211 | 18.9 to 29.1 | 14.0 to 21.8 | 4.6 to 7.2 | 0.1 to 0.3 |
+| `queue_put` | 8 | 107 to 211 | 38.0 to 75.3 | 33.1 to 65.9 | 4.6 to 9.5 | -0.2 to 0.3 |
+| `queue_put` | 16 | 117 to 210 | 76.1 to 137.5 | 71.1 to 128.6 | 4.7 to 8.7 | 0.1 to 0.3 |
+| `queue_put` | 64 | 140 to 208 | 308.1 to 454.3 | 303.5 to 447.4 | 5.0 to 7.8 | -0.9 to -0.4 |
+| `queue_get_ack` | 1 | 81 to 98 | 10.2 to 12.4 | 0.0 to 0.0 | 8.2 to 9.7 | 1.9 to 2.7 |
+| `queue_get_ack` | 4 | 92 to 133 | 30.0 to 43.5 | 18.9 to 27.6 | 7.4 to 10.7 | 3.8 to 5.2 |
+| `queue_get_ack` | 8 | 83 to 141 | 56.6 to 96.7 | 46.2 to 79.3 | 7.0 to 11.7 | 3.4 to 5.7 |
+| `queue_get_ack` | 16 | 81 to 141 | 113.7 to 197.9 | 102.9 to 179.6 | 7.1 to 12.2 | 3.5 to 6.1 |
+| `queue_get_ack` | 64 | 121 to 159 | 402.3 to 530.4 | 392.3 to 517.5 | 6.8 to 9.1 | 3.2 to 3.8 |
+| `queue_get_one_call` | 1 | 113 to 141 | 7.1 to 8.8 | 0.0 to 0.0 | 6.9 to 8.5 | 0.1 to 0.3 |
+| `queue_get_one_call` | 4 | 120 to 136 | 29.4 to 33.3 | 21.9 to 24.8 | 7.3 to 8.3 | 0.2 to 0.3 |
+| `queue_get_one_call` | 8 | 132 to 135 | 59.0 to 60.7 | 51.5 to 52.8 | 7.3 to 7.6 | 0.1 to 0.3 |
+| `queue_get_one_call` | 16 | 103 to 137 | 117.2 to 157.1 | 109.5 to 147.5 | 7.4 to 10.0 | -0.4 to 0.3 |
+| `queue_get_one_call` | 64 | 109 to 149 | 428.4 to 597.7 | 422.2 to 589.0 | 7.3 to 10.7 | -2.0 to 0.3 |
+
+### What it shows
+
+- **On one object, throughput does not move with the number of clients:** 182 to 257 `counter_add` per second from 1 to 64 clients; `dict_put` and `queue_put` the same. Removal from a queue is lower, 81 to 159 per second, because its commit takes longer (below).
+- **The time a client waits is the queue for the object's gate:** close to (clients - 1) commits. The commit itself stays at 4 to 5 ms for a write (a removal's is longer, and four `queue_put` rows are slow; both below), and what is left for transport, dispatch and apply is under half a millisecond in every row but those of `queue_get_ack`.
+- **`queue_get_ack` spends 2 to 6 ms outside both timers.** Its two requests are a claim, which takes neither the gate nor a commit (`commits` and `gate_waits` equal the row's operations), and a durable acknowledge. The claim is the rest: 1.9 to 2.7 ms with one client and 3.2 to 6.1 ms with more, on a queue of 400,000 messages. The one-call removal, which claims and removes in one durable request, has a rest of at most 0.3 ms.
+- **The same group batches when the writes are to different objects:** 1,790 to 2,147 per second at 16 clients and 6,206 to 7,845 at 64, with a commit of 7 to 10 ms that carries many writes. One object gets a tenth of that at 16 clients and a thirtieth at 64.
+- The cause is in `commit_ordered_durable_prefixed` and the queue's put, get and acknowledge paths in `src/service.rs`: the object's gate is held from before the write takes its place in the log until it has been applied, so two writes to one object are never in the same commit.
+
+### Not explained, and what the load did
+
+- A removal's commit (`queue_get_ack`, `queue_get_one_call`) takes 7 to 12 ms where a put's takes 5. Those rows run on a queue holding 400,000 messages; whether the size of the log or of the queue is the reason was not looked at.
+- Why a claim on a queue of 400,000 messages costs 2 to 6 ms was not looked at.
+- `queue_put` at 4 to 64 clients spans 107 to 211 ops/s across the invocations. The low values are from the first invocation, where the median client latency was 8 to 11 ms and the 99th percentile 0.5 to 2.7 s: one client kept taking the gate while the others starved (the gate is a plain mutex and is not fair). The other two invocations show 198 to 211. The starvation accounts for the shape of the latencies, not for the throughput: in those four rows the commit itself took 7.2 to 9.5 ms against 4.6 to 5.4 in every other `queue_put` row, and 1 / 9.5 ms is 105 per second. The two `queue_get_one_call` rows of the third invocation with a median far below the mean (16 and 64 clients) show the same pair, a commit of 10.0 and 10.7 ms against 6.9 to 8.5 in the other rows of that operation. Why the commit is slower in the rows where one client holds the gate was not looked at.
+- "rest" comes out slightly below zero in some rows with 8 or more clients: the two timers and the client's clock disagree by under one percent of a 75 to 600 ms mean.
+- Every number is from a loaded shared host. The comparison that matters, one object against many in the same invocation, is a factor of 8 to 30, far outside the spread.
+
+### Decision
+
+The gate held across the commit is the limit on writes to one object, not Raft, the disk or the client. #1941 changes the write path so that writes to one object share a commit; this benchmark is its yardstick, with `counter_add_own_object` as the target.
+
+### Raw output
+
+```text
+=== run 1: load average: 8.55, 8.45, 7.55
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     203 client mean_us=    4927 p50_us=   4956 p99_us=   6523 | gate_us=       0 commit_us=   4621 rest_us=    306 | commits=406 gate_waits=405 errors=0
+counter_add        clients=4   ops/s=     201 client mean_us=   19949 p50_us=  19786 p99_us=  58645 | gate_us=   14782 commit_us=   4870 rest_us=    297 | commits=403 gate_waits=402 errors=0
+counter_add        clients=8   ops/s=     193 client mean_us=   41538 p50_us=  39759 p99_us=  74127 | gate_us=   36092 commit_us=   5081 rest_us=    366 | commits=389 gate_waits=389 errors=0
+counter_add        clients=16  ops/s=     197 client mean_us=   81388 p50_us=  78285 p99_us= 193558 | gate_us=   76200 commit_us=   5060 rest_us=    129 | commits=401 gate_waits=400 errors=0
+counter_add        clients=64  ops/s=     222 client mean_us=  289457 p50_us= 305889 p99_us= 905985 | gate_us=  285049 commit_us=   4751 rest_us=   -343 | commits=477 gate_waits=476 errors=0
+counter_add_own_object clients=1   ops/s=     192 client mean_us=    5215 p50_us=   4955 p99_us=   9637 | gate_us=       0 commit_us=   4904 rest_us=    311 | commits=384 gate_waits=383 errors=0
+counter_add_own_object clients=4   ops/s=     499 client mean_us=    8008 p50_us=   7308 p99_us=  16589 | gate_us=       0 commit_us=   7670 rest_us=    338 | commits=1006 gate_waits=1005 errors=0
+counter_add_own_object clients=8   ops/s=     938 client mean_us=    8526 p50_us=   8016 p99_us=  14529 | gate_us=       0 commit_us=   8234 rest_us=    292 | commits=1880 gate_waits=1880 errors=0
+counter_add_own_object clients=16  ops/s=    2022 client mean_us=    7912 p50_us=   7505 p99_us=  15593 | gate_us=       0 commit_us=   7631 rest_us=    281 | commits=4053 gate_waits=4050 errors=0
+counter_add_own_object clients=64  ops/s=    7376 client mean_us=    8676 p50_us=   8156 p99_us=  16400 | gate_us=       0 commit_us=   8520 rest_us=    156 | commits=14802 gate_waits=14788 errors=0
+dict_put           clients=1   ops/s=     174 client mean_us=    5734 p50_us=   5190 p99_us=  12061 | gate_us=       0 commit_us=   5367 rest_us=    367 | commits=349 gate_waits=349 errors=0
+dict_put           clients=4   ops/s=     198 client mean_us=   20235 p50_us=  20007 p99_us=  35839 | gate_us=   14954 commit_us=   4923 rest_us=    358 | commits=397 gate_waits=397 errors=0
+dict_put           clients=8   ops/s=     212 client mean_us=   37757 p50_us=  38132 p99_us=  73449 | gate_us=   32891 commit_us=   4631 rest_us=    235 | commits=427 gate_waits=426 errors=0
+dict_put           clients=16  ops/s=     214 client mean_us=   74674 p50_us=  77319 p99_us= 158229 | gate_us=   69735 commit_us=   4601 rest_us=    338 | commits=436 gate_waits=436 errors=0
+dict_put           clients=64  ops/s=     250 client mean_us=  255655 p50_us= 268383 p99_us= 824820 | gate_us=  251268 commit_us=   4118 rest_us=    268 | commits=533 gate_waits=533 errors=0
+queue_put          clients=1   ops/s=     193 client mean_us=    5170 p50_us=   4763 p99_us=  11007 | gate_us=       0 commit_us=   4913 rest_us=    258 | commits=387 gate_waits=387 errors=0
+queue_put          clients=4   ops/s=     138 client mean_us=   29100 p50_us=   8001 p99_us= 457994 | gate_us=   21781 commit_us=   7229 rest_us=     91 | commits=277 gate_waits=276 errors=0
+queue_put          clients=8   ops/s=     107 client mean_us=   75274 p50_us=  10932 p99_us=1074999 | gate_us=   65940 commit_us=   9490 rest_us=   -157 | commits=216 gate_waits=215 errors=0
+queue_put          clients=16  ops/s=     117 client mean_us=  137510 p50_us=   9003 p99_us=2088004 | gate_us=  128643 commit_us=   8738 rest_us=    129 | commits=240 gate_waits=240 errors=0
+queue_put          clients=64  ops/s=     140 client mean_us=  454276 p50_us=   8006 p99_us=2688140 | gate_us=  447377 commit_us=   7811 rest_us=   -911 | commits=343 gate_waits=342 errors=0
+queue_get_ack      clients=1   ops/s=      81 client mean_us=   12408 p50_us=  11917 p99_us=  22005 | gate_us=       0 commit_us=   9678 rest_us=   2730 | commits=162 gate_waits=162 errors=0
+queue_get_ack      clients=4   ops/s=      92 client mean_us=   43530 p50_us=  45044 p99_us=  68000 | gate_us=   27631 commit_us=  10656 rest_us=   5243 | commits=186 gate_waits=186 errors=0
+queue_get_ack      clients=8   ops/s=      83 client mean_us=   96712 p50_us=  96011 p99_us= 199997 | gate_us=   79264 commit_us=  11728 rest_us=   5719 | commits=170 gate_waits=170 errors=0
+queue_get_ack      clients=16  ops/s=      81 client mean_us=  197950 p50_us= 195001 p99_us= 287978 | gate_us=  179617 commit_us=  12231 rest_us=   6102 | commits=170 gate_waits=170 errors=0
+queue_get_ack      clients=64  ops/s=     121 client mean_us=  530379 p50_us= 511468 p99_us= 870715 | gate_us=  517496 commit_us=   9100 rest_us=   3784 | commits=286 gate_waits=286 errors=0
+queue_get_one_call clients=1   ops/s=     141 client mean_us=    7072 p50_us=   6815 p99_us=  11040 | gate_us=       0 commit_us=   6939 rest_us=    132 | commits=283 gate_waits=283 errors=0
+queue_get_one_call clients=4   ops/s=     126 client mean_us=   31716 p50_us=  31518 p99_us=  60376 | gate_us=   23662 commit_us=   7844 rest_us=    209 | commits=254 gate_waits=253 errors=0
+queue_get_one_call clients=8   ops/s=     132 client mean_us=   60712 p50_us=  61289 p99_us= 216486 | gate_us=   52827 commit_us=   7564 rest_us=    322 | commits=267 gate_waits=267 errors=0
+queue_get_one_call clients=16  ops/s=     132 client mean_us=  121093 p50_us= 123460 p99_us= 371821 | gate_us=  113589 commit_us=   7710 rest_us=   -206 | commits=273 gate_waits=272 errors=0
+queue_get_one_call clients=64  ops/s=     143 client mean_us=  450003 p50_us= 493681 p99_us=1468043 | gate_us=  442057 commit_us=   7689 rest_us=    257 | commits=318 gate_waits=318 errors=0
+bench exit=0
+=== run 2: load average: 23.00, 21.32, 13.19
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     208 client mean_us=    4810 p50_us=   4601 p99_us=   7754 | gate_us=       0 commit_us=   4588 rest_us=    222 | commits=416 gate_waits=416 errors=0
+counter_add        clients=4   ops/s=     182 client mean_us=   22021 p50_us=  21562 p99_us=  55690 | gate_us=   16331 commit_us=   5443 rest_us=    248 | commits=365 gate_waits=365 errors=0
+counter_add        clients=8   ops/s=     186 client mean_us=   42914 p50_us=  43879 p99_us=  84440 | gate_us=   37385 commit_us=   5309 rest_us=    220 | commits=377 gate_waits=376 errors=0
+counter_add        clients=16  ops/s=     239 client mean_us=   66826 p50_us=  67543 p99_us= 199859 | gate_us=   62481 commit_us=   4175 rest_us=    170 | commits=486 gate_waits=486 errors=0
+counter_add        clients=64  ops/s=     257 client mean_us=  248949 p50_us= 263224 p99_us= 807829 | gate_us=  245112 commit_us=   4031 rest_us=   -195 | commits=550 gate_waits=549 errors=0
+counter_add_own_object clients=1   ops/s=     214 client mean_us=    4663 p50_us=   4535 p99_us=   8335 | gate_us=       0 commit_us=   4362 rest_us=    302 | commits=429 gate_waits=429 errors=0
+counter_add_own_object clients=4   ops/s=     540 client mean_us=    7412 p50_us=   7154 p99_us=  11700 | gate_us=       0 commit_us=   7135 rest_us=    276 | commits=1081 gate_waits=1081 errors=0
+counter_add_own_object clients=8   ops/s=     962 client mean_us=    8315 p50_us=   7456 p99_us=  19698 | gate_us=       0 commit_us=   8041 rest_us=    274 | commits=1928 gate_waits=1925 errors=0
+counter_add_own_object clients=16  ops/s=    2147 client mean_us=    7451 p50_us=   7217 p99_us=  12689 | gate_us=       0 commit_us=   7195 rest_us=    255 | commits=4297 gate_waits=4291 errors=0
+counter_add_own_object clients=64  ops/s=    7845 client mean_us=    8157 p50_us=   7950 p99_us=  13724 | gate_us=       0 commit_us=   8018 rest_us=    139 | commits=15729 gate_waits=15701 errors=0
+dict_put           clients=1   ops/s=     205 client mean_us=    4867 p50_us=   4724 p99_us=   7792 | gate_us=       0 commit_us=   4539 rest_us=    329 | commits=411 gate_waits=411 errors=0
+dict_put           clients=4   ops/s=     229 client mean_us=   17461 p50_us=  16936 p99_us=  49294 | gate_us=   12910 commit_us=   4261 rest_us=    290 | commits=460 gate_waits=460 errors=0
+dict_put           clients=8   ops/s=     228 client mean_us=   35150 p50_us=  35594 p99_us=  90235 | gate_us=   30544 commit_us=   4310 rest_us=    296 | commits=459 gate_waits=459 errors=0
+dict_put           clients=16  ops/s=     216 client mean_us=   73854 p50_us=  73622 p99_us= 224811 | gate_us=   69141 commit_us=   4592 rest_us=    120 | commits=441 gate_waits=440 errors=0
+dict_put           clients=64  ops/s=     228 client mean_us=  281536 p50_us= 288287 p99_us= 865691 | gate_us=  277164 commit_us=   4694 rest_us=   -321 | commits=503 gate_waits=502 errors=0
+queue_put          clients=1   ops/s=     205 client mean_us=    4869 p50_us=   4746 p99_us=   7349 | gate_us=       0 commit_us=   4672 rest_us=    197 | commits=411 gate_waits=410 errors=0
+queue_put          clients=4   ops/s=     211 client mean_us=   18926 p50_us=  18586 p99_us=  46096 | gate_us=   14008 commit_us=   4646 rest_us=    272 | commits=424 gate_waits=424 errors=0
+queue_put          clients=8   ops/s=     204 client mean_us=   39169 p50_us=  37628 p99_us= 121119 | gate_us=   34153 commit_us=   4846 rest_us=    171 | commits=412 gate_waits=411 errors=0
+queue_put          clients=16  ops/s=     199 client mean_us=   80563 p50_us=  80997 p99_us= 235125 | gate_us=   75458 commit_us=   5003 rest_us=    101 | commits=404 gate_waits=403 errors=0
+queue_put          clients=64  ops/s=     208 client mean_us=  308144 p50_us= 313700 p99_us=1033535 | gate_us=  303497 commit_us=   5042 rest_us=   -395 | commits=447 gate_waits=446 errors=0
+queue_get_ack      clients=1   ops/s=      85 client mean_us=   11756 p50_us=  11416 p99_us=  28863 | gate_us=       0 commit_us=   9697 rest_us=   2059 | commits=171 gate_waits=171 errors=0
+queue_get_ack      clients=4   ops/s=     117 client mean_us=   34160 p50_us=  32635 p99_us=  62954 | gate_us=   21787 commit_us=   8483 rest_us=   3889 | commits=237 gate_waits=237 errors=0
+queue_get_ack      clients=8   ops/s=     131 client mean_us=   60872 p50_us=  61464 p99_us=  70010 | gate_us=   49746 commit_us=   7573 rest_us=   3553 | commits=267 gate_waits=267 errors=0
+queue_get_ack      clients=16  ops/s=     131 client mean_us=  121697 p50_us= 123736 p99_us= 145682 | gate_us=  110490 commit_us=   7694 rest_us=   3513 | commits=271 gate_waits=271 errors=0
+queue_get_ack      clients=64  ops/s=     149 client mean_us=  429756 p50_us= 464339 p99_us= 493395 | gate_us=  419216 commit_us=   7224 rest_us=   3317 | commits=332 gate_waits=332 errors=0
+queue_get_one_call clients=1   ops/s=     132 client mean_us=    7598 p50_us=   7251 p99_us=  11255 | gate_us=       0 commit_us=   7283 rest_us=    315 | commits=264 gate_waits=264 errors=0
+queue_get_one_call clients=4   ops/s=     120 client mean_us=   33342 p50_us=  31005 p99_us=  74468 | gate_us=   24775 commit_us=   8287 rest_us=    280 | commits=242 gate_waits=242 errors=0
+queue_get_one_call clients=8   ops/s=     135 client mean_us=   58956 p50_us=  59467 p99_us= 164534 | gate_us=   51528 commit_us=   7341 rest_us=     87 | commits=275 gate_waits=274 errors=0
+queue_get_one_call clients=16  ops/s=     137 client mean_us=  117155 p50_us= 119869 p99_us= 351888 | gate_us=  109476 commit_us=   7416 rest_us=    263 | commits=282 gate_waits=282 errors=0
+queue_get_one_call clients=64  ops/s=     149 client mean_us=  428428 p50_us= 466297 p99_us=1387132 | gate_us=  422151 commit_us=   7294 rest_us=  -1016 | commits=333 gate_waits=332 errors=0
+bench exit=0
+=== run 3: load average: 11.77, 16.39, 12.76
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     215 client mean_us=    4646 p50_us=   4688 p99_us=   6251 | gate_us=       0 commit_us=   4488 rest_us=    158 | commits=431 gate_waits=431 errors=0
+counter_add        clients=4   ops/s=     213 client mean_us=   18776 p50_us=  18886 p99_us=  64439 | gate_us=   13951 commit_us=   4663 rest_us=    161 | commits=428 gate_waits=428 errors=0
+counter_add        clients=8   ops/s=     216 client mean_us=   37023 p50_us=  37457 p99_us= 116760 | gate_us=   32306 commit_us=   4602 rest_us=    115 | commits=436 gate_waits=435 errors=0
+counter_add        clients=16  ops/s=     196 client mean_us=   81444 p50_us=  76502 p99_us= 291077 | gate_us=   76118 commit_us=   5116 rest_us=    210 | commits=401 gate_waits=401 errors=0
+counter_add        clients=64  ops/s=     235 client mean_us=  272510 p50_us= 290664 p99_us= 618926 | gate_us=  268406 commit_us=   4464 rest_us=   -360 | commits=500 gate_waits=499 errors=0
+counter_add_own_object clients=1   ops/s=     204 client mean_us=    4893 p50_us=   4717 p99_us=   8585 | gate_us=       0 commit_us=   4733 rest_us=    160 | commits=409 gate_waits=409 errors=0
+counter_add_own_object clients=4   ops/s=     488 client mean_us=    8192 p50_us=   8134 p99_us=  12735 | gate_us=       0 commit_us=   7984 rest_us=    208 | commits=979 gate_waits=977 errors=0
+counter_add_own_object clients=8   ops/s=     961 client mean_us=    8323 p50_us=   8011 p99_us=  13690 | gate_us=       0 commit_us=   8036 rest_us=    287 | commits=1925 gate_waits=1925 errors=0
+counter_add_own_object clients=16  ops/s=    1790 client mean_us=    8937 p50_us=   9043 p99_us=  12595 | gate_us=       0 commit_us=   8624 rest_us=    313 | commits=3587 gate_waits=3587 errors=0
+counter_add_own_object clients=64  ops/s=    6206 client mean_us=   10312 p50_us=   9702 p99_us=  20428 | gate_us=       0 commit_us=  10174 rest_us=    138 | commits=12424 gate_waits=12424 errors=0
+dict_put           clients=1   ops/s=     177 client mean_us=    5647 p50_us=   5393 p99_us=   8927 | gate_us=       0 commit_us=   5304 rest_us=    343 | commits=355 gate_waits=355 errors=0
+dict_put           clients=4   ops/s=     186 client mean_us=   21543 p50_us=  19782 p99_us=  70449 | gate_us=   16034 commit_us=   5352 rest_us=    158 | commits=373 gate_waits=373 errors=0
+dict_put           clients=8   ops/s=     202 client mean_us=   39569 p50_us=  39862 p99_us=  81074 | gate_us=   34394 commit_us=   4859 rest_us=    315 | commits=409 gate_waits=409 errors=0
+dict_put           clients=16  ops/s=     223 client mean_us=   71896 p50_us=  73942 p99_us= 197554 | gate_us=   67340 commit_us=   4499 rest_us=     57 | commits=453 gate_waits=452 errors=0
+dict_put           clients=64  ops/s=     227 client mean_us=  282109 p50_us= 291018 p99_us=1125074 | gate_us=  277278 commit_us=   4638 rest_us=    193 | commits=489 gate_waits=489 errors=0
+queue_put          clients=1   ops/s=     194 client mean_us=    5151 p50_us=   5018 p99_us=   8337 | gate_us=       0 commit_us=   4777 rest_us=    373 | commits=389 gate_waits=388 errors=0
+queue_put          clients=4   ops/s=     205 client mean_us=   19546 p50_us=  19324 p99_us=  51263 | gate_us=   14503 commit_us=   4798 rest_us=    244 | commits=412 gate_waits=411 errors=0
+queue_put          clients=8   ops/s=     211 client mean_us=   37956 p50_us=  37386 p99_us=  85069 | gate_us=   33056 commit_us=   4649 rest_us=    251 | commits=426 gate_waits=425 errors=0
+queue_put          clients=16  ops/s=     210 client mean_us=   76113 p50_us=  75621 p99_us= 264872 | gate_us=   71127 commit_us=   4722 rest_us=    264 | commits=429 gate_waits=429 errors=0
+queue_put          clients=64  ops/s=     199 client mean_us=  322816 p50_us= 309788 p99_us= 844455 | gate_us=  317880 commit_us=   5376 rest_us=   -439 | commits=453 gate_waits=452 errors=0
+queue_get_ack      clients=1   ops/s=      98 client mean_us=   10179 p50_us=  10166 p99_us=  13559 | gate_us=       0 commit_us=   8239 rest_us=   1940 | commits=197 gate_waits=197 errors=0
+queue_get_ack      clients=4   ops/s=     133 client mean_us=   30028 p50_us=  30052 p99_us=  35229 | gate_us=   18852 commit_us=   7380 rest_us=   3797 | commits=269 gate_waits=269 errors=0
+queue_get_ack      clients=8   ops/s=     141 client mean_us=   56614 p50_us=  57043 p99_us=  67409 | gate_us=   46191 commit_us=   7020 rest_us=   3403 | commits=286 gate_waits=286 errors=0
+queue_get_ack      clients=16  ops/s=     141 client mean_us=  113681 p50_us= 116540 p99_us= 128739 | gate_us=  102945 commit_us=   7146 rest_us=   3591 | commits=289 gate_waits=289 errors=0
+queue_get_ack      clients=64  ops/s=     159 client mean_us=  402301 p50_us= 440512 p99_us= 463339 | gate_us=  392301 commit_us=   6751 rest_us=   3250 | commits=353 gate_waits=353 errors=0
+queue_get_one_call clients=1   ops/s=     113 client mean_us=    8834 p50_us=   8377 p99_us=  14222 | gate_us=       0 commit_us=   8548 rest_us=    286 | commits=227 gate_waits=227 errors=0
+queue_get_one_call clients=4   ops/s=     136 client mean_us=   29383 p50_us=  29161 p99_us= 104283 | gate_us=   21864 commit_us=   7261 rest_us=    259 | commits=274 gate_waits=274 errors=0
+queue_get_one_call clients=8   ops/s=     132 client mean_us=   60585 p50_us=  61640 p99_us= 117514 | gate_us=   52702 commit_us=   7538 rest_us=    344 | commits=268 gate_waits=268 errors=0
+queue_get_one_call clients=16  ops/s=     103 client mean_us=  157127 p50_us=  10999 p99_us=1825007 | gate_us=  147520 commit_us=  10048 rest_us=   -441 | commits=212 gate_waits=211 errors=0
+queue_get_one_call clients=64  ops/s=     109 client mean_us=  597653 p50_us= 312076 p99_us=2713028 | gate_us=  589014 commit_us=  10657 rest_us=  -2018 | commits=255 gate_waits=254 errors=0
+bench exit=0
+=== end: load average: 32.89, 18.77, 14.09
+```
+
+---
+
+## Active-Object Reaper Registry (#1802)
+
+### Commands
+
+```bash
+cargo bench -p rvisor-infra-data --bench reaper
+cargo bench -p rvisor-infra-data --bench reaper -- --only-idle
+cargo bench -p rvisor-infra-data --bench reaper -- --only-design-model
+cargo bench -p rvisor-infra-data --bench object_scan
+```
+
+### Environment
+
+- **Commits compared**:
+  - Pre-#1752 vs `main`: `4797f5153af05312beff77bbc1f08253b4b01aca` vs `557849b8e00eb73c1abcc9ecafaef572fde8d3a9` (5 alternated rounds in one sitting).
+  - Old vs New: `557849b8e00eb73c1abcc9ecafaef572fde8d3a9` (`main`) vs `c1a12cc5`, called `this change` below (3 alternated rounds each of `reaper` and `object_scan`, plus 3 rounds of `--only-design-model`, all in one sitting).
+- **Toolchain & profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--bench` (`release` optimised profile).
+- **Machine**: Shared AWS Linux `x86_64` host (`Linux 7.0.0-1014-aws`, `Intel(R) Xeon(R) Platinum 8488C`, 64 logical CPUs). Because the host is shared, 1-minute load average is recorded with every run and spreads across all rounds are reported below.
+
+### Summary Tables
+
+#### 1. `Reaper tick` — `main` (`557849b8`) vs `this change` (3 alternated rounds, 1-min load 6.99–10.18)
+
+| Workload | `main` median (range across 3 rounds) | `this change` median (range across 3 rounds) | Speedup |
+|---|---:|---:|---:|
+| `benches/reaper`: 10,000 idle objects | 0.312 ms (0.306–0.337 ms) | 0.0001 ms (0.0001–0.0001 ms) | ~3,100x |
+| `benches/reaper`: 1,000,000 idle objects | 109.115 ms (101.006–109.751 ms) | 0.0001 ms (0.0001–0.0001 ms) | ~1,000,000x |
+| `benches/reaper`: 1,000,000 objects, 1,000 active (333Q/333L/334R) | 109.838 ms (107.224–111.219 ms) | 0.0218 ms (0.0209–0.0244 ms) | ~5,038x |
+| `benches/reaper`: 1,000,000 objects, 100,000 active (33,333Q/33,333L/33,334R) | 120.251 ms (117.013–122.146 ms) | 6.2126 ms (5.8276–8.0817 ms) | ~19.4x |
+| `benches/object_scan`: 10,000 idle objects (load 5.52–6.77) | 0.302 ms (0.294–0.305 ms) | 0.000 ms (0.000–0.000 ms) | >1,000x |
+| `benches/object_scan`: 1,000,000 idle objects (load 5.52–6.77) | 103.556 ms (101.692–110.092 ms) | 0.000 ms (0.000–0.000 ms) | >100,000x |
+
+#### 2. `Create+Delete churn` (1,000,000 objects, 4 threads, background reaper running every 25 ms)
+
+| Benchmark row | `main` throughput / p99 / max (range across 3 rounds) | `this change` throughput / p99 / max (range across 3 rounds) |
+|---|---|---|
+| `benches/reaper` (load 6.99–10.18) | 58,938 ops/s (55,146–58,969) / p99 54.9–353.9 us / max 43.7–51.2 ms | 138,020 ops/s (131,221–146,612) / p99 43.2–46.7 us / max 5.40–5.75 ms |
+| `benches/object_scan`, no viewer (load 5.52–6.77) | 44,702 ops/s (36,364–48,375) / p99 424.1–432.8 us / max 41.9–43.0 ms | 138,809 ops/s (120,317–142,414) / p99 43.9–74.8 us / max 0.62–3.62 ms |
+| `benches/object_scan`, +1 viewer (load 5.52–6.77) | 26,609 ops/s (24,543–29,510) / p99 520.5–716.8 us / max 42.9–44.0 ms | 95,728 ops/s (91,298–105,073) / p99 103.0–415.5 us / max 1.62–3.04 ms |
+
+#### 3. Hot-path registration cost (background reaper running every 25 ms, load 6.99–10.18)
+
+| Hot path | `main` median ops/s (range) / p50 | `this change` median ops/s (range) / p50 | Assessment |
+|---|---|---|---|
+| Queue get+ack (MR, 64B, 1 msg) | 21,028 (20,437–21,449) / 45.5–46.6 us | 21,177 (20,788–21,406) / 45.4–45.8 us | Within noise (1 `Acquire` load) |
+| Lock acquire+release (Exclusive, TTL) | 21,059 (19,945–21,243) / 45.8–47.1 us | 21,386 (21,051–21,425) / 45.4–46.6 us | Within noise (1 `Acquire` load) |
+| Ring long-poll (RVRP park + wake, 64B) | 13,944 (10,717–17,515) / 55.2–62.3 us | 14,217 (6,919–14,915) / 61.0–61.6 us | Within shared-host scheduling spread |
+
+#### 4. Design comparison & safety-net audit model (1,000,000 objects, 3 rounds, load 8.66–9.06)
+
+| Model row | Median (range across 3 rounds) |
+|---|---:|
+| Safety-net non-cloning full scan (`1,000,000` idle, under `catalog.read()`) | 50.123 ms (48.650–50.732 ms) |
+| Active-Weak (`HashMap<u64, Weak<Entry>>`, zero catalog lock) — 1,000 active | 0.017 ms (0.016–0.017 ms) |
+| Active-ID+cat (`HashSet<u64>` + `catalog.read()` lookup) — 1,000 active | 0.022 ms (0.022–0.023 ms) |
+| Active-Weak (`HashMap<u64, Weak<Entry>>`, zero catalog lock) — 100,000 active | 1.916 ms (1.867–1.949 ms) |
+| Active-ID+cat (`HashSet<u64>` + `catalog.read()` lookup) — 100,000 active | 4.423 ms (4.361–4.540 ms) |
+| Expiry-Heap (`BTreeSet<(u64, u64)>`) peek when nothing due — 100,000 active | 0.000 ms (0.000–0.000 ms) |
+| Expiry-Heap (`BTreeSet<(u64, u64)>`) per-op remove+insert (100k heap, 1t) | 89.1 ns/op (88.2–89.4 ns/op) |
+
+#### 5. The #1752 question: pre-#1752 (`4797f515`) vs `main` (`557849b8`), 5 alternated rounds (load 6.40–7.97)
+
+| Catalog size | pre-#1752 (`4797f515`) median (range) | `main` (`557849b8`) median (range) | Delta |
+|---|---:|---:|---:|
+| 10,000 idle objects | 0.233 ms (0.223–0.241 ms) | 0.307 ms (0.292–0.335 ms) | +0.074 ms (+32%) |
+| 1,000,000 idle objects | 94.726 ms (89.626–95.609 ms) | 108.269 ms (104.495–109.469 ms) | +13.543 ms (+14%, per-round +8.9 to +19.8 ms) |
+
+### After the first review (`e8adae95`)
+
+The review found two things in this record. The `main` side of tables 1 to 3 was measured with an edited copy of `benches/reaper.rs` that was not committed (the committed file called a hook, `reaper_full_scan_audit_pass`, that `main` does not have), so those rows could not be run again. And the registry changed in the review: it is keyed by a per-entry key instead of the object id, the registered flag became a three-valued state, and an entry that leaves the catalog is retired.
+
+The hook is removed and the bench no longer prints the audit row of table 4 (that row was measured at `c1a12cc5`, which had the hook), so `benches/reaper.rs` now builds unchanged against `main`'s sources, and the comparison was run again. This section replaces tables 1 to 3 for `benches/reaper`; the `object_scan` rows and table 5 were not rerun.
+
+- **`this change`**: `e8adae95`, `cargo bench -p rvisor-infra-data --bench reaper`.
+- **`main`**: the same checkout with the crate's sources from `main`: `git checkout 557849b8 -- crates/rvisor-infra-data/src`, then the same command. The bench file, the manifest and every other crate are those of `e8adae95` (which differs from `557849b8` only inside this crate).
+- The two binaries were built once each and run in alternation, three rounds, in one sitting. Toolchain, profile and machine as above; 1-minute load average 7.67–9.43, recorded with each run below.
+
+| Row | `main` (`557849b8`) median (range, 3 rounds) | `this change` (`e8adae95`) median (range, 3 rounds) |
+|---|---:|---:|
+| Tick, 10,000 idle objects | 0.3014 ms (0.2972–0.3289) | 0.0001 ms (0.0001–0.0001) |
+| Tick, 1,000,000 idle objects | 102.15 ms (101.30–106.44) | 0.0001 ms (0.0001–0.0001) |
+| Tick, 1,000,000 objects, 1,000 active | 111.55 ms (104.37–118.99) | 0.0219 ms (0.0215–0.0248) |
+| Tick, 1,000,000 objects, 100,000 active | 117.69 ms (116.61–121.35) | 7.40 ms (6.98–7.67) |
+| Create+delete churn, 1,000,000 objects, 4 threads | 44,199 ops/s (39,715–62,714); p99 49.3–448.9 us; max 42.4–42.8 ms | 145,286 ops/s (137,714–150,838); p99 41.5–45.6 us; max 5.43–5.53 ms |
+| Queue get+ack | 20,999 ops/s (20,973–21,412); p50 45.7–46.5 us | 21,474 ops/s (21,427–21,789); p50 44.7–45.7 us |
+| Lock acquire+release | 21,078 ops/s (21,061–21,501); p50 45.4–46.3 us | 21,175 ops/s (21,087–21,430); p50 45.6–46.3 us |
+| Ring long-poll | 10,875 ops/s (10,803–15,183); p99 89.9–912.6 us | 13,464 ops/s (7,196–14,669); p99 87.8–1,033.2 us |
+
+What this shows: the tick and churn rows are far outside the spread in every round, and the conclusion of the first measurement stands with the reworked registry. The 100,000-active tick is 7.0–7.7 ms here against 5.8–8.1 ms before the rework, which overlap. The queue and lock rows overlap between the two sides, so registration on those paths is not measurable on this host. The ring row is bimodal on both sides (a p99 near 90 us or near 1 ms, run by run) and decides nothing.
+
+Not measured: arm64, a host without other load, a catalog larger than 1,000,000 objects, and a snapshot restore that replaces a large catalog: `replace_all` does one store per replaced entry with the catalog's write lock and the three registry locks held, after a restore that has already decoded every object under that catalog lock.
+
+#### Raw output, three alternated rounds (`main` sources vs `e8adae95`)
+
+```text
+=== ROUND 1: main (557849b8) | load average: 9.03 7.94 8.80 ===
+=== rvisor-infra-data reaper bench (small_idle=10000, large_total=1000000, active=[1000, 100000]) ===
+Reaper tick, 10000 idle catalog                      med   0.2972 ms  (0.2884-0.6292, 5 calls)
+  seeded 1000000 idle objs in 1432.3 ms
+Reaper tick, 1000000 idle catalog                    med 102.1478 ms  (101.2220-106.8076, 5 calls)
+  seeded 1000000 objs (1000 active: 333Q/333L/334R) in 1100.8 ms
+Reaper tick, 1000000 objs (1000 active)              med 118.9933 ms  (108.5738-149.0565, 5 calls)
+  seeded 1000000 objs (100000 active: 33333Q/33333L/33334R) in 1262.5 ms
+Reaper tick, 1000000 objs (100000 active)            med 117.6885 ms  (116.1954-122.6331, 5 calls)
+
+seed_churn (1000000 objects in 1000 ns): 1008.9 ms
+Create+Delete churn (1000000 objs, 4t, reaper on)         44199 ops/s  p50=   25.2us  p99=  428.9us  max= 42843.1us  (n=40000)
+
+--- Hot paths (registration overhead, background reaper running every 25 ms) ---
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  20999 ops/s  p50=   46.1us  p99=   66.4us  max=  1034.3us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21501 ops/s  p50=   45.4us  p99=   62.9us  max=   435.6us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          15183 ops/s  p50=   61.3us  p99=   89.9us  max=  1262.4us  (n=20000)
+=== ROUND 1: this change | load average: 8.26 7.84 8.75 ===
+=== rvisor-infra-data reaper bench (small_idle=10000, large_total=1000000, active=[1000, 100000]) ===
+Reaper tick, 10000 idle catalog                      med   0.0001 ms  (0.0001-0.0020, 5 calls)
+  seeded 1000000 idle objs in 1525.1 ms
+Reaper tick, 1000000 idle catalog                    med   0.0001 ms  (0.0001-0.0019, 5 calls)
+  seeded 1000000 objs (1000 active: 333Q/333L/334R) in 1114.1 ms
+Reaper tick, 1000000 objs (1000 active)              med   0.0248 ms  (0.0218-0.1187, 5 calls)
+  seeded 1000000 objs (100000 active: 33333Q/33333L/33334R) in 1284.5 ms
+Reaper tick, 1000000 objs (100000 active)            med   6.9768 ms  (5.1212-10.9089, 5 calls)
+
+seed_churn (1000000 objects in 1000 ns): 1016.9 ms
+Create+Delete churn (1000000 objs, 4t, reaper on)        137714 ops/s  p50=   25.0us  p99=   45.6us  max=  5431.8us  (n=40000)
+
+--- Hot paths (registration overhead, background reaper running every 25 ms) ---
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21789 ops/s  p50=   44.7us  p99=   65.1us  max=   492.0us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21175 ops/s  p50=   45.9us  p99=   65.7us  max=   923.5us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          14669 ops/s  p50=   61.9us  p99=   87.8us  max=  1274.8us  (n=20000)
+=== ROUND 2: main (557849b8) | load average: 8.18 7.85 8.73 ===
+=== rvisor-infra-data reaper bench (small_idle=10000, large_total=1000000, active=[1000, 100000]) ===
+Reaper tick, 10000 idle catalog                      med   0.3289 ms  (0.2984-0.6043, 5 calls)
+  seeded 1000000 idle objs in 1456.0 ms
+Reaper tick, 1000000 idle catalog                    med 101.2953 ms  (100.2855-110.2988, 5 calls)
+  seeded 1000000 objs (1000 active: 333Q/333L/334R) in 1092.2 ms
+Reaper tick, 1000000 objs (1000 active)              med 111.5483 ms  (108.5394-115.0747, 5 calls)
+  seeded 1000000 objs (100000 active: 33333Q/33333L/33334R) in 1272.7 ms
+Reaper tick, 1000000 objs (100000 active)            med 121.3540 ms  (119.5322-126.2063, 5 calls)
+
+seed_churn (1000000 objects in 1000 ns): 1022.4 ms
+Create+Delete churn (1000000 objs, 4t, reaper on)         62714 ops/s  p50=   25.5us  p99=   49.3us  max= 42402.4us  (n=40000)
+
+--- Hot paths (registration overhead, background reaper running every 25 ms) ---
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  20973 ops/s  p50=   46.5us  p99=   67.3us  max=   671.3us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21078 ops/s  p50=   46.3us  p99=   65.0us  max=   772.0us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          10875 ops/s  p50=   61.9us  p99=  901.8us  max=  1452.1us  (n=20000)
+=== ROUND 2: this change | load average: 8.29 7.91 8.73 ===
+=== rvisor-infra-data reaper bench (small_idle=10000, large_total=1000000, active=[1000, 100000]) ===
+Reaper tick, 10000 idle catalog                      med   0.0001 ms  (0.0001-0.0016, 5 calls)
+  seeded 1000000 idle objs in 1425.1 ms
+Reaper tick, 1000000 idle catalog                    med   0.0001 ms  (0.0001-0.0018, 5 calls)
+  seeded 1000000 objs (1000 active: 333Q/333L/334R) in 1112.5 ms
+Reaper tick, 1000000 objs (1000 active)              med   0.0219 ms  (0.0215-0.1181, 5 calls)
+  seeded 1000000 objs (100000 active: 33333Q/33333L/33334R) in 1282.0 ms
+Reaper tick, 1000000 objs (100000 active)            med   7.6663 ms  (5.5134-11.0028, 5 calls)
+
+seed_churn (1000000 objects in 1000 ns): 1017.1 ms
+Create+Delete churn (1000000 objs, 4t, reaper on)        150838 ops/s  p50=   25.0us  p99=   41.5us  max=  5531.2us  (n=40000)
+
+--- Hot paths (registration overhead, background reaper running every 25 ms) ---
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21427 ops/s  p50=   45.7us  p99=   63.3us  max=   320.1us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21087 ops/s  p50=   46.3us  p99=   64.9us  max=   808.2us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          13464 ops/s  p50=   48.5us  p99=  910.9us  max=  1359.8us  (n=20000)
+=== ROUND 3: main (557849b8) | load average: 9.43 8.20 8.82 ===
+=== rvisor-infra-data reaper bench (small_idle=10000, large_total=1000000, active=[1000, 100000]) ===
+Reaper tick, 10000 idle catalog                      med   0.3014 ms  (0.2728-0.5516, 5 calls)
+  seeded 1000000 idle objs in 1429.6 ms
+Reaper tick, 1000000 idle catalog                    med 106.4400 ms  (105.8384-111.3226, 5 calls)
+  seeded 1000000 objs (1000 active: 333Q/333L/334R) in 1077.4 ms
+Reaper tick, 1000000 objs (1000 active)              med 104.3709 ms  (102.4872-110.7187, 5 calls)
+  seeded 1000000 objs (100000 active: 33333Q/33333L/33334R) in 1263.8 ms
+Reaper tick, 1000000 objs (100000 active)            med 116.6122 ms  (114.1238-125.3613, 5 calls)
+
+seed_churn (1000000 objects in 1000 ns): 1003.4 ms
+Create+Delete churn (1000000 objs, 4t, reaper on)         39715 ops/s  p50=   25.2us  p99=  448.9us  max= 42412.7us  (n=40000)
+
+--- Hot paths (registration overhead, background reaper running every 25 ms) ---
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21412 ops/s  p50=   45.7us  p99=   64.6us  max=   360.8us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21061 ops/s  p50=   46.1us  p99=   65.2us  max=   904.4us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          10803 ops/s  p50=   62.0us  p99=  912.6us  max=  1364.0us  (n=20000)
+=== ROUND 3: this change | load average: 7.67 7.89 8.70 ===
+=== rvisor-infra-data reaper bench (small_idle=10000, large_total=1000000, active=[1000, 100000]) ===
+Reaper tick, 10000 idle catalog                      med   0.0001 ms  (0.0001-0.0023, 5 calls)
+  seeded 1000000 idle objs in 1425.0 ms
+Reaper tick, 1000000 idle catalog                    med   0.0001 ms  (0.0001-0.0015, 5 calls)
+  seeded 1000000 objs (1000 active: 333Q/333L/334R) in 1079.2 ms
+Reaper tick, 1000000 objs (1000 active)              med   0.0215 ms  (0.0212-0.1083, 5 calls)
+  seeded 1000000 objs (100000 active: 33333Q/33333L/33334R) in 1272.7 ms
+Reaper tick, 1000000 objs (100000 active)            med   7.4039 ms  (6.1602-10.9826, 5 calls)
+
+seed_churn (1000000 objects in 1000 ns): 1024.8 ms
+Create+Delete churn (1000000 objs, 4t, reaper on)        145286 ops/s  p50=   24.9us  p99=   44.2us  max=  5436.4us  (n=40000)
+
+--- Hot paths (registration overhead, background reaper running every 25 ms) ---
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21474 ops/s  p50=   45.5us  p99=   62.8us  max=   849.6us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21430 ops/s  p50=   45.6us  p99=   62.5us  max=   788.7us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)           7196 ops/s  p50=   61.6us  p99= 1033.2us  max=  1389.5us  (n=20000)
+=== END | load average: 7.34 7.81 8.66 ===
+```
+
+### Decision
+
+1. **Split Active-Weak Registry + a per-entry registered state + `BTreeSet` standalone expiry** was chosen over both `HashSet<u64>` + `catalog.read()` and a universal per-kind expiry heap:
+   - Compared to `HashSet<u64>` + `catalog.read()`, `HashMap<u64, Weak<ObjectEntry>>` is **2.3x faster** at 100,000 active objects in the model (1.92 ms vs 4.42 ms) (table 4, measured at `c1a12cc5` and not rerun) and eliminates `catalog.read()` from `tick_reaper()` completely. In the rerun after the first review (`benches/reaper`), create+delete at 1,000,000 objects goes from **44,199 ops/s** (39,715–62,714) to **145,286 ops/s** (137,714–150,838) and its longest call from **42.4–42.8 ms** to **5.43–5.53 ms**; the `object_scan` rows of table 2 were not rerun.
+   - Compared to a per-kind expiry heap, a `BTreeSet` of `(expiry, object id, entry key)` is used for **immutable** standalone ephemeral expiries (O(1) peek, zero hot-path updates), while mutable primitives use a per-entry registered state (idle, registered, retired) + `HashMap<u64, Weak<ObjectEntry>>` keyed by the entry's own key (zero global lock on steady-state hot paths, avoiding ~89 ns/op serialized mutex updates, while still supporting Ring `is_cancelled()` per-tick polling and `RWLock` multi-holder TTLs without modifying `rvisor-lease`). Even at 100,000 active objects, a full tick takes **7.40 ms** (6.98–7.67 in the rerun; 5.8–8.1 before the rework), under the 25 ms interval.
+2. **No periodic full-catalog pass, and none on taking leadership**: a pass over 1,000,000 idle objects is what the tick on `main` does, 101–106 ms in the rounds after the first review, with `catalog.read()` held while it copies the entry list; creates and deletes on `main` show a 42 ms maximum in the same rounds and 5.5 ms with the registry. A periodic pass would bring that hold back and would hide a missed registration. Instead every change that gives an object something to expire registers it where it is applied (the leader's handlers, `apply_wal_command` on every node and at start-up), and a snapshot restore builds the registry from the restored objects (`restore_snapshot_unlocked`). The first version also walked the catalog once when a node took leadership without restoring a snapshot; that pass is removed, since start-up replay already relied on registration at apply and no test could tell the pass from a no-op.
+3. **#1752 attribution**: before #1752 (`4797f515`), a 1,000,000-object idle tick already took **94.7 ms** (89.6–95.6 ms) due to cloning 1M `Arc`s and scanning `by_id`. Adding #1752's per-dict `has_scan_index()` atomic read across 500,000 idle dicts added **+13.5 ms** (+8.9 to +19.8 ms per round), accounting for most of the ~20 ms step the reviewer observed.
+
+### Raw Output
+
+#### Pre-#1752 (`4797f515`) vs `main` (`557849b8`), 5 alternated rounds
+
+```text
+=== START LOAD ===
+load average: 7.97, 9.00, 7.76
+--- ROUND 1: pre-1752 (4797f515) ---
+Reaper tick, 10000 idle catalog                      med    0.241 ms  (0.210-0.415, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   95.609 ms  (95.028-100.815, 5 calls)
+--- ROUND 1: main (557849b8) ---
+Reaper tick, 10000 idle catalog                      med    0.307 ms  (0.276-0.600, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  104.495 ms  (102.726-109.740, 5 calls)
+--- ROUND 2: pre-1752 (4797f515) ---
+Reaper tick, 10000 idle catalog                      med    0.233 ms  (0.218-0.456, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   94.726 ms  (94.581-99.875, 5 calls)
+--- ROUND 2: main (557849b8) ---
+Reaper tick, 10000 idle catalog                      med    0.310 ms  (0.279-0.582, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  109.298 ms  (108.212-112.760, 5 calls)
+--- ROUND 3: pre-1752 (4797f515) ---
+Reaper tick, 10000 idle catalog                      med    0.223 ms  (0.209-0.414, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   89.626 ms  (89.174-95.607, 5 calls)
+--- ROUND 3: main (557849b8) ---
+Reaper tick, 10000 idle catalog                      med    0.295 ms  (0.280-0.550, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  109.469 ms  (109.120-114.766, 5 calls)
+--- ROUND 4: pre-1752 (4797f515) ---
+Reaper tick, 10000 idle catalog                      med    0.234 ms  (0.213-0.420, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   94.139 ms  (93.306-98.469, 5 calls)
+--- ROUND 4: main (557849b8) ---
+Reaper tick, 10000 idle catalog                      med    0.292 ms  (0.266-0.553, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  108.269 ms  (106.647-112.384, 5 calls)
+--- ROUND 5: pre-1752 (4797f515) ---
+Reaper tick, 10000 idle catalog                      med    0.231 ms  (0.219-0.426, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   95.530 ms  (94.168-100.949, 5 calls)
+--- ROUND 5: main (557849b8) ---
+Reaper tick, 10000 idle catalog                      med    0.335 ms  (0.284-0.596, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  104.926 ms  (104.415-110.384, 5 calls)
+=== END LOAD ===
+load average: 6.40, 8.49, 7.64
+```
+
+#### `benches/reaper` — `main` (`557849b8`) vs `this change`, 3 alternated rounds + design model
+
+```text
+=== ROUND 1: OLD (main 557849b8) | load average: 6.99, 5.95, 6.06 ===
+Reaper tick, 10000 idle catalog                      med    0.337 ms  (0.299-0.595, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  101.006 ms  (99.488-108.307, 5 calls)
+Reaper tick, 1000000 objs (1000 active)              med  107.224 ms  (105.329-112.607, 5 calls)
+Reaper tick, 1000000 objs (100000 active)            med  120.251 ms  (119.815-125.841, 5 calls)
+Create+Delete churn (1000000 objs, 4t, reaper on)         55146 ops/s  p50=   25.6us  p99=  353.9us  max= 51173.9us  (n=40000)
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21449 ops/s  p50=   45.5us  p99=   66.1us  max=   689.6us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21243 ops/s  p50=   45.8us  p99=   66.1us  max=   977.3us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          17515 ops/s  p50=   55.2us  p99=   83.0us  max=   903.0us  (n=20000)
+
+=== ROUND 1: NEW (this change) | load average: 7.16, 6.06, 6.10 ===
+Reaper tick, 10000 idle catalog                      med   0.0001 ms  (0.0001-0.0018, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   0.0001 ms  (0.0001-0.0014, 5 calls)
+Reaper tick, 1000000 objs (1000 active)              med   0.0244 ms  (0.0211-0.1148, 5 calls)
+Reaper tick, 1000000 objs (100000 active)            med   5.8276 ms  (4.7508-10.8266, 5 calls)
+Create+Delete churn (1000000 objs, 4t, reaper on)        138020 ops/s  p50=   25.1us  p99=   43.2us  max=  5397.1us  (n=40000)
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21406 ops/s  p50=   45.8us  p99=   63.7us  max=   286.2us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21425 ops/s  p50=   45.4us  p99=   66.6us  max=   890.2us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          14217 ops/s  p50=   61.0us  p99=  510.4us  max=  1448.4us  (n=20000)
+
+=== ROUND 2: OLD (main 557849b8) | load average: 7.06, 6.12, 6.12 ===
+Reaper tick, 10000 idle catalog                      med    0.312 ms  (0.288-0.522, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  109.751 ms  (109.424-114.807, 5 calls)
+Reaper tick, 1000000 objs (1000 active)              med  109.838 ms  (108.356-114.226, 5 calls)
+Reaper tick, 1000000 objs (100000 active)            med  122.146 ms  (121.547-128.889, 5 calls)
+Create+Delete churn (1000000 objs, 4t, reaper on)         58938 ops/s  p50=   25.9us  p99=   54.9us  max= 48490.6us  (n=40000)
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  20437 ops/s  p50=   46.6us  p99=   74.5us  max=  1240.3us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           19945 ops/s  p50=   47.1us  p99=   76.2us  max=  1117.2us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          13944 ops/s  p50=   62.3us  p99=  449.6us  max=  1366.6us  (n=20000)
+
+=== ROUND 2: NEW (this change) | load average: 9.29, 6.68, 6.30 ===
+Reaper tick, 10000 idle catalog                      med   0.0001 ms  (0.0001-0.0024, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   0.0001 ms  (0.0001-0.0021, 5 calls)
+Reaper tick, 1000000 objs (1000 active)              med   0.0218 ms  (0.0215-0.1088, 5 calls)
+Reaper tick, 1000000 objs (100000 active)            med   8.0817 ms  (6.5478-11.2844, 5 calls)
+Create+Delete churn (1000000 objs, 4t, reaper on)        131221 ops/s  p50=   25.7us  p99=   46.7us  max=  5745.2us  (n=40000)
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21177 ops/s  p50=   45.4us  p99=   67.3us  max=  1135.9us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21051 ops/s  p50=   46.6us  p99=   65.8us  max=   757.4us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)           6919 ops/s  p50=   61.6us  p99= 1058.9us  max=  1412.0us  (n=20000)
+
+=== ROUND 3: OLD (main 557849b8) | load average: 9.35, 6.89, 6.38 ===
+Reaper tick, 10000 idle catalog                      med    0.306 ms  (0.278-0.575, 5 calls)
+Reaper tick, 1000000 idle catalog                    med  109.115 ms  (108.260-112.914, 5 calls)
+Reaper tick, 1000000 objs (1000 active)              med  111.219 ms  (109.514-120.294, 5 calls)
+Reaper tick, 1000000 objs (100000 active)            med  117.013 ms  (115.839-125.996, 5 calls)
+Create+Delete churn (1000000 objs, 4t, reaper on)         58969 ops/s  p50=   25.9us  p99=  266.1us  max= 43668.5us  (n=40000)
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  21028 ops/s  p50=   46.0us  p99=   68.3us  max=  1020.4us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21059 ops/s  p50=   46.3us  p99=   66.6us  max=  1039.7us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          10717 ops/s  p50=   61.8us  p99=  842.9us  max=  1422.8us  (n=20000)
+
+=== ROUND 3: NEW (this change) | load average: 10.18, 7.25, 6.51 ===
+Reaper tick, 10000 idle catalog                      med   0.0001 ms  (0.0001-0.0016, 5 calls)
+Reaper tick, 1000000 idle catalog                    med   0.0001 ms  (0.0001-0.0014, 5 calls)
+Reaper tick, 1000000 objs (1000 active)              med   0.0209 ms  (0.0207-0.1157, 5 calls)
+Reaper tick, 1000000 objs (100000 active)            med   6.2126 ms  (5.3157-11.3688, 5 calls)
+Create+Delete churn (1000000 objs, 4t, reaper on)        146612 ops/s  p50=   24.9us  p99=   44.1us  max=  5505.8us  (n=40000)
+Hot path: Queue get+ack (MR, 64B, 1 msg)                  20788 ops/s  p50=   45.8us  p99=   67.0us  max=   992.1us  (n=50000)
+Hot path: Lock acquire+release (Exclusive, TTL)           21386 ops/s  p50=   45.9us  p99=   62.6us  max=    99.4us  (n=50000)
+Hot path: Ring long-poll (RVRP park + wake, 64B)          14915 ops/s  p50=   61.4us  p99=   94.6us  max=  1279.7us  (n=20000)
+
+=== DESIGN MODEL (3 rounds, load 8.61-9.06) ===
+--- ROUND 1 (load 9.06) ---
+Safety-net non-cloning full scan (1000000 idle)      med   48.650 ms  (48.252-50.225, 5 calls)
+Model Active-Weak (1000000 total, 1000 active)       med    0.017 ms  (0.017-0.019, 5 calls)
+Model Active-ID+cat (1000000 total, 1000 active)     med    0.023 ms  (0.022-0.038, 5 calls)
+Model Expiry-Heap peek (1000000 total, 1000 active)  med    0.000 ms  (0.000-0.000, 5 calls)
+Model Active-Weak (1000000 total, 100000 active)     med    1.867 ms  (1.809-3.221, 5 calls)
+Model Active-ID+cat (1000000 total, 100000 active)   med    4.423 ms  (4.177-5.605, 5 calls)
+Model Expiry-Heap peek (1000000 total, 100000 active) med    0.000 ms  (0.000-0.001, 5 calls)
+Model Expiry-Heap per-op update (100k heap, 1t)      med     89.4 ns/op (88.8-91.8, 5x100k)
+--- ROUND 2 (load 9.06) ---
+Safety-net non-cloning full scan (1000000 idle)      med   50.732 ms  (50.443-53.218, 5 calls)
+Model Active-Weak (1000000 total, 1000 active)       med    0.016 ms  (0.016-0.019, 5 calls)
+Model Active-ID+cat (1000000 total, 1000 active)     med    0.022 ms  (0.021-0.023, 5 calls)
+Model Expiry-Heap peek (1000000 total, 1000 active)  med    0.000 ms  (0.000-0.000, 5 calls)
+Model Active-Weak (1000000 total, 100000 active)     med    1.949 ms  (1.863-3.004, 5 calls)
+Model Active-ID+cat (1000000 total, 100000 active)   med    4.540 ms  (4.402-5.403, 5 calls)
+Model Expiry-Heap peek (1000000 total, 100000 active) med    0.000 ms  (0.000-0.001, 5 calls)
+Model Expiry-Heap per-op update (100k heap, 1t)      med     88.2 ns/op (87.8-92.1, 5x100k)
+--- ROUND 3 (load 8.66) ---
+Safety-net non-cloning full scan (1000000 idle)      med   50.123 ms  (49.850-51.934, 5 calls)
+Model Active-Weak (1000000 total, 1000 active)       med    0.017 ms  (0.017-0.019, 5 calls)
+Model Active-ID+cat (1000000 total, 1000 active)     med    0.022 ms  (0.022-0.024, 5 calls)
+Model Expiry-Heap peek (1000000 total, 1000 active)  med    0.000 ms  (0.000-0.000, 5 calls)
+Model Active-Weak (1000000 total, 100000 active)     med    1.916 ms  (1.907-3.151, 5 calls)
+Model Active-ID+cat (1000000 total, 100000 active)   med    4.361 ms  (4.220-5.375, 5 calls)
+Model Expiry-Heap peek (1000000 total, 100000 active) med    0.000 ms  (0.000-0.002, 5 calls)
+Model Expiry-Heap per-op update (100k heap, 1t)      med     89.1 ns/op (88.0-90.9, 5x100k)
+```
+
+#### `benches/object_scan` — `main` (`557849b8`) vs `this change`, 3 alternated rounds (load 5.52–6.77)
+
+```text
+=== OBJECT_SCAN ROUND 1: OLD (main 557849b8) | load average: 6.51, 6.78, 6.40 ===
+Reaper tick, 1000000-object catalog              med  101.692 ms  (97.787-110.180, 5 calls)
+Create+Delete churn (4t, no viewer)               36364 ops/s  p50=   25.1us  p99=  432.8us  max= 41910.5us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               24543 ops/s  p50=   26.3us  p99=  609.9us  max= 44029.0us  (n=40000)
+Reaper tick, 10k catalog                         med    0.294 ms  (0.279-0.521, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     151377 ops/s  p50=   24.6us  p99=   42.7us  max=  5284.5us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     133543 ops/s  p50=   24.6us  p99=   63.6us  max=  5250.3us  (n=40000)
+
+=== OBJECT_SCAN ROUND 1: NEW (this change) | load average: 6.77, 6.81, 6.42 ===
+Reaper tick, 1000000-object catalog              med    0.000 ms  (0.000-0.002, 5 calls)
+Create+Delete churn (4t, no viewer)              120317 ops/s  p50=   25.0us  p99=   74.8us  max=   618.1us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               95728 ops/s  p50=   25.1us  p99=  415.5us  max=  3039.6us  (n=40000)
+Reaper tick, 10k catalog                         med    0.000 ms  (0.000-0.002, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     133548 ops/s  p50=   24.6us  p99=   44.7us  max=  5139.7us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     124485 ops/s  p50=   24.8us  p99=   54.1us  max=  4601.1us  (n=40000)
+
+=== OBJECT_SCAN ROUND 2: OLD (main 557849b8) | load average: 6.44, 6.74, 6.40 ===
+Reaper tick, 1000000-object catalog              med  103.556 ms  (102.518-109.829, 5 calls)
+Create+Delete churn (4t, no viewer)               48375 ops/s  p50=   25.0us  p99=  424.1us  max= 42677.2us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               26609 ops/s  p50=   25.6us  p99=  716.8us  max= 43399.3us  (n=40000)
+Reaper tick, 10k catalog                         med    0.302 ms  (0.285-0.577, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     101782 ops/s  p50=   24.2us  p99=  337.8us  max=  5516.9us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     110735 ops/s  p50=   24.9us  p99=  347.5us  max=  3072.7us  (n=40000)
+
+=== OBJECT_SCAN ROUND 2: NEW (this change) | load average: 6.26, 6.67, 6.38 ===
+Reaper tick, 1000000-object catalog              med    0.000 ms  (0.000-0.002, 5 calls)
+Create+Delete churn (4t, no viewer)              142414 ops/s  p50=   24.9us  p99=   44.4us  max=  3622.2us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               91298 ops/s  p50=   25.5us  p99=  388.7us  max=  1619.4us  (n=40000)
+Reaper tick, 10k catalog                         med    0.000 ms  (0.000-0.002, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     137731 ops/s  p50=   25.0us  p99=   43.0us  max=  4864.4us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     131529 ops/s  p50=   24.8us  p99=   58.5us  max=  3446.5us  (n=40000)
+
+=== OBJECT_SCAN ROUND 3: OLD (main 557849b8) | load average: 5.54, 6.49, 6.33 ===
+Reaper tick, 1000000-object catalog              med  110.092 ms  (108.669-112.953, 5 calls)
+Create+Delete churn (4t, no viewer)               44702 ops/s  p50=   25.3us  p99=  429.9us  max= 43045.9us  (n=40000)
+Create+Delete churn (4t + 1 viewer)               29510 ops/s  p50=   27.9us  p99=  520.5us  max= 42867.3us  (n=40000)
+Reaper tick, 10k catalog                         med    0.305 ms  (0.276-0.478, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     137502 ops/s  p50=   24.6us  p99=   48.8us  max=  5868.6us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     131686 ops/s  p50=   25.4us  p99=   63.0us  max=  3921.3us  (n=40000)
+
+=== OBJECT_SCAN ROUND 3: NEW (this change) | load average: 6.04, 6.54, 6.35 ===
+Reaper tick, 1000000-object catalog              med    0.000 ms  (0.000-0.002, 5 calls)
+Create+Delete churn (4t, no viewer)              138809 ops/s  p50=   25.2us  p99=   43.9us  max=  1336.5us  (n=40000)
+Create+Delete churn (4t + 1 viewer)              105073 ops/s  p50=   25.4us  p99=  103.0us  max=  1721.6us  (n=40000)
+Reaper tick, 10k catalog                         med    0.000 ms  (0.000-0.002, 5 calls)
+Create+Delete churn, 10k catalog (4t, no viewer)     137852 ops/s  p50=   24.5us  p99=   46.5us  max=  5796.2us  (n=40000)
+Create+Delete churn, 10k catalog (4t + 1 viewer)     130405 ops/s  p50=   24.9us  p99=   65.2us  max=  4274.8us  (n=40000)
+
+## One object, many clients: the gate held only until a write has its place in the log (#1941)
+
+The change this measures: in Raft mode `RingAppend`, `DictPut`, `DictDelete`, unbounded `CounterAdd`, `QueuePut`, the one-call `QueueGet`, `QueueAck` and the reaper's expiry flush hold the object's durable gate only while the write is validated and submitted, wait for the commit outside it, and are applied in submission order. The acknowledgment is where it was: after the Raft commit, same quorum, same `fdatasync` on each member. The same change replaces the scan in `replay_ack_seqs` and `replay_expire_seqs` (a front pop or a binary search in place of a pass over the queue), which is what the removal rows show at one client.
+
+- **Command**: `cargo bench -p rvisor-infra-data --bench shared_object`
+- **`head`**: `4c0e1610`. **`base`**: `3304ebd0`, the record above (the two differ only in `crates/rvisor-infra-data` and `crates/rvisor-infra-log`; the bench file is the same).
+- The two binaries were built once each and run in alternation, three rounds, in one sitting.
+- **Toolchain & profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (release).
+- **Machine**: shared AWS Linux `x86_64` host (`Linux 7.0.0-1014-aws`, `Intel(R) Xeon(R) Platinum 8488C`, 64 logical CPUs), three members on loopback, each with its log on the host's disk. 1-minute load average 5.6 to 11.2, recorded with each run below.
+
+Ranges are over the three rounds. `gate` and `commit` are per durable write on the leader.
+
+| row | clients | ops/s, base | ops/s, head | client p99 ms, base | client p99 ms, head | gate ms, base | gate ms, head | commit ms, base | commit ms, head |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `counter_add` | 1 | 185 to 194 | 183 to 200 | 7.6 to 7.9 | 6.4 to 8.3 | 0.00 to 0.00 | 0.00 to 0.00 | 4.9 to 5.0 | 4.7 to 5.1 |
+| `counter_add` | 16 | 199 to 212 | 2,029 to 2,060 | 152.8 to 160.2 | 10.9 to 11.3 | 70.67 to 75.39 | 0.02 to 0.03 | 4.7 to 5.0 | 7.2 to 7.3 |
+| `counter_add` | 64 | 212 to 230 | 7,147 to 7,941 | 638.2 to 963.5 | 12.0 to 12.9 | 274.32 to 297.17 | 0.21 to 0.28 | 4.5 to 4.9 | 7.1 to 8.0 |
+| `counter_add_own_object` | 1 | 187 to 199 | 179 to 194 | 7.3 to 8.7 | 7.5 to 8.6 | 0.00 to 0.00 | 0.00 to 0.00 | 4.7 to 5.0 | 4.9 to 5.2 |
+| `counter_add_own_object` | 16 | 2,052 to 2,145 | 1,995 to 2,136 | 10.4 to 12.4 | 10.1 to 11.6 | 0.00 to 0.00 | 0.00 to 0.00 | 7.1 to 7.5 | 7.1 to 7.7 |
+| `counter_add_own_object` | 64 | 7,677 to 8,395 | 7,153 to 7,659 | 10.2 to 12.3 | 10.8 to 12.1 | 0.00 to 0.00 | 0.00 to 0.00 | 7.5 to 8.2 | 8.2 to 8.8 |
+| `dict_put` | 1 | 179 to 196 | 189 to 197 | 7.6 to 8.2 | 7.6 to 7.9 | 0.00 to 0.00 | 0.00 to 0.00 | 4.7 to 5.2 | 4.8 to 4.9 |
+| `dict_put` | 16 | 203 to 211 | 1,842 to 1,942 | 150.1 to 164.9 | 10.1 to 11.2 | 70.83 to 73.62 | 0.01 to 0.04 | 4.7 to 4.9 | 7.7 to 8.0 |
+| `dict_put` | 64 | 217 to 232 | 6,548 to 6,818 | 643.8 to 866.3 | 13.3 to 13.7 | 271.37 to 291.25 | 0.25 to 0.26 | 4.5 to 4.8 | 8.3 to 8.7 |
+| `queue_put` | 1 | 193 to 202 | 187 to 190 | 7.3 to 7.8 | 7.8 to 8.0 | 0.00 to 0.00 | 0.00 to 0.00 | 4.6 to 4.8 | 4.9 to 5.0 |
+| `queue_put` | 16 | 205 to 231 | 1,716 to 1,932 | 152.2 to 207.1 | 11.1 to 12.4 | 64.70 to 72.87 | 0.03 to 0.05 | 4.3 to 4.8 | 7.7 to 8.7 |
+| `queue_put` | 64 | 221 to 236 | 6,598 to 6,869 | 852.4 to 1227.1 | 13.7 to 13.7 | 266.83 to 284.17 | 0.23 to 0.28 | 4.4 to 4.7 | 8.3 to 8.6 |
+| `queue_get_ack` | 1 | 90 to 99 | 142 to 152 | 12.3 to 13.8 | 8.1 to 10.0 | 0.00 to 0.00 | 0.00 to 0.00 | 7.9 to 8.9 | 4.6 to 5.1 |
+| `queue_get_ack` | 16 | 135 to 140 | 1,366 to 1,481 | 123.3 to 131.2 | 16.6 to 19.7 | 103.45 to 107.30 | 0.04 to 0.08 | 7.2 to 7.5 | 6.4 to 7.3 |
+| `queue_get_ack` | 64 | 146 to 153 | 4,438 to 4,610 | 487.4 to 509.8 | 20.0 to 20.9 | 406.47 to 428.93 | 0.32 to 0.34 | 7.0 to 7.5 | 6.6 to 6.8 |
+| `queue_get_one_call` | 1 | 128 to 129 | 187 to 198 | 10.6 to 11.6 | 7.6 to 8.1 | 0.00 to 0.00 | 0.00 to 0.00 | 7.4 to 7.5 | 4.7 to 5.0 |
+| `queue_get_one_call` | 16 | 135 to 140 | 2,055 to 2,106 | 226.0 to 239.8 | 10.2 to 11.9 | 106.51 to 111.16 | 0.03 to 0.04 | 7.2 to 7.5 | 7.1 to 7.2 |
+| `queue_get_one_call` | 64 | 145 to 150 | 7,289 to 7,549 | 953.0 to 1380.3 | 12.7 to 13.2 | 421.29 to 435.98 | 0.33 to 0.38 | 7.3 to 7.6 | 7.3 to 7.7 |
+
+What this shows:
+
+- **One object is no longer limited to one commit at a time.** At 16 clients the shared-object rows go from 199 to 231 operations a second (135 to 140 for the removals) to 1,366 to 2,106, and at 64 clients from 145 to 236 to 4,438 to 7,941; the wait for the gate goes from 65 to 436 ms to under 0.4 ms. The ranges of base and head do not come near each other on any of these rows.
+- **One object now commits what one object per client commits**: `counter_add` at 64 clients is 7,147 to 7,941 on one counter against 7,153 to 7,659 on 64 counters. The limit is the Raft group: a commit shared by 16 or 64 writers takes 6.4 to 8.7 ms against 4.6 to 5.2 alone.
+- **Removals at one client are faster as well** (`queue_get_one_call` 128 to 129, then 187 to 198; commit 7.4 to 7.5 ms, then 4.7 to 5.0): with nobody waiting for the gate this is the replay scan, which on the base walked the queue for each removal on every member.
+- **One counter per client at 64 clients: lower on the head in these three rounds, not in ten.** Here it is 7,153 to 7,659 against 7,677 to 8,395, the head lower in each round. Writes to different objects never waited for a gate, so they gain nothing and pay for the bookkeeping (a slot in the object's apply queue, a pending proposal looked up by token). That row alone was then run ten more times in alternation with the same two binaries (below): base 7,411 to 8,236, head 7,268 to 8,264, the head ahead in 3 rounds of 10, means 7,931 and 7,813. The spread of either is several times the gap between them, so no difference is established.
+
+What it does not show: anything across machines (loopback hides the network round trip that a commit adds on a fleet), arm64, or a quiet host. The single-run numbers posted on #1941 for `08ac91a8` agree with these.
+
+Decided: writes to one object share a commit (the shared-object rows). Nothing is decided about one object per client: the three rounds suggested a cost of a few percent at 64 clients and ten rounds do not confirm one.
+
+### Raw output, ten more alternated rounds of `counter_add_own_object` at 64 clients
+
+Same two binaries, later the same day: `shared_object --bench --ops counter_add_own_object --clients 64`, base then head, ten times.
+
+```text
+=== ROUND 1: base | load average (1 min): 3.42 ===
+counter_add_own_object clients=64  ops/s=    7411 client mean_us=    8635 p50_us=   8332 p99_us=  13732 | gate_us=       0 commit_us=   8471 rest_us=    164 | commits=14872 gate_waits=14869 errors=0
+=== ROUND 1: head | load average (1 min): 3.71 ===
+counter_add_own_object clients=64  ops/s=    7586 client mean_us=    8436 p50_us=   8222 p99_us=  12717 | gate_us=       0 commit_us=   8245 rest_us=    191 | commits=15204 gate_waits=15143 errors=0
+=== ROUND 2: base | load average (1 min): 3.71 ===
+counter_add_own_object clients=64  ops/s=    7760 client mean_us=    8246 p50_us=   7991 p99_us=  12161 | gate_us=       0 commit_us=   8058 rest_us=    189 | commits=15555 gate_waits=15533 errors=0
+=== ROUND 2: head | load average (1 min): 5.17 ===
+counter_add_own_object clients=64  ops/s=    7414 client mean_us=    8631 p50_us=   8718 p99_us=  11652 | gate_us=       0 commit_us=   8402 rest_us=    230 | commits=14865 gate_waits=14851 errors=0
+=== ROUND 3: base | load average (1 min): 5.17 ===
+counter_add_own_object clients=64  ops/s=    7615 client mean_us=    8404 p50_us=   8277 p99_us=  12389 | gate_us=       0 commit_us=   8246 rest_us=    157 | commits=15253 gate_waits=15231 errors=0
+=== ROUND 3: head | load average (1 min): 5.24 ===
+counter_add_own_object clients=64  ops/s=    7836 client mean_us=    8167 p50_us=   8006 p99_us=  12660 | gate_us=       0 commit_us=   7978 rest_us=    189 | commits=15702 gate_waits=15668 errors=0
+=== ROUND 4: base | load average (1 min): 5.86 ===
+counter_add_own_object clients=64  ops/s=    8236 client mean_us=    7770 p50_us=   7499 p99_us=  11371 | gate_us=       0 commit_us=   7563 rest_us=    206 | commits=16520 gate_waits=16517 errors=0
+=== ROUND 4: head | load average (1 min): 5.86 ===
+counter_add_own_object clients=64  ops/s=    8141 client mean_us=    7860 p50_us=   7597 p99_us=  10907 | gate_us=       0 commit_us=   7689 rest_us=    171 | commits=16294 gate_waits=16292 errors=0
+=== ROUND 5: base | load average (1 min): 5.87 ===
+counter_add_own_object clients=64  ops/s=    8129 client mean_us=    7872 p50_us=   7772 p99_us=  10676 | gate_us=       0 commit_us=   7706 rest_us=    166 | commits=16267 gate_waits=16240 errors=0
+=== ROUND 5: head | load average (1 min): 5.87 ===
+counter_add_own_object clients=64  ops/s=    8065 client mean_us=    7934 p50_us=   7843 p99_us=  10804 | gate_us=       0 commit_us=   7751 rest_us=    184 | commits=16137 gate_waits=16137 errors=0
+=== ROUND 6: base | load average (1 min): 6.76 ===
+counter_add_own_object clients=64  ops/s=    8194 client mean_us=    7810 p50_us=   7732 p99_us=  10956 | gate_us=       0 commit_us=   7599 rest_us=    211 | commits=16399 gate_waits=16396 errors=0
+=== ROUND 6: head | load average (1 min): 6.76 ===
+counter_add_own_object clients=64  ops/s=    8264 client mean_us=    7744 p50_us=   7727 p99_us=  10629 | gate_us=       0 commit_us=   7542 rest_us=    202 | commits=16555 gate_waits=16539 errors=0
+=== ROUND 7: base | load average (1 min): 6.78 ===
+counter_add_own_object clients=64  ops/s=    8011 client mean_us=    7988 p50_us=   7888 p99_us=  10912 | gate_us=       0 commit_us=   7784 rest_us=    204 | commits=16060 gate_waits=16049 errors=0
+=== ROUND 7: head | load average (1 min): 6.80 ===
+counter_add_own_object clients=64  ops/s=    7902 client mean_us=    8098 p50_us=   7969 p99_us=  11415 | gate_us=       0 commit_us=   7930 rest_us=    168 | commits=15830 gate_waits=15818 errors=0
+=== ROUND 8: base | load average (1 min): 6.80 ===
+counter_add_own_object clients=64  ops/s=    8064 client mean_us=    7936 p50_us=   7696 p99_us=  11004 | gate_us=       0 commit_us=   7789 rest_us=    147 | commits=16193 gate_waits=16177 errors=0
+=== ROUND 8: head | load average (1 min): 6.73 ===
+counter_add_own_object clients=64  ops/s=    7899 client mean_us=    8102 p50_us=   8175 p99_us=  10794 | gate_us=       0 commit_us=   7926 rest_us=    175 | commits=15814 gate_waits=15806 errors=0
+=== ROUND 9: base | load average (1 min): 6.73 ===
+counter_add_own_object clients=64  ops/s=    8034 client mean_us=    7965 p50_us=   7754 p99_us=  11229 | gate_us=       0 commit_us=   7778 rest_us=    187 | commits=16087 gate_waits=16087 errors=0
+=== ROUND 9: head | load average (1 min): 6.76 ===
+counter_add_own_object clients=64  ops/s=    7756 client mean_us=    8251 p50_us=   8146 p99_us=  11258 | gate_us=       0 commit_us=   8101 rest_us=    150 | commits=15552 gate_waits=15547 errors=0
+=== ROUND 10: base | load average (1 min): 6.78 ===
+counter_add_own_object clients=64  ops/s=    7856 client mean_us=    8146 p50_us=   8022 p99_us=  11875 | gate_us=       0 commit_us=   7996 rest_us=    149 | commits=15737 gate_waits=15737 errors=0
+=== ROUND 10: head | load average (1 min): 6.78 ===
+counter_add_own_object clients=64  ops/s=    7268 client mean_us=    8805 p50_us=   9005 p99_us=  12928 | gate_us=       0 commit_us=   8612 rest_us=    193 | commits=14557 gate_waits=14552 errors=0
+```
+
+### Raw output, three alternated rounds (`base` `3304ebd0`, `head` `4c0e1610`)
+
+```text
+=== ROUND 1: base | load average: 11.24 8.04 7.68 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     185 client mean_us=    5400 p50_us=   5242 p99_us=   7936 | gate_us=       0 commit_us=   5034 rest_us=    365 | commits=372 gate_waits=372 errors=0
+counter_add        clients=4   ops/s=     197 client mean_us=   20282 p50_us=  19844 p99_us=  58851 | gate_us=   15004 commit_us=   4949 rest_us=    330 | commits=396 gate_waits=396 errors=0
+counter_add        clients=8   ops/s=     202 client mean_us=   39591 p50_us=  40141 p99_us=  99358 | gate_us=   34408 commit_us=   4868 rest_us=    316 | commits=409 gate_waits=409 errors=0
+counter_add        clients=16  ops/s=     199 client mean_us=   80532 p50_us=  82022 p99_us= 160236 | gate_us=   75392 commit_us=   4989 rest_us=    151 | commits=407 gate_waits=406 errors=0
+counter_add        clients=64  ops/s=     212 client mean_us=  301737 p50_us= 324381 p99_us= 963514 | gate_us=  297165 commit_us=   4948 rest_us=   -376 | commits=459 gate_waits=458 errors=0
+counter_add_own_object clients=1   ops/s=     187 client mean_us=    5346 p50_us=   5049 p99_us=   8685 | gate_us=       0 commit_us=   5021 rest_us=    325 | commits=375 gate_waits=375 errors=0
+counter_add_own_object clients=4   ops/s=     548 client mean_us=    7292 p50_us=   7002 p99_us=  11858 | gate_us=       0 commit_us=   6937 rest_us=    355 | commits=1098 gate_waits=1098 errors=0
+counter_add_own_object clients=8   ops/s=    1101 client mean_us=    7268 p50_us=   7045 p99_us=  10046 | gate_us=       0 commit_us=   6926 rest_us=    342 | commits=2206 gate_waits=2206 errors=0
+counter_add_own_object clients=16  ops/s=    2052 client mean_us=    7796 p50_us=   7270 p99_us=  12392 | gate_us=       0 commit_us=   7481 rest_us=    314 | commits=4112 gate_waits=4112 errors=0
+counter_add_own_object clients=64  ops/s=    8395 client mean_us=    7623 p50_us=   7676 p99_us=  10193 | gate_us=       0 commit_us=   7488 rest_us=    135 | commits=16836 gate_waits=16778 errors=0
+dict_put           clients=1   ops/s=     194 client mean_us=    5165 p50_us=   5095 p99_us=   7629 | gate_us=       0 commit_us=   4827 rest_us=    337 | commits=388 gate_waits=388 errors=0
+dict_put           clients=4   ops/s=     208 client mean_us=   19193 p50_us=  19548 p99_us=  41624 | gate_us=   14184 commit_us=   4671 rest_us=    337 | commits=419 gate_waits=419 errors=0
+dict_put           clients=8   ops/s=     213 client mean_us=   37634 p50_us=  37846 p99_us=  74346 | gate_us=   32766 commit_us=   4619 rest_us=    249 | commits=429 gate_waits=428 errors=0
+dict_put           clients=16  ops/s=     211 client mean_us=   75671 p50_us=  77485 p99_us= 164883 | gate_us=   70835 commit_us=   4697 rest_us=    139 | commits=431 gate_waits=430 errors=0
+dict_put           clients=64  ops/s=     232 client mean_us=  275561 p50_us= 290378 p99_us= 643821 | gate_us=  271368 commit_us=   4470 rest_us=   -276 | commits=496 gate_waits=495 errors=0
+queue_put          clients=1   ops/s=     202 client mean_us=    4942 p50_us=   4904 p99_us=   7262 | gate_us=       0 commit_us=   4612 rest_us=    329 | commits=405 gate_waits=405 errors=0
+queue_put          clients=4   ops/s=     212 client mean_us=   18839 p50_us=  18986 p99_us=  35857 | gate_us=   13950 commit_us=   4574 rest_us=    316 | commits=427 gate_waits=426 errors=0
+queue_put          clients=8   ops/s=     215 client mean_us=   37198 p50_us=  36437 p99_us=  75234 | gate_us=   32326 commit_us=   4568 rest_us=    304 | commits=434 gate_waits=434 errors=0
+queue_put          clients=16  ops/s=     231 client mean_us=   69134 p50_us=  71405 p99_us= 207051 | gate_us=   64701 commit_us=   4286 rest_us=    147 | commits=471 gate_waits=470 errors=0
+queue_put          clients=64  ops/s=     236 client mean_us=  270955 p50_us= 282296 p99_us= 852384 | gate_us=  266830 commit_us=   4377 rest_us=   -252 | commits=505 gate_waits=504 errors=0
+queue_get_ack      clients=1   ops/s=      97 client mean_us=   10344 p50_us=  10372 p99_us=  13067 | gate_us=       0 commit_us=   8379 rest_us=   1965 | commits=194 gate_waits=194 errors=0
+queue_get_ack      clients=4   ops/s=     139 client mean_us=   28787 p50_us=  28570 p99_us=  36955 | gate_us=   18056 commit_us=   7108 rest_us=   3624 | commits=280 gate_waits=280 errors=0
+queue_get_ack      clients=8   ops/s=     135 client mean_us=   59147 p50_us=  60354 p99_us=  63825 | gate_us=   48089 commit_us=   7329 rest_us=   3728 | commits=274 gate_waits=274 errors=0
+queue_get_ack      clients=16  ops/s=     139 client mean_us=  115372 p50_us= 118651 p99_us= 126793 | gate_us=  104607 commit_us=   7256 rest_us=   3509 | commits=285 gate_waits=285 errors=0
+queue_get_ack      clients=64  ops/s=     153 client mean_us=  416777 p50_us= 452373 p99_us= 487351 | gate_us=  406466 commit_us=   7021 rest_us=   3290 | commits=341 gate_waits=341 errors=0
+queue_get_one_call clients=1   ops/s=     129 client mean_us=    7735 p50_us=   7393 p99_us=  11612 | gate_us=       0 commit_us=   7392 rest_us=    343 | commits=259 gate_waits=258 errors=0
+queue_get_one_call clients=4   ops/s=     137 client mean_us=   29297 p50_us=  29525 p99_us=  55221 | gate_us=   21816 commit_us=   7224 rest_us=    257 | commits=275 gate_waits=274 errors=0
+queue_get_one_call clients=8   ops/s=     137 client mean_us=   58304 p50_us=  58809 p99_us= 113522 | gate_us=   50709 commit_us=   7254 rest_us=    341 | commits=278 gate_waits=278 errors=0
+queue_get_one_call clients=16  ops/s=     135 client mean_us=  118568 p50_us= 122132 p99_us= 239785 | gate_us=  111160 commit_us=   7478 rest_us=    -71 | commits=278 gate_waits=277 errors=0
+queue_get_one_call clients=64  ops/s=     150 client mean_us=  427568 p50_us= 462134 p99_us= 953006 | gate_us=  421292 commit_us=   7259 rest_us=   -983 | commits=333 gate_waits=332 errors=0
+=== ROUND 1: head | load average: 6.33 7.53 7.59 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     183 client mean_us=    5474 p50_us=   5292 p99_us=   8265 | gate_us=       0 commit_us=   5143 rest_us=    330 | commits=366 gate_waits=366 errors=0
+counter_add        clients=4   ops/s=     522 client mean_us=    7656 p50_us=   7241 p99_us=  11681 | gate_us=       3 commit_us=   7264 rest_us=    389 | commits=1046 gate_waits=1046 errors=0
+counter_add        clients=8   ops/s=    1092 client mean_us=    7327 p50_us=   7125 p99_us=  10229 | gate_us=       9 commit_us=   6909 rest_us=    409 | commits=2185 gate_waits=2182 errors=0
+counter_add        clients=16  ops/s=    2060 client mean_us=    7768 p50_us=   7494 p99_us=  11164 | gate_us=      24 commit_us=   7211 rest_us=    533 | commits=4128 gate_waits=4126 errors=0
+counter_add        clients=64  ops/s=    7941 client mean_us=    8058 p50_us=   7954 p99_us=  12044 | gate_us=     221 commit_us=   7062 rest_us=    776 | commits=15898 gate_waits=15892 errors=0
+counter_add_own_object clients=1   ops/s=     188 client mean_us=    5313 p50_us=   5243 p99_us=   7505 | gate_us=       0 commit_us=   4992 rest_us=    321 | commits=377 gate_waits=377 errors=0
+counter_add_own_object clients=4   ops/s=     532 client mean_us=    7521 p50_us=   7473 p99_us=   9902 | gate_us=       0 commit_us=   7131 rest_us=    390 | commits=1066 gate_waits=1066 errors=0
+counter_add_own_object clients=8   ops/s=    1040 client mean_us=    7692 p50_us=   7534 p99_us=   9871 | gate_us=       0 commit_us=   7319 rest_us=    373 | commits=2082 gate_waits=2080 errors=0
+counter_add_own_object clients=16  ops/s=    2136 client mean_us=    7489 p50_us=   7421 p99_us=  10054 | gate_us=       0 commit_us=   7123 rest_us=    366 | commits=4279 gate_waits=4279 errors=0
+counter_add_own_object clients=64  ops/s=    7659 client mean_us=    8355 p50_us=   8576 p99_us=  10791 | gate_us=       0 commit_us=   8194 rest_us=    161 | commits=15334 gate_waits=15327 errors=0
+dict_put           clients=1   ops/s=     196 client mean_us=    5101 p50_us=   4996 p99_us=   7864 | gate_us=       0 commit_us=   4853 rest_us=    248 | commits=393 gate_waits=393 errors=0
+dict_put           clients=4   ops/s=     506 client mean_us=    7902 p50_us=   7567 p99_us=  10240 | gate_us=       5 commit_us=   7531 rest_us=    366 | commits=1015 gate_waits=1015 errors=0
+dict_put           clients=8   ops/s=     990 client mean_us=    8082 p50_us=   7996 p99_us=  10387 | gate_us=      13 commit_us=   7615 rest_us=    455 | commits=1984 gate_waits=1984 errors=0
+dict_put           clients=16  ops/s=    1930 client mean_us=    8291 p50_us=   8004 p99_us=  11213 | gate_us=      19 commit_us=   7704 rest_us=    567 | commits=3869 gate_waits=3869 errors=0
+dict_put           clients=64  ops/s=    6548 client mean_us=    9774 p50_us=   9707 p99_us=  13619 | gate_us=     257 commit_us=   8665 rest_us=    852 | commits=13122 gate_waits=13108 errors=0
+queue_put          clients=1   ops/s=     187 client mean_us=    5344 p50_us=   5201 p99_us=   7894 | gate_us=       0 commit_us=   4954 rest_us=    390 | commits=375 gate_waits=375 errors=0
+queue_put          clients=4   ops/s=     509 client mean_us=    7862 p50_us=   7476 p99_us=  10671 | gate_us=      12 commit_us=   7460 rest_us=    390 | commits=1020 gate_waits=1019 errors=0
+queue_put          clients=8   ops/s=     982 client mean_us=    8148 p50_us=   7730 p99_us=  13137 | gate_us=      22 commit_us=   7709 rest_us=    417 | commits=1968 gate_waits=1967 errors=0
+queue_put          clients=16  ops/s=    1716 client mean_us=    9320 p50_us=   9737 p99_us=  11281 | gate_us=      32 commit_us=   8726 rest_us=    562 | commits=3440 gate_waits=3440 errors=0
+queue_put          clients=64  ops/s=    6786 client mean_us=    9431 p50_us=   9366 p99_us=  13685 | gate_us=     266 commit_us=   8338 rest_us=    826 | commits=13604 gate_waits=13599 errors=0
+queue_get_ack      clients=1   ops/s=     142 client mean_us=    7023 p50_us=   6839 p99_us=   9986 | gate_us=       0 commit_us=   5069 rest_us=   1954 | commits=285 gate_waits=285 errors=0
+queue_get_ack      clients=4   ops/s=     440 client mean_us=    9091 p50_us=   9493 p99_us=  13622 | gate_us=      12 commit_us=   6061 rest_us=   3018 | commits=882 gate_waits=882 errors=0
+queue_get_ack      clients=8   ops/s=     778 client mean_us=   10278 p50_us=  10170 p99_us=  15204 | gate_us=      50 commit_us=   6724 rest_us=   3503 | commits=1559 gate_waits=1559 errors=0
+queue_get_ack      clients=16  ops/s=    1366 client mean_us=   11716 p50_us=  11367 p99_us=  19721 | gate_us=      78 commit_us=   7307 rest_us=   4331 | commits=2735 gate_waits=2735 errors=0
+queue_get_ack      clients=64  ops/s=    4604 client mean_us=   13901 p50_us=  13915 p99_us=  20040 | gate_us=     320 commit_us=   6561 rest_us=   7020 | commits=9232 gate_waits=9232 errors=0
+queue_get_one_call clients=1   ops/s=     187 client mean_us=    5349 p50_us=   5294 p99_us=   8089 | gate_us=       0 commit_us=   5021 rest_us=    327 | commits=375 gate_waits=375 errors=0
+queue_get_one_call clients=4   ops/s=     536 client mean_us=    7469 p50_us=   7404 p99_us=  10004 | gate_us=       5 commit_us=   7078 rest_us=    385 | commits=1072 gate_waits=1072 errors=0
+queue_get_one_call clients=8   ops/s=     984 client mean_us=    8127 p50_us=   7715 p99_us=  11479 | gate_us=      30 commit_us=   7660 rest_us=    438 | commits=1974 gate_waits=1973 errors=0
+queue_get_one_call clients=16  ops/s=    2055 client mean_us=    7784 p50_us=   7527 p99_us=  10485 | gate_us=      36 commit_us=   7213 rest_us=    536 | commits=4118 gate_waits=4117 errors=0
+queue_get_one_call clients=64  ops/s=    7549 client mean_us=    8477 p50_us=   8362 p99_us=  12948 | gate_us=     375 commit_us=   7278 rest_us=    824 | commits=15113 gate_waits=15110 errors=0
+=== ROUND 2: base | load average: 6.60 7.20 7.46 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     194 client mean_us=    5156 p50_us=   5098 p99_us=   7556 | gate_us=       0 commit_us=   4858 rest_us=    298 | commits=388 gate_waits=388 errors=0
+counter_add        clients=4   ops/s=     203 client mean_us=   19677 p50_us=  19671 p99_us=  48406 | gate_us=   14556 commit_us=   4796 rest_us=    325 | commits=409 gate_waits=409 errors=0
+counter_add        clients=8   ops/s=     211 client mean_us=   37906 p50_us=  38180 p99_us=  73081 | gate_us=   32923 commit_us=   4646 rest_us=    337 | commits=426 gate_waits=426 errors=0
+counter_add        clients=16  ops/s=     212 client mean_us=   75498 p50_us=  76889 p99_us= 154071 | gate_us=   70668 commit_us=   4678 rest_us=    151 | commits=432 gate_waits=431 errors=0
+counter_add        clients=64  ops/s=     230 client mean_us=  278545 p50_us= 300876 p99_us= 896656 | gate_us=  274322 commit_us=   4530 rest_us=   -308 | commits=493 gate_waits=492 errors=0
+counter_add_own_object clients=1   ops/s=     195 client mean_us=    5130 p50_us=   5088 p99_us=   7360 | gate_us=       0 commit_us=   4830 rest_us=    300 | commits=390 gate_waits=390 errors=0
+counter_add_own_object clients=4   ops/s=     523 client mean_us=    7646 p50_us=   7495 p99_us=   9910 | gate_us=       0 commit_us=   7298 rest_us=    347 | commits=1048 gate_waits=1048 errors=0
+counter_add_own_object clients=8   ops/s=    1081 client mean_us=    7402 p50_us=   7249 p99_us=  10090 | gate_us=       0 commit_us=   7061 rest_us=    341 | commits=2165 gate_waits=2165 errors=0
+counter_add_own_object clients=16  ops/s=    2092 client mean_us=    7646 p50_us=   7415 p99_us=  10404 | gate_us=       0 commit_us=   7306 rest_us=    340 | commits=4195 gate_waits=4194 errors=0
+counter_add_own_object clients=64  ops/s=    7677 client mean_us=    8335 p50_us=   8367 p99_us=  12309 | gate_us=       0 commit_us=   8175 rest_us=    161 | commits=15401 gate_waits=15393 errors=0
+dict_put           clients=1   ops/s=     196 client mean_us=    5108 p50_us=   4953 p99_us=   7679 | gate_us=       0 commit_us=   4743 rest_us=    365 | commits=392 gate_waits=392 errors=0
+dict_put           clients=4   ops/s=     205 client mean_us=   19544 p50_us=  19007 p99_us=  33093 | gate_us=   14442 commit_us=   4760 rest_us=    342 | commits=411 gate_waits=411 errors=0
+dict_put           clients=8   ops/s=     209 client mean_us=   38253 p50_us=  37986 p99_us=  75705 | gate_us=   33315 commit_us=   4677 rest_us=    261 | commits=422 gate_waits=421 errors=0
+dict_put           clients=16  ops/s=     203 client mean_us=   78845 p50_us=  79791 p99_us= 161370 | gate_us=   73623 commit_us=   4886 rest_us=    336 | commits=414 gate_waits=414 errors=0
+dict_put           clients=64  ops/s=     226 client mean_us=  283033 p50_us= 302816 p99_us= 866316 | gate_us=  278716 commit_us=   4590 rest_us=   -272 | commits=484 gate_waits=483 errors=0
+queue_put          clients=1   ops/s=     193 client mean_us=    5178 p50_us=   4946 p99_us=   7802 | gate_us=       0 commit_us=   4816 rest_us=    361 | commits=387 gate_waits=387 errors=0
+queue_put          clients=4   ops/s=     208 client mean_us=   19232 p50_us=  18626 p99_us=  32685 | gate_us=   14245 commit_us=   4676 rest_us=    311 | commits=418 gate_waits=417 errors=0
+queue_put          clients=8   ops/s=     206 client mean_us=   38927 p50_us=  39270 p99_us=  77588 | gate_us=   33817 commit_us=   4744 rest_us=    366 | commits=415 gate_waits=415 errors=0
+queue_put          clients=16  ops/s=     209 client mean_us=   76587 p50_us=  78042 p99_us= 153733 | gate_us=   71506 commit_us=   4739 rest_us=    342 | commits=427 gate_waits=427 errors=0
+queue_put          clients=64  ops/s=     234 client mean_us=  274323 p50_us= 288326 p99_us= 881761 | gate_us=  270150 commit_us=   4446 rest_us=   -273 | commits=499 gate_waits=498 errors=0
+queue_get_ack      clients=1   ops/s=      99 client mean_us=   10060 p50_us=  10413 p99_us=  12319 | gate_us=       0 commit_us=   7922 rest_us=   2139 | commits=199 gate_waits=199 errors=0
+queue_get_ack      clients=4   ops/s=     137 client mean_us=   29190 p50_us=  29530 p99_us=  35030 | gate_us=   18153 commit_us=   7180 rest_us=   3857 | commits=276 gate_waits=276 errors=0
+queue_get_ack      clients=8   ops/s=     130 client mean_us=   61738 p50_us=  61889 p99_us=  73397 | gate_us=   50166 commit_us=   7668 rest_us=   3904 | commits=263 gate_waits=263 errors=0
+queue_get_ack      clients=16  ops/s=     135 client mean_us=  118626 p50_us= 121581 p99_us= 131226 | gate_us=  107304 commit_us=   7462 rest_us=   3860 | commits=277 gate_waits=277 errors=0
+queue_get_ack      clients=64  ops/s=     146 client mean_us=  439524 p50_us= 477849 p99_us= 509799 | gate_us=  428340 commit_us=   7450 rest_us=   3735 | commits=325 gate_waits=325 errors=0
+queue_get_one_call clients=1   ops/s=     129 client mean_us=    7739 p50_us=   7411 p99_us=  11620 | gate_us=       0 commit_us=   7361 rest_us=    378 | commits=259 gate_waits=259 errors=0
+queue_get_one_call clients=4   ops/s=     126 client mean_us=   31795 p50_us=  31366 p99_us=  38082 | gate_us=   23586 commit_us=   7842 rest_us=    367 | commits=254 gate_waits=254 errors=0
+queue_get_one_call clients=8   ops/s=     131 client mean_us=   60992 p50_us=  61777 p99_us= 120891 | gate_us=   53086 commit_us=   7576 rest_us=    330 | commits=266 gate_waits=266 errors=0
+queue_get_one_call clients=16  ops/s=     140 client mean_us=  114592 p50_us= 116611 p99_us= 233499 | gate_us=  107425 commit_us=   7203 rest_us=    -36 | commits=287 gate_waits=286 errors=0
+queue_get_one_call clients=64  ops/s=     145 client mean_us=  443827 p50_us= 487547 p99_us= 980010 | gate_us=  435978 commit_us=   7564 rest_us=    285 | commits=323 gate_waits=323 errors=0
+=== ROUND 2: head | load average: 6.78 7.10 7.38 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     198 client mean_us=    5047 p50_us=   5022 p99_us=   7188 | gate_us=       0 commit_us=   4688 rest_us=    359 | commits=397 gate_waits=397 errors=0
+counter_add        clients=4   ops/s=     513 client mean_us=    7796 p50_us=   7526 p99_us=  10147 | gate_us=       4 commit_us=   7417 rest_us=    375 | commits=1027 gate_waits=1027 errors=0
+counter_add        clients=8   ops/s=     980 client mean_us=    8160 p50_us=   8417 p99_us=  10344 | gate_us=       9 commit_us=   7771 rest_us=    381 | commits=1965 gate_waits=1965 errors=0
+counter_add        clients=16  ops/s=    2040 client mean_us=    7843 p50_us=   7566 p99_us=  11273 | gate_us=      30 commit_us=   7284 rest_us=    528 | commits=4092 gate_waits=4091 errors=0
+counter_add        clients=64  ops/s=    7147 client mean_us=    8955 p50_us=   8963 p99_us=  12919 | gate_us=     212 commit_us=   7992 rest_us=    750 | commits=14311 gate_waits=14301 errors=0
+counter_add_own_object clients=1   ops/s=     179 client mean_us=    5589 p50_us=   5355 p99_us=   8601 | gate_us=       0 commit_us=   5226 rest_us=    362 | commits=358 gate_waits=357 errors=0
+counter_add_own_object clients=4   ops/s=     497 client mean_us=    8054 p50_us=   7600 p99_us=  12049 | gate_us=       0 commit_us=   7675 rest_us=    378 | commits=996 gate_waits=996 errors=0
+counter_add_own_object clients=8   ops/s=     970 client mean_us=    8243 p50_us=   7729 p99_us=  12399 | gate_us=       0 commit_us=   7842 rest_us=    401 | commits=1944 gate_waits=1944 errors=0
+counter_add_own_object clients=16  ops/s=    2037 client mean_us=    7852 p50_us=   7511 p99_us=  11626 | gate_us=       0 commit_us=   7495 rest_us=    357 | commits=4082 gate_waits=4082 errors=0
+counter_add_own_object clients=64  ops/s=    7153 client mean_us=    8947 p50_us=   8931 p99_us=  11129 | gate_us=       0 commit_us=   8781 rest_us=    166 | commits=14339 gate_waits=14331 errors=0
+dict_put           clients=1   ops/s=     189 client mean_us=    5291 p50_us=   5181 p99_us=   7926 | gate_us=       0 commit_us=   4946 rest_us=    345 | commits=378 gate_waits=378 errors=0
+dict_put           clients=4   ops/s=     514 client mean_us=    7780 p50_us=   7301 p99_us=  11998 | gate_us=       4 commit_us=   7401 rest_us=    375 | commits=1031 gate_waits=1031 errors=0
+dict_put           clients=8   ops/s=    1004 client mean_us=    7968 p50_us=   7551 p99_us=  12422 | gate_us=      16 commit_us=   7470 rest_us=    482 | commits=2011 gate_waits=2011 errors=0
+dict_put           clients=16  ops/s=    1942 client mean_us=    8239 p50_us=   8307 p99_us=  10804 | gate_us=      12 commit_us=   7689 rest_us=    539 | commits=3897 gate_waits=3897 errors=0
+dict_put           clients=64  ops/s=    6818 client mean_us=    9387 p50_us=   9349 p99_us=  13312 | gate_us=     246 commit_us=   8283 rest_us=    857 | commits=13651 gate_waits=13640 errors=0
+queue_put          clients=1   ops/s=     190 client mean_us=    5265 p50_us=   5159 p99_us=   7774 | gate_us=       0 commit_us=   4911 rest_us=    353 | commits=380 gate_waits=380 errors=0
+queue_put          clients=4   ops/s=     502 client mean_us=    7965 p50_us=   7781 p99_us=  10239 | gate_us=       3 commit_us=   7573 rest_us=    389 | commits=1007 gate_waits=1006 errors=0
+queue_put          clients=8   ops/s=    1006 client mean_us=    7955 p50_us=   7840 p99_us=  10013 | gate_us=      39 commit_us=   7429 rest_us=    487 | commits=2014 gate_waits=2014 errors=0
+queue_put          clients=16  ops/s=    1913 client mean_us=    8364 p50_us=   8375 p99_us=  11101 | gate_us=      38 commit_us=   7768 rest_us=    558 | commits=3833 gate_waits=3833 errors=0
+queue_put          clients=64  ops/s=    6598 client mean_us=    9699 p50_us=   9654 p99_us=  13724 | gate_us=     283 commit_us=   8556 rest_us=    861 | commits=13217 gate_waits=13217 errors=0
+queue_get_ack      clients=1   ops/s=     152 client mean_us=    6585 p50_us=   6492 p99_us=   9101 | gate_us=       0 commit_us=   4912 rest_us=   1673 | commits=304 gate_waits=304 errors=0
+queue_get_ack      clients=4   ops/s=     435 client mean_us=    9186 p50_us=   9300 p99_us=  14378 | gate_us=      20 commit_us=   6161 rest_us=   3005 | commits=872 gate_waits=872 errors=0
+queue_get_ack      clients=8   ops/s=     753 client mean_us=   10620 p50_us=  10302 p99_us=  16385 | gate_us=      30 commit_us=   6838 rest_us=   3753 | commits=1510 gate_waits=1510 errors=0
+queue_get_ack      clients=16  ops/s=    1481 client mean_us=   10806 p50_us=  10599 p99_us=  16570 | gate_us=      82 commit_us=   6413 rest_us=   4311 | commits=2975 gate_waits=2975 errors=0
+queue_get_ack      clients=64  ops/s=    4438 client mean_us=   14419 p50_us=  14288 p99_us=  20925 | gate_us=     343 commit_us=   6822 rest_us=   7254 | commits=8910 gate_waits=8910 errors=0
+queue_get_one_call clients=1   ops/s=     189 client mean_us=    5278 p50_us=   5099 p99_us=   7980 | gate_us=       0 commit_us=   4944 rest_us=    334 | commits=379 gate_waits=379 errors=0
+queue_get_one_call clients=4   ops/s=     475 client mean_us=    8422 p50_us=   8603 p99_us=   9963 | gate_us=       2 commit_us=   8053 rest_us=    367 | commits=952 gate_waits=952 errors=0
+queue_get_one_call clients=8   ops/s=    1078 client mean_us=    7420 p50_us=   7112 p99_us=  10023 | gate_us=      18 commit_us=   6991 rest_us=    412 | commits=2160 gate_waits=2158 errors=0
+queue_get_one_call clients=16  ops/s=    2106 client mean_us=    7597 p50_us=   7380 p99_us=  10230 | gate_us=      31 commit_us=   7065 rest_us=    502 | commits=4220 gate_waits=4220 errors=0
+queue_get_one_call clients=64  ops/s=    7295 client mean_us=    8772 p50_us=   8769 p99_us=  12685 | gate_us=     331 commit_us=   7650 rest_us=    791 | commits=14612 gate_waits=14607 errors=0
+=== ROUND 3: base | load average: 7.62 7.11 7.31 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     189 client mean_us=    5302 p50_us=   5121 p99_us=   7865 | gate_us=       0 commit_us=   4992 rest_us=    310 | commits=378 gate_waits=377 errors=0
+counter_add        clients=4   ops/s=     198 client mean_us=   20173 p50_us=  19764 p99_us=  24955 | gate_us=   14905 commit_us=   4898 rest_us=    370 | commits=399 gate_waits=399 errors=0
+counter_add        clients=8   ops/s=     193 client mean_us=   41391 p50_us=  41062 p99_us=  85197 | gate_us=   36038 commit_us=   5095 rest_us=    258 | commits=391 gate_waits=390 errors=0
+counter_add        clients=16  ops/s=     211 client mean_us=   75844 p50_us=  77003 p99_us= 152791 | gate_us=   70833 commit_us=   4693 rest_us=    318 | commits=430 gate_waits=430 errors=0
+counter_add        clients=64  ops/s=     218 client mean_us=  293167 p50_us= 310494 p99_us= 638234 | gate_us=  288683 commit_us=   4796 rest_us=   -312 | commits=472 gate_waits=471 errors=0
+counter_add_own_object clients=1   ops/s=     199 client mean_us=    5014 p50_us=   4941 p99_us=   7251 | gate_us=       0 commit_us=   4720 rest_us=    293 | commits=399 gate_waits=398 errors=0
+counter_add_own_object clients=4   ops/s=     541 client mean_us=    7388 p50_us=   7111 p99_us=   9923 | gate_us=       0 commit_us=   7032 rest_us=    355 | commits=1085 gate_waits=1085 errors=0
+counter_add_own_object clients=8   ops/s=    1095 client mean_us=    7304 p50_us=   6921 p99_us=  10947 | gate_us=       0 commit_us=   6964 rest_us=    340 | commits=2196 gate_waits=2195 errors=0
+counter_add_own_object clients=16  ops/s=    2145 client mean_us=    7458 p50_us=   7157 p99_us=  10807 | gate_us=       0 commit_us=   7111 rest_us=    348 | commits=4304 gate_waits=4304 errors=0
+counter_add_own_object clients=64  ops/s=    7872 client mean_us=    8130 p50_us=   7988 p99_us=  12171 | gate_us=       0 commit_us=   7954 rest_us=    176 | commits=15778 gate_waits=15773 errors=0
+dict_put           clients=1   ops/s=     179 client mean_us=    5594 p50_us=   5424 p99_us=   8230 | gate_us=       0 commit_us=   5249 rest_us=    345 | commits=358 gate_waits=358 errors=0
+dict_put           clients=4   ops/s=     200 client mean_us=   20044 p50_us=  19857 p99_us=  24021 | gate_us=   14843 commit_us=   4876 rest_us=    325 | commits=401 gate_waits=400 errors=0
+dict_put           clients=8   ops/s=     204 client mean_us=   39305 p50_us=  39378 p99_us=  46521 | gate_us=   34217 commit_us=   4790 rest_us=    298 | commits=411 gate_waits=410 errors=0
+dict_put           clients=16  ops/s=     207 client mean_us=   77415 p50_us=  78715 p99_us= 150095 | gate_us=   72266 commit_us=   4799 rest_us=    350 | commits=421 gate_waits=421 errors=0
+dict_put           clients=64  ops/s=     217 client mean_us=  295735 p50_us= 319536 p99_us= 650330 | gate_us=  291253 commit_us=   4811 rest_us=   -328 | commits=466 gate_waits=465 errors=0
+queue_put          clients=1   ops/s=     198 client mean_us=    5052 p50_us=   4956 p99_us=   7405 | gate_us=       0 commit_us=   4728 rest_us=    324 | commits=396 gate_waits=396 errors=0
+queue_put          clients=4   ops/s=     203 client mean_us=   19682 p50_us=  19569 p99_us=  34232 | gate_us=   14553 commit_us=   4802 rest_us=    327 | commits=408 gate_waits=408 errors=0
+queue_put          clients=8   ops/s=     202 client mean_us=   39582 p50_us=  39656 p99_us=  72224 | gate_us=   34383 commit_us=   4845 rest_us=    354 | commits=408 gate_waits=408 errors=0
+queue_put          clients=16  ops/s=     205 client mean_us=   77851 p50_us=  79380 p99_us= 152248 | gate_us=   72867 commit_us=   4821 rest_us=    163 | commits=419 gate_waits=418 errors=0
+queue_put          clients=64  ops/s=     221 client mean_us=  288551 p50_us= 309997 p99_us=1227129 | gate_us=  284171 commit_us=   4699 rest_us=   -318 | commits=477 gate_waits=476 errors=0
+queue_get_ack      clients=1   ops/s=      90 client mean_us=   11111 p50_us=  11334 p99_us=  13772 | gate_us=       0 commit_us=   8875 rest_us=   2236 | commits=180 gate_waits=180 errors=0
+queue_get_ack      clients=4   ops/s=     130 client mean_us=   30690 p50_us=  30567 p99_us=  36679 | gate_us=   19196 commit_us=   7540 rest_us=   3954 | commits=263 gate_waits=263 errors=0
+queue_get_ack      clients=8   ops/s=     133 client mean_us=   60094 p50_us=  60703 p99_us=  67133 | gate_us=   48776 commit_us=   7428 rest_us=   3889 | commits=270 gate_waits=270 errors=0
+queue_get_ack      clients=16  ops/s=     140 client mean_us=  114395 p50_us= 116879 p99_us= 123278 | gate_us=  103448 commit_us=   7168 rest_us=   3779 | commits=288 gate_waits=288 errors=0
+queue_get_ack      clients=64  ops/s=     146 client mean_us=  439970 p50_us= 483041 p99_us= 503840 | gate_us=  428925 commit_us=   7468 rest_us=   3577 | commits=326 gate_waits=326 errors=0
+queue_get_one_call clients=1   ops/s=     128 client mean_us=    7791 p50_us=   7601 p99_us=  10561 | gate_us=       0 commit_us=   7501 rest_us=    291 | commits=257 gate_waits=256 errors=0
+queue_get_one_call clients=4   ops/s=     133 client mean_us=   30115 p50_us=  30268 p99_us=  33617 | gate_us=   22430 commit_us=   7409 rest_us=    276 | commits=267 gate_waits=266 errors=0
+queue_get_one_call clients=8   ops/s=     135 client mean_us=   59353 p50_us=  60190 p99_us= 117482 | gate_us=   51813 commit_us=   7352 rest_us=    189 | commits=274 gate_waits=273 errors=0
+queue_get_one_call clients=16  ops/s=     140 client mean_us=  114051 p50_us= 116305 p99_us= 226016 | gate_us=  106507 commit_us=   7197 rest_us=    346 | commits=289 gate_waits=289 errors=0
+queue_get_one_call clients=64  ops/s=     149 client mean_us=  428602 p50_us= 470639 p99_us=1380262 | gate_us=  422280 commit_us=   7292 rest_us=   -970 | commits=335 gate_waits=334 errors=0
+=== ROUND 3: head | load average: 5.61 6.47 7.02 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     200 client mean_us=    4995 p50_us=   4935 p99_us=   6400 | gate_us=       0 commit_us=   4691 rest_us=    304 | commits=401 gate_waits=401 errors=0
+counter_add        clients=4   ops/s=     437 client mean_us=    9153 p50_us=   9409 p99_us=  10718 | gate_us=       5 commit_us=   8792 rest_us=    356 | commits=876 gate_waits=875 errors=0
+counter_add        clients=8   ops/s=     956 client mean_us=    8372 p50_us=   8385 p99_us=  11026 | gate_us=      35 commit_us=   7864 rest_us=    473 | commits=1919 gate_waits=1919 errors=0
+counter_add        clients=16  ops/s=    2029 client mean_us=    7884 p50_us=   7598 p99_us=  10898 | gate_us=      28 commit_us=   7322 rest_us=    533 | commits=4064 gate_waits=4064 errors=0
+counter_add        clients=64  ops/s=    7767 client mean_us=    8239 p50_us=   8280 p99_us=  12007 | gate_us=     281 commit_us=   7167 rest_us=    791 | commits=15550 gate_waits=15542 errors=0
+counter_add_own_object clients=1   ops/s=     194 client mean_us=    5160 p50_us=   5079 p99_us=   7484 | gate_us=       0 commit_us=   4879 rest_us=    281 | commits=388 gate_waits=387 errors=0
+counter_add_own_object clients=4   ops/s=     553 client mean_us=    7231 p50_us=   7115 p99_us=   9844 | gate_us=       0 commit_us=   6897 rest_us=    334 | commits=1108 gate_waits=1108 errors=0
+counter_add_own_object clients=8   ops/s=    1094 client mean_us=    7310 p50_us=   7167 p99_us=  10076 | gate_us=       0 commit_us=   6956 rest_us=    354 | commits=2192 gate_waits=2190 errors=0
+counter_add_own_object clients=16  ops/s=    1995 client mean_us=    8021 p50_us=   7700 p99_us=  10921 | gate_us=       0 commit_us=   7651 rest_us=    370 | commits=4000 gate_waits=4000 errors=0
+counter_add_own_object clients=64  ops/s=    7430 client mean_us=    8613 p50_us=   8742 p99_us=  12058 | gate_us=       0 commit_us=   8388 rest_us=    225 | commits=14885 gate_waits=14874 errors=0
+dict_put           clients=1   ops/s=     197 client mean_us=    5080 p50_us=   4987 p99_us=   7638 | gate_us=       0 commit_us=   4793 rest_us=    287 | commits=394 gate_waits=394 errors=0
+dict_put           clients=4   ops/s=     531 client mean_us=    7528 p50_us=   7341 p99_us=  10137 | gate_us=       2 commit_us=   7137 rest_us=    390 | commits=1064 gate_waits=1064 errors=0
+dict_put           clients=8   ops/s=     955 client mean_us=    8380 p50_us=   8324 p99_us=  10714 | gate_us=      10 commit_us=   7950 rest_us=    420 | commits=1915 gate_waits=1915 errors=0
+dict_put           clients=16  ops/s=    1842 client mean_us=    8683 p50_us=   8683 p99_us=  10137 | gate_us=      40 commit_us=   7992 rest_us=    651 | commits=3695 gate_waits=3695 errors=0
+dict_put           clients=64  ops/s=    6790 client mean_us=    9424 p50_us=   9392 p99_us=  13655 | gate_us=     252 commit_us=   8274 rest_us=    899 | commits=13614 gate_waits=13597 errors=0
+queue_put          clients=1   ops/s=     188 client mean_us=    5311 p50_us=   5180 p99_us=   8049 | gate_us=       0 commit_us=   4974 rest_us=    337 | commits=377 gate_waits=377 errors=0
+queue_put          clients=4   ops/s=     514 client mean_us=    7787 p50_us=   7283 p99_us=  10816 | gate_us=       7 commit_us=   7400 rest_us=    381 | commits=1028 gate_waits=1028 errors=0
+queue_put          clients=8   ops/s=    1008 client mean_us=    7934 p50_us=   7576 p99_us=  11984 | gate_us=      26 commit_us=   7498 rest_us=    411 | commits=2021 gate_waits=2021 errors=0
+queue_put          clients=16  ops/s=    1932 client mean_us=    8279 p50_us=   7862 p99_us=  12351 | gate_us=      53 commit_us=   7670 rest_us=    556 | commits=3874 gate_waits=3864 errors=0
+queue_put          clients=64  ops/s=    6869 client mean_us=    9316 p50_us=   9249 p99_us=  13691 | gate_us=     233 commit_us=   8273 rest_us=    811 | commits=13757 gate_waits=13757 errors=0
+queue_get_ack      clients=1   ops/s=     151 client mean_us=    6605 p50_us=   6543 p99_us=   8140 | gate_us=       0 commit_us=   4610 rest_us=   1995 | commits=303 gate_waits=303 errors=0
+queue_get_ack      clients=4   ops/s=     445 client mean_us=    8998 p50_us=   9185 p99_us=  13650 | gate_us=       7 commit_us=   5830 rest_us=   3161 | commits=892 gate_waits=892 errors=0
+queue_get_ack      clients=8   ops/s=     811 client mean_us=    9864 p50_us=   9757 p99_us=  14910 | gate_us=      53 commit_us=   6599 rest_us=   3212 | commits=1624 gate_waits=1624 errors=0
+queue_get_ack      clients=16  ops/s=    1429 client mean_us=   11196 p50_us=  10864 p99_us=  18052 | gate_us=      44 commit_us=   6848 rest_us=   4304 | commits=2866 gate_waits=2866 errors=0
+queue_get_ack      clients=64  ops/s=    4610 client mean_us=   13882 p50_us=  13674 p99_us=  20800 | gate_us=     335 commit_us=   6623 rest_us=   6923 | commits=9251 gate_waits=9251 errors=0
+queue_get_one_call clients=1   ops/s=     198 client mean_us=    5042 p50_us=   5035 p99_us=   7617 | gate_us=       0 commit_us=   4712 rest_us=    329 | commits=397 gate_waits=397 errors=0
+queue_get_one_call clients=4   ops/s=     511 client mean_us=    7835 p50_us=   7530 p99_us=  10456 | gate_us=      16 commit_us=   7449 rest_us=    370 | commits=1023 gate_waits=1023 errors=0
+queue_get_one_call clients=8   ops/s=    1050 client mean_us=    7621 p50_us=   7474 p99_us=  10445 | gate_us=      16 commit_us=   7187 rest_us=    418 | commits=2102 gate_waits=2099 errors=0
+queue_get_one_call clients=16  ops/s=    2064 client mean_us=    7750 p50_us=   7342 p99_us=  11857 | gate_us=      42 commit_us=   7246 rest_us=    462 | commits=4135 gate_waits=4135 errors=0
+queue_get_one_call clients=64  ops/s=    7289 client mean_us=    8779 p50_us=   8675 p99_us=  13241 | gate_us=     355 commit_us=   7614 rest_us=    810 | commits=14610 gate_waits=14594 errors=0
+=== END | load average: 7.59 7.11 7.17 ===
+```
+
+## What checking a job's grant costs (`job_grant`, #1606)
+
+### Command
+
+```bash
+cargo bench -p rvisor-infra-data --bench job_grant
+```
+
+Three parts. Each compares its variants inside one invocation, a round at a time in an order that rotates, and prints the median of the rounds with the fastest and the slowest round. `--rounds <n>` changes the number of rounds (30 by default).
+
+- **(a) The check alone**, in process: one read of the service clock and one `JobGrant::check_object` for `DictGet`, 2,000,000 a round, for a grant of 1 entry and one of 64 (the most a grant holds), beside the clock read by itself.
+- **(b) A request** over loopback mTLS, 5,000 a round on one connection per variant: `DictGet` of one 64-byte value and `RingAppend` of 64 bytes, sent by an `api` peer (no grant and no check) and by a `worker` peer under a grant of 2 entries and of 64.
+- **(c) Taking up a job**, 50 a round: `GrantPresent` on a connection that is already open, against a new mTLS connection and a `Ping`, which is what one connection per job would cost in place of a handle.
+
+### Environment
+
+- **Commit**: `6ef5325b` (the tree the three invocations below ran at; this record is the commit after it).
+- **Toolchain and profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (the optimised `release` profile).
+- **Machine**: shared AWS Linux `x86_64` host (`Linux 7.0.0-1014-aws`, `Intel(R) Xeon(R) Platinum 8488C`, 64 logical CPUs, 248 GiB of memory). The host is shared, so the command was run three times back to back and all three outputs are below.
+
+### Decided
+
+1. **The grant is checked on every request, clock included.** The check adds 3 ns to a request for a grant of one entry and 23 ns for a grant of 64 (37.8 to 38.8 ns and 57.7 to 59.2 ns against 34.6 to 35.4 ns for the clock read, over the three runs). The clock read is the larger part, 35 ns, and it is what makes a grant stop at its expiry without being presented again. Together that is under 60 ns on a request that takes 25 µs over loopback.
+2. **Over the wire the check cannot be seen.** In (b) a request under a grant is between 5.4% faster and 6.4% slower than the same request from a peer with no grant, the sign changes from run to run and from row to row, and in every pair the ranges of the rounds overlap. Nothing is decided by (b) beyond that the cost is below what this host resolves.
+3. **A handle on a shared connection, not a connection per job.** Presenting a grant takes 65 to 75 µs at the median (a signature check and one exchange). A new mTLS connection with one `Ping` takes 5.1 ms, about seventy times as long, and would be paid for every job at every data endpoint, with a server thread held per job. The handle costs four bytes a request and the lookup counted in (a) and (b).
+
+### Not measured
+
+- **arm64**, and a host that is not shared.
+- **A real network.** Loopback makes the request as short as it gets, so the check's share is at its largest here.
+- **The relay's side.** Nothing presents grants yet outside the tests; what a worker pays to keep handles for its jobs comes with that change.
+- **Many grants on one connection.** A presentation scans the connection's grants for the job (at most 4,096); (c) presents 50 a round on a connection that grows to about 1,500, and its slowest rounds are in the output.
+
+### Raw output
+
+```text
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 1)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               34.7 ns  [34.4 to 35.3]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    37.8 ns  [37.6 to 38.5]  +8.8% of the first row's median
+  clock + check, grant of 64 entries                 57.7 ns  [57.2 to 58.6]  +66.3% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        26.9 us  [24.4 to 33.9]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         25.5 us  [24.6 to 39.5]  -5.2% of the first row's median
+  DictGet, worker under a grant of 64 entries        28.4 us  [25.1 to 37.8]  +5.4% of the first row's median
+  RingAppend, api peer, no grant                     25.9 us  [14.2 to 35.5]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       25.5 us  [24.4 to 34.8]  -1.5% of the first row's median
+  RingAppend, worker under a grant of 64 entries       25.5 us  [14.7 to 32.8]  -1.3% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 74.9 us  [66.5 to 101.3]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5122.2 us  [5056.3 to 5156.6]  +6737.9% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 2)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               35.4 ns  [34.6 to 37.2]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    38.8 ns  [37.7 to 40.2]  +9.6% of the first row's median
+  clock + check, grant of 64 entries                 59.2 ns  [57.5 to 60.9]  +67.3% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        26.5 us  [24.6 to 49.1]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         26.3 us  [25.1 to 35.4]  -0.8% of the first row's median
+  DictGet, worker under a grant of 64 entries        25.1 us  [24.6 to 30.5]  -5.4% of the first row's median
+  RingAppend, api peer, no grant                     25.4 us  [24.6 to 33.0]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       27.0 us  [25.0 to 39.2]  +6.4% of the first row's median
+  RingAppend, worker under a grant of 64 entries       25.7 us  [24.7 to 39.0]  +1.0% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 65.5 us  [54.8 to 108.4]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5119.6 us  [5065.3 to 5135.9]  +7721.9% of the first row's median
+=== cargo bench -p rvisor-infra-data --bench job_grant (run 3)
+job_grant: 30 rounds; each row is the median of its rounds [fastest to slowest]
+(a) the check alone: one clock read and one JobGrant::check_object, 2000000 a round
+  the clock read alone                               34.6 ns  [34.4 to 35.4]  +0.0% of the first row's median
+  clock + check, grant of 1 entry                    37.9 ns  [37.6 to 38.5]  +9.4% of the first row's median
+  clock + check, grant of 64 entries                 57.7 ns  [57.2 to 58.3]  +66.5% of the first row's median
+(b) a request over loopback mTLS, 5000 a round, one connection each
+  DictGet, api peer, no grant                        25.4 us  [24.7 to 33.4]  +0.0% of the first row's median
+  DictGet, worker under a grant of 2 entries         25.4 us  [24.6 to 35.2]  -0.2% of the first row's median
+  DictGet, worker under a grant of 64 entries        26.8 us  [24.4 to 33.8]  +5.5% of the first row's median
+  RingAppend, api peer, no grant                     25.4 us  [24.9 to 31.0]  +0.0% of the first row's median
+  RingAppend, worker under a grant of 2 entries       25.9 us  [24.9 to 35.2]  +1.7% of the first row's median
+  RingAppend, worker under a grant of 64 entries       26.8 us  [24.7 to 38.8]  +5.3% of the first row's median
+(c) taking up a job, 50 a round
+  GrantPresent on an open connection                 69.1 us  [65.8 to 107.8]  +0.0% of the first row's median
+  a new mTLS connection and a Ping                 5116.3 us  [5054.4 to 5144.9]  +7305.8% of the first row's median
+```
+
+## One object, many clients: a write whose wait ran out keeps its place (#1991)
+
+The change this measures: a durable write whose wait for the Raft commit runs out is parked in its object's apply queue instead of dropped, and the reaper's tick asks the log what became of it. On the acknowledged path that adds one status comparison per drained slot and `PendingProposal::wait_or_keep` in place of `wait`. The question is whether writes that do not time out pay for it.
+
+- **Command**: `cargo bench -p rvisor-infra-data --bench shared_object`
+- **`head`**: `1ad6ff78`. **`base`**: `c33c5118`, the pipelining change of the record above with `main` merged in. The base binary was built from the head's tree with the seven `.rs` files that differ between the two commits replaced by `c33c5118`'s (`git diff --name-only c33c5118 1ad6ff78 -- '*.rs'`); the bench file is the same in both.
+- The two binaries were built once each and run in alternation, three rounds, in one sitting.
+- **Toolchain & profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (release).
+- **Machine**: shared AWS Linux `x86_64` host (`Linux 7.0.0-1014-aws`, `Intel(R) Xeon(R) Platinum 8488C`, 64 logical CPUs), three members on loopback, each with its log on the host's disk. 1-minute load average 6.7 to 9.0, recorded with each run below.
+
+Ranges are over the three rounds. `commit` is per durable write on the leader. `head ahead` counts the rounds in which the head's ops/s was the higher of the pair; `*` marks a row whose two ranges do not overlap.
+
+| row | clients | ops/s, base | ops/s, head | client p99 ms, base | client p99 ms, head | commit ms, base | commit ms, head | head ahead |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `counter_add` | 1 | 181 to 194 | 194 to 217 | 7.5 to 8.0 | 6.7 to 8.1 | 4.8 to 5.1 | 4.3 to 4.8 | 3 of 3 |
+| `counter_add` | 4 | 452 to 532 | 491 to 562 | 9.2 to 13.3 | 9.6 to 10.5 | 7.2 to 8.4 | 6.8 to 7.7 | 2 of 3 |
+| `counter_add` | 8 | 906 to 1,000 | 1,027 to 1,080 | 10.4 to 11.9 | 10.1 to 11.1 | 7.5 to 8.4 | 7.0 to 7.4 | 3 of 3 * |
+| `counter_add` | 16 | 1,768 to 2,081 | 1,930 to 2,022 | 10.8 to 11.0 | 11.5 to 11.8 | 7.2 to 8.6 | 7.3 to 7.8 | 2 of 3 |
+| `counter_add` | 64 | 7,253 to 7,546 | 7,392 to 7,476 | 12.5 to 12.9 | 11.3 to 12.2 | 7.5 to 7.9 | 7.5 to 7.7 | 2 of 3 |
+| `counter_add_own_object` | 1 | 185 to 192 | 193 to 200 | 7.6 to 8.3 | 7.3 to 8.0 | 4.9 to 5.0 | 4.6 to 4.8 | 3 of 3 * |
+| `counter_add_own_object` | 4 | 497 to 542 | 499 to 548 | 10.3 to 11.9 | 9.6 to 12.0 | 7.0 to 7.7 | 6.9 to 7.7 | 2 of 3 |
+| `counter_add_own_object` | 8 | 912 to 1,056 | 1,003 to 1,043 | 10.2 to 11.5 | 10.0 to 12.2 | 7.2 to 8.4 | 7.3 to 7.6 | 2 of 3 |
+| `counter_add_own_object` | 16 | 1,660 to 2,195 | 1,881 to 1,970 | 10.7 to 11.7 | 10.8 to 12.9 | 6.9 to 9.3 | 7.8 to 8.1 | 2 of 3 |
+| `counter_add_own_object` | 64 | 7,177 to 7,882 | 7,369 to 7,503 | 11.3 to 12.7 | 10.3 to 12.3 | 7.9 to 8.8 | 8.3 to 8.5 | 2 of 3 |
+| `dict_put` | 1 | 185 to 200 | 181 to 192 | 7.2 to 8.9 | 7.6 to 8.2 | 4.7 to 5.0 | 4.8 to 5.1 | 0 of 3 |
+| `dict_put` | 4 | 492 to 500 | 421 to 506 | 10.3 to 11.9 | 9.5 to 11.3 | 7.6 to 7.7 | 7.5 to 9.1 | 1 of 3 |
+| `dict_put` | 8 | 930 to 994 | 925 to 1,021 | 10.8 to 12.1 | 10.3 to 11.0 | 7.6 to 8.2 | 7.4 to 8.2 | 2 of 3 |
+| `dict_put` | 16 | 1,810 to 1,900 | 1,836 to 1,955 | 10.4 to 12.5 | 11.4 to 12.5 | 7.8 to 8.2 | 7.6 to 8.1 | 2 of 3 |
+| `dict_put` | 64 | 6,450 to 6,669 | 6,399 to 7,000 | 13.1 to 14.6 | 13.2 to 14.7 | 8.6 to 8.8 | 8.0 to 8.9 | 2 of 3 |
+| `queue_put` | 1 | 188 to 227 | 188 to 200 | 6.9 to 7.7 | 7.6 to 8.0 | 4.2 to 4.9 | 4.7 to 5.0 | 2 of 3 |
+| `queue_put` | 4 | 499 to 512 | 453 to 504 | 9.9 to 11.1 | 10.5 to 11.3 | 7.5 to 7.6 | 7.5 to 8.4 | 0 of 3 |
+| `queue_put` | 8 | 959 to 1,011 | 884 to 1,039 | 10.8 to 11.0 | 10.4 to 12.1 | 7.5 to 8.0 | 7.3 to 8.6 | 1 of 3 |
+| `queue_put` | 16 | 1,848 to 1,990 | 1,895 to 2,034 | 11.1 to 12.4 | 10.8 to 12.6 | 7.4 to 8.1 | 7.3 to 7.9 | 1 of 3 |
+| `queue_put` | 64 | 6,596 to 7,046 | 6,468 to 6,710 | 12.4 to 13.9 | 13.0 to 15.2 | 8.0 to 8.7 | 8.4 to 8.8 | 1 of 3 |
+| `queue_get_ack` | 1 | 141 to 156 | 147 to 155 | 9.1 to 9.6 | 9.3 to 9.4 | 4.7 to 5.1 | 4.9 to 5.0 | 2 of 3 |
+| `queue_get_ack` | 4 | 390 to 435 | 412 to 435 | 15.1 to 15.8 | 13.9 to 15.3 | 6.3 to 6.7 | 5.9 to 6.6 | 2 of 3 |
+| `queue_get_ack` | 8 | 761 to 791 | 683 to 851 | 15.5 to 17.2 | 14.4 to 15.9 | 6.9 to 7.0 | 6.3 to 7.2 | 2 of 3 |
+| `queue_get_ack` | 16 | 1,457 to 1,513 | 1,372 to 1,456 | 16.0 to 17.0 | 16.8 to 19.1 | 6.6 to 6.8 | 6.5 to 7.0 | 0 of 3 * |
+| `queue_get_ack` | 64 | 4,199 to 4,461 | 4,274 to 4,631 | 20.6 to 22.8 | 19.6 to 24.0 | 6.7 to 7.2 | 6.8 to 7.2 | 3 of 3 |
+| `queue_get_one_call` | 1 | 189 to 201 | 196 to 198 | 7.3 to 8.1 | 6.5 to 7.9 | 4.7 to 4.9 | 4.7 to 4.8 | 2 of 3 |
+| `queue_get_one_call` | 4 | 496 to 563 | 540 to 553 | 9.7 to 11.3 | 9.6 to 10.6 | 6.7 to 7.7 | 6.9 to 7.0 | 2 of 3 |
+| `queue_get_one_call` | 8 | 875 to 1,074 | 1,005 to 1,072 | 10.0 to 11.1 | 10.0 to 12.0 | 7.0 to 8.7 | 7.1 to 7.5 | 2 of 3 |
+| `queue_get_one_call` | 16 | 2,000 to 2,074 | 1,946 to 2,158 | 10.2 to 11.3 | 10.2 to 11.4 | 7.2 to 7.4 | 6.9 to 7.6 | 1 of 3 |
+| `queue_get_one_call` | 64 | 7,259 to 7,611 | 7,242 to 7,451 | 11.5 to 12.6 | 12.0 to 13.1 | 7.2 to 7.7 | 7.5 to 7.7 | 1 of 3 |
+
+What this shows:
+
+- **No difference is established.** The ranges overlap on 27 of 30 rows. The three that do not point both ways: the head is ahead on `counter_add` at 8 clients and `counter_add_own_object` at 1, and behind on `queue_get_ack` at 16 (1,372 to 1,456 against 1,457 to 1,513, about 4%). Over all rows the head had the higher ops/s in 52 of 90 pairs. On this host one binary's rows move by more than that from round to round (`counter_add_own_object` at 16 clients on the base: 1,660 to 2,195).
+- No write timed out in any run (`errors=0` in all 180 rows), so nothing was parked: this measures the path every acknowledged write takes, not the parked one.
+
+What it does not show: the cost of a parked write (the comparison of resolvers at 64 parked queues is a scratch test reported on #2035, and the fleet trials are the orchestrator's on #1991), anything across machines, arm64, or a quiet host.
+
+Decided: nothing is traded away on the acknowledged path that this host can show, so the fix for #1991 does not wait on a performance question.
+
+### Raw output, three alternated rounds (`base` `c33c5118`, `head` `1ad6ff78`)
+
+```text
+=== ROUND 1: base | load average: 9.02 6.79 7.10 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     181 client mean_us=    5529 p50_us=   5273 p99_us=   7935 | gate_us=       0 commit_us=   5137 rest_us=    392 | commits=362 gate_waits=361 errors=0
+counter_add        clients=4   ops/s=     452 client mean_us=    8847 p50_us=   8655 p99_us=  13313 | gate_us=       4 commit_us=   8439 rest_us=    404 | commits=908 gate_waits=908 errors=0
+counter_add        clients=8   ops/s=     906 client mean_us=    8829 p50_us=   8847 p99_us=  11928 | gate_us=       7 commit_us=   8420 rest_us=    403 | commits=1816 gate_waits=1815 errors=0
+counter_add        clients=16  ops/s=    1768 client mean_us=    9048 p50_us=   8979 p99_us=  11042 | gate_us=      23 commit_us=   8565 rest_us=    460 | commits=3544 gate_waits=3538 errors=0
+counter_add        clients=64  ops/s=    7253 client mean_us=    8823 p50_us=   8863 p99_us=  12494 | gate_us=     206 commit_us=   7853 rest_us=    765 | commits=14545 gate_waits=14526 errors=0
+counter_add_own_object clients=1   ops/s=     192 client mean_us=    5203 p50_us=   5077 p99_us=   7633 | gate_us=       0 commit_us=   4856 rest_us=    348 | commits=385 gate_waits=385 errors=0
+counter_add_own_object clients=4   ops/s=     542 client mean_us=    7378 p50_us=   7227 p99_us=  10266 | gate_us=       0 commit_us=   7011 rest_us=    367 | commits=1085 gate_waits=1085 errors=0
+counter_add_own_object clients=8   ops/s=     912 client mean_us=    8770 p50_us=   9235 p99_us=  11514 | gate_us=       0 commit_us=   8414 rest_us=    357 | commits=1829 gate_waits=1829 errors=0
+counter_add_own_object clients=16  ops/s=    1834 client mean_us=    8724 p50_us=   8786 p99_us=  11703 | gate_us=       0 commit_us=   8390 rest_us=    333 | commits=3672 gate_waits=3668 errors=0
+counter_add_own_object clients=64  ops/s=    7325 client mean_us=    8737 p50_us=   8853 p99_us=  12362 | gate_us=       0 commit_us=   8572 rest_us=    164 | commits=14656 gate_waits=14656 errors=0
+dict_put           clients=1   ops/s=     198 client mean_us=    5054 p50_us=   4956 p99_us=   7757 | gate_us=       0 commit_us=   4712 rest_us=    341 | commits=396 gate_waits=396 errors=0
+dict_put           clients=4   ops/s=     492 client mean_us=    8132 p50_us=   8087 p99_us=  10316 | gate_us=       3 commit_us=   7746 rest_us=    384 | commits=985 gate_waits=985 errors=0
+dict_put           clients=8   ops/s=     930 client mean_us=    8605 p50_us=   8746 p99_us=  10928 | gate_us=       9 commit_us=   8156 rest_us=    440 | commits=1864 gate_waits=1864 errors=0
+dict_put           clients=16  ops/s=    1841 client mean_us=    8688 p50_us=   8663 p99_us=  11623 | gate_us=      37 commit_us=   8017 rest_us=    634 | commits=3692 gate_waits=3690 errors=0
+dict_put           clients=64  ops/s=    6669 client mean_us=    9596 p50_us=   9570 p99_us=  13175 | gate_us=     188 commit_us=   8649 rest_us=    760 | commits=13363 gate_waits=13360 errors=0
+queue_put          clients=1   ops/s=     227 client mean_us=    4396 p50_us=   4363 p99_us=   6892 | gate_us=       0 commit_us=   4162 rest_us=    233 | commits=455 gate_waits=455 errors=0
+queue_put          clients=4   ops/s=     512 client mean_us=    7805 p50_us=   7917 p99_us=   9947 | gate_us=       3 commit_us=   7469 rest_us=    333 | commits=1027 gate_waits=1027 errors=0
+queue_put          clients=8   ops/s=     959 client mean_us=    8340 p50_us=   8418 p99_us=  10917 | gate_us=      10 commit_us=   7953 rest_us=    377 | commits=1925 gate_waits=1925 errors=0
+queue_put          clients=16  ops/s=    1848 client mean_us=    8658 p50_us=   8529 p99_us=  12440 | gate_us=      29 commit_us=   8093 rest_us=    536 | commits=3702 gate_waits=3702 errors=0
+queue_put          clients=64  ops/s=    6596 client mean_us=    9703 p50_us=   9612 p99_us=  13700 | gate_us=     263 commit_us=   8650 rest_us=    790 | commits=13206 gate_waits=13189 errors=0
+queue_get_ack      clients=1   ops/s=     156 client mean_us=    6408 p50_us=   6472 p99_us=   9092 | gate_us=       0 commit_us=   4749 rest_us=   1659 | commits=313 gate_waits=313 errors=0
+queue_get_ack      clients=4   ops/s=     390 client mean_us=   10259 p50_us=  10063 p99_us=  15810 | gate_us=      18 commit_us=   6496 rest_us=   3744 | commits=782 gate_waits=782 errors=0
+queue_get_ack      clients=8   ops/s=     791 client mean_us=   10118 p50_us=  10015 p99_us=  15768 | gate_us=      28 commit_us=   6870 rest_us=   3220 | commits=1584 gate_waits=1584 errors=0
+queue_get_ack      clients=16  ops/s=    1513 client mean_us=   10576 p50_us=  10310 p99_us=  16999 | gate_us=      61 commit_us=   6751 rest_us=   3765 | commits=3034 gate_waits=3034 errors=0
+queue_get_ack      clients=64  ops/s=    4415 client mean_us=   14496 p50_us=  14324 p99_us=  21452 | gate_us=     246 commit_us=   6838 rest_us=   7412 | commits=8856 gate_waits=8856 errors=0
+queue_get_one_call clients=1   ops/s=     201 client mean_us=    4972 p50_us=   4895 p99_us=   7309 | gate_us=       0 commit_us=   4702 rest_us=    270 | commits=403 gate_waits=402 errors=0
+queue_get_one_call clients=4   ops/s=     563 client mean_us=    7099 p50_us=   7022 p99_us=   9716 | gate_us=       5 commit_us=   6728 rest_us=    366 | commits=1128 gate_waits=1127 errors=0
+queue_get_one_call clients=8   ops/s=     875 client mean_us=    9139 p50_us=   9225 p99_us=  10983 | gate_us=      13 commit_us=   8706 rest_us=    421 | commits=1755 gate_waits=1755 errors=0
+queue_get_one_call clients=16  ops/s=    2000 client mean_us=    7999 p50_us=   7702 p99_us=  11058 | gate_us=      62 commit_us=   7367 rest_us=    570 | commits=4007 gate_waits=4005 errors=0
+queue_get_one_call clients=64  ops/s=    7364 client mean_us=    8690 p50_us=   8592 p99_us=  11527 | gate_us=     264 commit_us=   7687 rest_us=    739 | commits=14769 gate_waits=14750 errors=0
+=== ROUND 1: head | load average: 7.08 6.93 7.09 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     217 client mean_us=    4601 p50_us=   4589 p99_us=   6717 | gate_us=       0 commit_us=   4337 rest_us=    264 | commits=435 gate_waits=435 errors=0
+counter_add        clients=4   ops/s=     559 client mean_us=    7149 p50_us=   7029 p99_us=   9645 | gate_us=       5 commit_us=   6754 rest_us=    390 | commits=1121 gate_waits=1121 errors=0
+counter_add        clients=8   ops/s=    1027 client mean_us=    7789 p50_us=   7586 p99_us=  11059 | gate_us=       7 commit_us=   7383 rest_us=    399 | commits=2058 gate_waits=2058 errors=0
+counter_add        clients=16  ops/s=    1930 client mean_us=    8290 p50_us=   8034 p99_us=  11542 | gate_us=      24 commit_us=   7776 rest_us=    490 | commits=3866 gate_waits=3866 errors=0
+counter_add        clients=64  ops/s=    7454 client mean_us=    8585 p50_us=   8558 p99_us=  11965 | gate_us=     254 commit_us=   7534 rest_us=    796 | commits=14936 gate_waits=14904 errors=0
+counter_add_own_object clients=1   ops/s=     200 client mean_us=    4993 p50_us=   4955 p99_us=   7310 | gate_us=       0 commit_us=   4641 rest_us=    352 | commits=401 gate_waits=401 errors=0
+counter_add_own_object clients=4   ops/s=     548 client mean_us=    7296 p50_us=   7290 p99_us=   9575 | gate_us=       0 commit_us=   6929 rest_us=    367 | commits=1098 gate_waits=1098 errors=0
+counter_add_own_object clients=8   ops/s=    1043 client mean_us=    7673 p50_us=   7383 p99_us=  10013 | gate_us=       0 commit_us=   7301 rest_us=    371 | commits=2088 gate_waits=2086 errors=0
+counter_add_own_object clients=16  ops/s=    1966 client mean_us=    8138 p50_us=   7839 p99_us=  11346 | gate_us=       0 commit_us=   7772 rest_us=    366 | commits=3944 gate_waits=3944 errors=0
+counter_add_own_object clients=64  ops/s=    7369 client mean_us=    8684 p50_us=   8804 p99_us=  11160 | gate_us=       0 commit_us=   8453 rest_us=    231 | commits=14753 gate_waits=14734 errors=0
+dict_put           clients=1   ops/s=     192 client mean_us=    5211 p50_us=   5118 p99_us=   7629 | gate_us=       0 commit_us=   4825 rest_us=    386 | commits=384 gate_waits=384 errors=0
+dict_put           clients=4   ops/s=     421 client mean_us=    9494 p50_us=   9603 p99_us=  10906 | gate_us=       3 commit_us=   9070 rest_us=    421 | commits=844 gate_waits=843 errors=0
+dict_put           clients=8   ops/s=     925 client mean_us=    8649 p50_us=   8652 p99_us=  10340 | gate_us=       6 commit_us=   8234 rest_us=    408 | commits=1851 gate_waits=1849 errors=0
+dict_put           clients=16  ops/s=    1836 client mean_us=    8713 p50_us=   8573 p99_us=  12504 | gate_us=      23 commit_us=   8138 rest_us=    553 | commits=3680 gate_waits=3680 errors=0
+dict_put           clients=64  ops/s=    6399 client mean_us=   10001 p50_us=   9944 p99_us=  14662 | gate_us=     248 commit_us=   8892 rest_us=    861 | commits=12817 gate_waits=12778 errors=0
+queue_put          clients=1   ops/s=     188 client mean_us=    5325 p50_us=   5189 p99_us=   7965 | gate_us=       0 commit_us=   4981 rest_us=    344 | commits=376 gate_waits=376 errors=0
+queue_put          clients=4   ops/s=     504 client mean_us=    7941 p50_us=   7619 p99_us=  10843 | gate_us=      11 commit_us=   7531 rest_us=    399 | commits=1009 gate_waits=1009 errors=0
+queue_put          clients=8   ops/s=    1039 client mean_us=    7695 p50_us=   7370 p99_us=  11215 | gate_us=      15 commit_us=   7251 rest_us=    429 | commits=2080 gate_waits=2080 errors=0
+queue_put          clients=16  ops/s=    2034 client mean_us=    7865 p50_us=   7586 p99_us=  10845 | gate_us=      28 commit_us=   7328 rest_us=    509 | commits=4073 gate_waits=4073 errors=0
+queue_put          clients=64  ops/s=    6701 client mean_us=    9550 p50_us=   9458 p99_us=  12983 | gate_us=     253 commit_us=   8503 rest_us=    794 | commits=13444 gate_waits=13438 errors=0
+queue_get_ack      clients=1   ops/s=     149 client mean_us=    6712 p50_us=   6676 p99_us=   9400 | gate_us=       0 commit_us=   4890 rest_us=   1822 | commits=298 gate_waits=298 errors=0
+queue_get_ack      clients=4   ops/s=     412 client mean_us=    9706 p50_us=   9933 p99_us=  14582 | gate_us=      15 commit_us=   6500 rest_us=   3191 | commits=827 gate_waits=827 errors=0
+queue_get_ack      clients=8   ops/s=     683 client mean_us=   11716 p50_us=  11571 p99_us=  15902 | gate_us=       9 commit_us=   7185 rest_us=   4522 | commits=1371 gate_waits=1371 errors=0
+queue_get_ack      clients=16  ops/s=    1372 client mean_us=   11663 p50_us=  11481 p99_us=  19139 | gate_us=      37 commit_us=   7017 rest_us=   4609 | commits=2753 gate_waits=2753 errors=0
+queue_get_ack      clients=64  ops/s=    4631 client mean_us=   13819 p50_us=  13954 p99_us=  19566 | gate_us=     200 commit_us=   6760 rest_us=   6860 | commits=9293 gate_waits=9293 errors=0
+queue_get_one_call clients=1   ops/s=     198 client mean_us=    5052 p50_us=   4961 p99_us=   7942 | gate_us=       0 commit_us=   4673 rest_us=    379 | commits=396 gate_waits=396 errors=0
+queue_get_one_call clients=4   ops/s=     553 client mean_us=    7233 p50_us=   7110 p99_us=   9891 | gate_us=       7 commit_us=   6856 rest_us=    370 | commits=1108 gate_waits=1108 errors=0
+queue_get_one_call clients=8   ops/s=    1005 client mean_us=    7959 p50_us=   7629 p99_us=  11962 | gate_us=      31 commit_us=   7473 rest_us=    455 | commits=2016 gate_waits=2016 errors=0
+queue_get_one_call clients=16  ops/s=    1974 client mean_us=    8105 p50_us=   7864 p99_us=  10649 | gate_us=      41 commit_us=   7529 rest_us=    535 | commits=3955 gate_waits=3954 errors=0
+queue_get_one_call clients=64  ops/s=    7242 client mean_us=    8836 p50_us=   8883 p99_us=  12001 | gate_us=     316 commit_us=   7688 rest_us=    832 | commits=14516 gate_waits=14509 errors=0
+=== ROUND 2: base | load average: 8.16 7.30 7.19 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     194 client mean_us=    5157 p50_us=   5068 p99_us=   7454 | gate_us=       0 commit_us=   4842 rest_us=    315 | commits=388 gate_waits=387 errors=0
+counter_add        clients=4   ops/s=     532 client mean_us=    7515 p50_us=   7401 p99_us=   9165 | gate_us=       1 commit_us=   7153 rest_us=    360 | commits=1068 gate_waits=1068 errors=0
+counter_add        clients=8   ops/s=    1000 client mean_us=    7999 p50_us=   7710 p99_us=  10441 | gate_us=      22 commit_us=   7517 rest_us=    461 | commits=2003 gate_waits=2003 errors=0
+counter_add        clients=16  ops/s=    2081 client mean_us=    7688 p50_us=   7518 p99_us=  10789 | gate_us=      31 commit_us=   7159 rest_us=    498 | commits=4170 gate_waits=4170 errors=0
+counter_add        clients=64  ops/s=    7265 client mean_us=    8809 p50_us=   8797 p99_us=  12685 | gate_us=     209 commit_us=   7865 rest_us=    735 | commits=14572 gate_waits=14554 errors=0
+counter_add_own_object clients=1   ops/s=     187 client mean_us=    5358 p50_us=   5315 p99_us=   8038 | gate_us=       0 commit_us=   5031 rest_us=    327 | commits=374 gate_waits=374 errors=0
+counter_add_own_object clients=4   ops/s=     497 client mean_us=    8052 p50_us=   7495 p99_us=  11047 | gate_us=       0 commit_us=   7691 rest_us=    361 | commits=996 gate_waits=996 errors=0
+counter_add_own_object clients=8   ops/s=     967 client mean_us=    8272 p50_us=   8346 p99_us=  10246 | gate_us=       0 commit_us=   7936 rest_us=    336 | commits=1936 gate_waits=1936 errors=0
+counter_add_own_object clients=16  ops/s=    1660 client mean_us=    9637 p50_us=   9592 p99_us=  11572 | gate_us=       0 commit_us=   9259 rest_us=    378 | commits=3328 gate_waits=3328 errors=0
+counter_add_own_object clients=64  ops/s=    7177 client mean_us=    8916 p50_us=   8902 p99_us=  12729 | gate_us=       0 commit_us=   8768 rest_us=    148 | commits=14400 gate_waits=14399 errors=0
+dict_put           clients=1   ops/s=     185 client mean_us=    5391 p50_us=   5099 p99_us=   8899 | gate_us=       0 commit_us=   5030 rest_us=    360 | commits=371 gate_waits=370 errors=0
+dict_put           clients=4   ops/s=     500 client mean_us=    7992 p50_us=   7534 p99_us=  11949 | gate_us=       1 commit_us=   7634 rest_us=    357 | commits=1003 gate_waits=1003 errors=0
+dict_put           clients=8   ops/s=     965 client mean_us=    8287 p50_us=   7846 p99_us=  12075 | gate_us=       8 commit_us=   7817 rest_us=    462 | commits=1936 gate_waits=1936 errors=0
+dict_put           clients=16  ops/s=    1900 client mean_us=    8420 p50_us=   8303 p99_us=  12471 | gate_us=      24 commit_us=   7822 rest_us=    574 | commits=3811 gate_waits=3811 errors=0
+dict_put           clients=64  ops/s=    6450 client mean_us=    9921 p50_us=   9725 p99_us=  14552 | gate_us=     231 commit_us=   8834 rest_us=    856 | commits=12926 gate_waits=12926 errors=0
+queue_put          clients=1   ops/s=     188 client mean_us=    5321 p50_us=   5171 p99_us=   7688 | gate_us=       0 commit_us=   4944 rest_us=    377 | commits=376 gate_waits=376 errors=0
+queue_put          clients=4   ops/s=     501 client mean_us=    7976 p50_us=   7606 p99_us=  11091 | gate_us=       7 commit_us=   7556 rest_us=    413 | commits=1007 gate_waits=1006 errors=0
+queue_put          clients=8   ops/s=     991 client mean_us=    8073 p50_us=   7768 p99_us=  10849 | gate_us=       8 commit_us=   7671 rest_us=    394 | commits=1985 gate_waits=1985 errors=0
+queue_put          clients=16  ops/s=    1990 client mean_us=    8041 p50_us=   8068 p99_us=  11171 | gate_us=      40 commit_us=   7417 rest_us=    584 | commits=3986 gate_waits=3986 errors=0
+queue_put          clients=64  ops/s=    6945 client mean_us=    9215 p50_us=   9205 p99_us=  12353 | gate_us=     246 commit_us=   8171 rest_us=    797 | commits=13918 gate_waits=13899 errors=0
+queue_get_ack      clients=1   ops/s=     144 client mean_us=    6964 p50_us=   6880 p99_us=   9594 | gate_us=       0 commit_us=   4997 rest_us=   1967 | commits=288 gate_waits=288 errors=0
+queue_get_ack      clients=4   ops/s=     435 client mean_us=    9196 p50_us=   9767 p99_us=  15121 | gate_us=      17 commit_us=   6268 rest_us=   2912 | commits=872 gate_waits=872 errors=0
+queue_get_ack      clients=8   ops/s=     761 client mean_us=   10511 p50_us=  10160 p99_us=  17234 | gate_us=      50 commit_us=   7022 rest_us=   3439 | commits=1529 gate_waits=1529 errors=0
+queue_get_ack      clients=16  ops/s=    1457 client mean_us=   10982 p50_us=  10762 p99_us=  17028 | gate_us=      55 commit_us=   6568 rest_us=   4359 | commits=2919 gate_waits=2919 errors=0
+queue_get_ack      clients=64  ops/s=    4461 client mean_us=   14346 p50_us=  14164 p99_us=  20636 | gate_us=     319 commit_us=   6696 rest_us=   7332 | commits=8954 gate_waits=8954 errors=0
+queue_get_one_call clients=1   ops/s=     189 client mean_us=    5297 p50_us=   5191 p99_us=   7871 | gate_us=       0 commit_us=   4924 rest_us=    372 | commits=378 gate_waits=378 errors=0
+queue_get_one_call clients=4   ops/s=     496 client mean_us=    8068 p50_us=   7585 p99_us=  11316 | gate_us=      12 commit_us=   7687 rest_us=    369 | commits=993 gate_waits=990 errors=0
+queue_get_one_call clients=8   ops/s=     986 client mean_us=    8110 p50_us=   7649 p99_us=  11065 | gate_us=       9 commit_us=   7697 rest_us=    405 | commits=1976 gate_waits=1976 errors=0
+queue_get_one_call clients=16  ops/s=    2074 client mean_us=    7714 p50_us=   7414 p99_us=  10204 | gate_us=      28 commit_us=   7190 rest_us=    495 | commits=4153 gate_waits=4153 errors=0
+queue_get_one_call clients=64  ops/s=    7611 client mean_us=    8408 p50_us=   8347 p99_us=  12409 | gate_us=     394 commit_us=   7206 rest_us=    808 | commits=15278 gate_waits=15273 errors=0
+=== ROUND 2: head | load average: 6.73 7.23 7.19 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     196 client mean_us=    5091 p50_us=   5056 p99_us=   7395 | gate_us=       0 commit_us=   4754 rest_us=    336 | commits=393 gate_waits=393 errors=0
+counter_add        clients=4   ops/s=     491 client mean_us=    8141 p50_us=   7772 p99_us=  10192 | gate_us=       8 commit_us=   7734 rest_us=    398 | commits=985 gate_waits=985 errors=0
+counter_add        clients=8   ops/s=    1063 client mean_us=    7523 p50_us=   7330 p99_us=  10209 | gate_us=      13 commit_us=   7137 rest_us=    373 | commits=2132 gate_waits=2132 errors=0
+counter_add        clients=16  ops/s=    1933 client mean_us=    8277 p50_us=   8421 p99_us=  11601 | gate_us=      27 commit_us=   7773 rest_us=    478 | commits=3872 gate_waits=3872 errors=0
+counter_add        clients=64  ops/s=    7392 client mean_us=    8657 p50_us=   8644 p99_us=  11271 | gate_us=     200 commit_us=   7704 rest_us=    753 | commits=14822 gate_waits=14822 errors=0
+counter_add_own_object clients=1   ops/s=     197 client mean_us=    5069 p50_us=   4914 p99_us=   7963 | gate_us=       0 commit_us=   4770 rest_us=    299 | commits=395 gate_waits=395 errors=0
+counter_add_own_object clients=4   ops/s=     525 client mean_us=    7612 p50_us=   7236 p99_us=  11971 | gate_us=       0 commit_us=   7243 rest_us=    369 | commits=1053 gate_waits=1053 errors=0
+counter_add_own_object clients=8   ops/s=    1003 client mean_us=    7972 p50_us=   7528 p99_us=  12227 | gate_us=       0 commit_us=   7600 rest_us=    372 | commits=2008 gate_waits=2008 errors=0
+counter_add_own_object clients=16  ops/s=    1970 client mean_us=    8123 p50_us=   7639 p99_us=  12920 | gate_us=       0 commit_us=   7771 rest_us=    351 | commits=3950 gate_waits=3950 errors=0
+counter_add_own_object clients=64  ops/s=    7503 client mean_us=    8529 p50_us=   8418 p99_us=  12285 | gate_us=       0 commit_us=   8316 rest_us=    213 | commits=15041 gate_waits=15015 errors=0
+dict_put           clients=1   ops/s=     181 client mean_us=    5529 p50_us=   5231 p99_us=   8242 | gate_us=       0 commit_us=   5147 rest_us=    382 | commits=362 gate_waits=362 errors=0
+dict_put           clients=4   ops/s=     506 client mean_us=    7903 p50_us=   7411 p99_us=  11316 | gate_us=       2 commit_us=   7501 rest_us=    400 | commits=1015 gate_waits=1014 errors=0
+dict_put           clients=8   ops/s=     982 client mean_us=    8144 p50_us=   7809 p99_us=  11005 | gate_us=       7 commit_us=   7732 rest_us=    406 | commits=1968 gate_waits=1968 errors=0
+dict_put           clients=16  ops/s=    1947 client mean_us=    8219 p50_us=   7883 p99_us=  11560 | gate_us=      16 commit_us=   7672 rest_us=    530 | commits=3901 gate_waits=3901 errors=0
+dict_put           clients=64  ops/s=    7000 client mean_us=    9141 p50_us=   8977 p99_us=  13209 | gate_us=     261 commit_us=   7971 rest_us=    910 | commits=14046 gate_waits=14035 errors=0
+queue_put          clients=1   ops/s=     191 client mean_us=    5227 p50_us=   5119 p99_us=   7882 | gate_us=       0 commit_us=   4901 rest_us=    326 | commits=383 gate_waits=383 errors=0
+queue_put          clients=4   ops/s=     453 client mean_us=    8827 p50_us=   9243 p99_us=  10494 | gate_us=       3 commit_us=   8408 rest_us=    416 | commits=908 gate_waits=908 errors=0
+queue_put          clients=8   ops/s=     884 client mean_us=    9051 p50_us=   8969 p99_us=  10444 | gate_us=      18 commit_us=   8593 rest_us=    440 | commits=1772 gate_waits=1771 errors=0
+queue_put          clients=16  ops/s=    1973 client mean_us=    8109 p50_us=   8006 p99_us=  11073 | gate_us=      34 commit_us=   7549 rest_us=    525 | commits=3955 gate_waits=3955 errors=0
+queue_put          clients=64  ops/s=    6710 client mean_us=    9537 p50_us=   9571 p99_us=  13148 | gate_us=     285 commit_us=   8438 rest_us=    814 | commits=13446 gate_waits=13446 errors=0
+queue_get_ack      clients=1   ops/s=     147 client mean_us=    6821 p50_us=   6788 p99_us=   9410 | gate_us=       0 commit_us=   4987 rest_us=   1834 | commits=294 gate_waits=294 errors=0
+queue_get_ack      clients=4   ops/s=     412 client mean_us=    9708 p50_us=   9862 p99_us=  15279 | gate_us=      13 commit_us=   6582 rest_us=   3112 | commits=828 gate_waits=828 errors=0
+queue_get_ack      clients=8   ops/s=     851 client mean_us=    9395 p50_us=   9269 p99_us=  14411 | gate_us=      34 commit_us=   6314 rest_us=   3047 | commits=1709 gate_waits=1709 errors=0
+queue_get_ack      clients=16  ops/s=    1456 client mean_us=   10991 p50_us=  10815 p99_us=  16772 | gate_us=      67 commit_us=   6501 rest_us=   4422 | commits=2919 gate_waits=2919 errors=0
+queue_get_ack      clients=64  ops/s=    4528 client mean_us=   14135 p50_us=  13886 p99_us=  20695 | gate_us=     364 commit_us=   6750 rest_us=   7022 | commits=9071 gate_waits=9071 errors=0
+queue_get_one_call clients=1   ops/s=     197 client mean_us=    5088 p50_us=   5058 p99_us=   6469 | gate_us=       0 commit_us=   4763 rest_us=    325 | commits=394 gate_waits=394 errors=0
+queue_get_one_call clients=4   ops/s=     540 client mean_us=    7403 p50_us=   7147 p99_us=  10648 | gate_us=       6 commit_us=   6983 rest_us=    414 | commits=1083 gate_waits=1083 errors=0
+queue_get_one_call clients=8   ops/s=    1061 client mean_us=    7537 p50_us=   7252 p99_us=  10047 | gate_us=      23 commit_us=   7085 rest_us=    429 | commits=2128 gate_waits=2128 errors=0
+queue_get_one_call clients=16  ops/s=    2158 client mean_us=    7412 p50_us=   7230 p99_us=  10229 | gate_us=      49 commit_us=   6868 rest_us=    496 | commits=4326 gate_waits=4326 errors=0
+queue_get_one_call clients=64  ops/s=    7275 client mean_us=    8796 p50_us=   8736 p99_us=  13094 | gate_us=     319 commit_us=   7667 rest_us=    810 | commits=14573 gate_waits=14570 errors=0
+=== ROUND 3: base | load average: 7.02 7.21 7.19 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     188 client mean_us=    5325 p50_us=   5252 p99_us=   8017 | gate_us=       0 commit_us=   4961 rest_us=    364 | commits=376 gate_waits=376 errors=0
+counter_add        clients=4   ops/s=     509 client mean_us=    7853 p50_us=   7638 p99_us=  10466 | gate_us=       9 commit_us=   7428 rest_us=    417 | commits=1020 gate_waits=1020 errors=0
+counter_add        clients=8   ops/s=     974 client mean_us=    8211 p50_us=   8336 p99_us=  11161 | gate_us=      28 commit_us=   7709 rest_us=    474 | commits=1952 gate_waits=1952 errors=0
+counter_add        clients=16  ops/s=    1976 client mean_us=    8096 p50_us=   7787 p99_us=  10924 | gate_us=      29 commit_us=   7560 rest_us=    508 | commits=3960 gate_waits=3958 errors=0
+counter_add        clients=64  ops/s=    7546 client mean_us=    8481 p50_us=   8427 p99_us=  12857 | gate_us=     260 commit_us=   7455 rest_us=    765 | commits=15129 gate_waits=15129 errors=0
+counter_add_own_object clients=1   ops/s=     185 client mean_us=    5405 p50_us=   5211 p99_us=   8259 | gate_us=       0 commit_us=   5028 rest_us=    377 | commits=370 gate_waits=369 errors=0
+counter_add_own_object clients=4   ops/s=     501 client mean_us=    7981 p50_us=   7556 p99_us=  11868 | gate_us=       0 commit_us=   7605 rest_us=    376 | commits=1004 gate_waits=1004 errors=0
+counter_add_own_object clients=8   ops/s=    1056 client mean_us=    7577 p50_us=   7320 p99_us=  10280 | gate_us=       0 commit_us=   7192 rest_us=    384 | commits=2118 gate_waits=2118 errors=0
+counter_add_own_object clients=16  ops/s=    2195 client mean_us=    7290 p50_us=   7033 p99_us=  10675 | gate_us=       0 commit_us=   6944 rest_us=    346 | commits=4397 gate_waits=4395 errors=0
+counter_add_own_object clients=64  ops/s=    7882 client mean_us=    8119 p50_us=   8131 p99_us=  11278 | gate_us=       0 commit_us=   7902 rest_us=    216 | commits=15797 gate_waits=15768 errors=0
+dict_put           clients=1   ops/s=     200 client mean_us=    5006 p50_us=   4965 p99_us=   7187 | gate_us=       0 commit_us=   4712 rest_us=    294 | commits=400 gate_waits=400 errors=0
+dict_put           clients=4   ops/s=     497 client mean_us=    8049 p50_us=   7821 p99_us=  10577 | gate_us=       2 commit_us=   7672 rest_us=    375 | commits=996 gate_waits=995 errors=0
+dict_put           clients=8   ops/s=     994 client mean_us=    8048 p50_us=   8140 p99_us=  10784 | gate_us=      12 commit_us=   7610 rest_us=    427 | commits=1993 gate_waits=1993 errors=0
+dict_put           clients=16  ops/s=    1810 client mean_us=    8838 p50_us=   8831 p99_us=  10372 | gate_us=      47 commit_us=   8175 rest_us=    616 | commits=3630 gate_waits=3630 errors=0
+dict_put           clients=64  ops/s=    6571 client mean_us=    9740 p50_us=   9723 p99_us=  13063 | gate_us=     236 commit_us=   8637 rest_us=    867 | commits=13175 gate_waits=13175 errors=0
+queue_put          clients=1   ops/s=     192 client mean_us=    5196 p50_us=   5109 p99_us=   7691 | gate_us=       0 commit_us=   4897 rest_us=    299 | commits=385 gate_waits=385 errors=0
+queue_put          clients=4   ops/s=     499 client mean_us=    8023 p50_us=   7669 p99_us=  10960 | gate_us=       9 commit_us=   7616 rest_us=    398 | commits=999 gate_waits=999 errors=0
+queue_put          clients=8   ops/s=    1011 client mean_us=    7915 p50_us=   7677 p99_us=  10970 | gate_us=      16 commit_us=   7485 rest_us=    414 | commits=2028 gate_waits=2028 errors=0
+queue_put          clients=16  ops/s=    1945 client mean_us=    8224 p50_us=   8038 p99_us=  11140 | gate_us=      40 commit_us=   7577 rest_us=    607 | commits=3898 gate_waits=3897 errors=0
+queue_put          clients=64  ops/s=    7046 client mean_us=    9082 p50_us=   8876 p99_us=  13916 | gate_us=     295 commit_us=   7978 rest_us=    809 | commits=14127 gate_waits=14114 errors=0
+queue_get_ack      clients=1   ops/s=     141 client mean_us=    7104 p50_us=   7104 p99_us=   9648 | gate_us=       0 commit_us=   5138 rest_us=   1966 | commits=282 gate_waits=282 errors=0
+queue_get_ack      clients=4   ops/s=     403 client mean_us=    9932 p50_us=  10136 p99_us=  15381 | gate_us=      15 commit_us=   6730 rest_us=   3188 | commits=808 gate_waits=808 errors=0
+queue_get_ack      clients=8   ops/s=     788 client mean_us=   10153 p50_us=  10054 p99_us=  15503 | gate_us=      42 commit_us=   6916 rest_us=   3195 | commits=1579 gate_waits=1579 errors=0
+queue_get_ack      clients=16  ops/s=    1503 client mean_us=   10645 p50_us=  10548 p99_us=  15952 | gate_us=      59 commit_us=   6682 rest_us=   3904 | commits=3013 gate_waits=3013 errors=0
+queue_get_ack      clients=64  ops/s=    4199 client mean_us=   15241 p50_us=  14935 p99_us=  22795 | gate_us=     344 commit_us=   7168 rest_us=   7729 | commits=8416 gate_waits=8416 errors=0
+queue_get_one_call clients=1   ops/s=     193 client mean_us=    5187 p50_us=   5089 p99_us=   8100 | gate_us=       0 commit_us=   4934 rest_us=    252 | commits=386 gate_waits=385 errors=0
+queue_get_one_call clients=4   ops/s=     514 client mean_us=    7780 p50_us=   7422 p99_us=  10209 | gate_us=       5 commit_us=   7365 rest_us=    410 | commits=1031 gate_waits=1028 errors=0
+queue_get_one_call clients=8   ops/s=    1074 client mean_us=    7448 p50_us=   7242 p99_us=   9986 | gate_us=      18 commit_us=   7014 rest_us=    416 | commits=2152 gate_waits=2152 errors=0
+queue_get_one_call clients=16  ops/s=    2031 client mean_us=    7879 p50_us=   7547 p99_us=  11321 | gate_us=      50 commit_us=   7322 rest_us=    507 | commits=4071 gate_waits=4071 errors=0
+queue_get_one_call clients=64  ops/s=    7259 client mean_us=    8816 p50_us=   8859 p99_us=  12605 | gate_us=     341 commit_us=   7676 rest_us=    800 | commits=14544 gate_waits=14536 errors=0
+=== ROUND 3: head | load average: 7.98 7.42 7.26 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     194 client mean_us=    5144 p50_us=   5017 p99_us=   8129 | gate_us=       0 commit_us=   4822 rest_us=    322 | commits=389 gate_waits=389 errors=0
+counter_add        clients=4   ops/s=     562 client mean_us=    7110 p50_us=   6743 p99_us=  10470 | gate_us=       3 commit_us=   6752 rest_us=    356 | commits=1127 gate_waits=1127 errors=0
+counter_add        clients=8   ops/s=    1080 client mean_us=    7404 p50_us=   7229 p99_us=  10128 | gate_us=      13 commit_us=   6972 rest_us=    419 | commits=2166 gate_waits=2166 errors=0
+counter_add        clients=16  ops/s=    2022 client mean_us=    7912 p50_us=   7567 p99_us=  11763 | gate_us=      35 commit_us=   7341 rest_us=    537 | commits=4048 gate_waits=4048 errors=0
+counter_add        clients=64  ops/s=    7476 client mean_us=    8560 p50_us=   8601 p99_us=  12208 | gate_us=     196 commit_us=   7577 rest_us=    787 | commits=14974 gate_waits=14952 errors=0
+counter_add_own_object clients=1   ops/s=     193 client mean_us=    5167 p50_us=   5109 p99_us=   7441 | gate_us=       0 commit_us=   4800 rest_us=    368 | commits=387 gate_waits=387 errors=0
+counter_add_own_object clients=4   ops/s=     499 client mean_us=    8023 p50_us=   7640 p99_us=  10121 | gate_us=       0 commit_us=   7658 rest_us=    364 | commits=998 gate_waits=998 errors=0
+counter_add_own_object clients=8   ops/s=    1042 client mean_us=    7675 p50_us=   7464 p99_us=  10044 | gate_us=       0 commit_us=   7319 rest_us=    356 | commits=2091 gate_waits=2091 errors=0
+counter_add_own_object clients=16  ops/s=    1881 client mean_us=    8506 p50_us=   8682 p99_us=  10753 | gate_us=       0 commit_us=   8144 rest_us=    362 | commits=3773 gate_waits=3773 errors=0
+counter_add_own_object clients=64  ops/s=    7375 client mean_us=    8677 p50_us=   8788 p99_us=  10337 | gate_us=       0 commit_us=   8494 rest_us=    182 | commits=14784 gate_waits=14762 errors=0
+dict_put           clients=1   ops/s=     191 client mean_us=    5241 p50_us=   5189 p99_us=   8224 | gate_us=       0 commit_us=   4860 rest_us=    381 | commits=382 gate_waits=382 errors=0
+dict_put           clients=4   ops/s=     483 client mean_us=    8281 p50_us=   8296 p99_us=   9483 | gate_us=       5 commit_us=   7890 rest_us=    385 | commits=968 gate_waits=968 errors=0
+dict_put           clients=8   ops/s=    1021 client mean_us=    7831 p50_us=   7342 p99_us=  10740 | gate_us=       6 commit_us=   7402 rest_us=    423 | commits=2045 gate_waits=2045 errors=0
+dict_put           clients=16  ops/s=    1955 client mean_us=    8182 p50_us=   8060 p99_us=  11377 | gate_us=      27 commit_us=   7601 rest_us=    554 | commits=3918 gate_waits=3916 errors=0
+dict_put           clients=64  ops/s=    6946 client mean_us=    9213 p50_us=   9113 p99_us=  13521 | gate_us=     272 commit_us=   8067 rest_us=    874 | commits=13899 gate_waits=13892 errors=0
+queue_put          clients=1   ops/s=     200 client mean_us=    4999 p50_us=   4917 p99_us=   7599 | gate_us=       0 commit_us=   4699 rest_us=    299 | commits=401 gate_waits=400 errors=0
+queue_put          clients=4   ops/s=     491 client mean_us=    8140 p50_us=   7731 p99_us=  11273 | gate_us=       2 commit_us=   7745 rest_us=    393 | commits=985 gate_waits=985 errors=0
+queue_put          clients=8   ops/s=     950 client mean_us=    8416 p50_us=   7914 p99_us=  12128 | gate_us=      17 commit_us=   7989 rest_us=    411 | commits=1904 gate_waits=1904 errors=0
+queue_put          clients=16  ops/s=    1895 client mean_us=    8441 p50_us=   8061 p99_us=  12553 | gate_us=      33 commit_us=   7875 rest_us=    532 | commits=3805 gate_waits=3805 errors=0
+queue_put          clients=64  ops/s=    6468 client mean_us=    9893 p50_us=   9836 p99_us=  15185 | gate_us=     296 commit_us=   8750 rest_us=    848 | commits=12946 gate_waits=12946 errors=0
+queue_get_ack      clients=1   ops/s=     155 client mean_us=    6431 p50_us=   6348 p99_us=   9341 | gate_us=       0 commit_us=   4920 rest_us=   1511 | commits=312 gate_waits=312 errors=0
+queue_get_ack      clients=4   ops/s=     435 client mean_us=    9197 p50_us=   9656 p99_us=  13904 | gate_us=      12 commit_us=   5948 rest_us=   3237 | commits=872 gate_waits=872 errors=0
+queue_get_ack      clients=8   ops/s=     801 client mean_us=    9983 p50_us=   9939 p99_us=  14859 | gate_us=      26 commit_us=   6590 rest_us=   3368 | commits=1606 gate_waits=1606 errors=0
+queue_get_ack      clients=16  ops/s=    1441 client mean_us=   11103 p50_us=  10843 p99_us=  17026 | gate_us=      53 commit_us=   6815 rest_us=   4235 | commits=2888 gate_waits=2888 errors=0
+queue_get_ack      clients=64  ops/s=    4274 client mean_us=   14972 p50_us=  14724 p99_us=  23964 | gate_us=     350 commit_us=   7228 rest_us=   7394 | commits=8577 gate_waits=8577 errors=0
+queue_get_one_call clients=1   ops/s=     196 client mean_us=    5103 p50_us=   5046 p99_us=   7547 | gate_us=       0 commit_us=   4744 rest_us=    359 | commits=392 gate_waits=392 errors=0
+queue_get_one_call clients=4   ops/s=     552 client mean_us=    7243 p50_us=   7055 p99_us=   9585 | gate_us=       2 commit_us=   6859 rest_us=    383 | commits=1108 gate_waits=1108 errors=0
+queue_get_one_call clients=8   ops/s=    1072 client mean_us=    7460 p50_us=   7229 p99_us=  10528 | gate_us=      14 commit_us=   7055 rest_us=    392 | commits=2148 gate_waits=2148 errors=0
+queue_get_one_call clients=16  ops/s=    1946 client mean_us=    8223 p50_us=   8152 p99_us=  11405 | gate_us=      48 commit_us=   7647 rest_us=    527 | commits=3904 gate_waits=3902 errors=0
+queue_get_one_call clients=64  ops/s=    7451 client mean_us=    8589 p50_us=   8550 p99_us=  12939 | gate_us=     327 commit_us=   7490 rest_us=    773 | commits=14924 gate_waits=14915 errors=0
+=== end: load average: 8.41 7.59 7.33
+```
+
+## One object, many clients: the seventh round of #2035 and the export boundary (#2344)
+
+The change this measures: the seventh fix round of #2035 (three commits on `4d854a8e`). On the acknowledged path it adds, for every durable write, one branch per drained slot (was this write parked?), and for a queue get also one flag carried through the selection and the wait and one read of the pending count under the gate. The count of parked applies, the snapshot's two checks and the regional round's two reads per object are off this path. The ruling on #2344 asks that the normal path be measured.
+
+- **Command**: `cargo bench -p rvisor-infra-data --bench shared_object`, and for the two get workloads alone `cargo bench -p rvisor-infra-data --bench shared_object -- --ops queue_get_ack,queue_get_one_call`
+- **`head`**: `23b4fce4`. **`base`**: `4d854a8e`, the sixth round, three commits earlier on the branch. Each binary was built once from its own tree in one build directory; the bench file is the same in both.
+- **Toolchain & profile**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `--bench` (release).
+- **Machine**: shared AWS Linux `x86_64` host (`Linux 7.0.0-1017-aws`, `Intel(R) Xeon(R) 6975P-C`, 96 logical CPUs), three members on loopback, each with its log on the host's disk. Other builds and tests ran on the host throughout; the 1-minute load average is recorded with each run below (8.4 to 39.1).
+- **Three sittings, all reported.** (1) Three alternated rounds, base first in each: the base's third run stopped in the bench's own preload of the queue (`Timeout`: the bench's cluster lost its leader), so that sitting has 20 complete rows and is not the table. (2) The same again, complete: the first table. (3) Because the rows that differed in (2) are the get's, the two get workloads alone, six rounds, the order of the two binaries swapped each round: the second table.
+
+Ranges are over the rounds of a sitting. `commit` is per durable write on the leader. `head ahead` counts the rounds in which the head's ops/s was the higher of the pair; `*` marks a row whose two ranges do not overlap.
+
+**Second sitting, every row, three rounds, base first in each round:**
+
+| row | clients | ops/s, base | ops/s, head | client p99 ms, base | client p99 ms, head | commit ms, base | commit ms, head | head ahead |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `counter_add` | 1 | 678 to 773 | 755 to 828 | 3.7 to 4.0 | 3.5 to 4.0 | 1.2 to 1.4 | 1.1 to 1.2 | 3 of 3 |
+| `counter_add` | 4 | 2,043 to 2,092 | 1,902 to 2,198 | 3.7 to 4.3 | 3.1 to 11.0 | 1.8 to 1.8 | 1.6 to 1.9 | 2 of 3 |
+| `counter_add` | 8 | 3,985 to 4,274 | 4,001 to 4,095 | 3.9 to 4.8 | 4.4 to 5.3 | 1.7 to 1.8 | 1.8 to 1.8 | 1 of 3 |
+| `counter_add` | 16 | 8,061 to 8,421 | 8,123 to 8,729 | 4.1 to 4.6 | 2.6 to 4.9 | 1.7 to 1.8 | 1.7 to 1.8 | 2 of 3 |
+| `counter_add` | 64 | 27,210 to 30,103 | 27,888 to 30,667 | 4.7 to 6.5 | 5.6 to 9.9 | 1.7 to 1.8 | 1.7 to 1.9 | 2 of 3 |
+| `counter_add_own_object` | 1 | 681 to 837 | 680 to 844 | 3.1 to 4.4 | 2.0 to 3.8 | 1.1 to 1.4 | 1.1 to 1.4 | 1 of 3 |
+| `counter_add_own_object` | 4 | 2,070 to 2,225 | 1,651 to 2,234 | 3.3 to 4.7 | 2.4 to 28.3 | 1.7 to 1.8 | 1.6 to 2.3 | 1 of 3 |
+| `counter_add_own_object` | 8 | 4,099 to 4,376 | 896 to 4,473 | 3.3 to 4.4 | 2.5 to 36.8 | 1.7 to 1.8 | 1.6 to 8.8 | 1 of 3 |
+| `counter_add_own_object` | 16 | 8,134 to 8,563 | 7,631 to 9,427 | 3.5 to 4.4 | 2.6 to 10.4 | 1.7 to 1.8 | 1.6 to 2.0 | 2 of 3 |
+| `counter_add_own_object` | 64 | 29,678 to 33,000 | 24,900 to 33,891 | 4.2 to 6.4 | 3.1 to 19.9 | 1.9 to 2.1 | 1.8 to 2.5 | 1 of 3 |
+| `dict_put` | 1 | 721 to 799 | 391 to 824 | 2.2 to 4.9 | 2.0 to 4.4 | 1.2 to 1.3 | 1.1 to 2.4 | 1 of 3 |
+| `dict_put` | 4 | 2,080 to 2,188 | 1,275 to 2,196 | 2.6 to 4.3 | 2.6 to 5.7 | 1.6 to 1.8 | 1.6 to 2.9 | 1 of 3 |
+| `dict_put` | 8 | 4,132 to 4,283 | 1,781 to 4,449 | 2.7 to 4.5 | 2.6 to 27.9 | 1.6 to 1.8 | 1.6 to 4.3 | 2 of 3 |
+| `dict_put` | 16 | 7,767 to 8,414 | 6,771 to 8,419 | 2.8 to 5.7 | 2.8 to 5.0 | 1.6 to 1.8 | 1.6 to 2.1 | 1 of 3 |
+| `dict_put` | 64 | 24,741 to 29,982 | 19,016 to 28,485 | 6.5 to 9.6 | 6.2 to 10.8 | 1.8 to 2.0 | 1.7 to 2.8 | 0 of 3 |
+| `queue_put` | 1 | 669 to 817 | 544 to 828 | 2.3 to 4.4 | 1.9 to 4.0 | 1.1 to 1.4 | 1.2 to 1.7 | 1 of 3 |
+| `queue_put` | 4 | 2,026 to 2,212 | 1,666 to 2,196 | 2.4 to 4.6 | 2.6 to 5.0 | 1.7 to 1.8 | 1.6 to 2.2 | 1 of 3 |
+| `queue_put` | 8 | 4,036 to 4,369 | 3,482 to 4,320 | 3.2 to 4.9 | 2.6 to 5.2 | 1.7 to 1.8 | 1.6 to 2.2 | 1 of 3 |
+| `queue_put` | 16 | 3,357 to 8,605 | 7,961 to 8,506 | 2.8 to 54.7 | 2.7 to 4.5 | 1.7 to 4.6 | 1.6 to 1.8 | 2 of 3 |
+| `queue_put` | 64 | 8,422 to 28,188 | 27,818 to 28,874 | 8.0 to 59.9 | 6.1 to 7.0 | 1.8 to 7.1 | 1.7 to 1.9 | 3 of 3 |
+| `queue_get_ack` | 1 | 603 to 716 | 624 to 676 | 2.9 to 4.8 | 4.0 to 4.5 | 1.1 to 1.3 | 1.2 to 1.2 | 1 of 3 |
+| `queue_get_ack` | 4 | 1,476 to 1,743 | 1,078 to 1,552 | 5.3 to 6.3 | 6.8 to 7.4 | 1.4 to 1.5 | 1.5 to 2.1 | 0 of 3 |
+| `queue_get_ack` | 8 | 2,696 to 2,766 | 1,938 to 2,674 | 4.7 to 6.1 | 7.8 to 8.7 | 1.5 to 1.6 | 1.6 to 2.1 | 0 of 3 * |
+| `queue_get_ack` | 16 | 5,296 to 5,794 | 4,130 to 5,229 | 4.8 to 8.4 | 5.6 to 7.8 | 1.6 to 1.8 | 1.6 to 2.0 | 0 of 3 * |
+| `queue_get_ack` | 64 | 17,140 to 17,558 | 14,594 to 17,040 | 6.8 to 11.0 | 5.9 to 9.6 | 1.5 to 1.6 | 1.5 to 1.9 | 0 of 3 * |
+| `queue_get_one_call` | 1 | 773 to 873 | 664 to 803 | 1.8 to 3.7 | 2.3 to 4.0 | 1.1 to 1.2 | 1.2 to 1.4 | 1 of 3 |
+| `queue_get_one_call` | 4 | 2,021 to 2,309 | 1,847 to 2,211 | 2.5 to 5.5 | 2.4 to 5.5 | 1.6 to 1.9 | 1.7 to 2.0 | 1 of 3 |
+| `queue_get_one_call` | 8 | 4,273 to 4,334 | 4,012 to 4,405 | 2.7 to 4.0 | 2.5 to 4.6 | 1.6 to 1.7 | 1.6 to 1.8 | 1 of 3 |
+| `queue_get_one_call` | 16 | 7,988 to 8,637 | 2,251 to 8,542 | 2.6 to 4.5 | 2.9 to 28.7 | 1.7 to 1.8 | 1.6 to 6.8 | 1 of 3 |
+| `queue_get_one_call` | 64 | 23,912 to 26,490 | 27,012 to 28,575 | 6.7 to 10.0 | 5.5 to 6.4 | 1.8 to 2.0 | 1.7 to 1.8 | 3 of 3 * |
+
+**Third sitting, the two get workloads, six rounds, order swapped each round:**
+
+| row | clients | ops/s, base | ops/s, head | client p99 ms, base | client p99 ms, head | commit ms, base | commit ms, head | head ahead |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `queue_get_ack` | 1 | 289 to 701 | 648 to 732 | 3.1 to 23.4 | 3.0 to 4.7 | 1.1 to 3.0 | 1.1 to 1.2 | 2 of 6 |
+| `queue_get_ack` | 4 | 1,413 to 1,973 | 1,558 to 1,834 | 4.5 to 7.9 | 4.6 to 8.1 | 1.3 to 1.7 | 1.3 to 1.6 | 3 of 6 |
+| `queue_get_ack` | 8 | 2,368 to 2,955 | 1,950 to 3,065 | 5.8 to 25.9 | 4.9 to 31.2 | 1.5 to 1.9 | 1.5 to 2.3 | 4 of 6 |
+| `queue_get_ack` | 16 | 4,553 to 5,459 | 4,062 to 5,490 | 5.1 to 14.8 | 5.4 to 10.4 | 1.6 to 1.9 | 1.6 to 2.1 | 4 of 6 |
+| `queue_get_ack` | 64 | 7,075 to 16,076 | 11,047 to 16,406 | 9.1 to 57.2 | 7.5 to 13.9 | 1.6 to 4.7 | 1.7 to 2.5 | 4 of 6 |
+| `queue_get_one_call` | 1 | 421 to 819 | 243 to 821 | 2.9 to 6.3 | 2.7 to 23.6 | 1.2 to 2.2 | 1.2 to 4.0 | 4 of 6 |
+| `queue_get_one_call` | 4 | 1,416 to 2,144 | 1,775 to 2,145 | 4.1 to 7.9 | 3.9 to 5.7 | 1.7 to 2.6 | 1.7 to 2.1 | 4 of 6 |
+| `queue_get_one_call` | 8 | 4,078 to 4,333 | 3,262 to 4,350 | 2.7 to 4.7 | 2.7 to 32.1 | 1.7 to 1.8 | 1.7 to 2.3 | 2 of 6 |
+| `queue_get_one_call` | 16 | 8,373 to 8,671 | 6,448 to 8,641 | 2.6 to 4.9 | 2.6 to 14.2 | 1.6 to 1.7 | 1.6 to 2.3 | 1 of 6 |
+| `queue_get_one_call` | 64 | 26,643 to 31,348 | 26,339 to 31,346 | 6.0 to 14.1 | 4.6 to 9.2 | 1.7 to 1.9 | 1.7 to 2.0 | 4 of 6 |
+
+What this shows:
+
+- **No difference is established.** In the second sitting the ranges overlap on 26 of 30 rows. The four that do not: `queue_get_ack` at 8, 16 and 64 clients, where the head is behind (at 16: 4,130 to 5,229 against 5,296 to 5,794), and `queue_get_one_call` at 64, where it is ahead. The get is the path this round changes, so those rows were run again alone with the order swapped each round: the ranges overlap on all ten rows, and the head had the higher ops/s in 32 of 60 pairs (4 of 6 on each of the three `queue_get_ack` rows that had differed).
+- The first sitting's 20 complete rows had two with ranges apart, both with the head behind (`dict_put` at 8 clients, `queue_put` at 16); neither is apart in the second sitting.
+- In the two sittings where the base ran first in every round the head had the higher ops/s in 25 of 60 and 37 of 90 pairs; with the order swapped, 32 of 60. The swapped order was run for the get workloads only.
+- One binary's rows move by more than any of these gaps from round to round on this host (`counter_add_own_object` at 8 clients on the head in the second sitting: 896 to 4,473).
+- No write timed out in any counted interval (`errors=0` in all 470 rows), so nothing was parked while a row was being measured: the rows measure the path every acknowledged write takes. The bench discards each row's warm-up and starts its error count after it, so a timeout in a warm-up would not show here.
+
+What it does not show: the cost of a parked write's apply (two atomic updates and a weak-reference upgrade), of a refused or successful snapshot (the registry's mutex twice), or of the regional round's two reads per object, none of which this benchmark runs; anything across machines, arm64, or a quiet host.
+
+Decided: the seventh round does not wait on a performance question. Nothing this host can resolve is traded away on the acknowledged path.
+
+### Raw output, second sitting (`base` `4d854a8e`, `head` `23b4fce4`)
+
+```text
+=== ROUND 1: base | load average: 12.57 17.69 18.79 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     773 client mean_us=    1293 p50_us=   1105 p99_us=   3775 | gate_us=       0 commit_us=   1219 rest_us=     74 | commits=1546 gate_waits=1546 errors=0
+counter_add        clients=4   ops/s=    2043 client mean_us=    1957 p50_us=   1805 p99_us=   4266 | gate_us=       1 commit_us=   1758 rest_us=    198 | commits=4089 gate_waits=4089 errors=0
+counter_add        clients=8   ops/s=    4274 client mean_us=    1871 p50_us=   1798 p99_us=   4074 | gate_us=       2 commit_us=   1716 rest_us=    153 | commits=8554 gate_waits=8554 errors=0
+counter_add        clients=16  ops/s=    8421 client mean_us=    1899 p50_us=   1811 p99_us=   4055 | gate_us=       3 commit_us=   1689 rest_us=    207 | commits=16848 gate_waits=16848 errors=0
+counter_add        clients=64  ops/s=   30103 client mean_us=    2125 p50_us=   1932 p99_us=   4719 | gate_us=     125 commit_us=   1711 rest_us=    289 | commits=60241 gate_waits=60241 errors=0
+counter_add_own_object clients=1   ops/s=     812 client mean_us=    1231 p50_us=   1132 p99_us=   3126 | gate_us=       0 commit_us=   1165 rest_us=     65 | commits=1625 gate_waits=1625 errors=0
+counter_add_own_object clients=4   ops/s=    2087 client mean_us=    1916 p50_us=   1787 p99_us=   4713 | gate_us=       0 commit_us=   1811 rest_us=    105 | commits=4177 gate_waits=4177 errors=0
+counter_add_own_object clients=8   ops/s=    4315 client mean_us=    1853 p50_us=   1801 p99_us=   3253 | gate_us=       0 commit_us=   1702 rest_us=    151 | commits=8634 gate_waits=8634 errors=0
+counter_add_own_object clients=16  ops/s=    8510 client mean_us=    1879 p50_us=   1816 p99_us=   3539 | gate_us=       0 commit_us=   1733 rest_us=    146 | commits=17028 gate_waits=17028 errors=0
+counter_add_own_object clients=64  ops/s=   33000 client mean_us=    1939 p50_us=   1842 p99_us=   4245 | gate_us=       0 commit_us=   1854 rest_us=     84 | commits=66035 gate_waits=66035 errors=0
+dict_put           clients=1   ops/s=     766 client mean_us=    1305 p50_us=   1173 p99_us=   2548 | gate_us=       0 commit_us=   1217 rest_us=     88 | commits=1533 gate_waits=1533 errors=0
+dict_put           clients=4   ops/s=    2168 client mean_us=    1844 p50_us=   1796 p99_us=   3059 | gate_us=       0 commit_us=   1646 rest_us=    197 | commits=4338 gate_waits=4338 errors=0
+dict_put           clients=8   ops/s=    4239 client mean_us=    1886 p50_us=   1812 p99_us=   3313 | gate_us=       1 commit_us=   1652 rest_us=    233 | commits=8482 gate_waits=8482 errors=0
+dict_put           clients=16  ops/s=    8369 client mean_us=    1911 p50_us=   1831 p99_us=   3784 | gate_us=       6 commit_us=   1696 rest_us=    209 | commits=16744 gate_waits=16744 errors=0
+dict_put           clients=64  ops/s=   27750 client mean_us=    2306 p50_us=   2053 p99_us=   6543 | gate_us=     176 commit_us=   1776 rest_us=    354 | commits=55530 gate_waits=55530 errors=0
+queue_put          clients=1   ops/s=     669 client mean_us=    1494 p50_us=   1263 p99_us=   3909 | gate_us=       0 commit_us=   1359 rest_us=    135 | commits=1339 gate_waits=1339 errors=0
+queue_put          clients=4   ops/s=    2045 client mean_us=    1955 p50_us=   1816 p99_us=   4165 | gate_us=       1 commit_us=   1770 rest_us=    185 | commits=4092 gate_waits=4092 errors=0
+queue_put          clients=8   ops/s=    4084 client mean_us=    1958 p50_us=   1812 p99_us=   4560 | gate_us=       2 commit_us=   1747 rest_us=    210 | commits=8171 gate_waits=8171 errors=0
+queue_put          clients=16  ops/s=    7880 client mean_us=    2030 p50_us=   1853 p99_us=   4519 | gate_us=       7 commit_us=   1754 rest_us=    268 | commits=15767 gate_waits=15767 errors=0
+queue_put          clients=64  ops/s=   24998 client mean_us=    2560 p50_us=   2149 p99_us=   8158 | gate_us=     208 commit_us=   1963 rest_us=    388 | commits=50046 gate_waits=50046 errors=0
+queue_get_ack      clients=1   ops/s=     603 client mean_us=    1657 p50_us=   1354 p99_us=   4843 | gate_us=       0 commit_us=   1271 rest_us=    387 | commits=1207 gate_waits=1207 errors=0
+queue_get_ack      clients=4   ops/s=    1476 client mean_us=    2709 p50_us=   2567 p99_us=   6279 | gate_us=       2 commit_us=   1539 rest_us=   1168 | commits=2956 gate_waits=2956 errors=0
+queue_get_ack      clients=8   ops/s=    2766 client mean_us=    2892 p50_us=   2768 p99_us=   4728 | gate_us=       2 commit_us=   1486 rest_us=   1404 | commits=5535 gate_waits=5535 errors=0
+queue_get_ack      clients=16  ops/s=    5794 client mean_us=    2761 p50_us=   2718 p99_us=   4810 | gate_us=      19 commit_us=   1587 rest_us=   1155 | commits=11594 gate_waits=11594 errors=0
+queue_get_ack      clients=64  ops/s=   17558 client mean_us=    3644 p50_us=   3556 p99_us=   8060 | gate_us=     112 commit_us=   1560 rest_us=   1973 | commits=35283 gate_waits=35283 errors=0
+queue_get_one_call clients=1   ops/s=     818 client mean_us=    1221 p50_us=   1138 p99_us=   2130 | gate_us=       0 commit_us=   1141 rest_us=     80 | commits=1638 gate_waits=1638 errors=0
+queue_get_one_call clients=4   ops/s=    2309 client mean_us=    1732 p50_us=   1725 p99_us=   2540 | gate_us=       1 commit_us=   1602 rest_us=    129 | commits=4619 gate_waits=4619 errors=0
+queue_get_one_call clients=8   ops/s=    4334 client mean_us=    1845 p50_us=   1803 p99_us=   2685 | gate_us=       2 commit_us=   1601 rest_us=    243 | commits=8671 gate_waits=8671 errors=0
+queue_get_one_call clients=16  ops/s=    8099 client mean_us=    1975 p50_us=   1833 p99_us=   4041 | gate_us=       6 commit_us=   1760 rest_us=    209 | commits=16208 gate_waits=16208 errors=0
+queue_get_one_call clients=64  ops/s=   26490 client mean_us=    2415 p50_us=   2063 p99_us=   6656 | gate_us=     239 commit_us=   1820 rest_us=    357 | commits=52995 gate_waits=52995 errors=0
+=== ROUND 1: head | load average: 12.22 15.81 17.97 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     801 client mean_us=    1248 p50_us=   1113 p99_us=   3594 | gate_us=       0 commit_us=   1189 rest_us=     59 | commits=1602 gate_waits=1602 errors=0
+counter_add        clients=4   ops/s=    2063 client mean_us=    1939 p50_us=   1798 p99_us=   4430 | gate_us=       0 commit_us=   1734 rest_us=    204 | commits=4127 gate_waits=4127 errors=0
+counter_add        clients=8   ops/s=    4079 client mean_us=    1961 p50_us=   1814 p99_us=   4379 | gate_us=       1 commit_us=   1750 rest_us=    210 | commits=8160 gate_waits=8160 errors=0
+counter_add        clients=16  ops/s=    8123 client mean_us=    1969 p50_us=   1825 p99_us=   4182 | gate_us=       3 commit_us=   1718 rest_us=    247 | commits=16255 gate_waits=16255 errors=0
+counter_add        clients=64  ops/s=   28157 client mean_us=    2272 p50_us=   1992 p99_us=   5826 | gate_us=     153 commit_us=   1775 rest_us=    344 | commits=56341 gate_waits=56341 errors=0
+counter_add_own_object clients=1   ops/s=     733 client mean_us=    1364 p50_us=   1155 p99_us=   3768 | gate_us=       0 commit_us=   1264 rest_us=     99 | commits=1466 gate_waits=1466 errors=0
+counter_add_own_object clients=4   ops/s=    2234 client mean_us=    1790 p50_us=   1773 p99_us=   2439 | gate_us=       0 commit_us=   1623 rest_us=    167 | commits=4468 gate_waits=4468 errors=0
+counter_add_own_object clients=8   ops/s=    4473 client mean_us=    1788 p50_us=   1767 p99_us=   2527 | gate_us=       0 commit_us=   1634 rest_us=    154 | commits=8948 gate_waits=8948 errors=0
+counter_add_own_object clients=16  ops/s=    8697 client mean_us=    1839 p50_us=   1804 p99_us=   2601 | gate_us=       0 commit_us=   1687 rest_us=    152 | commits=17403 gate_waits=17403 errors=0
+counter_add_own_object clients=64  ops/s=   33891 client mean_us=    1888 p50_us=   1835 p99_us=   3123 | gate_us=       0 commit_us=   1809 rest_us=     78 | commits=67804 gate_waits=67804 errors=0
+dict_put           clients=1   ops/s=     824 client mean_us=    1213 p50_us=   1139 p99_us=   1979 | gate_us=       0 commit_us=   1148 rest_us=     65 | commits=1648 gate_waits=1648 errors=0
+dict_put           clients=4   ops/s=    2196 client mean_us=    1821 p50_us=   1798 p99_us=   2634 | gate_us=       0 commit_us=   1632 rest_us=    188 | commits=4393 gate_waits=4393 errors=0
+dict_put           clients=8   ops/s=    4310 client mean_us=    1855 p50_us=   1808 p99_us=   2636 | gate_us=       1 commit_us=   1624 rest_us=    230 | commits=8623 gate_waits=8623 errors=0
+dict_put           clients=16  ops/s=    8419 client mean_us=    1900 p50_us=   1838 p99_us=   2845 | gate_us=       5 commit_us=   1644 rest_us=    251 | commits=16848 gate_waits=16848 errors=0
+dict_put           clients=64  ops/s=   27599 client mean_us=    2318 p50_us=   2084 p99_us=   6179 | gate_us=     189 commit_us=   1741 rest_us=    388 | commits=55222 gate_waits=55222 errors=0
+queue_put          clients=1   ops/s=     828 client mean_us=    1208 p50_us=   1140 p99_us=   1950 | gate_us=       0 commit_us=   1152 rest_us=     56 | commits=1656 gate_waits=1656 errors=0
+queue_put          clients=4   ops/s=    2196 client mean_us=    1821 p50_us=   1796 p99_us=   2591 | gate_us=       0 commit_us=   1605 rest_us=    215 | commits=4394 gate_waits=4394 errors=0
+queue_put          clients=8   ops/s=    4320 client mean_us=    1851 p50_us=   1817 p99_us=   2625 | gate_us=       2 commit_us=   1619 rest_us=    230 | commits=8644 gate_waits=8644 errors=0
+queue_put          clients=16  ops/s=    8506 client mean_us=    1880 p50_us=   1831 p99_us=   2671 | gate_us=       5 commit_us=   1625 rest_us=    251 | commits=17023 gate_waits=17023 errors=0
+queue_put          clients=64  ops/s=   27818 client mean_us=    2300 p50_us=   2055 p99_us=   6081 | gate_us=     188 commit_us=   1749 rest_us=    362 | commits=55695 gate_waits=55695 errors=0
+queue_get_ack      clients=1   ops/s=     624 client mean_us=    1603 p50_us=   1343 p99_us=   4523 | gate_us=       0 commit_us=   1224 rest_us=    378 | commits=1249 gate_waits=1249 errors=0
+queue_get_ack      clients=4   ops/s=    1430 client mean_us=    2797 p50_us=   2607 p99_us=   6846 | gate_us=       1 commit_us=   1577 rest_us=   1219 | commits=2862 gate_waits=2862 errors=0
+queue_get_ack      clients=8   ops/s=    2506 client mean_us=    3192 p50_us=   2910 p99_us=   7933 | gate_us=       2 commit_us=   1645 rest_us=   1544 | commits=5018 gate_waits=5018 errors=0
+queue_get_ack      clients=16  ops/s=    4627 client mean_us=    3458 p50_us=   3171 p99_us=   7752 | gate_us=       6 commit_us=   1667 rest_us=   1785 | commits=9260 gate_waits=9260 errors=0
+queue_get_ack      clients=64  ops/s=   17040 client mean_us=    3755 p50_us=   3655 p99_us=   5861 | gate_us=     106 commit_us=   1537 rest_us=   2113 | commits=34117 gate_waits=34117 errors=0
+queue_get_one_call clients=1   ops/s=     800 client mean_us=    1250 p50_us=   1138 p99_us=   2255 | gate_us=       0 commit_us=   1172 rest_us=     78 | commits=1600 gate_waits=1600 errors=0
+queue_get_one_call clients=4   ops/s=    2211 client mean_us=    1809 p50_us=   1793 p99_us=   2376 | gate_us=       0 commit_us=   1669 rest_us=    139 | commits=4424 gate_waits=4424 errors=0
+queue_get_one_call clients=8   ops/s=    4405 client mean_us=    1815 p50_us=   1790 p99_us=   2511 | gate_us=       2 commit_us=   1610 rest_us=    204 | commits=8814 gate_waits=8814 errors=0
+queue_get_one_call clients=16  ops/s=    8542 client mean_us=    1872 p50_us=   1820 p99_us=   2920 | gate_us=       7 commit_us=   1617 rest_us=    248 | commits=17090 gate_waits=17090 errors=0
+queue_get_one_call clients=64  ops/s=   28575 client mean_us=    2239 p50_us=   2006 p99_us=   6360 | gate_us=     197 commit_us=   1704 rest_us=    338 | commits=57179 gate_waits=57179 errors=0
+=== ROUND 2: base | load average: 8.38 13.33 16.83 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     716 client mean_us=    1396 p50_us=   1162 p99_us=   3739 | gate_us=       0 commit_us=   1290 rest_us=    106 | commits=1433 gate_waits=1433 errors=0
+counter_add        clients=4   ops/s=    2092 client mean_us=    1911 p50_us=   1798 p99_us=   3963 | gate_us=       0 commit_us=   1763 rest_us=    148 | commits=4187 gate_waits=4187 errors=0
+counter_add        clients=8   ops/s=    4153 client mean_us=    1926 p50_us=   1809 p99_us=   3935 | gate_us=       1 commit_us=   1717 rest_us=    208 | commits=8309 gate_waits=8309 errors=0
+counter_add        clients=16  ops/s=    8061 client mean_us=    1984 p50_us=   1828 p99_us=   4227 | gate_us=       4 commit_us=   1754 rest_us=    227 | commits=16131 gate_waits=16131 errors=0
+counter_add        clients=64  ops/s=   27210 client mean_us=    2351 p50_us=   2018 p99_us=   6531 | gate_us=     159 commit_us=   1814 rest_us=    379 | commits=54443 gate_waits=54443 errors=0
+counter_add_own_object clients=1   ops/s=     681 client mean_us=    1467 p50_us=   1149 p99_us=   4438 | gate_us=       0 commit_us=   1350 rest_us=    117 | commits=1364 gate_waits=1364 errors=0
+counter_add_own_object clients=4   ops/s=    2070 client mean_us=    1931 p50_us=   1786 p99_us=   4628 | gate_us=       0 commit_us=   1815 rest_us=    116 | commits=4143 gate_waits=4143 errors=0
+counter_add_own_object clients=8   ops/s=    4099 client mean_us=    1951 p50_us=   1813 p99_us=   4383 | gate_us=       0 commit_us=   1757 rest_us=    194 | commits=8201 gate_waits=8201 errors=0
+counter_add_own_object clients=16  ops/s=    8134 client mean_us=    1966 p50_us=   1813 p99_us=   4384 | gate_us=       0 commit_us=   1830 rest_us=    136 | commits=16274 gate_waits=16274 errors=0
+counter_add_own_object clients=64  ops/s=   30474 client mean_us=    2100 p50_us=   1852 p99_us=   6397 | gate_us=       0 commit_us=   2007 rest_us=     92 | commits=61043 gate_waits=61043 errors=0
+dict_put           clients=1   ops/s=     799 client mean_us=    1251 p50_us=   1153 p99_us=   2192 | gate_us=       0 commit_us=   1156 rest_us=     95 | commits=1599 gate_waits=1599 errors=0
+dict_put           clients=4   ops/s=    2188 client mean_us=    1828 p50_us=   1802 p99_us=   2583 | gate_us=       0 commit_us=   1630 rest_us=    197 | commits=4378 gate_waits=4378 errors=0
+dict_put           clients=8   ops/s=    4283 client mean_us=    1867 p50_us=   1822 p99_us=   2665 | gate_us=       1 commit_us=   1644 rest_us=    223 | commits=8571 gate_waits=8571 errors=0
+dict_put           clients=16  ops/s=    8414 client mean_us=    1901 p50_us=   1840 p99_us=   2839 | gate_us=       4 commit_us=   1619 rest_us=    277 | commits=16839 gate_waits=16839 errors=0
+dict_put           clients=64  ops/s=   29982 client mean_us=    2134 p50_us=   1973 p99_us=   6691 | gate_us=     150 commit_us=   1757 rest_us=    227 | commits=59987 gate_waits=59987 errors=0
+queue_put          clients=1   ops/s=     817 client mean_us=    1224 p50_us=   1141 p99_us=   2291 | gate_us=       0 commit_us=   1147 rest_us=     76 | commits=1634 gate_waits=1634 errors=0
+queue_put          clients=4   ops/s=    2212 client mean_us=    1808 p50_us=   1794 p99_us=   2359 | gate_us=       1 commit_us=   1715 rest_us=     93 | commits=4425 gate_waits=4425 errors=0
+queue_put          clients=8   ops/s=    4369 client mean_us=    1831 p50_us=   1804 p99_us=   3166 | gate_us=       3 commit_us=   1712 rest_us=    116 | commits=8741 gate_waits=8741 errors=0
+queue_put          clients=16  ops/s=    8605 client mean_us=    1859 p50_us=   1818 p99_us=   2782 | gate_us=       6 commit_us=   1680 rest_us=    173 | commits=17215 gate_waits=17215 errors=0
+queue_put          clients=64  ops/s=   28188 client mean_us=    2270 p50_us=   2016 p99_us=   7951 | gate_us=     173 commit_us=   1768 rest_us=    329 | commits=56416 gate_waits=56416 errors=0
+queue_get_ack      clients=1   ops/s=     695 client mean_us=    1439 p50_us=   1336 p99_us=   3330 | gate_us=       0 commit_us=   1144 rest_us=    295 | commits=1390 gate_waits=1390 errors=0
+queue_get_ack      clients=4   ops/s=    1731 client mean_us=    2310 p50_us=   2218 p99_us=   5330 | gate_us=       2 commit_us=   1429 rest_us=    879 | commits=3465 gate_waits=3465 errors=0
+queue_get_ack      clients=8   ops/s=    2724 client mean_us=    2936 p50_us=   2744 p99_us=   6065 | gate_us=       3 commit_us=   1608 rest_us=   1325 | commits=5451 gate_waits=5451 errors=0
+queue_get_ack      clients=16  ops/s=    5296 client mean_us=    3020 p50_us=   2741 p99_us=   8370 | gate_us=      17 commit_us=   1754 rest_us=   1250 | commits=10600 gate_waits=10600 errors=0
+queue_get_ack      clients=64  ops/s=   17140 client mean_us=    3733 p50_us=   3506 p99_us=  10952 | gate_us=     170 commit_us=   1621 rest_us=   1942 | commits=34305 gate_waits=34305 errors=0
+queue_get_one_call clients=1   ops/s=     873 client mean_us=    1144 p50_us=   1122 p99_us=   1755 | gate_us=       0 commit_us=   1094 rest_us=     50 | commits=1747 gate_waits=1747 errors=0
+queue_get_one_call clients=4   ops/s=    2263 client mean_us=    1767 p50_us=   1764 p99_us=   5006 | gate_us=       1 commit_us=   1609 rest_us=    157 | commits=4527 gate_waits=4527 errors=0
+queue_get_one_call clients=8   ops/s=    4273 client mean_us=    1872 p50_us=   1805 p99_us=   3974 | gate_us=       1 commit_us=   1682 rest_us=    189 | commits=8549 gate_waits=8549 errors=0
+queue_get_one_call clients=16  ops/s=    8637 client mean_us=    1852 p50_us=   1819 p99_us=   2620 | gate_us=       5 commit_us=   1723 rest_us=    124 | commits=17283 gate_waits=17283 errors=0
+queue_get_one_call clients=64  ops/s=   25368 client mean_us=    2522 p50_us=   2034 p99_us=   9998 | gate_us=     298 commit_us=   1802 rest_us=    422 | commits=50764 gate_waits=50764 errors=0
+=== ROUND 2: head | load average: 19.35 15.05 17.02 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     828 client mean_us=    1207 p50_us=   1113 p99_us=   3465 | gate_us=       0 commit_us=   1146 rest_us=     61 | commits=1656 gate_waits=1656 errors=0
+counter_add        clients=4   ops/s=    2198 client mean_us=    1819 p50_us=   1791 p99_us=   3071 | gate_us=       0 commit_us=   1644 rest_us=    174 | commits=4399 gate_waits=4399 errors=0
+counter_add        clients=8   ops/s=    4001 client mean_us=    1999 p50_us=   1838 p99_us=   5323 | gate_us=       1 commit_us=   1772 rest_us=    226 | commits=8004 gate_waits=8004 errors=0
+counter_add        clients=16  ops/s=    8268 client mean_us=    1935 p50_us=   1802 p99_us=   4916 | gate_us=       5 commit_us=   1778 rest_us=    152 | commits=16540 gate_waits=16540 errors=0
+counter_add        clients=64  ops/s=   27888 client mean_us=    2294 p50_us=   1935 p99_us=   9925 | gate_us=     118 commit_us=   1933 rest_us=    243 | commits=55802 gate_waits=55802 errors=0
+counter_add_own_object clients=1   ops/s=     680 client mean_us=    1471 p50_us=   1219 p99_us=   3549 | gate_us=       0 commit_us=   1360 rest_us=    110 | commits=1361 gate_waits=1361 errors=0
+counter_add_own_object clients=4   ops/s=    1983 client mean_us=    2016 p50_us=   1822 p99_us=   3910 | gate_us=       0 commit_us=   1853 rest_us=    164 | commits=3969 gate_waits=3969 errors=0
+counter_add_own_object clients=8   ops/s=    3850 client mean_us=    2077 p50_us=   1828 p99_us=   4556 | gate_us=       0 commit_us=   1907 rest_us=    170 | commits=7703 gate_waits=7703 errors=0
+counter_add_own_object clients=16  ops/s=    7631 client mean_us=    2096 p50_us=   1835 p99_us=   4545 | gate_us=       0 commit_us=   1968 rest_us=    128 | commits=15276 gate_waits=15276 errors=0
+counter_add_own_object clients=64  ops/s=   28961 client mean_us=    2209 p50_us=   1880 p99_us=   6419 | gate_us=       0 commit_us=   2112 rest_us=     97 | commits=58047 gate_waits=58047 errors=0
+dict_put           clients=1   ops/s=     687 client mean_us=    1454 p50_us=   1158 p99_us=   3893 | gate_us=       0 commit_us=   1364 rest_us=     90 | commits=1375 gate_waits=1375 errors=0
+dict_put           clients=4   ops/s=    2120 client mean_us=    1887 p50_us=   1793 p99_us=   4514 | gate_us=       1 commit_us=   1758 rest_us=    128 | commits=4241 gate_waits=4241 errors=0
+dict_put           clients=8   ops/s=    4449 client mean_us=    1797 p50_us=   1774 p99_us=   3444 | gate_us=       1 commit_us=   1682 rest_us=    115 | commits=8904 gate_waits=8904 errors=0
+dict_put           clients=16  ops/s=    8387 client mean_us=    1907 p50_us=   1842 p99_us=   3787 | gate_us=      10 commit_us=   1711 rest_us=    186 | commits=16782 gate_waits=16782 errors=0
+dict_put           clients=64  ops/s=   28485 client mean_us=    2246 p50_us=   2017 p99_us=   7368 | gate_us=     157 commit_us=   1799 rest_us=    290 | commits=56999 gate_waits=56999 errors=0
+queue_put          clients=1   ops/s=     720 client mean_us=    1389 p50_us=   1179 p99_us=   3950 | gate_us=       0 commit_us=   1290 rest_us=     98 | commits=1442 gate_waits=1442 errors=0
+queue_put          clients=4   ops/s=    1996 client mean_us=    2004 p50_us=   1814 p99_us=   4780 | gate_us=       1 commit_us=   1819 rest_us=    184 | commits=3994 gate_waits=3994 errors=0
+queue_put          clients=8   ops/s=    4064 client mean_us=    1968 p50_us=   1836 p99_us=   4249 | gate_us=       1 commit_us=   1745 rest_us=    222 | commits=8133 gate_waits=8133 errors=0
+queue_put          clients=16  ops/s=    7961 client mean_us=    2009 p50_us=   1860 p99_us=   4514 | gate_us=       6 commit_us=   1769 rest_us=    234 | commits=15927 gate_waits=15927 errors=0
+queue_put          clients=64  ops/s=   28343 client mean_us=    2257 p50_us=   1984 p99_us=   6994 | gate_us=     171 commit_us=   1810 rest_us=    276 | commits=56715 gate_waits=56715 errors=0
+queue_get_ack      clients=1   ops/s=     676 client mean_us=    1478 p50_us=   1322 p99_us=   3962 | gate_us=       0 commit_us=   1210 rest_us=    267 | commits=1353 gate_waits=1353 errors=0
+queue_get_ack      clients=4   ops/s=    1078 client mean_us=    3712 p50_us=   3554 p99_us=   7444 | gate_us=       1 commit_us=   2150 rest_us=   1560 | commits=2157 gate_waits=2157 errors=0
+queue_get_ack      clients=8   ops/s=    1938 client mean_us=    4127 p50_us=   3912 p99_us=   8683 | gate_us=       2 commit_us=   2142 rest_us=   1983 | commits=3883 gate_waits=3883 errors=0
+queue_get_ack      clients=16  ops/s=    4130 client mean_us=    3874 p50_us=   3587 p99_us=   7686 | gate_us=       7 commit_us=   1961 rest_us=   1905 | commits=8265 gate_waits=8265 errors=0
+queue_get_ack      clients=64  ops/s=   14594 client mean_us=    4385 p50_us=   3813 p99_us=   9646 | gate_us=     118 commit_us=   1865 rest_us=   2402 | commits=29214 gate_waits=29214 errors=0
+queue_get_one_call clients=1   ops/s=     664 client mean_us=    1505 p50_us=   1205 p99_us=   4050 | gate_us=       0 commit_us=   1417 rest_us=     88 | commits=1329 gate_waits=1329 errors=0
+queue_get_one_call clients=4   ops/s=    1847 client mean_us=    2165 p50_us=   1829 p99_us=   5537 | gate_us=       1 commit_us=   1985 rest_us=    180 | commits=3695 gate_waits=3695 errors=0
+queue_get_one_call clients=8   ops/s=    4012 client mean_us=    1993 p50_us=   1815 p99_us=   4565 | gate_us=       2 commit_us=   1800 rest_us=    191 | commits=8027 gate_waits=8027 errors=0
+queue_get_one_call clients=16  ops/s=    2251 client mean_us=    7107 p50_us=   3235 p99_us=  28674 | gate_us=      13 commit_us=   6784 rest_us=    310 | commits=4549 gate_waits=4549 errors=0
+queue_get_one_call clients=64  ops/s=   27694 client mean_us=    2310 p50_us=   2034 p99_us=   5533 | gate_us=     192 commit_us=   1810 rest_us=    308 | commits=55421 gate_waits=55421 errors=0
+=== ROUND 3: base | load average: 27.22 18.77 18.09 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     678 client mean_us=    1475 p50_us=   1145 p99_us=   4005 | gate_us=       0 commit_us=   1379 rest_us=     96 | commits=1356 gate_waits=1356 errors=0
+counter_add        clients=4   ops/s=    2057 client mean_us=    1944 p50_us=   1809 p99_us=   3704 | gate_us=       1 commit_us=   1764 rest_us=    179 | commits=4115 gate_waits=4115 errors=0
+counter_add        clients=8   ops/s=    3985 client mean_us=    2007 p50_us=   1823 p99_us=   4768 | gate_us=       1 commit_us=   1776 rest_us=    230 | commits=7973 gate_waits=7973 errors=0
+counter_add        clients=16  ops/s=    8212 client mean_us=    1948 p50_us=   1822 p99_us=   4607 | gate_us=       4 commit_us=   1760 rest_us=    184 | commits=16432 gate_waits=16432 errors=0
+counter_add        clients=64  ops/s=   29988 client mean_us=    2134 p50_us=   1925 p99_us=   5442 | gate_us=     108 commit_us=   1761 rest_us=    264 | commits=60001 gate_waits=60001 errors=0
+counter_add_own_object clients=1   ops/s=     837 client mean_us=    1194 p50_us=   1128 p99_us=   3127 | gate_us=       0 commit_us=   1143 rest_us=     51 | commits=1675 gate_waits=1675 errors=0
+counter_add_own_object clients=4   ops/s=    2225 client mean_us=    1797 p50_us=   1760 p99_us=   3349 | gate_us=       0 commit_us=   1652 rest_us=    145 | commits=4452 gate_waits=4452 errors=0
+counter_add_own_object clients=8   ops/s=    4376 client mean_us=    1827 p50_us=   1773 p99_us=   4066 | gate_us=       0 commit_us=   1670 rest_us=    157 | commits=8755 gate_waits=8755 errors=0
+counter_add_own_object clients=16  ops/s=    8563 client mean_us=    1868 p50_us=   1795 p99_us=   4049 | gate_us=       0 commit_us=   1771 rest_us=     97 | commits=17132 gate_waits=17132 errors=0
+counter_add_own_object clients=64  ops/s=   29678 client mean_us=    2156 p50_us=   1858 p99_us=   5656 | gate_us=       0 commit_us=   2082 rest_us=     73 | commits=59381 gate_waits=59381 errors=0
+dict_put           clients=1   ops/s=     721 client mean_us=    1387 p50_us=   1145 p99_us=   4892 | gate_us=       0 commit_us=   1304 rest_us=     83 | commits=1442 gate_waits=1442 errors=0
+dict_put           clients=4   ops/s=    2080 client mean_us=    1922 p50_us=   1794 p99_us=   4259 | gate_us=       0 commit_us=   1779 rest_us=    142 | commits=4163 gate_waits=4163 errors=0
+dict_put           clients=8   ops/s=    4132 client mean_us=    1935 p50_us=   1805 p99_us=   4537 | gate_us=       2 commit_us=   1759 rest_us=    175 | commits=8268 gate_waits=8268 errors=0
+dict_put           clients=16  ops/s=    7767 client mean_us=    2059 p50_us=   1861 p99_us=   5715 | gate_us=       5 commit_us=   1789 rest_us=    265 | commits=15541 gate_waits=15541 errors=0
+dict_put           clients=64  ops/s=   24741 client mean_us=    2586 p50_us=   2092 p99_us=   9615 | gate_us=     179 commit_us=   2040 rest_us=    367 | commits=49592 gate_waits=49592 errors=0
+queue_put          clients=1   ops/s=     706 client mean_us=    1416 p50_us=   1178 p99_us=   4435 | gate_us=       0 commit_us=   1325 rest_us=     91 | commits=1413 gate_waits=1413 errors=0
+queue_put          clients=4   ops/s=    2026 client mean_us=    1973 p50_us=   1800 p99_us=   4556 | gate_us=       1 commit_us=   1804 rest_us=    168 | commits=4054 gate_waits=4054 errors=0
+queue_put          clients=8   ops/s=    4036 client mean_us=    1982 p50_us=   1816 p99_us=   4919 | gate_us=       2 commit_us=   1828 rest_us=    151 | commits=8075 gate_waits=8075 errors=0
+queue_put          clients=16  ops/s=    3357 client mean_us=    4765 p50_us=   1874 p99_us=  54654 | gate_us=       7 commit_us=   4562 rest_us=    197 | commits=6733 gate_waits=6733 errors=0
+queue_put          clients=64  ops/s=    8422 client mean_us=    7599 p50_us=   2556 p99_us=  59948 | gate_us=     155 commit_us=   7077 rest_us=    367 | commits=16850 gate_waits=16850 errors=0
+queue_get_ack      clients=1   ops/s=     716 client mean_us=    1395 p50_us=   1334 p99_us=   2917 | gate_us=       0 commit_us=   1127 rest_us=    268 | commits=1434 gate_waits=1434 errors=0
+queue_get_ack      clients=4   ops/s=    1743 client mean_us=    2294 p50_us=   2225 p99_us=   5324 | gate_us=       2 commit_us=   1429 rest_us=    863 | commits=3488 gate_waits=3488 errors=0
+queue_get_ack      clients=8   ops/s=    2696 client mean_us=    2966 p50_us=   2821 p99_us=   4956 | gate_us=       2 commit_us=   1525 rest_us=   1439 | commits=5399 gate_waits=5399 errors=0
+queue_get_ack      clients=16  ops/s=    5444 client mean_us=    2938 p50_us=   2762 p99_us=   4959 | gate_us=       9 commit_us=   1550 rest_us=   1379 | commits=10897 gate_waits=10897 errors=0
+queue_get_ack      clients=64  ops/s=   17411 client mean_us=    3675 p50_us=   3585 p99_us=   6786 | gate_us=     120 commit_us=   1547 rest_us=   2008 | commits=34842 gate_waits=34842 errors=0
+queue_get_one_call clients=1   ops/s=     773 client mean_us=    1293 p50_us=   1153 p99_us=   3664 | gate_us=       0 commit_us=   1217 rest_us=     76 | commits=1546 gate_waits=1546 errors=0
+queue_get_one_call clients=4   ops/s=    2021 client mean_us=    1979 p50_us=   1811 p99_us=   5454 | gate_us=       1 commit_us=   1860 rest_us=    117 | commits=4044 gate_waits=4044 errors=0
+queue_get_one_call clients=8   ops/s=    4305 client mean_us=    1858 p50_us=   1799 p99_us=   3360 | gate_us=       2 commit_us=   1683 rest_us=    173 | commits=8612 gate_waits=8612 errors=0
+queue_get_one_call clients=16  ops/s=    7988 client mean_us=    2002 p50_us=   1833 p99_us=   4506 | gate_us=       8 commit_us=   1790 rest_us=    205 | commits=15989 gate_waits=15989 errors=0
+queue_get_one_call clients=64  ops/s=   23912 client mean_us=    2676 p50_us=   2041 p99_us=   9706 | gate_us=     288 commit_us=   2016 rest_us=    372 | commits=47849 gate_waits=47849 errors=0
+=== ROUND 3: head | load average: 33.69 22.78 19.55 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     755 client mean_us=    1325 p50_us=   1144 p99_us=   4027 | gate_us=       0 commit_us=   1243 rest_us=     81 | commits=1510 gate_waits=1510 errors=0
+counter_add        clients=4   ops/s=    1902 client mean_us=    2102 p50_us=   1794 p99_us=  11031 | gate_us=       1 commit_us=   1949 rest_us=    152 | commits=3809 gate_waits=3809 errors=0
+counter_add        clients=8   ops/s=    4095 client mean_us=    1953 p50_us=   1801 p99_us=   4778 | gate_us=       2 commit_us=   1820 rest_us=    132 | commits=8194 gate_waits=8194 errors=0
+counter_add        clients=16  ops/s=    8729 client mean_us=    1832 p50_us=   1803 p99_us=   2561 | gate_us=       3 commit_us=   1682 rest_us=    147 | commits=17466 gate_waits=17466 errors=0
+counter_add        clients=64  ops/s=   30667 client mean_us=    2086 p50_us=   1907 p99_us=   5574 | gate_us=     114 commit_us=   1724 rest_us=    248 | commits=61361 gate_waits=61361 errors=0
+counter_add_own_object clients=1   ops/s=     844 client mean_us=    1184 p50_us=   1136 p99_us=   2015 | gate_us=       0 commit_us=   1117 rest_us=     66 | commits=1689 gate_waits=1689 errors=0
+counter_add_own_object clients=4   ops/s=    1651 client mean_us=    2422 p50_us=   1796 p99_us=  28269 | gate_us=       0 commit_us=   2337 rest_us=     85 | commits=3343 gate_waits=3343 errors=0
+counter_add_own_object clients=8   ops/s=     896 client mean_us=    8930 p50_us=   3979 p99_us=  36832 | gate_us=       0 commit_us=   8757 rest_us=    173 | commits=1797 gate_waits=1797 errors=0
+counter_add_own_object clients=16  ops/s=    9427 client mean_us=    1697 p50_us=   1562 p99_us=  10445 | gate_us=       0 commit_us=   1621 rest_us=     75 | commits=18858 gate_waits=18858 errors=0
+counter_add_own_object clients=64  ops/s=   24900 client mean_us=    2570 p50_us=   1862 p99_us=  19925 | gate_us=       0 commit_us=   2484 rest_us=     85 | commits=49823 gate_waits=49823 errors=0
+dict_put           clients=1   ops/s=     391 client mean_us=    2557 p50_us=   2564 p99_us=   4378 | gate_us=       0 commit_us=   2410 rest_us=    147 | commits=782 gate_waits=782 errors=0
+dict_put           clients=4   ops/s=    1275 client mean_us=    3136 p50_us=   2912 p99_us=   5700 | gate_us=       1 commit_us=   2880 rest_us=    255 | commits=2554 gate_waits=2554 errors=0
+dict_put           clients=8   ops/s=    1781 client mean_us=    4492 p50_us=   3450 p99_us=  27884 | gate_us=       2 commit_us=   4315 rest_us=    176 | commits=3565 gate_waits=3565 errors=0
+dict_put           clients=16  ops/s=    6771 client mean_us=    2362 p50_us=   2016 p99_us=   4968 | gate_us=       8 commit_us=   2134 rest_us=    221 | commits=13555 gate_waits=13555 errors=0
+dict_put           clients=64  ops/s=   19016 client mean_us=    3365 p50_us=   3099 p99_us=  10834 | gate_us=     195 commit_us=   2806 rest_us=    364 | commits=38056 gate_waits=38056 errors=0
+queue_put          clients=1   ops/s=     544 client mean_us=    1839 p50_us=   1717 p99_us=   3601 | gate_us=       0 commit_us=   1716 rest_us=    123 | commits=1088 gate_waits=1088 errors=0
+queue_put          clients=4   ops/s=    1666 client mean_us=    2401 p50_us=   2163 p99_us=   5024 | gate_us=       1 commit_us=   2169 rest_us=    231 | commits=3334 gate_waits=3334 errors=0
+queue_put          clients=8   ops/s=    3482 client mean_us=    2297 p50_us=   1880 p99_us=   5231 | gate_us=       3 commit_us=   2193 rest_us=    101 | commits=6967 gate_waits=6967 errors=0
+queue_put          clients=16  ops/s=    8255 client mean_us=    1938 p50_us=   1832 p99_us=   4519 | gate_us=      12 commit_us=   1805 rest_us=    121 | commits=16517 gate_waits=16517 errors=0
+queue_put          clients=64  ops/s=   28874 client mean_us=    2216 p50_us=   1971 p99_us=   6537 | gate_us=     158 commit_us=   1901 rest_us=    157 | commits=57770 gate_waits=57770 errors=0
+queue_get_ack      clients=1   ops/s=     654 client mean_us=    1528 p50_us=   1342 p99_us=   4202 | gate_us=       0 commit_us=   1248 rest_us=    280 | commits=1309 gate_waits=1309 errors=0
+queue_get_ack      clients=4   ops/s=    1552 client mean_us=    2576 p50_us=   2336 p99_us=   7363 | gate_us=       2 commit_us=   1537 rest_us=   1037 | commits=3106 gate_waits=3106 errors=0
+queue_get_ack      clients=8   ops/s=    2674 client mean_us=    2991 p50_us=   2710 p99_us=   7812 | gate_us=       5 commit_us=   1729 rest_us=   1257 | commits=5353 gate_waits=5353 errors=0
+queue_get_ack      clients=16  ops/s=    5229 client mean_us=    3059 p50_us=   2868 p99_us=   5578 | gate_us=       7 commit_us=   1573 rest_us=   1479 | commits=10466 gate_waits=10466 errors=0
+queue_get_ack      clients=64  ops/s=   16465 client mean_us=    3886 p50_us=   3668 p99_us=   8548 | gate_us=     144 commit_us=   1602 rest_us=   2141 | commits=32962 gate_waits=32962 errors=0
+queue_get_one_call clients=1   ops/s=     803 client mean_us=    1245 p50_us=   1143 p99_us=   2626 | gate_us=       0 commit_us=   1168 rest_us=     77 | commits=1606 gate_waits=1606 errors=0
+queue_get_one_call clients=4   ops/s=    2132 client mean_us=    1875 p50_us=   1799 p99_us=   3796 | gate_us=       1 commit_us=   1751 rest_us=    124 | commits=4270 gate_waits=4270 errors=0
+queue_get_one_call clients=8   ops/s=    4246 client mean_us=    1883 p50_us=   1801 p99_us=   3972 | gate_us=       2 commit_us=   1718 rest_us=    163 | commits=8497 gate_waits=8497 errors=0
+queue_get_one_call clients=16  ops/s=    7530 client mean_us=    2124 p50_us=   1834 p99_us=   7162 | gate_us=       8 commit_us=   1928 rest_us=    188 | commits=15068 gate_waits=15068 errors=0
+queue_get_one_call clients=64  ops/s=   27012 client mean_us=    2369 p50_us=   2017 p99_us=   6301 | gate_us=     199 commit_us=   1848 rest_us=    322 | commits=54085 gate_waits=54085 errors=0
+=== END | load average: 25.06 23.34 20.12 ===
+```
+
+### Raw output, third sitting (the two get workloads, order swapped each round)
+
+```text
+=== ROUND 1: base | load average: 16.90 21.49 19.66 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+queue_get_ack      clients=1   ops/s=     289 client mean_us=    3462 p50_us=   1572 p99_us=  23383 | gate_us=       0 commit_us=   2984 rest_us=    478 | commits=578 gate_waits=578 errors=0
+queue_get_ack      clients=4   ops/s=    1413 client mean_us=    2830 p50_us=   2528 p99_us=   7906 | gate_us=       2 commit_us=   1690 rest_us=   1138 | commits=2828 gate_waits=2828 errors=0
+queue_get_ack      clients=8   ops/s=    2508 client mean_us=    3189 p50_us=   2895 p99_us=   6980 | gate_us=       2 commit_us=   1674 rest_us=   1513 | commits=5021 gate_waits=5021 errors=0
+queue_get_ack      clients=16  ops/s=    4572 client mean_us=    3499 p50_us=   3013 p99_us=   8445 | gate_us=      11 commit_us=   1815 rest_us=   1672 | commits=9160 gate_waits=9160 errors=0
+queue_get_ack      clients=64  ops/s=   15936 client mean_us=    4015 p50_us=   3685 p99_us=   9761 | gate_us=     126 commit_us=   1690 rest_us=   2199 | commits=31903 gate_waits=31903 errors=0
+queue_get_one_call clients=1   ops/s=     819 client mean_us=    1221 p50_us=   1135 p99_us=   2921 | gate_us=       0 commit_us=   1172 rest_us=     48 | commits=1638 gate_waits=1638 errors=0
+queue_get_one_call clients=4   ops/s=    2054 client mean_us=    1947 p50_us=   1799 p99_us=   5780 | gate_us=       1 commit_us=   1831 rest_us=    115 | commits=4110 gate_waits=4110 errors=0
+queue_get_one_call clients=8   ops/s=    4307 client mean_us=    1857 p50_us=   1801 p99_us=   3371 | gate_us=       2 commit_us=   1725 rest_us=    130 | commits=8617 gate_waits=8617 errors=0
+queue_get_one_call clients=16  ops/s=    8532 client mean_us=    1875 p50_us=   1814 p99_us=   3508 | gate_us=       6 commit_us=   1695 rest_us=    174 | commits=17072 gate_waits=17072 errors=0
+queue_get_one_call clients=64  ops/s=   26643 client mean_us=    2402 p50_us=   1991 p99_us=   8318 | gate_us=     226 commit_us=   1898 rest_us=    278 | commits=53314 gate_waits=53314 errors=0
+=== ROUND 1: head | load average: 21.33 21.28 19.67 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+queue_get_ack      clients=1   ops/s=     660 client mean_us=    1515 p50_us=   1322 p99_us=   3930 | gate_us=       0 commit_us=   1217 rest_us=    299 | commits=1320 gate_waits=1320 errors=0
+queue_get_ack      clients=4   ops/s=    1558 client mean_us=    2567 p50_us=   2305 p99_us=   8099 | gate_us=       2 commit_us=   1589 rest_us=    977 | commits=3117 gate_waits=3117 errors=0
+queue_get_ack      clients=8   ops/s=    1950 client mean_us=    4103 p50_us=   2903 p99_us=  31170 | gate_us=       3 commit_us=   2331 rest_us=   1769 | commits=3901 gate_waits=3901 errors=0
+queue_get_ack      clients=16  ops/s=    4956 client mean_us=    3228 p50_us=   2832 p99_us=   7284 | gate_us=       9 commit_us=   1725 rest_us=   1494 | commits=9927 gate_waits=9927 errors=0
+queue_get_ack      clients=64  ops/s=   16030 client mean_us=    3992 p50_us=   3657 p99_us=   8502 | gate_us=     115 commit_us=   1760 rest_us=   2117 | commits=32082 gate_waits=32082 errors=0
+queue_get_one_call clients=1   ops/s=     243 client mean_us=    4107 p50_us=   1491 p99_us=  23561 | gate_us=       0 commit_us=   3956 rest_us=    150 | commits=487 gate_waits=487 errors=0
+queue_get_one_call clients=4   ops/s=    2128 client mean_us=    1879 p50_us=   1782 p99_us=   4271 | gate_us=       1 commit_us=   1700 rest_us=    178 | commits=4258 gate_waits=4258 errors=0
+queue_get_one_call clients=8   ops/s=    4274 client mean_us=    1871 p50_us=   1765 p99_us=   4461 | gate_us=       2 commit_us=   1740 rest_us=    129 | commits=8552 gate_waits=8552 errors=0
+queue_get_one_call clients=16  ops/s=    6448 client mean_us=    2481 p50_us=   1851 p99_us=  14233 | gate_us=      11 commit_us=   2322 rest_us=    147 | commits=12931 gate_waits=12931 errors=0
+queue_get_one_call clients=64  ops/s=   29235 client mean_us=    2189 p50_us=   1958 p99_us=   5433 | gate_us=     181 commit_us=   1815 rest_us=    193 | commits=58496 gate_waits=58496 errors=0
+=== ROUND 2: head | load average: 17.39 20.21 19.40 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+queue_get_ack      clients=1   ops/s=     648 client mean_us=    1542 p50_us=   1327 p99_us=   4653 | gate_us=       0 commit_us=   1210 rest_us=    331 | commits=1297 gate_waits=1297 errors=0
+queue_get_ack      clients=4   ops/s=    1567 client mean_us=    2552 p50_us=   2309 p99_us=   6962 | gate_us=       3 commit_us=   1569 rest_us=    981 | commits=3135 gate_waits=3135 errors=0
+queue_get_ack      clients=8   ops/s=    2656 client mean_us=    3012 p50_us=   2723 p99_us=   6943 | gate_us=       5 commit_us=   1791 rest_us=   1216 | commits=5316 gate_waits=5316 errors=0
+queue_get_ack      clients=16  ops/s=    5165 client mean_us=    3097 p50_us=   2764 p99_us=   7160 | gate_us=      10 commit_us=   1732 rest_us=   1355 | commits=10334 gate_waits=10334 errors=0
+queue_get_ack      clients=64  ops/s=   16378 client mean_us=    3907 p50_us=   3667 p99_us=   7531 | gate_us=     129 commit_us=   1719 rest_us=   2058 | commits=32782 gate_waits=32782 errors=0
+queue_get_one_call clients=1   ops/s=     764 client mean_us=    1308 p50_us=   1161 p99_us=   3159 | gate_us=       0 commit_us=   1205 rest_us=    103 | commits=1529 gate_waits=1529 errors=0
+queue_get_one_call clients=4   ops/s=    2135 client mean_us=    1873 p50_us=   1803 p99_us=   3958 | gate_us=       1 commit_us=   1691 rest_us=    182 | commits=4271 gate_waits=4271 errors=0
+queue_get_one_call clients=8   ops/s=    4150 client mean_us=    1927 p50_us=   1817 p99_us=   5168 | gate_us=       2 commit_us=   1730 rest_us=    196 | commits=8304 gate_waits=8304 errors=0
+queue_get_one_call clients=16  ops/s=    8366 client mean_us=    1912 p50_us=   1833 p99_us=   3462 | gate_us=       7 commit_us=   1631 rest_us=    274 | commits=16740 gate_waits=16740 errors=0
+queue_get_one_call clients=64  ops/s=   29034 client mean_us=    2204 p50_us=   1961 p99_us=   5416 | gate_us=     183 commit_us=   1751 rest_us=    270 | commits=58110 gate_waits=58110 errors=0
+=== ROUND 2: base | load average: 15.35 19.34 19.15 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+queue_get_ack      clients=1   ops/s=     699 client mean_us=    1430 p50_us=   1328 p99_us=   3113 | gate_us=       0 commit_us=   1136 rest_us=    294 | commits=1398 gate_waits=1398 errors=0
+queue_get_ack      clients=4   ops/s=    1485 client mean_us=    2694 p50_us=   2454 p99_us=   7456 | gate_us=       2 commit_us=   1569 rest_us=   1123 | commits=2971 gate_waits=2971 errors=0
+queue_get_ack      clients=8   ops/s=    2407 client mean_us=    3323 p50_us=   2847 p99_us=  10078 | gate_us=       3 commit_us=   1790 rest_us=   1530 | commits=4817 gate_waits=4817 errors=0
+queue_get_ack      clients=16  ops/s=    4678 client mean_us=    3420 p50_us=   2897 p99_us=   9453 | gate_us=      10 commit_us=   1805 rest_us=   1605 | commits=9387 gate_waits=9387 errors=0
+queue_get_ack      clients=64  ops/s=   11454 client mean_us=    5587 p50_us=   5406 p99_us=  12037 | gate_us=     220 commit_us=   2330 rest_us=   3037 | commits=22934 gate_waits=22934 errors=0
+queue_get_one_call clients=1   ops/s=     421 client mean_us=    2374 p50_us=   2100 p99_us=   6330 | gate_us=       0 commit_us=   2172 rest_us=    202 | commits=844 gate_waits=844 errors=0
+queue_get_one_call clients=4   ops/s=    1416 client mean_us=    2823 p50_us=   2571 p99_us=   7875 | gate_us=       1 commit_us=   2639 rest_us=    184 | commits=2835 gate_waits=2835 errors=0
+queue_get_one_call clients=8   ops/s=    4221 client mean_us=    1895 p50_us=   1815 p99_us=   3764 | gate_us=       2 commit_us=   1711 rest_us=    183 | commits=8445 gate_waits=8445 errors=0
+queue_get_one_call clients=16  ops/s=    8442 client mean_us=    1895 p50_us=   1806 p99_us=   4308 | gate_us=       7 commit_us=   1705 rest_us=    183 | commits=16894 gate_waits=16894 errors=0
+queue_get_one_call clients=64  ops/s=   27260 client mean_us=    2347 p50_us=   2007 p99_us=   6471 | gate_us=     185 commit_us=   1881 rest_us=    281 | commits=54551 gate_waits=54551 errors=0
+=== ROUND 3: base | load average: 14.19 18.28 18.80 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+queue_get_ack      clients=1   ops/s=     687 client mean_us=    1455 p50_us=   1316 p99_us=   4155 | gate_us=       0 commit_us=   1164 rest_us=    291 | commits=1375 gate_waits=1375 errors=0
+queue_get_ack      clients=4   ops/s=    1600 client mean_us=    2499 p50_us=   2276 p99_us=   7242 | gate_us=       2 commit_us=   1540 rest_us=    957 | commits=3201 gate_waits=3201 errors=0
+queue_get_ack      clients=8   ops/s=    2444 client mean_us=    3273 p50_us=   2926 p99_us=   7936 | gate_us=       4 commit_us=   1702 rest_us=   1567 | commits=4893 gate_waits=4893 errors=0
+queue_get_ack      clients=16  ops/s=    5008 client mean_us=    3194 p50_us=   2797 p99_us=   7760 | gate_us=      13 commit_us=   1732 rest_us=   1450 | commits=10024 gate_waits=10024 errors=0
+queue_get_ack      clients=64  ops/s=   15602 client mean_us=    4101 p50_us=   3723 p99_us=   9596 | gate_us=     150 commit_us=   1748 rest_us=   2203 | commits=31230 gate_waits=31230 errors=0
+queue_get_one_call clients=1   ops/s=     703 client mean_us=    1423 p50_us=   1181 p99_us=   3719 | gate_us=       0 commit_us=   1323 rest_us=    100 | commits=1406 gate_waits=1406 errors=0
+queue_get_one_call clients=4   ops/s=    2144 client mean_us=    1865 p50_us=   1798 p99_us=   4112 | gate_us=       1 commit_us=   1712 rest_us=    152 | commits=4290 gate_waits=4290 errors=0
+queue_get_one_call clients=8   ops/s=    4078 client mean_us=    1961 p50_us=   1795 p99_us=   4709 | gate_us=       2 commit_us=   1792 rest_us=    167 | commits=8160 gate_waits=8160 errors=0
+queue_get_one_call clients=16  ops/s=    8395 client mean_us=    1905 p50_us=   1838 p99_us=   3152 | gate_us=       7 commit_us=   1642 rest_us=    257 | commits=16796 gate_waits=16796 errors=0
+queue_get_one_call clients=64  ops/s=   30293 client mean_us=    2112 p50_us=   1906 p99_us=   7206 | gate_us=     165 commit_us=   1738 rest_us=    209 | commits=60632 gate_waits=60632 errors=0
+=== ROUND 3: head | load average: 13.81 17.53 18.52 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+queue_get_ack      clients=1   ops/s=     683 client mean_us=    1463 p50_us=   1341 p99_us=   3055 | gate_us=       0 commit_us=   1138 rest_us=    325 | commits=1367 gate_waits=1367 errors=0
+queue_get_ack      clients=4   ops/s=    1571 client mean_us=    2545 p50_us=   2469 p99_us=   6043 | gate_us=       2 commit_us=   1462 rest_us=   1081 | commits=3146 gate_waits=3146 errors=0
+queue_get_ack      clients=8   ops/s=    2748 client mean_us=    2911 p50_us=   2727 p99_us=   6273 | gate_us=       3 commit_us=   1582 rest_us=   1326 | commits=5501 gate_waits=5501 errors=0
+queue_get_ack      clients=16  ops/s=    4062 client mean_us=    3938 p50_us=   3087 p99_us=  10402 | gate_us=      15 commit_us=   2107 rest_us=   1816 | commits=8130 gate_waits=8130 errors=0
+queue_get_ack      clients=64  ops/s=   11047 client mean_us=    5793 p50_us=   5532 p99_us=  13916 | gate_us=     173 commit_us=   2458 rest_us=   3161 | commits=22121 gate_waits=22121 errors=0
+queue_get_one_call clients=1   ops/s=     481 client mean_us=    2078 p50_us=   1900 p99_us=   4036 | gate_us=       0 commit_us=   1956 rest_us=    122 | commits=963 gate_waits=963 errors=0
+queue_get_one_call clients=4   ops/s=    1775 client mean_us=    2252 p50_us=   1890 p99_us=   4554 | gate_us=       1 commit_us=   2136 rest_us=    116 | commits=3552 gate_waits=3552 errors=0
+queue_get_one_call clients=8   ops/s=    4347 client mean_us=    1840 p50_us=   1802 p99_us=   3154 | gate_us=       2 commit_us=   1712 rest_us=    126 | commits=8697 gate_waits=8697 errors=0
+queue_get_one_call clients=16  ops/s=    8597 client mean_us=    1861 p50_us=   1816 p99_us=   2765 | gate_us=       6 commit_us=   1628 rest_us=    227 | commits=17204 gate_waits=17204 errors=0
+queue_get_one_call clients=64  ops/s=   26339 client mean_us=    2429 p50_us=   1993 p99_us=   9190 | gate_us=     189 commit_us=   1946 rest_us=    295 | commits=52698 gate_waits=52698 errors=0
+=== ROUND 4: head | load average: 17.00 17.51 18.43 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+queue_get_ack      clients=1   ops/s=     732 client mean_us=    1366 p50_us=   1314 p99_us=   3023 | gate_us=       0 commit_us=   1113 rest_us=    253 | commits=1464 gate_waits=1464 errors=0
+queue_get_ack      clients=4   ops/s=    1758 client mean_us=    2274 p50_us=   2259 p99_us=   5096 | gate_us=       1 commit_us=   1356 rest_us=    917 | commits=3520 gate_waits=3520 errors=0
+queue_get_ack      clients=8   ops/s=    2872 client mean_us=    2785 p50_us=   2669 p99_us=   6688 | gate_us=       6 commit_us=   1655 rest_us=   1125 | commits=5750 gate_waits=5750 errors=0
+queue_get_ack      clients=16  ops/s=    4850 client mean_us=    3298 p50_us=   2872 p99_us=   9220 | gate_us=      10 commit_us=   1721 rest_us=   1568 | commits=9707 gate_waits=9707 errors=0
+queue_get_ack      clients=64  ops/s=   16104 client mean_us=    3974 p50_us=   3661 p99_us=   8666 | gate_us=     130 commit_us=   1688 rest_us=   2155 | commits=32238 gate_waits=32238 errors=0
+queue_get_one_call clients=1   ops/s=     743 client mean_us=    1345 p50_us=   1141 p99_us=   4963 | gate_us=       0 commit_us=   1273 rest_us=     72 | commits=1487 gate_waits=1487 errors=0
+queue_get_one_call clients=4   ops/s=    2145 client mean_us=    1864 p50_us=   1795 p99_us=   3863 | gate_us=       1 commit_us=   1722 rest_us=    142 | commits=4292 gate_waits=4292 errors=0
+queue_get_one_call clients=8   ops/s=    4350 client mean_us=    1839 p50_us=   1803 p99_us=   2663 | gate_us=       2 commit_us=   1702 rest_us=    135 | commits=8704 gate_waits=8704 errors=0
+queue_get_one_call clients=16  ops/s=    8641 client mean_us=    1851 p50_us=   1823 p99_us=   2642 | gate_us=       5 commit_us=   1695 rest_us=    152 | commits=17288 gate_waits=17288 errors=0
+queue_get_one_call clients=64  ops/s=   29626 client mean_us=    2160 p50_us=   1961 p99_us=   4567 | gate_us=     191 commit_us=   1669 rest_us=    299 | commits=59277 gate_waits=59277 errors=0
+=== ROUND 4: base | load average: 18.32 18.00 18.56 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+queue_get_ack      clients=1   ops/s=     701 client mean_us=    1427 p50_us=   1323 p99_us=   3769 | gate_us=       0 commit_us=   1154 rest_us=    272 | commits=1402 gate_waits=1402 errors=0
+queue_get_ack      clients=4   ops/s=    1973 client mean_us=    2027 p50_us=   2084 p99_us=   4713 | gate_us=       3 commit_us=   1296 rest_us=    728 | commits=3949 gate_waits=3949 errors=0
+queue_get_ack      clients=8   ops/s=    2776 client mean_us=    2881 p50_us=   2683 p99_us=   7317 | gate_us=       5 commit_us=   1629 rest_us=   1247 | commits=5554 gate_waits=5554 errors=0
+queue_get_ack      clients=16  ops/s=    4553 client mean_us=    3513 p50_us=   2860 p99_us=  14836 | gate_us=      12 commit_us=   1890 rest_us=   1612 | commits=9110 gate_waits=9110 errors=0
+queue_get_ack      clients=64  ops/s=   15908 client mean_us=    4023 p50_us=   3713 p99_us=   9200 | gate_us=     142 commit_us=   1687 rest_us=   2194 | commits=31839 gate_waits=31839 errors=0
+queue_get_one_call clients=1   ops/s=     736 client mean_us=    1358 p50_us=   1135 p99_us=   4628 | gate_us=       0 commit_us=   1266 rest_us=     93 | commits=1472 gate_waits=1472 errors=0
+queue_get_one_call clients=4   ops/s=    2026 client mean_us=    1974 p50_us=   1803 p99_us=   5594 | gate_us=       1 commit_us=   1786 rest_us=    187 | commits=4053 gate_waits=4053 errors=0
+queue_get_one_call clients=8   ops/s=    4333 client mean_us=    1846 p50_us=   1798 p99_us=   2656 | gate_us=       2 commit_us=   1669 rest_us=    175 | commits=8670 gate_waits=8670 errors=0
+queue_get_one_call clients=16  ops/s=    8644 client mean_us=    1850 p50_us=   1813 p99_us=   2724 | gate_us=       6 commit_us=   1642 rest_us=    202 | commits=17295 gate_waits=17295 errors=0
+queue_get_one_call clients=64  ops/s=   28790 client mean_us=    2222 p50_us=   1929 p99_us=  10711 | gate_us=     184 commit_us=   1837 rest_us=    202 | commits=57615 gate_waits=57615 errors=0
+=== ROUND 5: base | load average: 17.11 17.61 18.38 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+queue_get_ack      clients=1   ops/s=     696 client mean_us=    1436 p50_us=   1354 p99_us=   3415 | gate_us=       0 commit_us=   1136 rest_us=    300 | commits=1393 gate_waits=1393 errors=0
+queue_get_ack      clients=4   ops/s=    1695 client mean_us=    2359 p50_us=   2245 p99_us=   6014 | gate_us=       2 commit_us=   1377 rest_us=    979 | commits=3393 gate_waits=3393 errors=0
+queue_get_ack      clients=8   ops/s=    2955 client mean_us=    2706 p50_us=   2670 p99_us=   5777 | gate_us=       4 commit_us=   1470 rest_us=   1232 | commits=5915 gate_waits=5915 errors=0
+queue_get_ack      clients=16  ops/s=    4715 client mean_us=    3393 p50_us=   3037 p99_us=   7956 | gate_us=       7 commit_us=   1669 rest_us=   1718 | commits=9437 gate_waits=9437 errors=0
+queue_get_ack      clients=64  ops/s=   16076 client mean_us=    3980 p50_us=   3678 p99_us=   9135 | gate_us=     139 commit_us=   1643 rest_us=   2198 | commits=32193 gate_waits=32193 errors=0
+queue_get_one_call clients=1   ops/s=     756 client mean_us=    1323 p50_us=   1146 p99_us=   4329 | gate_us=       0 commit_us=   1250 rest_us=     73 | commits=1512 gate_waits=1512 errors=0
+queue_get_one_call clients=4   ops/s=    2005 client mean_us=    1995 p50_us=   1815 p99_us=   5223 | gate_us=       0 commit_us=   1846 rest_us=    148 | commits=4011 gate_waits=4011 errors=0
+queue_get_one_call clients=8   ops/s=    4214 client mean_us=    1898 p50_us=   1806 p99_us=   4177 | gate_us=       1 commit_us=   1716 rest_us=    181 | commits=8433 gate_waits=8433 errors=0
+queue_get_one_call clients=16  ops/s=    8671 client mean_us=    1845 p50_us=   1794 p99_us=   2588 | gate_us=       7 commit_us=   1728 rest_us=    110 | commits=17352 gate_waits=17352 errors=0
+queue_get_one_call clients=64  ops/s=   31348 client mean_us=    2041 p50_us=   1890 p99_us=   6011 | gate_us=     170 commit_us=   1731 rest_us=    140 | commits=62721 gate_waits=62721 errors=0
+=== ROUND 5: head | load average: 22.63 18.49 18.61 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+queue_get_ack      clients=1   ops/s=     692 client mean_us=    1445 p50_us=   1356 p99_us=   3516 | gate_us=       0 commit_us=   1125 rest_us=    319 | commits=1384 gate_waits=1384 errors=0
+queue_get_ack      clients=4   ops/s=    1834 client mean_us=    2180 p50_us=   2204 p99_us=   4566 | gate_us=       3 commit_us=   1312 rest_us=    866 | commits=3669 gate_waits=3669 errors=0
+queue_get_ack      clients=8   ops/s=    3065 client mean_us=    2610 p50_us=   2668 p99_us=   4933 | gate_us=       4 commit_us=   1478 rest_us=   1128 | commits=6134 gate_waits=6134 errors=0
+queue_get_ack      clients=16  ops/s=    5490 client mean_us=    2914 p50_us=   2712 p99_us=   9105 | gate_us=      17 commit_us=   1703 rest_us=   1194 | commits=10988 gate_waits=10988 errors=0
+queue_get_ack      clients=64  ops/s=   15679 client mean_us=    4081 p50_us=   3783 p99_us=   9636 | gate_us=     161 commit_us=   1755 rest_us=   2165 | commits=31396 gate_waits=31396 errors=0
+queue_get_one_call clients=1   ops/s=     821 client mean_us=    1218 p50_us=   1127 p99_us=   4120 | gate_us=       0 commit_us=   1156 rest_us=     62 | commits=1642 gate_waits=1642 errors=0
+queue_get_one_call clients=4   ops/s=    1955 client mean_us=    2046 p50_us=   1802 p99_us=   5693 | gate_us=       1 commit_us=   1956 rest_us=     89 | commits=3912 gate_waits=3912 errors=0
+queue_get_one_call clients=8   ops/s=    3262 client mean_us=    2452 p50_us=   1784 p99_us=  32130 | gate_us=       3 commit_us=   2330 rest_us=    119 | commits=6527 gate_waits=6527 errors=0
+queue_get_one_call clients=16  ops/s=    7886 client mean_us=    2028 p50_us=   1836 p99_us=   4524 | gate_us=       8 commit_us=   1803 rest_us=    217 | commits=15783 gate_waits=15783 errors=0
+queue_get_one_call clients=64  ops/s=   26362 client mean_us=    2427 p50_us=   1979 p99_us=   6667 | gate_us=     194 commit_us=   2003 rest_us=    230 | commits=52744 gate_waits=52744 errors=0
+=== ROUND 6: head | load average: 39.10 23.97 20.49 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+queue_get_ack      clients=1   ops/s=     674 client mean_us=    1483 p50_us=   1359 p99_us=   4033 | gate_us=       0 commit_us=   1163 rest_us=    320 | commits=1349 gate_waits=1349 errors=0
+queue_get_ack      clients=4   ops/s=    1586 client mean_us=    2521 p50_us=   2519 p99_us=   4914 | gate_us=       2 commit_us=   1438 rest_us=   1081 | commits=3175 gate_waits=3175 errors=0
+queue_get_ack      clients=8   ops/s=    2321 client mean_us=    3446 p50_us=   2764 p99_us=  21659 | gate_us=       4 commit_us=   1935 rest_us=   1507 | commits=4646 gate_waits=4646 errors=0
+queue_get_ack      clients=16  ops/s=    5258 client mean_us=    3043 p50_us=   2835 p99_us=   5423 | gate_us=       7 commit_us=   1561 rest_us=   1474 | commits=10522 gate_waits=10522 errors=0
+queue_get_ack      clients=64  ops/s=   16406 client mean_us=    3900 p50_us=   3624 p99_us=   9206 | gate_us=     116 commit_us=   1712 rest_us=   2072 | commits=32845 gate_waits=32845 errors=0
+queue_get_one_call clients=1   ops/s=     808 client mean_us=    1237 p50_us=   1145 p99_us=   2721 | gate_us=       0 commit_us=   1167 rest_us=     71 | commits=1616 gate_waits=1616 errors=0
+queue_get_one_call clients=4   ops/s=    2127 client mean_us=    1880 p50_us=   1781 p99_us=   4425 | gate_us=       1 commit_us=   1790 rest_us=     90 | commits=4256 gate_waits=4256 errors=0
+queue_get_one_call clients=8   ops/s=    4069 client mean_us=    1966 p50_us=   1792 p99_us=   5303 | gate_us=       2 commit_us=   1839 rest_us=    124 | commits=8149 gate_waits=8149 errors=0
+queue_get_one_call clients=16  ops/s=    7311 client mean_us=    2188 p50_us=   1832 p99_us=   9567 | gate_us=      10 commit_us=   1986 rest_us=    192 | commits=14630 gate_waits=14630 errors=0
+queue_get_one_call clients=64  ops/s=   31346 client mean_us=    2041 p50_us=   1868 p99_us=   6182 | gate_us=     188 commit_us=   1659 rest_us=    194 | commits=62720 gate_waits=62720 errors=0
+=== ROUND 6: base | load average: 37.75 26.18 21.44 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+queue_get_ack      clients=1   ops/s=     698 client mean_us=    1433 p50_us=   1360 p99_us=   3158 | gate_us=       0 commit_us=   1140 rest_us=    293 | commits=1396 gate_waits=1396 errors=0
+queue_get_ack      clients=4   ops/s=    1762 client mean_us=    2270 p50_us=   2294 p99_us=   4505 | gate_us=       2 commit_us=   1363 rest_us=    905 | commits=3525 gate_waits=3525 errors=0
+queue_get_ack      clients=8   ops/s=    2368 client mean_us=    3378 p50_us=   2739 p99_us=  25916 | gate_us=       4 commit_us=   1894 rest_us=   1480 | commits=4791 gate_waits=4791 errors=0
+queue_get_ack      clients=16  ops/s=    5459 client mean_us=    2930 p50_us=   2757 p99_us=   5123 | gate_us=       9 commit_us=   1568 rest_us=   1353 | commits=10927 gate_waits=10927 errors=0
+queue_get_ack      clients=64  ops/s=    7075 client mean_us=    9046 p50_us=   5674 p99_us=  57184 | gate_us=     123 commit_us=   4718 rest_us=   4204 | commits=14189 gate_waits=14189 errors=0
+queue_get_one_call clients=1   ops/s=     702 client mean_us=    1425 p50_us=   1184 p99_us=   3931 | gate_us=       0 commit_us=   1301 rest_us=    124 | commits=1405 gate_waits=1405 errors=0
+queue_get_one_call clients=4   ops/s=    2075 client mean_us=    1927 p50_us=   1800 p99_us=   4199 | gate_us=       1 commit_us=   1751 rest_us=    175 | commits=4152 gate_waits=4152 errors=0
+queue_get_one_call clients=8   ops/s=    4212 client mean_us=    1899 p50_us=   1793 p99_us=   4030 | gate_us=       4 commit_us=   1731 rest_us=    164 | commits=8427 gate_waits=8427 errors=0
+queue_get_one_call clients=16  ops/s=    8373 client mean_us=    1910 p50_us=   1783 p99_us=   4910 | gate_us=       9 commit_us=   1738 rest_us=    163 | commits=16756 gate_waits=16756 errors=0
+queue_get_one_call clients=64  ops/s=   27769 client mean_us=    2304 p50_us=   1937 p99_us=  14148 | gate_us=     182 commit_us=   1920 rest_us=    201 | commits=55583 gate_waits=55583 errors=0
+=== END | load average: 36.46 28.02 22.40 ===
+```
+
+### Raw output, first sitting (the base's third run stopped in the preload)
+
+```text
+=== ROUND 1: base | load average: 13.74 19.93 20.32 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     862 client mean_us=    1159 p50_us=   1113 p99_us=   2470 | gate_us=       0 commit_us=   1103 rest_us=     56 | commits=1725 gate_waits=1725 errors=0
+counter_add        clients=4   ops/s=    2136 client mean_us=    1872 p50_us=   1799 p99_us=   3618 | gate_us=       1 commit_us=   1704 rest_us=    168 | commits=4273 gate_waits=4273 errors=0
+counter_add        clients=8   ops/s=    4348 client mean_us=    1839 p50_us=   1784 p99_us=   3335 | gate_us=       1 commit_us=   1678 rest_us=    160 | commits=8702 gate_waits=8702 errors=0
+counter_add        clients=16  ops/s=    8636 client mean_us=    1852 p50_us=   1801 p99_us=   3404 | gate_us=       4 commit_us=   1673 rest_us=    175 | commits=17281 gate_waits=17281 errors=0
+counter_add        clients=64  ops/s=   27134 client mean_us=    2358 p50_us=   1989 p99_us=   5411 | gate_us=     156 commit_us=   1943 rest_us=    259 | commits=54303 gate_waits=54303 errors=0
+counter_add_own_object clients=1   ops/s=     759 client mean_us=    1316 p50_us=   1131 p99_us=   3612 | gate_us=       0 commit_us=   1232 rest_us=     84 | commits=1519 gate_waits=1519 errors=0
+counter_add_own_object clients=4   ops/s=    2058 client mean_us=    1943 p50_us=   1796 p99_us=   4056 | gate_us=       0 commit_us=   1836 rest_us=    108 | commits=4122 gate_waits=4122 errors=0
+counter_add_own_object clients=8   ops/s=    4045 client mean_us=    1977 p50_us=   1804 p99_us=   4497 | gate_us=       0 commit_us=   1843 rest_us=    134 | commits=8097 gate_waits=8097 errors=0
+counter_add_own_object clients=16  ops/s=    8053 client mean_us=    1986 p50_us=   1822 p99_us=   4276 | gate_us=       0 commit_us=   1837 rest_us=    149 | commits=16113 gate_waits=16113 errors=0
+counter_add_own_object clients=64  ops/s=   30965 client mean_us=    2066 p50_us=   1880 p99_us=   4832 | gate_us=       0 commit_us=   1990 rest_us=     76 | commits=61953 gate_waits=61953 errors=0
+dict_put           clients=1   ops/s=     771 client mean_us=    1296 p50_us=   1160 p99_us=   2967 | gate_us=       0 commit_us=   1213 rest_us=     83 | commits=1543 gate_waits=1543 errors=0
+dict_put           clients=4   ops/s=    2199 client mean_us=    1818 p50_us=   1784 p99_us=   3164 | gate_us=       1 commit_us=   1686 rest_us=    131 | commits=4401 gate_waits=4401 errors=0
+dict_put           clients=8   ops/s=    4145 client mean_us=    1929 p50_us=   1829 p99_us=   4073 | gate_us=       1 commit_us=   1724 rest_us=    204 | commits=8300 gate_waits=8300 errors=0
+dict_put           clients=16  ops/s=    7922 client mean_us=    2019 p50_us=   1839 p99_us=   5044 | gate_us=      11 commit_us=   1884 rest_us=    124 | commits=15867 gate_waits=15867 errors=0
+dict_put           clients=64  ops/s=   27574 client mean_us=    2320 p50_us=   2020 p99_us=   5555 | gate_us=     174 commit_us=   1927 rest_us=    219 | commits=55186 gate_waits=55186 errors=0
+queue_put          clients=1   ops/s=     705 client mean_us=    1417 p50_us=   1178 p99_us=   3887 | gate_us=       0 commit_us=   1329 rest_us=     88 | commits=1413 gate_waits=1413 errors=0
+queue_put          clients=4   ops/s=    2022 client mean_us=    1977 p50_us=   1803 p99_us=   4339 | gate_us=       1 commit_us=   1862 rest_us=    114 | commits=4046 gate_waits=4046 errors=0
+queue_put          clients=8   ops/s=    4109 client mean_us=    1946 p50_us=   1814 p99_us=   4110 | gate_us=       2 commit_us=   1776 rest_us=    168 | commits=8221 gate_waits=8221 errors=0
+queue_put          clients=16  ops/s=    8482 client mean_us=    1886 p50_us=   1813 p99_us=   3642 | gate_us=       6 commit_us=   1687 rest_us=    192 | commits=16972 gate_waits=16972 errors=0
+queue_put          clients=64  ops/s=   27214 client mean_us=    2351 p50_us=   2012 p99_us=   8430 | gate_us=     188 commit_us=   1870 rest_us=    293 | commits=54454 gate_waits=54454 errors=0
+queue_get_ack      clients=1   ops/s=     712 client mean_us=    1405 p50_us=   1329 p99_us=   3088 | gate_us=       0 commit_us=   1121 rest_us=    283 | commits=1424 gate_waits=1424 errors=0
+queue_get_ack      clients=4   ops/s=    1668 client mean_us=    2398 p50_us=   2332 p99_us=   4901 | gate_us=       2 commit_us=   1409 rest_us=    987 | commits=3336 gate_waits=3336 errors=0
+queue_get_ack      clients=8   ops/s=    2779 client mean_us=    2878 p50_us=   2729 p99_us=   5627 | gate_us=       4 commit_us=   1548 rest_us=   1327 | commits=5562 gate_waits=5562 errors=0
+queue_get_ack      clients=16  ops/s=    5145 client mean_us=    3109 p50_us=   2888 p99_us=   7045 | gate_us=      21 commit_us=   1690 rest_us=   1398 | commits=10300 gate_waits=10300 errors=0
+queue_get_ack      clients=64  ops/s=   15515 client mean_us=    4124 p50_us=   3770 p99_us=   9382 | gate_us=     167 commit_us=   1696 rest_us=   2261 | commits=31062 gate_waits=31062 errors=0
+queue_get_one_call clients=1   ops/s=     715 client mean_us=    1399 p50_us=   1157 p99_us=   3952 | gate_us=       0 commit_us=   1291 rest_us=    107 | commits=1430 gate_waits=1430 errors=0
+queue_get_one_call clients=4   ops/s=    2051 client mean_us=    1950 p50_us=   1810 p99_us=   4387 | gate_us=       1 commit_us=   1806 rest_us=    143 | commits=4104 gate_waits=4104 errors=0
+queue_get_one_call clients=8   ops/s=    4013 client mean_us=    1993 p50_us=   1823 p99_us=   4297 | gate_us=       2 commit_us=   1799 rest_us=    192 | commits=8031 gate_waits=8031 errors=0
+queue_get_one_call clients=16  ops/s=    8537 client mean_us=    1874 p50_us=   1820 p99_us=   2701 | gate_us=       7 commit_us=   1640 rest_us=    227 | commits=17082 gate_waits=17082 errors=0
+queue_get_one_call clients=64  ops/s=   28585 client mean_us=    2238 p50_us=   2002 p99_us=   5768 | gate_us=     201 commit_us=   1750 rest_us=    287 | commits=57194 gate_waits=57194 errors=0
+=== ROUND 1: head | load average: 12.25 17.85 19.54 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     891 client mean_us=    1122 p50_us=   1078 p99_us=   1906 | gate_us=       0 commit_us=   1060 rest_us=     62 | commits=1782 gate_waits=1782 errors=0
+counter_add        clients=4   ops/s=    2275 client mean_us=    1758 p50_us=   1765 p99_us=   2382 | gate_us=       1 commit_us=   1596 rest_us=    161 | commits=4552 gate_waits=4552 errors=0
+counter_add        clients=8   ops/s=    4423 client mean_us=    1808 p50_us=   1797 p99_us=   2535 | gate_us=       1 commit_us=   1627 rest_us=    180 | commits=8849 gate_waits=8849 errors=0
+counter_add        clients=16  ops/s=    8624 client mean_us=    1855 p50_us=   1816 p99_us=   2605 | gate_us=       3 commit_us=   1627 rest_us=    224 | commits=17257 gate_waits=17257 errors=0
+counter_add        clients=64  ops/s=   30569 client mean_us=    2093 p50_us=   1931 p99_us=   4123 | gate_us=     135 commit_us=   1682 rest_us=    276 | commits=61171 gate_waits=61171 errors=0
+counter_add_own_object clients=1   ops/s=     817 client mean_us=    1223 p50_us=   1150 p99_us=   2027 | gate_us=       0 commit_us=   1138 rest_us=     85 | commits=1635 gate_waits=1635 errors=0
+counter_add_own_object clients=4   ops/s=    2165 client mean_us=    1847 p50_us=   1791 p99_us=   3564 | gate_us=       0 commit_us=   1689 rest_us=    158 | commits=4334 gate_waits=4334 errors=0
+counter_add_own_object clients=8   ops/s=    4455 client mean_us=    1795 p50_us=   1789 p99_us=   2300 | gate_us=       0 commit_us=   1699 rest_us=     96 | commits=8914 gate_waits=8914 errors=0
+counter_add_own_object clients=16  ops/s=    8629 client mean_us=    1853 p50_us=   1806 p99_us=   3532 | gate_us=       0 commit_us=   1747 rest_us=    107 | commits=17266 gate_waits=17266 errors=0
+counter_add_own_object clients=64  ops/s=   32236 client mean_us=    1985 p50_us=   1845 p99_us=   4168 | gate_us=       0 commit_us=   1917 rest_us=     68 | commits=64496 gate_waits=64496 errors=0
+dict_put           clients=1   ops/s=     772 client mean_us=    1295 p50_us=   1140 p99_us=   3460 | gate_us=       0 commit_us=   1214 rest_us=     81 | commits=1544 gate_waits=1544 errors=0
+dict_put           clients=4   ops/s=    2140 client mean_us=    1869 p50_us=   1790 p99_us=   4081 | gate_us=       1 commit_us=   1742 rest_us=    126 | commits=4281 gate_waits=4281 errors=0
+dict_put           clients=8   ops/s=    4117 client mean_us=    1942 p50_us=   1803 p99_us=   4735 | gate_us=       1 commit_us=   1777 rest_us=    164 | commits=8239 gate_waits=8239 errors=0
+dict_put           clients=16  ops/s=    8059 client mean_us=    1985 p50_us=   1839 p99_us=   4198 | gate_us=       8 commit_us=   1783 rest_us=    194 | commits=16124 gate_waits=16124 errors=0
+dict_put           clients=64  ops/s=   27391 client mean_us=    2336 p50_us=   2040 p99_us=   5480 | gate_us=     182 commit_us=   1849 rest_us=    305 | commits=54807 gate_waits=54807 errors=0
+queue_put          clients=1   ops/s=     732 client mean_us=    1366 p50_us=   1155 p99_us=   3879 | gate_us=       0 commit_us=   1285 rest_us=     80 | commits=1466 gate_waits=1466 errors=0
+queue_put          clients=4   ops/s=    2042 client mean_us=    1958 p50_us=   1822 p99_us=   4105 | gate_us=       1 commit_us=   1744 rest_us=    214 | commits=4086 gate_waits=4086 errors=0
+queue_put          clients=8   ops/s=    3989 client mean_us=    2005 p50_us=   1819 p99_us=   4694 | gate_us=       2 commit_us=   1827 rest_us=    176 | commits=7986 gate_waits=7986 errors=0
+queue_put          clients=16  ops/s=    7898 client mean_us=    2025 p50_us=   1863 p99_us=   4446 | gate_us=       8 commit_us=   1762 rest_us=    255 | commits=15806 gate_waits=15806 errors=0
+queue_put          clients=64  ops/s=   28593 client mean_us=    2238 p50_us=   1981 p99_us=  10044 | gate_us=     154 commit_us=   1801 rest_us=    283 | commits=57240 gate_waits=57240 errors=0
+queue_get_ack      clients=1   ops/s=     709 client mean_us=    1410 p50_us=   1346 p99_us=   2547 | gate_us=       0 commit_us=   1112 rest_us=    299 | commits=1418 gate_waits=1418 errors=0
+queue_get_ack      clients=4   ops/s=    1551 client mean_us=    2579 p50_us=   2506 p99_us=   5135 | gate_us=       2 commit_us=   1439 rest_us=   1138 | commits=3104 gate_waits=3104 errors=0
+queue_get_ack      clients=8   ops/s=    3015 client mean_us=    2653 p50_us=   2677 p99_us=   4626 | gate_us=       5 commit_us=   1499 rest_us=   1149 | commits=6034 gate_waits=6034 errors=0
+queue_get_ack      clients=16  ops/s=    5020 client mean_us=    3186 p50_us=   3037 p99_us=   5157 | gate_us=       6 commit_us=   1538 rest_us=   1643 | commits=10047 gate_waits=10047 errors=0
+queue_get_ack      clients=64  ops/s=   17187 client mean_us=    3723 p50_us=   3631 p99_us=   5995 | gate_us=     133 commit_us=   1531 rest_us=   2059 | commits=34405 gate_waits=34405 errors=0
+queue_get_one_call clients=1   ops/s=     715 client mean_us=    1397 p50_us=   1177 p99_us=   3707 | gate_us=       0 commit_us=   1286 rest_us=    111 | commits=1431 gate_waits=1431 errors=0
+queue_get_one_call clients=4   ops/s=    2064 client mean_us=    1937 p50_us=   1811 p99_us=   4446 | gate_us=       0 commit_us=   1752 rest_us=    185 | commits=4130 gate_waits=4130 errors=0
+queue_get_one_call clients=8   ops/s=    3961 client mean_us=    2019 p50_us=   1854 p99_us=   4767 | gate_us=       2 commit_us=   1716 rest_us=    301 | commits=7927 gate_waits=7927 errors=0
+queue_get_one_call clients=16  ops/s=    8553 client mean_us=    1870 p50_us=   1826 p99_us=   2997 | gate_us=       7 commit_us=   1650 rest_us=    213 | commits=17115 gate_waits=17115 errors=0
+queue_get_one_call clients=64  ops/s=   25970 client mean_us=    2464 p50_us=   2082 p99_us=   6267 | gate_us=     225 commit_us=   1883 rest_us=    356 | commits=51960 gate_waits=51960 errors=0
+=== ROUND 2: base | load average: 9.10 15.06 18.35 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     680 client mean_us=    1471 p50_us=   1171 p99_us=   4126 | gate_us=       0 commit_us=   1387 rest_us=     84 | commits=1360 gate_waits=1360 errors=0
+counter_add        clients=4   ops/s=    2005 client mean_us=    1994 p50_us=   1801 p99_us=   5107 | gate_us=       1 commit_us=   1796 rest_us=    198 | commits=4012 gate_waits=4012 errors=0
+counter_add        clients=8   ops/s=    4174 client mean_us=    1916 p50_us=   1806 p99_us=   2743 | gate_us=       1 commit_us=   1678 rest_us=    236 | commits=8352 gate_waits=8352 errors=0
+counter_add        clients=16  ops/s=    8572 client mean_us=    1866 p50_us=   1807 p99_us=   2718 | gate_us=       4 commit_us=   1664 rest_us=    198 | commits=17152 gate_waits=17152 errors=0
+counter_add        clients=64  ops/s=   32692 client mean_us=    1957 p50_us=   1853 p99_us=   7017 | gate_us=     125 commit_us=   1620 rest_us=    212 | commits=65405 gate_waits=65405 errors=0
+counter_add_own_object clients=1   ops/s=     836 client mean_us=    1195 p50_us=   1125 p99_us=   1956 | gate_us=       0 commit_us=   1113 rest_us=     82 | commits=1673 gate_waits=1673 errors=0
+counter_add_own_object clients=4   ops/s=    2270 client mean_us=    1762 p50_us=   1777 p99_us=   2436 | gate_us=       0 commit_us=   1647 rest_us=    114 | commits=4541 gate_waits=4541 errors=0
+counter_add_own_object clients=8   ops/s=    4463 client mean_us=    1792 p50_us=   1788 p99_us=   2477 | gate_us=       0 commit_us=   1681 rest_us=    111 | commits=8930 gate_waits=8930 errors=0
+counter_add_own_object clients=16  ops/s=    8650 client mean_us=    1849 p50_us=   1802 p99_us=   2960 | gate_us=       0 commit_us=   1725 rest_us=    124 | commits=17308 gate_waits=17308 errors=0
+counter_add_own_object clients=64  ops/s=   34043 client mean_us=    1879 p50_us=   1828 p99_us=   3724 | gate_us=       0 commit_us=   1809 rest_us=     70 | commits=68097 gate_waits=68097 errors=0
+dict_put           clients=1   ops/s=     777 client mean_us=    1286 p50_us=   1158 p99_us=   2535 | gate_us=       0 commit_us=   1197 rest_us=     88 | commits=1555 gate_waits=1555 errors=0
+dict_put           clients=4   ops/s=    2208 client mean_us=    1811 p50_us=   1791 p99_us=   2582 | gate_us=       1 commit_us=   1678 rest_us=    132 | commits=4418 gate_waits=4418 errors=0
+dict_put           clients=8   ops/s=    4284 client mean_us=    1867 p50_us=   1816 p99_us=   3073 | gate_us=       1 commit_us=   1682 rest_us=    183 | commits=8572 gate_waits=8572 errors=0
+dict_put           clients=16  ops/s=    8018 client mean_us=    1995 p50_us=   1838 p99_us=   4735 | gate_us=       8 commit_us=   1825 rest_us=    162 | commits=16043 gate_waits=16043 errors=0
+dict_put           clients=64  ops/s=   27873 client mean_us=    2295 p50_us=   2008 p99_us=   6438 | gate_us=     162 commit_us=   1910 rest_us=    223 | commits=55776 gate_waits=55776 errors=0
+queue_put          clients=1   ops/s=     805 client mean_us=    1241 p50_us=   1097 p99_us=   4183 | gate_us=       0 commit_us=   1177 rest_us=     64 | commits=1611 gate_waits=1611 errors=0
+queue_put          clients=4   ops/s=    1953 client mean_us=    2048 p50_us=   1806 p99_us=   5353 | gate_us=       1 commit_us=   1884 rest_us=    163 | commits=3907 gate_waits=3907 errors=0
+queue_put          clients=8   ops/s=    3730 client mean_us=    2144 p50_us=   1848 p99_us=   6115 | gate_us=       3 commit_us=   1944 rest_us=    198 | commits=7463 gate_waits=7463 errors=0
+queue_put          clients=16  ops/s=    8901 client mean_us=    1797 p50_us=   1737 p99_us=   4965 | gate_us=       9 commit_us=   1562 rest_us=    227 | commits=17811 gate_waits=17811 errors=0
+queue_put          clients=64  ops/s=   24925 client mean_us=    2567 p50_us=   2104 p99_us=   9543 | gate_us=     204 commit_us=   2000 rest_us=    364 | commits=50012 gate_waits=50012 errors=0
+queue_get_ack      clients=1   ops/s=     101 client mean_us=    9925 p50_us=   5690 p99_us=  41860 | gate_us=       0 commit_us=   9049 rest_us=    876 | commits=202 gate_waits=202 errors=0
+queue_get_ack      clients=4   ops/s=    1409 client mean_us=    2839 p50_us=   2594 p99_us=   7248 | gate_us=       1 commit_us=   1641 rest_us=   1196 | commits=2824 gate_waits=2824 errors=0
+queue_get_ack      clients=8   ops/s=    2781 client mean_us=    2876 p50_us=   2775 p99_us=   5942 | gate_us=       6 commit_us=   1613 rest_us=   1256 | commits=5569 gate_waits=5569 errors=0
+queue_get_ack      clients=16  ops/s=    5975 client mean_us=    2677 p50_us=   2668 p99_us=   5473 | gate_us=      28 commit_us=   1654 rest_us=    996 | commits=11956 gate_waits=11956 errors=0
+queue_get_ack      clients=64  ops/s=   16324 client mean_us=    3920 p50_us=   3714 p99_us=   7633 | gate_us=     186 commit_us=   1695 rest_us=   2039 | commits=32675 gate_waits=32675 errors=0
+queue_get_one_call clients=1   ops/s=     821 client mean_us=    1217 p50_us=   1151 p99_us=   1953 | gate_us=       0 commit_us=   1157 rest_us=     60 | commits=1644 gate_waits=1644 errors=0
+queue_get_one_call clients=4   ops/s=    2166 client mean_us=    1846 p50_us=   1812 p99_us=   3139 | gate_us=       1 commit_us=   1681 rest_us=    165 | commits=4334 gate_waits=4334 errors=0
+queue_get_one_call clients=8   ops/s=    4147 client mean_us=    1928 p50_us=   1818 p99_us=   4052 | gate_us=       2 commit_us=   1801 rest_us=    125 | commits=8299 gate_waits=8299 errors=0
+queue_get_one_call clients=16  ops/s=    8474 client mean_us=    1887 p50_us=   1838 p99_us=   3057 | gate_us=       6 commit_us=   1757 rest_us=    125 | commits=16953 gate_waits=16953 errors=0
+queue_get_one_call clients=64  ops/s=   28830 client mean_us=    2219 p50_us=   1943 p99_us=   6985 | gate_us=     183 commit_us=   1854 rest_us=    183 | commits=57712 gate_waits=57712 errors=0
+=== ROUND 2: head | load average: 20.27 17.09 18.69 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     824 client mean_us=    1213 p50_us=   1103 p99_us=   3368 | gate_us=       0 commit_us=   1152 rest_us=     61 | commits=1649 gate_waits=1649 errors=0
+counter_add        clients=4   ops/s=    2059 client mean_us=    1942 p50_us=   1801 p99_us=   4518 | gate_us=       0 commit_us=   1768 rest_us=    174 | commits=4120 gate_waits=4120 errors=0
+counter_add        clients=8   ops/s=    3778 client mean_us=    2117 p50_us=   1816 p99_us=  10106 | gate_us=       2 commit_us=   1958 rest_us=    157 | commits=7566 gate_waits=7566 errors=0
+counter_add        clients=16  ops/s=    8233 client mean_us=    1943 p50_us=   1812 p99_us=   4222 | gate_us=       4 commit_us=   1725 rest_us=    213 | commits=16475 gate_waits=16475 errors=0
+counter_add        clients=64  ops/s=   29429 client mean_us=    2174 p50_us=   1919 p99_us=   6181 | gate_us=     135 commit_us=   1836 rest_us=    204 | commits=58886 gate_waits=58886 errors=0
+counter_add_own_object clients=1   ops/s=     839 client mean_us=    1192 p50_us=   1125 p99_us=   2506 | gate_us=       0 commit_us=   1123 rest_us=     69 | commits=1678 gate_waits=1678 errors=0
+counter_add_own_object clients=4   ops/s=    2187 client mean_us=    1828 p50_us=   1798 p99_us=   2574 | gate_us=       0 commit_us=   1691 rest_us=    137 | commits=4377 gate_waits=4377 errors=0
+counter_add_own_object clients=8   ops/s=    4385 client mean_us=    1824 p50_us=   1787 p99_us=   2500 | gate_us=       0 commit_us=   1683 rest_us=    141 | commits=8774 gate_waits=8774 errors=0
+counter_add_own_object clients=16  ops/s=    8692 client mean_us=    1840 p50_us=   1801 p99_us=   2847 | gate_us=       0 commit_us=   1716 rest_us=    124 | commits=17392 gate_waits=17392 errors=0
+counter_add_own_object clients=64  ops/s=   31387 client mean_us=    2038 p50_us=   1858 p99_us=   5245 | gate_us=       0 commit_us=   1965 rest_us=     73 | commits=62819 gate_waits=62819 errors=0
+dict_put           clients=1   ops/s=     782 client mean_us=    1279 p50_us=   1137 p99_us=   3651 | gate_us=       0 commit_us=   1218 rest_us=     61 | commits=1564 gate_waits=1564 errors=0
+dict_put           clients=4   ops/s=    1825 client mean_us=    2191 p50_us=   2021 p99_us=   4805 | gate_us=       1 commit_us=   2052 rest_us=    139 | commits=3651 gate_waits=3651 errors=0
+dict_put           clients=8   ops/s=    3359 client mean_us=    2381 p50_us=   2175 p99_us=   4038 | gate_us=       2 commit_us=   2232 rest_us=    147 | commits=6723 gate_waits=6723 errors=0
+dict_put           clients=16  ops/s=    6270 client mean_us=    2551 p50_us=   2514 p99_us=   4410 | gate_us=      13 commit_us=   2312 rest_us=    226 | commits=12551 gate_waits=12551 errors=0
+dict_put           clients=64  ops/s=   19114 client mean_us=    3348 p50_us=   3170 p99_us=   9712 | gate_us=     293 commit_us=   2501 rest_us=    554 | commits=38252 gate_waits=38252 errors=0
+queue_put          clients=1   ops/s=     517 client mean_us=    1933 p50_us=   1718 p99_us=   4362 | gate_us=       0 commit_us=   1777 rest_us=    156 | commits=1036 gate_waits=1036 errors=0
+queue_put          clients=4   ops/s=    1379 client mean_us=    2901 p50_us=   2540 p99_us=  14334 | gate_us=       1 commit_us=   2695 rest_us=    205 | commits=2760 gate_waits=2760 errors=0
+queue_put          clients=8   ops/s=    2995 client mean_us=    2670 p50_us=   2509 p99_us=   5897 | gate_us=       3 commit_us=   2410 rest_us=    258 | commits=5992 gate_waits=5992 errors=0
+queue_put          clients=16  ops/s=    7542 client mean_us=    2121 p50_us=   1868 p99_us=   5008 | gate_us=       8 commit_us=   1916 rest_us=    197 | commits=15090 gate_waits=15090 errors=0
+queue_put          clients=64  ops/s=   27449 client mean_us=    2331 p50_us=   2017 p99_us=   8068 | gate_us=     185 commit_us=   1869 rest_us=    276 | commits=54921 gate_waits=54921 errors=0
+queue_get_ack      clients=1   ops/s=     369 client mean_us=    2713 p50_us=   1344 p99_us=  19402 | gate_us=       0 commit_us=   2418 rest_us=    295 | commits=741 gate_waits=741 errors=0
+queue_get_ack      clients=4   ops/s=    1617 client mean_us=    2473 p50_us=   2291 p99_us=   7147 | gate_us=       2 commit_us=   1547 rest_us=    924 | commits=3236 gate_waits=3236 errors=0
+queue_get_ack      clients=8   ops/s=    2870 client mean_us=    2787 p50_us=   2668 p99_us=   8267 | gate_us=       6 commit_us=   1665 rest_us=   1115 | commits=5744 gate_waits=5744 errors=0
+queue_get_ack      clients=16  ops/s=    5691 client mean_us=    2811 p50_us=   2725 p99_us=   6275 | gate_us=      16 commit_us=   1625 rest_us=   1169 | commits=11389 gate_waits=11389 errors=0
+queue_get_ack      clients=64  ops/s=   15928 client mean_us=    4017 p50_us=   3772 p99_us=   8165 | gate_us=     195 commit_us=   1750 rest_us=   2072 | commits=31885 gate_waits=31885 errors=0
+queue_get_one_call clients=1   ops/s=     722 client mean_us=    1384 p50_us=   1161 p99_us=   3766 | gate_us=       0 commit_us=   1306 rest_us=     78 | commits=1446 gate_waits=1446 errors=0
+queue_get_one_call clients=4   ops/s=    2069 client mean_us=    1932 p50_us=   1802 p99_us=   3945 | gate_us=       1 commit_us=   1793 rest_us=    138 | commits=4141 gate_waits=4141 errors=0
+queue_get_one_call clients=8   ops/s=    4299 client mean_us=    1860 p50_us=   1815 p99_us=   3773 | gate_us=       2 commit_us=   1721 rest_us=    137 | commits=8603 gate_waits=8603 errors=0
+queue_get_one_call clients=16  ops/s=    8082 client mean_us=    1979 p50_us=   1841 p99_us=   4381 | gate_us=       9 commit_us=   1817 rest_us=    153 | commits=16170 gate_waits=16170 errors=0
+queue_get_one_call clients=64  ops/s=   28349 client mean_us=    2257 p50_us=   1975 p99_us=   5634 | gate_us=     183 commit_us=   1833 rest_us=    240 | commits=56732 gate_waits=56732 errors=0
+=== ROUND 3: base | load average: 23.32 18.93 19.15 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     721 client mean_us=    1387 p50_us=   1165 p99_us=   3922 | gate_us=       0 commit_us=   1294 rest_us=     93 | commits=1442 gate_waits=1442 errors=0
+counter_add        clients=4   ops/s=    1942 client mean_us=    2059 p50_us=   1784 p99_us=   6496 | gate_us=       1 commit_us=   1978 rest_us=     80 | commits=3886 gate_waits=3886 errors=0
+counter_add        clients=8   ops/s=    4071 client mean_us=    1965 p50_us=   1805 p99_us=   4132 | gate_us=       2 commit_us=   1785 rest_us=    178 | commits=8144 gate_waits=8144 errors=0
+counter_add        clients=16  ops/s=    7601 client mean_us=    2104 p50_us=   1847 p99_us=   5034 | gate_us=       5 commit_us=   1925 rest_us=    174 | commits=15208 gate_waits=15208 errors=0
+counter_add        clients=64  ops/s=   28449 client mean_us=    2249 p50_us=   1938 p99_us=   6356 | gate_us=     148 commit_us=   1926 rest_us=    175 | commits=56938 gate_waits=56938 errors=0
+counter_add_own_object clients=1   ops/s=     775 client mean_us=    1290 p50_us=   1116 p99_us=   3938 | gate_us=       0 commit_us=   1228 rest_us=     62 | commits=1550 gate_waits=1550 errors=0
+counter_add_own_object clients=4   ops/s=    2059 client mean_us=    1942 p50_us=   1782 p99_us=   4877 | gate_us=       0 commit_us=   1872 rest_us=     69 | commits=4121 gate_waits=4121 errors=0
+counter_add_own_object clients=8   ops/s=    4125 client mean_us=    1939 p50_us=   1794 p99_us=   4549 | gate_us=       0 commit_us=   1879 rest_us=     60 | commits=8254 gate_waits=8254 errors=0
+counter_add_own_object clients=16  ops/s=    8127 client mean_us=    1968 p50_us=   1798 p99_us=   5008 | gate_us=       0 commit_us=   1908 rest_us=     60 | commits=16298 gate_waits=16298 errors=0
+counter_add_own_object clients=64  ops/s=   31620 client mean_us=    2023 p50_us=   1847 p99_us=   7241 | gate_us=       0 commit_us=   1962 rest_us=     62 | commits=63268 gate_waits=63268 errors=0
+dict_put           clients=1   ops/s=     849 client mean_us=    1178 p50_us=   1139 p99_us=   2020 | gate_us=       0 commit_us=   1120 rest_us=     58 | commits=1698 gate_waits=1698 errors=0
+dict_put           clients=4   ops/s=    2045 client mean_us=    1955 p50_us=   1802 p99_us=   5009 | gate_us=       2 commit_us=   1847 rest_us=    107 | commits=4092 gate_waits=4092 errors=0
+dict_put           clients=8   ops/s=    4422 client mean_us=    1809 p50_us=   1799 p99_us=   3673 | gate_us=       2 commit_us=   1708 rest_us=     99 | commits=8847 gate_waits=8847 errors=0
+dict_put           clients=16  ops/s=    8248 client mean_us=    1939 p50_us=   1812 p99_us=   5163 | gate_us=      10 commit_us=   1826 rest_us=    103 | commits=16507 gate_waits=16507 errors=0
+dict_put           clients=64  ops/s=   29334 client mean_us=    2181 p50_us=   1994 p99_us=   5731 | gate_us=     174 commit_us=   1822 rest_us=    185 | commits=58708 gate_waits=58708 errors=0
+queue_put          clients=1   ops/s=     878 client mean_us=    1139 p50_us=   1102 p99_us=   2214 | gate_us=       0 commit_us=   1084 rest_us=     55 | commits=1756 gate_waits=1756 errors=0
+queue_put          clients=4   ops/s=    2193 client mean_us=    1823 p50_us=   1790 p99_us=   3257 | gate_us=       1 commit_us=   1711 rest_us=    112 | commits=4387 gate_waits=4387 errors=0
+queue_put          clients=8   ops/s=    4259 client mean_us=    1878 p50_us=   1805 p99_us=   3388 | gate_us=       3 commit_us=   1696 rest_us=    179 | commits=8521 gate_waits=8521 errors=0
+queue_put          clients=16  ops/s=    8369 client mean_us=    1911 p50_us=   1824 p99_us=   3816 | gate_us=       7 commit_us=   1708 rest_us=    196 | commits=16747 gate_waits=16747 errors=0
+queue_put          clients=64  ops/s=   27697 client mean_us=    2310 p50_us=   2023 p99_us=   8178 | gate_us=     178 commit_us=   1831 rest_us=    301 | commits=55442 gate_waits=55442 errors=0
+
+thread 'main' (770593) panicked at crates/rvisor-infra-data/benches/shared_object.rs:284:18:
+preload queue: Timeout("proposal outcome unknown: proposal outcome unknown: appended, then leadership was lost (term=1, hint=None)")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+=== ROUND 3: head | load average: 26.62 20.65 19.73 ===
+=== rvisor-infra-data shared_object: 3-node Raft, fdatasync, loopback, ONE durable object, closed-loop clients, 2 s per row ===
+per durable write on the leader: gate = wait for the object's gate, commit = Raft append to committed; rest = client mean - gate - commit
+counter_add        clients=1   ops/s=     765 client mean_us=    1307 p50_us=   1126 p99_us=   3638 | gate_us=       0 commit_us=   1220 rest_us=     87 | commits=1530 gate_waits=1530 errors=0
+counter_add        clients=4   ops/s=    1938 client mean_us=    2064 p50_us=   1823 p99_us=   5004 | gate_us=       1 commit_us=   1930 rest_us=    133 | commits=3880 gate_waits=3880 errors=0
+counter_add        clients=8   ops/s=    1141 client mean_us=    7011 p50_us=   3070 p99_us=  32051 | gate_us=       2 commit_us=   6814 rest_us=    195 | commits=2291 gate_waits=2291 errors=0
+counter_add        clients=16  ops/s=    8160 client mean_us=    1960 p50_us=   1805 p99_us=   4595 | gate_us=       5 commit_us=   1841 rest_us=    114 | commits=16326 gate_waits=16326 errors=0
+counter_add        clients=64  ops/s=   27978 client mean_us=    2287 p50_us=   1973 p99_us=   5188 | gate_us=     134 commit_us=   1908 rest_us=    244 | commits=55991 gate_waits=55991 errors=0
+counter_add_own_object clients=1   ops/s=     598 client mean_us=    1672 p50_us=   1139 p99_us=  11747 | gate_us=       0 commit_us=   1576 rest_us=     96 | commits=1196 gate_waits=1196 errors=0
+counter_add_own_object clients=4   ops/s=    2024 client mean_us=    1976 p50_us=   1804 p99_us=   4301 | gate_us=       0 commit_us=   1828 rest_us=    148 | commits=4049 gate_waits=4049 errors=0
+counter_add_own_object clients=8   ops/s=    3905 client mean_us=    2048 p50_us=   1821 p99_us=   4584 | gate_us=       0 commit_us=   1901 rest_us=    146 | commits=7814 gate_waits=7814 errors=0
+counter_add_own_object clients=16  ops/s=    7235 client mean_us=    2211 p50_us=   1826 p99_us=   5910 | gate_us=       0 commit_us=   2077 rest_us=    133 | commits=14478 gate_waits=14478 errors=0
+counter_add_own_object clients=64  ops/s=   30646 client mean_us=    2088 p50_us=   1863 p99_us=   4968 | gate_us=       0 commit_us=   1999 rest_us=     89 | commits=61320 gate_waits=61320 errors=0
+dict_put           clients=1   ops/s=     789 client mean_us=    1267 p50_us=   1134 p99_us=   3357 | gate_us=       0 commit_us=   1182 rest_us=     85 | commits=1578 gate_waits=1578 errors=0
+dict_put           clients=4   ops/s=    2105 client mean_us=    1899 p50_us=   1802 p99_us=   3887 | gate_us=       0 commit_us=   1731 rest_us=    168 | commits=4213 gate_waits=4213 errors=0
+dict_put           clients=8   ops/s=    4138 client mean_us=    1933 p50_us=   1819 p99_us=   3769 | gate_us=       1 commit_us=   1772 rest_us=    160 | commits=8278 gate_waits=8278 errors=0
+dict_put           clients=16  ops/s=    8551 client mean_us=    1871 p50_us=   1806 p99_us=   4561 | gate_us=       5 commit_us=   1678 rest_us=    187 | commits=17108 gate_waits=17108 errors=0
+dict_put           clients=64  ops/s=   28153 client mean_us=    2273 p50_us=   1981 p99_us=   8829 | gate_us=     143 commit_us=   1892 rest_us=    238 | commits=56505 gate_waits=56505 errors=0
+queue_put          clients=1   ops/s=     789 client mean_us=    1266 p50_us=   1157 p99_us=   2622 | gate_us=       0 commit_us=   1179 rest_us=     87 | commits=1579 gate_waits=1579 errors=0
+queue_put          clients=4   ops/s=    2166 client mean_us=    1846 p50_us=   1787 p99_us=   3391 | gate_us=       1 commit_us=   1653 rest_us=    193 | commits=4332 gate_waits=4332 errors=0
+queue_put          clients=8   ops/s=    4308 client mean_us=    1856 p50_us=   1802 p99_us=   3409 | gate_us=       3 commit_us=   1713 rest_us=    140 | commits=8621 gate_waits=8621 errors=0
+queue_put          clients=16  ops/s=    7302 client mean_us=    2191 p50_us=   1930 p99_us=   4421 | gate_us=       7 commit_us=   1958 rest_us=    226 | commits=14612 gate_waits=14612 errors=0
+queue_put          clients=64  ops/s=   22272 client mean_us=    2873 p50_us=   2702 p99_us=   7223 | gate_us=     204 commit_us=   2260 rest_us=    409 | commits=44593 gate_waits=44593 errors=0
+queue_get_ack      clients=1   ops/s=     450 client mean_us=    2221 p50_us=   2024 p99_us=   4854 | gate_us=       0 commit_us=   1640 rest_us=    581 | commits=901 gate_waits=901 errors=0
+queue_get_ack      clients=4   ops/s=    1310 client mean_us=    3053 p50_us=   2723 p99_us=   7501 | gate_us=       1 commit_us=   1770 rest_us=   1282 | commits=2621 gate_waits=2621 errors=0
+queue_get_ack      clients=8   ops/s=    2633 client mean_us=    3037 p50_us=   2741 p99_us=   7067 | gate_us=       3 commit_us=   1680 rest_us=   1354 | commits=5274 gate_waits=5274 errors=0
+queue_get_ack      clients=16  ops/s=    3794 client mean_us=    4217 p50_us=   3807 p99_us=   9701 | gate_us=       7 commit_us=   2123 rest_us=   2087 | commits=7594 gate_waits=7594 errors=0
+queue_get_ack      clients=64  ops/s=   12493 client mean_us=    5122 p50_us=   4803 p99_us=   9917 | gate_us=     115 commit_us=   2141 rest_us=   2866 | commits=25031 gate_waits=25031 errors=0
+queue_get_one_call clients=1   ops/s=     501 client mean_us=    1994 p50_us=   1804 p99_us=   4164 | gate_us=       0 commit_us=   1831 rest_us=    162 | commits=1003 gate_waits=1003 errors=0
+queue_get_one_call clients=4   ops/s=    1678 client mean_us=    2383 p50_us=   2254 p99_us=   4549 | gate_us=       1 commit_us=   2180 rest_us=    202 | commits=3358 gate_waits=3358 errors=0
+queue_get_one_call clients=8   ops/s=    3331 client mean_us=    2401 p50_us=   2279 p99_us=   4794 | gate_us=       3 commit_us=   2130 rest_us=    269 | commits=6666 gate_waits=6666 errors=0
+queue_get_one_call clients=16  ops/s=    8468 client mean_us=    1889 p50_us=   1812 p99_us=   3521 | gate_us=       5 commit_us=   1663 rest_us=    221 | commits=16941 gate_waits=16941 errors=0
+queue_get_one_call clients=64  ops/s=   29583 client mean_us=    2163 p50_us=   1931 p99_us=   5549 | gate_us=     157 commit_us=   1749 rest_us=    257 | commits=59200 gate_waits=59200 errors=0
+=== END | load average: 16.30 18.76 19.16 ===
 ```

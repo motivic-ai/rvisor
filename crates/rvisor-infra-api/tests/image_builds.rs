@@ -240,8 +240,7 @@ fn assert_socket_closed(reader: &mut BufReader<TcpStream>) {
 }
 
 fn parse_job_id_str(s: &str) -> JobId {
-    let (shard, seq) = s.split_once(':').expect("shard:seq");
-    JobId::new(shard.parse().unwrap(), seq.parse().unwrap())
+    s.parse().expect("valid job id")
 }
 
 // ---------------------------------------------------------------------------
@@ -386,7 +385,7 @@ fn add_tenant(tenants: &TenantRegistry, id: u64, name: &str) -> String {
 }
 
 fn record_placement(log: &SharedShardLog, job_id: JobId) {
-    let placement = PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 0, 0);
+    let placement = PlacementRecord::assigned(job_id, 7, Attempt(1), PlacementEpoch(1), 0, 0, 0);
     log.append_placement(LeaderTerm(1), placement)
         .expect("append placement");
 }
@@ -407,6 +406,8 @@ fn record_exit(
         reason,
         exit_code,
         exited_at_unix_ms: 1_700_000_001_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     log.append_exit_with_result(LeaderTerm(1), exit, result)
         .expect("append exit");
@@ -765,7 +766,11 @@ fn poll_lifecycle_receipts_failures_and_sandbox_from_built_image() {
     let job4_str = sub4.field("job_id").unwrap().to_owned();
     let job4 = parse_job_id_str(&job4_str);
     record_placement(&stack.log, job4);
-    let (garbage_blob, _) = stack.store.put_data(b"not a receipt envelope").unwrap();
+    let garbage_blob = hash_index(b"not a receipt envelope");
+    stack
+        .store
+        .put(&garbage_blob, b"not a receipt envelope")
+        .unwrap();
     record_exit(&stack.log, job4, ExitReason::Exited, 0, Some(garbage_blob));
 
     let p_bad = send_request(
@@ -845,7 +850,7 @@ fn named_cache_advances_monotonically_and_isolates_tenants() {
     let p1 = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{}:{}", j1.shard, j1.sequence),
+        &format!("/v1/image-builds/{j1}"),
         Some(&k1),
         &[],
         b"",
@@ -866,7 +871,7 @@ fn named_cache_advances_monotonically_and_isolates_tenants() {
     let p3 = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{}:{}", j3.shard, j3.sequence),
+        &format!("/v1/image-builds/{j3}"),
         Some(&k1),
         &[],
         b"",
@@ -879,7 +884,7 @@ fn named_cache_advances_monotonically_and_isolates_tenants() {
     let p2 = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{}:{}", j2.shard, j2.sequence),
+        &format!("/v1/image-builds/{j2}"),
         Some(&k1),
         &[],
         b"",
@@ -2239,7 +2244,7 @@ fn refuses_invalid_fields_aliases_oci_refs_quotas_and_store_caps() {
     let p1 = send_request(
         stack.addr(),
         "GET",
-        &format!("/v1/image-builds/{}:{}", j1.shard, j1.sequence),
+        &format!("/v1/image-builds/{j1}"),
         Some(&k1),
         &[],
         b"",

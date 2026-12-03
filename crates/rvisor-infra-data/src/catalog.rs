@@ -233,6 +233,45 @@ impl BlobSpiller {
         }
     }
 
+    /// Write the leading `min(preview_bytes, val.byte_len())` bytes of `val` as a length-prefixed
+    /// `bytes` field into `w`. For spilled values, reads only that prefix range via
+    /// [`BlobStore::get_range`], never the full blob.
+    #[inline]
+    pub fn write_preview_bytes(
+        &self,
+        val: &StoredValue,
+        preview_bytes: usize,
+        w: &mut BinWriter,
+    ) -> Result<(), DataError> {
+        let take = preview_bytes.min(val.byte_len());
+        if take == 0 {
+            w.write_bytes(&[]);
+            return Ok(());
+        }
+        match val {
+            StoredValue::Inline(v) => {
+                w.write_bytes(&v[..take]);
+                Ok(())
+            }
+            StoredValue::SharedSlice { buf, start, .. } => {
+                let s = *start as usize;
+                w.write_bytes(&buf[s..s + take]);
+                Ok(())
+            }
+            StoredValue::Spilled { blob_id, .. } => {
+                let bytes = self.store.get_range(blob_id, 0, take)?;
+                if bytes.len() != take {
+                    return Err(DataError::InternalError(format!(
+                        "blob store short range read: expected {take} bytes, got {}",
+                        bytes.len()
+                    )));
+                }
+                w.write_bytes(&bytes);
+                Ok(())
+            }
+        }
+    }
+
     /// Encode a [`StoredValue`] for WAL persistence (`inline_for_replication == true` forces raw
     /// bytes so followers with independent local blob stores stay self-contained).
     pub fn encode_wal_value(
@@ -393,10 +432,7 @@ impl SessionTable {
     ) {
         self.next_session_id = self.next_session_id.max(session_id.saturating_add(1));
         self.set_highest_placement_epoch(job_id, placement_epoch);
-        let label = format!(
-            "job:{}:{}:epoch:{placement_epoch}",
-            job_id.shard, job_id.sequence
-        );
+        let label = format!("{job_id}:epoch:{placement_epoch}");
         self.sessions.insert(
             session_id,
             SessionEntry {
@@ -562,6 +598,10 @@ impl SessionTable {
         entry.expires_at_ms
     }
 
+    pub(crate) fn get(&self, session_id: u64) -> Option<&SessionEntry> {
+        self.sessions.get(&session_id)
+    }
+
     pub fn contains(&self, session_id: u64) -> bool {
         self.sessions.contains_key(&session_id)
     }
@@ -670,6 +710,7 @@ pub struct ObjectMeta {
     pub object_id: u64,
     pub kind: ObjectKind,
     pub namespace: String,
+    pub reserved_namespace: bool,
     pub name: String,
     pub ephemeral: bool,
     pub session_id: u64,
@@ -683,6 +724,14 @@ pub struct ObjectMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fenced_session_is_labelled_with_its_job_id_text_and_epoch() {
+        let mut table = SessionTable::new();
+        let (sid, ttl_ms, exp) = table.reserve(60_000, 1_000);
+        table.insert_fenced(sid, ttl_ms, exp, JobId::new(1, 7), 3);
+        assert_eq!(table.sessions[&sid].label, "job-000g000000000007:epoch:3");
+    }
 
     #[test]
     fn revoked_sessions_table_is_fifo_bounded_and_evicted_entries_fail_closed() {

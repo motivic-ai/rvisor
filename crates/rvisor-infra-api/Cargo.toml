@@ -12,6 +12,7 @@ rvisor-protocol = { workspace = true }
 rvisor-blob = { workspace = true }
 rvisor-image = { workspace = true }
 rvisor-rpc = { workspace = true }
+rvisor-infra-data = { workspace = true }
 rvisor-infra-log = { workspace = true }
 rvisor-infra-membership = { workspace = true }
 rvisor-infra-svid = { workspace = true }
@@ -27,6 +28,10 @@ harness = false
 
 [[bench]]
 name = "service_auth"
+harness = false
+
+[[bench]]
+name = "function_store"
 harness = false
 
 [lints]

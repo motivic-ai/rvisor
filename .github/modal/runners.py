@@ -26,6 +26,15 @@ HERE = Path(__file__).resolve().parent
 ARCHES = {"x86_64": "amd64", "arm64": "arm64"}
 # An ordinary job that has waited this long is ordered with the merge queue entries.
 ORDINARY_WAIT_LIMIT = 30 * 60
+ACTIVE = ("pending", "queued", "in_progress")
+# Reads of assigned jobs share this many GitHub calls an hour, however many jobs run at once:
+# every 20 seconds for up to eight jobs, less often for each beyond that.
+ASSIGNED_READS_PER_HOUR = 1440
+serving = 0  # the jobs serve() holds a runner for
+
+
+def assigned_read_interval():
+    return max(20, 3600 * serving / ASSIGNED_READS_PER_HOUR)
 
 
 class GitHubUnavailable(RuntimeError):
@@ -145,6 +154,34 @@ ps -eo rss=,etimes=,comm= --sort=-rss | head -n 8
 
 
 LAST_WORDS_LIMIT = 25
+# The gate in the VM holds the worker for 120 s. A shard decision not made this long after the
+# assignment is given up, and the release that follows gets the second limit, so both fit.
+RELEASE_LIMIT = 60
+RELEASE_ANSWER_LIMIT = 30
+
+
+class NoAnswer(RuntimeError):
+    """A call did not come back within the time it was given."""
+
+
+def within(limit, call):
+    # Neither `gh` nor the Modal client bounds a call from start to finish; a thread does.
+    done = []
+
+    def run():
+        try:
+            done.append((call(), None))
+        except Exception as error:
+            done.append((None, error))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(limit)
+    if not done:
+        raise NoAnswer(f"no answer in {limit:.0f} s")
+    if done[0][1] is not None:
+        raise done[0][1]
+    return done[0][0]
 
 
 def last_words(sb):
@@ -219,7 +256,7 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                 # The shard handoff below needs a short loop; GitHub's view of an assigned job does not.
                 if not assigned or vm_exited or time.monotonic() >= recheck:
                     current = gh(f"repos/{repo}/actions/jobs/{job['id']}")
-                    recheck = time.monotonic() + 20
+                    recheck = time.monotonic() + assigned_read_interval()
             except transient as error:
                 print(f"Observing job {job['id']}: {error}", flush=True)
                 time.sleep(10)
@@ -236,32 +273,68 @@ def provision(repo, app, images, job, arch, label, use_memory=False, shards=Fals
                                    f"while GitHub job {job['id']} was {current['status']}")
             if not assigned:
                 if current["runner_id"] == runner_id and current["status"] == "in_progress":
+                    release = ("touch", "/run/rvisor-ci/assigned")
                     if shards and isinstance(images.get(arch), dict):
                         import live_shards
                         from shard_bench import OwnedGuests
+                        fresh = job["status"] != "in_progress"
+                        held = waited(current, time.time(), "started_at")
+                        left = RELEASE_LIMIT - (0.0 if held == math.inf else max(0.0, held))
+                        gave_up = threading.Event()
+
+                        def decide():
+                            # None for the native path, or an offer the VM now holds.
+                            proposal = live_shards.offer(repo, job, gh)
+                            if proposal and not gave_up.is_set() and live_shards.publish_offer(sb, proposal[0], fresh):
+                                return proposal
+
+                        def patiently():
+                            while True:
+                                try:
+                                    return decide()
+                                except transient as error:
+                                    if gave_up.is_set():
+                                        raise
+                                    print(f"Job {job['id']}: retrying shard preflight: {error}", flush=True)
+                                    if gave_up.wait(2):
+                                        raise
+
                         try:
-                            interrupted = (job["status"] == "in_progress" and sb.exec(
-                                "sh", "-c", 'test "$(readlink "$1/gate/owner")" = restored && ! test -f "$1/result"',
-                                "sh", live_shards.STATE).wait() == 0)
-                            if interrupted:
-                                response = ("native", "Shard supervisor restarted during this job")
-                            elif proposal := live_shards.offer(repo, job, gh):
-                                candidate, workflow = proposal
-                                if not live_shards.publish_offer(sb, candidate):
-                                    candidate = None
+                            if not fresh:
+                                # Reattached after a restart: the worker may already run, so nothing is given up.
+                                interrupted = sb.exec(
+                                    "sh", "-c", 'test "$(readlink "$1/gate/owner")" = restored && ! test -f "$1/result"',
+                                    "sh", live_shards.STATE).wait() == 0
+                                if interrupted:
+                                    response = ("native", "Shard supervisor restarted during this job")
+                                else:
+                                    candidate, workflow = decide() or (None, None)
+                            elif left > 0:
+                                candidate, workflow = within(left, patiently) or (None, None)
+                            else:
+                                print(f"Job {job['id']}: native workflow, first seen over {RELEASE_LIMIT} s after assignment", flush=True)
                         except transient as error:
                             print(f"Job {job['id']}: retrying shard preflight: {error}", flush=True)
                             time.sleep(2)
                             continue
+                        except NoAnswer:
+                            print(f"Job {job['id']}: native workflow, no shard decision in time", flush=True)
                         except Exception as error:
-                            candidate = None
                             print(f"Job {job['id']}: native workflow after shard preflight: {error}", flush=True)
+                        finally:
+                            gave_up.set()
                         if candidate:
                             owned = OwnedGuests()
                             worker = ThreadPoolExecutor(max_workers=1)
-                    if sb.exec("touch", "/run/rvisor-ci/assigned").wait():
+                        elif fresh:
+                            # An offer that reached the VM unacknowledged would cost the job 90 s of waiting for a claim.
+                            release = ("sh", "-c", 'rm -f "$1/offer"; touch /run/rvisor-ci/assigned', "sh", live_shards.STATE)
+                    if within(RELEASE_ANSWER_LIMIT, lambda: sb.exec(*release, timeout=RELEASE_ANSWER_LIMIT).wait()):
                         raise RuntimeError(f"could not release job {job['id']}")
                     assigned = True
+                    held = waited(current, time.time(), "started_at")
+                    print(f"Job {job['id']}: released " + (f"{max(0.0, held):.0f} s after assignment" if held < math.inf
+                                                           else "after an assignment of unknown time"), flush=True)
                 elif time.monotonic() - started > 150:
                     raise RuntimeError(f"runner did not receive job {job['id']}")
             try:
@@ -353,15 +426,18 @@ def queued(repo, run_id, workflow_id, seen=None):
         # A concurrency-pending workflow may already have real queued jobs.
         # During pagination or a transition the same run can appear more than once.
         by_id = {}
-        for status in ("pending", "queued", "in_progress"):
+        listing = f"repos/{repo}/actions/workflows/{workflow_id}/runs?"
+        # The listings by status have left out runs whose jobs were waiting, while the plain
+        # listing held them: its first page is read as well, for runs in the same three states.
+        for status in (*ACTIVE, None):
             page = 1
             while True:
-                batch = gh(f"repos/{repo}/actions/workflows/{workflow_id}/runs?status={status}&per_page=100&page={page}")["workflow_runs"]
+                batch = gh(f"{listing}{f'status={status}&' if status else ''}per_page=100&page={page}")["workflow_runs"]
                 for run in batch:
                     previous = by_id.get(run["id"])
-                    if previous is None or run["run_attempt"] >= previous["run_attempt"]:
+                    if (status or run["status"] in ACTIVE) and (previous is None or run["run_attempt"] >= previous["run_attempt"]):
                         by_id[run["id"]] = run
-                if len(batch) < 100:
+                if len(batch) < 100 or not status:
                     break
                 page += 1
         runs = list(by_id.values())
@@ -399,10 +475,10 @@ def queued(repo, run_id, workflow_id, seen=None):
     return jobs, runs[0]["conclusion"] if run_id and runs[0]["status"] == "completed" else None
 
 
-def waited(job, now):
-    # Seconds since GitHub created the job. A job without a time has waited longest.
+def waited(job, now, since="created_at"):
+    # Seconds since GitHub created the job, or gave it to its runner. A job without the time has waited longest.
     try:
-        return now - calendar.timegm(time.strptime(job["created_at"], "%Y-%m-%dT%H:%M:%SZ"))
+        return now - calendar.timegm(time.strptime(job[since], "%Y-%m-%dT%H:%M:%SZ"))
     except (KeyError, TypeError, ValueError):
         return math.inf
 
@@ -433,6 +509,7 @@ def refresh_images(path, version, images):
 
 
 def serve(args, app):
+    global serving
     version, images = load_images(args.images)
     heartbeat = None
     if args.heartbeat:
@@ -459,6 +536,7 @@ def serve(args, app):
                     for stem, result in list(seen.items()):
                         if any(j["id"] == job_id for j in result["jobs"]):
                             del seen[stem]
+            serving = len(active)
             if len(active) >= args.max_runners and not heartbeat:
                 time.sleep(10)
                 continue

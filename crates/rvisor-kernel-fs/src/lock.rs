@@ -422,6 +422,15 @@ impl FileLocks {
         self.active.load(Ordering::Relaxed) != 0
     }
 
+    /// Whether any lock is held in lock space `space` (for example `fs.id().raw()`).
+    pub fn any_in_space(&self, space: u64) -> bool {
+        if !self.any() {
+            return false;
+        }
+        let st = self.state.lock().unwrap();
+        st.files.keys().any(|k| k.space == space)
+    }
+
     fn run<R>(&self, op: impl FnOnce(&mut State, &mut Vec<Handle<Task>>) -> R) -> R {
         let mut wake = Vec::new();
         let res = {
@@ -795,7 +804,7 @@ impl Vfs {
         } else {
             locks.set(key, req)?;
         }
-        if !ofd && kind.is_some() && !self.fd_still_refers(thread, fd_table, fd, file) {
+        if !ofd && kind.is_some() && !Self::fd_still_refers(fd_table, fd, file) {
             locks.release_owner(key, lock_owner);
             return Err(Errno::EBADF);
         }
@@ -804,22 +813,9 @@ impl Vfs {
 
     /// Linux `fcntl_setlk` close race: a POSIX lock taken while another thread closed
     /// `fd` would otherwise outlive the close.
-    fn fd_still_refers(
-        &self,
-        thread: &RegisteredThread,
-        fd_table: &FdTable,
-        fd: u32,
-        file: Handle<FileDescription>,
-    ) -> bool {
+    fn fd_still_refers(fd_table: &FdTable, fd: u32, file: Handle<FileDescription>) -> bool {
         fence(Ordering::SeqCst);
-        match fd_table.get_and_pin(thread, self.file_table(), fd) {
-            Ok(p) => {
-                let same = p.handle() == file;
-                self.unpin_file(thread, p);
-                same
-            }
-            Err(_) => false,
-        }
+        fd_table.file_at(fd) == Some(file)
     }
 
     /// `flock(2)` on `fd`: `LOCK_SH`, `LOCK_EX` or `LOCK_UN`, optionally `| LOCK_NB`.

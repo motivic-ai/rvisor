@@ -31,6 +31,7 @@ fn base_constraints() -> JobPlacementConstraints {
         min_cpu_perf_score: 0.0,
         gpu_kind: None,
         gpu_count: 0,
+        gpu_exact_class: None,
         region: "us-east-1".to_string(),
         sensitive: false,
     }
@@ -38,6 +39,8 @@ fn base_constraints() -> JobPlacementConstraints {
 
 fn make_worker_profile(worker_id: WorkerId) -> WorkerHardwareProfile {
     WorkerHardwareProfile {
+        vivid: false,
+        vivid_partial_restore: false,
         worker_id,
         arch: HostArch::X86_64,
         cpu_caps: cpu_caps::X86_BASELINE,

@@ -15,10 +15,10 @@ use crate::error::VolumeError;
 pub const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Current volume wire protocol version.
-pub const VOLUME_PROTO_VERSION: u16 = 1;
+pub const VOLUME_PROTO_VERSION: u16 = 4;
 
-/// Oldest volume wire protocol version accepted by this build (supports `N` and `N - 1`).
-pub const MIN_VOLUME_PROTO_VERSION: u16 = 1;
+/// Oldest volume wire protocol version accepted by this build.
+pub const MIN_VOLUME_PROTO_VERSION: u16 = 4;
 
 /// Maximum permitted wire frame payload size (16 MiB).
 pub const MAX_VOLUME_FRAME_LEN: u32 = 16 * 1024 * 1024;
@@ -379,9 +379,15 @@ impl Default for VolumeConfig {
     }
 }
 
+pub(crate) fn valid_symlink_target(target: &[u8]) -> bool {
+    (1..=4095).contains(&target.len()) && !target.contains(&0)
+}
+
 /// POSIX-like inode attributes returned by namespace operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InodeAttr {
+    /// Raw pathname bytes, present only for symlinks.
+    pub symlink_target: Option<Vec<u8>>,
     pub inode: InodeId,
     pub parent: InodeId,
     pub kind: FileKind,
@@ -392,6 +398,20 @@ pub struct InodeAttr {
     pub mtime_unix_ms: u64,
     pub atime_unix_ms: u64,
     pub nlink: u32,
+}
+
+impl InodeAttr {
+    pub(crate) fn checked_target(&self) -> Result<Option<&[u8]>, WireError> {
+        match (self.kind, self.symlink_target.as_deref()) {
+            (FileKind::Symlink, Some(target))
+                if target.len() as u64 == self.size && valid_symlink_target(target) =>
+            {
+                Ok(Some(target))
+            }
+            (FileKind::Regular | FileKind::Directory, None) => Ok(None),
+            _ => Err(WireError::InvalidField("invalid symlink target")),
+        }
+    }
 }
 
 /// Single directory entry returned by [`VolumeRequest::Readdir`].
@@ -420,6 +440,16 @@ pub enum DirBatchOp {
         parent: InodeId,
         inode: InodeId,
         name: String,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        mtime_unix_ms: u64,
+    },
+    Symlink {
+        parent: InodeId,
+        inode: InodeId,
+        name: String,
+        target: Vec<u8>,
         mode: u32,
         uid: u32,
         gid: u32,
@@ -569,8 +599,10 @@ pub enum VolumeRequest {
     },
     OpenSession {
         volume_id: VolumeId,
+        tenant_id: TenantId,
         job_id: JobId,
         placement_epoch: PlacementEpoch,
+        client_instance: u64,
         held_leases: Vec<HeldLease>,
     },
     Lookup {
@@ -603,6 +635,14 @@ pub enum VolumeRequest {
     Mkdir {
         parent: InodeId,
         name: String,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    },
+    Symlink {
+        parent: InodeId,
+        name: String,
+        target: Vec<u8>,
         mode: u32,
         uid: u32,
         gid: u32,
@@ -767,6 +807,7 @@ pub enum VolumeResponse {
         epoch: DirLeaseEpoch,
         ino_start: InodeId,
         ino_count: u32,
+        ownership: OwnershipMap,
     },
     DirLeasePendingRecall {
         holder_job_id: JobId,
@@ -1467,7 +1508,6 @@ pub(crate) fn validate_response_wire_limits(resp: &VolumeResponse) -> Result<(),
         VolumeResponse::Unit
         | VolumeResponse::VolumeCreated { .. }
         | VolumeResponse::VolumeInfo { .. }
-        | VolumeResponse::Attr { .. }
         | VolumeResponse::LeasePendingRecall { .. }
         | VolumeResponse::DirLeaseGranted { .. }
         | VolumeResponse::DirLeasePendingRecall { .. }
@@ -1479,7 +1519,11 @@ pub(crate) fn validate_response_wire_limits(resp: &VolumeResponse) -> Result<(),
         VolumeResponse::SessionOpened { revoked_leases, .. } => {
             validate_wire_len(revoked_leases.len())?;
         }
-        VolumeResponse::Getattr { extents, .. } => {
+        VolumeResponse::Attr { attr } => {
+            attr.checked_target()?;
+        }
+        VolumeResponse::Getattr { attr, extents } => {
+            attr.checked_target()?;
             validate_wire_len(extents.len())?;
             for e in extents {
                 validate_extent_wire_limits(e)?;
@@ -1599,7 +1643,7 @@ pub(crate) fn decode_held_lease(r: &mut BinReader<'_>) -> Result<HeldLease, Wire
     }
 }
 
-pub(crate) fn encode_inode_attr(w: &mut BinWriter, attr: &InodeAttr) {
+pub(crate) fn encode_inode_attr(w: &mut BinWriter, attr: &InodeAttr) -> Result<(), WireError> {
     w.put_u64(attr.inode);
     w.put_u64(attr.parent);
     w.put_u8(attr.kind as u8);
@@ -1610,10 +1654,15 @@ pub(crate) fn encode_inode_attr(w: &mut BinWriter, attr: &InodeAttr) {
     w.put_u64(attr.mtime_unix_ms);
     w.put_u64(attr.atime_unix_ms);
     w.put_u32(attr.nlink);
+    if let Some(target) = attr.checked_target()? {
+        w.buf.extend_from_slice(target);
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_inode_attr(r: &mut BinReader<'_>) -> Result<InodeAttr, WireError> {
-    Ok(InodeAttr {
+    let mut attr = InodeAttr {
+        symlink_target: None,
         inode: r.get_u64()?,
         parent: r.get_u64()?,
         kind: FileKind::from_u8(r.get_u8()?)?,
@@ -1624,7 +1673,18 @@ pub(crate) fn decode_inode_attr(r: &mut BinReader<'_>) -> Result<InodeAttr, Wire
         mtime_unix_ms: r.get_u64()?,
         atime_unix_ms: r.get_u64()?,
         nlink: r.get_u32()?,
-    })
+    };
+    if attr.kind == FileKind::Symlink {
+        if !(1..=4095).contains(&attr.size) {
+            return Err(WireError::InvalidField("invalid symlink size"));
+        }
+        let target = r.take(attr.size as usize)?;
+        if !valid_symlink_target(target) {
+            return Err(WireError::InvalidField("invalid symlink target"));
+        }
+        attr.symlink_target = Some(target.to_vec());
+    }
+    Ok(attr)
 }
 
 pub(crate) fn encode_byte_range_lock(w: &mut BinWriter, lock: &ByteRangeLock) {
@@ -1683,6 +1743,27 @@ pub(crate) fn encode_dir_batch_op(w: &mut BinWriter, op: &DirBatchOp) -> Result<
             w.put_u64(*parent);
             w.put_u64(*inode);
             w.put_str(name)?;
+            w.put_u32(*mode);
+            w.put_u32(*uid);
+            w.put_u32(*gid);
+            w.put_u64(*mtime_unix_ms);
+        }
+        DirBatchOp::Symlink {
+            parent,
+            inode,
+            name,
+            target,
+            mode,
+            uid,
+            gid,
+            mtime_unix_ms,
+        } => {
+            w.put_u8(5);
+            w.put_u64(*parent);
+            w.put_u64(*inode);
+            w.put_str(name)?;
+            w.put_len(target.len())?;
+            w.buf.extend_from_slice(target);
             w.put_u32(*mode);
             w.put_u32(*uid);
             w.put_u32(*gid);
@@ -1748,6 +1829,19 @@ pub(crate) fn decode_dir_batch_op(r: &mut BinReader<'_>) -> Result<DirBatchOp, W
             parent: r.get_u64()?,
             inode: r.get_u64()?,
             name: r.get_string()?,
+            mode: r.get_u32()?,
+            uid: r.get_u32()?,
+            gid: r.get_u32()?,
+            mtime_unix_ms: r.get_u64()?,
+        }),
+        5 => Ok(DirBatchOp::Symlink {
+            parent: r.get_u64()?,
+            inode: r.get_u64()?,
+            name: r.get_string()?,
+            target: {
+                let len = r.get_len(1)?;
+                r.take(len)?.to_vec()
+            },
             mode: r.get_u32()?,
             uid: r.get_u32()?,
             gid: r.get_u32()?,
@@ -1893,14 +1987,18 @@ pub(crate) fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(
         }
         VolumeRequest::OpenSession {
             volume_id,
+            tenant_id,
             job_id,
             placement_epoch,
+            client_instance,
             held_leases,
         } => {
             w.put_u16(3);
             w.put_u64(*volume_id);
+            w.put_u64(*tenant_id);
             w.put_job_id(*job_id);
             w.put_u64(placement_epoch.0);
+            w.put_u64(*client_instance);
             w.put_len(held_leases.len())?;
             for l in held_leases {
                 encode_held_lease(w, l);
@@ -1963,6 +2061,23 @@ pub(crate) fn encode_request(w: &mut BinWriter, req: &VolumeRequest) -> Result<(
             w.put_u16(9);
             w.put_u64(*parent);
             w.put_str(name)?;
+            w.put_u32(*mode);
+            w.put_u32(*uid);
+            w.put_u32(*gid);
+        }
+        VolumeRequest::Symlink {
+            parent,
+            name,
+            target,
+            mode,
+            uid,
+            gid,
+        } => {
+            w.put_u16(31);
+            w.put_u64(*parent);
+            w.put_str(name)?;
+            w.put_len(target.len())?;
+            w.buf.extend_from_slice(target);
             w.put_u32(*mode);
             w.put_u32(*uid);
             w.put_u32(*gid);
@@ -2190,8 +2305,10 @@ pub(crate) fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, Wir
         }),
         3 => {
             let volume_id = r.get_u64()?;
+            let tenant_id = r.get_u64()?;
             let job_id = r.get_job_id()?;
             let placement_epoch = PlacementEpoch(r.get_u64()?);
+            let client_instance = r.get_u64()?;
             let n = r.get_len(17)?;
             let mut held_leases = Vec::with_capacity(n);
             for _ in 0..n {
@@ -2199,8 +2316,10 @@ pub(crate) fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, Wir
             }
             Ok(VolumeRequest::OpenSession {
                 volume_id,
+                tenant_id,
                 job_id,
                 placement_epoch,
+                client_instance,
                 held_leases,
             })
         }
@@ -2232,6 +2351,17 @@ pub(crate) fn decode_request(r: &mut BinReader<'_>) -> Result<VolumeRequest, Wir
         9 => Ok(VolumeRequest::Mkdir {
             parent: r.get_u64()?,
             name: r.get_string()?,
+            mode: r.get_u32()?,
+            uid: r.get_u32()?,
+            gid: r.get_u32()?,
+        }),
+        31 => Ok(VolumeRequest::Symlink {
+            parent: r.get_u64()?,
+            name: r.get_string()?,
+            target: {
+                let len = r.get_len(1)?;
+                r.take(len)?.to_vec()
+            },
             mode: r.get_u32()?,
             uid: r.get_u32()?,
             gid: r.get_u32()?,
@@ -2457,11 +2587,11 @@ pub(crate) fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Resul
         }
         VolumeResponse::Attr { attr } => {
             w.put_u16(5);
-            encode_inode_attr(w, attr);
+            encode_inode_attr(w, attr)?;
         }
         VolumeResponse::Getattr { attr, extents } => {
             w.put_u16(6);
-            encode_inode_attr(w, attr);
+            encode_inode_attr(w, attr)?;
             w.put_len(extents.len())?;
             for e in extents {
                 encode_extent(w, e)?;
@@ -2517,11 +2647,13 @@ pub(crate) fn encode_response(w: &mut BinWriter, resp: &VolumeResponse) -> Resul
             epoch,
             ino_start,
             ino_count,
+            ownership,
         } => {
             w.put_u16(12);
             w.put_u64(*epoch);
             w.put_u64(*ino_start);
             w.put_u32(*ino_count);
+            encode_ownership_map(w, ownership);
         }
         VolumeResponse::DirLeasePendingRecall { holder_job_id } => {
             w.put_u16(13);
@@ -2707,6 +2839,7 @@ pub(crate) fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, W
             epoch: r.get_u64()?,
             ino_start: r.get_u64()?,
             ino_count: r.get_u32()?,
+            ownership: decode_ownership_map(r)?,
         }),
         13 => Ok(VolumeResponse::DirLeasePendingRecall {
             holder_job_id: r.get_job_id()?,
@@ -2803,10 +2936,13 @@ mod tests {
 
     #[test]
     fn version_negotiation_handles_valid_and_disjoint_ranges() {
-        assert_eq!(negotiate_volume_version(1, 1), Some(VOLUME_PROTO_VERSION));
-        assert_eq!(negotiate_volume_version(1, 2), Some(VOLUME_PROTO_VERSION));
-        assert_eq!(negotiate_volume_version(2, 1), None);
-        assert_eq!(negotiate_volume_version(2, 3), None);
+        assert_eq!(negotiate_volume_version(4, 4), Some(VOLUME_PROTO_VERSION));
+        assert_eq!(negotiate_volume_version(3, 4), Some(VOLUME_PROTO_VERSION));
+        assert_eq!(negotiate_volume_version(4, 5), Some(VOLUME_PROTO_VERSION));
+        assert_eq!(negotiate_volume_version(3, 3), None);
+        assert_eq!(negotiate_volume_version(1, 2), None);
+        assert_eq!(negotiate_volume_version(5, 4), None);
+        assert_eq!(negotiate_volume_version(5, 6), None);
     }
 
     #[test]
@@ -2814,11 +2950,11 @@ mod tests {
         let blob_id = hash_data(b"extent-payload");
         let messages = [
             VolumeMessage::Hello {
-                min_version: 1,
-                max_version: 1,
+                min_version: MIN_VOLUME_PROTO_VERSION,
+                max_version: VOLUME_PROTO_VERSION,
             },
             VolumeMessage::HelloAck {
-                negotiated_version: 1,
+                negotiated_version: VOLUME_PROTO_VERSION,
             },
             VolumeMessage::Request(VolumeRequestEnvelope {
                 session_id: 42,

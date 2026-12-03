@@ -38,6 +38,7 @@ use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, OpenFlags, Vfs};
 use rvisor_kernel_platform::LinuxHost;
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
+use rvisor_protocol::JobId;
 use rvisor_warden_data::{
     DATA_FILE_DIR, DATA_FILE_PATH, DataScope, LeaseGuardian, WorkerRelayDataFile,
 };
@@ -276,7 +277,7 @@ struct RelaySandbox {
 }
 
 impl RelaySandbox {
-    fn new(relay_sock: &Path, sandbox_id: u64, namespace: Option<&str>) -> Self {
+    fn new(relay_sock: &Path, job_id: JobId, namespace: Option<&str>) -> Self {
         ensure_host();
         let domain = QuiescenceDomain::new();
         let thread = domain.register();
@@ -293,7 +294,7 @@ impl RelaySandbox {
             ctx,
             DATA_FILE_DIR,
             relay_sock,
-            sandbox_id,
+            job_id,
             namespace.map(str::to_owned),
         )
         .expect("install WorkerRelayDataFile");
@@ -308,7 +309,7 @@ impl RelaySandbox {
         }
     }
 
-    fn new_scoped(relay_sock: &Path, sandbox_id: u64, scope: DataScope) -> Self {
+    fn new_scoped(relay_sock: &Path, job_id: JobId, scope: DataScope) -> Self {
         ensure_host();
         let domain = QuiescenceDomain::new();
         let thread = domain.register();
@@ -325,7 +326,7 @@ impl RelaySandbox {
             ctx,
             DATA_FILE_DIR,
             relay_sock,
-            sandbox_id,
+            job_id,
             scope,
         )
         .expect("install_scoped WorkerRelayDataFile");
@@ -665,8 +666,8 @@ fn worker_relay_hybrid_local_shm_and_upstream_mtls_raft() {
 
     let guardian_a = Arc::new(LeaseGuardian::new());
     let scope_a = DataScope::new("tenant-a").with_guardian(Arc::clone(&guardian_a));
-    let sbx_a = RelaySandbox::new_scoped(&relay_sock, 101, scope_a);
-    let sbx_b = RelaySandbox::new(&relay_sock, 102, Some("tenant-b"));
+    let sbx_a = RelaySandbox::new_scoped(&relay_sock, JobId::new(0, 101), scope_a);
+    let sbx_b = RelaySandbox::new(&relay_sock, JobId::new(0, 102), Some("tenant-b"));
 
     let fd_a = sbx_a.open();
     let fd_b = sbx_b.open();
@@ -863,6 +864,35 @@ fn worker_relay_hybrid_local_shm_and_upstream_mtls_raft() {
         guardian_a.held_leases().len(),
         1,
         "LeaseGuardian must track lock acquired over WorkerRelayDataFile upstream path"
+    );
+
+    // Waiting LockAcquire that expires while held MUST forward status 7 (LockContended) unchanged
+    // through WorkerRelayDataFile -> WorkerDataDaemon -> SocketDataUpstreamRelay -> Raft without
+    // retrying or modifying LeaseGuardian's tracked lease for holder-a.
+    let (st_wait, wait_body) = sbx_a.call(
+        fd_a,
+        Opcode::LockAcquire,
+        0,
+        310,
+        &encode_lock_acquire(
+            lock_a.object_id,
+            "holder-waiter",
+            LockMode::Exclusive,
+            10_000,
+            25,
+        ),
+    );
+    assert_eq!(
+        st_wait,
+        StatusCode::LockContended,
+        "expected LockContended (7) forwarded unchanged on wait expiry"
+    );
+    let wait_cur_tok = u64::from_le_bytes(wait_body[0..8].try_into().unwrap());
+    assert_eq!(wait_cur_tok, token);
+    assert_eq!(
+        guardian_a.held_leases().len(),
+        1,
+        "LeaseGuardian must not record or drop leases on wait-expired LockContended"
     );
 
     let (st, body) = sbx_a.call(
@@ -1123,7 +1153,7 @@ fn worker_relay_without_upstream_preserves_local_shm_connection() {
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let handle = daemon.start_unix(&relay_sock).expect("start_unix");
 
-    let sbx = RelaySandbox::new(&relay_sock, 201, Some("local-only"));
+    let sbx = RelaySandbox::new(&relay_sock, JobId::new(0, 201), Some("local-only"));
     let fd = sbx.open();
 
     // 1. Local shm Ring works.

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
-from functools import wraps
+from dataclasses import dataclass, field, replace
+from functools import partial, wraps
 import math
 import shlex
 import threading
-from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Concatenate, Generic, Iterator, Mapping, ParamSpec, Protocol, Sequence, TypeVar, overload
 
 from .client import Client, generate_request_id, resolve_api_key, resolve_api_url
 from .console import ConsoleSession, SandboxOutput
@@ -90,6 +90,10 @@ from .errors import (
     DataError,
     DataTimeoutError,
     DrainingError,
+    ExecBusyError,
+    ExecFailedError,
+    ExecLimitError,
+    ExecTimeoutError,
     FutureError,
     FutureResolvedError,
     LockContendedError,
@@ -102,6 +106,7 @@ from .errors import (
     RevisionConflictError,
     RingLaggedError,
     RvisorError,
+    SandboxNotRunningError,
     TimeoutError,
     TransportError,
     TxConflictError,
@@ -146,6 +151,7 @@ from .types import (
     IssuedServiceToken,
     JobRuntime,
     JobTier,
+    MAX_EXEC_TIMEOUT_MS,
     PreemptionOutcome,
     RetireFunctionRevisionResponse,
     RevokedServiceToken,
@@ -570,13 +576,39 @@ def _resolve_image_args(
     return img_name, m_dig, s_dig, i_dig
 
 
+_ResumeOptions = ParamSpec("_ResumeOptions")
+
+
+class _ResumeById(Protocol[_ResumeOptions]):
+    def __call__(self, job_id: str, *args: _ResumeOptions.args, **kwargs: _ResumeOptions.kwargs) -> Sandbox: ...
+
+
+class _SandboxResume(Generic[_ResumeOptions]):
+    """Bind the same request to a job ID on the class or to the existing handle."""
+
+    def __init__(self, resume: Callable[Concatenate[type[Sandbox], Sandbox | None, str, _ResumeOptions], Sandbox]):
+        self._resume = resume
+
+    @overload
+    def __get__(self, handle: None, owner: type[Sandbox]) -> _ResumeById[_ResumeOptions]: ...
+
+    @overload
+    def __get__(self, handle: Sandbox, owner: type[Sandbox]) -> Callable[_ResumeOptions, Sandbox]: ...
+
+    def __get__(self, handle: Sandbox | None, owner: type[Sandbox]):
+        prefix = (owner, None) if handle is None else (owner, handle, handle.id)
+        method = partial(self._resume, *prefix)
+        method.__doc__ = self._resume.__doc__
+        return method
+
+
 class Sandbox:
     """High-level handle to a running (or exited) rvisor sandbox.
 
     Supports Modal-style zero-arg construction (`sb = rvisor.Sandbox()`),
     context-manager cleanup (`with rvisor.Sandbox() as sb:`), explicit factory
     methods (`Sandbox.create`, `Sandbox.from_id`, `Sandbox.resume`, `Sandbox.list`),
-    and lifecycle operations (`exec`, `snapshot`, `fork`, `terminate`, `wait`).
+    and lifecycle operations (`exec`, `pause`, `resume`, `snapshot`, `fork`, `terminate`, `wait`).
     """
 
     def __init__(
@@ -756,7 +788,7 @@ class Sandbox:
 
     @classmethod
     def from_id(cls, job_id: str, *, client: Client | None = None) -> Sandbox:
-        """Attach to an existing sandbox by `<shard>:<sequence>` job ID.
+        """Attach to an existing sandbox by its job ID (`job-...`).
 
         Does NOT register the attached sandbox for `App.run()` auto-termination.
         """
@@ -799,9 +831,10 @@ class Sandbox:
         )
         return cls(app=app, client=c, _info=info, _track=True)
 
-    @classmethod
+    @_SandboxResume
     def resume(
-        cls,
+        cls: type[Sandbox],
+        handle: Sandbox | None,
         job_id: str,
         *,
         manifest_digest: str | Snapshot | None = None,
@@ -815,17 +848,26 @@ class Sandbox:
         app: App | None = None,
         client: Client | None = None,
     ) -> Sandbox:
-        """Resume a previously stopped sandbox by job ID (and optional manifest digest / `Snapshot`)."""
+        """Resume a paused sandbox by ID or resume this handle in place, using its client.
+
+        Only a paused sandbox resumes. One that ended any other way is refused (`ApiError` 409)
+        and stays ended; `Sandbox.clone` starts a new sandbox from a snapshot of it.
+        """
         m_dig: str | None = None
         if isinstance(manifest_digest, Snapshot):
             m_dig = validate_digest(manifest_digest.manifest_digest, "manifest_digest")
         elif manifest_digest is not None:
             m_dig = validate_digest(manifest_digest, "manifest_digest")
+        if handle is not None:
+            if client is not None and client is not handle._client:
+                raise ValueError("Use Sandbox.resume(job_id, client=...) to resume with another client")
+            if app is not None and app is not handle._app:
+                raise ValueError("Use Sandbox.resume(job_id, app=...) to resume in another app")
+            client = handle._client
         c = _get_default_client(client=client, app=app)
-        info = c.create_sandbox(
+        info = c.resume_sandbox(
+            validate_job_id(job_id),
             request_id=request_id,
-            mode=CreateMode.RESUME,
-            job_id=validate_job_id(job_id),
             manifest_digest=m_dig,
             tier=tier,
             preemption_outcome=preemption_outcome,
@@ -834,6 +876,10 @@ class Sandbox:
             name=name,
             wait_ready=wait_ready,
         )
+        if handle is not None:
+            handle._info = info
+            handle._terminated_locally = False
+            return handle
         return cls(app=app, client=c, _info=info, _track=True)
 
     @classmethod
@@ -848,7 +894,7 @@ class Sandbox:
 
     @property
     def id(self) -> str:
-        """Canonical `<shard>:<sequence>` job identifier."""
+        """The job identifier in its text form (`job-` and 16 characters)."""
         return self._info.job_id
 
     @property
@@ -900,11 +946,15 @@ class Sandbox:
         env: Mapping[str, str] | None = None,
         workdir: str | None = None,
         timeout: float | None = None,
+        timeout_ms: int | None = None,
         snapshot: bool = False,
     ) -> ExecResult:
-        """Execute a command inside this sandbox (M2+).
+        """Execute a command inside this sandbox (M2+, never retried).
 
         Accepts either `sb.exec("echo", "hello")` or `sb.exec(["echo", "hello"])`.
+        Pass `timeout` (seconds as a finite `int` or `float`, `0 < timeout <= 3600`; fractional
+        milliseconds are rounded to the nearest millisecond with ties to even and clamped below at
+        1 ms) or `timeout_ms` (`int` in `1..=3_600_000`; server default 60 s).
         """
         if len(cmd) == 1 and isinstance(cmd[0], (list, tuple)):
             argv: list[str] = []
@@ -921,18 +971,35 @@ class Sandbox:
                     )
                 argv.append(part)
 
-        timeout_ms: int | None = None
+        if timeout is not None and timeout_ms is not None:
+            raise ValueError("pass either `timeout` or `timeout_ms`, not both")
+
+        resolved_timeout_ms: int | None = timeout_ms
         if timeout is not None:
-            if isinstance(timeout, bool) or not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
-                raise ValueError(f"exec timeout must be positive and finite, got {timeout!r}")
-            timeout_ms = max(1, int(round(float(timeout) * 1000.0)))
+            max_timeout_s = MAX_EXEC_TIMEOUT_MS / 1000.0
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                raise ValueError(
+                    f"exec timeout must be a finite int or float between 0 and {max_timeout_s:g} s, got {timeout!r}"
+                )
+            if isinstance(timeout, int):
+                if timeout <= 0 or timeout > MAX_EXEC_TIMEOUT_MS // 1000:
+                    raise ValueError(
+                        f"exec timeout must be > 0 and <= {max_timeout_s:g} s, got {timeout!r}"
+                    )
+                resolved_timeout_ms = timeout * 1000
+            else:
+                if not math.isfinite(timeout) or timeout <= 0.0 or timeout > max_timeout_s:
+                    raise ValueError(
+                        f"exec timeout must be finite, > 0, and <= {max_timeout_s:g} s, got {timeout!r}"
+                    )
+                resolved_timeout_ms = max(1, round(timeout * 1000.0))
 
         return self._client.exec_sandbox(
             self._info.job_id,
             argv,
             env=env,
             workdir=workdir,
-            timeout_ms=timeout_ms,
+            timeout_ms=resolved_timeout_ms,
             snapshot=snapshot,
         )
 
@@ -988,6 +1055,12 @@ class Sandbox:
         """What this sandbox has written to its console from byte `offset`."""
         return self._client.sandbox_output(self._info.job_id, offset=offset)
 
+    def pause(self) -> Snapshot:
+        """Durably stop this sandbox and return the snapshot from which it can resume."""
+        snap = self.snapshot(mode=SnapshotMode.STOP)
+        self._info = replace(self._info, state="stopped", last_snapshot=snap.manifest_digest)
+        return snap
+
     def snapshot(self, *, mode: str | SnapshotMode = SnapshotMode.STOP) -> Snapshot:
         """Capture a snapshot of this sandbox (M2+/M3+)."""
         return self._client.snapshot_sandbox(self._info.job_id, mode=mode)
@@ -1037,7 +1110,7 @@ class Sandbox:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._info.is_missing:
+        if self._info.is_missing or self.state.lower() == "stopped":
             return
         try:
             self.terminate()
@@ -1766,6 +1839,11 @@ class _RvisorNamespace:
     RevisionConflictError = RevisionConflictError
     UnsupportedOperationError = UnsupportedOperationError
     TimeoutError = TimeoutError
+    ExecTimeoutError = ExecTimeoutError
+    SandboxNotRunningError = SandboxNotRunningError
+    ExecLimitError = ExecLimitError
+    ExecFailedError = ExecFailedError
+    ExecBusyError = ExecBusyError
     DataError = DataError
     DataTimeoutError = DataTimeoutError
     DrainingError = DrainingError

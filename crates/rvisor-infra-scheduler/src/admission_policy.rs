@@ -194,6 +194,8 @@ impl VerifiedWorkerProfile {
     ) -> Option<WorkerHardwareProfile> {
         let arch = self.host_arch()?;
         Some(WorkerHardwareProfile {
+            vivid: false,
+            vivid_partial_restore: false,
             worker_id,
             arch,
             cpu_caps: self.observed_cpu_caps_mask,
@@ -799,6 +801,9 @@ impl AmiCatalogFilterHook {
             (None, None) => None,
         };
         let effective_gpu_count = resolved.min_gpu_count.max(ctx.constraints.gpu_count);
+        if effective_gpu_count > 0 && ctx.constraints.gpu_exact_class.is_some() {
+            return Vec::new();
+        }
 
         let effective_min_perf = resolved
             .min_cpu_perf_score

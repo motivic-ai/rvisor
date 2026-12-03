@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Comprehensive integration tests for M5 Packages C3 & C4 (`rvisor-infra-scheduler`):
-//! - All 6 Repo Rule 6 generated built-in filter stages (`page_size`, `va_width`, `draining`,
-//!   `shape_class`, `job_tier`, `capacity`) + mixed-tier `OnDemand` non-visibility
+//! - The generated built-in filter stages (`page_size`, `va_width`, `draining`,
+//!   `shape_class`, `job_tier`, `capacity`, `vivid`) + mixed-tier `OnDemand` non-visibility
 //! - Per-shard watermark reservation reconciliation under out-of-order telemetry
 //! - Sticky restore affinity cascade (`worker -> VPC -> AZ -> region`, M5 Demo 5) + region pin + seeded tie-breaking
 //! - Live atomic `pack` <-> `spread` plugin swap on `SchedulerServer` and under concurrent load
@@ -68,6 +68,10 @@ fn make_request(seq: u64, tier: JobTier, cpu: u32, mem: u32, shape_class: u32) -
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -143,12 +147,15 @@ fn join_mock_worker(
             max_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
             identity: identity.into(),
             listen_addr: "127.0.0.1:0".into(),
+            tunnel_addr: String::new(),
             probe: HostProbe {
                 arch: HostArch::X86_64,
                 cpu_feature_fingerprint: [0x11; 32],
                 total_memory_mib: total_mem,
                 total_cpu_millis: total_cpu,
                 has_kvm: true,
+                vivid: false,
+                vivid_partial_restore: false,
                 reclaimable,
                 reclaim_notice_ms: if reclaimable { 60_000 } else { 0 },
                 gpu_count: 0,
@@ -180,7 +187,7 @@ fn wait_for_workers(sched: &SchedulerServer, expected: usize) {
 }
 
 #[test]
-fn c3_all_six_builtin_stages_and_mixed_tier_isolation() {
+fn c3_all_builtin_stages_and_mixed_tier_isolation() {
     // Verify Repo Rule 6 generated stage table ordering & uniqueness.
     let names: Vec<&str> = BUILTIN_STAGES.iter().map(|s| s.name).collect();
     assert_eq!(
@@ -192,6 +199,7 @@ fn c3_all_six_builtin_stages_and_mixed_tier_isolation() {
             "shape_class",
             "job_tier",
             "capacity",
+            "vivid",
         ]
     );
 
@@ -920,7 +928,7 @@ fn c4_deterministic_batch_recording_replay_and_trace_schema() {
     let tr_decoded = BatchDecisionTrace::decode(&tr_bytes).expect("decode trace");
     assert_eq!(tr_decoded, live.trace);
     let json = live.trace.to_json();
-    assert!(json.contains("\"schema_version\":1"));
+    assert!(json.contains("\"schema_version\":2"));
     assert!(json.contains("\"plugin_name\":\"spread\""));
     assert!(json.contains("\"fuel_consumed\":"));
     assert!(json.contains("\"copy_latency_ns\":"));

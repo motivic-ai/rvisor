@@ -453,8 +453,10 @@ fn setup_volume_and_shared_file(
             2,
             VolumeRequest::OpenSession {
                 volume_id,
+                tenant_id: 0,
                 job_id: JobId::new(1, 1),
                 placement_epoch: PlacementEpoch(1),
+                client_instance: 0,
                 held_leases: Vec::new(),
             },
         )

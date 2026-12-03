@@ -21,12 +21,15 @@ pub mod constraints;
 pub mod cron;
 mod cursor;
 pub mod directory;
+mod exec;
+mod function_store;
 pub mod functions;
 mod http;
 pub mod image_build_contexts;
 pub mod image_builds;
 pub mod internal_ingress;
 mod json;
+mod locations;
 pub mod membership_bridge;
 pub mod mtls;
 pub mod router;
@@ -62,10 +65,15 @@ pub use directory::{
     MAX_RELEASED_LABELS_PER_TENANT, PLATFORM_WILDCARD_CERT_ID, PLATFORM_WILDCARD_TENANT_ID,
     PrivateKeyBytes, RELEASED_LABEL_HOLD, ReplicaEndpoint, ReplicaState, TenantAliasDirectory,
 };
+pub use function_store::{
+    FUNCTION_CACHE_AGE_HEADER, FUNCTION_STORE_DICT, FUNCTION_STORE_NAMESPACE,
+    FUNCTION_STORE_POLL_INTERVAL,
+};
 pub use functions::{
-    FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate, FunctionRevision,
-    MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS, QueueSample,
-    validate_function_name,
+    ADMISSION_HOLD, ADMISSION_SAMPLE_STALE, ADMISSION_VALID, FunctionPoolError, FunctionPoolRecord,
+    FunctionPoolStore, FunctionPoolUpdate, FunctionRevision, MAX_ADMISSION_COUNT,
+    MAX_FUNCTION_MAX_QUEUED, MAX_FUNCTION_NAME_LEN, MAX_FUNCTION_REVISIONS, MAX_SCALE_WINDOW_MS,
+    QueueSample, validate_function_name,
 };
 pub use image_build_contexts::{
     CONTEXT_UPLOAD_DEADLINE, ContextUploadLimits, DEFAULT_MAX_CONTEXT_BYTES,
@@ -239,6 +247,17 @@ pub struct ApiConfig {
     /// Optional edge address advertised in issued attach tickets (`target_kind = "edge"`).
     /// When `None`, tickets target the sandbox's placed worker address (`target_kind = "worker"`).
     pub attach_ticket_edge_addr: Option<String>,
+    /// Optional `rvisor-infra-data` endpoints for durable, shared function pool persistence.
+    /// When empty, function pools use the default in-memory backing.
+    pub data_addrs: Vec<String>,
+    /// Hold duration keeping a function revision's desired count at least 1 after an admission.
+    pub admission_hold: Duration,
+    /// Warm admission validity window (ms) returned when at least one replica is ready.
+    pub admission_valid_ms: u64,
+    /// Maximum age of an autoscaler queue sample before depth checks stop refusing admissions.
+    pub admission_sample_stale: Duration,
+    /// Optional wall-clock override (Unix ms) for admission hold and sample staleness checks.
+    pub clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 impl fmt::Debug for ApiConfig {
@@ -300,6 +319,11 @@ impl fmt::Debug for ApiConfig {
             .field("attach_ticket_ttl_ms", &self.attach_ticket_ttl_ms)
             .field("max_version_waiters", &self.max_version_waiters)
             .field("attach_ticket_edge_addr", &self.attach_ticket_edge_addr)
+            .field("data_addrs", &self.data_addrs)
+            .field("admission_hold", &self.admission_hold)
+            .field("admission_valid_ms", &self.admission_valid_ms)
+            .field("admission_sample_stale", &self.admission_sample_stale)
+            .field("clock", &self.clock.as_ref().map(|_| "<custom>"))
             .finish()
     }
 }
@@ -343,7 +367,43 @@ impl ApiConfig {
             attach_ticket_issuer: None,
             attach_ticket_ttl_ms: rvisor_protocol::DEFAULT_ATTACH_TICKET_TTL_MS,
             attach_ticket_edge_addr: None,
+            data_addrs: Vec::new(),
+            admission_hold: ADMISSION_HOLD,
+            admission_valid_ms: ADMISSION_VALID,
+            admission_sample_stale: ADMISSION_SAMPLE_STALE,
+            clock: None,
         }
+    }
+
+    /// Configure one or more `rvisor-infra-data` endpoints for durable function pool persistence.
+    pub fn with_data_addrs(mut self, addrs: Vec<String>) -> Self {
+        self.data_addrs = addrs;
+        self
+    }
+
+    /// Override the hold duration after a function admission (defaults to [`ADMISSION_HOLD`]).
+    pub fn with_admission_hold(mut self, hold: Duration) -> Self {
+        self.admission_hold = hold;
+        self
+    }
+
+    /// Override the warm admission validity window in milliseconds (defaults to [`ADMISSION_VALID`]).
+    pub fn with_admission_valid_ms(mut self, valid_ms: u64) -> Self {
+        self.admission_valid_ms = valid_ms;
+        self
+    }
+
+    /// Override the sample staleness bound for `max_queued` checks (defaults to
+    /// [`ADMISSION_SAMPLE_STALE`]).
+    pub fn with_admission_sample_stale(mut self, stale: Duration) -> Self {
+        self.admission_sample_stale = stale;
+        self
+    }
+
+    /// Override the wall clock (Unix milliseconds) used for admission hold and staleness checks.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     /// Set the key shared with workers that signs console requests.
@@ -654,6 +714,20 @@ impl ApiServer {
             }
         };
 
+        let start_function_poll = !config.data_addrs.is_empty();
+        let functions = if config.data_addrs.is_empty() {
+            Arc::new(FunctionPoolStore::default())
+        } else {
+            let backing = Arc::new(function_store::DataFunctionBacking::new(config.data_addrs));
+            match FunctionPoolStore::try_with_backing(backing, None) {
+                Ok(store) => Arc::new(store),
+                Err(msg) => {
+                    backend.shutdown();
+                    return Err(io::Error::new(ErrorKind::InvalidData, msg));
+                }
+            }
+        };
+
         let state = Arc::new(ApiState {
             backend,
             admin_key,
@@ -664,7 +738,7 @@ impl ApiServer {
             certs: config.certs,
             service_tokens: config.service_tokens,
             router_tokens: config.router_tokens,
-            functions: Arc::new(FunctionPoolStore::default()),
+            functions,
             workflows: config.workflows,
             image_builds: config.image_builds,
             context_upload_limits: config.context_upload_limits,
@@ -688,6 +762,7 @@ impl ApiServer {
             enable_batch_tier: config.enable_batch_tier,
             stop: Arc::clone(&stop),
             attaches: console::AttachSlots::new((max_connections / 2).max(1)),
+            execs: exec::ExecSlots::new((max_connections / 2).max(1)),
             peer_key: config
                 .peer_key
                 .as_deref()
@@ -695,7 +770,17 @@ impl ApiServer {
             attach_ticket_issuer: config.attach_ticket_issuer,
             attach_ticket_ttl_ms: config.attach_ticket_ttl_ms,
             attach_ticket_edge_addr: config.attach_ticket_edge_addr,
+            admission_hold: config.admission_hold,
+            admission_valid_ms: config.admission_valid_ms,
+            admission_sample_stale: config.admission_sample_stale,
+            clock: config.clock,
         });
+
+        if start_function_poll {
+            state
+                .functions
+                .start_poll_loop(Some(Arc::downgrade(&state)), FUNCTION_STORE_POLL_INTERVAL);
+        }
 
         let rpc_server = if let Some(rpc_addr) = config.rpc_listen_addr {
             let tls = match config.rpc_tls_pem {
@@ -703,6 +788,7 @@ impl ApiServer {
                     match rvisor_rpc::build_server_tls_config(&cert_pem, &key_pem) {
                         Ok(cfg) => Some(cfg),
                         Err(err) => {
+                            state.functions.shutdown();
                             state.backend.shutdown();
                             return Err(io::Error::new(
                                 ErrorKind::InvalidInput,
@@ -722,6 +808,7 @@ impl ApiServer {
             match rvisor_rpc::RvrpServer::start(rpc_cfg, handler) {
                 Ok(srv) => Some(srv),
                 Err(msg) => {
+                    state.functions.shutdown();
                     state.backend.shutdown();
                     return Err(io::Error::other(msg));
                 }
@@ -936,7 +1023,13 @@ impl ApiServer {
                 break;
             }
         }
+        self.state.functions.shutdown();
         self.state.backend.shutdown();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_state(&self) -> &Arc<ApiState> {
+        &self.state
     }
 }
 

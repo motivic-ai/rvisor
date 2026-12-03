@@ -8,6 +8,8 @@ import math
 import re
 from typing import Any, Mapping, Sequence
 
+from .ids import parse_job_id, parse_worker_id
+
 
 BINARY_VERSION: int = 1
 BINARY_VERSION_TAG: str = "v1"
@@ -25,7 +27,6 @@ ATTACH_SESSION_ID_HEX_LEN: int = 32
 _U32_MAX: int = 0xFFFF_FFFF
 _U64_MAX: int = 0xFFFF_FFFF_FFFF_FFFF
 
-_JOB_ID_RE = re.compile(r"^[0-9]+:[0-9]+\Z")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}\Z")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 _REGION_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\Z")
@@ -176,16 +177,21 @@ class ExitReason(str, Enum):
 
 
 def validate_job_id(job_id: str) -> str:
-    """Validate `<shard>:<sequence>` job identifier."""
-    trimmed = job_id.strip()
-    if not _JOB_ID_RE.match(trimmed):
-        raise ValueError(f"invalid job_id {job_id!r} (expected '<shard>:<sequence>')")
-    shard_s, seq_s = trimmed.split(":", 1)
-    shard = int(shard_s)
-    seq = int(seq_s)
-    if shard > 0xFFFF or seq > 0xFFFF_FFFF_FFFF_FFFF:
-        raise ValueError(f"job_id out of range: {job_id!r}")
-    return f"{shard}:{seq}"
+    """Validate a job identifier (`job-` and 16 characters) and return it unchanged."""
+    try:
+        parse_job_id(job_id)
+    except ValueError as err:
+        raise ValueError(f"invalid job_id: {err}") from None
+    return job_id
+
+
+def validate_worker_id(worker_id: str) -> str:
+    """Validate a worker identifier (`worker-` and 13 characters) and return it unchanged."""
+    try:
+        parse_worker_id(worker_id)
+    except ValueError as err:
+        raise ValueError(f"invalid worker_id: {err}") from None
+    return worker_id
 
 
 def validate_request_id(request_id: str) -> str:
@@ -247,6 +253,13 @@ def _opt_int(data: Mapping[str, Any], *keys: str) -> int | None:
             if isinstance(val, bool):
                 continue
             return int(val)
+    return None
+
+
+def _opt_worker_id(data: Mapping[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        if data.get(key) is not None:
+            return validate_worker_id(data[key])
     return None
 
 
@@ -674,7 +687,7 @@ class SandboxInfo:
     job_id: str
     state: str
     runtime: JobRuntime | None = None
-    worker_id: int | None = None
+    worker_id: str | None = None
     attempt: int | None = None
     epoch: int | None = None
     control_endpoint: str | None = None
@@ -691,12 +704,7 @@ class SandboxInfo:
 
     @property
     def id(self) -> str:
-        """Canonical `<shard>:<sequence>` job identifier."""
-        return self.job_id
-
-    @property
-    def sandbox_id(self) -> str:
-        """Legacy alias for `job_id`."""
+        """The job identifier in its text form (`job-` and 16 characters)."""
         return self.job_id
 
     @property
@@ -726,9 +734,9 @@ class SandboxInfo:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SandboxInfo:
-        raw_id = _opt_str(data, "job_id", "sandbox_id")
+        raw_id = _opt_str(data, "job_id")
         if not raw_id:
-            raise ValueError("sandbox response missing 'job_id' (or 'sandbox_id')")
+            raise ValueError("sandbox response missing 'job_id'")
         job_id = validate_job_id(raw_id)
         state = _opt_str(data, "state") or "unknown"
 
@@ -774,7 +782,7 @@ class SandboxInfo:
             job_id=job_id,
             state=state,
             runtime=runtime,
-            worker_id=_opt_int(data, "worker_id"),
+            worker_id=_opt_worker_id(data, "worker_id"),
             attempt=_opt_int(data, "attempt"),
             epoch=_opt_int(data, "epoch"),
             control_endpoint=_opt_str(data, "control_endpoint"),
@@ -838,7 +846,7 @@ class SandboxInfo:
 class WorkerInfo:
     """Worker status returned by `GET /v1/workers`."""
 
-    worker_id: int
+    worker_id: str
     state: str
     endpoint: str | None = None
     arch: str | None = None
@@ -858,14 +866,9 @@ class WorkerInfo:
     lease_term: int | None = None
     identity: str | None = None
 
-    @property
-    def active_sandboxes(self) -> int | None:
-        """Legacy alias for `active_jobs`."""
-        return self.active_jobs
-
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WorkerInfo:
-        wid = _opt_int(data, "worker_id", "id")
+        wid = _opt_worker_id(data, "worker_id", "id")
         if wid is None:
             raise ValueError("worker response missing 'worker_id'")
         return cls(
@@ -884,7 +887,7 @@ class WorkerInfo:
             cpu_millis_available=_opt_int(data, "cpu_millis_available"),
             memory_mib_total=_opt_int(data, "memory_mib_total", "memory_mib"),
             memory_mib_available=_opt_int(data, "memory_mib_available"),
-            active_jobs=_opt_int(data, "active_jobs", "active_sandboxes"),
+            active_jobs=_opt_int(data, "active_jobs"),
             capacity=_opt_int(data, "capacity"),
             lease_term=_opt_int(data, "lease_term"),
             identity=_opt_str(data, "identity"),
@@ -909,9 +912,9 @@ class TerminateResponse:
         *,
         fallback_job_id: str | None = None,
     ) -> TerminateResponse:
-        raw_id = _opt_str(data, "job_id", "sandbox_id") or fallback_job_id
+        raw_id = _opt_str(data, "job_id") or fallback_job_id
         if not raw_id:
-            raise ValueError("terminate response missing 'job_id' (or 'sandbox_id')")
+            raise ValueError("terminate response missing 'job_id'")
         status_raw = _opt_str(data, "status") or "delivered"
         return cls(
             job_id=validate_job_id(raw_id),
@@ -928,6 +931,11 @@ class TerminateResponse:
         return cls.from_dict(parse_kv_lines(text), fallback_job_id=fallback_job_id)
 
 
+# Mirrored from `crates/rvisor-protocol/src/exec.rs`.
+DEFAULT_EXEC_TIMEOUT_MS = 60_000
+MAX_EXEC_TIMEOUT_MS = 3_600_000
+
+
 @dataclass(frozen=True)
 class ExecResult:
     """Result of executing a command inside a sandbox (`POST /v1/sandboxes/<id>/exec`)."""
@@ -936,6 +944,7 @@ class ExecResult:
     stdout: str = ""
     stderr: str = ""
     snapshot_id: str | None = None
+    timeout_ms: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -948,11 +957,18 @@ class ExecResult:
             raise ValueError("exec response missing integer 'exit_code'")
         raw_stdout = data.get("stdout")
         raw_stderr = data.get("stderr")
+        raw_timeout = data.get("timeout_ms")
+        timeout_ms = (
+            raw_timeout
+            if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) and raw_timeout >= 0
+            else None
+        )
         return cls(
             exit_code=int(raw_code),
             stdout="" if raw_stdout is None else str(raw_stdout),
             stderr="" if raw_stderr is None else str(raw_stderr),
             snapshot_id=_opt_str(data, "snapshot_id"),
+            timeout_ms=timeout_ms,
         )
 
 

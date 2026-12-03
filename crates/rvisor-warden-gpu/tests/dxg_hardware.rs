@@ -13,6 +13,9 @@
 //!   fail-closed `EOPNOTSUPP` rejection). Live hardware tests gracefully skip when
 //!   `/dev/dxg` is absent so CI on non-WSL2 hosts stays green.
 
+#[path = "support/real_rm.rs"]
+mod real_rm;
+
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -2395,6 +2398,122 @@ fn nvidia_proxy_driver_abi_security_hardening_regression() {
         proxy.check_checkpointable().is_ok(),
         "Hopper/Blackwell compute contexts must NOT block checkpointability"
     );
+}
+
+#[test]
+fn cuda_plain_rm_classes_are_checkpointable_and_debugger_checks_client() {
+    use rvisor_warden_gpu::abi::NvHandle;
+    use rvisor_warden_gpu::abi::structs::{
+        Nv0000CtrlGpuGetIdInfoV2Params, Nv0080AllocParameters, Nv83deAllocParameters,
+        Nv503cAllocParameters, NvConfidentialComputeAllocParams,
+    };
+
+    let rig = real_rm::Rig::new();
+    let client = rig.client();
+
+    let id_info = Nv0000CtrlGpuGetIdInfoV2Params {
+        gpu_id: rig.virtual_gpu_id(),
+        ..Default::default()
+    };
+    rig.control(
+        client,
+        client,
+        nv_abi_const::NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,
+        &id_info.to_bytes(),
+    )
+    .ok();
+
+    let device = 0xD000;
+    let subdevice = 0xD001;
+    let dev_params = Nv0080AllocParameters::default().to_bytes();
+    assert_eq!(
+        rig.alloc(
+            client,
+            client,
+            device,
+            nv_abi_const::NV01_DEVICE_0.raw(),
+            Some(&dev_params),
+        )
+        .handle(),
+        device
+    );
+    assert_eq!(
+        rig.alloc(
+            client,
+            device,
+            subdevice,
+            nv_abi_const::NV20_SUBDEVICE_0.raw(),
+            Some(&[0; 4]),
+        )
+        .handle(),
+        subdevice
+    );
+
+    let cc_params = NvConfidentialComputeAllocParams::default().to_bytes();
+    let p2p_params = Nv503cAllocParameters::default().to_bytes();
+    let dbg_params = Nv83deAllocParameters {
+        h_app_client: NvHandle(client),
+        ..Default::default()
+    }
+    .to_bytes();
+
+    let foreign_dbg = Nv83deAllocParameters {
+        h_app_client: NvHandle(0xBAD0),
+        ..Default::default()
+    }
+    .to_bytes();
+    let before = rig.dispatched();
+    assert!(
+        rig.alloc(
+            client,
+            device,
+            0xD013,
+            nv_abi_const::GT200_DEBUGGER.raw(),
+            Some(&foreign_dbg),
+        )
+        .ret
+        .is_err()
+    );
+    assert!(
+        rig.alloc(
+            client,
+            device,
+            0xD013,
+            nv_abi_const::GT200_DEBUGGER.raw(),
+            None,
+        )
+        .ret
+        .is_err()
+    );
+    assert_eq!(rig.dispatched(), before);
+
+    let cases: &[(u32, u32, ClassId, &[u8])] = &[
+        (
+            client,
+            0xD010,
+            nv_abi_const::NV_CONFIDENTIAL_COMPUTE,
+            &cc_params,
+        ),
+        (subdevice, 0xD011, nv_abi_const::NV2081_BINAPI, &[0; 4]),
+        (
+            subdevice,
+            0xD012,
+            nv_abi_const::NV50_THIRD_PARTY_P2P,
+            &p2p_params,
+        ),
+        (device, 0xD013, nv_abi_const::GT200_DEBUGGER, &dbg_params),
+    ];
+    for &(parent, handle, class, params) in cases {
+        let a = rig.alloc(client, parent, handle, class.raw(), Some(params));
+        assert_eq!((a.ret, a.out.status), (Ok(0), 0), "{class}");
+        let kind = rig.proxy.with_object_tree(|t| {
+            t.get(RmClientHandle(client), RmObjectHandle(handle))
+                .expect("allocated object must be tracked")
+                .kind
+        });
+        assert_eq!(kind, RmObjectKind::ComputeContext, "{class}");
+    }
+    assert!(rig.proxy.check_checkpointable().is_ok());
 }
 
 #[test]

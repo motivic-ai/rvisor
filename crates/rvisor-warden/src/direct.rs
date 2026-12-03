@@ -25,7 +25,9 @@ use crate::fs_mount::{RootSource, SandboxFsConfig};
 use crate::image::{
     ResolvedColdBoot, resolve_direct_elf, resolve_image_boot_with_cwd, resolve_rootfs_elf,
 };
-use crate::runtime::{RunningSandbox, SandboxCompletion, set_console_sink};
+use crate::runtime::{
+    RunningSandbox, SNAPSHOT_TEARDOWN_TIMEOUT, SandboxCompletion, set_console_sink,
+};
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
 use crate::tty::HostTerminal;
@@ -33,7 +35,6 @@ use crate::volume::connect_volume_pager;
 
 const SIGNAL_POLL_SLICE: Duration = Duration::from_millis(20);
 const SNAPSHOT_READY_TIMEOUT: Duration = Duration::from_secs(10);
-const SNAPSHOT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Execute `<elf-path>` directly on the host's native platform backend and return
 /// the process exit code (`0..=255`, or `128 + signo` on fatal signal).
@@ -184,6 +185,7 @@ impl BoundedSandbox {
 
     fn kill_and_wait(&mut self, what: &str) -> Result<SandboxCompletion, WardenError> {
         let mut sandbox = self.0.take().expect("sandbox present");
+        sandbox.discard_console_output();
         let _ = sandbox.send_sigkill();
         match sandbox.recv_completion_timeout(SNAPSHOT_TEARDOWN_TIMEOUT) {
             Some(comp) => Ok(comp),
@@ -228,10 +230,19 @@ fn run_direct_snapshot_roundtrip(
     let boot = resolve_direct_elf(&args.elf_path, &args.guest_args)?;
     let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(blob_dir)?);
 
+    let host_tty = args.tty.and_then(|_| HostTerminal::enter());
+    let tty = host_tty.as_ref().and_then(HostTerminal::size).or(args.tty);
+    let fs = SandboxFsConfig {
+        stderr_passthrough: true,
+        tty,
+        ..SandboxFsConfig::default()
+    };
+
     let console = ReadyConsoleGuard::install();
-    let mut sandbox = BoundedSandbox(Some(RunningSandbox::launch_on_backend(
+    let mut sandbox = BoundedSandbox(Some(RunningSandbox::launch_with_fs(
         args.platform,
         boot,
+        fs,
     )?));
 
     let deadline = Instant::now() + SNAPSHOT_READY_TIMEOUT;
@@ -277,6 +288,7 @@ fn run_direct_snapshot_roundtrip(
     let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
     let mut restored = BoundedSandbox(Some(restored));
     check_teardown("restored", &restored.kill_and_wait("restored")?)?;
+    drop(host_tty);
     drop(console);
 
     let manifest_hex = hex_encode(&snap.manifest_id.digest);
@@ -381,6 +393,7 @@ where
                 sigterm_forwarded = true;
                 let _ = sandbox.send_signal(SIGTERM);
             } else {
+                sandbox.discard_console_output();
                 let _ = sandbox.send_sigkill();
             }
         }
@@ -389,6 +402,7 @@ where
                 sigint_forwarded = true;
                 let _ = sandbox.send_signal(SIGINT);
             } else {
+                sandbox.discard_console_output();
                 let _ = sandbox.send_sigkill();
             }
         }

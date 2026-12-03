@@ -222,7 +222,6 @@ fn issue101_domain_isolation_wildcard_custom_ownership_acme_and_dangling_cname_d
         dir.register_service(ServiceSpec {
             service_id: "bad-svc".into(),
             tenant_id: 1,
-            network_id: 100,
             exposure: ExposureMode::SharedProxy,
             wildcard_hostname: Some("api.rvisor.dev".into()),
             public_ipv6: None,
@@ -240,7 +239,6 @@ fn issue101_domain_isolation_wildcard_custom_ownership_acme_and_dangling_cname_d
         .register_service(ServiceSpec {
             service_id: "svc-t1".into(),
             tenant_id: 1,
-            network_id: 101,
             exposure: ExposureMode::SharedProxy,
             wildcard_hostname: Some(short_host.clone()),
             public_ipv6: None,
@@ -254,7 +252,6 @@ fn issue101_domain_isolation_wildcard_custom_ownership_acme_and_dangling_cname_d
         .register_service(ServiceSpec {
             service_id: "svc-t2".into(),
             tenant_id: 2,
-            network_id: 102,
             exposure: ExposureMode::SharedProxy,
             wildcard_hostname: Some("other--app--beta.rvisorapps.dev".into()),
             public_ipv6: None,
@@ -414,7 +411,7 @@ fn issue101_all_four_balancing_policies_and_bounded_hash_hot_key_spill() {
         .collect();
 
     let make_pool = |policy: BalancingPolicy| -> ServicePool {
-        let pool = ServicePool::new("svc-bal".into(), 1, 100, policy, false);
+        let pool = ServicePool::new("svc-bal".into(), 1, policy, false);
         for (id, addr) in r_ids.iter().zip(addrs.iter()) {
             pool.add_replica(*id, *addr);
         }
@@ -594,7 +591,6 @@ fn issue101_scale_from_zero_holds_client_hello_replays_seamlessly_and_enforces_t
     dir.register_service(ServiceSpec {
         service_id: "svc-cold".into(),
         tenant_id: 1,
-        network_id: 100,
         exposure: ExposureMode::SharedProxy,
         wildcard_hostname: Some(cold_host.into()),
         public_ipv6: None,
@@ -655,7 +651,6 @@ fn issue101_scale_from_zero_holds_client_hello_replays_seamlessly_and_enforces_t
     dir2.register_service(ServiceSpec {
         service_id: "svc-stalled".into(),
         tenant_id: 1,
-        network_id: 100,
         exposure: ExposureMode::SharedProxy,
         wildcard_hostname: Some(timeout_host.into()),
         public_ipv6: None,
@@ -725,7 +720,6 @@ fn issue101_departing_replica_graceful_drain_preserves_live_streams_and_resets_s
         .register_service(ServiceSpec {
             service_id: "svc-stream".into(),
             tenant_id: 1,
-            network_id: 100,
             exposure: ExposureMode::SharedProxy,
             wildcard_hostname: Some(host.into()),
             public_ipv6: None,
@@ -1081,7 +1075,6 @@ fn issue101_client_ip_preserved_across_passthrough_chained_tenant_router_l7_and_
         .register_service(ServiceSpec {
             service_id: "svc-pt".into(),
             tenant_id: 1,
-            network_id: 100,
             exposure: ExposureMode::SharedProxy,
             wildcard_hostname: Some(direct_host.into()),
             public_ipv6: None,
@@ -1099,7 +1092,6 @@ fn issue101_client_ip_preserved_across_passthrough_chained_tenant_router_l7_and_
     let inner_pool = Arc::new(ServicePool::new(
         "svc-chained-inner".into(),
         1,
-        100,
         BalancingPolicy::LeastInFlight,
         false,
     ));
@@ -1115,7 +1107,6 @@ fn issue101_client_ip_preserved_across_passthrough_chained_tenant_router_l7_and_
         .register_service(ServiceSpec {
             service_id: "svc-chained".into(),
             tenant_id: 1,
-            network_id: 100,
             exposure: ExposureMode::SharedProxy,
             wildcard_hostname: Some(chained_host.into()),
             public_ipv6: None,
@@ -1176,7 +1167,6 @@ fn issue101_client_ip_preserved_across_passthrough_chained_tenant_router_l7_and_
     let l7_pool = Arc::new(ServicePool::new(
         "svc-l7".into(),
         1,
-        100,
         BalancingPolicy::BoundedConsistentHash {
             key_source: HashKeySource::Cookie("session".into()),
             load_bound_pct: 125,

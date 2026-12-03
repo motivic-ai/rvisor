@@ -20,6 +20,18 @@
 //!    task record dominates), with default and with populated signal state.
 //! 5. **Clean `MAP_PRIVATE` file pages**: STW pause of a Full snapshot of a read-faulted
 //!    private file mapping, and the first `pwrite` over the whole file after it.
+//! 6. **Shared anonymous memory across a restore**: cold restore, resident frames, touch,
+//!    and post-restore delta snapshots (`16 MiB`, `256 MiB`, `1 GiB`; dense and sparse).
+//!    The `shared-anon` rows build one extent covering the whole mapping (`alloc_extent` +
+//!    `map_shared_anon_slice`), matching a mapping shared across `fork` (which materialises
+//!    every gap). The `shared-anon (unforked)` sparse rows (`16 MiB`, `256 MiB`) build a
+//!    single-process mapping via `mmap_anonymous` + `copy_out` to 1 page in 100, producing
+//!    shared-anon objects only for resident fault-around ranges. Each size also reports an
+//!    `alloc_extent (cal)` harness calibration row (`ExtentPool::alloc_extent` alone, timer
+//!    stopped before `release_range`): `BenchHost::alloc_region` allocates both `pages`
+//!    (`Vec<AtomicPage>`) and `baseline` (`vec![[0u8; PAGE_SIZE]; count]`) via `__rust_alloc`
+//!    (for its runtime `count` this is `__rust_alloc` plus a `memset` per page, not
+//!    `alloc_zeroed`) and eagerly zeroes every 4 KiB page of both buffers (2x extent size).
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
@@ -30,8 +42,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rvisor_blob::{BlobStore, LocalDirStore, MemoryStore};
-use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE};
+use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, LocalDirStore, MemoryStore};
+use rvisor_kernel_abi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 use rvisor_kernel_abi::signal::{KernelSigAction, SIG_BLOCK, SIGUSR1, SIGUSR2, SigInfo, SigSet};
 use rvisor_kernel_arch::arm64::{ARM64_LAYOUT, Arm64};
 use rvisor_kernel_arch::{AddressSpaceLayout, Arch, ArchKind, Regs};
@@ -48,6 +60,7 @@ use rvisor_protocol::{HostArch, JobId};
 use rvisor_warden_snapshot::{
     BlobProfile, CaptureInput, CaptureOptions, LogicalPageRange, RestoreInput, RestoreOptions,
     SchemaRegistry, SnapshotEngine, SnapshotLineage, TableSource, address_space_object_id,
+    is_shared_anon_object_id,
 };
 
 const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
@@ -1109,89 +1122,1138 @@ fn run_private_file_bench(pages: usize) {
     );
 }
 
+// ===========================================================================
+// Bench 6: Shared anonymous memory across a restore
+// ===========================================================================
+
+const SHARED_ANON_TRIALS: usize = 5;
+const SHARED_ANON_BASE_SEED: u64 = 0x449;
+
+struct CountingBlobStore<S> {
+    inner: S,
+    bytes_read: AtomicU64,
+    bytes_written: AtomicU64,
+}
+
+impl<S> CountingBlobStore<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            bytes_read: AtomicU64::new(0),
+            bytes_written: AtomicU64::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.bytes_read.store(0, Ordering::Relaxed);
+        self.bytes_written.store(0, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> (u64, u64) {
+        (
+            self.bytes_read.load(Ordering::Relaxed),
+            self.bytes_written.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl<S: BlobStore> BlobStore for CountingBlobStore<S> {
+    fn put(&self, id: &BlobId, data: &[u8]) -> Result<BlobMeta, BlobError> {
+        let meta = self.inner.put(id, data)?;
+        self.bytes_written
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(meta)
+    }
+
+    fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
+        let out = self.inner.get(id)?;
+        self.bytes_read
+            .fetch_add(out.len() as u64, Ordering::Relaxed);
+        Ok(out)
+    }
+
+    fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        let out = self.inner.get_range(id, offset, len)?;
+        self.bytes_read
+            .fetch_add(out.len() as u64, Ordering::Relaxed);
+        Ok(out)
+    }
+
+    fn get_range_into(&self, id: &BlobId, offset: u64, dst: &mut [u8]) -> Result<(), BlobError> {
+        self.inner.get_range_into(id, offset, dst)?;
+        self.bytes_read
+            .fetch_add(dst.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn ranges_are_local(&self) -> bool {
+        self.inner.ranges_are_local()
+    }
+
+    fn head(&self, id: &BlobId) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(id)
+    }
+
+    fn delete(&self, id: &BlobId, expected_version: Option<&str>) -> Result<bool, BlobError> {
+        self.inner.delete(id, expected_version)
+    }
+
+    fn list(&self, class: Option<BlobClass>) -> Result<Vec<(BlobId, BlobMeta)>, BlobError> {
+        self.inner.list(class)
+    }
+}
+
+fn first_page_byte(seed_a: u64, page: u64) -> u8 {
+    let mut x = seed_a
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(page.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+        ^ 0x55aa_55aa_aa55_aa55;
+    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+    x.to_le_bytes()[0]
+}
+
+fn median_u64(vals: &mut [u64]) -> u64 {
+    vals.sort_unstable();
+    vals[vals.len() / 2]
+}
+
+#[derive(Copy, Clone)]
+enum MappingKindBench {
+    SharedAnon,
+    SharedAnonUnforked,
+    PrivateAnon,
+}
+
+impl MappingKindBench {
+    fn label(self) -> &'static str {
+        match self {
+            Self::SharedAnon => "shared-anon",
+            Self::SharedAnonUnforked => "shared-anon (unforked)",
+            Self::PrivateAnon => "private-anon",
+        }
+    }
+}
+
+struct RestoreBenchRow {
+    label: String,
+    restore_ms: (f64, f64, f64),
+    restore_read_b: Option<u64>,
+    resident_frames: u64,
+    touch_ms: Option<(f64, f64, f64)>,
+    restore_plus_touch_ms: Option<(f64, f64, f64)>,
+}
+
+struct SharedAnonManifestStats {
+    size_mib: usize,
+    object_count: usize,
+    total_bytes: u64,
+    total_vmas: usize,
+    backed_vmas: usize,
+    gap_vmas: usize,
+}
+
+struct DeltaBenchRow {
+    label: String,
+    workload: &'static str,
+    stw_ms: (f64, f64, f64),
+    commit_ms: (f64, f64, f64),
+    read_b: u64,
+    write_b: u64,
+}
+
+fn populate_space_for_shared_anon_bench(
+    mm: &MmManager<BenchPlatform>,
+    reg: &rvisor_kernel_table::RegisteredThread,
+    as_h: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::AddressSpace>,
+    va: u64,
+    total_pages: usize,
+    resident_pages: &[u64],
+    kind: MappingKindBench,
+) {
+    let flags = match kind {
+        MappingKindBench::SharedAnon | MappingKindBench::SharedAnonUnforked => {
+            MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED
+        }
+        MappingKindBench::PrivateAnon => MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+    };
+    mm.mmap_anonymous(
+        reg,
+        as_h,
+        va,
+        (total_pages as u64) * PAGE_SIZE_U64,
+        rw_prot(),
+        flags,
+    )
+    .unwrap();
+    if matches!(kind, MappingKindBench::SharedAnon) {
+        let slice = mm.pool().alloc_extent(total_pages as u32).unwrap();
+        mm.map_shared_anon_slice(as_h, va, slice).unwrap();
+        mm.pool().release_range(slice).unwrap();
+    }
+    let mut buf = [0u8; PAGE_SIZE];
+    for &p in resident_pages {
+        fill_page(SHARED_ANON_BASE_SEED, p, &mut buf);
+        mm.copy_out(as_h, va + p * PAGE_SIZE_U64, &buf).unwrap();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_full_pages(
+    mm: &MmManager<BenchPlatform>,
+    as_h: rvisor_kernel_table::Handle<rvisor_kernel_core::kind::AddressSpace>,
+    va: u64,
+    total_pages: usize,
+    resident_pages: &[u64],
+    sparse: bool,
+    kind: MappingKindBench,
+    label: &str,
+) {
+    let mut expected = [0u8; PAGE_SIZE];
+    let mut actual = [0u8; PAGE_SIZE];
+    for &p in resident_pages {
+        fill_page(SHARED_ANON_BASE_SEED, p, &mut expected);
+        mm.copy_in(as_h, va + p * PAGE_SIZE_U64, &mut actual)
+            .unwrap();
+        if actual != expected {
+            eprintln!("verify failed: data mismatch on page {p} in {label}");
+            std::process::exit(1);
+        }
+    }
+    if sparse {
+        let zero = [0u8; PAGE_SIZE];
+        for &p in resident_pages {
+            let next = p + 1;
+            if (next as usize) < total_pages {
+                mm.copy_in(as_h, va + next * PAGE_SIZE_U64, &mut actual)
+                    .unwrap();
+                if actual != zero {
+                    eprintln!("verify failed: non-zero untouched page {next} in {label}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if matches!(kind, MappingKindBench::SharedAnonUnforked) {
+            // `resident_pages` steps by 100 while `MmConfig::default()` faults aligned
+            // 16-page windows `[p & !15 .. (p & !15) + 16)`, so `p + 50` always lands in
+            // an unbacked demand-zero gap between windows (or in the trailing gap).
+            for &p in resident_pages {
+                let gap = p + 50;
+                if (gap as usize) < total_pages {
+                    mm.copy_in(as_h, va + gap * PAGE_SIZE_U64, &mut actual)
+                        .unwrap();
+                    if actual != zero {
+                        eprintln!("verify failed: non-zero unbacked gap page {gap} in {label}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_post_restore_delta(
+    store: &Arc<dyn BlobStore>,
+    counting: &CountingBlobStore<LocalDirStore>,
+    manifest_id: &BlobId,
+    va: u64,
+    rewritten_pages: &[u64],
+    rewrite_seed: Option<u64>,
+    rewrite_buf: &mut [u8; PAGE_SIZE],
+    label: &str,
+) -> (f64, f64, u64, u64) {
+    let q2 = QuiescenceDomain::new();
+    let ts2 = TableSet::new(Arc::clone(&q2));
+    let tasks2 = TaskTables::new(Arc::clone(&q2)).unwrap();
+    let stw2 = StopTheWorldCoordinator::new();
+    let pool2 = Arc::new(ExtentPool::new());
+    let mm2 = MmManager::new(
+        &ts2,
+        Arc::clone(&pool2),
+        BenchPlatform::new(),
+        MmConfig::default(),
+    )
+    .unwrap();
+    let reg2 = q2.register();
+    let sr = SchemaRegistry::new();
+    let clk = ClockRebase::new();
+
+    let rest = {
+        let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+        let mut r_in = RestoreInput {
+            schema_registry: &sr,
+            clock_rebase: &clk,
+            tasks: None,
+            mm: Some(&mm2),
+            thread: Some(&reg2),
+            deferred: None,
+            tables: &mut empty_tables,
+            resource_rebuilders: &[],
+            identity_hook: None,
+            clone_hooks: &[],
+        };
+        SnapshotEngine::restore_snapshot(store, manifest_id, RestoreOptions::resume(1), &mut r_in)
+            .unwrap()
+    };
+    let ras = rest.restored_spaces[0].1;
+    let mut lineage = rest.lineage;
+    let cap_in = CaptureInput {
+        tasks: &tasks2,
+        stw: &stw2,
+        quiescence: &q2,
+        clock_rebase: None,
+        mm: Some(&mm2),
+        address_spaces: &[(1, ras)],
+        file_contents: &[],
+        tables: &[],
+        secrets_provider: None,
+    };
+
+    let expected_mem_written = if let Some(seed) = rewrite_seed {
+        for &p in rewritten_pages {
+            fill_page(seed, p, rewrite_buf);
+            mm2.copy_out(ras, va + p * PAGE_SIZE_U64, rewrite_buf)
+                .unwrap();
+        }
+        (rewritten_pages.len() as u64) * PAGE_SIZE_U64
+    } else {
+        0
+    };
+
+    counting.reset();
+    let mut opts = CaptureOptions::durable_delta(JobId::new(1, 1), HostArch::Arm64);
+    opts.filter_false_dirty = true;
+    let delta =
+        SnapshotEngine::capture_snapshot(&cap_in, store, opts, &mut lineage, |_| {}).unwrap();
+    let (read_b, write_b) = counting.snapshot();
+    if delta.stats.memory_data_bytes_written != expected_mem_written {
+        let kind_label = if rewrite_seed.is_some() {
+            "1% delta"
+        } else {
+            "empty delta"
+        };
+        eprintln!(
+            "verify failed: {kind_label} wrote {} memory bytes, expected {expected_mem_written} in {label}",
+            delta.stats.memory_data_bytes_written
+        );
+        std::process::exit(1);
+    }
+
+    let stw_ms = (delta.stats.stw_pause_ns as f64) / 1_000_000.0;
+    let commit_ms = (delta.stats.background_commit_ns as f64) / 1_000_000.0;
+
+    for (_, as_h) in rest.restored_spaces {
+        mm2.destroy_address_space(&reg2, as_h).unwrap();
+    }
+    for fc in rest.lazy_backing_files {
+        mm2.destroy_file_content(&reg2, fc).unwrap();
+    }
+    drop(mm2);
+    assert_eq!(pool2.live_frames(), 0);
+
+    (stw_ms, commit_ms, read_b, write_b)
+}
+
+fn run_shared_anon_case(
+    size_mib: usize,
+    sparse: bool,
+    kind: MappingKindBench,
+) -> (
+    RestoreBenchRow,
+    DeltaBenchRow,
+    DeltaBenchRow,
+    SharedAnonManifestStats,
+) {
+    let total_pages = (size_mib * 1024 * 1024) / PAGE_SIZE;
+    let va = 0x1000_0000u64;
+    let step = if sparse { 100usize } else { 1usize };
+    let resident_pages: Vec<u64> = (0..total_pages as u64).step_by(step).collect();
+    let rewritten_pages: Vec<u64> = resident_pages.iter().copied().step_by(100).collect();
+    let density = if sparse { "sparse" } else { "dense " };
+    let label = format!("{size_mib:>4} MiB {density} {}", kind.label());
+
+    let _tmp = TempDirGuard::new("shared-anon");
+    let counting = Arc::new(CountingBlobStore::new(
+        LocalDirStore::open(&_tmp.0).unwrap(),
+    ));
+    let store: Arc<dyn BlobStore> = counting.clone();
+
+    let (manifest_id, manifest_stats) = {
+        let q = QuiescenceDomain::new();
+        let ts = TableSet::new(Arc::clone(&q));
+        let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+        let stw = StopTheWorldCoordinator::new();
+        let pool = Arc::new(ExtentPool::new());
+        let mm_cfg = if sparse && matches!(kind, MappingKindBench::PrivateAnon) {
+            MmConfig {
+                fault_around_pages: 1,
+                fault_around_max_pages: 1,
+                ..MmConfig::default()
+            }
+        } else {
+            MmConfig::default()
+        };
+        let mm = MmManager::new(&ts, Arc::clone(&pool), BenchPlatform::new(), mm_cfg).unwrap();
+        let reg = q.register();
+        let as_h = mm.create_address_space(&reg).unwrap();
+        populate_space_for_shared_anon_bench(
+            &mm,
+            &reg,
+            as_h,
+            va,
+            total_pages,
+            &resident_pages,
+            kind,
+        );
+        let input = CaptureInput {
+            tasks: &tasks,
+            stw: &stw,
+            quiescence: &q,
+            clock_rebase: None,
+            mm: Some(&mm),
+            address_spaces: &[(1, as_h)],
+            file_contents: &[],
+            tables: &[],
+            secrets_provider: None,
+        };
+        let mut lineage = SnapshotLineage::new();
+        let committed = SnapshotEngine::capture_snapshot(
+            &input,
+            &store,
+            CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64),
+            &mut lineage,
+            |_| {},
+        )
+        .unwrap();
+        let shared_fcs: Vec<_> = committed
+            .manifest
+            .file_contents
+            .iter()
+            .filter(|fc| is_shared_anon_object_id(fc.object_id))
+            .collect();
+        let vmas = &committed.manifest.memory_spaces[0].vmas;
+        let backed_vmas = vmas
+            .iter()
+            .filter(|v| v.file_object_id.is_some_and(is_shared_anon_object_id))
+            .count();
+        let gap_vmas = vmas.iter().filter(|v| v.file_object_id.is_none()).count();
+        let stats = SharedAnonManifestStats {
+            size_mib,
+            object_count: shared_fcs.len(),
+            total_bytes: shared_fcs.iter().map(|fc| fc.size).sum(),
+            total_vmas: vmas.len(),
+            backed_vmas,
+            gap_vmas,
+        };
+        mm.destroy_address_space(&reg, as_h).unwrap();
+        drop(mm);
+        assert_eq!(pool.live_frames(), 0);
+        (committed.manifest_id, stats)
+    };
+
+    let mut restore_ms_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut restore_read_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut resident_frames_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut touch_ms_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut rest_plus_touch_ms_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+
+    let mut delta0_stw_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut delta0_commit_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut delta0_read_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut delta0_write_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+
+    let mut delta1_stw_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut delta1_commit_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut delta1_read_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut delta1_write_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+
+    let mut rewrite_buf = [0u8; PAGE_SIZE];
+
+    for trial in 0..SHARED_ANON_TRIALS {
+        {
+            let q2 = QuiescenceDomain::new();
+            let ts2 = TableSet::new(Arc::clone(&q2));
+            let pool2 = Arc::new(ExtentPool::new());
+            let mm2 = MmManager::new(
+                &ts2,
+                Arc::clone(&pool2),
+                BenchPlatform::new(),
+                MmConfig::default(),
+            )
+            .unwrap();
+            let reg2 = q2.register();
+            let sr = SchemaRegistry::new();
+            let clk = ClockRebase::new();
+            let frames_before = pool2.live_frames();
+            counting.reset();
+
+            let t0 = Instant::now();
+            let rest = {
+                let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] =
+                    [];
+                let mut r_in = RestoreInput {
+                    schema_registry: &sr,
+                    clock_rebase: &clk,
+                    tasks: None,
+                    mm: Some(&mm2),
+                    thread: Some(&reg2),
+                    deferred: None,
+                    tables: &mut empty_tables,
+                    resource_rebuilders: &[],
+                    identity_hook: None,
+                    clone_hooks: &[],
+                };
+                SnapshotEngine::restore_snapshot(
+                    &store,
+                    &manifest_id,
+                    RestoreOptions::resume(1),
+                    &mut r_in,
+                )
+                .unwrap()
+            };
+            let restore_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            let (restore_read_b, _) = counting.snapshot();
+            let resident_frames = (pool2.live_frames() - frames_before) as u64;
+            let ras = rest.restored_spaces[0].1;
+
+            let t_touch = Instant::now();
+            let mut b = [0u8; 1];
+            let mut mismatches = 0usize;
+            for &p in &resident_pages {
+                mm2.copy_in(ras, va + p * PAGE_SIZE_U64, &mut b).unwrap();
+                if b[0] != first_page_byte(SHARED_ANON_BASE_SEED, p) {
+                    mismatches += 1;
+                }
+            }
+            let touch_ms = t_touch.elapsed().as_secs_f64() * 1_000.0;
+            if mismatches != 0 {
+                eprintln!("verify failed: {mismatches} mismatched bytes in {label}");
+                std::process::exit(1);
+            }
+            if trial == 0 {
+                verify_full_pages(
+                    &mm2,
+                    ras,
+                    va,
+                    total_pages,
+                    &resident_pages,
+                    sparse,
+                    kind,
+                    &label,
+                );
+            }
+
+            restore_ms_list.push(restore_ms);
+            restore_read_list.push(restore_read_b);
+            resident_frames_list.push(resident_frames);
+            touch_ms_list.push(touch_ms);
+            rest_plus_touch_ms_list.push(restore_ms + touch_ms);
+
+            for (_, as_h) in rest.restored_spaces {
+                mm2.destroy_address_space(&reg2, as_h).unwrap();
+            }
+            for fc in rest.lazy_backing_files {
+                mm2.destroy_file_content(&reg2, fc).unwrap();
+            }
+            drop(mm2);
+            assert_eq!(pool2.live_frames(), 0);
+        }
+
+        let (d0_stw, d0_commit, d0_read_b, d0_write_b) = run_post_restore_delta(
+            &store,
+            &counting,
+            &manifest_id,
+            va,
+            &rewritten_pages,
+            None,
+            &mut rewrite_buf,
+            &label,
+        );
+        delta0_stw_list.push(d0_stw);
+        delta0_commit_list.push(d0_commit);
+        delta0_read_list.push(d0_read_b);
+        delta0_write_list.push(d0_write_b);
+
+        let (d1_stw, d1_commit, d1_read_b, d1_write_b) = run_post_restore_delta(
+            &store,
+            &counting,
+            &manifest_id,
+            va,
+            &rewritten_pages,
+            Some(1000 + trial as u64),
+            &mut rewrite_buf,
+            &label,
+        );
+        delta1_stw_list.push(d1_stw);
+        delta1_commit_list.push(d1_commit);
+        delta1_read_list.push(d1_read_b);
+        delta1_write_list.push(d1_write_b);
+    }
+
+    (
+        RestoreBenchRow {
+            label: label.clone(),
+            restore_ms: median_f64(&mut restore_ms_list),
+            restore_read_b: Some(median_u64(&mut restore_read_list)),
+            resident_frames: median_u64(&mut resident_frames_list),
+            touch_ms: Some(median_f64(&mut touch_ms_list)),
+            restore_plus_touch_ms: Some(median_f64(&mut rest_plus_touch_ms_list)),
+        },
+        DeltaBenchRow {
+            label: label.clone(),
+            workload: "nothing written",
+            stw_ms: median_f64(&mut delta0_stw_list),
+            commit_ms: median_f64(&mut delta0_commit_list),
+            read_b: median_u64(&mut delta0_read_list),
+            write_b: median_u64(&mut delta0_write_list),
+        },
+        DeltaBenchRow {
+            label,
+            workload: "1% rewritten",
+            stw_ms: median_f64(&mut delta1_stw_list),
+            commit_ms: median_f64(&mut delta1_commit_list),
+            read_b: median_u64(&mut delta1_read_list),
+            write_b: median_u64(&mut delta1_write_list),
+        },
+        manifest_stats,
+    )
+}
+
+fn run_extent_alloc_calibration(size_mib: usize) -> RestoreBenchRow {
+    let total_pages = ((size_mib * 1024 * 1024) / PAGE_SIZE) as u32;
+    let label = format!("{size_mib:>4} MiB alloc_extent (cal)");
+    let mut ms_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    for _ in 0..SHARED_ANON_TRIALS {
+        let pool = ExtentPool::new();
+        let t0 = Instant::now();
+        let slice = pool.alloc_extent(total_pages).unwrap();
+        let alloc_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        pool.release_range(slice).unwrap();
+        ms_list.push(alloc_ms);
+        assert_eq!(pool.live_frames(), 0);
+    }
+    RestoreBenchRow {
+        label,
+        restore_ms: median_f64(&mut ms_list),
+        restore_read_b: None,
+        resident_frames: u64::from(total_pages),
+        touch_ms: None,
+        restore_plus_touch_ms: None,
+    }
+}
+
+fn run_shared_anon_never_restored_delta(
+    size_mib: usize,
+    sparse: bool,
+) -> (DeltaBenchRow, DeltaBenchRow, DeltaBenchRow) {
+    let total_pages = (size_mib * 1024 * 1024) / PAGE_SIZE;
+    let va = 0x1000_0000u64;
+    let step = if sparse { 100usize } else { 1usize };
+    let resident_pages: Vec<u64> = (0..total_pages as u64).step_by(step).collect();
+    let rewritten_pages: Vec<u64> = resident_pages.iter().copied().step_by(100).collect();
+    let density = if sparse { "sparse" } else { "dense " };
+    let live_label = format!("{size_mib:>4} MiB {density} shared-anon (live)");
+    let stop_label = format!("{size_mib:>4} MiB {density} shared-anon (stop)");
+
+    let _tmp = TempDirGuard::new("shared-anon-live");
+    let counting = Arc::new(CountingBlobStore::new(
+        LocalDirStore::open(&_tmp.0).unwrap(),
+    ));
+    let store: Arc<dyn BlobStore> = counting.clone();
+
+    let mut d0_stw_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d0_commit_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d0_read_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d0_write_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+
+    let mut d1_stw_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d1_commit_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d1_read_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut d1_write_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+
+    let mut stop_stw_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut stop_commit_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut stop_read_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+    let mut stop_write_list = Vec::with_capacity(SHARED_ANON_TRIALS);
+
+    let mut rewrite_buf = [0u8; PAGE_SIZE];
+
+    for trial in 0..SHARED_ANON_TRIALS {
+        // 1. Live delta: nothing written after fresh Full.
+        {
+            let q = QuiescenceDomain::new();
+            let ts = TableSet::new(Arc::clone(&q));
+            let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+            let stw = StopTheWorldCoordinator::new();
+            let pool = Arc::new(ExtentPool::new());
+            let mm = MmManager::new(
+                &ts,
+                Arc::clone(&pool),
+                BenchPlatform::new(),
+                MmConfig::default(),
+            )
+            .unwrap();
+            let reg = q.register();
+            let as_h = mm.create_address_space(&reg).unwrap();
+            populate_space_for_shared_anon_bench(
+                &mm,
+                &reg,
+                as_h,
+                va,
+                total_pages,
+                &resident_pages,
+                MappingKindBench::SharedAnon,
+            );
+
+            let input = CaptureInput {
+                tasks: &tasks,
+                stw: &stw,
+                quiescence: &q,
+                clock_rebase: None,
+                mm: Some(&mm),
+                address_spaces: &[(1, as_h)],
+                file_contents: &[],
+                tables: &[],
+                secrets_provider: None,
+            };
+            let mut lineage = SnapshotLineage::new();
+            let _full = SnapshotEngine::capture_snapshot(
+                &input,
+                &store,
+                CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64),
+                &mut lineage,
+                |_| {},
+            )
+            .unwrap();
+
+            counting.reset();
+            let mut d_opts = CaptureOptions::durable_delta(JobId::new(1, 1), HostArch::Arm64);
+            d_opts.filter_false_dirty = true;
+            let d = SnapshotEngine::capture_snapshot(&input, &store, d_opts, &mut lineage, |_| {})
+                .unwrap();
+            let (read_b, write_b) = counting.snapshot();
+            if d.stats.memory_data_bytes_written != 0 {
+                eprintln!(
+                    "verify failed: live empty delta wrote {} memory bytes in {live_label}",
+                    d.stats.memory_data_bytes_written
+                );
+                std::process::exit(1);
+            }
+            d0_stw_list.push((d.stats.stw_pause_ns as f64) / 1_000_000.0);
+            d0_commit_list.push((d.stats.background_commit_ns as f64) / 1_000_000.0);
+            d0_read_list.push(read_b);
+            d0_write_list.push(write_b);
+
+            mm.destroy_address_space(&reg, as_h).unwrap();
+            drop(mm);
+            assert_eq!(pool.live_frames(), 0);
+        }
+
+        // 2. Live delta: 1% rewritten after fresh Full.
+        {
+            let q = QuiescenceDomain::new();
+            let ts = TableSet::new(Arc::clone(&q));
+            let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+            let stw = StopTheWorldCoordinator::new();
+            let pool = Arc::new(ExtentPool::new());
+            let mm = MmManager::new(
+                &ts,
+                Arc::clone(&pool),
+                BenchPlatform::new(),
+                MmConfig::default(),
+            )
+            .unwrap();
+            let reg = q.register();
+            let as_h = mm.create_address_space(&reg).unwrap();
+            populate_space_for_shared_anon_bench(
+                &mm,
+                &reg,
+                as_h,
+                va,
+                total_pages,
+                &resident_pages,
+                MappingKindBench::SharedAnon,
+            );
+
+            let input = CaptureInput {
+                tasks: &tasks,
+                stw: &stw,
+                quiescence: &q,
+                clock_rebase: None,
+                mm: Some(&mm),
+                address_spaces: &[(1, as_h)],
+                file_contents: &[],
+                tables: &[],
+                secrets_provider: None,
+            };
+            let mut lineage = SnapshotLineage::new();
+            let _full = SnapshotEngine::capture_snapshot(
+                &input,
+                &store,
+                CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64),
+                &mut lineage,
+                |_| {},
+            )
+            .unwrap();
+
+            for &p in &rewritten_pages {
+                fill_page(2000 + trial as u64, p, &mut rewrite_buf);
+                mm.copy_out(as_h, va + p * PAGE_SIZE_U64, &rewrite_buf)
+                    .unwrap();
+            }
+            let expected_mem_written = (rewritten_pages.len() as u64) * PAGE_SIZE_U64;
+
+            counting.reset();
+            let mut d_opts = CaptureOptions::durable_delta(JobId::new(1, 1), HostArch::Arm64);
+            d_opts.filter_false_dirty = true;
+            let d = SnapshotEngine::capture_snapshot(&input, &store, d_opts, &mut lineage, |_| {})
+                .unwrap();
+            let (read_b, write_b) = counting.snapshot();
+            if d.stats.memory_data_bytes_written != expected_mem_written {
+                eprintln!(
+                    "verify failed: live 1% delta wrote {} memory bytes, expected {expected_mem_written} in {live_label}",
+                    d.stats.memory_data_bytes_written
+                );
+                std::process::exit(1);
+            }
+            d1_stw_list.push((d.stats.stw_pause_ns as f64) / 1_000_000.0);
+            d1_commit_list.push((d.stats.background_commit_ns as f64) / 1_000_000.0);
+            d1_read_list.push(read_b);
+            d1_write_list.push(write_b);
+
+            mm.destroy_address_space(&reg, as_h).unwrap();
+            drop(mm);
+            assert_eq!(pool.live_frames(), 0);
+        }
+
+        // 3. Stop-style Full capture (world stays stopped through commit).
+        {
+            let q = QuiescenceDomain::new();
+            let ts = TableSet::new(Arc::clone(&q));
+            let tasks = TaskTables::new(Arc::clone(&q)).unwrap();
+            let stw = StopTheWorldCoordinator::new();
+            let pool = Arc::new(ExtentPool::new());
+            let mm = MmManager::new(
+                &ts,
+                Arc::clone(&pool),
+                BenchPlatform::new(),
+                MmConfig::default(),
+            )
+            .unwrap();
+            let reg = q.register();
+            let as_h = mm.create_address_space(&reg).unwrap();
+            populate_space_for_shared_anon_bench(
+                &mm,
+                &reg,
+                as_h,
+                va,
+                total_pages,
+                &resident_pages,
+                MappingKindBench::SharedAnon,
+            );
+
+            let input = CaptureInput {
+                tasks: &tasks,
+                stw: &stw,
+                quiescence: &q,
+                clock_rebase: None,
+                mm: Some(&mm),
+                address_spaces: &[(1, as_h)],
+                file_contents: &[],
+                tables: &[],
+                secrets_provider: None,
+            };
+            let lineage = SnapshotLineage::new();
+            let mut stop_opts = CaptureOptions::durable_full(JobId::new(1, 1), HostArch::Arm64);
+            stop_opts.world_stays_stopped_through_commit = true;
+
+            counting.reset();
+            let (frozen, stopped) = SnapshotEngine::prepare_snapshot_stopped(
+                &input,
+                stop_opts,
+                &lineage,
+                |_| {},
+                || Ok(()),
+            )
+            .unwrap();
+            let d = frozen.commit_to_store(&store).unwrap();
+            let _ = stopped.resume();
+            let (read_b, write_b) = counting.snapshot();
+
+            stop_stw_list.push((d.stats.stw_pause_ns as f64) / 1_000_000.0);
+            stop_commit_list.push((d.stats.background_commit_ns as f64) / 1_000_000.0);
+            stop_read_list.push(read_b);
+            stop_write_list.push(write_b);
+
+            mm.destroy_address_space(&reg, as_h).unwrap();
+            drop(mm);
+            assert_eq!(pool.live_frames(), 0);
+        }
+    }
+
+    (
+        DeltaBenchRow {
+            label: live_label.clone(),
+            workload: "nothing written",
+            stw_ms: median_f64(&mut d0_stw_list),
+            commit_ms: median_f64(&mut d0_commit_list),
+            read_b: median_u64(&mut d0_read_list),
+            write_b: median_u64(&mut d0_write_list),
+        },
+        DeltaBenchRow {
+            label: live_label,
+            workload: "1% rewritten",
+            stw_ms: median_f64(&mut d1_stw_list),
+            commit_ms: median_f64(&mut d1_commit_list),
+            read_b: median_u64(&mut d1_read_list),
+            write_b: median_u64(&mut d1_write_list),
+        },
+        DeltaBenchRow {
+            label: stop_label,
+            workload: "full (stop)",
+            stw_ms: median_f64(&mut stop_stw_list),
+            commit_ms: median_f64(&mut stop_commit_list),
+            read_b: median_u64(&mut stop_read_list),
+            write_b: median_u64(&mut stop_write_list),
+        },
+    )
+}
+
+fn run_shared_anon_section() {
+    let mut restore_rows = Vec::new();
+    let mut delta_rows = Vec::new();
+    let mut unforked_manifests = Vec::new();
+
+    for size_mib in [16usize, 256, 1024] {
+        for sparse in [false, true] {
+            let (r_shared, d0_shared, d1_shared, _) =
+                run_shared_anon_case(size_mib, sparse, MappingKindBench::SharedAnon);
+            let (r_priv, d0_priv, d1_priv, _) =
+                run_shared_anon_case(size_mib, sparse, MappingKindBench::PrivateAnon);
+            let (d0_live, d1_live, d_stop) = run_shared_anon_never_restored_delta(size_mib, sparse);
+            restore_rows.push(r_shared);
+            restore_rows.push(r_priv);
+            delta_rows.push(d0_shared);
+            delta_rows.push(d1_shared);
+            delta_rows.push(d0_priv);
+            delta_rows.push(d1_priv);
+            delta_rows.push(d0_live);
+            delta_rows.push(d1_live);
+            delta_rows.push(d_stop);
+            if sparse && matches!(size_mib, 16 | 256) {
+                let (r_unforked, d0_unforked, d1_unforked, m_stats) =
+                    run_shared_anon_case(size_mib, true, MappingKindBench::SharedAnonUnforked);
+                restore_rows.push(r_unforked);
+                delta_rows.push(d0_unforked);
+                delta_rows.push(d1_unforked);
+                unforked_manifests.push(m_stats);
+            }
+        }
+        restore_rows.push(run_extent_alloc_calibration(size_mib));
+    }
+
+    println!(
+        "\n--- Section 6: Shared anonymous memory across a restore (LocalDirStore, {SHARED_ANON_TRIALS} trials, cold) ---"
+    );
+    println!(
+        "Shape: `shared-anon` builds one full-mapping extent (post-`fork` shape: fork materialises every gap); `shared-anon (unforked)` faults 1-in-100 pages via mmap+copy_out (single process: objects only for resident ranges)."
+    );
+    println!(
+        "{:<38} | {:<29} | {:>11} | {:>9} | {:<29} | {:<29}",
+        "Case", "Restore [ms]", "RestReadB", "ResFrames", "Touch [ms]", "Restore+Touch [ms]"
+    );
+    println!(
+        "{:-<38}-+-{:-<29}-+-{:-<11}-+-{:-<9}-+-{:-<29}-+-{:-<29}",
+        "", "", "", "", "", ""
+    );
+    for r in &restore_rows {
+        let (rm, rn, rx) = r.restore_ms;
+        match (r.restore_read_b, r.touch_ms, r.restore_plus_touch_ms) {
+            (Some(read_b), Some((tm, tn, tx)), Some((sm, sn, sx))) => {
+                println!(
+                    "{:<38} | {:>8.3} [{:>8.3}..{:>8.3}] | {:>11} | {:>9} | {:>8.3} [{:>8.3}..{:>8.3}] | {:>8.3} [{:>8.3}..{:>8.3}]",
+                    r.label, rm, rn, rx, read_b, r.resident_frames, tm, tn, tx, sm, sn, sx
+                );
+            }
+            _ => {
+                println!(
+                    "{:<38} | {:>8.3} [{:>8.3}..{:>8.3}] | {:>11} | {:>9} | {:<29} | {:<29}",
+                    r.label, rm, rn, rx, "-", r.resident_frames, "-", "-"
+                );
+            }
+        }
+    }
+    println!(
+        "Calibration note: `alloc_extent (cal)` times ExtentPool::alloc_extent alone (timer stopped before release_range; fresh pool per trial). BenchHost::alloc_region allocates both `pages` and `baseline` (2x extent size) via __rust_alloc and eagerly zeroes every 4 KiB page of both buffers. This row shows the order of the harness's allocation cost inside a full-mapping `shared-anon` Restore; it is not a term to subtract: it varies between runs, has been seen above a Restore of the same size at 1024 MiB, and at 16 MiB has been seen both near a Restore and far below one."
+    );
+    for m in &unforked_manifests {
+        let vma_bytes = (m.size_mib as u64) * 1024 * 1024;
+        let pct = (m.total_bytes as f64) * 100.0 / (vma_bytes as f64);
+        println!(
+            "Unforked manifest ({:>3} MiB sparse): {} shared-anon objects, total {} B ({} pages, {:.1}% of {} MiB); {} VMAs ({} backed, {} demand-zero gaps)",
+            m.size_mib,
+            m.object_count,
+            m.total_bytes,
+            m.total_bytes / PAGE_SIZE_U64,
+            pct,
+            m.size_mib,
+            m.total_vmas,
+            m.backed_vmas,
+            m.gap_vmas,
+        );
+    }
+
+    println!(
+        "\n--- Section 6b: Delta after restore (LocalDirStore, {SHARED_ANON_TRIALS} trials, filter_false_dirty=on) ---"
+    );
+    println!(
+        "Workload note: `nothing written` and `1% rewritten` each run as the first delta on a fresh restore per trial (`(live)` runs as the first delta after a fresh full snapshot on a fresh sandbox per trial); for sparse cases `1% rewritten` rewrites 1 in 100 of the pages that were written, not of the mapping; for `full (stop)` the guest is stopped for both `STW Pause` and `Commit`."
+    );
+    println!(
+        "Dirty-bit note: restore leaves restored shared-anon pages clean, so the first post-restore delta copies and reads only pages written since, as a `(live)` delta does."
+    );
+    println!(
+        "{:<38} | {:<15} | {:<29} | {:<29} | {:>11} | {:>11}",
+        "Case", "Workload", "STW Pause [ms]", "Commit [ms]", "ReadB", "WriteB"
+    );
+    println!(
+        "{:-<38}-+-{:-<15}-+-{:-<29}-+-{:-<29}-+-{:-<11}-+-{:-<11}",
+        "", "", "", "", "", ""
+    );
+    for d in &delta_rows {
+        let (sm, sn, sx) = d.stw_ms;
+        let (cm, cn, cx) = d.commit_ms;
+        println!(
+            "{:<38} | {:<15} | {:>8.3} [{:>8.3}..{:>8.3}] | {:>8.3} [{:>8.3}..{:>8.3}] | {:>11} | {:>11}",
+            d.label, d.workload, sm, sn, sx, cm, cn, cx, d.read_b, d.write_b
+        );
+    }
+}
+
 fn main() {
     static HOST: OnceLock<BenchHost> = OnceLock::new();
     let h = HOST.get_or_init(BenchHost::new);
     let _ = init_host(h);
 
+    let selector = std::env::args()
+        .skip(1)
+        .find(|a| a != "--bench")
+        .unwrap_or_else(|| "all".to_string());
+    let run_section = |names: &[&str]| selector == "all" || names.contains(&selector.as_str());
+    let known = [
+        "all",
+        "1",
+        "write-amp",
+        "2",
+        "depth-restore",
+        "3",
+        "pause",
+        "4",
+        "live-task",
+        "5",
+        "private-file",
+        "6",
+        "shared-anon",
+    ];
+    if !known.contains(&selector.as_str()) {
+        eprintln!(
+            "unknown section {selector:?}; expected one of: all, 1/write-amp, 2/depth-restore, 3/pause, 4/live-task, 5/private-file, 6/shared-anon"
+        );
+        std::process::exit(2);
+    }
+
     println!(
         "=== rvisor-warden-snapshot Issue #100 & M3 Benchmark (3 trials, medians & [min..max] spread) ==="
     );
 
-    println!(
-        "\n--- Section 1: Delta Write Amplification & False-Dirt Filtering (1 MiB true change + 256 KiB false dirt) ---"
-    );
-    println!(
-        "{:<8} | {:<9} | {:<6} | {:>10} | {:>10} | {:>9} | {:>7} | {:>7} | {:>10} | {:<24} | {:<21}",
-        "Size",
-        "Pattern",
-        "FDFltr",
-        "ChangedB",
-        "DataWrB",
-        "IndexWrB",
-        "TotAmp",
-        "FDFltrd",
-        "NodesW/Reu",
-        "STW Pause (med [spread])",
-        "BgCommit (med [spread])"
-    );
-    println!(
-        "{:-<8}-+-{:-<9}-+-{:-<6}-+-{:-<10}-+-{:-<10}-+-{:-<9}-+-{:-<7}-+-{:-<7}-+-{:-<10}-+-{:-<24}-+-{:-<21}",
-        "", "", "", "", "", "", "", "", "", "", ""
-    );
+    if run_section(&["1", "write-amp"]) {
+        println!(
+            "\n--- Section 1: Delta Write Amplification & False-Dirt Filtering (1 MiB true change + 256 KiB false dirt) ---"
+        );
+        println!(
+            "{:<8} | {:<9} | {:<6} | {:>10} | {:>10} | {:>9} | {:>7} | {:>7} | {:>10} | {:<24} | {:<21}",
+            "Size",
+            "Pattern",
+            "FDFltr",
+            "ChangedB",
+            "DataWrB",
+            "IndexWrB",
+            "TotAmp",
+            "FDFltrd",
+            "NodesW/Reu",
+            "STW Pause (med [spread])",
+            "BgCommit (med [spread])"
+        );
+        println!(
+            "{:-<8}-+-{:-<9}-+-{:-<6}-+-{:-<10}-+-{:-<10}-+-{:-<9}-+-{:-<7}-+-{:-<7}-+-{:-<10}-+-{:-<24}-+-{:-<21}",
+            "", "", "", "", "", "", "", "", "", "", ""
+        );
 
-    for size_mib in [16usize, 64] {
-        for pattern in [DirtyPattern::Clustered, DirtyPattern::Scattered] {
-            for filter_fd in [true, false] {
-                run_write_amp_bench(size_mib, pattern, filter_fd);
+        for size_mib in [16usize, 64] {
+            for pattern in [DirtyPattern::Clustered, DirtyPattern::Scattered] {
+                for filter_fd in [true, false] {
+                    run_write_amp_bench(size_mib, pattern, filter_fd);
+                }
             }
         }
     }
 
-    run_depth_restore_bench(false);
-    run_depth_restore_bench(true);
+    if run_section(&["2", "depth-restore"]) {
+        run_depth_restore_bench(false);
+        run_depth_restore_bench(true);
+    }
 
-    println!(
-        "\n--- Section 3: STW Pause Breakdown (1024-row Table + Guest Memory) vs Async Background Commit ---"
-    );
-    println!(
-        "{:<8} | {:<9} | {:>12} | {:>13} | {:<26} | {:<24} | {:>6}",
-        "Size",
-        "Dirty",
-        "TableDump",
-        "WP+Freeze",
-        "Total STW (med [spread])",
-        "BgCommit (med [spread])",
-        "Pause%"
-    );
-    println!(
-        "{:-<8}-+-{:-<9}-+-{:-<12}-+-{:-<13}-+-{:-<26}-+-{:-<24}-+-{:-<6}",
-        "", "", "", "", "", "", ""
-    );
-    run_pause_breakdown_bench(16, 1);
-    run_pause_breakdown_bench(16, 4);
-    run_pause_breakdown_bench(64, 4);
-    run_pause_breakdown_bench(64, 16);
+    if run_section(&["3", "pause"]) {
+        println!(
+            "\n--- Section 3: STW Pause Breakdown (1024-row Table + Guest Memory) vs Async Background Commit ---"
+        );
+        println!(
+            "{:<8} | {:<9} | {:>12} | {:>13} | {:<26} | {:<24} | {:>6}",
+            "Size",
+            "Dirty",
+            "TableDump",
+            "WP+Freeze",
+            "Total STW (med [spread])",
+            "BgCommit (med [spread])",
+            "Pause%"
+        );
+        println!(
+            "{:-<8}-+-{:-<9}-+-{:-<12}-+-{:-<13}-+-{:-<26}-+-{:-<24}-+-{:-<6}",
+            "", "", "", "", "", "", ""
+        );
+        run_pause_breakdown_bench(16, 1);
+        run_pause_breakdown_bench(16, 4);
+        run_pause_breakdown_bench(64, 4);
+        run_pause_breakdown_bench(64, 16);
+    }
 
-    println!(
-        "\n--- Section 4: STW Pause & Manifest Size With One Live Task (4 KiB space, {TASK_TRIALS} trials) ---"
-    );
-    println!(
-        "{:<34} | {:<26} | {:>9}",
-        "Task", "Total STW (med [spread])", "ManifestB"
-    );
-    println!("{:-<34}-+-{:-<26}-+-{:-<9}", "", "", "");
-    run_live_task_bench("default signal state", false);
-    run_live_task_bench("15 handlers, 3 blocked, 10 pending", true);
+    if run_section(&["4", "live-task"]) {
+        println!(
+            "\n--- Section 4: STW Pause & Manifest Size With One Live Task (4 KiB space, {TASK_TRIALS} trials) ---"
+        );
+        println!(
+            "{:<34} | {:<26} | {:>9}",
+            "Task", "Total STW (med [spread])", "ManifestB"
+        );
+        println!("{:-<34}-+-{:-<26}-+-{:-<9}", "", "", "");
+        run_live_task_bench("default signal state", false);
+        run_live_task_bench("15 handlers, 3 blocked, 10 pending", true);
+    }
 
-    println!(
-        "\n--- Section 5: Clean MAP_PRIVATE File Mapping, Then pwrite Over It ({TASK_TRIALS} trials) ---"
-    );
-    println!(
-        "{:<8} | {:<26} | {:<28}",
-        "Mapped", "Total STW (med [spread])", "First pwrite (med [spread])"
-    );
-    println!("{:-<8}-+-{:-<26}-+-{:-<28}", "", "", "");
-    run_private_file_bench(16);
-    run_private_file_bench(1024);
+    if run_section(&["5", "private-file"]) {
+        println!(
+            "\n--- Section 5: Clean MAP_PRIVATE File Mapping, Then pwrite Over It ({TASK_TRIALS} trials) ---"
+        );
+        println!(
+            "{:<8} | {:<26} | {:<28}",
+            "Mapped", "Total STW (med [spread])", "First pwrite (med [spread])"
+        );
+        println!("{:-<8}-+-{:-<26}-+-{:-<28}", "", "", "");
+        run_private_file_bench(16);
+        run_private_file_bench(1024);
+    }
+
+    if run_section(&["6", "shared-anon"]) {
+        run_shared_anon_section();
+    }
 }

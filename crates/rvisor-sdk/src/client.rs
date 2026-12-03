@@ -35,7 +35,7 @@ use crate::types::{
     IngressRouteRecord, IssuedApiKey, IssuedServiceToken, RevokedServiceToken, SandboxInfo,
     ServiceTokenList, SnapshotRequest, SnapshotResponse, TenantQuotaSnapshot, TenantRecord,
     TerminateOutcome, TerminateResponse, UpsertIngressRouteRequest, WaitOptions, WorkerInfo,
-    attach_ticket_request_to_json, attach_ticket_response_from_json, encode_hex, format_job_id,
+    attach_ticket_request_to_json, attach_ticket_response_from_json, encode_hex,
     generate_request_id, parse_kv_lines, validate_path_segment, validate_snapshot_manifest_digest,
 };
 use crate::workflows::{
@@ -48,6 +48,27 @@ use crate::workflows::{
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
+// Covers API overhead around exec, by the names in `crates/rvisor-infra-api/src`: locate_worker
+// wait (`DEFAULT_WAIT_TIMEOUT_MS` = 10 s, `routes.rs`) + worker connect/write
+// (`DEFAULT_WORKER_RPC_TIMEOUT` = 5 s each, `lib.rs`) + `worker_read_timeout` margin
+// (`DEFAULT_WORKER_RPC_TIMEOUT` = 5 s + `WORKER_EXEC_BUDGET_MARGIN` = 10 s, `exec.rs`) = 35 s;
+// plus `SNAPSHOT_RPC_TIMEOUT` (45 s, `routes.rs`) = 80 s when `snapshot` is set.
+const EXEC_READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(40);
+const EXEC_SNAPSHOT_READ_TIMEOUT_MARGIN: Duration = Duration::from_secs(60);
+
+fn exec_read_timeout(
+    client_request_timeout: Duration,
+    timeout_ms: Option<u64>,
+    snapshot: bool,
+) -> Duration {
+    let mut timeout =
+        Duration::from_millis(timeout_ms.unwrap_or(rvisor_protocol::DEFAULT_EXEC_TIMEOUT_MS))
+            .saturating_add(EXEC_READ_TIMEOUT_MARGIN);
+    if snapshot {
+        timeout = timeout.saturating_add(EXEC_SNAPSHOT_READ_TIMEOUT_MARGIN);
+    }
+    timeout.max(client_request_timeout)
+}
 
 /// Resolve the API base URL from an environment lookup function using canonical Issue #4 precedence:
 /// `RVISOR_API_URL`, then `RVISOR_GATEWAY_URL`, then `RVISOR_PLATFORM_GATEWAY_URL`.
@@ -406,7 +427,7 @@ impl Client {
         id: JobId,
         req: &AttachTicketRequest,
     ) -> Result<AttachTicketResponse> {
-        let path = format!("/v1/sandboxes/{}/attach-ticket", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/attach-ticket", id);
         let payload = attach_ticket_request_to_json(req).to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
@@ -422,6 +443,9 @@ impl Client {
     ///
     /// Automatically generates a fresh 16-byte `request_id` if none was set on `req`,
     /// sending it both in the JSON payload and as the `Idempotency-Key` header.
+    /// If a resume or clone over RVRP is accepted and the API then cannot read the sandbox, the
+    /// returned info holds what the readiness wait observed (pending without a wait) and its
+    /// `last_snapshot` is `None` even if one exists; [`Self::get_sandbox`] gives the current value.
     pub fn create_sandbox(&self, req: &CreateSandboxRequest) -> Result<SandboxInfo> {
         req.validate()?;
         let request_id = req.request_id.unwrap_or_else(generate_request_id);
@@ -470,8 +494,8 @@ impl Client {
                 }
                 .encode();
                 let raw = rpc.call(METHOD_RESTORE_SANDBOX, &body, "RestoreSandbox")?;
-                let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
-                return Ok(info_from_create(&resp, req.tier, preemption_outcome));
+                let resp = edge::RestoreSandboxResponse::decode(&raw).map_err(proto_error)?;
+                return Ok(info_from_record(&resp.sandbox));
             }
         }
         let idempotency_key = encode_hex(&request_id);
@@ -500,7 +524,10 @@ impl Client {
     /// Resume a stopped sandbox keeping its `job_id` (`mode="resume"`).
     ///
     /// When `manifest_digest` is `None`, the control plane defaults to the sandbox's recorded
-    /// `last_snapshot` (Issue #402).
+    /// `last_snapshot` (Issue #402). Resuming a sandbox that exited for good returns
+    /// `409 resume_conflict` over HTTP. A named digest sent over RVRP returns
+    /// `FailedPrecondition` (shown as `409 failed_precondition`). [`Self::clone_sandbox`]
+    /// starts a new sandbox from its snapshot.
     pub fn resume_sandbox(
         &self,
         id: JobId,
@@ -519,7 +546,7 @@ impl Client {
         self.resume_sandbox(id, None)
     }
 
-    /// `GET /v1/sandboxes/<shard>:<sequence>`
+    /// `GET /v1/sandboxes/<job_id>`
     pub fn get_sandbox(&self, id: JobId) -> Result<SandboxInfo> {
         if let Some(rpc) = &self.rpc {
             let body = GetSandboxRequest {
@@ -531,7 +558,7 @@ impl Client {
             let rec = SandboxRecord::decode(&raw).map_err(proto_error)?;
             return Ok(info_from_record(&rec));
         }
-        let path = format!("/v1/sandboxes/{}", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}", id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         parse_sandbox_response(&resp)
@@ -601,7 +628,7 @@ impl Client {
         items.iter().map(WorkerInfo::from_json_value).collect()
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/terminate`
+    /// `POST /v1/sandboxes/<job_id>/terminate`
     pub fn terminate_sandbox(&self, id: JobId, grace_ms: Option<u64>) -> Result<TerminateResponse> {
         if let Some(rpc) = &self.rpc {
             let body = TerminateSandboxRequest {
@@ -619,7 +646,7 @@ impl Client {
                 status: terminate_outcome(resp.status),
             });
         }
-        let path = format!("/v1/sandboxes/{}/terminate", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/terminate", id);
         let payload = match grace_ms {
             Some(ms) => {
                 let mut obj = JsonObject::new();
@@ -653,10 +680,13 @@ impl Client {
         }
     }
 
-    /// Create a sandbox and request its console on the same HTTP connection.
-    /// An older server, a pending job, or a busy relay may return a plain create response.
-    /// In that case the caller owns the returned job and can attach to it separately.
-    pub fn create_with_console(
+    /// Interactive create request for a sandbox and its console.
+    ///
+    /// Sends the same create body as [`Self::create_sandbox`] and asks the server to
+    /// switch the connection to the console protocol. After a `101`, the session reads
+    /// guest output directly from this connection. A plain create response returns
+    /// the created job's ID and `None` so the caller can attach to that job.
+    pub fn create_interactive_sandbox(
         &self,
         req: &CreateSandboxRequest,
         options: &AttachOptions,
@@ -699,14 +729,14 @@ impl Client {
         }
     }
 
-    /// `GET /v1/sandboxes/<shard>:<sequence>/attach`, upgraded to `rvisor-console/1`.
+    /// `GET /v1/sandboxes/<job_id>/attach`, upgraded to `rvisor-console/1`.
     ///
     /// The session owns its own connection. A sandbox without a console or not yet placed
     /// answers `409`; a server without the route answers `404` or `501`.
     pub fn attach_console(&self, id: JobId, options: &AttachOptions) -> Result<ConsoleSession> {
         let path = format!(
             "/v1/sandboxes/{}/attach?offset={}&kill_on_close={}",
-            format_job_id(id),
+            id,
             options.offset,
             u8::from(options.kill_on_close)
         );
@@ -722,10 +752,10 @@ impl Client {
         }
     }
 
-    /// `GET /v1/sandboxes/<shard>:<sequence>/output?offset=<n>`: what the sandbox wrote, from
+    /// `GET /v1/sandboxes/<job_id>/output?offset=<n>`: what the sandbox wrote, from
     /// `offset`, while it runs and after it exits for as long as the worker remembers it.
     pub fn sandbox_output(&self, id: JobId, offset: u64) -> Result<SandboxOutput> {
-        let path = format!("/v1/sandboxes/{}/output?offset={offset}", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/output?offset={offset}", id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let header_u64 = |name: &str| resp.header(name).and_then(|v| v.trim().parse::<u64>().ok());
@@ -759,7 +789,7 @@ impl Client {
                 if now >= dl {
                     return Err(Error::Timeout(format!(
                         "sandbox {} did not exit within {:?}",
-                        format_job_id(id),
+                        id,
                         options.timeout.unwrap_or_default()
                     )));
                 }
@@ -771,20 +801,34 @@ impl Client {
         }
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/exec` (M2+; returns [`Error::NotImplemented`] on `501`).
+    /// `POST /v1/sandboxes/<job_id>/exec` (M2+; non-idempotent, never retried).
+    ///
+    /// Validates `req.timeout_ms` (`1..=MAX_EXEC_TIMEOUT_MS` when set) before sending and waits
+    /// at least `resolved_timeout_ms + 40 s` (`+ 60 s` more when `req.snapshot` is true), never
+    /// shortening the client's configured request timeout. Maps `408 exec_timeout` to
+    /// [`Error::ExecTimeout`], sandbox-not-running `409`s to [`Error::SandboxNotRunning`],
+    /// `exec_limit` / `payload_too_large` / `413` to [`Error::ExecLimit`], `422 exec_failed` to
+    /// [`Error::ExecFailed`], `503 exec_busy` to [`Error::ExecBusy`] (exposing `retry_after_s`),
+    /// and `501` to [`Error::NotImplemented`].
     pub fn exec_sandbox(&self, id: JobId, req: &ExecRequest) -> Result<ExecResponse> {
-        let path = format!("/v1/sandboxes/{}/exec", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/exec", id);
         let payload = req.to_json_value()?.to_json_string();
         let headers = [("Content-Type", "application/json")];
-        let resp = self
-            .http()?
-            .request("POST", &path, &headers, Some(payload.as_bytes()))?;
-        ensure_success(&path, &resp, &[200])?;
+        let http = self.http()?;
+        let read_timeout = exec_read_timeout(http.request_timeout(), req.timeout_ms, req.snapshot);
+        let resp = http.request_with_read_timeout(
+            "POST",
+            &path,
+            &headers,
+            Some(payload.as_bytes()),
+            read_timeout,
+        )?;
+        ensure_exec_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
         ExecResponse::from_json_value(&val)
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/snapshot` (or `RVRP` `SnapshotSandbox` for `fork`/`stop`).
+    /// `POST /v1/sandboxes/<job_id>/snapshot` (or `RVRP` `SnapshotSandbox` for `fork`/`stop`).
     pub fn snapshot_sandbox(&self, id: JobId, req: &SnapshotRequest) -> Result<SnapshotResponse> {
         if let Some(rpc) = &self.rpc {
             if let Some(rpc_mode) = to_rpc_snapshot_mode(req.mode) {
@@ -814,7 +858,7 @@ impl Client {
                 });
             }
         }
-        let path = format!("/v1/sandboxes/{}/snapshot", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/snapshot", id);
         let payload = req.to_json_value().to_json_string();
         let headers = [("Content-Type", "application/json")];
         let resp = self
@@ -870,9 +914,9 @@ impl Client {
         }
     }
 
-    /// `POST /v1/sandboxes/<shard>:<sequence>/fork` (M3+; returns [`Error::NotImplemented`] on `501`).
+    /// `POST /v1/sandboxes/<job_id>/fork` (M3+; returns [`Error::NotImplemented`] on `501`).
     pub fn fork_sandbox(&self, id: JobId, req: &ForkRequest) -> Result<SandboxInfo> {
-        let path = format!("/v1/sandboxes/{}/fork", format_job_id(id));
+        let path = format!("/v1/sandboxes/{}/fork", id);
         let request_id = req.request_id.unwrap_or_else(generate_request_id);
         let idempotency_key = encode_hex(&request_id);
         let payload = req.to_json_value(request_id).to_json_string();
@@ -896,9 +940,9 @@ impl Client {
         FrontendSandboxesResponse::from_json_value(&val)
     }
 
-    /// `GET /v1/frontend/sandboxes/<shard>:<sequence>` — read-only JSON display view of one sandbox.
+    /// `GET /v1/frontend/sandboxes/<job_id>` — read-only JSON display view of one sandbox.
     pub fn frontend_sandbox(&self, id: JobId) -> Result<FrontendSandboxResponse> {
-        let path = format!("/v1/frontend/sandboxes/{}", format_job_id(id));
+        let path = format!("/v1/frontend/sandboxes/{}", id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
         ensure_success(&path, &resp, &[200])?;
         let val = parse_json(resp.body_str()?.trim())?;
@@ -959,7 +1003,7 @@ impl Client {
         let seg = validate_path_segment(alias, "alias")?;
         let path = format!("/v1/aliases/{seg}");
         let mut obj = JsonObject::new();
-        obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
         if let Some(nid) = network_id {
             obj.insert("network_id".into(), JsonValue::from(nid));
         }
@@ -1596,12 +1640,10 @@ fn rpc_can_create(req: &CreateSandboxRequest) -> bool {
         && req.constraints.is_none()
 }
 
-/// `RVRP` `RestoreSandbox` handles `clone` and `resume` requests that carry a `manifest_digest`
-/// and no HTTP-only fields (`runtime != rvisor`, `spec_digest`, `image_digest`, `image`,
-/// `shape_class`, `deadline_unix_ms`, `within_ms`, `argv`, `env`, `tty`, `constraints`).
+/// `RestoreSandbox` handles clones and resumes that use only RVRP fields.
 fn rpc_can_restore(req: &CreateSandboxRequest) -> bool {
     let valid_mode_and_id = match req.mode {
-        CreateMode::Clone => req.job_id.is_none(),
+        CreateMode::Clone => req.job_id.is_none() && req.manifest_digest.is_some(),
         CreateMode::Resume => req.job_id.is_some_and(|id| !id.is_zero()),
         CreateMode::Create => false,
     };
@@ -1609,7 +1651,6 @@ fn rpc_can_restore(req: &CreateSandboxRequest) -> bool {
         && req
             .runtime
             .is_none_or(|rt| rt == rvisor_protocol::JobRuntime::Rvisor)
-        && req.manifest_digest.is_some()
         && req.spec_digest.is_none()
         && req.image_digest.is_none()
         && req.image.is_none()
@@ -1632,13 +1673,108 @@ fn parse_sandbox_response(resp: &HttpResponse) -> Result<SandboxInfo> {
     }
 }
 
+fn is_sandbox_not_running_code(code: &str) -> bool {
+    matches!(
+        code,
+        "sandbox_exited"
+            | "sandbox_not_ready"
+            | "job_not_placed"
+            | "worker_job_not_found"
+            | "stale_placement"
+            | "not_running"
+    )
+}
+
+fn parse_ascii_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
 pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16]) -> Result<()> {
+    ensure_success_with(path, resp, ok_statuses, false)
+}
+
+fn ensure_exec_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16]) -> Result<()> {
+    ensure_success_with(path, resp, ok_statuses, true)
+}
+
+fn ensure_success_with(
+    path: &str,
+    resp: &HttpResponse,
+    ok_statuses: &[u16],
+    is_exec: bool,
+) -> Result<()> {
     if ok_statuses.contains(&resp.status) {
         return Ok(());
     }
 
     let raw_body = String::from_utf8_lossy(&resp.body).trim().to_owned();
-    let (error_code, message) = extract_error_fields(&raw_body, resp.header("content-type"));
+    let (error_code, message, timeout_ms) =
+        extract_error_fields(&raw_body, resp.header("content-type"));
+
+    // Match by structured `error.code` first, then fall back to HTTP status.
+    if let Some(code) = error_code.as_deref() {
+        match code {
+            "exec_timeout" => {
+                return Err(Error::ExecTimeout {
+                    status: resp.status,
+                    code: error_code,
+                    message,
+                    timeout_ms,
+                    body: raw_body,
+                });
+            }
+            c if is_sandbox_not_running_code(c) => {
+                return Err(Error::SandboxNotRunning {
+                    status: resp.status,
+                    code: error_code,
+                    message,
+                    body: raw_body,
+                });
+            }
+            "exec_limit" => {
+                return Err(Error::ExecLimit {
+                    status: resp.status,
+                    code: error_code,
+                    message,
+                    body: raw_body,
+                });
+            }
+            "payload_too_large" if is_exec => {
+                return Err(Error::ExecLimit {
+                    status: resp.status,
+                    code: error_code,
+                    message,
+                    body: raw_body,
+                });
+            }
+            // The API reuses `exec_failed` on HTTP 500 for unexpected errnos; only 422 means
+            // the guest could not start the command.
+            "exec_failed" if resp.status == 422 => {
+                return Err(Error::ExecFailed {
+                    status: resp.status,
+                    code: error_code,
+                    message,
+                    body: raw_body,
+                });
+            }
+            "exec_busy" => {
+                let retry_after_s = resp
+                    .header("retry-after")
+                    .and_then(|v| parse_ascii_u64(v.trim()));
+                return Err(Error::ExecBusy {
+                    status: resp.status,
+                    code: error_code,
+                    message,
+                    retry_after_s,
+                    body: raw_body,
+                });
+            }
+            _ => {}
+        }
+    }
 
     match resp.status {
         404 => Err(Error::NotFound {
@@ -1653,6 +1789,12 @@ pub(crate) fn ensure_success(path: &str, resp: &HttpResponse, ok_statuses: &[u16
                 next_revision,
             })
         }
+        413 if is_exec => Err(Error::ExecLimit {
+            status: 413,
+            code: error_code,
+            message,
+            body: raw_body,
+        }),
         501 => Err(Error::NotImplemented {
             path: path.to_owned(),
             message,
@@ -1698,13 +1840,17 @@ fn extract_conflict_next_revision(body: &str, message: &str) -> Option<u64> {
     None
 }
 
-fn extract_error_fields(body: &str, _content_type: Option<&str>) -> (Option<String>, String) {
+fn extract_error_fields(
+    body: &str,
+    _content_type: Option<&str>,
+) -> (Option<String>, String, Option<u64>) {
     if body.starts_with('{')
         && let Ok(val) = parse_json(body)
         && let Some(obj) = val.as_object()
     {
         let code = obj
             .get("error")
+            .or_else(|| obj.get("code"))
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
         let msg = obj
@@ -1714,14 +1860,71 @@ fn extract_error_fields(body: &str, _content_type: Option<&str>) -> (Option<Stri
             .and_then(JsonValue::as_str)
             .unwrap_or(body)
             .to_owned();
-        return (code, msg);
+        let timeout_ms = obj.get("timeout_ms").and_then(JsonValue::as_u64);
+        return (code, msg, timeout_ms);
     }
     if body.contains('=') {
         let kv = parse_kv_lines(body);
         if let Some(err) = kv.get("error") {
             let msg = kv.get("message").cloned().unwrap_or_else(|| err.clone());
-            return (Some(err.clone()), msg);
+            let timeout_ms = kv.get("timeout_ms").and_then(|v| parse_ascii_u64(v));
+            return (Some(err.clone()), msg, timeout_ms);
         }
     }
-    (None, body.to_owned())
+    (None, body.to_owned(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_read_timeout_respects_margins_snapshot_and_client_timeout() {
+        let short = Duration::from_secs(30);
+        // Without snapshot: resolved + 40 s (client timeout 30 s is smaller).
+        assert_eq!(
+            exec_read_timeout(short, None, false),
+            Duration::from_secs(100)
+        );
+        assert_eq!(
+            exec_read_timeout(short, Some(1), false),
+            Duration::from_millis(40_001)
+        );
+        assert_eq!(
+            exec_read_timeout(short, Some(5_000), false),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            exec_read_timeout(short, Some(rvisor_protocol::MAX_EXEC_TIMEOUT_MS), false),
+            Duration::from_secs(3_640)
+        );
+
+        // With snapshot: resolved + 40 s + 60 s = resolved + 100 s.
+        assert_eq!(
+            exec_read_timeout(short, None, true),
+            Duration::from_secs(160)
+        );
+        assert_eq!(
+            exec_read_timeout(short, Some(1), true),
+            Duration::from_millis(100_001)
+        );
+        assert_eq!(
+            exec_read_timeout(short, Some(5_000), true),
+            Duration::from_secs(105)
+        );
+        assert_eq!(
+            exec_read_timeout(short, Some(rvisor_protocol::MAX_EXEC_TIMEOUT_MS), true),
+            Duration::from_secs(3_700)
+        );
+
+        // Larger caller-configured client timeout is never shortened.
+        let large = Duration::from_secs(150);
+        assert_eq!(exec_read_timeout(large, None, false), large);
+        assert_eq!(exec_read_timeout(large, Some(5_000), false), large);
+        assert_eq!(exec_read_timeout(large, Some(5_000), true), large);
+        assert_eq!(
+            exec_read_timeout(large, None, true),
+            Duration::from_secs(160)
+        );
+    }
 }

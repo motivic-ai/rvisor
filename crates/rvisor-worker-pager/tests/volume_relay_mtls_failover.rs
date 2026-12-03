@@ -139,13 +139,25 @@ fn encode_open_session(
     job_id: JobId,
     placement_epoch: PlacementEpoch,
 ) -> Vec<u8> {
+    encode_open_session_with_tenant(corr_id, volume_id, 0, job_id, placement_epoch)
+}
+
+fn encode_open_session_with_tenant(
+    corr_id: u64,
+    volume_id: u64,
+    tenant_id: u64,
+    job_id: JobId,
+    placement_epoch: PlacementEpoch,
+) -> Vec<u8> {
     VolumeMessage::Request(VolumeRequestEnvelope {
         session_id: 0,
         seq: 0,
         request: VolumeRequest::OpenSession {
             volume_id,
+            tenant_id,
             job_id,
             placement_epoch,
+            client_instance: 0,
             held_leases: Vec::new(),
         },
     })
@@ -180,6 +192,19 @@ enum MockAction {
     NotLeader(Option<String>),
     /// Serve `OpenSession` (returning `session_id`) and `Lookup` (returning dummy attr).
     Leader { session_id: u64 },
+    /// Enforce `(volume_id -> expected_tenant_id)` on `OpenSession`, recording every observed
+    /// `(volume_id, tenant_id)`, and serve `PollRecalls` / `AnnouncePause` / `Lookup`.
+    TenantEnforcing {
+        owners: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
+        next_session_id: Arc<std::sync::atomic::AtomicU64>,
+        seen_opens: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+    },
+    /// Pause `OpenSession` after reading the request until `release` is signaled, then return `session_id`.
+    DelayedOpenSession {
+        session_id: u64,
+        arrived: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    },
     /// Read one request frame and immediately drop the connection (simulating mid-flight crash).
     CrashMidFlight,
 }
@@ -371,6 +396,119 @@ fn handle_mock_conn(
                     message: text,
                 }))
             }
+            MockAction::TenantEnforcing {
+                owners,
+                next_session_id,
+                seen_opens,
+            } => match msg {
+                VolumeMessage::Request(VolumeRequestEnvelope {
+                    request:
+                        VolumeRequest::OpenSession {
+                            volume_id,
+                            tenant_id,
+                            ..
+                        },
+                    ..
+                }) => {
+                    seen_opens.lock().unwrap().push((volume_id, tenant_id));
+                    match owners.lock().unwrap().get(&volume_id).copied() {
+                        Some(owner) if owner == tenant_id => {
+                            let sid = next_session_id.fetch_add(1, Ordering::Relaxed);
+                            VolumeMessage::Response(Ok(VolumeResponse::SessionOpened {
+                                session_id: sid,
+                                leader_term: LeaderTerm(1),
+                                revoked_leases: Vec::new(),
+                            }))
+                        }
+                        Some(_) | None => VolumeMessage::Response(Err(WireVolumeError {
+                            code: rvisor_warden_volume::wire_code::NO_SUCH_VOLUME,
+                            message: format!("no such volume: {volume_id}"),
+                        })),
+                    }
+                }
+                VolumeMessage::Request(VolumeRequestEnvelope {
+                    request: VolumeRequest::PollRecalls { .. },
+                    ..
+                }) => VolumeMessage::Response(Ok(VolumeResponse::Recalls {
+                    notices: Vec::new(),
+                })),
+                VolumeMessage::Request(VolumeRequestEnvelope {
+                    request: VolumeRequest::AnnouncePause { .. },
+                    ..
+                }) => VolumeMessage::Response(Ok(VolumeResponse::Unit)),
+                VolumeMessage::Request(VolumeRequestEnvelope {
+                    request: VolumeRequest::Lookup { .. },
+                    ..
+                }) => VolumeMessage::Response(Ok(VolumeResponse::Attr {
+                    attr: InodeAttr {
+                        symlink_target: None,
+                        inode: 100,
+                        parent: ROOT_INODE,
+                        kind: FileKind::Regular,
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        size: 4096,
+                        nlink: 1,
+                        mtime_unix_ms: 1_234,
+                        atime_unix_ms: 1_234,
+                    },
+                })),
+                other => VolumeMessage::Response(Err(WireVolumeError {
+                    code: 20,
+                    message: format!("unexpected mock request: {other:?}"),
+                })),
+            },
+            MockAction::DelayedOpenSession {
+                session_id,
+                arrived,
+                release,
+            } => match msg {
+                VolumeMessage::Request(VolumeRequestEnvelope {
+                    request: VolumeRequest::OpenSession { .. },
+                    ..
+                }) => {
+                    {
+                        let (lock, cv) = &*arrived;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    {
+                        let (lock, cv) = &*release;
+                        let mut ready = lock.lock().unwrap();
+                        while !*ready {
+                            ready = cv.wait(ready).unwrap();
+                        }
+                    }
+                    VolumeMessage::Response(Ok(VolumeResponse::SessionOpened {
+                        session_id,
+                        leader_term: LeaderTerm(1),
+                        revoked_leases: Vec::new(),
+                    }))
+                }
+                VolumeMessage::Request(VolumeRequestEnvelope {
+                    request: VolumeRequest::Lookup { .. },
+                    ..
+                }) => VolumeMessage::Response(Ok(VolumeResponse::Attr {
+                    attr: InodeAttr {
+                        symlink_target: None,
+                        inode: 100,
+                        parent: ROOT_INODE,
+                        kind: FileKind::Regular,
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        size: 4096,
+                        nlink: 1,
+                        mtime_unix_ms: 1_234,
+                        atime_unix_ms: 1_234,
+                    },
+                })),
+                other => VolumeMessage::Response(Err(WireVolumeError {
+                    code: 20,
+                    message: format!("unexpected mock request: {other:?}"),
+                })),
+            },
             MockAction::Leader { session_id } => match msg {
                 VolumeMessage::Request(VolumeRequestEnvelope {
                     request: VolumeRequest::OpenSession { .. },
@@ -385,6 +523,7 @@ fn handle_mock_conn(
                     ..
                 }) => VolumeMessage::Response(Ok(VolumeResponse::Attr {
                     attr: InodeAttr {
+                        symlink_target: None,
                         inode: 100,
                         parent: ROOT_INODE,
                         kind: FileKind::Regular,
@@ -1023,4 +1162,328 @@ fn stalled_tls_handshake_respects_deadline_and_fails_over() {
         })
     ));
     assert_eq!(healthy.requests.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn volume_relay_stamps_authoritative_tenant_and_guards_non_session_rpcs() {
+    let vol_t7 = 700u64;
+    let vol_t8 = 800u64;
+    let owners = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    owners.lock().unwrap().insert(vol_t8, 8);
+    let seen_opens = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let srv = MockRvvmServer::start(
+        MockAction::TenantEnforcing {
+            owners: Arc::clone(&owners),
+            next_session_id: Arc::new(std::sync::atomic::AtomicU64::new(500)),
+            seen_opens: Arc::clone(&seen_opens),
+        },
+        None,
+    );
+
+    let relay = SocketVolumeRelayBackend::with_timeout(
+        VolumeRelayEndpoint::Tcp(srv.addr.to_string()),
+        Duration::from_secs(2),
+    );
+    let job_t8 = JobId::new(1, 88);
+    let job_t7 = JobId::new(1, 77);
+    let epoch = PlacementEpoch(1);
+
+    // 1. Sandbox registered for tenant 8 sends OpenSession with spoofed tenant_id = 7 for vol_t7
+    //    while vol_t7 does NOT exist yet, then again after vol_t7 is created for tenant 7.
+    //    Relay MUST overwrite tenant_id to 8 before forwarding, and both replies must be
+    //    byte-identical NO_SUCH_VOLUME error frames (no existence oracle).
+    let spoofed_open = encode_open_session_with_tenant(1, vol_t7, 7, job_t8, epoch);
+    let missing_reply = relay
+        .forward(job_t8, 8, epoch, vol_t7, 0, &spoofed_open)
+        .expect("relay forwards stamped OpenSession for missing volume");
+    owners.lock().unwrap().insert(vol_t7, 7);
+    let reply = relay
+        .forward(job_t8, 8, epoch, vol_t7, 0, &spoofed_open)
+        .expect("relay forwards stamped OpenSession and returns service error frame");
+    assert_eq!(
+        reply, missing_reply,
+        "wrong-tenant and missing-volume OpenSession replies must be byte-identical"
+    );
+    match decode_response(&reply) {
+        Err(err) => assert_eq!(
+            err.code,
+            rvisor_warden_volume::wire_code::NO_SUCH_VOLUME,
+            "expected NO_SUCH_VOLUME for spoofed frame, got: {err:?}"
+        ),
+        Ok(other) => panic!("expected NO_SUCH_VOLUME, got Ok({other:?})"),
+    }
+    assert_eq!(
+        seen_opens.lock().unwrap().as_slice(),
+        &[(vol_t7, 8), (vol_t7, 8)],
+        "relay MUST overwrite sandbox-supplied tenant_id=7 with registration tenant_id=8"
+    );
+
+    // 2. Tenant 8 opens its own volume (vol_t8) cleanly.
+    let open_t8 = encode_open_session_with_tenant(2, vol_t8, 0, job_t8, epoch);
+    let reply_t8 = relay
+        .forward(job_t8, 8, epoch, vol_t8, 0, &open_t8)
+        .expect("tenant 8 opening vol_t8 must succeed");
+    let t8_sid = match decode_response(&reply_t8) {
+        Ok(VolumeResponse::SessionOpened { session_id, .. }) => session_id,
+        other => panic!("expected SessionOpened for vol_t8, got: {other:?}"),
+    };
+
+    // 3. PollRecalls and AnnouncePause targeting vol_t7 from tenant 8 (both with session_id=0 and
+    //    with tenant 8's session_id from vol_t8) MUST be rejected by the relay with Unauthorized!
+    for sid in [0u64, t8_sid] {
+        let poll = VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: sid,
+            seq: 10 + sid,
+            request: VolumeRequest::PollRecalls {
+                volume_id: vol_t7,
+                job_id: job_t8,
+            },
+        })
+        .encode_frame(100 + sid)
+        .unwrap();
+        assert!(
+            matches!(
+                relay.forward(job_t8, 8, epoch, vol_t7, 10 + sid, &poll),
+                Err(PagerError::Unauthorized(_))
+            ),
+            "PollRecalls on vol_t7 without vol_t7 session (sid={sid}) must be Unauthorized"
+        );
+
+        let pause = VolumeMessage::Request(VolumeRequestEnvelope {
+            session_id: sid,
+            seq: 20 + sid,
+            request: VolumeRequest::AnnouncePause {
+                job_id: job_t8,
+                until_unix_ms: 9_999_999_999,
+            },
+        })
+        .encode_frame(200 + sid)
+        .unwrap();
+        assert!(
+            matches!(
+                relay.forward(job_t8, 8, epoch, vol_t7, 20 + sid, &pause),
+                Err(PagerError::Unauthorized(_))
+            ),
+            "AnnouncePause on vol_t7 without vol_t7 session (sid={sid}) must be Unauthorized"
+        );
+    }
+
+    // 4. Matching tenant 7 opens vol_t7 (even with placeholder tenant_id=0 in frame), and can
+    //    issue Lookup, PollRecalls, and AnnouncePause with its owned session_id.
+    let open_t7 = encode_open_session_with_tenant(3, vol_t7, 0, job_t7, epoch);
+    let reply_t7 = relay
+        .forward(job_t7, 7, epoch, vol_t7, 0, &open_t7)
+        .expect("tenant 7 opening vol_t7 must succeed");
+    let t7_sid = match decode_response(&reply_t7) {
+        Ok(VolumeResponse::SessionOpened { session_id, .. }) => session_id,
+        other => panic!("expected SessionOpened for vol_t7, got: {other:?}"),
+    };
+    assert_eq!(
+        seen_opens.lock().unwrap().as_slice(),
+        &[(vol_t7, 8), (vol_t7, 8), (vol_t8, 8), (vol_t7, 7)]
+    );
+
+    let lookup_t7 = encode_lookup(4, t7_sid, 1, "hello");
+    assert!(matches!(
+        decode_response(
+            &relay
+                .forward(job_t7, 7, epoch, vol_t7, 1, &lookup_t7)
+                .unwrap()
+        ),
+        Ok(VolumeResponse::Attr { .. })
+    ));
+
+    let poll_t7 = VolumeMessage::Request(VolumeRequestEnvelope {
+        session_id: t7_sid,
+        seq: 2,
+        request: VolumeRequest::PollRecalls {
+            volume_id: vol_t7,
+            job_id: job_t7,
+        },
+    })
+    .encode_frame(5)
+    .unwrap();
+    assert!(matches!(
+        decode_response(
+            &relay
+                .forward(job_t7, 7, epoch, vol_t7, 2, &poll_t7)
+                .unwrap()
+        ),
+        Ok(VolumeResponse::Recalls { .. })
+    ));
+
+    let pause_t7 = VolumeMessage::Request(VolumeRequestEnvelope {
+        session_id: t7_sid,
+        seq: 3,
+        request: VolumeRequest::AnnouncePause {
+            job_id: job_t7,
+            until_unix_ms: 9_999_999_999,
+        },
+    })
+    .encode_frame(6)
+    .unwrap();
+    assert!(matches!(
+        decode_response(
+            &relay
+                .forward(job_t7, 7, epoch, vol_t7, 3, &pause_t7)
+                .unwrap()
+        ),
+        Ok(VolumeResponse::Unit)
+    ));
+
+    // 5. Legacy RVVM v1 through v3 frames are rejected cleanly by the relay (no compatibility branch).
+    for legacy_ver in [1u16, 2u16, 3u16] {
+        let mut legacy_open = open_t7.clone();
+        legacy_open[4..6].copy_from_slice(&legacy_ver.to_le_bytes());
+        assert!(matches!(
+            relay.forward(job_t7, 7, epoch, vol_t7, 0, &legacy_open),
+            Err(PagerError::UnsupportedVersion {
+                found,
+                min: 4,
+                max: 4,
+            }) if found == legacy_ver
+        ));
+    }
+}
+
+#[test]
+fn volume_relay_boundary_checks_and_unregister_race() {
+    let vol_id = 700u64;
+    let job_id = JobId::new(1, 77);
+    let epoch = PlacementEpoch(1);
+
+    // 1. Boundary checks: truncated OpenSession (1 byte short of 34-byte body / 71-byte payload)
+    //    and trailing bytes / concatenated second RVVM frame are rejected before touching upstream.
+    let srv = MockRvvmServer::start(MockAction::Leader { session_id: 601 }, None);
+    let relay = SocketVolumeRelayBackend::with_timeout(
+        VolumeRelayEndpoint::Tcp(srv.addr.to_string()),
+        Duration::from_secs(2),
+    );
+    let valid_open = encode_open_session_with_tenant(1, vol_id, 7, job_id, epoch);
+
+    // (a) Truncated OpenSession body: 33 bytes (1 byte short of the 34-byte minimum; total 71 bytes).
+    let mut trunc_open = valid_open[..71].to_vec();
+    let trunc_body_len = (trunc_open.len() - 20) as u32;
+    trunc_open[8..12].copy_from_slice(&trunc_body_len.to_le_bytes());
+    assert!(
+        matches!(
+            relay.forward(job_id, 7, epoch, vol_id, 0, &trunc_open),
+            Err(PagerError::InvalidRequest(_))
+        ),
+        "truncated OpenSession (req_body.len()==33) must be rejected with InvalidRequest"
+    );
+
+    // (b) Trailing bytes and concatenated second RVVM frame in one relay payload.
+    let mut with_trailing = valid_open.clone();
+    with_trailing.push(0x00);
+    assert!(
+        matches!(
+            relay.forward(job_id, 7, epoch, vol_id, 0, &with_trailing),
+            Err(PagerError::InvalidRequest(_))
+        ),
+        "RVVM frame with trailing byte must be rejected with InvalidRequest"
+    );
+    let mut concatenated = valid_open.clone();
+    concatenated.extend_from_slice(&valid_open);
+    assert!(
+        matches!(
+            relay.forward(job_id, 7, epoch, vol_id, 0, &concatenated),
+            Err(PagerError::InvalidRequest(_))
+        ),
+        "concatenated second RVVM frame in one relay payload must be rejected with InvalidRequest"
+    );
+    assert_eq!(
+        srv.request_count(),
+        0,
+        "boundary-rejected frames must never reach the upstream volume server"
+    );
+
+    // (c) Previously owned session_id is refused after revoke_sandbox (unregister_sandbox).
+    let open_reply = relay
+        .forward(job_id, 7, epoch, vol_id, 0, &valid_open)
+        .expect("valid OpenSession succeeds");
+    assert!(matches!(
+        decode_response(&open_reply),
+        Ok(VolumeResponse::SessionOpened {
+            session_id: 601,
+            ..
+        })
+    ));
+    let lookup_ok = encode_lookup(2, 601, 1, "a");
+    assert!(
+        relay
+            .forward(job_id, 7, epoch, vol_id, 1, &lookup_ok)
+            .is_ok()
+    );
+
+    relay.revoke_sandbox(job_id);
+    let lookup_after_revoke = encode_lookup(3, 601, 2, "a");
+    assert!(
+        matches!(
+            relay.forward(job_id, 7, epoch, vol_id, 2, &lookup_after_revoke),
+            Err(PagerError::Unauthorized(_))
+        ),
+        "previously owned session_id must be refused after revoke_sandbox"
+    );
+
+    // 2. Race: revoke_sandbox (unregister_sandbox) racing an in-flight OpenSession must NOT leave
+    //    a stale session-ownership entry behind when the delayed OpenSession reply arrives.
+    let arrived = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let slow_srv = MockRvvmServer::start(
+        MockAction::DelayedOpenSession {
+            session_id: 901,
+            arrived: Arc::clone(&arrived),
+            release: Arc::clone(&release),
+        },
+        None,
+    );
+    let race_relay = Arc::new(SocketVolumeRelayBackend::with_timeout(
+        VolumeRelayEndpoint::Tcp(slow_srv.addr.to_string()),
+        Duration::from_secs(5),
+    ));
+    let race_relay_bg = Arc::clone(&race_relay);
+    let open_for_race = valid_open.clone();
+    let in_flight =
+        thread::spawn(move || race_relay_bg.forward(job_id, 7, epoch, vol_id, 0, &open_for_race));
+
+    // Wait until the mock volume server has received the OpenSession request.
+    {
+        let (lock, cv) = &*arrived;
+        let mut seen = lock.lock().unwrap();
+        while !*seen {
+            seen = cv.wait(seen).unwrap();
+        }
+    }
+
+    // Unregister / revoke the sandbox while OpenSession is still in-flight!
+    race_relay.revoke_sandbox(job_id);
+
+    // Now release the upstream reply so OpenSession completes.
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let race_reply = in_flight
+        .join()
+        .expect("in-flight OpenSession thread must not panic")
+        .expect("in-flight OpenSession returns upstream reply");
+    assert!(matches!(
+        decode_response(&race_reply),
+        Ok(VolumeResponse::SessionOpened {
+            session_id: 901,
+            ..
+        })
+    ));
+
+    // Session 901 must NOT have been inserted into SessionOwnership after revoke_sandbox!
+    let stale_lookup = encode_lookup(10, 901, 1, "stale");
+    assert!(
+        matches!(
+            race_relay.forward(job_id, 7, epoch, vol_id, 1, &stale_lookup),
+            Err(PagerError::Unauthorized(_))
+        ),
+        "in-flight OpenSession racing revoke_sandbox must not leave a stale session entry behind"
+    );
 }

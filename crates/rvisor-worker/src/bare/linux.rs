@@ -178,6 +178,8 @@ fn run_image_build_supervisor(args: &[String]) -> Result<(), String> {
                     attempt: start.attempt,
                     exit_code: 1,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 }
             } else {
                 build_outcome.to_exit_record(
@@ -345,6 +347,8 @@ fn exit_record(start: &WardenStartColdBoot, status: ExitStatus, forced: bool) ->
         attempt: start.attempt,
         exit_code,
         exited_at_unix_ms: now_unix_ms(),
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     }
 }
 
@@ -355,6 +359,16 @@ fn launch(args: &SupervisorArgs, start: &WardenStartColdBoot) -> Result<Child, S
     let spec = store
         .get_cold_boot_spec(&start.spec_blob)
         .map_err(|e| format!("spec blob: {e}"))?;
+    let mut unapplied = spec.options.set_names();
+    if spec.tty {
+        unapplied.insert(0, "tty");
+    }
+    if !unapplied.is_empty() {
+        return Err(format!(
+            "a bare job cannot apply these spec settings: {}",
+            unapplied.join(", ")
+        ));
+    }
     if spec.image.tag.class() != BlobClass::Data {
         return Err("a bare job's image must be a data blob holding its executable".into());
     }

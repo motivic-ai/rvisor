@@ -21,8 +21,9 @@ use rvisor_sdk::{
     JobTier, JsonObject, JsonValue, PlacementEpoch, PreemptionOutcome, RevokedServiceToken,
     SandboxExit, SandboxInfo, ServiceTokenList, ServiceTokenMetadata, ServiceTokenScope,
     SnapshotMode, SnapshotResponse, TerminateOutcome, TerminateResponse, WorkerInfo, encode_hex,
-    generate_request_id, parse_create_mode, parse_digest, parse_job_id, parse_job_runtime,
-    parse_job_tier, parse_json, parse_kv_lines, parse_preemption_outcome, parse_request_id,
+    format_worker_id, generate_request_id, parse_create_mode, parse_digest, parse_job_id,
+    parse_job_runtime, parse_job_tier, parse_json, parse_kv_lines, parse_preemption_outcome,
+    parse_request_id,
 };
 
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -283,7 +284,7 @@ impl SimState {
         digest_bytes[18] = mode as u8;
         let manifest_digest = encode_hex(&digest_bytes);
         self.snapshots
-            .insert(snapshot_id.clone(), manifest_digest.clone());
+            .insert(manifest_digest.clone(), snapshot_id.clone());
         (snapshot_id, manifest_digest)
     }
 
@@ -309,7 +310,7 @@ impl SimState {
             cpu_millis_available: Some(4000u32.saturating_sub(active.saturating_mul(250))),
             memory_mib_total: Some(4096),
             memory_mib_available: Some(4096u32.saturating_sub(active.saturating_mul(128))),
-            active_sandboxes: Some(active),
+            active_jobs: Some(active),
             capacity: Some(64),
             lease_term: Some(1),
             identity: Some("sim-worker-1".to_owned()),
@@ -1584,11 +1585,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
                 .ok_or_else(|| "`runtime` must be a string (`rvisor` or `bare`)".to_owned())?;
             fields.runtime = parse_job_runtime(s).map_err(|e| e.to_string())?;
         }
-        if let Some(s) = obj
-            .get("job_id")
-            .or_else(|| obj.get("sandbox_id"))
-            .and_then(JsonValue::as_str)
-        {
+        if let Some(s) = obj.get("job_id").and_then(JsonValue::as_str) {
             fields.job_id = Some(parse_job_id(s).map_err(|e| e.to_string())?);
         }
         fields.manifest_digest = obj
@@ -1640,7 +1637,7 @@ fn parse_create_fields(req: &ParsedRequest) -> Result<CreateFields, String> {
         if let Some(s) = kv.get("runtime") {
             fields.runtime = parse_job_runtime(s).map_err(|e| e.to_string())?;
         }
-        if let Some(s) = kv.get("job_id").or_else(|| kv.get("sandbox_id")) {
+        if let Some(s) = kv.get("job_id") {
             fields.job_id = Some(parse_job_id(s).map_err(|e| e.to_string())?);
         }
         fields.manifest_digest = kv.get("manifest_digest").cloned();
@@ -1849,7 +1846,7 @@ fn handle_create_sandbox(
                 worker_id: Some(1),
                 attempt: Some(Attempt(1)),
                 epoch: Some(PlacementEpoch(1)),
-                control_endpoint: Some(format!("sim://worker-1/{}:{}", id.shard, id.sequence)),
+                control_endpoint: Some(format!("sim://worker-1/{}", id)),
                 tier: Some(fields.tier),
                 batch_start_deadline_unix_ms: None,
                 preemption_outcome: Some(fields.preemption_outcome),
@@ -1903,6 +1900,24 @@ fn handle_create_sandbox(
                     "sandbox not found",
                 );
             };
+            if sb.state == "running" {
+                return RawResponse::error(
+                    wants_json,
+                    409,
+                    "Conflict",
+                    "conflict",
+                    &format!("job {target_id} is already live"),
+                );
+            }
+            if sb.state != "stopped" {
+                return RawResponse::error(
+                    wants_json,
+                    409,
+                    "Conflict",
+                    "resume_conflict",
+                    &format!("job {target_id} is {}, not stopped", sb.state),
+                );
+            }
             let next_epoch = sb.epoch.map_or(1, |e| e.0 + 1);
             sb.epoch = Some(PlacementEpoch(next_epoch));
             sb.state = "running".to_owned();
@@ -1969,7 +1984,12 @@ fn handle_list_workers(state: &SimState, wants_json: bool) -> RawResponse {
         let mut out = String::new();
         let _ = writeln!(out, "count={}", workers.len());
         for w in &workers {
-            let _ = writeln!(out, "worker_id={} state={}", w.worker_id, w.state);
+            let _ = writeln!(
+                out,
+                "worker_id={} state={}",
+                format_worker_id(w.worker_id),
+                w.state
+            );
         }
         RawResponse::text(200, "OK", out)
     }
@@ -2460,7 +2480,7 @@ fn handle_snapshot(
             "sandbox not found",
         );
     };
-    if !state.sandboxes.contains_key(&id) {
+    let Some(sb) = state.sandboxes.get(&id) else {
         return RawResponse::error(
             wants_json,
             404,
@@ -2468,7 +2488,7 @@ fn handle_snapshot(
             "not_found",
             "sandbox not found",
         );
-    }
+    };
 
     let body_str = match std::str::from_utf8(&req.body) {
         Ok(s) => s.trim(),
@@ -2531,13 +2551,39 @@ fn handle_snapshot(
         }
     };
 
-    let (snapshot_id, manifest_digest) = state.alloc_snapshot(id, mode);
-    if let Some(sb) = state.sandboxes.get_mut(&id) {
-        sb.last_snapshot = Some(manifest_digest.clone());
-        if mode == SnapshotMode::Stop && sb.state == "running" {
-            sb.state = "stopped".to_owned();
+    let (snapshot_id, manifest_digest) = if sb.state == "stopped" && mode == SnapshotMode::Stop {
+        let Some((digest, snapshot_id)) = sb
+            .last_snapshot
+            .as_ref()
+            .and_then(|digest| state.snapshots.get_key_value(digest))
+        else {
+            return RawResponse::error(
+                wants_json,
+                409,
+                "Conflict",
+                "stop_not_recorded",
+                &format!("sandbox {id} has no recorded stop manifest"),
+            );
+        };
+        (snapshot_id.clone(), digest.clone())
+    } else if sb.state == "running" {
+        let (snapshot_id, digest) = state.alloc_snapshot(id, mode);
+        if let Some(sb) = state.sandboxes.get_mut(&id) {
+            sb.last_snapshot = Some(digest.clone());
+            if mode == SnapshotMode::Stop {
+                sb.state = "stopped".to_owned();
+            }
         }
-    }
+        (snapshot_id, digest)
+    } else {
+        return RawResponse::error(
+            wants_json,
+            409,
+            "Conflict",
+            "not_running",
+            &format!("sandbox {id} is {}", sb.state),
+        );
+    };
 
     let snap = SnapshotResponse {
         job_id: Some(id),
@@ -2589,9 +2635,7 @@ fn handle_delete_snapshot(
         }
     };
     let hex = encode_hex(&digest);
-    let before = state.snapshots.len();
-    state.snapshots.retain(|_, v| v != &hex);
-    if state.snapshots.len() == before {
+    if state.snapshots.remove(&hex).is_none() {
         return RawResponse::error(
             wants_json,
             404,
@@ -2772,10 +2816,7 @@ fn handle_fork(
         worker_id: Some(1),
         attempt: Some(Attempt(1)),
         epoch: Some(PlacementEpoch(1)),
-        control_endpoint: Some(format!(
-            "sim://worker-1/{}:{}",
-            new_id.shard, new_id.sequence
-        )),
+        control_endpoint: Some(format!("sim://worker-1/{}", new_id)),
         tier: Some(tier),
         batch_start_deadline_unix_ms: None,
         preemption_outcome: Some(outcome),

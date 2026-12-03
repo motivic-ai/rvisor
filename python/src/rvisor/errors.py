@@ -66,6 +66,50 @@ class TimeoutError(RvisorError):
     """Timed out waiting for a sandbox state transition or operation."""
 
 
+class ExecTimeoutError(ApiError, TimeoutError):
+    """HTTP 408 `exec_timeout`: command exceeded its execution timeout."""
+
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        code: str | None = None,
+        body: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> None:
+        self.timeout_ms = timeout_ms
+        super().__init__(status, message, code=code, body=body)
+
+
+class SandboxNotRunningError(ApiError):
+    """HTTP 409: sandbox is not running or not placed on the targeted worker."""
+
+
+class ExecLimitError(ApiError):
+    """HTTP 413: exec input or output exceeded the API or warden size limit."""
+
+
+class ExecFailedError(ApiError):
+    """HTTP 422 `exec_failed`: guest could not start the exec command."""
+
+
+class ExecBusyError(ApiError):
+    """HTTP 503 `exec_busy`: worker or warden exec slots are temporarily saturated."""
+
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        code: str | None = None,
+        body: str | None = None,
+        retry_after_s: int | None = None,
+    ) -> None:
+        self.retry_after_s = retry_after_s
+        super().__init__(status, message, code=code, body=body)
+
+
 class DataError(RvisorError):
     """Error returned by the rvisor data service (`RVDT` v2 binary protocol)."""
 
@@ -152,7 +196,12 @@ class LockError(DataError):
 
 
 class LockContendedError(LockError):
-    """Lock is currently held by another holder (`RVDT` status 7)."""
+    """Lock was not acquired (`RVDT` status 7).
+
+    Either it is held in a conflicting mode, which for a `Lock` or a write lock includes a hold
+    by the caller, or a writer is waiting on an `RWLock` and a read lock gives way to it; in the
+    second case `current_token` is 0 when nobody holds the lock.
+    """
 
     def __init__(
         self,

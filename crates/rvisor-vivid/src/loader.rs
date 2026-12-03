@@ -89,8 +89,8 @@ fn map_read_err(err: io::Error) -> Error {
 ///
 /// Loads every non-empty `PT_LOAD` segment by physical address (`p_paddr`) and takes `e_entry` as
 /// a physical address, which is how an x86-64 `vmlinux` is linked. An image whose program headers
-/// carry virtual addresses (such as an arm64 `vmlinux`) is refused as out of range
-/// ([`Error::OutOfRange`]). Any `p_memsz - p_filesz` tail is zero-filled; empty (`p_memsz == 0`)
+/// carry virtual addresses (such as an arm64 `vmlinux`) is refused as outside guest RAM
+/// ([`Error::KernelOutsideRam`]). Any `p_memsz - p_filesz` tail is zero-filled; empty (`p_memsz == 0`)
 /// `PT_LOAD` segments are validated and skipped, and non-`PT_LOAD` program headers are ignored.
 /// All header and segment checks complete before any byte is written to `mem`.
 pub fn load_elf_kernel<R: Read + Seek>(
@@ -215,7 +215,11 @@ pub fn load_elf_kernel<R: Read + Seek>(
                 lowest: lowest.raw(),
             });
         }
-        mem.check_range(GuestAddress(p_paddr), p_memsz)?;
+        mem.check_range(GuestAddress(p_paddr), p_memsz)
+            .map_err(|_| Error::KernelOutsideRam {
+                kernel_start: p_paddr,
+                kernel_end: mem_end,
+            })?;
         if p_memsz == 0 {
             continue;
         }
@@ -649,9 +653,9 @@ mod tests {
         past_ram[EHDR_ENTRY_OFF..EHDR_ENTRY_OFF + 8].copy_from_slice(&0x30_0000u64.to_le_bytes());
         assert_eq!(
             load_elf_kernel(&mem, &mut Cursor::new(past_ram), LOWEST, EM_X86_64),
-            Err(Error::OutOfRange {
-                addr: 0x30_0000,
-                len: 0x1000,
+            Err(Error::KernelOutsideRam {
+                kernel_start: 0x30_0000,
+                kernel_end: 0x30_1000,
             })
         );
 
@@ -662,9 +666,9 @@ mod tests {
         spanning[EHDR_ENTRY_OFF..EHDR_ENTRY_OFF + 8].copy_from_slice(&0x1f_f800u64.to_le_bytes());
         assert_eq!(
             load_elf_kernel(&mem, &mut Cursor::new(spanning), LOWEST, EM_X86_64),
-            Err(Error::OutOfRange {
-                addr: 0x1f_f800,
-                len: 0x1000,
+            Err(Error::KernelOutsideRam {
+                kernel_start: 0x1f_f800,
+                kernel_end: 0x20_0800,
             })
         );
     }
@@ -793,9 +797,9 @@ mod tests {
 
         assert_eq!(
             load_elf_kernel(&mem, &mut Cursor::new(img), LOWEST, EM_X86_64),
-            Err(Error::OutOfRange {
-                addr: 0x40_0000,
-                len: 0x1000,
+            Err(Error::KernelOutsideRam {
+                kernel_start: 0x40_0000,
+                kernel_end: 0x40_1000,
             })
         );
 
@@ -937,7 +941,13 @@ mod tests {
 
     fn locate_fixture_vmlinux() -> Option<PathBuf> {
         if let Some(dir) = std::env::var_os("RVISOR_VIVID_FIXTURE") {
-            let p = PathBuf::from(dir).join("vmlinux");
+            let dir = PathBuf::from(dir);
+            let p = dir.join("vmlinux");
+            // An arm64 fixture directory holds a flat `Image` and no ELF `vmlinux`.
+            #[cfg(not(target_arch = "x86_64"))]
+            if !p.is_file() && dir.join("Image").is_file() {
+                return None;
+            }
             assert!(
                 p.is_file(),
                 "RVISOR_VIVID_FIXTURE is set, but {} does not exist",
@@ -954,8 +964,8 @@ mod tests {
     fn loads_fixture_vmlinux_if_present() {
         let Some(path) = locate_fixture_vmlinux() else {
             eprintln!(
-                "skipping fixture vmlinux test: RVISOR_VIVID_FIXTURE is unset and \
-                 target/fixtures/x86_64-vivid/vmlinux does not exist"
+                "skipping fixture vmlinux test: no x86-64 `vmlinux` in RVISOR_VIVID_FIXTURE or \
+                 target/fixtures/x86_64-vivid"
             );
             return;
         };

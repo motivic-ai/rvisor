@@ -35,6 +35,7 @@ struct CliArgs {
     rpc_tls_key: Option<PathBuf>,
     shards: Vec<String>,
     membership_addrs: Vec<String>,
+    data_addrs: Vec<String>,
     log: Option<String>,
     scheduler: Option<String>,
     state_dir: Option<PathBuf>,
@@ -78,6 +79,7 @@ fn usage() -> &'static str {
        --batch-window-ms <ms>             Multi-shard leader batching window in milliseconds\n\
        --apps-domain <domain>             Platform apps wildcard domain (default: apps.rvisor.local)\n\
        --enable-batch-tier                Accept \"tier\":\"batch\" creates (only once every log replica, scheduler and API front is at or after c468eec)\n\
+       --data-addr <host:port[,...]>      Durable rvisor-infra-data endpoint for function pools (repeatable; comma-separated replicas)\n\
        --blob-dir <dir>                   Blob directory for specs composed from a create's image/argv/env/tty (the worker's --blob-dir on one machine)\n\
        --image-alias <name>=<blob id hex> Name a create may give as `image` (repeatable; 66 hex digits; requires --blob-dir)\n\
        -h, --help                         Print this help message and exit\n"
@@ -90,6 +92,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut rpc_tls_key: Option<PathBuf> = None;
     let mut shards: Vec<String> = Vec::new();
     let mut membership_addrs: Vec<String> = Vec::new();
+    let mut data_addrs: Vec<String> = Vec::new();
     let mut log: Option<String> = None;
     let mut scheduler: Option<String> = None;
     let mut state_dir: Option<PathBuf> = None;
@@ -149,6 +152,18 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                 }
                 if added == 0 {
                     return Err("invalid --membership-addr: value must not be empty".into());
+                }
+            }
+            "--data-addr" => {
+                let raw_list = next_val()?;
+                for part in raw_list.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        return Err(format!(
+                            "invalid --data-addr `{raw_list}`: empty address segment"
+                        ));
+                    }
+                    data_addrs.push(trimmed.to_owned());
                 }
             }
             "--log" => log = Some(next_val()?),
@@ -230,6 +245,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         rpc_tls_key,
         shards,
         membership_addrs,
+        data_addrs,
         log,
         scheduler,
         state_dir,
@@ -580,6 +596,9 @@ fn main() {
     if let Some(bridge) = membership {
         config = config.with_membership(bridge);
     }
+    if !cli.data_addrs.is_empty() {
+        config = config.with_data_addrs(cli.data_addrs);
+    }
     config = config.with_batch_tier(cli.enable_batch_tier);
     if let Some(ms) = cli.ready_timeout_ms {
         let timeout = Duration::from_millis(ms);
@@ -742,6 +761,43 @@ mod tests {
             assert!(
                 parse_args(&bad_args).is_err(),
                 "expected parse error for --membership-addr `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_repeatable_data_addr_flag() {
+        let args: Vec<String> = vec![
+            "--listen",
+            "127.0.0.1:0",
+            "--state-dir",
+            "state-dir",
+            "--data-addr",
+            "127.0.0.1:8001",
+            "--data-addr=127.0.0.1:8002,127.0.0.1:8003",
+        ]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+
+        let parsed = parse_args(&args).unwrap().unwrap();
+        assert_eq!(
+            parsed.data_addrs,
+            vec!["127.0.0.1:8001", "127.0.0.1:8002", "127.0.0.1:8003"]
+        );
+
+        for bad in ["", "   ", ",,,", "127.0.0.1:8001,", ",127.0.0.1:8001"] {
+            let bad_args: Vec<String> = vec![
+                "--listen".to_owned(),
+                "127.0.0.1:0".to_owned(),
+                "--state-dir".to_owned(),
+                "state-dir".to_owned(),
+                "--data-addr".to_owned(),
+                bad.to_owned(),
+            ];
+            assert!(
+                parse_args(&bad_args).is_err(),
+                "expected parse error for --data-addr `{bad}`"
             );
         }
     }

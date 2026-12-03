@@ -142,6 +142,7 @@ fn oci_ref_base_and_cold_boot_spec_disambiguation() {
         argv: vec!["/bin/app".into()],
         env: vec![],
         tty: false,
+        options: Default::default(),
     };
     let cold_env = cold.to_envelope().expect("cold envelope");
     assert!(!ImageBuildSpec::is_image_build_spec(&cold_env));

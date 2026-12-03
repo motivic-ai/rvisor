@@ -9,12 +9,15 @@ pub mod attach_proxy;
 pub mod blackout;
 pub mod control_stream;
 pub mod crypto;
+pub mod load_report;
+pub mod location_directory;
 pub mod packet;
 pub mod port_blocks;
 pub mod proxy_tier;
 pub mod router;
 pub mod service_domains;
 pub mod service_router;
+mod service_router_tun;
 pub mod sni_proxy;
 pub mod svid_mtls;
 pub mod tun_uplink;
@@ -32,9 +35,13 @@ use std::time::{Duration, Instant};
 use rvisor_protocol::{JobId, PlacementEpoch};
 
 use crate::api_client::{
-    ApiClientConfig, ApiIngressDirectory, ApiIngressDirectoryConfig, ApiIngressTarget,
-    ApiReplicaState, ApiReplicaWakeup, AsyncRemoteSignerConfig, AsyncRemoteSignerPool,
-    HttpRemoteSignBackend, ServiceAuthFeed, ServiceAuthFeedConfig, base64_decode,
+    ApiClientConfig, ApiIngressDirectory, ApiIngressDirectoryConfig, ApiReplicaWakeup,
+    AsyncRemoteSignerConfig, AsyncRemoteSignerPool, HttpRemoteSignBackend, ServiceAuthFeed,
+    ServiceAuthFeedConfig, base64_decode,
+};
+use crate::load_report::{
+    DEFAULT_LOAD_REPORT_PERIOD, LoadReporter, LoadReporterConfig, MAX_LOAD_REPORT_PERIOD_MS,
+    MIN_LOAD_REPORT_PERIOD_MS,
 };
 use crate::packet::build_ipv4_tcp_packet;
 use crate::port_blocks::{
@@ -42,8 +49,8 @@ use crate::port_blocks::{
     run_decision7_benchmark,
 };
 use crate::proxy_tier::{
-    BalancingPolicy, HashKeySource, IngressDirectory, ReplicaWakeup, ScaleFromZeroConfig,
-    ScaleFromZeroCoordinator, ServicePool, WakeDemand, WakeupError,
+    BalancingPolicy, DEFAULT_MAX_COLD_START_TIMEOUT_WITH_REPORTER, HashKeySource, IngressDirectory,
+    ReplicaWakeup, ScaleFromZeroConfig, ScaleFromZeroCoordinator, ServicePool,
 };
 use crate::router::{
     EdgeRouter, EdgeRouterConfig, EdgeUdpNode, FastRouteOutcome, InMemoryDirectory, LookupResult,
@@ -194,7 +201,6 @@ pub fn benchmark_sni_proxy_overhead(
         SniTarget {
             job_id: JobId::new(1, 99),
             backend_addr,
-            network_id: 1,
         },
     );
 
@@ -364,7 +370,21 @@ fn run_edge_daemon(args: &[String]) -> Result<(), String> {
         .unwrap_or("127.0.0.1:0")
         .parse()
         .map_err(|e| format!("invalid --sni addr: {e}"))?;
-    let run_ms = parse_u64_flag(args, "--run-ms");
+    if args.last().is_some_and(|a| a == "--run-ms") {
+        return Err("--run-ms requires a value".into());
+    }
+    let run_ms = parse_str_flag(args, "--run-ms")
+        .map(str::parse::<u64>)
+        .transpose()
+        .map_err(|e| format!("invalid --run-ms: {e}"))?;
+
+    if !tunnel_bind.ip().is_loopback() {
+        return Err(
+            "run requires a loopback --tunnel address because it has no same-region tunnel key \
+             and accepts unsigned frames. Use service-router --tun --tunnel-key-file for a keyed tunnel."
+                .into(),
+        );
+    }
 
     let mut allocator =
         PortBlockAllocator::new(PoolConfig::default()).map_err(|e| e.to_string())?;
@@ -518,52 +538,6 @@ fn parse_tls_cert_arg(flag: &str, raw: &str) -> Result<ParsedTlsCert, String> {
     })
 }
 
-/// Bridges [`ApiReplicaWakeup`] into the live [`ServicePool`] owned by `ServiceRouter` so that
-/// when `POST /v1/internal/ingress/wakeup` returns a ready replica, the router's pool immediately
-/// receives it and held requests resume without waiting for an external sync loop.
-struct PoolReconcilingWakeup {
-    inner: ApiReplicaWakeup,
-    directory: Arc<ApiIngressDirectory>,
-    pool: Arc<ServicePool>,
-}
-
-impl ReplicaWakeup for PoolReconcilingWakeup {
-    fn ensure_replica(&self, service_id: &str, demand: WakeDemand) -> Result<(), WakeupError> {
-        let resp = self
-            .inner
-            .wakeup_service(service_id, demand)
-            .map_err(|e| WakeupError(e.to_string()))?;
-
-        self.directory
-            .observe_directory_version(resp.directory_version);
-        let invalidated_hosts = self.directory.invalidate_service(service_id);
-        for host in &invalidated_hosts {
-            if let Ok(resolved) = self.directory.resolve_hostname(host)
-                && resolved.service_id == service_id
-            {
-                self.pool
-                    .set_hold_settings(resolved.pool.hold_timeout(), resolved.pool.max_held());
-            }
-            if let Some(lookup) = self.directory.cached_lookup(host)
-                && let ApiIngressTarget::ReplicaPool(target) = lookup.target
-            {
-                for rep in target.replicas {
-                    if rep.state == ApiReplicaState::Healthy {
-                        self.pool
-                            .upsert_replica_state(rep.job_id, rep.endpoint, true, None);
-                    }
-                }
-            }
-        }
-        // Always ensure the replica explicitly returned by `/v1/internal/ingress/wakeup` is
-        // active on the router's pool even if no hostname was previously cached in `directory`.
-        self.pool
-            .upsert_replica_state(resp.job_id, resp.endpoint, true, None);
-
-        Ok(())
-    }
-}
-
 fn configure_api_client_token(
     mut client: ApiClientConfig,
     token: &str,
@@ -577,7 +551,113 @@ fn configure_api_client_token(
     client
 }
 
-fn run_service_router_cli(args: &[String]) -> Result<(), String> {
+const SERVICE_ROUTER_VALUE_FLAGS: &[&str] = &[
+    "--api",
+    "--api-token",
+    "--api-token-file",
+    "--auth-poll-ms",
+    "--backend",
+    "--bearer-token",
+    "--cold-start-timeout-ms",
+    "--drain-timeout-ms",
+    "--edge-ingress-addr",
+    "--hash-cookie",
+    "--hash-header",
+    "--host-cache-ttl-ms",
+    "--known-host",
+    "--listen",
+    "--load-bound-pct",
+    "--load-report-ms",
+    "--load-ttl-ms",
+    "--policy",
+    "--region",
+    "--router-token",
+    "--run-ms",
+    "--service-domain",
+    "--service-id",
+    "--tenant-id",
+    "--tls-cert",
+    "--tls-custom-cert",
+    "--tun",
+    "--tunnel-bind",
+    "--tunnel-key-file",
+    "--wakeup-token",
+    "--worker-threads",
+];
+
+struct ServiceRouterOption<'a> {
+    index: usize,
+    flag: &'a str,
+    value: &'a str,
+}
+
+fn service_router_options(args: &[String]) -> Result<Vec<ServiceRouterOption<'_>>, String> {
+    let mut options = Vec::new();
+    let mut words = args.iter().enumerate();
+    while let Some((index, word)) = words.next() {
+        let (flag, inline) = word
+            .split_once('=')
+            .map_or((word.as_str(), None), |(k, v)| (k, Some(v)));
+        if !SERVICE_ROUTER_VALUE_FLAGS.contains(&flag) {
+            continue;
+        }
+        let value = if let Some(value) = inline {
+            value
+        } else {
+            let Some((_, value)) = words.next() else {
+                return Err(format!("{flag} requires a value"));
+            };
+            if value.starts_with("--") {
+                return Err(format!(
+                    "{flag} requires a value (write {flag}=VALUE for a value that starts with --)"
+                ));
+            }
+            value
+        };
+        options.push(ServiceRouterOption { index, flag, value });
+    }
+    Ok(options)
+}
+
+#[derive(Default)]
+struct ServiceRouterCredentials<'a> {
+    router: Option<&'a str>,
+    api: Option<&'a str>,
+    wakeup: Option<&'a str>,
+    bearer: Vec<Vec<u8>>,
+}
+
+impl<'a> ServiceRouterCredentials<'a> {
+    fn redact(options: &[ServiceRouterOption<'a>], masked: &mut [String]) -> Self {
+        let mut credentials = Self::default();
+        for &ServiceRouterOption { index, flag, value } in options {
+            let slot = match flag {
+                "--router-token" => Some(&mut credentials.router),
+                "--api-token" => Some(&mut credentials.api),
+                "--wakeup-token" => Some(&mut credentials.wakeup),
+                "--bearer-token" => None,
+                _ => continue,
+            };
+            if masked[index] == flag {
+                masked[index + 1] = "<redacted>".to_owned();
+            } else {
+                masked[index] = format!("{flag}=<redacted>");
+            }
+            if let Some(slot) = slot {
+                slot.get_or_insert(value);
+            } else {
+                credentials.bearer.push(value.as_bytes().to_vec());
+            }
+        }
+        credentials
+    }
+}
+
+fn run_service_router_cli(original: &[String]) -> Result<(), String> {
+    let options = service_router_options(original)?;
+    let mut masked = original.to_vec();
+    let credentials = ServiceRouterCredentials::redact(&options, &mut masked);
+    let args = masked.as_slice();
     let listen_addr: SocketAddr = parse_str_flag(args, "--listen")
         .unwrap_or("127.0.0.1:0")
         .parse()
@@ -597,12 +677,13 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     let tls_remote_signer = args.iter().any(|a| a == "--tls-remote-signer");
     let auth_poll_ms = parse_u64_flag(args, "--auth-poll-ms").unwrap_or(1_000);
     let host_cache_ttl_ms = parse_u64_flag(args, "--host-cache-ttl-ms");
-    let max_cold_start_timeout_ms = u64::try_from(
+    let sfz_defaults = if scale_from_zero {
+        ScaleFromZeroConfig::with_load_reporter()
+    } else {
         ScaleFromZeroConfig::default()
-            .max_cold_start_timeout
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX);
+    };
+    let max_cold_start_timeout_ms =
+        u64::try_from(sfz_defaults.max_cold_start_timeout.as_millis()).unwrap_or(u64::MAX);
     let cold_start_timeout_ms = match parse_str_flag(args, "--cold-start-timeout-ms") {
         Some(raw) => {
             let ms: u64 = raw.parse().map_err(|e| {
@@ -611,13 +692,37 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
                 )
             })?;
             if ms == 0 || ms > max_cold_start_timeout_ms {
+                if scale_from_zero {
+                    return Err(format!(
+                        "--cold-start-timeout-ms {ms} is out of range (1..={max_cold_start_timeout_ms} ms)"
+                    ));
+                }
+                let with_reporter_ms =
+                    u64::try_from(DEFAULT_MAX_COLD_START_TIMEOUT_WITH_REPORTER.as_millis())
+                        .unwrap_or(u64::MAX);
                 return Err(format!(
-                    "--cold-start-timeout-ms {ms} is out of range (1..={max_cold_start_timeout_ms} ms)"
+                    "--cold-start-timeout-ms {ms} is out of range (1..={max_cold_start_timeout_ms} ms without --scale-from-zero; up to {with_reporter_ms} ms with --scale-from-zero)"
                 ));
             }
             ms
         }
         None => 10_000,
+    };
+    let load_report_ms = match parse_str_flag(args, "--load-report-ms") {
+        Some(raw) => {
+            let ms: u64 = raw.parse().map_err(|e| {
+                format!(
+                    "invalid --load-report-ms `{raw}` (expected {MIN_LOAD_REPORT_PERIOD_MS}..={MAX_LOAD_REPORT_PERIOD_MS} ms): {e}"
+                )
+            })?;
+            if !(MIN_LOAD_REPORT_PERIOD_MS..=MAX_LOAD_REPORT_PERIOD_MS).contains(&ms) {
+                return Err(format!(
+                    "--load-report-ms {ms} is out of range ({MIN_LOAD_REPORT_PERIOD_MS}..={MAX_LOAD_REPORT_PERIOD_MS} ms)"
+                ));
+            }
+            ms
+        }
+        None => u64::try_from(DEFAULT_LOAD_REPORT_PERIOD.as_millis()).unwrap_or(5_000),
     };
     let run_ms = parse_u64_flag(args, "--run-ms");
 
@@ -640,10 +745,11 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         "least-loaded" => BalancingPolicy::LeastLoadedReported {
             max_staleness_ms: load_ttl_ms,
         },
-        other => {
-            return Err(format!(
-                "invalid --policy `{other}` (expected round-robin|least-in-flight|bounded-hash|least-loaded)"
-            ));
+        _ => {
+            return Err(
+                "invalid --policy (expected round-robin|least-in-flight|bounded-hash|least-loaded)"
+                    .into(),
+            );
         }
     };
 
@@ -661,10 +767,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let tokens: Vec<Vec<u8>> = parse_all_str_flags(args, "--bearer-token")
-        .into_iter()
-        .map(|t| t.as_bytes().to_vec())
-        .collect();
+    let tokens = credentials.bearer;
     let public = args.iter().any(|a| a == "--public");
     let api_addr = parse_str_flag(args, "--api")
         .map(|raw| {
@@ -679,8 +782,8 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         return Err("--public and --bearer-token contradict each other: pick one".to_owned());
     }
 
-    let router_token_flag = parse_str_flag(args, "--router-token");
-    let api_token_flag = parse_str_flag(args, "--api-token");
+    let router_token_flag = credentials.router;
+    let api_token_flag = credentials.api;
     let api_token_file_flag = parse_str_flag(args, "--api-token-file");
     let token_sources = usize::from(router_token_flag.is_some())
         + usize::from(api_token_flag.is_some())
@@ -697,8 +800,17 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     if api_host_check && api_addr.is_none() {
         return Err("--api-host-check requires --api ADDR".to_owned());
     }
+    if api_host_check && !backends.is_empty() {
+        return Err(
+            "--backend cannot be combined with --api-host-check: the API directory owns pool membership"
+                .to_owned(),
+        );
+    }
     if scale_from_zero && api_addr.is_none() {
         return Err("--scale-from-zero requires --api ADDR".to_owned());
+    }
+    if scale_from_zero && !api_host_check {
+        return Err("--scale-from-zero requires --api-host-check".to_owned());
     }
     if tls_remote_signer && api_addr.is_none() {
         return Err("--tls-remote-signer requires --api ADDR".to_owned());
@@ -713,6 +825,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         );
     }
 
+    let tun_options = service_router_tun::TunOptions::parse(&options)?;
     let api_client_cfg = match api_addr {
         Some(addr) => {
             let client = ApiClientConfig::new(addr);
@@ -740,6 +853,10 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
+    let tun = tun_options
+        .map(|options| options.start(api_client_cfg.as_ref()))
+        .transpose()?;
+    let tun_suffix = tun.as_ref().map_or("", |tun| tun.ready_suffix.as_str());
     let auth_feed = match &api_client_cfg {
         Some(client) => {
             let mut cfg = ServiceAuthFeedConfig::new(client.clone(), &service_id, tenant_id);
@@ -757,7 +874,6 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
     let pool = Arc::new(ServicePool::new(
         service_id.clone(),
         tenant_id,
-        0,
         policy,
         scale_from_zero,
     ));
@@ -765,36 +881,35 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         pool.add_replica(JobId::new(1, (idx as u64) + 1), *addr);
     }
 
-    let api_directory = if api_host_check || scale_from_zero {
+    let api_directory = if api_host_check {
         let client = api_client_cfg
             .clone()
-            .expect("validated --api required for --api-host-check / --scale-from-zero");
+            .expect("validated --api required for --api-host-check");
         let mut dir_cfg = ApiIngressDirectoryConfig::new(client);
         if let Some(ttl_ms) = host_cache_ttl_ms {
             let ttl = Duration::from_millis(ttl_ms);
             dir_cfg = dir_cfg.with_ttls(ttl, ttl);
         }
-        Some(Arc::new(ApiIngressDirectory::new(dir_cfg)))
+        let dir = Arc::new(ApiIngressDirectory::new(dir_cfg));
+        dir.adopt_service_pool(Arc::clone(&pool))
+            .map_err(|e| format!("adopt service pool: {e}"))?;
+        Some(dir)
     } else {
         None
     };
 
-    let service_hosts = if api_host_check {
-        api_directory
-            .as_ref()
-            .map(|dir| Arc::clone(dir) as Arc<dyn IngressDirectory>)
-    } else {
-        None
-    };
+    let service_hosts = api_directory
+        .as_ref()
+        .map(|dir| Arc::clone(dir) as Arc<dyn IngressDirectory>);
 
-    let scale_from_zero_cfg = if scale_from_zero {
+    let (scale_from_zero_cfg, load_reporter) = if scale_from_zero {
         let dir = Arc::clone(
             api_directory
                 .as_ref()
-                .expect("api_directory created for --scale-from-zero"),
+                .expect("api_directory created for --api-host-check"),
         );
         let addr = api_addr.expect("validated --api required for --scale-from-zero");
-        let wakeup_client = if let Some(wakeup_tok) = parse_str_flag(args, "--wakeup-token") {
+        let wakeup_client = if let Some(wakeup_tok) = credentials.wakeup {
             ApiClientConfig::new(addr).with_bearer_token(wakeup_tok)
         } else {
             api_client_cfg
@@ -802,22 +917,28 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
                 .expect("api_client_cfg present with --api")
         };
         let cold_start_timeout = Duration::from_millis(cold_start_timeout_ms);
-        let inner_wakeup = ApiReplicaWakeup::new(wakeup_client, Arc::clone(&dir));
-        let wakeup: Arc<dyn ReplicaWakeup> = Arc::new(PoolReconcilingWakeup {
-            inner: inner_wakeup,
-            directory: dir,
-            pool: Arc::clone(&pool),
-        });
+        let api_wakeup = Arc::new(ApiReplicaWakeup::new(
+            wakeup_client.clone(),
+            Arc::clone(&dir),
+        ));
+        let wakeup: Arc<dyn ReplicaWakeup> = Arc::clone(&api_wakeup) as Arc<dyn ReplicaWakeup>;
         let coord = Arc::new(ScaleFromZeroCoordinator::new(
             ScaleFromZeroConfig {
                 cold_start_timeout,
-                ..ScaleFromZeroConfig::default()
+                ..ScaleFromZeroConfig::with_load_reporter()
             },
             Arc::clone(&wakeup),
         ));
-        Some((coord, wakeup))
+        api_wakeup.attach_coordinator(Arc::clone(&coord));
+        let reporter_cfg = LoadReporterConfig::new(wakeup_client)
+            .with_period(Duration::from_millis(load_report_ms));
+        let reporter = Arc::new(
+            LoadReporter::start(reporter_cfg, &dir, Some(&coord))
+                .map_err(|e| format!("start load reporter: {e}"))?,
+        );
+        (Some((coord, wakeup)), Some(reporter))
     } else {
-        None
+        (None, None)
     };
 
     let tls = if tls_remote_signer {
@@ -884,6 +1005,7 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
         drain_timeout,
         upstream_h2_prior_knowledge: upstream_h2,
         scale_from_zero: scale_from_zero_cfg,
+        load_reporter,
         load_ttl: Duration::from_millis(load_ttl_ms),
         known_hosts,
         ..ServiceRouterConfig::default()
@@ -891,17 +1013,39 @@ fn run_service_router_cli(args: &[String]) -> Result<(), String> {
 
     let mut router =
         ServiceRouter::start(cfg, pool).map_err(|e| format!("start service-router: {e}"))?;
-    println!(
-        "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}",
-        service_id,
-        router.local_addr(),
-        policy_str,
-        backends.len()
-    );
+    let print_ready = |line: std::fmt::Arguments<'_>| {
+        writeln!(std::io::stdout().lock(), "{line}")
+            .map_err(|e| format!("write service-router ready line: {e}"))
+    };
+    if api_host_check {
+        print_ready(format_args!(
+            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} members=api{tun_suffix}",
+            service_id,
+            router.local_addr(),
+            policy_str,
+        ))?;
+    } else {
+        print_ready(format_args!(
+            "rvisor-infra-edge service-router ready service_id={} listen={} policy={} backends={}{tun_suffix}",
+            service_id,
+            router.local_addr(),
+            policy_str,
+            backends.len()
+        ))?;
+    }
 
     if let Some(ms) = run_ms {
         thread::sleep(Duration::from_millis(ms));
         let _ = router.drain_and_shutdown(drain_timeout);
+        #[cfg(target_os = "linux")]
+        if let Some(mut tun) = tun {
+            tun.node.shutdown();
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "service-router stopped tunnel_auth_drops={}",
+                tun.node.stats().tunnel_auth_drops
+            );
+        }
     } else {
         loop {
             thread::sleep(Duration::from_secs(60));
@@ -1085,11 +1229,74 @@ fn print_usage() {
         "Usage: rvisor-infra-edge <command> [options]\n\n\
          Commands:\n\
          \x20 run [--region ID] [--internet ADDR] [--tunnel ADDR] [--inter-region ADDR] [--sni ADDR] [--run-ms MS]\n\
-         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--api-host-check] [--host-cache-ttl-ms MS] [--auth-poll-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
+         \x20   Development daemon. The unkeyed --tunnel accepts unsigned same-region frames and requires loopback. For a keyed tunnel use service-router --tun --tunnel-key-file.\n\
+         \x20 service-router --listen ADDR --service-id ID --policy <round-robin|least-in-flight|bounded-hash|least-loaded> [--backend ADDR ...] [--drain-timeout-ms MS] [--expect-proxy-v2] [--tenant-id N] [--known-host HOST ...] [--bearer-token TOK ... | --public | --api ADDR [--router-token TOK | --api-token TOK | --api-token-file PATH] [--auth-poll-ms MS] [--api-host-check [--host-cache-ttl-ms MS] [--scale-from-zero [--wakeup-token TOK] [--cold-start-timeout-ms MS] [--load-report-ms MS]]] [--tls-remote-signer [--service-domain DOMAIN] --tls-cert HOST=CERT_ID:PATH [--tls-custom-cert HOST=CERT_ID:PATH ...]]] [--worker-threads N] [--run-ms MS]\n\
+         \x20   [--tun NAME --tunnel-bind IP:PORT --tunnel-key-file PATH --region ID --edge-ingress-addr IPV6] (requires Linux CAP_NET_ADMIN and --api with a well-formed credential at startup; the key file holds a nonzero key of 64 hex digits with an optional final newline)\n\
+         \x20   Every service-router option that takes a value requires an operand. With or without --tun, write --option=VALUE when VALUE starts with --.\n\
+         \x20   The edge checks the TUN options and API credential before creating the device. Errors in other options can occur later. Every failed start releases the device.\n\
+         \x20   The API's locations route accepts the admin key, the ingress signer token, or a scoped router token for a job in its own service's pool and tenant. Host lookup takes only a bearer token, so give the edge a router token (--router-token; scoped, or the admin key) when both calls are needed.\n\
+         \x20   The edge brings up NAME with the fd00:7276:3::/48 ingress address as a /128. Configure the host route with: ip -6 route add fd00:7276::/48 dev NAME src IPV6\n\
+         \x20   (with --api-host-check, the API directory owns pool membership and replaces --policy at the first applied lookup; --backend is refused; --scale-from-zero enables the cold-start coordinator and periodic load reporter, raising --cold-start-timeout-ms ceiling from 60000 ms to 600000 ms; --load-report-ms defaults to 5000, range 1000..=20000 so three periods fit the API's 60 s demand entry)\n\
          \x20 attach-proxy [--listen ADDR] [--ticket-pubkey KID:HEX64 ...] [--ticket-pubkey-file KID:PATH ...] [--route SHARD:SEQ=ADDR[@EPOCH] ...] [--control-prefix HEX12] [--warden-auth-key KEY] [--connect-timeout-ms MS] [--handshake-timeout-ms MS] [--run-ms MS]\n\
          \x20 bench-t10 [--full|--quick]              Run T10 Decision 7 port-block strategy benchmark\n\
          \x20 bench-router [--packets N] [--payload B] Measure stateless L3/L4 router throughput\n\
          \x20 bench-sni [--connections N] [--payload B] Measure SNI TCP proxy overhead\n\
          \x20 help                                    Show this usage message"
     );
+}
+
+#[cfg(test)]
+mod service_router_option_tests {
+    use super::*;
+
+    #[test]
+    fn value_lookups_have_service_router_option_boundaries() {
+        let source = include_str!("lib.rs")
+            .split_once("fn run_service_router_cli(")
+            .unwrap()
+            .1
+            .split_once("\nfn ")
+            .unwrap()
+            .0;
+        let compact: String = source.split_whitespace().collect();
+        for lookup in ["parse_str_flag(", "parse_all_str_flags(", "parse_u64_flag("] {
+            for call in compact.split(lookup).skip(1) {
+                let flag = call
+                    .split_once(',')
+                    .unwrap()
+                    .1
+                    .strip_prefix('"')
+                    .unwrap()
+                    .split_once('"')
+                    .unwrap()
+                    .0;
+                assert!(SERVICE_ROUTER_VALUE_FLAGS.contains(&flag), "missing {flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn redaction_uses_the_validated_option_boundaries() {
+        let args = [
+            "--service-id=--tun",
+            "--router-token=--policy=secret",
+            "--bearer-token",
+            "second",
+        ]
+        .map(str::to_owned);
+        let options = service_router_options(&args).unwrap();
+        let mut masked = args.clone();
+        let credentials = ServiceRouterCredentials::redact(&options, &mut masked);
+        assert_eq!(credentials.router, Some("--policy=secret"));
+        assert_eq!(credentials.bearer, [b"second"]);
+        assert_eq!(
+            masked,
+            [
+                "--service-id=--tun",
+                "--router-token=<redacted>",
+                "--bearer-token",
+                "<redacted>"
+            ]
+        );
+    }
 }

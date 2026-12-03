@@ -16,34 +16,58 @@
 //!    surviving Unix sockets referenced by swept messages, and queue all wakes and foreign FD
 //!    releases into [`DeferredActions`] so nothing runs under locks.
 
+use core::sync::atomic::Ordering;
+use std::collections::{HashMap, VecDeque};
+
 use crate::abi::{DeferredActions, EndpointId, Readiness};
-use crate::unix::types::{UnixAddr, UnixConnState};
+use crate::unix::types::{UnixAddr, UnixConnState, UnixEndpoint};
 use crate::unix::{ExtractedTeardown, UnixTable};
 
-/// Metrics reported by a [`UnixTable::collect_garbage`] cycle.
+/// Cumulative counters across all Unix socket cycle-collection runs.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct UnixGcCounters {
+    /// Total number of full cycle-collection scans executed.
+    pub collections_run: u64,
+    /// Total number of unreachable endpoints collected across all collections
+    /// (native path: endpoints detached; VFS path: endpoints judged garbage whose
+    /// rights-bearing queues were emptied onto the hitlist).
+    pub endpoints_collected: u64,
+    /// Drains of released in-flight references that reached their bound on follow-up
+    /// collections and left candidates for a later trigger or an explicit collection.
+    pub drain_pass_limit_hits: u64,
+}
+
+/// Metrics reported by a [`UnixTable::collect_garbage`] or
+/// [`UnixTable::collect_garbage_vfs`] cycle.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct GcStats {
     /// Total live endpoints scanned.
     pub scanned: usize,
-    /// Endpoints with `fd_refs == 0 && blocker_pins == 0 && inflight_refs > 0`.
+    /// Endpoints with `fd_refs == 0 && blocker_pins == 0 && inflight_refs > 0`
+    /// (native path) or VFS descriptions with `is_gc_candidate()` (VFS seam path).
     pub candidates: usize,
-    /// Candidates rescued because they were reachable from an external root.
+    /// Candidates rescued because they were reached from outside the candidate set.
     pub rescued: usize,
-    /// Unreachable cyclic endpoints reclaimed.
+    /// Endpoints reclaimed by this pass:
+    /// - native path: endpoints detached (including unaccepted embryos owned by swept listeners);
+    /// - VFS path: endpoints judged garbage whose rights-bearing messages were moved to the hitlist.
     pub collected: usize,
-    /// Queued messages dropped during sweep.
+    /// Queued messages dropped during sweep (VFS path: rights-bearing messages moved to the hitlist).
     pub dropped_messages: usize,
-    /// Foreign (non-Unix) file descriptions queued for deferred release.
+    /// File descriptions queued in `deferred.released_fds` for out-of-lock `remove_inflight`
+    /// (VFS path: every in-flight right extracted onto the hitlist).
     pub released_foreign_fds: usize,
 }
 
 impl UnixTable {
-    /// Run a full mark-and-sweep garbage collection cycle over in-flight Unix endpoints.
+    /// Run a full mark-and-sweep garbage collection cycle over in-flight Unix endpoints
+    /// using the table's native reference counts (`FdHandle::unix`, `UnixRefCounts`).
     ///
     /// Returns [`GcStats`] and appends all peer wake notifications and foreign FD
     /// releases to `deferred` (never invoking callbacks while holding any table lock).
     pub fn collect_garbage(&self, deferred: &mut DeferredActions) -> GcStats {
         let _gc_guard = self.gc_lock.write().expect("gc_lock poisoned");
+        self.gc_runs.fetch_add(1, Ordering::Relaxed);
 
         // Snapshot the current slot Arcs once while holding exclusive gc_lock.
         let slot_arcs = {
@@ -284,6 +308,291 @@ impl UnixTable {
             }
         }
 
+        if stats.collected > 0 {
+            self.gc_collected
+                .fetch_add(stats.collected as u64, Ordering::Relaxed);
+        }
+
         stats
+    }
+
+    /// Run a full mark-and-sweep garbage collection cycle using `rvisor-kernel-fs`'s
+    /// `FileDescription` pin word as the single source of truth for external roots and
+    /// in-flight counts, breaking cycles by emptying rights-bearing queues into a hitlist
+    /// (Linux `net/unix/garbage.c` semantics) without ever killing a `FileDescription` or
+    /// detaching an endpoint out of band.
+    ///
+    /// - `pin_counts(index, generation)` returns `Some((external_pins, inflight_count, dead))`
+    ///   for a live `FileDescription` (lock-free, invoked with `gc_lock.write()` held and
+    ///   zero `Slot` locks held).
+    /// - Rescued candidates are stamped with `(collection_id, graph_gen)` so the trigger
+    ///   filter avoids repeating scans while the graph is unchanged.
+    /// - Phase 4 steals every queued message carrying `SCM_RIGHTS` from each garbage
+    ///   endpoint's `recv_queue` and from the `recv_queue` of every unaccepted connection
+    ///   in its `accept_queue`, pushing all extracted rights onto `deferred.released_fds`
+    ///   (the hitlist), maintaining `recv_bytes` and peer `OUT` wakes, and leaving plain
+    ///   messages, endpoint state, bindings, peers, and descriptions untouched.
+    /// - A poll pin (`epoll`'s readiness check) is not an external pin and is not read
+    ///   here: a candidate that is being polled is judged like any other, has its
+    ///   rights-bearing messages emptied onto the hitlist if it is garbage, and its
+    ///   description reaches zero references by ordinary counting once the poll pin drops.
+    ///
+    /// The caller MUST execute `deferred` strictly after this method returns (after dropping
+    /// the scan's locks, subject to the caller's lock preconditions) so
+    /// `release_inflight_file_descs` drops the hitlist's in-flight counts and ordinary
+    /// `finish_release` tears down every unreachable socket.
+    pub fn collect_garbage_vfs<F>(&self, pin_counts: F, deferred: &mut DeferredActions) -> GcStats
+    where
+        F: Fn(u32, u32) -> Option<(u32, u32, bool)>,
+    {
+        let _gc_guard = self.gc_lock.write().expect("gc_lock poisoned");
+        let collection_id = self.gc_runs.fetch_add(1, Ordering::AcqRel) + 1;
+        let graph_gen = self.gc_graph_gen.load(Ordering::Acquire);
+
+        let slot_arcs = {
+            let slots = self.slots.read().expect("slots lock poisoned");
+            slots.clone()
+        };
+        let n = slot_arcs.len();
+        if n == 0 {
+            return GcStats::default();
+        }
+
+        // Phase 1: Scan all live endpoints and identify VFS GC candidates
+        // (`!dead && external_pins == 0 && inflight_count > 0`).
+        // Unaccepted embryos in a listener's `accept_queue` have `file_desc == None`:
+        // their lifetime is owned strictly by their parent listener's `accept_queue`.
+        let mut stats = GcStats::default();
+        let mut remaining_inflight = vec![0u32; n];
+        let mut fh_to_cand: HashMap<(u32, u32), usize> = HashMap::new();
+        let mut candidates: Vec<usize> = Vec::new();
+
+        for (idx, slot_arc) in slot_arcs.iter().enumerate() {
+            let maybe_fh = {
+                let guard = slot_arc.lock().expect("slot lock poisoned");
+                match &guard.endpoint {
+                    Some(ep) => {
+                        stats.scanned += 1;
+                        ep.file_desc
+                    }
+                    None => continue,
+                }
+            };
+            if let Some((fh_idx, fh_gen)) = maybe_fh
+                && let Some((ext, inflight, dead)) = pin_counts(fh_idx, fh_gen)
+                && !dead
+                && ext == 0
+                && inflight > 0
+            {
+                remaining_inflight[idx] = inflight;
+                fh_to_cand.insert((fh_idx, fh_gen), idx);
+                candidates.push(idx);
+            }
+        }
+
+        stats.candidates = candidates.len();
+        if candidates.is_empty() {
+            return stats;
+        }
+
+        // Phase 2: Subtract candidate-to-candidate in-flight edges (from each candidate's
+        // `recv_queue`, plus from the `recv_queue` of every unaccepted embryo sitting in a
+        // listening candidate's `accept_queue`). Never holds more than one `Slot` lock.
+        for &u in &candidates {
+            let accept_children: Vec<EndpointId> = {
+                let guard = slot_arcs[u].lock().expect("slot lock poisoned");
+                let Some(ep) = &guard.endpoint else {
+                    continue;
+                };
+                for msg in &ep.recv_queue {
+                    for fd in &msg.rights {
+                        if let Some(&v) = fh_to_cand.get(&(fd.index, fd.generation)) {
+                            remaining_inflight[v] = remaining_inflight[v].saturating_sub(1);
+                        }
+                    }
+                }
+                match &ep.state {
+                    UnixConnState::Listening { accept_queue, .. } if !accept_queue.is_empty() => {
+                        accept_queue.iter().copied().collect()
+                    }
+                    _ => Vec::new(),
+                }
+            };
+            for child_id in accept_children {
+                let c_idx = child_id.index as usize;
+                if c_idx >= n {
+                    continue;
+                }
+                let guard = slot_arcs[c_idx].lock().expect("slot lock poisoned");
+                if guard.generation == child_id.generation
+                    && let Some(child_ep) = &guard.endpoint
+                {
+                    for msg in &child_ep.recv_queue {
+                        for fd in &msg.rights {
+                            if let Some(&v) = fh_to_cand.get(&(fd.index, fd.generation)) {
+                                remaining_inflight[v] = remaining_inflight[v].saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Iterative rescue BFS starting from every candidate with
+        // `remaining_inflight > 0` (reachable from an external root, a blocked syscall pin,
+        // an in-progress `recvmsg` pop, or a non-candidate listener's accept queue).
+        let mut rescued = vec![false; n];
+        let mut worklist: Vec<usize> = Vec::new();
+        for &u in &candidates {
+            if remaining_inflight[u] > 0 {
+                rescued[u] = true;
+                worklist.push(u);
+            }
+        }
+
+        while let Some(u) = worklist.pop() {
+            let accept_children: Vec<EndpointId> = {
+                let guard = slot_arcs[u].lock().expect("slot lock poisoned");
+                let Some(ep) = &guard.endpoint else {
+                    continue;
+                };
+                for msg in &ep.recv_queue {
+                    for fd in &msg.rights {
+                        if let Some(&v) = fh_to_cand.get(&(fd.index, fd.generation))
+                            && !rescued[v]
+                        {
+                            rescued[v] = true;
+                            worklist.push(v);
+                        }
+                    }
+                }
+                match &ep.state {
+                    UnixConnState::Listening { accept_queue, .. } if !accept_queue.is_empty() => {
+                        accept_queue.iter().copied().collect()
+                    }
+                    _ => Vec::new(),
+                }
+            };
+            for child_id in accept_children {
+                let c_idx = child_id.index as usize;
+                if c_idx >= n {
+                    continue;
+                }
+                let guard = slot_arcs[c_idx].lock().expect("slot lock poisoned");
+                if guard.generation == child_id.generation
+                    && let Some(child_ep) = &guard.endpoint
+                {
+                    for msg in &child_ep.recv_queue {
+                        for fd in &msg.rights {
+                            if let Some(&v) = fh_to_cand.get(&(fd.index, fd.generation))
+                                && !rescued[v]
+                            {
+                                rescued[v] = true;
+                                worklist.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stamp every rescued candidate with `(collection_id, graph_gen)` and collect
+        // unrescued candidates into `garbage_indices`.
+        let mut garbage_indices: Vec<usize> = Vec::new();
+        for &u in &candidates {
+            if rescued[u] {
+                stats.rescued += 1;
+                let mut guard = slot_arcs[u].lock().expect("slot lock poisoned");
+                if let Some(ep) = &mut guard.endpoint {
+                    ep.gc_rescue_stamp = Some((collection_id, graph_gen));
+                }
+            } else {
+                garbage_indices.push(u);
+            }
+        }
+        if garbage_indices.is_empty() {
+            return stats;
+        }
+
+        // Phase 4: Break cycles by moving every rights-bearing message out of each
+        // garbage endpoint's `recv_queue` (and out of its pending embryos' `recv_queue`s)
+        // onto `deferred.released_fds` (the hitlist). Never touch endpoint state, bindings,
+        // peer state, or `FileDescription` death bits here; dropping the hitlist's in-flight
+        // references after `gc_lock` is released lets ordinary refcounting tear down every
+        // unreachable socket cleanly via `finish_release`.
+        for &idx in &garbage_indices {
+            let accept_children: Vec<EndpointId> = {
+                let mut guard = slot_arcs[idx].lock().expect("slot lock poisoned");
+                let Some(ep) = &mut guard.endpoint else {
+                    continue;
+                };
+                steal_rights_messages(ep, &mut stats, deferred);
+                stats.collected += 1;
+                match &ep.state {
+                    UnixConnState::Listening { accept_queue, .. } if !accept_queue.is_empty() => {
+                        accept_queue.iter().copied().collect()
+                    }
+                    _ => Vec::new(),
+                }
+            };
+
+            for child_id in accept_children {
+                let c_idx = child_id.index as usize;
+                if c_idx >= n {
+                    continue;
+                }
+                let mut c_guard = slot_arcs[c_idx].lock().expect("slot lock poisoned");
+                if c_guard.generation == child_id.generation
+                    && let Some(child_ep) = &mut c_guard.endpoint
+                {
+                    steal_rights_messages(child_ep, &mut stats, deferred);
+                }
+            }
+        }
+
+        if stats.collected > 0 {
+            self.gc_collected
+                .fetch_add(stats.collected as u64, Ordering::Relaxed);
+        }
+
+        stats
+    }
+}
+
+/// Remove every message carrying `SCM_RIGHTS` from `ep.recv_queue`, pushing all extracted
+/// rights onto `deferred.released_fds` (the hitlist), keeping `ep.recv_bytes` exact,
+/// waking any connected writer waiting for room, and leaving plain messages untouched.
+fn steal_rights_messages(
+    ep: &mut UnixEndpoint,
+    stats: &mut GcStats,
+    deferred: &mut DeferredActions,
+) {
+    if !ep.recv_queue.iter().any(|m| !m.rights.is_empty()) {
+        return;
+    }
+    let mut kept = VecDeque::with_capacity(ep.recv_queue.len());
+    let mut removed_bytes = 0usize;
+    let mut removed_any = false;
+    while let Some(msg) = ep.recv_queue.pop_front() {
+        if !msg.rights.is_empty() {
+            removed_bytes += msg.unread_len();
+            removed_any = true;
+            stats.dropped_messages += 1;
+            for fd in msg.rights {
+                stats.released_foreign_fds += 1;
+                deferred.push_release_fd(fd);
+            }
+            ep.recycle_buf(msg.data);
+        } else {
+            kept.push_back(msg);
+        }
+    }
+    ep.recv_queue = kept;
+    ep.recv_bytes = ep.recv_bytes.saturating_sub(removed_bytes);
+    if removed_any
+        && ep.sock_type.is_connection_oriented()
+        && let Some(peer_id) = ep.connected_peer()
+    {
+        deferred.push_wake(peer_id.wait_token(), Readiness::OUT);
     }
 }

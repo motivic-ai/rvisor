@@ -157,7 +157,10 @@ fn warden_volume_mount_through_pager_relay_to_real_volume_process() {
             1,
             VolumeRequest::CreateVolume {
                 volume_id,
-                config: VolumeConfig::default(),
+                config: VolumeConfig {
+                    tenant_id: 5,
+                    ..VolumeConfig::default()
+                },
             },
         )
         .unwrap();
@@ -197,7 +200,10 @@ fn warden_volume_mount_through_pager_relay_to_real_volume_process() {
         c.volume_relay_call(vid, seq, frame)
             .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
     });
-    assert_eq!(transport1.handshake().unwrap(), 1);
+    assert_eq!(
+        transport1.handshake().unwrap(),
+        rvisor_infra_volume::VOLUME_PROTO_VERSION
+    );
     let blobs1 = Arc::new(PagerBlobBridge {
         client: Arc::clone(&client1),
     });
@@ -338,7 +344,10 @@ fn warden_volume_rename_through_pager_relay_to_real_volume_process() {
             1,
             VolumeRequest::CreateVolume {
                 volume_id,
-                config: VolumeConfig::default(),
+                config: VolumeConfig {
+                    tenant_id: 5,
+                    ..VolumeConfig::default()
+                },
             },
         )
         .unwrap();
@@ -373,7 +382,10 @@ fn warden_volume_rename_through_pager_relay_to_real_volume_process() {
             c.volume_relay_call(vid, seq, frame)
                 .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
         });
-        assert_eq!(transport.handshake().unwrap(), 1);
+        assert_eq!(
+            transport.handshake().unwrap(),
+            rvisor_warden_volume::VOLUME_PROTO_VERSION
+        );
         let blobs = Arc::new(PagerBlobBridge { client });
         SharedVolumeMount::mount(
             MountConfig::new(volume_id, job, PlacementEpoch(1)),
@@ -697,7 +709,7 @@ fn volume_service_over_real_three_node_raft_cluster_replicates_and_fails_over() 
     .unwrap();
     svc1.create_volume(42, VolumeConfig::default()).unwrap();
     let (sess, _, _) = svc1
-        .open_session(42, JobId::new(1, 100), PlacementEpoch(1), Vec::new())
+        .open_session(42, 0, JobId::new(1, 100), PlacementEpoch(1), Vec::new())
         .unwrap();
     let created = match svc1
         .execute(VolumeRequestEnvelope {
@@ -809,4 +821,702 @@ fn binary_reports_monotonic_version_tag() {
         );
         assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
     }
+}
+
+#[test]
+fn relay_enforces_tenant_isolation_against_real_volume_process() {
+    let tmp = TempDir::new("relay-tenant");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    let addr_file = tmp.path().join("volume.addr");
+    let pager_sock = tmp.path().join("pager.sock");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    // 1. Spawn real rvisor-infra-volume process (capturing stderr for operator log assertions).
+    let vol_bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child = Command::new(vol_bin)
+        .arg("--blob-dir")
+        .arg(&blob_dir)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--addr-file")
+        .arg(&addr_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rvisor-infra-volume binary");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_bg = Arc::clone(&stderr_buf);
+    let stderr_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut r = stderr;
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = r.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            stderr_bg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_str(&String::from_utf8_lossy(&chunk[..n]));
+        }
+    });
+    let mut guard = Some(ChildGuard(child));
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    let vol_addr: SocketAddr = line
+        .trim()
+        .strip_prefix("listening=")
+        .expect("stdout must start with listening=")
+        .parse()
+        .expect("valid SocketAddr");
+
+    let vol_t7 = 70u64;
+    let vol_t8 = 80u64;
+    let mut admin = VolumeClient::connect_tcp(vol_addr).unwrap();
+    // Create vol_t8 first; intentionally leave vol_t7 missing to capture the baseline missing-volume reply.
+    admin
+        .call(
+            0,
+            2,
+            VolumeRequest::CreateVolume {
+                volume_id: vol_t8,
+                config: VolumeConfig {
+                    tenant_id: 8,
+                    ..VolumeConfig::default()
+                },
+            },
+        )
+        .unwrap();
+
+    // 2. Start PagerDaemon with SocketVolumeRelayBackend pointed at real rvisor-infra-volume.
+    let store = Arc::new(LocalDirStore::open(&blob_dir).unwrap());
+    let pager = PagerDaemon::new(PagerConfig::new(&cache_dir), store)
+        .unwrap()
+        .with_volume_relay(Arc::new(
+            SocketVolumeRelayBackend::parse(&vol_addr.to_string()).unwrap(),
+        ));
+
+    // Tenant 8's job has a tenant-controlled allowlist that names BOTH vol_t8 and tenant 7's vol_t7!
+    let job_t8 = JobId::new(1, 801);
+    let job_t7 = JobId::new(1, 701);
+    pager
+        .register_sandbox(
+            SandboxRegistration::new(job_t8, 8, PlacementEpoch(1))
+                .with_volume_allowlist(vec![vol_t7, vol_t8]),
+        )
+        .unwrap();
+    pager
+        .register_sandbox(
+            SandboxRegistration::new(job_t7, 7, PlacementEpoch(1))
+                .with_volume_allowlist(vec![vol_t7]),
+        )
+        .unwrap();
+    pager.bind_unix(&pager_sock).unwrap();
+
+    let client_t8 = Arc::new(Mutex::new(
+        PagerClient::connect_unix(job_t8, &pager_sock).unwrap(),
+    ));
+
+    // Capture raw error reply bytes for missing vol_t7 BEFORE creating vol_t7.
+    let spoofed_open =
+        rvisor_warden_volume::VolumeMessage::Request(rvisor_warden_volume::VolumeRequestEnvelope {
+            session_id: 0,
+            seq: 1,
+            request: rvisor_warden_volume::VolumeRequest::OpenSession {
+                volume_id: vol_t7,
+                tenant_id: 7, // spoofed by sandbox!
+                job_id: job_t8,
+                placement_epoch: PlacementEpoch(1),
+                client_instance: 0,
+                held_leases: vec![],
+            },
+        })
+        .encode_frame(11)
+        .unwrap();
+    let missing_reply_bytes = {
+        let mut c = client_t8.lock().unwrap_or_else(|e| e.into_inner());
+        c.volume_relay_call(vol_t7, 1, &spoofed_open).unwrap()
+    };
+    let (_, missing_msg) = rvisor_warden_volume::VolumeMessage::decode_frame(&missing_reply_bytes)
+        .expect("decode missing reply");
+    match missing_msg {
+        rvisor_warden_volume::VolumeMessage::Response(Err(err)) => {
+            assert_eq!(err.code, wire_code::NO_SUCH_VOLUME);
+        }
+        other => panic!("expected NO_SUCH_VOLUME for missing vol_t7, got: {other:?}"),
+    }
+
+    // Now create volume 70 owned by tenant 7.
+    admin
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id: vol_t7,
+                config: VolumeConfig {
+                    tenant_id: 7,
+                    ..VolumeConfig::default()
+                },
+            },
+        )
+        .unwrap();
+
+    // 3. Tenant 8 mounting tenant 7's volume through SharedVolumeMount must fail with typed NoSuchVolume.
+    let c8_tx = Arc::clone(&client_t8);
+    let transport_t8_to_v7 = RelayVolumeTransport::new(vol_t7, move |vid, seq, frame| {
+        let mut c = c8_tx.lock().unwrap_or_else(|e| e.into_inner());
+        c.volume_relay_call(vid, seq, frame)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+    });
+    let blobs_t8 = Arc::new(PagerBlobBridge {
+        client: Arc::clone(&client_t8),
+    });
+    let mount_err = SharedVolumeMount::mount(
+        MountConfig::new(vol_t7, job_t8, PlacementEpoch(1)),
+        transport_t8_to_v7,
+        Arc::clone(&blobs_t8),
+        Arc::clone(&blobs_t8),
+    )
+    .err()
+    .expect("tenant 8 must be refused when mounting tenant 7's volume through relay");
+    assert_eq!(
+        mount_err,
+        VolumeClientError::NoSuchVolume(vol_t7),
+        "expected typed NoSuchVolume(70) through relay (no existence oracle), got: {mount_err:?}"
+    );
+
+    // 4. Even if tenant 8 crafts a raw OpenSession frame claiming tenant_id = 7, the relay
+    //    MUST overwrite tenant_id with registration tenant 8, and the real volume service's reply
+    //    must be BYTE-IDENTICAL to the missing-volume reply captured above!
+    let spoofed_reply_bytes = {
+        let mut c = client_t8.lock().unwrap_or_else(|e| e.into_inner());
+        c.volume_relay_call(vol_t7, 1, &spoofed_open).unwrap()
+    };
+    assert_eq!(
+        spoofed_reply_bytes, missing_reply_bytes,
+        "wrong-tenant OpenSession wire reply must be byte-identical to missing-volume reply"
+    );
+    let (_, spoofed_msg) = rvisor_warden_volume::VolumeMessage::decode_frame(&spoofed_reply_bytes)
+        .expect("decode spoofed reply");
+    match spoofed_msg {
+        rvisor_warden_volume::VolumeMessage::Response(Err(err)) => assert_eq!(
+            err.code,
+            wire_code::NO_SUCH_VOLUME,
+            "spoofed tenant_id=7 frame must be overwritten to 8 and rejected with NO_SUCH_VOLUME"
+        ),
+        other => {
+            panic!("spoofed OpenSession must be rejected with NO_SUCH_VOLUME, got: {other:?}")
+        }
+    }
+
+    // 5. Non-session-scoped RPCs (`PollRecalls`, `AnnouncePause`) sent by tenant 8 targeting vol_t7
+    //    without an owned session on vol_t7 (both with session_id=0 and with tenant 8's valid
+    //    session_id from vol_t8) MUST be rejected by the relay with Unauthorized!
+    let c8_tx2 = Arc::clone(&client_t8);
+    let transport_t8_to_v8 = RelayVolumeTransport::new(vol_t8, move |vid, seq, frame| {
+        let mut c = c8_tx2.lock().unwrap_or_else(|e| e.into_inner());
+        c.volume_relay_call(vid, seq, frame)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+    });
+    let mount_t8 = SharedVolumeMount::mount(
+        MountConfig::new(vol_t8, job_t8, PlacementEpoch(1)),
+        transport_t8_to_v8,
+        Arc::clone(&blobs_t8),
+        blobs_t8,
+    )
+    .expect("tenant 8 can mount its own volume 80");
+    let t8_own_sid = mount_t8.session_info().session_id;
+
+    for sid in [0u64, t8_own_sid] {
+        let poll_frame = rvisor_warden_volume::VolumeMessage::Request(
+            rvisor_warden_volume::VolumeRequestEnvelope {
+                session_id: sid,
+                seq: 100 + sid,
+                request: rvisor_warden_volume::VolumeRequest::PollRecalls {
+                    volume_id: vol_t7,
+                    job_id: job_t8,
+                },
+            },
+        )
+        .encode_frame(200 + sid)
+        .unwrap();
+        let mut c = client_t8.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            matches!(
+                c.volume_relay_call(vol_t7, 100 + sid, &poll_frame),
+                Err(rvisor_worker_pager::PagerError::Unauthorized(_))
+            ),
+            "PollRecalls against vol_t7 with sid={sid} must be Unauthorized"
+        );
+
+        let pause_frame = rvisor_warden_volume::VolumeMessage::Request(
+            rvisor_warden_volume::VolumeRequestEnvelope {
+                session_id: sid,
+                seq: 200 + sid,
+                request: rvisor_warden_volume::VolumeRequest::AnnouncePause {
+                    job_id: job_t8,
+                    until_unix_ms: 9_999_999_999,
+                },
+            },
+        )
+        .encode_frame(300 + sid)
+        .unwrap();
+        assert!(
+            matches!(
+                c.volume_relay_call(vol_t7, 200 + sid, &pause_frame),
+                Err(rvisor_worker_pager::PagerError::Unauthorized(_))
+            ),
+            "AnnouncePause against vol_t7 with sid={sid} must be Unauthorized"
+        );
+    }
+
+    // 6. Matching tenant 7 works end-to-end through the relay: open, create, write, read back,
+    //    plus PollRecalls and AnnouncePause using tenant 7's owned session on vol_t7!
+    let client_t7 = Arc::new(Mutex::new(
+        PagerClient::connect_unix(job_t7, &pager_sock).unwrap(),
+    ));
+    let c7_tx = Arc::clone(&client_t7);
+    let transport_t7 = RelayVolumeTransport::new(vol_t7, move |vid, seq, frame| {
+        let mut c = c7_tx.lock().unwrap_or_else(|e| e.into_inner());
+        c.volume_relay_call(vid, seq, frame)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+    });
+    let blobs_t7 = Arc::new(PagerBlobBridge {
+        client: Arc::clone(&client_t7),
+    });
+    let mount_t7 = SharedVolumeMount::mount(
+        MountConfig::new(vol_t7, job_t7, PlacementEpoch(1)),
+        transport_t7,
+        Arc::clone(&blobs_t7),
+        blobs_t7,
+    )
+    .expect("matching tenant 7 must mount vol_t7 through relay");
+
+    let created = mount_t7
+        .create(ROOT_INODE, "tenant7.txt", 0o644, 0, 0)
+        .unwrap();
+    let h = mount_t7.open(created.inode, OpenFlags::READ_WRITE).unwrap();
+    let payload = b"hello from tenant 7";
+    assert_eq!(mount_t7.write(h, 0, payload).unwrap(), payload.len());
+    mount_t7.close(h).unwrap();
+
+    let h_read = mount_t7.open(created.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_t7.read(h_read, 0, payload.len()).unwrap(), payload);
+    mount_t7.close(h_read).unwrap();
+
+    // PollRecalls (explicit real wire round-trip through the relay) and AnnouncePause succeed for
+    // tenant 7 on its owned session.
+    let t7_sid = mount_t7.session_info().session_id;
+    let poll_t7_frame =
+        rvisor_warden_volume::VolumeMessage::Request(rvisor_warden_volume::VolumeRequestEnvelope {
+            session_id: t7_sid,
+            seq: 500,
+            request: rvisor_warden_volume::VolumeRequest::PollRecalls {
+                volume_id: vol_t7,
+                job_id: job_t7,
+            },
+        })
+        .encode_frame(500)
+        .unwrap();
+    let poll_t7_reply_bytes = {
+        let mut c = client_t7.lock().unwrap_or_else(|e| e.into_inner());
+        c.volume_relay_call(vol_t7, 500, &poll_t7_frame)
+            .expect("PollRecalls round-trip for tenant 7 on its owned session must succeed")
+    };
+    let (poll_hdr, poll_msg) =
+        rvisor_warden_volume::VolumeMessage::decode_frame(&poll_t7_reply_bytes)
+            .expect("decode PollRecalls reply");
+    assert_eq!(poll_hdr.correlation_id, 500);
+    assert!(
+        matches!(
+            poll_msg,
+            rvisor_warden_volume::VolumeMessage::Response(Ok(
+                rvisor_warden_volume::VolumeResponse::Recalls { ref notices }
+            )) if notices.is_empty()
+        ),
+        "expected empty VolumeResponse::Recalls for tenant 7's owned session, got: {poll_msg:?}"
+    );
+    mount_t7.announce_pause(9_999_999_999).unwrap();
+
+    drop(mount_t7);
+    drop(mount_t8);
+    pager.shutdown();
+    drop(guard.take());
+    let _ = stderr_reader.join();
+    let stderr_log = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+    let rejection_lines: Vec<&str> = stderr_log
+        .lines()
+        .filter(|l| l.contains("OpenSession rejected"))
+        .collect();
+    assert!(
+        !rejection_lines.is_empty(),
+        "expected operator stderr log line for rejected wrong-tenant OpenSession, got stderr={stderr_log:?}"
+    );
+    for line in rejection_lines {
+        assert!(
+            line.contains("volume=70")
+                && line.contains("caller_tenant=8")
+                && line.contains("job=(1,801)"),
+            "operator log line must name volume, caller tenant, and job: {line:?}"
+        );
+        assert!(
+            !line.contains("owner"),
+            "operator log line must not name the owning tenant: {line:?}"
+        );
+    }
+}
+
+/// Real TCP transport to a live `rvisor-infra-volume` server that can swallow one committed reply
+/// after reading it from the socket and immediately close the TCP connection.
+struct DropNextReplyTcpTransport {
+    addr: SocketAddr,
+    conn: Mutex<Option<std::net::TcpStream>>,
+    next_corr: AtomicU64,
+    drop_next_reply: std::sync::atomic::AtomicBool,
+    swallowed_replies: Mutex<Vec<rvisor_warden_volume::VolumeResponse>>,
+}
+
+impl DropNextReplyTcpTransport {
+    fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            conn: Mutex::new(None),
+            next_corr: AtomicU64::new(1),
+            drop_next_reply: std::sync::atomic::AtomicBool::new(false),
+            swallowed_replies: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn arm_drop_next_reply(&self) {
+        self.drop_next_reply.store(true, Ordering::SeqCst);
+    }
+
+    fn take_swallowed_replies(&self) -> Vec<rvisor_warden_volume::VolumeResponse> {
+        std::mem::take(&mut *self.swallowed_replies.lock().unwrap())
+    }
+
+    fn write_frame(
+        stream: &mut std::net::TcpStream,
+        msg: &rvisor_warden_volume::VolumeMessage,
+        corr: u64,
+    ) -> Result<(), VolumeClientError> {
+        use std::io::Write;
+        let frame = msg
+            .encode_frame(corr)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        stream
+            .write_all(&frame)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))
+    }
+
+    fn read_frame(
+        stream: &mut std::net::TcpStream,
+    ) -> Result<
+        (
+            rvisor_warden_volume::VolumeFrameHeader,
+            rvisor_warden_volume::VolumeMessage,
+        ),
+        VolumeClientError,
+    > {
+        use std::io::Read;
+        let mut hdr_buf = [0u8; rvisor_warden_volume::VolumeFrameHeader::WIRE_LEN];
+        stream
+            .read_exact(&mut hdr_buf)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        let hdr = rvisor_warden_volume::VolumeFrameHeader::decode(&hdr_buf)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        stream
+            .read_exact(&mut payload)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        let msg = rvisor_warden_volume::VolumeMessage::decode_payload(hdr, &payload)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        Ok((hdr, msg))
+    }
+
+    fn connect_and_handshake(&self) -> Result<std::net::TcpStream, VolumeClientError> {
+        let mut stream = std::net::TcpStream::connect(self.addr)
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(10)))
+            .map_err(|e| VolumeClientError::Disconnected(e.to_string()))?;
+        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+        Self::write_frame(
+            &mut stream,
+            &rvisor_warden_volume::VolumeMessage::Hello {
+                min_version: rvisor_warden_volume::MIN_VOLUME_PROTO_VERSION,
+                max_version: rvisor_warden_volume::VOLUME_PROTO_VERSION,
+            },
+            corr,
+        )?;
+        match Self::read_frame(&mut stream)? {
+            (_, rvisor_warden_volume::VolumeMessage::HelloAck { negotiated_version })
+                if negotiated_version == rvisor_warden_volume::VOLUME_PROTO_VERSION =>
+            {
+                Ok(stream)
+            }
+            other => Err(VolumeClientError::Disconnected(format!(
+                "unexpected handshake reply: {other:?}"
+            ))),
+        }
+    }
+}
+
+impl rvisor_warden_volume::VolumeTransport for DropNextReplyTcpTransport {
+    fn send_request(
+        &self,
+        env: rvisor_warden_volume::VolumeRequestEnvelope,
+    ) -> Result<rvisor_warden_volume::VolumeResponse, VolumeClientError> {
+        let is_open = matches!(
+            env.request,
+            rvisor_warden_volume::VolumeRequest::OpenSession { .. }
+        );
+        let mut guard = self.conn.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(self.connect_and_handshake()?);
+        }
+        let stream = guard.as_mut().unwrap();
+        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = Self::write_frame(
+            stream,
+            &rvisor_warden_volume::VolumeMessage::Request(env),
+            corr,
+        ) {
+            *guard = None;
+            return Err(e);
+        }
+        let reply = match Self::read_frame(stream) {
+            Ok((_, rvisor_warden_volume::VolumeMessage::Response(Ok(resp)))) => Ok(resp),
+            Ok((_, rvisor_warden_volume::VolumeMessage::Response(Err(err)))) => {
+                Err(VolumeClientError::from_wire_error(err))
+            }
+            Ok(other) => {
+                *guard = None;
+                return Err(VolumeClientError::Disconnected(format!(
+                    "unexpected reply: {other:?}"
+                )));
+            }
+            Err(e) => {
+                *guard = None;
+                return Err(e);
+            }
+        };
+
+        if !is_open
+            && let Ok(resp) = &reply
+            && self
+                .drop_next_reply
+                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            // Reply has committed on the real service; swallow it and drop the TCP connection.
+            self.swallowed_replies.lock().unwrap().push(resp.clone());
+            *guard = None;
+            return Err(VolumeClientError::Disconnected(
+                "test proxy swallowed committed reply and closed TCP connection".into(),
+            ));
+        }
+        reply
+    }
+}
+
+struct NoopBlobStore;
+
+impl BlobUploader for NoopBlobStore {
+    fn upload_extent_data(&self, _bytes: &[u8]) -> Result<(BlobId, u32, u32), VolumeClientError> {
+        Err(VolumeClientError::BlobIo("unexpected blob upload".into()))
+    }
+}
+
+impl BlobReader for NoopBlobStore {
+    fn read_extent(
+        &self,
+        _blob: &BlobId,
+        _offset: u32,
+        _len: u32,
+    ) -> Result<Vec<u8>, VolumeClientError> {
+        Err(VolumeClientError::BlobIo("unexpected blob read".into()))
+    }
+}
+
+#[test]
+fn real_volume_process_dropped_reply_create_rename_unlink_replayed_exactly_once() {
+    let tmp = TempDir::new("dropped-reply-e2e");
+    let blob_dir = tmp.path().join("blobs");
+    let state_dir = tmp.path().join("vol-state");
+    fs::create_dir_all(&blob_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_rvisor-infra-volume");
+    let mut child = Command::new(bin)
+        .args([
+            "--blob-dir",
+            blob_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn rvisor-infra-volume");
+    let stdout = child.stdout.take().expect("capture stdout");
+    let _guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let vol_addr: SocketAddr = loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read stdout");
+        assert!(
+            n > 0,
+            "rvisor-infra-volume exited before printing listening="
+        );
+        if let Some(rest) = line.trim().strip_prefix("listening=") {
+            break rest.parse().expect("parse volume SocketAddr");
+        }
+    };
+
+    let vol_id = 808u64;
+    let mut admin = VolumeClient::connect_tcp(vol_addr).unwrap();
+    assert_eq!(
+        admin.handshake().unwrap(),
+        rvisor_infra_volume::VOLUME_PROTO_VERSION
+    );
+    admin
+        .call(
+            0,
+            1,
+            VolumeRequest::CreateVolume {
+                volume_id: vol_id,
+                config: VolumeConfig::default(),
+            },
+        )
+        .unwrap();
+
+    let transport = Arc::new(DropNextReplyTcpTransport::new(vol_addr));
+    let blobs = Arc::new(NoopBlobStore);
+    let mount = SharedVolumeMount::mount(
+        MountConfig::new(vol_id, JobId::new(1, 501), PlacementEpoch(1)),
+        Arc::clone(&transport),
+        Arc::clone(&blobs),
+        blobs,
+    )
+    .expect("mount against real rvisor-infra-volume");
+
+    let dir_b = mount
+        .mkdir(ROOT_INODE, "dst_dir", 0o755, 0, 0)
+        .expect("mkdir dst_dir");
+    assert_eq!(dir_b.nlink, 2);
+
+    // 1. Exclusive Create with reply dropped + TCP closed -> reopen + replay returns original Attr.
+    let sid_before_create = mount.session_info().session_id;
+    transport.arm_drop_next_reply();
+    let created = mount
+        .create(ROOT_INODE, "only_once.txt", 0o644, 0, 0)
+        .expect("exclusive create must succeed exactly once across dropped reply");
+    let sid_after_create = mount.session_info().session_id;
+    assert_ne!(
+        sid_after_create, sid_before_create,
+        "dropped create reply must trigger a real OpenSession reopen"
+    );
+    let swallowed_create = transport.take_swallowed_replies();
+    assert_eq!(swallowed_create.len(), 1);
+    match &swallowed_create[0] {
+        rvisor_warden_volume::VolumeResponse::Attr { attr } => {
+            assert_eq!(
+                attr.inode, created.inode,
+                "replayed Create must return original committed inode from dedup table"
+            );
+            assert_eq!(attr.nlink, 1);
+            assert_eq!(created.nlink, 1);
+        }
+        other => panic!("expected swallowed Attr for Create, got {other:?}"),
+    }
+    // Creating a second file immediately proves the inode allocator did not advance twice.
+    let second = mount
+        .create(ROOT_INODE, "next_file.txt", 0o644, 0, 0)
+        .expect("create second file");
+    assert_eq!(
+        second.inode,
+        created.inode + 1,
+        "replayed Create must not execute twice or skip an inode number"
+    );
+    let root_entries = mount.readdir(ROOT_INODE).unwrap();
+    assert_eq!(
+        root_entries
+            .iter()
+            .filter(|e| e.name == "only_once.txt")
+            .count(),
+        1
+    );
+
+    // 2. Committed Rename with reply dropped + TCP closed -> reopen + replay returns original Attr.
+    let sid_before_rename = mount.session_info().session_id;
+    transport.arm_drop_next_reply();
+    let moved = mount
+        .rename(ROOT_INODE, "only_once.txt", dir_b.inode, "moved_once.txt")
+        .expect("committed rename must succeed exactly once across dropped reply");
+    let sid_after_rename = mount.session_info().session_id;
+    assert_ne!(
+        sid_after_rename, sid_before_rename,
+        "dropped rename reply must trigger a real OpenSession reopen"
+    );
+    let swallowed_rename = transport.take_swallowed_replies();
+    assert_eq!(swallowed_rename.len(), 1);
+    match &swallowed_rename[0] {
+        rvisor_warden_volume::VolumeResponse::Attr { attr } => {
+            assert_eq!(*attr, moved);
+            assert_eq!(moved.inode, created.inode);
+            assert_eq!(moved.parent, dir_b.inode);
+            assert_eq!(moved.nlink, 1);
+        }
+        other => panic!("expected swallowed Attr for Rename, got {other:?}"),
+    }
+    assert!(matches!(
+        mount.lookup(ROOT_INODE, "only_once.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    let looked_up = mount.lookup(dir_b.inode, "moved_once.txt").unwrap();
+    assert_eq!(looked_up.inode, created.inode);
+    assert_eq!(looked_up.nlink, 1);
+    let dst_entries = mount.readdir(dir_b.inode).unwrap();
+    assert_eq!(dst_entries.len(), 1);
+    assert_eq!(dst_entries[0].name, "moved_once.txt");
+
+    // 3. Committed Unlink with reply dropped + TCP closed -> reopen + replay returns Unit (not NotFound).
+    let sid_before_unlink = mount.session_info().session_id;
+    transport.arm_drop_next_reply();
+    mount
+        .unlink(dir_b.inode, "moved_once.txt", false)
+        .expect("committed unlink must succeed exactly once across dropped reply");
+    let sid_after_unlink = mount.session_info().session_id;
+    assert_ne!(
+        sid_after_unlink, sid_before_unlink,
+        "dropped unlink reply must trigger a real OpenSession reopen"
+    );
+    let swallowed_unlink = transport.take_swallowed_replies();
+    assert_eq!(swallowed_unlink.len(), 1);
+    assert!(matches!(
+        swallowed_unlink[0],
+        rvisor_warden_volume::VolumeResponse::Unit
+    ));
+    assert!(matches!(
+        mount.lookup(dir_b.inode, "moved_once.txt"),
+        Err(VolumeClientError::NotFound(_))
+    ));
+    assert!(mount.readdir(dir_b.inode).unwrap().is_empty());
+    let dir_b_attr = mount.getattr(dir_b.inode).unwrap();
+    assert_eq!(dir_b_attr.nlink, 2);
 }

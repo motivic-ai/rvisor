@@ -109,6 +109,32 @@ impl ChildGuard {
         );
     }
 
+    #[cfg(unix)]
+    fn send_sigterm_and_wait(&mut self, timeout: Duration) -> ExitStatus {
+        let status = Command::new("kill")
+            .arg("-TERM")
+            .arg(self.pid().to_string())
+            .status()
+            .expect("send SIGTERM to tracked child pid");
+        assert!(
+            status.success(),
+            "kill -TERM {} failed: {status}",
+            self.pid()
+        );
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(exit) = self.try_exited() {
+                return exit;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        panic!(
+            "child {} did not exit within {timeout:?} after SIGTERM;\nstderr:\n{}",
+            self.pid(),
+            self.stderr_contents()
+        );
+    }
+
     fn stderr_contents(&self) -> String {
         fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
@@ -992,6 +1018,7 @@ fn cli_two_region_remote_region_mtls() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn cli_interval_reload_and_wrong_shard_or_region_refused() {
     let dir = TempDir::new("interval-reload-refuse");
@@ -1186,4 +1213,110 @@ fn cli_interval_reload_and_wrong_shard_or_region_refused() {
     client
         .dict_put(dict_id, &[("phase", "after-refused")], false)
         .expect("write after refused reloads");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_sighup_unchanged_zero_interval_and_prompt_sigterm_shutdown() {
+    let dir = TempDir::new("sighup-zero-interval-shutdown");
+    let authority = new_authority(TRUST_DOMAIN);
+    let bundle = authority.trust_bundle_store().current();
+
+    let leaf_1 = issue_leaf(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-1"),
+    );
+    let leaf_1_der = leaf_1.cert_chain_der[0].as_ref().to_vec();
+    let pems = write_pem_files(dir.path(), "node-1", &leaf_1, &bundle);
+
+    let probe_tls = build_client_tls(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "probe-z"),
+        None,
+    );
+    let probe = MtlsTcpConnector::new(probe_tls)
+        .with_connect_timeout(Duration::from_secs(3))
+        .with_handshake_timeout(Duration::from_secs(3));
+
+    let spawn_single = |label: &str, interval_ms: &str| {
+        let addr_file = dir.path().join(format!("{label}.addr"));
+        let mut cmd = Command::new(BIN);
+        cmd.args(["--listen", "127.0.0.1:0", "--region", REGION_US])
+            .arg("--addr-file")
+            .arg(&addr_file)
+            .arg("--tls-cert")
+            .arg(&pems.cert_path)
+            .arg("--tls-key")
+            .arg(&pems.key_path)
+            .arg("--tls-trust-bundle")
+            .arg(&pems.ca_path)
+            .args([
+                "--tls-trust-domain",
+                TRUST_DOMAIN,
+                "--tls-reload-interval-ms",
+                interval_ms,
+            ]);
+        let mut procs = vec![ChildGuard::spawn(
+            cmd,
+            dir.path().join(format!("{label}.stderr")),
+        )];
+        let addr = wait_addr_file(&addr_file, Duration::from_secs(15), &mut procs);
+        (procs.pop().unwrap(), addr)
+    };
+
+    // 1. Long interval (60s): SIGHUP reloads unchanged files, and SIGTERM exits 0 promptly.
+    let (mut long_proc, _) = spawn_single("long", "60000");
+    long_proc.send_sighup();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !long_proc.stderr_contents().contains("on SIGHUP") {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        long_proc.stderr_contents().contains("on SIGHUP"),
+        "SIGHUP on unchanged files must still attempt reload;\nstderr:\n{}",
+        long_proc.stderr_contents()
+    );
+    let exit = long_proc.send_sigterm_and_wait(Duration::from_secs(10));
+    assert!(exit.success(), "expected clean SIGTERM exit, got {exit}");
+
+    // 2. Interval disabled (0): replacing files does not trigger periodic reload; SIGHUP does.
+    let (mut zero_proc, zero_addr) = spawn_single("zero", "0");
+    assert_eq!(
+        probe_leaf_der(&probe, zero_addr).expect("initial leaf"),
+        leaf_1_der
+    );
+    let leaf_2 = issue_leaf(
+        &authority,
+        &SvidRole::log(REGION_US, DEFAULT_DATA_SVID_SHARD, "node-1"),
+    );
+    let leaf_2_der = leaf_2.cert_chain_der[0].as_ref().to_vec();
+    assert_ne!(leaf_2_der, leaf_1_der);
+    let _ = write_pem_files(dir.path(), "node-1", &leaf_2, &bundle);
+
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        probe_leaf_der(&probe, zero_addr).expect("still leaf 1 without SIGHUP"),
+        leaf_1_der
+    );
+    assert!(!zero_proc.stderr_contents().contains("reloaded TLS SVID"));
+
+    zero_proc.send_sighup();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_leaf_2 = false;
+    while Instant::now() < deadline {
+        if probe_leaf_der(&probe, zero_addr).ok().as_deref() == Some(leaf_2_der.as_slice())
+            && zero_proc.stderr_contents().contains("on SIGHUP")
+        {
+            saw_leaf_2 = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_leaf_2,
+        "SIGHUP must rotate even when --tls-reload-interval-ms=0;\nstderr:\n{}",
+        zero_proc.stderr_contents()
+    );
+    let exit = zero_proc.send_sigterm_and_wait(Duration::from_secs(10));
+    assert!(exit.success(), "expected clean SIGTERM exit, got {exit}");
 }

@@ -8,7 +8,7 @@
 //! temporary file in the same directory, synced, and atomically renamed into
 //! place so readers never observe torn state.
 
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,8 +20,9 @@ use rvisor_protocol::{
 };
 
 const JOURNAL_MAGIC: [u8; 4] = *b"RVWJ";
-const JOURNAL_VERSION: u16 = 4;
+const JOURNAL_VERSION: u16 = 5;
 const JOURNAL_FILENAME: &str = "worker-journal.bin";
+const LOCK_FILENAME: &str = "worker.lock";
 
 /// Terminal outcome of a completed spawn request persisted until its request
 /// deadline so retries after worker restarts stay idempotent.
@@ -89,21 +90,53 @@ pub struct JournalData {
 }
 
 /// Atomic file store for [`JournalData`] inside `--journal-dir`.
+///
+/// Holds an exclusive advisory lock on `worker.lock` in the directory for as long as it
+/// lives, so one directory has one worker.
 pub struct JournalStore {
     dir: PathBuf,
     file_path: PathBuf,
     tmp_seq: AtomicU64,
+    lock: File,
+}
+
+impl Drop for JournalStore {
+    /// On drop the store calls `unlock`. A forked child can retain a duplicate until close,
+    /// successful exec or exit. If the call succeeds, the duplicate cannot keep this lock held.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
 }
 
 impl JournalStore {
-    /// Open or create the journal directory.
+    /// Open or create the journal directory and take its lock, failing at once when
+    /// another store holds it.
     pub fn open(dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(LOCK_FILENAME))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    ErrorKind::ResourceBusy,
+                    format!(
+                        "journal directory `{}` is held by another worker",
+                        dir.display()
+                    ),
+                ));
+            }
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
         let file_path = dir.join(JOURNAL_FILENAME);
         Ok(Self {
             dir,
             file_path,
             tmp_seq: AtomicU64::new(0),
+            lock,
         })
     }
 
@@ -526,6 +559,31 @@ mod tests {
     }
 
     #[test]
+    fn second_open_of_a_held_directory_is_refused_until_the_first_is_dropped() {
+        let tmp = TempDir::new("rvisor-worker-journal-lock");
+        let first = JournalStore::open(tmp.0.clone()).unwrap();
+
+        let err = JournalStore::open(tmp.0.clone())
+            .err()
+            .expect("a held journal directory must not open twice");
+        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "journal directory `{}` is held by another worker",
+                tmp.0.display()
+            )
+        );
+
+        // Keep a duplicate live across the drop and reopen, as a forked child could. The reopen
+        // checks that the drop released the lock while the duplicate was still open.
+        let copy = first.lock.try_clone().unwrap();
+        drop(first);
+        JournalStore::open(tmp.0.clone()).unwrap();
+        drop(copy);
+    }
+
+    #[test]
     fn journal_roundtrip_and_corruption_detection() {
         let tmp = TempDir::new("rvisor-worker-journal");
         let store = JournalStore::open(tmp.0.clone()).unwrap();
@@ -586,6 +644,8 @@ mod tests {
                     attempt: Attempt(1),
                     exit_code: 0,
                     exited_at_unix_ms: 1_700_000_000_000,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 },
                 result: BlobId::new(
                     BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -599,11 +659,18 @@ mod tests {
         let raw = fs::read(tmp.0.join(JOURNAL_FILENAME)).unwrap();
         assert_eq!(raw[4..6], JOURNAL_VERSION.to_le_bytes());
 
-        // Unsupported older journal versions are rejected cleanly.
-        let mut old_ver = raw.clone();
-        old_ver[4..6].copy_from_slice(&3u16.to_le_bytes());
-        fs::write(tmp.0.join(JOURNAL_FILENAME), &old_ver).unwrap();
-        assert!(store.load().is_err());
+        // Unsupported older journal versions (including v4) are rejected cleanly.
+        for bad_ver in [3u16, 4u16] {
+            let mut old_ver = raw.clone();
+            old_ver[4..6].copy_from_slice(&bad_ver.to_le_bytes());
+            fs::write(tmp.0.join(JOURNAL_FILENAME), &old_ver).unwrap();
+            let err = store.load().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("unsupported worker journal version {bad_ver}")),
+                "unexpected error for version {bad_ver}: {err}"
+            );
+        }
 
         // Corrupt a payload byte and confirm CRC detection rejects it.
         let mut raw = raw;
@@ -625,6 +692,8 @@ mod tests {
             attempt: Attempt(1),
             exit_code: 7,
             exited_at_unix_ms: 1_700_000_000_123,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         let valid_bytes = rec.encode().unwrap();
 

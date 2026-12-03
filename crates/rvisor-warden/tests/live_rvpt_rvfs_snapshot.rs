@@ -7,7 +7,7 @@
 //! Phase 2 Step 4C end-to-end live snapshot/restore integration tests for:
 //! 1. Modified `TmpFs` + open file with non-zero seek offset + pipe with unread
 //!    buffered bytes + `cwd` + `umask` (`RVFS0001`).
-//! 2. `/proc/self/{comm,cmdline,exe,limits}` round-trip (`proc_meta_v1` +
+//! 2. `/proc/self/{comm,cmdline,exe,limits}` round-trip (`proc_meta_v2` +
 //!    `RVPT0001` rlimits).
 //! 3. Multi-thread (`clone`) live snapshot/restore (`RVPT0001`).
 //! 4. Multi-process (`fork`) live snapshot/restore (`RVPT0001` + multi-space).
@@ -22,7 +22,7 @@ use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{HostArch, JobId};
 use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
-use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions};
+use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions, SnapshotParts};
 
 const HOST_ARCH: HostArch = if cfg!(target_arch = "x86_64") {
     HostArch::X86_64
@@ -375,39 +375,36 @@ fn main() {
 }
 "#;
 
-fn guest_elf() -> &'static [u8] {
-    static ELF: OnceLock<Vec<u8>> = OnceLock::new();
-    ELF.get_or_init(|| {
-        let dir = TempDirGuard::new("rvisor-step4c-guest-build");
-        let src = dir.0.join("guest.rs");
-        let out = dir.0.join("guest");
-        std::fs::write(&src, GUEST_SRC).expect("write guest.rs");
-        let target = if cfg!(target_arch = "x86_64") {
-            "x86_64-unknown-linux-musl"
-        } else {
-            "aarch64-unknown-linux-musl"
-        };
-        let status = std::process::Command::new("rustc")
-            .args([
-                "--edition=2024",
-                "--target",
-                target,
-                "-C",
-                "linker=rust-lld",
-                "-C",
-                "target-feature=+crt-static",
-                "-C",
-                "relocation-model=static",
-                "-O",
-                "-o",
-            ])
-            .arg(&out)
-            .arg(&src)
-            .status()
-            .expect("invoke rustc for step4c guest");
-        assert!(status.success(), "building step4c guest failed: {status}");
-        std::fs::read(&out).expect("read compiled guest ELF")
-    })
+fn build_guest(source: &str) -> Vec<u8> {
+    let dir = TempDirGuard::new("rvisor-step4c-guest-build");
+    let src = dir.0.join("guest.rs");
+    let out = dir.0.join("guest");
+    std::fs::write(&src, source).expect("write guest.rs");
+    let target = if cfg!(target_arch = "x86_64") {
+        "x86_64-unknown-linux-musl"
+    } else {
+        "aarch64-unknown-linux-musl"
+    };
+    let status = std::process::Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--target",
+            target,
+            "-C",
+            "linker=rust-lld",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-O",
+            "-o",
+        ])
+        .arg(&out)
+        .arg(&src)
+        .status()
+        .expect("invoke rustc for step4c guest");
+    assert!(status.success(), "building step4c guest failed: {status}");
+    std::fs::read(&out).expect("read compiled guest ELF")
 }
 
 fn run_live_snapshot_round_trip(
@@ -417,6 +414,7 @@ fn run_live_snapshot_round_trip(
     job_id: JobId,
     expected_pass_marker: &str,
 ) {
+    static ELF: OnceLock<Vec<u8>> = OnceLock::new();
     let console = ConsoleGuard::install();
     let tmp = TempDirGuard::new(&format!("rvisor-step4c-{mode}"));
     let store: Arc<dyn BlobStore> =
@@ -428,7 +426,7 @@ fn run_live_snapshot_round_trip(
     }
     let boot = ResolvedColdBoot {
         rootfs: None,
-        elf_bytes: guest_elf().to_vec(),
+        elf_bytes: ELF.get_or_init(|| build_guest(GUEST_SRC)).clone(),
         argv,
         envp: Vec::new(),
         execfn: execfn.as_bytes().to_vec(),
@@ -548,4 +546,98 @@ fn live_snapshot_restore_preserves_multiprocess_fork_via_rvpt0001() {
         JobId::new(40, 4),
         "PASS_FORK\n",
     );
+}
+
+fn snapshot_fd_tables(mode: &str) {
+    static ELF: OnceLock<Vec<u8>> = OnceLock::new();
+    let console = ConsoleGuard::install();
+    let tmp = TempDirGuard::new("rvisor-snapshot-fds");
+    let boot = ResolvedColdBoot {
+        rootfs: None,
+        elf_bytes: ELF
+            .get_or_init(|| build_guest(include_str!("guests/snapshot_fds.rs")))
+            .clone(),
+        argv: vec![b"/probe".to_vec(), mode.as_bytes().to_vec()],
+        envp: Vec::new(),
+        execfn: b"/probe".to_vec(),
+        tty: false,
+    };
+    let store: Arc<dyn BlobStore> = Arc::new(LocalDirStore::open(tmp.0.join("blobs")).unwrap());
+    let guest = RunningSandbox::launch_on_backend(PlatformBackend::Auto, boot).unwrap();
+    if matches!(mode, "inherited" | "retired") {
+        assert!(
+            console.wait_for("baseline\n", GUEST_TIMEOUT),
+            "{}",
+            console.text()
+        );
+    }
+    if mode != "retired" {
+        assert!(
+            console.wait_for("child ready\n", GUEST_TIMEOUT),
+            "{}",
+            console.text()
+        );
+    }
+
+    let mut opts = CaptureOptions::durable_full(JobId::new(40, 5), HOST_ARCH);
+    opts.parts = SnapshotParts::MEMORY;
+    let result = guest.snapshot_live(&store, opts);
+    if matches!(mode, "inherited" | "opened" | "guestfs") {
+        let Err(err) = result else {
+            panic!("memory-only snapshot accepted changed open fds");
+        };
+        assert!(
+            err.to_string().contains("guest changed its open fds"),
+            "{err}"
+        );
+        return;
+    }
+    let snapshot = result.unwrap();
+    assert_eq!(snapshot.manifest.parts, SnapshotParts::MEMORY);
+    if mode == "retired" {
+        drop(guest);
+        console.clear();
+        let (mut restored, _) = RunningSandbox::restore_on_backend(
+            PlatformBackend::Auto,
+            &store,
+            &snapshot.manifest_id,
+            RestoreOptions::resume(1),
+        )
+        .unwrap();
+        restored
+            .send_signal(rvisor_kernel_abi::signal::SIGUSR1)
+            .unwrap();
+        assert!(
+            console.wait_for("restored\n", GUEST_TIMEOUT),
+            "{}",
+            console.text()
+        );
+        let done = restored.recv_completion_timeout(GUEST_TIMEOUT).unwrap();
+        assert_eq!(done.result.unwrap(), TaskExit::GroupExited(0));
+    }
+}
+
+#[test]
+fn fd_owner_memory_snapshot_refuses_inherited_fd_after_leader_exit() {
+    snapshot_fd_tables("inherited");
+}
+
+#[test]
+fn fd_owner_memory_snapshot_restores_after_last_user_exits() {
+    snapshot_fd_tables("retired");
+}
+
+#[test]
+fn fd_owner_memory_snapshot_refuses_fd_opened_after_fork() {
+    snapshot_fd_tables("opened");
+}
+
+#[test]
+fn fd_owner_memory_snapshot_refuses_guestfs_fd_opened_after_fork() {
+    snapshot_fd_tables("guestfs");
+}
+
+#[test]
+fn fd_owner_memory_snapshot_accepts_baseline_fork() {
+    snapshot_fd_tables("baseline");
 }

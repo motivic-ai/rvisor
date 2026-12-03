@@ -27,7 +27,7 @@ use crate::space::{
     MAX_COW_BATCH_PAGES, MmManager, PAGE_SIZE_U64, SpaceSlot, ZERO_PAGE, prot_allows_read,
     prot_satisfies_access, ro_prot_needs_write,
 };
-use crate::types::{FileContentMeta, MappingFlags, align_down, prot_from_abi};
+use crate::types::{FileContentMeta, MappingFlags, VmaOrigin, align_down, prot_from_abi};
 use crate::vma::{VmaEntry, validate_and_align_len, validate_user_range};
 
 const FC_FLAG_HAS_BACKING: u32 = 1 << 0;
@@ -1071,6 +1071,7 @@ impl<P: Platform> MmManager<P> {
         as_handle: Handle<AddressSpace>,
     ) -> Result<(), MmError> {
         let slot = self.get_slot(as_handle)?;
+        self.platform_agrees(&slot)?;
 
         // Step 1: Under AddressSpaceMapping (40, read), collect all distinct mapped FileContents.
         let mapped_fcs: BTreeSet<Handle<FileContent>> = {
@@ -1199,6 +1200,35 @@ impl<P: Platform> MmManager<P> {
         file_offset: u64,
         extra: MappingFlags,
     ) -> Result<u64, MmError> {
+        self.mmap_file_ext_with_origin(
+            thread,
+            as_handle,
+            addr,
+            len,
+            prot,
+            flags,
+            file_content,
+            file_offset,
+            extra,
+            None,
+        )
+    }
+
+    /// [`Self::mmap_file_ext`] attaching optional `/proc/<pid>/maps` [`VmaOrigin`] metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmap_file_ext_with_origin(
+        &self,
+        thread: &RegisteredThread,
+        as_handle: Handle<AddressSpace>,
+        addr: u64,
+        len: u64,
+        prot: Prot,
+        flags: u32,
+        file_content: Handle<FileContent>,
+        file_offset: u64,
+        extra: MappingFlags,
+        origin: Option<Arc<VmaOrigin>>,
+    ) -> Result<u64, MmError> {
         if extra.contains(MappingFlags::NO_MAYWRITE) && prot.write() && flags & MAP_SHARED != 0 {
             return Err(MmError::PermissionDenied);
         }
@@ -1270,6 +1300,7 @@ impl<P: Platform> MmManager<P> {
                     vma_flags,
                     file_content,
                     file_offset,
+                    origin,
                 )?;
                 if let Err(e) = self.rmap_insert_under_mapping_lock(
                     file_content,
@@ -1313,6 +1344,7 @@ impl<P: Platform> MmManager<P> {
                 vma_flags,
                 file_content,
                 file_offset,
+                origin,
             ) {
                 Ok(h) => h,
                 Err(e) => {
@@ -1413,6 +1445,7 @@ impl<P: Platform> MmManager<P> {
             vma_flags,
             file_content,
             file_offset,
+            origin,
         )?;
         if let Err(e) = self.rmap_insert_under_mapping_lock(
             file_content,
@@ -2887,11 +2920,12 @@ impl<P: Platform> MmManager<P> {
                     && let Err(e) = self
                         .platform
                         .unmap(as_slot.platform_space, run.guest_range())
-                    && first_err.is_none()
                 {
-                    first_err = Some(MmError::from(e));
+                    first_err.get_or_insert(MmError::from(e));
+                    as_slot.hold_unconfirmed(run.slice);
+                } else {
+                    slices_to_release.push(run.slice);
                 }
-                slices_to_release.push(run.slice);
             }
             drop(active_w);
         }

@@ -242,6 +242,8 @@ fn run_warden_child(sock_path: &str) {
             attempt: start.attempt,
             exit_code: 0,
             exited_at_unix_ms: 0,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         });
     }
 }

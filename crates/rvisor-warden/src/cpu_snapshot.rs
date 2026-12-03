@@ -138,13 +138,11 @@ mod tests {
     use super::*;
     use rvisor_kernel_arch::{arm64, x86_64};
     use rvisor_protocol::{HostArch, JobId};
-    use rvisor_warden_snapshot::{
-        SNAPSHOT_MANIFEST_VERSION, SavedClocks, SnapshotMode, SnapshotParts,
-    };
+    use rvisor_warden_snapshot::{SavedClocks, SnapshotMode, SnapshotParts};
 
     fn test_manifest(arch: HostArch, guest_cpu: Option<GuestCpuFeatures>) -> SnapshotManifest {
         SnapshotManifest {
-            format_version: SNAPSHOT_MANIFEST_VERSION,
+            format_version: 3,
             schema_epoch: 1,
             min_build: 1,
             arch,
@@ -166,6 +164,7 @@ mod tests {
             live_tasks: Vec::new(),
             guest_cpu,
             guestfs_state: None,
+            volume_mounts: Vec::new(),
         }
     }
 

@@ -2,10 +2,12 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use rvisor_kernel_core::PlatformError;
+
 use crate::device::{Interrupt, VirtioDevice};
 use crate::error::Error;
-use crate::mem::GuestMemory;
-use crate::queue::Queue;
+use crate::mem::{GuestAddress, GuestMemory};
+use crate::queue::{Queue, QueueState};
 
 /// Virtio MMIO magic value (`"virt"` in little-endian).
 pub const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
@@ -138,6 +140,156 @@ pub struct MmioTransport {
     queue_sel: u32,
     interrupt_status: AtomicU32,
     activated: bool,
+    host_error: Option<PlatformError>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MmioTransportState {
+    pub device_type: u32,
+    pub status: u32,
+    pub device_features_sel: u32,
+    pub driver_features_sel: u32,
+    pub driver_features: u64,
+    pub unsupported_driver_features: bool,
+    pub queue_sel: u32,
+    pub interrupt_status: u32,
+    pub config_generation: u32,
+    pub queues: Vec<QueueState>,
+}
+
+fn validate_transport_header(
+    device_type: u32,
+    offered_features: u64,
+    config_generation: u32,
+    queue_count: usize,
+    state: &MmioTransportState,
+) -> Result<(bool, bool, bool), Error> {
+    if state.device_type != device_type {
+        return Err(Error::SnapshotMalformed("virtio device type mismatch"));
+    }
+    if state.config_generation != config_generation {
+        return Err(Error::SnapshotMalformed(
+            "virtio config generation mismatch",
+        ));
+    }
+    if (state.status & !(VALID_DRIVER_STATUS_BITS | STATUS_DEVICE_NEEDS_RESET)) != 0 {
+        return Err(Error::SnapshotMalformed("unknown virtio status bits"));
+    }
+    if (state.interrupt_status & !INTERRUPT_MASK) != 0 {
+        return Err(Error::SnapshotMalformed(
+            "unknown virtio interrupt status bits",
+        ));
+    }
+    if state.queues.len() != queue_count {
+        return Err(Error::SnapshotMalformed("virtio queue count mismatch"));
+    }
+
+    let halted = (state.status & (STATUS_FAILED | STATUS_DEVICE_NEEDS_RESET)) != 0;
+    let failed = (state.status & STATUS_FAILED) != 0;
+    let needs_reset = (state.status & STATUS_DEVICE_NEEDS_RESET) != 0;
+    let driver_ok = (state.status & STATUS_DRIVER_OK) != 0;
+    let features_ok = (state.status & STATUS_FEATURES_OK) != 0;
+    let driver = (state.status & STATUS_DRIVER) != 0;
+    let ack = (state.status & STATUS_ACKNOWLEDGE) != 0;
+    let any_ready = state.queues.iter().any(|q| q.ready);
+
+    // Status bits are only ever added in order and survive a halt, so these hold halted or not.
+    if driver_ok && !(ack && driver && features_ok) {
+        return Err(Error::SnapshotMalformed(
+            "DRIVER_OK without prerequisite status bits",
+        ));
+    }
+    if features_ok && !(ack && driver) {
+        return Err(Error::SnapshotMalformed(
+            "FEATURES_OK without prerequisite status bits",
+        ));
+    }
+    if driver && !ack {
+        return Err(Error::SnapshotMalformed("DRIVER without ACKNOWLEDGE"));
+    }
+    if needs_reset && !driver_ok {
+        return Err(Error::SnapshotMalformed(
+            "DEVICE_NEEDS_RESET without DRIVER_OK",
+        ));
+    }
+    if failed && needs_reset {
+        return Err(Error::SnapshotMalformed(
+            "FAILED and DEVICE_NEEDS_RESET are mutually exclusive",
+        ));
+    }
+    if !driver
+        && (state.driver_features != 0
+            || state.unsupported_driver_features
+            || state.driver_features_sel != 0)
+    {
+        return Err(Error::SnapshotMalformed("driver features without DRIVER"));
+    }
+    if features_ok {
+        let accepted_version_1 = (state.driver_features & VIRTIO_F_VERSION_1) != 0;
+        let only_offered =
+            !state.unsupported_driver_features && (state.driver_features & !offered_features) == 0;
+        if !accepted_version_1 || !only_offered {
+            return Err(Error::SnapshotMalformed(
+                "FEATURES_OK with unoffered or non-v1 driver features",
+            ));
+        }
+    }
+    if any_ready && !features_ok {
+        return Err(Error::SnapshotMalformed(
+            "ready virtqueue without FEATURES_OK",
+        ));
+    }
+    let any_queue_configured = state.queues.iter().any(|q| {
+        q.configured_size != 0
+            || q.desc_table.raw() != 0
+            || q.avail_ring.raw() != 0
+            || q.used_ring.raw() != 0
+    });
+    if any_queue_configured && !features_ok {
+        return Err(Error::SnapshotMalformed(
+            "virtqueue configured without FEATURES_OK",
+        ));
+    }
+    if driver_ok && queue_count != 0 && !any_ready {
+        return Err(Error::SnapshotMalformed("DRIVER_OK with no ready queue"));
+    }
+    let queue_used = state
+        .queues
+        .iter()
+        .any(|q| q.faulted || q.next_avail != 0 || q.next_used != 0);
+    if !driver_ok && (state.interrupt_status != 0 || queue_used) {
+        return Err(Error::SnapshotMalformed(
+            "device activity without DRIVER_OK",
+        ));
+    }
+
+    Ok((halted, needs_reset, !halted && driver_ok))
+}
+
+fn offered_transport_features(device_features: u64) -> u64 {
+    (device_features & !UNSUPPORTED_TRANSPORT_FEATURES) | VIRTIO_F_VERSION_1
+}
+
+pub(crate) fn validate_transport_state_against_regions(
+    device_type: u32,
+    device_features: u64,
+    config_generation: u32,
+    queue_max_sizes: &[u16],
+    state: &MmioTransportState,
+    regions: &[(GuestAddress, u64)],
+) -> Result<(), Error> {
+    let offered = offered_transport_features(device_features);
+    let (halted, needs_reset, _) = validate_transport_header(
+        device_type,
+        offered,
+        config_generation,
+        queue_max_sizes.len(),
+        state,
+    )?;
+    for (&max_size, &q_state) in queue_max_sizes.iter().zip(&state.queues) {
+        Queue::validate_state_against_regions(max_size, q_state, regions, halted, needs_reset)?;
+    }
+    Ok(())
 }
 
 impl MmioTransport {
@@ -162,6 +314,7 @@ impl MmioTransport {
             queue_sel: 0,
             interrupt_status: AtomicU32::new(0),
             activated: false,
+            host_error: None,
         })
     }
 
@@ -208,8 +361,88 @@ impl MmioTransport {
         self.activated
     }
 
+    pub(crate) fn snapshot(&self) -> Result<MmioTransportState, Error> {
+        let halted = self.is_halted();
+        // A halted device never finishes a chain it holds; the driver's reset drops it.
+        if !halted && self.device.has_in_flight() {
+            return Err(Error::SnapshotMalformed(
+                "virtio device has in-flight chain",
+            ));
+        }
+        let mut queues = Vec::with_capacity(self.queues.len());
+        for q in &self.queues {
+            let qs = q.snapshot();
+            if !qs.ready {
+                if qs.faulted || qs.next_avail != 0 || qs.next_used != 0 {
+                    return Err(Error::SnapshotMalformed(
+                        "unready virtqueue has non-zero state",
+                    ));
+                }
+            } else {
+                let in_flight = q.in_flight();
+                if !halted && in_flight != 0 {
+                    return Err(Error::SnapshotMalformed(
+                        "virtqueue has in-flight chain during save",
+                    ));
+                }
+                if in_flight > q.size() {
+                    return Err(Error::SnapshotMalformed(
+                        "virtqueue in-flight count exceeds size",
+                    ));
+                }
+            }
+            queues.push(qs);
+        }
+        Ok(MmioTransportState {
+            device_type: self.device.device_type(),
+            status: self.status,
+            device_features_sel: self.device_features_sel,
+            driver_features_sel: self.driver_features_sel,
+            driver_features: self.driver_features,
+            unsupported_driver_features: self.unsupported_driver_features,
+            queue_sel: self.queue_sel,
+            interrupt_status: self.interrupt_status.load(Ordering::Acquire),
+            config_generation: self.device.config_generation(),
+            queues,
+        })
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        state: &MmioTransportState,
+        mem: &GuestMemory,
+    ) -> Result<(), Error> {
+        let (halted, needs_reset, activated) = validate_transport_header(
+            self.device.device_type(),
+            self.offered_features(),
+            self.device.config_generation(),
+            self.queues.len(),
+            state,
+        )?;
+        let mut restored_queues = Vec::with_capacity(self.queues.len());
+        for (q, &q_state) in self.queues.iter().zip(&state.queues) {
+            let mut next = Queue::new(q.max_size())?;
+            next.restore(q_state, mem, halted, needs_reset)?;
+            restored_queues.push(next);
+        }
+        if activated {
+            self.device.activate(state.driver_features)?;
+        }
+        self.queues = restored_queues;
+        self.status = state.status;
+        self.device_features_sel = state.device_features_sel;
+        self.driver_features_sel = state.driver_features_sel;
+        self.driver_features = state.driver_features;
+        self.unsupported_driver_features = state.unsupported_driver_features;
+        self.queue_sel = state.queue_sel;
+        self.interrupt_status
+            .store(state.interrupt_status, Ordering::Release);
+        self.activated = activated;
+        Ok(())
+    }
+
     fn offered_features(&self) -> u64 {
-        (self.device.features() & !UNSUPPORTED_TRANSPORT_FEATURES) | VIRTIO_F_VERSION_1
+        offered_transport_features(self.device.features())
     }
 
     fn selected_queue(&self) -> Option<&Queue> {
@@ -232,39 +465,85 @@ impl MmioTransport {
         !self.is_halted() && !self.activated && (self.status & STATUS_FEATURES_OK) != 0
     }
 
+    /// Delivers a queue notification for `queue` if the device is active and the queue is ready.
+    ///
+    /// Applies the exact same checks and fault handling as a 4-byte guest write to
+    /// [`REG_QUEUE_NOTIFY`]: an inactive device, out-of-range queue index, or unready queue is a
+    /// no-op returning `false`; a device error or any faulted queue sets
+    /// [`STATUS_DEVICE_NEEDS_RESET`], deactivates the device, signals a configuration change
+    /// interrupt, and returns `false`.
+    ///
+    /// Returns `true` if the device stopped due to a per-call work budget while more ready work
+    /// remains.
+    pub fn notify_queue(&mut self, queue: usize, mem: &GuestMemory, irq: &dyn Interrupt) -> bool {
+        if !self.activated {
+            return false;
+        }
+        let is_ready = self.queues.get(queue).is_some_and(Queue::is_ready);
+        if !is_ready {
+            return false;
+        }
+        self.dispatch_device_event(mem, irq, |device, queues, mem, proxy| {
+            device.queue_notify(queue, queues, mem, proxy)
+        })
+    }
+
     /// Delivers a host-side event to the device if it is currently active.
     ///
     /// Applies the same fault handling as a guest queue notification: a device error or any
     /// faulted queue sets [`STATUS_DEVICE_NEEDS_RESET`], deactivates the device, and signals a
     /// configuration change interrupt.
-    pub fn host_event(&mut self, mem: &GuestMemory, irq: &dyn Interrupt) {
+    ///
+    /// Returns `true` if the device reported that budgeted work remains.
+    pub fn host_event(&mut self, mem: &GuestMemory, irq: &dyn Interrupt) -> bool {
         self.dispatch_device_event(mem, irq, |device, queues, mem, proxy| {
             device.host_event(queues, mem, proxy)
-        });
+        })
     }
 
-    fn dispatch_device_event<F>(&mut self, mem: &GuestMemory, irq: &dyn Interrupt, f: F)
+    /// Advances any in-flight device chain without popping new ones; returns `true` if one remains.
+    pub fn finish_pending(&mut self, mem: &GuestMemory, irq: &dyn Interrupt) -> bool {
+        self.dispatch_device_event(mem, irq, |device, queues, mem, proxy| {
+            device.finish_pending(queues, mem, proxy)
+        })
+    }
+
+    fn dispatch_device_event<F>(&mut self, mem: &GuestMemory, irq: &dyn Interrupt, f: F) -> bool
     where
         F: FnOnce(
             &mut dyn VirtioDevice,
             &mut [Queue],
             &GuestMemory,
             &dyn Interrupt,
-        ) -> Result<(), Error>,
+        ) -> Result<bool, Error>,
     {
         if !self.activated {
-            return;
+            return false;
         }
         let proxy = TransportInterrupt {
             status: &self.interrupt_status,
             inner: irq,
         };
         let res = f(self.device.as_mut(), &mut self.queues, mem, &proxy);
+        if let Err(Error::Platform(err)) = res {
+            self.host_error.get_or_insert(err);
+        }
         if res.is_err() || self.queues.iter().any(Queue::is_faulted) {
             self.status |= STATUS_DEVICE_NEEDS_RESET;
             self.activated = false;
             proxy.signal_config_change();
+            return false;
         }
+        res.unwrap_or(false)
+    }
+
+    /// Takes the first platform error a device event returned since the last call.
+    ///
+    /// A device gets one only from guest memory, for a page the host could not supply; the
+    /// errors a guest can cause by what it puts in a queue are not platform errors. The
+    /// device is halted like after any failed event, and the caller ends the machine.
+    pub fn take_host_error(&mut self) -> Option<PlatformError> {
+        self.host_error.take()
     }
 
     fn reset(&mut self) {
@@ -328,6 +607,10 @@ impl MmioTransport {
     /// Control registers below `0x100` are 32 bits wide; writes of any other width, writes to
     /// unassigned or read-only offsets, and writes outside the valid state machine are ignored or
     /// transition the device to [`STATUS_FAILED`].
+    ///
+    /// A write to [`REG_QUEUE_NOTIFY`] services the queue once and drops what
+    /// [`Self::notify_queue`] returns: a caller that must finish work left over a device's
+    /// budget calls `notify_queue` itself.
     pub fn write(&mut self, offset: u64, data: &[u8], mem: &GuestMemory, irq: &dyn Interrupt) {
         if let Some(cfg_off) = offset.checked_sub(REG_CONFIG) {
             if !self.is_halted() && !data.is_empty() {
@@ -455,19 +738,9 @@ impl MmioTransport {
                 _ => {}
             },
             REG_QUEUE_NOTIFY => {
-                if !self.activated {
-                    return;
+                if let Ok(q_idx) = usize::try_from(val) {
+                    let _ = self.notify_queue(q_idx, mem, irq);
                 }
-                let Ok(q_idx) = usize::try_from(val) else {
-                    return;
-                };
-                let is_ready = self.queues.get(q_idx).is_some_and(Queue::is_ready);
-                if !is_ready {
-                    return;
-                }
-                self.dispatch_device_event(mem, irq, |device, queues, mem, proxy| {
-                    device.queue_notify(q_idx, queues, mem, proxy)
-                });
             }
             REG_STATUS => {
                 self.write_status(val);
@@ -631,9 +904,9 @@ mod tests {
             queues: &mut [Queue],
             mem: &GuestMemory,
             irq: &dyn Interrupt,
-        ) -> Result<(), Error> {
+        ) -> Result<bool, Error> {
             let Some(q) = queues.get_mut(queue) else {
-                return Ok(());
+                return Ok(false);
             };
             let q_size = usize::from(q.size());
             let mut pushed = false;
@@ -656,7 +929,7 @@ mod tests {
             if pushed && q.needs_notification(mem)? {
                 irq.signal_used_queue();
             }
-            Ok(())
+            Ok(false)
         }
 
         fn reset(&mut self) {
@@ -728,7 +1001,7 @@ mod tests {
         struct HostEventDevice {
             max_sizes: [u16; 1],
             calls: usize,
-            fail_next: bool,
+            fail_next: Option<Error>,
         }
 
         impl VirtioDevice for HostEventDevice {
@@ -760,8 +1033,8 @@ mod tests {
                 _queues: &mut [Queue],
                 _mem: &GuestMemory,
                 _irq: &dyn Interrupt,
-            ) -> Result<(), Error> {
-                Ok(())
+            ) -> Result<bool, Error> {
+                Ok(false)
             }
 
             fn host_event(
@@ -769,17 +1042,17 @@ mod tests {
                 _queues: &mut [Queue],
                 _mem: &GuestMemory,
                 irq: &dyn Interrupt,
-            ) -> Result<(), Error> {
+            ) -> Result<bool, Error> {
                 self.calls += 1;
-                if self.fail_next {
-                    return Err(Error::Device("host_event fault"));
+                if let Some(err) = self.fail_next {
+                    return Err(err);
                 }
                 irq.signal_used_queue();
-                Ok(())
+                Ok(false)
             }
 
             fn reset(&mut self) {
-                self.fail_next = false;
+                self.fail_next = None;
             }
         }
 
@@ -788,7 +1061,7 @@ mod tests {
         let dev = HostEventDevice {
             max_sizes: [16],
             calls: 0,
-            fail_next: false,
+            fail_next: None,
         };
         let mut t = MmioTransport::new(Box::new(dev)).expect("new");
 
@@ -853,63 +1126,61 @@ mod tests {
         assert_eq!(t.interrupt_status(), INTERRUPT_VRING);
 
         // Fault during host_event sets DEVICE_NEEDS_RESET, deactivates, and raises config IRQ.
-        let mut t2 = MmioTransport::new(Box::new(HostEventDevice {
-            max_sizes: [16],
-            calls: 0,
-            fail_next: true,
-        }))
-        .expect("new");
-        write_u32(&mut t2, REG_STATUS, STATUS_ACKNOWLEDGE, &mem, &irq);
-        write_u32(
-            &mut t2,
-            REG_STATUS,
-            STATUS_ACKNOWLEDGE | STATUS_DRIVER,
-            &mem,
-            &irq,
-        );
-        write_u32(&mut t2, REG_DRIVER_FEATURES_SEL, 1, &mem, &irq);
-        write_u32(&mut t2, REG_DRIVER_FEATURES, 1, &mem, &irq);
-        write_u32(
-            &mut t2,
-            REG_STATUS,
-            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
-            &mem,
-            &irq,
-        );
-        write_u32(&mut t2, REG_QUEUE_SEL, 0, &mem, &irq);
-        write_u32(&mut t2, REG_QUEUE_NUM, 16, &mem, &irq);
-        write_u32(&mut t2, REG_QUEUE_DESC_LOW, desc as u32, &mem, &irq);
-        write_u32(
-            &mut t2,
-            REG_QUEUE_DESC_HIGH,
-            (desc >> 32) as u32,
-            &mem,
-            &irq,
-        );
-        write_u32(&mut t2, REG_QUEUE_DRIVER_LOW, avail as u32, &mem, &irq);
-        write_u32(
-            &mut t2,
-            REG_QUEUE_DRIVER_HIGH,
-            (avail >> 32) as u32,
-            &mem,
-            &irq,
-        );
-        write_u32(&mut t2, REG_QUEUE_DEVICE_LOW, used as u32, &mem, &irq);
-        write_u32(
-            &mut t2,
-            REG_QUEUE_DEVICE_HIGH,
-            (used >> 32) as u32,
-            &mem,
-            &irq,
-        );
-        write_u32(&mut t2, REG_QUEUE_READY, 1, &mem, &irq);
-        write_u32(
-            &mut t2,
-            REG_STATUS,
-            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
-            &mem,
-            &irq,
-        );
+        let failing = |err: Error| {
+            let mut t = MmioTransport::new(Box::new(HostEventDevice {
+                max_sizes: [16],
+                calls: 0,
+                fail_next: Some(err),
+            }))
+            .expect("new");
+            write_u32(&mut t, REG_STATUS, STATUS_ACKNOWLEDGE, &mem, &irq);
+            write_u32(
+                &mut t,
+                REG_STATUS,
+                STATUS_ACKNOWLEDGE | STATUS_DRIVER,
+                &mem,
+                &irq,
+            );
+            write_u32(&mut t, REG_DRIVER_FEATURES_SEL, 1, &mem, &irq);
+            write_u32(&mut t, REG_DRIVER_FEATURES, 1, &mem, &irq);
+            write_u32(
+                &mut t,
+                REG_STATUS,
+                STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+                &mem,
+                &irq,
+            );
+            write_u32(&mut t, REG_QUEUE_SEL, 0, &mem, &irq);
+            write_u32(&mut t, REG_QUEUE_NUM, 16, &mem, &irq);
+            write_u32(&mut t, REG_QUEUE_DESC_LOW, desc as u32, &mem, &irq);
+            write_u32(&mut t, REG_QUEUE_DESC_HIGH, (desc >> 32) as u32, &mem, &irq);
+            write_u32(&mut t, REG_QUEUE_DRIVER_LOW, avail as u32, &mem, &irq);
+            write_u32(
+                &mut t,
+                REG_QUEUE_DRIVER_HIGH,
+                (avail >> 32) as u32,
+                &mem,
+                &irq,
+            );
+            write_u32(&mut t, REG_QUEUE_DEVICE_LOW, used as u32, &mem, &irq);
+            write_u32(
+                &mut t,
+                REG_QUEUE_DEVICE_HIGH,
+                (used >> 32) as u32,
+                &mem,
+                &irq,
+            );
+            write_u32(&mut t, REG_QUEUE_READY, 1, &mem, &irq);
+            write_u32(
+                &mut t,
+                REG_STATUS,
+                STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+                &mem,
+                &irq,
+            );
+            t
+        };
+        let mut t2 = failing(Error::Device("host_event fault"));
 
         let before_cfg = irq.config.load(Ordering::Relaxed);
         t2.host_event(&mem, &irq);
@@ -919,8 +1190,207 @@ mod tests {
         assert_eq!(irq.config.load(Ordering::Relaxed), before_cfg + 1);
 
         // Subsequent host_event while halted is ignored.
-        t2.host_event(&mem, &irq);
+        assert!(!t2.host_event(&mem, &irq));
         assert_eq!(irq.config.load(Ordering::Relaxed), before_cfg + 1);
+
+        // An error the guest can cause is not the host's; a platform error is, and is taken once.
+        assert_eq!(t2.take_host_error(), None);
+        let mut t3 = failing(Error::Platform(PlatformError::Backend(14)));
+        t3.host_event(&mem, &irq);
+        assert_ne!(t3.status() & STATUS_DEVICE_NEEDS_RESET, 0);
+        assert_eq!(t3.take_host_error(), Some(PlatformError::Backend(14)));
+        assert_eq!(t3.take_host_error(), None);
+    }
+
+    #[test]
+    fn notify_queue_enforces_rules_and_propagates_more_work() {
+        struct BudgetDevice {
+            max_sizes: [u16; 2],
+            more: bool,
+            fail: bool,
+            notified: Vec<usize>,
+        }
+
+        impl VirtioDevice for BudgetDevice {
+            fn device_type(&self) -> u32 {
+                0x2c
+            }
+
+            fn features(&self) -> u64 {
+                0
+            }
+
+            fn queue_max_sizes(&self) -> &[u16] {
+                &self.max_sizes
+            }
+
+            fn read_config(&self, _offset: u64, data: &mut [u8]) {
+                data.fill(0);
+            }
+
+            fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
+
+            fn activate(&mut self, _features: u64) -> Result<(), Error> {
+                Ok(())
+            }
+
+            fn queue_notify(
+                &mut self,
+                queue: usize,
+                _queues: &mut [Queue],
+                _mem: &GuestMemory,
+                irq: &dyn Interrupt,
+            ) -> Result<bool, Error> {
+                self.notified.push(queue);
+                if self.fail {
+                    return Err(Error::Device("notify fault"));
+                }
+                irq.signal_used_queue();
+                Ok(self.more)
+            }
+
+            fn reset(&mut self) {
+                self.fail = false;
+            }
+        }
+
+        let mem = make_mem();
+        let irq = NoopIrq::new();
+        let mut t = MmioTransport::new(Box::new(BudgetDevice {
+            max_sizes: [16, 16],
+            more: true,
+            fail: false,
+            notified: Vec::new(),
+        }))
+        .expect("new");
+
+        // Inactive: notify_queue is a no-op returning false.
+        assert!(!t.notify_queue(0, &mem, &irq));
+        assert_eq!(irq.used.load(Ordering::Relaxed), 0);
+
+        // Bring up with only queue 0 ready (queue 1 left unready).
+        write_u32(&mut t, REG_STATUS, STATUS_ACKNOWLEDGE, &mem, &irq);
+        write_u32(
+            &mut t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t, REG_DRIVER_FEATURES_SEL, 1, &mem, &irq);
+        write_u32(&mut t, REG_DRIVER_FEATURES, 1, &mem, &irq);
+        write_u32(
+            &mut t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+            &mem,
+            &irq,
+        );
+        let desc = RAM_BASE + 0x1000;
+        let avail = RAM_BASE + 0x2000;
+        let used = RAM_BASE + 0x3000;
+        write_u32(&mut t, REG_QUEUE_SEL, 0, &mem, &irq);
+        write_u32(&mut t, REG_QUEUE_NUM, 16, &mem, &irq);
+        write_u32(&mut t, REG_QUEUE_DESC_LOW, desc as u32, &mem, &irq);
+        write_u32(&mut t, REG_QUEUE_DESC_HIGH, (desc >> 32) as u32, &mem, &irq);
+        write_u32(&mut t, REG_QUEUE_DRIVER_LOW, avail as u32, &mem, &irq);
+        write_u32(
+            &mut t,
+            REG_QUEUE_DRIVER_HIGH,
+            (avail >> 32) as u32,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t, REG_QUEUE_DEVICE_LOW, used as u32, &mem, &irq);
+        write_u32(
+            &mut t,
+            REG_QUEUE_DEVICE_HIGH,
+            (used >> 32) as u32,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t, REG_QUEUE_READY, 1, &mem, &irq);
+        write_u32(
+            &mut t,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            &mem,
+            &irq,
+        );
+
+        // Unready queue 1 and out-of-range queue 2 return false without calling device.
+        assert!(!t.notify_queue(1, &mem, &irq));
+        assert!(!t.notify_queue(2, &mem, &irq));
+        assert_eq!(irq.used.load(Ordering::Relaxed), 0);
+
+        // Ready queue 0 runs and returns more = true.
+        assert!(t.notify_queue(0, &mem, &irq));
+        assert_eq!(irq.used.load(Ordering::Relaxed), 1);
+
+        // Faulting device returns false, sets DEVICE_NEEDS_RESET, deactivates, and raises config IRQ.
+        let mut t_fail = MmioTransport::new(Box::new(BudgetDevice {
+            max_sizes: [16, 16],
+            more: true,
+            fail: true,
+            notified: Vec::new(),
+        }))
+        .expect("new");
+        write_u32(&mut t_fail, REG_STATUS, STATUS_ACKNOWLEDGE, &mem, &irq);
+        write_u32(
+            &mut t_fail,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t_fail, REG_DRIVER_FEATURES_SEL, 1, &mem, &irq);
+        write_u32(&mut t_fail, REG_DRIVER_FEATURES, 1, &mem, &irq);
+        write_u32(
+            &mut t_fail,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t_fail, REG_QUEUE_SEL, 0, &mem, &irq);
+        write_u32(&mut t_fail, REG_QUEUE_NUM, 16, &mem, &irq);
+        write_u32(&mut t_fail, REG_QUEUE_DESC_LOW, desc as u32, &mem, &irq);
+        write_u32(
+            &mut t_fail,
+            REG_QUEUE_DESC_HIGH,
+            (desc >> 32) as u32,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t_fail, REG_QUEUE_DRIVER_LOW, avail as u32, &mem, &irq);
+        write_u32(
+            &mut t_fail,
+            REG_QUEUE_DRIVER_HIGH,
+            (avail >> 32) as u32,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t_fail, REG_QUEUE_DEVICE_LOW, used as u32, &mem, &irq);
+        write_u32(
+            &mut t_fail,
+            REG_QUEUE_DEVICE_HIGH,
+            (used >> 32) as u32,
+            &mem,
+            &irq,
+        );
+        write_u32(&mut t_fail, REG_QUEUE_READY, 1, &mem, &irq);
+        write_u32(
+            &mut t_fail,
+            REG_STATUS,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            &mem,
+            &irq,
+        );
+        let cfg_before = irq.config.load(Ordering::Relaxed);
+        assert!(!t_fail.notify_queue(0, &mem, &irq));
+        assert!(!t_fail.is_active());
+        assert_ne!(t_fail.status() & STATUS_DEVICE_NEEDS_RESET, 0);
+        assert_eq!(irq.config.load(Ordering::Relaxed), cfg_before + 1);
     }
 
     #[test]
@@ -1096,6 +1566,229 @@ mod tests {
                     t.read(off, &mut buf[..width]);
                 }
             }
+        }
+    }
+
+    fn drive_to_driver_ok(t: &mut MmioTransport, mem: &GuestMemory, irq: &dyn Interrupt) {
+        const NEGOTIATING: u32 = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+        write_u32(t, REG_STATUS, STATUS_ACKNOWLEDGE, mem, irq);
+        write_u32(t, REG_STATUS, NEGOTIATING, mem, irq);
+        write_u32(t, REG_DRIVER_FEATURES_SEL, 1, mem, irq);
+        write_u32(t, REG_DRIVER_FEATURES, 1, mem, irq);
+        write_u32(t, REG_STATUS, NEGOTIATING | STATUS_FEATURES_OK, mem, irq);
+        write_u32(t, REG_QUEUE_SEL, 0, mem, irq);
+        write_u32(t, REG_QUEUE_NUM, 16, mem, irq);
+        let ring = |page: u64| (RAM_BASE + page * 0x1000) as u32;
+        write_u32(t, REG_QUEUE_DESC_LOW, ring(1), mem, irq);
+        write_u32(t, REG_QUEUE_DRIVER_LOW, ring(2), mem, irq);
+        write_u32(t, REG_QUEUE_DEVICE_LOW, ring(3), mem, irq);
+        write_u32(t, REG_QUEUE_READY, 1, mem, irq);
+        write_u32(
+            t,
+            REG_STATUS,
+            NEGOTIATING | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+            mem,
+            irq,
+        );
+        assert!(t.is_active());
+    }
+
+    #[test]
+    fn snapshot_of_a_halted_device_ignores_the_chain_it_holds() {
+        struct HoldingDevice {
+            max_sizes: [u16; 1],
+            holding: bool,
+        }
+
+        impl VirtioDevice for HoldingDevice {
+            fn device_type(&self) -> u32 {
+                0x2c
+            }
+
+            fn features(&self) -> u64 {
+                0
+            }
+
+            fn queue_max_sizes(&self) -> &[u16] {
+                &self.max_sizes
+            }
+
+            fn read_config(&self, _offset: u64, data: &mut [u8]) {
+                data.fill(0);
+            }
+
+            fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
+
+            fn activate(&mut self, _features: u64) -> Result<(), Error> {
+                Ok(())
+            }
+
+            fn queue_notify(
+                &mut self,
+                _queue: usize,
+                _queues: &mut [Queue],
+                _mem: &GuestMemory,
+                _irq: &dyn Interrupt,
+            ) -> Result<bool, Error> {
+                self.holding = true;
+                Ok(false)
+            }
+
+            fn has_in_flight(&self) -> bool {
+                self.holding
+            }
+
+            fn reset(&mut self) {
+                self.holding = false;
+            }
+        }
+
+        let new_transport = || {
+            MmioTransport::new(Box::new(HoldingDevice {
+                max_sizes: [16],
+                holding: false,
+            }))
+            .expect("new")
+        };
+        let mem = make_mem();
+        let irq = NoopIrq::new();
+        let mut t = new_transport();
+        drive_to_driver_ok(&mut t, &mem, &irq);
+        write_u32(&mut t, REG_QUEUE_NOTIFY, 0, &mem, &irq);
+
+        assert_eq!(
+            t.snapshot(),
+            Err(Error::SnapshotMalformed(
+                "virtio device has in-flight chain"
+            ))
+        );
+
+        write_u32(&mut t, REG_STATUS, STATUS_FAILED, &mem, &irq);
+        let state = t.snapshot().expect("a halted device saves");
+        assert_ne!(state.status & STATUS_FAILED, 0);
+
+        let mut restored = new_transport();
+        restored.restore(&state, &mem).expect("restore");
+        assert!(!restored.is_active());
+        assert_eq!(restored.status(), state.status);
+        assert!(!restored.device().has_in_flight());
+    }
+
+    #[test]
+    fn restore_refuses_transport_states_no_driver_can_reach() {
+        const NEGOTIATED: u32 = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK;
+        type Change = fn(&mut MmioTransportState);
+
+        fn unready(state: &mut MmioTransportState) {
+            for q in &mut state.queues {
+                q.configured_size = 0;
+                q.ready = false;
+                q.faulted = false;
+                q.desc_table = GuestAddress(0);
+                q.avail_ring = GuestAddress(0);
+                q.used_ring = GuestAddress(0);
+                q.next_avail = 0;
+                q.next_used = 0;
+            }
+        }
+
+        let new_transport =
+            || MmioTransport::new(Box::new(FuzzDevice::new(vec![16]))).expect("new");
+        let mem = make_mem();
+        let irq = NoopIrq::new();
+        let mut t = new_transport();
+        drive_to_driver_ok(&mut t, &mem, &irq);
+        let base = t.snapshot().expect("snapshot");
+
+        let reachable: [(&str, Change); 4] = [
+            ("active", |_| {}),
+            ("failed while active", |s| s.status |= STATUS_FAILED),
+            ("needs reset", |s| s.status |= STATUS_DEVICE_NEEDS_RESET),
+            ("failed before DRIVER", |s| {
+                unready(s);
+                s.driver_features = 0;
+                s.driver_features_sel = 0;
+                s.status = STATUS_ACKNOWLEDGE | STATUS_FAILED;
+            }),
+        ];
+        for (name, change) in reachable {
+            let mut state = base.clone();
+            change(&mut state);
+            assert_eq!(new_transport().restore(&state, &mem), Ok(()), "{name}");
+        }
+
+        let unreachable: [(&str, Change); 13] = [
+            ("ready queue before FEATURES_OK", |s| {
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+            }),
+            ("failed with status bits out of order", |s| {
+                s.status = STATUS_FAILED | STATUS_DRIVER_OK;
+            }),
+            ("needs reset without DRIVER_OK", |s| {
+                s.status = NEGOTIATED | STATUS_DEVICE_NEEDS_RESET;
+            }),
+            ("failed and needs reset together", |s| {
+                s.status |= STATUS_FAILED | STATUS_DEVICE_NEEDS_RESET;
+            }),
+            ("failed with a feature never offered", |s| {
+                s.status |= STATUS_FAILED;
+                s.driver_features |= 1 << 40;
+            }),
+            ("interrupt pending on a reset device", |s| {
+                unready(s);
+                s.driver_features = 0;
+                s.driver_features_sel = 0;
+                s.status = 0;
+                s.interrupt_status = INTERRUPT_VRING;
+            }),
+            ("ring indices moved before DRIVER_OK", |s| {
+                s.status = NEGOTIATED;
+                for q in &mut s.queues {
+                    q.next_avail = 5;
+                    q.next_used = 5;
+                }
+            }),
+            ("features written before DRIVER", |s| {
+                unready(s);
+                s.driver_features_sel = 0;
+                s.status = STATUS_ACKNOWLEDGE;
+            }),
+            ("feature selector written before DRIVER", |s| {
+                unready(s);
+                s.driver_features = 0;
+                s.status = 0;
+            }),
+            ("unready queue size before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].configured_size = 16;
+            }),
+            ("unready queue desc_table before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].desc_table = GuestAddress(RAM_BASE + 0x1000);
+            }),
+            ("unready queue avail_ring before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].avail_ring = GuestAddress(RAM_BASE + 0x2000);
+            }),
+            ("unready queue used_ring before FEATURES_OK", |s| {
+                unready(s);
+                s.status = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+                s.queues[0].used_ring = GuestAddress(RAM_BASE + 0x3000);
+            }),
+        ];
+        for (name, change) in unreachable {
+            let mut state = base.clone();
+            change(&mut state);
+            assert!(
+                matches!(
+                    new_transport().restore(&state, &mem),
+                    Err(Error::SnapshotMalformed(_))
+                ),
+                "{name}"
+            );
         }
     }
 }

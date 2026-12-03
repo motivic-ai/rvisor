@@ -45,8 +45,8 @@ use rvisor_blob::{BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_image::{ImageConfig, IngestOptions, ingest_dir};
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobId, ExitReason, ExitRecord, FrameHeader, JobId, JobLimits,
-    JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PlacementEpoch, ReadyOutcome,
-    SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WorkerMessage,
+    JobRuntime, JoinResponse, LeaderTerm, LeaseRenewResponse, LeaseTerm, PlacementEpoch,
+    ReadyOutcome, SpawnBatch, SpawnItem, SpawnMode, SpawnSource, TerminateRequest, WorkerMessage,
 };
 use rvisor_worker::{EgressUplinkMode, NetConfig, WorkerConfig};
 use rvisor_worker_switch::IpCidr;
@@ -519,7 +519,7 @@ impl ControlPlane {
         assert!(matches!(msg, WorkerMessage::JoinRequest(_)), "{msg:?}");
         cp.send(
             &WorkerMessage::JoinResponse(JoinResponse {
-                negotiated_protocol_version: 3,
+                negotiated_protocol_version: rvisor_protocol::PROTOCOL_VERSION,
                 worker_id: 51,
                 lease_term: cp.lease_term,
                 lease_duration_ms: 120_000,
@@ -533,7 +533,9 @@ impl ControlPlane {
     }
 
     fn send(&mut self, msg: &WorkerMessage, corr: u64) {
-        let frame = msg.encode_frame_with_version(3, corr).unwrap();
+        let frame = msg
+            .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, corr)
+            .unwrap();
         self.conn.write_all(&frame).expect("write to worker");
     }
 
@@ -579,9 +581,11 @@ impl ControlPlane {
                         fence_margin_ms: 5_000,
                         accepted: true,
                     });
-                    let _ = self
-                        .conn
-                        .write_all(&resp.encode_frame_with_version(3, corr).unwrap());
+                    let _ = self.conn.write_all(
+                        &resp
+                            .encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, corr)
+                            .unwrap(),
+                    );
                 }
                 Ok((_, WorkerMessage::ExitReport(rep))) => {
                     let ack = WorkerMessage::ExitAck {
@@ -589,9 +593,10 @@ impl ControlPlane {
                         attempt: rep.record.attempt,
                         epoch: rep.record.epoch,
                     };
-                    let _ = self
-                        .conn
-                        .write_all(&ack.encode_frame_with_version(3, 0).unwrap());
+                    let _ = self.conn.write_all(
+                        &ack.encode_frame_with_version(rvisor_protocol::PROTOCOL_VERSION, 0)
+                            .unwrap(),
+                    );
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => return,
@@ -658,12 +663,15 @@ impl ControlPlane {
             epoch: PlacementEpoch(1),
             source,
             mode,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 1000,
                 memory_mib: 512,
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 1,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         let batch = WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
@@ -739,6 +747,7 @@ impl Worker {
             inherit_warden_stdout: std::env::var_os("RVISOR_M6_DEMO1_GUEST_STDOUT").is_some(),
             peer_key_file: None,
             net,
+            vivid: None,
             spec_validator: None,
             snapshot_committed_hook: None,
             cgroup_root: None,
@@ -753,6 +762,9 @@ impl Worker {
             job_lifecycle_hooks: Vec::new(),
             gpu_broker_manager: None,
             gpu_scrub_adapter: None,
+            gpu_scrub_command: None,
+            gpu_scrub_timeout_ms: 60_000,
+            gpu_every_job: false,
         };
         let thread = thread::spawn(move || rvisor_worker::worker::run(cfg));
         let cp = ControlPlane::accept(&listener);
@@ -805,6 +817,7 @@ fn ingest_ubuntu_spec(blob_dir: &Path, root: &Path, script: &str) -> BlobId {
                 "DEBIAN_FRONTEND=noninteractive".into(),
             ],
             tty: false,
+            options: Default::default(),
         })
         .expect("store cold boot spec");
     spec

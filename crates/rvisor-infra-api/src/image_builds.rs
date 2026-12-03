@@ -44,9 +44,9 @@ use crate::json::{JsonObject, JsonValue, parse_json};
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
     DEFAULT_TENANT_ID, backend_unavailable_response, batch_start_deadline, create_deadline,
-    ensure_batch_tier_enabled, exit_reason_str, format_job_id, generate_request_id, get_non_null,
-    now_unix_ms, parse_job_id, parse_job_tier, parse_json_u32, parse_request_id,
-    quota_denial_response, request_id_conflict, submit_routed_create,
+    ensure_batch_tier_enabled, exit_reason_str, generate_request_id, get_non_null, now_unix_ms,
+    parse_job_id, parse_job_tier, parse_json_u32, parse_request_id, quota_denial_response,
+    request_id_conflict, submit_routed_create,
 };
 use crate::spec::{format_blob_id_hex, looks_like_id, parse_blob_id_hex};
 use crate::tenancy::AuthIdentity;
@@ -691,6 +691,10 @@ fn handle_submit_image_build(
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     if let Some(ref constraints) = parsed.scheduling_constraints
         && let Err(msg) = apply_constraints_selective(
@@ -841,10 +845,7 @@ fn handle_submit_image_build(
     };
 
     let mut obj = JsonObject::new();
-    obj.insert(
-        "job_id".into(),
-        JsonValue::from(format_job_id(outcome.job_id)),
-    );
+    obj.insert("job_id".into(), JsonValue::from(outcome.job_id.to_string()));
     obj.insert("state".into(), JsonValue::from(state_str));
     HttpResponse::json(202, "Accepted", &JsonValue::Object(obj))
 }
@@ -868,7 +869,7 @@ fn handle_get_image_build(id_str: &str, auth: AuthIdentity, state: &ApiState) ->
             404,
             "Not Found",
             "not_found",
-            &format!("image build {} not found", format_job_id(job_id)),
+            &format!("image build {} not found", job_id),
         )
     };
 
@@ -889,7 +890,7 @@ fn handle_get_image_build(id_str: &str, auth: AuthIdentity, state: &ApiState) ->
     }
 
     let mut obj = JsonObject::new();
-    obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+    obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
     obj.insert("state".into(), JsonValue::from(status.state.as_str()));
 
     if let Some(exit) = status.exit {

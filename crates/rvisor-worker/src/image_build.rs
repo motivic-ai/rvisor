@@ -161,6 +161,8 @@ impl ImageBuildError {
             attempt,
             exit_code: self.exit_code(),
             exited_at_unix_ms,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         }
     }
 }
@@ -238,6 +240,8 @@ impl ImageBuildOutcome {
             attempt,
             exit_code: 0,
             exited_at_unix_ms,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         }
     }
 }
