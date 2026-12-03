@@ -1178,3 +1178,148 @@ fn serving_restore_refuses_stop_during_decode() {
     check_svc.restore_snapshot(&raw_snap).unwrap();
     assert_eq!(counter(&check_svc, 0).unwrap(), 1);
 }
+
+struct FailingPutBlobStore;
+
+impl rvisor_blob::BlobStore for FailingPutBlobStore {
+    fn put(
+        &self,
+        _id: &rvisor_blob::BlobId,
+        _data: &[u8],
+    ) -> Result<rvisor_blob::BlobMeta, rvisor_blob::BlobError> {
+        Err(rvisor_blob::BlobError::Io(std::io::Error::other(
+            "injected blob write failure",
+        )))
+    }
+
+    fn get(&self, _id: &rvisor_blob::BlobId) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        Err(rvisor_blob::BlobError::Io(std::io::Error::other(
+            "injected blob read failure",
+        )))
+    }
+
+    fn get_range(
+        &self,
+        _id: &rvisor_blob::BlobId,
+        _offset: u64,
+        _len: usize,
+    ) -> Result<Vec<u8>, rvisor_blob::BlobError> {
+        Err(rvisor_blob::BlobError::Io(std::io::Error::other(
+            "injected blob read failure",
+        )))
+    }
+
+    fn head(
+        &self,
+        _id: &rvisor_blob::BlobId,
+    ) -> Result<Option<rvisor_blob::BlobMeta>, rvisor_blob::BlobError> {
+        Ok(None)
+    }
+
+    fn delete(
+        &self,
+        _id: &rvisor_blob::BlobId,
+        _expected_version: Option<&str>,
+    ) -> Result<bool, rvisor_blob::BlobError> {
+        Ok(false)
+    }
+
+    fn list(
+        &self,
+        _class: Option<rvisor_blob::BlobClass>,
+    ) -> Result<Vec<(rvisor_blob::BlobId, rvisor_blob::BlobMeta)>, rvisor_blob::BlobError> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn broken_blob_store_stops_raft_state_machine_on_malformed_spilling_record() {
+    // 1. Direct state-machine apply: malformed spilling records stop at that index
+    //    instead of returning a blob storage error and advancing last_applied_index.
+    let mut bad_ring = BinWriter::new();
+    bad_ring.write_u8(3); // WAL_CMD_RING_APPEND
+    bad_ring.write_u64(1);
+    bad_ring.write_u32(1);
+    bad_ring.write_u8(0);
+    bad_ring.write_bytes(b"would-spill");
+    bad_ring.write_u8(0xAA); // trailing garbage byte
+
+    let mut bad_tx = BinWriter::new();
+    bad_tx.write_u8(10); // WAL_CMD_DICT_TX
+    bad_tx.write_u64(1);
+    bad_tx.write_u64(100);
+    bad_tx.write_u32(2);
+    bad_tx.write_u8(1); // Put
+    bad_tx.write_bytes(b"k1");
+    bad_tx.write_u8(0);
+    bad_tx.write_bytes(b"would-spill");
+    bad_tx.write_u8(99); // invalid op
+    bad_tx.write_bytes(b"k2");
+
+    for (kind, bad, reason) in [
+        (ObjectKind::Ring, bad_ring.into_vec(), "trailing bytes"),
+        (
+            ObjectKind::Dict,
+            bad_tx.into_vec(),
+            "invalid WAL_CMD_DICT_TX op 99",
+        ),
+    ] {
+        let mut sm =
+            DataRaftStateMachine::with_blob_store_for_test(Arc::new(FailingPutBlobStore), 0);
+        let create = create_kind(kind, 1);
+        assert!(sm.apply(1, LeaderTerm(1), &create).is_empty());
+        let resp = sm.apply(2, LeaderTerm(1), &bad);
+        assert_eq!(sm.stopped_at(), Some(2));
+        assert_eq!(sm.last_applied_index(), 1);
+        assert_eq!(resp.first(), Some(&1));
+        check_reason(std::str::from_utf8(&resp[1..]).unwrap(), 2, reason);
+    }
+
+    // 2. Valid spilling record with broken blob store returns a storage error without stopping.
+    let mut valid_ring = BinWriter::new();
+    valid_ring.write_u8(3); // WAL_CMD_RING_APPEND
+    valid_ring.write_u64(1);
+    valid_ring.write_u32(1);
+    valid_ring.write_u8(0);
+    valid_ring.write_bytes(b"would-spill");
+    let mut sm = DataRaftStateMachine::with_blob_store_for_test(Arc::new(FailingPutBlobStore), 0);
+    assert!(
+        sm.apply(1, LeaderTerm(1), &create_kind(ObjectKind::Ring, 1))
+            .is_empty()
+    );
+    let resp = sm.apply(2, LeaderTerm(1), valid_ring.as_slice());
+    assert_eq!(sm.stopped_at(), None);
+    assert_eq!(sm.last_applied_index(), 2);
+    assert_eq!(resp.first(), Some(&1));
+    let msg = std::str::from_utf8(&resp[1..]).unwrap();
+    assert!(msg.contains("blob store error"), "{msg}");
+
+    // 3. Full 1-node RaftNode with broken blob store stops at the malformed spilling record's index.
+    let bound = BoundRaftNode::bind_ephemeral().unwrap();
+    let voters = ClusterConfig::voters_only(vec![(1, bound.addr)]);
+    let mut cfg = RaftConfig::new(1, voters, WalDurability::InMemory, None);
+    cfg.heartbeat_interval_ms = 25;
+    cfg.election_timeout_min_ms = 120;
+    cfg.election_timeout_max_ms = 220;
+    let node = Arc::new(
+        RaftNode::spawn(
+            cfg,
+            DataRaftStateMachine::with_blob_store_for_test(Arc::new(FailingPutBlobStore), 0),
+            Some(bound),
+        )
+        .unwrap(),
+    );
+    wait_for(|| (node.is_leader() && node.read_index().is_ok()).then_some(()));
+    node.propose(create_kind(ObjectKind::Ring, 1)).unwrap();
+
+    let mut bad_ring_raft = BinWriter::new();
+    bad_ring_raft.write_u8(3);
+    bad_ring_raft.write_u64(1);
+    bad_ring_raft.write_u32(1);
+    bad_ring_raft.write_u8(0);
+    bad_ring_raft.write_bytes(b"would-spill");
+    bad_ring_raft.write_u8(0xAA);
+    let bad_index = propose_bad(&node, bad_ring_raft.into_vec());
+    wait_for(|| (node.stopped_at() == Some(bad_index)).then_some(()));
+    node.shutdown();
+}

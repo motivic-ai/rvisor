@@ -16,6 +16,9 @@ rvisor-infra-svid = { workspace = true }
 sha2 = { workspace = true }
 wasmtime = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = { workspace = true }
+
 [dev-dependencies]
 rvisor-blob = { workspace = true }
 
