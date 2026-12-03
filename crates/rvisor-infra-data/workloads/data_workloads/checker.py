@@ -4,7 +4,8 @@ Streams one or more JSONL history files in two passes, pairs `start` and `end`
 records by `(workload, client, seq)`, treats any unmatched `start` record as
 `ambiguous`, verifies per-workload invariants without comparing timestamps across
 clients, and emits a JSON summary with counts, violations, and p50/p95/p99 latencies
-(both from actual `start_ns` and from `intended_ns` when present).
+(both from actual `start_ns` and from `intended_ns` when present). Operation
+round trips include client harness overhead such as flushing the start record.
 """
 
 from __future__ import annotations
@@ -979,10 +980,14 @@ class _LockTracker:
 
 class _FutureTracker:
     def __init__(self) -> None:
-        self.acked: dict[str, Mapping[str, Any]] = {}
-        self.ambiguous: dict[str, set[str]] = defaultdict(set)
-        self.observed: dict[str, str] = {}
-        self.first_resolved: dict[tuple[str, str], tuple[int, int]] = {}
+        self.resolves: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+        self.observed: dict[str, set[str]] = defaultdict(set)
+        self.allowed_value: dict[str, str] = {}
+        self.sole_candidate: dict[str, Mapping[str, Any]] = {}
+        self.clock_domains: dict[str, str | None] = {}
+        self.resolved_before_final: set[str] = set()
+        self.final_reads: set[tuple[str, str]] = set()
+        self.pending_final: list[Mapping[str, Any]] = []
         self.first_timeout: dict[tuple[str, str], tuple[int, int]] = {}
         self.fanout: dict[str, int] = {}
         self.counts: dict[int, dict[str, int]] = {}
@@ -996,6 +1001,10 @@ class _FutureTracker:
         if self.fanout.setdefault(key, count) != count:
             raise BadHistoryError(f"inconsistent waiter_count for {key!r}")
         counts = self.counts.setdefault(count, dict(successful_wakeups=0, timeouts=0, errors=0, late_wakes=0))
+        client = rec["client"]
+        domain = rec["meta"].get("clock_domain")
+        if not isinstance(domain, str) or not domain or self.clock_domains.setdefault(client, domain) != domain:
+            self.clock_domains[client] = None
         if op == "create":
             return
         if op not in ("resolve", "wait", "final_read"):
@@ -1004,13 +1013,13 @@ class _FutureTracker:
             if not isinstance(value, str) or len(value) % 2 or any(c not in "0123456789abcdef" for c in value):
                 raise BadHistoryError(f"future_wakeup {op} requires lowercase hex bytes")
         if op == "resolve":
-            if outcome == OUTCOME_AMBIGUOUS:
-                self.ambiguous[key].add(value)
-            elif outcome == OUTCOME_OK:
-                if key in self.acked:
-                    vt.add("future_double_resolve", f"two acknowledged resolves for {key!r}", rec)
-                else:
-                    self.acked[key] = rec
+            if outcome != OUTCOME_REJECTED:
+                self.resolves[key].append(rec)
+        elif op == "final_read":
+            ck = (client, key)
+            if ck in self.final_reads:
+                raise BadHistoryError(f"duplicate final_read by {client!r} for {key!r}")
+            self.final_reads.add(ck)
         elif op == "wait":
             if rec["end_ns"] is not None:
                 self.latencies[count].setdefault("wait_duration_ms", array("Q")).append(
@@ -1023,28 +1032,43 @@ class _FutureTracker:
                 ck = (rec["client"], key)
                 end = (rec["end_ns"], rec["seq"])
                 self.first_timeout[ck] = min(self.first_timeout.get(ck, end), end)
-        if outcome == OUTCOME_OK and value is not None:
-            ck = (rec["client"], key)
-            end = (rec["end_ns"], rec["seq"])
-            self.first_resolved[ck] = min(self.first_resolved.get(ck, end), end)
+        if op in ("wait", "final_read") and outcome == OUTCOME_OK and value is not None:
+            self.observed[key].add(value)
+
+    def prepare_reads(self, vt: _ViolationTracker) -> None:
+        for key, resolves in self.resolves.items():
+            acks = [rec for rec in resolves if rec["outcome"] == OUTCOME_OK]
+            for rec in acks[1:]:
+                vt.add("future_double_resolve", f"two acknowledged resolves for {key!r}", rec)
+            if acks:
+                self.resolved_before_final.add(key)
+            candidates = acks or resolves
+            if len(candidates) == 1:
+                self.sole_candidate[key] = candidates[0]
+            values = {rec["value"] for rec in candidates}
+            matching = values & self.observed[key]
+            # With conflicting candidate deliveries, no observation can be chosen as the winner.
+            if len(matching) == 1 and (not acks or len(values) == 1):
+                self.allowed_value[key] = matching.pop()
 
     def observe_pass2(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
         op, key, value = rec["op"], rec["key"], rec["value"]
         if op not in ("wait", "final_read"):
             return
-        ack = self.acked.get(key)
+        candidate = self.sole_candidate.get(key)
         ck = (rec["client"], key)
         count = self.fanout[key]
         counts = self.counts[count]
         if value is None:
-            prior = self.first_resolved.get(ck)
-            seen_locally = prior is not None and prior < (rec["start_ns"], rec["seq"])
-            if seen_locally or (op == "final_read" and ack is not None):
-                vt.add("future_missed_wake", f"{key!r} was already resolved before {op}", rec)
+            if op == "final_read":
+                self.pending_final.append(rec)
             return
-        possible = value == ack["value"] if ack is not None else value in self.ambiguous.get(key, ())
-        if not possible or self.observed.setdefault(key, value) != value:
-            vt.add("future_wrong_value", f"{key!r} returned bytes inconsistent with a single resolution", rec)
+        before_resolve = (
+            candidate is not None and rec["client"] == candidate["client"] and rec["end_ns"] < candidate["start_ns"]
+        )
+        if before_resolve or value != self.allowed_value.get(key):
+            detail = "returned before resolve started" if before_resolve else "returned inconsistent bytes"
+            vt.add("future_wrong_value", f"{key!r} {detail}", rec)
             if op == "wait":
                 counts["errors"] += 1
             return
@@ -1054,15 +1078,19 @@ class _FutureTracker:
                 counts["late_wakes"] += 1
             return
         counts["successful_wakeups"] += 1
-        if ack is not None:
-            domain = rec["meta"].get("clock_domain")
-            if rec["client"] == ack["client"] or (domain and domain == ack["meta"].get("clock_domain")):
-                elapsed = rec["end_ns"] - ack["start_ns"]
+        self.resolved_before_final.add(key)
+        if candidate is not None and candidate["outcome"] == OUTCOME_OK:
+            domain = self.clock_domains[rec["client"]]
+            if domain and domain == self.clock_domains[candidate["client"]]:
+                elapsed = rec["end_ns"] - candidate["start_ns"]
                 if elapsed >= 0:
                     self.latencies[count].setdefault("resolve_to_wake_ms", array("Q")).append(elapsed)
 
     def finalize(self, vt: _ViolationTracker) -> None:
-        pass
+        # All primary waits and the resolver finish before the driver's final-read barrier.
+        for rec in self.pending_final:
+            if rec["key"] in self.resolved_before_final:
+                vt.add("future_missed_wake", f"{rec['key']!r} was resolved before final_read", rec)
 
     def metrics_dict(self) -> dict[str, Any]:
         by_count = {}
@@ -1468,6 +1496,9 @@ def _check_impl(
         trackers[WORKLOAD_DICT_RW].configure(stats_by_wl[WORKLOAD_DICT_RW].labels)
     if WORKLOAD_DICT_HOT in stats_by_wl:
         trackers[WORKLOAD_DICT_HOT].configure(stats_by_wl[WORKLOAD_DICT_HOT].labels)
+
+    if WORKLOAD_FUTURE_WAKEUP in stats_by_wl:
+        trackers[WORKLOAD_FUTURE_WAKEUP].prepare_reads(violations_by_wl[WORKLOAD_FUTURE_WAKEUP])
 
     # Pass 2: validate reads/returns against full Pass 1 state
     pass2_wls = {

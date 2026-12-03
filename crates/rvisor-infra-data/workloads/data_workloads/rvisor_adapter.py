@@ -413,7 +413,7 @@ class _RvisorFutureWait:
             except rv.DataTimeoutError:
                 raise  # RPC failure, including an I/O timeout.
             except rv.TimeoutError:
-                return None  # The SDK observed a pending future through the deadline.
+                return None  # A positive SDK deadline can expire before the first await.
 
         return self._adapter._call_translated(idx, get, idempotent=True)
 

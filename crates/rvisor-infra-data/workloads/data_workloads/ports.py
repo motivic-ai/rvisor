@@ -171,6 +171,8 @@ class FutureControlPort(Protocol):
 
 
 class FutureWaitPort(Protocol):
+    """None means the wait timed out. Only a zero-timeout read confirms service-side pending."""
+
     def wait(self, timeout: float) -> bytes | None: ...
 
 

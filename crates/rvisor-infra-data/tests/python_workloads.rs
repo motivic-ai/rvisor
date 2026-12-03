@@ -572,10 +572,22 @@ fn future_wakeup_processes(mode: &str) {
     finish(&mut waiters);
     let mut checker = spawn("check");
     finish(&mut checker);
-    eprintln!(
-        "future {mode}: {}",
-        checker.stdout().lines().last().unwrap()
-    );
+    let stdout = checker.stdout();
+    let fanouts: Vec<_> = stdout
+        .lines()
+        .filter(|s| s.starts_with("FANOUT "))
+        .collect();
+    let expected: &[&str] = if mode == "resolved" {
+        &[
+            "FANOUT 1 successful_wakeups=1 timeouts=0",
+            "FANOUT 8 successful_wakeups=8 timeouts=0",
+            "FANOUT 64 successful_wakeups=64 timeouts=0",
+        ]
+    } else {
+        &["FANOUT 8 successful_wakeups=0 timeouts=8"]
+    };
+    assert_eq!(fanouts, expected, "future {mode}: {stdout}");
+    eprintln!("future {mode}: {}", stdout.lines().last().unwrap());
 }
 
 #[test]

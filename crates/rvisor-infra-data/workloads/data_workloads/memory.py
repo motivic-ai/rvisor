@@ -219,6 +219,14 @@ class _MemoryFuture:
             return self._value
 
 
+class _MemoryFutureReader:
+    def __init__(self, future: _MemoryFuture) -> None:
+        self._future = future
+
+    def wait(self, timeout: float) -> bytes | None:
+        return self._future.wait(timeout)
+
+
 class _MemoryCounter:
     def __init__(self, fault_state: _FaultState) -> None:
         self._lock = threading.Lock()
@@ -433,10 +441,10 @@ class MemoryAdapter:
             self._futures[handle] = future = _MemoryFuture()
             return handle, future
 
-    def open_future(self, handle: bytes) -> _MemoryFuture:
+    def open_future(self, handle: bytes) -> _MemoryFutureReader:
         with self._lock:
             try:
-                return self._futures[handle]
+                return _MemoryFutureReader(self._futures[handle])
             except KeyError:
                 raise Rejected("unknown future handle") from None
 

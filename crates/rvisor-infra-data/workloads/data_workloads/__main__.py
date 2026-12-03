@@ -251,11 +251,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
         def _run_one(w: str, hpath: Path) -> None:
             assert adapter is not None
+            labels = adapter.labels()
+            if w == WORKLOAD_FUTURE_WAKEUP and args.adapter == "rvisor" and labels["durability"] == "memory":
+                labels["durability"] = "durable"  # The service always commits a Future resolve durably.
             with HistoryRecorder(
                 hpath,
                 workload=w,
                 adapter=adapter.name,
-                labels=adapter.labels(),
+                labels=labels,
                 mark_file=args.mark_file,
                 extra={"command": args.invocation, "placement": "resolver and waiters in one process"}
                 if w == WORKLOAD_FUTURE_WAKEUP else None,

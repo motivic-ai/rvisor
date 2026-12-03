@@ -67,7 +67,9 @@ runtimes.
     `control.resolve(value: bytes)`. Send only the serialized read handle to
     a waiter, which calls `open_future(handle_bytes).wait(timeout)`. A finite
     timeout is in seconds, with zero for a single read. The result is the
-    original bytes (including empty bytes) or `None` if still pending.
+    original bytes (including empty bytes) or `None` on timeout. A positive
+    SDK deadline can expire before any await reaches the service. A zero-timeout
+    read always sends an await, so its `None` confirms the service answered pending.
     rvisor uses `Future(codec="bytes")`, `FutureHandle.serialize/deserialize`,
     `FutureHandle.get` and `FutureControl.result`. An already-resolved
     rejection leaves the original bytes intact. A lost resolve reply is
@@ -113,8 +115,8 @@ final partial line:
   line of a file; malformed JSON earlier in a file fails with exit status `2`.
 - `outcome` on `end` records is `"ok"`, `"rejected"`, or `"ambiguous"`.
 - `start_ns`, `end_ns`, and `intended_ns` come from that client's local
-  `time.monotonic_ns()`. Correctness checks use only client-local order. The checker
-  reports `latency_ms` (from `start_ns`) plus `intended_latency_ms` (from
+  `time.monotonic_ns()`. Correctness checks use client-local order and explicit workload
+  phase barriers. The checker reports `latency_ms` (from `start_ns`) plus `intended_latency_ms` (from
   `intended_ns`) whenever `intended_ns` is recorded.
 
 ## Workloads and Invariants (`workloads.py`, `checker.py`)
@@ -287,34 +289,46 @@ no step ever waits on another client.
   - The history key identifies the round. Each start carries
     `meta.waiter_count` and `meta.clock_domain`. The `resolve` start and
     successful `wait` / `final_read` ends carry the entire byte string in
-    lowercase hex. An `ok` read with JSON `null` observed a pending future.
+    lowercase hex. An `ok` primary wait with JSON `null` counts as a timeout.
     The exported capability stays out of the histories. `run` records its
     argument vector and client placement in the header's `extra` object.
+    The rvisor Future row records durable resolves even with `--no-durable`
+    (the multi-endpoint durability label is `raft`).
   - An acknowledged resolve fixes the only legal value. Two acknowledged
     resolves violate `future_double_resolve`, even for identical bytes. If
     only ambiguous resolves exist (including unmatched starts), the future may
     stay pending or expose one of their values. Returning any other bytes, a
     rejected resolve's value alone, or two different values for a future
-    violates `future_wrong_value`.
-  - A timeout alone cannot establish that a concurrent resolve had already
-    happened. A pending read violates `future_missed_wake` if the same client
-    previously completed a successful value read or resolve on that future.
-    A timed-out waiter can make a non-blocking `final_read` **after the
-    resolver has finished**. An acknowledged resolve followed by a pending
-    final read also proves a miss. A final read that finds the value counts
-    as a late wake. The history cannot say whether the original deadline
+    violates `future_wrong_value`. When ambiguous candidates explain conflicting
+    observations, all those observations count as wrong. A value returned on
+    the resolving client's clock before its only candidate resolve started is
+    also a wrong value.
+  - A primary wait deadline alone cannot prove a miss. After the resolver
+    and all primary waits finish, each timed-out waiter can make one
+    zero-timeout `final_read`. A pending service reply then violates
+    `future_missed_wake` if the resolver acknowledged the write or any primary
+    waiter received valid bytes for that round. With a single ambiguous
+    resolve, a matching delivery proves it committed. Without an acknowledgement
+    or matching delivery, the checker cannot conclude whether it committed.
+    Different clients' final reads have no relative ordering.
+  - A valid final read after the waiter's timeout counts as one late wake.
+    The checker rejects a second final read by the same waiter in the same
+    round as bad history. The history cannot say whether the original deadline
     expired before the resolve or how long the service had the read parked.
   - `summary.json` and `check` report `metrics.by_waiter_count`. Each bucket
     gives successful value deliveries, timeouts, errors (rejected, ambiguous,
     unfinished or incorrect waits), and late wakes on follow-up. Follow-ups
     never add a second successful delivery. The usual per-operation
-    `latency_ms` gives SDK call round-trip durations, including the resolve.
+    `latency_ms` reports client operation round trips, including the resolve.
+    These durations include harness overhead such as the synchronous start-record
+    flush and the wait readiness callback.
     `wait_duration_ms` gives p50/p95/p99 for all completed waits on the
     waiter's monotonic clock. `resolve_to_wake_ms` uses **resolve invocation
     to wait return**, since the waiter can return before the resolve reply.
     It includes only correct deliveries paired with an acknowledged resolve
-    on a shared clock. Sample counts accompany the percentiles. An empty
-    resolve-to-wake cell includes its reason.
+    with the same nonempty monotonic clock domain. Conflicting domain declarations
+    by either client suppress its samples. Sample counts accompany the percentiles.
+    An empty resolve-to-wake cell includes its reason.
   - The hosted-provider cell stays empty pending devex confirmation of a
     comparable public standalone, independently resolvable future. The
     repository's comparator currently exposes Dict and Queue.
@@ -341,7 +355,9 @@ to share a monotonic clock. The default label is unique to one process.
    once. It returns the recorded outcome. When it has finished and the waits
    have returned, call `waiter.final_read(recorder, intended_ns=...)` on each
    timed-out waiter. Run `python3 -m data_workloads check HISTORIES...` over
-   both roles together.
+   the expected list of history files for both roles. A driver reports an
+   incomplete collection before interpreting a clean result or a violation.
+   A glob can silently omit a missing resolver or waiter file.
 
 ## Open-Loop Driver Example
 
