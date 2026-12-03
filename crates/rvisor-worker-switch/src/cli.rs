@@ -12,7 +12,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use rustix::fs::OFlags;
 
 use crate::address::{AddressConfig, parse_ipv6_prefix48};
-use crate::crypto::derive_subkey;
+use crate::crypto::{derive_subkey, intra_region_mac_key};
 use crate::dns::{InMemoryAliasDirectory, MockUpstreamResolver};
 use crate::location::InMemoryLocationDirectory;
 use crate::switch::{Switch, SwitchConfig, SystemMonotonicClock};
@@ -98,7 +98,7 @@ fn build_switch_config(
         tunnel_key,
         derive_subkey(&tunnel_key, b"rvisor-worker switch policy tokens"),
     );
-    cfg.tunnel_crypto.intra_region_key = Some(tunnel_key);
+    cfg.tunnel_crypto.intra_region_key = Some(intra_region_mac_key(&tunnel_key));
     cfg.address_config = address_config;
     Ok(cfg)
 }
@@ -304,7 +304,10 @@ mod tests {
         )
         .unwrap();
         let cfg = build_switch_config(9, 2, AddressConfig::default(), Some(&path), false).unwrap();
-        assert_eq!(cfg.tunnel_crypto.intra_region_key, Some(key));
+        assert_eq!(
+            cfg.tunnel_crypto.intra_region_key,
+            Some(intra_region_mac_key(&key))
+        );
         assert_eq!(cfg.tunnel_crypto.inter_region_key, key);
         assert_eq!(
             cfg.policy_token_key,

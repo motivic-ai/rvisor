@@ -40,7 +40,7 @@
   - Fixed local IPv4 on every sandbox's `eth0`: `100.64.0.2/32`, translated beside the sandbox onto its egress port block(s).
   - Inbound flows accepted on a dedicated public address reply from that address directly (never translated through an egress block).
 - **Canonical `RVTN` UDP tunnel protocol (PR `#69`, `N = 2` / `N - 1 = 1`; `UDP_SEGMENT`/`UDP_GRO` on by default via `#549`):**
-  - Fixed 48-byte little-endian `TunnelHeader`, 40-byte `MovedPayload`, 32-byte intra-region HMAC-SHA256 trailer, and RFC 8439 ChaCha20-Poly1305 for inter-region traffic. Switch datagrams use a 16-byte prefix (64-byte AAD). Edge relay frames use a 26-byte prefix (74-byte AAD) with a 128-bit sender identity and a per-sender HKDF-SHA256 subkey.
+  - Fixed 48-byte little-endian `TunnelHeader`, 40-byte `MovedPayload`, 32-byte intra-region HMAC-SHA256 trailer, and RFC 8439 ChaCha20-Poly1305 for inter-region traffic. The worker, standalone switch and service router derive the same-region MAC key as HMAC-SHA256 of `rvisor intra-region tunnel mac` keyed by the region tunnel key. The switch uses the region key directly for inter-region AEAD and derives its policy-token key under `rvisor-worker switch policy tokens`. AEAD-protected switch datagrams use a 16-byte prefix (64-byte AAD). Edge relay frames use a 26-byte prefix (74-byte AAD) with a 128-bit sender identity and a per-sender HKDF-SHA256 subkey.
 
 ### `PlacementRecord::egress_block: u64` Encoding (T10)
 Implemented identically in `rvisor_infra_edge::port_blocks::EgressBlock` and `rvisor_kernel_net::nat::EgressPortBlock`:

@@ -48,7 +48,7 @@ use rvisor_worker_switch::{
     TunnelCrypto, TunnelFlags, TunnelHeader, UdpTunnelTransport, WardenNicDriver, WardenNicHandle,
     WardenNicPumpConfig, WardenShmNicHandle, WardenShmNicPump, build_ipv4_tcp_packet,
     build_ipv6_tcp_packet, build_ipv6_udp_packet, decode_tunnel_datagram, derive_subkey,
-    encode_tunnel_datagram, tcp_flags,
+    encode_tunnel_datagram, intra_region_mac_key, tcp_flags,
 };
 
 struct TempDirGuard {
@@ -574,8 +574,12 @@ fn live_tcp_stream_survives_worker_and_switch_live_upgrade_zero_drop() {
     );
     assert_eq!(new_net.switch().stats().crypto_auth_drops, 0);
 
-    // The standby switch carries the join key as its same-region MAC key.
-    send_same_region_tunnel_datagram(tunnel_addr, region_id, Some(tunnel_key));
+    // The standby switch derives the same MAC key from the join key.
+    send_same_region_tunnel_datagram(
+        tunnel_addr,
+        region_id,
+        Some(intra_region_mac_key(&tunnel_key)),
+    );
     assert!(
         wait_until(Duration::from_secs(5), || {
             new_net.switch().stats().tunnel_rx_datagrams == 3
@@ -1320,7 +1324,7 @@ fn edge_worker(edges: &[&UdpSocket], policy: EgressPolicy) -> (WorkerNet, Warden
 
 fn edge_crypto(key: [u8; 32]) -> TunnelCrypto {
     TunnelCrypto {
-        intra_region_key: Some(key),
+        intra_region_key: Some(intra_region_mac_key(&key)),
         inter_region_key: key,
         inter_region_key_id: 0,
     }
