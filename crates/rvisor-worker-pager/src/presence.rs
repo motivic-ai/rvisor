@@ -11,7 +11,7 @@
 //!   survive pager restarts while any torn/uncommitted units from a mid-fetch crash are re-fetched
 //!   and re-verified.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -374,17 +374,10 @@ pub(crate) fn write_file_atomic(dir: &Path, final_path: &Path, data: &[u8]) -> i
 }
 
 pub(crate) fn stage_file(dir: &Path, data: &[u8]) -> io::Result<TempFileGuard> {
-    let (mut file, guard) = temporary_file(dir)?;
-    file.write_all(data)?;
-    file.flush()?;
-    Ok(guard)
-}
-
-pub(crate) fn temporary_file(dir: &Path) -> io::Result<(File, TempFileGuard)> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
 
-    loop {
+    let (mut file, guard) = loop {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!(".tmp-{pid}-{seq}"));
         match OpenOptions::new()
@@ -392,14 +385,14 @@ pub(crate) fn temporary_file(dir: &Path) -> io::Result<(File, TempFileGuard)> {
             .create_new(true)
             .open(&tmp_path)
         {
-            Ok(file) => {
-                let guard = TempFileGuard::new(tmp_path);
-                return Ok((file, guard));
-            }
+            Ok(file) => break (file, TempFileGuard::new(tmp_path)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         }
-    }
+    };
+    file.write_all(data)?;
+    file.flush()?;
+    Ok(guard)
 }
 
 pub(crate) struct TempFileGuard {
@@ -411,12 +404,11 @@ impl TempFileGuard {
         Self { path: Some(path) }
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        self.path.as_deref().expect("temporary file still armed")
-    }
-
     pub(crate) fn rename_to(mut self, final_path: &Path) -> io::Result<()> {
-        fs::rename(self.path(), final_path)?;
+        fs::rename(
+            self.path.as_ref().expect("temporary file still armed"),
+            final_path,
+        )?;
         self.path = None;
         Ok(())
     }

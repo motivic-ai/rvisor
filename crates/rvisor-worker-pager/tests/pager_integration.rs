@@ -229,7 +229,7 @@ fn seed_blob_with_sidecar(store: &dyn PagerBlobStore, data: &[u8]) -> BlobId {
 }
 
 #[test]
-fn verified_whole_get_serves_every_unit_and_survives_restart() {
+fn verified_whole_get_persists_only_the_requested_unit_across_restart() {
     for mode in [VerifyMode::Eager, VerifyMode::Lazy] {
         let dir = TempDir::new("whole-restart");
         let store = Arc::new(CountingStore::new(
@@ -246,23 +246,40 @@ fn verified_whole_get_serves_every_unit_and_survives_restart() {
         let job = JobId::new(1, 20);
         let cache = PagerCache::open(config.clone(), store.clone()).unwrap();
         let resolved = cache.resolve(job, id, unit as u64, 4096).unwrap();
-        assert!(read_at_exact(&resolved.file, 0, data.len()) == data);
-        assert!((0..4).all(|u| cache.is_unit_present(&id, u)));
+        assert_eq!(
+            read_at_exact(&resolved.file, unit as u64, unit),
+            data[unit..2 * unit]
+        );
+        for u in 0..4 {
+            assert_eq!(cache.is_unit_present(&id, u), u == 1);
+        }
+        assert_eq!(cache.stats().accounted_bytes, unit as u64);
         assert_eq!((store.get_calls(), store.get_range_calls()), (1, 1));
         assert_eq!(store.bytes_read(), data.len() as u64 + 8192);
         assert_eq!(cache.stats().upstream_fetches, 0);
 
         store.reset_counters();
-        drop(cache.resolve(job, id, 0, 4096).unwrap());
         drop(resolved);
         drop(cache);
         let cache = PagerCache::open(config, store.clone()).unwrap();
-        assert_eq!(cache.stats().recovered_units, 4);
-        let tail = cache.resolve(job, id, (3 * unit) as u64, 17).unwrap();
-        assert!(read_at_exact(&tail.file, 0, data.len()) == data);
+        assert_eq!(cache.stats().recovered_units, 1);
+        let recovered = cache.resolve(job, id, unit as u64, 4096).unwrap();
+        assert_eq!(
+            read_at_exact(&recovered.file, unit as u64, unit),
+            data[unit..2 * unit]
+        );
         assert_eq!(store.get_calls() + store.get_range_calls(), 0);
         assert_eq!(store.head_calls.load(Ordering::Relaxed), 0);
         assert_eq!(store.sidecar_get_calls.load(Ordering::Relaxed), 0);
+
+        let tail = cache.resolve(job, id, (3 * unit) as u64, 17).unwrap();
+        assert_eq!(
+            read_at_exact(&tail.file, (3 * unit) as u64, 17),
+            data[3 * unit..]
+        );
+        assert_eq!((store.get_calls(), store.get_range_calls()), (0, 1));
+        assert_eq!(store.bytes_read(), 17);
+        assert_eq!(cache.stats().upstream_fetches, 1);
     }
 }
 
@@ -300,6 +317,19 @@ fn concurrent_resolves_share_verified_whole_get() {
     assert_eq!((store.get_calls(), store.get_range_calls()), (1, 1));
     assert_eq!(store.bytes_read(), data.len() as u64 + 8192);
     assert_eq!(cache.stats().upstream_fetches, 0);
+    assert!(cache.is_unit_present(&id, 0) && cache.is_unit_present(&id, 1));
+    assert!(!cache.is_unit_present(&id, 2));
+    assert_eq!(cache.stats().accounted_bytes, (2 * unit) as u64);
+    store.reset_counters();
+    let last = cache
+        .resolve(JobId::new(1, 2), id, (2 * unit) as u64, 4096)
+        .unwrap();
+    assert_eq!(
+        read_at_exact(&last.file, (2 * unit) as u64, unit),
+        data[2 * unit..]
+    );
+    assert_eq!((store.get_calls(), store.get_range_calls()), (0, 1));
+    assert_eq!(store.bytes_read(), unit as u64);
 }
 
 #[test]
@@ -337,6 +367,13 @@ fn sidecar_and_trusted_reads_fill_only_the_requested_unit() {
             1 + u64::from(mode == VerifyMode::SkipTrusted)
         );
         assert_eq!(cache.stats().upstream_bytes_fetched, unit as u64);
+        assert_eq!(cache.stats().accounted_bytes, unit as u64);
+        store.reset_counters();
+        let first = cache.resolve(JobId::new(1, 22), id, 0, 4096).unwrap();
+        assert_eq!(read_at_exact(&first.file, 0, unit), data[..unit]);
+        assert_eq!((store.get_calls(), store.get_range_calls()), (0, 1));
+        assert_eq!(store.bytes_read(), unit as u64);
+        assert!(!cache.is_unit_present(&id, 2));
     }
 }
 
@@ -364,6 +401,8 @@ fn corrupt_whole_get_leaves_no_entry_or_manifest() {
         assert_eq!(cache.stats().verify_failures, 1);
         assert_eq!(cache.stats().accounted_bytes, 0);
         assert_eq!(cache.stats().metadata_entries, 0);
+        assert_eq!(cache.stats().upstream_fetches, 0);
+        assert_eq!(cache.job_charged_bytes(JobId::new(1, 23)), 0);
         for path in [
             cache.blob_file_path(&id),
             cache.presence_file_path(&id),
@@ -414,14 +453,14 @@ fn whole_get_respects_accounting_mode_and_cache_job_and_tenant_budgets() {
                 assert_eq!(cache.tenant_bytes(9), 0);
                 continue;
             }
-            let whole = mode == CacheAccountingMode::FullBlob && cache_limit >= len;
             assert_eq!(
                 read_at_exact(&resolved.unwrap().file, unit, 4096),
                 data[unit as usize..unit as usize + 4096]
             );
-            assert_eq!(cache.is_unit_present(&id, 0), whole);
-            assert_eq!(cache.is_unit_present(&id, 2), whole);
-            assert!(cache.stats().accounted_bytes <= cache_limit);
+            assert!(!cache.is_unit_present(&id, 0));
+            assert!(cache.is_unit_present(&id, 1));
+            assert!(!cache.is_unit_present(&id, 2));
+            assert_eq!(cache.stats().accounted_bytes, unit);
             let charged = if mode == CacheAccountingMode::FullBlob {
                 len
             } else {
