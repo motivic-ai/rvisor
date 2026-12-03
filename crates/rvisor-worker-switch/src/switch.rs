@@ -1336,6 +1336,12 @@ impl Switch {
         Some(sb)
     }
 
+    /// Undo registration while the standby switch is still private to the import.
+    pub(crate) fn discard_imported_sandbox(&self, id: JobId) {
+        self.remove_sandbox(&mut self.state.lock().unwrap(), id);
+        self.settled_locations.lock().unwrap().ids.remove(&id);
+    }
+
     /// Unregister a sandbox from this switch, returning its exported learned state.
     pub fn unregister_sandbox(&self, job_id: JobId) -> Option<ExportedSandboxState> {
         let now = self.clock.now_ms();

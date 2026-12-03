@@ -887,7 +887,10 @@ fn unregister_reregister_move_out_upgrade_and_lease_fence_while_held() {
         0,
     )
     .expect("recv_upgrade_prepare");
-    let new_sw = standby.commit_from_peer(&sock_b).expect("commit_from_peer");
+    let new_sw = standby
+        .commit_from_peer(&sock_b)
+        .expect("commit_from_peer")
+        .switch;
     sender.join().unwrap();
 
     assert_eq!(sw1.held_location_frame_count(), 0);
