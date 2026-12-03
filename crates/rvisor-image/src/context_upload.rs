@@ -1,10 +1,10 @@
 //! Build context upload library: per-file digest upload (`missing`, `put_files`, `commit`),
 //! tar stream upload (`ingest_tar`), and committed context listing (`listing`).
 //!
-//! Both [`commit`] and [`ingest_tar`] normalize their entries into the same canonical tree
-//! representation and feed [`crate::ingest::TreeState::finalize`] directly (no temporary
-//! directory), so an identical directory tree produces the exact same `RVIM` context [`BlobId`]
-//! through either transport.
+//! A context ID identifies the stored `RVIM` representation. Uploading the same tree through
+//! the same transport with the same layout options reproduces its ID. [`commit`] and
+//! [`ingest_tar`] preserve the same logical tree, including each file's bytes and all metadata
+//! represented by the manifest. Their IDs can match or differ depending on the stored layout.
 //!
 //! # Canonical tree rules
 //!
@@ -436,8 +436,58 @@ pub fn put_files<S: BlobStore + ?Sized>(
     })
 }
 
+const DIGEST_LAYOUT: ContextLayout = ContextLayout::HybridDirectory;
+
+/// A digest-upload receiver for one store and set of options. It remembers up to 64 committed
+/// manifests. A memo hit checks upload lengths and pack existence and reads the verified index
+/// without reading file data. Missing indexes or packs are rebuilt. Concurrent callers can
+/// share the receiver.
+pub struct ContextReceiver<S> {
+    store: S,
+    opts: ContextUploadOptions,
+    memo: ManifestMemo,
+}
+
+impl<S: BlobStore> ContextReceiver<S> {
+    /// Start with an empty manifest memo.
+    pub fn new(store: S, opts: ContextUploadOptions) -> Self {
+        Self {
+            store,
+            opts,
+            memo: ManifestMemo::default(),
+        }
+    }
+
+    /// Store used for file uploads and committed images.
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Options shared by uploads and commits to this receiver.
+    pub fn options(&self) -> &ContextUploadOptions {
+        &self.opts
+    }
+
+    /// Commit a digest manifest using the hybrid directory layout and validation of [`commit`].
+    /// An unchanged manifest can reuse its verified index.
+    pub fn commit(&self, entries: &[ContextEntry]) -> Result<CommitResult, ContextUploadError> {
+        commit_impl(
+            &self.store,
+            entries,
+            &self.opts,
+            DIGEST_LAYOUT,
+            Some(&self.memo),
+        )
+    }
+}
+
 /// Build and store a context `RVIM` image from an explicit manifest whose file contents are
 /// already stored as [`BlobClass::Data`] blobs in `store`.
+///
+/// The hybrid directory layout packs small files by parent directory and references each
+/// upload above the pack threshold (64 KiB by default) as one extent. Each call rereads the
+/// small files and rebuilds the index, even for an unchanged manifest.
+/// Keep a [`ContextReceiver`] across requests to reuse previous commits.
 ///
 /// If any referenced file digest is missing from `store`, returns [`CommitResult::Missing`]
 /// without writing anything to `store`. If any stored blob's length disagrees with the manifest
@@ -447,7 +497,7 @@ pub fn commit<S: BlobStore + ?Sized>(
     entries: &[ContextEntry],
     opts: &ContextUploadOptions,
 ) -> Result<CommitResult, ContextUploadError> {
-    commit_impl(store, entries, opts, ContextLayout::Packed, None)
+    commit_impl(store, entries, opts, DIGEST_LAYOUT, None)
 }
 
 fn commit_impl<S: BlobStore + ?Sized>(
@@ -455,7 +505,7 @@ fn commit_impl<S: BlobStore + ?Sized>(
     entries: &[ContextEntry],
     opts: &ContextUploadOptions,
     layout: ContextLayout,
-    mut memo: Option<&mut ManifestMemo>,
+    memo: Option<&ManifestMemo>,
 ) -> Result<CommitResult, ContextUploadError> {
     opts.ingest.validate()?;
     if entries.len() > opts.max_entries {
@@ -562,8 +612,8 @@ fn commit_impl<S: BlobStore + ?Sized>(
         return Ok(CommitResult::Missing(missing_digests));
     }
 
-    let key = memo.as_ref().map(|_| layout::manifest_digest(&prepared));
-    if let (Some(key), Some(memo)) = (key, memo.as_deref_mut())
+    let key = memo.map(|_| layout::manifest_digest(&prepared));
+    if let (Some(key), Some(memo)) = (key, memo)
         && let Some(hit) = memo.lookup(store, key, &head_cache)?
     {
         return Ok(CommitResult::Committed {
@@ -593,6 +643,8 @@ fn commit_impl<S: BlobStore + ?Sized>(
 }
 
 /// Build and store a context `RVIM` image from an already-decompressed tar stream.
+/// Tar ingest packs small files in path order and reads larger files in chunks bounded by
+/// [`IngestOptions::blob_cap`] (8 MiB by default), writing one extent per chunk.
 pub fn ingest_tar<S: BlobStore + ?Sized>(
     store: &S,
     tar_reader: impl Read,
@@ -1430,6 +1482,39 @@ fn hash_stored_file_data<S: BlobStore + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hybrid_layout_leaves_a_file_too_long_for_one_extent_to_the_chunker() {
+        let big = || {
+            BTreeMap::from([(
+                "big".to_string(),
+                PreparedEntry {
+                    mode: 0o644,
+                    mtime_sec: 0,
+                    kind: PreparedKind::File(FileContent::DataBlob {
+                        size: u64::from(u32::MAX) + 1,
+                        blob_id: hash_data(b""),
+                    }),
+                },
+            )])
+        };
+        let store = rvisor_blob::MemoryStore::new();
+        let opts = IngestOptions::default();
+
+        let mut entries = big();
+        ContextLayout::HybridDirectory
+            .prepare(&store, &mut entries, &opts)
+            .unwrap();
+        assert!(matches!(
+            entries["big"].kind,
+            PreparedKind::File(FileContent::DataBlob { .. })
+        ));
+        assert!(
+            ContextLayout::Direct
+                .prepare(&store, &mut big(), &opts)
+                .is_err()
+        );
+    }
 
     #[test]
     fn strict_pax_timestamp_edge_cases() {

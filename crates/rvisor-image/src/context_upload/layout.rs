@@ -1,6 +1,7 @@
-//! Experimental digest-commit layouts for the context layout benchmark.
+//! Digest-commit layouts and the receiver’s manifest memo.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Mutex;
 
 use rvisor_blob::{BlobError, BlobSlice, BlobStore, Digest, ExtentPacker};
 use sha2::{Digest as _, Sha256};
@@ -42,52 +43,56 @@ impl<'a, S: BlobStore + ?Sized> LayoutReceiver<'a, S> {
             self.layout,
             ContextLayout::Directory | ContextLayout::DigestPrefix | ContextLayout::HybridDirectory
         )
-        .then_some(&mut self.memo);
+        .then_some(&self.memo);
         commit_impl(self.store, entries, self.opts, self.layout, memo)
     }
 }
 
 #[derive(Default)]
-pub(super) struct ManifestMemo(VecDeque<(Digest, IngestResult)>);
+pub(super) struct ManifestMemo(Mutex<VecDeque<(Digest, IngestResult)>>);
 
 impl ManifestMemo {
-    pub(super) fn insert(&mut self, key: Digest, res: IngestResult) {
-        if self.0.len() == 64 {
-            self.0.pop_front();
+    pub(super) fn insert(&self, key: Digest, res: IngestResult) {
+        let mut entries = self.0.lock().unwrap();
+        // Concurrent misses for the same manifest occupy one slot.
+        if let Some(pos) = entries.iter().position(|(digest, _)| *digest == key) {
+            entries.remove(pos);
+        } else if entries.len() == 64 {
+            entries.pop_front();
         }
-        self.0.push_back((key, res));
+        entries.push_back((key, res));
     }
 
     pub(super) fn lookup<S: BlobStore + ?Sized>(
-        &mut self,
+        &self,
         store: &S,
         key: Digest,
         uploads: &HashMap<Digest, Option<u64>>,
     ) -> Result<Option<IngestResult>, ContextUploadError> {
-        let Some(pos) = self.0.iter().position(|(digest, _)| *digest == key) else {
+        let hit = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(digest, _)| *digest == key)
+            .copied();
+        let Some((_, res)) = hit else {
             return Ok(None);
         };
-        let (_, res) = self.0[pos];
         // Unreferenced objects may have been collected since the previous commit. The caller
         // already checked every upload. Rebuild if the index or any derived pack has gone.
         match store.get_index(&res.image_id) {
             Ok(env) => {
-                let mut complete = true;
                 for id in env.refs {
                     if !uploads.contains_key(&id.digest) && store.head(&id)?.is_none() {
-                        complete = false;
-                        break;
+                        return Ok(None);
                     }
                 }
-                if complete {
-                    return Ok(Some(res));
-                }
+                Ok(Some(res))
             }
-            Err(BlobError::NotFound(_)) => {}
-            Err(err) => return Err(err.into()),
+            Err(BlobError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err.into()),
         }
-        self.0.remove(pos);
-        Ok(None)
     }
 }
 
@@ -143,12 +148,18 @@ impl ContextLayout {
                 unreachable!()
             };
             let small = size <= opts.pack_limit() as u64;
-            if self == Self::Direct || (self == Self::HybridDirectory && !small) {
-                let len = u32::try_from(size).map_err(|_| {
+            // An extent's length is 32 bits. A longer file is an error only where the layout
+            // has no other way to store it.
+            let direct = match (self, u32::try_from(size)) {
+                (Self::Direct, len) => Some(len.map_err(|_| {
                     ContextUploadError::InvalidInput(format!(
                         "file {path:?} exceeds direct extent length"
                     ))
-                })?;
+                })?),
+                (Self::HybridDirectory, Ok(len)) if !small => Some(len),
+                _ => None,
+            };
+            if let Some(len) = direct {
                 let slices = if len == 0 {
                     Vec::new()
                 } else {
@@ -167,7 +178,7 @@ impl ContextLayout {
                 };
                 groups.entry(group).or_default().push(content);
             }
-            // Large files in the two packed layouts follow the ordinary ingest split path.
+            // The other large files follow the ordinary ingest split path.
         }
         for files in groups.into_values() {
             let mut packer = ExtentPacker::new(store, opts.blob_cap)?;

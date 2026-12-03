@@ -3,12 +3,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rvisor_blob::{BlobClass, BlobError, BlobId, BlobMeta, BlobStore, MemoryStore, hash_data};
-use rvisor_image::ImageReader;
 use rvisor_image::context_upload::layout::{ContextLayout, LayoutReceiver};
 use rvisor_image::context_upload::{
     CommitResult, ContextEntry, ContextEntryKind, ContextUploadError, ContextUploadOptions,
     missing, put_files,
 };
+use rvisor_image::{ContextReceiver, ImageReader, commit_context};
 
 const LAYOUTS: [ContextLayout; 5] = [
     ContextLayout::Packed,
@@ -77,6 +77,78 @@ fn committed(result: CommitResult) -> (BlobId, u64) {
         panic!("expected committed image")
     };
     (context_id, store_put_bytes)
+}
+
+#[test]
+fn public_commits_match_hybrid_across_manifest_and_upload_orders() {
+    let large = vec![0x5a; 8193];
+    let files = [
+        ("d/a", b"abc".as_slice()),
+        ("d/b", b"xyz"),
+        ("e/c", b"123"),
+        ("big", large.as_slice()),
+    ];
+    let opts = ContextUploadOptions {
+        ingest: rvisor_image::IngestOptions::default()
+            .with_blob_cap(4096)
+            .with_small_file_threshold(512),
+        ..Default::default()
+    };
+
+    let mut expected = None;
+    for reverse_upload in [false, true] {
+        for reverse_manifest in [false, true] {
+            let receiver = ContextReceiver::new(Store::default(), opts.clone());
+            let store = receiver.store();
+            let mut uploads = files;
+            if reverse_upload {
+                uploads.reverse();
+            }
+            for (_, data) in uploads {
+                put_files(store, frame(data).as_slice(), &opts).unwrap();
+            }
+            let mut entries = files.map(|(path, data)| file(path, data));
+            if reverse_manifest {
+                entries.reverse();
+            }
+            let id = committed(commit_context(store, &entries, &opts).unwrap()).0;
+            let mut hybrid = LayoutReceiver::new(store, &opts, ContextLayout::HybridDirectory);
+            assert_eq!(committed(hybrid.commit(&entries).unwrap()).0, id);
+            assert_eq!(committed(receiver.commit(&entries).unwrap()).0, id);
+            assert_eq!(*expected.get_or_insert(id), id);
+
+            let reader = ImageReader::load(store, &id).unwrap();
+            assert!(reader.refs().contains(&hash_data(&large)));
+            for chunk in large.chunks(4096) {
+                assert!(!reader.refs().contains(&hash_data(chunk)));
+            }
+        }
+    }
+}
+
+#[test]
+fn public_receiver_reuses_manifest_and_rebuilds_collected_blobs() {
+    let receiver = ContextReceiver::new(Store::default(), ContextUploadOptions::default());
+    let store = receiver.store();
+    let mut entries = [file("dir/a", b"abc"), file("dir/b", b"xyz")];
+    for data in [b"abc", b"xyz"] {
+        put_files(store, frame(data).as_slice(), receiver.options()).unwrap();
+    }
+    let (id, _) = committed(receiver.commit(&entries).unwrap());
+    let pack = hash_data(b"abcxyz");
+    assert_eq!(ImageReader::load(store, &id).unwrap().refs(), &[pack]);
+
+    entries.reverse();
+    store.data_reads.store(0, Ordering::Relaxed);
+    assert_eq!(committed(receiver.commit(&entries).unwrap()), (id, 0));
+    assert_eq!(store.data_reads.load(Ordering::Relaxed), 0);
+
+    for lost in [id, pack] {
+        let bytes = store.head(&lost).unwrap().unwrap().size;
+        assert!(store.delete(&lost, None).unwrap());
+        assert_eq!(committed(receiver.commit(&entries).unwrap()), (id, bytes));
+        assert!(store.head(&lost).unwrap().is_some());
+    }
 }
 
 #[test]
