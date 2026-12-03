@@ -22,13 +22,13 @@
 //! | kind | wire value | bit 0 ([`DATA_GRANT_OP_BIT0`]) | bit 1 ([`DATA_GRANT_OP_BIT1`]) |
 //! |---|---|---|---|
 //! | `Ring` | `1` | `FETCH`: `RingFetch`, `RingSeek` | `APPEND`: `RingAppend` |
-//! | `Queue` | `2` | `GET`: `QueueGet`, `QueueAck`, `QueueNack` | `PUT`: `QueuePut` |
-//! | `Dict` | `3` | `READ`: `DictGet`, `DictKeys`, `DictLen` | `WRITE`: `DictPut`, `DictDelete`, `DictCas`, `DictTx`, `DictClear` |
+//! | `Queue` | `2` | `GET`: `QueueGet`, `QueueAck`, `QueueNack`, `QueuePeek` | `PUT`: `QueuePut` |
+//! | `Dict` | `3` | `READ`: `DictGet`, `DictKeys`, `DictScan`, `DictLen` | `WRITE`: `DictPut`, `DictDelete`, `DictCas`, `DictTx`, `DictClear` |
 //! | `Counter` | `4` | `READ`: `CounterGet` | `WRITE`: `CounterAdd`, `CounterSet`, `CounterCas` |
 //! | `Lock`, `RLock`, `RWLock` | `5`, `6`, `7` | `CHECK`: `LockCheck` | `HOLD`: `LockAcquire`, `LockRelease`, `LockRenew` |
 //! | `Future` | `8` | `AWAIT`: `FutureAwait`, `FutureSubscribe`, `FutureAckNotification` | `RESOLVE`: `FutureResolve` |
 //!
-//! `RingStats` and `QueueStatsV2` are allowed by either bit 0 or bit 1 of an entry
+//! `RingStats` and `QueueStats` are allowed by either bit 0 or bit 1 of an entry
 //! for that object. Bit 2 ([`DATA_GRANT_OP_DELETE`]) allows `DeleteObject` for any
 //! kind.
 
