@@ -622,6 +622,141 @@ fn restore_with_zero_digest_uses_the_stopped_jobs_current_snapshot() {
 }
 
 #[test]
+fn digest_free_resume_retry_replays_after_later_stop_without_snapshot_on_http_and_rvrp() {
+    let (server, log, client) = sandbox_api(false);
+    let opts = CallOptions::default();
+    let snapshot = [0xcd; 32];
+
+    // RVRP four-step sequence (#2317):
+    let rvrp_created = client
+        .create_sandbox(&base_create_req([0x11; 16], ""), &opts)
+        .unwrap();
+    let rvrp_id = JobId::new(rvrp_created.job_shard, rvrp_created.job_seq);
+    end_job(
+        &log,
+        place_job(&log, rvrp_id, 1),
+        ExitReason::Moved,
+        Some(snapshot),
+    );
+
+    // 1. Accept digest-free resume with request_id [0x21; 16].
+    let rvrp_resume = resume_request(rvrp_id, 0x21);
+    let first = client.restore_sandbox(&rvrp_resume, &opts).unwrap();
+    assert_eq!(
+        JobId::new(first.sandbox.job_shard, first.sandbox.job_seq),
+        rvrp_id
+    );
+    assert_eq!(log.query_job(rvrp_id).incarnation, 2);
+
+    // 2. Retry while incarnation 2 is pending -> replay.
+    let while_pending = client.restore_sandbox(&rvrp_resume, &opts).unwrap();
+    assert_eq!(
+        JobId::new(
+            while_pending.sandbox.job_shard,
+            while_pending.sandbox.job_seq
+        ),
+        rvrp_id
+    );
+    assert_eq!(log.query_job(rvrp_id).incarnation, 2);
+
+    // 3. Incarnation 2 stops without a snapshot of its own.
+    end_job(&log, place_job(&log, rvrp_id, 2), ExitReason::Moved, None);
+    assert_eq!(log.query_job(rvrp_id).current_snapshot(), None);
+
+    // 4. Retry with the original accepted request_id -> replay, NOT InvalidArgument.
+    let after_stop = client.restore_sandbox(&rvrp_resume, &opts).unwrap();
+    assert_eq!(
+        JobId::new(after_stop.sandbox.job_shard, after_stop.sandbox.job_seq),
+        rvrp_id
+    );
+    assert_eq!(log.query_job(rvrp_id).incarnation, 2);
+
+    // 5. Fresh digest-free resume with a new request_id -> refused with InvalidArgument.
+    let fresh_err = client
+        .restore_sandbox(&resume_request(rvrp_id, 0x22), &opts)
+        .unwrap_err();
+    assert_eq!(fresh_err.code, StatusCode::InvalidArgument);
+    assert_eq!(
+        fresh_err.message,
+        "manifest_digest is required to resume a stopped sandbox with no current snapshot"
+    );
+
+    // HTTP four-step sequence (#2317):
+    let http_created = http_post_json(
+        server.local_addr(),
+        "/v1/sandboxes",
+        None,
+        r#"{"request_id":"31313131313131313131313131313131"}"#,
+    );
+    assert_eq!(http_created.status, 201);
+    let http_id: JobId = extract_json_str(&http_created.body, "job_id")
+        .unwrap()
+        .parse()
+        .unwrap();
+    end_job(
+        &log,
+        place_job(&log, http_id, 1),
+        ExitReason::Moved,
+        Some(snapshot),
+    );
+
+    let http_resume_body = format!(
+        r#"{{"mode":"resume","job_id":"{http_id}","request_id":"41414141414141414141414141414141"}}"#
+    );
+    // 1. Accept digest-free resume.
+    let r1 = http_post_json(
+        server.local_addr(),
+        "/v1/sandboxes",
+        None,
+        &http_resume_body,
+    );
+    assert_eq!(r1.status, 201, "body={}", r1.body);
+    assert_eq!(log.query_job(http_id).incarnation, 2);
+
+    // 2. Retry while incarnation 2 is pending -> 200 replay.
+    let r2 = http_post_json(
+        server.local_addr(),
+        "/v1/sandboxes",
+        None,
+        &http_resume_body,
+    );
+    assert_eq!(r2.status, 200, "body={}", r2.body);
+    assert_eq!(
+        extract_json_str(&r2.body, "job_id"),
+        Some(http_id.to_string().as_str())
+    );
+
+    // 3. Incarnation 2 stops without a snapshot of its own.
+    end_job(&log, place_job(&log, http_id, 2), ExitReason::Moved, None);
+    assert_eq!(log.query_job(http_id).current_snapshot(), None);
+
+    // 4. Retry with the original accepted request_id -> 200 replay, NOT 400.
+    let r3 = http_post_json(
+        server.local_addr(),
+        "/v1/sandboxes",
+        None,
+        &http_resume_body,
+    );
+    assert_eq!(r3.status, 200, "body={}", r3.body);
+    assert_eq!(
+        extract_json_str(&r3.body, "job_id"),
+        Some(http_id.to_string().as_str())
+    );
+    assert_eq!(log.query_job(http_id).incarnation, 2);
+
+    // 5. Fresh digest-free resume with a new request_id -> 400 invalid_request.
+    let fresh_http_body = format!(
+        r#"{{"mode":"resume","job_id":"{http_id}","request_id":"42424242424242424242424242424242"}}"#
+    );
+    let r4 = http_post_json(server.local_addr(), "/v1/sandboxes", None, &fresh_http_body);
+    assert_eq!(r4.status, 400, "body={}", r4.body);
+    assert_eq!(
+        extract_json_str(&r4.body, "message"),
+        Some("manifest_digest is required to resume a stopped sandbox with no current snapshot")
+    );
+}
+
+#[test]
 fn resumed_batch_uses_the_fronts_batch_gate() {
     let (enabled, log, client) = sandbox_api(true);
     let response = http_post_json(
