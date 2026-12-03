@@ -1620,6 +1620,42 @@ fn procfs_arm64_cpuinfo_features_match_guest_view_and_omit_hidden_bits() {
 }
 
 #[test]
+fn fd_owner_proc_omits_retired_description() {
+    let env = TestEnv::new();
+    let init = env
+        .tasks
+        .spawn_init_process(&env.thread, TaskHandleSet::default())
+        .unwrap();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o555)
+        .unwrap();
+    let _proc = env
+        .vfs
+        .mount_procfs(&env.thread, env.fs_ctx, b"/proc", ProcFsConfig::default())
+        .unwrap();
+    let files = FdTable::new(128);
+    env.vfs.register_proc_files(init.tgid, &files);
+    let (reader, writer) = env.vfs.create_pipe_files(&env.thread, 0).unwrap();
+    let fd = files.alloc_fd(reader.handle(), false).unwrap();
+    let name = fd.to_string();
+    let path = format!("/proc/1/fd/{fd}");
+    let readlink = || {
+        env.vfs
+            .readlink(&env.thread, env.fs_ctx, path.as_bytes())
+            .map(|target| String::from_utf8(target).unwrap())
+    };
+    let listed = || env.readdir_names(b"/proc/1/fd").unwrap().contains(&name);
+    assert!(readlink().unwrap().starts_with("pipe:["));
+    assert!(listed());
+
+    // A proc reader copies the slot handle without pinning its description.
+    env.vfs.unpin_file(&env.thread, reader);
+    assert_eq!((readlink(), listed()), (Err(Errno::ENOENT), false));
+    files.remove_fd(fd).unwrap();
+    env.vfs.unpin_file(&env.thread, writer);
+}
+
+#[test]
 fn procfs_dynamic_per_pid_self_stat_52_fields_fd_maps_stale_enoent_and_bounded_reclaim() {
     let mut env = TestEnv::new();
     env.vfs
