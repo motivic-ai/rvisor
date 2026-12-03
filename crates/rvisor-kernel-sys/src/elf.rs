@@ -376,32 +376,9 @@ pub trait ElfMm {
         init_offset: usize,
         init_bytes: &[u8],
         eager_map: bool,
+        file_offset: u64,
+        origin: Option<Arc<VmaOrigin>>,
     ) -> Result<GuestRange, MmError>;
-    #[allow(clippy::too_many_arguments)]
-    fn map_initial_segment_with_origin(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        start: u64,
-        mem_len: u64,
-        prot: Prot,
-        init_offset: usize,
-        init_bytes: &[u8],
-        eager_map: bool,
-        _file_offset: u64,
-        _origin: Option<Arc<VmaOrigin>>,
-    ) -> Result<GuestRange, MmError> {
-        self.map_initial_segment(
-            thread,
-            as_handle,
-            start,
-            mem_len,
-            prot,
-            init_offset,
-            init_bytes,
-            eager_map,
-        )
-    }
     #[allow(clippy::too_many_arguments)]
     fn mmap_file(
         &self,
@@ -413,31 +390,8 @@ pub trait ElfMm {
         flags: u32,
         file_content: Handle<FileContent>,
         file_offset: u64,
+        origin: Option<Arc<VmaOrigin>>,
     ) -> Result<u64, MmError>;
-    #[allow(clippy::too_many_arguments)]
-    fn mmap_file_with_origin(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        addr: u64,
-        len: u64,
-        prot: Prot,
-        flags: u32,
-        file_content: Handle<FileContent>,
-        file_offset: u64,
-        _origin: Option<Arc<VmaOrigin>>,
-    ) -> Result<u64, MmError> {
-        self.mmap_file(
-            thread,
-            as_handle,
-            addr,
-            len,
-            prot,
-            flags,
-            file_content,
-            file_offset,
-        )
-    }
     fn mmap_anonymous(
         &self,
         thread: &RegisteredThread,
@@ -518,29 +472,6 @@ impl<P: Platform> ElfMm for MmManager<P> {
         init_offset: usize,
         init_bytes: &[u8],
         eager_map: bool,
-    ) -> Result<GuestRange, MmError> {
-        MmManager::map_initial_segment(
-            self,
-            thread,
-            as_handle,
-            start,
-            mem_len,
-            prot,
-            init_offset,
-            init_bytes,
-            eager_map,
-        )
-    }
-    fn map_initial_segment_with_origin(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        start: u64,
-        mem_len: u64,
-        prot: Prot,
-        init_offset: usize,
-        init_bytes: &[u8],
-        eager_map: bool,
         file_offset: u64,
         origin: Option<Arc<VmaOrigin>>,
     ) -> Result<GuestRange, MmError> {
@@ -559,29 +490,6 @@ impl<P: Platform> ElfMm for MmManager<P> {
         )
     }
     fn mmap_file(
-        &self,
-        thread: &RegisteredThread,
-        as_handle: Handle<AddressSpace>,
-        addr: u64,
-        len: u64,
-        prot: Prot,
-        flags: u32,
-        file_content: Handle<FileContent>,
-        file_offset: u64,
-    ) -> Result<u64, MmError> {
-        MmManager::mmap_file(
-            self,
-            thread,
-            as_handle,
-            addr,
-            len,
-            prot,
-            flags,
-            file_content,
-            file_offset,
-        )
-    }
-    fn mmap_file_with_origin(
         &self,
         thread: &RegisteredThread,
         as_handle: Handle<AddressSpace>,
@@ -1060,7 +968,7 @@ impl<'a> ElfFile<'a> {
                 match self.image {
                     ElfImage::Bytes(b) => {
                         let bytes = &b[file_off as usize..(seg.p_offset + seg.p_filesz) as usize];
-                        mm.map_initial_segment_with_origin(
+                        mm.map_initial_segment(
                             thread,
                             as_handle,
                             page_start,
@@ -1076,7 +984,7 @@ impl<'a> ElfFile<'a> {
                     ElfImage::Content(fc) => {
                         let zero = seg.p_memsz > seg.p_filesz && file_end < file_pages_end;
                         let map_prot = if zero { prot.union(Prot::WRITE) } else { prot };
-                        mm.mmap_file_with_origin(
+                        mm.mmap_file(
                             thread,
                             as_handle,
                             page_start,

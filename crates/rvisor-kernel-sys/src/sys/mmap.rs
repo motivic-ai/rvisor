@@ -222,7 +222,7 @@ fn mmap_fd(
                 .map(Arc::new);
             return ctx
                 .mm
-                .mmap_device_abi_with_origin(
+                .mmap_device_abi(
                     ctx.thread,
                     ctx.address_space,
                     addr,
@@ -248,7 +248,7 @@ fn mmap_fd(
         .flatten()
         .map(Arc::new);
     ctx.mm
-        .mmap_file_abi_with_origin(
+        .mmap_file_abi(
             ctx.thread,
             ctx.address_space,
             addr,

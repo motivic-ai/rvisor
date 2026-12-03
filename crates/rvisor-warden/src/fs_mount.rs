@@ -2227,6 +2227,7 @@ impl ConsoleFdSnapshot {
 pub struct SavedVmaOrigin {
     pub start: u64,
     pub end: u64,
+    pub file_offset: u64,
     pub dev: u64,
     pub ino: u64,
     pub path: String,
@@ -2275,6 +2276,7 @@ impl ProcMetaSnapshot {
             for v in &e.vmas {
                 out.extend_from_slice(&v.start.to_le_bytes());
                 out.extend_from_slice(&v.end.to_le_bytes());
+                out.extend_from_slice(&v.file_offset.to_le_bytes());
                 out.extend_from_slice(&v.dev.to_le_bytes());
                 out.extend_from_slice(&v.ino.to_le_bytes());
                 out.push(u8::from(v.deleted));
@@ -2369,6 +2371,7 @@ impl ProcMetaSnapshot {
             for _ in 0..vma_count {
                 let start = take_u64(&mut pos)?;
                 let end = take_u64(&mut pos)?;
+                let file_offset = take_u64(&mut pos)?;
                 let dev = take_u64(&mut pos)?;
                 let ino = take_u64(&mut pos)?;
                 let deleted = match take(&mut pos, 1)?[0] {
@@ -2384,6 +2387,7 @@ impl ProcMetaSnapshot {
                 vmas.push(SavedVmaOrigin {
                     start,
                     end,
+                    file_offset,
                     dev,
                     ino,
                     path,
@@ -2425,7 +2429,7 @@ pub(crate) struct CapturedVfsBlobs {
 /// Mutable `TmpFs` mounts (`/`, `/tmp`, `/dev/shm`), `FsContext`s (`cwd`, `root`,
 /// `umask`, controlling terminal), and open regular/pipe/eventfd/epoll/chardev/PTY FDs
 /// are captured into `RVFS0001` (`manifest.fs_roots`), console state into
-/// `console_fds_v2`, `/proc/<tgid>` metadata into `proc_meta_v1`, and `/run/rvisor/*`
+/// `console_fds_v2`, `/proc/<tgid>` metadata into `proc_meta_v2`, and `/run/rvisor/*`
 /// FDs/state into `SnapshotManifest::guestfs_state`.
 ///
 /// Still fails closed cleanly on genuinely uncaptured state:
@@ -2857,6 +2861,13 @@ impl FsSnapshotGuard {
             {
                 for named in mem.named_vmas(space) {
                     if let Some(orig) = named.origin.as_deref() {
+                        let live_path = (orig.mount.is_valid() && orig.dentry.is_valid())
+                            .then(|| {
+                                vfs.mounts()
+                                    .resolve_dentry_path(&thread, orig.mount, orig.dentry)
+                            })
+                            .flatten()
+                            .unwrap_or_else(|| orig.path.to_string());
                         let deleted = orig.deleted
                             || (orig.mount.is_valid()
                                 && orig.dentry.is_valid()
@@ -2864,22 +2875,24 @@ impl FsSnapshotGuard {
                                     &thread,
                                     orig.mount,
                                     orig.dentry,
-                                    &orig.path,
+                                    &live_path,
                                     orig.dev,
                                     orig.ino,
                                 ));
                         vmas.push(SavedVmaOrigin {
                             start: named.vma.start,
                             end: named.vma.end,
+                            file_offset: named.vma.file_offset.saturating_add(orig.offset_bias),
                             dev: orig.dev,
                             ino: orig.ino,
-                            path: orig.path.to_string(),
+                            path: live_path,
                             deleted,
                         });
                     } else if named.vma.kind == MappingKind::Brk {
                         vmas.push(SavedVmaOrigin {
                             start: named.vma.start,
                             end: named.vma.end,
+                            file_offset: 0,
                             dev: 0,
                             ino: 0,
                             path: "[heap]".to_string(),
@@ -4845,5 +4858,118 @@ mod tests {
             released.load(Ordering::Acquire)
         );
         assert_eq!(rvisor_kernel_table::held_lock_count(), 0);
+    }
+
+    #[test]
+    fn proc_meta_snapshot_roundtrip_and_rejects_truncated_and_hostile_blobs() {
+        let snap = ProcMetaSnapshot {
+            entries: vec![SavedProcMeta {
+                tgid: 1,
+                comm: "app".to_string(),
+                cmdline: vec!["/bin/app".to_string(), "--flag".to_string()],
+                exe: Some("/bin/app".to_string()),
+                auxv: vec![1, 2, 3, 4],
+                vmas: vec![SavedVmaOrigin {
+                    start: 0x0040_0000,
+                    end: 0x0040_2000,
+                    file_offset: 0x1000,
+                    dev: 0x0103,
+                    ino: 42,
+                    path: "/bin/app".to_string(),
+                    deleted: false,
+                }],
+            }],
+        };
+        let encoded = snap.encode();
+        assert_eq!(ProcMetaSnapshot::decode(&encoded).unwrap(), snap);
+
+        // Every strict prefix must fail with InvalidManifest (truncated).
+        for cut in 0..encoded.len() {
+            assert!(
+                matches!(
+                    ProcMetaSnapshot::decode(&encoded[..cut]),
+                    Err(SnapshotError::InvalidManifest(_))
+                ),
+                "prefix len {cut} should fail decode"
+            );
+        }
+
+        // Trailing bytes must be rejected.
+        let mut with_trailing = encoded.clone();
+        with_trailing.push(0);
+        assert!(matches!(
+            ProcMetaSnapshot::decode(&with_trailing),
+            Err(SnapshotError::InvalidManifest(_))
+        ));
+
+        // Bad magic (e.g. old RVPM0001) must be rejected.
+        let mut bad_magic = encoded.clone();
+        bad_magic[7] = b'1';
+        assert!(matches!(
+            ProcMetaSnapshot::decode(&bad_magic),
+            Err(SnapshotError::InvalidManifest(_))
+        ));
+
+        // Hostile huge entry count.
+        let mut huge_entries = Vec::from(PROC_META_MAGIC);
+        huge_entries.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            ProcMetaSnapshot::decode(&huge_entries),
+            Err(SnapshotError::InvalidManifest(_))
+        ));
+
+        // Hostile huge string length.
+        let mut huge_str = Vec::from(PROC_META_MAGIC);
+        huge_str.extend_from_slice(&1u32.to_le_bytes()); // 1 entry
+        huge_str.extend_from_slice(&1u32.to_le_bytes()); // tgid = 1
+        huge_str.extend_from_slice(&((MAX_SAVED_STRING_LEN as u32) + 1).to_le_bytes());
+        assert!(matches!(
+            ProcMetaSnapshot::decode(&huge_str),
+            Err(SnapshotError::InvalidManifest(_))
+        ));
+
+        // Invalid exe tag (2).
+        let mut bad_exe_tag = Vec::from(PROC_META_MAGIC);
+        bad_exe_tag.extend_from_slice(&1u32.to_le_bytes()); // 1 entry
+        bad_exe_tag.extend_from_slice(&1u32.to_le_bytes()); // tgid = 1
+        put_str(&mut bad_exe_tag, "app");
+        bad_exe_tag.extend_from_slice(&0u32.to_le_bytes()); // argc = 0
+        bad_exe_tag.push(2); // invalid exe tag
+        assert!(matches!(
+            ProcMetaSnapshot::decode(&bad_exe_tag),
+            Err(SnapshotError::InvalidManifest(_))
+        ));
+
+        // Invalid deleted flag (2) on a VMA entry.
+        let mut bad_deleted = Vec::from(PROC_META_MAGIC);
+        bad_deleted.extend_from_slice(&1u32.to_le_bytes()); // 1 entry
+        bad_deleted.extend_from_slice(&1u32.to_le_bytes()); // tgid = 1
+        put_str(&mut bad_deleted, "app");
+        bad_deleted.extend_from_slice(&0u32.to_le_bytes()); // argc = 0
+        bad_deleted.push(0); // exe = None
+        bad_deleted.extend_from_slice(&0u32.to_le_bytes()); // auxv = 0
+        bad_deleted.extend_from_slice(&1u32.to_le_bytes()); // vma_count = 1
+        bad_deleted.extend_from_slice(&0x1000u64.to_le_bytes()); // start
+        bad_deleted.extend_from_slice(&0x2000u64.to_le_bytes()); // end
+        bad_deleted.extend_from_slice(&0u64.to_le_bytes()); // file_offset
+        bad_deleted.extend_from_slice(&0u64.to_le_bytes()); // dev
+        bad_deleted.extend_from_slice(&0u64.to_le_bytes()); // ino
+        bad_deleted.push(2); // invalid deleted flag
+        put_str(&mut bad_deleted, "/bin/app");
+        assert!(matches!(
+            ProcMetaSnapshot::decode(&bad_deleted),
+            Err(SnapshotError::InvalidManifest(_))
+        ));
+
+        // Non-UTF-8 string.
+        let mut bad_utf8 = Vec::from(PROC_META_MAGIC);
+        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&2u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xff, 0xfe]);
+        assert!(matches!(
+            ProcMetaSnapshot::decode(&bad_utf8),
+            Err(SnapshotError::InvalidManifest(_))
+        ));
     }
 }
