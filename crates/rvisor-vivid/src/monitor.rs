@@ -11,7 +11,7 @@ use agent::{Agent, Destination};
 use core::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -483,7 +483,7 @@ fn failed_agent_start(
 }
 
 fn open_and_start_machine(config: &MonitorConfig) -> Result<HostMachine, StartFailure> {
-    if config.overlay.is_some() {
+    if let Some(overlay) = &config.overlay {
         if config.root_disk.is_some() {
             return Err(StartFailure {
                 code: error_codes::RUNTIME_INIT_FAILED,
@@ -494,6 +494,15 @@ fn open_and_start_machine(config: &MonitorConfig) -> Result<HostMachine, StartFa
             return Err(StartFailure {
                 code: error_codes::RUNTIME_INIT_FAILED,
                 message: "--lower-disk and --upper-disk require --initrd".into(),
+            });
+        }
+        // Against a caller's slip, not a boundary: the paths are read again when opened.
+        if let (Ok(lower), Ok(upper)) = (fs::metadata(&overlay.lower), fs::metadata(&overlay.upper))
+            && (lower.dev(), lower.ino()) == (upper.dev(), upper.ino())
+        {
+            return Err(StartFailure {
+                code: error_codes::RUNTIME_INIT_FAILED,
+                message: "--lower-disk and --upper-disk name one file".into(),
             });
         }
     }
@@ -748,6 +757,48 @@ mod tests {
             };
             assert_eq!(failure.code, error_codes::RUNTIME_INIT_FAILED);
             assert!(failure.message.contains(flag), "{}", failure.message);
+        }
+    }
+
+    #[test]
+    fn one_file_as_lower_and_upper_fails_before_opening_the_kernel() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-vivid-one-file-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let lower = dir.join("lower");
+        fs::write(&lower, [0u8; 512]).unwrap();
+        fs::hard_link(&lower, dir.join("link")).unwrap();
+        std::os::unix::fs::symlink(&lower, dir.join("symlink")).unwrap();
+        let failures: Vec<_> = ["lower", "link", "symlink"]
+            .map(|upper| {
+                open_and_start_machine(&MonitorConfig {
+                    control_socket: PathBuf::new(),
+                    exit_journal: PathBuf::new(),
+                    kernel: PathBuf::new(),
+                    initrd: Some("initrd".into()),
+                    root_disk: None,
+                    overlay: Some(OverlayDisks {
+                        lower: lower.clone(),
+                        upper: dir.join(upper),
+                    }),
+                    vcpus: DEFAULT_VCPUS,
+                    memory_mib: DEFAULT_MEMORY_MIB,
+                    cmdline: String::new(),
+                    agent_timeout: None,
+                })
+                .err()
+                .map(|failure| (failure.code, failure.message))
+            })
+            .into();
+        fs::remove_dir_all(&dir).unwrap();
+        for failure in failures {
+            let (code, message) = failure.expect("one file as both disks must fail the start");
+            assert_eq!(code, error_codes::RUNTIME_INIT_FAILED);
+            assert!(message.contains("name one file"), "{message}");
         }
     }
 

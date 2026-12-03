@@ -307,7 +307,11 @@ Optional:
             }
             _ => return Err("--lower-disk and --upper-disk must be given together".into()),
         };
-        if overlay.is_some() && cmdline.as_deref().is_some_and(sets_overlay_disk) {
+        if overlay.is_some()
+            && cmdline
+                .as_deref()
+                .is_some_and(|text| names_key(text, &["rvisor.lower", "rvisor.upper"]))
+        {
             return Err(
                 "--cmdline may not name rvisor.lower or rvisor.upper with --lower-disk and --upper-disk"
                     .into(),
@@ -334,11 +338,7 @@ Optional:
         if agent.is_none() && agent_timeout.is_some() {
             return Err("--agent-timeout-ms requires --agent".into());
         }
-        if agent.is_some()
-            && cmdline
-                .split(|c: char| c.is_ascii_whitespace() || c == '\x0b' || c == '"')
-                .any(|word| word.split('=').next() == Some("rvisor.agent"))
-        {
+        if agent.is_some() && names_key(&cmdline, &["rvisor.agent"]) {
             return Err("--agent conflicts with rvisor.agent in --cmdline".into());
         }
         Ok(Action::Run(Box::new(MonitorConfig {
@@ -355,17 +355,17 @@ Optional:
         })))
     }
 
-    /// Whether any piece of the text could reach the runtime's init as one of its two disk
-    /// words. Wider than the init's own reading on purpose: quotes and a bare `--` change what
-    /// the init reads, and this splits at every quote and looks past every `--`.
-    fn sets_overlay_disk(cmdline: &str) -> bool {
+    /// Whether any piece of the text could reach the runtime's init as one of `keys`. Wider
+    /// than the init's own reading on purpose: quotes and a bare `--` change what the init
+    /// reads, and this splits at every quote and looks past every `--`.
+    fn names_key(cmdline: &str, keys: &[&str]) -> bool {
         cmdline
             .split(|c: char| c.is_ascii_whitespace() || c == '\x0b' || c == '"')
             .any(|piece| {
-                matches!(
-                    piece.split('=').next(),
-                    Some("rvisor.lower" | "rvisor.upper")
-                )
+                piece
+                    .split('=')
+                    .next()
+                    .is_some_and(|key| keys.contains(&key))
             })
     }
 
