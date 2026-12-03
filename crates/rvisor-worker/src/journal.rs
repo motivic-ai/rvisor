@@ -12,8 +12,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     Attempt, BlobId, ExitRecord, JobId, JobLimits, JobRuntime, LeaderTerm, PlacementEpoch,
@@ -24,10 +23,6 @@ const JOURNAL_MAGIC: [u8; 4] = *b"RVWJ";
 const JOURNAL_VERSION: u16 = 5;
 const JOURNAL_FILENAME: &str = "worker-journal.bin";
 const LOCK_FILENAME: &str = "worker.lock";
-/// How long [`JournalStore::open`] keeps trying a held lock, and its sleep between tries. A
-/// child forked while the lock's descriptor is open holds a copy of it until its `exec`.
-const LOCK_WAIT: Duration = Duration::from_secs(1);
-const LOCK_PAUSE: Duration = Duration::from_millis(1);
 
 /// Terminal outcome of a completed spawn request persisted until its request
 /// deadline so retries after worker restarts stay idempotent.
@@ -106,46 +101,35 @@ pub struct JournalStore {
 }
 
 impl Drop for JournalStore {
-    /// Unlocks, where closing alone would leave the lock with a copy of the descriptor.
+    /// Unlocks, where closing alone would leave the lock with a copy of the descriptor: a
+    /// child forked while it was open holds one until its `exec`.
     fn drop(&mut self) {
         let _ = self.lock.unlock();
     }
 }
 
 impl JournalStore {
-    /// Open or create the journal directory and take its lock, failing when a try at or
-    /// after [`LOCK_WAIT`] still finds it held.
+    /// Open or create the journal directory and take its lock, failing at once when
+    /// another store holds it.
     pub fn open(dir: PathBuf) -> io::Result<Self> {
-        let start = Instant::now();
-        Self::open_with(dir, || start.elapsed(), || thread::sleep(LOCK_PAUSE))
-    }
-
-    fn open_with(
-        dir: PathBuf,
-        mut waited: impl FnMut() -> Duration,
-        mut pause: impl FnMut(),
-    ) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
         let lock = File::options()
             .write(true)
             .create(true)
             .truncate(false)
             .open(dir.join(LOCK_FILENAME))?;
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) if waited() < LOCK_WAIT => pause(),
-                Err(TryLockError::WouldBlock) => {
-                    return Err(io::Error::new(
-                        ErrorKind::ResourceBusy,
-                        format!(
-                            "journal directory `{}` is held by another worker",
-                            dir.display()
-                        ),
-                    ));
-                }
-                Err(TryLockError::Error(err)) => return Err(err),
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    ErrorKind::ResourceBusy,
+                    format!(
+                        "journal directory `{}` is held by another worker",
+                        dir.display()
+                    ),
+                ));
             }
+            Err(TryLockError::Error(err)) => return Err(err),
         }
         let file_path = dir.join(JOURNAL_FILENAME);
         Ok(Self {
@@ -579,11 +563,9 @@ mod tests {
         let tmp = TempDir::new("rvisor-worker-journal-lock");
         let first = JournalStore::open(tmp.0.clone()).unwrap();
 
-        let started = Instant::now();
         let err = JournalStore::open(tmp.0.clone())
             .err()
             .expect("a held journal directory must not open twice");
-        assert!(started.elapsed() >= LOCK_WAIT);
         assert_eq!(err.kind(), ErrorKind::ResourceBusy);
         assert_eq!(
             err.to_string(),
@@ -594,41 +576,11 @@ mod tests {
         );
 
         // The drop unlocks, so a copy of the descriptor, as a forked child holds one until its
-        // `exec`, does not keep the lock: the next open's one try takes it.
+        // `exec`, does not keep the lock.
         let copy = first.lock.try_clone().unwrap();
         drop(first);
-        JournalStore::open_with(tmp.0.clone(), || LOCK_WAIT, || ()).unwrap();
+        JournalStore::open(tmp.0.clone()).unwrap();
         drop(copy);
-    }
-
-    #[test]
-    fn a_lock_released_at_a_busy_try_does_not_refuse_the_open() {
-        let tmp = TempDir::new("rvisor-worker-journal-lock-retry");
-        let holder = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(tmp.0.join(LOCK_FILENAME))
-            .unwrap();
-        holder.lock().unwrap();
-        // A clock that each pause moves on by a third of the wait and a little.
-        let pauses = std::cell::Cell::new(0u32);
-        let waited = || (LOCK_WAIT / 3 + LOCK_PAUSE) * pauses.get();
-        let err = JournalStore::open_with(tmp.0.clone(), waited, || pauses.set(pauses.get() + 1))
-            .err()
-            .expect("a lock held at every try refuses the open");
-        assert_eq!(err.kind(), ErrorKind::ResourceBusy);
-        assert_eq!(pauses.get(), 3);
-
-        // Unlocked, not dropped: a child another test's thread has forked may hold a copy of
-        // this descriptor, and the unlock releases the lock for every copy.
-        pauses.set(0);
-        JournalStore::open_with(tmp.0.clone(), waited, || {
-            pauses.set(pauses.get() + 1);
-            holder.unlock().unwrap();
-        })
-        .unwrap();
-        assert_eq!(pauses.get(), 1);
     }
 
     #[test]
