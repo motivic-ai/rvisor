@@ -3915,3 +3915,196 @@ fn upgrade_rejects_malformed_mesh_names_and_old_switch_keeps_serving() {
     assert!(got.payload.ends_with(b"old-switch-still-serving"));
     assert_eq!(old_switch.stats().mesh_forwarded_frames, 1);
 }
+
+struct TwoJobUpgrade {
+    active: Switch,
+    standby: StandbySwitch,
+    tx: UnixStream,
+    rx: UnixStream,
+    jobs: [(Arc<SharedMemNicPort>, WardenShmNicHandle); 2],
+}
+
+impl TwoJobUpgrade {
+    const IDS: [JobId; 2] = [JobId::new(1, 1), JobId::new(1, 2)];
+
+    fn register(active: &Switch, job_id: JobId, network_id: u64, nic: Arc<SharedMemNicPort>) {
+        active
+            .register_sandbox(SandboxRegistration {
+                job_id,
+                tenant_id: 7,
+                network_id,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: 10_000,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic,
+                imported_state: None,
+            })
+            .unwrap();
+    }
+
+    fn prepare(send_prepare: impl FnOnce(&Switch, &UnixStream)) -> Self {
+        let config = || make_switch_config(1, [0x52; 32]);
+        let locations = Arc::new(InMemoryLocationDirectory::new());
+        let aliases = Arc::new(InMemoryAliasDirectory::new());
+        let upstream = Arc::new(MockUpstreamResolver::new());
+        let clock = Arc::new(ManualClock::new(0));
+        let active = Switch::new(
+            config(),
+            make_udp_transport(),
+            locations.clone(),
+            aliases.clone(),
+            upstream.clone(),
+            clock.clone(),
+            None,
+        )
+        .unwrap();
+        let jobs = Self::IDS.map(|id| {
+            let (port, warden) = SharedMemNicPort::pair().unwrap();
+            let port = Arc::new(port);
+            Self::register(&active, id, 55, port.clone());
+            (port, warden)
+        });
+        let (tx, rx) = UnixStream::pair().unwrap();
+        send_prepare(&active, &tx);
+        let standby = StandbySwitch::recv_upgrade_prepare(
+            config(),
+            make_udp_transport(),
+            locations,
+            aliases,
+            upstream,
+            clock,
+            None,
+            &rx,
+            DEFAULT_SPIN_ITERS,
+        )
+        .unwrap();
+        assert_eq!(standby.shm_port_count(), 2);
+        Self {
+            active,
+            standby,
+            tx,
+            rx,
+            jobs,
+        }
+    }
+
+    fn commit(self) -> (SwitchUpgradeError, [WardenShmNicHandle; 2]) {
+        assert_eq!(
+            self.active
+                .commit_upgrade_handover(&self.tx)
+                .unwrap()
+                .shm_port_count,
+            2
+        );
+        let wardens = self.jobs.map(|(_, warden)| warden);
+        assert!(wardens.iter().all(|warden| !warden.is_closed()));
+        let err = self
+            .standby
+            .commit_from_peer(&self.rx)
+            .err()
+            .expect("import must fail");
+        (err, wardens)
+    }
+}
+
+fn send_prepare(active: &Switch, tx: &UnixStream) {
+    active.send_upgrade_prepare(tx).unwrap();
+}
+
+fn assert_wardens_can_send(wardens: &mut [WardenShmNicHandle; 2]) {
+    for (i, warden) in wardens.iter_mut().enumerate() {
+        assert!(!warden.is_closed(), "job {} saw a closed ring", i + 1);
+        warden.tx_send(&NicFrame::new_ip(vec![0x45; 20])).unwrap();
+    }
+}
+
+#[test]
+fn final_token_mismatch_keeps_both_jobs_rings_open() {
+    use rvisor_worker_switch::{StateTokenError, SwitchError};
+    use std::io::Read;
+
+    let upgrade = TwoJobUpgrade::prepare(send_prepare);
+    let second = TwoJobUpgrade::IDS[1];
+    upgrade.active.unregister_sandbox(second).unwrap();
+    TwoJobUpgrade::register(&upgrade.active, second, 56, upgrade.jobs[1].0.clone());
+
+    // Activation clears the consumer's waiting bit. An armed TX notification surviving the
+    // rejection distinguishes checking every token first from activating and then detaching.
+    let first = &upgrade.jobs[0].0;
+    let (fds, _) = first.try_clone_handover_fds().unwrap();
+    let mut wake = std::fs::File::from(fds.tx_wake_rx_fd);
+    assert!(first.arm_tx_wakeup().unwrap());
+
+    let (err, mut wardens) = upgrade.commit();
+    assert!(
+        matches!(
+            err,
+            SwitchUpgradeError::Switch(SwitchError::InvalidStateToken(
+                StateTokenError::IdentityMismatch
+            ))
+        ),
+        "{err:?}"
+    );
+    assert_wardens_can_send(&mut wardens);
+    assert!(
+        wake.read(&mut [0; 8])
+            .expect("first job's TX wake must remain armed")
+            > 0
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wake_registration_failure_keeps_both_jobs_rings_open() {
+    use rvisor_ring::{recv_all_fds, send_all_fds};
+    use rvisor_worker_switch::SwitchError;
+
+    let upgrade = TwoJobUpgrade::prepare(|active, tx| {
+        let (sender, relay) = UnixStream::pair().unwrap();
+        active.send_upgrade_prepare(&sender).unwrap();
+        // Relay the manifest and both NIC bundles, substituting job two's own ring memfd
+        // for its TX wake receiver. It survives standby attachment but epoll rejects it.
+        for part in 0..3 {
+            let (wire, fds) = recv_all_fds(&relay, 4096, 7).unwrap();
+            let mut borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+            if part == 2 {
+                borrowed[4] = borrowed[3];
+            }
+            send_all_fds(tx, &wire, &borrowed).unwrap();
+        }
+    });
+    let (err, mut wardens) = upgrade.commit();
+    assert!(
+        matches!(err, SwitchUpgradeError::Switch(SwitchError::Io(ref e))
+        if e.raw_os_error() == Some(rustix::io::Errno::PERM.raw_os_error())),
+        "{err:?}"
+    );
+    assert_wardens_can_send(&mut wardens);
+}
+
+#[test]
+fn partial_port_commit_keeps_both_jobs_rings_open() {
+    use std::os::unix::fs::FileExt;
+
+    let upgrade = TwoJobUpgrade::prepare(send_prepare);
+    let (fds, _) = upgrade.jobs[1].0.try_clone_handover_fds().unwrap();
+    let tx_ring = std::fs::File::from(fds.tx_shm_fd);
+    let head = rvisor_ring::HEADER_OFF_HEAD as u64;
+    // Both rings are idle. Only the second direction's live cursor check will fail.
+    tx_ring.write_all_at(&1u64.to_ne_bytes(), head).unwrap();
+    let (err, mut wardens) = upgrade.commit();
+    assert!(
+        matches!(
+            err,
+            SwitchUpgradeError::ShmNic(ShmNicError::Ring(RingError::Corrupted(
+                "standby commit observed unaligned ring head or tail"
+            )))
+        ),
+        "{err:?}"
+    );
+    tx_ring.write_all_at(&0u64.to_ne_bytes(), head).unwrap();
+    assert_wardens_can_send(&mut wardens);
+}

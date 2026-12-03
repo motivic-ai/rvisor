@@ -513,6 +513,16 @@ impl EgressPolicy {
         self.default_action == RuleAction::Allow && self.domain_rules.is_empty()
     }
 
+    pub(super) fn unseal_state(
+        &self,
+        token: &[u8],
+        job_id: JobId,
+        network_id: u64,
+        key: &[u8; 32],
+    ) -> Result<ExportedSandboxState, StateTokenError> {
+        unseal_sandbox_state(token, job_id, network_id, &self.digest(), key)
+    }
+
     /// Compute a canonical SHA-256 digest of this policy (used to bind sealed
     /// policy state tokens so a warden cannot replay tokens from a wider policy).
     pub fn digest(&self) -> [u8; SHA256_LEN] {

@@ -1086,27 +1086,25 @@ impl Switch {
         }
         let now = self.clock.now_ms();
         let ipv6 = self.config.address_config.sandbox_ipv6(reg.job_id);
-        let policy_digest = reg.egress_policy.digest();
 
         let restored = match reg.imported_state {
-            Some(ImportedSandboxState::SealedToken(token)) => {
-                let state = unseal_sandbox_state(
-                    &token,
-                    reg.job_id,
-                    reg.network_id,
-                    &policy_digest,
-                    &self.config.policy_token_key,
-                )
-                .map_err(SwitchError::InvalidStateToken)?;
-                Some(state)
-            }
+            Some(ImportedSandboxState::SealedToken(token)) => Some(
+                reg.egress_policy
+                    .unseal_state(
+                        &token,
+                        reg.job_id,
+                        reg.network_id,
+                        &self.config.policy_token_key,
+                    )
+                    .map_err(SwitchError::InvalidStateToken)?,
+            ),
             Some(ImportedSandboxState::WorkerHeld(state)) => {
                 if state.job_id != reg.job_id || state.network_id != reg.network_id {
                     return Err(SwitchError::InvalidStateToken(
                         StateTokenError::IdentityMismatch,
                     ));
                 }
-                if state.policy_digest != policy_digest {
+                if state.policy_digest != reg.egress_policy.digest() {
                     return Err(SwitchError::InvalidStateToken(
                         StateTokenError::PolicyMismatch,
                     ));
