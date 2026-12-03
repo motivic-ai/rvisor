@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -394,6 +394,7 @@ impl TempDirGuard {
     pub fn new(prefix: &str) -> io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         static COUNTER: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(env::temp_dir())?;
         loop {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
@@ -656,9 +657,9 @@ impl Drop for DockerCidGuard {
     }
 }
 
-struct RemoveFileOnDrop(PathBuf);
+struct PidFileGuard(PathBuf);
 
-impl Drop for RemoveFileOnDrop {
+impl Drop for PidFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
@@ -772,7 +773,6 @@ pub fn install_termination_flag() -> Arc<AtomicBool> {
 /// any temporary state directory created by `LocalStack::start`.
 pub struct LocalStack {
     edge: Option<LocalEdge>,
-    status_file: Option<RemoveFileOnDrop>,
     api_addr: SocketAddr,
     api_url: String,
     rpc_addr: Option<SocketAddr>,
@@ -793,7 +793,7 @@ pub struct LocalStack {
     // before closing the data Unix socket bridge / unlinking the data-worker socket and
     // removing temp dirs.
     children: Vec<ChildGuard>,
-    _pid_file_guard: Option<RemoveFileOnDrop>,
+    _pid_file_guard: Option<PidFileGuard>,
     _data_bridge: Option<DataUnixBridge>,
     _data_worker_socket_guard: Option<UnixSocketPathGuard>,
     _docker_cid: Option<DockerCidGuard>,
@@ -858,7 +858,10 @@ impl LocalStack {
 
         let mut edge_opts;
         let opts = if opts.edge && opts.api_key.is_none() {
-            let path = state_dir.join("api.key");
+            let path = opts
+                .api_key_file
+                .clone()
+                .unwrap_or_else(|| state_dir.join("api.key"));
             create_api_key_file_if_missing(&path)?;
             edge_opts = opts.clone();
             edge_opts.api_key =
@@ -882,7 +885,6 @@ impl LocalStack {
                     let data_url = real_parts.data_addr.map(|a| a.to_string());
                     Self {
                         edge: real_parts.edge,
-                        status_file: None,
                         api_addr: real_parts.api_addr,
                         api_url: format!("http://{}", real_parts.api_addr),
                         rpc_addr: real_parts.rpc_addr,
@@ -942,19 +944,6 @@ impl LocalStack {
         stack.exposed_without_auth = (!opts.bind_host.is_loopback() && opts.api_key.is_none())
             .then(|| client_api_url(opts.bind_host, stack.api_addr));
 
-        let status_path = stack.state_dir.join(LOCAL_STATUS_FILE);
-        let mut status = format!("api={} backend={}\n", stack.api_url, stack.backend.as_str());
-        for child in &stack.children {
-            if let Some(pid) = child.pid() {
-                status.push_str(&format!("{} pid={pid}\n", child.label()));
-            }
-        }
-        if let Some(edge) = &stack.edge {
-            status.push_str(&edge.summary());
-        }
-        write_file_atomic(&status_path, &status)?;
-        stack.status_file = Some(RemoveFileOnDrop(status_path));
-
         // Write --pid-file before --addr-file/--env-file because harnesses poll --env-file for readiness.
         if let Some(ref pid_file) = opts.pid_file {
             let content = format_pid_file_lines(
@@ -964,7 +953,7 @@ impl LocalStack {
                     .filter_map(|c| c.pid().map(|pid| (c.label(), pid))),
             );
             write_file_atomic(pid_file, &content)?;
-            stack._pid_file_guard = Some(RemoveFileOnDrop(pid_file.clone()));
+            stack._pid_file_guard = Some(PidFileGuard(pid_file.clone()));
         }
 
         // Atomically write requested --addr-file and --env-file.
@@ -989,6 +978,9 @@ impl LocalStack {
                     "RVISOR_DATA_WORKER_SOCKET={}\n",
                     data_worker_socket.display()
                 ));
+            }
+            if let Some(ref edge) = stack.edge {
+                content.push_str(&edge.env_lines());
             }
             if let Some(ref guest) = stack.guest {
                 content.push_str(&guest.env_lines());
@@ -1252,7 +1244,6 @@ impl LocalStack {
             }
         }
         self.children.clear();
-        self.status_file = None;
         self._pid_file_guard = None;
         self._data_bridge = None;
         self._data_worker_socket_guard = None;
@@ -1285,7 +1276,6 @@ impl LocalStack {
         let api_url = sim.api_url();
         Ok(Self {
             edge: None,
-            status_file: None,
             api_addr,
             api_url,
             rpc_addr: None,
@@ -1322,7 +1312,6 @@ impl LocalStack {
         let data_url = parts.data_addr.map(|a| a.to_string());
         Ok(Self {
             edge: parts.edge,
-            status_file: None,
             api_addr: parts.api_addr,
             api_url: format!("http://{}", parts.api_addr),
             rpc_addr: parts.rpc_addr,
@@ -2074,8 +2063,6 @@ impl RealParts {
     }
 }
 
-pub const LOCAL_STATUS_FILE: &str = "local.status";
-
 struct LocalEdge {
     listen: SocketAddr,
     tunnel: SocketAddr,
@@ -2087,6 +2074,13 @@ impl LocalEdge {
     fn summary(&self) -> String {
         format!(
             "edge listen={} service_id={} tun={}\n",
+            self.listen, self.service_id, self.device
+        )
+    }
+
+    fn env_lines(&self) -> String {
+        format!(
+            "RVISOR_EDGE_URL=http://{}\nRVISOR_EDGE_SERVICE_ID={}\nRVISOR_EDGE_TUN={}\n",
             self.listen, self.service_id, self.device
         )
     }
@@ -2103,32 +2097,57 @@ fn check_edge_capability(status: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn edge_start_tick(shutdown: Option<&AtomicBool>, deadline: Instant) -> Result<(), String> {
+    if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err("interrupted by shutdown signal while starting `rvisor-infra-edge`".into());
+    }
+    if Instant::now() >= deadline {
+        return Err("timed out starting `rvisor-infra-edge`".into());
+    }
+    thread::sleep(Duration::from_millis(10));
+    Ok(())
+}
+
 fn issue_edge_token(
     api: SocketAddr,
     admin: &str,
     service: &str,
     tenant: u64,
-    timeout: Duration,
+    shutdown: Option<&AtomicBool>,
+    deadline: Instant,
 ) -> Result<String, String> {
     if admin.bytes().any(|b| b.is_ascii_control()) {
         return Err("invalid API credential".into());
     }
     let body = format!(r#"{{"tenant_id":{tenant}}}"#);
-    let exchange = || -> io::Result<String> {
-        let mut stream = TcpStream::connect_timeout(&api, timeout)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        write!(
-            stream,
-            "POST /v1/internal/services/{service}/router-tokens HTTP/1.1\r\nHost: {api}\r\nAuthorization: Bearer {admin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )?;
-        let mut reply = String::new();
-        stream.take(65536).read_to_string(&mut reply)?;
-        Ok(reply)
-    };
-    let reply = exchange().map_err(|e| format!("request scoped edge credential: {e}"))?;
-    parse_edge_token(&reply)
+    let request = format!(
+        "POST /v1/internal/services/{service}/router-tokens HTTP/1.1\r\nHost: {api}\r\nAuthorization: Bearer {admin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let exchange = || -> io::Result<String> {
+            let mut stream = TcpStream::connect_timeout(&api, timeout)?;
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
+            stream.write_all(request.as_bytes())?;
+            let mut reply = String::new();
+            stream.take(65536).read_to_string(&mut reply)?;
+            Ok(reply)
+        };
+        let _ = tx.send(exchange());
+    });
+    loop {
+        if let Ok(reply) = rx.try_recv() {
+            return parse_edge_token(
+                &reply.map_err(|e| format!("request scoped edge credential: {e}"))?,
+            );
+        }
+        edge_start_tick(shutdown, deadline)?;
+    }
 }
 
 fn parse_edge_token(reply: &str) -> Result<String, String> {
@@ -2197,7 +2216,7 @@ fn start_edge(
     state_dir: &Path,
     api: SocketAddr,
     scheduler_port: u16,
-    key: &Path,
+    secrets: &Path,
     shutdown: Option<&AtomicBool>,
 ) -> Result<(LocalEdge, ChildGuard), String> {
     let bin = find_binary("rvisor-infra-edge", opts.bin_dir.as_deref())
@@ -2208,22 +2227,26 @@ fn start_edge(
         .api_key
         .as_deref()
         .ok_or("missing admin key for router token issuance")?;
-    let token = issue_edge_token(api, admin, service, tenant, opts.startup_timeout)?;
-    let credential = state_dir.join("edge.token");
+    let deadline = Instant::now() + opts.startup_timeout;
+    let token = issue_edge_token(api, admin, service, tenant, shutdown, deadline)?;
+    let credential = secrets.join("edge.token");
     write_file_atomic(&credential, &token)?;
-    let _credential = RemoveFileOnDrop(credential.clone());
     let ingress = Ipv6Addr::new(0xfd00, 0x7276, 3, 0, 0, 0, 0, scheduler_port);
-    let mut cmd = build_edge_command(&bin, api, service, tenant, key, &credential, ingress);
+    let mut cmd = build_edge_command(
+        &bin,
+        api,
+        service,
+        tenant,
+        &secrets.join("tunnel.key"),
+        &credential,
+        ingress,
+    );
     let mut child = ChildGuard::spawn(
         &mut cmd,
         "rvisor-infra-edge",
         Some(opts.log_dir.as_deref().unwrap_or(state_dir)),
     )?;
-    let deadline = Instant::now() + opts.startup_timeout;
     loop {
-        if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
-            return Err("interrupted by shutdown signal while starting `rvisor-infra-edge`".into());
-        }
         let stdout = child.stdout_snapshot();
         if let Some(line) = stdout
             .split_inclusive('\n')
@@ -2244,8 +2267,10 @@ fn start_edge(
                 service_id: field("service_id=")?.to_owned(),
                 device: field("tun=")?.to_owned(),
             };
-            let route = Command::new("ip")
-                .args([
+            fs::remove_file(&credential)
+                .map_err(|e| format!("remove edge credential file: {e}"))?;
+            let mut route = ChildGuard::spawn(
+                Command::new("ip").args([
                     "-6",
                     "route",
                     "add",
@@ -2254,13 +2279,20 @@ fn start_edge(
                     &edge.device,
                     "src",
                     &ingress.to_string(),
-                ])
-                .output()
-                .map_err(|e| format!("add sandbox route: {e}"))?;
-            if !route.status.success() {
+                ]),
+                "ip",
+                None,
+            )?;
+            let added = loop {
+                if let Some(status) = route.try_wait().map_err(|e| e.to_string())? {
+                    break status;
+                }
+                edge_start_tick(shutdown, deadline)?;
+            };
+            if !added.success() {
                 return Err(format!(
                     "add sandbox route: {}",
-                    String::from_utf8_lossy(&route.stderr).trim()
+                    route.stderr_snapshot().trim()
                 ));
             }
             return Ok((edge, child));
@@ -2271,10 +2303,7 @@ fn start_edge(
                 child.stderr_snapshot().trim()
             ));
         }
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for the edge ready line".into());
-        }
-        thread::sleep(Duration::from_millis(10));
+        edge_start_tick(shutdown, deadline)?;
     }
 }
 
@@ -2492,7 +2521,15 @@ fn start_real_components(
         }
     }
 
-    let tunnel_key = opts.edge.then(|| state_dir.join("tunnel.key"));
+    let edge_secrets = if opts.edge {
+        Some(
+            TempDirGuard::new("rvisor-edge")
+                .map_err(|e| format!("failed to create edge credential directory: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let tunnel_key = edge_secrets.as_ref().map(|d| d.path().join("tunnel.key"));
     if let Some(path) = &tunnel_key {
         write_ephemeral_key_file(path)?;
     }
@@ -2543,9 +2580,15 @@ fn start_real_components(
     let mut children = Vec::with_capacity(4 + opts.workers);
     children.push(sched_child);
     children.push(api_child);
-    let edge = if let Some(key) = &tunnel_key {
-        let (edge, child) =
-            start_edge(opts, state_dir, api_addr, sched_addr.port(), key, shutdown)?;
+    let edge = if let Some(secrets) = &edge_secrets {
+        let (edge, child) = start_edge(
+            opts,
+            state_dir,
+            api_addr,
+            sched_addr.port(),
+            secrets.path(),
+            shutdown,
+        )?;
         children.push(child);
         Some(edge)
     } else {
@@ -3167,13 +3210,17 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
         .and_then(|s| s.to_str())
         .unwrap_or("rvisor");
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    std::os::unix::fs::OpenOptionsExt::mode(
+    let failed = |e| format!("failed to write `{}`: {e}", tmp_path.display());
+    let mut file = std::os::unix::fs::OpenOptionsExt::mode(
         fs::OpenOptions::new().write(true).create_new(true),
         0o600,
     )
     .open(&tmp_path)
-    .and_then(|mut f| f.write_all(content.as_bytes()))
-    .map_err(|e| format!("failed to write `{}`: {e}", tmp_path.display()))?;
+    .map_err(failed)?;
+    if let Err(e) = file.write_all(content.as_bytes()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(failed(e));
+    }
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
@@ -3970,7 +4017,7 @@ mod tests {
             "expected --pid-file to be written before --env-file"
         );
 
-        // If --env-file write fails after --pid-file succeeds, RemoveFileOnDrop cleans up --pid-file.
+        // If --env-file write fails after --pid-file succeeds, PidFileGuard cleans up --pid-file.
         let blocker = tmp.path().join("not-a-dir");
         fs::write(&blocker, "x").expect("write blocker file");
         let cleanup_pid = tmp.path().join("cleanup.pids");
@@ -3986,7 +4033,7 @@ mod tests {
         assert!(LocalStack::start(&cleanup_opts).is_err());
         assert!(
             !cleanup_pid.exists(),
-            "expected RemoveFileOnDrop to remove pid file when env_file write fails"
+            "expected PidFileGuard to remove pid file when env_file write fails"
         );
     }
 

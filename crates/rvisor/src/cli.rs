@@ -4906,25 +4906,10 @@ fn cmd_local(global: &mut GlobalOpts, args: &[String]) -> Result<i32, CliExit> {
             print_subcommand_help("local");
             Ok(EXIT_OK)
         }
-        "status" => {
-            let dir = match &args[1..] {
-                [flag, dir] if flag == "--state-dir" => dir,
-                _ => {
-                    return Err(CliExit::usage(
-                        "usage: rvisor local status --state-dir <DIR>",
-                    ));
-                }
-            };
-            let path = PathBuf::from(dir).join(crate::local::LOCAL_STATUS_FILE);
-            let status = std::fs::read_to_string(path)
-                .map_err(|e| CliExit::err(format!("read local stack status: {e}")))?;
-            print!("{status}");
-            Ok(EXIT_OK)
-        }
         "up" => cmd_local_up(global, &args[1..]),
         "smoke" => cmd_local_smoke(global, &args[1..]),
         other => Err(CliExit::usage(format!(
-            "unknown `local` subcommand `{other}` (expected `up`, `status` or `smoke`)"
+            "unknown `local` subcommand `{other}` (expected `up` or `smoke`)"
         ))),
     }
 }
@@ -5620,7 +5605,6 @@ fn print_subcommand_help(cmd: &str) {
         "local" | "up" | "local up" | "local smoke" => println!(
             "Usage:\n\
              \x20 rvisor local up [OPTIONS]    (alias: rvisor up)\n\
-             \x20 rvisor local status --state-dir <DIR>\n\
              \x20 rvisor local smoke [OPTIONS]\n\n\
              Options:\n\
              \x20 --mode <auto|real|sim>       Stack backend (default: auto; real when binaries are ready)\n\
@@ -5629,7 +5613,7 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --listen <IP|IP:PORT>        API client-facing address (default: 127.0.0.1:0); everything else stays on loopback\n\
              \x20 --bind-host <IP>             API bind address (default: 127.0.0.1)\n\
              \x20 --port <0|PORT>              API listen port (default: 0 ephemeral)\n\
-             \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL / RVISOR_DATA_WORKER_SOCKET) atomically to PATH\n\
+             \x20 --env-file <PATH>            Write RVISOR_API_URL=... (and RVISOR_RPC_URL / RVISOR_DATA_URL / RVISOR_DATA_WORKER_SOCKET / RVISOR_EDGE_*) atomically to PATH\n\
              \x20 --addr-file <PATH>           Write <host:port> atomically to PATH\n\
              \x20 --pid-file <PATH>            Write started child processes as JSON lines ({{\"name\", \"pid\"}}) atomically to PATH\n\
              \x20 --log-dir <DIR>              Append each started process's stdout and stderr to DIR/<name>.out and DIR/<name>.err\n\
@@ -5648,8 +5632,8 @@ fn print_subcommand_help(cmd: &str) {
              \x20 --startup-timeout-ms <MS>    Startup readiness timeout (default: 10000)\n\
              \x20 --capacity <N>               Null-worker capacity when --worker null (default: 64)\n\
              \x20 --net                        Enable virtual-switch networking on --worker real (default: enabled)\n\
-             \x20 --edge                       Start a local service router (Linux CAP_NET_ADMIN, real networked workers)\n\
-             \x20 --edge-service-id <ID>       Service served by --edge (default: default)\n\
+             \x20 --edge                       local up only: start a service router (Linux CAP_NET_ADMIN, real networked workers)\n\
+             \x20 --edge-service-id <ID>       local up only: service served by --edge (default: default)\n\
              \x20 --no-net                     Disable virtual-switch networking on --worker real\n\
              \x20 --egress-uplink <none|host>  Internet egress uplink mode on --worker real (default: host)\n\
              \x20 --egress-uplink-allow <CIDR> CIDR permitted by host egress uplink (repeatable; requires --egress-uplink host)\n\

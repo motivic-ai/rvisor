@@ -158,6 +158,46 @@ fn local_smoke_sim_and_strict_g1_succeed() {
 }
 
 #[test]
+fn local_smoke_sim_creates_a_missing_tmpdir() {
+    let tmp = TempDir::new("missing-tmpdir");
+    let missing = tmp.path().join("missing");
+    let out = Command::new(rvisor_bin())
+        .args(["local", "smoke", "--mode", "sim", "--json"])
+        .env("TMPDIR", &missing)
+        .output()
+        .expect("run rvisor local smoke sim");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(missing.is_dir());
+}
+
+#[test]
+fn a_refused_atomic_write_leaves_the_file_that_was_in_its_way() {
+    let tmp = TempDir::new("atomic");
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(r#": > "$1/.marker.tmp.$$.0" && exec "$0" local up --mode sim --env-file "$1/marker" --exit-on-stdin-eof"#)
+        .arg(rvisor_bin())
+        .arg(tmp.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run rvisor local up sim");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("File exists"),
+        "{out:?}"
+    );
+    let left: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].starts_with(".marker.tmp."), "{left:?}");
+}
+
+#[test]
 fn local_up_sim_and_full_cli_lifecycle() {
     let tmp = TempDir::new("local-up");
     let addr_file = tmp.path().join("api.addr");
