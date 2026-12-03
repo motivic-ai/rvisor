@@ -14,8 +14,8 @@ use rustls_pki_types::ServerName;
 
 use crate::error::{DataError, StatusCode};
 use crate::proto::{
-    BinReader, BinWriter, CounterDeltaSlot, DictDeltaEntry, FrameHeader, MAX_DATA_FRAME_LEN,
-    Opcode, decode_error_payload, read_raw_frame, write_frame,
+    BinReader, BinWriter, CounterDeltaSlot, DictDeltaEntry, FLAG_GRANT, FrameHeader,
+    MAX_DATA_FRAME_LEN, Opcode, decode_error_payload, read_raw_frame, write_frame,
 };
 use crate::ring::MAX_LONG_POLL_WAIT_MS;
 use crate::tls::{
@@ -326,7 +326,8 @@ impl PersistentRpcConn {
             self.set_read_timeout(read_timeout);
             let sid = self.next_stream_id;
             self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
-            let req_hdr = FrameHeader::request(opcode, flags, sid, payload.len() as u32);
+            let req_hdr =
+                FrameHeader::request(opcode, flags & !FLAG_GRANT, sid, payload.len() as u32);
 
             let io = self.io.as_mut().unwrap();
             // Outer error: the exchange failed. Inner error: the peer's own answer.
