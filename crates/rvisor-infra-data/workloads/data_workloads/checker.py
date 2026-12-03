@@ -4,7 +4,8 @@ Streams one or more JSONL history files in two passes, pairs `start` and `end`
 records by `(workload, client, seq)`, treats any unmatched `start` record as
 `ambiguous`, verifies per-workload invariants without comparing timestamps across
 clients, and emits a JSON summary with counts, violations, and p50/p95/p99 latencies
-(both from actual `start_ns` and from `intended_ns` when present).
+(both from actual `start_ns` and from `intended_ns` when present). Operation
+round trips include client harness overhead such as flushing the start record.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from .workloads import (
     WORKLOAD_COUNTER_CONTEND,
     WORKLOAD_DICT_HOT,
     WORKLOAD_DICT_RW,
+    WORKLOAD_FUTURE_WAKEUP,
     WORKLOAD_LOCK_FENCING,
     WORKLOAD_QUEUE_MPMC,
     WORKLOAD_QUEUE_REVISIONS,
@@ -976,6 +978,174 @@ class _LockTracker:
         }
 
 
+class _FutureTracker:
+    def __init__(self) -> None:
+        self.resolves: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+        self.resolve_starts: dict[tuple[str, int], tuple[int, int]] = {}
+        self.observed: dict[str, set[str]] = defaultdict(set)
+        self.acknowledged: dict[str, Mapping[str, Any]] = {}
+        self.candidates: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+        self.clock_domains: dict[str, str | None] = {}
+        self.resolved_before_final: set[str] = set()
+        self.final_reads: set[tuple[str, str]] = set()
+        self.pending_polls: list[tuple[Mapping[str, Any], tuple[int, int]]] = []
+        self.first_resolved: dict[tuple[str, str], dict[int, tuple[int, int]]] = defaultdict(dict)
+        self.first_timeout: dict[tuple[str, str], tuple[int, int]] = {}
+        self.fanout: dict[str, int] = {}
+        self.counts: dict[int, dict[str, int]] = {}
+        self.latencies: dict[int, dict[str, array]] = defaultdict(dict)
+
+    def observe(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
+        key, op, outcome, value = rec["key"], rec["op"], rec["outcome"], rec["value"]
+        count = rec["meta"].get("waiter_count")
+        if not isinstance(key, str) or not key or not _is_int(count) or count < 1:
+            raise BadHistoryError("future_wakeup requires a round key and positive meta.waiter_count")
+        if self.fanout.setdefault(key, count) != count:
+            raise BadHistoryError(f"inconsistent waiter_count for {key!r}")
+        counts = self.counts.setdefault(count, dict(successful_wakeups=0, timeouts=0, errors=0, late_wakes=0))
+        client = rec["client"]
+        domain = rec["meta"].get("clock_domain")
+        if rec.get("conflicting_clock_domains") or (
+            isinstance(domain, str) and domain and self.clock_domains.setdefault(client, domain) != domain
+        ):
+            self.clock_domains[client] = None
+        if op == "create":
+            return
+        if op not in ("resolve", "wait", "final_read"):
+            raise BadHistoryError(f"unexpected future_wakeup operation {op!r}")
+        if op == "resolve" or (outcome == OUTCOME_OK and value is not None):
+            if not isinstance(value, str) or len(value) % 2 or any(c not in "0123456789abcdef" for c in value):
+                raise BadHistoryError(f"future_wakeup {op} requires lowercase hex bytes")
+        if op == "resolve":
+            if outcome != OUTCOME_REJECTED:
+                self.resolves[key].append(rec)
+        elif op == "final_read":
+            ck = (client, key)
+            if ck in self.final_reads:
+                raise BadHistoryError(f"duplicate final_read by {client!r} for {key!r}")
+            self.final_reads.add(ck)
+        elif op == "wait":
+            if rec["end_ns"] is not None:
+                self.latencies[count].setdefault("wait_duration_ms", array("Q")).append(
+                    rec["end_ns"] - rec["start_ns"]
+                )
+            if outcome != OUTCOME_OK:
+                counts["errors"] += 1
+            elif value is None:
+                counts["timeouts"] += 1
+                ck = (rec["client"], key)
+                end = (rec["end_ns"], rec["seq"])
+                self.first_timeout[ck] = min(self.first_timeout.get(ck, end), end)
+        if op in ("wait", "final_read") and outcome == OUTCOME_OK and value is not None:
+            self.observed[key].add(value)
+
+    def prepare_reads(self, vt: _ViolationTracker) -> None:
+        for key, resolves in self.resolves.items():
+            acks = [rec for rec in resolves if rec["outcome"] == OUTCOME_OK]
+            for rec in acks[1:]:
+                vt.add("future_double_resolve", f"two acknowledged resolves for {key!r}", rec)
+            if acks:
+                self.resolved_before_final.add(key)
+            candidates = acks or resolves
+            if len(acks) == 1:
+                self.acknowledged[key] = acks[0]
+            values = {rec["value"] for rec in candidates}
+            matching = values & self.observed[key]
+            # With conflicting candidate deliveries, no observation can be chosen as the winner.
+            if len(matching) == 1 and (not acks or len(values) == 1):
+                value = matching.pop()
+                self.candidates[key, value] = [rec for rec in candidates if rec["value"] == value]
+
+    def observe_pass2(self, rec: dict[str, Any], vt: _ViolationTracker) -> None:
+        start_record, end_record = rec.pop("record_positions")
+        op, key, value = rec["op"], rec["key"], rec["value"]
+        client = rec["client"]
+        ck = (client, key)
+        if op == "resolve":
+            self._record_local_resolution(ck, rec["end_ns"], end_record)
+            return
+        if op not in ("wait", "final_read"):
+            return
+        count = self.fanout[key]
+        counts = self.counts[count]
+        if value is None:
+            if op == "final_read" or rec["meta"].get("timeout_s") == 0:
+                self.pending_polls.append((rec, start_record))
+            return
+        if not any(self._can_explain(write, rec, end_record) for write in self.candidates.get((key, value), ())):
+            vt.add("future_wrong_value", f"{key!r} has no consistent resolve for the returned bytes", rec)
+            if op == "wait":
+                counts["errors"] += 1
+            return
+        self._record_local_resolution(ck, rec["end_ns"], end_record)
+        if op == "final_read":
+            prior = self.first_timeout.get(ck)
+            if prior is not None and prior < (rec["start_ns"], rec["seq"]):
+                counts["late_wakes"] += 1
+            return
+        counts["successful_wakeups"] += 1
+        self.resolved_before_final.add(key)
+        candidate = self.acknowledged.get(key)
+        if candidate is not None:
+            domain = rec["meta"].get("clock_domain")
+            if (domain and domain == candidate["meta"].get("clock_domain")
+                    and self.clock_domains.get(client) == domain == self.clock_domains.get(candidate["client"])):
+                elapsed = rec["end_ns"] - candidate["start_ns"]
+                if elapsed >= 0:
+                    self.latencies[count].setdefault("resolve_to_wake_ms", array("Q")).append(elapsed)
+
+    def _can_explain(self, write: Mapping[str, Any], read: Mapping[str, Any], end_record: tuple[int, int]) -> bool:
+        client = read["client"]
+        if write["client"] != client:
+            return True
+        if self.clock_domains.get(client, "") is not None:
+            return write["start_ns"] <= read["end_ns"]
+        stream, position = self.resolve_starts[client, write["seq"]]
+        return stream != end_record[0] or position < end_record[1]
+
+    def _record_local_resolution(self, ck: tuple[str, str], end_ns: int, end_record: tuple[int, int]) -> None:
+        stream, position = end_record
+        earliest = self.first_resolved[ck]
+        end = (end_ns, position)
+        # Pass 2 visits completions in record order, after pass 1 has reconciled every clock.
+        first = earliest.setdefault(stream, end)
+        if self.clock_domains.get(ck[0], "") is not None and end < first:
+            earliest[stream] = end
+
+    def finalize(self, vt: _ViolationTracker) -> None:
+        for rec, (stream, position) in self.pending_polls:
+            key, client = rec["key"], rec["client"]
+            if rec["op"] == "final_read":
+                # All primary waits and the resolver finish before the driver's final-read barrier.
+                resolved = key in self.resolved_before_final
+            else:
+                earliest = self.first_resolved[client, key]
+                if self.clock_domains.get(client, "") is None:
+                    end_record = earliest.get(stream)
+                    resolved = end_record is not None and end_record[1] < position
+                else:
+                    start = rec["start_ns"]
+                    resolved = any(
+                        end < start or (end == start and source == stream and end_position < position)
+                        for source, (end, end_position) in earliest.items()
+                    )
+            if resolved:
+                vt.add("future_missed_wake", f"{key!r} was resolved before {rec['op']}", rec)
+
+    def metrics_dict(self) -> dict[str, Any]:
+        by_count = {}
+        for count, counts in sorted(self.counts.items()):
+            samples = _summarize_latencies(self.latencies[count])
+            row = {**counts, "wait_duration_ms": samples.get("wait_duration_ms"),
+                   "resolve_to_wake_ms": samples.get("resolve_to_wake_ms")}
+            if row["resolve_to_wake_ms"] is None:
+                row["resolve_to_wake_reason"] = (
+                    "no successful wait paired with an acknowledged resolve on a shared monotonic clock"
+                )
+            by_count[str(count)] = row
+        return {"by_waiter_count": by_count}
+
+
 class _RingTracker:
     """Invariant tracker for `ring_fanout`."""
 
@@ -1219,23 +1389,27 @@ class _RingTracker:
 
 def _iter_raw_records(
     sources: Sequence[str | Path] | Iterable[Mapping[str, Any]], *, is_records: bool
-) -> Iterator[Mapping[str, Any]]:
+) -> Iterator[tuple[int, Mapping[str, Any]]]:
     if is_records:
         for idx, rec in enumerate(sources):  # type: ignore[union-attr]
             if not isinstance(rec, Mapping):
                 raise BadHistoryError(f"record #{idx} must be a mapping")
             _validate_record(dict(rec), f"record #{idx}")
-            yield rec
+            yield 0, rec
         return
-    for path in sources:  # type: ignore[union-attr]
-        yield from iter_history_file(path)  # type: ignore[arg-type]
+    for stream, path in enumerate(sources):
+        for rec in iter_history_file(path):  # type: ignore[arg-type]
+            yield stream, rec
 
 
-def _iter_resolved_ops(sources: Any, *, is_records: bool) -> Iterator[tuple[str, dict[str, Any]]]:
+def _iter_resolved_ops(
+    sources: Any, *, is_records: bool, locate_futures: bool = False,
+    resolve_starts: dict[tuple[str, int], tuple[int, int]] | None = None,
+) -> Iterator[tuple[str, dict[str, Any]]]:
     """Stream `('meta', rec)` and resolved `('op', rec)` from `start`/`end` records."""
     pending: dict[tuple[str, str, int], dict[str, Any]] = {}
     completed: set[tuple[str, str, int]] = set()
-    for raw in _iter_raw_records(sources, is_records=is_records):
+    for position, (stream, raw) in enumerate(_iter_raw_records(sources, is_records=is_records)):
         rtype = raw.get("type")
         if rtype == "meta":
             yield "meta", dict(raw)
@@ -1244,6 +1418,10 @@ def _iter_resolved_ops(sources: Any, *, is_records: bool) -> Iterator[tuple[str,
             if op_id in pending or op_id in completed:
                 raise BadHistoryError(f"duplicate start record for {op_id}")
             pending[op_id] = dict(raw)
+            if resolve_starts is not None and op_id[0] == WORKLOAD_FUTURE_WAKEUP and raw["op"] == "resolve":
+                resolve_starts[op_id[1], op_id[2]] = (stream, position)
+            if locate_futures and op_id[0] == WORKLOAD_FUTURE_WAKEUP:
+                pending[op_id]["start_record"] = (stream, position)
         elif rtype == "end":
             op_id = (str(raw["workload"]), str(raw["client"]), int(raw["seq"]))
             start = pending.pop(op_id, None)
@@ -1253,8 +1431,8 @@ def _iter_resolved_ops(sources: Any, *, is_records: bool) -> Iterator[tuple[str,
             start_ns, end_ns = int(start["start_ns"]), int(raw["end_ns"])
             if end_ns < start_ns:
                 raise BadHistoryError(f"end_ns < start_ns for {op_id} ({end_ns} < {start_ns})")
-            meta = {**(start.get("meta") or {}), **(raw.get("meta") or {})}
-            yield "op", {
+            start_meta, end_meta = start.get("meta") or {}, raw.get("meta") or {}
+            rec = {
                 "workload": start["workload"],
                 "client": start["client"],
                 "seq": start["seq"],
@@ -1266,8 +1444,19 @@ def _iter_resolved_ops(sources: Any, *, is_records: bool) -> Iterator[tuple[str,
                 "end_ns": end_ns,
                 "intended_ns": start.get("intended_ns"),
                 "after_mark": bool(raw.get("after_mark", False)),
-                "meta": meta,
             }
+            if op_id[0] == WORKLOAD_FUTURE_WAKEUP and "clock_domain" in end_meta:
+                domains = {name for name in (start_meta.get("clock_domain"), end_meta.get("clock_domain"))
+                           if isinstance(name, str) and name}
+                if len(domains) == 2:
+                    rec["conflicting_clock_domains"] = True
+                elif domains:
+                    # An empty end declaration cannot erase the operation's clock.
+                    end_meta = {**end_meta, "clock_domain": domains.pop()}
+            rec["meta"] = {**start_meta, **end_meta}
+            if locate_futures and op_id[0] == WORKLOAD_FUTURE_WAKEUP:
+                rec["record_positions"] = (start["start_record"], (stream, position))
+            yield "op", rec
 
     for start in pending.values():
         meta = {**(start.get("meta") or {}), "incomplete": True}
@@ -1326,11 +1515,13 @@ def _check_impl(
         WORKLOAD_COUNTER_CONTEND: _CounterTracker(),
         WORKLOAD_LOCK_FENCING: _LockTracker(),
         WORKLOAD_RING_FANOUT: _RingTracker(),
+        WORKLOAD_FUTURE_WAKEUP: _FutureTracker(),
     }
 
     # Pass 1: metadata, counts, latencies, writes, single-pass checks
     total_records = 0
-    for kind, rec in _iter_resolved_ops(sources, is_records=is_records):
+    for kind, rec in _iter_resolved_ops(sources, is_records=is_records,
+                                        resolve_starts=trackers[WORKLOAD_FUTURE_WAKEUP].resolve_starts):
         if kind == "meta":
             wl = str(rec.get("workload", ""))
             adapter_name = str(rec.get("adapter", ""))
@@ -1366,14 +1557,17 @@ def _check_impl(
     if WORKLOAD_DICT_HOT in stats_by_wl:
         trackers[WORKLOAD_DICT_HOT].configure(stats_by_wl[WORKLOAD_DICT_HOT].labels)
 
+    if WORKLOAD_FUTURE_WAKEUP in stats_by_wl:
+        trackers[WORKLOAD_FUTURE_WAKEUP].prepare_reads(violations_by_wl[WORKLOAD_FUTURE_WAKEUP])
+
     # Pass 2: validate reads/returns against full Pass 1 state
     pass2_wls = {
         wl
-        for wl in (WORKLOAD_DICT_RW, WORKLOAD_DICT_HOT, WORKLOAD_COUNTER_CONTEND, WORKLOAD_RING_FANOUT)
+        for wl in (WORKLOAD_DICT_RW, WORKLOAD_DICT_HOT, WORKLOAD_COUNTER_CONTEND, WORKLOAD_RING_FANOUT, WORKLOAD_FUTURE_WAKEUP)
         if wl in stats_by_wl
     }
     if pass2_wls:
-        for kind, rec in _iter_resolved_ops(sources, is_records=is_records):
+        for kind, rec in _iter_resolved_ops(sources, is_records=is_records, locate_futures=True):
             if kind != "op":
                 continue
             wl = str(rec["workload"])
