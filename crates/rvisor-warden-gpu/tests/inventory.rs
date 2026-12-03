@@ -647,7 +647,10 @@ fn populate_driver_details_with_takes_the_callers_query() {
         .file("dev/nvidia0", "");
     let mut host = host_gpu_inventory(&fx.0).unwrap().nvidia.unwrap();
     let whole = host.assignable_slots();
-    assert_eq!(whole.len(), 1);
+    assert_eq!(
+        whole,
+        [GpuSlotKey::whole_gpu(0, parse_gpu_uuid(UUID0).unwrap())]
+    );
     let card = QueriedNvidiaGpu {
         minor_number: 0,
         gpu_id: 0x1800,
@@ -691,11 +694,19 @@ fn populate_driver_details_with_takes_the_callers_query() {
             .unwrap();
         assert!(host.assignable_slots().is_empty(), "{veto:?}");
 
-        let absent =
-            host.populate_driver_details_with(|_| Err(std::io::ErrorKind::NotFound.into()));
-        assert_eq!(absent.unwrap(), 0);
-        let failed = host.populate_driver_details_with(|_| Err(std::io::Error::other("ioctl")));
-        assert_eq!(failed.unwrap_err().to_string(), "ioctl");
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let absent = host.populate_driver_details_with(|_| Err(kind.into()));
+            assert_eq!(absent.unwrap(), 0, "{kind:?}");
+            assert!(host.assignable_slots().is_empty(), "{veto:?} {kind:?}");
+        }
+        let failed = host
+            .populate_driver_details_with(|_| Err(std::io::Error::other("ioctl")))
+            .unwrap_err();
+        assert_eq!(failed.kind(), std::io::ErrorKind::Other);
+        assert_eq!(failed.to_string(), "ioctl");
         assert!(host.assignable_slots().is_empty(), "{veto:?}");
 
         let cleared = host.populate_driver_details_with(|_| Ok(Vec::new()));

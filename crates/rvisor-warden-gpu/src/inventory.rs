@@ -426,8 +426,9 @@ impl NvidiaHost {
     }
 
     /// [`Self::populate_driver_details`] with the driver query supplied by the caller: `query`
-    /// is called once with the directory of the control node, and what it returns is treated
-    /// as the driver's answer, errors included. For a caller's test on a host without a driver.
+    /// is called once with the directory of the control node (`/dev` when its path names no
+    /// directory), and what it returns is treated as the driver's answer, errors included. For
+    /// a caller's test on a host without a driver.
     #[cfg(target_os = "linux")]
     pub fn populate_driver_details_with(
         &mut self,
