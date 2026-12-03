@@ -402,6 +402,9 @@ pub struct WardenControlServer {
     socket_removed: AtomicBool,
 }
 
+/// Wakeup callback invoked when a control command is queued or the server shuts down.
+pub type CommandWaker = Arc<dyn Fn() + Send + Sync>;
+
 impl WardenControlServer {
     /// Bind a new listening Unix domain socket at `socket_path` with default settings.
     pub fn bind(socket_path: impl AsRef<Path>) -> Result<Self, ControlError> {
@@ -442,6 +445,7 @@ impl WardenControlServer {
                 next_client_id: 1,
                 clients: HashMap::new(),
                 cmd_tx: Some(cmd_tx),
+                command_waker: None,
             }),
             terminate_requested: AtomicBool::new(false),
             shutdown_mu: Mutex::new(false),
@@ -556,6 +560,13 @@ impl WardenControlServer {
         cmd
     }
 
+    /// Set or clear an optional wakeup callback invoked (outside internal locks) whenever
+    /// a new [`ControlCommand`] is queued or the server shuts down.
+    pub fn set_command_waker(&self, waker: Option<CommandWaker>) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.command_waker = waker;
+    }
+
     /// See [`ControlHandle::close_admission`].
     pub fn close_admission(&self) {
         self.handle().close_admission();
@@ -597,18 +608,33 @@ impl WardenControlServer {
             .notify_snapshot_result(client_id, correlation_id, result)
     }
 
+    /// Deliver the guest command's result exclusively to its originating connection.
+    pub fn notify_exec_result(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+        result: WardenExecResult,
+    ) -> Result<(), ControlError> {
+        self.handle()
+            .notify_exec_result(client_id, correlation_id, result)
+    }
+
     /// Stop accepting new clients, close active client connections, join all
     /// background threads, and remove the bound Unix socket path.
     ///
     /// Idempotent; also invoked automatically on [`Drop`].
     pub fn shutdown(&self) {
-        {
+        let waker = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.shutdown = true;
             state.cmd_tx = None;
             for entry in state.clients.values() {
                 entry.conn.shutdown();
             }
+            state.command_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker();
         }
 
         {
@@ -688,6 +714,7 @@ struct ServerState {
     next_client_id: u64,
     clients: HashMap<u64, ClientEntry>,
     cmd_tx: Option<mpsc::Sender<ControlCommand>>,
+    command_waker: Option<CommandWaker>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1104,27 +1131,32 @@ fn handle_client_message(
             })
         }
         WardenControlMessage::Terminate(term) => {
-            let already_exited = {
+            let (already_exited, waker) = {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 match state.lifecycle {
                     LifecycleState::Exited { record } => {
                         if let Some(entry) = state.clients.get_mut(&client_id) {
                             entry.exited_sent = true;
                         }
-                        Some(record)
+                        (Some(record), None)
                     }
                     LifecycleState::Idle
                     | LifecycleState::Starting { .. }
                     | LifecycleState::Running => {
                         state.last_terminate_corr_id = Some(corr_id);
                         shared.terminate_requested.store(true, Ordering::Release);
-                        if let Some(tx) = state.cmd_tx.as_ref() {
-                            let _ = tx.send(ControlCommand::Terminate(term));
-                        }
-                        None
+                        let sent = state
+                            .cmd_tx
+                            .as_ref()
+                            .is_some_and(|tx| tx.send(ControlCommand::Terminate(term)).is_ok());
+                        let waker = sent.then(|| state.command_waker.clone()).flatten();
+                        (None, waker)
                     }
                 }
             };
+            if let Some(waker) = waker {
+                waker();
+            }
             match already_exited {
                 None => true,
                 Some(record) => match WardenControlMessage::Exited(record).encode_frame(corr_id) {
@@ -1188,13 +1220,19 @@ fn handle_client_message(
             }
         }
         WardenControlMessage::ConsoleResize { rows, cols } => {
-            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(
-                state.lifecycle,
-                LifecycleState::Starting { .. } | LifecycleState::Running
-            ) && let Some(tx) = state.cmd_tx.as_ref()
-            {
-                let _ = tx.send(ControlCommand::ConsoleResize { rows, cols });
+            let waker = {
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let sent = matches!(
+                    state.lifecycle,
+                    LifecycleState::Starting { .. } | LifecycleState::Running
+                ) && state.cmd_tx.as_ref().is_some_and(|tx| {
+                    tx.send(ControlCommand::ConsoleResize { rows, cols })
+                        .is_ok()
+                });
+                sent.then(|| state.command_waker.clone()).flatten()
+            };
+            if let Some(waker) = waker {
+                waker();
             }
             true
         }
@@ -1288,6 +1326,11 @@ fn admit_command(
                 )
             } else if tx.send(command()).is_ok() {
                 state.pending_commands += 1;
+                let waker = state.command_waker.clone();
+                drop(state);
+                if let Some(waker) = waker {
+                    waker();
+                }
                 return true;
             } else {
                 (
@@ -1314,7 +1357,7 @@ fn begin_start(
     conn: &ClientConn,
     shared: &Shared,
 ) -> bool {
-    let err_msg: Option<&'static str> = {
+    let (err_msg, waker): (Option<&'static str>, Option<CommandWaker>) = {
         let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let state = &mut *guard;
         match state.lifecycle {
@@ -1329,20 +1372,23 @@ fn begin_start(
                     if tx.send(command).is_err() {
                         state.lifecycle = LifecycleState::Idle;
                         state.lease_fence = None;
-                        Some("warden runtime command receiver closed")
+                        (Some("warden runtime command receiver closed"), None)
                     } else {
-                        None
+                        (None, state.command_waker.clone())
                     }
                 } else {
-                    Some("warden control server is shutting down")
+                    (Some("warden control server is shutting down"), None)
                 }
             }
             LifecycleState::Starting { .. } | LifecycleState::Running => {
-                Some("warden already started")
+                (Some("warden already started"), None)
             }
-            LifecycleState::Exited { .. } => Some("warden already exited"),
+            LifecycleState::Exited { .. } => (Some("warden already exited"), None),
         }
     };
+    if let Some(waker) = waker {
+        waker();
+    }
     match err_msg {
         None => true,
         Some(msg) => conn
