@@ -15,6 +15,7 @@ use rvisor_sdk::{Client, ClientConfig, CreateSandboxRequest, JobId, WaitOptions}
 
 const TEST: &str = "local_edge_routes_to_sandbox";
 const WAIT: Duration = Duration::from_secs(15);
+const NAMESPACES: [&str; 3] = ["-Urnpf", "--mount-proc", "--kill-child"];
 
 struct Stack(Child);
 
@@ -117,17 +118,19 @@ fn local_edge_routes_to_sandbox() {
             }
         }
         if !Command::new("unshare")
-            .args(["-Urn", "--", "true"])
+            .args(NAMESPACES)
+            .args(["--", "true"])
             .output()
             .is_ok_and(|o| o.status.success())
         {
-            return unavailable("unshare -Urn");
+            return unavailable("unshare -Urnpf");
         }
         if !Path::new("/dev/net/tun").exists() {
             return unavailable("/dev/net/tun");
         }
         let result = Command::new("unshare")
-            .args(["-Urn", "--"])
+            .args(NAMESPACES)
+            .arg("--")
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .env("RVISOR_TEST_INSIDE_LOCAL_EDGE_NETNS", "1")
@@ -184,6 +187,7 @@ fn local_edge_routes_to_sandbox() {
         fs::write(dir.join(name), "127.0.0.1:0\n").unwrap();
     }
     let env_file = dir.join("stack.env");
+    let pid_file = dir.join("stack.pids");
     let mut stack = Stack(
         Command::new(cli)
             .args([
@@ -202,6 +206,8 @@ fn local_edge_routes_to_sandbox() {
             .arg(&fixtures)
             .arg("--state-dir")
             .arg(dir)
+            .arg("--pid-file")
+            .arg(&pid_file)
             .arg("--env-file")
             .arg(&env_file)
             .stdin(Stdio::piped())
@@ -226,20 +232,17 @@ fn local_edge_routes_to_sandbox() {
     let client = Client::new(ClientConfig::new(api).with_api_key(key.trim())).unwrap();
     assert_eq!(client.list_workers().unwrap().len(), 1);
 
-    let status = Command::new(cli)
-        .args(["local", "status", "--state-dir"])
-        .arg(dir)
-        .output()
-        .unwrap();
-    assert!(status.status.success());
-    let status = String::from_utf8(status.stdout).unwrap();
-    let pids: Vec<_> = status
+    let pids: Vec<_> = fs::read_to_string(&pid_file)
+        .unwrap()
         .lines()
-        .filter_map(|l| l.split_once(" pid="))
-        .map(|(label, p)| {
+        .map(|l| {
+            let entry = rvisor_sdk::parse_json(l).unwrap();
             (
-                label,
-                PathBuf::from(format!("/proc/{}", p.parse::<u32>().unwrap())),
+                entry.get("name").unwrap().as_str().unwrap().to_owned(),
+                PathBuf::from(format!(
+                    "/proc/{}",
+                    entry.get("pid").unwrap().as_u64().unwrap()
+                )),
             )
         })
         .collect();
@@ -251,22 +254,20 @@ fn local_edge_routes_to_sandbox() {
     ] {
         assert!(
             pids.iter()
-                .any(|(label, p)| *label == required && p.is_dir())
+                .any(|(label, p)| label == required && p.is_dir())
         );
     }
-    let summary = status
-        .lines()
-        .find(|l| l.starts_with("edge listen="))
+    assert_eq!(env["RVISOR_EDGE_SERVICE_ID"], "web");
+    let listen: SocketAddr = env["RVISOR_EDGE_URL"]
+        .strip_prefix("http://")
+        .unwrap()
+        .parse()
         .unwrap();
-    assert!(summary.contains(" service_id=web "));
-    let field = |prefix| {
-        summary
-            .split_whitespace()
-            .find_map(|s| s.strip_prefix(prefix))
-            .unwrap()
-    };
-    let listen = field("listen=").parse().unwrap();
-    let device = format!("{}:", field("tun="));
+    let summary = format!(
+        "edge listen={listen} service_id=web tun={}\n",
+        env["RVISOR_EDGE_TUN"]
+    );
+    let device = format!("{}:", env["RVISOR_EDGE_TUN"]);
     let device_exists = || {
         let links = Command::new("ip")
             .args(["-o", "link", "show"])
@@ -285,6 +286,21 @@ fn local_edge_routes_to_sandbox() {
             .contains("service-router ready ")
     );
     assert!(!dir.join("edge.token").exists());
+    let edge = &pids
+        .iter()
+        .find(|(name, _)| name == "rvisor-infra-edge")
+        .unwrap()
+        .1;
+    let args = fs::read_to_string(edge.join("cmdline")).unwrap();
+    let vars = fs::read_to_string(edge.join("environ")).unwrap();
+    assert!(args.split('\0').any(|a| a == "--api-token-file"));
+    assert!(!args.contains(key.trim()) && !args.contains("rvrt_"));
+    assert!(!vars.contains(key.trim()) && !vars.contains("rvrt_"));
+    assert!(
+        !vars
+            .split('\0')
+            .any(|v| v.starts_with("RVISOR_API_KEY") || v.starts_with("RVISOR_ROUTER_TOKEN"))
+    );
 
     let job = client
         .create_sandbox(
@@ -316,7 +332,7 @@ fn local_edge_routes_to_sandbox() {
     assert_ne!(port, 0);
     let worker = &pids
         .iter()
-        .find(|(name, _)| *name == "rvisor-worker")
+        .find(|(name, _)| name == "rvisor-worker")
         .unwrap()
         .1;
     let wardens: Vec<_> = fs::read_dir(worker.join("task"))
@@ -366,7 +382,7 @@ fn local_edge_routes_to_sandbox() {
     assert!(
         fs::read_to_string(dir.join("err"))
             .unwrap()
-            .contains(summary)
+            .contains(&summary)
     );
     guest_guard.stop().unwrap();
     stack.stop();
@@ -389,7 +405,7 @@ fn local_edge_routes_to_sandbox() {
         );
     }
     assert!(!device_exists());
-    assert!(!dir.join("local.status").exists());
+    assert!(!pid_file.exists());
     println!(
         "RAN {TEST}: HTTP 200 from sandbox {job} on port {port}, children reaped and device removed"
     );

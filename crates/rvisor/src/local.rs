@@ -394,6 +394,7 @@ impl TempDirGuard {
     pub fn new(prefix: &str) -> io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         static COUNTER: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(env::temp_dir())?;
         loop {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
@@ -772,7 +773,6 @@ pub fn install_termination_flag() -> Arc<AtomicBool> {
 /// any temporary state directory created by `LocalStack::start`.
 pub struct LocalStack {
     edge: Option<LocalEdge>,
-    status_file: Option<RemoveFileOnDrop>,
     api_addr: SocketAddr,
     api_url: String,
     rpc_addr: Option<SocketAddr>,
@@ -858,7 +858,10 @@ impl LocalStack {
 
         let mut edge_opts;
         let opts = if opts.edge && opts.api_key.is_none() {
-            let path = state_dir.join("api.key");
+            let path = opts
+                .api_key_file
+                .clone()
+                .unwrap_or_else(|| state_dir.join("api.key"));
             create_api_key_file_if_missing(&path)?;
             edge_opts = opts.clone();
             edge_opts.api_key =
@@ -882,7 +885,6 @@ impl LocalStack {
                     let data_url = real_parts.data_addr.map(|a| a.to_string());
                     Self {
                         edge: real_parts.edge,
-                        status_file: None,
                         api_addr: real_parts.api_addr,
                         api_url: format!("http://{}", real_parts.api_addr),
                         rpc_addr: real_parts.rpc_addr,
@@ -942,19 +944,6 @@ impl LocalStack {
         stack.exposed_without_auth = (!opts.bind_host.is_loopback() && opts.api_key.is_none())
             .then(|| client_api_url(opts.bind_host, stack.api_addr));
 
-        let status_path = stack.state_dir.join(LOCAL_STATUS_FILE);
-        let mut status = format!("api={} backend={}\n", stack.api_url, stack.backend.as_str());
-        for child in &stack.children {
-            if let Some(pid) = child.pid() {
-                status.push_str(&format!("{} pid={pid}\n", child.label()));
-            }
-        }
-        if let Some(edge) = &stack.edge {
-            status.push_str(&edge.summary());
-        }
-        write_file_atomic(&status_path, &status)?;
-        stack.status_file = Some(RemoveFileOnDrop(status_path));
-
         // Write --pid-file before --addr-file/--env-file because harnesses poll --env-file for readiness.
         if let Some(ref pid_file) = opts.pid_file {
             let content = format_pid_file_lines(
@@ -989,6 +978,9 @@ impl LocalStack {
                     "RVISOR_DATA_WORKER_SOCKET={}\n",
                     data_worker_socket.display()
                 ));
+            }
+            if let Some(ref edge) = stack.edge {
+                content.push_str(&edge.env_lines());
             }
             if let Some(ref guest) = stack.guest {
                 content.push_str(&guest.env_lines());
@@ -1252,7 +1244,6 @@ impl LocalStack {
             }
         }
         self.children.clear();
-        self.status_file = None;
         self._pid_file_guard = None;
         self._data_bridge = None;
         self._data_worker_socket_guard = None;
@@ -1285,7 +1276,6 @@ impl LocalStack {
         let api_url = sim.api_url();
         Ok(Self {
             edge: None,
-            status_file: None,
             api_addr,
             api_url,
             rpc_addr: None,
@@ -1322,7 +1312,6 @@ impl LocalStack {
         let data_url = parts.data_addr.map(|a| a.to_string());
         Ok(Self {
             edge: parts.edge,
-            status_file: None,
             api_addr: parts.api_addr,
             api_url: format!("http://{}", parts.api_addr),
             rpc_addr: parts.rpc_addr,
@@ -2074,8 +2063,6 @@ impl RealParts {
     }
 }
 
-pub const LOCAL_STATUS_FILE: &str = "local.status";
-
 struct LocalEdge {
     listen: SocketAddr,
     tunnel: SocketAddr,
@@ -2087,6 +2074,13 @@ impl LocalEdge {
     fn summary(&self) -> String {
         format!(
             "edge listen={} service_id={} tun={}\n",
+            self.listen, self.service_id, self.device
+        )
+    }
+
+    fn env_lines(&self) -> String {
+        format!(
+            "RVISOR_EDGE_URL=http://{}\nRVISOR_EDGE_SERVICE_ID={}\nRVISOR_EDGE_TUN={}\n",
             self.listen, self.service_id, self.device
         )
     }
@@ -2263,6 +2257,8 @@ fn start_edge(
                     String::from_utf8_lossy(&route.stderr).trim()
                 ));
             }
+            fs::remove_file(&credential)
+                .map_err(|e| format!("remove edge credential file: {e}"))?;
             return Ok((edge, child));
         }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -3173,7 +3169,10 @@ fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
     )
     .open(&tmp_path)
     .and_then(|mut f| f.write_all(content.as_bytes()))
-    .map_err(|e| format!("failed to write `{}`: {e}", tmp_path.display()))?;
+    .map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("failed to write `{}`: {e}", tmp_path.display())
+    })?;
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(

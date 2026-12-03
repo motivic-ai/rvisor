@@ -158,6 +158,23 @@ fn local_smoke_sim_and_strict_g1_succeed() {
 }
 
 #[test]
+fn local_smoke_sim_creates_a_missing_tmpdir() {
+    let tmp = TempDir::new("missing-tmpdir");
+    let missing = tmp.path().join("missing");
+    let out = Command::new(rvisor_bin())
+        .args(["local", "smoke", "--mode", "sim", "--json"])
+        .env("TMPDIR", &missing)
+        .output()
+        .expect("run rvisor local smoke sim");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(missing.is_dir());
+}
+
+#[test]
 fn local_up_sim_and_full_cli_lifecycle() {
     let tmp = TempDir::new("local-up");
     let addr_file = tmp.path().join("api.addr");
