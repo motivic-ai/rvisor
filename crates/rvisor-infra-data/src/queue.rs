@@ -921,15 +921,28 @@ impl QueueObject {
     /// timestamp without exposing entries in `ready` yet (used by durable `QueuePut` so
     /// `WAL_CMD_QUEUE_PUT_V2` records the exact `first_seq` and `expire_at_ms`).
     pub fn reserve_put(&self, count: u64, max_wait_ms: u64, now_ms: u64) -> (u64, u64) {
+        self.try_reserve_put(count, max_wait_ms, now_ms)
+            .expect("queue sequence range exhausted")
+    }
+
+    pub(crate) fn try_reserve_put(
+        &self,
+        count: u64,
+        max_wait_ms: u64,
+        now_ms: u64,
+    ) -> Result<(u64, u64), DataError> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let first_seq = g.next_seq;
-        g.next_seq += count;
+        let next_seq = first_seq
+            .checked_add(count)
+            .ok_or_else(|| DataError::InvalidArgument("queue sequence range exhausted".into()))?;
+        g.next_seq = next_seq;
         let expire_at_ms = if max_wait_ms == 0 {
             0
         } else {
             g.effective_now_ms(now_ms).saturating_add(max_wait_ms)
         };
-        (first_seq, expire_at_ms)
+        Ok((first_seq, expire_at_ms))
     }
 
     /// Commit a durable batch of items at an explicit `first_seq` and `expire_at_ms` after its
@@ -1001,34 +1014,49 @@ impl QueueObject {
         max_wait_ms: u64,
         clock: &dyn Clock,
     ) -> QueuePutResp {
+        self.try_put_batch(items, max_wait_ms, clock)
+            .expect("queue sequence range exhausted")
+    }
+
+    pub(crate) fn try_put_batch(
+        &self,
+        items: Vec<StoredValue>,
+        max_wait_ms: u64,
+        clock: &dyn Clock,
+    ) -> Result<QueuePutResp, DataError> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = clock.now_ms();
         g.maybe_drop_idle_peek_index(now_ms);
         if items.is_empty() {
             g.reap_wait_expired_locked(now_ms);
-            return QueuePutResp {
+            return Ok(QueuePutResp {
                 first_seq: g.next_seq,
                 last_seq: g.next_seq,
                 backlog: g.live_ready_len() as u64,
-            };
+            });
+        }
+        let first_seq = g.next_seq;
+        if first_seq.checked_add(items.len() as u64).is_none() {
+            return Err(DataError::InvalidArgument(
+                "queue sequence range exhausted".into(),
+            ));
         }
         let expire_at_ms = if max_wait_ms == 0 {
             0
         } else {
             g.effective_now_ms(now_ms).saturating_add(max_wait_ms)
         };
-        let first_seq = g.next_seq;
         let end_seq = g.push_ready_batch(first_seq, expire_at_ms, put_stamp(now_ms), items);
         g.reap_wait_expired_locked(now_ms);
         let backlog = g.live_ready_len() as u64;
         if g.available_ready_len() > 0 && g.waiters > 0 {
             self.cv.notify_all();
         }
-        QueuePutResp {
+        Ok(QueuePutResp {
             first_seq,
             last_seq: end_seq - 1,
             backlog,
-        }
+        })
     }
 
     fn wait_until_available_locked<'a>(
