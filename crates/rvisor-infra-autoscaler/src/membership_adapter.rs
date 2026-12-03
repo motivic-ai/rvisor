@@ -26,7 +26,9 @@ use rvisor_infra_membership::{
     DepartureReason, MAX_LEASE_DURATION_MS, MembershipClient, MembershipError, MembershipEvent,
     MembershipNode, RemoteEventStream, WorkerRecord,
 };
-use rvisor_protocol::{BlobId, JobId, LeaseTerm, PlacementEpoch, ShapeClassId, WorkerId};
+use rvisor_protocol::{
+    BlobId, JobId, LeaseTerm, PlacementEpoch, ShapeClassId, WorkerId, format_worker_id,
+};
 
 use crate::cloud::CloudInstanceId;
 use crate::drain::{
@@ -495,7 +497,8 @@ impl<B: DrainBackend> DrainBackend for MembershipDrainBackend<B> {
             .find(|w| w.worker_id == worker_id)
             .ok_or_else(|| {
                 AutoscalerError::Drain(format!(
-                    "cannot apply rebalance cordon: worker {worker_id} not found in membership"
+                    "cannot apply rebalance cordon: worker {} not found in membership",
+                    format_worker_id(worker_id)
                 ))
             })?;
         self.membership.cordon_worker(

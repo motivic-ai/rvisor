@@ -30,7 +30,7 @@ pub use hillclimb::{
 };
 pub use manifest::{
     AmiManifest, AmiManifestError, BootBudgetViolation, BootStage, BootStageBudget, BootSummary,
-    BootTrace, StagePercentiles,
+    BootTrace, HostFeatures, StagePercentiles,
 };
 pub use probe::{
     ProbeError, SysfsProbePaths, collect_host_hardware_facts, collect_linux_host_facts,

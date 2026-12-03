@@ -1,0 +1,1 @@
+KERNEL=="userfaultfd", SUBSYSTEM=="misc", GROUP="rvisor-vivid", MODE="0660"

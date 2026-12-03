@@ -1114,17 +1114,32 @@ const REAPER_REGISTERED: u8 = 1;
 const REAPER_RETIRED: u8 = 2;
 static NEXT_REAPER_KEY: AtomicU64 = AtomicU64::new(1);
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Retirement {
-    Deleted,
-    Resynced,
+    Deleted = 1,
+    Resynced = 2,
     /// Rolled back while an append of its creation could still commit.
-    Unconfirmed,
+    Unconfirmed = 3,
+    /// A `WAL_CMD_DELETE_OBJECT` append ended with an unknown outcome (`Timeout`/`Io`).
+    DeleteUnconfirmed = 4,
+}
+
+impl Retirement {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Deleted),
+            2 => Some(Self::Resynced),
+            3 => Some(Self::Unconfirmed),
+            4 => Some(Self::DeleteUnconfirmed),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
 struct DurableGate {
     serial_pending: bool,
-    retired: Option<Retirement>,
     // Captured before state-dependent preparation can observe a predecessor's pins.
     generation: u64,
     /// The generation to depend on: set only when a slot was waiting at that moment.
@@ -1145,6 +1160,10 @@ struct ObjectEntry {
     /// `REAPER_RETIRED` (left the catalog; never registered again). Written only under the
     /// registry lock of the entry's kind.
     reaper_state: AtomicU8,
+    /// Atomic retirement state (`0` = live, otherwise [`Retirement`] discriminant). Stored outside
+    /// `durable_gate` so WAL replay (which holds `applied_index`) can retire deleted entries
+    /// without violating the `durable_gate -> applied_index` lock order.
+    retired: AtomicU8,
     /// Serializes `WAL_CMD_CREATE_OBJECT` logging so no concurrent thread can race ahead of it.
     wal_create_mu: Mutex<bool>,
     /// An append of the CREATE ended in `Timeout`, so it can still commit.
@@ -1187,6 +1206,7 @@ impl ObjectEntry {
             logged_in_wal_fast: AtomicBool::new(logged),
             reaper_key,
             reaper_state: AtomicU8::new(REAPER_IDLE),
+            retired: AtomicU8::new(0),
             wal_create_mu: Mutex::new(logged),
             create_append_timed_out: AtomicBool::new(false),
             durable_gate: Mutex::default(),
@@ -1203,6 +1223,50 @@ impl ObjectEntry {
     #[inline]
     fn reaper_registered(&self) -> bool {
         self.reaper_state.load(Ordering::Acquire) == REAPER_REGISTERED
+    }
+
+    #[inline]
+    fn retirement(&self) -> Option<Retirement> {
+        Retirement::from_u8(self.retired.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn retire_if_live(&self, r: Retirement) {
+        let _ = self
+            .retired
+            .compare_exchange(0, r as u8, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    #[inline]
+    fn retire_deleted(&self) {
+        self.retire_over_unconfirmed_delete(Retirement::Deleted);
+    }
+
+    #[inline]
+    fn retire_resynced(&self) {
+        self.retire_over_unconfirmed_delete(Retirement::Resynced);
+    }
+
+    #[inline]
+    fn retire_over_unconfirmed_delete(&self, target: Retirement) {
+        let mut cur = self.retired.load(Ordering::Acquire);
+        loop {
+            if matches!(
+                Retirement::from_u8(cur),
+                Some(Retirement::Deleted | Retirement::Resynced | Retirement::Unconfirmed)
+            ) {
+                return;
+            }
+            match self.retired.compare_exchange_weak(
+                cur,
+                target as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     fn needs_local_tick(&self) -> bool {
@@ -1868,9 +1932,9 @@ impl DataService {
         };
         let retire = replacing && self.log.has_state_snapshot();
         for entry in entries {
-            let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
-            if retire && gate.retired.is_none() {
-                gate.retired = Some(Retirement::Resynced);
+            let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+            if retire {
+                entry.retire_resynced();
             }
             entry.pending_applies.wait_empty(self)?;
         }
@@ -2244,7 +2308,7 @@ impl DataService {
         if entry.is_remote_global(&self.cfg.region_name) {
             return Ok(());
         }
-        let mut gate = self.durable_gate(entry)?;
+        let _gate = self.durable_gate_for_delete(entry)?;
         entry.pending_applies.wait_empty(self)?;
         let logged = *entry
             .wal_create_mu
@@ -2254,11 +2318,16 @@ impl DataService {
             let mut w = BinWriter::with_capacity(16);
             w.write_u8(WAL_CMD_DELETE_OBJECT);
             w.write_u64(entry.meta.object_id);
-            self.commit_wal_bytes(w.as_slice())?;
+            if let Err(err) = self.commit_wal_bytes(w.as_slice()) {
+                if err.outcome_unknown() {
+                    entry.retire_if_live(Retirement::DeleteUnconfirmed);
+                }
+                return Err(err);
+            }
         } else {
             UNLOGGED_EFFECT.set(true);
         }
-        gate.retired = Some(Retirement::Deleted);
+        entry.retire_deleted();
         Ok(())
     }
 
@@ -2770,12 +2839,28 @@ impl DataService {
         &self,
         entry: &'a ObjectEntry,
     ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
-        self.durable_gate_with(entry, || self.lock_gate(entry))
+        self.durable_gate_inner(entry, false, || self.lock_gate(entry))
+    }
+
+    fn durable_gate_for_delete<'a>(
+        &self,
+        entry: &'a ObjectEntry,
+    ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
+        self.durable_gate_inner(entry, true, || self.lock_gate(entry))
     }
 
     fn durable_gate_with<'a>(
         &self,
         entry: &'a ObjectEntry,
+        lock: impl FnOnce() -> MutexGuard<'a, DurableGate>,
+    ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
+        self.durable_gate_inner(entry, false, lock)
+    }
+
+    fn durable_gate_inner<'a>(
+        &self,
+        entry: &'a ObjectEntry,
+        allow_delete_retry: bool,
         lock: impl FnOnce() -> MutexGuard<'a, DurableGate>,
     ) -> Result<MutexGuard<'a, DurableGate>, DataError> {
         if self.cfg.time_durable_writes {
@@ -2787,7 +2872,7 @@ impl DataService {
         if self.is_shutdown() {
             return Err(DataError::Draining("service is shutting down".into()));
         }
-        match gate.retired {
+        match entry.retirement() {
             Some(Retirement::Deleted) => {
                 return Err(DataError::NotFound(format!(
                     "object {} was deleted",
@@ -2803,7 +2888,13 @@ impl DataService {
                     entry.meta.object_id
                 )));
             }
-            None => {}
+            Some(Retirement::DeleteUnconfirmed) if !allow_delete_retry => {
+                return Err(DataError::Timeout(format!(
+                    "deletion of object {} was not confirmed",
+                    entry.meta.object_id
+                )));
+            }
+            Some(Retirement::DeleteUnconfirmed) | None => {}
         }
         let admitted = ADMITTED_TERM.get();
         if admitted != 0
@@ -5164,11 +5255,7 @@ impl DataService {
         match self.persist_delete_if_logged(entry) {
             Err(DataError::NotFound(_))
                 if matches!(
-                    entry
-                        .durable_gate
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retired,
+                    entry.retirement(),
                     Some(Retirement::Deleted | Retirement::Unconfirmed)
                 ) =>
             {
@@ -5530,7 +5617,7 @@ impl DataService {
                 .and_then(|_gate| self.ensure_object_logged(&entry))
         {
             let err = {
-                let mut gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
+                let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
                 let logged = *entry
                     .wal_create_mu
                     .lock()
@@ -5545,13 +5632,11 @@ impl DataService {
                 if logged {
                     return Err(err);
                 }
-                gate.retired.get_or_insert(
-                    if entry.create_append_timed_out.load(Ordering::Relaxed) {
-                        Retirement::Unconfirmed
-                    } else {
-                        Retirement::Deleted
-                    },
-                );
+                entry.retire_if_live(if entry.create_append_timed_out.load(Ordering::Relaxed) {
+                    Retirement::Unconfirmed
+                } else {
+                    Retirement::Deleted
+                });
                 err
             };
             let mut cat = self.catalog.write().unwrap_or_else(|e| e.into_inner());
@@ -6518,7 +6603,13 @@ impl DataService {
         let wait_ms = r.read_u32()?;
         let visibility_timeout_ms = r.read_u64()?;
         let auto_ack = r.read_bool_u8("auto_ack")?;
+        let max_bytes = if r.remaining() > 0 { r.read_u32()? } else { 0 };
         r.finish()?;
+        if max_bytes > 0 && max_bytes < 4 {
+            return Err(DataError::InvalidFrame(format!(
+                "queue get max_bytes ({max_bytes}) is smaller than the 4-byte response header"
+            )));
+        }
 
         let entry =
             self.lookup_object_kind(caller, object_id, ObjectKind::Queue, Opcode::QueueGet)?;
@@ -6567,6 +6658,7 @@ impl DataService {
                     out.clear();
                     let fast_pin = queue.peek_fast_path_tracking_sweep(
                         max_items,
+                        max_bytes,
                         self.clock.as_ref(),
                         &self.spiller,
                         out,
@@ -6672,6 +6764,7 @@ impl DataService {
         let delivery_ids = queue.get_tracking_sweep(
             consumer_id,
             max_items,
+            max_bytes,
             wait_ms,
             visibility_timeout_ms,
             auto_ack,
@@ -9140,6 +9233,8 @@ impl DataService {
                 }
                 drop(cat);
                 self.reaper.retire(&entry);
+                entry.close_and_wake();
+                entry.retire_deleted();
             }
             WAL_CMD_RING_APPEND => {
                 let object_id = r.read_u64()?;

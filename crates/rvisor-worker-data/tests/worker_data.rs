@@ -1408,6 +1408,7 @@ fn m2_ring_fetch_small_max_bytes_returns_one_item_and_oversized_preserves_cursor
     // without advancing reader cursor!
     let ring2 = LocalRing::new(4).unwrap();
     ring2.append(&[0x33u8; 512]);
+    ring2.seek(9, SeekTarget::Exact(0)).unwrap();
     let err = ring2
         .fetch_into_rvdr_frame(&mut tx, WORKER_DATA_PROTO_VERSION, 2, 9, 0, 0, 256)
         .unwrap_err();
@@ -2302,8 +2303,8 @@ fn rvdr_hello_decode_rejects_truncated_trailing_zero_and_old_version() {
         decode_request_view(&legacy_v1),
         Err(WorkerDataError::UnsupportedVersion {
             found: 1,
-            min: 2,
-            max: 2
+            min: WORKER_DATA_PROTO_VERSION,
+            max: WORKER_DATA_PROTO_VERSION
         })
     ));
 
@@ -2351,4 +2352,21 @@ fn rvdr_hello_decode_rejects_truncated_trailing_zero_and_old_version() {
     ));
 
     assert!(handle.shutdown_with_timeout(Duration::from_secs(2)));
+}
+
+#[test]
+fn fetch_accounts_for_guest_sequence_bytes_before_advancing_a_large_ring() {
+    let ring = LocalRing::new(5).unwrap();
+    // The RVDR representation fits the guest payload limit, but the guest's
+    // per-item sequence numbers put the expanded representation over the limit.
+    let limit = 16 * 1024 * 1024usize;
+    let item = vec![0; (limit - 20 - 5 * 12) / 5 + 1];
+    ring.append_batch_slices([&item[..]; 5].into_iter());
+    let mut frame = Vec::new();
+    ring.fetch_into_rvdr_frame(&mut frame, WORKER_DATA_PROTO_VERSION, 1, 9, 5, 0, 2 * limit)
+        .unwrap();
+    assert_eq!(ring.reader_cursor(9), Some(4));
+    ring.fetch_into_rvdr_frame(&mut frame, WORKER_DATA_PROTO_VERSION, 2, 9, 5, 0, 2 * limit)
+        .unwrap();
+    assert_eq!(ring.reader_cursor(9), Some(5));
 }

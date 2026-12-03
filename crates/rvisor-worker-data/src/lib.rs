@@ -13,7 +13,7 @@
 //! - [`daemon`]: Multi-session Unix-socket `SCM_RIGHTS` + `SO_PEERCRED` relay daemon
 //!   ([`WorkerDataDaemon`], [`WorkerDataHandle`], [`UpstreamDataRelay`], and
 //!   [`run_data_relay_main`] for `rvisor-worker --personality data`).
-//! - [`proto`]: Compact `"RVDR"` v2 binary framing over `rvisor_ring::RingPair`.
+//! - [`proto`]: Compact `"RVDR"` v3 binary framing over `rvisor_ring::RingPair`.
 
 pub mod daemon;
 pub mod error;
