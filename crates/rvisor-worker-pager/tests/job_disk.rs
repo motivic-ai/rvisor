@@ -919,3 +919,107 @@ fn base_disk_cache_keeps_disks_of_one_root_and_different_lengths_apart() {
         assert_eq!(base.metadata().unwrap().len(), tree.total_size());
     }
 }
+
+// ---------------------------------------------------------------------------
+// 10. JobDisk::capture stores leaf-manifest sidecars for new delta blobs only
+// ---------------------------------------------------------------------------
+
+#[test]
+fn job_disk_capture_writes_sidecars_for_new_delta_blobs_only() {
+    let tmp = TempDir::new("capture-sidecars");
+    let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
+    let src_path = tmp.path().join("src.img");
+    let (src_file, _, _) = build_patterned_sparse_file(&src_path);
+    let opts = DiskTreeWriteOptions {
+        blob_cap: 64 * 1024,
+        window_bytes: 64 * 1024,
+    };
+    let (base_tree, _) = write_disk_tree(&store, &src_file, opts).expect("write base tree");
+    let base_blobs: HashSet<BlobId> = expected_leaf_manifests(&store, &base_tree)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert!(!base_blobs.is_empty());
+
+    // Remove base sidecars so we can verify that clean capture writes nothing and dirty capture
+    // writes sidecars only for newly created delta data blobs, never rewriting unchanged base ones.
+    fs::remove_dir_all(store.root().join("lm")).expect("remove base sidecars");
+
+    let cache = BaseDiskCache::new(tmp.path().join("base-cache"));
+    let mut src = LocalDirRangeSource::new(&store);
+    let base_file = cache
+        .ensure(base_tree.root_blob(), &base_tree, &mut src)
+        .expect("ensure base");
+    let job = JobDisk::create(&base_file, base_tree.clone(), tmp.path().join("job.img"))
+        .expect("create job");
+
+    // Clean capture writes no blobs and no sidecars.
+    let blobs_before = store.list(None).expect("list").len();
+    let (clean_tree, clean_stats) = job.capture(&store).expect("clean capture");
+    assert_eq!(clean_tree.root_blob(), base_tree.root_blob());
+    assert_eq!(clean_stats.data_blobs_written, 0);
+    assert_eq!(store.list(None).expect("list").len(), blobs_before);
+    for id in &base_blobs {
+        assert_eq!(store.get_leaf_manifest_sidecar(id).unwrap(), None);
+    }
+
+    // Dirty two regions totalling 112 KiB (> 64 KiB blob_cap -> 2 delta data blobs) plus a zeroed
+    // page (which must not produce a data blob).
+    job.write_at(1024 * 1024, &non_zero_pattern(64 * 1024, 31))
+        .expect("write delta 1");
+    job.write_at(4 * 1024 * 1024, &non_zero_pattern(48 * 1024, 32))
+        .expect("write delta 2");
+    job.write_at(6 * 1024 * 1024, &[0u8; 4096])
+        .expect("write zero override");
+
+    let (cap1, stats1) = job
+        .capture_with_options(&store, opts)
+        .expect("capture_with_options");
+    assert_eq!(stats1.data_blobs_written, 2);
+
+    let mut new_blobs_cap1 = 0usize;
+    let mut reused_base_blobs = 0usize;
+    for (id, manifest) in expected_leaf_manifests(&store, &cap1) {
+        if base_blobs.contains(&id) {
+            reused_base_blobs += 1;
+            assert_eq!(
+                store.get_leaf_manifest_sidecar(&id).unwrap(),
+                None,
+                "capture must not rewrite sidecars for unchanged base blobs"
+            );
+        } else {
+            new_blobs_cap1 += 1;
+            assert_eq!(
+                store.get_leaf_manifest_sidecar(&id).unwrap(),
+                Some(manifest),
+                "capture must store a verified leaf manifest sidecar for each new delta data blob"
+            );
+        }
+    }
+    assert_eq!(new_blobs_cap1, stats1.data_blobs_written);
+    assert!(reused_base_blobs > 0);
+
+    // Default-options capture (`JobDisk::capture`) also writes the sidecar for its new delta blob.
+    job.write_at(8 * 1024 * 1024, &non_zero_pattern(16 * 1024, 33))
+        .expect("write delta 3");
+    let (cap2, stats2) = job.capture(&store).expect("default capture");
+    assert_eq!(stats2.data_blobs_written, 1);
+    let mut new_blobs_cap2 = 0usize;
+    for (id, manifest) in expected_leaf_manifests(&store, &cap2) {
+        if !base_blobs.contains(&id) {
+            new_blobs_cap2 += 1;
+            assert_eq!(
+                store.get_leaf_manifest_sidecar(&id).unwrap(),
+                Some(manifest),
+                "default capture must store a verified leaf manifest sidecar"
+            );
+        }
+    }
+    assert_eq!(new_blobs_cap2, stats2.data_blobs_written);
+
+    // Stores without sidecars (PlainBlobStore) still succeed cleanly.
+    let plain = PlainBlobStore(MemoryStore::new());
+    let (plain_tree, plain_stats) = job.capture(&plain).expect("plain store capture");
+    assert_eq!(plain_stats.data_blobs_written, 1);
+    assert_eq!(plain_tree.root_blob(), cap2.root_blob());
+}

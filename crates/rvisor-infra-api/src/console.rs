@@ -140,7 +140,12 @@ fn locate(
     state: &ApiState,
     wants_json: bool,
 ) -> Result<Target, HttpResponse> {
-    locate_worker(job_id, auth, state, wants_json, false)
+    locate_worker(job_id, auth, state, wants_json, WorkerOperation::Console)
+}
+
+pub(crate) enum WorkerOperation {
+    Console,
+    Exec { snapshot: bool },
 }
 
 pub(crate) fn locate_worker(
@@ -148,7 +153,7 @@ pub(crate) fn locate_worker(
     auth: AuthIdentity,
     state: &ApiState,
     wants_json: bool,
-    require_running: bool,
+    operation: WorkerOperation,
 ) -> Result<Target, HttpResponse> {
     let status = state
         .backend
@@ -162,7 +167,20 @@ pub(crate) fn locate_worker(
     {
         return Err(not_found(job_id, wants_json));
     }
-    let placement = if require_running {
+    if matches!(operation, WorkerOperation::Exec { snapshot: true })
+        && status
+            .create_request
+            .is_some_and(|r| r.runtime == rvisor_protocol::JobRuntime::Vivid)
+    {
+        return Err(HttpResponse::error(
+            wants_json,
+            400,
+            "Bad Request",
+            "invalid_request",
+            crate::routes::VIVID_NO_CHECKPOINT,
+        ));
+    }
+    let placement = if matches!(operation, WorkerOperation::Exec { .. }) {
         if status.exit.is_some() {
             return Err(error(
                 wants_json,
