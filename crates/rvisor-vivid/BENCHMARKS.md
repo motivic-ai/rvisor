@@ -11432,7 +11432,7 @@ What it adds for #2561, on this host at 50,000 files: the two commands run on bo
 - **More than one machine at a time**, and so what sharing one lower saves or costs when many machines read it together; the host's memory for a machine or for its page cache; the guest's own memory and CPU during the walk.
 - **Exclusive storage after guest writes, and concurrent clones.** `reflink=false` on ext4 and `unknown` on tmpfs, where `prepare` for `ext4-copy` is a full copy in every trial; on XFS it is a clone, and how many of its blocks a machine makes private, and what many clones of one image cost the volume, were not measured.
 - **Writes over the lower's files** (a copy-up), reopening a stopped private disk, and a second run of any step in a guest that is already warm.
-- **Quota features on the private disk** (`private_quota=false` in every run on this record's own host; the second host's rows do not carry the field), a lower over mapped memory, guests of another size or with more vCPUs, images with larger files, and arm64.
+- **Quota features on the private disk** (`private_quota=false` in every run, including all twenty trials in the second host's recovered transcript), a lower over mapped memory, guests of another size or with more vCPUs, images with larger files, and arm64.
 - **Native Linux and `runsc`.** This compares two layouts under one runtime, not the runtime with others.
 
 ### Raw output
