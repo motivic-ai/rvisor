@@ -469,7 +469,27 @@ mod bench {
         }
     }
 
-    fn trial(arm: Arm, image: &Image, opts: &Options, private: &Path) -> Result<Metrics> {
+    #[derive(Clone, Copy)]
+    enum Workload {
+        Enumerate,
+        Verify,
+    }
+    impl Workload {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Enumerate => "enumerate",
+                Self::Verify => "verify",
+            }
+        }
+    }
+
+    fn trial(
+        arm: Arm,
+        workload: Workload,
+        image: &Image,
+        opts: &Options,
+        private: &Path,
+    ) -> Result<Metrics> {
         let mut row = Metrics::new();
         let start = Instant::now();
         match arm {
@@ -541,23 +561,45 @@ mod bench {
         if digests != image.checksums {
             return Err(format!("sample SHA-256 mismatch\n{}", console(&vm)).into());
         }
-        // find reads every directory and stats every entry; nothing but the corpus is under
-        // these directories. pipefail propagates find failures (including OOM).
-        let (elapsed, count) = exec(
-            &vm,
-            &mut client,
-            "enumerate",
-            args(&["/busybox", "sh", "-c", &image.tree.enumerate]),
-        )?;
-        row.insert("enumerate_ms", elapsed);
-        let count: u64 = std::str::from_utf8(&count)?.trim().parse()?;
-        if count != image.entries {
-            return Err(format!(
-                "enumerated {count}, corpus entries {}\n{}",
-                image.entries,
-                console(&vm)
-            )
-            .into());
+        match workload {
+            // find reads every directory and stats every entry; nothing but the corpus is
+            // under these directories. pipefail propagates find failures (including OOM).
+            Workload::Enumerate => {
+                let (elapsed, count) = exec(
+                    &vm,
+                    &mut client,
+                    "enumerate",
+                    args(&["/busybox", "sh", "-c", &image.tree.enumerate]),
+                )?;
+                row.insert("enumerate_ms", elapsed);
+                let count: u64 = std::str::from_utf8(&count)?.trim().parse()?;
+                if count != image.entries {
+                    return Err(format!(
+                        "enumerated {count}, corpus entries {}\n{}",
+                        image.entries,
+                        console(&vm)
+                    )
+                    .into());
+                }
+            }
+            Workload::Verify => {
+                let (elapsed, listing) = exec(
+                    &vm,
+                    &mut client,
+                    "verify",
+                    args(&["/busybox", "sh", "-c", &image.tree.verify]),
+                )?;
+                row.insert("verify_ms", elapsed);
+                if listing != image.tree.listing {
+                    return Err(format!(
+                        "verify: listing {}, expected {}\n{}",
+                        String::from_utf8_lossy(&listing).trim(),
+                        String::from_utf8_lossy(&image.tree.listing).trim(),
+                        console(&vm)
+                    )
+                    .into());
+                }
+            }
         }
         let data = "0123456789abcdef".repeat(256);
         let write = r#"printf '%s' "$1" > /written && /busybox sync && /busybox cat /written"#;
@@ -581,22 +623,6 @@ mod bench {
             "check root mount",
             args(&["/busybox", "grep", "-q", mount, "/proc/1/mounts"]),
         )?;
-        let (elapsed, listing) = exec(
-            &vm,
-            &mut client,
-            "verify",
-            args(&["/busybox", "sh", "-c", &image.tree.verify]),
-        )?;
-        row.insert("verify_ms", elapsed);
-        if listing != image.tree.listing {
-            return Err(format!(
-                "verify: listing {}, expected {}\n{}",
-                String::from_utf8_lossy(&listing).trim(),
-                String::from_utf8_lossy(&image.tree.listing).trim(),
-                console(&vm)
-            )
-            .into());
-        }
         let start = Instant::now();
         let exit = vm.stop();
         row.insert("stop_ms", ms(start));
@@ -614,7 +640,7 @@ mod bench {
             .join(" ")
     }
 
-    fn summary(arm: Arm, samples: &[Metrics]) {
+    fn summary(arm: Arm, workload: Workload, samples: &[Metrics]) {
         let mut rows = [Metrics::new(), Metrics::new(), Metrics::new()];
         for key in samples[0].keys() {
             let mut v: Vec<_> = samples.iter().map(|s| s[key]).collect();
@@ -626,7 +652,12 @@ mod bench {
             }
         }
         for (stat, row) in ["min", "median", "max"].into_iter().zip(rows) {
-            println!("summary arm={} stat={stat} {}", arm.name(), fields(&row));
+            println!(
+                "summary arm={} workload={} stat={stat} {}",
+                arm.name(),
+                workload.name(),
+                fields(&row)
+            );
         }
     }
 
@@ -676,13 +707,17 @@ mod bench {
         );
         let mut drop_caches = opts.drop_caches && probe.is_ok();
         drop(probe);
-        let mut samples = [Vec::new(), Vec::new()];
+        let arms = [Arm::Copy, Arm::Overlay];
+        let workloads = [Workload::Enumerate, Workload::Verify];
+        let mut samples = [const { Vec::new() }; 4];
         for round in 1..=opts.trials {
-            for pos in 0..2 {
-                let index = (round - 1 + pos) % 2;
-                let arm = [Arm::Copy, Arm::Overlay][index];
-                let name = arm.name();
-                let path = dir.path.join(format!("{round}-{name}.ext4"));
+            // A machine for each arm and workload. Which arm goes first swaps every round, and
+            // so does which workload goes first within an arm.
+            for pos in 0..4 {
+                let index = ((round - 1 + pos / 2) % 2, (round - 1 + pos) % 2);
+                let (arm, workload) = (arms[index.0], workloads[index.1]);
+                let (name, work) = (arm.name(), workload.name());
+                let path = dir.path.join(format!("{round}-{name}-{work}.ext4"));
                 if drop_caches {
                     output(&mut Command::new("sync"))?;
                     if let Err(e) = fs::write(knob, b"3\n") {
@@ -698,21 +733,25 @@ mod bench {
                 } else {
                     "as_left_by_setup_and_prior_runs"
                 };
-                println!("phase=begin trial={round} arm={name} host_cache={cache}");
-                let row = trial(arm, &image, &opts, &path)?;
+                println!("phase=begin trial={round} arm={name} workload={work} host_cache={cache}");
+                let row = trial(arm, workload, &image, &opts, &path)?;
                 let reflink = match arm {
                     Arm::Overlay => "na",
                     Arm::Copy => copy_sharing(&path),
                 };
+                let verified = match workload {
+                    Workload::Enumerate => format!("enumerate_entries={}", image.entries),
+                    Workload::Verify => format!(
+                        "verify_files={} verify_bytes={}",
+                        image.tree.files, image.tree.bytes
+                    ),
+                };
                 println!(
-                    "run trial={round} arm={name} host_cache={cache} enumerate_entries={} verify_files={} verify_bytes={} private_quota={} reflink={reflink} {}",
-                    image.entries,
-                    image.tree.files,
-                    image.tree.bytes,
+                    "run trial={round} arm={name} workload={work} host_cache={cache} {verified} private_quota={} reflink={reflink} {}",
                     has_quota(&path)?,
                     fields(&row)
                 );
-                samples[index].push(row);
+                samples[index.0 * 2 + index.1].push(row);
                 if !opts.keep {
                     fs::remove_file(path)?;
                 }
@@ -723,8 +762,8 @@ mod bench {
         if before != after {
             return Err("shared lower changed".into());
         }
-        for (arm, rows) in [Arm::Copy, Arm::Overlay].into_iter().zip(samples) {
-            summary(arm, &rows);
+        for (index, rows) in samples.iter().enumerate() {
+            summary(arms[index / 2], workloads[index % 2], rows);
         }
         Ok(())
     }
