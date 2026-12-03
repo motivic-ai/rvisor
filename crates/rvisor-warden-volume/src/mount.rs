@@ -733,6 +733,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.inodes.get(&inode)
+                && !(entry.unlinked && entry.is_unreferenced())
                 && (unpublished_dir
                     || entry.has_active_exclusive_lease()
                     || entry.created_under_dir_lease.is_some())
@@ -992,8 +993,14 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     if let Some(ino) = unlinked_local_inode {
                         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(entry) = cache.inodes.get_mut(&ino) {
+                            let was_unpublished = entry.created_under_dir_lease.is_some();
                             entry.created_under_dir_lease = None;
                             entry.unlinked = true;
+                            entry.drop_unreferenced_unlinked_dirty();
+                            if entry.is_unreferenced() && (was_unpublished || entry.lease.is_none())
+                            {
+                                cache.inodes.remove(&ino);
+                            }
                         }
                     }
                     if hit_batch_cap {
@@ -1021,8 +1028,11 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             is_dir,
         })?;
         match resp {
-            VolumeResponse::Unit => Ok(()),
-            _ => Err(VolumeClientError::UnexpectedResponse("Unit")),
+            VolumeResponse::Unlinked { deleted_inode } => {
+                self.evict_deleted_inode(deleted_inode);
+                Ok(())
+            }
+            _ => Err(VolumeClientError::UnexpectedResponse("Unlinked")),
         }
     }
 
@@ -1062,14 +1072,20 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             new_parent,
             new_name: new_name.to_owned(),
         })?;
-        let attr = match resp {
-            VolumeResponse::Attr { attr } => attr,
-            _ => return Err(VolumeClientError::UnexpectedResponse("Attr")),
+        let (attr, replaced_inode) = match resp {
+            VolumeResponse::Renamed {
+                attr,
+                replaced_inode,
+            } => (attr, replaced_inode),
+            _ => return Err(VolumeClientError::UnexpectedResponse("Renamed")),
         };
 
         self.dir_leases
             .record_rename_completed(old_parent, old_name, new_parent, new_name, &attr);
         self.update_cached_attr_only(&attr);
+        if let Some(dst_ino) = replaced_inode.filter(|&ino| ino != attr.inode) {
+            self.evict_deleted_inode(dst_ino);
+        }
         Ok(attr)
     }
 
@@ -3296,6 +3312,42 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             .or_insert_with(|| InodeCacheEntry::new(attr.clone(), Vec::new()));
     }
 
+    /// Evict local cache and tracked lease state for an inode deleted on the service
+    /// (by `Unlink` or a replacing `Rename`).
+    ///
+    /// If an open handle or writable shared mapping still references `inode` on this mount,
+    /// preserves the cache entry and marks it `unlinked` so still-open descriptors continue to
+    /// read buffered dirty data until closed without attempting to publish.
+    fn evict_deleted_inode(&self, inode: InodeId) {
+        let keep_for_open_handle = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.inodes.get_mut(&inode)
+                && !entry.is_unreferenced()
+            {
+                entry.created_under_dir_lease = None;
+                entry.unlinked = true;
+                true
+            } else {
+                cache.inodes.remove(&inode);
+                false
+            }
+        };
+        if keep_for_open_handle {
+            return;
+        }
+        self.session.untrack_file_lease(inode);
+        let removed_dir_files = self.dir_leases.remove_lease(inode);
+        self.session.untrack_dir_lease(inode);
+        if !removed_dir_files.is_empty() {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            for file_ino in removed_dir_files {
+                if let Some(entry) = cache.inodes.get_mut(&file_ino) {
+                    entry.created_under_dir_lease = None;
+                }
+            }
+        }
+    }
+
     fn read_backing(&self, backing: &ExtentBacking) -> Result<Vec<u8>, VolumeClientError> {
         match backing {
             ExtentBacking::Blob(slice) => {
@@ -3544,6 +3596,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                         && existing.epoch >= ep
                     {
                         active_ep = existing.epoch;
+                        acquired_ephemeral_lease = false;
                     } else {
                         entry.lease = Some(ActiveFileLease {
                             mode,
@@ -3575,7 +3628,15 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             }
 
             let chunk_bytes: u64 = chunk.iter().map(|s| s.bytes.len() as u64).sum();
-            let deltas = self.upload_dirty_snapshots(&chunk)?;
+            let deltas = match self.upload_dirty_snapshots(&chunk) {
+                Ok(deltas) => deltas,
+                Err(err) => {
+                    if acquired_ephemeral_lease {
+                        self.release_ephemeral_lease(inode, lease_epoch);
+                    }
+                    return Err(err);
+                }
+            };
 
             let enforce_versions = self.config.extent_conflict_policy
                 != ExtentConflictPolicy::LastPublishWins
@@ -3649,6 +3710,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                                 stats.progress_reports_sent += 1;
                             }
                             Ok(_) => {
+                                if acquired_ephemeral_lease {
+                                    self.release_ephemeral_lease(inode, lease_epoch);
+                                }
                                 return Err(VolumeClientError::UnexpectedResponse("Unit"));
                             }
                             Err(err) if err.is_stale_lease_epoch() => {
@@ -3668,7 +3732,12 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                                     provided: lease_epoch,
                                 });
                             }
-                            Err(err) => return Err(err),
+                            Err(err) => {
+                                if acquired_ephemeral_lease {
+                                    self.release_ephemeral_lease(inode, lease_epoch);
+                                }
+                                return Err(err);
+                            }
                         }
                     }
 
@@ -3676,7 +3745,12 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                         break;
                     }
                 }
-                Ok(_) => return Err(VolumeClientError::UnexpectedResponse("Publish")),
+                Ok(_) => {
+                    if acquired_ephemeral_lease {
+                        self.release_ephemeral_lease(inode, lease_epoch);
+                    }
+                    return Err(VolumeClientError::UnexpectedResponse("Publish"));
+                }
                 Err(err) if err.is_stale_lease_epoch() => {
                     {
                         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -3718,7 +3792,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         }
 
         if acquired_ephemeral_lease {
-            self.maybe_release_idle_lease(inode)?;
+            self.release_file_lease_if_idle(inode, Some(lease_epoch))?;
         }
 
         Ok(stats)
