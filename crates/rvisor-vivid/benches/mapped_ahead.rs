@@ -4,7 +4,7 @@
 //!
 //! Every fetch is held back for the same delay, and with `RVISOR_VIVID_ORIGIN_MBIT` set, for
 //! its bytes at that rate as well. A fetch brings the aligned window around what was asked
-//! for: one page (nothing supplied ahead), 64 KiB, 2 MiB, or 8 MiB. On mapped memory the
+//! for: one page (nothing supplied ahead), 64 KiB, 256 KiB, 2 MiB, or 8 MiB. On mapped memory the
 //! image is mounted with DAX and a fetch is a call to the device's resolver. On virtio-blk a
 //! fetch is a read that reaches a window for the first time. Each root also runs with nothing
 //! held back. The overlay boots from a local read-only disk, mounts its lower, upper and
@@ -73,9 +73,10 @@ mod bench {
     const DEADLINE: Duration = Duration::from_secs(900);
     const PAGE: u64 = 4096;
     /// What one fetch brings, by arm; `None` holds nothing back.
-    const WINDOWS: [(&str, Option<u64>); 5] = [
+    const WINDOWS: [(&str, Option<u64>); 6] = [
         ("4K", Some(PAGE)),
         ("64K", Some(64 * 1024)),
+        ("256K", Some(256 * 1024)),
         ("2M", Some(2 * 1024 * 1024)),
         ("8M", Some(8 * 1024 * 1024)),
         ("all", None),
@@ -274,7 +275,9 @@ mod bench {
         kib_ready: f64,
         async_ready_boot: f64,
         private_kib_ready: Option<f64>,
+        private_runs_ready: Option<f64>,
         private_kib_end: Option<f64>,
+        private_runs_end: Option<f64>,
         /// Everything the origin was asked for from the build of the machine to the last piece
         /// of work, which is more than the counts by Ready and of the pieces of work add up to.
         requests_end: f64,
@@ -396,6 +399,32 @@ mod bench {
             .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
             .and_then(|value| value.parse().ok())
             .unwrap_or_else(|| panic!("no {name} in {line}"))
+    }
+
+    /// Counts maximal contiguous runs and total bytes handed over by ascending `save_mapped` calls.
+    #[derive(Default)]
+    struct SavedRuns {
+        bytes: u64,
+        runs: u64,
+        prev_end: Option<u64>,
+    }
+
+    impl SavedRuns {
+        fn record(&mut self, offset: u64, len: u64) {
+            if len == 0 {
+                return;
+            }
+            assert!(
+                self.prev_end.is_none_or(|end| offset >= end),
+                "save_mapped calls must be ascending and non-overlapping: offset={offset}, prev_end={:?}",
+                self.prev_end
+            );
+            if self.prev_end != Some(offset) {
+                self.runs += 1;
+            }
+            self.prev_end = Some(offset + len);
+            self.bytes += len;
+        }
     }
 
     fn median(values: &mut [f64]) -> f64 {
@@ -670,20 +699,22 @@ exec /sbin/vivid-init
             );
         }
 
-        let private_kib = |machine: &mut X86_64Machine| {
-            let mut bytes = 0u64;
+        let private_saved = |machine: &mut X86_64Machine| {
+            let mut saved = SavedRuns::default();
             machine.pause().expect("pause");
             machine
-                .save_mapped(0, &mut |_, page| {
-                    bytes += page.len() as u64;
+                .save_mapped(0, &mut |offset, page| {
+                    saved.record(offset, page.len() as u64);
                     Ok(())
                 })
                 .expect("save_mapped");
             machine.resume();
-            bytes as f64 / 1024.0
+            (saved.bytes as f64 / 1024.0, saved.runs as f64)
         };
         if root.mapped() {
-            run.private_kib_ready = Some(private_kib(&mut machine.0));
+            let (kib, runs) = private_saved(&mut machine.0);
+            run.private_kib_ready = Some(kib);
+            run.private_runs_ready = Some(runs);
         }
 
         let m = &machine.0;
@@ -740,7 +771,9 @@ exec /sbin/vivid-init
         let (requests, bytes) = counts();
         (run.requests_end, run.kib_end) = (requests as f64, bytes as f64 / 1024.0);
         if root.mapped() {
-            run.private_kib_end = Some(private_kib(&mut machine.0));
+            let (kib, runs) = private_saved(&mut machine.0);
+            run.private_kib_end = Some(kib);
+            run.private_runs_end = Some(runs);
         }
         drop(machine);
         if let Some(supplier) = supplier {
@@ -813,6 +846,12 @@ exec /sbin/vivid-init
         cut.fetch((66 << 20) - PAGE, PAGE);
         cut.fetch((66 << 20) - PAGE, PAGE);
         assert_eq!(cut.counts(), (1, 2 << 20), "the last window's bytes");
+        // Adjacent save_mapped calls merge into one run; a gap starts another.
+        let mut runs_check = SavedRuns::default();
+        runs_check.record(0, PAGE);
+        runs_check.record(PAGE, PAGE);
+        runs_check.record(4 * PAGE, PAGE);
+        assert_eq!((runs_check.runs, runs_check.bytes), (2, 3 * PAGE));
 
         let tmp = TempDir::new();
         let images = Images {
@@ -903,8 +942,8 @@ exec /sbin/vivid-init
                 println!(
                     "run root={root} fetch={label} trial={trial} ready_ms={:.0} first_ms={:.0} \
                      requests_ready={:.0} kib_ready={:.0} async_ready_boot={:.0} \
-                     private_kib_ready={} private_kib_end={} overlay_setup_ms={} \
-                     requests_end={:.0} kib_end={:.0}",
+                     private_kib_ready={} private_runs_ready={} private_kib_end={} \
+                     private_runs_end={} overlay_setup_ms={} requests_end={:.0} kib_end={:.0}",
                     run.ready_ms,
                     run.first_ms,
                     run.requests_ready,
@@ -912,8 +951,12 @@ exec /sbin/vivid-init
                     run.async_ready_boot,
                     run.private_kib_ready
                         .map_or(String::from("-"), |k| format!("{k:.0}")),
+                    run.private_runs_ready
+                        .map_or(String::from("-"), |n| format!("{n:.0}")),
                     run.private_kib_end
                         .map_or(String::from("-"), |k| format!("{k:.0}")),
+                    run.private_runs_end
+                        .map_or(String::from("-"), |n| format!("{n:.0}")),
                     run.overlay_setup_ms
                         .map_or(String::from("-"), |ms| format!("{ms:.0}")),
                     run.requests_end,
@@ -943,15 +986,17 @@ exec /sbin/vivid-init
             println!(
                 "root={root:<6} fetch={label:<7} | ready_ms={} | first_command_ms={} | \
                  requests_to_ready={} | kib_to_ready={} | async_ready_at_first_command={} | \
-                 private_kib_at_ready={} | private_kib_at_end={} | overlay_setup_ms={} | \
-                 requests_at_end={} | kib_at_end={}",
+                 private_kib_at_ready={} | private_runs_at_ready={} | private_kib_at_end={} | \
+                 private_runs_at_end={} | overlay_setup_ms={} | requests_at_end={} | kib_at_end={}",
                 spread(runs, |r| r.ready_ms),
                 spread(runs, |r| r.first_ms),
                 spread(runs, |r| r.requests_ready),
                 spread(runs, |r| r.kib_ready),
                 spread(runs, |r| r.async_ready_boot),
                 optional(|r| r.private_kib_ready),
+                optional(|r| r.private_runs_ready),
                 optional(|r| r.private_kib_end),
+                optional(|r| r.private_runs_end),
                 optional(|r| r.overlay_setup_ms),
                 spread(runs, |r| r.requests_end),
                 spread(runs, |r| r.kib_end),
