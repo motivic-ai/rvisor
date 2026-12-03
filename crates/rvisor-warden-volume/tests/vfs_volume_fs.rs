@@ -639,7 +639,9 @@ impl SharedMockVolumeServer {
                 p.attr.mtime_unix_ms = now;
                 st.inodes.remove(&child_ino);
                 st.file_leases.remove(&child_ino);
-                Ok(VolumeResponse::Unit)
+                Ok(VolumeResponse::Unlinked {
+                    deleted_inode: child_ino,
+                })
             }
 
             VolumeRequest::Rename {
@@ -693,8 +695,9 @@ impl SharedMockVolumeServer {
                 np.attr.mtime_unix_ms = now;
                 let src = st.inodes.get_mut(&src_ino).unwrap();
                 src.attr.parent = new_parent;
-                Ok(VolumeResponse::Attr {
+                Ok(VolumeResponse::Renamed {
                     attr: src.attr.clone(),
+                    replaced_inode: replaced.filter(|&r| r != src_ino),
                 })
             }
 

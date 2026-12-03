@@ -584,6 +584,32 @@ impl RaftCore {
         &self.snapshot_config
     }
 
+    /// Index of the most recent decodable configuration entry in the in-memory log,
+    /// or `snapshot_index` when none is present.
+    #[inline]
+    pub fn last_config_index(&self) -> u64 {
+        self.last_config_index
+    }
+
+    /// Return the configuration in effect at `self.commit_index`.
+    pub fn committed_config(&self) -> ClusterConfig {
+        if self.last_config_index <= self.snapshot_index {
+            return self.snapshot_config.clone();
+        }
+        if self.last_config_index <= self.commit_index {
+            return self.config.clone();
+        }
+        let count = self.commit_index.saturating_sub(self.snapshot_index) as usize;
+        for entry in self.log.iter().take(count).rev() {
+            if entry.kind == EntryKind::ConfChange
+                && let Ok(decoded) = ClusterConfig::decode(&entry.payload)
+            {
+                return decoded;
+            }
+        }
+        self.snapshot_config.clone()
+    }
+
     #[inline]
     pub fn log_len(&self) -> usize {
         self.log.len()

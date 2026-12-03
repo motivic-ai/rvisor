@@ -1455,6 +1455,7 @@ mod tests {
             membership: None,
             spec_store: None,
             worker_rpc_timeout: Duration::from_secs(1),
+            worker_mtls: None,
             terminate_wait_timeout: Duration::from_secs(1),
             default_wait_timeout_ms: 1000,
             enable_batch_tier: false,

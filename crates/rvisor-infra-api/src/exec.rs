@@ -173,6 +173,7 @@ pub(crate) fn handle(
         state.worker_rpc_timeout,
         timeout,
         state.peer_key.as_ref(),
+        state.worker_mtls.as_deref(),
         &state.stop,
     ) {
         Ok(v) => v,

@@ -6,9 +6,9 @@ use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
     BinReader, BinWriter, CreateOrOpenReq, DataClient, DataError, DataLog, DataLogEntry,
     DataRaftStateMachine, DataServer, DataServerHandle, DataService, DataServiceConfig,
-    FLAG_STALE_OK, ListenEndpoint, ManualClock, ObjectKind, Opcode,
+    FLAG_STALE_OK, ListenEndpoint, LockMode, ManualClock, ObjectKind, Opcode,
 };
-use rvisor_protocol::LeaderTerm;
+use rvisor_protocol::{JobId, LeaderTerm};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -72,6 +72,8 @@ struct ScheduledLog {
     release: AtomicBool,
     subsequent_submit: AtomicBool,
     fail_serial: AtomicBool,
+    timeout_serial: AtomicBool,
+    allow_rejected_apply: AtomicBool,
     panic_before_append: AtomicBool,
     fail_barrier: AtomicBool,
     advance_after_append: AtomicBool,
@@ -184,6 +186,9 @@ impl DataLog for ScheduledLog {
             });
         }
         let index = self.append(payload)?;
+        if self.timeout_serial.swap(false, Ordering::AcqRel) {
+            return Err(DataError::Timeout("serial append timed out".into()));
+        }
         if self.advance_after_append.swap(false, Ordering::AcqRel) {
             self.term.fetch_add(1, Ordering::AcqRel);
         }
@@ -425,7 +430,12 @@ impl DataLog for ScheduledLog {
         use rvisor_infra_log::raft::StateMachine;
         let mut sm = DataRaftStateMachine::default();
         for e in self.replay_from(0)? {
-            assert!(sm.apply(e.index, e.term, &e.payload).is_empty());
+            let resp = sm.apply(e.index, e.term, &e.payload);
+            if !self.allow_rejected_apply.load(Ordering::Acquire) {
+                assert!(resp.is_empty());
+            } else {
+                assert!(sm.stopped_at().is_none());
+            }
         }
         if self.hold_snapshot.swap(false, Ordering::AcqRel) {
             self.snapshot_taken.store(true, Ordering::Release);
@@ -1845,7 +1855,7 @@ fn a_direct_opener_refuses_a_pending_name_and_confirms_after_publication() {
 }
 
 /// A forwarded add that commits once at home keeps the home's value when the forwarding
-/// member's own barrier succeeds in a later term.
+/// member's term advances while the request is in flight, without running a local barrier.
 #[test]
 fn a_forwarded_add_keeps_its_home_result_across_a_local_term_change() {
     let (home_log, home, mut at_home, _) = setup_server(ObjectKind::Counter, true, false);
@@ -1859,15 +1869,16 @@ fn a_forwarded_add_keeps_its_home_result_across_a_local_term_change() {
         .unwrap()
         .object_id;
     let before = home_log.last_index();
+    *home_log.next_action.lock().unwrap() = Action::HoldReceipt;
     let mut body = BinWriter::new();
     body.write_u64(proxy);
     body.write_i64(9);
     let add = prepared_frame(away, Opcode::CounterAdd, body.into_vec());
-    wait_for(&log.entered);
-    assert_eq!(at_home.counter_get(id, false).unwrap(), 9);
+    wait_for(&home_log.entered);
     log.term.store(2, Ordering::Release);
-    log.release.store(true, Ordering::Release);
+    home_log.release.store(true, Ordering::Release);
     assert_eq!(join(add).unwrap(), 9i64.to_le_bytes());
+    assert!(!log.entered.load(Ordering::Acquire));
     assert_eq!(
         (
             at_home.counter_get(id, false).unwrap(),
@@ -2112,6 +2123,105 @@ fn a_forwarded_fetch_keeps_its_answer_when_the_term_changes_here() {
     home.shutdown();
     assert!(answer.is_ok(), "{answer:?}");
     assert_eq!(next, 1);
+}
+
+/// A forwarded mutation is proposed, applied, and answered by its home region. Skipping the
+/// forwarding member's local barrier keeps the home region's answer (both `Ok` and a remote
+/// error) when leadership is lost here, while a local unconfirmed mutation still requires the
+/// local barrier.
+#[test]
+fn a_forwarded_add_keeps_its_answer_when_the_barrier_fails_here() {
+    let home = DataServer::bind(
+        ListenEndpoint::Tcp("127.0.0.1:0".into()),
+        Arc::new(DataService::in_memory()),
+    )
+    .unwrap()
+    .with_reaper(false)
+    .spawn();
+    let mut at_home = client(&home);
+    let (log, svc) = forwarding_member(&home);
+    let server = DataServer::bind(ListenEndpoint::Tcp("127.0.0.1:0".into()), svc)
+        .unwrap()
+        .with_reaper(false)
+        .spawn();
+
+    let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "test", "remote-counter");
+    req.consistency = rvisor_infra_data::Consistency::Global;
+    req.home_region = "local".into();
+    req.max_val = Some(10);
+    let counter = client(&server).create_or_open(&req).unwrap().object_id;
+    let counter_at_home = at_home
+        .open_object("test", "remote-counter", None)
+        .unwrap()
+        .object_id;
+
+    log.fail_barrier.store(true, Ordering::Release);
+    log.release.store(true, Ordering::Release);
+
+    // 1. Forwarded mutation succeeds at home: home's Ok answer stands without running a local barrier.
+    let mut add_ok = BinWriter::new();
+    add_ok.write_u64(counter);
+    add_ok.write_i64(5);
+    let ok_answer = join(prepared_frame(
+        server.service().clone(),
+        Opcode::CounterAdd,
+        add_ok.into_vec(),
+    ));
+    let ok_bytes = ok_answer.expect("forwarded CounterAdd must keep home's Ok answer");
+    let mut r = BinReader::new(&ok_bytes);
+    assert_eq!(r.read_i64().unwrap(), 5);
+    r.finish().unwrap();
+    assert!(
+        !log.entered.load(Ordering::Acquire),
+        "forwarded mutation must not run the forwarding member's local barrier"
+    );
+    assert_eq!(at_home.counter_get(counter_at_home, false).unwrap(), 5);
+
+    // 2. Forwarded mutation returns a deterministic error from home: home's error stands.
+    let mut add_oob = BinWriter::new();
+    add_oob.write_u64(counter);
+    add_oob.write_i64(20);
+    let err_answer = join(prepared_frame(
+        server.service().clone(),
+        Opcode::CounterAdd,
+        add_oob.into_vec(),
+    ));
+    assert!(
+        matches!(
+            err_answer,
+            Err(DataError::BoundViolated {
+                current_value: 5,
+                ..
+            })
+        ),
+        "{err_answer:?}"
+    );
+    assert!(
+        !log.entered.load(Ordering::Acquire),
+        "forwarded error must not run the forwarding member's local barrier"
+    );
+    assert_eq!(at_home.counter_get(counter_at_home, false).unwrap(), 5);
+
+    // 3. A local (non-forwarded) unconfirmed mutation still runs the local barrier and is refused.
+    let mut add_missing = BinWriter::new();
+    add_missing.write_u64(u64::MAX);
+    add_missing.write_i64(1);
+    let local_answer = join(prepared_frame(
+        server.service().clone(),
+        Opcode::CounterAdd,
+        add_missing.into_vec(),
+    ));
+    assert!(
+        matches!(local_answer, Err(DataError::NotLeader { .. })),
+        "{local_answer:?}"
+    );
+    assert!(
+        log.entered.load(Ordering::Acquire),
+        "local unconfirmed mutation must still run the local barrier"
+    );
+
+    server.shutdown();
+    home.shutdown();
 }
 
 /// The same fetch on a ring this member holds: the cursor moved here, so the read is not
@@ -2685,6 +2795,338 @@ fn cancellation_wakes_the_get_waiting_for_an_uncommitted_put() {
 #[test]
 fn close_wakes_the_get_waiting_for_an_uncommitted_put() {
     stop_get_waiting_for_uncommitted_put(false);
+}
+
+#[test]
+fn session_close_retires_ephemeral_entry_for_prepared_write() {
+    // Part of #2184:
+    // (a) Request-path CloseSession retires the session's ephemeral entries so a writer holding
+    //     an Arc<ObjectEntry> before close is refused NotFound and appends nothing after CLOSE.
+    // (b) WAL replay of WAL_CMD_SESSION_CLOSE (remove_session_objects without request-path close)
+    //     also retires the ephemeral entry atomically via retire_deleted().
+    // (c) A refused CloseSession (NotLeader before append) leaves the session & object retryable.
+    // (d) A timed-out CloseSession marks affected entries DeleteUnconfirmed (blocking a held
+    //     writer with Timeout and appending nothing) while keeping CloseSession retryable.
+    let (log, server, mut c, _) = setup(ObjectKind::Dict);
+
+    // (a) Request-path close_session.
+    let (sid_a, _) = c.open_session(60_000, "close-req").unwrap();
+    let oid_a = c
+        .create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Dict, "test", sid_a))
+        .unwrap()
+        .object_id;
+    let put_a = prepared_dict_put(&server, oid_a);
+    wait_for(&log.entered);
+    assert_eq!(c.close_session(sid_a).unwrap(), 1);
+    let end_a = log.last_index();
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(put_a), Err(DataError::NotFound(_))));
+    assert_eq!(
+        log.last_index(),
+        end_a,
+        "no write may be appended after request-path SESSION_CLOSE"
+    );
+
+    // (b) Replay-path WAL_CMD_SESSION_CLOSE (snapshot=false so settle_catalog does not resync).
+    log.entered.store(false, Ordering::Release);
+    log.release.store(false, Ordering::Release);
+    let (sid_b, _) = c.open_session(60_000, "close-replay").unwrap();
+    let oid_b = c
+        .create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Dict, "test", sid_b))
+        .unwrap()
+        .object_id;
+    let put_b = prepared_dict_put(&server, oid_b);
+    wait_for(&log.entered);
+    let mut close_wal = BinWriter::with_capacity(16);
+    close_wal.write_u8(23); // WAL_CMD_SESSION_CLOSE
+    close_wal.write_u64(sid_b);
+    let close_idx_b = log.append(close_wal.as_slice()).unwrap();
+    assert_eq!(recover(&server), close_idx_b);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(put_b), Err(DataError::NotFound(_))));
+    assert_eq!(
+        log.last_index(),
+        close_idx_b,
+        "no write may be appended after replayed SESSION_CLOSE"
+    );
+
+    // (c) Refused CloseSession (NotLeader before append) leaves session & object live/retryable.
+    let (sid_c, _) = c.open_session(60_000, "close-refused").unwrap();
+    let oid_c = c
+        .create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Dict, "test", sid_c))
+        .unwrap()
+        .object_id;
+    log.fail_serial.store(true, Ordering::Release);
+    assert!(matches!(
+        c.close_session(sid_c),
+        Err(DataError::NotLeader { .. })
+    ));
+    // Object is still writable and session is still closeable.
+    c.dict_put(oid_c, &[("k", "v")], true).unwrap();
+    assert_eq!(c.close_session(sid_c).unwrap(), 1);
+
+    // (d) Timed-out CloseSession marks entries DeleteUnconfirmed, blocking a held writer while
+    //     allowing CloseSession to be retried cleanly.
+    log.entered.store(false, Ordering::Release);
+    log.release.store(false, Ordering::Release);
+    let (sid_d, _) = c.open_session(60_000, "close-timeout").unwrap();
+    let oid_d = c
+        .create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Dict, "test", sid_d))
+        .unwrap()
+        .object_id;
+    let put_d = prepared_dict_put(&server, oid_d);
+    wait_for(&log.entered);
+    log.timeout_serial.store(true, Ordering::Release);
+    assert!(matches!(c.close_session(sid_d), Err(DataError::Timeout(_))));
+    let end_d = log.last_index();
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(put_d), Err(DataError::Timeout(_))));
+    assert_eq!(
+        log.last_index(),
+        end_d,
+        "no write may be appended after timed-out SESSION_CLOSE"
+    );
+    // Retrying CloseSession succeeds and unlinks the object.
+    assert_eq!(c.close_session(sid_d).unwrap(), 1);
+}
+
+#[test]
+fn session_expiry_and_supersession_retire_ephemeral_entries() {
+    // Part of #2184: both session expiry (tick_reaper) and fenced-session supersession
+    // (request path and WAL replay path) retire unlinked ephemeral entries so a held
+    // Arc<ObjectEntry> cannot write through them.
+    let (log, server, mut c, _) = setup(ObjectKind::Dict);
+
+    // (a) Session expiry via tick_reaper.
+    let (sid_exp, _) = c.open_session(5_000, "expiring").unwrap();
+    let oid_exp = c
+        .create_or_open(&CreateOrOpenReq::ephemeral(
+            ObjectKind::Dict,
+            "test",
+            sid_exp,
+        ))
+        .unwrap()
+        .object_id;
+    let put_exp = prepared_dict_put(&server, oid_exp);
+    wait_for(&log.entered);
+    log.clock_ms.fetch_add(10_000, Ordering::AcqRel);
+    server.service().tick_reaper();
+    let end_exp = log.last_index();
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(put_exp), Err(DataError::NotFound(_))));
+    assert_eq!(
+        log.last_index(),
+        end_exp,
+        "no write may be appended after session expiry"
+    );
+
+    // (b) Request-path fenced-session supersession.
+    log.entered.store(false, Ordering::Release);
+    log.release.store(false, Ordering::Release);
+    let job_a = JobId::new(1, 41);
+    let (sid_f1, _) = c.session_open_fenced(60_000, job_a, 1, 1).unwrap();
+    let oid_f1 = c
+        .create_or_open(&CreateOrOpenReq::ephemeral(
+            ObjectKind::Dict,
+            "test",
+            sid_f1,
+        ))
+        .unwrap()
+        .object_id;
+    let put_f1 = prepared_dict_put(&server, oid_f1);
+    wait_for(&log.entered);
+    let (_sid_f2, _) = c.session_open_fenced(60_000, job_a, 1, 2).unwrap();
+    let end_f1 = log.last_index();
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(put_f1), Err(DataError::NotFound(_))));
+    assert_eq!(
+        log.last_index(),
+        end_f1,
+        "no write may be appended after fenced-session supersession"
+    );
+
+    // (c) Replay-path fenced-session supersession (apply_session_open_fenced on WAL replay).
+    log.entered.store(false, Ordering::Release);
+    log.release.store(false, Ordering::Release);
+    let job_b = JobId::new(1, 42);
+    let (sid_r1, _) = c.session_open_fenced(60_000, job_b, 1, 1).unwrap();
+    let oid_r1 = c
+        .create_or_open(&CreateOrOpenReq::ephemeral(
+            ObjectKind::Dict,
+            "test",
+            sid_r1,
+        ))
+        .unwrap()
+        .object_id;
+    let put_r1 = prepared_dict_put(&server, oid_r1);
+    wait_for(&log.entered);
+    let mut open_fenced_wal = BinWriter::with_capacity(64);
+    open_fenced_wal.write_u8(24); // WAL_CMD_SESSION_OPEN_FENCED
+    open_fenced_wal.write_u64(sid_r1 + 100);
+    open_fenced_wal.write_u64(60_000);
+    open_fenced_wal.write_u64(100_000);
+    open_fenced_wal.write_u16(job_b.shard);
+    open_fenced_wal.write_u64(job_b.sequence);
+    open_fenced_wal.write_u64(1); // incarnation
+    open_fenced_wal.write_u64(2); // epoch
+    open_fenced_wal.write_u64(11_000);
+    let superseded_idx = log.append(open_fenced_wal.as_slice()).unwrap();
+    assert_eq!(recover(&server), superseded_idx);
+    log.release.store(true, Ordering::Release);
+    assert!(matches!(join(put_r1), Err(DataError::NotFound(_))));
+    assert_eq!(
+        log.last_index(),
+        superseded_idx,
+        "no write may be appended after replayed fenced-session supersession"
+    );
+}
+
+#[test]
+fn session_bound_create_racing_close_cannot_resurrect_object() {
+    // Part of #2184:
+    // (a) Request-side: session-bound CREATE paused right before its WAL_CMD_CREATE_OBJECT append
+    //     is serialized with CloseSession so CLOSE commits after CREATE and removes the object
+    //     both live and after forced snapshot recovery.
+    // (b) Replay-side: WAL_CMD_CREATE_OBJECT for an already-closed session is rejected during
+    //     replicated WAL replay and never resurrects the object on forced recovery.
+    let (log, server, mut c, _) = setup_catalog(ObjectKind::Counter, true);
+
+    // (a) Request-side race: pause CREATE at append_for_term while CloseSession arrives.
+    let (sid_a, _) = c.open_session(60_000, "create-race").unwrap();
+    log.hold_serial.store(true, Ordering::Release);
+    let mut creator = client(&server);
+    let create = thread::spawn(move || {
+        creator.create_or_open(&CreateOrOpenReq::ephemeral(
+            ObjectKind::Counter,
+            "test",
+            sid_a,
+        ))
+    });
+    wait_for(&log.entered);
+
+    let mut closer = client(&server);
+    let close = thread::spawn(move || closer.close_session(sid_a));
+    // CloseSession must wait for the in-flight session-bound CREATE rather than closing out from
+    // under it and leaving a stray CREATE behind CLOSE.
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        !close.is_finished(),
+        "CloseSession must serialize behind an in-flight session-bound CREATE"
+    );
+
+    log.release.store(true, Ordering::Release);
+    let oid_a = join(create).unwrap().object_id;
+    assert_eq!(join(close).unwrap(), 1);
+    assert!(matches!(
+        c.counter_get(oid_a, false),
+        Err(DataError::NotFound(_))
+    ));
+    // Forced snapshot/log recovery must NOT resurrect oid_a.
+    recover(&server);
+    assert!(matches!(
+        c.counter_get(oid_a, false),
+        Err(DataError::NotFound(_))
+    ));
+
+    // (b) Replay-side: WAL_CMD_CREATE_OBJECT after WAL_CMD_SESSION_CLOSE is rejected.
+    log.allow_rejected_apply.store(true, Ordering::Release);
+    let (sid_b, _) = c.open_session(60_000, "create-replay-orphan").unwrap();
+    assert_eq!(c.close_session(sid_b).unwrap(), 0);
+    let orphan_oid = 9_999u64;
+    let mut req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "test", sid_b);
+    req.durable_default = true;
+    req.home_region = DataServiceConfig::default().region_name;
+    let mut create_wal = BinWriter::with_capacity(128);
+    create_wal.write_u8(1); // WAL_CMD_CREATE_OBJECT
+    create_wal.write_u64(orphan_oid);
+    req.encode(&mut create_wal);
+    create_wal.write_u128(0);
+    create_wal.write_u128(0);
+    log.append(create_wal.as_slice()).unwrap();
+
+    recover(&server);
+    assert!(
+        matches!(
+            c.counter_get(orphan_oid, false),
+            Err(DataError::NotFound(_))
+        ),
+        "replayed WAL_CMD_CREATE_OBJECT for a closed session must not resurrect the object"
+    );
+}
+
+#[test]
+fn session_bound_lock_acquire_racing_close_cannot_grant_orphaned_lock() {
+    // Part of #2184:
+    // (a) Request-side: session-bound LockAcquire paused right before WAL_CMD_LOCK_GRANT append
+    //     is serialized with CloseSession so CLOSE runs after GRANT and releases the lock both
+    //     live and after forced snapshot recovery.
+    // (b) Replay-side: WAL_CMD_LOCK_GRANT for an already-closed session is rejected during
+    //     replicated WAL replay and never leaves an orphaned lock held live or after recovery.
+    let (log, server, mut c, lock_oid) = setup_catalog(ObjectKind::Lock, true);
+
+    // (a) Request-side race: pause LockAcquire at append_for_term while CloseSession arrives.
+    let (sid_a, _) = c.open_session(60_000, "lock-race").unwrap();
+    let holder_a = format!("session:{sid_a}:worker");
+    log.hold_serial.store(true, Ordering::Release);
+    let mut acquirer = client(&server);
+    let holder_a_clone = holder_a.clone();
+    let acquire = thread::spawn(move || {
+        acquirer.lock_acquire(lock_oid, &holder_a_clone, LockMode::Exclusive, 60_000, 0)
+    });
+    wait_for(&log.entered);
+
+    let mut closer = client(&server);
+    let close = thread::spawn(move || closer.close_session(sid_a));
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        !close.is_finished(),
+        "CloseSession must serialize behind an in-flight session-bound LockAcquire"
+    );
+
+    log.release.store(true, Ordering::Release);
+    let granted = join(acquire).unwrap();
+    join(close).unwrap();
+    assert!(
+        c.lock_check(lock_oid, &holder_a, granted.fencing_token)
+            .is_err(),
+        "lock must be released live after serialized CloseSession"
+    );
+    recover(&server);
+    assert!(
+        c.lock_check(lock_oid, &holder_a, granted.fencing_token)
+            .is_err(),
+        "lock must remain released after forced snapshot recovery"
+    );
+
+    // (b) Replay-side: WAL_CMD_LOCK_GRANT after WAL_CMD_SESSION_CLOSE is rejected.
+    log.allow_rejected_apply.store(true, Ordering::Release);
+    let (sid_b, _) = c.open_session(60_000, "lock-replay-orphan").unwrap();
+    assert_eq!(c.close_session(sid_b).unwrap(), 0);
+    let holder_b = format!("session:{sid_b}:orphan");
+    let mut grant_wal = BinWriter::with_capacity(64 + holder_b.len());
+    grant_wal.write_u8(14); // WAL_CMD_LOCK_GRANT
+    grant_wal.write_u64(lock_oid);
+    grant_wal.write_str(&holder_b);
+    grant_wal.write_u8(LockMode::Exclusive as u8);
+    grant_wal.write_u64(60_000);
+    grant_wal.write_u64(1_000);
+    log.append(grant_wal.as_slice()).unwrap();
+
+    recover(&server);
+    // Expected next token if the orphaned grant had applied would be granted.fencing_token + 1.
+    assert!(
+        c.lock_check(lock_oid, &holder_b, granted.fencing_token + 1)
+            .is_err(),
+        "replayed WAL_CMD_LOCK_GRANT for a closed session must be rejected"
+    );
+    // Another holder can acquire the lock immediately with no contention.
+    let fresh = c
+        .lock_acquire(lock_oid, "fresh-holder", LockMode::Exclusive, 60_000, 0)
+        .unwrap();
+    assert!(
+        c.lock_check(lock_oid, "fresh-holder", fresh.fencing_token)
+            .is_ok()
+    );
 }
 
 fn run_zero_wait_actor_refusal_schedule(with_sweep: bool) -> Result<(), DataError> {
