@@ -1332,9 +1332,10 @@ mod tests {
     const HANG: Duration = Duration::from_secs(60);
 
     /// Fails the first connection's start and keeps its stream open until the accept loop ends.
-    /// Later handlers start as in production; `done` hears when each has returned.
+    /// Later handlers start as in production; `done` hears whether each returned without
+    /// panicking.
     fn fail_first_handler(
-        done: mpsc::Sender<()>,
+        done: mpsc::Sender<bool>,
     ) -> impl FnMut(SniConnection) -> io::Result<JoinHandle<()>> + Send + 'static {
         let mut held = Vec::new();
         move |conn| {
@@ -1342,12 +1343,16 @@ mod tests {
                 held.push(conn.client);
                 return Err(io::Error::other("injected handler start failure"));
             }
-            let handler = conn.spawn()?;
+            // The watcher starts first, so that an error here still means no handler started.
+            let (give, take) = mpsc::channel::<JoinHandle<()>>();
             let done = done.clone();
-            thread::Builder::new().spawn(move || {
-                let _ = handler.join();
-                let _ = done.send(());
-            })
+            let watcher = thread::Builder::new().spawn(move || {
+                if let Ok(handler) = take.recv() {
+                    let _ = done.send(handler.join().is_ok());
+                }
+            })?;
+            let _ = give.send(conn.spawn()?);
+            Ok(watcher)
         }
     }
 
@@ -1415,7 +1420,11 @@ mod tests {
         );
         let (done, handler_done) = mpsc::channel();
         let mut proxy = SniProxyServer::start_with_spawn(
-            SniProxyConfig::default(),
+            SniProxyConfig {
+                hello_read_timeout: HANG,
+                backend_connect_timeout: HANG,
+                ..Default::default()
+            },
             directory,
             fail_first_handler(done),
         )
@@ -1442,7 +1451,7 @@ mod tests {
         client.read_to_end(&mut reply).unwrap();
         assert_eq!(reply, b"ok");
 
-        handler_done.recv_timeout(HANG).unwrap();
+        assert!(handler_done.recv_timeout(HANG).unwrap(), "handler panicked");
         assert_eq!(proxy.active_connections(), 0);
         let metrics = proxy.metrics();
         assert_eq!(metrics.connections_accepted, 2);
