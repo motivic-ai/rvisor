@@ -715,11 +715,11 @@ fn job_control_ptrace_stop_after_the_continue_keeps_its_sigcont() {
     assert_eq!(left, (true, true, false));
 }
 
-/// A stop signal the tracer supplies on resume is delivered, not generated, while the
-/// tracee does not block it: the `SIGCONT` is queued after it. One the tracee blocks is
-/// generated afresh and discards the `SIGCONT`. Schedules from the kernel lead's reviewer.
+/// A stop signal the tracer supplies on resume is not one generated for the group: the
+/// `SIGCONT` is queued after it, whether the tracee blocks the stop signal or ignores it,
+/// as on `main`. Schedules from the kernel lead's reviewer.
 #[test]
-fn job_control_stop_signal_from_the_tracer_discards_the_sigcont_only_when_blocked() {
+fn job_control_stop_signal_from_the_tracer_keeps_the_delayed_sigcont() {
     let resumed_with_tstp = |blocked: bool| {
         continue_held_after_its_report(|tasks, parent, child, thread| {
             let tg = child.thread_group;
@@ -749,7 +749,7 @@ fn job_control_stop_signal_from_the_tracer_discards_the_sigcont_only_when_blocke
         })
     };
     assert_eq!(resumed_with_tstp(false), (true, false, false));
-    assert_eq!(resumed_with_tstp(true), (false, false, false));
+    assert_eq!(resumed_with_tstp(true), (true, false, false));
 }
 
 /// The parent can collect the continue, and has its `SIGCHLD`, before a thread of the

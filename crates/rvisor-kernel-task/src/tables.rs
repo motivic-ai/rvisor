@@ -2441,9 +2441,8 @@ impl TaskTables {
         self.send_signal(tg, None, info, None, false, thread)
     }
 
-    /// The signal a tracer supplies when it resumes `tg` (Linux `ptrace_signal`): a
-    /// thread that does not block it takes it as delivered, with no job-control effect;
-    /// one that every thread blocks is generated afresh.
+    /// The signal a tracer supplies when it resumes `tg`: sent as any group signal, but
+    /// not counted as a stop signal generated for the group.
     pub(crate) fn queue_tracer_signal(
         &self,
         tg: Handle<ThreadGroup>,
@@ -2479,12 +2478,16 @@ impl TaskTables {
 
         let mut discarded = Vec::new();
         let mut tg_guard = self.signal_guard(tg, task)?;
-        let job_control = force_was_blocked.is_none()
-            && is_job_control_signal(signo)
-            && !(from_tracer && self.some_thread_unblocks(&tg_guard, signo));
+        let job_control = force_was_blocked.is_none() && is_job_control_signal(signo);
         let mut discarded_since = false;
         if job_control
-            && self.prepare_job_control_signal(&mut tg_guard, signo, thread, &mut discarded)
+            && self.prepare_job_control_signal(
+                &mut tg_guard,
+                signo,
+                !from_tracer,
+                thread,
+                &mut discarded,
+            )
         {
             // This sender ended a stop: the parent learns of it before a thread can take the signal.
             let stops_before = self.stop_generation(tg);
@@ -2538,28 +2541,6 @@ impl TaskTables {
             return Err(Errno::ESRCH);
         }
         Ok(tg_guard)
-    }
-
-    fn some_thread_unblocks(&self, tg_guard: &RowWriteGuard<'_, ThreadGroup>, signo: i32) -> bool {
-        let mut cur = tg_guard.read(&self.tg_tasks).head;
-        while cur.is_valid() {
-            if self
-                .task_atomics
-                .get_guarded(&self.tasks, cur)
-                .is_some_and(|a| {
-                    !SigSet(a.blocked_mask.load(Ordering::Acquire))
-                        .without_uncatchable()
-                        .contains(signo)
-                })
-            {
-                return true;
-            }
-            cur = self
-                .task_tg_links
-                .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, cur)
-                .map_or(Handle::INVALID, |l| l.next);
-        }
-        false
     }
 
     fn stop_generation(&self, tg: Handle<ThreadGroup>) -> u64 {
@@ -2815,13 +2796,14 @@ impl TaskTables {
         &self,
         tg_guard: &mut RowWriteGuard<'_, ThreadGroup>,
         signo: i32,
+        generated: bool,
         thread: &RegisteredThread,
         discarded: &mut Vec<Handle<SignalQueueItem>>,
     ) -> bool {
         let tg = tg_guard.handle();
         if signo != SIGCONT {
             self.discard_signal_in_group_locked(tg_guard, tg, SIGCONT, thread, discarded);
-            if let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
+            if generated && let Some(a) = self.tg_atomics.get_guarded(&self.thread_groups, tg) {
                 a.stop_generation.fetch_add(1, Ordering::Relaxed);
             }
             return false;
