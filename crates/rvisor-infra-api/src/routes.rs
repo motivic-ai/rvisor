@@ -1280,15 +1280,26 @@ pub(crate) struct RoutedCreateResult {
     pub(crate) verified_dedup_status: Option<JobQueryStatus>,
 }
 
+pub(crate) const RESUME_MISSING_SNAPSHOT_MSG: &str =
+    "manifest_digest is required to resume a stopped sandbox with no current snapshot";
+
+pub(crate) fn is_resume_missing_manifest_error(msg: &str) -> bool {
+    msg.starts_with("resume precondition failed")
+        && msg.ends_with("a resume must name its manifest")
+}
+
 pub(crate) enum RoutedCreateError {
     RequestExpired(HttpResponse),
+    ResumeMissingManifest(HttpResponse),
     Response(HttpResponse),
 }
 
 impl RoutedCreateError {
     pub(crate) fn into_response(self) -> HttpResponse {
         match self {
-            Self::RequestExpired(resp) | Self::Response(resp) => resp,
+            Self::RequestExpired(resp)
+            | Self::ResumeMissingManifest(resp)
+            | Self::Response(resp) => resp,
         }
     }
 }
@@ -1441,6 +1452,8 @@ where
             let resp = map_log_create_error(&log_msg, wants_json);
             if log_msg.starts_with("request expired:") {
                 Err(RoutedCreateError::RequestExpired(resp))
+            } else if is_resume_missing_manifest_error(&log_msg) {
+                Err(RoutedCreateError::ResumeMissingManifest(resp))
             } else {
                 Err(RoutedCreateError::Response(resp))
             }
@@ -1747,7 +1760,9 @@ fn create_sandbox(
     {
         return HttpResponse::error(wants_json, 400, "Bad Request", "invalid_request", &msg);
     }
+    let mut missing_snapshot = false;
     if let Some(t) = resumed {
+        missing_snapshot = t.missing_current_snapshot(&job_req);
         job_req = match t.apply(job_req) {
             Ok(req) => req,
             Err(refusal) => return not_resumable_response(refusal, wants_json),
@@ -1867,6 +1882,9 @@ fn create_sandbox(
         },
     ) {
         Ok(res) => res,
+        Err(RoutedCreateError::ResumeMissingManifest(_)) if missing_snapshot => {
+            return not_resumable_response(RESUME_MISSING_SNAPSHOT_MSG, wants_json);
+        }
         Err(err) => return err.into_response(),
     };
     let (outcome, verified_dedup_status) = (submitted.outcome, submitted.verified_dedup_status);
@@ -3731,6 +3749,14 @@ fn not_resumable_response(msg: &str, wants_json: bool) -> HttpResponse {
 }
 
 impl ResumeTarget {
+    /// True when the job was observed stopped with no current-incarnation snapshot and the
+    /// caller omitted `manifest_digest`. Letting the create reach the log with a zero digest
+    /// allows an accepted retry to replay from dedup while a fresh request is refused by the
+    /// log and mapped back to `RESUME_MISSING_SNAPSHOT_MSG`.
+    pub(crate) fn missing_current_snapshot(&self, req: &JobCreateRequest) -> bool {
+        self.stopped && self.last_snapshot.is_none() && req.manifest_digest == [0; 32]
+    }
+
     /// A resume keeps the job's owner, kind, tier and limits, and asks the scheduler for the
     /// worker it last ran on first (then that worker's AZ, then its region).
     pub(crate) fn apply(
@@ -3739,10 +3765,11 @@ impl ResumeTarget {
     ) -> Result<JobCreateRequest, &'static str> {
         let prev = self.prev;
         runtime_resumable(prev.runtime)?;
-        if self.stopped && req.manifest_digest == [0; 32] {
-            req.manifest_digest = self.last_snapshot.ok_or(
-                "manifest_digest is required to resume a stopped sandbox with no current snapshot",
-            )?;
+        if self.stopped
+            && req.manifest_digest == [0; 32]
+            && let Some(digest) = self.last_snapshot
+        {
+            req.manifest_digest = digest;
         }
         Ok(JobCreateRequest {
             kind: prev.kind,

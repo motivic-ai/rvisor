@@ -2215,7 +2215,9 @@ fn spawn_one_replica_slot(
     ) {
         Ok(res) => res,
         Err(RoutedCreateError::RequestExpired(_)) => return Ok(PendingSlotOutcome::SkipSlot),
-        Err(RoutedCreateError::Response(resp)) => return Err(resp),
+        Err(RoutedCreateError::ResumeMissingManifest(resp) | RoutedCreateError::Response(resp)) => {
+            return Err(resp);
+        }
     };
     if res
         .verified_dedup_status
