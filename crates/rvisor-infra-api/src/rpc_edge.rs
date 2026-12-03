@@ -47,8 +47,9 @@ use crate::directory::{DirectoryError, normalize_dns_label, private_network_id};
 use crate::http::trim_ascii_ows;
 use crate::routes::{
     ApiState, DEFAULT_CPU_MILLIS, DEFAULT_DEADLINE_OFFSET_MS, DEFAULT_MEMORY_MIB,
-    DEFAULT_TENANT_ID, SnapshotOpError, TerminateOpError, VIVID_NO_CHECKPOINT, execute_snapshot,
-    execute_terminate, extract_placement_ids, generate_request_id, job_tier_str, manifest_allowed,
+    DEFAULT_TENANT_ID, RESUME_MISSING_SNAPSHOT_MSG, SnapshotOpError, TerminateOpError,
+    VIVID_NO_CHECKPOINT, execute_snapshot, execute_terminate, extract_placement_ids,
+    generate_request_id, is_resume_missing_manifest_error, job_tier_str, manifest_allowed,
     manifest_not_found, now_unix_ms, resume_target, served_job_policy, validate_sandbox_create,
 };
 use crate::tenancy::{AuthIdentity, QuotaDenial, scope_request_id_for_tenant};
@@ -235,6 +236,7 @@ impl ApiRpcHandler {
             attribution_id: [0; 16],
             origin_request_id: [0; 16],
         };
+        let mut missing_snapshot = false;
         if req.mode == CreateMode::Resume {
             let target = resume_target(&self.state, auth, req.job_id)
                 .map_err(|e| RpcError::new(StatusCode::Unavailable, e.message))?
@@ -244,6 +246,7 @@ impl ApiRpcHandler {
                         format!("sandbox {} not found", req.job_id),
                     )
                 })?;
+            missing_snapshot = target.missing_current_snapshot(&job_req);
             job_req = target
                 .apply(job_req)
                 .map_err(|msg| RpcError::new(StatusCode::InvalidArgument, msg))?;
@@ -331,7 +334,15 @@ impl ApiRpcHandler {
                     reservation.commit(out.job_id, out.deduplicated);
                     (out, dedup_status)
                 }
-                Ok(Err(log_msg)) => return Err(map_log_create_error_rpc(&log_msg)),
+                Ok(Err(log_msg)) => {
+                    if missing_snapshot && is_resume_missing_manifest_error(&log_msg) {
+                        return Err(RpcError::new(
+                            StatusCode::InvalidArgument,
+                            RESUME_MISSING_SNAPSHOT_MSG,
+                        ));
+                    }
+                    return Err(map_log_create_error_rpc(&log_msg));
+                }
                 Err(err) => return Err(RpcError::new(StatusCode::Unavailable, err.message)),
             };
 
