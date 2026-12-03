@@ -304,7 +304,7 @@ fn supervise<'scope>(
             Err(err) => return failed_agent_start(server, &mut machine, &err.to_string()),
         }
     } else {
-        server.notify_ready().map_err(MonitorError::Control)?;
+        notify_ready(server, &mut machine)?;
         None
     };
 
@@ -370,7 +370,7 @@ fn supervise<'scope>(
         if let Some(session) = &mut agent {
             match session.poll(server) {
                 Ok(true) => {
-                    server.notify_ready().map_err(MonitorError::Control)?;
+                    notify_ready(server, &mut machine)?;
                     startup = None;
                 }
                 Ok(false) => {}
@@ -430,6 +430,17 @@ fn supervise<'scope>(
     journal_res?;
     Ok(MonitorOutcome {
         exit_record: Some(record),
+    })
+}
+
+fn notify_ready(
+    server: &WardenControlServer,
+    machine: &mut HostMachine,
+) -> Result<(), MonitorError> {
+    server.notify_ready().map_err(|err| {
+        let _ = machine.stop();
+        server.shutdown();
+        MonitorError::Control(err)
     })
 }
 
