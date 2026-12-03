@@ -97,6 +97,10 @@ jobs:
             echo "warm=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: "Diagnostic #2472: tracked files against the index, after the checkout"
+        run: |
+          bash .github/scripts/verify-tree.sh after-checkout
+
       - name: Read pinned Rust toolchain from rust-toolchain.toml
         id: toolchain
         run: |
@@ -192,6 +196,12 @@ jobs:
           fi
           cargo xtask check
 
+      - name: "Diagnostic #2472: tracked files against the index, after the checks"
+        if: steps.shards.outputs.covered != 'true'
+        run: |
+          bash .github/scripts/verify-tree.sh after-checks
+          bash .github/scripts/verify-tree.sh after-checks drop
+
       - name: Build musl-static arm64 and x86_64 gate fixtures
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.warden != 'false')
         run: cargo xtask fixtures --arch all
@@ -273,6 +283,13 @@ jobs:
           sudo sysctl -w vm.unprivileged_userfaultfd=1 || true
           echo "vm.unprivileged_userfaultfd: $(cat /proc/sys/vm/unprivileged_userfaultfd 2> /dev/null || echo absent)"
 
+      - name: "Diagnostic #2472: tracked files against the index, before the tests"
+        if: steps.shards.outputs.covered != 'true'
+        run: |
+          bash .github/scripts/verify-tree.sh before-tests
+          bash .github/scripts/verify-tree.sh before-tests drop
+          bash .github/scripts/verify-tree.sh before-tests sync-drop
+
       - name: Run default workspace tests (main stays green)
         if: steps.shards.outputs.covered != 'true' && (steps.plan.outputs.tests != 'none')
         timeout-minutes: 20
@@ -308,6 +325,12 @@ jobs:
             extra=(-E "$filter")
           fi
           cargo nextest run --no-tests=pass --test-threads ${RVISOR_TEST_THREADS:-${{ matrix.nextest_threads }}} --status-level fail --final-status-level slow ${{ steps.plan.outputs.tests }} "${extra[@]}"
+
+      - name: "Diagnostic #2472: tracked files against the index, after the tests"
+        if: always() && steps.shards.outputs.covered != 'true'
+        run: |
+          bash .github/scripts/verify-tree.sh after-tests
+          bash .github/scripts/verify-tree.sh after-tests drop
 
       - name: Run doc tests (main pushes only)
         if: (github.ref == 'refs/heads/main' || inputs.main_steps == true) && steps.plan.outputs.tests != 'none'
