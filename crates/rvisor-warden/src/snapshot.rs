@@ -150,6 +150,7 @@ pub(crate) struct LiveSnapshotState<P: Platform + 'static> {
     pub(crate) profile_recorder: Option<Arc<BlobProfileRecorder>>,
     pub(crate) backings: Vec<Arc<SnapshotExtentBacking>>,
     pub(crate) fs_guard: FsSnapshotGuard,
+    pub(crate) signal_delivery_lock: Arc<Mutex<()>>,
     pub(crate) exec_env: Vec<u8>,
     pub(crate) guest_cpu: Option<GuestCpuFeatures>,
     #[cfg(test)]
@@ -181,7 +182,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
         // Phase 1 (STW): exclude host exec, upgrade Weak<MmManager>, pause guest,
         // resolve all live AddressSpaces *under STW* (preventing races with concurrent
         // exit, clone/fork, or `execve` AS swaps), write-protect & freeze extents,
-        // capture `RVPT0001` task tree + `RVFS0001` VFS/FDs + `/proc` metadata +
+        // capture `RVPT0002` task tree + `RVFS0001` VFS/FDs + `/proc` metadata +
         // `/run/rvisor` guestfs state, resume guest immediately, then drop `mm` and
         // `gate` before hashing/uploading.
         let (frozen, _commit) = 'phase1: {
@@ -386,7 +387,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 frozen.set_volume_mounts(volume_mounts_captured);
             }
 
-            // Capture `RVPT0001` (multi-thread/multi-process task tree) and `RVFS0001`
+            // Capture `RVPT0002` (multi-thread/multi-process task tree) and `RVFS0001`
             // (mutable TmpFs + FsContexts + FdTables + pipes/eventfd/epoll + console FDs +
             // `/proc/<tgid>` metadata) while the world is still stopped under STW.
             let companion_start = rvisor_kernel_core::host().monotonic_nanos();
@@ -402,9 +403,14 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                 let mut fd_tables_owned: Vec<(u32, Arc<FdTable>)> = Vec::new();
                 let mut next_ft_id: u32 = 1;
 
-                // Hold the console pump's `io_lock` once across both `RVPT0001` and
+                // Hold the console pump's `io_lock` once across both `RVPT0002` and
                 // `RVFS0001` capture (flushing any queued resize first) so no pump
-                // event can mutate the PTY or deliver a signal between them.
+                // event can mutate the PTY or deliver a signal between them. The signal
+                // sink's delivery lock keeps a host notice from ending a stop meanwhile.
+                let signal_delivery = self
+                    .signal_delivery_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let tty_io_guard = self.fs_guard.quiesce_tty_for_snapshot(&thread);
 
                 let task_tree = self
@@ -448,7 +454,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                     })
                     .map_err(|err| {
                         SnapshotError::InvalidArgument(format!(
-                            "live snapshot RVPT0001 capture failed: {err}"
+                            "live snapshot RVPT0002 capture failed: {err}"
                         ))
                     })?;
 
@@ -520,6 +526,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                     hook();
                 }
                 drop(tty_io_guard);
+                drop(signal_delivery);
 
                 // The guest's starting environment also applies to exec after a restore.
                 if !self.exec_env.is_empty() {
@@ -728,7 +735,10 @@ mod tests {
         fn write_console(&self, _: &[u8]) {}
     }
 
-    struct DummyPlatform;
+    #[derive(Default)]
+    struct DummyPlatform {
+        on_kick: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    }
     impl Platform for DummyPlatform {
         fn caps(&self) -> PlatformCaps {
             PlatformCaps {
@@ -782,6 +792,9 @@ mod tests {
             Ok(())
         }
         fn kick(&self, _: VcpuId) -> Result<(), PlatformError> {
+            if let Some(probe) = self.on_kick.get() {
+                probe();
+            }
             Ok(())
         }
         fn set_dirty_tracking(&self, _: bool) -> Result<(), PlatformError> {
@@ -803,7 +816,7 @@ mod tests {
             let q = QuiescenceDomain::new();
             let ts = TableSet::new(Arc::clone(&q));
             let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
-            let plat = Arc::new(DummyPlatform);
+            let plat = Arc::new(DummyPlatform::default());
             let mm = Arc::new(
                 MmManager::new(
                     &ts,
@@ -831,6 +844,7 @@ mod tests {
                 vdso: None,
                 profile_recorder: None,
                 backings: Vec::new(),
+                signal_delivery_lock: Arc::default(),
                 fs_guard: FsSnapshotGuard::detached(),
                 exec_env: Vec::new(),
                 guest_cpu: None,
@@ -880,7 +894,7 @@ mod tests {
             let q = QuiescenceDomain::new();
             let ts = TableSet::new(Arc::clone(&q));
             let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
-            let plat = Arc::new(DummyPlatform);
+            let plat = Arc::new(DummyPlatform::default());
             let mm = Arc::new(
                 MmManager::new(
                     &ts,
@@ -914,6 +928,7 @@ mod tests {
                 vdso: None,
                 profile_recorder: None,
                 backings: Vec::new(),
+                signal_delivery_lock: Arc::default(),
                 fs_guard: FsSnapshotGuard::detached(),
                 exec_env: Vec::new(),
                 guest_cpu: None,
@@ -964,7 +979,7 @@ mod tests {
             let q = QuiescenceDomain::new();
             let ts = TableSet::new(Arc::clone(&q));
             let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
-            let plat = Arc::new(DummyPlatform);
+            let plat = Arc::new(DummyPlatform::default());
             let mm = Arc::new(
                 MmManager::new(
                     &ts,
@@ -1154,6 +1169,7 @@ mod tests {
                 vdso: None,
                 profile_recorder: None,
                 backings: Vec::new(),
+                signal_delivery_lock: Arc::default(),
                 fs_guard: FsSnapshotGuard::with_tty_quiesce_for_test(
                     &vfs, fs_ctx, &guest_fds, pty_id, quiesce,
                 ),
@@ -1173,7 +1189,7 @@ mod tests {
 
             assert!(
                 task_saw_locked.load(Ordering::SeqCst),
-                "io_lock must already be held during RVPT0001 task tree capture"
+                "io_lock must already be held during RVPT0002 task tree capture"
             );
             assert!(
                 vfs_saw_locked.load(Ordering::SeqCst),
@@ -1184,7 +1200,7 @@ mod tests {
                 "io_lock must be released after snapshot_live finishes"
             );
 
-            // Verify the queued resize (44x123) was applied under io_lock before RVPT0001
+            // Verify the queued resize (44x123) was applied under io_lock before RVPT0002
             // and RVFS0001 capture: both winsize and SIGWINCH must appear in the snapshot.
             let manifest_bytes = store.get_verified(&committed.manifest_id).unwrap();
             let manifest = SnapshotManifest::decode(&manifest_bytes).unwrap();
@@ -1204,18 +1220,18 @@ mod tests {
                 .table_entries
                 .iter()
                 .find(|t| t.table_name == RVPT_TABLE_NAME)
-                .expect("RVPT0001 entry");
+                .expect("RVPT0002 entry");
             let rvpt_bytes = TableImageIndex::load_from(store.as_ref(), &rvpt_ref.image_blob)
-                .expect("load RVPT0001 table index")
+                .expect("load RVPT0002 table index")
                 .load_base_bytes(store.as_ref())
-                .expect("load RVPT0001 base bytes");
-            let rvpt = TaskTreeSnapshot::decode(&rvpt_bytes).expect("decode RVPT0001");
+                .expect("load RVPT0002 base bytes");
+            let rvpt = TaskTreeSnapshot::decode(&rvpt_bytes).expect("decode RVPT0002");
             assert!(
                 rvpt.thread_groups[0]
                     .group_pending
                     .iter()
                     .any(|s| s.signo == SIGWINCH),
-                "expected pending SIGWINCH from flushed resize in RVPT0001, got {:?}",
+                "expected pending SIGWINCH from flushed resize in RVPT0002, got {:?}",
                 rvpt.thread_groups[0].group_pending
             );
 
@@ -1233,6 +1249,279 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_excludes_maintenance_continue() {
+        use crate::fs_mount::{SandboxFs, WeakMmHost};
+        use crate::guestfs_bridge::WardenGuestSignalSink;
+        use rvisor_kernel_abi::signal::{SIGCHLD, SIGCONT, SIGSTOP, SigSet};
+        use rvisor_kernel_table::DeferredList;
+        use rvisor_kernel_task::{
+            CLD_CONTINUED, CLD_STOPPED, ForkOptions, TaskHandleSet, TaskTreeSnapshot,
+            WAIT_EVENT_CONTINUED, WCONTINUED, WUNTRACED, WaitChildError,
+        };
+        use rvisor_warden_guestfs::{EventKey, MaintenanceKind};
+        use rvisor_warden_snapshot::TableImageIndex;
+        use std::sync::{Once, mpsc};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        crate::runtime::ensure_host_initialized();
+        let q = QuiescenceDomain::new();
+        let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
+        let mut reg = q.register();
+        let plat = Arc::new(DummyPlatform::default());
+        let mm = Arc::new(
+            MmManager::new(
+                &TableSet::new(Arc::clone(&q)),
+                Arc::new(ExtentPool::new()),
+                Arc::clone(&plat),
+                MmConfig::default(),
+            )
+            .unwrap(),
+        );
+        let space = mm.create_address_space(&reg).unwrap();
+        let fs = SandboxFs::build(
+            &reg,
+            &tasks,
+            Arc::new(WeakMmHost(Arc::downgrade(&mm))),
+            Default::default(),
+        )
+        .unwrap();
+        let handles = TaskHandleSet {
+            address_space: space,
+            fs_context: fs.fs_ctx(),
+            ..Default::default()
+        };
+        let mut parent = tasks.spawn_init_process(&reg, handles).unwrap();
+        let child = tasks
+            .fork_process(
+                &parent.owner,
+                ForkOptions {
+                    handles,
+                    ..Default::default()
+                },
+                &reg,
+            )
+            .unwrap();
+        let chld = SigSet::of(SIGCHLD);
+        tasks.set_blocked_mask(&mut parent.owner, chld);
+        tasks.notify_group_stopped(child.thread_group, SIGSTOP, &reg);
+        let mut deferred = DeferredList::new();
+        let pid = child.tgid as i32;
+        tasks
+            .wait_for_child(&parent.owner, pid, WUNTRACED, &mut reg, &mut deferred)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tasks
+                .dequeue_signal_in_set(&parent.owner, &reg, chld)
+                .unwrap()
+                .code,
+            CLD_STOPPED
+        );
+
+        let vcpus = VcpuRegistry::new(plat.clone());
+        vcpus.insert(child.task, VcpuId(1));
+        let sink =
+            WardenGuestSignalSink::new(Arc::downgrade(&tasks), Arc::clone(&q), Arc::clone(&vcpus));
+        let lock = Arc::clone(&sink.delivery_lock);
+        fs.guestfs().set_signal_sink(Some(sink));
+        fs.guestfs()
+            .register_event_signal(child.thread_group, EventKey::Maintenance, SIGCONT)
+            .unwrap();
+        let capture_thread = thread::current().id();
+        let kick_lock = Arc::clone(&lock);
+        let delivery_kicks = Arc::new(AtomicU64::new(0));
+        let kicks = Arc::clone(&delivery_kicks);
+        plat.on_kick
+            .set(Box::new(move || {
+                if thread::current().id() != capture_thread {
+                    let held = thread::scope(|s| {
+                        s.spawn(|| kick_lock.try_lock().is_err()).join().unwrap()
+                    });
+                    if held {
+                        kicks.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }))
+            .ok()
+            .unwrap();
+
+        let mut state = LiveSnapshotState {
+            tasks: Arc::clone(&tasks),
+            quiescence: Arc::clone(&q),
+            mm: Arc::downgrade(&mm),
+            kernel: Weak::new(),
+            as_raw_id: 1,
+            vcpus,
+            stw: StopTheWorldCoordinator::new(),
+            exited: Arc::new(AtomicBool::new(false)),
+            teardown_gate: Arc::new(RwLock::new(true)),
+            commit_gate: Arc::new(RwLock::new(())),
+            lineage: Mutex::new(SnapshotLineage::new()),
+            vdso: None,
+            profile_recorder: None,
+            backings: Vec::new(),
+            fs_guard: fs.snapshot_guard(),
+            signal_delivery_lock: Arc::clone(&lock),
+            exec_env: Vec::new(),
+            guest_cpu: None,
+            test_on_task_capture: None,
+            test_after_vfs_capture: None,
+        };
+        let store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
+        let options = CaptureOptions::durable_full(JobId::new(1, 3), HostArch::Arm64);
+        let parent_task = parent.task;
+        let wait_bound = Duration::from_secs(10);
+        let abort_runners = AtomicBool::new(false);
+        struct AbortRunnersOnDrop<'a>(&'a AtomicBool);
+        impl Drop for AbortRunnersOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let park = |mut owner| {
+            let mut reg = q.register();
+            let deadline = Instant::now() + wait_bound;
+            loop {
+                if abort_runners.load(Ordering::Acquire) {
+                    break;
+                }
+                let parked;
+                (owner, parked) = tasks.park_if_stop_requested(owner, &mut reg);
+                if parked {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "runner did not observe a stop request within {wait_bound:?}"
+                );
+                thread::yield_now();
+            }
+            owner
+        };
+        thread::scope(|s| {
+            // Unblock runner park loops if an assertion panics mid-loop so
+            // thread::scope never hangs waiting for a second stop-the-world.
+            let _abort_guard = AbortRunnersOnDrop(&abort_runners);
+            // One capture before the continue and one after, before the parent collects it.
+            let parent_runner = s.spawn(|| {
+                let mut reg = q.register();
+                assert_eq!(
+                    tasks.wait_for_child(
+                        &parent.owner,
+                        pid,
+                        WCONTINUED,
+                        &mut reg,
+                        &mut DeferredList::new()
+                    ),
+                    Err(WaitChildError::InterruptedForStop)
+                );
+                park(park(parent.owner))
+            });
+            let child_runner = s.spawn(|| park(park(child.owner)));
+            let wait_deadline = Instant::now() + wait_bound;
+            while !tasks.waiters().is_in_interruptible_wait(parent_task) {
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "parent did not enter interruptible wait within {wait_bound:?}"
+                );
+                thread::yield_now();
+            }
+
+            for stopped in [true, false] {
+                let (start, run) = mpsc::channel();
+                let (ready, probe) = mpsc::channel();
+                let guestfs = fs.guestfs();
+                let lock = &lock;
+                let sender = s.spawn(move || {
+                    match run.recv_timeout(wait_bound) {
+                        Ok(()) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            panic!("sender did not receive start signal within {wait_bound:?}");
+                        }
+                    }
+                    let held = lock.try_lock().is_err();
+                    if held {
+                        let _ = ready.send(());
+                    }
+                    guestfs
+                        .publish_maintenance("continue", MaintenanceKind::Pause, u64::MAX)
+                        .unwrap();
+                    if !held {
+                        let _ = ready.send(());
+                    }
+                });
+                let once = Once::new();
+                let probe = Mutex::new(probe);
+                state.test_on_task_capture = Some(Arc::new(move || {
+                    once.call_once(|| {
+                        start.send(()).unwrap();
+                        probe
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(wait_bound)
+                            .expect("sender probe timed out during task capture");
+                    })
+                }));
+                let vfs_locked = Arc::new(AtomicBool::new(false));
+                let saw_vfs = Arc::clone(&vfs_locked);
+                let vfs_lock = Arc::clone(lock);
+                state.test_after_vfs_capture = Some(Arc::new(move || {
+                    let held =
+                        thread::scope(|s| s.spawn(|| vfs_lock.try_lock().is_err()).join().unwrap());
+                    saw_vfs.store(held, Ordering::Relaxed);
+                }));
+                let image = state.snapshot_live(&store, options.clone());
+                state.test_on_task_capture = None;
+                state.test_after_vfs_capture = None;
+                sender.join().unwrap();
+                if stopped {
+                    assert!(
+                        matches!(image, Err(WardenError::Snapshot(SnapshotError::InvalidArgument(ref s))) if s.contains("thread group is stopped by a job-control signal")),
+                        "{image:?}"
+                    );
+                } else {
+                    let manifest = image.unwrap().manifest;
+                    assert!(vfs_locked.load(Ordering::Relaxed));
+                    assert!(manifest.fs_roots.iter().any(|r| r.fs_kind == RVFS_FS_KIND));
+                    let entry = manifest
+                        .table_entries
+                        .iter()
+                        .find(|e| e.table_name == RVPT_TABLE_NAME)
+                        .unwrap();
+                    let bytes = TableImageIndex::load_from(store.as_ref(), &entry.image_blob)
+                        .unwrap()
+                        .load_base_bytes(store.as_ref())
+                        .unwrap();
+                    let tree = TaskTreeSnapshot::decode(&bytes).unwrap();
+                    assert_eq!(tree.thread_groups[1].wait_event_flags, WAIT_EVENT_CONTINUED);
+                    let pending = &tree.thread_groups[0].group_pending;
+                    assert_eq!(pending.len(), 1);
+                    assert_eq!(
+                        (pending[0].signo, pending[0].code),
+                        (SIGCHLD, CLD_CONTINUED)
+                    );
+                }
+            }
+            let owner = parent_runner.join().unwrap();
+            child_runner.join().unwrap();
+            let event = tasks
+                .wait_for_child(&owner, pid, WCONTINUED, &mut reg, &mut deferred)
+                .unwrap()
+                .unwrap();
+            assert_eq!((event.pid, event.wstatus), (child.tgid, 0xffff));
+        });
+        assert_eq!(
+            delivery_kicks.load(Ordering::Relaxed),
+            2,
+            "hold the delivery lock through each kick"
+        );
+        fs.teardown(&reg);
+        mm.destroy_address_space(&reg, space).unwrap();
+    }
+
+    #[test]
     fn snapshot_live_refuses_volumes_before_stop_the_world() {
         static HOST: std::sync::OnceLock<WardenUnitHost> = std::sync::OnceLock::new();
         let host = HOST.get_or_init(|| WardenUnitHost {
@@ -1243,7 +1532,7 @@ mod tests {
             let q = QuiescenceDomain::new();
             let ts = TableSet::new(Arc::clone(&q));
             let tasks = Arc::new(TaskTables::new(Arc::clone(&q)).unwrap());
-            let plat = Arc::new(DummyPlatform);
+            let plat = Arc::new(DummyPlatform::default());
             let mm = Arc::new(
                 MmManager::new(
                     &ts,
@@ -1275,6 +1564,7 @@ mod tests {
                 vdso: None,
                 profile_recorder: None,
                 backings: Vec::new(),
+                signal_delivery_lock: Arc::default(),
                 fs_guard: FsSnapshotGuard::detached_with_volumes(),
                 guest_cpu: None,
                 exec_env: Vec::new(),

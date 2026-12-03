@@ -14,14 +14,14 @@ use std::thread;
 use std::time::Duration;
 
 use rvisor_sdk::{
-    Client, ClientConfig, CreateTenantRequest, CreateWorkflowRequest, DeleteWorkflowResponse,
-    Error, JobRuntime, JobTier, MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN,
-    MAX_IDEMPOTENCY_KEY_LEN, MAX_RUN_ID_LEN, MAX_STEP_ERROR_LEN, MAX_STEP_KEY_LEN,
-    MAX_WORKFLOW_NAME_LEN, MAX_WORKFLOW_RETRIES, MAX_WORKFLOW_TIMEOUT_MS, PatchWorkflowRequest,
-    RecordWorkflowStepRequest, StartWorkflowRunRequest, WorkflowDefinition, WorkflowListResponse,
-    WorkflowRun, WorkflowRunListResponse, WorkflowRunStatus, WorkflowStepCheckpointResponse,
-    WorkflowStepRecord, WorkflowStepStatus, job_runtime_str, parse_job_runtime,
-    validate_description, validate_entry_function, validate_idempotency_key,
+    ClaimWorkflowRunnerRequest, Client, ClientConfig, CreateTenantRequest, CreateWorkflowRequest,
+    DeleteWorkflowResponse, Error, JobId, JobRuntime, JobTier, MAX_DESCRIPTION_LEN,
+    MAX_ENTRY_FUNCTION_LEN, MAX_IDEMPOTENCY_KEY_LEN, MAX_RUN_ID_LEN, MAX_STEP_ERROR_LEN,
+    MAX_STEP_KEY_LEN, MAX_WORKFLOW_NAME_LEN, MAX_WORKFLOW_RETRIES, MAX_WORKFLOW_TIMEOUT_MS,
+    PatchWorkflowRequest, RecordWorkflowStepRequest, StartWorkflowRunRequest, WorkflowDefinition,
+    WorkflowListResponse, WorkflowRun, WorkflowRunListResponse, WorkflowRunStatus,
+    WorkflowStepCheckpointResponse, WorkflowStepRecord, WorkflowStepStatus, job_runtime_str,
+    parse_job_runtime, validate_description, validate_entry_function, validate_idempotency_key,
     validate_output_digest, validate_run_id, validate_step_error, validate_step_key,
     validate_workflow_name, validate_workflow_retries, validate_workflow_timeout_ms,
 };
@@ -295,6 +295,46 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
             .to_json_value(),
         Err(Error::InvalidInput(_))
     ));
+    let runner_job = JobId::new(1, 42);
+    let step_job = JobId::new(1, 99);
+    assert!(matches!(
+        ClaimWorkflowRunnerRequest::new(runner_job, 0).to_json_value(),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ClaimWorkflowRunnerRequest::new(runner_job, 1)
+            .tenant_id(0)
+            .to_json_value(),
+        Err(Error::InvalidInput(_))
+    ));
+    let claim_val = ClaimWorkflowRunnerRequest::new(runner_job, 2)
+        .tenant_id(10)
+        .to_json_value()
+        .unwrap();
+    let claim_obj = claim_val.as_object().unwrap();
+    assert_eq!(
+        claim_obj.get("job_id").and_then(|v| v.as_str()),
+        Some(runner_job.to_string().as_str())
+    );
+    assert_eq!(claim_obj.get("attempt").and_then(|v| v.as_u64()), Some(2));
+    assert_eq!(
+        claim_obj.get("tenant_id").and_then(|v| v.as_u64()),
+        Some(10)
+    );
+
+    let step_req_val = RecordWorkflowStepRequest::new(WorkflowStepStatus::Running)
+        .attempt(1)
+        .job_id(step_job)
+        .to_json_value()
+        .unwrap();
+    assert_eq!(
+        step_req_val
+            .as_object()
+            .unwrap()
+            .get("job_id")
+            .and_then(|v| v.as_str()),
+        Some(step_job.to_string().as_str())
+    );
 
     // Response JSON round-trips
     let def = WorkflowDefinition {
@@ -343,11 +383,23 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         status: WorkflowStepStatus::Succeeded,
         output_digest: Some("ab".repeat(32)),
         error: None,
+        job_id: Some(step_job),
         updated_at_unix_ms: 1005,
     };
     assert_eq!(
         WorkflowStepRecord::from_json_value(&step.to_json_value()).unwrap(),
         step
+    );
+
+    let step_no_job = WorkflowStepRecord {
+        job_id: None,
+        ..step.clone()
+    };
+    let step_no_job_json = step_no_job.to_json_value();
+    assert!(!step_no_job_json.as_object().unwrap().contains_key("job_id"));
+    assert_eq!(
+        WorkflowStepRecord::from_json_value(&step_no_job_json).unwrap(),
+        step_no_job
     );
 
     let run = WorkflowRun {
@@ -360,11 +412,36 @@ fn enums_patch_null_clearing_and_json_roundtrip() {
         created_at_unix_ms: 1000,
         updated_at_unix_ms: 1010,
         completed_at_unix_ms: Some(1010),
+        runner_job_id: Some(runner_job),
+        runner_attempt: 2,
         steps: vec![step.clone()],
     };
     assert_eq!(
         WorkflowRun::from_json_value(&run.to_json_value()).unwrap(),
         run
+    );
+
+    let unclaimed_run = WorkflowRun {
+        runner_job_id: None,
+        runner_attempt: 0,
+        ..run.clone()
+    };
+    let unclaimed_json = unclaimed_run.to_json_value();
+    assert!(
+        !unclaimed_json
+            .as_object()
+            .unwrap()
+            .contains_key("runner_job_id")
+    );
+    assert!(
+        !unclaimed_json
+            .as_object()
+            .unwrap()
+            .contains_key("runner_attempt")
+    );
+    assert_eq!(
+        WorkflowRun::from_json_value(&unclaimed_json).unwrap(),
+        unclaimed_run
     );
 
     let runs = WorkflowRunListResponse {
@@ -427,6 +504,106 @@ fn mock_server_verifies_idempotency_header_and_routes() {
         Err(Error::InvalidInput(_))
     ));
     assert_eq!(srv.requests().len(), 1);
+}
+
+#[test]
+fn mock_server_verifies_claim_runner_and_step_job_id() {
+    let runner_job = JobId::new(2, 100);
+    let step_job = JobId::new(2, 101);
+    let runner_job_str = runner_job.to_string();
+    let step_job_str = step_job.to_string();
+    let runner_resp = format!(
+        r#"{{"run_id":"wfr-0000000000000001","tenant_id":10,"workflow_name":"pipe","workflow_generation":1,"status":"running","created_at_unix_ms":1,"updated_at_unix_ms":2,"runner_job_id":"{runner_job_str}","runner_attempt":1,"steps":[]}}"#
+    );
+    let step_resp = format!(
+        r#"{{"run_id":"wfr-0000000000000001","tenant_id":10,"workflow_name":"pipe","run_status":"running","step":{{"step_key":"extract","attempt":1,"status":"running","job_id":"{step_job_str}","updated_at_unix_ms":3}}}}"#
+    );
+
+    let srv = MockServer::start(
+        move |req| match (req.method.as_str(), req.target.as_str()) {
+            ("POST", "/v1/workflows/pipe/runs/wfr-0000000000000001/runner") => {
+                if req.body.contains(r#""attempt":1"#) {
+                    (200, "OK", runner_resp.clone())
+                } else {
+                    (
+                        409,
+                        "Conflict",
+                        r#"{"error":"runner_conflict","message":"already claimed"}"#.to_owned(),
+                    )
+                }
+            }
+            ("POST", "/v1/workflows/pipe/runs/wfr-0000000000000001/steps/extract") => {
+                (200, "OK", step_resp.clone())
+            }
+            _ => (404, "Not Found", r#"{"error":"not_found"}"#.to_owned()),
+        },
+    );
+
+    let client = Client::new(ClientConfig::new(srv.url()).with_api_key("tok")).unwrap();
+
+    // Client-side validation rejects invalid inputs before hitting the network.
+    assert!(matches!(
+        client.claim_workflow_runner(
+            "../bad",
+            "wfr-0000000000000001",
+            &ClaimWorkflowRunnerRequest::new(runner_job, 1),
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.claim_workflow_runner(
+            "pipe",
+            "..",
+            &ClaimWorkflowRunnerRequest::new(runner_job, 1),
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        client.claim_workflow_runner(
+            "pipe",
+            "wfr-0000000000000001",
+            &ClaimWorkflowRunnerRequest::new(runner_job, 0),
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(srv.requests().len(), 0);
+
+    let claimed = client
+        .claim_workflow_runner(
+            "pipe",
+            "wfr-0000000000000001",
+            &ClaimWorkflowRunnerRequest::new(runner_job, 1),
+        )
+        .unwrap();
+    assert_eq!(claimed.runner_job_id, Some(runner_job));
+    assert_eq!(claimed.runner_attempt, 1);
+
+    // 409 propagates as HttpStatus { status: 409, .. }.
+    assert!(matches!(
+        client.claim_workflow_runner(
+            "pipe",
+            "wfr-0000000000000001",
+            &ClaimWorkflowRunnerRequest::new(runner_job, 2),
+        ),
+        Err(Error::HttpStatus { status: 409, .. })
+    ));
+
+    let ckpt = client
+        .record_workflow_step(
+            "pipe",
+            "wfr-0000000000000001",
+            "extract",
+            &RecordWorkflowStepRequest::new(WorkflowStepStatus::Running)
+                .attempt(1)
+                .job_id(step_job),
+        )
+        .unwrap();
+    assert_eq!(ckpt.step.job_id, Some(step_job));
+
+    let reqs = srv.requests();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[0].body.contains(&runner_job_str));
+    assert!(reqs[2].body.contains(&step_job_str));
 }
 
 // ---------------------------------------------------------------------------
@@ -642,6 +819,8 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
         .expect("start run 1");
     assert_eq!(run1.status, WorkflowRunStatus::Running);
     assert_eq!(run1.idempotency_key.as_deref(), Some("idem-run-1"));
+    assert_eq!(run1.runner_job_id, None);
+    assert_eq!(run1.runner_attempt, 0);
 
     // Idempotent replay returns same run_id (HTTP 200).
     let run1_replay = client_a
@@ -652,7 +831,64 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
         .expect("idempotent replay");
     assert_eq!(run1_replay.run_id, run1.run_id);
 
-    // Record step checkpoints: pending -> running -> succeeded with 64-hex digest.
+    // Claim runner ownership: attempt 1 -> idempotent retry -> conflict -> takeover -> stale.
+    let runner_a = JobId::new(1, 1001);
+    let runner_b = JobId::new(1, 1002);
+    let step_job = JobId::new(1, 2001);
+
+    let claimed_a1 = client_a
+        .claim_workflow_runner(
+            "nightly-etl",
+            &run1.run_id,
+            &ClaimWorkflowRunnerRequest::new(runner_a, 1),
+        )
+        .expect("claim runner attempt 1");
+    assert_eq!(claimed_a1.runner_job_id, Some(runner_a));
+    assert_eq!(claimed_a1.runner_attempt, 1);
+
+    // Idempotent retry by the same runner at the same attempt succeeds.
+    let claimed_a1_retry = client_a
+        .claim_workflow_runner(
+            "nightly-etl",
+            &run1.run_id,
+            &ClaimWorkflowRunnerRequest::new(runner_a, 1),
+        )
+        .expect("idempotent claim runner retry");
+    assert_eq!(claimed_a1_retry.runner_job_id, Some(runner_a));
+    assert_eq!(claimed_a1_retry.runner_attempt, 1);
+
+    // Different runner at same attempt -> 409 runner_conflict.
+    assert!(matches!(
+        client_a.claim_workflow_runner(
+            "nightly-etl",
+            &run1.run_id,
+            &ClaimWorkflowRunnerRequest::new(runner_b, 1),
+        ),
+        Err(Error::HttpStatus { status: 409, .. })
+    ));
+
+    // Takeover by runner_b at attempt 2 succeeds.
+    let claimed_b2 = client_a
+        .claim_workflow_runner(
+            "nightly-etl",
+            &run1.run_id,
+            &ClaimWorkflowRunnerRequest::new(runner_b, 2),
+        )
+        .expect("claim runner takeover attempt 2");
+    assert_eq!(claimed_b2.runner_job_id, Some(runner_b));
+    assert_eq!(claimed_b2.runner_attempt, 2);
+
+    // Stale attempt 1 from runner_a -> 409 stale_runner_attempt.
+    assert!(matches!(
+        client_a.claim_workflow_runner(
+            "nightly-etl",
+            &run1.run_id,
+            &ClaimWorkflowRunnerRequest::new(runner_a, 1),
+        ),
+        Err(Error::HttpStatus { status: 409, .. })
+    ));
+
+    // Record step checkpoints: pending -> running (with job_id) -> succeeded with 64-hex digest.
     let digest = "0123456789abcdef".repeat(4);
     client_a
         .record_workflow_step(
@@ -662,14 +898,17 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
             &RecordWorkflowStepRequest::new(WorkflowStepStatus::Pending).attempt(1),
         )
         .expect("step pending");
-    client_a
+    let running_ckpt = client_a
         .record_workflow_step(
             "nightly-etl",
             &run1.run_id,
             "extract",
-            &RecordWorkflowStepRequest::new(WorkflowStepStatus::Running).attempt(1),
+            &RecordWorkflowStepRequest::new(WorkflowStepStatus::Running)
+                .attempt(1)
+                .job_id(step_job),
         )
         .expect("step running");
+    assert_eq!(running_ckpt.step.job_id, Some(step_job));
     let ckpt = client_a
         .record_workflow_step(
             "nightly-etl",
@@ -677,11 +916,20 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
             "extract",
             &RecordWorkflowStepRequest::new(WorkflowStepStatus::Succeeded)
                 .attempt(1)
-                .output_digest(&digest),
+                .output_digest(&digest)
+                .job_id(step_job),
         )
         .expect("step succeeded");
     assert_eq!(ckpt.step.output_digest.as_deref(), Some(digest.as_str()));
+    assert_eq!(ckpt.step.job_id, Some(step_job));
     assert_eq!(ckpt.run_status, WorkflowRunStatus::Running);
+
+    let fetched_run = client_a
+        .get_workflow_run("nightly-etl", &run1.run_id, None)
+        .expect("get run with runner and step job_id");
+    assert_eq!(fetched_run.runner_job_id, Some(runner_b));
+    assert_eq!(fetched_run.runner_attempt, 2);
+    assert_eq!(fetched_run.steps[0].job_id, Some(step_job));
 
     // Complete run via final step.
     let done = client_a
@@ -697,7 +945,15 @@ fn live_api_workflows_crud_runs_steps_isolation_and_internal_discovery() {
     assert_eq!(done.run_status, WorkflowRunStatus::Succeeded);
     assert!(done.completed_at_unix_ms.is_some());
 
-    // Terminal run refuses further step mutations & cancel (409).
+    // Terminal run refuses further runner claims, step mutations & cancel (409).
+    assert!(matches!(
+        client_a.claim_workflow_runner(
+            "nightly-etl",
+            &run1.run_id,
+            &ClaimWorkflowRunnerRequest::new(runner_b, 3),
+        ),
+        Err(Error::HttpStatus { status: 409, .. })
+    ));
     assert!(matches!(
         client_a.record_workflow_step(
             "nightly-etl",

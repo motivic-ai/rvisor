@@ -86,10 +86,11 @@ pub use types::{
     validate_snapshot_manifest_digest,
 };
 pub use workflows::{
-    CreateWorkflowRequest, DEFAULT_WORKFLOW_MAX_RETRIES, DEFAULT_WORKFLOW_TIMEOUT_MS,
-    DeleteWorkflowResponse, MAX_DESCRIPTION_LEN, MAX_ENTRY_FUNCTION_LEN, MAX_IDEMPOTENCY_KEY_LEN,
-    MAX_RUN_ID_LEN, MAX_STEP_ERROR_LEN, MAX_STEP_KEY_LEN, MAX_STEPS_PER_RUN, MAX_WORKFLOW_NAME_LEN,
-    MAX_WORKFLOW_RETRIES, MAX_WORKFLOW_TIMEOUT_MS, OUTPUT_DIGEST_HEX_LEN, PatchWorkflowRequest,
+    ClaimWorkflowRunnerRequest, CreateWorkflowRequest, DEFAULT_WORKFLOW_MAX_RETRIES,
+    DEFAULT_WORKFLOW_TIMEOUT_MS, DeleteWorkflowResponse, MAX_DESCRIPTION_LEN,
+    MAX_ENTRY_FUNCTION_LEN, MAX_IDEMPOTENCY_KEY_LEN, MAX_RUN_ID_LEN, MAX_STEP_ERROR_LEN,
+    MAX_STEP_KEY_LEN, MAX_STEPS_PER_RUN, MAX_WORKFLOW_NAME_LEN, MAX_WORKFLOW_RETRIES,
+    MAX_WORKFLOW_TIMEOUT_MS, OUTPUT_DIGEST_HEX_LEN, PatchWorkflowRequest,
     RecordWorkflowStepRequest, StartWorkflowRunRequest, WorkflowDefinition, WorkflowListResponse,
     WorkflowRun, WorkflowRunListResponse, WorkflowRunStatus, WorkflowStepCheckpointResponse,
     WorkflowStepRecord, WorkflowStepStatus, validate_description, validate_entry_function,

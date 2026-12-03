@@ -931,9 +931,25 @@ mod live {
             rvisor_warden_snapshot::RestoreOptions::resume(1),
         )
         .unwrap();
+        let deadline = Instant::now() + GUEST_TIMEOUT;
+        while !console.bytes().ends_with(b"MASTER CLOSED\n") {
+            assert!(Instant::now() < deadline, "guest did not close PTY master");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let capture =
+            restored.snapshot_live(&store, CaptureOptions::durable_full(JobId::new(2, 1), arch));
+        restored
+            .guestfs()
+            .publish_maintenance(
+                "rebind",
+                rvisor_warden_guestfs::MaintenanceKind::Pause,
+                u64::MAX,
+            )
+            .unwrap();
         let done = restored
             .recv_completion_timeout(GUEST_TIMEOUT)
             .expect("restored guest exit");
+        capture.expect("live snapshot after restoring an unused fd table");
         assert_eq!(
             done.result.unwrap(),
             TaskExit::GroupExited(0),

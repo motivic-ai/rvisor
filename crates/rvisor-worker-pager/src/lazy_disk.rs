@@ -27,9 +27,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use rvisor_blob::{
-    BlobId, BlobStore, EXTENT_PAGE_SIZE, ExtentRun, ExtentSource, ExtentTree, ExtentWriteStats,
+    BlobId, EXTENT_PAGE_SIZE, ExtentRun, ExtentSource, ExtentTree, ExtentWriteStats,
 };
 
+use crate::cache::PagerBlobStore;
 use crate::error::PagerError;
 use crate::job_disk::{
     DiskTreeWriteOptions, PageBitmap, capture_pages, validate_disk_len, validate_no_peer_runs,
@@ -403,8 +404,9 @@ impl<S: BlobRangeSource> LazyJobDisk<S> {
     /// Capture the current disk contents into `store` as an [`ExtentTree`] sharing every unwritten
     /// run with the base tree, using default [`DiskTreeWriteOptions`].
     ///
-    /// Only written pages are read, and only from the upper.
-    pub fn capture<B: BlobStore + ?Sized>(
+    /// Only written pages are read, and only from the upper. Each newly written data blob also
+    /// stores its leaf manifest sidecar when `store` supports sidecars.
+    pub fn capture<B: PagerBlobStore + ?Sized>(
         &self,
         store: &B,
     ) -> Result<(ExtentTree, ExtentWriteStats), PagerError> {
@@ -412,7 +414,10 @@ impl<S: BlobRangeSource> LazyJobDisk<S> {
     }
 
     /// Capture the current disk contents into `store` with explicit [`DiskTreeWriteOptions`].
-    pub fn capture_with_options<B: BlobStore + ?Sized>(
+    ///
+    /// Each newly written data blob also stores its leaf manifest sidecar when `store` supports
+    /// sidecars.
+    pub fn capture_with_options<B: PagerBlobStore + ?Sized>(
         &self,
         store: &B,
         options: DiskTreeWriteOptions,

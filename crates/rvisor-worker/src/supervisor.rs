@@ -837,7 +837,8 @@ pub struct FreshLaunchSpec {
     /// where `warden_bin` is the monitor.
     pub runtime: JobRuntime,
     pub warden_bin: PathBuf,
-    /// Job directory of a job that is not under a warden, removed when the job ends.
+    /// Job directory of a self-supervised job, or of a Vivid job once its supervisor has made
+    /// it; removed when the job ends.
     pub job_dir: Option<PathBuf>,
     pub inherit_warden_stdout: bool,
     pub blob_dir: PathBuf,
@@ -1252,13 +1253,35 @@ fn try_launch_warden_until_ready(
             let _ = fs::remove_file(&spec.exit_journal_path);
 
             let mut cmd = Command::new(&spec.warden_bin);
-            match (runtime, shared.vivid(), &spec.job_dir) {
-                (JobRuntime::Vivid, Some(vivid), Some(dir)) => {
-                    if let Err(err) = fs::create_dir_all(dir) {
+            match (runtime, shared.vivid()) {
+                (JobRuntime::Vivid, Some(vivid)) => {
+                    let dir = crate::bare::job_dir(&spec.exit_journal_path);
+                    if let Err(err) = fs::create_dir(&dir) {
+                        let message =
+                            format!("failed to create job directory {}: {err}", dir.display());
                         return LaunchAttemptOutcome::TerminalFailure {
                             child: None,
                             code: -1,
-                            message: format!("failed to create job directory: {err}"),
+                            message,
+                        };
+                    }
+                    // Made by this launch, and from here its to remove.
+                    let dir = &*spec.job_dir.insert(dir);
+                    let disks = match vivid.prepare_disks(spec.item.source, &spec.blob_dir, dir) {
+                        Ok(disks) => disks,
+                        Err(message) => {
+                            return LaunchAttemptOutcome::TerminalFailure {
+                                child: None,
+                                code: -1,
+                                message,
+                            };
+                        }
+                    };
+                    if disks.is_some() && Instant::now() >= start_deadline {
+                        return LaunchAttemptOutcome::TerminalFailure {
+                            child: None,
+                            code: -1,
+                            message: CREATE_DEADLINE_PASSED.into(),
                         };
                     }
                     cmd.args(crate::vivid::monitor_args(
@@ -1266,16 +1289,17 @@ fn try_launch_warden_until_ready(
                         dir,
                         &spec.socket_path,
                         &spec.exit_journal_path,
+                        disks,
                     ));
                 }
-                (JobRuntime::Vivid, ..) => {
+                (JobRuntime::Vivid, None) => {
                     return LaunchAttemptOutcome::TerminalFailure {
                         child: None,
                         code: -1,
                         message: "this worker has no vivid monitor".into(),
                     };
                 }
-                (JobRuntime::Bare | JobRuntime::Rvisor, ..) => {
+                (JobRuntime::Bare | JobRuntime::Rvisor, _) => {
                     if let Some(ref dir) = spec.job_dir {
                         let personality =
                             if matches!(spec.item.source, SpawnSource::ImageBuild { .. }) {
@@ -1800,7 +1824,7 @@ fn fail_startup(
     let _ = fs::remove_file(net::nic_socket_path(&spec.socket_path));
     let _ = fs::remove_file(&spec.exit_journal_path);
     if let Some(ref dir) = spec.job_dir {
-        let _ = fs::remove_dir_all(dir);
+        crate::worker::remove_job_dir(dir);
     }
 
     shared.record_startup_failure(

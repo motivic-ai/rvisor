@@ -2239,7 +2239,7 @@ impl PagerCache {
                 let probe_len = head.size.min(8192) as usize;
                 let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
                 if prefix.starts_with(&FRAMED_MAGIC)
-                    && let Ok(header) = self.read_framed_header(&blob_id, prefix)
+                    && let Ok(header) = self.read_framed_header(&blob_id, prefix, head.size)
                     && header.manifest.verify_id(&blob_id).is_ok()
                 {
                     return Ok(BlobMetadata {
@@ -2291,7 +2291,7 @@ impl PagerCache {
             let probe_len = head.size.min(8192) as usize;
             let prefix = self.store.get_range(&blob_id, 0, probe_len)?;
             if prefix.starts_with(&FRAMED_MAGIC)
-                && let Ok(header) = self.read_framed_header(&blob_id, prefix)
+                && let Ok(header) = self.read_framed_header(&blob_id, prefix, head.size)
                 && header.manifest.verify_id(&blob_id).is_ok()
             {
                 let _ = write_file_atomic(&self.manifests_dir, &lm_path, &header.manifest.encode());
@@ -2337,7 +2337,7 @@ impl PagerCache {
             let probe_len = head.size.min(8192) as usize;
             let prefix = self.store.get_range(blob_id, 0, probe_len)?;
             if prefix.starts_with(&FRAMED_MAGIC) {
-                let header = self.read_framed_header(blob_id, prefix)?;
+                let header = self.read_framed_header(blob_id, prefix, head.size)?;
                 if let Err(err) = header.manifest.verify_id(blob_id) {
                     self.verify_failures.fetch_add(1, Ordering::Relaxed);
                     return Err(PagerError::VerificationFailed(err.to_string()));
@@ -2359,15 +2359,26 @@ impl PagerCache {
     fn read_framed_header(
         &self,
         blob_id: &BlobId,
-        prefix: Vec<u8>,
+        mut prefix: Vec<u8>,
+        stored_len: u64,
     ) -> Result<FramedHeader, PagerError> {
-        match decode_framed_header(&prefix) {
-            Ok(h) => Ok(h),
-            Err(BlobError::BufferTooShort { expected, .. }) => {
-                let full_hdr = self.store.get_range(blob_id, 0, expected)?;
-                Ok(decode_framed_header(&full_hdr)?)
+        loop {
+            match decode_framed_header(&prefix) {
+                Err(BlobError::BufferTooShort { expected, .. })
+                    if expected > prefix.len() && expected as u64 <= stored_len =>
+                {
+                    let longer = self.store.get_range(blob_id, 0, expected)?;
+                    if longer.len() <= prefix.len() {
+                        return Err(BlobError::BufferTooShort {
+                            expected,
+                            actual: longer.len(),
+                        }
+                        .into());
+                    }
+                    prefix = longer;
+                }
+                header => return Ok(header?),
             }
-            Err(err) => Err(err.into()),
         }
     }
 
@@ -2406,20 +2417,25 @@ impl PagerCache {
             if !created_new {
                 file.set_len(0)?;
             }
-            let created_id = created_new
-                .then(|| file.metadata().ok().map(|m| (m.dev(), m.ino())))
-                .flatten();
-            let presence =
-                match PresenceRecord::new(*blob_id, self.config.fetch_unit_bytes as u32, 0) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        drop(file);
-                        if let Some((dev, ino)) = created_id {
-                            self.remove_orphan_blob_file(blob_id, blob_path, dev, ino);
-                        }
-                        return Err(e);
+            let meta = file.metadata()?;
+            let (file_dev, file_ino) = (meta.dev(), meta.ino());
+            let created_id = created_new.then_some((file_dev, file_ino));
+            let presence = match PresenceRecord::new(
+                *blob_id,
+                self.config.fetch_unit_bytes as u32,
+                0,
+                file_dev,
+                file_ino,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    drop(file);
+                    if let Some((dev, ino)) = created_id {
+                        self.remove_orphan_blob_file(blob_id, blob_path, dev, ino);
                     }
-                };
+                    return Err(e);
+                }
+            };
             if let Err(e) = write_file_atomic(&self.presence_dir, presence_path, &presence.encode())
             {
                 drop(file);
@@ -2771,8 +2787,13 @@ impl PagerCache {
             let tick = guard.next_tick();
             if let std::collections::hash_map::Entry::Vacant(vacant) = guard.entries.entry(blob_id)
             {
-                let presence =
-                    PresenceRecord::new(blob_id, self.config.fetch_unit_bytes as u32, total_len)?;
+                let presence = PresenceRecord::new(
+                    blob_id,
+                    self.config.fetch_unit_bytes as u32,
+                    total_len,
+                    written_dev,
+                    written_ino,
+                )?;
                 vacant.insert(CachedBlobEntry {
                     path: blob_path.to_path_buf(),
                     presence_path: presence_path.to_path_buf(),
@@ -3090,6 +3111,10 @@ fn recover_from_disk(
                 let _ = fs::remove_file(&path);
                 continue;
             }
+            if pres.file_dev != blob_meta.dev() || pres.file_ino != blob_meta.ino() {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
 
             // If fetch_unit_bytes changed across restart, keep the sparse file inode intact
             // (so any existing mapped fd stays valid) but reset presence to empty so every unit
@@ -3097,7 +3122,13 @@ fn recover_from_disk(
             let final_pres = if pres.fetch_unit_bytes == expected_fetch_unit {
                 pres
             } else {
-                let reset = PresenceRecord::new(expected_id, expected_fetch_unit, pres.total_len)?;
+                let reset = PresenceRecord::new(
+                    expected_id,
+                    expected_fetch_unit,
+                    pres.total_len,
+                    blob_meta.dev(),
+                    blob_meta.ino(),
+                )?;
                 let _ = write_file_atomic(presence_dir, &path, &reset.encode());
                 reset
             };
@@ -3932,5 +3963,145 @@ mod tests {
             (stats.upstream_fetches, stats.upstream_bytes_fetched),
             (2, len)
         );
+    }
+
+    #[test]
+    fn stale_presence_record_for_replaced_inode_is_discarded_on_restart() {
+        let dir = TempDir::new("stale-presence-inode");
+        let data: Vec<u8> = (0..2 * UNIT)
+            .map(|i| ((i * 17 + i / 503) % 251 + 1) as u8)
+            .collect();
+        let (blob, manifest) =
+            LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+        let store = MemoryStore::new();
+        store.put(&blob, &data).unwrap();
+        store.put_leaf_manifest(&blob, &manifest).unwrap();
+        let store: Arc<dyn PagerBlobStore> = Arc::new(store);
+        let open = || {
+            let mut cfg = CacheConfig::new(dir.0.join("cache"));
+            cfg.fetch_unit_bytes = UNIT as usize;
+            cfg.boot_id_override = Some("boot".into());
+            PagerCache::open(cfg, Arc::clone(&store)).unwrap()
+        };
+        let job = JobId::new(1, 40);
+
+        let cache = open();
+        let blob_path = cache.blob_file_path(&blob).unwrap();
+        let presence_path = cache.presence_file_path(&blob).unwrap();
+
+        // Resolve unit 0 and capture the persisted `.pres` bytes bound to the first inode.
+        // Keep `first` open across replacement so the OS cannot recycle the unlinked inode.
+        let first = cache.resolve(job, blob, 0, 4096).unwrap();
+        let old_meta = first.file.metadata().unwrap();
+        let (old_dev, old_ino) = (old_meta.dev(), old_meta.ino());
+        let stale_pres_bytes = fs::read(&presence_path).unwrap();
+        let stale_pres = PresenceRecord::decode(&stale_pres_bytes).unwrap();
+        assert_eq!(
+            (stale_pres.file_dev, stale_pres.file_ino),
+            (old_dev, old_ino)
+        );
+        assert!(stale_pres.is_present(0));
+        assert!(!stale_pres.is_present(1));
+
+        // Quarantine the old file and resolve unit 1 into a replacement cache file (new inode)
+        // whose unit 0 is a hole.
+        quarantine(&cache.state, &cache.manifests_dir, &blob);
+        let replacement = cache.resolve(job, blob, UNIT, 4096).unwrap();
+        let new_meta = replacement.file.metadata().unwrap();
+        let (new_dev, new_ino) = (new_meta.dev(), new_meta.ino());
+        assert_ne!((new_dev, new_ino), (old_dev, old_ino));
+        assert_eq!(read(&replacement.file, 0, 4096), vec![0u8; 4096]);
+        assert_eq!(
+            read(&replacement.file, UNIT, 4096),
+            data[UNIT as usize..UNIT as usize + 4096]
+        );
+
+        // Overwrite the `.pres` path with the stale generation's record (naming the old inode and
+        // claiming unit 0 is present), then restart the pager while `replacement` stays held.
+        fs::write(&presence_path, &stale_pres_bytes).unwrap();
+        drop(first);
+        drop(cache);
+
+        let cache = open();
+        assert_eq!(cache.stats().recovered_blobs, 0);
+        assert_eq!(cache.stats().recovered_units, 0);
+        assert!(!presence_path.exists());
+        assert!(blob_path.exists());
+
+        // Resolving unit 0 must re-fetch from the backing store instead of reading zeros from the
+        // hole in the replacement file.
+        let reopened = cache.resolve(job, blob, 0, 4096).unwrap();
+        assert!(read(&reopened.file, 0, UNIT) == data[..UNIT as usize]);
+        assert_eq!(cache.stats().upstream_fetches, 1);
+        let fresh_pres = PresenceRecord::decode(&fs::read(&presence_path).unwrap()).unwrap();
+        assert_eq!(
+            (fresh_pres.file_dev, fresh_pres.file_ino),
+            (new_dev, new_ino)
+        );
+        drop(replacement);
+    }
+
+    #[test]
+    fn quarantine_and_replace_at_presence_staged_survives_restart() {
+        let dir = TempDir::new("presence-staged-replace-restart");
+        let data: Vec<u8> = (0..2 * UNIT)
+            .map(|i| ((i * 23 + i / 499) % 251 + 1) as u8)
+            .collect();
+        let (blob, manifest) =
+            LeafManifest::compute(BlobClass::Data, &data, DEFAULT_LEAF_SIZE).unwrap();
+        let store = MemoryStore::new();
+        store.put(&blob, &data).unwrap();
+        store.put_leaf_manifest(&blob, &manifest).unwrap();
+        let store: Arc<dyn PagerBlobStore> = Arc::new(store);
+        let open = || {
+            let mut cfg = CacheConfig::new(dir.0.join("cache"));
+            cfg.fetch_unit_bytes = UNIT as usize;
+            cfg.boot_id_override = Some("boot".into());
+            PagerCache::open(cfg, Arc::clone(&store)).unwrap()
+        };
+        let job = JobId::new(1, 41);
+
+        let cache = Arc::new(open());
+        let blob_path = cache.blob_file_path(&blob).unwrap();
+        let presence_path = cache.presence_file_path(&blob).unwrap();
+
+        let inner = Arc::downgrade(&cache);
+        let (state, manifests) = (Arc::clone(&cache.state), cache.manifests_dir.clone());
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_hook = Arc::clone(&fired);
+        on_step(&cache, move |step| {
+            if step == Step::PresenceStaged && !fired_hook.swap(true, Ordering::SeqCst) {
+                quarantine(&state, &manifests, &blob);
+                let cache = inner.upgrade().unwrap();
+                drop(cache.resolve(job, blob, UNIT, 4096).unwrap());
+            }
+        });
+
+        // Commit unit 0 on the first generation; at `Step::PresenceStaged`, the hook quarantines
+        // it and resolves unit 1 into a replacement generation (leaving unit 0 as a hole).
+        cache
+            .commit_unit(
+                blob,
+                data.len() as u64,
+                0,
+                &data[..UNIT as usize],
+                &blob_path,
+                &presence_path,
+            )
+            .unwrap();
+        assert!(fired.load(Ordering::SeqCst));
+
+        // Restart the pager from disk: the replacement's presence record must name only unit 1
+        // and bind to the replacement file's `(dev, ino)`.
+        drop(cache);
+        let cache = open();
+        assert_eq!(cache.stats().recovered_blobs, 1);
+        assert_eq!(cache.stats().recovered_units, 1);
+        assert!(!cache.is_unit_present(&blob, 0));
+        assert!(cache.is_unit_present(&blob, 1));
+
+        let reopened = cache.resolve(job, blob, 0, 4096).unwrap();
+        assert!(read(&reopened.file, 0, UNIT) == data[..UNIT as usize]);
+        assert_eq!(cache.stats().upstream_fetches, 1);
     }
 }

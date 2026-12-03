@@ -354,6 +354,60 @@ fn admission_limit_is_shared_and_released_on_receive() {
 }
 
 #[test]
+fn command_waker_fires_on_queued_commands_and_shutdown() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = TempDir::new("rvisor-cmd-waker");
+    let server = WardenControlServer::bind(tmp.0.join("control")).unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = Arc::clone(&wakes);
+    server.set_command_waker(Some(Arc::new(move || {
+        w.fetch_add(1, Ordering::AcqRel);
+    })));
+    let mut client = start_running(&server);
+    assert!(wakes.load(Ordering::Acquire) >= 1, "start must wake");
+
+    let before = wakes.load(Ordering::Acquire);
+    write_frame(&mut client, 2, &exec_message()).unwrap();
+    expect_running(&mut client);
+    assert!(
+        wakes.load(Ordering::Acquire) > before,
+        "admitted Exec must wake"
+    );
+    assert!(matches!(
+        server.try_recv_command().unwrap(),
+        Some(ControlCommand::Exec {
+            correlation_id: 2,
+            ..
+        })
+    ));
+
+    let before_resize = wakes.load(Ordering::Acquire);
+    write_frame(
+        &mut client,
+        3,
+        &WardenControlMessage::ConsoleResize { rows: 24, cols: 80 },
+    )
+    .unwrap();
+    expect_running(&mut client);
+    assert!(
+        wakes.load(Ordering::Acquire) > before_resize,
+        "ConsoleResize must wake"
+    );
+    assert_eq!(
+        server.try_recv_command().unwrap(),
+        Some(ControlCommand::ConsoleResize { rows: 24, cols: 80 })
+    );
+
+    let before_shutdown = wakes.load(Ordering::Acquire);
+    server.shutdown();
+    assert!(
+        wakes.load(Ordering::Acquire) > before_shutdown,
+        "shutdown must wake"
+    );
+}
+
+#[test]
 fn terminate_requested_in_idle_starting_and_running() {
     for (start, ready) in [(false, false), (true, false), (true, true)] {
         let tmp = TempDir::new("rvisor-terminate-requested");

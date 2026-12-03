@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use rvisor_protocol::{JobId, MAX_MESH_MEMBERSHIPS, PlacementEpoch, TenantId, WorkerId};
 use rvisor_ring::DEFAULT_SPIN_ITERS;
+use rvisor_worker_switch::ImportAnchor;
 use rvisor_worker_switch::{
     AliasDirectory, DedicatedIngressIp, DnsError, EgressBlock, EgressPolicy, HostSocketUplink,
     HostUplinkConfig, ImportedSwitch, InMemoryAliasDirectory, InMemoryLocationDirectory, IpCidr,
@@ -592,6 +593,11 @@ impl StandbyWorkerNet {
         self.standby.abort();
     }
 
+    /// Sample the standby clock before acknowledging the handover.
+    pub fn import_anchor(&self) -> ImportAnchor {
+        self.standby.import_anchor()
+    }
+
     /// **Phase 2 (standby commit):** Commit the prepared [`StandbySwitch`] into a live
     /// [`Switch`] using the active worker's commit delta on `switch_sock`, start its
     /// `worker-switch` dataplane thread, reconstruct attached-sandbox tracking and the
@@ -599,8 +605,10 @@ impl StandbyWorkerNet {
     pub fn commit_from_peer(
         self,
         switch_sock: &UnixStream,
+        anchor: ImportAnchor,
     ) -> Result<(WorkerNet, Vec<LeftOutJob>), SwitchUpgradeError> {
-        let ImportedSwitch { switch, left_out } = self.standby.commit_from_peer(switch_sock)?;
+        let ImportedSwitch { switch, left_out } =
+            self.standby.commit_from_peer(switch_sock, anchor)?;
         let metadata = switch.attached_sandbox_metadata();
         let mut attached = HashMap::with_capacity(metadata.len());
         let mut used_blocks = HashSet::new();

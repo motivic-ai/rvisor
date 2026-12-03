@@ -16,16 +16,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, LocalDirStore};
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::SIGKILL;
 use rvisor_kernel_sys::TaskExit;
 use rvisor_protocol::{
     Attempt, ExitReason, ExitRecord, HostArch, JobId, PlacementEpoch, RECORD_VERSION, SnapshotMode,
-    SnapshotParts, SpawnMode, WardenSnapshot, WardenSnapshotCommitted, WardenStartColdBoot,
-    WardenStartFromManifest, WorkerId,
+    SnapshotParts, SpawnMode, WardenExecResult, WardenSnapshot, WardenSnapshotCommitted,
+    WardenStartColdBoot, WardenStartFromManifest, WorkerId,
 };
 use rvisor_warden_control::{
     ControlCommand, ControlError, ControlHandle, ExitJournal, LeaseFence, WARDEN_BINARY_VERSION,
-    WardenControlServer, WardenTerminate, check_minimum_warden_build,
+    WardenControlConfig, WardenControlServer, WardenTerminate, check_minimum_warden_build,
 };
 use rvisor_warden_gpu::sandbox::{InstalledSandboxGpus, SandboxGpus};
 use rvisor_warden_guestfs::GuestReadySink;
@@ -92,12 +93,11 @@ pub struct ControlRunOutcome {
 }
 
 /// RAII guard ensuring `WardenControlServer::shutdown()` is always called and
-/// spawned bridge threads are always joined on normal return, error, or panic
-/// (preventing `Arc` refcount cycles from leaking `cmd_bridge` or the socket).
+/// the guest completion watcher thread is always joined on normal return, error,
+/// or panic.
 struct ControlCleanupGuard {
     server: Arc<WardenControlServer>,
     guest_bridge: Option<thread::JoinHandle<()>>,
-    cmd_bridge: Option<thread::JoinHandle<()>>,
 }
 
 impl ControlCleanupGuard {
@@ -105,19 +105,68 @@ impl ControlCleanupGuard {
         Self {
             server,
             guest_bridge: None,
-            cmd_bridge: None,
         }
     }
 
     fn shutdown_and_join(&mut self) {
         self.server.shutdown();
-        if let Some(h) = self.cmd_bridge.take() {
-            let _ = h.join();
-        }
         if let Some(h) = self.guest_bridge.take() {
             let _ = h.join();
         }
     }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ControlTestHooks {
+    on_console_resize: Option<Box<dyn Fn() + Send>>,
+    on_leaving_loop: Option<Box<dyn Fn() + Send>>,
+    on_before_notify_exited: Option<Box<dyn Fn() + Send>>,
+}
+
+#[cfg(test)]
+impl ControlTestHooks {
+    fn none() -> Self {
+        Self::default()
+    }
+
+    fn on_console_resize(&self) {
+        if let Some(f) = &self.on_console_resize {
+            f();
+        }
+    }
+
+    fn on_leaving_loop(&self) {
+        if let Some(f) = &self.on_leaving_loop {
+            f();
+        }
+    }
+
+    fn on_before_notify_exited(&self) {
+        if let Some(f) = &self.on_before_notify_exited {
+            f();
+        }
+    }
+}
+
+#[cfg(not(test))]
+struct ControlTestHooks;
+
+#[cfg(not(test))]
+impl ControlTestHooks {
+    #[inline]
+    fn none() -> Self {
+        Self
+    }
+
+    #[inline]
+    fn on_console_resize(&self) {}
+
+    #[inline]
+    fn on_leaving_loop(&self) {}
+
+    #[inline]
+    fn on_before_notify_exited(&self) {}
 }
 
 impl Drop for ControlCleanupGuard {
@@ -151,7 +200,24 @@ where
 /// [`SandboxFsConfig`] (root source and `/run/rvisor` identity).
 pub fn run_control_socket_with_fs_launcher<F>(
     args: &ControlSocketArgs,
+    launcher: F,
+) -> Result<ControlRunOutcome, WardenError>
+where
+    F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
+{
+    run_control_socket_inner(
+        args,
+        WardenControlConfig::default(),
+        launcher,
+        ControlTestHooks::none(),
+    )
+}
+
+fn run_control_socket_inner<F>(
+    args: &ControlSocketArgs,
+    control_config: WardenControlConfig,
     mut launcher: F,
+    hooks: ControlTestHooks,
 ) -> Result<ControlRunOutcome, WardenError>
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
@@ -184,7 +250,10 @@ where
         }
         crate::rootfs::remove_stale_export_file(path)?;
     }
-    let server = Arc::new(WardenControlServer::bind(&args.control_socket)?);
+    let server = Arc::new(WardenControlServer::bind_with_config(
+        &args.control_socket,
+        control_config,
+    )?);
     let mut cleanup = ControlCleanupGuard::new(Arc::clone(&server));
     let _ = ensure_host_initialized();
 
@@ -251,15 +320,17 @@ where
         }
     };
 
-    // Spawn supervision bridge threads BEFORE advertising `Ready` so a thread-spawn
-    // failure never falsely reports `Ready` or skips `ExitJournal`.
-    let (event_tx, event_rx) = mpsc::channel::<MonitorEvent>();
+    // Spawn the guest completion watcher and install the control command waker BEFORE
+    // advertising `Ready` so a thread-spawn failure never falsely reports `Ready` or
+    // skips `ExitJournal`. Commands remain in `WardenControlServer`'s bounded queue
+    // until this supervisor loop takes them directly via `try_recv_command`.
+    let wake = Arc::new(SupervisorWake::default());
 
     let guest_done_rx = sandbox
         .take_completion_rx()
         .expect("fresh RunningSandbox owns completion receiver");
-    let guest_tx = Arc::new(Mutex::new(event_tx.clone()));
-    let ready_tx = Arc::downgrade(&guest_tx);
+    let guest_wake = Arc::clone(&wake);
+    let ready_wake = Arc::downgrade(&wake);
     match thread::Builder::new()
         .name("warden-guest-watch".into())
         .spawn(move || {
@@ -272,10 +343,7 @@ where
                 root_export: None,
                 volume_sync_error: None,
             });
-            let _ = guest_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .send(MonitorEvent::GuestDone(comp));
+            guest_wake.notify_guest_done(comp);
         }) {
         Ok(h) => cleanup.guest_bridge = Some(h),
         Err(err) => {
@@ -291,31 +359,8 @@ where
         }
     }
 
-    let cmd_server = Arc::clone(&server);
-    let terminate_tx = event_tx.clone();
-    let cmd_tx = event_tx;
-    match thread::Builder::new()
-        .name("warden-cmd-watch".into())
-        .spawn(move || {
-            while let Ok(cmd) = cmd_server.recv_command() {
-                if cmd_tx.send(MonitorEvent::Command(cmd)).is_err() {
-                    break;
-                }
-            }
-        }) {
-        Ok(h) => cleanup.cmd_bridge = Some(h),
-        Err(err) => {
-            let _ = sandbox.send_sigkill();
-            drop(sandbox);
-            notify_start_failed_bounded(
-                &server,
-                warden_error_codes::INTERNAL_ERROR,
-                &format!("failed to spawn command watch thread: {err}"),
-            );
-            cleanup.shutdown_and_join();
-            return Err(WardenError::ThreadSpawn(err));
-        }
-    }
+    let cmd_wake = Arc::clone(&wake);
+    server.set_command_waker(Some(Arc::new(move || cmd_wake.notify_command())));
 
     // Phase 2: Transition control server to `Running` and reply `Ready` BEFORE
     // polling guest completion or installing the readiness sink so `Ready` can
@@ -328,16 +373,17 @@ where
     }
 
     let mut guest_ready_sent = false;
-    let ready_sink = Arc::new(ControlReadySink { tx: ready_tx });
+    let ready_sink = Arc::new(ControlReadySink { wake: ready_wake });
     if sandbox.guestfs().set_ready_sink(Some(ready_sink)) {
         sandbox.guestfs().set_ready_sink(None);
         guest_ready_sent = true;
         let _ = server.notify_guest_ready();
     }
 
-    // Phase 3: Supervise the running guest on a unified event channel driven by
-    // guest completion, incoming control commands, `Terminate` grace deadlines,
-    // dynamic `LeaseFence` monitoring, and host termination signals.
+    // Phase 3: Supervise the running guest directly on `WardenControlServer`'s
+    // command queue and `SupervisorWake`, driven by guest completion, incoming
+    // control commands, `Terminate` grace deadlines, dynamic `LeaseFence`
+    // monitoring, and host termination signals.
     let mut term_state = TerminationState::default();
     let mut execs = Vec::new();
     let mut snapshots = SnapshotRunner {
@@ -349,7 +395,7 @@ where
         gpus: args.gpus.clone(),
         installed_gpus: sandbox.installed_gpus_weak(),
         ending: Arc::clone(&term_state.ending),
-        terminate_tx,
+        wake: Arc::clone(&wake),
         console_output: sandbox.console_output(),
         busy: Arc::new(AtomicBool::new(false)),
         thread: None,
@@ -358,25 +404,60 @@ where
     let mut host_signal_forwarded = false;
 
     let completion = loop {
-        // Drain any already-queued completion or commands BEFORE sampling the
-        // lease fence so a guest that already finished `exit_group(0)` is never
-        // misclassified as lease-expired.
-        let mut drained_done = None;
-        while let Ok(ev) = event_rx.try_recv() {
-            match ev {
-                MonitorEvent::GuestDone(comp) => {
-                    drained_done = Some(comp);
+        // Take pending guest/internal events and clear `command_ready` BEFORE
+        // polling `server.try_recv_command` so no wakeup is lost.
+        let events = wake.take_events();
+        if events.forced_terminate {
+            term_state.apply_terminate(&sandbox, 0);
+        }
+        if events.guest_ready {
+            on_guest_ready(&server, &sandbox, &term_state, &mut guest_ready_sent);
+        }
+        if let Some(comp) = events.guest_done {
+            break comp;
+        }
+
+        // Drain any already-queued control commands directly from `server`.
+        let mut server_shutdown = false;
+        loop {
+            match server.try_recv_command() {
+                Ok(Some(cmd)) => {
+                    on_running_command(
+                        cmd,
+                        &sandbox,
+                        &mut term_state,
+                        &mut snapshots,
+                        &mut execs,
+                        &hooks,
+                    );
+                }
+                Ok(None) => break,
+                Err(ControlError::Shutdown) => {
+                    server_shutdown = true;
                     break;
                 }
-                MonitorEvent::GuestReady => {
-                    on_guest_ready(&server, &sandbox, &term_state, &mut guest_ready_sent);
-                }
-                MonitorEvent::Command(cmd) => {
-                    on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots, &mut execs);
-                }
+                Err(_) => break,
             }
         }
-        if let Some(comp) = drained_done {
+        if server_shutdown {
+            break SandboxCompletion {
+                result: Err(rvisor_kernel_sys::RunLoopError::Platform(
+                    rvisor_kernel_core::PlatformError::Backend(-1),
+                )),
+                stats: None,
+                live_frames_after_teardown: 0,
+                root_export: None,
+                volume_sync_error: None,
+            };
+        }
+
+        // Re-check guest completion BEFORE sampling the lease fence so a guest
+        // that already finished `exit_group(0)` while commands were draining is
+        // never misclassified as lease-expired.
+        if let Some((forced, comp)) = wake.take_completion() {
+            if forced {
+                term_state.apply_terminate(&sandbox, 0);
+            }
             break comp;
         }
 
@@ -411,30 +492,17 @@ where
             server.lease_fence()
         };
         let wait = compute_next_wait(&term_state, active_fence);
-        match event_rx.recv_timeout(wait) {
-            Ok(MonitorEvent::GuestDone(comp)) => break comp,
-            Ok(MonitorEvent::GuestReady) => {
-                on_guest_ready(&server, &sandbox, &term_state, &mut guest_ready_sent);
-            }
-            Ok(MonitorEvent::Command(cmd)) => {
-                on_running_command(cmd, &sandbox, &mut term_state, &mut snapshots, &mut execs);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break SandboxCompletion {
-                    result: Err(rvisor_kernel_sys::RunLoopError::Platform(
-                        rvisor_kernel_core::PlatformError::Backend(-1),
-                    )),
-                    stats: None,
-                    live_frames_after_teardown: 0,
-                    root_export: None,
-                    volume_sync_error: None,
-                };
-            }
-        }
+        wake.wait_timeout(wait);
     };
 
-    // Ensure the guest runner and bridge thread have fully joined (stub processes
+    hooks.on_leaving_loop();
+
+    // Stop admitting new `Exec`/`Snapshot` commands, then drain and answer every
+    // command admitted before `close_admission` strictly BEFORE `notify_exited`.
+    server.close_admission();
+    drain_admitted_commands_on_exit(&server);
+
+    // Ensure the guest runner and helper threads have fully joined (stub processes
     // and extents were already reaped/released inside the runner before sending
     // `SandboxCompletion`).
     snapshots.join();
@@ -493,6 +561,8 @@ where
             args.exit_journal.display()
         );
     }
+
+    hooks.on_before_notify_exited();
 
     // Broadcast `WardenControlMessage::Exited` to all connected clients.
     let _ = server.notify_exited(record);
@@ -835,12 +905,47 @@ impl From<&WardenStartFromManifest> for StartIdentity {
     }
 }
 
+fn drain_admitted_commands_on_exit(server: &WardenControlServer) {
+    while let Ok(Some(cmd)) = server.try_recv_command() {
+        match cmd {
+            ControlCommand::Exec {
+                client_id,
+                correlation_id,
+                ..
+            } => {
+                let _ = server.notify_exec_result(
+                    client_id,
+                    correlation_id,
+                    WardenExecResult::Failed {
+                        code: -Errno::ESRCH.raw(),
+                        message: "sandbox has already exited".into(),
+                    },
+                );
+            }
+            ControlCommand::Snapshot {
+                client_id,
+                correlation_id,
+                ..
+            } => {
+                let _ = server.notify_snapshot_result(
+                    client_id,
+                    correlation_id,
+                    Err(wire_error(&WardenError::SandboxExited)),
+                );
+            }
+            ControlCommand::Terminate(_) | ControlCommand::ConsoleResize { .. } => {}
+            _ => {}
+        }
+    }
+}
+
 fn on_running_command(
     cmd: ControlCommand,
     sandbox: &RunningSandbox,
     term_state: &mut TerminationState,
     snapshots: &mut SnapshotRunner,
     execs: &mut Vec<thread::JoinHandle<()>>,
+    hooks: &ControlTestHooks,
 ) {
     match cmd {
         ControlCommand::Terminate(WardenTerminate { grace_ms }) => {
@@ -858,7 +963,7 @@ fn on_running_command(
                 let _ = snapshots.server.notify_exec_result(
                     client_id,
                     correlation_id,
-                    rvisor_protocol::WardenExecResult::Failed {
+                    WardenExecResult::Failed {
                         code,
                         message: message.into(),
                     },
@@ -886,6 +991,7 @@ fn on_running_command(
         } => snapshots.start(request, client_id, correlation_id),
         ControlCommand::ConsoleResize { rows, cols } if rows > 0 && cols > 0 => {
             sandbox.resize_tty(TtySize { rows, cols });
+            hooks.on_console_resize();
         }
         _ => {}
     }
@@ -902,7 +1008,7 @@ struct SnapshotRunner {
     gpus: Option<SandboxGpus>,
     installed_gpus: Option<Weak<InstalledSandboxGpus>>,
     ending: Arc<SandboxEnding>,
-    terminate_tx: mpsc::Sender<MonitorEvent>,
+    wake: Arc<SupervisorWake>,
     console_output: Arc<ConsoleOutputPump>,
     busy: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -948,7 +1054,7 @@ impl SnapshotRunner {
         let installed_gpus = self.installed_gpus.clone();
         let busy = Arc::clone(&self.busy);
         let ending = Arc::clone(&self.ending);
-        let terminate_tx = self.terminate_tx.clone();
+        let wake = Arc::clone(&self.wake);
         let console_output = Arc::clone(&self.console_output);
         let job_id = self.identity.job_id;
         let holds = matches!(request.mode, SnapshotMode::Stop | SnapshotMode::Move);
@@ -964,7 +1070,7 @@ impl SnapshotRunner {
                     job_id,
                     request,
                     &ending,
-                    &terminate_tx,
+                    &wake,
                     &console_output,
                     &mut |result| {
                         if !holds || result.is_err() {
@@ -1002,12 +1108,10 @@ type SnapshotReply = Result<WardenSnapshotCommitted, (i32, String)>;
 fn fence_and_terminate_sandbox(
     executor: &GuestExecutor,
     installed_gpus: &Option<Weak<InstalledSandboxGpus>>,
-    terminate_tx: &mpsc::Sender<MonitorEvent>,
+    wake: &SupervisorWake,
 ) {
     // The monitor must see the forced termination before guest completion.
-    let _ = terminate_tx.send(MonitorEvent::Command(ControlCommand::Terminate(
-        WardenTerminate { grace_ms: 0 },
-    )));
+    wake.request_terminate();
     executor.kill_all();
     abandon_gpu_broker(installed_gpus);
 }
@@ -1026,7 +1130,7 @@ fn take_snapshot(
     job_id: JobId,
     request: WardenSnapshot,
     ending: &SandboxEnding,
-    terminate_tx: &mpsc::Sender<MonitorEvent>,
+    wake: &SupervisorWake,
     console_output: &ConsoleOutputPump,
     reply: &mut dyn FnMut(SnapshotReply),
 ) {
@@ -1048,7 +1152,7 @@ fn take_snapshot(
                 match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
                     Ok(()) => err.message,
                     Err(resume_err) => {
-                        fence_and_terminate_sandbox(executor, installed_gpus, terminate_tx);
+                        fence_and_terminate_sandbox(executor, installed_gpus, wake);
                         format!("{}; rollback {resume_err}", err.message)
                     }
                 }
@@ -1067,7 +1171,7 @@ fn take_snapshot(
                 let out = match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
                     Ok(()) => wire_error(&err),
                     Err(resume_err) => {
-                        fence_and_terminate_sandbox(executor, installed_gpus, terminate_tx);
+                        fence_and_terminate_sandbox(executor, installed_gpus, wake);
                         (
                             warden_error_codes::SNAPSHOT_FAILED,
                             truncate_wire_error(
@@ -1125,7 +1229,7 @@ fn take_snapshot(
             Ok(message) => match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
                 Ok(()) => reply(Ok(message)),
                 Err(resume_err) => {
-                    fence_and_terminate_sandbox(executor, installed_gpus, terminate_tx);
+                    fence_and_terminate_sandbox(executor, installed_gpus, wake);
                     reply(Err((
                         warden_error_codes::SNAPSHOT_FAILED,
                         truncate_wire_error(&resume_err, MAX_WIRE_ERROR_BYTES),
@@ -1135,7 +1239,7 @@ fn take_snapshot(
             Err(snap_err) => match crate::gpu_snapshot::run_gpu_checkpoint_resume(executor, None) {
                 Ok(()) => reply(Err(wire_error(&snap_err))),
                 Err(resume_err) => {
-                    fence_and_terminate_sandbox(executor, installed_gpus, terminate_tx);
+                    fence_and_terminate_sandbox(executor, installed_gpus, wake);
                     reply(Err((
                         warden_error_codes::SNAPSHOT_FAILED,
                         truncate_wire_error(
@@ -1228,17 +1332,84 @@ impl SandboxEnding {
     }
 }
 
+#[derive(Default)]
+struct SupervisorWake {
+    state: Mutex<WakeState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct WakeState {
+    command_ready: bool,
+    guest_ready: bool,
+    forced_terminate: bool,
+    guest_done: Option<SandboxCompletion>,
+}
+
+struct TakenEvents {
+    guest_done: Option<SandboxCompletion>,
+    guest_ready: bool,
+    forced_terminate: bool,
+}
+
+impl SupervisorWake {
+    fn notify_command(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.command_ready = true;
+        self.changed.notify_one();
+    }
+
+    fn notify_guest_ready(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.guest_ready = true;
+        self.changed.notify_one();
+    }
+
+    fn request_terminate(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.forced_terminate = true;
+        self.changed.notify_one();
+    }
+
+    fn notify_guest_done(&self, comp: SandboxCompletion) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.guest_done = Some(comp);
+        self.changed.notify_one();
+    }
+
+    fn take_events(&self) -> TakenEvents {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.command_ready = false;
+        TakenEvents {
+            guest_done: st.guest_done.take(),
+            guest_ready: std::mem::take(&mut st.guest_ready),
+            forced_terminate: std::mem::take(&mut st.forced_terminate),
+        }
+    }
+
+    fn take_completion(&self) -> Option<(bool, SandboxCompletion)> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let comp = st.guest_done.take()?;
+        let forced = std::mem::take(&mut st.forced_terminate);
+        Some((forced, comp))
+    }
+
+    fn wait_timeout(&self, timeout: Duration) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.changed.wait_timeout_while(st, timeout, |st| {
+            !st.command_ready && !st.guest_ready && !st.forced_terminate && st.guest_done.is_none()
+        });
+    }
+}
+
 struct ControlReadySink {
-    tx: Weak<Mutex<mpsc::Sender<MonitorEvent>>>,
+    wake: Weak<SupervisorWake>,
 }
 
 impl GuestReadySink for ControlReadySink {
     fn on_ready(&self) {
-        if let Some(tx) = self.tx.upgrade() {
-            let _ = tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .send(MonitorEvent::GuestReady);
+        if let Some(wake) = self.wake.upgrade() {
+            wake.notify_guest_ready();
         }
     }
 }
@@ -1263,12 +1434,6 @@ fn on_guest_ready(
 ) {
     sandbox.guestfs().set_ready_sink(None);
     dispatch_guest_ready(server, &term_state.ending, guest_ready_sent);
-}
-
-enum MonitorEvent {
-    GuestDone(SandboxCompletion),
-    GuestReady,
-    Command(ControlCommand),
 }
 
 #[derive(Default)]
@@ -1779,10 +1944,9 @@ mod tests {
         assert_eq!(recv(&mut client), (1, WardenControlMessage::Ready));
 
         let ending = Arc::new(SandboxEnding::default());
-        let (event_tx, event_rx) = mpsc::channel::<MonitorEvent>();
-        let guest_tx = Arc::new(Mutex::new(event_tx));
+        let wake = Arc::new(SupervisorWake::default());
         let sink = ControlReadySink {
-            tx: Arc::downgrade(&guest_tx),
+            wake: Arc::downgrade(&wake),
         };
         let mut guest_ready_sent = false;
 
@@ -1829,10 +1993,10 @@ mod tests {
         );
 
         sink.on_ready();
-        let ev = event_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("injected MonitorEvent::GuestReady");
-        assert!(matches!(ev, MonitorEvent::GuestReady));
+        assert!(
+            wake.take_events().guest_ready,
+            "injected guest_ready notification"
+        );
         dispatch_guest_ready(&server, &ending, &mut guest_ready_sent);
         assert!(!guest_ready_sent);
 
@@ -1898,6 +2062,704 @@ mod tests {
             None
         );
     }
+
+    struct Gate {
+        flag: Mutex<bool>,
+        cvar: Condvar,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                flag: Mutex::new(false),
+                cvar: Condvar::new(),
+            })
+        }
+
+        fn open(&self) {
+            *self.flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.cvar.notify_all();
+        }
+
+        fn wait(&self, timeout: Duration, label: &str) {
+            let guard = self.flag.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = self
+                .cvar
+                .wait_timeout_while(guard, timeout, |open| !*open)
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(*guard, "timed out waiting for gate: {label}");
+        }
+    }
+
+    struct HoldPlatform {
+        state: Mutex<(bool, bool)>,
+        cvar: Condvar,
+    }
+
+    impl HoldPlatform {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new((false, false)),
+                cvar: Condvar::new(),
+            })
+        }
+
+        fn release_exit(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.0 = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    impl rvisor_kernel_core::Platform for HoldPlatform {
+        fn caps(&self) -> rvisor_kernel_core::PlatformCaps {
+            #[cfg(target_arch = "x86_64")]
+            let (arch, fp_state) = (
+                rvisor_kernel_arch::ArchKind::X86_64,
+                rvisor_kernel_arch::x86_64::FXSAVE_FP_LAYOUT,
+            );
+            #[cfg(not(target_arch = "x86_64"))]
+            let (arch, fp_state) = (
+                rvisor_kernel_arch::ArchKind::Arm64,
+                rvisor_kernel_arch::arm64::DEFAULT_FP_LAYOUT,
+            );
+            rvisor_kernel_core::PlatformCaps {
+                arch,
+                cpu_feature_masking: false,
+                native_dirty_tracking: false,
+                precise_fault_access: false,
+                device_mapping: false,
+                vcpu_thread_movable: false,
+                fp_state,
+            }
+        }
+
+        fn layout(&self) -> rvisor_kernel_arch::AddressSpaceLayout {
+            #[cfg(target_arch = "x86_64")]
+            {
+                rvisor_kernel_arch::x86_64::X86_64_LAYOUT
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                rvisor_kernel_arch::arm64::ARM64_LAYOUT
+            }
+        }
+
+        fn new_address_space(&self) -> Result<rvisor_kernel_core::SpaceId, PlatformError> {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            Ok(rvisor_kernel_core::SpaceId(
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ))
+        }
+
+        fn destroy_address_space(
+            &self,
+            _: rvisor_kernel_core::SpaceId,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn new_vcpu(
+            &self,
+            cfg: &rvisor_kernel_core::VcpuConfig,
+        ) -> Result<rvisor_kernel_core::VcpuId, PlatformError> {
+            Ok(cfg.id)
+        }
+
+        fn destroy_vcpu(&self, _: rvisor_kernel_core::VcpuId) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn map(
+            &self,
+            _: rvisor_kernel_core::SpaceId,
+            _: rvisor_kernel_core::GuestRange,
+            _: rvisor_kernel_core::MapSource,
+            _: rvisor_kernel_core::Prot,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn protect(
+            &self,
+            _: rvisor_kernel_core::SpaceId,
+            _: rvisor_kernel_core::GuestRange,
+            _: rvisor_kernel_core::Prot,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn unmap(
+            &self,
+            _: rvisor_kernel_core::SpaceId,
+            _: rvisor_kernel_core::GuestRange,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn run(
+            &self,
+            _: rvisor_kernel_core::VcpuId,
+            _: rvisor_kernel_core::SpaceId,
+            regs: &mut rvisor_kernel_arch::Regs,
+        ) -> Result<rvisor_kernel_core::Exit, PlatformError> {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut guard, _) = self
+                .cvar
+                .wait_timeout_while(guard, Duration::from_secs(10), |st| !st.0 && !st.1)
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.1 {
+                guard.1 = false;
+                return Ok(rvisor_kernel_core::Exit::Kicked);
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                regs.orig_rax = 231; // SYS_exit_group
+                regs.rax = 231;
+                regs.rdi = 0;
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                regs.pt.x[8] = rvisor_kernel_arch::arm64::syscall::SYS_EXIT_GROUP;
+                regs.pt.x[0] = 0;
+            }
+            Ok(rvisor_kernel_core::Exit::Syscall)
+        }
+
+        fn get_fp_state(
+            &self,
+            _: rvisor_kernel_core::VcpuId,
+            out: &mut [u8],
+        ) -> Result<(), PlatformError> {
+            out.fill(0);
+            Ok(())
+        }
+
+        fn set_fp_state(
+            &self,
+            _: rvisor_kernel_core::VcpuId,
+            _: &[u8],
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn kick(&self, _: rvisor_kernel_core::VcpuId) -> Result<(), PlatformError> {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.1 = true;
+            self.cvar.notify_all();
+            Ok(())
+        }
+
+        fn set_dirty_tracking(&self, _: bool) -> Result<(), PlatformError> {
+            Err(PlatformError::Unsupported)
+        }
+
+        fn take_dirty(&self) -> Option<rvisor_kernel_core::DirtyFrames> {
+            None
+        }
+    }
+
+    fn build_minimal_host_elf() -> Vec<u8> {
+        use rvisor_kernel_abi::elf::{
+            ELF_MAGIC, ELFCLASS64, ELFDATA2LSB, ET_EXEC, EV_CURRENT, PF_R, PF_X, PT_LOAD,
+        };
+        use rvisor_kernel_arch::stack::{ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, Elf64Ehdr, Elf64Phdr};
+        use rvisor_kernel_frames::PAGE_SIZE;
+
+        let page_u64 = PAGE_SIZE as u64;
+        let page_base = 0x0040_0000u64;
+        let entry_vaddr = page_base + 0x100;
+        let total_len = 0x110usize;
+        let mut img = vec![0u8; total_len];
+
+        let mut e_ident = [0u8; 16];
+        e_ident[0..4].copy_from_slice(&ELF_MAGIC);
+        e_ident[4] = ELFCLASS64;
+        e_ident[5] = ELFDATA2LSB;
+        e_ident[6] = EV_CURRENT;
+
+        #[cfg(target_arch = "x86_64")]
+        let e_machine = rvisor_kernel_abi::elf::EM_X86_64;
+        #[cfg(not(target_arch = "x86_64"))]
+        let e_machine = rvisor_kernel_abi::elf::EM_AARCH64;
+
+        let ehdr = Elf64Ehdr {
+            e_ident,
+            e_type: ET_EXEC,
+            e_machine,
+            e_version: u32::from(EV_CURRENT),
+            e_entry: entry_vaddr,
+            e_phoff: ELF64_EHDR_SIZE as u64,
+            e_shoff: 0,
+            e_flags: 0,
+            e_ehsize: ELF64_EHDR_SIZE as u16,
+            e_phentsize: ELF64_PHDR_SIZE as u16,
+            e_phnum: 1,
+            e_shentsize: 0,
+            e_shnum: 0,
+            e_shstrndx: 0,
+        };
+        img[0..ELF64_EHDR_SIZE].copy_from_slice(&ehdr.to_bytes());
+
+        let phdr = Elf64Phdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: 0,
+            p_vaddr: page_base,
+            p_paddr: page_base,
+            p_filesz: total_len as u64,
+            p_memsz: total_len as u64,
+            p_align: page_u64,
+        };
+        img[ELF64_EHDR_SIZE..ELF64_EHDR_SIZE + ELF64_PHDR_SIZE].copy_from_slice(&phdr.to_bytes());
+        img
+    }
+
+    fn prepare_mock_cold_boot(tmp: &TempDir) -> (ControlSocketArgs, rvisor_protocol::BlobId) {
+        use rvisor_blob::ColdBootSpec;
+        use rvisor_image::{ImageConfig, IngestOptions, ingest_single_binary};
+
+        let blob_dir = tmp.0.join("blobs");
+        let store = LocalDirStore::open(&blob_dir).expect("open blob store");
+        let elf = build_minimal_host_elf();
+        let image = ingest_single_binary(
+            &store,
+            "/bin/init",
+            &elf,
+            ImageConfig::default(),
+            &IngestOptions::default(),
+        )
+        .expect("ingest minimal elf")
+        .image_id;
+        let spec_blob = store
+            .put_cold_boot_spec(&ColdBootSpec {
+                image,
+                argv: vec!["/bin/init".into()],
+                env: Vec::new(),
+                tty: false,
+                options: Default::default(),
+            })
+            .expect("put cold boot spec")
+            .0;
+
+        let args = ControlSocketArgs {
+            control_socket: tmp.0.join("control.sock"),
+            blob_dir,
+            exit_journal: tmp.0.join("exit.journal"),
+            pager_socket: None,
+            platform: crate::runtime::PlatformBackend::Auto,
+            nic_socket: None,
+            net_policy_enforced: false,
+            data_socket: None,
+            data_worker_socket: None,
+            data_namespace: None,
+            guest_cgroup: None,
+            gpus: None,
+            gpu_resume_stall_ms: 180_000,
+            export_root: None,
+            export_root_from_job_dir: false,
+            export_blob_dir: None,
+            volumes: Vec::new(),
+        };
+        (args, spec_blob)
+    }
+
+    fn connect_control_with_retry(sock: &Path) -> std::os::unix::net::UnixStream {
+        use std::os::unix::net::UnixStream;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match UnixStream::connect(sock) {
+                Ok(stream) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    return stream;
+                }
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                Err(err) => panic!("failed to connect to {}: {err}", sock.display()),
+            }
+        }
+    }
+
+    #[test]
+    fn exec_and_snapshot_at_exit_are_answered_or_refused_before_exited() {
+        use rvisor_protocol::{WardenControlMessage, WardenExec, WardenStatus};
+        use rvisor_warden_control::{
+            DEFAULT_MAX_FRAME_PAYLOAD_LEN, error_codes, read_frame, write_frame,
+        };
+
+        let tmp = TempDir::new();
+        let (args, spec_blob) = prepare_mock_cold_boot(&tmp);
+        let sock = args.control_socket.clone();
+        let platform = HoldPlatform::new();
+
+        let leaving_hit = Gate::new();
+        let leaving_go = Gate::new();
+        let before_exit_hit = Gate::new();
+        let before_exit_go = Gate::new();
+
+        let hooks = ControlTestHooks {
+            on_console_resize: None,
+            on_leaving_loop: Some({
+                let hit = Arc::clone(&leaving_hit);
+                let go = Arc::clone(&leaving_go);
+                Box::new(move || {
+                    hit.open();
+                    go.wait(Duration::from_secs(5), "leaving_go");
+                })
+            }),
+            on_before_notify_exited: Some({
+                let hit = Arc::clone(&before_exit_hit);
+                let go = Arc::clone(&before_exit_go);
+                Box::new(move || {
+                    hit.open();
+                    go.wait(Duration::from_secs(5), "before_exit_go");
+                })
+            }),
+        };
+
+        let plat_bg = Arc::clone(&platform);
+        let server_thread = thread::spawn(move || {
+            run_control_socket_inner(
+                &args,
+                WardenControlConfig::default(),
+                move |boot, _fs| RunningSandbox::launch_with_platform(Arc::clone(&plat_bg), boot),
+                hooks,
+            )
+        });
+
+        let mut client = connect_control_with_retry(&sock);
+        let recv = |stream: &mut std::os::unix::net::UnixStream| {
+            let (hdr, msg) = read_frame(stream, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
+                .expect("read frame")
+                .expect("expected frame");
+            (hdr.correlation_id, msg)
+        };
+
+        let start = WardenStartColdBoot {
+            job_id: JobId::new(9, 1),
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob,
+            lease_deadline_ms: 30_000,
+        };
+        write_frame(&mut client, 1, &WardenControlMessage::StartColdBoot(start)).unwrap();
+        assert_eq!(recv(&mut client), (1, WardenControlMessage::Ready));
+
+        // Let the guest exit cleanly; supervisor leaves its running loop and pauses
+        // BEFORE `close_admission()`.
+        platform.release_exit();
+        leaving_hit.wait(Duration::from_secs(5), "leaving_hit");
+
+        // Window 1: Exec and Snapshot admitted right as the guest exits (before close_admission).
+        let exec_req = WardenExec {
+            argv: vec!["/bin/nonexistent".into()],
+            env: Vec::new(),
+            workdir: None,
+            timeout_ms: 5_000,
+        };
+        let snap_req = WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Fork,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        };
+        write_frame(
+            &mut client,
+            10,
+            &WardenControlMessage::Exec(exec_req.clone()),
+        )
+        .unwrap();
+        write_frame(&mut client, 11, &WardenControlMessage::Snapshot(snap_req)).unwrap();
+        // QueryStatus barrier guarantees both frames above were decoded and admitted.
+        write_frame(&mut client, 12, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv(&mut client),
+            (12, WardenControlMessage::Status(WardenStatus::Running))
+        );
+
+        // Resume teardown: supervisor calls close_admission(), drains admitted commands,
+        // joins helpers, persists journal, and pauses BEFORE notify_exited().
+        leaving_go.open();
+        before_exit_hit.wait(Duration::from_secs(5), "before_exit_hit");
+
+        // Both admitted commands MUST already have been answered strictly BEFORE Exited.
+        let (c10, m10) = recv(&mut client);
+        assert_eq!(c10, 10, "admitted Exec must be answered before Exited");
+        assert!(
+            matches!(
+                m10,
+                WardenControlMessage::ExecResult(WardenExecResult::Failed { .. })
+            ),
+            "expected failed ExecResult for drained Exec, got {m10:?}"
+        );
+        let (c11, m11) = recv(&mut client);
+        assert_eq!(c11, 11, "admitted Snapshot must be answered before Exited");
+        assert!(
+            matches!(
+                m11,
+                WardenControlMessage::Error {
+                    code: warden_error_codes::SNAPSHOT_FAILED,
+                    ..
+                }
+            ),
+            "expected SNAPSHOT_FAILED for drained Snapshot, got {m11:?}"
+        );
+
+        // Window 2: After close_admission() and before notify_exited(), new Exec/Snapshot
+        // are refused immediately with INVALID_STATE, while ConsoleResize and Terminate
+        // still succeed without deadlocking.
+        write_frame(&mut client, 20, &WardenControlMessage::Exec(exec_req)).unwrap();
+        let (c20, m20) = recv(&mut client);
+        assert_eq!(c20, 20);
+        assert!(
+            matches!(
+                m20,
+                WardenControlMessage::Error {
+                    code: error_codes::INVALID_STATE,
+                    ..
+                }
+            ),
+            "Exec after close_admission must be refused with INVALID_STATE, got {m20:?}"
+        );
+
+        write_frame(&mut client, 21, &WardenControlMessage::Snapshot(snap_req)).unwrap();
+        let (c21, m21) = recv(&mut client);
+        assert_eq!(c21, 21);
+        assert!(
+            matches!(
+                m21,
+                WardenControlMessage::Error {
+                    code: error_codes::INVALID_STATE,
+                    ..
+                }
+            ),
+            "Snapshot after close_admission must be refused with INVALID_STATE, got {m21:?}"
+        );
+
+        write_frame(
+            &mut client,
+            22,
+            &WardenControlMessage::ConsoleResize { rows: 24, cols: 80 },
+        )
+        .unwrap();
+        write_frame(
+            &mut client,
+            23,
+            &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+        )
+        .unwrap();
+        write_frame(&mut client, 24, &WardenControlMessage::QueryStatus).unwrap();
+        assert_eq!(
+            recv(&mut client),
+            (24, WardenControlMessage::Status(WardenStatus::Running))
+        );
+
+        // Release notify_exited().
+        before_exit_go.open();
+
+        let (ex_corr, ex_msg) = recv(&mut client);
+        assert_eq!(ex_corr, 23, "Exited should carry last Terminate corr_id");
+        let rec = match ex_msg {
+            WardenControlMessage::Exited(rec) => rec,
+            other => panic!("expected Exited, got {other:?}"),
+        };
+        assert_eq!(rec.reason, ExitReason::Exited);
+        assert_eq!(rec.exit_code, 0);
+
+        // No stray frames after Exited.
+        assert_eq!(
+            read_frame(&mut client, DEFAULT_MAX_FRAME_PAYLOAD_LEN).unwrap(),
+            None
+        );
+        drop(client);
+
+        let outcome = server_thread
+            .join()
+            .expect("server thread panicked")
+            .unwrap();
+        assert_eq!(outcome.exit_record, Some(rec));
+        assert_eq!(outcome.live_frames_after_teardown, 0);
+    }
+
+    #[test]
+    fn command_queue_bound_refuses_pipelined_exec_and_snapshot_while_supervisor_busy() {
+        use rvisor_protocol::{WardenControlMessage, WardenExec, WardenStatus};
+        use rvisor_warden_control::{
+            DEFAULT_MAX_FRAME_PAYLOAD_LEN, error_codes, read_frame, write_frame,
+        };
+
+        let tmp = TempDir::new();
+        let (args, spec_blob) = prepare_mock_cold_boot(&tmp);
+        let sock = args.control_socket.clone();
+        let platform = HoldPlatform::new();
+
+        let busy_hit = Gate::new();
+        let busy_go = Gate::new();
+        let paused_once = Arc::new(AtomicBool::new(false));
+
+        let hooks = ControlTestHooks {
+            on_console_resize: Some({
+                let hit = Arc::clone(&busy_hit);
+                let go = Arc::clone(&busy_go);
+                let once = Arc::clone(&paused_once);
+                Box::new(move || {
+                    if !once.swap(true, Ordering::AcqRel) {
+                        hit.open();
+                        go.wait(Duration::from_secs(5), "busy_go");
+                    }
+                })
+            }),
+            on_leaving_loop: None,
+            on_before_notify_exited: None,
+        };
+
+        let plat_bg = Arc::clone(&platform);
+        let server_thread = thread::spawn(move || {
+            run_control_socket_inner(
+                &args,
+                WardenControlConfig {
+                    max_pending_commands: 2,
+                    ..WardenControlConfig::default()
+                },
+                move |boot, _fs| RunningSandbox::launch_with_platform(Arc::clone(&plat_bg), boot),
+                hooks,
+            )
+        });
+
+        let mut client = connect_control_with_retry(&sock);
+        let recv = |stream: &mut std::os::unix::net::UnixStream| {
+            let (hdr, msg) = read_frame(stream, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
+                .expect("read frame")
+                .expect("expected frame");
+            (hdr.correlation_id, msg)
+        };
+
+        let start = WardenStartColdBoot {
+            job_id: JobId::new(9, 2),
+            worker_id: 1,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+            spec_blob,
+            lease_deadline_ms: 30_000,
+        };
+        write_frame(&mut client, 1, &WardenControlMessage::StartColdBoot(start)).unwrap();
+        assert_eq!(recv(&mut client), (1, WardenControlMessage::Ready));
+
+        // Pause the supervisor while handling ConsoleResize so it stops taking commands.
+        write_frame(
+            &mut client,
+            10,
+            &WardenControlMessage::ConsoleResize { rows: 24, cols: 80 },
+        )
+        .unwrap();
+        busy_hit.wait(Duration::from_secs(5), "busy_hit");
+
+        let exec_req = WardenExec {
+            argv: vec!["/bin/nonexistent".into()],
+            env: Vec::new(),
+            workdir: None,
+            timeout_ms: 5_000,
+        };
+        let snap_req = WardenSnapshot {
+            epoch: PlacementEpoch(1),
+            mode: SnapshotMode::Fork,
+            parts: SnapshotParts::FS_AND_MEMORY,
+        };
+
+        // Pipeline 2 Execs (filling max_pending_commands = 2), then a 3rd Exec and a Snapshot.
+        write_frame(
+            &mut client,
+            11,
+            &WardenControlMessage::Exec(exec_req.clone()),
+        )
+        .unwrap();
+        write_frame(
+            &mut client,
+            12,
+            &WardenControlMessage::Exec(exec_req.clone()),
+        )
+        .unwrap();
+        write_frame(
+            &mut client,
+            13,
+            &WardenControlMessage::Exec(exec_req.clone()),
+        )
+        .unwrap();
+        write_frame(&mut client, 14, &WardenControlMessage::Snapshot(snap_req)).unwrap();
+        write_frame(&mut client, 15, &WardenControlMessage::QueryStatus).unwrap();
+
+        let (c13, m13) = recv(&mut client);
+        assert_eq!(c13, 13, "3rd pipelined Exec must be refused immediately");
+        assert!(
+            matches!(
+                m13,
+                WardenControlMessage::Error {
+                    code: error_codes::COMMAND_QUEUE_FULL,
+                    ..
+                }
+            ),
+            "expected COMMAND_QUEUE_FULL for corr 13, got {m13:?}"
+        );
+
+        let (c14, m14) = recv(&mut client);
+        assert_eq!(c14, 14, "pipelined Snapshot past limit must be refused");
+        assert!(
+            matches!(
+                m14,
+                WardenControlMessage::Error {
+                    code: error_codes::COMMAND_QUEUE_FULL,
+                    ..
+                }
+            ),
+            "expected COMMAND_QUEUE_FULL for corr 14, got {m14:?}"
+        );
+
+        assert_eq!(
+            recv(&mut client),
+            (15, WardenControlMessage::Status(WardenStatus::Running))
+        );
+
+        // Resume the supervisor: the 2 queued Execs are taken, releasing both slots.
+        busy_go.open();
+
+        let mut answered = Vec::new();
+        for _ in 0..2 {
+            let (corr, msg) = recv(&mut client);
+            assert!(
+                matches!(msg, WardenControlMessage::ExecResult(_)),
+                "expected ExecResult for queued exec {corr}, got {msg:?}"
+            );
+            answered.push(corr);
+        }
+        answered.sort_unstable();
+        assert_eq!(answered, vec![11, 12]);
+
+        // Slots are released: another Exec is admitted and answered with ExecResult.
+        write_frame(&mut client, 16, &WardenControlMessage::Exec(exec_req)).unwrap();
+        let (c16, m16) = recv(&mut client);
+        assert_eq!(c16, 16);
+        assert!(
+            matches!(m16, WardenControlMessage::ExecResult(_)),
+            "expected ExecResult after slots released, got {m16:?}"
+        );
+
+        // Clean shutdown.
+        platform.release_exit();
+        let (_, ex_msg) = recv(&mut client);
+        assert!(matches!(ex_msg, WardenControlMessage::Exited(_)));
+        drop(client);
+
+        let outcome = server_thread
+            .join()
+            .expect("server thread panicked")
+            .unwrap();
+        assert_eq!(outcome.live_frames_after_teardown, 0);
+    }
 }
 
 #[cfg(all(
@@ -1911,7 +2773,7 @@ mod gpu_fence_tests {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, OnceLock, mpsc};
+    use std::sync::{Arc, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -1920,16 +2782,15 @@ mod gpu_fence_tests {
     use rvisor_kernel_abi::errno::Errno;
     use rvisor_protocol::{
         JobId, PlacementEpoch, SnapshotMode, SnapshotParts, WardenExec, WardenExecResult,
-        WardenSnapshot, WardenTerminate,
+        WardenSnapshot,
     };
-    use rvisor_warden_control::ControlCommand;
     use rvisor_warden_gpu::nvidia::GateState;
     use rvisor_warden_gpu::passthrough::PassthroughError;
     use rvisor_warden_gpu::sandbox::GpuFlags;
     use rvisor_warden_gpuio::cli::parse_cli_args;
     use rvisor_warden_gpuio::server::{BrokerServer, FnExecutor};
 
-    use super::{MonitorEvent, SandboxEnding, SnapshotReply, take_snapshot};
+    use super::{SandboxEnding, SnapshotReply, SupervisorWake, take_snapshot};
     use crate::error::warden_error_codes;
     use crate::fs_mount::SandboxFsConfig;
     use crate::image::resolve_cold_boot_from_store;
@@ -2030,7 +2891,7 @@ mod gpu_fence_tests {
         GateState,
         bool,
         rvisor_kernel_sys::TaskExit,
-        MonitorEvent,
+        bool,
     ) {
         static BROKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = BROKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2163,7 +3024,7 @@ mod gpu_fence_tests {
 
         let snapshotter = sandbox.live_snapshotter();
         let ending = SandboxEnding::default();
-        let (term_tx, term_rx) = mpsc::channel();
+        let wake = SupervisorWake::default();
         let mut reply_slot: Option<SnapshotReply> = None;
         take_snapshot(
             &blobs,
@@ -2178,7 +3039,7 @@ mod gpu_fence_tests {
                 parts: SnapshotParts(SnapshotParts::FS_AND_MEMORY.0 | SnapshotParts::GPU.0),
             },
             &ending,
-            &term_tx,
+            &wake,
             &sandbox.console_output(),
             &mut |r| reply_slot = Some(r),
         );
@@ -2189,9 +3050,7 @@ mod gpu_fence_tests {
             .task_control()
             .wait_exit(Duration::from_secs(5))
             .expect("failed resume must kill init");
-        let term_event = term_rx
-            .try_recv()
-            .expect("fence_and_terminate_sandbox must send Terminate");
+        let forced_terminate = wake.take_events().forced_terminate;
 
         let _ = sandbox.send_sigkill();
         drop(sandbox);
@@ -2203,7 +3062,7 @@ mod gpu_fence_tests {
             gate_state,
             open_ctl_fenced,
             guest_exit,
-            term_event,
+            forced_terminate,
         )
     }
 
@@ -2211,7 +3070,7 @@ mod gpu_fence_tests {
         gate_state: GateState,
         open_ctl_fenced: bool,
         guest_exit: rvisor_kernel_sys::TaskExit,
-        term_event: MonitorEvent,
+        forced_terminate: bool,
     ) {
         assert_eq!(gate_state, GateState::Fenced, "proxy gate must be fenced");
         assert!(open_ctl_fenced, "proxy.open_ctl must fail with Fenced");
@@ -2222,10 +3081,10 @@ mod gpu_fence_tests {
                 core_dump: false,
             }
         );
-        assert!(matches!(
-            term_event,
-            MonitorEvent::Command(ControlCommand::Terminate(WardenTerminate { grace_ms: 0 }))
-        ));
+        assert!(
+            forced_terminate,
+            "fence_and_terminate_sandbox must request forced termination"
+        );
     }
 
     #[test]

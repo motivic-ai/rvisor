@@ -291,8 +291,12 @@ impl FutureObject {
     }
 
     /// Commit a WAL-persisted subscriber registration.
-    pub fn commit_subscriber(&self, subscriber_id: String, delivery_id: u64) {
-        self.replay_subscriber(subscriber_id, delivery_id);
+    pub fn commit_subscriber(
+        &self,
+        subscriber_id: String,
+        delivery_id: u64,
+    ) -> Result<(), DataError> {
+        self.replay_subscriber(subscriber_id, delivery_id)
     }
 
     /// Register `subscriber_id` for at-least-once delivery (requires `read_token`).
@@ -332,10 +336,16 @@ impl FutureObject {
     }
 
     /// Replay a durable subscriber registration from WAL / quorum replication.
-    pub fn replay_subscriber(&self, subscriber_id: String, delivery_id: u64) {
+    pub fn replay_subscriber(
+        &self,
+        subscriber_id: String,
+        delivery_id: u64,
+    ) -> Result<(), DataError> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if delivery_id >= g.next_delivery_id {
-            g.next_delivery_id = delivery_id + 1;
+            g.next_delivery_id = delivery_id
+                .checked_add(1)
+                .ok_or_else(|| DataError::InvalidArgument("delivery ID has no successor".into()))?;
         }
         g.subscribers
             .entry(subscriber_id.clone())
@@ -344,6 +354,7 @@ impl FutureObject {
                 acked: false,
             });
         g.delivery_to_sub.insert(delivery_id, subscriber_id);
+        Ok(())
     }
 
     /// Wait up to `wait_ms` for a registered subscriber to receive an unacked delivery.

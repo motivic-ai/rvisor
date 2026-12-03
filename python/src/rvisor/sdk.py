@@ -749,7 +749,13 @@ class Sandbox:
         app: App | None = None,
         client: Client | None = None,
     ) -> Sandbox:
-        """Create and return a new `Sandbox`."""
+        """Create and return a new `Sandbox`.
+
+        Args:
+            runtime: Isolation runtime (`'rvisor'`, `'bare'`, or `'vivid'`). `'vivid'`
+                runs a VM runtime with no network in this slice and is refused by APIs
+                until Vivid admission lands.
+        """
         return cls(
             image=image,
             runtime=runtime,
@@ -1165,7 +1171,12 @@ class App:
         return []
 
     def sandbox(self, **kwargs: Any) -> Sandbox:
-        """Create a sandbox scoped to this `App`."""
+        """Create a sandbox scoped to this `App`.
+
+        Accepts the same keyword arguments as `Sandbox.create`, including `runtime`
+        (`'rvisor'`, `'bare'`, or `'vivid'`; `'vivid'` runs a VM runtime with no
+        network in this slice and is refused by APIs until Vivid admission lands).
+        """
         kwargs.setdefault("app", self)
         return Sandbox(**kwargs)
 
