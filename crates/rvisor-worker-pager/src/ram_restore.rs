@@ -17,8 +17,9 @@
 //!    concurrent faults to the same unit, and tracking [`RamRestoreCounters`] and bounded
 //!    first-touch order.
 
-use std::collections::BTreeMap;
-use std::fs::File;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, TryLockError};
 use std::io;
 use std::ops::Bound;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -262,7 +263,7 @@ impl<S: BlobRangeSource + ?Sized> BlobRangeSource for &mut S {
 pub enum RamPiece {
     /// Zero-filled range; the reservation's anonymous zero pages stand.
     Zero { image_offset: u64, len: u64 },
-    /// Range already resident in a host cache file.
+    /// Range already resident in a host cache file. Pieces of one cache file share `file`.
     Resident {
         image_offset: u64,
         file: Arc<File>,
@@ -460,13 +461,8 @@ impl RamRestorePlan {
                                 let img_off = run.guest_offset + (hit_start - run_blob_start);
                                 let file_key =
                                     file_identity(&resolved.file).map(|id| (blob_id, id));
-                                builder.push_resident(
-                                    img_off,
-                                    Arc::new(resolved.file),
-                                    hit_start,
-                                    res_len,
-                                    file_key,
-                                );
+                                let file = builder.shared_file(resolved.file, file_key);
+                                builder.push_resident(img_off, file, hit_start, res_len, file_key);
                                 cur_blob = hit_end;
                             }
                         }
@@ -613,6 +609,88 @@ impl RamRestorePlan {
         }
         Ok(total)
     }
+}
+
+/// What [`fetch_image_ranges`] asked of its source.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct FetchedImageRanges {
+    /// Calls to [`BlobRangeSource::resolve_range`]: one for each blob run a range touches.
+    pub requests: u64,
+    /// Bytes of the given ranges that lie in blob runs, counted once for each range that names
+    /// them; saturating.
+    pub blob_bytes: u64,
+}
+
+/// Fetch what backs `ranges` of `tree`'s image, each `(image_offset, len)`, and return when it is
+/// in the cache, so that a [`RamRestorePlan`] built next on the same source finds it resident.
+///
+/// A range in a zero run or a hole needs nothing; an empty list, or an empty range within the
+/// image, does nothing. The source rounds each request out to its fetch units.
+///
+/// With a [`PagerClient`] every blob touched is pinned and charged to the job, as in
+/// [`RamRestorePlan::build`], and budget eviction skips a pinned blob. Build the plan on the same
+/// client and session: an unpin, a disconnect, a pager restart or a cache file the pager replaces
+/// in between can leave a fetched range missing in the plan.
+///
+/// An error stops the walk where it comes: no retry, no later request, and earlier resolves are
+/// left as they are. A plan built after an error can fail the same way; a quota error can recur
+/// when the plan charges the blob.
+pub fn fetch_image_ranges<S: BlobRangeSource + ?Sized>(
+    tree: &ExtentTree,
+    ranges: &[(u64, u64)],
+    source: &mut S,
+) -> Result<FetchedImageRanges, PagerError> {
+    let mut fetched = FetchedImageRanges::default();
+    if ranges.is_empty() {
+        return Ok(fetched);
+    }
+    let total = tree.total_size();
+    let runs = tree.all_runs();
+    for &(offset, len) in ranges {
+        let end = offset
+            .checked_add(len)
+            .filter(|end| *end <= total)
+            .ok_or(PagerError::OutOfBounds { offset, len, total })?;
+        if len == 0 {
+            continue;
+        }
+        let first = runs.partition_point(|run| run.end() <= offset);
+        for run in runs[first..]
+            .iter()
+            .take_while(|run| run.guest_offset < end)
+        {
+            let start = offset.max(run.guest_offset);
+            let piece_len = end.min(run.end()) - start;
+            match run.source {
+                ExtentSource::Zero => {}
+                ExtentSource::Peer {
+                    worker_id,
+                    job_id,
+                    placement_epoch,
+                    ..
+                } => {
+                    return Err(peer_run_error(
+                        run.guest_offset,
+                        run.len,
+                        worker_id,
+                        job_id,
+                        placement_epoch.0,
+                    ));
+                }
+                ExtentSource::Blob {
+                    blob_id,
+                    blob_offset,
+                } => {
+                    let blob_start = u64::from(blob_offset) + (start - run.guest_offset);
+                    let resolved = source.resolve_range(blob_id, blob_start, piece_len)?;
+                    check_covers(&resolved, blob_start, blob_start + piece_len)?;
+                    fetched.requests += 1;
+                    fetched.blob_bytes = fetched.blob_bytes.saturating_add(piece_len);
+                }
+            }
+        }
+    }
+    Ok(fetched)
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,6 +1393,22 @@ fn enrich_resolve_error(
     }
 }
 
+fn check_covers(resolved: &ResolvedRange, start: u64, end: u64) -> Result<(), PagerError> {
+    match resolved.present_offset.checked_add(resolved.present_len) {
+        Some(present_end)
+            if resolved.present_offset <= start
+                && end <= present_end
+                && present_end <= resolved.total_len =>
+        {
+            Ok(())
+        }
+        _ => Err(PagerError::Protocol(format!(
+            "resolve_range returned a span of {} bytes at {} in a blob of {} for requested [{start}..{end})",
+            resolved.present_len, resolved.present_offset, resolved.total_len
+        ))),
+    }
+}
+
 fn validate_no_peer_runs(runs: &[ExtentRun]) -> Result<(), PagerError> {
     for run in runs {
         if let ExtentSource::Peer {
@@ -1409,9 +1503,25 @@ fn file_identity(file: &File) -> Option<(u64, u64)> {
 struct PlanBuilder {
     pieces: Vec<RamPiece>,
     last_resident_key: Option<(BlobId, (u64, u64))>,
+    files: HashMap<(BlobId, (u64, u64)), Arc<File>>,
 }
 
 impl PlanBuilder {
+    /// One descriptor per cache file: a later answer for the same file is closed here, after the
+    /// kept descriptor has taken the shared lock that answer may hold.
+    fn shared_file(&mut self, file: File, key: Option<(BlobId, (u64, u64))>) -> Arc<File> {
+        let Some(key) = key else {
+            return Arc::new(file);
+        };
+        match self.files.entry(key) {
+            Entry::Occupied(kept) => {
+                let lock = kept.get().try_lock_shared();
+                kept_or_later(kept.get(), file, lock)
+            }
+            Entry::Vacant(slot) => Arc::clone(slot.insert(Arc::new(file))),
+        }
+    }
+
     fn push_zero(&mut self, image_offset: u64, len: u64) {
         if len == 0 {
             return;
@@ -1461,10 +1571,11 @@ impl PlanBuilder {
             && self.last_resident_key == file_key
             && let Some(RamPiece::Resident {
                 image_offset: prev_off,
+                file: prev_file,
                 file_offset: prev_foff,
                 len: prev_len,
-                ..
             }) = self.pieces.last_mut()
+            && Arc::ptr_eq(prev_file, &file)
             && *prev_off + *prev_len == image_offset
             && *prev_foff + *prev_len == file_offset
         {
@@ -1478,6 +1589,16 @@ impl PlanBuilder {
             len,
         });
         self.last_resident_key = file_key;
+    }
+}
+
+/// `kept` serves the piece unless it could not be locked for a reason other than an exclusive
+/// holder; then `later` stays open for the piece with whatever lock it has. An exclusive holder
+/// means `later` has no shared lock to lose.
+fn kept_or_later(kept: &Arc<File>, later: File, lock: Result<(), TryLockError>) -> Arc<File> {
+    match lock {
+        Ok(()) | Err(TryLockError::WouldBlock) => Arc::clone(kept),
+        Err(TryLockError::Error(_)) => Arc::new(later),
     }
 }
 
@@ -2332,6 +2453,11 @@ mod tests {
             matches!(err, PagerError::InvalidRequest(ref msg) if msg.contains("Peer")),
             "expected clear Peer error, got {err:?}"
         );
+        let err = fetch_image_ranges(&peer_tree, &[(0, 4096)], &mut source2).unwrap_err();
+        assert!(
+            matches!(err, PagerError::InvalidRequest(ref msg) if msg.contains("Peer")),
+            "expected clear Peer error, got {err:?}"
+        );
     }
 
     #[test]
@@ -2845,6 +2971,153 @@ mod tests {
             .on_missing(96 * 1024 + 8192, EXTENT_PAGE_SIZE)
             .unwrap();
         assert_eq!(cold_region.image(), expected);
+    }
+
+    /// Answers each query with the next scripted file, with or without the shared lock.
+    struct ScriptedSource(std::vec::IntoIter<(PathBuf, bool)>);
+
+    impl BlobRangeSource for ScriptedSource {
+        fn query_present(
+            &mut self,
+            _: BlobId,
+            _: u64,
+            _: u64,
+        ) -> Result<Option<ResolvedRange>, PagerError> {
+            let (path, lock) = self.0.next().expect("scripted answer");
+            let file = File::open(path)?;
+            if lock {
+                file.try_lock_shared().expect("shared lock");
+            }
+            Ok(Some(ResolvedRange {
+                file,
+                present_offset: 0,
+                present_len: EXTENT_PAGE_SIZE,
+                total_len: EXTENT_PAGE_SIZE,
+            }))
+        }
+
+        fn resolve_range(
+            &mut self,
+            _: BlobId,
+            _: u64,
+            _: u64,
+        ) -> Result<ResolvedRange, PagerError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn pieces_of_one_cache_file_share_a_locked_descriptor_and_a_replacement_gets_its_own() {
+        let dir = TempDir::new("shared-fd");
+        let page = EXTENT_PAGE_SIZE as usize;
+        let cache_file = |name: &str, seed| {
+            let path = dir.0.join(name);
+            fs::write(&path, pattern_bytes(page, seed)).unwrap();
+            path
+        };
+        let first = cache_file("first", 1);
+        let other = cache_file("other", 2);
+        let replacement = cache_file("replacement", 3);
+
+        let store = MemoryStore::new();
+        let (blob, _) = store.put_data(&pattern_bytes(page, 1)).unwrap();
+        let (other_blob, _) = store.put_data(&pattern_bytes(page, 2)).unwrap();
+        let runs = [blob, other_blob, blob, blob]
+            .into_iter()
+            .enumerate()
+            .map(|(i, blob_id)| ExtentRun {
+                guest_offset: (i * page) as u64,
+                len: page as u64,
+                source: ExtentSource::Blob {
+                    blob_id,
+                    blob_offset: 0,
+                },
+            })
+            .collect();
+        let leaf = ExtentTreeNode::Leaf {
+            bucket_index: 0,
+            runs,
+        };
+        let (root, _) = store.put_index(&leaf.to_envelope().unwrap()).unwrap();
+        let ram_len = 4 * page;
+        let tree = ExtentTree::load(&store, root, ram_len as u64).unwrap();
+
+        // `blob` is answered from `first` without the lock, from `first` again with it, and then
+        // from the file that replaced it.
+        let mut source = ScriptedSource(
+            vec![
+                (first.clone(), false),
+                (other, true),
+                (first.clone(), true),
+                (replacement, true),
+            ]
+            .into_iter(),
+        );
+        let mut plan = RamRestorePlan::build(&tree, ram_len as u64, &mut source).unwrap();
+        let files: Vec<&Arc<File>> = plan
+            .pieces()
+            .iter()
+            .map(|piece| match piece {
+                RamPiece::Resident { file, .. } => file,
+                _ => panic!("expected a resident piece"),
+            })
+            .collect();
+        assert_eq!(files.len(), 4);
+        assert!(Arc::ptr_eq(files[0], files[2]));
+        assert!(!Arc::ptr_eq(files[0], files[1]));
+        assert!(!Arc::ptr_eq(files[0], files[3]));
+        assert!(matches!(
+            File::open(&first).unwrap().try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+
+        let region = Arc::new(MemoryRamRegion::new(ram_len, EXTENT_PAGE_SIZE));
+        plan.apply_resident(&region).unwrap();
+        let expected = [1, 2, 1, 3].map(|seed| pattern_bytes(page, seed)).concat();
+        assert_eq!(region.image(), expected);
+    }
+
+    #[test]
+    fn a_later_answer_stays_open_when_the_kept_descriptor_cannot_be_locked() {
+        let dir = TempDir::new("kept-or-later");
+        let path = dir.0.join("cache-file");
+        fs::write(&path, b"x").unwrap();
+        let kept = Arc::new(File::open(&path).unwrap());
+        let later = || File::open(&path).unwrap();
+        let failed = TryLockError::Error(io::Error::from(io::ErrorKind::OutOfMemory));
+
+        assert!(Arc::ptr_eq(&kept_or_later(&kept, later(), Ok(())), &kept));
+        let blocked = kept_or_later(&kept, later(), Err(TryLockError::WouldBlock));
+        assert!(Arc::ptr_eq(&blocked, &kept));
+        assert!(!Arc::ptr_eq(
+            &kept_or_later(&kept, later(), Err(failed)),
+            &kept
+        ));
+    }
+
+    #[test]
+    fn contiguous_pieces_coalesce_only_on_one_descriptor() {
+        let dir = TempDir::new("no-coalesce");
+        let path = dir.0.join("cache-file");
+        let page = EXTENT_PAGE_SIZE;
+        fs::write(&path, pattern_bytes(3 * page as usize, 5)).unwrap();
+        let (blob, _) = MemoryStore::new().put_data(b"x").unwrap();
+        let unlocked = Arc::new(File::open(&path).unwrap());
+        let key = file_identity(&unlocked).map(|id| (blob, id));
+        let locked = Arc::new(File::open(&path).unwrap());
+        locked.try_lock_shared().unwrap();
+
+        let mut builder = PlanBuilder::default();
+        builder.push_resident(0, Arc::clone(&unlocked), 0, page, key);
+        builder.push_resident(page, Arc::clone(&unlocked), page, page, key);
+        assert_eq!(builder.pieces.len(), 1);
+        // The same file through the descriptor that holds the lock: its piece must keep it.
+        builder.push_resident(2 * page, locked, 2 * page, page, key);
+        assert_eq!(builder.pieces.len(), 2);
+        assert!(matches!(
+            File::open(&path).unwrap().try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
     }
 
     #[test]
@@ -3977,5 +4250,205 @@ mod tests {
             elapsed2 >= Duration::from_millis(50) && elapsed2 < Duration::from_millis(450),
             "transport reconnects must stay at fixed 10ms pacing (~60ms), took {elapsed2:?}"
         );
+    }
+
+    #[test]
+    fn fetched_image_ranges_are_resident_in_the_next_plan() {
+        let unit = DEFAULT_FETCH_UNIT;
+        let page = EXTENT_PAGE_SIZE;
+        let ram = build_sample_ram_image(unit);
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+        let mut source = InMemorySource::new("fetch-ranges", Arc::clone(&store), unit as u64);
+
+        assert_eq!(
+            fetch_image_ranges(&tree, &[], &mut source).unwrap(),
+            FetchedImageRanges::default()
+        );
+
+        // A page of the 3-unit run's middle unit, a zero page, an empty range and, out of order,
+        // a range from the small run's last page into the zeros after it.
+        let small_end = (unit + 32 * 1024) as u64;
+        let ranges = [
+            ((3 * unit) as u64 + page, page),
+            (0, page),
+            ((5 * unit) as u64, 0),
+            (small_end - page, 2 * page),
+        ];
+        let fetched = fetch_image_ranges(&tree, &ranges, &mut source).unwrap();
+        assert_eq!(
+            fetched,
+            FetchedImageRanges {
+                requests: 2,
+                blob_bytes: 2 * page
+            }
+        );
+        assert_eq!(source.total_unit_fetches(), 2);
+
+        let plan = RamRestorePlan::build(&tree, ram.len() as u64, &mut source).unwrap();
+        assert_eq!(plan.resident_bytes(), (32 * 1024 + unit) as u64);
+        assert_eq!(
+            plan.missing_ranges(),
+            vec![
+                ((2 * unit) as u64, unit as u64),
+                ((4 * unit) as u64, unit as u64)
+            ]
+        );
+        assert_eq!(source.total_unit_fetches(), 2);
+    }
+
+    /// Records every resolve and answers with the span asked for, or with `reply`
+    /// (`present_offset`, `present_len`, `total_len`); the call numbered `fail_at` fails.
+    #[derive(Default)]
+    struct RecordingSource {
+        calls: Vec<(BlobId, u64, u64)>,
+        fail_at: Option<usize>,
+        reply: Option<(u64, u64, u64)>,
+    }
+
+    impl BlobRangeSource for RecordingSource {
+        fn query_present(
+            &mut self,
+            _: BlobId,
+            _: u64,
+            _: u64,
+        ) -> Result<Option<ResolvedRange>, PagerError> {
+            unreachable!()
+        }
+
+        fn resolve_range(
+            &mut self,
+            blob_id: BlobId,
+            offset: u64,
+            len: u64,
+        ) -> Result<ResolvedRange, PagerError> {
+            self.calls.push((blob_id, offset, len));
+            if self.fail_at == Some(self.calls.len()) {
+                return Err(PagerError::InvalidRequest("scripted failure".into()));
+            }
+            let (present_offset, present_len, total_len) =
+                self.reply.unwrap_or((offset, len, offset + len));
+            Ok(ResolvedRange {
+                file: File::open("/dev/null")?,
+                present_offset,
+                present_len,
+                total_len,
+            })
+        }
+    }
+
+    #[test]
+    fn fetch_image_ranges_resolves_each_touched_run_at_its_blob_offset_and_stops_at_an_error() {
+        const K: u64 = 1024;
+        // Three runs packed into one blob, with holes between them:
+        //   guest [0..16K) -> blob [0..16K), guest [64K..84K) -> blob [16K..36K),
+        //   guest [192K..256K) -> blob [36K..100K); the image is 512K.
+        let layouts = [(0, 16 * K), (64 * K, 20 * K), (192 * K, 64 * K)];
+        let mut ram = vec![0u8; (512 * K) as usize];
+        for (seed, &(off, len)) in layouts.iter().enumerate() {
+            ram[off as usize..(off + len) as usize]
+                .copy_from_slice(&pattern_bytes(len as usize, 40 + seed as u8));
+        }
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) =
+            ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &layouts).unwrap();
+        let runs = tree.all_runs();
+        let ExtentSource::Blob { blob_id: blob, .. } = runs[0].source else {
+            panic!("expected Blob run");
+        };
+        let sources: Vec<_> = runs.iter().map(|run| run.source).collect();
+        assert_eq!(
+            sources,
+            [0u32, 16 * 1024, 36 * 1024].map(|blob_offset| ExtentSource::Blob {
+                blob_id: blob,
+                blob_offset
+            })
+        );
+
+        let ranges = [
+            (8 * K, 64 * K),   // the end of the first run, a hole, the start of the second
+            (68 * K, 4 * K),   // inside the second run, named already
+            (70 * K, 0),       // empty, inside a run
+            (100 * K, 50 * K), // wholly in a hole
+            (80 * K, 176 * K), // the end of the second run, a hole, all of the third
+            (508 * K, 4 * K),  // the image's last bytes, a hole
+        ];
+        let mut source = RecordingSource::default();
+        let fetched = fetch_image_ranges(&tree, &ranges, &mut source).unwrap();
+        assert_eq!(
+            source.calls,
+            vec![
+                (blob, 8 * K, 8 * K),
+                (blob, 16 * K, 8 * K),
+                (blob, 20 * K, 4 * K),
+                (blob, 32 * K, 4 * K),
+                (blob, 36 * K, 64 * K),
+            ]
+        );
+        assert_eq!(
+            fetched,
+            FetchedImageRanges {
+                requests: 5,
+                blob_bytes: 88 * K
+            }
+        );
+
+        let mut failing = RecordingSource {
+            fail_at: Some(2),
+            ..Default::default()
+        };
+        let err = fetch_image_ranges(&tree, &ranges, &mut failing).unwrap_err();
+        assert!(matches!(err, PagerError::InvalidRequest(ref msg) if msg == "scripted failure"));
+        assert_eq!(
+            failing.calls,
+            vec![(blob, 8 * K, 8 * K), (blob, 16 * K, 8 * K)]
+        );
+    }
+
+    #[test]
+    fn fetch_image_ranges_refuses_a_range_outside_the_image_and_a_reply_that_cannot_cover() {
+        let store = Arc::new(MemoryStore::new());
+        let ram = pattern_bytes(16 * 1024, 9);
+        let total = ram.len() as u64;
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 64 * 1024, &[]).unwrap();
+
+        let mut source = RecordingSource::default();
+        for range in [
+            (total, 1),
+            (total - 4096, 8192),
+            (u64::MAX, 4096),
+            (total + 1, 0),
+        ] {
+            assert!(matches!(
+                fetch_image_ranges(&tree, &[range], &mut source),
+                Err(PagerError::OutOfBounds { .. })
+            ));
+        }
+        fetch_image_ranges(&tree, &[(total, 0)], &mut source).unwrap();
+        assert!(source.calls.is_empty());
+
+        // Each reply is (present_offset, present_len, total_len) to a request for [4096, 8192).
+        let replies = [
+            ((4096, 4096, total), true),
+            ((0, total, total), true),
+            ((4096, 2048, total), false),        // ends early
+            ((6144, 4096, total), false),        // starts late
+            ((4096, 4096, 0), false),            // past the blob's end
+            ((4096, u64::MAX, u64::MAX), false), // overflows
+        ];
+        for (reply, covers) in replies {
+            let mut source = RecordingSource {
+                reply: Some(reply),
+                ..Default::default()
+            };
+            let result = fetch_image_ranges(&tree, &[(4096, 4096)], &mut source);
+            match result {
+                Ok(fetched) => assert!(covers && fetched.requests == 1, "{reply:?}"),
+                Err(err) => assert!(
+                    !covers && matches!(err, PagerError::Protocol(_)),
+                    "{reply:?}: {err:?}"
+                ),
+            }
+        }
     }
 }

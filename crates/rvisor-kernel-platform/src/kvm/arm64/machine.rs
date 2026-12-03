@@ -8,7 +8,7 @@ use rvisor_kernel_abi::signal::{KernelSigAction, SIGSET_SIZE, SIGUSR1, SigSet};
 use rvisor_kernel_core::PlatformError;
 
 use super::super::dirty_ring::VcpuDirtyRing;
-use super::super::machine::{Machine, MachineArch, VcpuFd, VcpuGuard};
+use super::super::machine::{Machine, MachineArch, MachineRestoreError, VcpuFd, VcpuGuard};
 use super::super::sys::{
     EINVAL, ENODEV, KVM_CAP_IMMEDIATE_EXIT, KVM_SET_DEVICE_ATTR, KvmDeviceAttr,
     errno_to_platform_error, kvm_ioctl,
@@ -57,6 +57,7 @@ pub struct Arm64IrqChip {
     // Must close before `_ram_slots`: the device descriptor pins the kernel VM and its memslots.
     fd: OwnedFd,
     _ram_slots: RamSlots,
+    machine_view: Vec<u8>,
 }
 
 impl Arm64IrqChip {
@@ -254,14 +255,15 @@ impl MachineArch for Arm64 {
         ensure_kick_signal_handler()?;
 
         let mmap_size = kvm.vcpu_mmap_size()?;
-        let mut preferred = KvmVcpuInit::default();
+        let mut boot_init = KvmVcpuInit::default();
         kvm_ioctl(
             vm.as_raw_fd(),
             KVM_ARM_PREFERRED_TARGET,
-            (&raw mut preferred) as c_long,
+            (&raw mut boot_init) as c_long,
         )
         .map_err(errno_to_platform_error)?;
 
+        boot_init.features[0] |= 1u32 << KVM_ARM_VCPU_PSCI_0_2;
         let mut vcpu_fds = Vec::with_capacity(vcpus.len());
         for i in 0..nr_vcpus {
             let vcpu_fd = vm.create_vcpu(i).map_err(errno_to_platform_error)?;
@@ -269,8 +271,7 @@ impl MachineArch for Arm64 {
                 RunPage::map(vcpu_fd.as_raw_fd(), mmap_size).map_err(errno_to_platform_error)?;
             let dirty_ring = VcpuDirtyRing::map(vcpu_fd.as_raw_fd(), dirty_ring_bytes)
                 .map_err(errno_to_platform_error)?;
-            let mut init = preferred;
-            init.features[0] |= 1u32 << KVM_ARM_VCPU_PSCI_0_2;
+            let mut init = boot_init;
             if i != 0 {
                 init.features[0] |= 1u32 << KVM_ARM_VCPU_POWER_OFF;
             }
@@ -336,9 +337,15 @@ impl MachineArch for Arm64 {
             0,
         )?;
 
+        let machine_view = super::machine_view::read(
+            &boot_init,
+            vcpu_fds[0].lock()?.as_raw_fd(),
+            gic_fd.as_raw_fd(),
+        )?;
         let irqchip = Arm64IrqChip {
             fd: gic_fd,
             _ram_slots: vm.ram_slots_handle(),
+            machine_view,
         };
         Ok(Machine {
             vcpus: vcpu_fds,
@@ -389,6 +396,19 @@ impl MachineArch for Arm64 {
         super::machine_state::decode_config(bytes)
     }
 
+    fn machine_view(m: &Machine<Self>) -> &[u8] {
+        &m.irqchip.machine_view
+    }
+
+    fn prepare_restore(
+        m: &Machine<Self>,
+        view: &[u8],
+        state: &[u8],
+    ) -> Result<(), MachineRestoreError> {
+        super::machine_view::compare(view, Self::machine_view(m))?;
+        super::machine_state::prepare_restore(m, state)
+    }
+
     fn flush_to_guest_ram(m: &Machine<Self>) -> Result<(), PlatformError> {
         super::machine_state::flush_to_guest_ram(m)
     }
@@ -397,7 +417,7 @@ impl MachineArch for Arm64 {
         super::machine_state::save(m, out)
     }
 
-    fn restore(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
+    fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
         super::machine_state::restore(m, state)
     }
 }

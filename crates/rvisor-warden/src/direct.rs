@@ -25,7 +25,9 @@ use crate::fs_mount::{RootSource, SandboxFsConfig};
 use crate::image::{
     ResolvedColdBoot, resolve_direct_elf, resolve_image_boot_with_cwd, resolve_rootfs_elf,
 };
-use crate::runtime::{RunningSandbox, SandboxCompletion, set_console_sink};
+use crate::runtime::{
+    RunningSandbox, SNAPSHOT_TEARDOWN_TIMEOUT, SandboxCompletion, set_console_sink,
+};
 use crate::services::NicSource;
 use crate::snapshot::connect_pager_blob_store;
 use crate::tty::HostTerminal;
@@ -33,7 +35,6 @@ use crate::volume::connect_volume_pager;
 
 const SIGNAL_POLL_SLICE: Duration = Duration::from_millis(20);
 const SNAPSHOT_READY_TIMEOUT: Duration = Duration::from_secs(10);
-const SNAPSHOT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Execute `<elf-path>` directly on the host's native platform backend and return
 /// the process exit code (`0..=255`, or `128 + signo` on fatal signal).

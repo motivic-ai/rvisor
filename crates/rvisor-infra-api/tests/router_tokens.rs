@@ -440,6 +440,7 @@ fn scoped_router_token_allows_only_its_tenant_and_service_on_the_three_routes() 
             r#"{"service_id":"svc-a","token":"x"}"#,
         ),
         ("GET", "/v1/internal/aliases?network_id=1&alias=a", ""),
+        ("GET", "/v1/internal/locations/job-001g000000000005", ""),
         ("GET", "/v1/sandboxes", ""),
         ("POST", "/v1/sandboxes", "{}"),
         ("GET", "/v1/workers", ""),

@@ -151,6 +151,7 @@ class HistoryRecorder(_BaseRecorder):
         workload: str | None = None,
         adapter: str | None = None,
         labels: Mapping[str, str] | None = None,
+        extra: Mapping[str, Any] | None = None,
         mark_file: str | Path | None = None,
     ) -> None:
         super().__init__(mark_file=mark_file)
@@ -158,8 +159,8 @@ class HistoryRecorder(_BaseRecorder):
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._fh: TextIO = self._path.open("w", encoding="utf-8")
         self._closed = False
-        if workload is not None or adapter is not None or labels is not None:
-            self.write_meta(workload=workload or "", adapter=adapter or "", labels=dict(labels or {}))
+        if workload is not None or adapter is not None or labels is not None or extra is not None:
+            self.write_meta(workload=workload or "", adapter=adapter or "", labels=dict(labels or {}), extra=extra)
 
     @property
     def path(self) -> Path:
@@ -200,12 +201,13 @@ class InMemoryRecorder(_BaseRecorder):
         workload: str | None = None,
         adapter: str | None = None,
         labels: Mapping[str, str] | None = None,
+        extra: Mapping[str, Any] | None = None,
         mark_file: str | Path | None = None,
     ) -> None:
         super().__init__(mark_file=mark_file)
         self.records: list[dict[str, Any]] = []
-        if workload is not None or adapter is not None or labels is not None:
-            self.write_meta(workload=workload or "", adapter=adapter or "", labels=dict(labels or {}))
+        if workload is not None or adapter is not None or labels is not None or extra is not None:
+            self.write_meta(workload=workload or "", adapter=adapter or "", labels=dict(labels or {}), extra=extra)
 
     def _emit_locked(self, rec: dict[str, Any]) -> None:
         self.records.append(rec)

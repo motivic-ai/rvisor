@@ -27,6 +27,7 @@ pub mod functions;
 mod http;
 pub mod internal_ingress;
 mod json;
+mod locations;
 pub mod membership_bridge;
 pub mod mtls;
 pub mod router;

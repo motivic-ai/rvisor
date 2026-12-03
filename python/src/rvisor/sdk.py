@@ -848,7 +848,11 @@ class Sandbox:
         app: App | None = None,
         client: Client | None = None,
     ) -> Sandbox:
-        """Resume a paused sandbox by ID or resume this handle in place, using its client."""
+        """Resume a paused sandbox by ID or resume this handle in place, using its client.
+
+        Only a paused sandbox resumes. One that ended any other way is refused (`ApiError` 409)
+        and stays ended; `Sandbox.clone` starts a new sandbox from a snapshot of it.
+        """
         m_dig: str | None = None
         if isinstance(manifest_digest, Snapshot):
             m_dig = validate_digest(manifest_digest.manifest_digest, "manifest_digest")

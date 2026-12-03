@@ -384,16 +384,20 @@ pub(crate) fn info_from_create(
     }
 }
 
-/// `RVRP` records carry `exit_code` and `exit_count` but not the exit timestamp, and of the exit
-/// reason only whether the job stopped (`Moved`, resumable) or exited.
+/// `RVRP` records carry no exit timestamp.
 pub(crate) fn info_from_record(r: &SandboxRecord) -> SandboxInfo {
     let stopped = r.state == SandboxState::Stopped;
-    let exited = stopped || r.state == SandboxState::Exited || r.exit_count > 0;
+    let exited = stopped
+        || r.state == SandboxState::Exited
+        || r.exit_reason != edge::SandboxExitReason::None;
     let exit = exited.then(|| SandboxExit {
-        reason: if stopped {
-            ExitReason::Moved
-        } else {
-            ExitReason::Exited
+        reason: match r.exit_reason {
+            edge::SandboxExitReason::None if stopped => ExitReason::Moved,
+            edge::SandboxExitReason::None | edge::SandboxExitReason::Exited => ExitReason::Exited,
+            edge::SandboxExitReason::Signaled => ExitReason::Signaled,
+            edge::SandboxExitReason::Moved => ExitReason::Moved,
+            edge::SandboxExitReason::Killed => ExitReason::Killed,
+            edge::SandboxExitReason::Failed => ExitReason::Failed,
         },
         exit_code: r.exit_code,
         exited_at_unix_ms: 0,
@@ -479,6 +483,7 @@ mod tests {
             exit_count: 0,
             name: String::new(),
             last_snapshot: [0; 32],
+            exit_reason: edge::SandboxExitReason::None,
         };
         let info = info_from_record(&r);
         assert_eq!(info.job_id, JobId::new(1, 7));
@@ -499,6 +504,19 @@ mod tests {
         assert_eq!((exit.exit_code, exit.exit_count), (3, 1));
         assert_eq!(exit.reason, ExitReason::Exited);
 
+        for (reason, expected) in [
+            (edge::SandboxExitReason::Killed, ExitReason::Killed),
+            (edge::SandboxExitReason::Signaled, ExitReason::Signaled),
+            (edge::SandboxExitReason::Failed, ExitReason::Failed),
+            (edge::SandboxExitReason::Moved, ExitReason::Moved),
+            (edge::SandboxExitReason::Exited, ExitReason::Exited),
+        ] {
+            r.exit_reason = reason;
+            assert_eq!(info_from_record(&r).exit.unwrap().reason, expected);
+        }
+        r.exit_reason = edge::SandboxExitReason::None;
+        r.state = SandboxState::Running;
+        assert!(info_from_record(&r).exit.is_none());
         r.state = SandboxState::Stopped;
         r.last_snapshot = [0xab; 32];
         let info = info_from_record(&r);

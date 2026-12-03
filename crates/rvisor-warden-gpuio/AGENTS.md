@@ -82,6 +82,56 @@ in a `pre_exec` hook (one `write(2)` of `0` to `cgroup.procs`), so nothing runs 
   turns a privilege skip into a failure:
   `cargo test -p rvisor-warden-gpuio --lib --test device_cgroup --config 'target.x86_64-unknown-linux-gnu.runner="sudo -n env RVISOR_DEVCG_REQUIRE=1"'`.
 
+## When a warden's connection ends
+
+The broker's descriptor table, its transient mappings and the poll arms and latched readiness of
+its descriptors belong to the broker, not to a connection. Callers (the warden's teardown, the
+blue-green handover) rely on these rules; a change to one of them is a change to that contract.
+
+- A warden must drain its socket replies. The broker writes a reply into the warden's socket
+  without blocking. While the socket is full it retries, asking the kernel to wait at most 10 ms
+  between attempts, for as long as a clock reading finds less than `reply_send_timeout` (2 s by
+  default) gone since the start of that reply's write. A reply still incomplete when a reading
+  finds the time gone ends that warden's connection. An attempt admitted in time can finish later,
+  so the bound says when the broker stops retrying, not a latest time of arrival. The broker knows
+  whether the socket took the bytes, not when the warden reads them. Replies to one warden are
+  written one at a time, so a reply can wait for others before its own time starts. A missing or
+  partial reply gives the warden no assurance that the request had no effect or is safe to retry.
+- The end of a connection, however it ends (`Detach`, a closed or shut-down socket, a crash,
+  `BrokerClient::abandon`), drops that connection's transport, clears its role and, when it is the
+  registered one, its poll notifier. An active one also has its ring revoked, its unclaimed ring
+  slots cancelled and its queued ioctls dropped. Their `NotActive` replies are written one after
+  another from a thread of their own and may not arrive; when that thread cannot be started the
+  connection is shut down instead. An ioctl a worker has already admitted runs to its end: it may still call
+  the driver and write its result into the arena after the client has seen `Closed`. A ring slot
+  claimed but not yet admitted completes with `NotActive`.
+- While an active or a standby stays attached, the disconnect closes no descriptor in the table
+  and removes no mapping, whichever connection created it. The active closes, unmaps and consumes
+  them by id.
+- When a connection ends and leaves neither an active nor a standby, and some connection has held
+  a role before, the broker starts its shutdown: it joins its workers and handlers, then removes
+  the mappings and poll entries, closes the table's descriptors and exits. A connection that never
+  attached, or a demoted one, does not keep the broker alive. A driver call that does not return
+  holds the shutdown; killing the broker is the worker's job.
+- A demoted connection may send `Ping`, `GetState` and `Detach`. An open, close, import, export,
+  ioctl, map, unmap, poll arm or latch read from it is refused with `NotActive`; a second
+  `PollNotifier` is `InvalidArgument` and its `CommitActive` is `NotStandby`. `CommitActive` by a
+  registered standby does not need the old active to be attached. It revokes the old ring,
+  rejects queued ioctls with `NotActive` and waits for the running ioctls to finish before it
+  advances the epoch and grants the new ring. The wait for running ioctls is bounded (2 s by
+  default). On `CommitDrainTimeout` there is no active, the old epoch stays fenced and the
+  standby may retry or detach.
+
+`BrokerClient::abandon` itself is local to its process: it retires the client's arena allocator,
+marks the client's side of its ring closed and shuts down its own socket. It sends no request and
+writes nothing to the shared arena or to a ring another warden uses, so the retiring side of a
+handover may abandon without touching what the other side holds. It does not show that an ioctl
+already issued has finished. `tests/broker_acceptance.rs` holds these rules for an imported
+descriptor across a `Detach`, a dropped socket, and an abandon by a demoted and by an active
+warden, and shows that the waiters of ioctls in flight return `Closed` on an abandon. What the
+broker does with such an ioctl afterwards, and an abandon with a transient mapping or an armed
+poll entry, have no test.
+
 ## Commands
 
 ```sh

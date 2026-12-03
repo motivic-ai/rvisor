@@ -315,7 +315,6 @@ fn live_api_tokens_and_domains_drive_the_service_router() {
     let pool = Arc::new(ServicePool::new(
         "web".into(),
         10,
-        10,
         BalancingPolicy::LeastInFlight,
         false,
     ));

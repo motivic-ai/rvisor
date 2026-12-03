@@ -1,6 +1,7 @@
 //! x86-64 guest physical memory layout for Linux direct boot.
 
 use crate::error::Error;
+use crate::loader::LoadedKernel;
 use crate::mem::GuestAddress;
 
 /// Guest physical address of the initial Global Descriptor Table (GDT).
@@ -27,6 +28,9 @@ pub const CMDLINE_MAX_SIZE: usize = 2048; // arch/x86/include/asm/setup.h:7 (COM
 pub const MP_TABLE_ADDR: GuestAddress = GuestAddress(0x9_fc00); // arch/x86/kernel/mpparse.c:615 (639 * 0x400)
 /// Exclusive end of the reserved low-memory hole (1 MiB).
 pub const LOW_MEM_RESERVED_END: u64 = 0x10_0000; // arch/x86/include/uapi/asm/e820.h:74 (BIOS_END)
+/// Exclusive end of where an initial RAM disk may lie: one past the `initrd_addr_max` a 64-bit
+/// Linux image puts in its setup header.
+pub const INITRD_END_MAX: u64 = 0x8000_0000; // arch/x86/boot/header.S (ramdisk_max, 0x7fffffff)
 /// Lowest physical address at which a Linux kernel may be loaded (1 MiB).
 pub const KERNEL_MIN_ADDR: GuestAddress = GuestAddress(0x10_0000); // Documentation/x86/boot.rst:474,1194
 /// Start of the below-4-GiB MMIO hole in guest RAM (no RAM is placed in
@@ -98,6 +102,30 @@ pub fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
         (GuestAddress(0), MMIO_WINDOW_START),
         (HIGH_RAM_START, high),
     ])
+}
+
+/// Where an initial RAM disk of `size` bytes goes: the highest page-aligned address in low RAM
+/// that is clear of the kernel, the first 1 MiB and everything at or above [`INITRD_END_MAX`].
+/// That it fits says nothing about what the guest kernel still needs free to boot.
+pub(super) fn initrd_address(
+    low_end: u64,
+    kernel: LoadedKernel,
+    size: u64,
+) -> Result<GuestAddress, Error> {
+    const PAGE_SIZE: u64 = 4096;
+    let low_end = low_end.min(INITRD_END_MAX);
+    for (start, end) in [
+        (kernel.end.raw().max(LOW_MEM_RESERVED_END), low_end),
+        (LOW_MEM_RESERVED_END, kernel.start.raw().min(low_end)),
+    ] {
+        if let Some(top) = (end & !(PAGE_SIZE - 1)).checked_sub(size) {
+            let addr = top & !(PAGE_SIZE - 1);
+            if addr >= start {
+                return Ok(GuestAddress(addr));
+            }
+        }
+    }
+    Err(Error::InitrdTooLarge)
 }
 
 /// Where guest physical memory that is not RAM starts: the first 1 GiB boundary at or above

@@ -660,6 +660,26 @@ impl RingObject {
         cancel: Option<&AtomicBool>,
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
+        self.fetch_into_writer_with_cursor(
+            reader_id, from_seq, max_items, max_bytes, wait_ms, spiller, shutdown, cancel, out,
+        )
+        .map(drop)
+    }
+
+    /// Returns whether this fetch stored a local reader cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fetch_into_writer_with_cursor(
+        &self,
+        reader_id: &str,
+        from_seq: u64,
+        max_items: u32,
+        max_bytes: u32,
+        wait_ms: u32,
+        spiller: &BlobSpiller,
+        shutdown: &AtomicBool,
+        cancel: Option<&AtomicBool>,
+        out: &mut BinWriter,
+    ) -> Result<bool, DataError> {
         let item_limit = if max_items == 0 {
             usize::MAX
         } else {
@@ -761,13 +781,14 @@ impl RingObject {
             }
 
             if start_seq >= g.tail_seq || g.entries.is_empty() {
-                if !reader_id.is_empty() && !g.cursors.contains_key(reader_id) {
+                let store_cursor = !reader_id.is_empty() && !g.cursors.contains_key(reader_id);
+                if store_cursor {
                     g.cursors.insert(reader_id.to_owned(), start_seq);
                 }
                 out.write_u64(start_seq);
                 out.write_u64(g.tail_seq);
                 out.write_u32(0);
-                return Ok(());
+                return Ok(store_cursor);
             }
 
             let start_idx = (start_seq - g.earliest_seq) as usize;
@@ -821,7 +842,7 @@ impl RingObject {
                         out.write_bytes(slice);
                     }
                 }
-                return Ok(());
+                return Ok(!reader_id.is_empty());
             }
 
             // Do NOT advance `g.cursors` yet! Resolve all spilled blobs first so a blob read
@@ -839,6 +860,7 @@ impl RingObject {
             });
         }
 
+        let mut stored_cursor = false;
         if let Some(d) = deferred_spilled {
             let mut resolved = Vec::with_capacity(d.items.len());
             let mut actual_wire = 20usize;
@@ -857,6 +879,7 @@ impl RingObject {
                 let cur = g.cursors.get(reader_id).copied();
                 if from_seq != u64::MAX || cur.is_none() || cur == Some(d.start_seq) {
                     g.cursors.insert(reader_id.to_owned(), d.next_seq);
+                    stored_cursor = true;
                 }
             }
             out.reserve(actual_wire);
@@ -868,7 +891,7 @@ impl RingObject {
                 out.write_bytes(&bytes);
             }
         }
-        Ok(())
+        Ok(stored_cursor)
     }
 
     /// Fetch entries into a structured [`RingFetchResp`] (convenient for direct Rust API / tests).

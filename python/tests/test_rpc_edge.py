@@ -57,6 +57,18 @@ class VendoredRuntimeTest(unittest.TestCase):
                 self.assertEqual(a.read(), b.read(), f"{name} drifted; re-copy from {_CRATE_PY}")
 
 
+def restore_reply(*, worker_id: int, killed: bool = False) -> bytes:
+    edge = rpc.edge
+    record = edge.SandboxRecord(
+        job_shard=0, job_seq=7, state=edge.SandboxState.EXITED if killed else edge.SandboxState.RUNNING,
+        tier=edge.JobTier.SPOT, preemption=edge.PreemptionOutcome.STOP,
+        worker_id=worker_id, attempt=2, epoch=5, cpu_millis=1000, memory_mib=512,
+        exit_code=137 if killed else 0, exit_count=int(killed), name="", last_snapshot=bytes(32),
+        exit_reason=edge.SandboxExitReason.KILLED if killed else edge.SandboxExitReason.NONE,
+    )
+    return edge.RestoreSandboxResponse(deduplicated=killed, sandbox=record).encode()
+
+
 class ConfigTest(unittest.TestCase):
     def setUp(self) -> None:
         patcher = mock.patch.dict(os.environ, {}, clear=False)
@@ -129,7 +141,7 @@ class ConfigTest(unittest.TestCase):
                 job_shard=0, job_seq=7, state=state, tier=edge.JobTier.ON_DEMAND,
                 preemption=edge.PreemptionOutcome.MOVE, worker_id=0, attempt=0, epoch=0,
                 cpu_millis=0, memory_mib=0, exit_code=0, exit_count=0, name="",
-                last_snapshot=bytes(32),
+                last_snapshot=bytes(32), exit_reason=edge.SandboxExitReason.NONE,
             )
             fields.update(over)
             wire = edge.SandboxRecord(**fields).encode()
@@ -143,12 +155,33 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual((exited.state, exited.last_snapshot), ("exited", None))
         self.assertEqual((exited.exit.reason, exited.exit.exit_code), (rvisor.ExitReason.EXITED, 3))
 
-        running = info(edge.SandboxState.RUNNING, last_snapshot=b"\xab" * 32)
+        for reason in (rvisor.ExitReason.KILLED, rvisor.ExitReason.SIGNALED, rvisor.ExitReason.FAILED,
+                       rvisor.ExitReason.MOVED, rvisor.ExitReason.EXITED):
+            record = info(edge.SandboxState.EXITED, exit_reason=edge.SandboxExitReason[reason.name])
+            self.assertEqual(record.exit.reason, reason)
+
+        running = info(edge.SandboxState.RUNNING, exit_count=2, last_snapshot=b"\xab" * 32)
         self.assertEqual((running.state, running.exit, running.last_snapshot), ("running", None, "ab" * 32))
         self.assertEqual((running.worker_id, running.attempt, running.epoch), (None, None, None))
 
         placed = info(edge.SandboxState.RUNNING, worker_id=0x1A2B, attempt=2, epoch=5)
         self.assertEqual((placed.worker_id, placed.attempt, placed.epoch), (format_worker_id(0x1A2B), 2, 5))
+
+    def test_resume_without_digest_sends_zero_over_rvrp(self) -> None:
+        edge = rpc.edge
+        with Client("rvrp://test:1") as client, mock.patch.object(
+            rpc.RpcTransport, "_call", return_value=restore_reply(worker_id=7, killed=True)
+        ) as call:
+            job_id = "job-0000000000000007"
+            info = client.resume_sandbox(job_id)
+            self.assertEqual(info.job_id, job_id)
+            self.assertEqual((info.tier, info.preemption_outcome), (JobTier.SPOT, PreemptionOutcome.STOP))
+            self.assertEqual(info.exit.reason, rvisor.ExitReason.KILLED)
+        method, body, _ = call.call_args.args
+        self.assertEqual(method, edge.METHOD_RESTORE_SANDBOX)
+        req = edge.RestoreSandboxRequest.decode(body)
+        self.assertEqual((req.tier, req.preemption), (edge.JobTier.ON_DEMAND, edge.PreemptionOutcome.MOVE))
+        self.assertEqual((req.mode, req.job_seq, req.manifest_digest), (edge.RestoreMode.RESUME, 7, bytes(32)))
 
     def test_a_create_and_a_restore_name_the_worker_in_its_text_form(self) -> None:
         edge = rpc.edge
@@ -165,7 +198,7 @@ class ConfigTest(unittest.TestCase):
             ).encode()
 
         for worker_id, placement in ((0x1A2B, (format_worker_id(0x1A2B), 2, 5)), (0, (None, None, None))):
-            with mock.patch.object(rpc.RpcTransport, "_call", return_value=answer(worker_id)):
+            with mock.patch.object(rpc.RpcTransport, "_call", side_effect=[answer(worker_id), restore_reply(worker_id=worker_id)]):
                 created = transport.create_sandbox(spec_digest=None, image_digest=None, **asked)
                 cloned = transport.restore_sandbox(
                     manifest_digest="ab" * 32, mode=CreateMode.CLONE, job_id=None, **asked
@@ -285,10 +318,9 @@ class LiveApiTest(unittest.TestCase):
         self.assertEqual([ch.data for ch in chunks], [b"x" * 8, b"x" * 8, b"hi"])
         self.assertEqual([ch.seq for ch in chunks], [0, 1, 2])
 
-        # Resume without manifest_digest is not expressible over RVRP and stays on HTTP.
         with self.assertRaises(NotFoundError) as resume:
             c.create_sandbox(mode="resume", job_id="job-0000000000xsnjfy", wait_ready=False)
-        self.assertNotIn("rvrp:", str(resume.exception))
+        self.assertIn("rvrp:RestoreSandbox", str(resume.exception))
 
         # Clone and resume WITH manifest_digest route over RVRP RestoreSandbox.
         with self.assertRaises(NotFoundError) as clone_err:

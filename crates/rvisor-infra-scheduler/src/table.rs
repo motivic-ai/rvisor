@@ -194,6 +194,8 @@ pub struct WorkerHostMeta {
     pub arch: HostArch,
     pub page_size_bytes: u32,
     pub user_va_bits: u8,
+    pub vivid: bool,
+    pub vivid_partial_restore: bool,
     pub connected: bool,
     pub lease_expires_at: Instant,
 }
@@ -205,6 +207,8 @@ impl WorkerHostMeta {
             arch: probe.arch,
             page_size_bytes: probe.page_size_bytes,
             user_va_bits: probe.user_va_bits,
+            vivid: probe.vivid,
+            vivid_partial_restore: probe.vivid_partial_restore,
             connected: true,
             lease_expires_at,
         }
@@ -216,6 +220,8 @@ impl WorkerHostMeta {
             arch,
             page_size_bytes: REQUIRED_PAGE_SIZE_BYTES,
             user_va_bits: min_va_bits_for_arch(arch),
+            vivid: false,
+            vivid_partial_restore: false,
             connected: true,
             lease_expires_at,
         }

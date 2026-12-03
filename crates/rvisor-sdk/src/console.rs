@@ -1,4 +1,5 @@
-//! A sandbox's console over `GET /v1/sandboxes/<id>/attach`, upgraded to `rvisor-console/1`.
+//! A sandbox's `rvisor-console/1` stream, opened by an interactive create request
+//! (`POST /v1/sandboxes`) or an attach request (`GET /v1/sandboxes/<id>/attach`).
 //!
 //! After the `101` both directions carry frames `[type: u8][len: u32 LE][payload]`,
 //! `len <= 65536`. Either side ignores a type it does not know. A server sends an empty
