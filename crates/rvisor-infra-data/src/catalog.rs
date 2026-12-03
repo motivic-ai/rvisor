@@ -379,6 +379,9 @@ pub struct SessionEntry {
 #[derive(Debug)]
 pub struct SessionTable {
     next_session_id: u64,
+    /// Exclusive upper bound of session IDs durably covered by a committed
+    /// `WAL_CMD_SESSION_ID_FLOOR` record in this boot (local WAL only; `0` until reserved).
+    local_id_ceiling: u64,
     sessions: HashMap<u64, SessionEntry, FastBuildHasher>,
     highest_fence: HashMap<JobId, JobFence, FastBuildHasher>,
     /// Local serving floor raised by a timed-out fence proposal whose commit outcome is unknown.
@@ -400,6 +403,7 @@ impl SessionTable {
     pub fn new() -> Self {
         Self {
             next_session_id: 1,
+            local_id_ceiling: 0,
             sessions: HashMap::with_hasher(FastBuildHasher::new()),
             highest_fence: HashMap::with_hasher(FastBuildHasher::new()),
             unconfirmed_fence: HashMap::with_hasher(FastBuildHasher::new()),
@@ -667,6 +671,14 @@ impl SessionTable {
 
     pub fn raise_next_session_id(&mut self, next: u64) {
         self.next_session_id = self.next_session_id.max(next);
+    }
+
+    pub fn local_id_ceiling(&self) -> u64 {
+        self.local_id_ceiling
+    }
+
+    pub fn raise_local_id_ceiling(&mut self, ceiling: u64) {
+        self.local_id_ceiling = self.local_id_ceiling.max(ceiling);
     }
 
     /// All sessions in ascending ID order.

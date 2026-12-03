@@ -166,6 +166,10 @@ const WAL_CMD_QUEUE_EXPIRE_SEQS: u8 = 26;
 const WAL_CMD_QUEUE_WITH_EXPIRY: u8 = 27;
 /// A job's fence raised by a presented grant; persisted in both modes, as the fenced open is.
 const WAL_CMD_FENCE_RAISE: u8 = 28;
+const WAL_CMD_SESSION_ID_FLOOR: u8 = 29;
+
+/// Number of session IDs reserved per `WAL_CMD_SESSION_ID_FLOOR` record on a local WAL.
+const LOCAL_SESSION_ID_FLOOR_STRIDE: u64 = 1 << 20;
 
 /// Leave excess expirations for a later flush when the primary command nearly fills a record.
 fn piggyback_expiry_limit(primary_len: usize) -> usize {
@@ -1713,6 +1717,9 @@ pub struct DataService {
     /// outermost (before `entry.durable_gate`, `self.sessions`, and lock inner mutexes) and
     /// dropped before parking in `wait_until_retryable`.
     fenced_session_gate: Mutex<()>,
+    /// Serializes lazy `WAL_CMD_SESSION_ID_FLOOR` block reservations on a local WAL so no
+    /// ordinary session ID is returned before the floor covering it is durably committed.
+    local_session_floor_gate: Mutex<()>,
     /// Set once when the node is given grant keys; from then on a `worker` peer needs a grant.
     grant_check: OnceLock<GrantCheck>,
     /// One cell per job with a presented grant, counted up whenever the job's fence rises.
@@ -1792,6 +1799,7 @@ impl DataService {
             sessions: Mutex::new(SessionTable::new()),
             reaper: Arc::new(ReaperRegistry::new()),
             fenced_session_gate: Mutex::new(()),
+            local_session_floor_gate: Mutex::new(()),
             grant_check: OnceLock::new(),
             grant_fences: Mutex::new(HashMap::new()),
             fences_ready: RwLock::new(true),
@@ -5230,12 +5238,12 @@ impl DataService {
         let label = r.read_string()?;
         r.finish()?;
         let now_ms = self.clock.now_ms();
-        let (sid, ttl_ms, exp) = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reserve(ttl_ms, now_ms);
         if self.log.is_replicated() {
+            let (sid, ttl_ms, exp) = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reserve(ttl_ms, now_ms);
             let mut w = BinWriter::with_capacity(32 + label.len());
             w.write_u8(WAL_CMD_SESSION_OPEN);
             w.write_u64(sid);
@@ -5243,14 +5251,58 @@ impl DataService {
             w.write_u64(exp);
             w.write_str(&label);
             self.commit_wal_bytes(w.as_slice())?;
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(sid, ttl_ms, exp, label);
+            out.write_u64(sid);
+            out.write_u64(exp);
+            return Ok(());
         }
-        self.sessions
+
+        // Fast path: allocator is within the block already covered by a committed floor record.
+        {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if sessions.next_session_id() < sessions.local_id_ceiling() {
+                let (sid, exp) = sessions.open(ttl_ms, label, now_ms);
+                out.write_u64(sid);
+                out.write_u64(exp);
+                return Ok(());
+            }
+        }
+
+        // Slow path: reserve the next block of session IDs durably before handing out an ID.
+        let _floor_gate = self
+            .local_session_floor_gate
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(sid, ttl_ms, exp, label);
-        out.write_u64(sid);
-        out.write_u64(exp);
-        Ok(())
+            .unwrap_or_else(|e| e.into_inner());
+        loop {
+            let floor = {
+                let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                if sessions.next_session_id() < sessions.local_id_ceiling() {
+                    let (sid, exp) = sessions.open(ttl_ms, label, now_ms);
+                    out.write_u64(sid);
+                    out.write_u64(exp);
+                    return Ok(());
+                }
+                let next = sessions.next_session_id();
+                let floor = next.saturating_add(LOCAL_SESSION_ID_FLOOR_STRIDE);
+                if floor <= next {
+                    return Err(DataError::InternalError(
+                        "session ID space exhausted".into(),
+                    ));
+                }
+                floor
+            };
+            let mut w = BinWriter::with_capacity(9);
+            w.write_u8(WAL_CMD_SESSION_ID_FLOOR);
+            w.write_u64(floor);
+            self.commit_wal_bytes(w.as_slice())?;
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .raise_local_id_ceiling(floor);
+        }
     }
 
     fn handle_session_open_fenced(
@@ -9362,6 +9414,7 @@ impl DataService {
                         | WAL_CMD_SESSION_CLOSE
                         | WAL_CMD_SESSION_OPEN_FENCED
                         | WAL_CMD_SESSION_HEARTBEAT
+                        | WAL_CMD_SESSION_ID_FLOOR
                 ) {
                     "session"
                 } else {
@@ -9524,6 +9577,19 @@ impl DataService {
                 let cell = self.fence_cell(job_id);
                 let _order = cell.order.write().unwrap_or_else(|e| e.into_inner());
                 self.apply_fence_raise(&cell, job_id, fence, now_ms);
+            }
+            WAL_CMD_SESSION_ID_FLOOR => {
+                let floor = r.read_u64()?;
+                if floor == 0 {
+                    return Err(WalApplyError::Decode(DataError::InvalidFrame(
+                        "session ID floor must be >= 1".into(),
+                    )));
+                }
+                finish(r)?;
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .raise_next_session_id(floor);
             }
             WAL_CMD_DELETE_OBJECT => {
                 let object_id = r.read_u64()?;
