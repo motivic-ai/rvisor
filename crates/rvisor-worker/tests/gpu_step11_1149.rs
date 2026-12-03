@@ -218,6 +218,7 @@ enum MockCgroupOp {
 
 #[derive(Clone, Debug, Default)]
 struct MockCgroupFactory {
+    crash_before_spawn: bool,
     ops: Arc<Mutex<Vec<MockCgroupOp>>>,
 }
 
@@ -233,6 +234,7 @@ impl MockCgroupFactory {
 
 #[derive(Debug)]
 struct MockCgroupHandle {
+    crash_before_spawn: bool,
     path: PathBuf,
     ops: Arc<Mutex<Vec<MockCgroupOp>>>,
     released: bool,
@@ -244,6 +246,7 @@ impl DeviceCgroupHandle for MockCgroupHandle {
     }
 
     fn confine(&self, _cmd: &mut Command) -> io::Result<()> {
+        assert!(!self.crash_before_spawn, "simulated crash before spawn");
         self.ops
             .lock()
             .unwrap()
@@ -296,6 +299,7 @@ impl DeviceCgroupFactory for MockCgroupFactory {
             name: name.to_owned(),
         });
         Ok(Box::new(MockCgroupHandle {
+            crash_before_spawn: self.crash_before_spawn,
             path,
             ops: Arc::clone(&self.ops),
             released: false,
@@ -308,6 +312,7 @@ impl DeviceCgroupFactory for MockCgroupFactory {
             .unwrap()
             .push(MockCgroupOp::Adopt(path.clone()));
         Box::new(MockCgroupHandle {
+            crash_before_spawn: self.crash_before_spawn,
             path,
             ops: Arc::clone(&self.ops),
             released: true,
@@ -1293,7 +1298,18 @@ fn run_scrub_worker(cfg: WorkerConfig) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn gpu_scrub_runs_again_at_every_worker_start() {
-    if run_in_isolated_process("gpu_scrub_runs_again_at_every_worker_start") {
+    check_scrub_restart("gpu_scrub_runs_again_at_every_worker_start", true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_restart_without_command_refuses_old_mark() {
+    check_scrub_restart("gpu_scrub_restart_without_command_refuses_old_mark", false);
+}
+
+#[cfg(target_os = "linux")]
+fn check_scrub_restart(test: &str, second_command: bool) {
+    if run_in_isolated_process(test) {
         return;
     }
     let dir = TempDir::new("gpu-restart");
@@ -1323,13 +1339,22 @@ fn gpu_scrub_runs_again_at_every_worker_start() {
     for start in 1..=2 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let cfg = scrub_worker_config(root, &addr, &command, "10000");
+        let mut cfg = scrub_worker_config(root, &addr, &command, "10000");
+        let enabled = start == 1 || second_command;
+        if !enabled {
+            cfg.gpu_scrub_command = None;
+        }
         thread::scope(|scope| {
             let worker = scope.spawn(|| run_scrub_worker(cfg));
-            let cp = accept_and_join(&listener);
-            let scrubbed = wait_until(Duration::from_secs(10), || {
-                scrubs() == start && mark.exists()
-            });
+            let mut cp = accept_and_join(&listener);
+            let scrubbed = if enabled {
+                wait_until(Duration::from_secs(10), || {
+                    scrubs() == start && mark.exists()
+                })
+            } else {
+                assert_refused(&mut cp);
+                scrubs() == 1 && !mark.exists()
+            };
             drop(cp);
             worker.join().unwrap().unwrap();
             assert!(scrubbed, "start {start}: {} scrubs of the card", scrubs());
@@ -1455,6 +1480,68 @@ fn assert_refused(cp: &mut TcpStream) {
     assert!(
         matches!(reply, WorkerMessage::SpawnAdmitReply(ref r) if r.decision == AdmitDecision::Refused(rvisor_protocol::RefusalReason::NoCapacity)),
         "{reply:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gpu_scrub_pre_spawn_record_holds_after_parent_changes() {
+    let dir = TempDir::new("gpu-pending");
+    let root = dir.path();
+    let (card, _) = setup_synthetic_nvidia_sysfs(&root.join("sysfs"));
+    fs::create_dir(root.join("blobs")).unwrap();
+    write_executable_script(root, "scrub", "#!/bin/sh\necho \"scrub: clean card=$1\"\n");
+    let job = JobId::new(1, 17);
+    let old = root.join("old/gpuio-1-17");
+    fs::create_dir_all(&old).unwrap();
+    let mut stand_in = ChildGuard(
+        Command::new("sleep")
+            .arg("120")
+            .current_dir(&old)
+            .spawn()
+            .unwrap(),
+    );
+    fs::write(old.join("cgroup.procs"), stand_in.0.id().to_string()).unwrap();
+    fs::write(old.join("cgroup.kill"), "").unwrap();
+    let (uid, gid) = non_root_uid_gid();
+    let mut cfg = GpuBrokerConfig::new(
+        root.join("old"),
+        root.join("brokers"),
+        "/bin/false",
+        uid,
+        gid,
+    );
+    cfg.sysfs_root = root.join("sysfs");
+    let manager = GpuBrokerManager::with_cgroup_factory(
+        cfg,
+        Arc::new(MockCgroupFactory {
+            crash_before_spawn: true,
+            ..Default::default()
+        }),
+    );
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        manager.prepare_and_spawn(job, &[card])
+    }));
+    assert!(crash.is_err());
+    let pending = manager.load_record(job).unwrap().expect("pre-spawn record");
+    assert_eq!(pending.pid, None);
+    assert_eq!(pending.cgroup_path, old);
+    drop(manager);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut worker = spawn_scrub_worker(root, &listener);
+    let mut cp = accept_and_join(&listener);
+    assert_refused(&mut cp);
+    drop(cp);
+    assert!(worker.reap().success());
+    assert_eq!(fs::read_to_string(old.join("cgroup.kill")).unwrap(), "1");
+    assert!(stand_in.0.try_wait().unwrap().is_none());
+    assert!(root.join("brokers/broker-1-17.state").is_file());
+    assert!(
+        !root
+            .join("journal/gpu-clean-marks")
+            .join(card.stable_filename())
+            .exists()
     );
 }
 

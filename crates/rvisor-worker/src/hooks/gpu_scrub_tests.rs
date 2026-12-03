@@ -2,6 +2,7 @@
 
 use super::*;
 use rvisor_warden_gpu::scrub::DirtyReason;
+use std::collections::VecDeque;
 use std::fs;
 
 use std::sync::atomic::AtomicU64;
@@ -463,7 +464,6 @@ fn mark_directory_error_holds_even_after_directory_is_repaired() {
         PersistedGpuScrubAdapter::open_for_worker(
             slots.to_vec(),
             dir.clone(),
-            true,
             Box::new(MockGpuScrubber::new()),
             Box::new(MockGpuHealthChecker::new()),
         )
@@ -480,4 +480,137 @@ fn mark_directory_error_holds_even_after_directory_is_repaired() {
     }
     assert!(a.dirty_slots().is_empty());
     assert_eq!(a.clean_slot_count(), 0);
+}
+
+#[test]
+fn gpu_scrub_failed_cleanup_refuses_same_id_without_slots() {
+    #[derive(Debug)]
+    struct Failed;
+    impl GpuBrokerCleaner for Failed {
+        fn cleanup_job_broker(&self, _: JobId) -> Result<bool, String> {
+            Err("kill failed".into())
+        }
+    }
+    let hook = GpuCleanupHook::default_for_gpu_count(2).with_broker_cleaner(Arc::new(Failed));
+    let job = JobId::new(1, 1);
+    hook.on_job_cleanup(job, GpuCleanupReason::StartupFailed);
+    for err in [
+        hook.acquire_clean_slots(job, 1).unwrap_err(),
+        hook.on_job_assign(job, &[0]).unwrap_err(),
+        hook.adopt_leased_slots(job, &[card(1)]).unwrap_err(),
+    ] {
+        assert!(
+            err.contains("earlier GPU cleanup") && err.contains("has not finished"),
+            "{err}"
+        );
+    }
+    assert!(hook.acquire_clean_slots(JobId::new(1, 2), 2).is_ok());
+}
+
+#[test]
+fn gpu_scrub_error_log_panic_holds_clean_card() {
+    use rvisor_warden_gpu::scrub::{MockGpuHealthChecker, MockGpuScrubber};
+    struct PanicWriter;
+    impl Write for PanicWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("scrub error log write")
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let f = Fixture::new();
+    let slots = [card(1), card(2)];
+    let marks = f.0.join("marks");
+    let adapter = Arc::new(
+        PersistedGpuScrubAdapter::open(
+            slots,
+            "boot",
+            &marks,
+            Box::new(MockGpuScrubber::new()),
+            Box::new(MockGpuHealthChecker::new()),
+        )
+        .unwrap(),
+    );
+    adapter.scrub_slot(&slots[0]).unwrap();
+    fs::create_dir(marks.join(slots[1].stable_filename())).unwrap();
+    let mut scanner = adapter
+        .start_scrubbing_with_log(Arc::new(AtomicBool::new(false)), PanicWriter)
+        .unwrap();
+    let thread = scanner.thread.take().unwrap();
+    until("scanner exit", || thread.is_finished());
+    thread.join().expect("scan panic escaped catch_unwind");
+    assert!(adapter.slot_state(&slots[0]).unwrap().is_clean());
+    let err = adapter
+        .acquire_clean_slots(JobId::new(1, 1), 1)
+        .unwrap_err();
+    assert!(err.contains("scrub thread stopped unexpectedly"), "{err}");
+}
+
+#[test]
+fn gpu_scrub_fault_reclaim_wakes_after_unlink_error() {
+    use rvisor_warden_gpu::scrub::{MockGpuHealthChecker, MockGpuScrubber};
+    let slot = card(1);
+    let f = Fixture::new();
+    let marks = f.0.join("marks");
+    let mut scrubber = MockGpuScrubber::new();
+    scrubber
+        .fail_slots
+        .insert(slot, ScrubError::HardwareFault("fault".into()));
+    let adapter = PersistedGpuScrubAdapter::open(
+        [slot],
+        "boot",
+        &marks,
+        Box::new(scrubber),
+        Box::new(MockGpuHealthChecker::new()),
+    )
+    .unwrap();
+    assert!(adapter.scrub_slot(&slot).unwrap().is_faulted());
+    fs::create_dir(marks.join(slot.stable_filename())).unwrap();
+    let (wake, rx) = mpsc::sync_channel(1);
+    adapter.inner.lock().unwrap().scrub_wake = Some(wake);
+    assert!(adapter.reclaim_faulted_for_rescrub(&slot).is_err());
+    rx.recv_timeout(BOUND).expect("missing reclaim wake");
+    assert!(adapter.slot_state(&slot).unwrap().is_dirty());
+}
+
+#[test]
+fn gpu_scrub_malformed_original_verdict_stays_dirty() {
+    for body in [
+        r#"printf '  scrub: clean card=%s\n' "$1""#,
+        r#"printf 'scrub: clean card=%s\t\n' "$1""#,
+        r#"printf 'scrub: clean card=%s\r\n' "$1""#,
+        r#"printf 'dirty%5000s' ''; printf 'scrub: clean card=%s\n' "$1""#,
+        r#"printf 'scrub: clean card=%s\ndirty%5000s' "$1" ''"#,
+    ] {
+        let f = Fixture::new();
+        write_script(&f.0.join("body"), body);
+        let slot = card(1);
+        let (adapter, _scanner) = f.open(&[slot], "boot", BOUND);
+        until("exit zero recorded", || failure(&adapter, &slot).is_some());
+        let err = failure(&adapter, &slot).unwrap();
+        assert!(
+            err.contains("without its clean line") && err.contains("exit status: 0"),
+            "{body}: {err}"
+        );
+        assert!(adapter.acquire_clean_slots(JobId::new(1, 1), 1).is_err());
+    }
+}
+
+#[test]
+fn gpu_scrub_split_verdict_survives_pipe_reads() {
+    let uuid = card(1).uuid;
+    let (mut reader, mut writer) = UnixStream::pair().unwrap();
+    reader.set_read_timeout(Some(BOUND)).unwrap();
+    let mut line = LastOutputLine::new(uuid);
+    for part in ["scrub: clean ca".to_string(), format!("rd={uuid}")] {
+        writer.write_all(part.as_bytes()).unwrap();
+        let mut bytes = vec![0; part.len()];
+        reader.read_exact(&mut bytes).unwrap();
+        line.append(&bytes);
+    }
+    line.end_line();
+    assert!(line.last_clean);
+    line.append(b" \t\r\x0b\x0c\n");
+    assert!(line.last_clean);
 }

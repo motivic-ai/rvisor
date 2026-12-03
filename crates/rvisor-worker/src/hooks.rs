@@ -21,10 +21,10 @@
 //!   `uid`) and strictly before `StartColdBoot` / `StartFromManifest`, plus an
 //!   idempotent `on_exit_committed` teardown on every job-ending path.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
@@ -1206,33 +1206,57 @@ impl Drop for ScrubChild {
     }
 }
 
-#[derive(Default)]
 struct LastOutputLine {
-    line: VecDeque<u8>,
+    verdict: String,
+    matched: Option<usize>,
+    nonblank: bool,
+    last_clean: bool,
+    line: Vec<u8>,
     last: String,
 }
 
 impl LastOutputLine {
+    fn new(uuid: GpuUuid) -> Self {
+        Self {
+            verdict: format!("scrub: clean card={uuid}"),
+            matched: Some(0),
+            nonblank: false,
+            last_clean: false,
+            line: Vec::new(),
+            last: String::new(),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn append(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if b == b'\n' {
                 self.end_line();
-            } else {
-                if self.line.len() == 4096 {
-                    self.line.pop_front();
-                }
-                self.line.push_back(b);
+                continue;
+            }
+            self.nonblank |= !matches!(b, b' ' | 9..=13);
+            if let Some(i) = self.matched {
+                self.matched = match self.verdict.as_bytes().get(i) {
+                    Some(&expected) if expected == b => Some(i + 1),
+                    None if i == self.verdict.len() && b == b' ' => Some(i + 1),
+                    None if i > self.verdict.len() => Some(i),
+                    _ => None,
+                };
+            }
+            if self.line.len() < 4096 {
+                self.line.push(b);
             }
         }
     }
 
     fn end_line(&mut self) {
-        let text = String::from_utf8_lossy(self.line.make_contiguous());
-        if !text.trim().is_empty() {
-            self.last = text.trim().to_owned();
+        if self.nonblank {
+            self.last_clean = self.matched.is_some_and(|n| n >= self.verdict.len());
+            self.last = String::from_utf8_lossy(&self.line).into_owned();
         }
         self.line.clear();
+        self.matched = Some(0);
+        self.nonblank = false;
     }
 }
 
@@ -1328,18 +1352,13 @@ impl CommandGpuScrubber {
 
 impl GpuScrubber for CommandGpuScrubber {
     fn scrub(&mut self, slot: &GpuSlotKey) -> Result<ScrubReport, ScrubError> {
-        let mut output = LastOutputLine::default();
+        let mut output = LastOutputLine::new(slot.uuid);
         let mut status = None;
         let result = self.run(slot, &mut output, &mut status);
         output.end_line();
         // Exit 0 alone is also what an interpreter that ran nothing answers.
-        let said_clean = output
-            .last
-            .strip_prefix("scrub: clean card=")
-            .and_then(|rest| rest.strip_prefix(slot.uuid.to_string().as_str()))
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
         let result = match result {
-            Ok(()) if !said_clean => Err(io::Error::other(
+            Ok(()) if !output.last_clean => Err(io::Error::other(
                 "scrub command exited 0 without its clean line",
             )),
             result => result,
@@ -1349,7 +1368,7 @@ impl GpuScrubber for CommandGpuScrubber {
             .as_ref()
             .map_or_else(|e| e.to_string(), |_| "success".into());
         let message = format!("{outcome}; {status}; {}", output.last);
-        eprintln!("rvisor-worker: GPU scrub {slot:?}: {message}");
+        let _ = writeln!(io::stderr(), "rvisor-worker: GPU scrub {slot:?}: {message}");
         result
             .map(|()| ScrubReport::default())
             .map_err(|_| ScrubError::Transient(message))
@@ -1434,12 +1453,23 @@ impl PersistedGpuScrubState {
         })
     }
 
+    fn check_acquisition(&self, job: JobId) -> Result<(), String> {
+        if self.job_slots.contains_key(&job) {
+            return Err(unfinished_cleanup(job));
+        }
+        self.unavailable()
+            .map_or(Ok(()), |reason| Err(reason.to_owned()))
+    }
+
     fn assign(&mut self, slots: &[GpuSlotKey], job: JobId) -> Result<(), ScrubManagerError> {
         for (index, slot) in slots.iter().enumerate() {
             if let Err(err) = self.manager.assign(slot, job) {
                 for previous in &slots[..index] {
                     if let Err(err) = self.manager.release_on_crash(previous, job) {
-                        eprintln!("rvisor-worker: GPU slot {previous:?} rollback: {err}");
+                        let _ = writeln!(
+                            io::stderr(),
+                            "rvisor-worker: GPU slot {previous:?} rollback: {err}"
+                        );
                     }
                 }
                 if index > 0 {
@@ -1448,10 +1478,9 @@ impl PersistedGpuScrubState {
                 return Err(err);
             }
         }
-        self.job_slots
-            .entry(job)
-            .or_default()
-            .extend_from_slice(slots);
+        if !slots.is_empty() {
+            self.job_slots.insert(job, slots.to_vec());
+        }
         Ok(())
     }
 
@@ -1514,25 +1543,22 @@ impl PersistedGpuScrubAdapter {
     pub(crate) fn open_for_worker(
         slots: Vec<GpuSlotKey>,
         mark_dir: PathBuf,
-        fresh: bool,
         scrubber: Box<dyn GpuScrubber + Send>,
         health_checker: Box<dyn GpuHealthChecker + Send>,
     ) -> Self {
         let store = FileCleanMarkStore::new(mark_dir).and_then(|store| {
-            if fresh {
-                let clear = || -> io::Result<()> {
-                    for entry in std::fs::read_dir(store.dir())? {
-                        let path = entry?.path();
-                        if path.extension().is_some_and(|ext| ext == "clean") {
-                            std::fs::remove_file(path)?;
-                        }
+            let clear = || -> io::Result<()> {
+                for entry in std::fs::read_dir(store.dir())? {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|ext| ext == "clean") {
+                        std::fs::remove_file(path)?;
                     }
-                    Ok(())
-                };
-                clear().map_err(|e| {
-                    CleanMarkStoreError::new(format!("clear {}: {e}", store.dir().display()))
-                })?;
-            }
+                }
+                Ok(())
+            };
+            clear().map_err(|e| {
+                CleanMarkStoreError::new(format!("clear {}: {e}", store.dir().display()))
+            })?;
             Ok(store)
         });
         Self::with_store(slots, Self::host_boot_id(), store, scrubber, health_checker)
@@ -1584,7 +1610,7 @@ impl PersistedGpuScrubAdapter {
             }
         }
         if let Some(reason) = &state.hold {
-            eprintln!("rvisor-worker: GPU scrubbing held: {reason}");
+            let _ = writeln!(io::stderr(), "rvisor-worker: GPU scrubbing held: {reason}");
         }
     }
 
@@ -1592,49 +1618,63 @@ impl PersistedGpuScrubAdapter {
         self: &Arc<Self>,
         stop: Arc<AtomicBool>,
     ) -> io::Result<ScrubThread> {
+        self.start_scrubbing_with_log(stop, io::stderr())
+    }
+
+    fn start_scrubbing_with_log(
+        self: &Arc<Self>,
+        stop: Arc<AtomicBool>,
+        mut log: impl Write + Send + 'static,
+    ) -> io::Result<ScrubThread> {
         let (wake, rx) = mpsc::sync_channel(1);
-        {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.scrub_wake = Some(wake.clone());
-        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scrub_wake = Some(wake.clone());
         let adapter = Arc::clone(self);
         let stopping = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("gpu-scrub".into())
             .spawn(move || {
-                // A failed scrub may mean a failing card: no second attempt until the next start.
-                let mut failed = BTreeSet::new();
-                while !stopping.load(Ordering::Acquire) {
-                    for slot in adapter.dirty_slots() {
-                        if stopping.load(Ordering::Acquire) {
-                            return;
-                        }
-                        if failed.contains(&slot) {
-                            continue;
-                        }
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            adapter.scrub_slot(&slot)
-                        }));
-                        let Ok(result) = result else {
-                            let reason =
-                                format!("scrub thread stopped after panic on slot {slot:?}");
-                            adapter.inner.lock().unwrap_or_else(|e| e.into_inner()).hold =
-                                Some(reason.clone());
-                            eprintln!("rvisor-worker: {reason}");
-                            return;
-                        };
-                        match result {
-                            Ok(state) if !state.is_dirty() => {}
-                            result => {
-                                if let Err(err) = result {
-                                    eprintln!("rvisor-worker: GPU slot {slot:?}: {err}");
-                                }
-                                failed.insert(slot);
-                            }
+                struct HoldOnExit<'a>(&'a PersistedGpuScrubAdapter, &'a AtomicBool);
+                impl Drop for HoldOnExit<'_> {
+                    fn drop(&mut self) {
+                        if !self.1.load(Ordering::Acquire) {
+                            self.0.recover(Err(io::Error::other(
+                                "scrub thread stopped unexpectedly",
+                            )));
                         }
                     }
-                    let _ = rx.recv();
                 }
+                let _hold = HoldOnExit(&adapter, &stopping);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut failed = BTreeSet::new();
+                    while !stopping.load(Ordering::Acquire) {
+                        for slot in adapter.dirty_slots() {
+                            if stopping.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if failed.contains(&slot) {
+                                continue;
+                            }
+                            match adapter.scrub_slot(&slot) {
+                                Ok(state) if !state.is_dirty() => {}
+                                result => {
+                                    if let Err(err) = result {
+                                        let _ = writeln!(
+                                            log,
+                                            "rvisor-worker: GPU slot {slot:?}: {err}"
+                                        );
+                                    }
+                                    failed.insert(slot);
+                                }
+                            }
+                        }
+                        if rx.recv().is_err() {
+                            return;
+                        }
+                    }
+                }));
             })?;
         Ok(ScrubThread {
             stop,
@@ -1715,9 +1755,9 @@ impl PersistedGpuScrubAdapter {
         slots: &[GpuSlotKey],
     ) -> Result<(), ScrubManagerError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(reason) = guard.unavailable() {
-            return Err(ScrubManagerError::Store(CleanMarkStoreError::new(reason)));
-        }
+        guard
+            .check_acquisition(job_id)
+            .map_err(|reason| ScrubManagerError::Store(CleanMarkStoreError::new(reason)))?;
         for slot in slots {
             if let Some(&owner) = guard.adopted_leases.get(slot) {
                 return Err(ScrubManagerError::NotAssignable {
@@ -1751,9 +1791,7 @@ impl PersistedGpuScrubAdapter {
     /// adopted lease back to [`GpuLeaseState::Dirty`] awaiting scrub.
     pub fn adopt_leased_slots(&self, job_id: JobId, slots: &[GpuSlotKey]) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(reason) = guard.unavailable() {
-            return Err(reason.to_owned());
-        }
+        guard.check_acquisition(job_id)?;
         for slot in slots {
             if let Some(&owner) = guard.adopted_leases.get(slot)
                 && owner != job_id
@@ -1846,11 +1884,15 @@ impl PersistedGpuScrubAdapter {
     /// Release a quarantined `Faulted` slot back to `Dirty` so it can be re-scrubbed.
     pub fn reclaim_faulted_for_rescrub(&self, slot: &GpuSlotKey) -> Result<(), ScrubManagerError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.manager.reclaim_faulted_for_rescrub(slot)?;
-        if let Some(wake) = &guard.scrub_wake {
-            let _ = wake.try_send(());
+        let result = guard.manager.reclaim_faulted_for_rescrub(slot);
+        if guard
+            .manager
+            .state(slot)
+            .is_some_and(GpuLeaseState::is_dirty)
+        {
+            guard.wake();
         }
-        Ok(())
+        result
     }
 
     /// Number of sandbox cleanup callbacks executed.
@@ -1882,9 +1924,7 @@ impl GpuScrubAdapter for PersistedGpuScrubAdapter {
 
     fn on_job_assign(&self, job_id: JobId, device_minors: &[u32]) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(reason) = guard.unavailable() {
-            return Err(reason.to_owned());
-        }
+        guard.check_acquisition(job_id)?;
         let mut chosen: Vec<GpuSlotKey> = Vec::with_capacity(device_minors.len());
         for &minor in device_minors {
             let candidates = guard
@@ -1907,12 +1947,10 @@ impl GpuScrubAdapter for PersistedGpuScrubAdapter {
 
     fn acquire_clean_slots(&self, job_id: JobId, count: u16) -> Result<Vec<GpuSlotKey>, String> {
         let needed = usize::from(count);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_acquisition(job_id)?;
         if needed == 0 {
             return Ok(Vec::new());
-        }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(reason) = guard.unavailable() {
-            return Err(reason.to_owned());
         }
         let assignable = guard.manager.assignable_slots();
         if assignable.len() < needed {
@@ -1953,7 +1991,10 @@ impl GpuScrubAdapter for PersistedGpuScrubAdapter {
                 GpuCleanupReason::StartupFailed => guard.manager.release_on_crash(&slot, job_id),
             };
             if let Err(err) = res {
-                eprintln!("rvisor-worker: GPU slot {slot:?} release: {err}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "rvisor-worker: GPU slot {slot:?} release: {err}"
+                );
             }
             if guard.manager.state(&slot).is_some_and(|s| s.is_dirty()) {
                 slots_marked_dirty += 1;
@@ -1987,12 +2028,17 @@ impl GpuScrubAdapter for PersistedGpuScrubAdapter {
     }
 }
 
+fn unfinished_cleanup(job: JobId) -> String {
+    format!("earlier GPU cleanup for {job:?} has not finished")
+}
+
 /// Worker-owned handle wrapping a pluggable [`GpuScrubAdapter`] and an optional
 /// [`GpuBrokerCleaner`] for confined `gpuio` broker + device cgroup teardown.
 #[derive(Clone, Debug)]
 pub struct GpuCleanupHook {
     adapter: Arc<dyn GpuScrubAdapter>,
     broker_cleaner: Option<Arc<dyn GpuBrokerCleaner>>,
+    broker_teardown: Arc<Mutex<()>>,
     failed_cleanups: Arc<Mutex<HashSet<JobId>>>,
     injected_recovered: Option<Arc<Mutex<HashSet<JobId>>>>,
 }
@@ -2001,6 +2047,7 @@ impl GpuCleanupHook {
     pub fn new(adapter: Arc<dyn GpuScrubAdapter>) -> Self {
         Self {
             adapter,
+            broker_teardown: Arc::default(),
             failed_cleanups: Arc::default(),
             injected_recovered: None,
             broker_cleaner: None,
@@ -2014,7 +2061,7 @@ impl GpuCleanupHook {
             }
             Ok(_) => {}
             Err(err) => {
-                eprintln!("rvisor-worker: GPU scrubbing held: {err}");
+                let _ = writeln!(io::stderr(), "rvisor-worker: GPU scrubbing held: {err}");
                 self.adapter = Arc::new(DefaultGpuCleanupAdapter::new(0));
             }
         }
@@ -2054,6 +2101,7 @@ impl GpuCleanupHook {
         )?);
         let hook = Self {
             adapter: Arc::clone(&adapter) as Arc<dyn GpuScrubAdapter>,
+            broker_teardown: Arc::default(),
             failed_cleanups: Arc::default(),
             injected_recovered: None,
             broker_cleaner,
@@ -2069,6 +2117,7 @@ impl GpuCleanupHook {
     ) -> Self {
         Self {
             adapter: adapter as Arc<dyn GpuScrubAdapter>,
+            broker_teardown: Arc::default(),
             failed_cleanups: Arc::default(),
             injected_recovered: None,
             broker_cleaner,
@@ -2081,8 +2130,20 @@ impl GpuCleanupHook {
         self
     }
 
+    fn check_acquisition(&self, job: JobId) -> Result<(), String> {
+        if self
+            .failed_cleanups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&job)
+        {
+            return Err(unfinished_cleanup(job));
+        }
+        self.check_injected_recovery()
+    }
+
     pub fn on_job_assign(&self, job_id: JobId, device_minors: &[u32]) -> Result<(), String> {
-        self.check_injected_recovery()?;
+        self.check_acquisition(job_id)?;
         self.adapter.on_job_assign(job_id, device_minors)
     }
 
@@ -2096,12 +2157,12 @@ impl GpuCleanupHook {
         job_id: JobId,
         count: u16,
     ) -> Result<Vec<GpuSlotKey>, String> {
-        self.check_injected_recovery()?;
+        self.check_acquisition(job_id)?;
         self.adapter.acquire_clean_slots(job_id, count)
     }
 
     pub fn adopt_leased_slots(&self, job_id: JobId, slots: &[GpuSlotKey]) -> Result<(), String> {
-        self.check_injected_recovery()?;
+        self.check_acquisition(job_id)?;
         self.adapter.adopt_leased_slots(job_id, slots)
     }
 
@@ -2115,11 +2176,16 @@ impl GpuCleanupHook {
         // broker process still holds open device file descriptors during scrub.
         let mut broker_cleaned = false;
         if let Some(ref cleaner) = self.broker_cleaner {
+            let _teardown = self
+                .broker_teardown
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let result = cleaner.cleanup_job_broker(job_id);
             let mut failed = self
                 .failed_cleanups
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match cleaner.cleanup_job_broker(job_id) {
+            match result {
                 Ok(true) => {
                     failed.remove(&job_id);
                     broker_cleaned = true;
@@ -2128,7 +2194,8 @@ impl GpuCleanupHook {
                 result => {
                     if let Err(err) = result {
                         failed.insert(job_id);
-                        eprintln!(
+                        let _ = writeln!(
+                            io::stderr(),
                             "rvisor-worker: confined gpuio broker cleanup failed for {job_id:?}: {err}"
                         );
                     }
