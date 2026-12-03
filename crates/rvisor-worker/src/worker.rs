@@ -10989,7 +10989,8 @@ exec "${0%/*}/peer" --exact worker::tests::vivid_images::vivid_image_monitor_pee
                 &script,
                 format!(
                     "#!/bin/sh\n\
-                     printf '%s\\n' \"$@\" > \"{args}\"\n\
+                     printf '%s\\n' \"$@\" > \"{args}.$$\"\n\
+                     mv -f \"{args}.$$\" \"{args}\"\n\
                      SOCK=\"\"\n\
                      NIC=\"\"\n\
                      PREV=\"\"\n\
