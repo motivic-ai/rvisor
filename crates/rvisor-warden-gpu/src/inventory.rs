@@ -823,8 +823,15 @@ mod tests {
         assert_eq!(host.record_driver_details(vec![query]), 0);
         assert!(host.assignable_slots().is_empty());
 
-        assert!(!host.control.path.exists());
-        assert_eq!(host.populate_driver_details().unwrap(), 0);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-inventory-refresh-without-node-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        host.control.path = dir.join("nvidiactl");
+        let refreshed = host.populate_driver_details();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(refreshed.unwrap(), 0);
         assert!(host.assignable_slots().is_empty());
     }
 }
