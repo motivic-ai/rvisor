@@ -46,7 +46,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Build a packed batch of `batch_size` valid 192-byte `JobCreateRequest` records.
+/// Build a packed batch of `batch_size` valid 256-byte `JobCreateRequest` records.
 pub fn make_create_batch(
     shard_id: ShardId,
     batch_seq: u64,
@@ -57,7 +57,7 @@ pub fn make_create_batch(
     bytes
 }
 
-/// Build a packed batch of `batch_size` valid 192-byte `JobCreateRequest` records
+/// Build a packed batch of `batch_size` valid 256-byte `JobCreateRequest` records
 /// and also return the `RequestId` list for exact end-to-end verification.
 pub fn make_create_batch_with_ids(
     shard_id: ShardId,
@@ -103,6 +103,10 @@ pub fn make_create_batch_with_ids(
             job_id: JobId::ZERO,
             batch_start_deadline_unix_ms: 0,
             expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         };
         let encoded = req.encode().expect("valid JobCreateRequest");
         buf.extend_from_slice(&encoded);

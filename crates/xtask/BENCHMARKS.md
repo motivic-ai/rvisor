@@ -9,15 +9,29 @@ kernel swath's M2 acceptance boots (`sh -c 'sleep 1; echo ok'`).
 
 Download Alpine's prebuilt `busybox-static` rather than build busybox from source.
 
-- Source: `https://dl-cdn.alpinelinux.org/alpine/v3.21/main/<arch>/busybox-static-1.37.0-r14.apk`.
-  v3.21 reached end of life on 2026-11-01 and its last busybox upload is from 2025-11-23, so the URL
-  stays put. Alpine deletes superseded revisions from live branches (`-r13` on v3.21 returns 404),
-  which is why the pin is on a frozen branch and not on `latest-stable`.
-- Each apk is pinned by sha256 in `crates/xtask/src/main.rs`; a mismatch fails the command and the
-  download is deleted. The verified apk is cached in `target/fixtures/downloads/`, so later runs need
-  no network. `bin/busybox.static` is extracted with `tar` (no root, no `apk`), checked to be a
-  little-endian ELF64 of the right `e_machine` with no `PT_INTERP` and no `PT_DYNAMIC`, then renamed
-  into place.
+- Source: Alpine v3.21's `busybox-static-1.37.0-r15.apk`, unmodified, fetched first from the
+  pre-release `fixtures-busybox-1.37.0-r15` of this repository
+  (`https://github.com/motivic-ai/rvisor/releases/download/fixtures-busybox-1.37.0-r15/<arch>-busybox-static-1.37.0-r15.apk`)
+  and, if that fails, from Alpine
+  (`https://dl-cdn.alpinelinux.org/alpine/v3.21/main/<arch>/busybox-static-1.37.0-r15.apk`). The
+  pre-release also holds the BusyBox 1.37.0 source, Alpine's recipe and patches at the commit the
+  packages name, and the licence.
+- Why two sources: this record first pinned `-r14` on Alpine alone, reasoning that v3.21 was past its
+  end of life (2026-11-01) and so the URL would stay put. That was wrong. Alpine deletes a superseded
+  revision, and it rebuilt the package as `-r15` on 2026-12-01; `-r14` then returned 404 and the
+  fixtures step failed on every runner without a cached copy (#2405, #2407).
+- The sizes and times below were measured with `-r14` at commit `961d658`; `-r15` is 640,197 bytes
+  (x86_64) and 661,748 bytes (aarch64).
+- Each apk is pinned by sha256 in `crates/xtask/src/main.rs`; a source whose bytes do not match is
+  passed over and its download deleted, and the command fails when no source yields the pinned bytes.
+  An attempt at a source is cut off at one minute (`curl --max-time 60`) and a source gets at most
+  two attempts, so a source that hangs leaves the other time within CI's fixtures step. The
+  verified apk is cached in `target/fixtures/downloads/`, so later runs need no network and write
+  nothing there (a cache seeded read-only works). A cached file that does not match is removed and
+  replaced under a lock file beside it, with the check that decides the removal made under the
+  lock, so two runs sharing the cache cannot remove each other's download. `bin/busybox.static` is
+  extracted with `tar` (no root, no `apk`), checked to be a little-endian ELF64 of the right
+  `e_machine` with no `PT_INTERP` and no `PT_DYNAMIC`, then renamed into place.
 - Both binaries are `ET_EXEC` (non-PIE), fully static against musl.
 - Building from source needs a musl C toolchain with Linux headers for each arch. Ubuntu's
   `musl-tools` has no kernel headers (the build stops at `linux/kd.h`) and there is no packaged

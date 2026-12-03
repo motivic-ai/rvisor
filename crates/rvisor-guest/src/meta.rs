@@ -59,8 +59,8 @@ impl SandboxInfo {
         parse_job_tier(self.tier.as_deref()?)
     }
 
-    /// Parse `meta/job_id` into [`rvisor_protocol::JobId`] when
-    /// formatted as `<shard>:<sequence>` (decimal) or a 20-character big-endian hex string.
+    /// Parse `meta/job_id` into [`rvisor_protocol::JobId`]; `None` unless it is the id's text
+    /// form (`job-` and 16 characters).
     pub fn parsed_job_id(&self) -> Option<JobId> {
         parse_job_id(self.job_id.as_deref()?)
     }
@@ -106,22 +106,9 @@ pub fn parse_job_tier(value: &str) -> Option<JobTier> {
     }
 }
 
-/// Parse a textual job ID into [`JobId`].
-///
-/// Accepts `<shard>:<sequence>` in base-10 (e.g. `"3:42"`) or a 20-hex-digit
-/// representation (`<4-hex-shard><16-hex-sequence>`).
+/// Parse the text form of a [`JobId`] (`job-` and 16 characters).
 pub fn parse_job_id(value: &str) -> Option<JobId> {
-    if let Some((shard_str, seq_str)) = value.split_once(':') {
-        let shard = shard_str.parse::<u16>().ok()?;
-        let sequence = seq_str.parse::<u64>().ok()?;
-        return Some(JobId::new(shard, sequence));
-    }
-    if value.len() == 20 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let shard = u16::from_str_radix(&value[..4], 16).ok()?;
-        let sequence = u64::from_str_radix(&value[4..], 16).ok()?;
-        return Some(JobId::new(shard, sequence));
-    }
-    None
+    value.parse().ok()
 }
 
 /// Validate that a metadata key refers to a single entry inside `meta/` without

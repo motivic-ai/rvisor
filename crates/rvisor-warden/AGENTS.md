@@ -65,6 +65,7 @@ cargo xtask linux-test rvisor-warden acceptance_r8
 - **Test BOTH fixtures:** The standard musl `spinloop` sets `SA_RESTORER` and masks a broken trampoline page; `spinloop-raw-sigaction` verifies the Rule H2 trampoline page end to end.
 - **Atomic exit journal:** Write the `ExitRecord` via temp-file + rename so a restarting worker never reads a truncated journal file or loses an exit that happened while the worker was down.
 - **No leaked stub processes or resources:** Ensure every exit path (normal exit, signal exit, control error, or `Terminate`) reaps stub processes and releases host memory regions cleanly.
+- **One `Host` per test binary:** The first `init_host` wins for the whole process, so every unit test installs the host with `runtime::ensure_host_initialized()`. A fixture that installs another `Host` makes a native sandbox launch in the same binary fail with `Mm(Platform(InvalidArgument))`, depending on which test ran first.
 
 ## Shared Volumes (`--volume`)
 
@@ -77,7 +78,7 @@ cargo xtask linux-test rvisor-warden acceptance_r8
 ## Guest Readiness (`WardenControlMessage::GuestReady`)
 
 - `Ready` remains the launch acknowledgement sent as soon as the guest is launched (cold boot or manifest).
-- In control-socket mode, the warden unconditionally installs a `GuestReadySink` on `/run/rvisor/ready` after `Ready` has been sent. When the guest first writes `1` (or immediately after `Ready` if the node was already written before sink installation or restored as ready from a snapshot manifest, for both resume and clone), the warden broadcasts `WardenControlMessage::GuestReady` (no payload, `correlation_id = 0`) once to every connected client (protocol version >= 2).
-- Clients that connect later while the sandbox is `Running` receive `GuestReady` replayed once after `HelloAck` (if negotiating version >= 2) or after `Status(Running)` on `QueryStatus` (if no `Hello` was sent).
+- In control-socket mode, the warden unconditionally installs a `GuestReadySink` on `/run/rvisor/ready` after `Ready` has been sent. When the guest first writes `1` (or immediately after `Ready` if the node was already written before sink installation or restored as ready from a snapshot manifest, for both resume and clone), the warden broadcasts `WardenControlMessage::GuestReady` (no payload, `correlation_id = 0`) once to every connected client that has sent a frame.
+- A client whose first frame comes later while the sandbox is `Running` receives `GuestReady` once, after the answer the server writes to that frame (`HelloAck`, `Status`, `RenewLeaseAck`, an error). A result delivered later (`ExecResult`, `SnapshotCommitted`, `Exited`) may follow `GuestReady` on any connection; a client tells them apart by correlation id.
 - Ordering: `GuestReady` never precedes `Ready`, is suppressed once termination/ending is requested, and is never sent after `Exited` (a client connecting after exit gets `Exited` only).
 

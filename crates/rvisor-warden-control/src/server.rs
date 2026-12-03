@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rvisor_protocol::{
     ExitRecord, FrameHeader, WardenControlMessage, WardenExec, WardenExecResult, WardenSnapshot,
@@ -37,7 +37,8 @@ const MAX_READ_POLL_SLICE: Duration = Duration::from_millis(100);
 pub struct WardenControlConfig {
     /// Maximum payload length (in bytes) accepted for incoming frames.
     pub max_payload_len: usize,
-    /// Maximum duration to finish reading a frame once its first byte has arrived.
+    /// Once a frame's first byte has arrived, no read for the rest of it starts after this
+    /// long; a read already waiting ends at the socket's receive timeout (100 ms at most).
     ///
     /// Idle connections between frames do not time out.
     pub frame_read_timeout: Duration,
@@ -45,6 +46,8 @@ pub struct WardenControlConfig {
     pub write_timeout: Duration,
     /// Maximum number of concurrently connected control clients.
     pub max_clients: usize,
+    /// Maximum number of Exec and Snapshot commands waiting for the runtime across all clients.
+    pub max_pending_commands: usize,
 }
 
 impl Default for WardenControlConfig {
@@ -54,6 +57,7 @@ impl Default for WardenControlConfig {
             frame_read_timeout: DEFAULT_FRAME_READ_TIMEOUT,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             max_clients: DEFAULT_MAX_CLIENTS,
+            max_pending_commands: 256,
         }
     }
 }
@@ -71,6 +75,7 @@ pub enum ControlCommand {
     /// Run a new program in the active guest and reply on the requesting connection.
     Exec {
         request: WardenExec,
+        admitted_at: Instant,
         client_id: u64,
         correlation_id: u64,
     },
@@ -95,6 +100,21 @@ impl ControlHandle {
     pub fn status(&self) -> WardenStatus {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.lifecycle.status()
+    }
+
+    /// Whether a `Terminate` has been accepted, even if its command is still queued.
+    /// Takes no lock.
+    pub fn terminate_requested(&self) -> bool {
+        self.shared.terminate_requested.load(Ordering::Acquire)
+    }
+
+    /// Stop admitting Exec and Snapshot while the runtime drains commands before exit.
+    /// Has no effect before Ready or after Exited.
+    pub fn close_admission(&self) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(state.lifecycle, LifecycleState::Running) {
+            state.admission_closed = true;
+        }
     }
 
     /// Return the recorded [`ExitRecord`] once [`Self::notify_exited`] has been called.
@@ -188,7 +208,10 @@ impl ControlHandle {
 
     /// Record that the guest declared application readiness via `/run/rvisor/ready` and
     /// broadcast [`WardenControlMessage::GuestReady`] (correlation id `0`) to every
-    /// connected client that has not received it yet.
+    /// connected client that has sent a frame the server decoded and has not received
+    /// it yet. A client that sends its first frame later gets it once, after the answer
+    /// the handler writes to that frame. A result that is delivered later (`ExecResult`,
+    /// `SnapshotCommitted`, `Exited`) may follow `GuestReady`, on any connection.
     ///
     /// Returns [`ControlError::InvalidState`] if called before [`Self::notify_ready`].
     /// Idempotent while running and a no-op once [`Self::notify_exited`] has run.
@@ -209,12 +232,15 @@ impl ControlHandle {
                 return Ok(());
             }
 
-            let frame = WardenControlMessage::GuestReady.encode_frame(0)?;
+            let frame: Arc<[u8]> = WardenControlMessage::GuestReady.encode_frame(0)?.into();
             state.guest_ready = true;
+            if state.shutdown {
+                return Ok(());
+            }
 
             let mut targets = Vec::with_capacity(state.clients.len());
             for entry in state.clients.values_mut() {
-                if !entry.guest_ready_sent && entry.negotiated_version.is_none_or(|v| v >= 2) {
+                if !entry.guest_ready_sent && entry.spoke {
                     entry.guest_ready_sent = true;
                     targets.push(Arc::clone(&entry.conn));
                 }
@@ -222,8 +248,35 @@ impl ControlHandle {
             (frame, targets)
         };
 
-        // Broadcast outside `state` so one stalled client cannot block state queries.
-        for conn in targets {
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        // One writer per client keeps both caller and healthy clients off a stalled peer.
+        let mut fallback = Vec::new();
+        {
+            let mut threads = self
+                .shared
+                .threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if threads.closed {
+                return Ok(());
+            }
+            for conn in targets {
+                let frame = Arc::clone(&frame);
+                let writer = Arc::clone(&conn);
+                match thread::Builder::new()
+                    .name("warden-ctrl-gr".into())
+                    .spawn(move || {
+                        let _ = writer.send_guest_ready_frame(&frame);
+                    }) {
+                    Ok(handle) => threads.handles.push(handle),
+                    Err(_) => fallback.push(conn),
+                }
+            }
+        }
+        for conn in fallback {
             let _ = conn.send_guest_ready_frame(&frame);
         }
 
@@ -305,9 +358,30 @@ impl ControlHandle {
             (frame, targets)
         };
 
-        // Broadcast outside `state` so one stalled client cannot block state queries.
-        for conn in targets {
-            let _ = conn.send_exited_frame(&frame);
+        // Broadcast outside `state` so one stalled client cannot block state queries or peers.
+        if targets.len() <= 1 {
+            for conn in targets {
+                let _ = conn.send_exited_frame(&frame);
+            }
+        } else {
+            let frame = &frame;
+            thread::scope(|s| {
+                let mut fallback = Vec::new();
+                for conn in &targets {
+                    if thread::Builder::new()
+                        .name("warden-ctrl-exit".into())
+                        .spawn_scoped(s, move || {
+                            let _ = conn.send_exited_frame(frame);
+                        })
+                        .is_err()
+                    {
+                        fallback.push(conn);
+                    }
+                }
+                for conn in fallback {
+                    let _ = conn.send_exited_frame(frame);
+                }
+            });
         }
 
         Ok(())
@@ -359,6 +433,8 @@ impl WardenControlServer {
             config,
             state: Mutex::new(ServerState {
                 shutdown: false,
+                pending_commands: 0,
+                admission_closed: false,
                 lifecycle: LifecycleState::Idle,
                 guest_ready: false,
                 last_terminate_corr_id: None,
@@ -367,9 +443,13 @@ impl WardenControlServer {
                 clients: HashMap::new(),
                 cmd_tx: Some(cmd_tx),
             }),
+            terminate_requested: AtomicBool::new(false),
             shutdown_mu: Mutex::new(false),
             shutdown_cvar: Condvar::new(),
-            threads: Mutex::new(Vec::new()),
+            threads: Mutex::new(BackgroundThreads {
+                closed: false,
+                handles: Vec::new(),
+            }),
         });
 
         let accept_shared = Arc::clone(&shared);
@@ -410,6 +490,11 @@ impl WardenControlServer {
         self.handle().status()
     }
 
+    /// See [`ControlHandle::terminate_requested`].
+    pub fn terminate_requested(&self) -> bool {
+        self.handle().terminate_requested()
+    }
+
     /// Return the recorded [`ExitRecord`] once [`Self::notify_exited`] has been called.
     pub fn exit_record(&self) -> Option<ExitRecord> {
         self.handle().exit_record()
@@ -429,7 +514,9 @@ impl WardenControlServer {
     /// [`ControlError::Shutdown`] if the server shuts down.
     pub fn recv_command(&self) -> Result<ControlCommand, ControlError> {
         let rx = self.cmd_rx.lock().unwrap_or_else(|e| e.into_inner());
-        rx.recv().map_err(|_| ControlError::Shutdown)
+        rx.recv()
+            .map(|cmd| self.command_taken(cmd))
+            .map_err(|_| ControlError::Shutdown)
     }
 
     /// Block for up to `timeout` waiting for the next [`ControlCommand`].
@@ -442,7 +529,7 @@ impl WardenControlServer {
     ) -> Result<Option<ControlCommand>, ControlError> {
         let rx = self.cmd_rx.lock().unwrap_or_else(|e| e.into_inner());
         match rx.recv_timeout(timeout) {
-            Ok(cmd) => Ok(Some(cmd)),
+            Ok(cmd) => Ok(Some(self.command_taken(cmd))),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(ControlError::Shutdown),
         }
@@ -452,10 +539,26 @@ impl WardenControlServer {
     pub fn try_recv_command(&self) -> Result<Option<ControlCommand>, ControlError> {
         let rx = self.cmd_rx.lock().unwrap_or_else(|e| e.into_inner());
         match rx.try_recv() {
-            Ok(cmd) => Ok(Some(cmd)),
+            Ok(cmd) => Ok(Some(self.command_taken(cmd))),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(ControlError::Shutdown),
         }
+    }
+
+    fn command_taken(&self, cmd: ControlCommand) -> ControlCommand {
+        if matches!(
+            cmd,
+            ControlCommand::Exec { .. } | ControlCommand::Snapshot { .. }
+        ) {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending_commands -= 1;
+        }
+        cmd
+    }
+
+    /// See [`ControlHandle::close_admission`].
+    pub fn close_admission(&self) {
+        self.handle().close_admission();
     }
 
     /// Signal that the sandbox is live and reply [`WardenControlMessage::Ready`].
@@ -528,14 +631,15 @@ impl WardenControlServer {
             let _ = handle.join();
         }
 
-        // Join all connection threads without holding any lock.
+        // Join all connection and broadcast threads without holding any lock.
         let conn_handles = {
             let mut threads = self
                 .shared
                 .threads
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *threads)
+            threads.closed = true;
+            std::mem::take(&mut threads.handles)
         };
         for handle in conn_handles {
             let _ = handle.join();
@@ -553,12 +657,18 @@ impl Drop for WardenControlServer {
     }
 }
 
+struct BackgroundThreads {
+    closed: bool,
+    handles: Vec<JoinHandle<()>>,
+}
+
 struct Shared {
     config: WardenControlConfig,
     state: Mutex<ServerState>,
+    terminate_requested: AtomicBool,
     shutdown_mu: Mutex<bool>,
     shutdown_cvar: Condvar,
-    threads: Mutex<Vec<JoinHandle<()>>>,
+    threads: Mutex<BackgroundThreads>,
 }
 
 impl Shared {
@@ -569,6 +679,8 @@ impl Shared {
 
 struct ServerState {
     shutdown: bool,
+    pending_commands: usize,
+    admission_closed: bool,
     lifecycle: LifecycleState,
     guest_ready: bool,
     last_terminate_corr_id: Option<u64>,
@@ -605,12 +717,13 @@ struct ClientEntry {
     conn: Arc<ClientConn>,
     exited_sent: bool,
     guest_ready_sent: bool,
-    negotiated_version: Option<u16>,
+    spoke: bool,
 }
 
 #[derive(Default)]
 struct ClientWriteState {
     exited_written: bool,
+    write_failed: bool,
 }
 
 struct ClientConn {
@@ -626,56 +739,50 @@ impl ClientConn {
         }
     }
 
-    fn send_frame(&self, frame: &[u8]) -> io::Result<()> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    fn write_locked(&self, guard: &mut ClientWriteState, frame: &[u8]) -> io::Result<()> {
+        if guard.write_failed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "control client write stream closed after prior write error",
+            ));
+        }
         let mut writer = &self.stream;
-        writer.write_all(frame)?;
-        writer.flush()
+        if let Err(err) = writer.write_all(frame).and_then(|()| writer.flush()) {
+            // A timed-out write may have left a partial frame; forbid any later write on this socket.
+            guard.write_failed = true;
+            let _ = self.stream.shutdown(Shutdown::Both);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn send_frame(&self, frame: &[u8]) -> io::Result<()> {
+        let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.write_locked(&mut guard, frame)
     }
 
     fn send_exited_frame(&self, frame: &[u8]) -> io::Result<()> {
         let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.exited_written = true;
-        let mut writer = &self.stream;
-        writer.write_all(frame)?;
-        writer.flush()
+        self.write_locked(&mut guard, frame)
     }
 
     fn send_guest_ready_frame(&self, frame: &[u8]) -> io::Result<()> {
-        let guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         if guard.exited_written {
             return Ok(());
         }
-        let mut writer = &self.stream;
-        writer.write_all(frame)?;
-        writer.flush()
-    }
-
-    fn send_frame_then_guest_ready(
-        &self,
-        primary: &[u8],
-        guest_ready: Option<&[u8]>,
-    ) -> io::Result<()> {
-        let guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writer = &self.stream;
-        writer.write_all(primary)?;
-        if let Some(gr) = guest_ready
-            && !guard.exited_written
-        {
-            writer.write_all(gr)?;
-        }
-        writer.flush()
+        self.write_locked(&mut guard, frame)
     }
 
     fn send_frame_then_exited(&self, primary: &[u8], exited: Option<&[u8]>) -> io::Result<()> {
         let mut guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writer = &self.stream;
-        writer.write_all(primary)?;
+        self.write_locked(&mut guard, primary)?;
         if let Some(ex) = exited {
             guard.exited_written = true;
-            writer.write_all(ex)?;
+            self.write_locked(&mut guard, ex)?;
         }
-        writer.flush()
+        Ok(())
     }
 
     fn send_error(
@@ -772,9 +879,9 @@ fn reap_finished_threads(shared: &Shared) {
         let mut threads = shared.threads.lock().unwrap_or_else(|e| e.into_inner());
         let mut done = Vec::new();
         let mut i = 0;
-        while i < threads.len() {
-            if threads[i].is_finished() {
-                done.push(threads.swap_remove(i));
+        while i < threads.handles.len() {
+            if threads.handles[i].is_finished() {
+                done.push(threads.handles.swap_remove(i));
             } else {
                 i += 1;
             }
@@ -843,7 +950,7 @@ fn handle_accepted_stream(stream: UnixStream, shared: &Arc<Shared>) {
                 conn: Arc::clone(&conn),
                 exited_sent: false,
                 guest_ready_sent: false,
-                negotiated_version: None,
+                spoke: false,
             },
         );
         (client_id, conn)
@@ -857,7 +964,7 @@ fn handle_accepted_stream(stream: UnixStream, shared: &Arc<Shared>) {
     {
         Ok(handle) => {
             let mut threads = shared.threads.lock().unwrap_or_else(|e| e.into_inner());
-            threads.push(handle);
+            threads.handles.push(handle);
         }
         Err(_) => {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -886,7 +993,9 @@ fn connection_loop(
         ) {
             Ok(None) => break,
             Ok(Some((header, msg))) => {
-                if !handle_client_message(client_id, header, msg, &conn, &shared) {
+                if !handle_client_message(client_id, header, msg, &conn, &shared)
+                    || !mark_spoke(client_id, &conn, &shared)
+                {
                     break;
                 }
             }
@@ -903,6 +1012,26 @@ fn connection_loop(
     }
 }
 
+/// Make a client whose frame was just handled eligible for `GuestReady`, and send it the one
+/// it missed if the guest was ready first. Runs after the handler, so an answer the handler
+/// writes comes first; a result delivered later does not hold `GuestReady` back.
+fn mark_spoke(client_id: u64, conn: &ClientConn, shared: &Shared) -> bool {
+    let frame = {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = matches!(state.lifecycle, LifecycleState::Running) && state.guest_ready;
+        let Some(entry) = state.clients.get_mut(&client_id) else {
+            return true;
+        };
+        entry.spoke = true;
+        if !ready || entry.guest_ready_sent {
+            return true;
+        }
+        entry.guest_ready_sent = true;
+        WardenControlMessage::GuestReady.encode_frame(0)
+    };
+    frame.is_ok_and(|frame| conn.send_guest_ready_frame(&frame).is_ok())
+}
+
 /// Handle one decoded client message. Returns `true` to keep the connection open,
 /// or `false` if writing a reply failed and the connection should close.
 fn handle_client_message(
@@ -915,7 +1044,7 @@ fn handle_client_message(
     let corr_id = header.correlation_id;
     match msg {
         WardenControlMessage::QueryStatus => {
-            let (status_frame, exited_frame, guest_ready_frame) = {
+            let (status_frame, exited_frame) = {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 let status = state.lifecycle.status();
                 let Ok(status_frame) = WardenControlMessage::Status(status).encode_frame(corr_id)
@@ -937,30 +1066,11 @@ fn handle_client_message(
                     None
                 };
 
-                // If the guest already declared readiness and this client has not had it yet
-                // (e.g. a reconnecting worker that did not send Hello first), replay once.
-                let guest_ready_frame = if matches!(state.lifecycle, LifecycleState::Running)
-                    && state.guest_ready
-                    && let Some(entry) = state.clients.get_mut(&client_id)
-                    && !entry.guest_ready_sent
-                    && entry.negotiated_version.is_none_or(|v| v >= 2)
-                {
-                    entry.guest_ready_sent = true;
-                    WardenControlMessage::GuestReady.encode_frame(0).ok()
-                } else {
-                    None
-                };
-
-                (status_frame, exited_frame, guest_ready_frame)
+                (status_frame, exited_frame)
             };
 
-            if exited_frame.is_some() {
-                conn.send_frame_then_exited(&status_frame, exited_frame.as_deref())
-                    .is_ok()
-            } else {
-                conn.send_frame_then_guest_ready(&status_frame, guest_ready_frame.as_deref())
-                    .is_ok()
-            }
+            conn.send_frame_then_exited(&status_frame, exited_frame.as_deref())
+                .is_ok()
         }
         WardenControlMessage::StartColdBoot(start) => begin_start(
             client_id,
@@ -979,52 +1089,19 @@ fn handle_client_message(
             shared,
         ),
         WardenControlMessage::Exec(request) => {
-            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(state.lifecycle, LifecycleState::Running)
-                && let Some(tx) = &state.cmd_tx
-                && tx
-                    .send(ControlCommand::Exec {
-                        request,
-                        client_id,
-                        correlation_id: corr_id,
-                    })
-                    .is_ok()
-            {
-                true
-            } else {
-                drop(state);
-                conn.send_error(
-                    corr_id,
-                    error_codes::INVALID_STATE,
-                    "exec requires a running sandbox",
-                )
-                .is_ok()
-            }
+            admit_command(shared, conn, corr_id, || ControlCommand::Exec {
+                request,
+                admitted_at: Instant::now(),
+                client_id,
+                correlation_id: corr_id,
+            })
         }
         WardenControlMessage::Snapshot(request) => {
-            let err_msg: Option<&'static str> = {
-                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                match (state.lifecycle, state.cmd_tx.as_ref()) {
-                    (LifecycleState::Running, Some(tx)) => tx
-                        .send(ControlCommand::Snapshot {
-                            request,
-                            client_id,
-                            correlation_id: corr_id,
-                        })
-                        .err()
-                        .map(|_| "warden runtime command receiver closed"),
-                    (LifecycleState::Running, None) => {
-                        Some("warden control server is shutting down")
-                    }
-                    _ => Some("snapshot requires a running sandbox"),
-                }
-            };
-            match err_msg {
-                None => true,
-                Some(msg) => conn
-                    .send_error(corr_id, error_codes::INVALID_STATE, msg)
-                    .is_ok(),
-            }
+            admit_command(shared, conn, corr_id, || ControlCommand::Snapshot {
+                request,
+                client_id,
+                correlation_id: corr_id,
+            })
         }
         WardenControlMessage::Terminate(term) => {
             let already_exited = {
@@ -1040,6 +1117,7 @@ fn handle_client_message(
                     | LifecycleState::Starting { .. }
                     | LifecycleState::Running => {
                         state.last_terminate_corr_id = Some(corr_id);
+                        shared.terminate_requested.store(true, Ordering::Release);
                         if let Some(tx) = state.cmd_tx.as_ref() {
                             let _ = tx.send(ControlCommand::Terminate(term));
                         }
@@ -1071,25 +1149,7 @@ fn handle_client_message(
                 else {
                     return false;
                 };
-                let guest_ready_frame = {
-                    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let can_replay = negotiated_protocol_version >= 2
-                        && matches!(state.lifecycle, LifecycleState::Running)
-                        && state.guest_ready;
-                    if let Some(entry) = state.clients.get_mut(&client_id) {
-                        entry.negotiated_version = Some(negotiated_protocol_version);
-                        if can_replay && !entry.guest_ready_sent {
-                            entry.guest_ready_sent = true;
-                            WardenControlMessage::GuestReady.encode_frame(0).ok()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-                conn.send_frame_then_guest_ready(&ack_frame, guest_ready_frame.as_deref())
-                    .is_ok()
+                conn.send_frame(&ack_frame).is_ok()
             }
             None => conn
                 .send_error(
@@ -1153,6 +1213,17 @@ fn handle_client_message(
                 "unexpected server-only control message from client",
             )
             .is_ok(),
+        WardenControlMessage::AgentInfo { .. }
+        | WardenControlMessage::Quiesce { .. }
+        | WardenControlMessage::Quiesced
+        | WardenControlMessage::Lifecycle { .. }
+        | WardenControlMessage::LifecycleAck => conn
+            .send_error(
+                corr_id,
+                error_codes::UNEXPECTED_MESSAGE,
+                "unsupported guest agent control message",
+            )
+            .is_ok(),
     }
 }
 
@@ -1194,6 +1265,44 @@ fn verify_peer_uid(stream: &UnixStream) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn verify_peer_uid(_stream: &UnixStream) -> bool {
     true
+}
+
+fn admit_command(
+    shared: &Shared,
+    conn: &ClientConn,
+    corr_id: u64,
+    command: impl FnOnce() -> ControlCommand,
+) -> bool {
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    let (code, message) =
+        if state.admission_closed || !matches!(state.lifecycle, LifecycleState::Running) {
+            (
+                error_codes::INVALID_STATE,
+                "command requires a running sandbox with open admission",
+            )
+        } else if let Some(tx) = &state.cmd_tx {
+            if state.pending_commands >= shared.config.max_pending_commands {
+                (
+                    error_codes::COMMAND_QUEUE_FULL,
+                    "runtime command queue is full",
+                )
+            } else if tx.send(command()).is_ok() {
+                state.pending_commands += 1;
+                return true;
+            } else {
+                (
+                    error_codes::INVALID_STATE,
+                    "warden runtime command receiver closed",
+                )
+            }
+        } else {
+            (
+                error_codes::INVALID_STATE,
+                "warden control server is shutting down",
+            )
+        };
+    drop(state);
+    conn.send_error(corr_id, code, message).is_ok()
 }
 
 /// Move an `Idle` warden to `Starting` and hand `command` to the runtime.

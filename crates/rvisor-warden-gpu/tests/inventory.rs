@@ -17,6 +17,8 @@ use rvisor_warden_gpu::inventory::{
 };
 use rvisor_warden_gpu::nvidia::GpuUuid;
 use rvisor_warden_gpu::scrub::GpuSlotKey;
+#[cfg(target_os = "linux")]
+use rvisor_warden_gpuio::nv_query::{MigMode, QueriedNvidiaGpu};
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -278,12 +280,15 @@ fn join_round_trip(gpu_classes: Vec<GpuSlotClass>) {
         max_protocol_version: PROTOCOL_VERSION,
         identity: "w".into(),
         listen_addr: "127.0.0.1:0".into(),
+        tunnel_addr: String::new(),
         probe: HostProbe {
             arch: HostArch::X86_64,
             cpu_feature_fingerprint: [0; 32],
             total_memory_mib: 0,
             total_cpu_millis: 0,
             has_kvm: false,
+            vivid: false,
+            vivid_partial_restore: false,
             reclaimable: false,
             reclaim_notice_ms: 0,
             gpu_count: 0,
@@ -625,6 +630,89 @@ fn populate_driver_details_missing_dev_returns_zero() {
     assert_eq!(host.populate_driver_details().unwrap(), 0);
     assert_eq!(host.gpus[0].rm_gpu_id, None);
     assert_eq!(host.gpus[0].vram_bytes, None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn populate_driver_details_with_takes_the_callers_query() {
+    let fx = Fixture::new();
+    let nv = "proc/driver/nvidia";
+    fx.file("proc/devices", PROC_DEVICES)
+        .file(&format!("{nv}/version"), VERSION)
+        .file(
+            &format!("{nv}/gpus/0000:18:00.0/information"),
+            &information("NVIDIA H100 80GB HBM3", UUID0, "0000:18:00.0", 0, "No"),
+        )
+        .file("dev/nvidiactl", "")
+        .file("dev/nvidia0", "");
+    let mut host = host_gpu_inventory(&fx.0).unwrap().nvidia.unwrap();
+    let whole = host.assignable_slots();
+    assert_eq!(
+        whole,
+        [GpuSlotKey::whole_gpu(0, parse_gpu_uuid(UUID0).unwrap())]
+    );
+    let card = QueriedNvidiaGpu {
+        minor_number: 0,
+        gpu_id: 0x1800,
+        pci_domain: 0,
+        pci_bus: 0x18,
+        pci_slot: 0,
+        pci_function: 0,
+        vram_bytes: Some(80 << 30),
+        uuid_ascii: Some(UUID0.into()),
+        uuid_binary: None,
+        mig_mode: Some(MigMode::Disabled),
+    };
+
+    let mut asked = None;
+    let matched = host.populate_driver_details_with(|dir| {
+        asked = Some(dir.to_path_buf());
+        Ok(vec![card.clone()])
+    });
+    assert_eq!(matched.unwrap(), 1);
+    assert_eq!(asked, Some(fx.0.join("dev")));
+    assert_eq!(host.gpus[0].rm_gpu_id, Some(0x1800));
+    assert_eq!(host.gpus[0].vram_bytes, Some(80 << 30));
+    assert_eq!(host.assignable_slots(), whole);
+
+    let vetoes = [
+        QueriedNvidiaGpu {
+            pci_bus: 0x19,
+            ..card.clone()
+        },
+        QueriedNvidiaGpu {
+            uuid_ascii: Some(UUID1.into()),
+            ..card.clone()
+        },
+        QueriedNvidiaGpu {
+            mig_mode: Some(MigMode::Enabled),
+            ..card.clone()
+        },
+    ];
+    for veto in vetoes {
+        host.populate_driver_details_with(|_| Ok(vec![veto.clone()]))
+            .unwrap();
+        assert!(host.assignable_slots().is_empty(), "{veto:?}");
+
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let absent = host.populate_driver_details_with(|_| Err(kind.into()));
+            assert_eq!(absent.unwrap(), 0, "{kind:?}");
+            assert!(host.assignable_slots().is_empty(), "{veto:?} {kind:?}");
+        }
+        let failed = host
+            .populate_driver_details_with(|_| Err(std::io::Error::other("ioctl")))
+            .unwrap_err();
+        assert_eq!(failed.kind(), std::io::ErrorKind::Other);
+        assert_eq!(failed.to_string(), "ioctl");
+        assert!(host.assignable_slots().is_empty(), "{veto:?}");
+
+        let cleared = host.populate_driver_details_with(|_| Ok(Vec::new()));
+        assert_eq!(cleared.unwrap(), 0);
+        assert_eq!(host.assignable_slots(), whole);
+    }
 }
 
 #[test]

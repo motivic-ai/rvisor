@@ -26,6 +26,7 @@ use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, OpenFlags, PollEvents, Vfs};
 use rvisor_kernel_platform::LinuxHost;
 use rvisor_kernel_table::{Handle, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::TaskTables;
+use rvisor_protocol::JobId;
 use rvisor_warden_data::{DATA_FILE_DIR, DATA_FILE_PATH, DataFile, MAX_CONNS, WorkerRelayDataFile};
 use rvisor_worker_data::{WorkerDataConfig, WorkerDataDaemon};
 
@@ -74,7 +75,7 @@ struct RelaySandbox {
 }
 
 impl RelaySandbox {
-    fn new(relay_sock: &Path, sandbox_id: u64, namespace: Option<&str>) -> Self {
+    fn new(relay_sock: &Path, job_id: JobId, namespace: Option<&str>) -> Self {
         ensure_host();
         let domain = QuiescenceDomain::new();
         let thread = domain.register();
@@ -91,7 +92,7 @@ impl RelaySandbox {
             ctx,
             DATA_FILE_DIR,
             relay_sock,
-            sandbox_id,
+            job_id,
             namespace.map(str::to_owned),
         )
         .expect("install WorkerRelayDataFile");
@@ -564,8 +565,8 @@ fn two_sandboxes_exchange_ring_and_queue_over_ringpair_shm() {
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
-    let sbx_a = RelaySandbox::new(&sock, 101, Some("team-alpha"));
-    let sbx_b = RelaySandbox::new(&sock, 202, Some("team-alpha"));
+    let sbx_a = RelaySandbox::new(&sock, JobId::new(0, 101), Some("team-alpha"));
+    let sbx_b = RelaySandbox::new(&sock, JobId::new(0, 202), Some("team-alpha"));
     let fd_a = sbx_a.open();
     let fd_b = sbx_b.open();
 
@@ -580,7 +581,7 @@ fn two_sandboxes_exchange_ring_and_queue_over_ringpair_shm() {
     assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Ok);
     let hello = decode_hello_resp(&body);
     assert_eq!(hello.negotiated_ver, 2);
-    assert_eq!(hello.server_id, 101);
+    assert_eq!(hello.server_id, 0);
     assert!(hello.max_frame_bytes > 0);
 
     let (hdr, body) = sbx_b.call_raw(
@@ -847,8 +848,8 @@ fn namespace_isolation_and_delimiter_collision_resistance() {
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
-    let sbx_a = RelaySandbox::new(&sock, 1, Some("ns-a"));
-    let sbx_b = RelaySandbox::new(&sock, 2, Some("ns-b"));
+    let sbx_a = RelaySandbox::new(&sock, JobId::new(0, 1), Some("ns-a"));
+    let sbx_b = RelaySandbox::new(&sock, JobId::new(0, 2), Some("ns-b"));
     let fd_a = sbx_a.open();
     let fd_b = sbx_b.open();
 
@@ -920,8 +921,8 @@ fn namespace_isolation_and_delimiter_collision_resistance() {
     assert_eq!(hdr.validate(true).unwrap().status, StatusCode::Unauthorized);
 
     // Delimiter collision check: ("a:b", "c") vs ("a", "b:c") must NOT collide!
-    let sbx_ab = RelaySandbox::new(&sock, 3, Some("a:b"));
-    let sbx_a_only = RelaySandbox::new(&sock, 4, Some("a"));
+    let sbx_ab = RelaySandbox::new(&sock, JobId::new(0, 3), Some("a:b"));
+    let sbx_a_only = RelaySandbox::new(&sock, JobId::new(0, 4), Some("a"));
     let fd_ab = sbx_ab.open();
     let fd_a_only = sbx_a_only.open();
 
@@ -958,13 +959,13 @@ fn namespace_isolation_and_delimiter_collision_resistance() {
 fn framing_edge_cases_limits_and_detach_for_clone() {
     let dir = TempDir::new("edge");
     let missing_sock = dir.0.join("missing.sock");
-    let sbx_down = RelaySandbox::new(&missing_sock, 1, None);
+    let sbx_down = RelaySandbox::new(&missing_sock, JobId::new(0, 1), None);
     assert_eq!(sbx_down.try_open(), Err(Errno::ENOENT));
     assert_eq!(sbx_down.file.open_count(), 0);
 
     let dead_sock = dir.0.join("dead.sock");
     drop(std::os::unix::net::UnixListener::bind(&dead_sock).unwrap());
-    let sbx_dead = RelaySandbox::new(&dead_sock, 1, None);
+    let sbx_dead = RelaySandbox::new(&dead_sock, JobId::new(0, 1), None);
     assert_eq!(sbx_dead.try_open(), Err(ECONNREFUSED));
     assert_eq!(sbx_dead.file.open_count(), 0);
 
@@ -972,7 +973,7 @@ fn framing_edge_cases_limits_and_detach_for_clone() {
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
-    let sbx = RelaySandbox::new(&sock, 7, Some("ns"));
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 7), Some("ns"));
     let fd = sbx.open();
 
     // 1) Partial/split writes (1 byte at a time) + partial reads (3 bytes at a time).
@@ -1199,7 +1200,7 @@ fn wire_compatibility_with_infra_data_codecs() {
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
-    let sbx = RelaySandbox::new(&sock, 99, Some("compat"));
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 99), Some("compat"));
     let fd = sbx.open();
 
     // Send frames built with `rvisor_infra_data::FrameHeader::request` and validate every reply
@@ -1261,7 +1262,7 @@ fn poisoned_tx_returns_eof_after_error_reply_and_reports_pollerr_pollhup() {
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
-    let sbx = RelaySandbox::new(&sock, 55, Some("poison"));
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 55), Some("poison"));
 
     // Case A: Bad magic poisons the connection.
     let fd_magic = sbx.open();
@@ -1347,7 +1348,7 @@ fn queue_nack_rejects_flag_durable() {
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
-    let sbx = RelaySandbox::new(&sock, 56, Some("nack-ns"));
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 56), Some("nack-ns"));
     let fd = sbx.open();
 
     let q_req = CreateOrOpenReq::named(ObjectKind::Queue, "nack-ns", "jobs");
@@ -1414,7 +1415,7 @@ fn queue_put_rejects_nonzero_max_wait_ms_on_local_shm_path() {
     let daemon = WorkerDataDaemon::new(WorkerDataConfig::default()).expect("daemon");
     let _handle = daemon.start_unix(&sock).expect("start_unix");
 
-    let sbx = RelaySandbox::new(&sock, 57, Some("max-wait-ns"));
+    let sbx = RelaySandbox::new(&sock, JobId::new(0, 57), Some("max-wait-ns"));
     let fd = sbx.open();
 
     let q_req = CreateOrOpenReq::named(ObjectKind::Queue, "max-wait-ns", "jobs");
@@ -1702,7 +1703,7 @@ fn bench_shm_vs_unix_same_run() {
         .expect("start infra-data server")
         .spawn();
 
-    let shm_sbx = RelaySandbox::new(&shm_sock, 1, Some("bench"));
+    let shm_sbx = RelaySandbox::new(&shm_sock, JobId::new(0, 1), Some("bench"));
     let unix_sbx = UnixSandbox::new(&unix_sock);
     let shm_fd = shm_sbx.open();
     let unix_fd = unix_sbx.open();
@@ -1790,7 +1791,7 @@ fn worker_relay_data_file_recovers_open_guest_fd_across_daemon_restart() {
     let v1 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let h1 = v1.start_unix(&sock_path).unwrap();
 
-    let sbx = RelaySandbox::new(&sock_path, 701, Some("ns-restart"));
+    let sbx = RelaySandbox::new(&sock_path, JobId::new(0, 701), Some("ns-restart"));
     let fd = sbx.open();
     assert_eq!(sbx.file.open_count(), 1);
 
@@ -1891,7 +1892,9 @@ fn worker_relay_data_file_recovers_open_guest_fd_across_daemon_restart() {
     let v2 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let h2 = v2.start_unix(&sock_path).unwrap();
     {
-        let mut pre = rvisor_warden_data::WardenDataClient::connect_unix(&sock_path, 9999).unwrap();
+        let mut pre =
+            rvisor_warden_data::WardenDataClient::connect_unix(&sock_path, JobId::new(0, 9999))
+                .unwrap();
         let _ = pre
             .ring_create_or_open("0::pre-existing-offset-1", 8)
             .unwrap();
@@ -1977,7 +1980,7 @@ fn worker_relay_data_file_side_by_side_upgrade_continuity() {
     let v1 = WorkerDataDaemon::new(WorkerDataConfig::default()).unwrap();
     let h1 = v1.start_unix(&sock_path).unwrap();
 
-    let sbx = RelaySandbox::new(&sock_path, 808, Some("ns-upgrade"));
+    let sbx = RelaySandbox::new(&sock_path, JobId::new(0, 808), Some("ns-upgrade"));
     let fd = sbx.open();
 
     // Open Ring + Queue on v1.
@@ -2148,7 +2151,7 @@ fn worker_relay_data_file_rapid_restarts_and_detach_for_clone() {
         .start_unix(&sock_path)
         .unwrap();
 
-    let sbx = RelaySandbox::new(&sock_path, 909, Some("ns-rapid"));
+    let sbx = RelaySandbox::new(&sock_path, JobId::new(0, 909), Some("ns-rapid"));
     let fd1 = sbx.open();
     let fd2 = sbx.open();
     assert_eq!(sbx.file.open_count(), 2);
@@ -2284,7 +2287,7 @@ fn worker_relay_data_file_max_conns_enforced_across_daemon_outage_and_restart() 
         .start_unix(&sock_path)
         .unwrap();
 
-    let sbx = RelaySandbox::new(&sock_path, 950, Some("ns-cap"));
+    let sbx = RelaySandbox::new(&sock_path, JobId::new(0, 950), Some("ns-cap"));
 
     // 1. Fill all MAX_CONNS slots; the (MAX_CONNS + 1)th open must fail with ENFILE.
     let mut fds: Vec<u32> = (0..MAX_CONNS).map(|_| sbx.open()).collect();

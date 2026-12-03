@@ -58,11 +58,11 @@ pub struct DataCloneHygieneOutcome {
 pub fn restore_data_session_for_clone(
     parent_data: Option<&WardenDataFile>,
     snapshot: &DataSessionSnapshot,
-    new_sandbox_id: u64,
+    new_job_id: JobId,
     clone_guardian: &LeaseGuardian,
 ) -> DataCloneHygieneOutcome {
     let detached_parent_connections = parent_data.map_or(0, WardenDataFile::detach_for_clone);
-    let restored_session = snapshot.restore_clone(new_sandbox_id, clone_guardian);
+    let restored_session = snapshot.restore_clone(new_job_id, clone_guardian);
     DataCloneHygieneOutcome {
         detached_parent_connections,
         restored_session,
@@ -175,6 +175,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
             options.guest_cpu = self.guest_cpu;
         }
         options.allow_multitask_capture = true;
+        options.world_stays_stopped_through_commit = end.is_some();
         let mut lineage_guard = self.lineage.lock().unwrap_or_else(|e| e.into_inner());
 
         // Phase 1 (STW): exclude host exec, upgrade Weak<MmManager>, pause guest,
@@ -483,7 +484,7 @@ impl<P: Platform + 'static> LiveSnapshotState<P> {
                         &fs_contexts,
                         &fd_table_refs,
                         &live_tgids,
-                        capture_parts.contains(rvisor_warden_snapshot::SnapshotParts::GPU),
+                        false,
                     )?
                 {
                     if let Some(root_blob) = image_root {

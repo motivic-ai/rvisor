@@ -24,7 +24,10 @@ use crate::error::PagerError;
 pub const PRESENCE_MAGIC: [u8; 4] = *b"RVPR";
 
 /// Current binary format version for presence bitmap files.
-pub const PRESENCE_VERSION: u16 = 1;
+///
+/// A version 1 record may describe a file that a trusted-mode cache filled with what a raw
+/// blob's frame-shaped content decoded to, so no earlier record is recovered.
+pub const PRESENCE_VERSION: u16 = 2;
 
 /// Fixed header byte size before the presence bitmap payload.
 pub const PRESENCE_HEADER_LEN: usize = 64;
@@ -140,11 +143,15 @@ impl PresenceRecord {
 
     /// Encode this record into its canonical binary representation with trailing CRC-32.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_as(PRESENCE_VERSION)
+    }
+
+    pub(crate) fn encode_as(&self, version: u16) -> Vec<u8> {
         let bitmap_len = self.bitmap.len() as u32;
         let mut out =
             Vec::with_capacity(PRESENCE_HEADER_LEN + self.bitmap.len() + PRESENCE_CHECKSUM_LEN);
         out.extend_from_slice(&PRESENCE_MAGIC);
-        out.extend_from_slice(&PRESENCE_VERSION.to_le_bytes());
+        out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // reserved flags
         out.extend_from_slice(&self.blob_id.to_bytes()); // 33 bytes (8..41)
         out.extend_from_slice(&[0u8; 3]); // reserved padding (41..44)
@@ -363,10 +370,14 @@ pub(crate) fn cleanup_tmp_files(dir: &Path) -> io::Result<()> {
 /// Atomically write `data` to `final_path` by creating a unique temporary file in `dir` and
 /// renaming it into place.
 pub(crate) fn write_file_atomic(dir: &Path, final_path: &Path, data: &[u8]) -> io::Result<()> {
+    stage_file(dir, data)?.rename_to(final_path)
+}
+
+pub(crate) fn stage_file(dir: &Path, data: &[u8]) -> io::Result<TempFileGuard> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
 
-    let (mut file, tmp_path, mut guard) = loop {
+    let (mut file, guard) = loop {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = dir.join(format!(".tmp-{pid}-{seq}"));
         match OpenOptions::new()
@@ -374,25 +385,17 @@ pub(crate) fn write_file_atomic(dir: &Path, final_path: &Path, data: &[u8]) -> i
             .create_new(true)
             .open(&tmp_path)
         {
-            Ok(file) => {
-                let guard = TempFileGuard::new(tmp_path.clone());
-                break (file, tmp_path, guard);
-            }
+            Ok(file) => break (file, TempFileGuard::new(tmp_path)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         }
     };
-
     file.write_all(data)?;
     file.flush()?;
-    drop(file);
-
-    fs::rename(&tmp_path, final_path)?;
-    guard.disarm();
-    Ok(())
+    Ok(guard)
 }
 
-struct TempFileGuard {
+pub(crate) struct TempFileGuard {
     path: Option<PathBuf>,
 }
 
@@ -401,8 +404,13 @@ impl TempFileGuard {
         Self { path: Some(path) }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn rename_to(mut self, final_path: &Path) -> io::Result<()> {
+        fs::rename(
+            self.path.as_ref().expect("temporary file still armed"),
+            final_path,
+        )?;
         self.path = None;
+        Ok(())
     }
 }
 

@@ -24,9 +24,9 @@ use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CONSOLE_PROTOCOL_VERSION, CancelRequest,
     CancelResponse, CancelStatus, ConsoleAttachRequest, ConsoleAttachResponse, ConsoleReadRequest,
     ConsoleReadResponse, ConsoleStatus, DEFAULT_FRAME_VERSION, DrainRequest, DrainResponse,
-    ExitReason, ExitRecord, ExitReport, HashAlgorithm, HostProbe, JOIN_GPU_CLASSES_VERSION, JobId,
-    JobLimits, JobRuntime, JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse,
-    LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
+    ExitReason, ExitRecord, ExitReport, HashAlgorithm, HostProbe, JobId, JobLimits, JobRuntime,
+    JoinRequest, LeaderTerm, LeaseRenewRequest, LeaseRenewResponse, LeaseTerm,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch, PreemptionOutcome,
     ReadyOutcome, RefusalReason, RequestId, SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode,
     SnapshotParts, SnapshotRequest, SnapshotResponse, SnapshotStatus, SpawnAdmitReply, SpawnBatch,
     SpawnItem, SpawnReadyEvent, SpawnSource, TenantId, TerminateRequest, TerminateResponse,
@@ -38,7 +38,7 @@ use crate::cgroup::{
     CgroupPolicy, CgroupSeriesFds, CgroupSeriesSample, CgroupV2Hook, SERIES_READ_BUF_LEN,
     detect_delegated_cgroup_root,
 };
-use crate::cli::WorkerConfig;
+use crate::cli::{VividConfig, WorkerConfig};
 use crate::console::{Console, ConsoleHub, RING_BYTES};
 use crate::exposure::{
     ExposureConfig, ExposureTracker, SnapshotBackend, SnapshotTask, WardenSnapshotBackend,
@@ -46,10 +46,10 @@ use crate::exposure::{
 };
 use crate::gpu_broker::{GpuBrokerConfig, GpuBrokerManager};
 use crate::hooks::{
-    DefaultGpuCleanupAdapter, DefaultHostGpuHealthChecker, DefaultHostGpuScrubber,
-    GpuBrokerCleaner, GpuCleanupHook, GpuCleanupReason, JobLifecycleHook, JobSpawnContext,
-    PersistedGpuScrubAdapter, ReadOnlyLocalDirSpecValidator, SnapshotCommitEvent,
-    SnapshotCommittedHook, SpecValidatorHook, TlsSignerHook, WorkerHooks,
+    CommandGpuScrubber, DefaultHostGpuHealthChecker, DefaultHostGpuScrubber, GpuCleanupHook,
+    GpuCleanupReason, JobLifecycleHook, JobSpawnContext, PersistedGpuScrubAdapter,
+    ReadOnlyLocalDirSpecValidator, SnapshotCommitEvent, SnapshotCommittedHook, SpecValidatorHook,
+    TlsSignerHook, WorkerHooks,
 };
 use crate::imds::{ImdsClient, ImdsConfig, ImdsEndpoint, RebalanceNotice, ReclaimNotice};
 use crate::job_series::{JobSeriesStore, SeriesRead};
@@ -267,18 +267,11 @@ pub fn warden_data_args(
     Ok(cfg.map(|c| c.to_warden_args(tenant_id)).unwrap_or_default())
 }
 
-/// Wire protocol version used to frame `JoinRequest` for `probe`.
+/// Wire protocol version used to frame `JoinRequest`.
 ///
-/// Uses `MIN_SUPPORTED_PROTOCOL_VERSION` (v1) when `probe.gpu_classes` is empty so
-/// N-1 control planes accept non-GPU joins cleanly, and [`JOIN_GPU_CLASSES_VERSION`]
-/// (v4) when `probe.gpu_classes` is non-empty so control-plane decoders read the
-/// trailing `gpu_classes` section.
-pub const fn join_request_frame_version(probe: &HostProbe) -> u16 {
-    if probe.gpu_classes.is_empty() {
-        MIN_SUPPORTED_PROTOCOL_VERSION
-    } else {
-        JOIN_GPU_CLASSES_VERSION
-    }
+/// Always [`PROTOCOL_VERSION`] (5); every `JoinRequest` carries `tunnel_addr` and `gpu_classes`.
+pub const fn join_request_frame_version(_probe: &HostProbe) -> u16 {
+    PROTOCOL_VERSION
 }
 
 /// Measured phase timings for the one-round-trip worker `join` path.
@@ -803,6 +796,8 @@ pub struct WorkerShared {
     telemetry_interval_ms: u32,
     pool: WardenPool,
     net: Option<WorkerNet>,
+    /// Set when this worker advertises the `vivid` runtime.
+    vivid: Option<VividConfig>,
     data_config: Option<WardenDataConfig>,
     snapshot_backend: Arc<dyn SnapshotBackend>,
     spec_validator: Option<Arc<dyn SpecValidatorHook>>,
@@ -810,6 +805,7 @@ pub struct WorkerShared {
     cgroup_hook: Option<Arc<CgroupV2Hook>>,
     job_series: JobSeriesStore,
     job_lifecycle_hooks: Vec<Arc<dyn JobLifecycleHook>>,
+    gpu_every_job: bool,
     gpu_broker: Option<Arc<GpuBrokerManager>>,
     hooks: WorkerHooks,
     state: Mutex<WorkerState>,
@@ -1175,6 +1171,7 @@ impl WorkerShared {
             telemetry_interval_ms: 1_000,
             pool: WardenPool::disabled(),
             net: None,
+            vivid: None,
             data_config: None,
             snapshot_backend,
             spec_validator: None,
@@ -1182,6 +1179,7 @@ impl WorkerShared {
             cgroup_hook: None,
             job_series: JobSeriesStore::new(false),
             job_lifecycle_hooks: Vec::new(),
+            gpu_every_job: false,
             gpu_broker: None,
             hooks: WorkerHooks::default_for_gpu_count(0),
             state: Mutex::new(state),
@@ -1404,8 +1402,9 @@ impl WorkerShared {
                             duration_ms: u64::try_from(exec.elapsed.as_millis())
                                 .unwrap_or(u64::MAX),
                         };
+                        let stopping = item.control.begin_stop(exec.manifest);
                         invoke_snapshot_committed_hook(self, event);
-                        let _ = item.control.stop_after_snapshot(exec.manifest);
+                        let _ = stopping && item.control.finish_stop();
                         report.checkpointed += 1;
                     } else {
                         let _ = item.control.request_terminate(grace_ms);
@@ -1470,6 +1469,10 @@ impl WorkerShared {
 
     pub(crate) fn has_data_endpoint(&self) -> bool {
         self.data_config.is_some()
+    }
+
+    pub(crate) fn vivid(&self) -> Option<&VividConfig> {
+        self.vivid.as_ref()
     }
 
     pub(crate) fn warden_data_args(&self, tenant_id: TenantId) -> Vec<String> {
@@ -1550,17 +1553,17 @@ impl WorkerShared {
     ///   parallel, and revoke TLS signing keys.
     /// - Phase 2 (off-critical-path background cleanup): send best-effort
     ///   short-timeout `Terminate(0)` frames (for re-attached wardens), drain
-    ///   pre-started idle wardens, and trigger GPU cleanup hooks.
+    ///   pre-started idle wardens, and notify the GPU adapter of the drain.
     pub(crate) fn trigger_self_fence(self: &Arc<Self>, reason: &str) {
-        let live_controls: Vec<(JobId, Arc<SandboxControl>)> = {
+        let live_controls: Vec<Arc<SandboxControl>> = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let already_fenced = state.self_fenced;
             state.self_fenced = true;
             state.pending_lease_renews.clear();
-            let controls: Vec<(JobId, Arc<SandboxControl>)> = state
+            let controls: Vec<_> = state
                 .sandboxes
-                .iter()
-                .map(|(&jid, entry)| (jid, Arc::clone(&entry.control)))
+                .values()
+                .map(|entry| Arc::clone(&entry.control))
                 .collect();
             if already_fenced && controls.is_empty() {
                 return;
@@ -1574,7 +1577,7 @@ impl WorkerShared {
         );
 
         // Phase 1: zero blocking I/O across all active sandboxes.
-        for (_, control) in &live_controls {
+        for control in &live_controls {
             control.mark_force_fence_killed();
         }
         self.hooks.tls_signer.revoke_all();
@@ -1694,8 +1697,9 @@ impl WorkerShared {
                 message: message.clone(),
             },
         });
-        let (console, runtime) = {
+        let (console, runtime, cleaning) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cleaning = self.hooks.gpu_cleanup.begin_cleanup(job_id);
             let mut console = None;
             let mut runtime = JobRuntime::Rvisor;
             let effective_deadline = if let Some(entry) = state.sandboxes.remove(&job_id) {
@@ -1733,6 +1737,8 @@ impl WorkerShared {
                 attempt,
                 exit_code: code,
                 exited_at_unix_ms: now_ms,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             };
             state.exit_outbox.insert(
                 (job_id, attempt, epoch),
@@ -1746,7 +1752,7 @@ impl WorkerShared {
                     "rvisor-worker: failed to persist worker journal on startup failure: {err}"
                 );
             }
-            (console, runtime)
+            (console, runtime, cleaning)
         };
         self.finish_console(console.as_ref(), ExitReason::Failed, code);
         // Before the failure report reaches the control plane, mirroring `record_sandbox_exit`.
@@ -1758,6 +1764,7 @@ impl WorkerShared {
             .hooks
             .gpu_cleanup
             .on_job_cleanup(job_id, GpuCleanupReason::StartupFailed);
+        drop(cleaning);
         self.finish_job_series(job_id, attempt, epoch, runtime);
         self.run_on_exit_committed_hooks(job_id, attempt.0, epoch);
     }
@@ -1795,6 +1802,7 @@ impl WorkerShared {
         socket_path: &Path,
         exit_journal_path: &Path,
     ) -> ExitReason {
+        control.wait_stop_published();
         // The exit is reported only once the output is drained, so whoever sees the job
         // exited can read all of it.
         let console = {
@@ -1809,8 +1817,9 @@ impl WorkerShared {
         // Before the exit reaches the outbox, so no exit report precedes the unregistration.
         self.detach_net(record.job_id);
         let _ = fs::remove_file(crate::net::nic_socket_path(socket_path));
-        let (persisted, runtime) = {
+        let (persisted, runtime, cleaning) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cleaning = self.hooks.gpu_cleanup.begin_cleanup(record.job_id);
             let stop_manifest = control.finalize_exit(&mut record);
             let now_ms = now_unix_ms();
             let (tenant_id, is_image_build, runtime) =
@@ -1855,7 +1864,7 @@ impl WorkerShared {
                 ExitOutboxRecord { record, result },
             );
             state.outbox_revision = state.outbox_revision.wrapping_add(1);
-            (self.persist_locked(&state), runtime)
+            (self.persist_locked(&state), runtime, cleaning)
         };
         self.complete_console_exit(console.as_ref(), record.reason, record.exit_code);
 
@@ -1869,6 +1878,7 @@ impl WorkerShared {
             .hooks
             .gpu_cleanup
             .on_job_cleanup(record.job_id, gpu_reason);
+        drop(cleaning);
         self.finish_job_series(record.job_id, record.attempt, record.epoch, runtime);
         self.run_on_exit_committed_hooks(record.job_id, record.attempt.0, record.epoch);
 
@@ -1957,7 +1967,22 @@ fn raise_nofile_soft_limit_to_hard() {
 fn raise_nofile_soft_limit_to_hard() {}
 
 /// Run the `rvisor-worker` daemon until the control-plane connection closes.
-pub fn run(mut config: WorkerConfig) -> io::Result<()> {
+pub fn run(config: WorkerConfig) -> io::Result<()> {
+    run_with(config, env::current_exe)
+}
+
+/// Run with an explicit worker bundle for the GPU scrub trampoline and default broker.
+pub fn run_with_worker_binary(config: WorkerConfig, worker_binary: PathBuf) -> io::Result<()> {
+    run_with(config, || Ok(worker_binary.clone()))
+}
+
+fn run_with(
+    mut config: WorkerConfig,
+    worker_binary: impl Fn() -> io::Result<PathBuf>,
+) -> io::Result<()> {
+    config
+        .validate_gpu_broker()
+        .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
     let total_start = Instant::now();
     let data_config = WardenDataConfig::from_options(
         config.data_socket.clone(),
@@ -1965,6 +1990,8 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         config.data_namespace_prefix.clone(),
     )
     .map_err(|msg| io::Error::new(ErrorKind::InvalidInput, msg))?;
+    // Taken first: a second worker on this directory stops before it touches a cgroup or warden.
+    let journal = JournalStore::open(config.journal_dir.clone())?;
     raise_nofile_soft_limit_to_hard();
     let peer_key = config
         .peer_key_file
@@ -2000,7 +2027,6 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         job_lifecycle_hooks.push(Arc::new(PagerLifecycleHook::new(admin_sock.clone())));
     }
     fs::create_dir_all(&config.blob_dir)?;
-    let journal = JournalStore::open(config.journal_dir.clone())?;
     let loaded = journal.load()?;
 
     // Recover any prior state from `--journal-dir` (zero work on a fresh host).
@@ -2094,10 +2120,11 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                 used_cpu_millis = used_cpu_millis.saturating_add(active.limits.cpu_millis);
                 used_memory_mib = used_memory_mib.saturating_add(active.limits.memory_mib);
                 let initial_bytes = u64::from(active.limits.memory_mib).saturating_mul(1024 * 1024);
-                let outcome = if active.is_image_build || active.runtime == JobRuntime::Bare {
-                    PreemptionOutcome::Terminate
-                } else {
+                let warden = active.runtime == JobRuntime::Rvisor && !active.is_image_build;
+                let outcome = if warden {
                     PreemptionOutcome::Move
+                } else {
+                    PreemptionOutcome::Terminate
                 };
                 exposure.register_job(active.job_id, initial_bytes, outcome, Instant::now());
                 let endpoint = active.control_socket_path.to_string_lossy().into_owned();
@@ -2109,8 +2136,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
                         control_endpoint: endpoint,
                     },
                 );
-                let is_checkpointable =
-                    !active.is_image_build && !matches!(active.runtime, JobRuntime::Bare);
+                let is_checkpointable = warden;
                 recovered_sandboxes.insert(
                     active.job_id,
                     ActiveSandboxEntry {
@@ -2174,11 +2200,14 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
 
     // 1. Fast host capability probe (off network/DNS).
     let probe_start = Instant::now();
-    let probe = probe_host(&ProbeOptions {
+    let mut probe = probe_host(&ProbeOptions {
         reclaimable: config.reclaimable,
         reclaim_notice_ms: config.reclaim_notice_ms,
         warden_bin: warden_bin.clone(),
     });
+    let tool_dirs: Vec<PathBuf> =
+        env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
+    let vivid = crate::vivid::advertise(config.vivid.clone(), &mut probe, &tool_dirs);
     let identity = config.identity.clone().unwrap_or_else(default_identity);
     let probe_us = elapsed_us(probe_start);
 
@@ -2209,17 +2238,20 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     // Anchor lease grant time BEFORE sending JoinRequest so network RTT never
     // shifts the worker fence past the control plane's grant window.
     let join_start = Instant::now();
+    let tunnel_addr = bound_net
+        .as_ref()
+        .map(|net| net.tunnel_addr().to_string())
+        .unwrap_or_default();
     let join_req = WorkerMessage::JoinRequest(JoinRequest {
         min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
         max_protocol_version: PROTOCOL_VERSION,
         identity,
         listen_addr: bound_addr.to_string(),
+        tunnel_addr,
         probe: probe.clone(),
     });
-    // Frame `JoinRequest` at `MIN_SUPPORTED_PROTOCOL_VERSION` (v1) when `gpu_classes`
-    // is empty so N-1 control planes accept non-GPU joins cleanly, and at
-    // `JOIN_GPU_CLASSES_VERSION` (v4) when `gpu_classes` is non-empty so control-plane
-    // decoders (`FrameHeader::decode_worker`) read the trailing `gpu_classes` section.
+    // Frame `JoinRequest` at `PROTOCOL_VERSION` (5); every join carries `tunnel_addr`
+    // and `gpu_classes`.
     let join_frame_version = join_request_frame_version(&probe);
     write_worker_frame_with_version(&mut cp_stream, join_frame_version, &join_req, 1)?;
 
@@ -2422,8 +2454,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
             );
             None
         } else {
-            let broker_binary =
-                env::current_exe().unwrap_or_else(|_| PathBuf::from("rvisor-worker"));
+            let broker_binary = worker_binary()?;
             let mut broker_cfg = GpuBrokerConfig::new(
                 cgroup_parent,
                 journal.dir().join("gpu-brokers"),
@@ -2438,76 +2469,35 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         None
     };
 
-    if let Some(ref broker_mgr) = gpu_broker {
-        let reattached_job_ids: HashSet<JobId> =
-            reattached_wardens.iter().map(|r| r.record.job_id).collect();
-        let orphan_outcomes = broker_mgr.reconcile_orphaned_brokers(&reattached_job_ids);
-        if !orphan_outcomes.is_empty() {
-            eprintln!(
-                "rvisor-worker: reconciled {} orphaned gpuio broker(s) on startup",
-                orphan_outcomes.len()
-            );
-        }
-    }
-
-    let broker_cleaner: Option<Arc<dyn GpuBrokerCleaner>> = gpu_broker
-        .as_ref()
-        .map(|mgr| Arc::clone(mgr) as Arc<dyn GpuBrokerCleaner>);
-
-    let gpu_cleanup = if let Some(adapter) = config.gpu_scrub_adapter.take() {
-        let hook = GpuCleanupHook::new(adapter);
-        if let Some(cleaner) = broker_cleaner {
-            hook.with_broker_cleaner(cleaner)
-        } else {
-            hook
-        }
-    } else if probe.gpu_count > 0 || gpu_broker.is_some() {
-        let sysfs_root = gpu_broker
-            .as_ref()
-            .map_or_else(|| PathBuf::from("/"), |m| m.config().sysfs_root.clone());
-        let slots = rvisor_warden_gpu::inventory::host_gpu_inventory(&sysfs_root)
-            .ok()
-            .and_then(|inv| inv.nvidia)
-            .map(|nv| nv.assignable_slots())
-            .unwrap_or_default();
-        if !slots.is_empty() {
-            let mark_dir = journal.dir().join("gpu-clean-marks");
-            let boot_id = PersistedGpuScrubAdapter::host_boot_id();
-            match GpuCleanupHook::persisted(
-                slots,
-                boot_id,
-                mark_dir,
-                Box::new(DefaultHostGpuScrubber),
-                Box::new(DefaultHostGpuHealthChecker),
-                broker_cleaner.clone(),
-            ) {
-                Ok((hook, _adapter)) => hook,
-                Err(err) => {
-                    eprintln!(
-                        "rvisor-worker: failed to open persisted GPU clean-mark store ({err}); \
-                         falling back to in-memory scrub adapter"
-                    );
-                    let hook = GpuCleanupHook::new(Arc::new(
-                        DefaultGpuCleanupAdapter::with_dirty_inventory(probe.gpu_count),
-                    ));
-                    if let Some(cleaner) = broker_cleaner {
-                        hook.with_broker_cleaner(cleaner)
-                    } else {
-                        hook
-                    }
-                }
-            }
-        } else {
-            let hook = GpuCleanupHook::default_for_gpu_count(probe.gpu_count);
-            if let Some(cleaner) = broker_cleaner {
-                hook.with_broker_cleaner(cleaner)
-            } else {
-                hook
-            }
-        }
+    let reattached_jobs = reattached_wardens.iter().map(|r| r.record.job_id).collect();
+    let recovery = reconcile_gpu_jobs(gpu_broker.as_deref(), &reattached_jobs, &mut worker_state);
+    let (mut gpu_cleanup, scrub_thread) = if let Some(adapter) = config.gpu_scrub_adapter.take() {
+        let mut hook = GpuCleanupHook::new(adapter);
+        hook.recover_injected(recovery);
+        (hook, None)
     } else {
-        GpuCleanupHook::default_for_gpu_count(probe.gpu_count)
+        let command = if let Some(command) = config.gpu_scrub_command {
+            Some(CommandGpuScrubber {
+                worker_binary: worker_binary()?,
+                command,
+                timeout: Duration::from_millis(config.gpu_scrub_timeout_ms),
+                stop: Arc::new(AtomicBool::new(false)),
+            })
+        } else {
+            None
+        };
+        open_host_gpu_cleanup(
+            probe.gpu_count,
+            gpu_broker.as_ref().map(|m| m.config().sysfs_root.as_path()),
+            journal.dir().join("gpu-clean-marks"),
+            command,
+            recovery,
+            &mut io::stderr(),
+        )?
     };
+    if let Some(manager) = &gpu_broker {
+        gpu_cleanup = gpu_cleanup.with_broker_cleaner(manager.clone());
+    }
 
     let hooks = WorkerHooks {
         tls_signer: Arc::new(TlsSignerHook::default()),
@@ -2525,6 +2515,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         telemetry_interval_ms: join_resp.telemetry_interval_ms,
         pool,
         net,
+        vivid,
         data_config,
         snapshot_backend: Arc::new(WardenSnapshotBackend),
         spec_validator,
@@ -2532,6 +2523,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         job_series: JobSeriesStore::new(cgroup_hook.is_some()),
         cgroup_hook,
         job_lifecycle_hooks,
+        gpu_every_job: config.gpu_every_job,
         gpu_broker,
         hooks,
         state: Mutex::new(worker_state),
@@ -2607,7 +2599,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     {
         Ok(h) => bg_threads.push(h),
         Err(err) => {
-            signal_shutdown(&shared, &cp_writer);
+            signal_shutdown(&shared, &cp_writer, scrub_thread);
             shared.pool.shutdown();
             for h in bg_threads {
                 let _ = h.join();
@@ -2635,7 +2627,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         {
             Ok(h) => bg_threads.push(h),
             Err(err) => {
-                signal_shutdown(&shared, &cp_writer);
+                signal_shutdown(&shared, &cp_writer, scrub_thread);
                 shared.pool.shutdown();
                 for h in bg_threads {
                     let _ = h.join();
@@ -2655,7 +2647,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
         {
             Ok(h) => bg_threads.push(h),
             Err(err) => {
-                signal_shutdown(&shared, &cp_writer);
+                signal_shutdown(&shared, &cp_writer, scrub_thread);
                 shared.pool.shutdown();
                 for h in bg_threads {
                     let _ = h.join();
@@ -2698,7 +2690,7 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     // Clean shutdown without killing live active wardens (active wardens survive
     // worker process restart for re-attach), while cleanly reaping all idle
     // pre-started wardens in `WardenPool` and joining every background thread.
-    signal_shutdown(&shared, &cp_writer);
+    signal_shutdown(&shared, &cp_writer, scrub_thread);
     shared.pool.shutdown();
     for handle in bg_threads {
         let _ = handle.join();
@@ -2707,7 +2699,95 @@ pub fn run(mut config: WorkerConfig) -> io::Result<()> {
     loop_result
 }
 
-fn signal_shutdown(shared: &WorkerShared, cp_writer: &FrameWriter) {
+fn reconcile_gpu_jobs(
+    broker: Option<&GpuBrokerManager>,
+    reattached_jobs: &HashSet<JobId>,
+    worker_state: &mut WorkerState,
+) -> io::Result<HashSet<JobId>> {
+    let mut recovered = HashSet::new();
+    let recovery = broker.map_or(Ok(()), |manager| {
+        manager.reconcile_into(reattached_jobs, &mut recovered)
+    });
+    for id in &recovered {
+        if let Some(job) = worker_state.sandboxes.get_mut(id) {
+            job.has_gpu = true;
+        }
+    }
+    recovery.map(|()| recovered)
+}
+
+fn host_gpu_slots(root: &Path, log: &mut impl Write) -> Vec<rvisor_warden_gpu::scrub::GpuSlotKey> {
+    let nv = match rvisor_warden_gpu::inventory::host_gpu_inventory(root) {
+        Ok(inv) => inv.nvidia,
+        Err(err) => {
+            let _ = writeln!(
+                log,
+                "rvisor-worker: GPU inventory: {err}; no GPU job is served until the worker is restarted"
+            );
+            None
+        }
+    };
+    let Some(nv) = nv else {
+        return Vec::new();
+    };
+    let unreadable = nv
+        .gpu_errors
+        .iter()
+        .map(|card| (&card.bus_location, card.error.as_str()));
+    let unnamed = nv
+        .gpus
+        .iter()
+        .filter(|gpu| !gpu.excluded && gpu.uuid.is_none())
+        .map(|gpu| (&gpu.bus_location, "no usable `GPU UUID`"));
+    for (card, error) in unreadable.chain(unnamed) {
+        let _ = writeln!(
+            log,
+            "rvisor-worker: GPU inventory: card {card}: {error}; it serves no job until the worker is restarted"
+        );
+    }
+    nv.assignable_slots()
+}
+
+fn open_host_gpu_cleanup(
+    gpu_count: u16,
+    broker_root: Option<&Path>,
+    mark_dir: PathBuf,
+    command: Option<CommandGpuScrubber>,
+    recovery: io::Result<HashSet<JobId>>,
+    log: &mut impl Write,
+) -> io::Result<(GpuCleanupHook, Option<crate::hooks::ScrubThread>)> {
+    if gpu_count == 0 && broker_root.is_none() {
+        return Ok((GpuCleanupHook::default_for_gpu_count(0), None));
+    }
+    let slots = host_gpu_slots(broker_root.unwrap_or(Path::new("/")), log);
+    let stop = command.as_ref().map(|cmd| cmd.stop.clone());
+    let adapter = Arc::new(match command {
+        Some(cmd) => PersistedGpuScrubAdapter::open_for_worker(
+            slots,
+            mark_dir,
+            Box::new(cmd.clone()),
+            Box::new(cmd),
+        ),
+        None => PersistedGpuScrubAdapter::open_for_worker(
+            slots,
+            mark_dir,
+            Box::new(DefaultHostGpuScrubber),
+            Box::new(DefaultHostGpuHealthChecker),
+        ),
+    });
+    adapter.recover(recovery);
+    let thread = stop.map(|stop| adapter.start_scrubbing(stop)).transpose()?;
+    Ok((
+        GpuCleanupHook::with_persisted_adapter(adapter, None),
+        thread,
+    ))
+}
+
+fn signal_shutdown(
+    shared: &WorkerShared,
+    cp_writer: &FrameWriter,
+    scrub_thread: Option<crate::hooks::ScrubThread>,
+) {
     if let Some(net) = &shared.net {
         net.stop();
     }
@@ -2749,6 +2829,7 @@ fn signal_shutdown(shared: &WorkerShared, cp_writer: &FrameWriter) {
     if let Some(hub) = &shared.consoles {
         hub.shutdown();
     }
+    drop(scrub_thread);
 }
 
 fn run_inbound_listener(listener: TcpListener, shared: Arc<WorkerShared>, protocol_version: u16) {
@@ -3240,7 +3321,7 @@ fn process_single_spawn_item(
     leader_term: LeaderTerm,
     lease_term: LeaseTerm,
     item: SpawnItem,
-) -> io::Result<()> {
+) -> io::Result<Option<JoinHandle<()>>> {
     let admission = if let Some(ref validator) = shared.spec_validator {
         // Phase 1: check fencing, tombstones, idempotency, deadline, and draining
         // before performing any spec lookup outside the worker state mutex.
@@ -3375,12 +3456,13 @@ fn process_single_spawn_item(
                 decision: AdmitDecision::Admitted,
             });
             let _ = writer.send(&reply, correlation_id);
-            if let Err(err) = spawn_fresh_supervisor(Arc::clone(shared), *launch_spec) {
-                eprintln!("rvisor-worker: failed to spawn supervisor thread: {err}");
+            match spawn_fresh_supervisor(Arc::clone(shared), *launch_spec) {
+                Ok(handle) => return Ok(Some(handle)),
+                Err(err) => eprintln!("rvisor-worker: failed to spawn supervisor thread: {err}"),
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3402,15 +3484,20 @@ fn admit_fresh_item(
     let bare = matches!(item.source, SpawnSource::Bare { .. });
     let is_image_build = matches!(item.source, SpawnSource::ImageBuild { .. });
     let self_supervised = bare || is_image_build;
+    let vivid = item.runtime == JobRuntime::Vivid;
+    // An rvisor sandbox under a warden: the one kind with a pool, a console, a NIC, GPUs
+    // and, so far, a snapshot.
+    let warden = !self_supervised && !vivid;
+    let gpu_count = u16::from(warden && shared.gpu_every_job && shared.gpu_broker.is_some());
     let self_bin = if self_supervised && bare::SUPPORTED {
         env::current_exe().ok()
     } else {
         None
     };
-    let outcome = if self_supervised {
-        PreemptionOutcome::Terminate
-    } else {
+    let outcome = if warden {
         PreemptionOutcome::Move
+    } else {
+        PreemptionOutcome::Terminate
     };
 
     // Enforce the exact same `<= now_ms` cutoff used by `prune_expired_entries`
@@ -3424,8 +3511,11 @@ fn admit_fresh_item(
         Some(RefusalReason::Draining)
     } else if let Err(reason) = spec_validation {
         Some(reason)
+    } else if bare != (item.runtime == JobRuntime::Bare) || (is_image_build && vivid) {
+        Some(RefusalReason::InvalidSpec)
     } else if (is_manifest && shared.negotiated_protocol_version < 2)
         || (self_supervised && self_bin.is_none())
+        || (vivid && shared.vivid.is_none())
     {
         Some(RefusalReason::UnsupportedBuild)
     } else if state.sandboxes.contains_key(&item.job_id) {
@@ -3437,7 +3527,10 @@ fn admit_fresh_item(
             .is_some_and(|&exited| exited >= item.epoch)
     {
         Some(RefusalReason::Tombstoned)
-    } else if !state.can_fit(item.limits)
+    } else if (gpu_count > 0
+        && (shared.hooks.gpu_cleanup.cleanup_pending(item.job_id)
+            || shared.hooks.gpu_cleanup.clean_slot_count() < usize::from(gpu_count)))
+        || !state.can_fit(item.limits)
         || !state.exposure.can_admit(initial_exposure_bytes, outcome)
     {
         Some(RefusalReason::NoCapacity)
@@ -3459,12 +3552,7 @@ fn admit_fresh_item(
     // GPU jobs, self-supervised jobs (bare and image-build), and data-scoped
     // jobs must never consume an idle pre-started warden (data-scoped jobs
     // carry a per-tenant `--data-namespace` at warden spawn time).
-    let gpu_count: u16 = if !self_supervised && shared.gpu_broker.is_some() {
-        1
-    } else {
-        0
-    };
-    let prestarted = if self_supervised || gpu_count > 0 || shared.has_data_endpoint() {
+    let prestarted = if !warden || gpu_count > 0 || shared.has_data_endpoint() {
         None
     } else {
         shared.pool.try_acquire()
@@ -3494,14 +3582,14 @@ fn admit_fresh_item(
     let runtime = if self_supervised {
         JobRuntime::Bare
     } else {
-        JobRuntime::Rvisor
+        item.runtime
     };
     let console = match runtime {
         JobRuntime::Rvisor => match &prestarted {
             Some(pre) => pre.console(),
             None => shared.consoles.as_ref().map(|_| Console::new()),
         },
-        JobRuntime::Bare => None,
+        JobRuntime::Bare | JobRuntime::Vivid => None,
     };
     if !self_supervised && let Some(ref console) = console {
         console.attach_control(&control);
@@ -3532,7 +3620,7 @@ fn admit_fresh_item(
             control: Arc::clone(&control),
             console: console.clone(),
             tenant_id: item.tenant_id,
-            is_checkpointable: !self_supervised,
+            is_checkpointable: warden,
             has_gpu: gpu_count > 0,
         },
     );
@@ -3555,7 +3643,11 @@ fn admit_fresh_item(
     state
         .exposure
         .register_job(item.job_id, initial_exposure_bytes, outcome, now);
-    let job_dir = self_supervised.then(|| bare::job_dir(&exit_journal_path));
+    let job_dir = (!warden).then(|| bare::job_dir(&exit_journal_path));
+    let warden_bin = match &shared.vivid {
+        Some(config) if vivid => config.monitor_bin.clone(),
+        _ => self_bin.unwrap_or_else(|| shared.warden_bin.clone()),
+    };
 
     Ok(ItemAdmission::Launch(Box::new(FreshLaunchSpec {
         item,
@@ -3564,7 +3656,8 @@ fn admit_fresh_item(
         max_warden_protocol_version: shared.negotiated_protocol_version,
         socket_path,
         exit_journal_path,
-        warden_bin: self_bin.unwrap_or_else(|| shared.warden_bin.clone()),
+        runtime,
+        warden_bin,
         job_dir,
         inherit_warden_stdout: shared.inherit_warden_stdout,
         blob_dir: shared.blob_dir.clone(),
@@ -3955,14 +4048,11 @@ fn handle_drain_request(
     }
 }
 
-fn run_self_fence_cleanup(shared: &WorkerShared, live_controls: Vec<(JobId, Arc<SandboxControl>)>) {
+fn run_self_fence_cleanup(shared: &WorkerShared, live_controls: Vec<Arc<SandboxControl>>) {
     shared.pool.drain_and_pause();
-    for (job_id, control) in live_controls {
+    for control in live_controls {
         control.notify_fence_terminate();
-        let _ = shared
-            .hooks
-            .gpu_cleanup
-            .on_job_cleanup(job_id, GpuCleanupReason::SelfFenced);
+        // The supervisor releases GPU slots after it reaps the warden.
     }
     let _ = shared.hooks.gpu_cleanup.on_worker_drain();
 }
@@ -4310,8 +4400,8 @@ fn invoke_snapshot_committed_hook(shared: &WorkerShared, event: SnapshotCommitEv
         .is_err()
     {
         eprintln!(
-            "rvisor-worker: SnapshotCommittedHook panicked for job {}:{} snapshot_id={}",
-            event.job_id.shard, event.job_id.sequence, event.snapshot_id
+            "rvisor-worker: SnapshotCommittedHook panicked for job {} snapshot_id={}",
+            event.job_id, event.snapshot_id
         );
     }
 }
@@ -4426,8 +4516,10 @@ fn execute_snapshot_fenced(
                     // off-loop snapshot worker thread (never holding state mutex or blocking
                     // the control-plane read loop), BEFORE terminating a `Stop` sandbox or
                     // sending `SnapshotResponse` so downstream registries observe the commit
-                    // before the job can exit or callers act on the manifest. Guarded with
-                    // `catch_unwind` so a panicking hook never skips `Stop` termination.
+                    // before the job's exit is recorded or callers act on the manifest. The
+                    // warden ends a stopped sandbox by itself after its hold, so the manifest
+                    // is attached to the exit first and the record waits for the hook. Guarded
+                    // with `catch_unwind` so a panicking hook never skips `Stop` termination.
                     let event = SnapshotCommitEvent {
                         job_id: req.job_id,
                         snapshot_id: shared.next_snapshot_id(),
@@ -4437,9 +4529,11 @@ fn execute_snapshot_fenced(
                         captured_parts: exec.captured_parts,
                         duration_ms: u64::try_from(exec.elapsed.as_millis()).unwrap_or(u64::MAX),
                     };
+                    let stop = matches!(req.mode, SnapshotMode::Stop | SnapshotMode::Move);
+                    let stopping = stop && control.begin_stop(exec.manifest);
                     invoke_snapshot_committed_hook(shared, event);
-                    if matches!(req.mode, SnapshotMode::Stop | SnapshotMode::Move) {
-                        let exit = if control.stop_after_snapshot(exec.manifest) {
+                    if stop {
+                        let exit = if stopping && control.finish_stop() {
                             control
                                 .wait_exited(STOP_EXIT_WAIT)
                                 .or_else(|| control.abandon_stop(STOP_EXIT_WAIT))
@@ -5282,8 +5376,13 @@ mod tests {
         backend: Arc<dyn SnapshotBackend>,
         snapshot_committed_hook: Option<Arc<dyn SnapshotCommittedHook>>,
     ) -> Arc<WorkerShared> {
+        // One journal directory per worker state: some tests build several on one `tmp`.
+        static JOURNALS: AtomicU64 = AtomicU64::new(0);
         let blob_dir = tmp.0.join("blobs");
-        let journal_dir = tmp.0.join("journal");
+        let journal_dir = tmp.0.join(format!(
+            "journal-{}",
+            JOURNALS.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir_all(&blob_dir).unwrap();
         let journal = JournalStore::open(journal_dir).unwrap();
         Arc::new(WorkerShared {
@@ -5297,6 +5396,7 @@ mod tests {
             telemetry_interval_ms: 1_000,
             pool: WardenPool::disabled(),
             net: None,
+            vivid: None,
             data_config: None,
             snapshot_backend: backend,
             spec_validator: None,
@@ -5304,6 +5404,7 @@ mod tests {
             cgroup_hook: None,
             job_series: JobSeriesStore::new(false),
             job_lifecycle_hooks: Vec::new(),
+            gpu_every_job: false,
             gpu_broker: None,
             hooks: WorkerHooks::default_for_gpu_count(0),
             state: Mutex::new(state),
@@ -5403,7 +5504,7 @@ mod tests {
         server
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let writer = Arc::new(FrameWriter::with_protocol_version(client, 2));
+        let writer = Arc::new(FrameWriter::with_protocol_version(client, PROTOCOL_VERSION));
         let mut ask = |peer, job_id, lease_term, leader_term| {
             let req = SnapshotRequest {
                 leader_term: LeaderTerm(leader_term),
@@ -5794,6 +5895,8 @@ mod tests {
                 attempt: Attempt(1),
                 exit_code: 9,
                 exited_at_unix_ms: 0,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             };
             supervisor_control.finalize_exit(&mut rec);
             supervisor_control.mark_exited(rec.reason);
@@ -5963,12 +6066,15 @@ mod tests {
             epoch: PlacementEpoch(1),
             source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
             mode: rvisor_protocol::SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             limits: JobLimits {
                 cpu_millis: 100,
                 memory_mib: 64,
             },
             deadline_unix_ms: 4_000_000_000_000,
             tenant_id: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         let mut guard = shared.state.lock().unwrap();
         let resolved = check_locked_fence_or_existing(
@@ -6015,7 +6121,7 @@ mod tests {
 
     /// The job leaves the active table, its `Failed` exit enters the outbox and the exited
     /// table in the same journal write, and a terminate then answers `AlreadyExited`.
-    fn assert_failure_recorded(tmp: &TestTempDir, shared: &WorkerShared, job_id: JobId) {
+    fn assert_failure_recorded(shared: &WorkerShared, job_id: JobId) {
         let epoch = PlacementEpoch(1);
         {
             let state = shared.state.lock().unwrap();
@@ -6028,10 +6134,7 @@ mod tests {
             );
             assert_eq!(exit.result, BlobId::ZERO);
         }
-        let journaled = JournalStore::open(tmp.0.join("journal"))
-            .unwrap()
-            .load()
-            .unwrap();
+        let journaled = shared.journal.load().unwrap();
         assert!(
             journaled
                 .exit_outbox
@@ -6083,7 +6186,7 @@ mod tests {
             -10,
             "blob error".into(),
         );
-        assert_failure_recorded(&tmp, &shared, job_id);
+        assert_failure_recorded(&shared, job_id);
     }
 
     #[test]
@@ -6120,7 +6223,7 @@ mod tests {
                 })
             ))
         ));
-        assert_failure_recorded(&tmp, &shared, job_id);
+        assert_failure_recorded(&shared, job_id);
     }
 
     #[cfg(target_os = "linux")]
@@ -6421,6 +6524,8 @@ mod tests {
                     attempt: s.attempt,
                     exit_code: 0,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 }),
                 2,
             )
@@ -6444,18 +6549,22 @@ mod tests {
                 epoch,
                 source: SpawnSource::Bare { spec: BlobId::ZERO },
                 mode: rvisor_protocol::SpawnMode::Clone,
+                runtime: JobRuntime::Bare,
                 limits: JobLimits {
                     cpu_millis: 500,
                     memory_mib: 64,
                 },
                 deadline_unix_ms: now_unix_ms() + 60_000,
                 tenant_id: 77,
+                environment_id: 0,
+                mesh_ids: [0; 4],
             },
             worker_id: 1,
             warden_protocol_version: PROTOCOL_VERSION,
             max_warden_protocol_version: PROTOCOL_VERSION,
             socket_path,
             exit_journal_path,
+            runtime: JobRuntime::Bare,
             warden_bin: stub_bin,
             job_dir: Some(bare_job_dir),
             inherit_warden_stdout: false,
@@ -6483,6 +6592,785 @@ mod tests {
 
         let exits = exit_calls.lock().unwrap();
         assert_eq!(*exits, vec![(job_id, attempt.0, epoch)]);
+    }
+
+    fn vivid_item(job_id: JobId, source: SpawnSource) -> SpawnItem {
+        SpawnItem {
+            request_id: [job_id.sequence as u8; 16],
+            job_id,
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(2),
+            source,
+            mode: rvisor_protocol::SpawnMode::Clone,
+            runtime: JobRuntime::Vivid,
+            limits: JobLimits {
+                cpu_millis: 500,
+                memory_mib: 64,
+            },
+            deadline_unix_ms: now_unix_ms() + 60_000,
+            tenant_id: 7,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+        }
+    }
+
+    /// A worker with `vivid` set, a control-plane writer, and the end its replies arrive on.
+    fn vivid_test_worker(
+        tmp: &TestTempDir,
+        vivid: Option<VividConfig>,
+        hooks: Vec<Arc<dyn JobLifecycleHook>>,
+    ) -> (Arc<WorkerShared>, Arc<FrameWriter>, TcpStream) {
+        let mut inner = Arc::try_unwrap(make_test_shared(
+            tmp,
+            test_worker_state(30_000, 5_000),
+            Arc::new(LocalSnapshotBackend),
+            None,
+        ))
+        .ok()
+        .expect("unique Arc");
+        inner.vivid = vivid;
+        inner.job_lifecycle_hooks = hooks;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let writer = Arc::new(FrameWriter::with_protocol_version(client, PROTOCOL_VERSION));
+        (Arc::new(inner), writer, server)
+    }
+
+    fn spawn_one(shared: &Arc<WorkerShared>, writer: &Arc<FrameWriter>, item: SpawnItem) {
+        let batch = SpawnBatch {
+            leader_term: LeaderTerm(1),
+            lease_term: LeaseTerm(1),
+            items: vec![item],
+        };
+        handle_spawn_batch(shared, writer, 9, batch).unwrap();
+    }
+
+    #[test]
+    fn cpu_only_start_skips_gpu_worker_binary_lookup() {
+        let tmp = TestTempDir::new("cpu-no-gpu-binary");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let crate::CliAction::RunWorker(cfg) = crate::parse_args(
+            "rvisor-worker",
+            [
+                "--control-plane",
+                &addr,
+                "--listen",
+                "127.0.0.1:0",
+                "--blob-dir",
+                tmp.0.join("blobs").to_str().unwrap(),
+                "--journal-dir",
+                tmp.0.join("journal").to_str().unwrap(),
+                "--warden-bin",
+                "/bin/false",
+            ],
+        )
+        .unwrap() else {
+            panic!("worker configuration")
+        };
+        listener.set_nonblocking(true).unwrap();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| run_with(cfg, || panic!("unexpected GPU binary lookup")));
+            let bound = Duration::from_secs(5);
+            let deadline = Instant::now() + bound;
+            let mut cp = loop {
+                match listener.accept() {
+                    Ok((cp, _)) => break cp,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("worker connection: {e}"),
+                }
+            };
+            cp.set_read_timeout(Some(bound)).unwrap();
+            let (hdr, msg) = read_worker_frame(&mut cp).unwrap().unwrap();
+            assert!(matches!(msg, WorkerMessage::JoinRequest(_)));
+            crate::wire::write_worker_frame(
+                &mut cp,
+                &WorkerMessage::JoinResponse(rvisor_protocol::JoinResponse {
+                    worker_id: 1,
+                    lease_term: LeaseTerm(1),
+                    lease_duration_ms: 30_000,
+                    fence_margin_ms: 5_000,
+                    telemetry_interval_ms: 60_000,
+                    tunnel_key: [0; 32],
+                    negotiated_protocol_version: PROTOCOL_VERSION,
+                }),
+                hdr.correlation_id,
+            )
+            .unwrap();
+            drop(cp);
+            worker.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn gpu_scrub_recovery_error_preserves_reattached_gpu_flags() {
+        let tmp = TestTempDir::new("gpu-reattach");
+        let groups = tmp.0.join("groups");
+        let records = tmp.0.join("records");
+        fs::create_dir_all(groups.join("gpuio-1-1")).unwrap();
+        fs::create_dir(&records).unwrap();
+        fs::write(records.join("broker-1-2.state"), "invalid").unwrap();
+        let broker =
+            GpuBrokerManager::new(GpuBrokerConfig::new(groups, records, "/bin/false", 1, 1));
+        let mut state = test_worker_state(30_000, 5_000);
+        let jobs = [1, 2, 3].map(|n| JobId::new(1, n));
+        for job in jobs {
+            state
+                .sandboxes
+                .insert(job, starting_entry(job, PlacementEpoch(1)));
+        }
+        assert!(reconcile_gpu_jobs(Some(&broker), &HashSet::from(jobs), &mut state).is_err());
+        assert_eq!(
+            jobs.map(|id| state.sandboxes[&id].has_gpu),
+            [true, true, false]
+        );
+    }
+
+    #[test]
+    fn gpu_scrub_device_count_cannot_supply_missing_slot_keys() {
+        let tmp = TestTempDir::new("gpu-count");
+        let root = tmp.0.join("sysfs");
+        let info = root.join("proc/driver/nvidia/gpus/0000:01:00.0");
+        fs::create_dir_all(&info).unwrap();
+        fs::write(
+            root.join("proc/driver/nvidia/version"),
+            "NVRM version: NVIDIA UNIX x86_64 580.105.08",
+        )
+        .unwrap();
+        fs::write(
+            info.join("information"),
+            "Model: NVIDIA H100\nDevice Minor: 0\nBus Location: 0000:01:00.0\n",
+        )
+        .unwrap();
+        let (hook, _) = open_host_gpu_cleanup(
+            1,
+            Some(&root),
+            tmp.0.join("marks"),
+            None,
+            Ok(HashSet::new()),
+            &mut io::sink(),
+        )
+        .unwrap();
+        assert_eq!(hook.clean_slot_count(), 0);
+        assert!(hook.acquire_clean_slots(JobId::new(1, 1), 1).is_err());
+    }
+
+    #[test]
+    fn gpu_scrub_a_card_that_gives_no_slot_is_named_once_and_the_others_serve() {
+        use rvisor_warden_gpu::{inventory::parse_gpu_uuid, scrub::GpuSlotKey};
+
+        let tmp = TestTempDir::new("gpu-card-error");
+        let root = tmp.0.join("sysfs");
+        let gpus = root.join("proc/driver/nvidia/gpus");
+        fs::create_dir_all(&gpus).unwrap();
+        fs::write(
+            root.join("proc/driver/nvidia/version"),
+            "NVRM version: NVIDIA UNIX x86_64 580.105.08",
+        )
+        .unwrap();
+        let uuid = "GPU-11111111-2222-3333-4444-555555555555";
+        let card = |minor: u32, rest: &str| {
+            let bus = format!("0000:0{minor}:00.0");
+            fs::create_dir(gpus.join(&bus)).unwrap();
+            fs::write(
+                gpus.join(&bus).join("information"),
+                format!("Model: NVIDIA H100\nDevice Minor: {minor}\nBus Location: {bus}\n{rest}"),
+            )
+            .unwrap();
+        };
+        fs::create_dir_all(gpus.join("0000:00:00.0/information")).unwrap();
+        let unreadable = fs::read_to_string(gpus.join("0000:00:00.0/information")).unwrap_err();
+        card(1, &format!("GPU UUID: {uuid}\n"));
+        card(2, "");
+        card(3, "GPU UUID: GPU-????\n");
+        card(4, "GPU Excluded: Yes\n");
+
+        let mut log = Vec::new();
+        let slots = host_gpu_slots(&root, &mut log);
+        assert_eq!(
+            slots,
+            [GpuSlotKey::whole_gpu(1, parse_gpu_uuid(uuid).unwrap())]
+        );
+        let restart = "it serves no job until the worker is restarted";
+        assert_eq!(
+            String::from_utf8(log).unwrap(),
+            format!(
+                "rvisor-worker: GPU inventory: card 0000:00:00.0: {unreadable}; {restart}\n\
+                 rvisor-worker: GPU inventory: card 0000:02:00.0: no usable `GPU UUID`; {restart}\n\
+                 rvisor-worker: GPU inventory: card 0000:03:00.0: no usable `GPU UUID`; {restart}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn gpu_scrub_inventory_error_reports_restart_once() {
+        let tmp = TestTempDir::new("gpu-inventory-error");
+        let version = tmp.0.join("proc/driver/nvidia/version");
+        fs::create_dir_all(&version).unwrap();
+        let error = fs::read_to_string(&version).unwrap_err();
+        let open = |log: &mut Vec<u8>| {
+            open_host_gpu_cleanup(
+                1,
+                Some(&tmp.0),
+                tmp.0.join("marks"),
+                None,
+                Ok(HashSet::new()),
+                log,
+            )
+            .unwrap()
+            .0
+        };
+        let mut log = Vec::new();
+        let hook = open(&mut log);
+        assert_eq!(
+            String::from_utf8(log).unwrap(),
+            format!(
+                "rvisor-worker: GPU inventory: {error}; no GPU job is served until the worker is restarted\n"
+            )
+        );
+        assert_eq!(hook.clean_slot_count(), 0);
+        assert!(hook.acquire_clean_slots(JobId::new(1, 1), 1).is_err());
+        fs::remove_dir(version).unwrap();
+        let mut log = Vec::new();
+        assert_eq!(open(&mut log).clean_slot_count(), 0);
+        assert!(log.is_empty());
+    }
+
+    #[test]
+    fn gpu_scrub_scanner_panic_refuses_gpu_item() {
+        use crate::hooks::GpuScrubAdapter;
+        use rvisor_warden_gpu::{
+            nvidia::GpuUuid,
+            scrub::{GpuScrubber, GpuSlotKey, MockGpuHealthChecker, ScrubError, ScrubReport},
+        };
+        struct PanicOnSecondCard;
+        impl GpuScrubber for PanicOnSecondCard {
+            fn scrub(&mut self, slot: &GpuSlotKey) -> Result<ScrubReport, ScrubError> {
+                assert_eq!(slot.host_minor, 0, "injected scrub failure");
+                Ok(ScrubReport::default())
+            }
+        }
+        let tmp = TestTempDir::new("gpu-panic");
+        let (mut shared, writer, mut replies) = vivid_test_worker(&tmp, None, vec![]);
+        let inner = Arc::get_mut(&mut shared).unwrap();
+        let slots = [0, 1]
+            .map(|minor| GpuSlotKey::whole_gpu(minor, GpuUuid::from_bytes([minor as u8; 16])));
+        let adapter = Arc::new(
+            PersistedGpuScrubAdapter::open(
+                slots,
+                "boot",
+                tmp.0.join("marks"),
+                Box::new(PanicOnSecondCard),
+                Box::new(MockGpuHealthChecker::new()),
+            )
+            .unwrap(),
+        );
+        assert!(adapter.scrub_slot(&slots[0]).unwrap().is_clean());
+        let _thread = adapter
+            .start_scrubbing(Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while adapter.clean_slot_count() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "scanner still reports the first clean slot"
+            );
+            thread::yield_now();
+        }
+        let job = JobId::new(1, 1);
+        assert!(adapter.acquire_clean_slots(job, 1).is_err());
+        inner.gpu_every_job = true;
+        inner.gpu_broker = Some(Arc::new(GpuBrokerManager::new(GpuBrokerConfig::new(
+            tmp.0.join("cg"),
+            tmp.0.join("state"),
+            "/bin/false",
+            1,
+            1,
+        ))));
+        inner.hooks.gpu_cleanup = GpuCleanupHook::new(adapter);
+        let mut item = vivid_item(job, VIVID_COLD_BOOT);
+        item.runtime = JobRuntime::Rvisor;
+        spawn_one(&shared, &writer, item);
+        let (_, reply) = read_worker_frame(&mut replies).unwrap().unwrap();
+        assert!(
+            matches!(reply,WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Refused(RefusalReason::NoCapacity))
+        );
+    }
+
+    #[test]
+    fn gpu_scrub_no_attempt_is_admitted_during_the_jobs_gpu_cleanup() {
+        use rvisor_warden_gpu::{
+            nvidia::GpuUuid,
+            scrub::{GpuSlotKey, MockGpuHealthChecker, MockGpuScrubber},
+        };
+        let tmp = TestTempDir::new("gpu-pending");
+        let (mut shared, writer, mut replies) = vivid_test_worker(&tmp, None, vec![]);
+        let inner = Arc::get_mut(&mut shared).unwrap();
+        let slot = GpuSlotKey::whole_gpu(0, GpuUuid::from_bytes([7; 16]));
+        let adapter = Arc::new(
+            PersistedGpuScrubAdapter::open(
+                [slot],
+                "boot",
+                tmp.0.join("marks"),
+                Box::new(MockGpuScrubber::new()),
+                Box::new(MockGpuHealthChecker::new()),
+            )
+            .unwrap(),
+        );
+        assert!(adapter.scrub_slot(&slot).unwrap().is_clean());
+        inner.gpu_every_job = true;
+        inner.gpu_broker = Some(Arc::new(GpuBrokerManager::new(GpuBrokerConfig::new(
+            tmp.0.join("cg"),
+            tmp.0.join("state"),
+            "/bin/false",
+            1,
+            1,
+        ))));
+        inner.hooks.gpu_cleanup = GpuCleanupHook::new(adapter);
+        let hook = &shared.hooks.gpu_cleanup;
+        let job = JobId::new(1, 1);
+
+        // Two cleanups of one job: it stays excluded until the last has ended.
+        let cleanings = [hook.begin_cleanup(job), hook.begin_cleanup(job)];
+        for cleaning in cleanings {
+            assert_eq!(hook.clean_slot_count(), 1);
+            let mut item = vivid_item(job, VIVID_COLD_BOOT);
+            item.runtime = JobRuntime::Rvisor;
+            spawn_one(&shared, &writer, item);
+            let (_, reply) = read_worker_frame(&mut replies).unwrap().unwrap();
+            assert!(
+                matches!(reply, WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Refused(RefusalReason::NoCapacity))
+            );
+            assert!(hook.acquire_clean_slots(job, 1).is_err());
+            drop(cleaning);
+        }
+        assert!(!hook.cleanup_pending(job));
+        // Another job was never held back, and this one may lease again.
+        assert_eq!(hook.acquire_clean_slots(job, 1).unwrap(), [slot]);
+    }
+
+    /// The two paths that end a job mark its GPU cleanup as under way before they give up the
+    /// job's entry, and until the cleanup has returned.
+    #[test]
+    fn gpu_scrub_both_job_endings_hold_admission_through_the_cleanup() {
+        use crate::hooks::{GpuCleanupReport, GpuScrubAdapter};
+        #[derive(Debug, Default)]
+        struct Probe {
+            hook: Mutex<Option<GpuCleanupHook>>,
+            pending_during_cleanup: Mutex<Vec<bool>>,
+        }
+        impl GpuScrubAdapter for Probe {
+            fn on_job_assign(&self, _: JobId, _: &[u32]) -> Result<(), String> {
+                Ok(())
+            }
+            fn register_gpuio_broker(&self, _: JobId, _: PathBuf) {}
+            fn on_job_cleanup(&self, job_id: JobId, _: GpuCleanupReason) -> GpuCleanupReport {
+                let hook = self.hook.lock().unwrap().clone().unwrap();
+                self.pending_during_cleanup
+                    .lock()
+                    .unwrap()
+                    .push(hook.cleanup_pending(job_id));
+                GpuCleanupReport {
+                    job_id,
+                    slots_marked_dirty: 0,
+                    brokers_detached: 0,
+                }
+            }
+            fn on_worker_drain(&self) -> usize {
+                0
+            }
+        }
+        let tmp = TestTempDir::new("gpu-pending-paths");
+        let failed = JobId::new(1, 1);
+        let exited = JobId::new(1, 2);
+        let mut state = test_worker_state(30_000, 5_000);
+        let entry = starting_entry(exited, PlacementEpoch(1));
+        let control = Arc::clone(&entry.control);
+        state.sandboxes.insert(exited, entry);
+        state
+            .sandboxes
+            .insert(failed, starting_entry(failed, PlacementEpoch(1)));
+        let mut shared = make_test_shared(&tmp, state, Arc::new(LocalSnapshotBackend), None);
+        let probe = Arc::new(Probe::default());
+        let hook = GpuCleanupHook::new(probe.clone());
+        *probe.hook.lock().unwrap() = Some(hook.clone());
+        Arc::get_mut(&mut shared).unwrap().hooks.gpu_cleanup = hook.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = FrameWriter::new(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (_peer, _) = listener.accept().unwrap();
+
+        shared.record_startup_failure(
+            &writer,
+            5,
+            failed,
+            [0x5A; 16],
+            Attempt(1),
+            PlacementEpoch(1),
+            now_unix_ms() + 60_000,
+            -10,
+            "no card".into(),
+        );
+        shared.record_sandbox_exit(
+            &control,
+            ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id: exited,
+                reason: ExitReason::Exited,
+                worker_id: 1,
+                epoch: PlacementEpoch(1),
+                attempt: Attempt(1),
+                exit_code: 0,
+                exited_at_unix_ms: now_unix_ms(),
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            },
+            &tmp.0.join("exited.sock"),
+            &tmp.0.join("exited.journal"),
+        );
+        assert_eq!(*probe.pending_during_cleanup.lock().unwrap(), [true, true]);
+        assert!(!hook.cleanup_pending(failed) && !hook.cleanup_pending(exited));
+    }
+
+    const VIVID_COLD_BOOT: SpawnSource = SpawnSource::ColdBoot { spec: BlobId::ZERO };
+
+    /// What the stand-in monitor does with its start.
+    #[derive(Clone, Copy, PartialEq)]
+    enum MonitorStart {
+        Ready,
+        Refused,
+        /// Keeps answering lease renewals and never says `Ready`.
+        AnswersRenewalsOnly,
+    }
+
+    fn exercise_vivid_launch(
+        source: SpawnSource,
+        monitor: MonitorStart,
+        on_ready: impl FnOnce(&WorkerShared, SpawnItem, rvisor_warden_control::WardenControlMessage),
+    ) -> JournalData {
+        use rvisor_warden_control::{ExitJournal, WardenControlMessage};
+        use std::os::unix::net::UnixListener;
+
+        struct Seen(Arc<Mutex<Vec<JobRuntime>>>);
+        impl JobLifecycleHook for Seen {
+            fn after_spawn(&self, ctx: &JobSpawnContext) -> io::Result<()> {
+                self.0.lock().unwrap().push(ctx.runtime);
+                Ok(())
+            }
+            fn on_exit_committed(&self, _: JobId, _: u32, _: PlacementEpoch) {}
+        }
+
+        let tmp = TestTempDir::new("rvisor-unit-vivid-launch");
+        let monitor_bin = tmp.0.join("monitor");
+        crate::vivid::write_script(
+            &monitor_bin,
+            r#"printf '%s\n' "$@" > "$2/argv.tmp" && mv "$2/argv.tmp" "$2/argv"
+exec sleep 20"#,
+        );
+        let runtimes = Arc::new(Mutex::new(Vec::new()));
+        let (mut shared, writer, mut replies) = vivid_test_worker(
+            &tmp,
+            Some(VividConfig {
+                monitor_bin,
+                monitor_args: vec!["--kernel=/boot/vmlinux".into()],
+            }),
+            vec![Arc::new(Seen(Arc::clone(&runtimes)))],
+        );
+
+        Arc::get_mut(&mut shared).unwrap().net =
+            Some(WorkerNet::start(&crate::net::NetConfig::default(), 1, 0, [0; 32]).unwrap());
+        let job_id = JobId::new(3, 41);
+        let mut item = vivid_item(job_id, source);
+        if monitor == MonitorStart::AnswersRenewalsOnly {
+            item.deadline_unix_ms = now_unix_ms() + 800;
+        }
+        let create_deadline = Instant::now() + Duration::from_millis(800);
+        let (socket, journal) = shared.sandbox_paths(job_id, item.attempt, item.epoch);
+        let dir = bare::job_dir(&journal);
+        thread::scope(|scope| {
+            if let Some(handle) =
+                process_single_spawn_item(&shared, &writer, 9, LeaderTerm(1), LeaseTerm(1), item)
+                    .unwrap()
+            {
+                scope.spawn(move || handle.join().unwrap());
+            }
+            let mut reply = || {
+                read_worker_frame(&mut replies)
+                    .unwrap()
+                    .expect("worker reply")
+                    .1
+            };
+            assert!(
+                matches!(reply(), WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Admitted)
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !dir.join("argv").exists() {
+                assert!(Instant::now() < deadline, "monitor did not publish argv");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let args: Vec<_> = fs::read_to_string(dir.join("argv"))
+                .unwrap()
+                .lines()
+                .map(PathBuf::from)
+                .collect();
+            assert_eq!(
+                args,
+                [
+                    Path::new("--job-dir"),
+                    &dir,
+                    Path::new("--control-socket"),
+                    &socket,
+                    Path::new("--exit-journal"),
+                    &journal,
+                    Path::new("--kernel=/boot/vmlinux"),
+                ]
+            );
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("accept monitor connection: {e}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let crate::wire::FrameRead::Frame(_, start) = crate::wire::WardenFrameReader::new()
+                .read_next(&mut stream)
+                .unwrap()
+            else {
+                panic!("missing start frame")
+            };
+            let mut try_send = |msg, seq| {
+                crate::wire::write_warden_frame_with_version(
+                    &mut stream,
+                    DEFAULT_FRAME_VERSION,
+                    &msg,
+                    seq,
+                )
+            };
+            if monitor == MonitorStart::AnswersRenewalsOnly {
+                // Renewal answers keep arriving well past the create deadline. The launch
+                // has to fail while they still do, not when the stand-in gives up.
+                let failed = AtomicBool::new(false);
+                let gave_up = AtomicBool::new(false);
+                thread::scope(|acks| {
+                    acks.spawn(|| {
+                        let until = create_deadline + Duration::from_secs(3);
+                        while !failed.load(Ordering::Acquire) {
+                            if Instant::now() >= until {
+                                gave_up.store(true, Ordering::Release);
+                                break;
+                            }
+                            let _ = try_send(WardenControlMessage::RenewLeaseAck, 1);
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                    });
+                    let event = reply();
+                    failed.store(true, Ordering::Release);
+                    assert!(
+                        matches!(&event, WorkerMessage::SpawnReadyEvent(ev)
+                            if matches!(&ev.outcome, ReadyOutcome::Failed { message, .. } if message.contains("create deadline"))),
+                        "{event:?}"
+                    );
+                });
+                assert!(
+                    !gave_up.load(Ordering::Acquire),
+                    "the launch outlived its create deadline while renewals were answered"
+                );
+                return;
+            }
+            let mut send = |msg, seq| try_send(msg, seq).unwrap();
+            let record = ExitRecord {
+                record_version: rvisor_protocol::RECORD_VERSION,
+                job_id,
+                worker_id: 1,
+                attempt: item.attempt,
+                epoch: item.epoch,
+                reason: ExitReason::Exited,
+                exit_code: 42,
+                exited_at_unix_ms: now_unix_ms(),
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
+            };
+            if monitor == MonitorStart::Refused {
+                ExitJournal::write_atomic(&journal, &record).unwrap();
+                send(
+                    WardenControlMessage::Error {
+                        code: -95,
+                        message: "start refused".into(),
+                    },
+                    1,
+                );
+                assert!(matches!(reply(), WorkerMessage::SpawnReadyEvent(ev)
+                    if matches!(&ev.outcome, ReadyOutcome::Failed { code: -95, message } if message == "start refused")));
+            } else {
+                send(WardenControlMessage::Ready, 1);
+                assert!(matches!(reply(), WorkerMessage::SpawnReadyEvent(ev)
+                    if matches!(ev.outcome, ReadyOutcome::Ready { .. })));
+                assert_eq!(*runtimes.lock().unwrap(), [JobRuntime::Vivid]);
+                on_ready(&shared, item, start);
+                ExitJournal::write_atomic(&journal, &record).unwrap();
+                send(WardenControlMessage::Exited(record), 2);
+            }
+        });
+        assert!(!dir.exists(), "job directory survived");
+        assert!(!socket.exists(), "socket survived");
+        assert!(!journal.exists(), "exit journal survived");
+        shared.journal.load().unwrap()
+    }
+
+    #[test]
+    fn a_vivid_job_starts_under_the_monitor_and_leaves_nothing_behind() {
+        exercise_vivid_launch(VIVID_COLD_BOOT, MonitorStart::Ready, |shared, item, _| {
+            assert_eq!(shared.net().unwrap().attached_sandbox_count(), 0);
+            let state = shared.state.lock().unwrap();
+            let entry = &state.sandboxes[&item.job_id];
+            assert_eq!(entry.record.runtime, JobRuntime::Vivid);
+            assert!(!entry.is_checkpointable && !entry.has_gpu && entry.console.is_none());
+        });
+    }
+
+    #[test]
+    fn vivid_cold_boot_carries_the_remaining_fenced_lease() {
+        exercise_vivid_launch(
+            VIVID_COLD_BOOT,
+            MonitorStart::Ready,
+            |shared, item, start| {
+                let rvisor_warden_control::WardenControlMessage::StartColdBoot(start) = start
+                else {
+                    panic!("expected StartColdBoot")
+                };
+                assert_eq!(
+                    (start.job_id, start.attempt, start.epoch, start.spec_blob),
+                    (item.job_id, item.attempt, item.epoch, BlobId::ZERO)
+                );
+                let remaining = shared.remaining_fenced_lease_ms();
+                assert!(remaining > 0 && (remaining..=25_000).contains(&start.lease_deadline_ms));
+            },
+        );
+    }
+
+    #[test]
+    fn vivid_manifest_start_carries_the_manifest_spec_and_mode() {
+        let manifest = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [7; 32]);
+        let spec = BlobId::new(SNAPSHOT_MANIFEST_BLOB_TAG, [8; 32]);
+        exercise_vivid_launch(
+            SpawnSource::Manifest { manifest, spec },
+            MonitorStart::Ready,
+            |_, item, start| {
+                let rvisor_warden_control::WardenControlMessage::StartFromManifest(start) = start
+                else {
+                    panic!("expected StartFromManifest")
+                };
+                assert_eq!(
+                    (start.job_id, start.manifest, start.spec_blob, start.mode),
+                    (item.job_id, manifest, spec, item.mode)
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn vivid_exposure_terminates_a_fresh_job() {
+        exercise_vivid_launch(VIVID_COLD_BOOT, MonitorStart::Ready, |shared, item, _| {
+            assert_eq!(
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .exposure
+                    .job_preemption_outcome(item.job_id),
+                Some(PreemptionOutcome::Terminate)
+            );
+        });
+    }
+
+    #[test]
+    fn vivid_failed_start_reports_the_refusal_and_cleans_up() {
+        let data = exercise_vivid_launch(
+            VIVID_COLD_BOOT,
+            MonitorStart::Refused,
+            |_, _, _| unreachable!(),
+        );
+        assert!(data.active_jobs.is_empty());
+        assert_eq!(data.completed_requests[0].outcome, CompletedOutcome::Failed);
+    }
+
+    #[test]
+    fn a_monitor_that_answers_renewals_is_not_ready_after_the_create_deadline() {
+        let data = exercise_vivid_launch(
+            VIVID_COLD_BOOT,
+            MonitorStart::AnswersRenewalsOnly,
+            |_, _, _| unreachable!(),
+        );
+        assert!(data.active_jobs.is_empty());
+    }
+
+    #[test]
+    fn vivid_committed_exit_removes_the_monitor_journal() {
+        let data = exercise_vivid_launch(VIVID_COLD_BOOT, MonitorStart::Ready, |_, _, _| {});
+        assert!(data.active_jobs.is_empty());
+        assert_eq!(data.exit_outbox.len(), 1);
+        assert_eq!(data.exit_outbox[0].record.exit_code, 42);
+    }
+
+    /// Without a monitor a Vivid item is not run here; with one, only a sandbox's sources
+    /// go with the runtime.
+    #[test]
+    fn a_vivid_item_needs_a_monitor_and_a_sandbox_source() {
+        let tmp = TestTempDir::new("rvisor-unit-vivid-refuse");
+        let monitor = VividConfig {
+            monitor_bin: tmp.0.join("never-started"),
+            monitor_args: Vec::new(),
+        };
+        let spec = BlobId::ZERO;
+        for (n, (vivid, source, reason)) in [
+            (
+                None,
+                SpawnSource::ColdBoot { spec },
+                RefusalReason::UnsupportedBuild,
+            ),
+            (
+                Some(monitor.clone()),
+                SpawnSource::ImageBuild { spec },
+                RefusalReason::InvalidSpec,
+            ),
+            (
+                Some(monitor),
+                SpawnSource::Bare { spec },
+                RefusalReason::InvalidSpec,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (shared, writer, mut replies) = vivid_test_worker(&tmp, vivid, Vec::new());
+            spawn_one(
+                &shared,
+                &writer,
+                vivid_item(JobId::new(3, 50 + n as u64), source),
+            );
+            let reply = read_worker_frame(&mut replies).unwrap().expect("a reply").1;
+            assert!(
+                matches!(
+                    &reply,
+                    WorkerMessage::SpawnAdmitReply(r) if r.decision == AdmitDecision::Refused(reason)
+                ),
+                "{source:?}: {reply:?}"
+            );
+            assert!(shared.state.lock().unwrap().sandboxes.is_empty());
+        }
     }
 
     #[test]
@@ -6679,6 +7567,8 @@ mod tests {
             reason: ExitReason::Exited,
             exit_code: 0,
             exited_at_unix_ms: 100,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
 
         // Successful image build with no result file downgrades to Failed + ZERO.
@@ -6835,6 +7725,8 @@ mod tests {
             exit_code: -9,
             reason: ExitReason::Killed,
             exited_at_unix_ms: 200,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         };
         assert_eq!(control.finalize_exit(&mut exit_rec), None);
         assert_eq!(exit_rec.reason, ExitReason::Killed);
@@ -7174,6 +8066,8 @@ mod tests {
                 attempt,
                 exit_code: 0,
                 exited_at_unix_ms: t0 + 24_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             &sock_path,
             &exit_journal_path,
@@ -7189,6 +8083,8 @@ mod tests {
                 attempt,
                 exit_code: 0,
                 exited_at_unix_ms: t0 + 24_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             &sampled_sock,
             &sampled_exit,
@@ -7510,6 +8406,8 @@ mod tests {
                 attempt,
                 exit_code: 0,
                 exited_at_unix_ms: t0 + 15_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             })
             .unwrap();
         }
@@ -7654,6 +8552,8 @@ mod tests {
                         attempt: start.attempt,
                         exit_code: 0,
                         exited_at_unix_ms: now_unix_ms(),
+                        cpu_usec_total: 0,
+                        mem_byte_ms_total: 0,
                     };
                     let _ = write_warden_frame(&mut stream, &WardenControlMessage::Exited(rec), 0);
                     break;
@@ -7726,6 +8626,9 @@ mod tests {
             slot: GpuSlotKey,
         }
         impl GpuScrubAdapter for SingleSlotAdapter {
+            fn clean_slot_count(&self) -> usize {
+                1
+            }
             fn on_job_assign(&self, _job_id: JobId, _device_minors: &[u32]) -> Result<(), String> {
                 Ok(())
             }
@@ -7934,6 +8837,7 @@ mod tests {
             Arc::clone(&cg_hook) as Arc<dyn JobLifecycleHook>,
             Arc::clone(&probe_hook) as Arc<dyn JobLifecycleHook>,
         ];
+        shared_inner.gpu_every_job = true;
         shared_inner.gpu_broker = Some(Arc::clone(&broker_mgr));
         shared_inner.hooks.gpu_cleanup = GpuCleanupHook::new(Arc::new(SingleSlotAdapter { slot }));
         let shared = Arc::new(shared_inner);
@@ -7995,10 +8899,13 @@ mod tests {
                 memory_mib: 128,
             },
             mode: SpawnMode::Clone,
+            runtime: JobRuntime::Rvisor,
             source: SpawnSource::ColdBoot {
                 spec: BlobId::new(BlobTag(1), [0xAB; 32]),
             },
             deadline_unix_ms: now_unix_ms() + 30_000,
+            environment_id: 0,
+            mesh_ids: [0; 4],
         };
         let spec = FreshLaunchSpec {
             item,
@@ -8009,6 +8916,7 @@ mod tests {
             socket_path: sock_path,
             exit_journal_path,
             blob_dir: shared.blob_dir.clone(),
+            runtime: JobRuntime::Rvisor,
             warden_bin: shared.warden_bin.clone(),
             inherit_warden_stdout: false,
             warden_protocol_version: PROTOCOL_VERSION,
@@ -8166,6 +9074,8 @@ mod tests {
                             attempt,
                             exit_code: 0,
                             exited_at_unix_ms: now_unix_ms(),
+                            cpu_usec_total: 0,
+                            mem_byte_ms_total: 0,
                         }),
                         2,
                     );
@@ -8296,6 +9206,9 @@ mod tests {
                 mode,
                 source,
                 deadline_unix_ms: now_unix_ms() + 30_000,
+                environment_id: 0,
+                mesh_ids: [0; 4],
+                runtime,
             },
             worker_id: 1,
             correlation_id: 1,
@@ -8304,6 +9217,7 @@ mod tests {
             socket_path,
             exit_journal_path,
             blob_dir: shared.blob_dir.clone(),
+            runtime,
             warden_bin: shared.warden_bin.clone(),
             inherit_warden_stdout: false,
             warden_protocol_version: PROTOCOL_VERSION,

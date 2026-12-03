@@ -409,12 +409,12 @@ pub struct QueuePollBatch {
 
 /// Source of live queue statistics for function pools.
 pub trait FunctionQueueSource {
-    /// Poll `queue_object_id` once via leader-only `QueueStatsV2` and stamp `sampled_at` on the
+    /// Poll `queue_object_id` once via leader-only `QueueStats` and stamp `sampled_at` on the
     /// local monotonic clock upon receipt.
     fn poll_queue(&mut self, queue_object_id: u64) -> Result<(PoolLoad, Instant), DataError>;
 }
 
-/// Polls `rvisor-infra-data` (`Opcode::QueueStatsV2`, flags `0` — leader-only) to produce
+/// Polls `rvisor-infra-data` (`Opcode::QueueStats`, flags `0` — leader-only) to produce
 /// [`PoolLoad::Function`] / [`PoolSignals`] samples for [`PoolAutoscaler`].
 ///
 /// Reuses a single [`DataClient`] connection across pools and ticks, follows `NotLeader`
@@ -499,7 +499,7 @@ impl QueueSignalPoller {
         self.ensure_connected()
     }
 
-    /// Poll one queue's live stats (`QueueStatsV2`, flags `0`) and stamp `Instant::now()` on
+    /// Poll one queue's live stats (`QueueStats`, flags `0`) and stamp `Instant::now()` on
     /// receipt. Performs at most one `NotLeader` redirect or transport reconnect retry per call.
     pub fn poll_queue(&mut self, queue_object_id: u64) -> Result<(PoolLoad, Instant), DataError> {
         let first = {

@@ -2,8 +2,8 @@
 //! snapshots, and the `"RVMB"` TCP RPC wire protocol.
 
 use rvisor_protocol::{
-    GpuClass, GpuSlotClass, HostArch, HostProbe, JoinRequest, JoinResponse, LeaseTerm,
-    MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, WireError, WorkerId,
+    GpuClass, GpuSlotClass, HostArch, HostCapabilities, HostProbe, JoinRequest, JoinResponse,
+    LeaseTerm, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES, WireError, WorkerId,
 };
 
 use crate::error::{RpcErrorCode, RpcErrorInfo};
@@ -58,7 +58,7 @@ pub(crate) fn put_host_probe(out: &mut Vec<u8>, probe: &HostProbe) {
     out.extend_from_slice(&probe.cpu_feature_fingerprint);
     put_u32(out, probe.total_memory_mib);
     put_u32(out, probe.total_cpu_millis);
-    out.push(u8::from(probe.has_kvm));
+    out.push(probe.capabilities().to_byte());
     out.push(u8::from(probe.reclaimable));
     put_u32(out, probe.reclaim_notice_ms);
     put_u16(out, probe.gpu_count);
@@ -152,6 +152,7 @@ pub(crate) fn put_join_request(out: &mut Vec<u8>, req: &JoinRequest) -> Result<(
     put_u16(out, req.max_protocol_version);
     put_str(out, &req.identity, "join_request.identity")?;
     put_str(out, &req.listen_addr, "join_request.listen_addr")?;
+    put_str(out, &req.tunnel_addr, "join_request.tunnel_addr")?;
     put_host_probe(out, &req.probe);
     Ok(())
 }
@@ -196,6 +197,7 @@ pub(crate) fn put_worker_record(out: &mut Vec<u8>, rec: &WorkerRecord) -> Result
     put_u64(out, rec.worker_id);
     put_str(out, &rec.identity, "worker_record.identity")?;
     put_str(out, &rec.listen_addr, "worker_record.listen_addr")?;
+    put_str(out, &rec.tunnel_addr, "worker_record.tunnel_addr")?;
     put_host_probe(out, &rec.probe);
     put_locality(out, &rec.locality)?;
     put_u64(out, rec.lease_term.0);
@@ -446,7 +448,7 @@ impl<'a> Cursor<'a> {
         let cpu_feature_fingerprint = self.get_array::<32>()?;
         let total_memory_mib = self.get_u32()?;
         let total_cpu_millis = self.get_u32()?;
-        let has_kvm = self.get_bool("host_probe.has_kvm")?;
+        let capabilities = HostCapabilities::from_byte(self.get_u8()?)?;
         let reclaimable = self.get_bool("host_probe.reclaimable")?;
         let reclaim_notice_ms = self.get_u32()?;
         let gpu_count = self.get_u16()?;
@@ -460,7 +462,9 @@ impl<'a> Cursor<'a> {
             cpu_feature_fingerprint,
             total_memory_mib,
             total_cpu_millis,
-            has_kvm,
+            has_kvm: capabilities.has_kvm,
+            vivid: capabilities.vivid,
+            vivid_partial_restore: capabilities.vivid_partial_restore,
             reclaimable,
             reclaim_notice_ms,
             gpu_count,
@@ -478,12 +482,14 @@ impl<'a> Cursor<'a> {
         let max_protocol_version = self.get_u16()?;
         let identity = self.get_str("join_request.identity")?;
         let listen_addr = self.get_str("join_request.listen_addr")?;
+        let tunnel_addr = self.get_str("join_request.tunnel_addr")?;
         let probe = self.get_host_probe()?;
         Ok(JoinRequest {
             min_protocol_version,
             max_protocol_version,
             identity,
             listen_addr,
+            tunnel_addr,
             probe,
         })
     }
@@ -530,6 +536,7 @@ impl<'a> Cursor<'a> {
             worker_id: self.get_u64()?,
             identity: self.get_str("worker_record.identity")?,
             listen_addr: self.get_str("worker_record.listen_addr")?,
+            tunnel_addr: self.get_str("worker_record.tunnel_addr")?,
             probe: self.get_host_probe()?,
             locality: self.get_locality()?,
             lease_term: LeaseTerm(self.get_u64()?),

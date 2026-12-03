@@ -7,7 +7,7 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -17,10 +17,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, CancelRequest, CancelStatus, DrainRequest,
-    ExitReason, ExitRecord, FrameHeader, HashAlgorithm, HostProbe, JobId, JobLimits, JoinResponse,
-    LeaderTerm, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, PlacementEpoch,
-    RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnBatch, SpawnItem, SpawnMode, SpawnSource,
-    TerminateRequest, TerminateStatus, WardenControlMessage, WardenStatus, WorkerMessage,
+    ExitReason, ExitRecord, FrameHeader, HashAlgorithm, HostProbe, JobId, JobLimits, JobRuntime,
+    JoinResponse, LeaderTerm, LeaseTerm, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnBatch, SpawnItem, SpawnMode,
+    SpawnSource, TerminateRequest, TerminateStatus, WardenControlMessage, WardenStatus,
+    WorkerMessage,
 };
 
 struct TempDir(PathBuf);
@@ -101,10 +102,19 @@ fn write_fake_warden_launcher(dir: &Path, mode: &str) -> PathBuf {
          exec \"{}\" --exact fake_warden_helper_mode --nocapture\n",
         exe.display()
     );
-    fs::write(&script_path, script).expect("write fake warden launcher");
-    let mut perms = fs::metadata(&script_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script_path, perms).expect("chmod launcher");
+    assert!(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#,
+                "write-script"
+            ])
+            .arg(&script_path)
+            .arg(script)
+            .status()
+            .unwrap()
+            .success()
+    );
     script_path
 }
 
@@ -215,12 +225,15 @@ fn make_spawn_item_with_epoch(
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits {
             cpu_millis,
             memory_mib,
         },
         deadline_unix_ms: 4_000_000_000_000,
         tenant_id: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 
@@ -241,6 +254,19 @@ fn spawn_worker(
     warden_bin: &Path,
     addr_file: Option<&Path>,
 ) -> ChildGuard {
+    let mut cmd = worker_command(cp_addr, blob_dir, journal_dir, warden_bin);
+    if let Some(af) = addr_file {
+        cmd.arg("--addr-file").arg(af);
+    }
+    ChildGuard::spawn(&mut cmd)
+}
+
+fn worker_command(
+    cp_addr: SocketAddr,
+    blob_dir: &Path,
+    journal_dir: &Path,
+    warden_bin: &Path,
+) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvisor-worker"));
     cmd.arg("--control-plane")
         .arg(cp_addr.to_string())
@@ -252,10 +278,7 @@ fn spawn_worker(
         .arg(journal_dir)
         .arg("--warden-bin")
         .arg(warden_bin);
-    if let Some(af) = addr_file {
-        cmd.arg("--addr-file").arg(af);
-    }
-    ChildGuard::spawn(&mut cmd)
+    cmd
 }
 
 fn wait_for_file(path: &Path, timeout: Duration) {
@@ -415,6 +438,8 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                     attempt: s.attempt,
                     exit_code: 42,
                     exited_at_unix_ms: now_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 };
                 write_exit_journal_atomic(exit_journal, &rec);
                 let _ = fs::write(blob_dir.join("exit-journal-written"), "ok");
@@ -482,6 +507,8 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                                     attempt: info.attempt,
                                     exit_code: 42,
                                     exited_at_unix_ms: now_ms(),
+                                    cpu_usec_total: 0,
+                                    mem_byte_ms_total: 0,
                                 };
                                 write_warden_msg(
                                     &mut s,
@@ -528,6 +555,8 @@ fn run_fake_warden(sock_path: &Path, blob_dir: &Path, exit_journal: &Path, mode:
                                 attempt: info.attempt,
                                 exit_code: 0,
                                 exited_at_unix_ms: now_ms(),
+                                cpu_usec_total: 0,
+                                mem_byte_ms_total: 0,
                             };
                             write_exit_journal_atomic(exit_journal, &rec);
                             write_warden_msg(
@@ -1078,6 +1107,15 @@ fn restart_recovers_exit_journal_written_while_worker_down() {
 
 #[test]
 fn restart_reattaches_live_warden_and_terminates() {
+    restart_reattaches_and_terminates(JobRuntime::Rvisor);
+}
+
+#[test]
+fn restart_reattaches_live_vivid_without_a_monitor_configured() {
+    restart_reattaches_and_terminates(JobRuntime::Vivid);
+}
+
+fn restart_reattaches_and_terminates(runtime: JobRuntime) {
     let tmp = TempDir::new("rvisor-n4-reattach-live");
     let blob_dir = tmp.0.join("blobs");
     let journal_dir = tmp.0.join("journal");
@@ -1087,6 +1125,27 @@ fn restart_reattaches_live_warden_and_terminates() {
 
     let cp = TcpListener::bind("127.0.0.1:0").unwrap();
     let cp_addr = cp.local_addr().unwrap();
+
+    /// The fake warden outlives the worker that started it. If the test unwinds before a
+    /// later worker has ended it, end it through its own socket.
+    struct EndFakeWarden(PathBuf);
+    impl Drop for EndFakeWarden {
+        fn drop(&mut self) {
+            if let Ok(mut s) = UnixStream::connect(&self.0) {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                write_warden_msg(
+                    &mut s,
+                    &WardenControlMessage::Terminate(rvisor_protocol::WardenTerminate {
+                        grace_ms: 0,
+                    }),
+                    0,
+                );
+                let _ = read_warden_frame(&mut s);
+            }
+        }
+    }
+    // Declared before the workers, so it drops after them.
+    let mut _end_fake_warden = None;
 
     // 1. Worker 1 spawns sandbox 1 -> Ready.
     let mut worker1 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
@@ -1105,18 +1164,64 @@ fn restart_reattaches_live_warden_and_terminates() {
     );
     let (_, _) = read_worker_frame(&mut conn1);
     let (_, ready) = read_worker_frame(&mut conn1);
-    assert!(matches!(
-        ready,
-        WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
-    ));
+    let WorkerMessage::SpawnReadyEvent(ev) = ready else {
+        panic!("expected a ready event, got {ready:?}")
+    };
+    let ReadyOutcome::Ready { control_endpoint } = ev.outcome else {
+        panic!("expected Ready, got {:?}", ev.outcome)
+    };
+    _end_fake_warden = Some(EndFakeWarden(control_endpoint.into()));
 
     // 2. Kill worker 1 while the fake warden stays alive.
     drop(conn1);
     worker1.kill_and_reap();
 
-    // 3. Restart worker 2; it re-attaches via QueryStatus -> Status(Running).
+    let store = rvisor_worker::journal::JournalStore::open(journal_dir.clone()).unwrap();
+    let mut data = store.load().unwrap();
+    let [active] = data.active_jobs.as_mut_slice() else {
+        panic!("expected one active job")
+    };
+    let vivid_paths = if runtime == JobRuntime::Vivid {
+        active.runtime = JobRuntime::Vivid;
+        let socket = active.control_socket_path.clone();
+        let journal = active.exit_journal_path.clone();
+        let dir = journal.with_extension("d");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("disk"), b"job data").unwrap();
+        store.save(&data).unwrap();
+        Some((socket, journal, dir))
+    } else {
+        None
+    };
+    drop(store);
+
     let mut worker2 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
-    let (mut conn2, _) = accept_and_join(&cp, 31, 2);
+    let (mut conn2, probe) = accept_and_join(&cp, 31, 2);
+
+    if runtime == JobRuntime::Vivid {
+        use rvisor_protocol::{SnapshotMode, SnapshotParts, SnapshotRequest, SnapshotStatus};
+        assert!(!probe.vivid);
+        for mode in [SnapshotMode::Stop, SnapshotMode::Move] {
+            write_worker_msg(
+                &mut conn2,
+                &WorkerMessage::SnapshotRequest(SnapshotRequest {
+                    leader_term: LeaderTerm(2),
+                    lease_term: LeaseTerm(2),
+                    job_id: item.job_id,
+                    epoch: item.epoch,
+                    mode,
+                    parts: SnapshotParts::FS_AND_MEMORY,
+                }),
+                400,
+            );
+            let (_, resp) = read_worker_frame(&mut conn2);
+            assert!(
+                matches!(&resp, WorkerMessage::SnapshotResponse(r)
+                if r.status == SnapshotStatus::Failed && r.message.contains("NotCheckpointable")),
+                "{resp:?}"
+            );
+        }
+    }
 
     // Verify CancelRequest sees the re-attached sandbox as Running.
     write_worker_msg(
@@ -1171,8 +1276,137 @@ fn restart_reattaches_live_warden_and_terminates() {
         403,
     );
 
+    if let Some((socket, journal, dir)) = vivid_paths {
+        assert_eq!(
+            fs::read_to_string(blob_dir.join("terminated-1.txt")).unwrap(),
+            "1500"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while socket.exists() || journal.exists() || dir.exists() {
+            assert!(Instant::now() < deadline, "Vivid job files survived exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     drop(conn2);
     worker2.kill_and_reap();
+}
+
+#[test]
+fn second_worker_on_a_held_journal_dir_exits_before_join_and_leaves_the_job_running() {
+    let tmp = TempDir::new("rvisor-journal-lock");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+    let fake_warden = write_fake_warden_launcher(&tmp.0, "standard");
+
+    let cp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cp_addr = cp.local_addr().unwrap();
+
+    let mut worker1 = spawn_worker(cp_addr, &blob_dir, &journal_dir, &fake_warden, None);
+    let (mut conn1, _) = accept_and_join(&cp, 31, 1);
+
+    let req_id = [0x62; 16];
+    write_worker_msg(
+        &mut conn1,
+        &WorkerMessage::SpawnBatch(SpawnBatch {
+            leader_term: LeaderTerm(2),
+            lease_term: LeaseTerm(1),
+            items: vec![make_spawn_item(req_id, 1, 1, 200, 64)],
+        }),
+        400,
+    );
+    let (_, _) = read_worker_frame(&mut conn1);
+    let (_, ready) = read_worker_frame(&mut conn1);
+    assert!(matches!(
+        ready,
+        WorkerMessage::SpawnReadyEvent(ev) if matches!(ev.outcome, ReadyOutcome::Ready { .. })
+    ));
+
+    // A second worker on the same journal directory, with its own listen address. Its cgroup
+    // root does not exist, which it would report instead if it opened that before the journal.
+    let mut cmd = worker_command(cp_addr, &blob_dir, &journal_dir, &fake_warden);
+    cmd.arg("--cgroup-root").arg(tmp.0.join("no-cgroup-root"));
+    let mut worker2 = ChildGuard::spawn(&mut cmd);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while worker2.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "second worker on a held journal directory must exit"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let output = worker2.wait_with_output();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "journal directory `{}` is held by another worker",
+            journal_dir.display()
+        )),
+        "expected the held-directory error on stderr, got: {stderr}"
+    );
+    assert!(!stderr.contains("cgroup root"), "{stderr}");
+    assert_eq!(
+        cp.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock,
+        "second worker must not connect or attempt join"
+    );
+
+    // The first worker's job still runs and still answers.
+    write_worker_msg(
+        &mut conn1,
+        &WorkerMessage::CancelRequest(CancelRequest {
+            leader_term: LeaderTerm(2),
+            lease_term: LeaseTerm(1),
+            request_id: req_id,
+            attempt: Attempt(1),
+            deadline_unix_ms: 4_000_000_000_000,
+        }),
+        401,
+    );
+    let (_, cancel_resp) = read_worker_frame(&mut conn1);
+    assert!(matches!(
+        cancel_resp,
+        WorkerMessage::CancelResponse(r) if r.status == CancelStatus::Running
+    ));
+    write_worker_msg(
+        &mut conn1,
+        &WorkerMessage::TerminateRequest(TerminateRequest {
+            leader_term: LeaderTerm(2),
+            lease_term: LeaseTerm(1),
+            job_id: JobId::new(1, 1),
+            epoch: PlacementEpoch(1),
+            grace_ms: 1_500,
+        }),
+        402,
+    );
+    let (_, term_resp) = read_worker_frame(&mut conn1);
+    assert!(matches!(
+        term_resp,
+        WorkerMessage::TerminateResponse(r) if r.status == TerminateStatus::Delivered
+    ));
+    let (_, exit_rep) = read_worker_frame(&mut conn1);
+    assert!(matches!(
+        exit_rep,
+        WorkerMessage::ExitReport(rep)
+            if rep.record.job_id == JobId::new(1, 1)
+                && rep.record.reason == ExitReason::Exited
+                && rep.record.exit_code == 0
+    ));
+    write_worker_msg(
+        &mut conn1,
+        &WorkerMessage::ExitAck {
+            job_id: JobId::new(1, 1),
+            attempt: Attempt(1),
+            epoch: PlacementEpoch(1),
+        },
+        403,
+    );
+
+    drop(conn1);
+    worker1.kill_and_reap();
 }
 
 #[test]
@@ -2752,9 +2986,14 @@ fn net_tunnel_socket_is_bound_before_join_request() {
 
     let mut conn = accept_with_timeout(&cp, Duration::from_secs(5));
     let (hdr, msg) = read_worker_frame(&mut conn);
-    assert!(
-        matches!(msg, WorkerMessage::JoinRequest(_)),
-        "expected JoinRequest, got {msg:?}"
+    let req = match msg {
+        WorkerMessage::JoinRequest(req) => req,
+        other => panic!("expected JoinRequest, got {other:?}"),
+    };
+    assert_eq!(
+        req.tunnel_addr,
+        tunnel_addr.to_string(),
+        "JoinRequest must carry the bound tunnel address"
     );
 
     // At the moment the scheduler receives JoinRequest (before JoinResponse is sent),
@@ -2839,4 +3078,137 @@ fn net_tunnel_bind_failure_exits_before_attempting_join() {
     );
 
     drop(occupied);
+}
+
+#[test]
+fn join_request_carries_ephemeral_tunnel_addr_with_real_port() {
+    let tmp = TempDir::new("rvisor-net-ephemeral-tunnel-join");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+
+    let cp = TcpListener::bind("127.0.0.1:0").expect("bind mock cp");
+    let cp_addr = cp.local_addr().unwrap();
+
+    let child = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-worker"))
+            .arg("--control-plane")
+            .arg(cp_addr.to_string())
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--journal-dir")
+            .arg(&journal_dir)
+            .arg("--net")
+            .arg("--net-tunnel-bind")
+            .arg("127.0.0.1:0"),
+    );
+
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(5));
+    let (hdr, msg) = read_worker_frame(&mut conn);
+    let req = match msg {
+        WorkerMessage::JoinRequest(req) => req,
+        other => panic!("expected JoinRequest, got {other:?}"),
+    };
+    let parsed: SocketAddr = req
+        .tunnel_addr
+        .parse()
+        .expect("tunnel_addr must parse as a SocketAddr");
+    assert_eq!(
+        parsed.ip(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
+    assert_ne!(
+        parsed.port(),
+        0,
+        "JoinRequest must carry the OS-assigned tunnel port, not 0"
+    );
+
+    let bind_err = UdpSocket::bind(parsed)
+        .expect_err("reported tunnel_addr must be actively bound by the worker");
+    assert_eq!(bind_err.kind(), ErrorKind::AddrInUse);
+
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: PROTOCOL_VERSION,
+            worker_id: 72,
+            lease_term: LeaseTerm(1),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0x44; 32],
+            telemetry_interval_ms: 500,
+        }),
+        hdr.correlation_id,
+    );
+
+    drop(conn);
+    let output = child.wait_with_output();
+    assert!(
+        output.status.success(),
+        "worker should exit cleanly on CP EOF: {:?}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn join_request_has_empty_tunnel_addr_without_net() {
+    let tmp = TempDir::new("rvisor-no-net-tunnel-join");
+    let blob_dir = tmp.0.join("blobs");
+    let journal_dir = tmp.0.join("journal");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::create_dir_all(&journal_dir).unwrap();
+
+    let cp = TcpListener::bind("127.0.0.1:0").expect("bind mock cp");
+    let cp_addr = cp.local_addr().unwrap();
+
+    let child = ChildGuard::spawn(
+        Command::new(env!("CARGO_BIN_EXE_rvisor-worker"))
+            .arg("--control-plane")
+            .arg(cp_addr.to_string())
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--blob-dir")
+            .arg(&blob_dir)
+            .arg("--journal-dir")
+            .arg(&journal_dir),
+    );
+
+    let mut conn = accept_with_timeout(&cp, Duration::from_secs(5));
+    let (hdr, msg) = read_worker_frame(&mut conn);
+    let req = match msg {
+        WorkerMessage::JoinRequest(req) => req,
+        other => panic!("expected JoinRequest, got {other:?}"),
+    };
+    assert!(
+        req.tunnel_addr.is_empty(),
+        "without --net JoinRequest::tunnel_addr must be empty, got {:?}",
+        req.tunnel_addr
+    );
+
+    write_worker_msg(
+        &mut conn,
+        &WorkerMessage::JoinResponse(JoinResponse {
+            negotiated_protocol_version: PROTOCOL_VERSION,
+            worker_id: 73,
+            lease_term: LeaseTerm(1),
+            lease_duration_ms: 30_000,
+            fence_margin_ms: 5_000,
+            tunnel_key: [0x55; 32],
+            telemetry_interval_ms: 500,
+        }),
+        hdr.correlation_id,
+    );
+
+    drop(conn);
+    let output = child.wait_with_output();
+    assert!(
+        output.status.success(),
+        "worker should exit cleanly on CP EOF: {:?}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

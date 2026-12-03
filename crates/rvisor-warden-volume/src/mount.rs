@@ -16,6 +16,7 @@ use crate::cache::{
 };
 use crate::dir_lease::{
     DirLeaseConfig, DirLeaseManager, LocalLookupResult, LocalMutationOutcome, LocalUnlinkOutcome,
+    NewEntry,
 };
 use crate::error::VolumeClientError;
 use crate::proto::{
@@ -398,6 +399,8 @@ pub struct SharedVolumeMount<T: VolumeTransport, U: BlobUploader, R: BlobReader>
     uploader: U,
     reader: R,
     cache: Mutex<VolumeCacheState>,
+    #[cfg(test)]
+    pub(crate) before_cache_insert: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     dir_leases: DirLeaseManager,
     recall_state: Mutex<LeaseRecallState>,
 }
@@ -425,6 +428,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             uploader,
             reader,
             cache: Mutex::new(VolumeCacheState::new()),
+            #[cfg(test)]
+            before_cache_insert: Mutex::new(None),
             recall_state: Mutex::new(LeaseRecallState::default()),
         })
     }
@@ -559,6 +564,16 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             .is_some_and(InodeCacheEntry::has_unpublished_state)
     }
 
+    /// Returns `true` if `inode` is live (not unlinked) and has unpublished local dirty pages or
+    /// an unpublished local size.
+    pub fn needs_publish(&self, inode: InodeId) -> bool {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .inodes
+            .get(&inode)
+            .is_some_and(InodeCacheEntry::needs_publish)
+    }
+
     /// Active local advisory locks currently held under an exclusive lease for `inode`.
     pub fn local_locks(&self, inode: InodeId) -> Vec<ByteRangeLock> {
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -635,7 +650,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 epoch,
                 ino_start,
                 ino_count,
-            }) => Ok((epoch, ino_start, ino_count)),
+                ownership,
+            }) => Ok((epoch, ino_start, ino_count, ownership)),
             Ok(VolumeResponse::DirLeasePendingRecall { holder_job_id }) => {
                 Err(VolumeClientError::DirLeasePendingRecall {
                     dir_inode,
@@ -647,9 +663,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         };
 
         match res {
-            Ok((epoch, ino_start, ino_count)) => {
+            Ok((epoch, ino_start, ino_count, ownership)) => {
                 self.dir_leases
-                    .install_lease(dir_inode, epoch, ino_start, ino_count);
+                    .install_lease(dir_inode, epoch, ino_start, ino_count, ownership);
                 self.session.track_dir_lease(dir_inode, epoch);
                 self.clear_possible_orphan_on_acquire(target, observed_seq);
                 Ok(epoch)
@@ -713,10 +729,13 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     /// Retrieve inode attributes, serving locally when holding an exclusive lease or for
     /// locally created unpublished files, and revalidating from the service otherwise.
     pub fn getattr(&self, inode: InodeId) -> Result<InodeAttr, VolumeClientError> {
+        let unpublished_dir = self.dir_leases.is_unpublished_dir(inode);
         {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.inodes.get(&inode)
-                && (entry.has_active_exclusive_lease() || entry.created_under_dir_lease.is_some())
+                && (unpublished_dir
+                    || entry.has_active_exclusive_lease()
+                    || entry.created_under_dir_lease.is_some())
             {
                 let mut attr = entry.attr.clone();
                 attr.size = entry.local_size;
@@ -812,63 +831,25 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         uid: u32,
         gid: u32,
     ) -> Result<InodeAttr, VolumeClientError> {
-        let now_ms = now_unix_ms();
-        loop {
-            match self
-                .dir_leases
-                .try_create_local(parent, name, mode, uid, gid, now_ms)
-            {
-                LocalMutationOutcome::Done {
-                    attr,
-                    root_dir,
-                    hit_batch_cap,
-                } => {
-                    {
-                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut entry = InodeCacheEntry::new(attr.clone(), Vec::new());
-                        entry.created_under_dir_lease = Some(root_dir);
-                        cache.inodes.insert(attr.inode, entry);
-                    }
-                    if hit_batch_cap {
-                        self.flush_dir_batch(root_dir)?;
-                    }
-                    return Ok(attr);
-                }
-                LocalMutationOutcome::Draining { root_dir } => {
-                    return Err(VolumeClientError::DirLeasePendingRecall {
-                        dir_inode: root_dir,
-                        holder_job_id: self.config.job_id,
-                    });
-                }
-                LocalMutationOutcome::NeedsFlush { root_dir } => {
-                    self.flush_dir_batch(root_dir)?;
-                }
-                LocalMutationOutcome::NeedsInodeReplenish { root_dir, epoch } => {
-                    self.replenish_dir_lease(root_dir, epoch, parent)?;
-                }
-                LocalMutationOutcome::Err(err) => return Err(err),
-                LocalMutationOutcome::NotLeased => break,
-            }
-        }
+        self.create_entry(parent, name, mode, uid, gid, NewEntry::File)
+    }
 
-        let resp = self.rpc(VolumeRequest::Create {
-            parent,
-            name: name.to_owned(),
-            mode,
-            uid,
-            gid,
-            exclusive: true,
-        })?;
-        match resp {
-            VolumeResponse::Attr { attr } => {
-                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                cache
-                    .inodes
-                    .insert(attr.inode, InodeCacheEntry::new(attr.clone(), Vec::new()));
-                Ok(attr)
-            }
-            _ => Err(VolumeClientError::UnexpectedResponse("Attr")),
+    /// Create a symlink with opaque pathname bytes under the parent directory lease.
+    pub fn symlink(
+        &self,
+        parent: InodeId,
+        name: &str,
+        target: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<InodeAttr, VolumeClientError> {
+        if !crate::proto::valid_symlink_target(target) {
+            return Err(VolumeClientError::InvalidArgument(
+                "invalid symlink target".into(),
+            ));
         }
+        self.create_entry(parent, name, mode, uid, gid, NewEntry::Symlink(target))
     }
 
     /// Create a directory inside `parent`.
@@ -883,23 +864,49 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         uid: u32,
         gid: u32,
     ) -> Result<InodeAttr, VolumeClientError> {
+        self.create_entry(parent, name, mode, uid, gid, NewEntry::Directory)
+    }
+
+    fn create_entry(
+        &self,
+        parent: InodeId,
+        name: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        kind: NewEntry<'_>,
+    ) -> Result<InodeAttr, VolumeClientError> {
         let now_ms = now_unix_ms();
+        let mut absent_at_epoch = None;
         loop {
-            match self
-                .dir_leases
-                .try_mkdir_local(parent, name, mode, uid, gid, now_ms)
-            {
+            let local = self.dir_leases.try_create_entry(
+                parent,
+                name,
+                mode,
+                uid,
+                gid,
+                now_ms,
+                kind,
+                absent_at_epoch,
+                |attr, root_dir| {
+                    #[cfg(test)]
+                    if let Some(hook) = self.before_cache_insert.lock().unwrap().take() {
+                        hook();
+                    }
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut entry = InodeCacheEntry::new(attr.clone(), Vec::new());
+                    if attr.kind != FileKind::Directory {
+                        entry.created_under_dir_lease = Some(root_dir);
+                    }
+                    cache.inodes.insert(attr.inode, entry);
+                },
+            );
+            match local {
                 LocalMutationOutcome::Done {
                     attr,
                     root_dir,
                     hit_batch_cap,
                 } => {
-                    {
-                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                        cache
-                            .inodes
-                            .insert(attr.inode, InodeCacheEntry::new(attr.clone(), Vec::new()));
-                    }
                     if hit_batch_cap {
                         self.flush_dir_batch(root_dir)?;
                     }
@@ -917,17 +924,42 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 LocalMutationOutcome::NeedsInodeReplenish { root_dir, epoch } => {
                     self.replenish_dir_lease(root_dir, epoch, parent)?;
                 }
+                LocalMutationOutcome::CheckName { epoch } => match self.lookup(parent, name) {
+                    Ok(_) => {
+                        return Err(VolumeClientError::AlreadyExists(format!("{parent}/{name}")));
+                    }
+                    Err(VolumeClientError::NotFound(_)) => absent_at_epoch = Some(epoch),
+                    Err(err) => return Err(err),
+                },
                 LocalMutationOutcome::Err(err) => return Err(err),
                 LocalMutationOutcome::NotLeased => break,
             }
         }
 
-        let resp = self.rpc(VolumeRequest::Mkdir {
-            parent,
-            name: name.to_owned(),
-            mode,
-            uid,
-            gid,
+        let resp = self.rpc(match kind {
+            NewEntry::Symlink(target) => VolumeRequest::Symlink {
+                parent,
+                name: name.to_owned(),
+                target: target.to_vec(),
+                mode,
+                uid,
+                gid,
+            },
+            NewEntry::Directory => VolumeRequest::Mkdir {
+                parent,
+                name: name.to_owned(),
+                mode,
+                uid,
+                gid,
+            },
+            NewEntry::File => VolumeRequest::Create {
+                parent,
+                name: name.to_owned(),
+                mode,
+                uid,
+                gid,
+                exclusive: true,
+            },
         })?;
         match resp {
             VolumeResponse::Attr { attr } => {
@@ -1047,7 +1079,11 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     pub fn flush_dir_batch(&self, dir_inode: InodeId) -> Result<u32, VolumeClientError> {
         let mut total_applied = 0u32;
 
-        while let Some(mut batch) = self.dir_leases.begin_flush_batch(dir_inode) {
+        let mut max_ops = self.config.dir_lease.effective_max_batch_ops();
+        while let Some(mut batch) = self
+            .dir_leases
+            .begin_flush_batch_limited(dir_inode, max_ops)
+        {
             // Track uploaded dirty pages for locally created files so we promote them to clean
             // extents once `PublishDirBatch` commits.
             let mut uploaded_files: Vec<UploadedBatchFile> = Vec::new();
@@ -1061,63 +1097,95 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     ..
                 } = op
                 {
-                    let snap_opt = {
+                    enum BatchCreateAction {
+                        Upload(Vec<DirtyPageSnapshot>, u64, u64),
+                        ClearUnlinked,
+                        Skip,
+                    }
+
+                    let action = {
                         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                        cache.inodes.get_mut(inode).and_then(|e| {
-                            if e.has_unpublished_state() {
-                                Some((
-                                    e.snapshot_dirty_chunk_for_publish(usize::MAX),
-                                    e.local_size,
-                                    e.dirty_mtime_unix_ms.unwrap_or(*mtime_unix_ms),
-                                ))
-                            } else {
-                                None
+                        match cache.inodes.get_mut(inode) {
+                            Some(e) if e.unlinked && e.is_unreferenced() => {
+                                BatchCreateAction::ClearUnlinked
                             }
-                        })
+                            Some(e) if e.has_unpublished_state() => BatchCreateAction::Upload(
+                                e.snapshot_dirty_chunk_for_publish(usize::MAX),
+                                e.local_size,
+                                e.dirty_mtime_unix_ms.unwrap_or(*mtime_unix_ms),
+                            ),
+                            Some(e) if e.unlinked => BatchCreateAction::ClearUnlinked,
+                            _ => BatchCreateAction::Skip,
+                        }
                     };
 
-                    if let Some((snaps, local_size, mtime)) = snap_opt {
-                        let (deltas, committed) = if snaps.is_empty() {
-                            (Vec::new(), Vec::new())
-                        } else {
-                            match self.upload_dirty_snapshots(&snaps) {
-                                Ok(deltas) => {
-                                    let mut committed = Vec::with_capacity(snaps.len());
-                                    for (snap, delta) in snaps.into_iter().zip(deltas.iter()) {
-                                        committed.push((
-                                            snap.file_offset,
-                                            snap.write_gen,
-                                            Extent {
-                                                file_offset: delta.file_offset,
-                                                len: delta.len,
-                                                backing: delta.backing.clone(),
-                                                version: 1,
-                                            },
-                                            snap.bytes,
-                                        ));
+                    match action {
+                        BatchCreateAction::ClearUnlinked => {
+                            extents.clear();
+                            *size = 0;
+                        }
+                        BatchCreateAction::Upload(snaps, local_size, mtime) => {
+                            let (deltas, committed) = if snaps.is_empty() {
+                                (Vec::new(), Vec::new())
+                            } else {
+                                match self.upload_dirty_snapshots(&snaps) {
+                                    Ok(deltas) => {
+                                        let mut committed = Vec::with_capacity(snaps.len());
+                                        for (snap, delta) in snaps.into_iter().zip(deltas.iter()) {
+                                            committed.push((
+                                                snap.file_offset,
+                                                snap.write_gen,
+                                                Extent {
+                                                    file_offset: delta.file_offset,
+                                                    len: delta.len,
+                                                    backing: delta.backing.clone(),
+                                                    version: 1,
+                                                },
+                                                snap.bytes,
+                                            ));
+                                        }
+                                        (deltas, committed)
                                     }
-                                    (deltas, committed)
+                                    Err(err) => {
+                                        self.dir_leases
+                                            .restore_failed_batch(batch.root_dir, batch.ops);
+                                        return Err(err);
+                                    }
                                 }
-                                Err(err) => {
-                                    self.dir_leases
-                                        .restore_failed_batch(batch.root_dir, batch.ops);
-                                    return Err(err);
-                                }
-                            }
-                        };
-                        *extents = deltas;
-                        *size = local_size;
-                        *mtime_unix_ms = mtime;
-                        uploaded_files.push(UploadedBatchFile {
-                            inode: *inode,
-                            committed,
-                            new_size: local_size,
-                            mtime_unix_ms: mtime,
-                        });
+                            };
+                            *extents = deltas;
+                            *size = local_size;
+                            *mtime_unix_ms = mtime;
+                            uploaded_files.push(UploadedBatchFile {
+                                inode: *inode,
+                                committed,
+                                new_size: local_size,
+                                mtime_unix_ms: mtime,
+                            });
+                        }
+                        BatchCreateAction::Skip => {}
                     }
                 }
             }
 
+            // Include the uploaded extent descriptors in every frame measurement.
+            match crate::proto::dir_batch_prefix(
+                &batch.ops,
+                self.session.transport().max_frame_len(),
+            ) {
+                Ok(count) if count < batch.ops.len() => {
+                    max_ops = count;
+                    self.dir_leases
+                        .restore_failed_batch(batch.root_dir, batch.ops);
+                    continue;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.dir_leases
+                        .restore_failed_batch(batch.root_dir, batch.ops);
+                    return Err(err.into());
+                }
+            }
             let rpc_res = self.rpc(VolumeRequest::PublishDirBatch {
                 dir_inode: batch.root_dir,
                 epoch: batch.epoch,
@@ -1133,11 +1201,13 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     {
                         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                         for op in &batch.ops {
-                            if let DirBatchOp::CreateFile { inode, .. } = op
+                            if let DirBatchOp::CreateFile { inode, .. }
+                            | DirBatchOp::Symlink { inode, .. } = op
                                 && let Some(entry) = cache.inodes.get_mut(inode)
                             {
                                 entry.created_under_dir_lease = None;
                                 entry.unpublished_size = false;
+                                entry.drop_unreferenced_unlinked_dirty();
                                 if !entry.has_unpublished_state() {
                                     entry.dirty_mtime_unix_ms = None;
                                 }
@@ -1197,108 +1267,98 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         Ok(applied)
     }
 
-    /// Flush every directory lease, publish every dirty inode, and release every idle lease.
-    pub fn flush_all_and_release_idle(&self) -> Result<(), VolumeClientError> {
-        let mut dir_leases = self.dir_leases.export_snapshot();
-        dir_leases.sort_by_key(|l| l.root_dir);
-        for lease in dir_leases {
-            self.flush_dir_batch(lease.root_dir)?;
-            let resp = self.rpc(VolumeRequest::ReleaseDirLease {
-                dir_inode: lease.root_dir,
-                epoch: lease.epoch,
-            });
-            match resp {
-                Ok(VolumeResponse::Unit) => {}
-                Ok(_) => return Err(VolumeClientError::UnexpectedResponse("Unit")),
-                Err(err) if err.is_stale_lease_epoch() => {}
-                Err(err) => return Err(err),
-            }
-            let removed_files = self.dir_leases.remove_lease(lease.root_dir);
-            self.session.untrack_dir_lease(lease.root_dir);
+    /// Release every directory lease whose pending batch is empty and every file lease whose
+    /// inode has no open write handle, no writable shared mapping, no local lock, and nothing
+    /// unpublished (also retrying any previously unconfirmed pending releases and dropping dirty
+    /// pages of unlinked inodes that no handle or mapping refers to).
+    ///
+    /// A stale-epoch response counts as released. Stops at the first transport-wide failure and
+    /// reports it; on other failures, continues releasing remaining idle leases and reports the
+    /// first error. Any unconfirmed release remains recorded in `pending_releases` and is retried
+    /// on subsequent calls, recall polls, or acquires. A lease left alone because an acquire or a
+    /// recall is in flight for it is not an error.
+    pub fn release_idle_leases(&self) -> Result<(), VolumeClientError> {
+        // Drop buffered dirty pages of unlinked inodes that already have no handle and no mapping.
+        {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            for ino in removed_files {
-                if let Some(entry) = cache.inodes.get_mut(&ino) {
-                    entry.created_under_dir_lease = None;
+            for entry in cache.inodes.values_mut() {
+                entry.drop_unreferenced_unlinked_dirty();
+            }
+        }
+
+        let mut first_err: Option<VolumeClientError> = None;
+        let mut transport_failed = false;
+
+        // Retry any previously unconfirmed pending releases first so they are confirmed rather
+        // than forgotten once the local lease entry has already been removed.
+        let pending: Vec<PendingRelease> = {
+            let rs = self.recall_state.lock().unwrap_or_else(|e| e.into_inner());
+            rs.pending_releases.iter().copied().collect()
+        };
+        for item in pending {
+            if let Err(err) = self.send_pending_release(item) {
+                let abort = is_transport_wide_failure(&err);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                if abort {
+                    transport_failed = true;
+                    break;
                 }
             }
         }
 
-        let mut dirty_inodes: Vec<InodeId> = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache
-                .inodes
-                .iter()
-                .filter_map(|(&ino, entry)| entry.has_unpublished_state().then_some(ino))
-                .collect()
-        };
-        dirty_inodes.sort_unstable();
-        for inode in dirty_inodes {
-            let _ = self.publish_inode_internal(inode, usize::MAX, false)?;
+        // Release every directory lease whose batch is empty.
+        if !transport_failed {
+            for root_dir in self.dir_leases.empty_batch_lease_roots() {
+                if let Err(err) = self.maybe_release_idle_dir_lease(root_dir) {
+                    let abort = is_transport_wide_failure(&err);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    if abort {
+                        transport_failed = true;
+                        break;
+                    }
+                }
+            }
         }
 
-        if self.config.fsync_mode == VolumeFsyncMode::RemoteDurable {
-            self.uploader.sync_durable()?;
-        }
-
-        let still_dirty: Vec<InodeId> = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache
-                .inodes
-                .iter()
-                .filter_map(|(&ino, entry)| entry.has_unpublished_state().then_some(ino))
-                .collect()
-        };
-        if !still_dirty.is_empty() {
-            return Err(VolumeClientError::InconsistentState(format!(
-                "dirty data remained after publish on inodes {still_dirty:?}"
-            )));
-        }
-
-        let mut leased_inodes: Vec<InodeId> = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache
-                .inodes
-                .iter()
-                .filter_map(|(&ino, entry)| entry.lease.is_some().then_some(ino))
-                .collect()
-        };
-        leased_inodes.sort_unstable();
-        for inode in leased_inodes {
-            let epoch_to_release = {
+        // Release every idle file lease.
+        if !transport_failed {
+            let mut leased_inodes: Vec<InodeId> = {
                 let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                cache.inodes.get(&inode).and_then(|e| {
-                    if e.open_write_handles == 0
-                        && e.writable_shared_mmaps == 0
-                        && e.local_locks.is_empty()
-                        && !e.has_unpublished_state()
-                    {
-                        e.lease.map(|l| l.epoch)
-                    } else {
-                        None
-                    }
-                })
+                cache
+                    .inodes
+                    .iter()
+                    .filter_map(|(&ino, entry)| entry.lease.is_some().then_some(ino))
+                    .collect()
             };
-            if let Some(epoch) = epoch_to_release {
-                let res = self.rpc(VolumeRequest::ReleaseLease { inode, epoch });
-                match res {
-                    Ok(VolumeResponse::Unit) => {}
-                    Ok(_) => return Err(VolumeClientError::UnexpectedResponse("Unit")),
-                    Err(err) if err.is_stale_lease_epoch() => {}
-                    Err(err) => return Err(err),
-                }
-                {
-                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = cache.inodes.get_mut(&inode)
-                        && entry.lease.map(|l| l.epoch) == Some(epoch)
-                    {
-                        entry.lease = None;
+            leased_inodes.sort_unstable();
+            for inode in leased_inodes {
+                if let Err(err) = self.maybe_release_idle_lease(inode) {
+                    let abort = is_transport_wide_failure(&err);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    if abort {
+                        break;
                     }
                 }
-                self.session.untrack_file_lease(inode);
             }
         }
 
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
+    }
+
+    /// Publish everything this mount holds unpublished (`sync_mount`) and release every idle
+    /// directory and file lease (`release_idle_leases`).
+    pub fn flush_all_and_release_idle(&self) -> Result<(), VolumeClientError> {
+        let _ = self.sync_mount()?;
+        self.release_idle_leases()
     }
 
     /// Drain already-queued (deferred and transport-pushed) recall notices without polling the
@@ -1399,9 +1459,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 let mut ids: Vec<InodeId> = cache
                     .inodes
                     .iter()
-                    .filter_map(|(&ino, entry)| {
-                        (!entry.unlinked && entry.has_unpublished_state()).then_some(ino)
-                    })
+                    .filter_map(|(&ino, entry)| entry.needs_publish().then_some(ino))
                     .collect();
                 ids.sort_unstable();
                 ids
@@ -1436,9 +1494,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             cache
                 .inodes
                 .iter()
-                .filter_map(|(&ino, entry)| {
-                    (!entry.unlinked && entry.has_unpublished_state()).then_some(ino)
-                })
+                .filter_map(|(&ino, entry)| entry.needs_publish().then_some(ino))
                 .collect()
         };
         let remaining_inodes = remaining_dirty_candidates
@@ -1574,6 +1630,11 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.inodes.get_mut(&inode) {
+                if entry.attr.kind == FileKind::Symlink {
+                    return Err(VolumeClientError::InvalidArgument(
+                        "cannot open symlink inode for data".into(),
+                    ));
+                }
                 let fast_ok = entry.created_under_dir_lease.is_some()
                     || (entry.has_active_exclusive_lease()
                         && flags.requested_lease != Some(LeaseMode::SharedWrite));
@@ -1671,6 +1732,11 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
 
         // Read-only open without an exclusive lease: revalidate metadata & extents from service.
         let (attr, extents) = self.fetch_getattr(inode)?;
+        if attr.kind == FileKind::Symlink {
+            return Err(VolumeClientError::InvalidArgument(
+                "cannot open symlink inode for data".into(),
+            ));
+        }
         let handle = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let entry = cache
@@ -2021,6 +2087,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 if open.flags.write {
                     entry.open_write_handles = entry.open_write_handles.saturating_sub(1);
                 }
+                entry.drop_unreferenced_unlinked_dirty();
                 entry.created_under_dir_lease.is_some()
             } else {
                 false
@@ -2039,7 +2106,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 cache
                     .inodes
                     .get(&inode)
-                    .is_some_and(|e| !e.unlinked && e.has_unpublished_state())
+                    .is_some_and(InodeCacheEntry::needs_publish)
             };
             if has_unpublished {
                 let _ = self.publish_inode_internal(inode, usize::MAX, false)?;
@@ -2103,7 +2170,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 // Locally created unpublished file with no in-flight batch flush: truncate directly
                 // in cache and record the explicit unpublished-size marker.
                 let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = cache.inodes.get_mut(&inode) {
+                if let Some(entry) = cache.inodes.get_mut(&inode)
+                    && entry.attr.kind == FileKind::Regular
+                {
                     entry.truncate_local(new_size);
                     entry.unpublished_size = true;
                     let now = now_unix_ms();
@@ -2191,6 +2260,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.inodes.get_mut(&inode) {
                 entry.writable_shared_mmaps = entry.writable_shared_mmaps.saturating_sub(1);
+                entry.drop_unreferenced_unlinked_dirty();
             }
         }
         self.maybe_release_idle_lease(inode)?;
@@ -2294,7 +2364,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     became_idle = entry.open_write_handles == 0
                         && entry.writable_shared_mmaps == 0
                         && entry.local_locks.is_empty()
-                        && !entry.has_unpublished_state();
+                        && !entry.needs_publish();
                 } else {
                     // Clear any local lock record when a recall is in flight (`recalling == true`)
                     // or the lease transitioned while we still send `Lock(Unlock)` to the service.
@@ -2316,7 +2386,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             cache
                 .inodes
                 .get(&inode)
-                .is_some_and(InodeCacheEntry::has_unpublished_state)
+                .is_some_and(InodeCacheEntry::needs_publish)
         };
         if has_unpublished {
             let _ = self.publish_inode_internal(inode, usize::MAX, false)?;
@@ -2792,7 +2862,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     epoch: lease.epoch,
                 });
             }
-            if entry.has_unpublished_state() {
+            if entry.needs_publish() {
                 let dirty_extents = entry
                     .dirty_pages
                     .iter()
@@ -2899,10 +2969,44 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         }
 
         let dir_leases = DirLeaseManager::new(config.dir_lease);
-        dir_leases.restore_from_snapshot(&state.held_dir_leases, &revoked_dirs);
+        dir_leases.restore_from_snapshot(&state.held_dir_leases, &revoked_dirs)?;
 
         let mut cache_state = VolumeCacheState::new();
         cache_state.next_handle = state.next_handle.max(1);
+
+        // Seed pending names before restoring dirty inodes and opening handles.
+        for dl in &state.held_dir_leases {
+            if revoked_dirs.contains(&dl.root_dir) {
+                continue;
+            }
+            for op in &dl.pending_ops {
+                if let DirBatchOp::Symlink {
+                    parent,
+                    name,
+                    inode,
+                    ..
+                }
+                | DirBatchOp::Mkdir {
+                    parent,
+                    name,
+                    inode,
+                    ..
+                }
+                | DirBatchOp::CreateFile {
+                    parent,
+                    name,
+                    inode,
+                    ..
+                } = op
+                    && let LocalLookupResult::Hit(attr) = dir_leases.lookup_local(*parent, name)
+                    && attr.inode == *inode
+                {
+                    cache_state
+                        .inodes
+                        .insert(*inode, InodeCacheEntry::new(attr, Vec::new()));
+                }
+            }
+        }
 
         // Rebuild dirty inodes.
         let mut restored_dirty_inodes = HashSet::new();
@@ -2966,7 +3070,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             }
         }
 
-        // Restore open handles and mark unpublished dir-lease files.
+        // Restore open handles.
         for oh in &state.open_handles {
             cache_state.handles.insert(
                 oh.handle,
@@ -2994,7 +3098,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 continue;
             }
             for op in &dl.pending_ops {
-                if let DirBatchOp::CreateFile { inode, .. } = op
+                if let DirBatchOp::CreateFile { inode, .. } | DirBatchOp::Symlink { inode, .. } = op
                     && let Some(entry) = cache_state.inodes.get_mut(inode)
                 {
                     entry.created_under_dir_lease = Some(dl.root_dir);
@@ -3012,6 +3116,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             reader,
             cache: Mutex::new(cache_state),
             dir_leases,
+            #[cfg(test)]
+            before_cache_insert: Mutex::new(None),
             recall_state: Mutex::new(LeaseRecallState::default()),
         };
         Ok((mount, revoked_leases))
@@ -3112,6 +3218,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             reader,
             cache: Mutex::new(cache_state),
             dir_leases,
+            #[cfg(test)]
+            before_cache_insert: Mutex::new(None),
             recall_state: Mutex::new(LeaseRecallState::default()),
         })
     }
@@ -3181,7 +3289,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             .entry(attr.inode)
             .and_modify(|e| {
                 e.attr = attr.clone();
-                if e.dirty_pages.is_empty() {
+                if !e.has_unpublished_state() {
                     e.local_size = attr.size;
                 }
             })
@@ -3338,32 +3446,29 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             self.flush_dir_batch(root_dir)?;
         }
 
-        // Check whether any dirty pages or an orphaned unpublished size marker exist and whether
-        // we hold a lease.
-        let (has_dirty, unpublished_size, unlinked, existing_epoch) = {
+        // Check whether any unpublished state exists and whether we hold a lease.
+        let (needs_publish, has_dirty, existing_epoch) = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = cache.inodes.get(&inode) else {
                 return Ok(PublishStats::default());
             };
             (
+                entry.needs_publish(),
                 entry.has_dirty_data(),
-                entry.unpublished_size,
-                entry.unlinked,
                 entry.lease.map(|l| l.epoch),
             )
         };
-        if !has_dirty {
-            if unpublished_size && !unlinked {
-                // This file's size was set locally under a directory lease that was lost before
-                // the file was ever published. Never send a size-changing RPC for it; leave
-                // `unpublished_size` set so `sync_mount` / `flush_all_and_release_idle` report
-                // the lost inode. Locally unlinked files still pending in an intact batch keep
-                // `unpublished_size` until `flush_dir_batch` commits `CreateFile`, so skip them.
-                return Err(VolumeClientError::InconsistentState(format!(
-                    "inode {inode} has unpublished local size after directory lease loss"
-                )));
-            }
+        if !needs_publish {
             return Ok(PublishStats::default());
+        }
+        if !has_dirty {
+            // `needs_publish()` is true without dirty pages only when `unpublished_size` is set
+            // on a non-unlinked file whose directory lease was lost before the file was ever
+            // published. Never send a size-changing RPC for it; leave `unpublished_size` set so
+            // `sync_mount` / `flush_all_and_release_idle` report the lost inode.
+            return Err(VolumeClientError::InconsistentState(format!(
+                "inode {inode} has unpublished local size after directory lease loss"
+            )));
         }
 
         // If unleased (e.g. clone-inherited dirty data or post-revocation dirty data), acquire
@@ -3803,7 +3908,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
     /// Release a file lease under `cache` -> `recall_state` only if no acquire is in flight for
     /// `inode`, no recall is active or waiting for `inode`, and the cached inode state permits it.
     ///
-    /// - `require_idle`: requires `open_write_handles == 0` and `!has_unpublished_state()` (used by
+    /// - `require_idle`: requires `open_write_handles == 0` and `!needs_publish()` (used by
     ///   `maybe_release_idle_lease` and `open`'s `fetch_getattr` error path). When `false`,
     ///   ephemeral-lease cleanup on publish failure (`publish_inode_internal` /
     ///   `release_ephemeral_lease`) is allowed despite dirty data or pre-existing open handles,
@@ -3827,8 +3932,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 Some(e) => {
                     let busy = e.writable_shared_mmaps > 0
                         || !e.local_locks.is_empty()
-                        || (require_idle
-                            && (e.open_write_handles > 0 || e.has_unpublished_state()));
+                        || (require_idle && (e.open_write_handles > 0 || e.needs_publish()));
                     if busy {
                         None
                     } else {
@@ -3949,7 +4053,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             if let Some(entry) = cache.inodes.get_mut(&inode)
                 && entry.lease.is_some_and(|l| l.epoch <= epoch)
             {
-                if entry.has_unpublished_state() || entry.lease.is_some_and(|l| l.epoch < epoch) {
+                if entry.needs_publish() || entry.lease.is_some_and(|l| l.epoch < epoch) {
                     entry.mark_lease_revoked_preserve_dirty();
                 } else {
                     entry.lease = None;
@@ -3960,6 +4064,30 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         self.send_pending_release(item)
     }
 
+    /// Release the directory lease on `dir_inode` if its pending batch is empty, it is not
+    /// flushing or draining, and no acquire or recall is active/waiting for it.
+    fn maybe_release_idle_dir_lease(&self, dir_inode: InodeId) -> Result<(), VolumeClientError> {
+        let target = LeaseTarget::Dir(dir_inode);
+        let removed = self
+            .dir_leases
+            .try_remove_if_empty_batch(dir_inode, |epoch| {
+                let mut rs = self.recall_state.lock().unwrap_or_else(|e| e.into_inner());
+                if rs.has_conflicting_in_flight_acquire(target)
+                    || rs.has_conflicting_active_recall(target)
+                    || rs.has_conflicting_waiting_recall(target)
+                {
+                    return false;
+                }
+                rs.pending_releases
+                    .insert(PendingRelease::Dir { dir_inode, epoch });
+                true
+            });
+        if let Some((epoch, removed_files)) = removed {
+            let _ = self.finish_release_dir_lease_epoch(dir_inode, epoch, removed_files)?;
+        }
+        Ok(())
+    }
+
     fn release_dir_lease_epoch(
         &self,
         dir_inode: InodeId,
@@ -3968,6 +4096,16 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         let item = PendingRelease::Dir { dir_inode, epoch };
         self.record_pending_release(item);
         let removed_files = self.dir_leases.remove_lease_if_epoch(dir_inode, epoch);
+        self.finish_release_dir_lease_epoch(dir_inode, epoch, removed_files)
+    }
+
+    fn finish_release_dir_lease_epoch(
+        &self,
+        dir_inode: InodeId,
+        epoch: DirLeaseEpoch,
+        removed_files: Vec<InodeId>,
+    ) -> Result<ReleaseOutcome, VolumeClientError> {
+        let item = PendingRelease::Dir { dir_inode, epoch };
         self.session.untrack_dir_lease_epoch(dir_inode, epoch);
         if !removed_files.is_empty() {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -4109,6 +4247,7 @@ fn now_unix_ms() -> u64 {
 
 fn placeholder_regular_attr(inode: InodeId) -> InodeAttr {
     InodeAttr {
+        symlink_target: None,
         inode,
         parent: 1,
         kind: FileKind::Regular,

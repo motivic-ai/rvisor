@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rvisor_protocol::JobId;
 use rvisor_ring::{RingConfig, RingPairConfig};
 use rvisor_worker_data::{
     LocalMultiReaderQueue, WorkerDataConfig, WorkerDataDaemon, create_local_shm_queue,
@@ -379,9 +380,13 @@ fn bench_warden_daemon_ring_throughput_and_rtt() {
     .unwrap();
     let handle = daemon.start_unix(&sock).unwrap();
 
-    let mut client =
-        WardenDataClient::connect_unix_with_config(&sock, 1, 4096, Some(Duration::from_secs(10)))
-            .unwrap();
+    let mut client = WardenDataClient::connect_unix_with_config(
+        &sock,
+        JobId::new(0, 1),
+        4096,
+        Some(Duration::from_secs(10)),
+    )
+    .unwrap();
 
     // Baseline Ping RTT.
     let ping_iters: usize = if cfg!(debug_assertions) { 200 } else { 20_000 };
@@ -534,9 +539,13 @@ fn bench_warden_daemon_ring_throughput_and_rtt() {
         thread::sleep(Duration::from_millis(5));
     }
 
-    let mut xclient =
-        WardenDataClient::connect_unix_with_config(&xsock, 2, 4096, Some(Duration::from_secs(10)))
-            .unwrap();
+    let mut xclient = WardenDataClient::connect_unix_with_config(
+        &xsock,
+        JobId::new(0, 2),
+        4096,
+        Some(Duration::from_secs(10)),
+    )
+    .unwrap();
 
     for _ in 0..100 {
         xclient.ping().unwrap();

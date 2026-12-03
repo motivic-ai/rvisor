@@ -15,7 +15,7 @@ use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, AF_UNSPEC, DeferredActions, MsgFlags, SOCK_DGRAM, net_errno,
 };
-use rvisor_kernel_net::addr::{SandboxId, SandboxNetworkIdentity};
+use rvisor_kernel_net::addr::{JobId, SandboxNetworkIdentity};
 use rvisor_kernel_net::iface::{DEFAULT_ETH0_MTU, InterfaceTable, LO_IFINDEX, RT_TABLE_MAIN};
 use rvisor_kernel_net::netlink::NetlinkAddr;
 use rvisor_kernel_net::netlink::wire::{
@@ -31,7 +31,7 @@ use rvisor_kernel_net::netlink::wire::{
 use rvisor_kernel_net::vfs_seam::{NetlinkSocketId, NetlinkTable};
 
 fn test_ifaces() -> InterfaceTable {
-    let ident = SandboxNetworkIdentity::new_default(SandboxId::new(1, 77));
+    let ident = SandboxNetworkIdentity::new_default(JobId::new(1, 77));
     InterfaceTable::new_sandbox_default(ident, DEFAULT_ETH0_MTU)
 }
 
@@ -764,7 +764,7 @@ fn netlink_overlay_enforces_capacity_caps_and_survives_clone_and_partial_eq() {
     assert_ne!(ifaces, baseline);
     assert_eq!(InterfaceTable::restore_resume(&ifaces.snapshot()), ifaces);
 
-    ifaces.renumber_for_clone(SandboxId::new(2, 99));
+    ifaces.renumber_for_clone(JobId::new(2, 99));
     assert!(
         ifaces
             .nl_addrs(AF_INET as u8)

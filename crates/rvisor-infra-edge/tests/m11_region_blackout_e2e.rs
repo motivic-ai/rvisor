@@ -31,6 +31,7 @@ use rvisor_infra_edge::blackout::{
     extract_job_id_from_data_ipv6, extract_job_id_from_ipv6, parse_region_status_list_json,
 };
 use rvisor_infra_edge::control_stream::{DEFAULT_CONTROL_PREFIX_48, derive_control_ipv6};
+use rvisor_infra_edge::crypto::derive_relay_subkey;
 use rvisor_infra_edge::packet::build_ipv4_udp_packet;
 use rvisor_infra_edge::port_blocks::{PoolConfig, PoolId, ReplicatedPortBlockGroup};
 use rvisor_infra_edge::router::{
@@ -39,13 +40,12 @@ use rvisor_infra_edge::router::{
     SandboxLocation, configure_udp_socket_buffers as configure_edge_udp_socket_buffers,
 };
 use rvisor_infra_edge::tunnel::{
-    AeadEnvelopePrefix, TunnelFlags, TunnelHeader, seal_hairpin_frame,
+    RelayEnvelopePrefix, TunnelFlags, TunnelHeader, seal_hairpin_frame,
 };
 use rvisor_infra_log::raft::{ClusterConfig, NodeId, RaftConfig, WalDurability};
 use rvisor_kernel_net::abi::{AF_INET, SandboxEpoch};
 use rvisor_kernel_net::addr::{
-    DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, JobId as NetJobId, SandboxId,
-    SandboxNetworkIdentity,
+    DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, JobId as NetJobId, SandboxNetworkIdentity,
 };
 use rvisor_kernel_net::nat::EgressPortBlock;
 use rvisor_kernel_net::stack::NetStack;
@@ -272,7 +272,7 @@ impl MultiRegionInternetPeer {
             EDGE_DEFAULT_UDP_SOCKET_BUF_BYTES,
         );
         let ident = SandboxNetworkIdentity::new(
-            SandboxId::new(99, 1),
+            NetJobId::new(99, 1),
             DEFAULT_PRIVATE_PREFIX,
             DEFAULT_CONTROL_PREFIX,
             peer_ipv4,
@@ -1050,10 +1050,10 @@ fn m11_rescheduled_spot_job_cuts_over_to_healthy_region_and_drains_blackout_ip_p
     );
     let rogue_frame = seal_hairpin_frame(
         &rogue_hdr,
-        &key_a_to_b,
-        AeadEnvelopePrefix {
+        &derive_relay_subkey(&key_a_to_b, region_a, region_b, 1, &[0xde; 16]),
+        RelayEnvelopePrefix {
             key_id: 1,
-            nonce_salt: 0xdead_beef,
+            sender: [0xde; 16],
             seq: 99,
         },
         &rogue_inner,
@@ -1298,10 +1298,10 @@ fn m11_safe_recovery_at_higher_epoch_requires_fresh_keys_and_fences_pre_blackout
     );
     let stale_frame = seal_hairpin_frame(
         &stale_hdr,
-        &key_a_to_b_v1,
-        AeadEnvelopePrefix {
+        &derive_relay_subkey(&key_a_to_b_v1, region_a, region_b, 1, &[0x12; 16]),
+        RelayEnvelopePrefix {
             key_id: 1,
-            nonce_salt: 0x1234_5678,
+            sender: [0x12; 16],
             seq: 1,
         },
         &stale_inner,

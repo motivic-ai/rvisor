@@ -278,6 +278,7 @@ fn classify_outbound_frame(frame: &[u8]) -> OutboundVolumeFrame {
             | VolumeRequest::Setattr { .. }
             | VolumeRequest::Create { .. }
             | VolumeRequest::Mkdir { .. }
+            | VolumeRequest::Symlink { .. }
             | VolumeRequest::Unlink { .. }
             | VolumeRequest::Rename { .. }
             | VolumeRequest::Truncate { .. }
@@ -1068,6 +1069,7 @@ mod tests {
                 tenant_id: 0,
                 job_id: JobId::new(1, 1),
                 placement_epoch: PlacementEpoch(1),
+                client_instance: 0,
                 held_leases: Vec::new(),
             },
         )

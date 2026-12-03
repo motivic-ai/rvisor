@@ -97,29 +97,29 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
         snap_lower = "bb" * 32
 
         def handler(rec: dict[str, Any]) -> tuple[int, str, str]:
-            if rec["method"] == "GET" and rec["path"] == "/v1/sandboxes/0:1":
+            if rec["method"] == "GET" and rec["path"] == "/v1/sandboxes/job-0000000000000001":
                 return (
                     200,
                     "application/json",
                     json.dumps(
                         {
-                            "job_id": "0:1",
+                            "job_id": "job-0000000000000001",
                             "state": "stopped",
                             "last_snapshot": snap_hex,
                         }
                     ),
                 )
-            if rec["method"] == "GET" and rec["path"] == "/v1/sandboxes/0:2":
+            if rec["method"] == "GET" and rec["path"] == "/v1/sandboxes/job-0000000000000002":
                 return (
                     200,
                     "application/json",
-                    json.dumps({"job_id": "0:2", "state": "running"}),
+                    json.dumps({"job_id": "job-0000000000000002", "state": "running"}),
                 )
-            if rec["method"] == "GET" and rec["path"] == "/v1/sandboxes/0:3":
+            if rec["method"] == "GET" and rec["path"] == "/v1/sandboxes/job-0000000000000003":
                 return (
                     200,
                     "text/plain",
-                    f"job_id=0:3\nstate=stopped\nlast_snapshot={snap_upper}\n",
+                    f"job_id=job-0000000000000003\nstate=stopped\nlast_snapshot={snap_upper}\n",
                 )
             if rec["method"] == "GET" and rec["path"] == "/v1/sandboxes":
                 return (
@@ -129,12 +129,12 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
                         {
                             "sandboxes": [
                                 {
-                                    "job_id": "0:1",
+                                    "job_id": "job-0000000000000001",
                                     "state": "stopped",
                                     "last_snapshot": snap_hex,
                                 },
                                 {
-                                    "job_id": "0:2",
+                                    "job_id": "job-0000000000000002",
                                     "state": "running",
                                     "last_snapshot": None,
                                 },
@@ -146,19 +146,19 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
 
         with _MockApiServer(handler) as srv:
             with Client(srv.url, keep_alive=False) as client:
-                stopped = client.get_sandbox("0:1")
+                stopped = client.get_sandbox("job-0000000000000001")
                 self.assertEqual(stopped.state, "stopped")
                 self.assertEqual(stopped.last_snapshot, snap_hex)
                 stopped_dict = stopped.to_dict()
                 self.assertEqual(stopped_dict["last_snapshot"], snap_hex)
                 self.assertEqual(SandboxInfo.from_dict(stopped_dict), stopped)
 
-                running = client.get_sandbox("0:2")
+                running = client.get_sandbox("job-0000000000000002")
                 self.assertIsNone(running.last_snapshot)
                 self.assertNotIn("last_snapshot", running.to_dict())
                 self.assertEqual(SandboxInfo.from_dict(running.to_dict()), running)
 
-                kv_stopped = client.get_sandbox("0:3")
+                kv_stopped = client.get_sandbox("job-0000000000000003")
                 self.assertEqual(kv_stopped.last_snapshot, snap_lower)
 
                 listed = client.list_sandboxes()
@@ -166,15 +166,15 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
                 self.assertEqual(listed[0].last_snapshot, snap_hex)
                 self.assertIsNone(listed[1].last_snapshot)
 
-                sb = Sandbox.from_id("0:1", client=client)
+                sb = Sandbox.from_id("job-0000000000000001", client=client)
                 self.assertEqual(sb.last_snapshot, snap_hex)
 
         with self.assertRaises(ValueError):
             SandboxInfo.from_dict(
-                {"job_id": "0:9", "state": "stopped", "last_snapshot": "not-hex"}
+                {"job_id": "job-0000000000000009", "state": "stopped", "last_snapshot": "not-hex"}
             )
         with self.assertRaises(ValueError):
-            SandboxInfo.from_dict({"job_id": "0:9", "state": "stopped", "last_snapshot": 123})
+            SandboxInfo.from_dict({"job_id": "job-0000000000000009", "state": "stopped", "last_snapshot": 123})
 
     def test_delete_snapshot_success_tenant_id_plain_text_and_404(self) -> None:
         digest_a = "aa" * 32
@@ -287,39 +287,39 @@ class Phase2ApiSnapshotsTests(unittest.TestCase):
                 return (
                     201,
                     "application/json",
-                    json.dumps({"job_id": "0:7", "state": "running"}),
+                    json.dumps({"job_id": "job-0000000000000007", "state": "running"}),
                 )
             return (404, "application/json", json.dumps({"error": "not_found"}))
 
         with _MockApiServer(handler) as srv:
             with Client(srv.url, keep_alive=False) as client:
                 # 1. Client.resume_sandbox without manifest_digest.
-                info1 = client.resume_sandbox("0:7")
-                self.assertEqual(info1.job_id, "0:7")
+                info1 = client.resume_sandbox("job-0000000000000007")
+                self.assertEqual(info1.job_id, "job-0000000000000007")
                 self.assertEqual(info1.state, "running")
 
-                # 2. Client.create_sandbox(mode="resume", job_id="0:7") without manifest_digest.
-                info2 = client.create_sandbox(mode=CreateMode.RESUME, job_id="0:7")
-                self.assertEqual(info2.job_id, "0:7")
+                # 2. Client.create_sandbox(mode="resume", job_id="job-0000000000000007") without manifest_digest.
+                info2 = client.create_sandbox(mode=CreateMode.RESUME, job_id="job-0000000000000007")
+                self.assertEqual(info2.job_id, "job-0000000000000007")
 
-                # 3. High-level Sandbox.resume("0:7") without manifest_digest.
-                sb = Sandbox.resume("0:7", client=client)
-                self.assertEqual(sb.id, "0:7")
+                # 3. High-level Sandbox.resume("job-0000000000000007") without manifest_digest.
+                sb = Sandbox.resume("job-0000000000000007", client=client)
+                self.assertEqual(sb.id, "job-0000000000000007")
 
                 # 4. Explicit manifest_digest is still forwarded when provided.
-                info4 = client.resume_sandbox("0:7", manifest_digest=explicit_hex)
-                self.assertEqual(info4.job_id, "0:7")
+                info4 = client.resume_sandbox("job-0000000000000007", manifest_digest=explicit_hex)
+                self.assertEqual(info4.job_id, "job-0000000000000007")
 
             self.assertEqual(len(srv.recorded), 4)
             for idx in (0, 1, 2):
                 payload = json.loads(srv.recorded[idx]["body"])
                 self.assertEqual(payload["mode"], "resume")
-                self.assertEqual(payload["job_id"], "0:7")
+                self.assertEqual(payload["job_id"], "job-0000000000000007")
                 self.assertNotIn("manifest_digest", payload)
 
             payload4 = json.loads(srv.recorded[3]["body"])
             self.assertEqual(payload4["mode"], "resume")
-            self.assertEqual(payload4["job_id"], "0:7")
+            self.assertEqual(payload4["job_id"], "job-0000000000000007")
             self.assertEqual(payload4["manifest_digest"], explicit_hex)
 
 

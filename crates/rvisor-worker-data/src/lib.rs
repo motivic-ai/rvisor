@@ -13,7 +13,7 @@
 //! - [`daemon`]: Multi-session Unix-socket `SCM_RIGHTS` + `SO_PEERCRED` relay daemon
 //!   ([`WorkerDataDaemon`], [`WorkerDataHandle`], [`UpstreamDataRelay`], and
 //!   [`run_data_relay_main`] for `rvisor-worker --personality data`).
-//! - [`proto`]: Compact `"RVDR"` v1 binary framing over `rvisor_ring::RingPair`.
+//! - [`proto`]: Compact `"RVDR"` v2 binary framing over `rvisor_ring::RingPair`.
 
 pub mod daemon;
 pub mod error;
@@ -37,13 +37,14 @@ pub use mtls::{
     build_data_upstream_client_tls, parse_server_name,
 };
 pub use proto::{
-    BatchSliceIter, DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_ITERS,
-    DataResponse, FrameHeader, MAX_BATCH_ITEMS, MAX_NAME_LEN, MIN_WORKER_DATA_PROTO_VERSION,
-    QueueDelivery, RVDR_HEADER_LEN, RequestFrameView, RequestView, RingEntry, SeekTarget,
-    WORKER_DATA_MAGIC, WORKER_DATA_PROTO_VERSION, default_data_ring_pair_config,
-    is_supported_proto_version, negotiate_version,
+    BatchSliceIter, DEFAULT_DATA_MAX_MSG_LEN, DEFAULT_DATA_RING_CAPACITY, DEFAULT_DATA_SPIN_BUDGET,
+    DEFAULT_DATA_SPIN_ITERS, DataResponse, FrameHeader, MAX_BATCH_ITEMS, MAX_NAME_LEN,
+    MIN_WORKER_DATA_PROTO_VERSION, QueueDelivery, RVDR_HEADER_LEN, RequestFrameView, RequestView,
+    RingEntry, SeekTarget, WORKER_DATA_MAGIC, WORKER_DATA_PROTO_VERSION,
+    default_data_ring_pair_config, is_supported_proto_version, negotiate_version,
 };
 pub use rvisor_lease::FencingToken;
+pub use rvisor_protocol::JobId;
 pub use rvisor_ring::RingConfig;
 pub use shm_queue::{
     DEFAULT_SHM_QUEUE_MAX_MSG_LEN, DEFAULT_SHM_QUEUE_RING_CAPACITY, DEFAULT_SHM_QUEUE_SPIN_ITERS,

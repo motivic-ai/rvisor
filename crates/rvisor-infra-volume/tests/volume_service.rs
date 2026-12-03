@@ -485,6 +485,7 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
             epoch,
             ino_start,
             ino_count,
+            ..
         } => (epoch, ino_start, ino_count),
         other => panic!("unexpected: {other:?}"),
     };
@@ -516,6 +517,36 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
     let file1_ino = ino_start + 1;
     let file2_ino = ino_start + 2;
     let data1 = b"created-under-dir-lease-nested".to_vec();
+    let link = |inode, name: &str, target: &[u8]| DirBatchOp::Symlink {
+        parent: sub_ino,
+        inode,
+        name: name.into(),
+        target: target.to_vec(),
+        mode: 0o777,
+        uid: 0,
+        gid: 0,
+        mtime_unix_ms: 10_002,
+    };
+    for target in [b"a\0b".to_vec(), vec![b'x'; 4096]] {
+        let bad_batch = VolumeRequest::PublishDirBatch {
+            dir_inode: dir_a,
+            epoch: dir_ep,
+            ops: vec![DirBatchOp::Symlink {
+                parent: dir_a,
+                inode: ino_start,
+                name: "bad-link".into(),
+                target,
+                mode: 0o777,
+                uid: 0,
+                gid: 0,
+                mtime_unix_ms: 10_002,
+            }],
+        };
+        assert!(matches!(
+            call(&svc, sess_a, 31, bad_batch),
+            Err(VolumeError::InvalidArgument(_))
+        ));
+    }
     let batch1 = call(
         &svc,
         sess_a,
@@ -533,6 +564,7 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
                     gid: 0,
                     mtime_unix_ms: 10_002,
                 },
+                link(ino_start + 3, "relative", b"../../x"),
                 DirBatchOp::CreateFile {
                     parent: sub_ino,
                     inode: file1_ino,
@@ -548,7 +580,7 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
         },
     )
     .unwrap();
-    assert_eq!(batch1, VolumeResponse::PublishDirBatch { applied: 2 });
+    assert_eq!(batch1, VolumeResponse::PublishDirBatch { applied: 3 });
 
     // Nested dir `sub` is automatically leased to Job A: Job B's Lookup, Readdir, and Getattr
     // on BOTH `dir_a` and `sub` trigger DirRecall and return DirLeasePendingRecall!
@@ -594,17 +626,20 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
         VolumeRequest::PublishDirBatch {
             dir_inode: dir_a,
             epoch: dir_ep,
-            ops: vec![DirBatchOp::CreateFile {
-                parent: dir_a,
-                inode: file2_ino,
-                name: "top.txt".into(),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                extents: vec![put_extent(&*store, 0, &data2)],
-                size: data2.len() as u64,
-                mtime_unix_ms: 10_005,
-            }],
+            ops: vec![
+                link(ino_start + 4, "absolute", b"/etc/passwd"),
+                DirBatchOp::CreateFile {
+                    parent: dir_a,
+                    inode: file2_ino,
+                    name: "top.txt".into(),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    extents: vec![put_extent(&*store, 0, &data2)],
+                    size: data2.len() as u64,
+                    mtime_unix_ms: 10_005,
+                },
+            ],
         },
     )
     .unwrap();
@@ -628,6 +663,26 @@ fn directory_leases_nested_dirs_recall_and_opposed_renames() {
     assert_eq!(names, vec!["sub", "top.txt"]);
     assert_eq!(svc.read_file_bytes(vol, file1_ino).unwrap(), data1);
     assert_eq!(svc.read_file_bytes(vol, file2_ino).unwrap(), data2);
+
+    for (name, target) in [
+        ("relative", b"../../x".as_slice()),
+        ("absolute", b"/etc/passwd"),
+    ] {
+        let VolumeResponse::Attr { attr } = call(
+            &svc,
+            sess_b,
+            0,
+            VolumeRequest::Lookup {
+                parent: sub_ino,
+                name: name.into(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected symlink")
+        };
+        assert_eq!(attr.kind, rvisor_infra_volume::FileKind::Symlink);
+        assert_eq!(attr.symlink_target.as_deref(), Some(target));
+    }
 
     // Cycle detection on Rename: moving `dir_a` into its own descendant `sub` MUST fail!
     let loop_err = call(
@@ -2741,6 +2796,7 @@ fn tcp_and_unix_wire_server_roundtrip() {
                 tenant_id: 0,
                 job_id: job(42),
                 placement_epoch: PlacementEpoch(1),
+                client_instance: 0,
                 held_leases: vec![],
             },
         )
@@ -3886,6 +3942,172 @@ fn open_session_enforces_volume_tenant_isolation_and_replay() {
 }
 
 #[test]
+fn symlink_target_bounds_ownership_quota_snapshot_and_wal_replay() {
+    let dir = TempDir::new("symlink-wal");
+    let clock = Arc::new(ManualClock::new(100));
+    let (store, log, svc) = make_service(&dir, clock.clone(), None, VolumeServiceConfig::default());
+    svc.create_volume(
+        1,
+        VolumeConfig {
+            max_bytes: 4095,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let (session, _, _) = svc
+        .open_session(1, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    let create = |name: &str, target: Vec<u8>| VolumeRequest::Symlink {
+        parent: ROOT_INODE,
+        name: name.into(),
+        target,
+        mode: 0o777,
+        uid: 12,
+        gid: 34,
+    };
+    for (seq, target) in [vec![], vec![b'x'; 4096], b"a\0b".to_vec()]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(matches!(
+            call(&svc, session, seq as u64 + 1, create("link", target)),
+            Err(VolumeError::InvalidArgument(_))
+        ));
+    }
+    let target = vec![0xff; 4095];
+    let VolumeResponse::Attr { attr } =
+        call(&svc, session, 4, create("link", target.clone())).unwrap()
+    else {
+        panic!("expected symlink attributes")
+    };
+    assert_eq!(attr.kind, rvisor_infra_volume::FileKind::Symlink);
+    assert_eq!(
+        (attr.uid, attr.gid, attr.size, attr.nlink),
+        (12, 34, 4095, 1)
+    );
+    for (seq, mode, size) in [(5, Some(0o600), None), (6, None, Some(1))] {
+        assert!(matches!(
+            call(
+                &svc,
+                session,
+                seq,
+                VolumeRequest::Setattr {
+                    inode: attr.inode,
+                    mode,
+                    size,
+                    uid: None,
+                    gid: None,
+                    atime_unix_ms: None,
+                    mtime_unix_ms: None
+                }
+            ),
+            Err(VolumeError::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        call(&svc, session, 7, create("link", vec![1])),
+        Err(VolumeError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        call(&svc, session, 8, create("more", vec![1])),
+        Err(VolumeError::QuotaExceeded { .. })
+    ));
+    for key in ["link", "link/child"] {
+        let result = call(
+            &svc,
+            0,
+            0,
+            VolumeRequest::ImportBucketPrefix {
+                volume_id: 1,
+                grant_id: 1,
+                bucket: "bucket".into(),
+                prefix: String::new(),
+                target_dir: ROOT_INODE,
+                objects: vec![rvisor_infra_volume::ImportedBucketObject {
+                    key: key.into(),
+                    size: 0,
+                    pin: ExternalPin::ETag("empty".into()),
+                    mtime_unix_ms: 100,
+                }],
+                eager: false,
+            },
+        );
+        if key == "link" {
+            assert!(matches!(result, Err(VolumeError::AlreadyExists(_))));
+        } else {
+            assert!(matches!(result, Err(VolumeError::NotDir(_))));
+        }
+    }
+    let VolumeResponse::Attr { attr: expected } = call(
+        &svc,
+        session,
+        9,
+        VolumeRequest::Setattr {
+            inode: attr.inode,
+            mode: None,
+            size: None,
+            uid: Some(56),
+            gid: Some(78),
+            mtime_unix_ms: Some(432),
+            atime_unix_ms: Some(123),
+        },
+    )
+    .unwrap() else {
+        panic!("expected updated symlink attributes")
+    };
+    assert_eq!(
+        (
+            expected.uid,
+            expected.gid,
+            expected.mtime_unix_ms,
+            expected.atime_unix_ms
+        ),
+        (56, 78, 432, 123)
+    );
+    assert_eq!(expected.symlink_target.as_deref(), Some(target.as_slice()));
+    let (_, root, _) = svc.snapshot_volume(1, false).unwrap();
+    let (tree, _) = VolumeTreeSnapshot::load(&*store, root).unwrap();
+    let node = &tree.inodes[&attr.inode];
+    assert_eq!(node.attr, expected);
+    assert!(node.extents.is_empty() && node.entries.is_empty());
+    let mut legacy = store.get_index(&root).unwrap();
+    legacy.payload[..2].copy_from_slice(&1u16.to_le_bytes());
+    let (old_root, _) = store.put_index(&legacy).unwrap();
+    assert!(matches!(
+        VolumeTreeSnapshot::load(&*store, old_root),
+        Err(VolumeError::Wire(WireError::UnsupportedVersion(1)))
+    ));
+    drop((svc, log, store));
+
+    let (_, _, reopened) = make_service(&dir, clock, None, VolumeServiceConfig::default());
+    assert_eq!(
+        call(
+            &reopened,
+            session,
+            10,
+            VolumeRequest::Lookup {
+                parent: ROOT_INODE,
+                name: "link".into(),
+            }
+        )
+        .unwrap(),
+        VolumeResponse::Attr { attr: expected }
+    );
+    call(
+        &reopened,
+        session,
+        11,
+        VolumeRequest::Unlink {
+            parent: ROOT_INODE,
+            name: "link".into(),
+            is_dir: false,
+        },
+    )
+    .unwrap();
+    call(&reopened, session, 12, create("replacement", target)).unwrap();
+}
+
+#[test]
 fn local_wal_refuses_v1_log_command_at_startup() {
     let dir = TempDir::new("local-wal-v1");
     let store = Arc::new(LocalDirStore::open(dir.path().join("blobs")).unwrap());
@@ -4059,4 +4281,1684 @@ fn rename_returns_moved_inode_attr_across_normal_noop_dedupe_and_wal_replay() {
         other => panic!("expected cached Attr after WAL replay, got {other:?}"),
     };
     assert_eq!(replayed_dedupe, moved);
+}
+
+#[test]
+fn open_session_preserves_applied_seqs_only_for_same_instance_and_same_epoch() {
+    let store = Arc::new(rvisor_blob::MemoryStore::new());
+    let log = Arc::new(LocalWalVolumeLog::in_memory());
+    let clock = Arc::new(ManualClock::new(10_000));
+    let cfg = VolumeServiceConfig {
+        max_session_dedup_entries: 4,
+        ..VolumeServiceConfig::default()
+    };
+    let svc = VolumeService::open(store, log, clock, None, cfg).unwrap();
+
+    let vol_id = 777u64;
+    svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
+    let j = job(42);
+    let inst_a = 0x1111_2222_3333_4444u64;
+    let inst_b = 0x5555_6666_7777_8888u64;
+
+    let (s1, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(1), inst_a, vec![])
+        .unwrap();
+
+    // Commit Create (seq 1), Rename (seq 2), Unlink (seq 3).
+    let created = match call(
+        &svc,
+        s1,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "a.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let renamed = match call(
+        &svc,
+        s1,
+        2,
+        VolumeRequest::Rename {
+            old_parent: ROOT_INODE,
+            old_name: "a.txt".into(),
+            new_parent: ROOT_INODE,
+            new_name: "b.txt".into(),
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    assert_eq!(renamed.inode, created.inode);
+    assert!(matches!(
+        call(
+            &svc,
+            s1,
+            3,
+            VolumeRequest::Unlink {
+                parent: ROOT_INODE,
+                name: "b.txt".into(),
+                is_dir: false,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Unit
+    ));
+
+    // 1. Reopen with SAME client_instance and SAME placement_epoch -> keeps applied_seqs!
+    let (s2, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(1), inst_a, vec![])
+        .unwrap();
+    assert_ne!(s2, s1);
+    assert_eq!(
+        call(
+            &svc,
+            s2,
+            1,
+            VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "a.txt".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Attr {
+            attr: created.clone()
+        }
+    );
+    assert_eq!(
+        call(
+            &svc,
+            s2,
+            2,
+            VolumeRequest::Rename {
+                old_parent: ROOT_INODE,
+                old_name: "a.txt".into(),
+                new_parent: ROOT_INODE,
+                new_name: "b.txt".into(),
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Attr {
+            attr: renamed.clone()
+        }
+    );
+    assert!(matches!(
+        call(
+            &svc,
+            s2,
+            3,
+            VolumeRequest::Unlink {
+                parent: ROOT_INODE,
+                name: "b.txt".into(),
+                is_dir: false,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Unit
+    ));
+
+    // 2. Eviction past max_session_dedup_entries (4): push seqs 4, 5 so seq 1 is evicted
+    //    while seqs 2..=5 stay cached across another same-instance same-epoch reopen.
+    let f4 = match call(
+        &svc,
+        s2,
+        4,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "keep4.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let _ = call(
+        &svc,
+        s2,
+        5,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "keep5.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap();
+    let (s3, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(1), inst_a, vec![])
+        .unwrap();
+    // Seq 4 is still cached; seq 1 was evicted so replaying seq 1 re-executes and creates a new inode!
+    assert_eq!(
+        call(
+            &svc,
+            s3,
+            4,
+            VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: "keep4.txt".into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Attr { attr: f4.clone() }
+    );
+    let evicted_reexec = match call(
+        &svc,
+        s3,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "a.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr on evicted seq re-execution, got {other:?}"),
+    };
+    assert_ne!(
+        evicted_reexec.inode, created.inode,
+        "evicted seq must execute anew rather than returning stale cached reply"
+    );
+
+    // 3. Reopen with DIFFERENT client_instance at SAME placement_epoch -> starts empty!
+    let (s4, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(1), inst_b, vec![])
+        .unwrap();
+    let err_diff_inst = call(
+        &svc,
+        s4,
+        4,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "keep4.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_diff_inst, VolumeError::AlreadyExists(_)),
+        "different client_instance must start with empty applied_seqs, got {err_diff_inst:?}"
+    );
+
+    // 4. Reopen with SAME client_instance at NEWER placement_epoch -> starts empty!
+    let _ = call(
+        &svc,
+        s4,
+        10,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "epoch1.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap();
+    let (s5, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(2), inst_b, vec![])
+        .unwrap();
+    let err_new_epoch = call(
+        &svc,
+        s5,
+        10,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "epoch1.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_new_epoch, VolumeError::AlreadyExists(_)),
+        "newer placement_epoch must start with empty applied_seqs, got {err_new_epoch:?}"
+    );
+
+    // 5. Reopen with client_instance == 0 never inherits applied_seqs even at same epoch.
+    let (s6, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(2), 0, vec![])
+        .unwrap();
+    let _ = call(
+        &svc,
+        s6,
+        20,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "zero_inst.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap();
+    let (s7, _, _) = svc
+        .open_session_with_instance(vol_id, 0, j, PlacementEpoch(2), 0, vec![])
+        .unwrap();
+    let err_zero_inst = call(
+        &svc,
+        s7,
+        20,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "zero_inst.txt".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_zero_inst, VolumeError::AlreadyExists(_)),
+        "client_instance == 0 must not inherit applied_seqs, got {err_zero_inst:?}"
+    );
+}
+
+#[test]
+fn pause_ends_on_newer_epoch_open_session_keeps_same_epoch_and_prunes_on_tick() {
+    use rvisor_infra_volume::Clock;
+    let store = Arc::new(rvisor_blob::MemoryStore::new());
+    let log = Arc::new(LocalWalVolumeLog::in_memory());
+    let clock = Arc::new(ManualClock::new(10_000));
+    let cfg = VolumeServiceConfig::default();
+    let silence_ms = cfg.recall_silence_ms;
+    let svc =
+        VolumeService::open(store.clone(), log.clone(), clock.clone(), None, cfg.clone()).unwrap();
+
+    let vol_id = 778u64;
+    svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
+    let job_a = job(101);
+    let job_b = job(102);
+    let job_c = job(103);
+    let job_d = job(104);
+
+    let (sess_a1, _, _) = svc
+        .open_session(vol_id, 0, job_a, PlacementEpoch(2), vec![])
+        .unwrap();
+    let (sess_b, _, _) = svc
+        .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+
+    let f1 = match call(
+        &svc,
+        sess_a1,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "pause_file1.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let f2 = match call(
+        &svc,
+        sess_a1,
+        2,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "pause_file2.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+
+    // Job A holds Exclusive lease on f1 and announces a 60s pause under epoch 2.
+    assert!(matches!(
+        call(
+            &svc,
+            sess_a1,
+            3,
+            VolumeRequest::AcquireLease {
+                inode: f1.inode,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+    call(
+        &svc,
+        sess_a1,
+        4,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: 10_000 + 60_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(svc.pause_entry(job_a), Some((70_000, PlacementEpoch(2))));
+
+    // 1. OpenSession at the SAME epoch (2) MUST keep the pause.
+    let (_sess_a2, _, _) = svc
+        .open_session(vol_id, 0, job_a, PlacementEpoch(2), vec![])
+        .unwrap();
+    assert_eq!(svc.pause_entry(job_a), Some((70_000, PlacementEpoch(2))));
+
+    // Contender Job B triggers recall on f1 at t = 10_000. Because Job A is paused until 70_000,
+    // advancing past normal recall_silence_ms still does NOT revoke the lease.
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            1,
+            VolumeRequest::AcquireLease {
+                inode: f1.inode,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+    clock.advance_ms(silence_ms + 100);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        0,
+        "active pause kept across same-epoch reopen must excuse recall past normal silence deadline"
+    );
+
+    // 2. OpenSession at a NEWER epoch (3 > 2) clears the pause AND grants the resumed job one
+    //    normal recall interval from the resume time (not immediate revocation and not pause_until).
+    let (sess_a3, _, _) = svc
+        .open_session(vol_id, 0, job_a, PlacementEpoch(3), vec![])
+        .unwrap();
+    assert_eq!(
+        svc.pause_entry(job_a),
+        None,
+        "newer-epoch OpenSession must clear job_a's pause"
+    );
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        0,
+        "resumed job must retain pending recall at the resume tick"
+    );
+    clock.advance_ms(silence_ms - 1);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        0,
+        "resumed job must retain pending recall until resume + recall_silence_ms"
+    );
+    clock.advance_ms(1);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        1,
+        "clearing pause on resume must expire pending recall at resume + recall_silence_ms (not pause_until)"
+    );
+
+    // 3. After clearing the pause, a fresh contender recall on f2 uses the normal silence deadline
+    //    (not the cleared pause deadline).
+    let now_after = clock.now_unix_ms();
+    assert!(matches!(
+        call(
+            &svc,
+            sess_a3,
+            1,
+            VolumeRequest::AcquireLease {
+                inode: f2.inode,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+    // Announce another long pause under epoch 3, then immediately resume at epoch 4.
+    call(
+        &svc,
+        sess_a3,
+        2,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: now_after + 120_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        svc.pause_entry(job_a),
+        Some((now_after + 120_000, PlacementEpoch(3)))
+    );
+    let (_sess_a4, _, _) = svc
+        .open_session(vol_id, 0, job_a, PlacementEpoch(4), vec![])
+        .unwrap();
+    assert_eq!(svc.pause_entry(job_a), None);
+
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            2,
+            VolumeRequest::AcquireLease {
+                inode: f2.inode,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+    clock.advance_ms(silence_ms - 1);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(1);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        1,
+        "contender recall after pause cleared must expire at normal recall_silence_ms"
+    );
+
+    // 4. Expired pause entries are pruned via replicated tick command and persist across WAL replay.
+    let t_base = clock.now_unix_ms();
+    let (sess_c, _, _) = svc
+        .open_session(vol_id, 0, job_c, PlacementEpoch(1), vec![])
+        .unwrap();
+    let (sess_d, _, _) = svc
+        .open_session(vol_id, 0, job_d, PlacementEpoch(2), vec![])
+        .unwrap();
+    call(
+        &svc,
+        sess_c,
+        1,
+        VolumeRequest::AnnouncePause {
+            job_id: job_c,
+            until_unix_ms: t_base + 5_000,
+        },
+    )
+    .unwrap();
+    call(
+        &svc,
+        sess_d,
+        1,
+        VolumeRequest::AnnouncePause {
+            job_id: job_d,
+            until_unix_ms: t_base + 20_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(svc.pause_count(), 2);
+
+    clock.advance_ms(4_999);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    assert_eq!(svc.pause_count(), 2);
+
+    clock.advance_ms(1);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    assert_eq!(svc.pause_entry(job_c), None);
+    assert_eq!(
+        svc.pause_entry(job_d),
+        Some((t_base + 20_000, PlacementEpoch(2)))
+    );
+
+    // Reopen from WAL: pruned job_c stays absent and job_d retains its announced_epoch.
+    drop(svc);
+    let reopened = VolumeService::open(store, log, clock, None, cfg).unwrap();
+    assert_eq!(reopened.pause_entry(job_c), None);
+    assert_eq!(
+        reopened.pause_entry(job_d),
+        Some((t_base + 20_000, PlacementEpoch(2)))
+    );
+}
+
+#[test]
+fn resumed_paused_job_gets_one_recall_interval_from_resume() {
+    use rvisor_infra_volume::Clock;
+
+    let store = Arc::new(rvisor_blob::MemoryStore::new());
+    let log = Arc::new(LocalWalVolumeLog::in_memory());
+    let t0 = 10_000u64;
+    let clock = Arc::new(ManualClock::new(t0));
+    let cfg = VolumeServiceConfig::default();
+    let silence_ms = cfg.recall_silence_ms;
+    let svc =
+        VolumeService::open(store.clone(), log.clone(), clock.clone(), None, cfg.clone()).unwrap();
+
+    let vol_id = 779u64;
+    svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
+    let job_a = job(201);
+    let job_b = job(202);
+    let job_c = job(203);
+
+    let (sess_a1, _, _) = svc
+        .open_session(vol_id, 0, job_a, PlacementEpoch(2), vec![])
+        .unwrap();
+    let (sess_b, _, _) = svc
+        .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+
+    let create_file = |sess: SessionId, seq: u64, name: &str| -> InodeId {
+        match call(
+            &svc,
+            sess,
+            seq,
+            VolumeRequest::Create {
+                parent: ROOT_INODE,
+                name: name.into(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                exclusive: true,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Attr { attr } => attr.inode,
+            other => panic!("expected Attr, got {other:?}"),
+        }
+    };
+
+    let f_timeout = create_file(sess_a1, 1, "resume_timeout.bin");
+    let f_progress = create_file(sess_a1, 2, "resume_progress.bin");
+    let f_release = create_file(sess_a1, 3, "resume_release.bin");
+    let f_no_pause = create_file(sess_a1, 4, "no_pause_reopen.bin");
+
+    let acquire_excl = |sess: SessionId, seq: u64, inode: InodeId| -> u64 {
+        match call(
+            &svc,
+            sess,
+            seq,
+            VolumeRequest::AcquireLease {
+                inode,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+            other => panic!("expected LeaseGranted, got {other:?}"),
+        }
+    };
+
+    let e_timeout = acquire_excl(sess_a1, 5, f_timeout);
+    let e_progress = acquire_excl(sess_a1, 6, f_progress);
+    let e_release = acquire_excl(sess_a1, 7, f_release);
+
+    // At t0: Job B contends on all three leases -> recalls issued with silence_deadline = t0 + S.
+    for (seq, inode) in [(1, f_timeout), (2, f_progress), (3, f_release)] {
+        assert!(matches!(
+            call(
+                &svc,
+                sess_b,
+                seq,
+                VolumeRequest::AcquireLease {
+                    inode,
+                    mode: LeaseMode::Exclusive,
+                },
+            )
+            .unwrap(),
+            VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+        ));
+    }
+
+    // Job A announces a pause until T (far later) under epoch 2.
+    let pause_until = t0 + 60_000;
+    call(
+        &svc,
+        sess_a1,
+        8,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: pause_until,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        svc.pause_entry(job_a),
+        Some((pause_until, PlacementEpoch(2)))
+    );
+
+    // Time advances past t0 + S to t1 (still well before T).
+    clock.advance_ms(silence_ms + 10_000);
+    let t1 = clock.now_unix_ms();
+    assert!(t1 > t0 + silence_ms);
+    assert!(t1 + silence_ms < pause_until);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        0,
+        "pause must keep leases alive while paused past t0 + S"
+    );
+
+    // At t1, Job A opens a session at a newer epoch (3 > 2), re-presenting all three leases.
+    let held = vec![
+        HeldLease::File {
+            inode: f_timeout,
+            mode: LeaseMode::Exclusive,
+            epoch: e_timeout,
+        },
+        HeldLease::File {
+            inode: f_progress,
+            mode: LeaseMode::Exclusive,
+            epoch: e_progress,
+        },
+        HeldLease::File {
+            inode: f_release,
+            mode: LeaseMode::Exclusive,
+            epoch: e_release,
+        },
+    ];
+    let (sess_a2, _, revoked) = svc
+        .open_session(vol_id, 0, job_a, PlacementEpoch(3), held)
+        .unwrap();
+    assert!(
+        revoked.is_empty(),
+        "re-presented leases must still be valid on resume OpenSession"
+    );
+    assert_eq!(
+        svc.pause_entry(job_a),
+        None,
+        "newer-epoch OpenSession must clear job_a's pause"
+    );
+
+    // Tick at t1: leases MUST still be held (not immediately revoked).
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        0,
+        "resumed job must retain recalled leases at t1"
+    );
+
+    // Advance to t1 + S - 1: leases MUST still be held.
+    clock.advance_ms(silence_ms - 1);
+    assert_eq!(clock.now_unix_ms(), t1 + silence_ms - 1);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        0,
+        "resumed job must retain recalled leases at t1 + S - 1"
+    );
+
+    // Within [t1, t1 + S), ReportRecallProgress on f_progress and ReleaseLease on f_release work.
+    assert_eq!(
+        call(
+            &svc,
+            sess_a2,
+            1,
+            VolumeRequest::ReportRecallProgress {
+                inode: f_progress,
+                epoch: e_progress,
+                bytes_remaining: 4096,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Unit
+    );
+    assert_eq!(
+        call(
+            &svc,
+            sess_a2,
+            2,
+            VolumeRequest::ReleaseLease {
+                inode: f_release,
+                epoch: e_release,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::Unit
+    );
+    // B can immediately acquire the released lease.
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            4,
+            VolumeRequest::AcquireLease {
+                inode: f_release,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+
+    // Advance 1 ms to t1 + S (still well before T): f_timeout is revoked, f_progress is kept.
+    clock.advance_ms(1);
+    assert_eq!(clock.now_unix_ms(), t1 + silence_ms);
+    assert!(clock.now_unix_ms() < pause_until);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        1,
+        "without progress or release, f_timeout must be revoked at t1 + S (not T)"
+    );
+    // B can now acquire f_timeout, while f_progress is still held by A (extended by progress).
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            5,
+            VolumeRequest::AcquireLease {
+                inode: f_timeout,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            6,
+            VolumeRequest::AcquireLease {
+                inode: f_progress,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+
+    // f_progress expires at (t1 + S - 1) + S = t1 + 2*S - 1.
+    clock.advance_ms(silence_ms - 2);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(1);
+    assert_eq!(svc.tick_timeouts().unwrap(), 1);
+
+    // An OpenSession for a job with NO pause must NOT extend its pending recall deadline.
+    let (sess_c1, _, _) = svc
+        .open_session(vol_id, 0, job_c, PlacementEpoch(1), vec![])
+        .unwrap();
+    let e_no_pause = acquire_excl(sess_c1, 1, f_no_pause);
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            7,
+            VolumeRequest::AcquireLease {
+                inode: f_no_pause,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_c
+    ));
+    clock.advance_ms(silence_ms - 100);
+    let (_sess_c2, _, revoked_c) = svc
+        .open_session(
+            vol_id,
+            0,
+            job_c,
+            PlacementEpoch(2),
+            vec![HeldLease::File {
+                inode: f_no_pause,
+                mode: LeaseMode::Exclusive,
+                epoch: e_no_pause,
+            }],
+        )
+        .unwrap();
+    assert!(revoked_c.is_empty());
+    clock.advance_ms(100);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        1,
+        "OpenSession without a pause must not extend pending recall deadlines"
+    );
+
+    // Directory lease pending recall gets the same one-interval extension when a pause ends.
+    let d_resume = match call(
+        &svc,
+        sess_a2,
+        3,
+        VolumeRequest::Mkdir {
+            parent: ROOT_INODE,
+            name: "resume_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let ep_d = match call(
+        &svc,
+        sess_a2,
+        4,
+        VolumeRequest::AcquireDirLease {
+            dir_inode: d_resume,
+            reserved_ino_count: 8,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::DirLeaseGranted { epoch, .. } => epoch,
+        other => panic!("expected DirLeaseGranted, got {other:?}"),
+    };
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            8,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: d_resume,
+                reserved_ino_count: 8,
+            },
+        ),
+        Ok(VolumeResponse::DirLeasePendingRecall { holder_job_id }) if holder_job_id == job_a
+    ));
+    let dir_pause_until = clock.now_unix_ms() + 60_000;
+    call(
+        &svc,
+        sess_a2,
+        5,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: dir_pause_until,
+        },
+    )
+    .unwrap();
+    clock.advance_ms(silence_ms + 5_000);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    let (_sess_a3, _, revoked_d) = svc
+        .open_session(
+            vol_id,
+            0,
+            job_a,
+            PlacementEpoch(4),
+            vec![HeldLease::Dir {
+                dir_inode: d_resume,
+                epoch: ep_d,
+            }],
+        )
+        .unwrap();
+    assert!(revoked_d.is_empty());
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(silence_ms - 1);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(1);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        1,
+        "dir lease recall must expire at resume + recall_silence_ms"
+    );
+}
+
+struct DropAfterApplyServiceTransport {
+    svc: Arc<VolumeService>,
+    state: std::sync::Mutex<DropAfterApplyState>,
+}
+
+struct DropAfterApplyState {
+    drop_after_apply_pause: usize,
+    sent: Vec<rvisor_warden_volume::VolumeRequestEnvelope>,
+}
+
+impl DropAfterApplyServiceTransport {
+    fn new(svc: Arc<VolumeService>) -> Self {
+        Self {
+            svc,
+            state: std::sync::Mutex::new(DropAfterApplyState {
+                drop_after_apply_pause: 0,
+                sent: Vec::new(),
+            }),
+        }
+    }
+
+    fn set_drop_after_apply_pause(&self, n: usize) {
+        self.state.lock().unwrap().drop_after_apply_pause = n;
+    }
+
+    fn sent_len(&self) -> usize {
+        self.state.lock().unwrap().sent.len()
+    }
+
+    fn sent_since(&self, start: usize) -> Vec<rvisor_warden_volume::VolumeRequestEnvelope> {
+        self.state.lock().unwrap().sent[start..].to_vec()
+    }
+}
+
+impl rvisor_warden_volume::VolumeTransport for DropAfterApplyServiceTransport {
+    fn send_request(
+        &self,
+        envelope: rvisor_warden_volume::VolumeRequestEnvelope,
+    ) -> Result<rvisor_warden_volume::VolumeResponse, rvisor_warden_volume::VolumeClientError> {
+        let is_pause = matches!(
+            envelope.request,
+            rvisor_warden_volume::VolumeRequest::AnnouncePause { .. }
+        );
+        self.state.lock().unwrap().sent.push(envelope.clone());
+
+        let frame = rvisor_warden_volume::VolumeMessage::Request(envelope)
+            .encode_frame(1)
+            .unwrap();
+        let (_, srv_msg) = VolumeMessage::decode_frame(&frame).unwrap();
+        let srv_env = match srv_msg {
+            VolumeMessage::Request(env) => env,
+            other => panic!("expected Request, got {other:?}"),
+        };
+        let srv_res = self
+            .svc
+            .execute(srv_env)
+            .map_err(|e| WireVolumeError::from(&e));
+
+        if is_pause {
+            let mut st = self.state.lock().unwrap();
+            if st.drop_after_apply_pause > 0 {
+                st.drop_after_apply_pause -= 1;
+                return Err(rvisor_warden_volume::VolumeClientError::Disconnected(
+                    "injected lost AnnouncePause reply after service apply".into(),
+                ));
+            }
+        }
+
+        let resp_frame = VolumeMessage::Response(srv_res).encode_frame(1).unwrap();
+        let (_, cli_msg) = rvisor_warden_volume::VolumeMessage::decode_frame(&resp_frame).unwrap();
+        match cli_msg {
+            rvisor_warden_volume::VolumeMessage::Response(Ok(resp)) => Ok(resp),
+            rvisor_warden_volume::VolumeMessage::Response(Err(err)) => Err(
+                rvisor_warden_volume::VolumeClientError::from_wire_error(err),
+            ),
+            other => panic!("expected Response, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn announce_pause_lost_reply_not_replayed_on_newer_epoch_reconnect() {
+    use rvisor_infra_volume::Clock;
+
+    let dir = TempDir::new("announce-pause-no-replay");
+    let clock = Arc::new(ManualClock::new(10_000));
+    let cfg = VolumeServiceConfig::default();
+    let silence_ms = cfg.recall_silence_ms;
+    let (_store, _log, svc) = make_service(&dir, clock.clone(), None, cfg);
+
+    let vol_id = 401;
+    svc.create_volume(vol_id, VolumeConfig::default()).unwrap();
+
+    let job_a = job(1);
+    let job_b = job(2);
+    let transport = Arc::new(DropAfterApplyServiceTransport::new(svc.clone()));
+
+    let (session, revoked) = rvisor_warden_volume::VolumeSession::open_with_retries(
+        vol_id,
+        job_a,
+        PlacementEpoch(1),
+        vec![],
+        Arc::clone(&transport),
+        1,
+    )
+    .unwrap();
+    assert!(revoked.is_empty());
+
+    let (sess_b, _, _) = svc
+        .open_session(vol_id, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+
+    // Job A creates a file and acquires an Exclusive lease; Job B triggers a recall.
+    let f1 = match session
+        .call(rvisor_warden_volume::VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "pause_no_replay.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: false,
+        })
+        .unwrap()
+    {
+        rvisor_warden_volume::VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let lease_epoch = match session
+        .call(rvisor_warden_volume::VolumeRequest::AcquireLease {
+            inode: f1,
+            mode: rvisor_warden_volume::LeaseMode::Exclusive,
+        })
+        .unwrap()
+    {
+        rvisor_warden_volume::VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("expected LeaseGranted, got {other:?}"),
+    };
+    session.track_file_lease(f1, rvisor_warden_volume::LeaseMode::Exclusive, lease_epoch);
+
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b,
+            1,
+            VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+
+    // AnnouncePause(T) is applied at epoch 1, but replies are lost until retries are exhausted.
+    let t_pause = clock.now_unix_ms() + silence_ms + 60_000;
+    transport.set_drop_after_apply_pause(2);
+    let err = session.announce_pause(t_pause).unwrap_err();
+    assert!(
+        err.is_transient_disconnect(),
+        "expected transient disconnect, got {err:?}"
+    );
+    assert_eq!(
+        svc.pause_entry(job_a),
+        Some((t_pause, PlacementEpoch(1))),
+        "service must have applied the epoch-1 pause before the reply was lost"
+    );
+    assert!(
+        session.pending_unacked_seqs().is_empty(),
+        "failed announce_pause must not stay in pending_unacked"
+    );
+
+    // While still paused at epoch 1, silence is excused past normal recall_silence_ms.
+    clock.advance_ms(silence_ms + 5_000);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+
+    // Reconnect at epoch 2 opens a new session (ending the pause) and must NOT replay AnnouncePause.
+    let sent_before_reconnect = transport.sent_len();
+    let outcome = session.reconnect(PlacementEpoch(2)).unwrap();
+    assert!(
+        outcome.replayed.is_empty(),
+        "reconnect(E+1) must not replay AnnouncePause: {:?}",
+        outcome.replayed
+    );
+    let sent_after = transport.sent_since(sent_before_reconnect);
+    assert!(
+        !sent_after.iter().any(|env| matches!(
+            env.request,
+            rvisor_warden_volume::VolumeRequest::AnnouncePause { .. }
+        )),
+        "no AnnouncePause may be sent on the new session after reconnect: {sent_after:?}"
+    );
+    assert_eq!(
+        svc.pause_entry(job_a),
+        None,
+        "service must have no pause for job_a after reconnect(E+1)"
+    );
+
+    // The recalled lease now expires at resume + recall_silence_ms, not at t_pause.
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(silence_ms - 1);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(1);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        1,
+        "recalled lease must expire at resume + recall_silence_ms once pause is cleared"
+    );
+}
+
+#[test]
+fn announce_pause_lowering_deadline_reschedules_pending_recalls() {
+    use rvisor_infra_volume::Clock;
+
+    let dir = TempDir::new("announce-pause-lower-deadline");
+    let clock = Arc::new(ManualClock::new(10_000));
+    let cfg = VolumeServiceConfig::default();
+    let silence_ms = cfg.recall_silence_ms;
+    let (_store, _log, svc) = make_service(&dir, clock.clone(), None, cfg);
+
+    let vol1 = 501;
+    let vol2 = 502;
+    svc.create_volume(vol1, VolumeConfig::default()).unwrap();
+    svc.create_volume(vol2, VolumeConfig::default()).unwrap();
+
+    let job_a = job(1);
+    let job_b = job(2);
+
+    // Multi-volume resume transition: vol1 moves to epoch 2 while vol2 still has an active
+    // session at epoch 1.
+    let (_sess_a_v1_e1, _, _) = svc
+        .open_session(vol1, 0, job_a, PlacementEpoch(1), vec![])
+        .unwrap();
+    let (sess_a_v2_e1, _, _) = svc
+        .open_session(vol2, 0, job_a, PlacementEpoch(1), vec![])
+        .unwrap();
+    let (sess_a_v1_e2, _, _) = svc
+        .open_session(vol1, 0, job_a, PlacementEpoch(2), vec![])
+        .unwrap();
+    let (sess_b_v1, _, _) = svc
+        .open_session(vol1, 0, job_b, PlacementEpoch(1), vec![])
+        .unwrap();
+
+    // Job A acquires both a file lease and a directory lease on vol1.
+    let f1 = match call(
+        &svc,
+        sess_a_v1_e2,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "lowered_pause.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: false,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    let d1 = match call(
+        &svc,
+        sess_a_v1_e2,
+        2,
+        VolumeRequest::Mkdir {
+            parent: ROOT_INODE,
+            name: "lowered_pause_dir".into(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("expected Attr, got {other:?}"),
+    };
+    assert!(matches!(
+        call(
+            &svc,
+            sess_a_v1_e2,
+            3,
+            VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+    assert!(matches!(
+        call(
+            &svc,
+            sess_a_v1_e2,
+            4,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: d1,
+                reserved_ino_count: 8,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::DirLeaseGranted { .. }
+    ));
+
+    // Epoch-1 session on vol2 announces a long pause T_long, then Job B triggers recalls on
+    // vol1 so both recall expiries enter recall_heap at T_long.
+    let t0 = clock.now_unix_ms();
+    let t_long = t0 + silence_ms + 60_000;
+    let t_short = t0 + silence_ms + 5_000;
+
+    call(
+        &svc,
+        sess_a_v2_e1,
+        0,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: t_long,
+        },
+    )
+    .unwrap();
+    assert_eq!(svc.pause_entry(job_a), Some((t_long, PlacementEpoch(1))));
+
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b_v1,
+            1,
+            VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b_v1,
+            2,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: d1,
+                reserved_ino_count: 8,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::DirLeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+
+    // Past the base silence deadline, T_long excuses both recalls.
+    clock.advance_ms(silence_ms + 1_000);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+
+    // Epoch-2 session on vol1 announces a shorter pause T_short < T_long.
+    call(
+        &svc,
+        sess_a_v1_e2,
+        0,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: t_short,
+        },
+    )
+    .unwrap();
+    assert_eq!(svc.pause_entry(job_a), Some((t_short, PlacementEpoch(2))));
+
+    // An older-epoch announcement (epoch 1 < epoch 2) is ignored.
+    call(
+        &svc,
+        sess_a_v2_e1,
+        0,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: t_long + 10_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(svc.pause_entry(job_a), Some((t_short, PlacementEpoch(2))));
+
+    // Both recalls must now expire at T_short (not wait until T_long).
+    let to_before_short = (t_short - 1) - clock.now_unix_ms();
+    clock.advance_ms(to_before_short);
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+
+    clock.advance_ms(1);
+    assert_eq!(clock.now_unix_ms(), t_short);
+    assert_eq!(
+        svc.tick_timeouts().unwrap(),
+        2,
+        "lowering pause via newer-epoch AnnouncePause must reschedule pending file and dir recalls to T_short"
+    );
+
+    // Raising a pause at the same epoch keeps the later deadline without premature revocation.
+    assert!(matches!(
+        call(
+            &svc,
+            sess_a_v1_e2,
+            5,
+            VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeaseGranted { .. }
+    ));
+    let t_base = clock.now_unix_ms();
+    let t_mid = t_base + silence_ms + 5_000;
+    let t_far = t_base + silence_ms + 20_000;
+    call(
+        &svc,
+        sess_a_v1_e2,
+        0,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: t_mid,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        call(
+            &svc,
+            sess_b_v1,
+            3,
+            VolumeRequest::AcquireLease {
+                inode: f1,
+                mode: LeaseMode::Exclusive,
+            },
+        )
+        .unwrap(),
+        VolumeResponse::LeasePendingRecall { holder_job_id } if holder_job_id == job_a
+    ));
+    call(
+        &svc,
+        sess_a_v1_e2,
+        0,
+        VolumeRequest::AnnouncePause {
+            job_id: job_a,
+            until_unix_ms: t_far,
+        },
+    )
+    .unwrap();
+    assert_eq!(svc.pause_entry(job_a), Some((t_far, PlacementEpoch(2))));
+    clock.advance_ms(t_mid - clock.now_unix_ms());
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms((t_far - 1) - clock.now_unix_ms());
+    assert_eq!(svc.tick_timeouts().unwrap(), 0);
+    clock.advance_ms(1);
+    assert_eq!(svc.tick_timeouts().unwrap(), 1);
+}
+
+fn refused_import_error_after_replay_check(keys: &[&str], max_inodes: u64) -> VolumeError {
+    let dir = TempDir::new("atomic-import");
+    let clock = Arc::new(ManualClock::new(10));
+    let (store, log, svc) = make_service(&dir, clock.clone(), None, VolumeServiceConfig::default());
+    svc.create_volume(
+        1,
+        VolumeConfig {
+            max_inodes,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let before = log.last_index();
+    let result = call(
+        &svc,
+        0,
+        0,
+        VolumeRequest::ImportBucketPrefix {
+            volume_id: 1,
+            grant_id: 1,
+            bucket: "bucket".into(),
+            prefix: String::new(),
+            target_dir: ROOT_INODE,
+            eager: false,
+            objects: keys
+                .iter()
+                .map(|key| rvisor_infra_volume::ImportedBucketObject {
+                    key: (*key).into(),
+                    size: 0,
+                    pin: ExternalPin::ETag("empty".into()),
+                    mtime_unix_ms: 10,
+                })
+                .collect(),
+        },
+    );
+    let error = result.expect_err("import must be refused");
+    assert_eq!(log.last_index(), before);
+    drop((svc, log, store));
+    let (_, _, svc) = make_service(&dir, clock, None, VolumeServiceConfig::default());
+    let (sid, _, _) = svc
+        .open_session(1, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    assert_eq!(
+        call(&svc, sid, 1, VolumeRequest::Readdir { dir: ROOT_INODE }).unwrap(),
+        VolumeResponse::Readdir { entries: vec![] }
+    );
+    error
+}
+
+#[test]
+fn import_rejects_file_directory_conflicts_before_appending() {
+    assert!(matches!(
+        refused_import_error_after_replay_check(&["a", "a/b"], 0),
+        VolumeError::NotDir(_)
+    ));
+    assert!(matches!(
+        refused_import_error_after_replay_check(&["a/b", "a"], 0),
+        VolumeError::IsDir(_)
+    ));
+}
+
+#[test]
+fn import_counts_intermediate_directories_before_appending() {
+    assert!(matches!(
+        refused_import_error_after_replay_check(&["a/b"], 2),
+        VolumeError::QuotaExceeded {
+            kind: QuotaKind::Inodes,
+            used: 3,
+            limit: 2
+        }
+    ));
+}
+
+fn assert_symlink_charge_refused(batch: bool, max_bytes: u64) {
+    let dir = TempDir::new("link-quota");
+    let (_, log, svc) = make_service(
+        &dir,
+        Arc::new(ManualClock::new(1)),
+        None,
+        VolumeServiceConfig::default(),
+    );
+    svc.create_volume(
+        1,
+        VolumeConfig {
+            max_bytes,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let (sid, _, _) = svc
+        .open_session(1, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    let VolumeResponse::Attr { attr } = call(
+        &svc,
+        sid,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "sparse".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap() else {
+        panic!("expected attr")
+    };
+    call(
+        &svc,
+        sid,
+        2,
+        VolumeRequest::Setattr {
+            inode: attr.inode,
+            size: Some(u64::MAX),
+            mode: None,
+            uid: None,
+            gid: None,
+            atime_unix_ms: None,
+            mtime_unix_ms: None,
+        },
+    )
+    .unwrap();
+    let request = if batch {
+        let VolumeResponse::DirLeaseGranted {
+            epoch, ino_start, ..
+        } = call(
+            &svc,
+            sid,
+            3,
+            VolumeRequest::AcquireDirLease {
+                dir_inode: ROOT_INODE,
+                reserved_ino_count: 1,
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected lease")
+        };
+        VolumeRequest::PublishDirBatch {
+            dir_inode: ROOT_INODE,
+            epoch,
+            ops: vec![DirBatchOp::Symlink {
+                parent: ROOT_INODE,
+                inode: ino_start,
+                name: "link".into(),
+                mode: 0o777,
+                uid: 1,
+                gid: 2,
+                target: vec![1],
+                mtime_unix_ms: 1,
+            }],
+        }
+    } else {
+        VolumeRequest::Symlink {
+            parent: ROOT_INODE,
+            name: "link".into(),
+            mode: 0o777,
+            uid: 1,
+            gid: 2,
+            target: vec![1],
+        }
+    };
+    let before = log.last_index();
+    assert!(matches!(
+        call(&svc, sid, 4, request),
+        Err(VolumeError::QuotaExceeded {
+            kind: QuotaKind::Bytes,
+            ..
+        })
+    ));
+    assert_eq!(log.last_index(), before);
+    assert!(matches!(
+        call(
+            &svc,
+            sid,
+            5,
+            VolumeRequest::Lookup {
+                parent: ROOT_INODE,
+                name: "link".into()
+            }
+        ),
+        Err(VolumeError::NotFound(_))
+    ));
+}
+
+#[test]
+fn symlink_charge_rejects_byte_counter_overflow() {
+    for limit in [u64::MAX, 0] {
+        assert_symlink_charge_refused(false, limit);
+    }
+}
+
+#[test]
+fn leased_symlink_charge_rejects_byte_counter_overflow() {
+    for limit in [u64::MAX, 0] {
+        assert_symlink_charge_refused(true, limit);
+    }
+}
+
+#[test]
+fn replay_rejects_flushed_roots_with_unsupported_tree_payloads() {
+    let dir = TempDir::new("flushed-root-version");
+    let clock = Arc::new(ManualClock::new(1));
+    let (store, log, svc) = make_service(&dir, clock.clone(), None, VolumeServiceConfig::default());
+    svc.create_volume(1, VolumeConfig::default()).unwrap();
+    let root = svc.flush_volume(1).unwrap();
+    drop(svc);
+    let mut index = store.get_index(&root).unwrap();
+    index.payload[..2].copy_from_slice(&1u16.to_le_bytes());
+    let (old, _) = store.put_index(&index).unwrap();
+    let mut record = 5u16.to_le_bytes().to_vec();
+    record.push(9); // RootFlushed
+    record.extend(1u64.to_le_bytes());
+    record.extend(old.to_bytes());
+    record.extend(log.last_index().to_le_bytes());
+    log.append(&record).unwrap();
+    drop(log);
+    let log = Arc::new(LocalWalVolumeLog::open(dir.path().join("state")).unwrap());
+    assert!(matches!(
+        VolumeService::open(store, log, clock, None, VolumeServiceConfig::default()),
+        Err(VolumeError::Wire(WireError::UnsupportedVersion(1)))
+    ));
+}
+
+#[test]
+fn eager_import_rejects_symlink_ancestor_before_staging_data() {
+    let dir = TempDir::new("import-eager-collision");
+    let bucket = Arc::new(InMemoryBucketStore::new());
+    bucket.create_bucket("b", false);
+    bucket
+        .put_object("b", "link/child", b"twelve bytes", 1)
+        .unwrap();
+    let (store, log, svc) = make_service(
+        &dir,
+        Arc::new(ManualClock::new(10)),
+        Some(bucket),
+        VolumeServiceConfig::default(),
+    );
+    svc.create_volume(1, VolumeConfig::default()).unwrap();
+    let (sid, _, _) = svc
+        .open_session(1, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+    call(
+        &svc,
+        sid,
+        1,
+        VolumeRequest::Symlink {
+            parent: ROOT_INODE,
+            name: "link".into(),
+            target: b"s".to_vec(),
+            mode: 0o777,
+            uid: 0,
+            gid: 0,
+        },
+    )
+    .unwrap();
+    let before = log.last_index();
+    for objects in [
+        vec![],
+        vec![rvisor_infra_volume::ImportedBucketObject {
+            key: "link/child".into(),
+            size: 12,
+            pin: ExternalPin::ETag("invalid-if-fetched".into()),
+            mtime_unix_ms: 1,
+        }],
+    ] {
+        assert!(matches!(
+            call(
+                &svc,
+                0,
+                0,
+                VolumeRequest::ImportBucketPrefix {
+                    volume_id: 1,
+                    grant_id: 1,
+                    bucket: "b".into(),
+                    prefix: String::new(),
+                    target_dir: ROOT_INODE,
+                    eager: true,
+                    objects
+                }
+            ),
+            Err(VolumeError::NotDir(_))
+        ));
+    }
+    assert_eq!(log.last_index(), before);
+    assert_eq!(
+        store
+            .list(Some(rvisor_protocol::BlobClass::Data))
+            .unwrap()
+            .len(),
+        0
+    );
 }

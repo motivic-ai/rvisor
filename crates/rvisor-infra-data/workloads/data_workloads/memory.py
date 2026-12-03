@@ -18,9 +18,11 @@ from .ports import (
     CAP_COUNTER,
     CAP_DICT,
     CAP_DICT_CAS,
+    CAP_FUTURE,
     CAP_LOCK,
     CAP_QUEUE,
     CAP_RING,
+    Rejected,
     RingLagged,
 )
 
@@ -197,6 +199,32 @@ class _MemoryQueue:
                 else:
                     out.append(self._items.popleft())
             return out
+
+
+class _MemoryFuture:
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._value: bytes | None = None
+
+    def resolve(self, value: bytes) -> None:
+        with self._cond:
+            if self._value is not None:
+                raise Rejected("future already resolved")
+            self._value = bytes(value)
+            self._cond.notify_all()
+
+    def wait(self, timeout: float) -> bytes | None:
+        with self._cond:
+            self._cond.wait_for(lambda: self._value is not None, timeout=timeout)
+            return self._value
+
+
+class _MemoryFutureReader:
+    def __init__(self, future: _MemoryFuture) -> None:
+        self._future = future
+
+    def wait(self, timeout: float) -> bytes | None:
+        return self._future.wait(timeout)
 
 
 class _MemoryCounter:
@@ -384,10 +412,11 @@ class MemoryAdapter:
         self._queues: dict[str, _MemoryQueue] = {}
         self._counters: dict[str, _MemoryCounter] = {}
         self._locks: dict[str, _MemoryLockState] = {}
+        self._futures: dict[bytes, _MemoryFuture] = {}
         self._rings: dict[str, _MemoryRing] = {}
 
     def capabilities(self) -> frozenset[str]:
-        return frozenset({CAP_DICT, CAP_DICT_CAS, CAP_QUEUE, CAP_COUNTER, CAP_LOCK, CAP_RING})
+        return frozenset({CAP_DICT, CAP_DICT_CAS, CAP_QUEUE, CAP_COUNTER, CAP_LOCK, CAP_RING, CAP_FUTURE})
 
     def labels(self) -> dict[str, str]:
         return {"runtime": "memory", "consistency": self._consistency, "durability": self._durability}
@@ -405,6 +434,19 @@ class MemoryAdapter:
     def open_counter(self, name: str) -> _MemoryCounter:
         with self._lock:
             return self._counters.setdefault(name, _MemoryCounter(self._fault))
+
+    def create_future(self) -> tuple[bytes, _MemoryFuture]:
+        with self._lock:
+            handle = secrets.token_bytes(16)
+            self._futures[handle] = future = _MemoryFuture()
+            return handle, future
+
+    def open_future(self, handle: bytes) -> _MemoryFutureReader:
+        with self._lock:
+            try:
+                return _MemoryFutureReader(self._futures[handle])
+            except KeyError:
+                raise Rejected("unknown future handle") from None
 
     def open_lock(self, name: str) -> _MemoryLockHandle:
         with self._lock:

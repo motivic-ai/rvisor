@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_core::init_host;
@@ -32,7 +33,10 @@ use rvisor_warden_gpu::nvidia::{IoctlCaller, PciLocation};
 use rvisor_warden_gpu::object_tree::{RmClientHandle, RmObjectHandle, RmObjectKind};
 use rvisor_warden_gpu::passthrough::{AtomicGuestMemory, GuestMemory};
 use rvisor_warden_gpu::sandbox::{GpuFlags, SandboxGpus};
-use rvisor_warden_gpuio::{BrokerConfig, BrokerServer, BrokerShutdownHandle, FnExecutor};
+use rvisor_warden_gpuio::nv_query as rm;
+use rvisor_warden_gpuio::{
+    BrokerClient, BrokerConfig, BrokerServer, BrokerShutdownHandle, FnExecutor,
+};
 
 const DRIVER_VERSION: &str = "580.196.11";
 const HOST_MINOR: u32 = 3;
@@ -152,14 +156,21 @@ struct ScriptedBroker {
     dev_dir: PathBuf,
     shutdown: BrokerShutdownHandle,
     thread: Option<JoinHandle<()>>,
+    /// Whether the card's node was open in the broker when the card table was read.
+    pinned_at_table: Arc<AtomicBool>,
     _tmp: TempDir,
 }
 
 impl ScriptedBroker {
     fn start(card: Option<NvIoctlCardInfo>) -> Self {
+        Self::with_uuid(card, parse_gpu_uuid(HOST_UUID).unwrap().0, 16, 0)
+    }
+
+    fn with_uuid(card: Option<NvIoctlCardInfo>, uuid: [u8; 16], len: u32, status: u32) -> Self {
         let tmp = TempDir::new("rvisor-sandbox-install");
         let dev_dir = tmp.0.join("dev");
         fs::create_dir_all(&dev_dir).expect("create fake dev dir");
+        let dev_dir = fs::canonicalize(&dev_dir).expect("resolve fake dev dir");
         for node in ["nvidiactl", "nvidia-uvm", &format!("nvidia{HOST_MINOR}")] {
             fs::write(dev_dir.join(node), b"").expect("create fake dev node");
         }
@@ -171,10 +182,18 @@ impl ScriptedBroker {
         cfg.allowed_prefixes = vec![dev_dir.clone()];
 
         let next_client = Arc::new(AtomicU32::new(0xC100_0001));
-        let executor = Arc::new(FnExecutor(move |_raw_fd, request, block: &mut [u8]| {
+        let card_node = dev_dir.join(format!("nvidia{HOST_MINOR}"));
+        let pinned_at_table = Arc::new(AtomicBool::new(false));
+        let pinned = Arc::clone(&pinned_at_table);
+        let executor = Arc::new(FnExecutor(move |raw_fd, request, block: &mut [u8]| {
             let nr = (request & 0xFF) as u32;
             match nr {
                 c::NV_ESC_CARD_INFO => {
+                    let on = fs::read_link(format!("/proc/self/fd/{raw_fd}")).map_err(|_| 25)?;
+                    if !on.ends_with("nvidiactl") {
+                        return Err(25);
+                    }
+                    pinned.store(node_is_open(&card_node), Ordering::Relaxed);
                     block.fill(0);
                     if let Some(card_info) = card {
                         let bytes = card_info.to_bytes();
@@ -212,6 +231,21 @@ impl ScriptedBroker {
                     }
                     Ok(0)
                 }
+                c::NV_ESC_RM_CONTROL => {
+                    let at = rm::NVOS54_SIZE.next_multiple_of(64);
+                    if block.len() != at + rm::GPU_UUID_PARAMS_SIZE
+                        || block[8..12]
+                            != rm::NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID.to_le_bytes()
+                        || block[at..at + 4] != HOST_GPU_ID.to_le_bytes()
+                        || block[at + 4..at + 8] != (rm::UuidFormat::Binary as u32).to_le_bytes()
+                    {
+                        return Err(22);
+                    }
+                    block[28..32].copy_from_slice(&status.to_le_bytes());
+                    block[at + 8..at + 24].copy_from_slice(&uuid);
+                    block[at + 264..].copy_from_slice(&len.to_le_bytes());
+                    Ok(0)
+                }
                 c::NV_ESC_RM_FREE => {
                     if block.len() == Nvos00Parameters::SIZE {
                         let mut p = Nvos00Parameters::from_bytes(block).map_err(|_| 22)?;
@@ -234,9 +268,35 @@ impl ScriptedBroker {
             dev_dir,
             shutdown,
             thread: Some(thread),
+            pinned_at_table,
             _tmp: tmp,
         }
     }
+
+    /// Whether the broker's thread has ended by itself without a panic and this process no
+    /// longer has the card's node open.
+    fn shut_down_alone(&mut self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let done = |t: &Option<JoinHandle<()>>| t.as_ref().is_some_and(|t| t.is_finished());
+        while !done(&self.thread) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        done(&self.thread)
+            && self.thread.take().is_some_and(|t| t.join().is_ok())
+            && !node_is_open(&self.dev_dir.join(format!("nvidia{HOST_MINOR}")))
+    }
+}
+
+/// Whether this process, which runs the test's broker, has a descriptor on `node`.
+fn node_is_open(node: &std::path::Path) -> bool {
+    fs::read_dir("/proc/self/fd")
+        .expect("list this process's descriptors")
+        .map(|fd| fd.expect("read a descriptor entry").path())
+        .any(|fd| match fs::read_link(&fd) {
+            Ok(to) => to == node,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => panic!("read the link {}: {e}", fd.display()),
+        })
 }
 
 impl Drop for ScriptedBroker {
@@ -478,16 +538,55 @@ fn install_mappable_attaches_validates_installs_and_tracks_bytes() {
     proxy.close_fd(ctl.guest_fd).expect("close_fd");
     assert_eq!(installed.tracked_gpu_bytes(), 0);
 
-    // Clean teardown on drop.
+    let observer = BrokerClient::attach_standby(&broker.socket_path).unwrap();
+    let fds = observer.get_state().unwrap().fds;
+    assert_eq!(fds.len(), 1);
+    let client = proxy.passthrough().broker().client();
+    let pin = client.export_fd(fds[0].fd).unwrap();
+    use std::os::fd::AsRawFd;
+    assert_eq!(
+        fs::read_link(format!("/proc/self/fd/{}", pin.as_raw_fd())).unwrap(),
+        broker.dev_dir.join(format!("nvidia{HOST_MINOR}"))
+    );
+    drop(pin);
+    assert!(broker.pinned_at_table.load(Ordering::Relaxed));
     drop(installed);
     drop(tvfs);
+    assert_eq!(observer.get_state().unwrap().fds, fds);
+}
+
+#[test]
+fn the_card_pin_outlives_a_handover_to_a_standby() {
+    use rvisor_warden_gpu::broker_transport::GpuioBrokerTransport;
+
+    let broker = ScriptedBroker::start(Some(matching_card()));
+    let tvfs = TestVfs::new();
+    let installed = parse_sandbox(&broker, "")
+        .install_mappable(
+            &tvfs.vfs,
+            &tvfs.thread,
+            &tvfs.devfs,
+            Arc::new(MockDeviceRegistry::new()),
+        )
+        .unwrap();
+    let green = GpuioBrokerTransport::attach_standby(&broker.socket_path).unwrap();
+    let fds = green.get_state().unwrap().fds;
+    assert_eq!(fds.len(), 1);
+    green.commit_active().unwrap();
+    installed.abandon_broker();
+    drop(installed);
+    drop(tvfs);
+    assert_eq!(green.get_state().unwrap().fds, fds);
+    assert!(node_is_open(
+        &broker.dev_dir.join(format!("nvidia{HOST_MINOR}"))
+    ));
 }
 
 #[test]
 fn card_table_mismatch_leaves_zero_device_nodes() {
     let mut wrong_card = matching_card();
     wrong_card.gpu_id = 0x0000_9999; // Does not match HOST_GPU_ID.
-    let broker = ScriptedBroker::start(Some(wrong_card));
+    let mut broker = ScriptedBroker::start(Some(wrong_card));
     let sandbox = parse_sandbox(&broker, "");
     let tvfs = TestVfs::new();
     let registry = Arc::new(MockDeviceRegistry::new());
@@ -500,6 +599,8 @@ fn card_table_mismatch_leaves_zero_device_nodes() {
         err.contains("the driver lists no card"),
         "unexpected error: {err}"
     );
+    assert!(broker.pinned_at_table.load(Ordering::Relaxed));
+    assert!(broker.shut_down_alone());
 
     for path in [
         b"/dev/nvidiactl".as_slice(),
@@ -511,6 +612,33 @@ fn card_table_mismatch_leaves_zero_device_nodes() {
             "device node {} must not exist after failed install",
             String::from_utf8_lossy(path)
         );
+    }
+}
+
+#[test]
+fn uuid_mismatch_short_reply_and_failed_control_refuse_the_start() {
+    for (len, status, message) in [
+        (16, 0, GUEST_UUID),
+        (8, 0, "driver UUID of 8 bytes"),
+        (16, 0x42, "RM_CONTROL status 0x42"),
+    ] {
+        let uuid = parse_gpu_uuid(GUEST_UUID).unwrap().0;
+        let mut broker = ScriptedBroker::with_uuid(Some(matching_card()), uuid, len, status);
+        let tvfs = TestVfs::new();
+        let err = parse_sandbox(&broker, "")
+            .install(&tvfs.vfs, &tvfs.thread, &tvfs.devfs)
+            .unwrap_err();
+        for want in ["minor 3", HOST_UUID, message] {
+            assert!(err.contains(want), "{err}");
+        }
+        for path in [
+            b"/dev/nvidiactl".as_slice(),
+            b"/dev/nvidia0",
+            b"/dev/nvidia-uvm",
+        ] {
+            assert!(tvfs.stat_dev(path).is_err());
+        }
+        assert!(broker.shut_down_alone());
     }
 }
 

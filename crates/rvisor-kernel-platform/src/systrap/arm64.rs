@@ -368,6 +368,7 @@ const FUTEX_POLL_NS: i64 = 50_000_000;
 /// `mm_ack_seq`). Internal RPCs normally finish in ~2 µs; exceeding 500 ms
 /// indicates a compromised or wedged stub, which warden kills and reaps fail-closed.
 const INTERNAL_RPC_TIMEOUT_NS: u64 = 500_000_000;
+const MAX_MM_RANGE_RPC_LEN: u64 = 64 * 1024 * 1024;
 
 /// Adaptive spin: after `n` consecutive timed-out spins a waiter skips spinning for
 /// its next `2^min(n, SPIN_MAX_LEVEL) - 1` waits.
@@ -5217,6 +5218,34 @@ impl StubProcess {
         Ok(())
     }
 
+    fn rpc_mm_range_locked(
+        &self,
+        mm: &mut MmInner,
+        cmd: u32,
+        mut addr: u64,
+        mut rem: u64,
+        prot: u64,
+    ) -> Result<(), PlatformError> {
+        // Always send at least one RPC: `activate_live_space` probes with `mprotect(0, 0, 0)`.
+        let start = addr;
+        loop {
+            let chunk = rem.min(MAX_MM_RANGE_RPC_LEN);
+            self.rpc_mm_prepare_locked(mm, cmd, [addr, chunk, prot, 0, 0, 0]);
+            if let Err(err) = self.rpc_mm_submit_locked(mm) {
+                // Earlier pieces succeeded: no caller may see that with the stub alive.
+                if addr != start {
+                    self.terminate_and_reap();
+                }
+                return Err(err);
+            }
+            rem -= chunk;
+            if rem == 0 {
+                return Ok(());
+            }
+            addr += chunk;
+        }
+    }
+
     fn rpc_mprotect_locked(
         &self,
         mm: &mut MmInner,
@@ -5224,8 +5253,7 @@ impl StubProcess {
         len: u64,
         prot: u64,
     ) -> Result<(), PlatformError> {
-        self.rpc_mm_prepare_locked(mm, CMD_MPROTECT, [addr, len, prot, 0, 0, 0]);
-        self.rpc_mm_submit_locked(mm)
+        self.rpc_mm_range_locked(mm, CMD_MPROTECT, addr, len, prot)
     }
 
     fn rpc_munmap_locked(
@@ -5234,8 +5262,7 @@ impl StubProcess {
         addr: u64,
         len: u64,
     ) -> Result<(), PlatformError> {
-        self.rpc_mm_prepare_locked(mm, CMD_MUNMAP, [addr, len, 0, 0, 0, 0]);
-        self.rpc_mm_submit_locked(mm)?;
+        self.rpc_mm_range_locked(mm, CMD_MUNMAP, addr, len, 0)?;
         // Backings are released after their last unmap. The unmap already took effect, so a
         // failed close (stub already killed) is not its error.
         let _ = self.close_dead_fds_locked(mm);
@@ -11253,5 +11280,245 @@ mod tests {
         drop(plat);
         assert_pid_fully_reaped(pid);
         host.release_region(code_reg.id).expect("release");
+    }
+
+    #[test]
+    fn mm_range_unmap_and_protect_chunk_rpc_counts() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::arm64::PAGE_SIZE;
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        const BASE: u64 = 0x1000_0000;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&registry),
+            SeccompTrapConfig::default(),
+        )
+        .expect("plat");
+        let space = plat.new_address_space().expect("new_address_space");
+        let pid = plat.stub_pid(space).expect("stub_pid");
+        let stub = plat.get_space(space).expect("get_space");
+
+        let read_seq = || {
+            let mm = stub
+                .mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let seq = mm.mm_seq;
+            assert_eq!(stub.mm_req_seq().load(Ordering::Acquire), seq);
+            seq
+        };
+
+        let cases = [
+            (PAGE_SIZE, 1u32),
+            (MAX_MM_RANGE_RPC_LEN - PAGE_SIZE, 1),
+            (MAX_MM_RANGE_RPC_LEN, 1),
+            (MAX_MM_RANGE_RPC_LEN + PAGE_SIZE, 2),
+            (3 * MAX_MM_RANGE_RPC_LEN, 3),
+            (3 * MAX_MM_RANGE_RPC_LEN + 2 * PAGE_SIZE, 4),
+        ];
+        for (len, want_rpcs) in cases {
+            let before = read_seq();
+            plat.unmap(space, GuestRange::new(BASE, len))
+                .expect("unmap range");
+            let after = read_seq();
+            assert_eq!(
+                after.wrapping_sub(before),
+                want_rpcs,
+                "unmap len={len:#x} should send {want_rpcs} RPCs"
+            );
+        }
+
+        let map_len = 2 * MAX_MM_RANGE_RPC_LEN + PAGE_SIZE;
+        let big_reg = host
+            .alloc_backing(map_len as usize)
+            .expect("alloc sparse backing");
+        plat.map(
+            space,
+            GuestRange::new(BASE, map_len),
+            MapSource::Extents(ExtentRun {
+                region: big_reg.id,
+                offset: 0,
+                len: map_len,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map sparse range");
+
+        let prot_cases = [
+            (MAX_MM_RANGE_RPC_LEN, 1u32),
+            (MAX_MM_RANGE_RPC_LEN + PAGE_SIZE, 2),
+            (map_len, 3),
+        ];
+        for (len, want_rpcs) in prot_cases {
+            let before = read_seq();
+            plat.protect(space, GuestRange::new(BASE, len), Prot::READ)
+                .expect("protect range");
+            let after = read_seq();
+            assert_eq!(
+                after.wrapping_sub(before),
+                want_rpcs,
+                "protect len={len:#x} should send {want_rpcs} RPCs"
+            );
+        }
+
+        // Release the backing so its cached fd becomes dead: 3 `CMD_MUNMAP` pieces and one
+        // `CMD_CLOSE` (the count does not show where in the walk the close ran).
+        host.release_region(big_reg.id).expect("release big_reg");
+        let before = read_seq();
+        plat.unmap(space, GuestRange::new(BASE, map_len))
+            .expect("unmap sparse range");
+        let after = read_seq();
+        assert_eq!(
+            after.wrapping_sub(before),
+            4,
+            "multi-piece unmap should run 3 CMD_MUNMAP RPCs plus 1 CMD_CLOSE"
+        );
+        {
+            let mm = stub
+                .mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(mm.fd_cache.iter().all(Option::is_none));
+        }
+
+        drop(stub);
+        plat.destroy_address_space(space).expect("destroy space");
+        drop(plat);
+        assert_pid_fully_reaped(pid);
+    }
+
+    #[test]
+    fn rpc_mprotect_zero_len_probe_sends_one_rpc() {
+        let plat = SeccompTrapPlatform::new().expect("plat");
+        let space = plat.new_address_space().expect("new_address_space");
+        let pid = plat.stub_pid(space).expect("stub_pid");
+        let stub = plat.get_space(space).expect("get_space");
+
+        {
+            let mut mm = stub
+                .mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = mm.mm_seq;
+            stub.rpc_mprotect_locked(&mut mm, 0, 0, 0)
+                .expect("zero-length mprotect probe must succeed");
+            let after = before.wrapping_add(1);
+            assert_eq!(mm.mm_seq, after);
+            assert_eq!(stub.mm_req_seq().load(Ordering::Acquire), after);
+            assert_eq!(stub.shm_mm_ack_seq().load(Ordering::Acquire), after);
+
+            let err = stub
+                .rpc_munmap_locked(&mut mm, 0, 0)
+                .expect_err("zero-length munmap must reach stub and return EINVAL");
+            assert_eq!(err, PlatformError::InvalidArgument);
+            let after_unmap = after.wrapping_add(1);
+            assert_eq!(mm.mm_seq, after_unmap);
+            assert_eq!(stub.mm_req_seq().load(Ordering::Acquire), after_unmap);
+            assert_eq!(stub.shm_mm_ack_seq().load(Ordering::Acquire), after_unmap);
+        }
+
+        drop(stub);
+        plat.destroy_address_space(space).expect("destroy space");
+        drop(plat);
+        assert_pid_fully_reaped(pid);
+    }
+
+    #[test]
+    fn rpc_mprotect_error_after_the_first_piece_stops_walk_and_ends_the_stub() {
+        use crate::host::LinuxHost;
+        use rvisor_kernel_arch::arm64::PAGE_SIZE;
+        use rvisor_kernel_core::{ExtentRun, Host};
+
+        const BASE: u64 = 0x1000_0000;
+        const PIECE1_LEN: u64 = MAX_MM_RANGE_RPC_LEN;
+        const PIECE3_VA: u64 = BASE + 2 * MAX_MM_RANGE_RPC_LEN;
+        const TOTAL_LEN: u64 = 2 * MAX_MM_RANGE_RPC_LEN + PAGE_SIZE;
+
+        let registry = Arc::new(BackingRegistry::new());
+        let host = LinuxHost::with_registry(Arc::clone(&registry));
+        let plat = SeccompTrapPlatform::with_registry_and_config(
+            Arc::clone(&registry),
+            SeccompTrapConfig::default(),
+        )
+        .expect("plat");
+        let space = plat.new_address_space().expect("new_address_space");
+        let pid = plat.stub_pid(space).expect("stub_pid");
+        let stub = plat.get_space(space).expect("get_space");
+
+        let reg1 = host
+            .alloc_backing(PIECE1_LEN as usize)
+            .expect("alloc piece 1");
+        let reg3 = host
+            .alloc_backing(PAGE_SIZE as usize)
+            .expect("alloc piece 3");
+
+        // Piece 1 mapped RW, piece 2 left unmapped (host mprotect returns ENOMEM), piece 3 RW.
+        plat.map(
+            space,
+            GuestRange::new(BASE, PIECE1_LEN),
+            MapSource::Extents(ExtentRun {
+                region: reg1.id,
+                offset: 0,
+                len: PIECE1_LEN,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map piece 1");
+        plat.map(
+            space,
+            GuestRange::new(PIECE3_VA, PAGE_SIZE),
+            MapSource::Extents(ExtentRun {
+                region: reg3.id,
+                offset: 0,
+                len: PAGE_SIZE,
+            }),
+            Prot::READ.union(Prot::WRITE),
+        )
+        .expect("map piece 3");
+
+        let mm_seq = || {
+            stub.mm_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .mm_seq
+        };
+
+        // A failure on the first piece leaves the stub alive.
+        let before = mm_seq();
+        let res = plat.protect(
+            space,
+            GuestRange::new(BASE + MAX_MM_RANGE_RPC_LEN, TOTAL_LEN),
+            Prot::READ,
+        );
+        assert_eq!(res, Err(PlatformError::OutOfMemory));
+        assert_eq!(mm_seq().wrapping_sub(before), 1);
+        assert!(!stub.poll_stub_exited());
+        plat.protect(space, GuestRange::new(PIECE3_VA, PAGE_SIZE), Prot::READ)
+            .expect("the stub still answers after a failed first piece");
+
+        // A failure on the second piece stops the walk and ends the stub.
+        let before = mm_seq();
+        let res = plat.protect(space, GuestRange::new(BASE, TOTAL_LEN), Prot::READ);
+        assert_eq!(res, Err(PlatformError::OutOfMemory));
+        assert_eq!(
+            mm_seq().wrapping_sub(before),
+            2,
+            "walk must stop after piece 2 fails and not issue piece 3"
+        );
+        assert!(stub.poll_stub_exited());
+        assert!(
+            plat.protect(space, GuestRange::new(PIECE3_VA, PAGE_SIZE), Prot::READ)
+                .is_err()
+        );
+
+        drop(stub);
+        plat.destroy_address_space(space).expect("destroy space");
+        drop(plat);
+        assert_pid_fully_reaped(pid);
+        host.release_region(reg3.id).expect("release reg3");
+        host.release_region(reg1.id).expect("release reg1");
     }
 }

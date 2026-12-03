@@ -90,8 +90,9 @@ pub use process::{
     ProcessLifecycleState, PtraceState, ThreadCloneOptions, WAIT_EVENT_CONTINUED,
     WAIT_EVENT_STOPPED, WALL, WCLONE, WCONTINUED, WEXITED, WNOHANG, WNOTHREAD, WNOWAIT,
     WSKIP_EXITED, WSTATUS_CONTINUED, WSTOPPED, WUNTRACED, WaitChildError, WaitChildResult,
-    make_sigchld_info, wcoredump, wexitstatus, wifcontinued, wifexited, wifsignaled, wifstopped,
-    wstatus_exited, wstatus_signaled, wstatus_stopped, wstopsig, wtermsig,
+    group_exit_signaled, group_exit_wstatus, make_sigchld_info, wcoredump, wexitstatus,
+    wifcontinued, wifexited, wifsignaled, wifstopped, wstatus_exited, wstatus_signaled,
+    wstatus_stopped, wstopsig, wtermsig,
 };
 pub use regs::{TaskFpState, TaskGeneralRegs, combine_regs, split_regs};
 pub use resources::{

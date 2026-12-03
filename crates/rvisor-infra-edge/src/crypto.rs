@@ -6,6 +6,7 @@
 //! code in this crate.
 
 use core::fmt;
+use ring::hkdf;
 
 /// Cryptographic verification or input error.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -601,6 +602,51 @@ fn compute_aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[
     poly.finalize()
 }
 
+/// The ChaCha20-Poly1305 key for one edge relay sender and direction.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct RelaySubkey(pub(crate) [u8; 32]);
+
+/// Derive the sender key from the regional key for the source-to-destination direction.
+pub fn derive_relay_subkey(
+    regional_key: &[u8; 32],
+    src_region_id: u16,
+    dst_region_id: u16,
+    key_id: u16,
+    sender: &[u8; 16],
+) -> RelaySubkey {
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"rvisor edge relay v1");
+    let prk = salt.extract(regional_key);
+    let mut key = [0; 32];
+    prk.expand(
+        &[
+            b"sender subkey",
+            &src_region_id.to_le_bytes(),
+            &dst_region_id.to_le_bytes(),
+            &key_id.to_le_bytes(),
+            sender,
+        ],
+        hkdf::HKDF_SHA256,
+    )
+    .expect("one HKDF-SHA256 block")
+    .fill(&mut key)
+    .expect("32-byte subkey");
+    RelaySubkey(key)
+}
+
+pub(crate) fn verify_aead_tag(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+) -> Result<(), CryptoError> {
+    if ct_eq(&compute_aead_tag(key, nonce, aad, ciphertext), tag) {
+        Ok(())
+    } else {
+        Err(CryptoError::AuthenticationFailed)
+    }
+}
+
 /// Encrypt `buf` in-place with RFC 8439 `AEAD_CHACHA20_POLY1305` and return the 16-byte tag.
 pub fn aead_seal_in_place(
     key: &[u8; 32],
@@ -622,16 +668,14 @@ pub fn aead_open_in_place(
     buf: &mut [u8],
     tag: &[u8; 16],
 ) -> Result<(), CryptoError> {
-    let expected = compute_aead_tag(key, nonce, aad, buf);
-    if !ct_eq(&expected, tag) {
-        return Err(CryptoError::AuthenticationFailed);
-    }
+    verify_aead_tag(key, nonce, aad, buf, tag)?;
     chacha20_xor_in_place(key, 1, nonce, buf);
     Ok(())
 }
 
 /// Sliding anti-replay window (128 packets) for UDP AEAD tunnels (RFC 6479 style).
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct ReplayWindow {
     highest_seq: u64,
     bitmap: u128,
@@ -715,6 +759,59 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&filtered[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn relay_hkdf_rfc5869_case_1() {
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &hex("000102030405060708090a0b0c"));
+        let mut out = [0; 32];
+        salt.extract(&[0x0b; 22])
+            .expand(&[&hex("f0f1f2f3f4f5f6f7f8f9")], hkdf::HKDF_SHA256)
+            .unwrap()
+            .fill(&mut out)
+            .unwrap();
+        assert_eq!(
+            out.as_slice(),
+            hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf")
+        );
+    }
+
+    #[test]
+    fn relay_subkey_fixed_vector() {
+        let sender = std::array::from_fn(|i| i as u8);
+        let prk = hmac_sha256_parts(b"rvisor edge relay v1", &[&[0x42; 32]]);
+        let block = hmac_sha256_parts(
+            &prk,
+            &[
+                b"sender subkey",
+                &[0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a],
+                &sender,
+                &[1],
+            ],
+        );
+        assert_eq!(
+            block.as_slice(),
+            hex("27cb8a46b990a11cf420edad905bdb0e406ee6fc388db274f7dcbd99d6967a70")
+        );
+        assert_eq!(
+            derive_relay_subkey(&[0x42; 32], 0x1234, 0x5678, 0x9abc, &sender).0,
+            block
+        );
+    }
+
+    #[test]
+    fn relay_subkey_binds_every_input() {
+        let derive = derive_relay_subkey;
+        let base = derive(&[1; 32], 2, 3, 4, &[5; 16]);
+        for other in [
+            derive(&[0; 32], 2, 3, 4, &[5; 16]),
+            derive(&[1; 32], 3, 3, 4, &[5; 16]),
+            derive(&[1; 32], 2, 2, 4, &[5; 16]),
+            derive(&[1; 32], 2, 3, 5, &[5; 16]),
+            derive(&[1; 32], 2, 3, 4, &[4; 16]),
+        ] {
+            assert!(other != base);
+        }
     }
 
     #[test]

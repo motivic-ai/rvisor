@@ -8,12 +8,12 @@ use rvisor_kernel_arch::x86_64::PAGE_SIZE;
 use rvisor_kernel_core::PlatformError;
 
 use super::super::dirty_ring::VcpuDirtyRing;
-use super::super::machine::{Machine, MachineArch, VcpuFd, VcpuGuard};
+use super::super::machine::{Machine, MachineArch, MachineRestoreError, VcpuFd, VcpuGuard};
 use super::super::sys::{KVM_CAP_IMMEDIATE_EXIT, errno_to_platform_error, kvm_ioctl};
 use super::super::vm::{Kvm, RunPage};
 use super::cpuid::{query_supported_cpuid, set_vcpu_cpuid};
 use super::machine_state::{
-    decode_config, encode_config, flush_to_guest_ram, query_save_msrs, restore, save,
+    decode_config, encode_config, flush_to_guest_ram, query_save_msrs, restore, save, vm_xsave_size,
 };
 use super::uapi::{
     KVM_CAP_TSC_DEADLINE_TIMER, KVM_CREATE_IRQCHIP, KVM_CREATE_PIT2, KVM_GET_SREGS,
@@ -22,6 +22,7 @@ use super::uapi::{
 };
 
 const CPUID_1_ECX_TSC_DEADLINE: u32 = 1 << 24;
+const CPUID_1_ECX_HYPERVISOR: u32 = 1 << 31;
 const TSS_ADDR: u64 = 0xfffb_d000;
 const IDENTITY_MAP_ADDR: u64 = 0xfffb_c000;
 
@@ -31,10 +32,10 @@ const CR0_ET: u64 = 1 << 4;
 const CR0_NE: u64 = 1 << 5;
 const CR0_WP: u64 = 1 << 16;
 const CR0_AM: u64 = 1 << 18;
-const CR0_PG: u64 = 1 << 31;
-const CR4_PAE: u64 = 1 << 5;
+pub(super) const CR0_PG: u64 = 1 << 31;
+pub(super) const CR4_PAE: u64 = 1 << 5;
 const EFER_LME: u64 = 1 << 8;
-const EFER_LMA: u64 = 1 << 10;
+pub(super) const EFER_LMA: u64 = 1 << 10;
 
 const LONG_MODE_CS_SELECTOR: u16 = 0x10;
 const LONG_MODE_DATA_SELECTOR: u16 = 0x18;
@@ -53,7 +54,9 @@ pub struct X86_64VcpuConfig;
 /// Handle representing the in-kernel x86-64 interrupt controller (PIC + IOAPIC + LAPIC + PIT2).
 #[derive(Debug)]
 pub struct X86_64IrqChip {
+    pub(super) xsave_size: usize,
     pub(super) save_msrs: Vec<u32>,
+    machine_view: Vec<u8>,
     boot_state_set: AtomicBool,
 }
 
@@ -258,7 +261,6 @@ impl MachineArch for X86_64 {
 
         let mmap_size = kvm.vcpu_mmap_size()?;
         let supported_cpuid = query_supported_cpuid(kvm.as_raw_fd())?;
-        let save_msrs = query_save_msrs(kvm.as_raw_fd())?;
         // KVM_GET_SUPPORTED_CPUID leaves this bit out because it depends on the in-kernel LAPIC.
         let tsc_deadline = if kvm.check_extension(KVM_CAP_TSC_DEADLINE_TIMER) > 0 {
             CPUID_1_ECX_TSC_DEADLINE
@@ -266,6 +268,8 @@ impl MachineArch for X86_64 {
             0
         };
 
+        let mut bsp_cpuid = Vec::new();
+        let mut save_msrs = Vec::new();
         let mut vcpu_fds = Vec::with_capacity(vcpus.len());
         for idx in 0..vcpus.len() {
             let i = u32::try_from(idx).map_err(|_| PlatformError::InvalidArgument)?;
@@ -280,7 +284,9 @@ impl MachineArch for X86_64 {
                 match entry.function {
                     0x0000_0001 => {
                         entry.ebx = (entry.ebx & 0x00ff_ffff) | ((i & 0xff) << 24);
-                        entry.ecx |= tsc_deadline;
+                        // KVM in Linux 6.1 and 6.6 leaves the hypervisor bit out of its supported
+                        // set; without it a guest never looks for the KVM leaves.
+                        entry.ecx |= tsc_deadline | CPUID_1_ECX_HYPERVISOR;
                     }
                     0x0000_000b | 0x0000_001f => {
                         entry.edx = i;
@@ -289,6 +295,12 @@ impl MachineArch for X86_64 {
                 }
             }
             set_vcpu_cpuid(vcpu_fd.as_raw_fd(), &cpuid)?;
+
+            if i == 0 {
+                // vCPU 0 already has both per-vCPU APIC ID fields cleared.
+                bsp_cpuid = cpuid;
+                save_msrs = query_save_msrs(kvm.as_raw_fd(), vcpu_fd.as_raw_fd())?;
+            }
 
             vcpu_fds.push(VcpuFd::new(
                 vcpu_fd,
@@ -299,10 +311,15 @@ impl MachineArch for X86_64 {
             ));
         }
 
+        let (xsave_size, _) = vm_xsave_size(&vm)?;
+        let machine_view =
+            super::machine_view::encode(&mut bsp_cpuid, &save_msrs, xsave_size as u32);
         Ok(Machine {
             vcpus: vcpu_fds,
             irqchip: X86_64IrqChip {
+                xsave_size,
                 save_msrs,
+                machine_view,
                 boot_state_set: AtomicBool::new(false),
             },
             config: (vm_cfg.clone(), vcpus.to_vec()),
@@ -332,11 +349,9 @@ impl MachineArch for X86_64 {
     }
 
     fn irq_line(_chip: &Self::IrqChip, device_index: u32) -> Option<u32> {
-        if device_index < 3 {
-            Some(5 + device_index)
-        } else {
-            None
-        }
+        // ISA lines nothing else in the machine uses.
+        const LINES: [u32; 6] = [5, 6, 7, 9, 10, 11];
+        LINES.get(usize::try_from(device_index).ok()?).copied()
     }
 
     fn encode_config(vm: &Self::VmConfig, vcpus: &[Self::VcpuConfig], out: &mut Vec<u8>) {
@@ -357,7 +372,20 @@ impl MachineArch for X86_64 {
         save(m, out)
     }
 
-    fn restore(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
+    fn machine_view(m: &Machine<Self>) -> &[u8] {
+        &m.irqchip.machine_view
+    }
+
+    fn prepare_restore(
+        m: &Machine<Self>,
+        view: &[u8],
+        state: &[u8],
+    ) -> Result<(), MachineRestoreError> {
+        super::machine_view::compare(view, Self::machine_view(m))?;
+        super::machine_state::prepare_restore(m, state)
+    }
+
+    fn restore_state(m: &Machine<Self>, state: &[u8]) -> Result<(), PlatformError> {
         restore(m, state)
     }
 }
@@ -430,7 +458,11 @@ mod tests {
         )
         .expect("set_vcpu_boot_state");
 
-        assert_eq!(vcpu.run().expect("run"), VmExit::Halt);
+        // A signal pending for the process (another test's child exiting) can end a run early.
+        let exit = (0..100)
+            .map(|_| vcpu.run().expect("run"))
+            .find(|exit| *exit != VmExit::Interrupted);
+        assert_eq!(exit, Some(VmExit::Halt));
 
         drop(vcpu);
         drop(vm);

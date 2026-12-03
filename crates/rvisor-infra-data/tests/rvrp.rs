@@ -9,8 +9,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use rvisor_infra_data::{
     BinReader, BinWriter, BoundAddress, CreateOrOpenReq, CreateOrOpenResp, DataError, DataLog,
     DataLogEntry, DataRpcHandler, DataRpcServer, DataService, DataServiceConfig, DurabilityMode,
     FLAG_DURABLE, FLAG_STALE_OK, ListenEndpoint, LocalWalDataLog, ManualClock, ObjectKind, Opcode,
-    SystemClock,
+    SystemClock, UnresolvedSync,
 };
 use rvisor_protocol::LeaderTerm;
 use rvisor_rpc::{
@@ -186,7 +186,7 @@ fn outcome_unknown_survives_the_rvrp_mapping_and_not_applied_stays_definite() {
 }
 
 #[test]
-fn queue_stats_v2_carries_the_oldest_queued_age_and_total_expired() {
+fn queue_stats_carries_the_oldest_queued_age_and_total_expired() {
     let clock = Arc::new(ManualClock::new(20_000));
     let service = DataService::open(
         DataServiceConfig::default(),
@@ -201,7 +201,7 @@ fn queue_stats_v2_carries_the_oldest_queued_age_and_total_expired() {
     let mut id = BinWriter::new();
     id.write_u64(queue);
 
-    let resp = call(&mut c, Opcode::QueueStatsV2, id.as_slice(), false).expect("stats v2");
+    let resp = call(&mut c, Opcode::QueueStats, id.as_slice(), false).expect("stats");
     assert_eq!(resp.len(), 50);
     assert_eq!(resp[41], 0, "nothing queued: the age is absent");
     assert_eq!(u64::from_le_bytes(resp[42..50].try_into().unwrap()), 0);
@@ -214,8 +214,8 @@ fn queue_stats_v2_carries_the_oldest_queued_age_and_total_expired() {
     call(&mut c, Opcode::QueuePut, put.as_slice(), false).expect("put");
     clock.advance_ms(1_500);
 
-    let v2 = call(&mut c, Opcode::QueueStatsV2, id.as_slice(), false).expect("stats v2");
-    let mut r = BinReader::new(&v2[41..]);
+    let stats = call(&mut c, Opcode::QueueStats, id.as_slice(), false).expect("stats");
+    let mut r = BinReader::new(&stats[41..]);
     assert_eq!(r.read_opt_u64().unwrap(), Some(1_500));
     assert_eq!(r.read_u64().unwrap(), 0);
     r.finish().unwrap();
@@ -984,4 +984,210 @@ fn stale_ok_direct_parked_ring_fetch_reaps_on_replicated_follower() {
     let got = raw.replies(&[5, 7], false);
     assert_eq!(got[&5], Err(RpcStatus::Cancelled as u32));
     assert!(got[&7].is_ok());
+}
+
+/// Local WAL that, once armed, answers `Timeout` to the next wait for a commit and keeps that
+/// write unresolved until the test says what became of it.
+struct UnknownOutcomeLog {
+    inner: LocalWalDataLog,
+    armed: AtomicBool,
+    held: Mutex<HashMap<u64, UnresolvedSync>>,
+}
+
+impl UnknownOutcomeLog {
+    fn open(dir: &TempDir) -> Arc<Self> {
+        Arc::new(Self {
+            inner: LocalWalDataLog::open(&dir.0, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+            armed: AtomicBool::new(false),
+            held: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn held(&self) -> usize {
+        self.held.lock().unwrap().len()
+    }
+
+    fn resolve(&self, outcome: UnresolvedSync) {
+        for state in self.held.lock().unwrap().values_mut() {
+            *state = outcome;
+        }
+    }
+}
+
+impl DataLog for UnknownOutcomeLog {
+    fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
+        self.inner.append(payload)
+    }
+    fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
+        self.inner.append_enqueue(payload)
+    }
+    fn append_enqueue_prefixed(
+        &self,
+        prefix: &[u8],
+        payload: &[u8],
+    ) -> Result<(u64, u64), DataError> {
+        self.inner.append_enqueue_prefixed(prefix, payload)
+    }
+    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+        self.inner.append_batch_enqueue(payloads)
+    }
+    fn wait_synced(&self, tok: u64) -> Result<(), DataError> {
+        self.inner.wait_synced(tok)?;
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.held
+                .lock()
+                .unwrap()
+                .insert(tok, UnresolvedSync::Pending);
+            return Err(DataError::Timeout("injected: outcome unknown".into()));
+        }
+        Ok(())
+    }
+    fn is_unresolved(&self, tok: u64) -> bool {
+        self.held.lock().unwrap().contains_key(&tok)
+    }
+    fn poll_unresolved(&self, tok: u64) -> UnresolvedSync {
+        let mut held = self.held.lock().unwrap();
+        let outcome = held.get(&tok).copied().unwrap_or(UnresolvedSync::Lost);
+        if outcome != UnresolvedSync::Pending {
+            held.remove(&tok);
+        }
+        outcome
+    }
+    fn forget_unresolved(&self, tok: u64) {
+        self.held.lock().unwrap().remove(&tok);
+    }
+    fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
+        self.inner.append_batch(payloads)
+    }
+    fn replay_from(&self, from_index: u64) -> Result<Vec<DataLogEntry>, DataError> {
+        self.inner.replay_from(from_index)
+    }
+    fn leader_term(&self) -> LeaderTerm {
+        self.inner.leader_term()
+    }
+    fn advance_leader_term(&self, term: LeaderTerm) -> Result<LeaderTerm, DataError> {
+        self.inner.advance_leader_term(term)
+    }
+    fn last_index(&self) -> u64 {
+        self.inner.last_index()
+    }
+    fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
+        self.inner.compact_up_to(up_to_index)
+    }
+    fn flush(&self) -> Result<(), DataError> {
+        self.inner.flush()
+    }
+}
+
+fn counter_value(c: &mut SyncClientConn, cnt: u64) -> i64 {
+    let resp = call(c, Opcode::CounterGet, &cnt.to_le_bytes(), false).expect("get");
+    i64::from_le_bytes(resp[..8].try_into().unwrap())
+}
+
+fn add(c: &mut SyncClientConn, cnt: u64, delta: i64) -> Result<i64, DataError> {
+    call(c, Opcode::CounterAdd, &counter_add_body(cnt, delta), true)
+        .map(|resp| i64::from_le_bytes(resp[..8].try_into().unwrap()))
+}
+
+/// A counter at 1 with one more add of 10 answered `Timeout` and held unresolved by the log.
+fn counter_with_an_unresolved_add(
+    dir: &TempDir,
+) -> (Arc<UnknownOutcomeLog>, DataRpcServer, SyncClientConn, u64) {
+    let log = UnknownOutcomeLog::open(dir);
+    let server = start(service_on(Arc::clone(&log) as Arc<dyn DataLog>));
+    let mut c = connect(&server);
+    let cnt = create(&mut c, ObjectKind::Counter, "c");
+    assert_eq!(add(&mut c, cnt, 1).expect("first add"), 1);
+    log.armed.store(true, Ordering::SeqCst);
+    let err = add(&mut c, cnt, 10).expect_err("the wait for the commit ran out");
+    assert!(matches!(err, DataError::Timeout(_)), "{err:?}");
+    assert_eq!(log.held(), 1, "the write is parked, not dropped");
+    assert_eq!(
+        counter_value(&mut c, cnt),
+        1,
+        "not applied while unresolved"
+    );
+    (log, server, c, cnt)
+}
+
+#[test]
+fn a_write_answered_timeout_is_applied_in_its_place_once_the_log_says_it_committed() {
+    let dir = TempDir::new("unknown-committed");
+    let (log, _server, mut c, cnt) = counter_with_an_unresolved_add(&dir);
+    log.resolve(UnresolvedSync::Committed(0));
+    assert_eq!(add(&mut c, cnt, 100).expect("later add"), 111);
+    assert_eq!(counter_value(&mut c, cnt), 111);
+    assert_eq!(log.held(), 0);
+}
+
+#[test]
+fn a_write_answered_timeout_is_dropped_once_the_log_says_it_was_lost() {
+    let dir = TempDir::new("unknown-lost");
+    let (log, _server, mut c, cnt) = counter_with_an_unresolved_add(&dir);
+    log.resolve(UnresolvedSync::Lost);
+    assert_eq!(add(&mut c, cnt, 100).expect("later add"), 101);
+    assert_eq!(counter_value(&mut c, cnt), 101);
+    assert_eq!(log.held(), 0);
+}
+
+#[test]
+fn a_later_write_is_not_applied_ahead_of_one_whose_outcome_is_unknown() {
+    let dir = TempDir::new("unknown-order");
+    let (log, server, mut c, cnt) = counter_with_an_unresolved_add(&dir);
+    let later = thread::spawn({
+        let mut c2 = connect(&server);
+        move || add(&mut c2, cnt, 100)
+    });
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        !later.is_finished(),
+        "answered ahead of the unresolved write"
+    );
+    assert_eq!(counter_value(&mut c, cnt), 1);
+    log.resolve(UnresolvedSync::Committed(0));
+    assert_eq!(later.join().unwrap().expect("later add"), 111);
+    assert_eq!(counter_value(&mut c, cnt), 111);
+}
+
+#[test]
+fn a_log_that_commits_inside_enqueue_has_its_write_applied_once_across_a_takeover() {
+    let log = Arc::new(StepDownLog {
+        inner: LocalWalDataLog::in_memory(),
+        leader: Arc::new(AtomicBool::new(true)),
+    });
+    log.advance_leader_term(LeaderTerm(1)).unwrap();
+    let svc = DataService::open(
+        DataServiceConfig::default(),
+        log.clone(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(SystemClock::new()),
+    )
+    .unwrap();
+    let oid = svc
+        .create_or_open_internal(CreateOrOpenReq::named(
+            ObjectKind::Counter,
+            "replay",
+            "count",
+        ))
+        .unwrap()
+        .object_id;
+    let mut req = BinWriter::new();
+    req.write_u64(oid);
+    req.write_i64(1);
+    let mut out = BinWriter::new();
+    svc.dispatch_frame(Opcode::CounterAdd, 0, 1, req.into_vec(), &mut out)
+        .0
+        .unwrap();
+    assert_eq!(BinReader::new(out.as_slice()).read_i64().unwrap(), 1);
+    log.advance_leader_term(LeaderTerm(2)).unwrap();
+    svc.dispatch_frame(
+        Opcode::CounterGet,
+        0,
+        2,
+        oid.to_le_bytes().to_vec(),
+        &mut out,
+    )
+    .0
+    .unwrap();
+    assert_eq!(BinReader::new(out.as_slice()).read_i64().unwrap(), 1);
 }

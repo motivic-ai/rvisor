@@ -1,29 +1,37 @@
 //! ISA-neutral Vivid machine construction and vCPU execution loop.
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::io::{Read, Seek, Write};
-use std::os::fd::AsFd;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::fs::File;
+use std::io::{self, Read, Seek, Write};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, RwLockWriteGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use rvisor_kernel_core::{Host, PlatformError};
 use rvisor_kernel_platform::{
-    BackingRegistry, EventFd, GuestRam, Kvm, LinuxHost, Machine as KvmMachine, MachineArch, VcpuFd,
-    VmExit, dirty_page_bytes,
+    BackingRegistry, EventFd, GuestRam, Kvm, LinuxHost, Machine as KvmMachine, MachineArch,
+    MissingWatch, POLLIN, POLLOUT, PollFd, VcpuFd, VmExit, dirty_page_bytes, poll_fds,
 };
 
+use crate::agent_channel::{AgentChannel, AgentSocket};
 use crate::block::{Block, BlockBackend, VIRTIO_BLK_F_RO};
-use crate::console::{Console, ConsoleHandle};
+use crate::console::{Console, ConsoleHandle, RX_QUEUE, TX_QUEUE};
 use crate::device::{Interrupt, VirtioDevice};
+
+pub use crate::agent_channel::AgentChannelConfig;
 use crate::error::Error;
 use crate::mem::{GuestAddress, GuestMemory};
 use crate::mmio::{MmioTransport, REG_QUEUE_NOTIFY, validate_transport_state_against_regions};
 use crate::output::{ConsoleOutput, DEFAULT_OUTPUT_CAPACITY, lock_unpoison};
-use crate::ram_image::{RamPiece, RegionPiece, plan_ram_pieces};
+use crate::pmem::{PMEM_ALIGN, Pmem};
+use crate::ram_image::{
+    RamImage, RamPiece, RegionPiece, WatchedImage, plan_missing_ranges, plan_ram_pieces,
+};
 use crate::serial::Serial8250;
 use crate::snapshot::{
-    DecodedSnapshot, DeviceSnapshotState, MachineSnapshotConfig, RootDiskSnapshotConfig,
+    DecodedSnapshot, DeviceSnapshotState, DiskSnapshotConfig, MachineSnapshotConfig,
     check_config_match, decode_snapshot, encode_snapshot,
 };
 
@@ -61,6 +69,14 @@ pub enum MachineExit {
         /// Fatal exit or platform error observed on that vCPU.
         exit: FatalExit,
     },
+    /// A device thread got a platform error from guest memory: the guest handed the device a
+    /// buffer, or put a queue, in a page the host could not supply.
+    DeviceError {
+        /// Zero-based index of the device's virtio-mmio slot.
+        device: u32,
+        /// The platform error.
+        error: PlatformError,
+    },
 }
 
 /// Exit counters observed by vCPU threads on a Vivid [`Machine`].
@@ -84,12 +100,284 @@ pub struct ConsoleConfig {
     pub input_queue_size: u16,
 }
 
+/// Devices beyond the console, the root disk and the agent channel.
+#[derive(Default)]
+pub struct ExtraDevices {
+    /// Further virtio block devices, attached in this order after the agent channel. With a
+    /// root disk the guest names them `/dev/vdb`, `/dev/vdc` and so on.
+    pub disks: Vec<Block<Box<dyn BlockBackend>>>,
+    /// Memory the guest gets as persistent-memory disks (`/dev/pmem0`, `/dev/pmem1`, and so on),
+    /// attached in this order after the disks. A filesystem on one, mounted with `dax`, maps its
+    /// pages into guest processes without a copy. What the guest writes stays in the machine:
+    /// every page can be written and a written page is the machine's own, so a machine can come
+    /// to hold its RAM and the whole length of its mapped memory. Each length is a non-zero
+    /// multiple of 2 MiB.
+    pub mapped: Vec<Mapped>,
+}
+
+/// The memory of one persistent-memory disk.
+pub enum Mapped {
+    /// The whole of a file, mapped privately: the guest's writes never reach it. The file must
+    /// not shrink while the machine has it: a guest's read of a range that is gone does not
+    /// complete, and the machine does not end with an error for it.
+    File(File),
+    /// Memory with nothing in it at start, supplied when the guest first touches it.
+    Lazy(LazyMapped),
+}
+
+impl From<File> for Mapped {
+    fn from(file: File) -> Self {
+        Self::File(file)
+    }
+}
+
+/// Memory of `len` bytes that `resolve` supplies.
+///
+/// `resolve(memory, offset, len)` is called for each first touch of a page that has not been
+/// supplied, with the page's range, on the one thread the device has for it. The calls come
+/// one at a time: while it works on one page, every other first touch of the device waits
+/// behind it. The vCPU or monitor thread that touched the page waits until that page is
+/// there; `resolve` may supply more than it was asked for. It must return.
+///
+/// If it fails, or returns without supplying the page, the page stays inaccessible. A vCPU
+/// that touches it ends the machine with [`MachineExit::Error`], and a device thread that
+/// touches it, through a buffer the guest handed a device, ends it with
+/// [`MachineExit::DeviceError`]. [`Machine::read_guest_memory`] returns the platform error
+/// for it and the machine runs on. Retry what can be retried inside it.
+/// Needs kernel-mode `userfaultfd` on the host.
+///
+/// Pages can also be supplied before the guest touches them, from any thread, through
+/// [`Machine::mapped_memory`]; `resolve` is not called for a page that is there.
+///
+/// With `missing`, only those ranges are `resolve`'s to supply. The rest is never asked for:
+/// it holds what `prepare` put there and reads as zeroes elsewhere, and a page the guest
+/// writes there is the machine's own like any other.
+pub struct LazyMapped {
+    /// Bytes of memory the guest sees.
+    pub len: u64,
+    /// The `(offset, len)` ranges `resolve` supplies, or `None` for all of the memory. A range
+    /// is whole host pages, not empty, inside the memory, and overlaps no other; anything
+    /// else is refused by a start and by a restore with the error [`Machine::restore_partial`]
+    /// gives for its ranges. With no range at all nothing is watched, `resolve` is never
+    /// called, and the host needs no `userfaultfd`.
+    pub missing: Option<Vec<(u64, u64)>>,
+    /// Called once while the machine is built, before any range is watched, to place what is
+    /// already on the host. Inside it the handle places outside `missing` only, replacing
+    /// what is there, and [`MappedMemory::fill`] takes any range of bytes. If it fails the
+    /// machine is not built.
+    pub prepare: Option<MappedPrepare>,
+    /// Supplies the pages of a range.
+    pub resolve: MappedResolver,
+}
+
+/// What [`LazyMapped::prepare`] is: `(memory)`.
+pub type MappedPrepare = Box<dyn FnOnce(&MappedMemory) -> Result<(), PlatformError> + Send>;
+
+/// A [`LazyMapped`] resolver: `(memory, offset, len)`.
+pub type MappedResolver =
+    Box<dyn FnMut(&MappedMemory, u64, u64) -> Result<(), PlatformError> + Send>;
+
+/// What [`Machine::save_mapped`] hands pages to: `(offset, bytes)`.
+pub type MappedSink<'a> = dyn FnMut(u64, &[u8]) -> Result<(), Error> + 'a;
+
+/// What the pages of a [`LazyMapped`] device are supplied through: by its resolver, and by any
+/// thread that holds a clone ([`Machine::mapped_memory`]). Offsets and lengths are multiples
+/// of the host page size. A page that is already there is left as it is, so a range may be
+/// supplied twice, by two threads at once, or after the guest wrote to it.
+///
+/// Once the machine is built it supplies the ranges the device's resolver has
+/// ([`LazyMapped::missing`]) and refuses any other with [`PlatformError::InvalidArgument`]:
+/// outside them a page is the guest's from the start. It does not keep the machine's
+/// memory: from the moment the machine is torn down every call is refused the same way.
+#[derive(Clone)]
+pub struct MappedMemory {
+    inner: Arc<MappedInner>,
+}
+
+struct MappedInner {
+    ram: Weak<GuestRam>,
+    /// The ranges the resolver supplies, as `(start, end)`, ascending and merged.
+    watched: Vec<(u64, u64)>,
+    /// Where `prepare` placed, by a copy or a file piece, as `(start, end)`; ascending and
+    /// merged once the device is watched.
+    placed: Mutex<Vec<(u64, u64)>>,
+    // A call holds the read side while it places, so a change of phase waits for the calls
+    // in flight and none straddles one.
+    phase: RwLock<MappedPhase>,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum MappedPhase {
+    /// Inside `prepare`: places outside the watched ranges, replacing what is there.
+    Preparing,
+    /// Supplies the pages of the watched ranges that are still missing.
+    Watching,
+    /// Places nothing.
+    Closed,
+}
+
+/// Whether `[start, end)` reaches into one of `ranges`, which are `(start, end)`, ascending
+/// and apart.
+fn reaches(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
+    let next = ranges.partition_point(|&(_, range_end)| range_end <= start);
+    ranges
+        .get(next)
+        .is_some_and(|&(range_start, _)| range_start < end)
+}
+
+/// Whether one of `ranges` holds all of `[start, end)`.
+fn holds(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
+    let next = ranges.partition_point(|&(_, range_end)| range_end <= start);
+    ranges
+        .get(next)
+        .is_some_and(|&(range_start, range_end)| range_start <= start && end <= range_end)
+}
+
+impl MappedMemory {
+    fn new(ram: &Arc<GuestRam>, watched: Vec<(u64, u64)>) -> Self {
+        Self {
+            inner: Arc::new(MappedInner {
+                ram: Arc::downgrade(ram),
+                watched,
+                placed: Mutex::new(Vec::new()),
+                phase: RwLock::new(MappedPhase::Preparing),
+            }),
+        }
+    }
+
+    /// Waits for the calls in flight; none is let through until the guard is dropped.
+    fn phase_mut(&self) -> RwLockWriteGuard<'_, MappedPhase> {
+        self.inner
+            .phase
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ends `prepare`'s phase. Every watched range must have its watch by now.
+    fn start_watching(&self) {
+        // The phase first, as a call takes it before it records: none records after the merge.
+        let mut phase = self.phase_mut();
+        let mut placed = lock_unpoison(&self.inner.placed);
+        placed.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(placed.len());
+        for &(start, end) in placed.iter() {
+            match merged.last_mut() {
+                Some((_, last_end)) if start <= *last_end => *last_end = end.max(*last_end),
+                _ => merged.push((start, end)),
+            }
+        }
+        *placed = merged;
+        *phase = MappedPhase::Watching;
+    }
+
+    /// Waits for calls in flight, then refuses every later one.
+    fn close(&self) {
+        *self.phase_mut() = MappedPhase::Closed;
+    }
+
+    /// Whether `[start, end)` reads as zeroes until the machine writes there: no resolver
+    /// supplies it and `prepare` placed nothing in it.
+    fn starts_as_zeroes(&self, start: u64, end: u64) -> bool {
+        !reaches(&self.inner.watched, start, end)
+            && !reaches(&lock_unpoison(&self.inner.placed), start, end)
+    }
+
+    /// Runs `place` on the device's memory if this phase lets `[offset, offset + len)` be
+    /// placed.
+    fn place(
+        &self,
+        offset: u64,
+        len: u64,
+        place: impl FnOnce(&GuestRam, MappedPhase) -> Result<(), PlatformError>,
+    ) -> Result<(), PlatformError> {
+        let phase = self
+            .inner
+            .phase
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ram = self
+            .inner
+            .ram
+            .upgrade()
+            .ok_or(PlatformError::InvalidArgument)?;
+        let end = offset
+            .checked_add(len)
+            .ok_or(PlatformError::InvalidArgument)?;
+        let watched = &self.inner.watched;
+        let allowed = match *phase {
+            MappedPhase::Preparing => !reaches(watched, offset, end),
+            MappedPhase::Watching => len == 0 || holds(watched, offset, end),
+            MappedPhase::Closed => false,
+        };
+        if !allowed {
+            return Err(PlatformError::InvalidArgument);
+        }
+        place(&ram, *phase)?;
+        if *phase == MappedPhase::Preparing && len != 0 {
+            lock_unpoison(&self.inner.placed).push((offset, end));
+        }
+        Ok(())
+    }
+
+    /// Copies `bytes` in at `offset`.
+    pub fn fill(&self, offset: u64, bytes: &[u8]) -> Result<(), PlatformError> {
+        let len = u64::try_from(bytes.len()).map_err(|_| PlatformError::InvalidArgument)?;
+        self.place(offset, len, |ram, phase| match phase {
+            MappedPhase::Preparing => ram.write(offset, bytes),
+            _ => ram.fill(offset, bytes),
+        })
+    }
+
+    /// Maps `len` bytes of `file` from `file_offset` privately at `offset`, without a copy.
+    pub fn map_piece(
+        &self,
+        offset: u64,
+        file: BorrowedFd<'_>,
+        file_offset: u64,
+        len: u64,
+    ) -> Result<(), PlatformError> {
+        self.place(offset, len, |ram, _| {
+            ram.map_piece(offset, file, file_offset, len)
+        })
+    }
+}
+
+/// A [`LazyMapped`] device's handle and its watch, ended in the one safe order: the handle is
+/// closed before the watch is dropped, because a platform `map_piece` on memory with no watch
+/// replaces what is there.
+struct LazyDevice {
+    memory: MappedMemory,
+    _watch: Option<MissingWatch>,
+}
+
+impl Drop for LazyDevice {
+    fn drop(&mut self) {
+        self.memory.close();
+    }
+}
+
+/// The ranges of a [`LazyMapped`] device of `len` bytes that its resolver supplies, as
+/// `(offset, len)`, ascending and merged.
+fn watched_ranges(len: u64, missing: Option<&[(u64, u64)]>) -> Result<Vec<(u64, u64)>, Error> {
+    let Some(missing) = missing else {
+        return Ok(vec![(0, len)]);
+    };
+    let planned = plan_missing_ranges(&[(GuestAddress(0), len)], missing, dirty_page_bytes())?;
+    Ok(planned
+        .per_region
+        .into_iter()
+        .flat_map(|region| region.ranges)
+        .collect())
+}
+
 /// Configuration for building a Vivid machine.
 pub struct MachineConfig {
     /// Total guest RAM in bytes.
     pub ram_bytes: u64,
     /// Number of vCPUs (`1..=MAX_VCPUS` for the target architecture).
     pub vcpus: u8,
+    /// Optional initial RAM disk supplied at boot.
+    pub initrd: Option<Vec<u8>>,
     /// Extra kernel command-line arguments appended after the machine's own arguments.
     pub extra_cmdline: String,
     /// Configuration for the primary virtio console device (`hvc0`).
@@ -100,6 +388,14 @@ pub struct MachineConfig {
     ///
     /// A value of `0` selects [`DEFAULT_OUTPUT_CAPACITY`] (256 KiB).
     pub output_capacity: usize,
+    /// Optional second virtio console (`/dev/hvc1`) carrying bytes between the guest and the
+    /// embedder's Unix stream socket, the device after the console and the root disk.
+    ///
+    /// The embedder has to take the socket and read it: guest output waits in the socket, and
+    /// the guest's writes block once it is full.
+    pub agent_channel: Option<AgentChannelConfig>,
+    /// Devices after those above; empty by default.
+    pub extra: ExtraDevices,
 }
 
 struct IrqFdInterrupt {
@@ -116,21 +412,25 @@ impl Interrupt for IrqFdInterrupt {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct BuiltRootDisk {
-    sectors: u64,
-    read_only: bool,
-    queue_size: u16,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct BuiltConfig {
     ram_bytes: u64,
     vcpus: u8,
     console_output_capacity: usize,
     console_input_capacity: usize,
     console_input_queue_size: u16,
-    root_disk: Option<BuiltRootDisk>,
+    root_disk: Option<DiskSnapshotConfig>,
+    agent_channel: Option<AgentChannelConfig>,
+    extra_disks: Vec<DiskSnapshotConfig>,
+    mapped: Vec<u64>,
+}
+
+fn disk_snapshot_config(blk: &Block<Box<dyn BlockBackend>>) -> DiskSnapshotConfig {
+    DiskSnapshotConfig {
+        sectors: blk.capacity_sectors(),
+        read_only: blk.is_read_only(),
+        queue_size: blk.queue_size(),
+    }
 }
 
 struct MmioDeviceSlot {
@@ -140,6 +440,7 @@ struct MmioDeviceSlot {
     irq: IrqFdInterrupt,
     notify: EventFd,
     console_handle: Option<ConsoleHandle>,
+    agent_socket: Option<Arc<AgentSocket>>,
 }
 
 impl MmioDeviceSlot {
@@ -318,6 +619,7 @@ impl RunControl {
 mod private {
     use core::sync::atomic::AtomicU64;
     use std::io::{Read, Seek};
+    use std::os::unix::net::UnixStream;
     use std::sync::Mutex;
 
     use rvisor_kernel_core::PlatformError;
@@ -327,9 +629,10 @@ mod private {
     use crate::loader::LoadedKernel;
     use crate::mem::{GuestAddress, GuestMemory};
     use crate::output::ConsoleOutput;
+    use crate::ram_image::WatchedImage;
     use crate::serial::Serial8250;
 
-    use super::{BuiltConfig, MachineExit, MmioDeviceSlot, RunControl};
+    use super::{BuiltConfig, LazyDevice, MachineExit, MmioDeviceSlot, RunControl};
 
     pub struct SharedState<A: MachineArch> {
         pub(super) cmdline: String,
@@ -340,10 +643,18 @@ mod private {
         pub(super) console_output: ConsoleOutput,
         pub serial_output: ConsoleOutput,
         pub serial: Mutex<Serial8250>,
+        pub(super) agent_channel_peer: Mutex<Option<UnixStream>>,
         pub(super) devices: Vec<MmioDeviceSlot>,
         // `kickers` precedes `machine` so kickers drop their `RunPage` references before `machine`.
         pub(super) kickers: Vec<Kicker>,
         pub machine: KvmMachine<A>,
+        /// One entry per mapped device: a [`Mapped::Lazy`] one's handle and watch. After
+        /// `machine`, so no vCPU can wait on a page when the watches end, and before `mem`,
+        /// so they end while the memory they watch is still mapped.
+        pub(super) lazy_mapped: Vec<Option<LazyDevice>>,
+        // Dropped after `machine` (and after vCPU/device threads join) and before `mem`. Its
+        // own drop closes the `RamImage` handle before the watches end.
+        pub(super) _missing_watches: Option<WatchedImage>,
         pub(super) mem: GuestMemory,
     }
 
@@ -353,6 +664,7 @@ mod private {
         pub has_root_disk: bool,
         pub root_read_only: bool,
         pub mmio_devices: &'a [(u64, u32)],
+        pub initrd: Option<&'a [u8]>,
         pub extra_cmdline: &'a str,
     }
 
@@ -372,7 +684,23 @@ mod private {
     {
         const MAX_VCPUS: u8;
         const VIRTIO_MMIO_SIZE: u64;
+        /// Upper bound known from the layout alone, before decoding a saved machine view.
+        const LAYOUT_END: u64 = u64::MAX;
         const SNAPSHOT_MAGIC: &'static [u8; 8];
+
+        /// Exclusive end of the guest physical addresses of a built or saved machine view.
+        fn physical_address_end(_view: &[u8]) -> Result<u64, Error> {
+            Ok(Self::LAYOUT_END)
+        }
+
+        /// Guest physical `(address, len)` ranges KVM may access while a saved ISA state is set.
+        fn restore_accesses(
+            _config: &(Self::VmConfig, Vec<Self::VcpuConfig>),
+            _view: &[u8],
+            _state: &[u8],
+        ) -> Result<Vec<(u64, u64)>, PlatformError> {
+            Err(PlatformError::Unsupported)
+        }
 
         fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error>;
 
@@ -382,6 +710,10 @@ mod private {
         fn build_kvm(kvm: &Kvm, vcpus: u8) -> Result<KvmMachine<Self>, PlatformError>;
 
         fn virtio_mmio_addr(index: u32) -> Option<GuestAddress>;
+
+        /// Where guest physical memory that is not RAM starts on a machine with `ram_bytes` of
+        /// RAM, or `None` if the architecture has no place for it.
+        fn device_memory_start(ram_bytes: u64) -> Option<GuestAddress>;
 
         fn virtio_irq_line(irqchip: &Self::IrqChip, index: u32) -> Option<u32>;
 
@@ -414,8 +746,12 @@ impl<A: MachineArch> SharedState<A> {
                 kicker.kick();
             }
             for dev in &self.devices {
+                if let Some(sock) = &dev.agent_socket {
+                    sock.shutdown();
+                }
                 let _ = dev.notify.signal();
             }
+            let _ = lock_unpoison(&self.agent_channel_peer).take();
             self.console_output.notify_closed();
             self.serial_output.notify_closed();
         }
@@ -468,12 +804,13 @@ fn drain_console(
     transport.is_active()
 }
 
+/// Returns the platform error a device event got from guest memory, if that ended the loop.
 fn run_device_loop(
     dev: &MmioDeviceSlot,
     control: &RunControl,
     mem: &GuestMemory,
     console_output: &ConsoleOutput,
-) {
+) -> Option<PlatformError> {
     loop {
         match control.lifecycle() {
             Lifecycle::Ended => break,
@@ -499,7 +836,7 @@ fn run_device_loop(
             Lifecycle::Running => {}
         }
 
-        let more = {
+        let (more, failed) = {
             let mut transport = lock_unpoison(&dev.transport);
             let queue_count = transport.queues().len();
             let mut more = false;
@@ -520,20 +857,136 @@ fn run_device_loop(
             {
                 more = true;
             }
-            more
+            (more, transport.take_host_error())
         };
+        if failed.is_some() {
+            return failed;
+        }
 
         if more && control.lifecycle() != Lifecycle::Ended {
             let _ = dev.notify.signal();
         }
     }
+    None
+}
+
+fn agent_channel_poll_state(
+    dev: &MmioDeviceSlot,
+    agent_sock: &AgentSocket,
+    mem: &GuestMemory,
+) -> (bool, i16) {
+    let transport = lock_unpoison(&dev.transport);
+    if !transport.is_active() {
+        return (false, 0);
+    }
+    let rx_avail = transport
+        .queues()
+        .get(RX_QUEUE)
+        .is_some_and(|q| q.is_ready() && q.has_available(mem) == Ok(true));
+    if agent_sock.rx_staged() && rx_avail {
+        return (true, 0);
+    }
+    let mut events: i16 = 0;
+    if rx_avail && !agent_sock.peer_read_eof() {
+        events |= POLLIN;
+    }
+    if !agent_sock.peer_write_closed() {
+        let tx_ready = transport.queues().get(TX_QUEUE).is_some_and(|q| {
+            q.is_ready() && (agent_sock.tx_pending() || q.has_available(mem) == Ok(true))
+        });
+        if tx_ready {
+            events |= POLLOUT;
+        }
+    }
+    (false, events)
+}
+
+/// Returns the platform error a device event got from guest memory, if that ended the loop.
+fn run_agent_channel_loop(
+    dev: &MmioDeviceSlot,
+    agent_sock: &AgentSocket,
+    control: &RunControl,
+    mem: &GuestMemory,
+) -> Option<PlatformError> {
+    loop {
+        match control.lifecycle() {
+            Lifecycle::Ended => break,
+            Lifecycle::Paused => {
+                if !control.park_until_resumed_or_ended() {
+                    break;
+                }
+                continue;
+            }
+            Lifecycle::Running => {}
+        }
+
+        let (staged_ready, sock_events) = agent_channel_poll_state(dev, agent_sock, mem);
+        let notify_ready = if staged_ready {
+            false
+        } else if sock_events != 0 {
+            let mut fds = [
+                PollFd::new(dev.notify.as_fd(), POLLIN),
+                PollFd::new(agent_sock.as_fd(), sock_events),
+            ];
+            if poll_fds(&mut fds).is_err() {
+                break;
+            }
+            fds[0].revents() != 0
+        } else {
+            let mut fds = [PollFd::new(dev.notify.as_fd(), POLLIN)];
+            if poll_fds(&mut fds).is_err() {
+                break;
+            }
+            fds[0].revents() != 0
+        };
+
+        if notify_ready && dev.notify.wait().is_err() {
+            break;
+        }
+        match control.lifecycle() {
+            Lifecycle::Ended => break,
+            Lifecycle::Paused => {
+                // Preserve any guest notification that coalesced into `wait()`.
+                if notify_ready {
+                    let _ = dev.notify.signal();
+                }
+                continue;
+            }
+            Lifecycle::Running => {}
+        }
+
+        let (more, failed) = {
+            let mut transport = lock_unpoison(&dev.transport);
+            (
+                transport.host_event(mem, &dev.irq),
+                transport.take_host_error(),
+            )
+        };
+        if failed.is_some() {
+            return failed;
+        }
+        if more && control.lifecycle() != Lifecycle::Ended {
+            let _ = dev.notify.signal();
+        }
+    }
+    None
 }
 
 fn device_loop<A: VividArch>(shared: Arc<SharedState<A>>, slot_idx: usize) {
     let Some(dev) = shared.devices.get(slot_idx) else {
         return;
     };
-    run_device_loop(dev, &shared.control, &shared.mem, &shared.console_output);
+    let failed = if let Some(agent_sock) = &dev.agent_socket {
+        run_agent_channel_loop(dev, agent_sock, &shared.control, &shared.mem)
+    } else {
+        run_device_loop(dev, &shared.control, &shared.mem, &shared.console_output)
+    };
+    if let Some(error) = failed {
+        shared.request_end(MachineExit::DeviceError {
+            device: slot_idx as u32,
+            error,
+        });
+    }
 }
 
 fn handle_mmio<A: MachineArch>(
@@ -561,8 +1014,14 @@ fn handle_mmio<A: MachineArch>(
         }
         let mut transport = lock_unpoison(&dev.transport);
         if write {
+            let was_active = transport.is_active();
             if let Some(slice) = data.get(..access_len) {
                 transport.write(offset, slice, &shared.mem, &dev.irq);
+            }
+            let activated = !was_active && transport.is_active();
+            drop(transport);
+            if activated {
+                let _ = dev.notify.signal();
             }
         } else {
             let mut out = [0u8; 8];
@@ -717,36 +1176,79 @@ fn vcpu_loop<A: VividArch>(shared: Arc<SharedState<A>>, vcpu_idx: usize) {
     }
 }
 
-struct UnbootedMachine<A: private::VividArch> {
+pub(crate) struct UnbootedMachine<A: private::VividArch> {
     built_config: BuiltConfig,
     output_cap: usize,
+    agent_channel_peer: Option<UnixStream>,
     devices: Vec<MmioDeviceSlot>,
     machine: KvmMachine<A>,
+    lazy_mapped: Vec<Option<LazyDevice>>,
     mem: GuestMemory,
     mmio_specs: Vec<(u64, u32)>,
     has_root_disk: bool,
     root_read_only: bool,
 }
 
+impl<A: private::VividArch> UnbootedMachine<A> {
+    pub(crate) fn view_digest(&self) -> [u8; 32] {
+        crate::snapshot::view_digest(A::SNAPSHOT_MAGIC, A::machine_view(&self.machine))
+    }
+
+    pub(crate) fn new(config: MachineConfig) -> Result<Self, Error> {
+        if config.vcpus == 0 || config.vcpus > A::MAX_VCPUS {
+            return Err(Error::InvalidVcpuCount);
+        }
+        let regions = A::ram_regions(config.ram_bytes)?;
+        let (console_dev, console_handle) = Console::new(
+            config.console.output_capacity,
+            config.console.input_capacity,
+            config.console.input_queue_size,
+        )?;
+        let agent_channel = config
+            .agent_channel
+            .map(|ac| AgentChannel::pair(ac.input_queue_size))
+            .transpose()?;
+
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let machine = A::build_kvm(&kvm, config.vcpus).map_err(Error::Platform)?;
+        build_unbooted(
+            config,
+            console_dev,
+            console_handle,
+            agent_channel,
+            &regions,
+            machine,
+            None,
+        )
+    }
+}
+
 fn build_unbooted<A: private::VividArch>(
     config: MachineConfig,
     console_dev: Console,
     console_handle: ConsoleHandle,
+    agent_channel: Option<(AgentChannel, UnixStream)>,
     regions: &[(GuestAddress, u64)],
     machine: KvmMachine<A>,
     mapped_pieces: Option<&[RegionPiece<'_>]>,
 ) -> Result<UnbootedMachine<A>, Error> {
+    let limit = physical_address_end::<A>(A::machine_view(&machine), config.ram_bytes, regions)?;
+    let placed = place_mapped::<A>(config.ram_bytes, &config.extra.mapped, limit)?;
     let built_config = BuiltConfig {
         ram_bytes: config.ram_bytes,
         vcpus: config.vcpus,
         console_output_capacity: config.console.output_capacity,
         console_input_capacity: config.console.input_capacity,
         console_input_queue_size: config.console.input_queue_size,
-        root_disk: config.root_disk.as_ref().map(|blk| BuiltRootDisk {
-            sectors: blk.capacity_sectors(),
-            read_only: blk.is_read_only(),
-            queue_size: blk.queue_size(),
-        }),
+        root_disk: config.root_disk.as_ref().map(disk_snapshot_config),
+        agent_channel: config.agent_channel,
+        extra_disks: config
+            .extra
+            .disks
+            .iter()
+            .map(disk_snapshot_config)
+            .collect(),
+        mapped: placed.iter().map(|&(_, len)| len).collect(),
     };
 
     let registry = Arc::new(BackingRegistry::new());
@@ -788,10 +1290,10 @@ fn build_unbooted<A: private::VividArch>(
         mem_regions.push((base, ram));
     }
 
-    let mem = GuestMemory::new(mem_regions)?;
+    let mut mem = GuestMemory::new(mem_regions)?;
 
-    let mut devices = Vec::with_capacity(2);
-    let mut mmio_specs: Vec<(u64, u32)> = Vec::with_capacity(2);
+    let mut devices = Vec::with_capacity(3);
+    let mut mmio_specs: Vec<(u64, u32)> = Vec::with_capacity(3);
 
     let console_base = A::virtio_mmio_addr(0)
         .ok_or(Error::Device(
@@ -824,6 +1326,7 @@ fn build_unbooted<A: private::VividArch>(
         irq: IrqFdInterrupt { fd: console_irq_fd },
         notify: console_notify_fd,
         console_handle: Some(console_handle),
+        agent_socket: None,
     });
     mmio_specs.push((console_base, console_irq_line));
 
@@ -858,12 +1361,122 @@ fn build_unbooted<A: private::VividArch>(
             irq: IrqFdInterrupt { fd: blk_irq_fd },
             notify: blk_notify_fd,
             console_handle: None,
+            agent_socket: None,
         });
         mmio_specs.push((blk_base, blk_irq_line));
         (true, ro)
     } else {
         (false, false)
     };
+
+    // Device slot order is fixed: console (`hvc0`), optional root disk (`vda`), optional agent
+    // channel (`hvc1`), then the extra disks.
+    let agent_channel_peer = if let Some((agent_dev, peer)) = agent_channel {
+        let slot_idx = u32::try_from(devices.len())
+            .map_err(|_| Error::Device("virtio-mmio agent channel slot overflow"))?;
+        let agent_base = A::virtio_mmio_addr(slot_idx)
+            .ok_or(Error::Device(
+                "no virtio-mmio address available for agent channel",
+            ))?
+            .raw();
+        let agent_end = agent_base
+            .checked_add(A::VIRTIO_MMIO_SIZE)
+            .ok_or(Error::Device("virtio-mmio agent channel window overflow"))?;
+        let agent_irq_line = A::virtio_irq_line(&machine.irqchip, slot_idx)
+            .ok_or(Error::Device("no IRQ line available for agent channel"))?;
+        let agent_irq_fd = EventFd::new().map_err(Error::Platform)?;
+        machine
+            .vm
+            .irqfd(agent_irq_line, agent_irq_fd.as_fd())
+            .map_err(Error::Platform)?;
+        let agent_notify_fd = EventFd::new().map_err(Error::Platform)?;
+        let agent_notify_addr = agent_base
+            .checked_add(REG_QUEUE_NOTIFY)
+            .ok_or(Error::Device(
+                "virtio-mmio agent channel notify address overflow",
+            ))?;
+        machine
+            .vm
+            .ioeventfd(agent_notify_addr, 4, agent_notify_fd.as_fd())
+            .map_err(Error::Platform)?;
+        let agent_socket = agent_dev.socket();
+        let agent_transport = MmioTransport::new(Box::new(agent_dev))?;
+        devices.push(MmioDeviceSlot {
+            base: agent_base,
+            end: agent_end,
+            transport: Mutex::new(agent_transport),
+            irq: IrqFdInterrupt { fd: agent_irq_fd },
+            notify: agent_notify_fd,
+            console_handle: None,
+            agent_socket: Some(agent_socket),
+        });
+        mmio_specs.push((agent_base, agent_irq_line));
+        Some(peer)
+    } else {
+        None
+    };
+
+    for disk in config.extra.disks {
+        attach_device(
+            &machine,
+            &mut devices,
+            &mut mmio_specs,
+            Box::new(disk),
+            &EXTRA_DISK_ERRORS,
+        )?;
+    }
+
+    let mut lazy_mapped = Vec::new();
+    for (index, (mapped, (start, len))) in config.extra.mapped.into_iter().zip(placed).enumerate() {
+        let ram = Arc::new(GuestRam::reserve(len).map_err(Error::Platform)?);
+        lazy_mapped.push(match mapped {
+            Mapped::File(file) => {
+                ram.map_piece(0, file.as_fd(), 0, len)
+                    .map_err(Error::Platform)?;
+                None
+            }
+            Mapped::Lazy(LazyMapped {
+                missing,
+                prepare,
+                mut resolve,
+                ..
+            }) => {
+                let ranges = watched_ranges(len, missing.as_deref())?;
+                let watched = ranges.iter().map(|&(at, len)| (at, at + len)).collect();
+                let memory = MappedMemory::new(&ram, watched);
+                // Dropped on every way out of here, which closes the handle.
+                let mut device = LazyDevice {
+                    memory: memory.clone(),
+                    _watch: None,
+                };
+                if let Some(prepare) = prepare {
+                    prepare(&memory).map_err(Error::Platform)?;
+                }
+                if !ranges.is_empty() {
+                    let watch = ram
+                        .watch_missing(&ranges, move |offset, len| resolve(&memory, offset, len))
+                        .map_err(Error::Platform)?;
+                    device._watch = Some(watch);
+                }
+                device.memory.start_watching();
+                Some(device)
+            }
+        });
+        let ram_slot = u32::try_from(regions.len() + index)
+            .map_err(|_| Error::Device("mapped file memory slot overflow"))?;
+        machine
+            .vm
+            .set_ram(ram_slot, start.raw(), &ram, false)
+            .map_err(Error::Platform)?;
+        mem.add_device_region(start, ram)?;
+        attach_device(
+            &machine,
+            &mut devices,
+            &mut mmio_specs,
+            Box::new(Pmem::new(start, len)?),
+            &MAPPED_FILE_ERRORS,
+        )?;
+    }
 
     let output_cap = if config.output_capacity == 0 {
         DEFAULT_OUTPUT_CAPACITY
@@ -874,8 +1487,10 @@ fn build_unbooted<A: private::VividArch>(
     Ok(UnbootedMachine {
         built_config,
         output_cap,
+        agent_channel_peer,
         devices,
         machine,
+        lazy_mapped,
         mem,
         mmio_specs,
         has_root_disk,
@@ -883,9 +1498,71 @@ fn build_unbooted<A: private::VividArch>(
     })
 }
 
+struct AttachErrors {
+    address: &'static str,
+    irq_line: &'static str,
+    overflow: &'static str,
+}
+
+const EXTRA_DISK_ERRORS: AttachErrors = AttachErrors {
+    address: "no virtio-mmio address available for extra disk",
+    irq_line: "no IRQ line available for extra disk",
+    overflow: "virtio-mmio extra disk address overflow",
+};
+
+const MAPPED_FILE_ERRORS: AttachErrors = AttachErrors {
+    address: "no virtio-mmio address available for mapped file",
+    irq_line: "no IRQ line available for mapped file",
+    overflow: "virtio-mmio mapped file address overflow",
+};
+
+/// Gives `device` the next virtio-mmio slot, its interrupt line and its notification eventfd.
+fn attach_device<A: private::VividArch>(
+    machine: &KvmMachine<A>,
+    devices: &mut Vec<MmioDeviceSlot>,
+    mmio_specs: &mut Vec<(u64, u32)>,
+    device: Box<dyn VirtioDevice>,
+    errors: &AttachErrors,
+) -> Result<(), Error> {
+    let slot_idx = u32::try_from(devices.len()).map_err(|_| Error::Device(errors.overflow))?;
+    let base = A::virtio_mmio_addr(slot_idx)
+        .ok_or(Error::Device(errors.address))?
+        .raw();
+    let end = base
+        .checked_add(A::VIRTIO_MMIO_SIZE)
+        .ok_or(Error::Device(errors.overflow))?;
+    let irq_line =
+        A::virtio_irq_line(&machine.irqchip, slot_idx).ok_or(Error::Device(errors.irq_line))?;
+    let irq_fd = EventFd::new().map_err(Error::Platform)?;
+    machine
+        .vm
+        .irqfd(irq_line, irq_fd.as_fd())
+        .map_err(Error::Platform)?;
+    let notify_fd = EventFd::new().map_err(Error::Platform)?;
+    let notify_addr = base
+        .checked_add(REG_QUEUE_NOTIFY)
+        .ok_or(Error::Device(errors.overflow))?;
+    machine
+        .vm
+        .ioeventfd(notify_addr, 4, notify_fd.as_fd())
+        .map_err(Error::Platform)?;
+    devices.push(MmioDeviceSlot {
+        base,
+        end,
+        transport: Mutex::new(MmioTransport::new(device)?),
+        irq: IrqFdInterrupt { fd: irq_fd },
+        notify: notify_fd,
+        console_handle: None,
+        agent_socket: None,
+    });
+    mmio_specs.push((base, irq_line));
+    Ok(())
+}
+
 fn finish_shared<A: private::VividArch>(
     unbooted: UnbootedMachine<A>,
     cmdline: String,
+    missing_watches: Option<WatchedImage>,
 ) -> Arc<SharedState<A>> {
     let kickers = unbooted.machine.vcpus.iter().map(|v| v.kicker()).collect();
     let total_threads = unbooted.devices.len() + unbooted.machine.vcpus.len();
@@ -898,25 +1575,89 @@ fn finish_shared<A: private::VividArch>(
         console_output: ConsoleOutput::new(unbooted.output_cap),
         serial_output: ConsoleOutput::new(unbooted.output_cap),
         serial: Mutex::new(Serial8250::new()),
+        agent_channel_peer: Mutex::new(unbooted.agent_channel_peer),
         devices: unbooted.devices,
         kickers,
         machine: unbooted.machine,
+        lazy_mapped: unbooted.lazy_mapped,
+        _missing_watches: missing_watches,
         mem: unbooted.mem,
     })
 }
 
-fn snapshot_config_from(config: &MachineConfig) -> MachineSnapshotConfig {
+/// Checks RAM against the view before allocating backing, and returns the limit for devices.
+fn physical_address_end<A: VividArch>(
+    view: &[u8],
+    ram_bytes: u64,
+    regions: &[(GuestAddress, u64)],
+) -> Result<u64, Error> {
+    let limit = A::physical_address_end(view)?;
+    // ram_regions returns ascending regions and checks their ends for overflow.
+    if regions
+        .last()
+        .is_some_and(|&(base, len)| base.raw() + len > limit)
+    {
+        return Err(Error::RamSizeOverflow { bytes: ram_bytes });
+    }
+    Ok(limit)
+}
+
+fn mapped_end(start: GuestAddress, len: u64, limit: u64) -> Result<u64, Error> {
+    start
+        .raw()
+        .checked_add(len)
+        .filter(|&end| end <= limit)
+        .ok_or(Error::Device(
+            "a mapped file does not fit in the guest's address space",
+        ))
+}
+
+/// Where each mapped device's memory goes and how long it is, in the order given.
+fn place_mapped<A: private::VividArch>(
+    ram_bytes: u64,
+    mapped: &[Mapped],
+    limit: u64,
+) -> Result<Vec<(GuestAddress, u64)>, Error> {
+    let mut next = A::device_memory_start(ram_bytes);
+    let mut placed = Vec::with_capacity(mapped.len());
+    for device in mapped {
+        let len = match device {
+            Mapped::File(file) => file.metadata().map_err(|e| Error::Io(e.kind()))?.len(),
+            Mapped::Lazy(lazy) => lazy.len,
+        };
+        if len == 0 || !len.is_multiple_of(PMEM_ALIGN) {
+            return Err(Error::Device(
+                "a mapped file's length is not a non-zero multiple of 2 MiB",
+            ));
+        }
+        if let Mapped::Lazy(lazy) = device {
+            watched_ranges(len, lazy.missing.as_deref())?;
+        }
+        let start = next.ok_or(Error::Device(
+            "no guest address available for a mapped file",
+        ))?;
+        next = Some(GuestAddress(mapped_end(start, len, limit)?));
+        placed.push((start, len));
+    }
+    Ok(placed)
+}
+
+fn snapshot_config_from(config: &MachineConfig, mapped: Vec<u64>) -> MachineSnapshotConfig {
     MachineSnapshotConfig {
         ram_bytes: config.ram_bytes,
         vcpus: config.vcpus,
         console_output_capacity: config.console.output_capacity,
         console_input_capacity: config.console.input_capacity,
         console_input_queue_size: config.console.input_queue_size,
-        root_disk: config.root_disk.as_ref().map(|blk| RootDiskSnapshotConfig {
-            sectors: blk.capacity_sectors(),
-            read_only: blk.is_read_only(),
-            queue_size: blk.queue_size(),
-        }),
+        root_disk: config.root_disk.as_ref().map(disk_snapshot_config),
+        agent_channel: config.agent_channel,
+        extra_disks: config
+            .extra
+            .disks
+            .iter()
+            .map(disk_snapshot_config)
+            .collect(),
+        mapped,
     }
 }
 
@@ -927,11 +1668,10 @@ fn snapshot_config_from_built(config: &BuiltConfig) -> MachineSnapshotConfig {
         console_output_capacity: config.console_output_capacity,
         console_input_capacity: config.console_input_capacity,
         console_input_queue_size: config.console_input_queue_size,
-        root_disk: config.root_disk.map(|blk| RootDiskSnapshotConfig {
-            sectors: blk.sectors,
-            read_only: blk.read_only,
-            queue_size: blk.queue_size,
-        }),
+        root_disk: config.root_disk,
+        agent_channel: config.agent_channel,
+        extra_disks: config.extra_disks.clone(),
+        mapped: config.mapped.clone(),
     }
 }
 
@@ -939,9 +1679,19 @@ struct ValidatedRestore<'a, A: private::VividArch> {
     regions: Vec<(GuestAddress, u64)>,
     console_dev: Console,
     console_handle: ConsoleHandle,
+    agent_channel: Option<(AgentChannel, UnixStream)>,
     decoded: DecodedSnapshot<'a>,
     vm_cfg: A::VmConfig,
     vcpu_cfgs: Vec<A::VcpuConfig>,
+}
+
+impl<A: private::VividArch> ValidatedRestore<'_, A> {
+    fn build_machine(&self) -> Result<KvmMachine<A>, Error> {
+        let kvm = Kvm::open().map_err(Error::Platform)?;
+        let machine = A::build(&kvm, &self.vm_cfg, &self.vcpu_cfgs).map_err(Error::Platform)?;
+        A::prepare_restore(&machine, self.decoded.machine_view, self.decoded.isa_state)?;
+        Ok(machine)
+    }
 }
 
 fn validate_restore_inputs<'a, A: private::VividArch>(
@@ -952,15 +1702,24 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
         return Err(Error::InvalidVcpuCount);
     }
     let regions = A::ram_regions(config.ram_bytes)?;
+    let placed = place_mapped::<A>(config.ram_bytes, &config.extra.mapped, A::LAYOUT_END)?;
     let (console_dev, console_handle) = Console::new(
         config.console.output_capacity,
         config.console.input_capacity,
         config.console.input_queue_size,
     )?;
-    let target_cfg = snapshot_config_from(config);
+    if let Some(ac) = config.agent_channel {
+        ac.validate()?;
+    }
+    let target_cfg = snapshot_config_from(config, placed.iter().map(|&(_, len)| len).collect());
 
     let decoded = decode_snapshot(A::SNAPSHOT_MAGIC, A::MAX_VCPUS, state)?;
     check_config_match(&decoded.config, &target_cfg)?;
+    let limit = physical_address_end::<A>(decoded.machine_view, config.ram_bytes, &regions)?;
+    // Devices are contiguous and in ascending order. Checking the last includes them all.
+    if let Some(&(start, len)) = placed.last() {
+        mapped_end(start, len, limit)?;
+    }
 
     let (vm_cfg, vcpu_cfgs) = A::decode_config(decoded.platform_config).map_err(Error::Platform)?;
     if vm_cfg != A::vm_config() {
@@ -985,8 +1744,9 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
         console_state,
         &regions,
     )?;
+    let mut next_transport = 1;
     if let Some(block_dev) = config.root_disk.as_ref() {
-        let Some(block_state) = decoded.devices.transports.get(1) else {
+        let Some(block_state) = decoded.devices.transports.get(next_transport) else {
             return Err(Error::SnapshotMalformed("missing block transport state"));
         };
         validate_transport_state_against_regions(
@@ -997,12 +1757,68 @@ fn validate_restore_inputs<'a, A: private::VividArch>(
             block_state,
             &regions,
         )?;
+        next_transport += 1;
+    }
+    let agent_channel = match config.agent_channel {
+        Some(ac) => {
+            let Some(agent_state) = decoded.devices.transports.get(next_transport) else {
+                return Err(Error::SnapshotMalformed(
+                    "missing agent channel transport state",
+                ));
+            };
+            let (agent_dev, peer) = AgentChannel::pair(ac.input_queue_size)?;
+            validate_transport_state_against_regions(
+                agent_dev.device_type(),
+                agent_dev.features(),
+                agent_dev.config_generation(),
+                agent_dev.queue_max_sizes(),
+                agent_state,
+                &regions,
+            )?;
+            next_transport += 1;
+            Some((agent_dev, peer))
+        }
+        None => None,
+    };
+    for disk in &config.extra.disks {
+        let Some(disk_state) = decoded.devices.transports.get(next_transport) else {
+            return Err(Error::SnapshotMalformed(
+                "missing extra disk transport state",
+            ));
+        };
+        validate_transport_state_against_regions(
+            disk.device_type(),
+            disk.features(),
+            disk.config_generation(),
+            disk.queue_max_sizes(),
+            disk_state,
+            &regions,
+        )?;
+        next_transport += 1;
+    }
+    for &(start, len) in &placed {
+        let Some(state) = decoded.devices.transports.get(next_transport) else {
+            return Err(Error::SnapshotMalformed(
+                "missing mapped device transport state",
+            ));
+        };
+        let pmem = Pmem::new(start, len)?;
+        validate_transport_state_against_regions(
+            pmem.device_type(),
+            pmem.features(),
+            pmem.config_generation(),
+            pmem.queue_max_sizes(),
+            state,
+            &regions,
+        )?;
+        next_transport += 1;
     }
 
     Ok(ValidatedRestore {
         regions,
         console_dev,
         console_handle,
+        agent_channel,
         decoded,
         vm_cfg,
         vcpu_cfgs,
@@ -1021,7 +1837,7 @@ fn restore_into_shared<A: private::VividArch>(
     if let Some(ram) = ram {
         shared.mem.fill_all_from(ram, true)?;
     }
-    A::restore(&shared.machine, decoded.isa_state).map_err(Error::Platform)?;
+    A::restore_state(&shared.machine, decoded.isa_state).map_err(Error::Platform)?;
     lock_unpoison(&shared.serial).restore(decoded.devices.serial)?;
 
     for (dev, state) in shared.devices.iter().zip(&decoded.devices.transports) {
@@ -1044,6 +1860,18 @@ fn restore_into_shared<A: private::VividArch>(
     Ok(())
 }
 
+fn io_error_to_platform(err: &io::Error) -> PlatformError {
+    if let Some(code) = err.raw_os_error() {
+        return PlatformError::Backend(code);
+    }
+    match err.kind() {
+        io::ErrorKind::OutOfMemory => PlatformError::OutOfMemory,
+        io::ErrorKind::InvalidInput => PlatformError::InvalidArgument,
+        io::ErrorKind::Unsupported => PlatformError::Unsupported,
+        _ => PlatformError::Backend(5), // EIO
+    }
+}
+
 /// A validated, loaded Vivid machine whose vCPUs have not yet been started.
 pub struct PreparedMachine<A: private::VividArch> {
     shared: Arc<SharedState<A>>,
@@ -1056,6 +1884,25 @@ impl<A: private::VividArch> PreparedMachine<A> {
         self.shared
             .mem
             .populate_image_range(image_offset, len, dirty_page_bytes())
+    }
+
+    /// Takes the embedder's Unix stream socket for the agent channel (`/dev/hvc1`).
+    ///
+    /// Returns `Some` at most once when the machine was configured with an agent channel, and
+    /// `None` otherwise or after it has already been taken. Until it is taken the machine holds
+    /// the socket open and nothing reads it. Closing it ends the channel for the guest: unread
+    /// guest output is lost and later output is discarded.
+    pub fn take_agent_channel(&self) -> Option<UnixStream> {
+        lock_unpoison(&self.shared.agent_channel_peer).take()
+    }
+
+    /// What the `index`th mapped device is supplied through, for supplying its pages ahead of
+    /// the guest's first touch from any thread, alongside its resolver. `None` for a device
+    /// given as a file, which has nothing left to supply, and for an `index` the machine has
+    /// no mapped device at.
+    pub fn mapped_memory(&self, index: usize) -> Option<MappedMemory> {
+        let device = self.shared.lazy_mapped.get(index)?.as_ref()?;
+        Some(device.memory.clone())
     }
 
     /// Spawns one host thread per device and one per vCPU, and starts executing the guest.
@@ -1108,41 +1955,27 @@ impl<A: private::VividArch> Machine<A> {
     where
         R: Read + Seek,
     {
-        if config.vcpus == 0 || config.vcpus > A::MAX_VCPUS {
-            return Err(Error::InvalidVcpuCount);
-        }
-        let regions = A::ram_regions(config.ram_bytes)?;
-        let (console_dev, console_handle) = Console::new(
-            config.console.output_capacity,
-            config.console.input_capacity,
-            config.console.input_queue_size,
-        )?;
-        let ram_bytes = config.ram_bytes;
-        let vcpus = config.vcpus;
+        let initrd = config.initrd.take();
         let extra_cmdline = core::mem::take(&mut config.extra_cmdline);
-
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let machine = A::build_kvm(&kvm, vcpus).map_err(Error::Platform)?;
-        let unbooted =
-            build_unbooted(config, console_dev, console_handle, &regions, machine, None)?;
-
+        let unbooted = UnbootedMachine::<A>::new(config)?;
         let kernel = A::load_kernel(&unbooted.mem, kernel_image)?;
         let cmdline = A::boot(
             &unbooted.machine,
             &unbooted.mem,
             kernel,
             &BootParams {
-                ram_bytes,
-                vcpus,
+                ram_bytes: unbooted.built_config.ram_bytes,
+                vcpus: unbooted.built_config.vcpus,
                 has_root_disk: unbooted.has_root_disk,
                 root_read_only: unbooted.root_read_only,
                 mmio_devices: &unbooted.mmio_specs,
+                initrd: initrd.as_deref(),
                 extra_cmdline: &extra_cmdline,
             },
         )?;
 
         Ok(PreparedMachine {
-            shared: finish_shared(unbooted, cmdline),
+            shared: finish_shared(unbooted, cmdline, None),
         })
     }
 
@@ -1160,8 +1993,11 @@ impl<A: private::VividArch> Machine<A> {
     /// execution from the saved point.
     ///
     /// Refuses any configuration mismatch (reporting the differing field) before opening KVM,
-    /// allocating RAM, or reading from `ram`. `extra_cmdline` and `output_capacity` need not match
-    /// the saved machine.
+    /// allocating RAM, or reading from `ram`. `initrd`, `extra_cmdline` and `output_capacity` need
+    /// not match the saved machine. On x86-64 a state from another machine view, an ISA state of
+    /// the wrong structure and a TSC frequency KVM will not set are refused on the fresh KVM
+    /// machine, before RAM is allocated or `ram` is read; a register value KVM rejects is found
+    /// after.
     pub fn restore(
         config: MachineConfig,
         state: &[u8],
@@ -1169,18 +2005,17 @@ impl<A: private::VividArch> Machine<A> {
     ) -> Result<PreparedMachine<A>, Error> {
         let validated = validate_restore_inputs::<A>(&config, state)?;
 
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let kvm_machine =
-            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let kvm_machine = validated.build_machine()?;
         let unbooted = build_unbooted(
             config,
             validated.console_dev,
             validated.console_handle,
+            validated.agent_channel,
             &validated.regions,
             kvm_machine,
             None,
         )?;
-        let shared = finish_shared(unbooted, String::new());
+        let shared = finish_shared(unbooted, String::new(), None);
         restore_into_shared(&shared, &validated.decoded, Some(ram))?;
         Ok(PreparedMachine { shared })
     }
@@ -1188,7 +2023,9 @@ impl<A: private::VividArch> Machine<A> {
     /// Rebuilds an unbooted Vivid machine from `config`, validates `state` and `pieces` before
     /// opening KVM or reserving memory, maps each piece privately (`MAP_PRIVATE`) into a reserved
     /// guest RAM region without copying bytes, restores ISA and device state, and returns a
-    /// [`PreparedMachine`] ready to resume execution from the saved point.
+    /// [`PreparedMachine`] ready to resume execution from the saved point. On x86-64 the machine
+    /// view, the ISA state's structure and the TSC frequency are checked on the fresh KVM machine
+    /// before a piece is mapped.
     ///
     /// Image ranges not covered by any piece read as zero. Guest and monitor writes go to private
     /// pages and never modify any backing file or sibling machine restored from the same files.
@@ -1200,20 +2037,182 @@ impl<A: private::VividArch> Machine<A> {
         let validated = validate_restore_inputs::<A>(&config, state)?;
         let planned = plan_ram_pieces(&validated.regions, pieces, dirty_page_bytes())?;
 
-        let kvm = Kvm::open().map_err(Error::Platform)?;
-        let kvm_machine =
-            A::build(&kvm, &validated.vm_cfg, &validated.vcpu_cfgs).map_err(Error::Platform)?;
+        let kvm_machine = validated.build_machine()?;
         let unbooted = build_unbooted(
             config,
             validated.console_dev,
             validated.console_handle,
+            validated.agent_channel,
             &validated.regions,
             kvm_machine,
             Some(&planned),
         )?;
-        let shared = finish_shared(unbooted, String::new());
+        let shared = finish_shared(unbooted, String::new(), None);
         restore_into_shared(&shared, &validated.decoded, None)?;
         Ok(PreparedMachine { shared })
+    }
+
+    /// The RAM image ranges a restore of `state` may itself touch before the guest runs, as
+    /// sorted, merged, page-aligned `(image_offset, len)` pairs in the coordinates of
+    /// [`Self::restore_partial`]'s `missing`. A caller that places these in `prepare` gets a
+    /// restore that returns without calling its resolver. Needs neither KVM nor the RAM image.
+    ///
+    /// On x86-64 KVM may access these pages when the saved registers are set: each vCPU's
+    /// paravirtual wall clock, its enabled system-time page, and the page-directory pointers of
+    /// a vCPU in legacy PAE paging. A source that names no page in RAM adds nothing. Vivid's own
+    /// device restore reads no guest RAM.
+    ///
+    /// The list bounds what a restore touches; a restore need not touch all of it. KVM's setter
+    /// in Linux 5.15 leaves the system-time page until the vCPU runs, where the one in 6.1 and
+    /// 7.0 maps it at once, and a wall clock whose first page cannot be supplied is given up
+    /// before its second. On Linux 7.0, with every page supplied, the pages touched were the
+    /// list.
+    ///
+    /// What the guest and the device threads touch once the machine starts is not listed. The
+    /// state is decoded, not validated: for one that a restore refuses (a configuration that
+    /// does not match, registers KVM rejects) the list says nothing about that restore.
+    ///
+    /// arm64 has not been examined and returns [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)`.
+    pub fn restore_touched_ranges(state: &[u8]) -> Result<Vec<(u64, u64)>, Error> {
+        let decoded = decode_snapshot(A::SNAPSHOT_MAGIC, A::MAX_VCPUS, state)?;
+        let regions = A::ram_regions(decoded.config.ram_bytes)?;
+        let config = A::decode_config(decoded.platform_config).map_err(Error::Platform)?;
+        let accesses = A::restore_accesses(&config, decoded.machine_view, decoded.isa_state)
+            .map_err(Error::Platform)?;
+
+        let page = dirty_page_bytes();
+        let mut pages = Vec::new();
+        let mut image_base = 0;
+        for (base, len) in regions {
+            for &(addr, width) in &accesses {
+                if let Some(off) = addr.checked_sub(base.raw()).filter(|&off| off < len) {
+                    let last = off + width.min(len - off) - 1;
+                    pages.extend((off / page..=last / page).map(|p| image_base + p * page));
+                }
+            }
+            image_base += len;
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for off in pages {
+            match ranges.last_mut() {
+                Some((start, len)) if *start + *len == off => *len += page,
+                _ => ranges.push((off, page)),
+            }
+        }
+        Ok(ranges)
+    }
+
+    /// Rebuilds an unbooted Vivid machine from `config` and `state` whose guest RAM image is only
+    /// partly resident on the host.
+    ///
+    /// Validates `config`, `state`, and `missing` before opening KVM or reserving memory, reserves
+    /// every RAM region, calls `prepare(handle)` to place resident ranges, then switches `handle`
+    /// to missing-only mode and watches `missing` via `userfaultfd` before restoring ISA and
+    /// device state. When `missing` is empty no watch is created and `userfaultfd` is not needed;
+    /// when `missing` is non-empty and the host refuses `userfaultfd`, returns
+    /// [`Error::Platform`]`(`[`PlatformError::Unsupported`]`)` before the remaining ISA and device
+    /// state is applied. On x86-64 the machine view, the ISA state's structure and the TSC
+    /// frequency are checked on the fresh KVM machine, and the frequency set there, before
+    /// `prepare` is called.
+    ///
+    /// `handle` and its clones place anywhere only until `prepare` returns. If `prepare` fails
+    /// or panics they are closed for good. Otherwise they are closed while the watches are set
+    /// up, serve the missing ranges for the life of the machine, and are closed again before
+    /// the machine's watches end; see [`RamImage`].
+    ///
+    /// If the resolver `R` returns an error (or returns `Ok(())` without supplying the faulting
+    /// page), that page becomes inaccessible: a vCPU touching it ends the machine with
+    /// [`MachineExit::Error`] carrying [`FatalExit::Platform`], a device thread touching it
+    /// ends the machine with [`MachineExit::DeviceError`], and [`Machine::read_guest_memory`]
+    /// returns the platform error.
+    ///
+    /// The cause of a failure does not come back through this API: an error from `prepare` is
+    /// returned as [`Error::Io`] with its kind only, and an error from the resolver shows only
+    /// as the machine's fatal exit. A caller that needs the cause records it inside `prepare`
+    /// and the resolver.
+    pub fn restore_partial<P, R>(
+        config: MachineConfig,
+        state: &[u8],
+        missing: &[(u64, u64)],
+        prepare: P,
+    ) -> Result<PreparedMachine<A>, Error>
+    where
+        P: FnOnce(RamImage) -> io::Result<R>,
+        R: FnMut(u64, u64) -> io::Result<()> + Send + 'static,
+    {
+        let validated = validate_restore_inputs::<A>(&config, state)?;
+        let page_size = dirty_page_bytes();
+        let planned_missing = plan_missing_ranges(&validated.regions, missing, page_size)?;
+
+        let kvm_machine = validated.build_machine()?;
+        let unbooted = build_unbooted(
+            config,
+            validated.console_dev,
+            validated.console_handle,
+            validated.agent_channel,
+            &validated.regions,
+            kvm_machine,
+            Some(&[]),
+        )?;
+
+        let region_rams = unbooted.mem.region_rams();
+        let handle = RamImage::new(&region_rams, page_size, planned_missing.merged_image_ranges)?;
+        // Dropped on every way out of here, a panic in `prepare` included; that closes the handle.
+        let mut watched = WatchedImage::new(handle.clone());
+        let resolver = prepare(handle).map_err(|err| Error::Io(err.kind()))?;
+
+        watched.watch(|| {
+            let mut watches = Vec::with_capacity(planned_missing.per_region.len());
+            if planned_missing.per_region.is_empty() {
+                return Ok(watches);
+            }
+            let resolver = Arc::new(Mutex::new(resolver));
+            for region_plan in planned_missing.per_region {
+                let (_, ram) =
+                    region_rams
+                        .get(region_plan.region_index)
+                        .ok_or(Error::SnapshotMalformed(
+                            "missing region index out of bounds",
+                        ))?;
+                let resolver_cb = Arc::clone(&resolver);
+                let image_base = region_plan.image_base;
+                let watch = ram
+                    .watch_missing(&region_plan.ranges, move |region_offset, len| {
+                        let image_offset = image_base + region_offset;
+                        let mut cb = lock_unpoison(&resolver_cb);
+                        (cb)(image_offset, len).map_err(|err| io_error_to_platform(&err))
+                    })
+                    .map_err(Error::Platform)?;
+                watches.push(watch);
+            }
+            Ok(watches)
+        })?;
+
+        let shared = finish_shared(unbooted, String::new(), Some(watched));
+        restore_into_shared(&shared, &validated.decoded, None)?;
+        Ok(PreparedMachine { shared })
+    }
+
+    /// Takes the embedder's Unix stream socket for the agent channel (`/dev/hvc1`).
+    ///
+    /// Returns `Some` at most once when the machine was configured with an agent channel, and
+    /// `None` otherwise or after it has already been taken (including from [`PreparedMachine`]).
+    /// Until it is taken the machine holds the socket open and nothing reads it. Closing it ends
+    /// the channel for the guest: unread guest output is lost and later output is discarded.
+    pub fn take_agent_channel(&self) -> Option<UnixStream> {
+        lock_unpoison(&self.shared.agent_channel_peer).take()
+    }
+
+    /// What the `index`th mapped device is supplied through, for supplying its pages ahead of
+    /// the guest's first touch from any thread, alongside its resolver, as on
+    /// [`PreparedMachine::mapped_memory`]. `None` for a device
+    /// given as a file, which has nothing left to supply, and for an `index` the machine has
+    /// no mapped device at.
+    pub fn mapped_memory(&self, index: usize) -> Option<MappedMemory> {
+        let device = self.shared.lazy_mapped.get(index)?.as_ref()?;
+        Some(device.memory.clone())
     }
 
     /// Returns the kernel command line `build` wrote into guest memory. Empty on a restored
@@ -1362,6 +2361,7 @@ impl<A: private::VividArch> Machine<A> {
             &platform_config,
             &isa_state,
             &devices,
+            A::machine_view(&self.shared.machine),
         )
     }
 
@@ -1370,11 +2370,76 @@ impl<A: private::VividArch> Machine<A> {
     ///
     /// Refused with [`Error::NotPaused`] unless the machine is currently paused. Host-side buffers
     /// that are not guest state (captured output and undelivered console input) are not included.
+    /// The memory of mapped devices is not RAM and is not here; see [`Self::save_mapped`].
     pub fn save_ram(&self, out: &mut dyn Write) -> Result<(), Error> {
         if !self.shared.control.is_fully_parked() {
             return Err(Error::NotPaused);
         }
         self.shared.mem.copy_all_to(out)
+    }
+
+    /// Hands `sink` what has to be kept of the `index`th mapped device's memory, as
+    /// `(offset, bytes)` in ascending order and whole host pages: every page that belongs to
+    /// this machine alone. Those are the pages the guest, a device or the monitor wrote, the
+    /// pages a resolver supplied by a copy, and, on an x86-64 host, a page whose first touch
+    /// the machine had to wait for: KVM brings such a page in writable there, so it is the
+    /// machine's own even when a resolver mapped a file and the guest only read. A page that
+    /// is still a file's, or was never touched, is left out, and the device's file or
+    /// resolver supplies it again. So is a page of zeroes where a [`LazyMapped`] device has
+    /// neither a range of its resolver's nor anything `prepare` placed: the memory reads as
+    /// zeroes there without it. A page of zeroes over what `prepare` placed, by a copy or a
+    /// file piece, is handed over, so a restore's `prepare` may place the same again.
+    ///
+    /// A restore takes mapped devices of the same lengths in [`ExtraDevices::mapped`] whose
+    /// memory reads as it did here: what the device's file or resolver gave, with these pages
+    /// over it. A [`Mapped::Lazy`] whose resolver serves both does that.
+    ///
+    /// Refused with [`Error::NotPaused`] unless the machine is currently paused, and with
+    /// [`Error::Device`] for an `index` the machine has no mapped device at.
+    pub fn save_mapped(&self, index: usize, sink: &mut MappedSink<'_>) -> Result<(), Error> {
+        const CHUNK_BYTES: u64 = 64 * 1024;
+        if !self.shared.control.is_fully_parked() {
+            return Err(Error::NotPaused);
+        }
+        let ram = self
+            .shared
+            .mem
+            .device_region(index)
+            .ok_or(Error::Device("no mapped device at this index"))?;
+        let lazy = self.shared.lazy_mapped.get(index).and_then(Option::as_ref);
+        let page = dirty_page_bytes();
+        let left_out = |at: u64, bytes: &[u8]| {
+            lazy.is_some_and(|device| device.memory.starts_as_zeroes(at, at + page))
+                && bytes.iter().all(|&byte| byte == 0)
+        };
+        let mut buf = vec![0u8; CHUNK_BYTES as usize];
+        for (start, len) in ram.private_runs().map_err(Error::Platform)? {
+            let mut done = 0u64;
+            while done < len {
+                let take = (len - done).min(CHUNK_BYTES);
+                let Some(chunk) = buf.get_mut(..take as usize) else {
+                    return Err(Error::Device("mapped device chunk out of bounds"));
+                };
+                ram.read(start + done, chunk).map_err(Error::Platform)?;
+                // The chunk in stretches of pages that are all handed over or all left out.
+                let (mut at, mut rest) = (start + done, &*chunk);
+                while let Some(first) = rest.chunks(page as usize).next() {
+                    let leave = left_out(at, first);
+                    let pages = (at..)
+                        .step_by(page as usize)
+                        .zip(rest.chunks(page as usize))
+                        .take_while(|&(at, bytes)| left_out(at, bytes) == leave)
+                        .count();
+                    let (stretch, after) = rest.split_at(rest.len().min(pages * page as usize));
+                    if !leave {
+                        sink(at, stretch)?;
+                    }
+                    (at, rest) = (at + stretch.len() as u64, after);
+                }
+                done += take;
+            }
+        }
+        Ok(())
     }
 
     fn join_threads(&mut self) {
@@ -1421,7 +2486,151 @@ mod tests {
 
     const VIRTIO_MMIO_SIZE: u64 = 0x1000;
 
+    /// A machine view whose CPUID.80000008H:EAX gives `bits` physical and 48 linear address bits.
+    #[cfg(target_arch = "x86_64")]
+    fn view_with_physical_bits(bits: u32) -> Vec<u8> {
+        let max_leaf = [0x8000_0000, 0, 0, 0x8000_0008, 0, 0, 0];
+        let widths = [0x8000_0008, 0, 0, 0x3000 | bits, 0, 0, 0];
+        [[4096, 2].as_slice(), &max_leaf, &widths]
+            .concat()
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mapped_devices_fit_up_to_the_cpuid_limit() {
+        use crate::x86_64::layout::{MIN_RAM_BYTES, MMIO_WINDOW_END};
+        use rvisor_kernel_platform::kvm::x86_64::X86_64;
+
+        let view = view_with_physical_bits(39);
+        let limit = X86_64::physical_address_end(&view).unwrap();
+        let capacity = (1 << 39) - MMIO_WINDOW_END;
+        let base = GuestAddress(MMIO_WINDOW_END);
+        let device = |len| {
+            Mapped::Lazy(LazyMapped {
+                len,
+                missing: None,
+                prepare: None,
+                resolve: Box::new(|_, _, _| unreachable!()),
+            })
+        };
+        let place = |devices: &[Mapped]| place_mapped::<X86_64>(MIN_RAM_BYTES, devices, limit);
+        let refused = Err(Error::Device(
+            "a mapped file does not fit in the guest's address space",
+        ));
+        assert_eq!(place(&[device(capacity)]), Ok(vec![(base, capacity)]));
+        assert_eq!(place(&[device(capacity + PMEM_ALIGN)]), refused);
+
+        let mut devices = vec![device(capacity - PMEM_ALIGN), device(PMEM_ALIGN)];
+        assert_eq!(
+            place(&devices),
+            Ok(vec![
+                (base, capacity - PMEM_ALIGN),
+                (GuestAddress((1 << 39) - PMEM_ALIGN), PMEM_ALIGN),
+            ])
+        );
+        devices.push(device(PMEM_ALIGN));
+        devices.push(device(0)); // The crossing is refused before inspecting the fourth device.
+        assert_eq!(place(&devices), refused);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn high_ram_ends_at_the_cpuid_limit_after_the_mmio_hole() {
+        use crate::x86_64::layout::{MMIO_WINDOW_END, MMIO_WINDOW_START, RAM_ALIGN, ram_regions};
+        use rvisor_kernel_platform::kvm::x86_64::X86_64;
+
+        let view = view_with_physical_bits(39);
+        let limit = 1 << 39;
+        let fits = limit - (MMIO_WINDOW_END - MMIO_WINDOW_START);
+        let check =
+            |bytes| physical_address_end::<X86_64>(&view, bytes, &ram_regions(bytes).unwrap());
+        assert_eq!(check(fits), Ok(limit));
+        assert_eq!(
+            check(fits + RAM_ALIGN),
+            Err(Error::RamSizeOverflow {
+                bytes: fits + RAM_ALIGN
+            })
+        );
+    }
+
     struct JoinOnDrop<T = ()>(Option<JoinHandle<T>>);
+
+    #[test]
+    fn a_lazy_devices_handle_places_by_phase_and_is_closed_before_its_watch_ends() {
+        let page = dirty_page_bytes();
+        let a_page = vec![7u8; page as usize];
+        let refused = Err(PlatformError::InvalidArgument);
+        let ram = Arc::new(GuestRam::reserve(10 * page).expect("reserve"));
+        // Unlinked at once: the open file is all the test needs.
+        static FILES: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "rvisor-vivid-lazy-device-handle-{}-{}",
+            std::process::id(),
+            FILES.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create a file");
+        std::fs::remove_file(&path).expect("unlink the file");
+        file.set_len(10 * page).expect("size the file");
+        let piece =
+            |memory: &MappedMemory, at: u64, len: u64| memory.map_piece(at, file.as_fd(), at, len);
+
+        // Pages 2 and 3 are the resolver's. Before they are watched the handle places
+        // anywhere else, any bytes, and nothing that reaches them.
+        let memory = MappedMemory::new(&ram, vec![(2 * page, 4 * page)]);
+        assert_eq!(memory.fill(2 * page - 1, &[1, 2]), refused);
+        assert_eq!(piece(&memory, 3 * page, page), refused);
+        assert_eq!(memory.fill(5, b"placed"), Ok(()));
+        assert_eq!(memory.fill(8 * page - 1, &[1, 2]), Ok(()));
+        // A piece, then a larger one over it that ends past it.
+        assert_eq!(piece(&memory, 5 * page, page), Ok(()));
+        assert_eq!(piece(&memory, 4 * page, 3 * page), Ok(()));
+
+        let watch = match ram.watch_missing(&[(2 * page, 2 * page)], |_, _| Ok(())) {
+            Ok(watch) => watch,
+            Err(PlatformError::Unsupported) => {
+                eprintln!("skipping Vivid lazy device handle test: no kernel-mode userfaultfd");
+                return;
+            }
+            Err(err) => panic!("watch_missing: {err:?}"),
+        };
+        let device = LazyDevice {
+            memory: memory.clone(),
+            _watch: Some(watch),
+        };
+        memory.start_watching();
+
+        // Watched, it supplies the resolver's pages and refuses the rest.
+        assert_eq!(memory.fill(0, &a_page), refused);
+        assert_eq!(piece(&memory, 6 * page, page), refused);
+        assert_eq!(piece(&memory, 3 * page, 2 * page), refused);
+        assert_eq!(memory.fill(2 * page, &a_page), Ok(()));
+        let mut placed = [0u8; 6];
+        ram.read(5, &mut placed).expect("read what was placed");
+        assert_eq!(&placed, b"placed");
+        // Pages 1 and 9 have no resolver and nothing placed: bytes were copied into page 0
+        // and across where pages 7 and 8 meet, and pages 4 to 6 are file pieces.
+        for at in 0..10 {
+            assert_eq!(
+                memory.starts_as_zeroes(at * page, (at + 1) * page),
+                [1, 9].contains(&at),
+                "page {at}"
+            );
+        }
+
+        // The memory outlives the device here. Its handle is closed all the same, so no
+        // piece is mapped over memory whose watch has ended.
+        drop(device);
+        assert_eq!(piece(&memory, 3 * page, page), refused);
+        assert_eq!(memory.fill(3 * page, &a_page), refused);
+    }
 
     impl<T> Drop for JoinOnDrop<T> {
         fn drop(&mut self) {
@@ -1851,6 +3060,7 @@ mod tests {
             irq,
             notify: EventFd::new().expect("notify EventFd"),
             console_handle: Some(handle.clone()),
+            agent_socket: None,
         });
         ConsoleLoopFixture {
             mem,
@@ -1928,7 +3138,9 @@ mod tests {
         let ctrl_t = Arc::clone(&f.control);
         let mem_t = Arc::clone(&f.mem);
         let out_t = f.output.clone();
-        let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+        let worker = thread::spawn(move || {
+            run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t);
+        });
         let _guard = DeviceLoopGuard {
             control: Arc::clone(&f.control),
             dev: Arc::clone(&f.dev),
@@ -2202,7 +3414,9 @@ mod tests {
             let ctrl_t = Arc::clone(&f.control);
             let mem_t = Arc::clone(&f.mem);
             let out_t = f.output.clone();
-            let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+            let worker = thread::spawn(move || {
+                run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t);
+            });
             let _dev_guard = DeviceLoopGuard {
                 control: Arc::clone(&f.control),
                 dev: Arc::clone(&f.dev),
@@ -2272,7 +3486,9 @@ mod tests {
         let ctrl_t = Arc::clone(&f.control);
         let mem_t = Arc::clone(&f.mem);
         let out_t = f.output.clone();
-        let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+        let worker = thread::spawn(move || {
+            run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t);
+        });
         let _guard = DeviceLoopGuard {
             control: Arc::clone(&f.control),
             dev: Arc::clone(&f.dev),
@@ -2439,7 +3655,9 @@ mod tests {
         let ctrl_t = Arc::clone(&f.control);
         let mem_t = Arc::clone(&f.mem);
         let out_t = f.output.clone();
-        let worker = thread::spawn(move || run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t));
+        let worker = thread::spawn(move || {
+            run_device_loop(&dev_t, &ctrl_t, &mem_t, &out_t);
+        });
         let _guard = DeviceLoopGuard {
             control: Arc::clone(&f.control),
             dev: Arc::clone(&f.dev),

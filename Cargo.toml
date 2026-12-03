@@ -92,8 +92,11 @@ tappers = "0.4"
 # `process` module. Devex swath: safe termios for `rvisor shell` raw mode and window size, its
 # `termios` module, and pseudo-terminals for the CLI's pty tests, its `pty` module. Kernel swath:
 # the same two for `rvisor-warden --tty` and its test, and `event` (poll) for its stdin and
-# stdout when they are inherited `O_NONBLOCK`.)
-rustix = { version = "1.1", default-features = false, features = ["std", "event", "net", "process", "termios", "pty"] }
+# stdout when they are inherited `O_NONBLOCK`. Storage swath: safe SEEK_DATA/SEEK_HOLE,
+# FICLONE, and copy_file_range for Vivid job disks in `rvisor-worker-pager`, its `fs` module.
+# Devex swath again: safe clock_settime(2) for the Vivid guest agent after a restore, its `time`
+# module, which adds no crate.)
+rustix = { version = "1.1", default-features = false, features = ["std", "event", "fs", "mount", "net", "process", "system", "termios", "pty", "time"] }
 # External dependencies (network swath: safe UDP_SEGMENT / UDP_GRO socket options and their control
 # messages for the RVTN tunnel sockets, which rustix and socket2 do not expose; pulls in libc,
 # bitflags, cfg-if, memoffset and the cfg_aliases build script, 0 proc-macros)

@@ -7,22 +7,29 @@
 
 use std::time::Duration;
 
+use rvisor_protocol::JobId;
+
 use super::error::WardenDataError;
 
 /// Binary IPC magic for worker-local data rings (`"RVDR"`).
 pub const WORKER_DATA_MAGIC: [u8; 4] = *b"RVDR";
 
 /// Current `RVDR` wire protocol version.
-pub const WORKER_DATA_PROTO_VERSION: u16 = 1;
+pub const WORKER_DATA_PROTO_VERSION: u16 = 2;
 
-/// Oldest `RVDR` wire protocol version supported (`N` / `N-1`).
-pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 1;
+/// Oldest `RVDR` wire protocol version supported.
+pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 2;
 
 /// Fixed byte length of the `RVDR` frame header.
 pub const RVDR_HEADER_LEN: usize = 20;
 
-/// Default adaptive busy-spin count on warden-side attached rings.
+/// Default adaptive busy-spin count on warden-side attached rings (legacy count fallback;
+/// Unix-connected clients apply [`DEFAULT_WARDEN_SPIN_BUDGET`]).
 pub const DEFAULT_WARDEN_SPIN_ITERS: u32 = 1024;
+
+/// Default time-bounded pre-sleep spin budget on warden-side attached rings (20 µs, matching the
+/// worker relay and pager client, portable across x86_64/ARM64 `PAUSE`/`YIELD` speeds).
+pub const DEFAULT_WARDEN_SPIN_BUDGET: Duration = Duration::from_micros(20);
 
 /// Hard cap on item count in a single decoded batch (guards against malicious peers).
 pub const MAX_BATCH_ITEMS: usize = 65_536;
@@ -279,6 +286,14 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
+    pub fn get_job_id(&mut self) -> Result<JobId, WardenDataError> {
+        let b = self.take(JobId::WIRE_LEN)?;
+        Ok(JobId::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
+        ]))
+    }
+
+    #[inline]
     pub fn get_str(&mut self, max_len: usize) -> Result<&'a str, WardenDataError> {
         let len = self.get_u32()? as usize;
         if len > max_len {
@@ -382,7 +397,7 @@ pub fn encode_hello_into(
     req_id: u64,
     min_version: u16,
     max_version: u16,
-    sandbox_id: u64,
+    job_id: JobId,
 ) -> Result<(), WardenDataError> {
     begin_frame(
         out,
@@ -393,7 +408,7 @@ pub fn encode_hello_into(
     );
     out.extend_from_slice(&min_version.to_le_bytes());
     out.extend_from_slice(&max_version.to_le_bytes());
-    out.extend_from_slice(&sandbox_id.to_le_bytes());
+    out.extend_from_slice(&job_id.to_le_bytes());
     finish_frame(out)
 }
 

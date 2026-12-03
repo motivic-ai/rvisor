@@ -4,7 +4,7 @@
 //! compare-and-set one over raw bytes) with an in-memory default ([`MemoryFunctionBacking`])
 //! and typed errors for store unavailability and lost compare-and-set races.
 //!
-//! ## Binary Entry Layout (version 1)
+//! ## Binary Entry Layout (version 2)
 //!
 //! Every stored value in the `functions` dict encodes one `FunctionPoolEntry` in canonical
 //! little-endian binary format with explicit lengths, bounded counts, and no trailing bytes.
@@ -38,7 +38,7 @@
 //! Offset / Field                  Type / Format
 //! ------------------------------------------------------------------------
 //! magic                           [u8; 4] = b"RVFN"
-//! version                         u16 LE  = 1
+//! version                         u16 LE  = 2
 //! generation                      u64 LE  (>= 1)
 //! slot_seed                       [u8; 16]
 //! highest_revision                u64 LE  (>= 1)
@@ -64,6 +64,7 @@
 //! scaledown_window_ms             u64 LE  (<= MAX_SCALE_WINDOW_MS)
 //! stale_after_ms                  u64 LE  (> 0)
 //! queue_age_target_ms             u8 tag (0=None, 1=Some) [+ u64 LE (> 0)]
+//! max_queued                      u8 tag (0=None, 1=Some) [+ u64 LE (1..=MAX_FUNCTION_MAX_QUEUED)]
 //! created_at_unix_ms              u64 LE
 //! updated_at_unix_ms              u64 LE
 //!
@@ -77,6 +78,7 @@
 //!   created_at_unix_ms            u64 LE
 //!   desired_replicas              u32 LE
 //!   next_replica_slot             u64 LE
+//!   admission_hold_until_unix_ms  u64 LE
 //!   replica_count                 u32 LE  (<= MAX_ENCODED_REPLICAS_PER_REVISION)
 //!   for each tracked replica:
 //!     job_id.shard                u16 LE
@@ -134,7 +136,7 @@ const DICT_GET_RESPONSE_PER_ENTRY_OVERHEAD: usize = 1 + 8 + 4;
 /// Magic header for encoded function pool entries.
 pub(crate) const FUNCTION_ENTRY_MAGIC: [u8; 4] = *b"RVFN";
 /// Current (and only accepted) binary encoding version.
-pub(crate) const FUNCTION_ENTRY_VERSION: u16 = 1;
+pub(crate) const FUNCTION_ENTRY_VERSION: u16 = 2;
 /// Maximum byte length of an encoded optional string (`image` or `spec_digest`).
 pub(crate) const MAX_ENCODED_STRING_LEN: usize = 4096;
 /// Maximum number of tracked replicas (and pending slots) encoded per retained revision.
@@ -159,13 +161,14 @@ const ENCODED_RECORD_MAX_BYTES: usize = 8
     + 2
     + 4 * 5
     + 8 * 3
-    + (1 + 8)
+    + (1 + 8) * 2
     + 8 * 2;
 const ENCODED_REVISION_MAX_BYTES: usize = 8
     + ENCODED_OPT_STR_MAX_BYTES * 2
     + 8
     + 8
     + 4
+    + 8
     + 8
     + 4
     + MAX_ENCODED_REPLICAS_PER_REVISION * ENCODED_REPLICA_BYTES
@@ -234,6 +237,7 @@ fn runtime_to_byte(runtime: JobRuntime) -> u8 {
     match runtime {
         JobRuntime::Rvisor => 0,
         JobRuntime::Bare => 1,
+        JobRuntime::Vivid => 2,
     }
 }
 
@@ -270,7 +274,7 @@ fn write_opt_str(
     }
 }
 
-/// Encode a [`FunctionPoolEntry`] into its canonical version-1 binary representation.
+/// Encode a [`FunctionPoolEntry`] into its canonical version-2 binary representation.
 pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCodecError> {
     if entry.generation == 0 {
         return Err(EntryCodecError("`generation` must be >= 1".to_owned()));
@@ -328,6 +332,13 @@ pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCo
             out.extend_from_slice(&ms.to_le_bytes());
         }
     }
+    match cur.max_queued {
+        None => out.push(0),
+        Some(mq) => {
+            out.push(1);
+            out.extend_from_slice(&mq.to_le_bytes());
+        }
+    }
     out.extend_from_slice(&cur.created_at_unix_ms.to_le_bytes());
     out.extend_from_slice(&cur.updated_at_unix_ms.to_le_bytes());
 
@@ -360,6 +371,7 @@ pub(crate) fn encode_entry(entry: &FunctionPoolEntry) -> Result<Vec<u8>, EntryCo
         out.extend_from_slice(&rev.meta.created_at_unix_ms.to_le_bytes());
         out.extend_from_slice(&rev.desired_replicas.to_le_bytes());
         out.extend_from_slice(&rev.next_replica_slot.to_le_bytes());
+        out.extend_from_slice(&rev.admission_hold_until_unix_ms.to_le_bytes());
         out.extend_from_slice(&(rev.replicas.len() as u32).to_le_bytes());
         for rep in &rev.replicas {
             if rep.terminate_delivered && !rep.stopping {
@@ -483,7 +495,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Strictly decode one version-1 binary [`FunctionPoolEntry`], rejecting unknown versions,
+/// Strictly decode one version-2 binary [`FunctionPoolEntry`], rejecting unknown versions,
 /// truncation, out-of-bounds counts, invalid invariants, and trailing bytes.
 pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodecError> {
     if bytes.len() > MAX_ENCODED_ENTRY_BYTES {
@@ -501,7 +513,7 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
     let version = r.read_u16()?;
     if version != FUNCTION_ENTRY_VERSION {
         return Err(EntryCodecError(format!(
-            "unsupported function entry version {version}"
+            "unsupported function entry version {version} (expected {FUNCTION_ENTRY_VERSION})"
         )));
     }
     let generation = r.read_u64()?;
@@ -553,6 +565,15 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
             )));
         }
     };
+    let max_queued = match r.read_u8()? {
+        0 => None,
+        1 => Some(r.read_u64()?),
+        other => {
+            return Err(EntryCodecError(format!(
+                "invalid Option tag {other} for `max_queued`"
+            )));
+        }
+    };
     let created_at_unix_ms = r.read_u64()?;
     let updated_at_unix_ms = r.read_u64()?;
 
@@ -577,6 +598,7 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
         scaledown_window_ms,
         stale_after_ms,
         queue_age_target_ms,
+        max_queued,
         created_at_unix_ms,
         updated_at_unix_ms,
     };
@@ -630,6 +652,7 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
         let rev_created_at = r.read_u64()?;
         let desired_replicas = r.read_u32()?;
         let next_replica_slot = r.read_u64()?;
+        let admission_hold_until_unix_ms = r.read_u64()?;
         let replica_count = r.read_u32()? as usize;
         if replica_count > MAX_ENCODED_REPLICAS_PER_REVISION {
             return Err(EntryCodecError(format!(
@@ -716,6 +739,7 @@ pub(crate) fn decode_entry(bytes: &[u8]) -> Result<FunctionPoolEntry, EntryCodec
                 pending_slots,
                 desired_replicas,
                 next_replica_slot,
+                admission_hold_until_unix_ms,
             },
         );
     }
@@ -1215,6 +1239,12 @@ mod tests {
         FunctionPoolError, FunctionPoolRecord, FunctionPoolStore, FunctionPoolUpdate,
     };
 
+    #[test]
+    fn stored_runtime_byte_of_the_reserved_vivid_runtime_is_refused() {
+        assert_eq!(runtime_from_byte(1).ok(), Some(JobRuntime::Bare));
+        assert!(runtime_from_byte(runtime_to_byte(JobRuntime::Vivid)).is_err());
+    }
+
     struct ToggleBacking {
         inner: MemoryFunctionBacking,
         down: AtomicBool,
@@ -1293,6 +1323,7 @@ mod tests {
         current.scaledown_window_ms = 120_000;
         current.stale_after_ms = 15_000;
         current.queue_age_target_ms = Some(750);
+        current.max_queued = Some(500);
         current.created_at_unix_ms = 1_700_000_000_000;
         current.updated_at_unix_ms = 1_700_000_010_000;
 
@@ -1325,6 +1356,7 @@ mod tests {
             pending_slots: vec![3, 4],
             desired_replicas: 0,
             next_replica_slot: 5,
+            admission_hold_until_unix_ms: 1_700_000_030_000,
         };
         let rev2 = StoredRevision {
             meta: FunctionRevision {
@@ -1345,6 +1377,7 @@ mod tests {
             pending_slots: vec![0],
             desired_replicas: 3,
             next_replica_slot: 2,
+            admission_hold_until_unix_ms: 1_700_000_040_000,
         };
         FunctionPoolEntry {
             generation: 7,
@@ -1408,8 +1441,8 @@ mod tests {
         bad_magic[0] = b'X';
         assert!(decode_entry(&bad_magic).is_err());
 
-        // Unsupported versions (0 and 2).
-        for bad_ver in [0u16, 2u16, u16::MAX] {
+        // Unsupported versions (0, 1, and 3).
+        for bad_ver in [0u16, 1u16, 3u16, u16::MAX] {
             let mut v = bytes.clone();
             v[4..6].copy_from_slice(&bad_ver.to_le_bytes());
             assert!(decode_entry(&v).is_err(), "version {bad_ver} must fail");
@@ -1768,6 +1801,7 @@ mod tests {
                         },
                         desired_replicas: MAX_ENCODED_REPLICAS_PER_REVISION as u32,
                         next_replica_slot: MAX_ENCODED_REPLICAS_PER_REVISION as u64,
+                        admission_hold_until_unix_ms: 1_700_000_030_000 + r,
                         replicas: max_replicas.clone(),
                         pending_slots: max_pending.clone(),
                     },
@@ -1815,5 +1849,54 @@ mod tests {
         }
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn api_start_fails_on_version_1_entry_in_data_store() {
+        let dir = TempDirGuard::new("start-v1");
+        let (handle, addr) = start_test_data_server(
+            &dir.0,
+            rvisor_infra_data::ListenEndpoint::Tcp("127.0.0.1:0".to_owned()),
+        );
+        let backing = DataFunctionBacking::new(vec![addr.clone()]);
+        let mut v1_bytes = encode_entry(&sample_entry()).unwrap();
+        v1_bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+        backing
+            .cas("1/legacy-fn", None, Some(&v1_bytes))
+            .expect("seed v1 entry");
+
+        let log = rvisor_infra_log::SharedShardLog::new(rvisor_infra_log::ShardLog::in_memory(
+            0,
+            rvisor_protocol::LeaderTerm(1),
+        ));
+        let cfg = crate::ApiConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::ApiBackend::EmbeddedLog(log),
+        )
+        .with_data_addrs(vec![addr]);
+
+        let res = crate::ApiServer::start(cfg);
+        handle.shutdown();
+
+        let err = match res {
+            Ok(srv) => {
+                drop(srv);
+                panic!("ApiServer::start must fail when store contains a version-1 entry");
+            }
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("1/legacy-fn"),
+            "startup error must name key `1/legacy-fn`: {msg}"
+        );
+        assert!(
+            msg.contains("version 1"),
+            "startup error must name version found (1): {msg}"
+        );
+        assert!(
+            msg.to_ascii_lowercase().contains("recreate"),
+            "startup error must state the store must be recreated: {msg}"
+        );
     }
 }

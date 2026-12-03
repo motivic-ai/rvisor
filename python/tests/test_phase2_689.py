@@ -242,7 +242,7 @@ class Phase2SchedulingConstraintsTests(unittest.TestCase):
                     201,
                     "application/json",
                     {X_RVISOR_BINARY_VERSION_HEADER: "v1"},
-                    json.dumps({"job_id": "0:11", "state": "pending", "tier": "on-demand"}),
+                    json.dumps({"job_id": "job-000000000000000b", "state": "pending", "tier": "on-demand"}),
                 )
             return (404, "application/json", {}, json.dumps({"error": "not_found"}))
 
@@ -260,7 +260,7 @@ class Phase2SchedulingConstraintsTests(unittest.TestCase):
                     disk_mib=10240,
                     wait_ready=False,
                 )
-                self.assertEqual(info.job_id, "0:11")
+                self.assertEqual(info.job_id, "job-000000000000000b")
 
                 # High-level Sandbox.create forwarding constraints object.
                 sb = Sandbox.create(
@@ -273,7 +273,7 @@ class Phase2SchedulingConstraintsTests(unittest.TestCase):
                     wait_ready=False,
                     client=client,
                 )
-                self.assertEqual(sb.id, "0:11")
+                self.assertEqual(sb.id, "job-000000000000000b")
 
                 # Conflicts rejected client-side.
                 with self.assertRaises(ValueError):
@@ -309,7 +309,7 @@ class Phase2SchedulingConstraintsTests(unittest.TestCase):
 class Phase2AttachTicketTests(unittest.TestCase):
     def test_issue_attach_ticket_client_and_sandbox(self) -> None:
         def handler(rec: dict[str, Any]) -> tuple[int, str, dict[str, str], str]:
-            if rec["method"] == "POST" and rec["path"] == "/v1/sandboxes/0:42/attach-ticket":
+            if rec["method"] == "POST" and rec["path"] == "/v1/sandboxes/job-000000000000001a/attach-ticket":
                 body = json.loads(rec["body"])
                 kind = body.get("kind", "pty")
                 target_kind = "edge" if kind == "exec" else "worker"
@@ -324,11 +324,11 @@ class Phase2AttachTicketTests(unittest.TestCase):
                             "target_kind": target_kind,
                             "session_id": "0123456789abcdef0123456789abcdef",
                             "expires_at_unix_ms": 1700000030000,
-                            "fallback_attach_url": "/v1/sandboxes/0:42/attach",
+                            "fallback_attach_url": "/v1/sandboxes/job-000000000000001a/attach",
                         }
                     ),
                 )
-            if rec["method"] == "POST" and rec["path"] == "/v1/sandboxes/0:99/attach-ticket":
+            if rec["method"] == "POST" and rec["path"] == "/v1/sandboxes/job-0000000000000033/attach-ticket":
                 return (
                     501,
                     "application/json",
@@ -345,14 +345,14 @@ class Phase2AttachTicketTests(unittest.TestCase):
                     201,
                     "application/json",
                     {X_RVISOR_BINARY_VERSION_HEADER: "v1"},
-                    json.dumps({"job_id": "0:42", "state": "running"}),
+                    json.dumps({"job_id": "job-000000000000001a", "state": "running"}),
                 )
             return (404, "application/json", {}, json.dumps({"error": "not_found"}))
 
         with _MockApiServer(handler) as srv:
             with Client(srv.url, keep_alive=False) as client:
                 ticket = client.issue_attach_ticket(
-                    "0:42",
+                    "job-000000000000001a",
                     kind=AttachTicketKind.EXEC,
                     offset=128,
                     kill_on_close=True,
@@ -363,7 +363,7 @@ class Phase2AttachTicketTests(unittest.TestCase):
                 self.assertEqual(ticket.target_addr, "10.0.0.9:7443")
                 self.assertEqual(ticket.session_id, "0123456789abcdef0123456789abcdef")
                 self.assertEqual(ticket.expires_at_unix_ms, 1700000030000)
-                self.assertEqual(ticket.fallback_attach_url, "/v1/sandboxes/0:42/attach")
+                self.assertEqual(ticket.fallback_attach_url, "/v1/sandboxes/job-000000000000001a/attach")
                 rendered = repr(ticket)
                 self.assertNotIn("ed25519.exec.sig", rendered)
                 self.assertIn("[REDACTED]", rendered)
@@ -376,12 +376,12 @@ class Phase2AttachTicketTests(unittest.TestCase):
                 self.assertEqual(sb_ticket.ticket, "ed25519.pty.sig")
 
                 with self.assertRaises(UnsupportedOperationError):
-                    client.issue_attach_ticket("0:99")
+                    client.issue_attach_ticket("job-0000000000000033")
 
                 with self.assertRaises(ValueError):
-                    client.issue_attach_ticket("0:42", kind="bogus")
+                    client.issue_attach_ticket("job-000000000000001a", kind="bogus")
                 with self.assertRaises(ValueError):
-                    client.issue_attach_ticket("0:42", offset=-1)
+                    client.issue_attach_ticket("job-000000000000001a", offset=-1)
 
             req0 = json.loads(srv.recorded[0]["body"])
             self.assertEqual(req0, {"kind": "exec", "offset": 128, "kill_on_close": True})

@@ -153,6 +153,7 @@ impl JobPlacementConstraints {
         match self.runtime {
             JobRuntime::Rvisor => 0,
             JobRuntime::Bare => 1,
+            JobRuntime::Vivid => 2,
         }
     }
 
@@ -198,7 +199,7 @@ impl JobPlacementConstraints {
         }
         // Exhaustive validation touchpoint for runtime and tier enums.
         let _runtime_ok = match self.runtime {
-            JobRuntime::Rvisor | JobRuntime::Bare => true,
+            JobRuntime::Rvisor | JobRuntime::Bare | JobRuntime::Vivid => true,
         };
         let _tier_ok = match self.tier {
             JobTier::OnDemand | JobTier::Spot | JobTier::Batch => true,
@@ -515,6 +516,8 @@ impl UsageEstimator for EqPeakHoldEstimator {
 /// Static + dynamic hardware profile of a worker tracked by [`WorkerCapacityLedger`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkerHardwareProfile {
+    pub vivid: bool,
+    pub vivid_partial_restore: bool,
     pub worker_id: WorkerId,
     pub arch: HostArch,
     pub cpu_caps: u64,
@@ -624,6 +627,8 @@ pub enum FeasibilityReject {
         required_mib: u64,
         free_mib: u64,
     },
+    /// The worker cannot run this job or restore its snapshot.
+    UnsupportedRuntime(JobRuntime),
 }
 
 /// Two-ledger capacity tracker for a single worker.
@@ -875,10 +880,13 @@ impl WorkerCapacityLedger {
             }
         }
 
-        // Exhaustive match touchpoint on runtime.
-        match constraints.runtime {
-            JobRuntime::Rvisor | JobRuntime::Bare => Ok(snap),
-        }
+        crate::stages::check_runtime(
+            constraints.runtime,
+            self.profile.vivid,
+            self.profile.vivid_partial_restore,
+        )
+        .map_err(|_| FeasibilityReject::UnsupportedRuntime(constraints.runtime))?;
+        Ok(snap)
     }
 
     /// Places a job onto this worker after enforcing [`Self::check_hard_feasibility`].
@@ -1035,6 +1043,7 @@ impl WorkerOomCore {
         let _runtime_tag = match c.runtime {
             JobRuntime::Rvisor => 0u8,
             JobRuntime::Bare => 1u8,
+            JobRuntime::Vivid => 2u8,
         };
         match c.tier {
             JobTier::OnDemand => excess.saturating_mul(self.config.on_demand_excess_weight),

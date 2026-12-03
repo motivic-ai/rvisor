@@ -945,6 +945,7 @@ fn pre_sink_write_sends_ready_then_guest_ready_once() {
         data_namespace: None,
         guest_cgroup: None,
         gpus: None,
+        gpu_resume_stall_ms: 180_000,
         export_root: None,
         export_root_from_job_dir: false,
         export_blob_dir: None,
@@ -1004,4 +1005,98 @@ fn pre_sink_write_sends_ready_then_guest_ready_once() {
         .expect("control socket outcome");
     assert_eq!(outcome.exit_record, Some(rec));
     assert_eq!(outcome.live_frames_after_teardown, 0);
+}
+
+#[test]
+fn stalled_client_does_not_block_guest_ready_or_terminate() {
+    let tmp = TempDir::new("stalled-client");
+    let blob_dir = tmp.0.join("blobs");
+    let store = LocalDirStore::open(&blob_dir).expect("open store");
+    let (image, _) = store.put_data(guest_elf()).expect("put guest elf");
+    let spec_blob = put_spec(&store, image, &["wait-then-ready"]);
+
+    let job_dir = tmp.0.join("job");
+    let layout = WardenJobDir::new(&job_dir);
+    let mut warden = spawn_job_warden(&job_dir, &blob_dir);
+    let mut stdin = warden.take_stdin();
+    let stdout = StdoutWatcher::spawn(warden.take_stdout());
+
+    let mut healthy = connect_with_retry(&layout.control_socket_path());
+    send_frame(&mut healthy, 1, &start_cold(701, spec_blob));
+    assert_eq!(read_frame(&mut healthy), (1, WardenControlMessage::Ready));
+    stdout.wait_line("waiting");
+
+    let mut stalled = connect_with_retry(&layout.control_socket_path());
+    send_frame(&mut stalled, 10, &WardenControlMessage::QueryStatus);
+    assert_eq!(
+        read_frame(&mut stalled),
+        (10, WardenControlMessage::Status(WardenStatus::Running))
+    );
+    // Each 20-byte Ready triggers a 74-byte Error reply until the server->client buffer fills.
+    stalled
+        .set_write_timeout(Some(Duration::from_millis(100)))
+        .expect("set stalled write timeout");
+    let fill_frame = WardenControlMessage::Ready.encode_frame(999).unwrap();
+    let fill_deadline = Instant::now() + Duration::from_secs(5);
+    let mut written = 0usize;
+    loop {
+        match stalled.write_all(&fill_frame) {
+            Ok(()) => {
+                written += 1;
+                assert!(
+                    Instant::now() < fill_deadline,
+                    "stalled socket buffer did not fill within 5s after {written} frames"
+                );
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                assert!(written > 0, "stalled write timed out before any frame");
+                break;
+            }
+            Err(e) => panic!("unexpected write error while filling stalled socket: {e}"),
+        }
+    }
+
+    let t_ready = Instant::now();
+    stdin.write_all(b"go\n").expect("unblock guest");
+    stdin.flush().expect("flush stdin");
+    stdout.wait_line("wrote-ready");
+
+    assert_eq!(
+        read_frame(&mut healthy),
+        (0, WardenControlMessage::GuestReady)
+    );
+    let ready_elapsed = t_ready.elapsed();
+    assert!(
+        ready_elapsed < Duration::from_millis(750),
+        "GuestReady on healthy client took {ready_elapsed:?} (default write timeout is 2s)"
+    );
+
+    let t_term = Instant::now();
+    send_frame(
+        &mut healthy,
+        2,
+        &WardenControlMessage::Terminate(WardenTerminate { grace_ms: 0 }),
+    );
+    let (corr, msg) = read_frame(&mut healthy);
+    assert_eq!(corr, 2);
+    let WardenControlMessage::Exited(rec) = msg else {
+        panic!("expected Exited on healthy client, got {msg:?}");
+    };
+    assert_eq!(rec.reason, ExitReason::Killed);
+    assert_eq!(rec.exit_code, SIGKILL);
+    let term_elapsed = t_term.elapsed();
+    assert!(
+        term_elapsed < Duration::from_millis(1_500),
+        "Terminate->Exited on healthy client took {term_elapsed:?} (default write timeout is 2s)"
+    );
+    assert_eq!(
+        ExitJournal::read_file(layout.exit_journal_path()).expect("read exit journal"),
+        rec
+    );
+
+    drop(stalled);
+    drop(healthy);
+    drop(stdin);
+    warden.wait_success();
+    drop(stdout);
 }

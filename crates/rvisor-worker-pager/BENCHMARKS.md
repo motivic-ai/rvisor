@@ -1547,3 +1547,1248 @@ ok
 
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 35.16s
 ```
+
+## Vivid Job Disk: Disk Tree, Materialise, Private Copy and Capture (`job_disk`)
+
+What a Vivid job's root disk costs with the first mechanism (#1918): the image's disk is an `ExtentTree` in the blob store, it is materialised once per worker as a sparse file, each job gets a private copy of that file, and a capture stores the pages the job wrote. Two disks: 128 MiB with 32 MiB of data, and 2 GiB with 300 MiB of data.
+
+The `File` and `JobDisk` rows compare `JobDisk`'s read and write calls with the same calls on a plain file: two files made the same way from the same base, both warmed the same way, the same offsets, timed over 8 rounds in alternating order; each row is the median over the rounds with its range. An earlier version of this record compared two files in different states in a fixed order and drew conclusions from it; the review of the pull request showed those rows measured nothing, and they were replaced with this harness.
+
+### Command
+
+```sh
+cargo bench -p rvisor-worker-pager --bench job_disk
+```
+
+### Environment
+
+- **Commit:** `4dcbd41dedae60c2e81106adc105dff9e96be969` (`storage/vivid-job-disk`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
+- **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
+- **File system of the temporary directory:** ext4 (no reflinks)
+- **Host load:** printed at the start and end of each invocation in the raw output. It rose during the third invocation (load average 15.6 at its start, 20.7 at its end), and that invocation's large-disk rows are its slowest.
+- Three invocations back to back. Store and source are a `LocalDirStore` on the same file system, so every figure is page cache to page cache: no network, no pager daemon, and no durable sync except where the code under test calls one. (Added with the `lazy_disk` record below: that the files stayed in the page cache was assumed here and not checked. On this host it does not always hold; the `lazy_disk` record has an invocation on a memory file system for comparison.)
+
+### Summary (3 Invocations, median `[min..max]`)
+
+| Disk | Operation | ms |
+|---|---|---|
+| 2 GiB / 300 MiB | `write_disk_tree` | 253.49 `[249.23..344.07]` |
+| 2 GiB / 300 MiB | `materialize` | 141.64 `[140.04..246.38]` |
+| 2 GiB / 300 MiB | `JobDisk::create` (copy of the data runs, `reflinked=false`) | 111.46 `[96.93..138.10]` |
+| 2 GiB / 300 MiB | `capture`, 1 MiB written | 1.12 `[1.12..1.21]` |
+| 2 GiB / 300 MiB | `capture`, 64 MiB written | 48.66 `[48.12..52.48]` |
+| 2 GiB / 300 MiB | `capture`, 1024 MiB written | 787.98 `[785.36..895.89]` |
+| 128 MiB / 32 MiB | `write_disk_tree` | 28.12 `[28.07..28.14]` |
+| 128 MiB / 32 MiB | `materialize` | 18.16 `[16.76..19.38]` |
+| 128 MiB / 32 MiB | `JobDisk::create` | 10.55 `[10.50..11.16]` |
+| 128 MiB / 32 MiB | `capture`, 1 MiB written | 1.42 `[1.40..1.70]` |
+| 128 MiB / 32 MiB | `capture`, 64 MiB written | 52.03 `[51.69..55.00]` |
+
+`JobDisk` against `File`, ratio of the medians as each invocation prints it:
+
+| Disk | Operation | Invocation 1 | Invocation 2 | Invocation 3 |
+|---|---|---|---|---|
+| 2 GiB / 300 MiB | 4 KiB random write | -1.15% | +4.30% | +2.17% |
+| 128 MiB / 32 MiB | 4 KiB random write | -0.73% | +0.58% | +0.03% |
+| 2 GiB / 300 MiB | 64 KiB sequential read | +16.65% | +12.10% | +6.45% |
+| 128 MiB / 32 MiB | 64 KiB sequential read | +5.77% | +12.23% | +13.89% |
+
+### Reading
+
+- **The private copy is acceptable for the first slice and is the cost to beat.** On a file system without reflinks a job's disk cost 97 to 138 ms for 300 MiB of image data across the three invocations (the slowest under the highest load), and the copy allocates what the data needs (`copy_alloc=300.0MiB` of a 2 GiB disk). It is linear in the image's data by construction; larger images were not measured. This is the baseline the write layer over a lazily fetched base will be compared against, in the same run, before it replaces the copy. Nothing about the write layer is decided by this record.
+- **The reflink path was not measured.** The host's file system is ext4, so every `JobDisk::create` here is the copy (`reflinked=false`).
+- **A capture costs what the job wrote, not what the disk holds:** about 1.1 ms for 1 MiB written on a 2 GiB disk, about 50 ms for 64 MiB on either disk, 0.8 to 0.9 s for 1 GiB.
+- **Random writes through `JobDisk` are not measurably slower than through a plain file here.** The ratio is between -1.2% and +4.3%, and each side's range over its 8 rounds (for example 16.2 to 21.0 ms) is several times wider than the gap. No cost can be assigned to the written-page bitmap from this.
+- **Sequential reads through `JobDisk` came out 6% to 17% slower than through the plain file in all six comparisons, and this record does not explain it.** `JobDisk::read_at` is a bounds check and the same `pread` the baseline makes, which cannot account for 0.1 to 0.7 ms over a 32 or 64 MiB pass; each side's range over its rounds (for example 3.7 to 6.4 ms) is again wider than the gap. Nothing is decided from it. It is worth one look at what differs between the two files before a number for read overhead is quoted anywhere.
+- `write_disk_tree`, `materialize` and `JobDisk::create` on the larger disk were 38%, 76% and 42% slower in the third invocation than in the fastest; read the minimum and median, not the maximum.
+
+### Raw Output (All 3 Invocations)
+
+```text
+     Running benches/job_disk.rs (target/release/build/rvisor-worker-pager/976da395777cc42d/out/job_disk-976da395777cc42d)
+load average at start: 12.94 10.47 9.19 3/8218 4184021
+temp dir: /tmp
+File vs JobDisk comparison (8 interleaved rounds, alternating order A B B A ...):
+  seq_read: two separate copies made via JobDisk::create from the same base, each warmed with 1 full 64KiB sequential read pass over the measured span, then timed over the same offset sequence.
+  rand_w4k: two separate copies made via JobDisk::create from the same base, each warmed with 1 full pass of the same PRNG 4KiB offset sequence (pre-allocating written extents and warming page cache/bitmap), then timed over that same offset sequence.
+  Comparison rows report median elapsed_ms, median MiB/s, [min..max]ms over rounds, and JobDisk/File median ratio.
+
+disk          | operation                    | elapsed_ms |      MiB/s | detail
+--------------+------------------------------+------------+------------+---------------------------------------------
+128MiB/32MiB  | write_disk_tree              |      28.12 |     1137.8 | data=32.0MiB blobs=4 holes_skipped=96.0MiB src_alloc=32.0MiB
+128MiB/32MiB  | materialize (local)          |      18.16 |     1762.6 | data=32.0MiB alloc=32.0MiB runs=16 fetches=4
+128MiB/32MiB  | JobDisk::create              |      10.50 |     3047.8 | reflinked=false base_alloc=32.0MiB copy_alloc=32.0MiB
+128MiB/32MiB  | seq_read File (32MiB)        |       1.64 |    19560.3 | median [1.56..2.84]ms (8 rounds, 64KiB pread)
+128MiB/32MiB  | seq_read JobDisk (32MiB)     |       1.73 |    18493.7 | median [1.54..3.12]ms JobDisk/File=1.058x (+5.77%)
+128MiB/32MiB  | rand_w4k File (8192)         |       5.76 |     5559.9 | 1423322 ops/s median [5.62..7.73]ms (8 rounds)
+128MiB/32MiB  | rand_w4k JobDisk (8192)      |       5.71 |     5600.6 | 1433759 ops/s median [5.64..8.10]ms JobDisk/File=0.993x (-0.73%)
+128MiB/32MiB  | capture (1MiB dirty)         |       1.42 |      705.4 | blobs=1 idx_nodes=4 reused_leaves=62
+128MiB/32MiB  | capture (64MiB dirty)        |      52.03 |     1230.1 | blobs=8 idx_nodes=131 reused_leaves=32
+2GiB/300MiB   | write_disk_tree              |     249.23 |     1203.7 | data=300.0MiB blobs=38 holes_skipped=1748.0MiB src_alloc=300.0MiB
+2GiB/300MiB   | materialize (local)          |     141.64 |     2118.0 | data=300.0MiB alloc=300.0MiB runs=53 fetches=38
+2GiB/300MiB   | JobDisk::create              |      96.93 |     3095.1 | reflinked=false base_alloc=300.0MiB copy_alloc=300.0MiB
+2GiB/300MiB   | seq_read File (64MiB)        |       4.13 |    15487.5 | median [3.72..6.40]ms (8 rounds, 64KiB pread)
+2GiB/300MiB   | seq_read JobDisk (64MiB)     |       4.82 |    13276.6 | median [4.00..6.48]ms JobDisk/File=1.167x (+16.65%)
+2GiB/300MiB   | rand_w4k File (16384)        |      17.26 |     3708.5 | 949379 ops/s median [16.16..20.96]ms (8 rounds)
+2GiB/300MiB   | rand_w4k JobDisk (16384)     |      17.06 |     3751.6 | 960405 ops/s median [15.94..28.06]ms JobDisk/File=0.989x (-1.15%)
+2GiB/300MiB   | capture (1MiB dirty)         |       1.21 |      828.3 | blobs=1 idx_nodes=4 reused_leaves=606
+2GiB/300MiB   | capture (64MiB dirty)        |      52.48 |     1219.6 | blobs=8 idx_nodes=131 reused_leaves=570
+2GiB/300MiB   | capture (1024MiB dirty)      |     785.36 |     1303.9 | blobs=128 idx_nodes=2081 reused_leaves=304
+
+load average at end: 15.58 11.06 9.39 4/8232 4188763
+```
+
+```text
+     Running benches/job_disk.rs (target/release/build/rvisor-worker-pager/976da395777cc42d/out/job_disk-976da395777cc42d)
+load average at start: 15.58 11.06 9.39 8/8240 4188835
+temp dir: /tmp
+File vs JobDisk comparison (8 interleaved rounds, alternating order A B B A ...):
+  seq_read: two separate copies made via JobDisk::create from the same base, each warmed with 1 full 64KiB sequential read pass over the measured span, then timed over the same offset sequence.
+  rand_w4k: two separate copies made via JobDisk::create from the same base, each warmed with 1 full pass of the same PRNG 4KiB offset sequence (pre-allocating written extents and warming page cache/bitmap), then timed over that same offset sequence.
+  Comparison rows report median elapsed_ms, median MiB/s, [min..max]ms over rounds, and JobDisk/File median ratio.
+
+disk          | operation                    | elapsed_ms |      MiB/s | detail
+--------------+------------------------------+------------+------------+---------------------------------------------
+128MiB/32MiB  | write_disk_tree              |      28.14 |     1137.2 | data=32.0MiB blobs=4 holes_skipped=96.0MiB src_alloc=32.0MiB
+128MiB/32MiB  | materialize (local)          |      16.76 |     1909.8 | data=32.0MiB alloc=32.0MiB runs=16 fetches=4
+128MiB/32MiB  | JobDisk::create              |      10.55 |     3034.2 | reflinked=false base_alloc=32.0MiB copy_alloc=32.0MiB
+128MiB/32MiB  | seq_read File (32MiB)        |       1.50 |    21264.0 | median [1.45..2.81]ms (8 rounds, 64KiB pread)
+128MiB/32MiB  | seq_read JobDisk (32MiB)     |       1.69 |    18946.4 | median [1.44..3.11]ms JobDisk/File=1.122x (+12.23%)
+128MiB/32MiB  | rand_w4k File (8192)         |       5.56 |     5752.3 | 1472578 ops/s median [5.51..7.86]ms (8 rounds)
+128MiB/32MiB  | rand_w4k JobDisk (8192)      |       5.60 |     5719.2 | 1464108 ops/s median [5.51..8.38]ms JobDisk/File=1.006x (+0.58%)
+128MiB/32MiB  | capture (1MiB dirty)         |       1.40 |      712.1 | blobs=1 idx_nodes=4 reused_leaves=62
+128MiB/32MiB  | capture (64MiB dirty)        |      51.69 |     1238.3 | blobs=8 idx_nodes=131 reused_leaves=32
+2GiB/300MiB   | write_disk_tree              |     253.49 |     1183.5 | data=300.0MiB blobs=38 holes_skipped=1748.0MiB src_alloc=300.0MiB
+2GiB/300MiB   | materialize (local)          |     140.04 |     2142.3 | data=300.0MiB alloc=300.0MiB runs=53 fetches=38
+2GiB/300MiB   | JobDisk::create              |     111.46 |     2691.6 | reflinked=false base_alloc=300.0MiB copy_alloc=300.0MiB
+2GiB/300MiB   | seq_read File (64MiB)        |       4.21 |    15192.7 | median [3.88..6.29]ms (8 rounds, 64KiB pread)
+2GiB/300MiB   | seq_read JobDisk (64MiB)     |       4.72 |    13553.2 | median [4.03..6.43]ms JobDisk/File=1.121x (+12.10%)
+2GiB/300MiB   | rand_w4k File (16384)        |      19.30 |     3315.7 | 848827 ops/s median [16.93..23.24]ms (8 rounds)
+2GiB/300MiB   | rand_w4k JobDisk (16384)     |      20.13 |     3179.1 | 813851 ops/s median [16.92..25.69]ms JobDisk/File=1.043x (+4.30%)
+2GiB/300MiB   | capture (1MiB dirty)         |       1.12 |      889.1 | blobs=1 idx_nodes=4 reused_leaves=606
+2GiB/300MiB   | capture (64MiB dirty)        |      48.12 |     1330.1 | blobs=8 idx_nodes=131 reused_leaves=570
+2GiB/300MiB   | capture (1024MiB dirty)      |     787.98 |     1299.5 | blobs=128 idx_nodes=2081 reused_leaves=304
+
+load average at end: 15.58 11.06 9.39 25/8227 4192984
+```
+
+```text
+     Running benches/job_disk.rs (target/release/build/rvisor-worker-pager/976da395777cc42d/out/job_disk-976da395777cc42d)
+load average at start: 15.58 11.06 9.39 3/8220 4193041
+temp dir: /tmp
+File vs JobDisk comparison (8 interleaved rounds, alternating order A B B A ...):
+  seq_read: two separate copies made via JobDisk::create from the same base, each warmed with 1 full 64KiB sequential read pass over the measured span, then timed over the same offset sequence.
+  rand_w4k: two separate copies made via JobDisk::create from the same base, each warmed with 1 full pass of the same PRNG 4KiB offset sequence (pre-allocating written extents and warming page cache/bitmap), then timed over that same offset sequence.
+  Comparison rows report median elapsed_ms, median MiB/s, [min..max]ms over rounds, and JobDisk/File median ratio.
+
+disk          | operation                    | elapsed_ms |      MiB/s | detail
+--------------+------------------------------+------------+------------+---------------------------------------------
+128MiB/32MiB  | write_disk_tree              |      28.07 |     1140.1 | data=32.0MiB blobs=4 holes_skipped=96.0MiB src_alloc=32.0MiB
+128MiB/32MiB  | materialize (local)          |      19.38 |     1651.6 | data=32.0MiB alloc=32.0MiB runs=16 fetches=4
+128MiB/32MiB  | JobDisk::create              |      11.16 |     2868.7 | reflinked=false base_alloc=32.0MiB copy_alloc=32.0MiB
+128MiB/32MiB  | seq_read File (32MiB)        |       1.62 |    19783.9 | median [1.56..2.85]ms (8 rounds, 64KiB pread)
+128MiB/32MiB  | seq_read JobDisk (32MiB)     |       1.84 |    17370.7 | median [1.64..3.10]ms JobDisk/File=1.139x (+13.89%)
+128MiB/32MiB  | rand_w4k File (8192)         |       9.10 |     3515.9 | 900071 ops/s median [7.90..10.48]ms (8 rounds)
+128MiB/32MiB  | rand_w4k JobDisk (8192)      |       9.10 |     3514.8 | 899793 ops/s median [7.34..10.47]ms JobDisk/File=1.000x (+0.03%)
+128MiB/32MiB  | capture (1MiB dirty)         |       1.70 |      586.9 | blobs=1 idx_nodes=4 reused_leaves=62
+128MiB/32MiB  | capture (64MiB dirty)        |      55.00 |     1163.7 | blobs=8 idx_nodes=131 reused_leaves=32
+2GiB/300MiB   | write_disk_tree              |     344.07 |      871.9 | data=300.0MiB blobs=38 holes_skipped=1748.0MiB src_alloc=300.0MiB
+2GiB/300MiB   | materialize (local)          |     246.38 |     1217.6 | data=300.0MiB alloc=300.0MiB runs=53 fetches=38
+2GiB/300MiB   | JobDisk::create              |     138.10 |     2172.4 | reflinked=false base_alloc=300.0MiB copy_alloc=300.0MiB
+2GiB/300MiB   | seq_read File (64MiB)        |       4.65 |    13774.5 | median [4.01..6.74]ms (8 rounds, 64KiB pread)
+2GiB/300MiB   | seq_read JobDisk (64MiB)     |       4.95 |    12939.8 | median [4.05..6.83]ms JobDisk/File=1.065x (+6.45%)
+2GiB/300MiB   | rand_w4k File (16384)        |      16.19 |     3951.9 | 1011696 ops/s median [14.39..24.31]ms (8 rounds)
+2GiB/300MiB   | rand_w4k JobDisk (16384)     |      16.55 |     3868.1 | 990234 ops/s median [15.03..26.36]ms JobDisk/File=1.022x (+2.17%)
+2GiB/300MiB   | capture (1MiB dirty)         |       1.12 |      896.4 | blobs=1 idx_nodes=4 reused_leaves=606
+2GiB/300MiB   | capture (64MiB dirty)        |      48.66 |     1315.3 | blobs=8 idx_nodes=131 reused_leaves=570
+2GiB/300MiB   | capture (1024MiB dirty)      |     895.89 |     1143.0 | blobs=128 idx_nodes=2081 reused_leaves=304
+
+load average at end: 20.74 12.20 9.77 206/8786 9721
+```
+
+## Vivid Job Disk: Private Copy against a Lazily Read Base (`lazy_disk`, #1971)
+
+Two ways to give a job its root disk from the same image (`ExtentTree`), measured side by side:
+
+- **copied** (`JobDisk`, the first mechanism): the image is materialised once per worker as a sparse file and each job gets a private copy of it.
+- **lazy** (`LazyJobDisk`): a job starts with an empty private file and a bitmap of the pages it has written. A read of a page it has not written goes to the image's blobs through a `BlobRangeSource`; a first write of part of a page copies that page up.
+
+Two disks, as in the `job_disk` record: 128 MiB with 32 MiB of data, and 2 GiB with 300 MiB of data. Two sources for the image: `store`, a `LocalDirStore` read directly, and `pager`, a `PagerDaemon` in the benchmark's process read through its client, which is how a worker reads. Setting up the source and its connection is outside every timed section on both sides. (Since the change recorded in "Disk-Tree Data Blobs Carry Their Leaf Manifests" at the end of this file, the benchmark no longer attaches sidecars to the image itself, labels the pager's rows with its fetch unit, and adds cold rows at a 64 KiB unit; the rows of this section are from before it.)
+
+- **cold** rows: a worker that has never seen the image. Three fresh workers per side. The copied side has to materialise the image before its first job; the lazy side does not.
+- **warm** rows: the image is on the worker. Eight rounds, a fresh pair of disks each, the sides in alternating order, the same offsets and bytes on both. Each cell is the median of the rounds with its range.
+
+### Command
+
+```sh
+cargo bench -q -p rvisor-worker-pager --bench lazy_disk
+```
+
+### Environment
+
+- **Commit:** `145f310dce299ec8eaa8eb7fdc9bc48fbd15f275` (`storage/lazy-job-disk`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
+- **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
+- **File system of the temporary directory:** ext4 (no reflinks)
+- **Host load:** printed at the start and end of each invocation; 1-minute load average between 3.0 and 5.0. The author ran nothing on the host during them beyond short file reads.
+- Three invocations back to back with the temporary directory on ext4 (a network block volume), and a fourth, an hour later, with it on a memory file system (`TMPDIR` on a directory under `/dev/shm`). The fourth was added after the control row of the root-disk comparison (`root_disk_control` in `rvisor-image`'s record) found that on this host a large file can be out of the page cache minutes after it is written. No network and no object store. Whether the files stayed in the page cache during the ext4 invocations was not checked. At this commit the pager cache's unit is 256 KiB, so the `pager` rows resolve the image 256 KiB at a time (1,200 resolves for 300 MiB, against 38 through the store).
+
+### Summary (ms, median of each invocation: 1 / 2 / 3)
+
+2 GiB disk with 300 MiB of data, image read through the pager:
+
+| Phase | Operation | copied | lazy | lazy / copied |
+|---|---|---|---|---|
+| cold | start a job and read one page | 1001.5 / 1484.0 / 989.6 | 0.613 / 0.610 / 0.589 | 0.001 / 0.000 / 0.001 |
+| cold | start a job and read all its data | 1032.2 / 1514.6 / 1020.1 | 808.3 / 761.2 / 819.3 | 0.783 / 0.503 / 0.803 |
+| warm | start a job | 106.3 / 104.6 / 103.6 | 0.108 / 0.107 / 0.111 | 0.001 / 0.001 / 0.001 |
+| warm | read one page | 0.004 / 0.004 / 0.005 | 0.265 / 0.244 / 0.247 | 59.8 / 56.3 / 54.0 |
+| warm | read all its data, 64 KiB at a time | 30.69 / 30.62 / 30.24 | 64.20 / 64.10 / 64.52 | 2.092 / 2.094 / 2.134 |
+| warm | read all its data again | 30.50 / 30.58 / 30.12 | 33.88 / 33.85 / 33.39 | 1.111 / 1.107 / 1.108 |
+| warm | 8192 random 4 KiB reads of data | 8.16 / 8.20 / 8.08 | 7.79 / 7.76 / 7.81 | 0.955 / 0.946 / 0.966 |
+| warm | 8192 random 4 KiB writes | 23.39 / 22.60 / 22.55 | 23.46 / 23.43 / 23.34 | 1.003 / 1.037 / 1.035 |
+| warm | the same 8192 writes again | 10.64 / 10.60 / 10.69 | 9.95 / 9.93 / 9.83 | 0.935 / 0.937 / 0.920 |
+| warm | 512 bytes into each of 8192 unwritten pages | 13.23 / 13.34 / 13.27 | 29.02 / 29.63 / 28.99 | 2.194 / 2.221 / 2.184 |
+| warm | flush | 191.5 / 186.1 / 192.8 | 389.1 / 379.5 / 397.0 | 2.032 / 2.039 / 2.059 |
+| warm | capture | 143.5 / 144.7 / 149.9 | 145.5 / 145.2 / 149.2 | 1.014 / 1.004 / 0.996 |
+| warm | write a quarter of the disk, 64 MiB at most | 21.83 / 22.13 / 21.49 | 29.51 / 29.68 / 29.09 | 1.352 / 1.341 / 1.353 |
+| warm | capture again | 193.7 / 194.8 / 194.7 | 194.7 / 195.7 / 202.0 | 1.005 / 1.005 / 1.037 |
+
+The same disk with the image read directly from the store:
+
+| Phase | Operation | copied | lazy | lazy / copied |
+|---|---|---|---|---|
+| cold | start a job and read one page | 231.0 / 233.2 / 231.2 | 0.109 / 0.106 / 0.110 | 0.000 / 0.000 / 0.000 |
+| cold | start a job and read all its data | 261.3 / 263.5 / 261.5 | 31.43 / 31.53 / 31.69 | 0.120 / 0.120 / 0.121 |
+| warm | start a job | 118.0 / 101.7 / 102.8 | 0.122 / 0.123 / 0.122 | 0.001 / 0.001 / 0.001 |
+| warm | read one page | 0.004 / 0.004 / 0.005 | 0.019 / 0.018 / 0.018 | 4.75 / 4.32 / 3.92 |
+| warm | read all its data, 64 KiB at a time | 30.48 / 30.37 / 30.45 | 34.08 / 33.64 / 33.75 | 1.118 / 1.108 / 1.109 |
+| warm | 8192 random 4 KiB reads of data | 8.10 / 8.14 / 8.02 | 7.15 / 7.06 / 7.07 | 0.883 / 0.868 / 0.882 |
+| warm | 512 bytes into each of 8192 unwritten pages | 12.21 / 11.77 / 11.75 | 28.86 / 28.59 / 28.51 | 2.364 / 2.428 / 2.426 |
+| warm | flush | 192.8 / 190.2 / 188.6 | 396.6 / 392.1 / 388.2 | 2.056 / 2.062 / 2.058 |
+
+128 MiB disk with 32 MiB of data, image read through the pager:
+
+| Phase | Operation | copied | lazy | lazy / copied |
+|---|---|---|---|---|
+| cold | start a job and read one page | 104.4 / 110.0 / 109.3 | 0.530 / 0.743 / 0.613 | 0.005 / 0.007 / 0.006 |
+| cold | start a job and read all its data | 106.5 / 112.4 / 111.6 | 89.88 / 85.52 / 90.70 | 0.844 / 0.761 / 0.813 |
+| warm | start a job | 10.53 / 10.38 / 10.40 | 0.045 / 0.042 / 0.042 | 0.004 / 0.004 / 0.004 |
+| warm | read all its data, 64 KiB at a time | 2.97 / 2.96 / 2.98 | 7.24 / 7.10 / 6.99 | 2.441 / 2.398 / 2.345 |
+| warm | read all its data again | 2.94 / 2.93 / 2.96 | 3.66 / 3.67 / 3.65 | 1.246 / 1.254 / 1.235 |
+| warm | 8192 random 4 KiB writes | 15.18 / 15.59 / 15.40 | 17.92 / 18.04 / 17.92 | 1.181 / 1.158 / 1.164 |
+| warm | 512 bytes into each of 6364 unwritten pages | 3.47 / 3.49 / 3.48 | 18.15 / 18.01 / 17.82 | 5.229 / 5.169 / 5.126 |
+| warm | flush | 108.2 / 107.2 / 106.1 | 108.1 / 108.3 / 106.8 | 0.999 / 1.010 / 1.007 |
+| warm | capture | 47.30 / 47.35 / 47.58 | 49.32 / 49.05 / 49.37 | 1.043 / 1.036 / 1.038 |
+
+Space, the same in all three invocations: a job's file holds 300.0 MiB when a copied job starts and nothing when a lazy job starts; at the end of a round 371.8 MiB against 124.9 MiB. On the small disk 32.0 MiB against nothing at the start and 71.7 MiB on both sides at the end, where the round has written every page of the image's data. The last capture stores the same bytes on both sides (76.7 MiB and 55.6 MiB of data).
+
+### On a Memory File System (One Invocation)
+
+The same benchmark with every file in memory, so that no row can wait on the volume. 2 GiB disk with 300 MiB of data, image read through the pager, ms as median `[min..max]` of the invocation. The host was busier than during the ext4 invocations (1-minute load average 11.8 at the start and 8.2 at the end).
+
+| Phase | Operation | copied | lazy | lazy / copied |
+|---|---|---|---|---|
+| cold | start a job and read one page | 590.8 `[586.2..592.2]` | 0.818 `[0.577..0.971]` | 0.001 |
+| cold | start a job and read all its data | 635.2 `[631.9..644.9]` | 516.8 `[495.2..526.3]` | 0.814 |
+| warm | start a job | 125.7 `[119.3..126.3]` | 0.093 `[0.084..0.143]` | 0.001 |
+| warm | read all its data, 64 KiB at a time | 51.96 `[50.88..52.78]` | 86.06 `[84.80..87.27]` | 1.656 |
+| warm | read all its data again | 51.67 `[50.86..52.96]` | 57.46 `[56.62..57.92]` | 1.112 |
+| warm | 8192 random 4 KiB reads of data | 8.25 `[7.89..8.57]` | 9.53 `[9.20..9.75]` | 1.155 |
+| warm | 8192 random 4 KiB writes | 13.05 `[12.21..13.28]` | 13.77 `[13.23..14.15]` | 1.055 |
+| warm | 512 bytes into each of 8192 unwritten pages | 5.65 `[5.49..5.84]` | 22.49 `[21.76..23.42]` | 3.979 |
+| warm | flush | 0.001 | 0.001 | |
+| warm | capture | 105.4 `[102.9..136.7]` | 105.8 `[102.1..106.9]` | 1.004 |
+| warm | write a quarter of the disk, 64 MiB at most | 14.21 `[13.73..14.55]` | 15.85 `[15.46..18.25]` | 1.116 |
+
+- The two large effects are the same as on ext4: a warm start of 126 ms against 0.09 ms, and a first page on a fresh worker after 0.8 ms against 591 ms.
+- The fresh worker's copied side took 591 ms here and 990 to 1,484 ms on ext4, so 400 ms or more of the ext4 figure was the volume and not the copy. The lazy side's full cold read moved the same way (517 ms against 761 to 819 ms).
+- `flush` does nothing on a memory file system, and writing a quarter of the disk is 12% slower on the lazy side here against 34% to 54% on ext4. Both ext4 gaps are therefore costs of putting newly written blocks on the volume, which the copied side has presumably paid at its copy, and not of the lazy disk's own code. The doubled `flush` still stands for a disk-backed worker.
+- The copy-up of a partly written page costs about 2 µs a page here as on ext4 (16.8 ms more for 8,192 pages).
+
+### Reading
+
+- **Starting a job no longer costs the image.** A copied job's disk costs 102 to 118 ms for 300 MiB of image data and 10 ms for 32 MiB; a lazy one costs about 0.11 ms and 0.05 ms. On a worker that has never seen the image, the first page is read after 0.6 ms through the pager where the copied side takes 1.0 to 1.5 s, because it materialises the whole image first.
+- **A job that reads everything pays less in total on a cold worker and more per read on a warm one.** Cold, start plus a full read is 0.50 to 0.84 of the copied side through the pager. Warm, the first full read through the pager is 2.1 to 2.4 times the copied side's, which is the cost of one resolve per 256 KiB at this commit; through the store, where a blob is one resolve, it is 1.11 to 1.21 times. A second full read is 1.10 to 1.25 times. This should be measured again with the pager's one-blob unit (#1980) before the per-read figure is quoted.
+- **Random reads and writes are within a few per cent on the large disk** (0.87 to 0.97 for reads, 1.00 to 1.06 for first writes, 0.92 to 0.94 for rewrites). On the small disk random reads are 9% to 16% slower and first random writes 16% to 20% slower.
+- **A first write of part of a page costs a copy-up:** about 2 microseconds more per page on both disks (16 ms more for 8,192 pages, 14.5 ms more for 6,364), which is 2.2 to 2.4 times the copied side on the large disk and 5.1 to 5.4 times on the small one, where the copied side's write is cheaper.
+- **`flush` on the large disk takes twice as long on the lazy side** (380 to 397 ms against 186 to 193 ms) in all six ext4 comparisons, and is equal on the small disk. This record does not explain it beyond what the memory file system invocation shows: it is a cost of the volume, not of the lazy disk's code. The lazy file's blocks are allocated by the job's writes in the order they arrive and the copied file's by one copy; whether that is the cause was not tested. It is the first thing to look at before the lazy disk is used for a workload that syncs often.
+- **Writing a quarter of the disk** is 34% to 54% slower on the large disk and 4% to 9% on the small one. Captures are within 5% on both, except one invocation at 9% on the large disk.
+- **Space per job is what the job writes**, not the image: 124.9 MiB against 371.8 MiB at the end of the large round.
+- **What this decides:** `LazyJobDisk` is kept beside `JobDisk` as the second alternative of #1971, and nothing switches a job to it yet. The start and cold-worker rows are large enough, and stable enough across the invocations, to say the lazy base removes the per-job copy and the materialise step. The `flush` row and the per-read cost through the pager are open and are named above. The choice between root-disk layouts is #1971's and uses more rows than these.
+- **Not measured:** a network or object store behind the pager; a file system with reflinks, where the copied side's start would be cheaper; more than one job on a worker at a time; a guest.
+
+### Raw Output (Invocation 1)
+
+```text
+load average at start: 3.09 5.39 6.66 7/8214 489618
+temp dir: /tmp
+ms as median [min..max]; cold over 3 fresh workers per side, warm over 8 rounds with a fresh pair of disks each, sides in alternating order; ratio is lazy/copied of the medians
+disk          | base  |      | operation                                    |                      copied ms |                        lazy ms |    ratio |
+128MiB/32MiB  | store | cold | start a job and read one page                |        24.523 [21.196..26.367] |           0.032 [0.022..0.035] |    0.001 | 
+128MiB/32MiB  | store | cold | start a job and read all its data            |        26.305 [22.799..28.390] |           2.012 [1.909..2.242] |    0.076 | 
+128MiB/32MiB  | store | warm | start a job                                  |         10.236 [6.600..10.366] |           0.055 [0.035..0.073] |    0.005 | 
+128MiB/32MiB  | store | warm | read one page                                |           0.004 [0.003..0.131] |           0.016 [0.005..0.017] |    4.164 | 
+128MiB/32MiB  | store | warm | read all its data, 64 KiB at a time          |           2.969 [1.578..3.003] |           3.558 [1.981..3.597] |    1.199 | 
+128MiB/32MiB  | store | warm | read all its data again                      |           2.928 [1.520..2.975] |           3.600 [1.900..3.622] |    1.229 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB reads of data              |           4.090 [3.950..4.460] |           4.734 [4.334..4.813] |    1.158 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB writes                     |        15.073 [14.480..15.641] |        18.023 [17.354..21.214] |    1.196 | 
+128MiB/32MiB  | store | warm | the same 8192 writes again                   |           7.206 [7.120..7.648] |           7.232 [6.972..7.478] |    1.004 | 
+128MiB/32MiB  | store | warm | 512 bytes into each of 6364 unwritten pages  |           3.299 [3.242..3.394] |        17.903 [17.625..18.010] |    5.427 | 
+128MiB/32MiB  | store | warm | flush                                        |     106.566 [103.177..118.989] |     106.740 [103.520..113.050] |    1.002 | 
+128MiB/32MiB  | store | warm | capture                                      |        46.799 [45.876..51.706] |        48.975 [47.905..52.196] |    1.047 | 
+128MiB/32MiB  | store | warm | write a quarter of the disk, 64 MiB at most  |        14.188 [13.005..16.607] |        14.784 [13.909..17.153] |    1.042 | 
+128MiB/32MiB  | store | warm | capture again                                |        62.001 [61.045..68.080] |        63.968 [62.924..64.672] |    1.032 | 
+128MiB/32MiB  | store | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.7 MiB, lazy 71.7 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 4, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+128MiB/32MiB  | pager | cold | start a job and read one page                |      104.421 [76.176..108.549] |           0.530 [0.521..0.612] |    0.005 | 
+128MiB/32MiB  | pager | cold | start a job and read all its data            |      106.497 [78.233..111.064] |        89.881 [56.963..96.153] |    0.844 | 
+128MiB/32MiB  | pager | warm | start a job                                  |         10.527 [7.044..13.060] |           0.045 [0.039..0.049] |    0.004 | 
+128MiB/32MiB  | pager | warm | read one page                                |           0.004 [0.003..0.005] |           0.225 [0.045..0.303] |   54.824 | 
+128MiB/32MiB  | pager | warm | read all its data, 64 KiB at a time          |           2.966 [1.923..3.037] |           7.240 [5.274..7.376] |    2.441 | 
+128MiB/32MiB  | pager | warm | read all its data again                      |           2.937 [1.820..2.995] |           3.660 [2.166..3.682] |    1.246 | 
+128MiB/32MiB  | pager | warm | 8192 random 4 KiB reads of data              |           4.339 [4.209..5.400] |           4.928 [4.518..4.986] |    1.136 | 
+128MiB/32MiB  | pager | warm | 8192 random 4 KiB writes                     |        15.178 [14.724..15.669] |        17.924 [17.512..18.173] |    1.181 | 
+128MiB/32MiB  | pager | warm | the same 8192 writes again                   |           7.507 [7.338..7.729] |           7.315 [7.199..7.634] |    0.974 | 
+128MiB/32MiB  | pager | warm | 512 bytes into each of 6364 unwritten pages  |           3.471 [3.443..3.647] |        18.149 [17.785..21.266] |    5.229 | 
+128MiB/32MiB  | pager | warm | flush                                        |     108.175 [102.795..108.744] |     108.066 [104.496..114.832] |    0.999 | 
+128MiB/32MiB  | pager | warm | capture                                      |        47.304 [46.398..51.260] |        49.316 [48.016..49.499] |    1.043 | 
+128MiB/32MiB  | pager | warm | write a quarter of the disk, 64 MiB at most  |        13.837 [12.742..14.115] |        14.734 [13.934..16.615] |    1.065 | 
+128MiB/32MiB  | pager | warm | capture again                                |        61.784 [61.551..62.060] |        63.824 [63.427..68.597] |    1.033 | 
+128MiB/32MiB  | pager | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.7 MiB, lazy 71.7 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 128, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+2GiB/300MiB   | store | cold | start a job and read one page                |     231.019 [229.222..250.350] |           0.109 [0.076..0.109] |    0.000 | 
+2GiB/300MiB   | store | cold | start a job and read all its data            |     261.283 [259.369..280.956] |        31.434 [29.986..31.480] |    0.120 | 
+2GiB/300MiB   | store | warm | start a job                                  |     118.046 [100.069..150.836] |           0.122 [0.109..0.798] |    0.001 | 
+2GiB/300MiB   | store | warm | read one page                                |           0.004 [0.003..0.005] |           0.019 [0.008..0.021] |    4.747 | 
+2GiB/300MiB   | store | warm | read all its data, 64 KiB at a time          |        30.481 [30.121..30.700] |        34.077 [31.736..34.128] |    1.118 | 
+2GiB/300MiB   | store | warm | read all its data again                      |        30.417 [30.124..30.660] |        33.412 [31.408..33.662] |    1.098 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB reads of data              |           8.097 [7.807..8.558] |           7.151 [6.656..7.340] |    0.883 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB writes                     |        23.197 [21.969..33.166] |        24.441 [23.077..33.091] |    1.054 | 
+2GiB/300MiB   | store | warm | the same 8192 writes again                   |        10.554 [10.172..14.845] |          9.813 [9.686..13.141] |    0.930 | 
+2GiB/300MiB   | store | warm | 512 bytes into each of 8192 unwritten pages  |        12.209 [10.867..17.624] |        28.858 [28.230..41.263] |    2.364 | 
+2GiB/300MiB   | store | warm | flush                                        |     192.846 [176.759..283.935] |     396.578 [379.221..548.207] |    2.056 | 
+2GiB/300MiB   | store | warm | capture                                      |     146.083 [142.430..220.076] |     159.481 [143.041..214.212] |    1.092 | 
+2GiB/300MiB   | store | warm | write a quarter of the disk, 64 MiB at most  |        22.039 [21.005..31.404] |        33.853 [28.727..41.341] |    1.536 | 
+2GiB/300MiB   | store | warm | capture again                                |     203.757 [191.222..323.777] |     198.291 [191.622..403.177] |    0.973 | 
+2GiB/300MiB   | store | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.8 MiB, lazy 124.9 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 38, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+2GiB/300MiB   | pager | cold | start a job and read one page                |   1001.506 [991.898..1024.182] |           0.613 [0.584..0.897] |    0.001 | 
+2GiB/300MiB   | pager | cold | start a job and read all its data            |  1032.171 [1022.448..1054.953] |     808.259 [785.071..846.442] |    0.783 | 
+2GiB/300MiB   | pager | warm | start a job                                  |     106.270 [103.152..119.545] |           0.108 [0.103..0.116] |    0.001 | 
+2GiB/300MiB   | pager | warm | read one page                                |           0.004 [0.004..0.008] |           0.265 [0.077..0.346] |   59.796 | 
+2GiB/300MiB   | pager | warm | read all its data, 64 KiB at a time          |        30.688 [30.346..30.865] |        64.198 [62.249..65.422] |    2.092 | 
+2GiB/300MiB   | pager | warm | read all its data again                      |        30.499 [30.293..31.014] |        33.879 [32.966..34.002] |    1.111 | 
+2GiB/300MiB   | pager | warm | 8192 random 4 KiB reads of data              |           8.159 [8.003..8.584] |           7.791 [7.118..7.914] |    0.955 | 
+2GiB/300MiB   | pager | warm | 8192 random 4 KiB writes                     |        23.394 [22.352..48.004] |        23.456 [23.015..24.446] |    1.003 | 
+2GiB/300MiB   | pager | warm | the same 8192 writes again                   |        10.638 [10.152..11.214] |          9.948 [9.568..12.896] |    0.935 | 
+2GiB/300MiB   | pager | warm | 512 bytes into each of 8192 unwritten pages  |        13.226 [12.830..15.196] |        29.020 [28.616..29.601] |    2.194 | 
+2GiB/300MiB   | pager | warm | flush                                        |     191.469 [183.302..198.902] |     389.052 [380.113..396.032] |    2.032 | 
+2GiB/300MiB   | pager | warm | capture                                      |     143.520 [142.128..149.796] |     145.477 [143.264..151.282] |    1.014 | 
+2GiB/300MiB   | pager | warm | write a quarter of the disk, 64 MiB at most  |        21.833 [20.747..26.184] |        29.513 [28.209..30.779] |    1.352 | 
+2GiB/300MiB   | pager | warm | capture again                                |     193.673 [191.337..198.984] |     194.695 [192.491..203.035] |    1.005 | 
+2GiB/300MiB   | pager | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.8 MiB, lazy 124.9 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 1200, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+load average at end: 4.97 5.46 6.61 2/8068 503745
+```
+
+### Raw Output (Invocation 2)
+
+```text
+load average at start: 4.97 5.46 6.61 3/8068 503909
+temp dir: /tmp
+ms as median [min..max]; cold over 3 fresh workers per side, warm over 8 rounds with a fresh pair of disks each, sides in alternating order; ratio is lazy/copied of the medians
+disk          | base  |      | operation                                    |                      copied ms |                        lazy ms |    ratio |
+128MiB/32MiB  | store | cold | start a job and read one page                |        25.463 [20.650..26.241] |           0.036 [0.027..0.055] |    0.001 | 
+128MiB/32MiB  | store | cold | start a job and read all its data            |        27.580 [22.407..28.754] |           2.008 [1.948..2.267] |    0.073 | 
+128MiB/32MiB  | store | warm | start a job                                  |         10.289 [6.773..10.457] |           0.051 [0.035..0.067] |    0.005 | 
+128MiB/32MiB  | store | warm | read one page                                |           0.004 [0.002..0.004] |           0.016 [0.006..0.018] |    4.073 | 
+128MiB/32MiB  | store | warm | read all its data, 64 KiB at a time          |           2.978 [1.685..2.994] |           3.614 [1.970..3.720] |    1.213 | 
+128MiB/32MiB  | store | warm | read all its data again                      |           2.959 [1.625..3.200] |           3.635 [1.885..3.704] |    1.228 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB reads of data              |           4.206 [3.953..4.525] |           4.786 [4.356..4.887] |    1.138 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB writes                     |        15.077 [14.692..17.884] |        18.020 [17.263..23.567] |    1.195 | 
+128MiB/32MiB  | store | warm | the same 8192 writes again                   |           7.301 [7.094..7.907] |           7.189 [6.946..7.526] |    0.985 | 
+128MiB/32MiB  | store | warm | 512 bytes into each of 6364 unwritten pages  |           3.338 [3.174..3.375] |        17.619 [17.229..17.783] |    5.279 | 
+128MiB/32MiB  | store | warm | flush                                        |      107.612 [99.363..109.795] |      106.289 [98.179..108.685] |    0.988 | 
+128MiB/32MiB  | store | warm | capture                                      |        46.911 [45.925..49.909] |        49.033 [47.692..49.421] |    1.045 | 
+128MiB/32MiB  | store | warm | write a quarter of the disk, 64 MiB at most  |        13.875 [12.800..14.370] |        14.574 [13.852..14.945] |    1.050 | 
+128MiB/32MiB  | store | warm | capture again                                |        62.091 [60.773..64.602] |        64.699 [62.734..66.032] |    1.042 | 
+128MiB/32MiB  | store | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.7 MiB, lazy 71.7 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 4, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+128MiB/32MiB  | pager | cold | start a job and read one page                |      110.028 [70.635..114.684] |           0.743 [0.527..0.779] |    0.007 | 
+128MiB/32MiB  | pager | cold | start a job and read all its data            |      112.370 [73.255..117.633] |        85.521 [50.578..91.328] |    0.761 | 
+128MiB/32MiB  | pager | warm | start a job                                  |         10.381 [7.607..14.383] |           0.042 [0.038..0.048] |    0.004 | 
+128MiB/32MiB  | pager | warm | read one page                                |           0.004 [0.003..0.005] |           0.268 [0.053..0.301] |   71.411 | 
+128MiB/32MiB  | pager | warm | read all its data, 64 KiB at a time          |           2.962 [2.118..3.027] |           7.102 [5.314..7.406] |    2.398 | 
+128MiB/32MiB  | pager | warm | read all its data again                      |           2.925 [1.960..2.979] |           3.667 [2.250..3.696] |    1.254 | 
+128MiB/32MiB  | pager | warm | 8192 random 4 KiB reads of data              |           4.457 [4.287..4.675] |           4.863 [4.629..5.005] |    1.091 | 
+128MiB/32MiB  | pager | warm | 8192 random 4 KiB writes                     |        15.586 [14.638..17.606] |        18.044 [17.673..22.534] |    1.158 | 
+128MiB/32MiB  | pager | warm | the same 8192 writes again                   |           7.541 [7.339..8.061] |           7.269 [7.142..7.687] |    0.964 | 
+128MiB/32MiB  | pager | warm | 512 bytes into each of 6364 unwritten pages  |           3.485 [3.428..3.565] |        18.012 [17.822..21.756] |    5.169 | 
+128MiB/32MiB  | pager | warm | flush                                        |     107.210 [100.758..111.580] |     108.296 [103.535..110.776] |    1.010 | 
+128MiB/32MiB  | pager | warm | capture                                      |        47.349 [46.318..50.991] |        49.046 [47.958..52.828] |    1.036 | 
+128MiB/32MiB  | pager | warm | write a quarter of the disk, 64 MiB at most  |        14.072 [12.927..14.414] |        14.722 [13.872..15.762] |    1.046 | 
+128MiB/32MiB  | pager | warm | capture again                                |        61.948 [61.692..63.949] |        64.932 [63.383..69.572] |    1.048 | 
+128MiB/32MiB  | pager | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.7 MiB, lazy 71.7 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 128, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+2GiB/300MiB   | store | cold | start a job and read one page                |     233.178 [229.222..238.147] |           0.106 [0.076..0.107] |    0.000 | 
+2GiB/300MiB   | store | cold | start a job and read all its data            |     263.527 [260.152..269.073] |        31.528 [30.045..31.565] |    0.120 | 
+2GiB/300MiB   | store | warm | start a job                                  |     101.686 [100.245..114.718] |           0.123 [0.110..0.143] |    0.001 | 
+2GiB/300MiB   | store | warm | read one page                                |           0.004 [0.003..0.005] |           0.018 [0.009..0.020] |    4.321 | 
+2GiB/300MiB   | store | warm | read all its data, 64 KiB at a time          |        30.369 [30.209..30.619] |        33.641 [32.096..34.341] |    1.108 | 
+2GiB/300MiB   | store | warm | read all its data again                      |        30.266 [30.072..30.675] |        33.230 [31.723..33.426] |    1.098 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB reads of data              |           8.140 [7.869..8.426] |           7.064 [6.646..7.160] |    0.868 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB writes                     |        22.331 [21.737..27.001] |        23.565 [22.451..25.923] |    1.055 | 
+2GiB/300MiB   | store | warm | the same 8192 writes again                   |        10.368 [10.144..10.848] |          9.721 [9.487..14.393] |    0.938 | 
+2GiB/300MiB   | store | warm | 512 bytes into each of 8192 unwritten pages  |        11.771 [11.311..12.096] |        28.586 [27.982..30.061] |    2.428 | 
+2GiB/300MiB   | store | warm | flush                                        |     190.208 [182.200..272.159] |     392.115 [384.920..501.621] |    2.062 | 
+2GiB/300MiB   | store | warm | capture                                      |     147.432 [141.407..224.246] |     144.370 [141.237..176.894] |    0.979 | 
+2GiB/300MiB   | store | warm | write a quarter of the disk, 64 MiB at most  |        21.452 [20.469..31.157] |        29.282 [28.372..36.781] |    1.365 | 
+2GiB/300MiB   | store | warm | capture again                                |     192.680 [189.923..265.271] |     197.087 [191.613..272.592] |    1.023 | 
+2GiB/300MiB   | store | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.8 MiB, lazy 124.9 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 38, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+2GiB/300MiB   | pager | cold | start a job and read one page                |  1484.048 [1020.846..1522.321] |           0.610 [0.583..2.172] |    0.000 | 
+2GiB/300MiB   | pager | cold | start a job and read all its data            |  1514.635 [1051.524..1552.831] |    761.177 [669.819..1269.049] |    0.503 | 
+2GiB/300MiB   | pager | warm | start a job                                  |     104.573 [102.931..106.132] |           0.107 [0.097..0.170] |    0.001 | 
+2GiB/300MiB   | pager | warm | read one page                                |           0.004 [0.003..0.006] |           0.244 [0.086..0.478] |   56.278 | 
+2GiB/300MiB   | pager | warm | read all its data, 64 KiB at a time          |        30.616 [30.328..30.803] |        64.104 [63.199..64.699] |    2.094 | 
+2GiB/300MiB   | pager | warm | read all its data again                      |        30.579 [30.117..30.811] |        33.848 [33.135..33.864] |    1.107 | 
+2GiB/300MiB   | pager | warm | 8192 random 4 KiB reads of data              |           8.196 [7.864..8.560] |           7.757 [7.194..7.903] |    0.946 | 
+2GiB/300MiB   | pager | warm | 8192 random 4 KiB writes                     |        22.603 [21.984..25.010] |        23.431 [22.542..24.772] |    1.037 | 
+2GiB/300MiB   | pager | warm | the same 8192 writes again                   |        10.598 [10.292..11.150] |          9.929 [9.654..11.287] |    0.937 | 
+2GiB/300MiB   | pager | warm | 512 bytes into each of 8192 unwritten pages  |        13.340 [12.834..13.879] |        29.628 [29.036..32.558] |    2.221 | 
+2GiB/300MiB   | pager | warm | flush                                        |     186.136 [177.979..188.681] |     379.528 [348.115..388.000] |    2.039 | 
+2GiB/300MiB   | pager | warm | capture                                      |     144.693 [141.820..149.828] |     145.237 [141.873..149.369] |    1.004 | 
+2GiB/300MiB   | pager | warm | write a quarter of the disk, 64 MiB at most  |        22.134 [20.781..22.916] |        29.678 [28.564..33.581] |    1.341 | 
+2GiB/300MiB   | pager | warm | capture again                                |     194.816 [191.232..203.053] |     195.727 [193.887..220.931] |    1.005 | 
+2GiB/300MiB   | pager | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.8 MiB, lazy 124.9 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 1200, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+load average at end: 2.96 4.80 6.32 2/8063 517732
+```
+
+### Raw Output (Invocation 3)
+
+```text
+load average at start: 2.96 4.80 6.32 3/8063 517746
+temp dir: /tmp
+ms as median [min..max]; cold over 3 fresh workers per side, warm over 8 rounds with a fresh pair of disks each, sides in alternating order; ratio is lazy/copied of the medians
+disk          | base  |      | operation                                    |                      copied ms |                        lazy ms |    ratio |
+128MiB/32MiB  | store | cold | start a job and read one page                |        24.827 [21.384..26.708] |           0.032 [0.021..0.034] |    0.001 | 
+128MiB/32MiB  | store | cold | start a job and read all its data            |        26.628 [23.094..28.842] |           2.068 [2.036..2.282] |    0.078 | 
+128MiB/32MiB  | store | warm | start a job                                  |         10.323 [6.863..10.513] |           0.053 [0.036..0.060] |    0.005 | 
+128MiB/32MiB  | store | warm | read one page                                |           0.004 [0.003..0.004] |           0.016 [0.006..0.043] |    4.056 | 
+128MiB/32MiB  | store | warm | read all its data, 64 KiB at a time          |           2.976 [1.694..3.028] |           3.584 [2.062..3.658] |    1.204 | 
+128MiB/32MiB  | store | warm | read all its data again                      |           2.959 [1.626..3.356] |           3.642 [2.120..3.664] |    1.231 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB reads of data              |           4.333 [4.095..5.001] |           4.890 [4.494..5.559] |    1.129 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB writes                     |        15.163 [14.877..15.895] |        18.243 [17.457..22.030] |    1.203 | 
+128MiB/32MiB  | store | warm | the same 8192 writes again                   |          7.328 [7.158..10.945] |           7.149 [6.954..7.629] |    0.976 | 
+128MiB/32MiB  | store | warm | 512 bytes into each of 6364 unwritten pages  |           3.330 [3.263..3.795] |        17.615 [17.105..18.112] |    5.290 | 
+128MiB/32MiB  | store | warm | flush                                        |     104.406 [101.101..107.318] |     107.099 [101.434..111.759] |    1.026 | 
+128MiB/32MiB  | store | warm | capture                                      |        47.295 [46.280..51.505] |        48.915 [48.073..52.565] |    1.034 | 
+128MiB/32MiB  | store | warm | write a quarter of the disk, 64 MiB at most  |        13.774 [12.870..14.210] |        14.973 [13.902..15.322] |    1.087 | 
+128MiB/32MiB  | store | warm | capture again                                |        62.617 [61.211..64.878] |        63.900 [63.320..68.105] |    1.020 | 
+128MiB/32MiB  | store | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.7 MiB, lazy 71.7 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 4, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+128MiB/32MiB  | pager | cold | start a job and read one page                |      109.343 [77.216..112.850] |           0.613 [0.463..0.777] |    0.006 | 
+128MiB/32MiB  | pager | cold | start a job and read all its data            |      111.582 [79.424..115.375] |        90.700 [57.216..95.823] |    0.813 | 
+128MiB/32MiB  | pager | warm | start a job                                  |         10.398 [7.447..10.800] |           0.042 [0.037..0.045] |    0.004 | 
+128MiB/32MiB  | pager | warm | read one page                                |           0.004 [0.003..0.005] |           0.220 [0.064..0.343] |   53.918 | 
+128MiB/32MiB  | pager | warm | read all its data, 64 KiB at a time          |           2.981 [1.986..3.063] |           6.991 [5.476..8.496] |    2.345 | 
+128MiB/32MiB  | pager | warm | read all its data again                      |           2.957 [1.833..3.016] |           3.651 [2.261..3.709] |    1.235 | 
+128MiB/32MiB  | pager | warm | 8192 random 4 KiB reads of data              |           4.543 [4.379..4.878] |           4.964 [4.640..5.065] |    1.093 | 
+128MiB/32MiB  | pager | warm | 8192 random 4 KiB writes                     |        15.395 [14.631..15.921] |        17.918 [17.661..21.812] |    1.164 | 
+128MiB/32MiB  | pager | warm | the same 8192 writes again                   |          7.659 [7.381..10.253] |           7.292 [7.238..7.715] |    0.952 | 
+128MiB/32MiB  | pager | warm | 512 bytes into each of 6364 unwritten pages  |           3.476 [3.438..3.580] |        17.819 [17.661..18.509] |    5.126 | 
+128MiB/32MiB  | pager | warm | flush                                        |     106.063 [103.511..107.581] |     106.757 [102.128..110.502] |    1.007 | 
+128MiB/32MiB  | pager | warm | capture                                      |        47.584 [47.036..49.489] |        49.370 [48.392..52.736] |    1.038 | 
+128MiB/32MiB  | pager | warm | write a quarter of the disk, 64 MiB at most  |        14.159 [13.189..14.732] |        15.227 [14.075..16.633] |    1.075 | 
+128MiB/32MiB  | pager | warm | capture again                                |        62.690 [61.728..65.709] |        64.073 [63.392..66.035] |    1.022 | 
+128MiB/32MiB  | pager | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.7 MiB, lazy 71.7 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 128, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+2GiB/300MiB   | store | cold | start a job and read one page                |     231.172 [225.933..238.898] |           0.110 [0.076..0.110] |    0.000 | 
+2GiB/300MiB   | store | cold | start a job and read all its data            |     261.503 [256.284..269.484] |        31.694 [30.019..31.700] |    0.121 | 
+2GiB/300MiB   | store | warm | start a job                                  |     102.821 [100.893..106.920] |           0.122 [0.110..0.134] |    0.001 | 
+2GiB/300MiB   | store | warm | read one page                                |           0.005 [0.003..0.005] |           0.018 [0.009..0.020] |    3.917 | 
+2GiB/300MiB   | store | warm | read all its data, 64 KiB at a time          |        30.446 [30.218..30.657] |        33.751 [32.002..33.911] |    1.109 | 
+2GiB/300MiB   | store | warm | read all its data again                      |        30.371 [30.099..30.573] |        33.295 [31.470..33.529] |    1.096 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB reads of data              |           8.017 [7.729..8.351] |           7.071 [6.638..7.167] |    0.882 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB writes                     |        22.380 [22.052..23.216] |        23.431 [23.141..26.872] |    1.047 | 
+2GiB/300MiB   | store | warm | the same 8192 writes again                   |        10.465 [10.190..10.803] |          9.730 [9.572..10.035] |    0.930 | 
+2GiB/300MiB   | store | warm | 512 bytes into each of 8192 unwritten pages  |        11.751 [10.946..14.221] |        28.508 [27.890..31.923] |    2.426 | 
+2GiB/300MiB   | store | warm | flush                                        |     188.582 [185.733..193.409] |     388.176 [382.538..406.289] |    2.058 | 
+2GiB/300MiB   | store | warm | capture                                      |     146.586 [141.474..147.866] |     144.050 [142.279..146.852] |    0.983 | 
+2GiB/300MiB   | store | warm | write a quarter of the disk, 64 MiB at most  |        21.491 [20.819..23.920] |        29.274 [28.718..29.736] |    1.362 | 
+2GiB/300MiB   | store | warm | capture again                                |     193.254 [190.856..205.759] |     197.019 [191.885..202.574] |    1.019 | 
+2GiB/300MiB   | store | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.8 MiB, lazy 124.9 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 38, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+2GiB/300MiB   | pager | cold | start a job and read one page                |     989.589 [710.491..991.644] |           0.589 [0.580..0.997] |    0.001 | 
+2GiB/300MiB   | pager | cold | start a job and read all its data            |   1020.112 [740.958..1021.918] |     819.300 [801.480..826.791] |    0.803 | 
+2GiB/300MiB   | pager | warm | start a job                                  |     103.631 [102.296..142.506] |           0.111 [0.106..0.157] |    0.001 | 
+2GiB/300MiB   | pager | warm | read one page                                |           0.005 [0.004..1.072] |           0.247 [0.077..0.285] |   53.964 | 
+2GiB/300MiB   | pager | warm | read all its data, 64 KiB at a time          |        30.235 [29.984..30.516] |        64.518 [63.003..64.593] |    2.134 | 
+2GiB/300MiB   | pager | warm | read all its data again                      |        30.123 [29.698..30.462] |        33.386 [32.790..33.591] |    1.108 | 
+2GiB/300MiB   | pager | warm | 8192 random 4 KiB reads of data              |           8.084 [7.784..8.494] |           7.811 [7.126..8.032] |    0.966 | 
+2GiB/300MiB   | pager | warm | 8192 random 4 KiB writes                     |        22.548 [21.826..27.665] |        23.343 [22.609..34.105] |    1.035 | 
+2GiB/300MiB   | pager | warm | the same 8192 writes again                   |        10.690 [10.217..16.402] |          9.831 [9.660..14.557] |    0.920 | 
+2GiB/300MiB   | pager | warm | 512 bytes into each of 8192 unwritten pages  |        13.273 [12.895..18.433] |        28.991 [28.550..36.379] |    2.184 | 
+2GiB/300MiB   | pager | warm | flush                                        |     192.774 [184.849..276.905] |     396.990 [382.292..571.310] |    2.059 | 
+2GiB/300MiB   | pager | warm | capture                                      |     149.880 [141.522..299.194] |     149.245 [141.007..293.901] |    0.996 | 
+2GiB/300MiB   | pager | warm | write a quarter of the disk, 64 MiB at most  |        21.492 [20.558..57.128] |        29.087 [28.264..47.825] |    1.353 | 
+2GiB/300MiB   | pager | warm | capture again                                |     194.697 [191.469..373.003] |     201.986 [191.394..299.794] |    1.037 | 
+2GiB/300MiB   | pager | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.8 MiB, lazy 124.9 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 1200, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+load average at end: 3.10 4.59 6.16 1/8052 531458
+```
+
+### Raw Output (Memory File System; the Directory's Name Replaced)
+
+```text
+load average at start: 11.79 7.26 5.61 12/8160 2372036
+temp dir: /dev/shm/<dir>
+ms as median [min..max]; cold over 3 fresh workers per side, warm over 8 rounds with a fresh pair of disks each, sides in alternating order; ratio is lazy/copied of the medians
+disk          | base  |      | operation                                    |                      copied ms |                        lazy ms |    ratio |
+128MiB/32MiB  | store | cold | start a job and read one page                |        22.860 [22.001..24.958] |           0.031 [0.022..0.034] |    0.001 | 
+128MiB/32MiB  | store | cold | start a job and read all its data            |        26.640 [25.970..29.377] |           5.127 [5.020..5.558] |    0.192 | 
+128MiB/32MiB  | store | warm | start a job                                  |         12.685 [9.881..15.012] |           0.048 [0.030..0.063] |    0.004 | 
+128MiB/32MiB  | store | warm | read one page                                |           0.003 [0.002..0.005] |           0.017 [0.007..0.021] |    6.559 | 
+128MiB/32MiB  | store | warm | read all its data, 64 KiB at a time          |           4.837 [3.453..5.306] |           5.819 [4.862..6.089] |    1.203 | 
+128MiB/32MiB  | store | warm | read all its data again                      |           4.524 [3.480..4.900] |           5.711 [4.867..5.967] |    1.263 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB reads of data              |           5.093 [4.768..5.481] |           5.950 [5.566..6.446] |    1.168 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB writes                     |           8.782 [8.063..9.269] |         10.016 [9.436..10.549] |    1.141 | 
+128MiB/32MiB  | store | warm | the same 8192 writes again                   |           6.366 [6.056..6.920] |           6.718 [6.327..7.322] |    1.055 | 
+128MiB/32MiB  | store | warm | 512 bytes into each of 6364 unwritten pages  |           3.320 [3.049..4.245] |        15.280 [13.679..16.638] |    4.602 | 
+128MiB/32MiB  | store | warm | flush                                        |           0.001 [0.000..0.002] |           0.002 [0.000..0.002] |    1.073 | 
+128MiB/32MiB  | store | warm | capture                                      |        45.130 [43.690..49.254] |        46.507 [44.439..47.575] |    1.031 | 
+128MiB/32MiB  | store | warm | write a quarter of the disk, 64 MiB at most  |           6.632 [6.020..6.721] |           6.571 [6.194..6.852] |    0.991 | 
+128MiB/32MiB  | store | warm | capture again                                |        61.227 [59.659..66.282] |        61.831 [61.157..70.913] |    1.010 | 
+128MiB/32MiB  | store | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.6 MiB, lazy 71.6 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 4, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+128MiB/32MiB  | pager | cold | start a job and read one page                |        59.636 [58.518..60.169] |           0.705 [0.521..1.561] |    0.012 | 
+128MiB/32MiB  | pager | cold | start a job and read all its data            |        64.070 [63.036..64.250] |        57.024 [55.997..57.173] |    0.890 | 
+128MiB/32MiB  | pager | warm | start a job                                  |         12.775 [8.586..14.192] |           0.028 [0.024..0.029] |    0.002 | 
+128MiB/32MiB  | pager | warm | read one page                                |           0.003 [0.002..0.003] |           0.204 [0.076..0.323] |   80.360 | 
+128MiB/32MiB  | pager | warm | read all its data, 64 KiB at a time          |           4.700 [3.819..4.980] |           8.345 [7.834..8.811] |    1.775 | 
+128MiB/32MiB  | pager | warm | read all its data again                      |           4.536 [3.366..4.725] |           4.522 [4.118..5.000] |    0.997 | 
+128MiB/32MiB  | pager | warm | 8192 random 4 KiB reads of data              |           5.025 [4.868..5.128] |           6.158 [6.093..6.237] |    1.225 | 
+128MiB/32MiB  | pager | warm | 8192 random 4 KiB writes                     |           8.206 [7.722..8.744] |          9.675 [9.157..10.061] |    1.179 | 
+128MiB/32MiB  | pager | warm | the same 8192 writes again                   |           6.373 [5.887..6.834] |           6.904 [6.341..7.085] |    1.083 | 
+128MiB/32MiB  | pager | warm | 512 bytes into each of 6364 unwritten pages  |           3.349 [3.070..3.429] |        14.644 [14.251..15.606] |    4.373 | 
+128MiB/32MiB  | pager | warm | flush                                        |           0.002 [0.000..0.002] |           0.001 [0.000..0.002] |    0.889 | 
+128MiB/32MiB  | pager | warm | capture                                      |        45.772 [44.144..51.506] |        46.105 [43.957..49.353] |    1.007 | 
+128MiB/32MiB  | pager | warm | write a quarter of the disk, 64 MiB at most  |           6.531 [6.056..7.012] |           6.974 [5.991..7.336] |    1.068 | 
+128MiB/32MiB  | pager | warm | capture again                                |        61.482 [59.708..62.804] |        61.654 [60.402..66.312] |    1.003 | 
+128MiB/32MiB  | pager | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.6 MiB, lazy 71.6 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 128, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+2GiB/300MiB   | store | cold | start a job and read one page                |     231.769 [229.117..245.136] |           0.096 [0.073..0.109] |    0.000 | 
+2GiB/300MiB   | store | cold | start a job and read all its data            |     275.676 [270.884..289.650] |        56.359 [56.010..62.245] |    0.204 | 
+2GiB/300MiB   | store | warm | start a job                                  |     125.611 [110.511..136.519] |           0.122 [0.103..0.132] |    0.001 | 
+2GiB/300MiB   | store | warm | read one page                                |           0.003 [0.002..0.005] |           0.019 [0.007..0.023] |    5.534 | 
+2GiB/300MiB   | store | warm | read all its data, 64 KiB at a time          |        52.147 [42.838..58.983] |        57.579 [56.669..65.516] |    1.104 | 
+2GiB/300MiB   | store | warm | read all its data again                      |        52.976 [42.555..63.477] |        56.854 [55.983..66.959] |    1.073 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB reads of data              |           8.070 [7.755..9.296] |          9.576 [9.170..12.404] |    1.187 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB writes                     |        12.884 [11.899..15.626] |        13.764 [12.895..18.662] |    1.068 | 
+2GiB/300MiB   | store | warm | the same 8192 writes again                   |          9.260 [8.530..11.285] |          9.479 [8.861..11.441] |    1.024 | 
+2GiB/300MiB   | store | warm | 512 bytes into each of 8192 unwritten pages  |           5.620 [5.225..6.401] |        22.271 [21.240..22.605] |    3.963 | 
+2GiB/300MiB   | store | warm | flush                                        |           0.001 [0.000..0.002] |           0.001 [0.000..0.002] |    0.940 | 
+2GiB/300MiB   | store | warm | capture                                      |     105.341 [103.324..116.316] |     105.716 [103.891..112.426] |    1.004 | 
+2GiB/300MiB   | store | warm | write a quarter of the disk, 64 MiB at most  |        14.299 [13.955..18.078] |        16.186 [15.652..19.882] |    1.132 | 
+2GiB/300MiB   | store | warm | capture again                                |     153.550 [150.631..161.057] |     151.179 [150.738..153.535] |    0.985 | 
+2GiB/300MiB   | store | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.7 MiB, lazy 124.7 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 38, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+2GiB/300MiB   | pager | cold | start a job and read one page                |     590.785 [586.220..592.167] |           0.818 [0.577..0.971] |    0.001 | 
+2GiB/300MiB   | pager | cold | start a job and read all its data            |     635.197 [631.893..644.899] |     516.799 [495.232..526.327] |    0.814 | 
+2GiB/300MiB   | pager | warm | start a job                                  |     125.726 [119.302..126.310] |           0.093 [0.084..0.143] |    0.001 | 
+2GiB/300MiB   | pager | warm | read one page                                |           0.004 [0.002..0.004] |           0.123 [0.081..0.144] |   34.205 | 
+2GiB/300MiB   | pager | warm | read all its data, 64 KiB at a time          |        51.962 [50.876..52.780] |        86.058 [84.797..87.271] |    1.656 | 
+2GiB/300MiB   | pager | warm | read all its data again                      |        51.665 [50.861..52.964] |        57.459 [56.623..57.915] |    1.112 | 
+2GiB/300MiB   | pager | warm | 8192 random 4 KiB reads of data              |           8.250 [7.887..8.570] |           9.528 [9.196..9.751] |    1.155 | 
+2GiB/300MiB   | pager | warm | 8192 random 4 KiB writes                     |        13.047 [12.211..13.279] |        13.766 [13.232..14.148] |    1.055 | 
+2GiB/300MiB   | pager | warm | the same 8192 writes again                   |          9.266 [8.924..10.006] |           9.607 [8.747..9.765] |    1.037 | 
+2GiB/300MiB   | pager | warm | 512 bytes into each of 8192 unwritten pages  |           5.653 [5.490..5.844] |        22.494 [21.763..23.418] |    3.979 | 
+2GiB/300MiB   | pager | warm | flush                                        |           0.001 [0.000..0.002] |           0.001 [0.000..0.002] |    1.055 | 
+2GiB/300MiB   | pager | warm | capture                                      |     105.408 [102.896..136.664] |     105.817 [102.078..106.934] |    1.004 | 
+2GiB/300MiB   | pager | warm | write a quarter of the disk, 64 MiB at most  |        14.206 [13.727..14.550] |        15.848 [15.461..18.250] |    1.116 | 
+2GiB/300MiB   | pager | warm | capture again                                |     152.451 [151.205..154.269] |     151.769 [149.892..153.832] |    0.996 | 
+2GiB/300MiB   | pager | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.7 MiB, lazy 124.7 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 1200, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+load average at end: 8.15 6.81 5.51 3/8118 2381362
+```
+
+## Pager Cache Fill Unit: 256 KiB, 4 MiB and One Blob (`fill_unit`, #1980)
+
+What the worker cache reads from upstream on a miss. The cache indexes a blob in units counted from its first byte and fetches whole units; the question on #1980 was whether the unit should be 256 KiB, 4 MiB or one blob (`DEFAULT_BLOB_CAP`, 8 MiB). The benchmark drives the production cache behind its store adapter (`PagerCacheBlobStore`) with each unit in its own process, against an in-memory upstream that counts the payload ranges it is asked for. Every returned byte is checked.
+
+The upstream comes in two forms. `instant` answers at once, so the time is the cache's own work. `delayed` sleeps 5 ms per request and 4 ns per byte (about 250 MB/s), a stand-in for a remote miss that anyone can run. The request and byte counts are exact and the same in every repeat and in both invocations. The `delayed` times follow from that model and are not a measurement of an object store.
+
+Rows, each on a fresh cache directory, three repeats:
+
+- `dense_48mib`: six 8 MiB blobs read end to end in 1 MiB reads.
+- `scattered_256_pages`: 256 single pages at pseudo-random offsets across the same 48 MiB (the offsets of the diagnostic on #1980).
+- `seams_between_blobs`: the last page of each blob and the first page of the next, ten pages in six blobs.
+- `short_blobs_64x100kib`: 64 blobs of 100 KiB, each read whole.
+- `inside_and_tail_of_short_last_unit`: a 5 MiB + 12 KiB blob, three pages in its middle and then its last two.
+- `waiters_*`: eight threads released together on one cold blob: the same page, eight pages of one 256 KiB unit, eight pages 1 MiB apart.
+
+### Commands
+
+```sh
+cargo bench -q -p rvisor-worker-pager --bench fill_unit
+```
+
+Run twice, back to back: once at the commit that adds the benchmark (the default unit was still 256 KiB there; the benchmark sets each unit itself), and once at the commit that changes the default and the job charge.
+
+### Environment
+
+- **Commits:** invocation 1 at `15e4d63d7659cb7d4c6afff726ceff7fc96c816d`, invocation 2 at `738aeebe4bc4155f3780c1e9b8eb5627b5c2dc5f` (`storage/pager-fill-default`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
+- **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
+- **File system of the cache directory:** ext4
+- **Host load:** 1-minute load average 3.9 at the start of invocation 1 and 3.2 at its end; 3.6 and 3.1 for invocation 2. The author ran nothing on the host during either beyond short file reads.
+- The upstream is in memory in the benchmark's own process. No network, no pager daemon, no object store.
+
+### Summary
+
+Requests and bytes asked of the upstream (identical in every repeat, for both upstream forms, in both invocations):
+
+| Row | 256 KiB | 4 MiB | one blob (8 MiB) |
+|---|---|---|---|
+| `dense_48mib` | 192 requests, 50,331,648 B | 12, 50,331,648 B | 6, 50,331,648 B |
+| `scattered_256_pages` (1,015,808 distinct bytes read) | 136, 35,651,584 B | 12, 50,331,648 B | 6, 50,331,648 B |
+| `seams_between_blobs` (40,960 bytes read) | 10, 2,621,440 B | 10, 41,943,040 B | 6, 50,331,648 B |
+| `short_blobs_64x100kib` | 64, 6,553,600 B | 64, 6,553,600 B | 64, 6,553,600 B |
+| `inside_and_tail_of_short_last_unit` (20,480 bytes read) | 2, 274,432 B | 2, 5,255,168 B | 1, 5,255,168 B |
+| `waiters_same_page` | 1 (7 joined) | 1 (7 joined) | 1 (7 joined) |
+| `waiters_pages_of_one_256kib` | 1 (7 joined) | 1 (7 joined) | 1 (7 joined) |
+| `waiters_pages_1mib_apart` | 8 (0 joined) | 2 (6 joined) | 1 (7 joined) |
+
+No byte was asked of the upstream twice in any row (`asked_again_bytes=0` on all 78 rows of both invocations), and a second pass over a warm cache asked for nothing.
+
+Total time of the first pass with the `delayed` upstream, ms, median `(min-max)` of three repeats, invocation 1 / invocation 2:
+
+| Row | 256 KiB | 4 MiB | one blob (8 MiB) |
+|---|---|---|---|
+| `dense_48mib` | 1239.13 (1236.89-1245.67) / 1243.67 (1239.63-1252.64) | 303.32 (303.08-306.40) / 305.28 (303.79-309.72) | 271.46 (271.37-277.97) / 274.20 (272.33-284.49) |
+| `scattered_256_pages` | 874.59 (871.36-875.22) / 873.17 (871.96-873.97) | 295.85 (295.42-296.90) / 298.44 (295.79-303.83) | 263.56 (263.27-263.64) / 263.99 (263.95-266.20) |
+| `seams_between_blobs` | 63.93 (63.92-64.00) / 63.95 (63.88-70.29) | 245.62 (245.42-247.70) / 248.18 (245.92-248.32) | 263.76 (263.25-268.46) / 263.88 (262.88-265.32) |
+| `short_blobs_64x100kib` | 363.39 (360.84-364.39) / 364.54 (360.64-368.01) | 363.55 (362.58-365.52) / 362.90 (360.43-364.33) | 363.54 (362.42-364.69) / 362.45 (360.32-363.32) |
+| `inside_and_tail_of_short_last_unit` | 11.58 (11.57-11.63) / 11.60 (11.57-11.63) | 34.68 (34.60-34.78) / 34.88 (34.56-35.67) | 29.48 (29.44-29.64) / 29.59 (29.52-29.59) |
+| `waiters_same_page` | 8.14 (7.45-8.61) / 7.51 (7.33-7.70) | 28.69 (25.46-29.68) / 25.82 (25.79-26.12) | 46.21 (44.83-48.60) / 48.61 (48.37-51.64) |
+| `waiters_pages_1mib_apart` | 11.88 (11.37-12.06) / 16.69 (14.69-21.48) | 27.10 (27.08-27.37) / 27.08 (27.04-30.98) | 45.77 (45.12-45.80) / 45.87 (45.57-48.46) |
+
+The same with the `instant` upstream (the cache's own cost of a fill):
+
+| Row | 256 KiB | 4 MiB | one blob (8 MiB) |
+|---|---|---|---|
+| `dense_48mib` | 129.46 (125.78-130.24) / 130.43 (127.92-139.65) | 39.67 (39.65-44.53) / 40.21 (39.18-49.40) | 40.56 (39.03-47.18) / 39.45 (39.29-47.71) |
+| `scattered_256_pages` | 54.22 (53.93-54.67) / 54.32 (53.20-54.76) | 35.13 (32.02-35.30) / 32.10 (31.50-36.11) | 31.47 (30.96-32.41) / 31.77 (30.73-44.84) |
+| `seams_between_blobs` | 2.62 (2.60-2.63) / 2.66 (2.61-2.70) | 28.00 (27.82-29.60) / 25.62 (25.56-25.63) | 30.00 (29.33-30.11) / 30.01 (29.57-30.37) |
+| `short_blobs_64x100kib` | 9.74 (9.73-10.02) / 9.78 (9.55-10.18) | 9.84 (9.58-10.19) / 9.80 (9.58-10.07) | 10.02 (9.47-10.57) / 9.78 (9.55-10.16) |
+
+The wait of the first read of a cold blob, `delayed` upstream, `scattered_256_pages` (`first_ms`), invocation 1 / 2: 6.44 / 6.42 ms at 256 KiB, 24.59 / 24.69 ms at 4 MiB, 43.79 / 43.93 ms at one blob. The 95th percentile read of the same row: 6.50 ms, 0.01 ms, 0.00 ms (invocation 1).
+
+What a job is charged for the 64 short blobs (6,553,600 bytes stored; `cache_accounted_bytes=6553600` at every unit in both invocations):
+
+| Commit | 256 KiB | 4 MiB | one blob (8 MiB) |
+|---|---|---|---|
+| `15e4d63d` (charge rounds to the fill unit) | 17,301,504 | 268,959,744 | 537,395,200 |
+| `738aeebe` (charge rounds to `JOB_CHARGE_UNIT`, 256 KiB) | 17,301,504 | 17,301,504 | 17,301,504 |
+
+Peak resident memory of the benchmark process, which also holds the upstream's blobs (about 59 MiB), invocation 1 / 2: 124,448 / 130,264 kB at 256 KiB, 162,080 / 162,744 kB at 4 MiB, 215,580 / 215,748 kB at one blob.
+
+### Reading
+
+- **Decided: the cache fills one blob per miss by default** (`DEFAULT_FILL_UNIT = DEFAULT_BLOB_CAP`), as #1980 asks. A blob read densely costs 6 requests where 256 KiB costs 192, and under the delay model 271 ms where 256 KiB costs 1,239 ms; the two invocations agree to about 1% on these rows and the ranges do not overlap. The cache's own cost for the same read falls from about 130 ms to about 40 ms.
+- **4 MiB and one blob are close on the dense and scattered rows** (303 against 271 ms, 296 against 264 ms under the model). The gap between them is the 5 ms per request the model charges, so it moves with that parameter. One blob is chosen because it is what #1980 asks for and it is one request per blob; this record does not show 4 MiB to be worse by more than the model's round trip.
+- **Measured exception, sparse touches:** a few pages of each of many blobs cost more with a larger unit. Ten pages at the seams of six blobs take 64 ms and 2.6 MB at 256 KiB, and 264 ms and 50.3 MB at one blob: 4.1 times the time and 19 times the bytes. The first read of a cold blob waits for the whole fill: 6.4 ms at 256 KiB, 43.8 ms at one blob under the model. Later reads of the blob wait for nothing. A workload that touches one page of each blob and never returns pays this in full; the scattered row, 256 pages over six blobs, is already faster with one blob (264 against 875 ms) because the pages share blobs.
+- **Measured exception, waiters:** eight readers of one cold blob share one fill at every unit, and each waits for that fill: 7 to 8 ms at 256 KiB, 45 to 49 ms at one blob under the model.
+- **Short blobs are unaffected.** A blob shorter than the unit is one request for its own length at every unit.
+- **The job charge no longer follows the fill unit.** At `15e4d63d` a job that read 64 blobs of 100 KiB was charged 537 MB with a one-blob unit, 82 times the bytes stored. At `738aeebe` the charge rounds to `JOB_CHARGE_UNIT` (256 KiB) at every fill unit, so the default change does not alter what a job's budget admits.
+- **Memory:** the process peak rose by 32 to 38 MB from 256 KiB to 4 MiB and by 85 to 91 MB from 256 KiB to one blob, with at most eight readers and one fill of a blob at a time. What a worker with many concurrent fills holds was not measured.
+- **Not measured here:** a real object store or network; the pager daemon and its client (the benchmark calls the cache in process); the bucket-mount cache (`ExternalCache`), which keeps a unit of at most 256 KiB and is not changed by this default; replay of a recorded working set; a host with a file system other than ext4.
+
+### Raw Output (Invocation 1, `15e4d63d`)
+
+```text
+delayed upstream: 5 ms per request and 4 ns per byte; repeats=3; times are median (min-max) ms
+unit=262144 upstream=instant row=dense_48mib requests=192 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=129.46 (125.78-130.24) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=2.21 (2.16-2.91) p95_ms=2.98 (2.86-3.18)
+unit=262144 upstream=instant row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=9.37 (8.72-9.58) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.19 (0.17-0.19) p95_ms=0.19 (0.18-0.20)
+unit=262144 upstream=instant row=scattered_256_pages requests=136 upstream_bytes=35651584 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=54.22 (53.93-54.67) distinct_bytes=1015808 upstream_over_distinct=35.10 first_ms=0.29 (0.28-0.32) p95_ms=0.86 (0.84-0.86)
+unit=262144 upstream=instant row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.71 (0.70-0.76) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=instant row=seams_between_blobs requests=10 upstream_bytes=2621440 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=2.62 (2.60-2.63) distinct_bytes=40960 upstream_over_distinct=64.00 first_ms=0.29 (0.28-0.30) p95_ms=0.30 (0.29-0.30)
+unit=262144 upstream=instant row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=instant row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=262144 upstream=instant row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=9.74 (9.73-10.02) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=0.16 (0.16-0.16) p95_ms=0.17 (0.17-0.18)
+unit=262144 upstream=instant row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.27 (1.27-1.67) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=262144 upstream=instant row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=274432 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.31 (0.31-0.38) distinct_bytes=20480 upstream_over_distinct=13.40 first_ms=0.26 (0.26-0.32) p95_ms=0.26 (0.26-0.32)
+unit=262144 upstream=instant row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=instant row=waiters_same_page requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=1.56 (1.08-1.72) joined_in_flight=7
+unit=262144 upstream=instant row=waiters_pages_of_one_256kib requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=0.85 (0.79-1.09) joined_in_flight=7
+unit=262144 upstream=instant row=waiters_pages_1mib_apart requests=8 upstream_bytes=2097152 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=5.22 (4.28-5.86) joined_in_flight=0
+unit=262144 upstream=delayed row=dense_48mib requests=192 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=1239.13 (1236.89-1245.67) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=25.77 (25.74-25.95) p95_ms=26.34 (25.93-26.84)
+unit=262144 upstream=delayed row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=11.16 (10.80-11.38) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.24 (0.22-0.24) p95_ms=0.23 (0.22-0.26)
+unit=262144 upstream=delayed row=scattered_256_pages requests=136 upstream_bytes=35651584 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=874.59 (871.36-875.22) distinct_bytes=1015808 upstream_over_distinct=35.10 first_ms=6.44 (6.43-6.55) p95_ms=6.50 (6.49-6.50)
+unit=262144 upstream=delayed row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.82 (0.81-1.22) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.01) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=delayed row=seams_between_blobs requests=10 upstream_bytes=2621440 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=63.93 (63.92-64.00) distinct_bytes=40960 upstream_over_distinct=64.00 first_ms=6.39 (6.39-6.42) p95_ms=6.41 (6.41-6.44)
+unit=262144 upstream=delayed row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.04) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.01 (0.01-0.01) p95_ms=0.01 (0.01-0.01)
+unit=262144 upstream=delayed row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=262144 upstream=delayed row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=363.39 (360.84-364.39) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=5.64 (5.64-5.65) p95_ms=5.66 (5.64-5.67)
+unit=262144 upstream=delayed row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.68 (1.35-1.84) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.03 (0.02-0.03) p95_ms=0.03 (0.02-0.03)
+unit=262144 upstream=delayed row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=274432 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=11.58 (11.57-11.63) distinct_bytes=20480 upstream_over_distinct=13.40 first_ms=6.40 (6.40-6.43) p95_ms=6.40 (6.40-6.43)
+unit=262144 upstream=delayed row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=delayed row=waiters_same_page requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=8.14 (7.45-8.61) joined_in_flight=7
+unit=262144 upstream=delayed row=waiters_pages_of_one_256kib requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=7.30 (7.16-8.16) joined_in_flight=7
+unit=262144 upstream=delayed row=waiters_pages_1mib_apart requests=8 upstream_bytes=2097152 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=11.88 (11.37-12.06) joined_in_flight=0
+unit=262144 peak_rss_of_the_process=124448 kB
+unit=4194304 upstream=instant row=dense_48mib requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=39.67 (39.65-44.53) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=2.84 (2.80-4.96) p95_ms=2.82 (2.82-3.84)
+unit=4194304 upstream=instant row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=7.94 (7.77-8.07) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.15 (0.15-0.16) p95_ms=0.16 (0.16-0.16)
+unit=4194304 upstream=instant row=scattered_256_pages requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=35.13 (32.02-35.30) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=2.64 (2.61-2.65) p95_ms=0.02 (0.02-0.02)
+unit=4194304 upstream=instant row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.60 (0.59-0.61) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=4194304 upstream=instant row=seams_between_blobs requests=10 upstream_bytes=41943040 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=28.00 (27.82-29.60) distinct_bytes=40960 upstream_over_distinct=1024.00 first_ms=2.55 (2.51-2.56) p95_ms=3.33 (3.26-4.30)
+unit=4194304 upstream=instant row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.01) p95_ms=0.00 (0.00-0.01)
+unit=4194304 upstream=instant row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=268959744
+unit=4194304 upstream=instant row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=9.84 (9.58-10.19) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=0.15 (0.15-0.19) p95_ms=0.17 (0.17-0.18)
+unit=4194304 upstream=instant row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.32 (1.29-1.87) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.03 (0.02-0.04) p95_ms=0.02 (0.02-0.03)
+unit=4194304 upstream=instant row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=3.40 (3.24-5.40) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=2.67 (2.59-2.69) p95_ms=2.67 (2.59-2.71)
+unit=4194304 upstream=instant row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.01) p95_ms=0.00 (0.00-0.01)
+unit=4194304 upstream=instant row=waiters_same_page requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=5.35 (5.14-5.80) joined_in_flight=7
+unit=4194304 upstream=instant row=waiters_pages_of_one_256kib requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=5.03 (4.21-6.40) joined_in_flight=7
+unit=4194304 upstream=instant row=waiters_pages_1mib_apart requests=2 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=6.83 (5.46-8.59) joined_in_flight=6
+unit=4194304 upstream=delayed row=dense_48mib requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=303.32 (303.08-306.40) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=24.73 (24.66-26.20) p95_ms=24.81 (24.77-24.84)
+unit=4194304 upstream=delayed row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=8.40 (8.05-9.25) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.18 (0.15-0.18) p95_ms=0.18 (0.16-0.20)
+unit=4194304 upstream=delayed row=scattered_256_pages requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=295.85 (295.42-296.90) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=24.59 (24.54-24.66) p95_ms=0.01 (0.01-0.01)
+unit=4194304 upstream=delayed row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.66 (0.64-0.69) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=4194304 upstream=delayed row=seams_between_blobs requests=10 upstream_bytes=41943040 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=245.62 (245.42-247.70) distinct_bytes=40960 upstream_over_distinct=1024.00 first_ms=24.60 (24.47-26.43) p95_ms=24.66 (24.60-26.43)
+unit=4194304 upstream=delayed row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.04 (0.04-0.04) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.01 (0.01-0.01) p95_ms=0.01 (0.01-0.01)
+unit=4194304 upstream=delayed row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=268959744
+unit=4194304 upstream=delayed row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=363.55 (362.58-365.52) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=5.66 (5.64-5.66) p95_ms=5.74 (5.73-5.74)
+unit=4194304 upstream=delayed row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.36 (1.14-1.72) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.02) p95_ms=0.02 (0.02-0.03)
+unit=4194304 upstream=delayed row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=34.68 (34.60-34.78) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=24.56 (24.43-24.75) p95_ms=24.56 (24.43-24.75)
+unit=4194304 upstream=delayed row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.01 (0.01-0.01) p95_ms=0.01 (0.01-0.01)
+unit=4194304 upstream=delayed row=waiters_same_page requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=28.69 (25.46-29.68) joined_in_flight=7
+unit=4194304 upstream=delayed row=waiters_pages_of_one_256kib requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=25.54 (25.35-28.68) joined_in_flight=7
+unit=4194304 upstream=delayed row=waiters_pages_1mib_apart requests=2 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=27.10 (27.08-27.37) joined_in_flight=6
+unit=4194304 peak_rss_of_the_process=162080 kB
+unit=8388608 upstream=instant row=dense_48mib requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=40.56 (39.03-47.18) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=5.38 (5.26-8.75) p95_ms=5.38 (5.32-7.29)
+unit=8388608 upstream=instant row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=7.95 (7.92-7.97) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.16 (0.15-0.18) p95_ms=0.16 (0.16-0.16)
+unit=8388608 upstream=instant row=scattered_256_pages requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=31.47 (30.96-32.41) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=5.13 (5.12-5.57) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.62 (0.61-0.66) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=seams_between_blobs requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=30.00 (29.33-30.11) distinct_bytes=40960 upstream_over_distinct=1228.80 first_ms=4.92 (4.81-5.06) p95_ms=5.09 (5.02-5.14)
+unit=8388608 upstream=instant row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=537395200
+unit=8388608 upstream=instant row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=10.02 (9.47-10.57) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=0.17 (0.16-0.18) p95_ms=0.18 (0.17-0.18)
+unit=8388608 upstream=instant row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.27 (1.27-1.69) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=8388608 upstream=instant row=inside_and_tail_of_short_last_unit requests=1 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=3.22 (3.04-3.25) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=3.22 (3.04-3.24) p95_ms=3.22 (3.04-3.24)
+unit=8388608 upstream=instant row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.00-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=waiters_same_page requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=9.62 (9.19-9.85) joined_in_flight=7
+unit=8388608 upstream=instant row=waiters_pages_of_one_256kib requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=8.09 (5.22-8.48) joined_in_flight=7
+unit=8388608 upstream=instant row=waiters_pages_1mib_apart requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=8.39 (5.39-9.12) joined_in_flight=7
+unit=8388608 upstream=delayed row=dense_48mib requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=271.46 (271.37-277.97) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=43.91 (43.88-46.88) p95_ms=43.94 (43.93-44.24)
+unit=8388608 upstream=delayed row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=8.72 (8.49-9.32) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.18 (0.17-0.19) p95_ms=0.18 (0.18-0.20)
+unit=8388608 upstream=delayed row=scattered_256_pages requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=263.56 (263.27-263.64) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=43.79 (43.74-43.85) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=delayed row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.67 (0.67-0.68) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=delayed row=seams_between_blobs requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=263.76 (263.25-268.46) distinct_bytes=40960 upstream_over_distinct=1228.80 first_ms=43.87 (43.80-46.59) p95_ms=44.06 (44.02-46.59)
+unit=8388608 upstream=delayed row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.04) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.01 (0.01-0.01) p95_ms=0.01 (0.01-0.01)
+unit=8388608 upstream=delayed row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=537395200
+unit=8388608 upstream=delayed row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=363.54 (362.42-364.69) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=5.66 (5.65-7.98) p95_ms=5.74 (5.73-5.74)
+unit=8388608 upstream=delayed row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.42 (1.29-1.64) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.02) p95_ms=0.02 (0.02-0.03)
+unit=8388608 upstream=delayed row=inside_and_tail_of_short_last_unit requests=1 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=29.48 (29.44-29.64) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=29.47 (29.43-29.63) p95_ms=29.47 (29.43-29.63)
+unit=8388608 upstream=delayed row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=delayed row=waiters_same_page requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=46.21 (44.83-48.60) joined_in_flight=7
+unit=8388608 upstream=delayed row=waiters_pages_of_one_256kib requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=46.07 (45.33-48.04) joined_in_flight=7
+unit=8388608 upstream=delayed row=waiters_pages_1mib_apart requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=45.77 (45.12-45.80) joined_in_flight=7
+unit=8388608 peak_rss_of_the_process=215580 kB
+```
+
+### Raw Output (Invocation 2, `738aeebe`)
+
+```text
+delayed upstream: 5 ms per request and 4 ns per byte; repeats=3; times are median (min-max) ms
+unit=262144 upstream=instant row=dense_48mib requests=192 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=130.43 (127.92-139.65) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=2.27 (2.14-2.71) p95_ms=3.09 (2.92-4.26)
+unit=262144 upstream=instant row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=8.64 (8.62-9.05) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.16 (0.16-0.19) p95_ms=0.18 (0.18-0.19)
+unit=262144 upstream=instant row=scattered_256_pages requests=136 upstream_bytes=35651584 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=54.32 (53.20-54.76) distinct_bytes=1015808 upstream_over_distinct=35.10 first_ms=0.30 (0.29-0.30) p95_ms=0.84 (0.81-0.85)
+unit=262144 upstream=instant row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.70 (0.68-0.72) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=instant row=seams_between_blobs requests=10 upstream_bytes=2621440 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=2.66 (2.61-2.70) distinct_bytes=40960 upstream_over_distinct=64.00 first_ms=0.27 (0.26-0.31) p95_ms=0.31 (0.29-0.32)
+unit=262144 upstream=instant row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=instant row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=262144 upstream=instant row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=9.78 (9.55-10.18) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=0.16 (0.16-0.19) p95_ms=0.18 (0.17-0.19)
+unit=262144 upstream=instant row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.34 (1.31-1.65) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=262144 upstream=instant row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=274432 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.35 (0.31-0.37) distinct_bytes=20480 upstream_over_distinct=13.40 first_ms=0.29 (0.27-0.30) p95_ms=0.29 (0.27-0.30)
+unit=262144 upstream=instant row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=instant row=waiters_same_page requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=1.51 (1.13-1.53) joined_in_flight=7
+unit=262144 upstream=instant row=waiters_pages_of_one_256kib requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=1.09 (0.95-1.22) joined_in_flight=7
+unit=262144 upstream=instant row=waiters_pages_1mib_apart requests=8 upstream_bytes=2097152 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=4.87 (4.66-5.32) joined_in_flight=0
+unit=262144 upstream=delayed row=dense_48mib requests=192 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=1243.67 (1239.63-1252.64) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=25.74 (25.72-38.01) p95_ms=27.67 (26.54-27.72)
+unit=262144 upstream=delayed row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=9.05 (8.84-9.14) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.17 (0.17-0.18) p95_ms=0.19 (0.18-0.19)
+unit=262144 upstream=delayed row=scattered_256_pages requests=136 upstream_bytes=35651584 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=873.17 (871.96-873.97) distinct_bytes=1015808 upstream_over_distinct=35.10 first_ms=6.42 (6.42-6.43) p95_ms=6.40 (6.40-6.40)
+unit=262144 upstream=delayed row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.72 (0.68-0.74) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=delayed row=seams_between_blobs requests=10 upstream_bytes=2621440 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=63.95 (63.88-70.29) distinct_bytes=40960 upstream_over_distinct=64.00 first_ms=6.39 (6.39-6.44) p95_ms=6.44 (6.42-12.76)
+unit=262144 upstream=delayed row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.01) p95_ms=0.00 (0.00-0.01)
+unit=262144 upstream=delayed row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=262144 upstream=delayed row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=364.54 (360.64-368.01) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=5.64 (5.63-5.68) p95_ms=5.68 (5.66-6.42)
+unit=262144 upstream=delayed row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.35 (1.30-1.65) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=262144 upstream=delayed row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=274432 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=11.60 (11.57-11.63) distinct_bytes=20480 upstream_over_distinct=13.40 first_ms=6.42 (6.39-6.43) p95_ms=6.42 (6.39-6.43)
+unit=262144 upstream=delayed row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=262144 upstream=delayed row=waiters_same_page requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=7.51 (7.33-7.70) joined_in_flight=7
+unit=262144 upstream=delayed row=waiters_pages_of_one_256kib requests=1 upstream_bytes=262144 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=7.49 (7.03-8.00) joined_in_flight=7
+unit=262144 upstream=delayed row=waiters_pages_1mib_apart requests=8 upstream_bytes=2097152 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=16.69 (14.69-21.48) joined_in_flight=0
+unit=262144 peak_rss_of_the_process=130264 kB
+unit=4194304 upstream=instant row=dense_48mib requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=40.21 (39.18-49.40) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=2.76 (2.72-6.84) p95_ms=2.82 (2.80-4.54)
+unit=4194304 upstream=instant row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=7.97 (7.67-8.01) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.15 (0.15-0.16) p95_ms=0.17 (0.16-0.17)
+unit=4194304 upstream=instant row=scattered_256_pages requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=32.10 (31.50-36.11) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=2.62 (2.62-2.62) p95_ms=0.03 (0.00-0.03)
+unit=4194304 upstream=instant row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.61 (0.61-0.64) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=4194304 upstream=instant row=seams_between_blobs requests=10 upstream_bytes=41943040 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=25.62 (25.56-25.63) distinct_bytes=40960 upstream_over_distinct=1024.00 first_ms=2.55 (2.55-2.55) p95_ms=2.61 (2.58-2.65)
+unit=4194304 upstream=instant row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.01) p95_ms=0.00 (0.00-0.01)
+unit=4194304 upstream=instant row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=4194304 upstream=instant row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=9.80 (9.58-10.07) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=0.16 (0.16-0.17) p95_ms=0.18 (0.17-0.18)
+unit=4194304 upstream=instant row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.33 (1.30-1.76) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=4194304 upstream=instant row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=3.44 (3.29-3.51) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=2.72 (2.59-2.74) p95_ms=2.72 (2.59-2.74)
+unit=4194304 upstream=instant row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.01) p95_ms=0.00 (0.00-0.01)
+unit=4194304 upstream=instant row=waiters_same_page requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=3.94 (3.58-6.11) joined_in_flight=7
+unit=4194304 upstream=instant row=waiters_pages_of_one_256kib requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=4.70 (3.36-5.00) joined_in_flight=7
+unit=4194304 upstream=instant row=waiters_pages_1mib_apart requests=2 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=4.98 (4.72-6.50) joined_in_flight=6
+unit=4194304 upstream=delayed row=dense_48mib requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=305.28 (303.79-309.72) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=24.71 (24.71-26.06) p95_ms=24.87 (24.84-24.92)
+unit=4194304 upstream=delayed row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=7.90 (7.88-7.90) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.14 (0.14-0.15) p95_ms=0.17 (0.17-0.17)
+unit=4194304 upstream=delayed row=scattered_256_pages requests=12 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=298.44 (295.79-303.83) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=24.69 (24.62-26.64) p95_ms=0.01 (0.01-0.03)
+unit=4194304 upstream=delayed row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.65 (0.62-0.66) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=4194304 upstream=delayed row=seams_between_blobs requests=10 upstream_bytes=41943040 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=248.18 (245.92-248.32) distinct_bytes=40960 upstream_over_distinct=1024.00 first_ms=24.58 (24.55-24.58) p95_ms=26.50 (24.64-26.60)
+unit=4194304 upstream=delayed row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.04) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.01 (0.01-0.01) p95_ms=0.01 (0.01-0.01)
+unit=4194304 upstream=delayed row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=4194304 upstream=delayed row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=362.90 (360.43-364.33) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=5.65 (5.65-5.65) p95_ms=5.65 (5.65-5.66)
+unit=4194304 upstream=delayed row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.33 (1.33-1.70) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=4194304 upstream=delayed row=inside_and_tail_of_short_last_unit requests=2 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=34.88 (34.56-35.67) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=24.69 (24.55-24.80) p95_ms=24.69 (24.55-24.80)
+unit=4194304 upstream=delayed row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.01 (0.00-0.01) p95_ms=0.01 (0.00-0.01)
+unit=4194304 upstream=delayed row=waiters_same_page requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=25.82 (25.79-26.12) joined_in_flight=7
+unit=4194304 upstream=delayed row=waiters_pages_of_one_256kib requests=1 upstream_bytes=4194304 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=27.77 (25.53-29.93) joined_in_flight=7
+unit=4194304 upstream=delayed row=waiters_pages_1mib_apart requests=2 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=27.08 (27.04-30.98) joined_in_flight=6
+unit=4194304 peak_rss_of_the_process=162744 kB
+unit=8388608 upstream=instant row=dense_48mib requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=39.45 (39.29-47.71) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=5.40 (5.20-8.80) p95_ms=5.41 (5.41-7.41)
+unit=8388608 upstream=instant row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=7.81 (7.78-7.89) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.15 (0.15-0.15) p95_ms=0.16 (0.16-0.17)
+unit=8388608 upstream=instant row=scattered_256_pages requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=31.77 (30.73-44.84) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=5.23 (5.12-5.51) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.63 (0.62-0.64) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=seams_between_blobs requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=30.01 (29.57-30.37) distinct_bytes=40960 upstream_over_distinct=1228.80 first_ms=4.90 (4.90-5.01) p95_ms=5.10 (5.00-5.24)
+unit=8388608 upstream=instant row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.03 (0.03-0.03) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=8388608 upstream=instant row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=9.78 (9.55-10.16) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=0.18 (0.15-0.20) p95_ms=0.17 (0.17-0.19)
+unit=8388608 upstream=instant row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.34 (1.33-1.69) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.02 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=8388608 upstream=instant row=inside_and_tail_of_short_last_unit requests=1 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=3.28 (3.17-3.29) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=3.28 (3.16-3.29) p95_ms=3.28 (3.16-3.29)
+unit=8388608 upstream=instant row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.00-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=instant row=waiters_same_page requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=8.70 (8.34-9.78) joined_in_flight=7
+unit=8388608 upstream=instant row=waiters_pages_of_one_256kib requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=6.98 (5.52-8.97) joined_in_flight=7
+unit=8388608 upstream=instant row=waiters_pages_1mib_apart requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=9.61 (5.43-9.80) joined_in_flight=7
+unit=8388608 upstream=delayed row=dense_48mib requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=274.20 (272.33-284.49) distinct_bytes=50331648 upstream_over_distinct=1.00 first_ms=43.89 (43.89-53.53) p95_ms=44.20 (44.19-44.52)
+unit=8388608 upstream=delayed row=dense_48mib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=50331648 counts_same_in_every_repeat=true total_ms=8.08 (8.01-8.13) distinct_bytes=50331648 upstream_over_distinct=0.00 first_ms=0.15 (0.14-0.17) p95_ms=0.17 (0.17-0.17)
+unit=8388608 upstream=delayed row=scattered_256_pages requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=263.99 (263.95-266.20) distinct_bytes=1015808 upstream_over_distinct=49.55 first_ms=43.93 (43.89-46.08) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=delayed row=scattered_256_pages_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=1048576 counts_same_in_every_repeat=true total_ms=0.65 (0.64-0.67) distinct_bytes=1015808 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=delayed row=seams_between_blobs requests=6 upstream_bytes=50331648 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=263.88 (262.88-265.32) distinct_bytes=40960 upstream_over_distinct=1228.80 first_ms=43.78 (43.69-43.89) p95_ms=44.92 (43.89-46.36)
+unit=8388608 upstream=delayed row=seams_between_blobs_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=40960 counts_same_in_every_repeat=true total_ms=0.04 (0.03-0.06) distinct_bytes=40960 upstream_over_distinct=0.00 first_ms=0.01 (0.01-0.01) p95_ms=0.01 (0.01-0.03)
+unit=8388608 upstream=delayed row=short_blobs_64x100kib_charge stored_bytes=6553600 cache_accounted_bytes=6553600 job_charged_bytes=17301504
+unit=8388608 upstream=delayed row=short_blobs_64x100kib requests=64 upstream_bytes=6553600 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=362.45 (360.32-363.32) distinct_bytes=6553600 upstream_over_distinct=1.00 first_ms=5.65 (5.64-5.66) p95_ms=5.67 (5.64-5.76)
+unit=8388608 upstream=delayed row=short_blobs_64x100kib_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=6553600 counts_same_in_every_repeat=true total_ms=1.33 (1.21-1.88) distinct_bytes=6553600 upstream_over_distinct=0.00 first_ms=0.03 (0.02-0.03) p95_ms=0.02 (0.02-0.03)
+unit=8388608 upstream=delayed row=inside_and_tail_of_short_last_unit requests=1 upstream_bytes=5255168 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=29.59 (29.52-29.59) distinct_bytes=20480 upstream_over_distinct=256.60 first_ms=29.58 (29.51-29.58) p95_ms=29.58 (29.51-29.58)
+unit=8388608 upstream=delayed row=inside_and_tail_of_short_last_unit_again requests=0 upstream_bytes=0 asked_again_bytes=0 returned_bytes=20480 counts_same_in_every_repeat=true total_ms=0.01 (0.01-0.01) distinct_bytes=20480 upstream_over_distinct=0.00 first_ms=0.00 (0.00-0.00) p95_ms=0.00 (0.00-0.00)
+unit=8388608 upstream=delayed row=waiters_same_page requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=48.61 (48.37-51.64) joined_in_flight=7
+unit=8388608 upstream=delayed row=waiters_pages_of_one_256kib requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=45.16 (44.98-48.46) joined_in_flight=7
+unit=8388608 upstream=delayed row=waiters_pages_1mib_apart requests=1 upstream_bytes=8388608 asked_again_bytes=0 returned_bytes=32768 counts_same_in_every_repeat=true total_ms=45.87 (45.57-48.46) joined_in_flight=7
+unit=8388608 peak_rss_of_the_process=215748 kB
+```
+
+## Disk-Tree Data Blobs Carry Their Leaf Manifests: the `lazy_disk` Cold Pager Counters Before and After (#2426)
+
+`write_disk_tree` now asks the store, after each data blob it puts, to keep the blob's leaf manifest beside it (`put_leaf_manifest_sidecar`). The request is a hook of the store: `LocalDirStore`, `MemoryStore` and `S3Store` store the manifest, and the trait's default does nothing. Where a sidecar lookup returns nothing for a raw blob, as it does through `PlainBlobStore`, a cold pager in its default verifying mode still fetches the blob whole. The tree and its root are the same either way. Before, the disk writer never asked for a sidecar, and the local fixtures that read a tree through the pager, this benchmark among them, attached their own. That whole GET, on first touch, is how the pager derives and verifies the manifest of a raw blob such as these, before it fills the unit that was asked for. The tree measured here is `main` at `0e0728a07` plus this change and does not have #2503, which changes what follows that GET and not the GET.
+
+The benchmark changed with the writer: it no longer attaches anything, so the pager reads the image as the writer left it; one image per disk is written once and read by the `store` arm and both `pager` arms; the pager runs at its default fetch unit (8 MiB, labelled `pager/8192KiB`) and at 64 KiB (`pager/64KiB`, cold rows only); and on the cold pager rows a counting wrapper between the pager and its `LocalDirStore` reports the calls the pager made to the store and the payload bytes they returned, as `cold_reads` lines. `first_page` is the count when the first 4 KiB page has been read, `all_data` when all of the disk's data has. A HEAD returns metadata and no payload; a sidecar lookup that finds nothing counts as one call and no bytes.
+
+This record is about those counters. The millisecond rows are in the raw output, from one invocation per side, and nothing is concluded from them.
+
+### Command
+
+```sh
+cargo bench -q -p rvisor-worker-pager --bench lazy_disk
+```
+
+Run twice, back to back, in one build directory on one host: "after" on the tree of the commit below, then "before" on the same tree with `crates/rvisor-worker-pager/src/job_disk.rs` replaced by that of `0e0728a07` (`main`), the benchmark itself unchanged. Both exited 0.
+
+### Environment
+
+- **Commit:** `8632ac3a3` (`storage/disk-tree-sidecars`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Machine:** `x86_64`, `Intel(R) Xeon(R) 6975P-C` (192 vCPUs), 371 GiB RAM, shared cloud VM
+- **OS / Kernel:** Ubuntu 24.04 (`Linux 7.0.0-1017-aws x86_64`)
+- **Store:** a `LocalDirStore` in the temporary directory, on ext4 (a network block volume). No remote object-store client. The counters are the pager's calls to this store and say nothing of cost. Another store can answer the same calls differently: `S3Store`'s sidecar lookup, on a miss, itself fetches the whole object and returns the manifest it derives, so against it the "before" rows would not have this shape. That was not run.
+- **Host load:** 1-minute load average 11.41 at the start and 18.11 at the end of "after", 18.58 and 15.08 for "before"; the host is shared.
+
+### Summary (The Pager's Calls to Its `LocalDirStore`, Cold Worker)
+
+Each cell is the same in all three fresh-worker repeats of its invocation. Bytes are payload bytes returned. "copied" materialises the whole image before its first page, so its `first_page` and `all_data` counts are equal, and equal to the lazy side's `all_data`; one row is shown.
+
+| disk (logical/data) | fetch unit | read | writer | sidecar calls | sidecar bytes | HEAD | GET | GET bytes | range reads | range bytes | calls | bytes |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128MiB/32MiB | 8,192 KiB | lazy, first 4 KiB page | before | 1 | 0 | 1 | 1 | 8,388,608 | 2 | 8,396,800 | 5 | 16,785,408 |
+| 128MiB/32MiB | 8,192 KiB | lazy, first 4 KiB page | after | 1 | 4,120 | 1 | 0 | 0 | 1 | 8,388,608 | 3 | 8,392,728 |
+| 128MiB/32MiB | 8,192 KiB | lazy, all data | before | 4 | 0 | 4 | 4 | 33,554,432 | 8 | 33,587,200 | 20 | 67,141,632 |
+| 128MiB/32MiB | 8,192 KiB | lazy, all data | after | 4 | 16,480 | 4 | 0 | 0 | 4 | 33,554,432 | 12 | 33,570,912 |
+| 128MiB/32MiB | 8,192 KiB | copied, first 4 KiB page | before | 4 | 0 | 4 | 4 | 33,554,432 | 8 | 33,587,200 | 20 | 67,141,632 |
+| 128MiB/32MiB | 8,192 KiB | copied, first 4 KiB page | after | 4 | 16,480 | 4 | 0 | 0 | 4 | 33,554,432 | 12 | 33,570,912 |
+| 128MiB/32MiB | 64 KiB | lazy, first 4 KiB page | before | 1 | 0 | 1 | 1 | 8,388,608 | 2 | 73,728 | 5 | 8,462,336 |
+| 128MiB/32MiB | 64 KiB | lazy, first 4 KiB page | after | 1 | 4,120 | 1 | 0 | 0 | 1 | 65,536 | 3 | 69,656 |
+| 128MiB/32MiB | 64 KiB | lazy, all data | before | 4 | 0 | 4 | 4 | 33,554,432 | 516 | 33,587,200 | 528 | 67,141,632 |
+| 128MiB/32MiB | 64 KiB | lazy, all data | after | 4 | 16,480 | 4 | 0 | 0 | 512 | 33,554,432 | 520 | 33,570,912 |
+| 128MiB/32MiB | 64 KiB | copied, first 4 KiB page | before | 4 | 0 | 4 | 4 | 33,554,432 | 516 | 33,587,200 | 528 | 67,141,632 |
+| 128MiB/32MiB | 64 KiB | copied, first 4 KiB page | after | 4 | 16,480 | 4 | 0 | 0 | 512 | 33,554,432 | 520 | 33,570,912 |
+| 2GiB/300MiB | 8,192 KiB | lazy, first 4 KiB page | before | 1 | 0 | 1 | 1 | 8,388,608 | 2 | 8,396,800 | 5 | 16,785,408 |
+| 2GiB/300MiB | 8,192 KiB | lazy, first 4 KiB page | after | 1 | 4,120 | 1 | 0 | 0 | 1 | 8,388,608 | 3 | 8,392,728 |
+| 2GiB/300MiB | 8,192 KiB | lazy, all data | before | 38 | 0 | 38 | 38 | 314,572,800 | 76 | 314,884,096 | 190 | 629,456,896 |
+| 2GiB/300MiB | 8,192 KiB | lazy, all data | after | 38 | 154,512 | 38 | 0 | 0 | 38 | 314,572,800 | 114 | 314,727,312 |
+| 2GiB/300MiB | 8,192 KiB | copied, first 4 KiB page | before | 38 | 0 | 38 | 38 | 314,572,800 | 76 | 314,884,096 | 190 | 629,456,896 |
+| 2GiB/300MiB | 8,192 KiB | copied, first 4 KiB page | after | 38 | 154,512 | 38 | 0 | 0 | 38 | 314,572,800 | 114 | 314,727,312 |
+| 2GiB/300MiB | 64 KiB | lazy, first 4 KiB page | before | 1 | 0 | 1 | 1 | 8,388,608 | 2 | 73,728 | 5 | 8,462,336 |
+| 2GiB/300MiB | 64 KiB | lazy, first 4 KiB page | after | 1 | 4,120 | 1 | 0 | 0 | 1 | 65,536 | 3 | 69,656 |
+| 2GiB/300MiB | 64 KiB | lazy, all data | before | 38 | 0 | 38 | 38 | 314,572,800 | 4,838 | 314,884,096 | 4,952 | 629,456,896 |
+| 2GiB/300MiB | 64 KiB | lazy, all data | after | 38 | 154,512 | 38 | 0 | 0 | 4,800 | 314,572,800 | 4,876 | 314,727,312 |
+| 2GiB/300MiB | 64 KiB | copied, first 4 KiB page | before | 38 | 0 | 38 | 38 | 314,572,800 | 4,838 | 314,884,096 | 4,952 | 629,456,896 |
+| 2GiB/300MiB | 64 KiB | copied, first 4 KiB page | after | 38 | 154,512 | 38 | 0 | 0 | 4,800 | 314,572,800 | 4,876 | 314,727,312 |
+
+### Reading
+
+- **At a 64 KiB unit the first page of a lazy disk no longer costs a whole blob.** On both disks: before, one whole GET of 8,388,608 bytes and two range reads of 73,728 bytes together (an 8,192-byte prefix read and the 65,536-byte unit), 8,462,336 bytes in all; after, a 4,120-byte sidecar and the one 65,536-byte unit, 69,656 bytes. The prefix read goes with the GET: with a sidecar whose raw length equals the stored length, as here, the blob is not probed.
+- **At the default 8 MiB unit the blob is fetched once instead of twice.** The first page costs 16,785,408 bytes before (8,388,608 by GET, 8,396,800 by range) and 8,392,728 after. The unit is the blob here, so the first page still costs one blob.
+- **Reading all of the data fetches it once.** For the 2 GiB disk's 38 blobs: before, 314,572,800 bytes by GET and 314,884,096 by range at either unit; after, 314,572,800 bytes by range and 154,512 of sidecars. Calls at the 64 KiB unit go from 4,952 to 4,876 and at the 8 MiB unit from 190 to 114.
+- **Unchanged:** one HEAD and one sidecar lookup per blob, before and after.
+- **What this decides:** the disk writer asks for the sidecars, so on a store that keeps them a disk tree needs nothing attached afterwards to be read by the unit. This is alternative 2 of #2426 for disk trees.
+- **Not covered:** the blobs a capture adds (`JobDisk::capture` and `LazyJobDisk::capture` write through the delta writer, which does not ask for a sidecar; whether such a blob has one depends on the store); index nodes (the benchmark hands the disk a decoded tree, so none is read through the pager); a store other than `LocalDirStore` (`S3Store` was not run); what the 64 KiB unit costs in time against a remote store (in this `LocalDirStore` run, with sidecars, all 300 MiB took 4,800 range reads and 4,876 calls at 64 KiB and 38 and 114 at 8 MiB).
+
+### Raw Output ("after")
+
+```text
+load average at start: 11.41 15.38 14.63 18/9078 3081823
+temp dir: /tmp
+ms as median [min..max]; cold over 3 fresh workers per side, warm over 8 rounds with a fresh pair of disks each, sides in alternating order; ratio is lazy/copied of the medians
+disk          | base  |      | operation                                    |                      copied ms |                        lazy ms |    ratio |
+record,disk,write_disk_tree_ms
+record,disk,fetch_unit_bytes,repeat,disk_mode,milestone,sidecar_reads,sidecar_bytes,heads,gets,get_bytes,ranges,range_bytes
+write_disk_tree,128MiB/32MiB,27.778
+128MiB/32MiB  | store | cold | start a job and read one page                |        29.927 [28.510..33.291] |           0.039 [0.021..0.069] |    0.001 | 
+128MiB/32MiB  | store | cold | start a job and read all its data            |        33.106 [31.224..36.092] |           2.642 [2.597..2.733] |    0.080 | 
+128MiB/32MiB  | store | warm | start a job                                  |         11.277 [8.936..11.385] |           0.047 [0.042..0.059] |    0.004 | 
+128MiB/32MiB  | store | warm | read one page                                |           0.004 [0.002..0.005] |           0.016 [0.007..0.017] |    4.213 | 
+128MiB/32MiB  | store | warm | read all its data, 64 KiB at a time          |           3.277 [2.413..3.391] |           3.648 [2.614..3.805] |    1.113 | 
+128MiB/32MiB  | store | warm | read all its data again                      |           3.280 [2.338..3.377] |           3.632 [2.467..3.781] |    1.107 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB reads of data              |           4.754 [4.418..4.909] |           5.131 [4.774..5.544] |    1.079 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB writes                     |        15.478 [15.068..16.676] |        18.008 [17.647..20.494] |    1.163 | 
+128MiB/32MiB  | store | warm | the same 8192 writes again                   |           8.121 [7.476..8.426] |           7.488 [7.072..7.882] |    0.922 | 
+128MiB/32MiB  | store | warm | 512 bytes into each of 6364 unwritten pages  |           3.877 [3.720..4.225] |        18.200 [17.598..20.600] |    4.694 | 
+128MiB/32MiB  | store | warm | flush                                        |     110.409 [100.117..149.529] |     108.440 [102.955..116.004] |    0.982 | 
+128MiB/32MiB  | store | warm | capture                                      |        47.936 [46.604..51.172] |        50.580 [48.558..51.992] |    1.055 | 
+128MiB/32MiB  | store | warm | write a quarter of the disk, 64 MiB at most  |        14.361 [12.814..16.847] |        14.862 [13.785..17.193] |    1.035 | 
+128MiB/32MiB  | store | warm | capture again                                |        66.156 [60.625..77.748] |        69.134 [63.762..74.157] |    1.045 | 
+128MiB/32MiB  | store | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.7 MiB, lazy 71.7 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 4, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+128MiB/32MiB  | pager | cold | lazy first_page, unit 8388608 B, repeat 1 | sidecar 1 (4120 B), HEAD 1, GET 0 (0 B), range 1 (8388608 B)
+cold_reads,128MiB/32MiB,8388608,1,lazy,first_page,1,4120,1,0,0,1,8388608
+128MiB/32MiB  | pager | cold | lazy all_data, unit 8388608 B, repeat 1 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 4 (33554432 B)
+cold_reads,128MiB/32MiB,8388608,1,lazy,all_data,4,16480,4,0,0,4,33554432
+128MiB/32MiB  | pager | cold | copied first_page, unit 8388608 B, repeat 1 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 4 (33554432 B)
+cold_reads,128MiB/32MiB,8388608,1,copied,first_page,4,16480,4,0,0,4,33554432
+128MiB/32MiB  | pager | cold | copied all_data, unit 8388608 B, repeat 1 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 4 (33554432 B)
+cold_reads,128MiB/32MiB,8388608,1,copied,all_data,4,16480,4,0,0,4,33554432
+128MiB/32MiB  | pager | cold | copied first_page, unit 8388608 B, repeat 2 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 4 (33554432 B)
+cold_reads,128MiB/32MiB,8388608,2,copied,first_page,4,16480,4,0,0,4,33554432
+128MiB/32MiB  | pager | cold | copied all_data, unit 8388608 B, repeat 2 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 4 (33554432 B)
+cold_reads,128MiB/32MiB,8388608,2,copied,all_data,4,16480,4,0,0,4,33554432
+128MiB/32MiB  | pager | cold | lazy first_page, unit 8388608 B, repeat 2 | sidecar 1 (4120 B), HEAD 1, GET 0 (0 B), range 1 (8388608 B)
+cold_reads,128MiB/32MiB,8388608,2,lazy,first_page,1,4120,1,0,0,1,8388608
+128MiB/32MiB  | pager | cold | lazy all_data, unit 8388608 B, repeat 2 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 4 (33554432 B)
+cold_reads,128MiB/32MiB,8388608,2,lazy,all_data,4,16480,4,0,0,4,33554432
+128MiB/32MiB  | pager | cold | lazy first_page, unit 8388608 B, repeat 3 | sidecar 1 (4120 B), HEAD 1, GET 0 (0 B), range 1 (8388608 B)
+cold_reads,128MiB/32MiB,8388608,3,lazy,first_page,1,4120,1,0,0,1,8388608
+128MiB/32MiB  | pager | cold | lazy all_data, unit 8388608 B, repeat 3 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 4 (33554432 B)
+cold_reads,128MiB/32MiB,8388608,3,lazy,all_data,4,16480,4,0,0,4,33554432
+128MiB/32MiB  | pager | cold | copied first_page, unit 8388608 B, repeat 3 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 4 (33554432 B)
+cold_reads,128MiB/32MiB,8388608,3,copied,first_page,4,16480,4,0,0,4,33554432
+128MiB/32MiB  | pager | cold | copied all_data, unit 8388608 B, repeat 3 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 4 (33554432 B)
+cold_reads,128MiB/32MiB,8388608,3,copied,all_data,4,16480,4,0,0,4,33554432
+128MiB/32MiB  | pager/8192KiB | cold | start a job and read one page                |        62.368 [52.764..66.396] |           7.711 [6.081..8.645] |    0.124 | 
+128MiB/32MiB  | pager/8192KiB | cold | start a job and read all its data            |        66.067 [55.397..69.760] |        29.021 [27.734..33.767] |    0.439 | 
+128MiB/32MiB  | pager/8192KiB | warm | start a job                                  |         11.160 [9.282..12.604] |           0.043 [0.041..0.145] |    0.004 | 
+128MiB/32MiB  | pager/8192KiB | warm | read one page                                |           0.004 [0.003..0.006] |           0.135 [0.088..0.252] |   34.817 | 
+128MiB/32MiB  | pager/8192KiB | warm | read all its data, 64 KiB at a time          |           3.368 [2.133..3.908] |           4.268 [2.620..5.235] |    1.267 | 
+128MiB/32MiB  | pager/8192KiB | warm | read all its data again                      |           3.310 [1.987..3.912] |           4.084 [2.418..4.513] |    1.234 | 
+128MiB/32MiB  | pager/8192KiB | warm | 8192 random 4 KiB reads of data              |           4.913 [4.647..5.135] |           5.439 [5.257..6.673] |    1.107 | 
+128MiB/32MiB  | pager/8192KiB | warm | 8192 random 4 KiB writes                     |        17.503 [15.797..25.187] |        21.579 [18.416..24.888] |    1.233 | 
+128MiB/32MiB  | pager/8192KiB | warm | the same 8192 writes again                   |           8.640 [7.936..9.609] |          8.304 [7.814..14.773] |    0.961 | 
+128MiB/32MiB  | pager/8192KiB | warm | 512 bytes into each of 6364 unwritten pages  |           4.443 [4.079..8.571] |        19.297 [17.885..30.583] |    4.343 | 
+128MiB/32MiB  | pager/8192KiB | warm | flush                                        |     106.573 [104.310..126.166] |     109.811 [105.332..117.798] |    1.030 | 
+128MiB/32MiB  | pager/8192KiB | warm | capture                                      |        51.202 [47.823..54.602] |        53.040 [48.799..57.831] |    1.036 | 
+128MiB/32MiB  | pager/8192KiB | warm | write a quarter of the disk, 64 MiB at most  |        14.510 [13.046..15.941] |        14.987 [13.707..20.232] |    1.033 | 
+128MiB/32MiB  | pager/8192KiB | warm | capture again                                |        69.033 [62.975..70.496] |        67.516 [63.268..74.680] |    0.978 | 
+128MiB/32MiB  | pager/8192KiB | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.7 MiB, lazy 71.7 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 4, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+128MiB/32MiB  | pager | cold | lazy first_page, unit 65536 B, repeat 1 | sidecar 1 (4120 B), HEAD 1, GET 0 (0 B), range 1 (65536 B)
+cold_reads,128MiB/32MiB,65536,1,lazy,first_page,1,4120,1,0,0,1,65536
+128MiB/32MiB  | pager | cold | lazy all_data, unit 65536 B, repeat 1 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 512 (33554432 B)
+cold_reads,128MiB/32MiB,65536,1,lazy,all_data,4,16480,4,0,0,512,33554432
+128MiB/32MiB  | pager | cold | copied first_page, unit 65536 B, repeat 1 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 512 (33554432 B)
+cold_reads,128MiB/32MiB,65536,1,copied,first_page,4,16480,4,0,0,512,33554432
+128MiB/32MiB  | pager | cold | copied all_data, unit 65536 B, repeat 1 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 512 (33554432 B)
+cold_reads,128MiB/32MiB,65536,1,copied,all_data,4,16480,4,0,0,512,33554432
+128MiB/32MiB  | pager | cold | copied first_page, unit 65536 B, repeat 2 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 512 (33554432 B)
+cold_reads,128MiB/32MiB,65536,2,copied,first_page,4,16480,4,0,0,512,33554432
+128MiB/32MiB  | pager | cold | copied all_data, unit 65536 B, repeat 2 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 512 (33554432 B)
+cold_reads,128MiB/32MiB,65536,2,copied,all_data,4,16480,4,0,0,512,33554432
+128MiB/32MiB  | pager | cold | lazy first_page, unit 65536 B, repeat 2 | sidecar 1 (4120 B), HEAD 1, GET 0 (0 B), range 1 (65536 B)
+cold_reads,128MiB/32MiB,65536,2,lazy,first_page,1,4120,1,0,0,1,65536
+128MiB/32MiB  | pager | cold | lazy all_data, unit 65536 B, repeat 2 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 512 (33554432 B)
+cold_reads,128MiB/32MiB,65536,2,lazy,all_data,4,16480,4,0,0,512,33554432
+128MiB/32MiB  | pager | cold | lazy first_page, unit 65536 B, repeat 3 | sidecar 1 (4120 B), HEAD 1, GET 0 (0 B), range 1 (65536 B)
+cold_reads,128MiB/32MiB,65536,3,lazy,first_page,1,4120,1,0,0,1,65536
+128MiB/32MiB  | pager | cold | lazy all_data, unit 65536 B, repeat 3 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 512 (33554432 B)
+cold_reads,128MiB/32MiB,65536,3,lazy,all_data,4,16480,4,0,0,512,33554432
+128MiB/32MiB  | pager | cold | copied first_page, unit 65536 B, repeat 3 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 512 (33554432 B)
+cold_reads,128MiB/32MiB,65536,3,copied,first_page,4,16480,4,0,0,512,33554432
+128MiB/32MiB  | pager | cold | copied all_data, unit 65536 B, repeat 3 | sidecar 4 (16480 B), HEAD 4, GET 0 (0 B), range 512 (33554432 B)
+cold_reads,128MiB/32MiB,65536,3,copied,all_data,4,16480,4,0,0,512,33554432
+128MiB/32MiB  | pager/64KiB | cold | start a job and read one page                |     330.724 [319.358..345.722] |           0.389 [0.316..1.030] |    0.001 | 
+128MiB/32MiB  | pager/64KiB | cold | start a job and read all its data            |     333.936 [322.475..349.197] |     312.417 [278.088..327.005] |    0.936 | 
+write_disk_tree,2GiB/300MiB,228.821
+2GiB/300MiB   | store | cold | start a job and read one page                |     262.332 [260.688..284.553] |           0.112 [0.089..0.125] |    0.000 | 
+2GiB/300MiB   | store | cold | start a job and read all its data            |     293.439 [291.790..315.638] |        34.226 [32.142..34.520] |    0.117 | 
+2GiB/300MiB   | store | warm | start a job                                  |     129.134 [100.827..140.609] |           0.149 [0.135..0.386] |    0.001 | 
+2GiB/300MiB   | store | warm | read one page                                |           0.005 [0.004..0.887] |           0.023 [0.013..0.026] |    4.484 | 
+2GiB/300MiB   | store | warm | read all its data, 64 KiB at a time          |        31.756 [30.822..34.658] |        34.676 [33.978..37.670] |    1.092 | 
+2GiB/300MiB   | store | warm | read all its data again                      |        31.188 [30.318..33.780] |        33.814 [33.207..36.654] |    1.084 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB reads of data              |           9.043 [8.377..9.298] |           7.347 [7.115..8.247] |    0.812 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB writes                     |        21.814 [21.556..34.273] |        26.020 [22.104..35.013] |    1.193 | 
+2GiB/300MiB   | store | warm | the same 8192 writes again                   |        11.854 [10.786..19.429] |         11.018 [9.109..14.519] |    0.930 | 
+2GiB/300MiB   | store | warm | 512 bytes into each of 8192 unwritten pages  |        13.096 [12.155..17.962] |        28.827 [27.353..51.940] |    2.201 | 
+2GiB/300MiB   | store | warm | flush                                        |     282.057 [238.616..517.100] |     451.534 [423.777..598.007] |    1.601 | 
+2GiB/300MiB   | store | warm | capture                                      |     168.530 [155.660..254.555] |     178.378 [153.728..267.180] |    1.058 | 
+2GiB/300MiB   | store | warm | write a quarter of the disk, 64 MiB at most  |        24.829 [20.136..39.191] |        33.802 [25.867..45.287] |    1.361 | 
+2GiB/300MiB   | store | warm | capture again                                |     235.019 [216.727..392.149] |     214.294 [205.236..428.560] |    0.912 | 
+2GiB/300MiB   | store | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.8 MiB, lazy 124.9 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 38, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+2GiB/300MiB   | pager | cold | lazy first_page, unit 8388608 B, repeat 1 | sidecar 1 (4120 B), HEAD 1, GET 0 (0 B), range 1 (8388608 B)
+cold_reads,2GiB/300MiB,8388608,1,lazy,first_page,1,4120,1,0,0,1,8388608
+2GiB/300MiB   | pager | cold | lazy all_data, unit 8388608 B, repeat 1 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 38 (314572800 B)
+cold_reads,2GiB/300MiB,8388608,1,lazy,all_data,38,154512,38,0,0,38,314572800
+2GiB/300MiB   | pager | cold | copied first_page, unit 8388608 B, repeat 1 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 38 (314572800 B)
+cold_reads,2GiB/300MiB,8388608,1,copied,first_page,38,154512,38,0,0,38,314572800
+2GiB/300MiB   | pager | cold | copied all_data, unit 8388608 B, repeat 1 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 38 (314572800 B)
+cold_reads,2GiB/300MiB,8388608,1,copied,all_data,38,154512,38,0,0,38,314572800
+2GiB/300MiB   | pager | cold | copied first_page, unit 8388608 B, repeat 2 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 38 (314572800 B)
+cold_reads,2GiB/300MiB,8388608,2,copied,first_page,38,154512,38,0,0,38,314572800
+2GiB/300MiB   | pager | cold | copied all_data, unit 8388608 B, repeat 2 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 38 (314572800 B)
+cold_reads,2GiB/300MiB,8388608,2,copied,all_data,38,154512,38,0,0,38,314572800
+2GiB/300MiB   | pager | cold | lazy first_page, unit 8388608 B, repeat 2 | sidecar 1 (4120 B), HEAD 1, GET 0 (0 B), range 1 (8388608 B)
+cold_reads,2GiB/300MiB,8388608,2,lazy,first_page,1,4120,1,0,0,1,8388608
+2GiB/300MiB   | pager | cold | lazy all_data, unit 8388608 B, repeat 2 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 38 (314572800 B)
+cold_reads,2GiB/300MiB,8388608,2,lazy,all_data,38,154512,38,0,0,38,314572800
+2GiB/300MiB   | pager | cold | lazy first_page, unit 8388608 B, repeat 3 | sidecar 1 (4120 B), HEAD 1, GET 0 (0 B), range 1 (8388608 B)
+cold_reads,2GiB/300MiB,8388608,3,lazy,first_page,1,4120,1,0,0,1,8388608
+2GiB/300MiB   | pager | cold | lazy all_data, unit 8388608 B, repeat 3 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 38 (314572800 B)
+cold_reads,2GiB/300MiB,8388608,3,lazy,all_data,38,154512,38,0,0,38,314572800
+2GiB/300MiB   | pager | cold | copied first_page, unit 8388608 B, repeat 3 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 38 (314572800 B)
+cold_reads,2GiB/300MiB,8388608,3,copied,first_page,38,154512,38,0,0,38,314572800
+2GiB/300MiB   | pager | cold | copied all_data, unit 8388608 B, repeat 3 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 38 (314572800 B)
+cold_reads,2GiB/300MiB,8388608,3,copied,all_data,38,154512,38,0,0,38,314572800
+2GiB/300MiB   | pager/8192KiB | cold | start a job and read one page                |     478.798 [465.526..486.223] |           8.292 [8.228..8.658] |    0.017 | 
+2GiB/300MiB   | pager/8192KiB | cold | start a job and read all its data            |     510.106 [496.403..517.603] |     287.828 [259.887..309.026] |    0.564 | 
+2GiB/300MiB   | pager/8192KiB | warm | start a job                                  |      110.309 [96.637..113.569] |           0.130 [0.108..0.271] |    0.001 | 
+2GiB/300MiB   | pager/8192KiB | warm | read one page                                |           0.004 [0.004..0.008] |           0.146 [0.093..0.454] |   33.808 | 
+2GiB/300MiB   | pager/8192KiB | warm | read all its data, 64 KiB at a time          |        31.100 [30.425..32.430] |        35.938 [35.263..37.197] |    1.156 | 
+2GiB/300MiB   | pager/8192KiB | warm | read all its data again                      |        31.155 [30.537..31.538] |        33.849 [33.370..35.017] |    1.086 | 
+2GiB/300MiB   | pager/8192KiB | warm | 8192 random 4 KiB reads of data              |           8.944 [8.495..9.346] |           7.393 [7.218..7.648] |    0.827 | 
+2GiB/300MiB   | pager/8192KiB | warm | 8192 random 4 KiB writes                     |        23.017 [21.295..29.709] |        22.673 [22.133..24.402] |    0.985 | 
+2GiB/300MiB   | pager/8192KiB | warm | the same 8192 writes again                   |        10.864 [10.535..19.012] |          9.727 [9.414..12.482] |    0.895 | 
+2GiB/300MiB   | pager/8192KiB | warm | 512 bytes into each of 8192 unwritten pages  |        11.877 [11.587..13.153] |        28.243 [27.749..28.605] |    2.378 | 
+2GiB/300MiB   | pager/8192KiB | warm | flush                                        |     258.494 [229.392..273.495] |     427.433 [404.793..445.346] |    1.654 | 
+2GiB/300MiB   | pager/8192KiB | warm | capture                                      |     156.585 [145.668..170.291] |     157.098 [146.597..179.053] |    1.003 | 
+2GiB/300MiB   | pager/8192KiB | warm | write a quarter of the disk, 64 MiB at most  |        21.286 [19.429..27.284] |        28.850 [26.008..38.183] |    1.355 | 
+2GiB/300MiB   | pager/8192KiB | warm | capture again                                |     206.798 [195.442..218.637] |     212.589 [197.207..238.055] |    1.028 | 
+2GiB/300MiB   | pager/8192KiB | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.9 MiB, lazy 124.9 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 38, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+2GiB/300MiB   | pager | cold | lazy first_page, unit 65536 B, repeat 1 | sidecar 1 (4120 B), HEAD 1, GET 0 (0 B), range 1 (65536 B)
+cold_reads,2GiB/300MiB,65536,1,lazy,first_page,1,4120,1,0,0,1,65536
+2GiB/300MiB   | pager | cold | lazy all_data, unit 65536 B, repeat 1 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 4800 (314572800 B)
+cold_reads,2GiB/300MiB,65536,1,lazy,all_data,38,154512,38,0,0,4800,314572800
+2GiB/300MiB   | pager | cold | copied first_page, unit 65536 B, repeat 1 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 4800 (314572800 B)
+cold_reads,2GiB/300MiB,65536,1,copied,first_page,38,154512,38,0,0,4800,314572800
+2GiB/300MiB   | pager | cold | copied all_data, unit 65536 B, repeat 1 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 4800 (314572800 B)
+cold_reads,2GiB/300MiB,65536,1,copied,all_data,38,154512,38,0,0,4800,314572800
+2GiB/300MiB   | pager | cold | copied first_page, unit 65536 B, repeat 2 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 4800 (314572800 B)
+cold_reads,2GiB/300MiB,65536,2,copied,first_page,38,154512,38,0,0,4800,314572800
+2GiB/300MiB   | pager | cold | copied all_data, unit 65536 B, repeat 2 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 4800 (314572800 B)
+cold_reads,2GiB/300MiB,65536,2,copied,all_data,38,154512,38,0,0,4800,314572800
+2GiB/300MiB   | pager | cold | lazy first_page, unit 65536 B, repeat 2 | sidecar 1 (4120 B), HEAD 1, GET 0 (0 B), range 1 (65536 B)
+cold_reads,2GiB/300MiB,65536,2,lazy,first_page,1,4120,1,0,0,1,65536
+2GiB/300MiB   | pager | cold | lazy all_data, unit 65536 B, repeat 2 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 4800 (314572800 B)
+cold_reads,2GiB/300MiB,65536,2,lazy,all_data,38,154512,38,0,0,4800,314572800
+2GiB/300MiB   | pager | cold | lazy first_page, unit 65536 B, repeat 3 | sidecar 1 (4120 B), HEAD 1, GET 0 (0 B), range 1 (65536 B)
+cold_reads,2GiB/300MiB,65536,3,lazy,first_page,1,4120,1,0,0,1,65536
+2GiB/300MiB   | pager | cold | lazy all_data, unit 65536 B, repeat 3 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 4800 (314572800 B)
+cold_reads,2GiB/300MiB,65536,3,lazy,all_data,38,154512,38,0,0,4800,314572800
+2GiB/300MiB   | pager | cold | copied first_page, unit 65536 B, repeat 3 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 4800 (314572800 B)
+cold_reads,2GiB/300MiB,65536,3,copied,first_page,38,154512,38,0,0,4800,314572800
+2GiB/300MiB   | pager | cold | copied all_data, unit 65536 B, repeat 3 | sidecar 38 (154512 B), HEAD 38, GET 0 (0 B), range 4800 (314572800 B)
+cold_reads,2GiB/300MiB,65536,3,copied,all_data,38,154512,38,0,0,4800,314572800
+2GiB/300MiB   | pager/64KiB | cold | start a job and read one page                |  3053.856 [2927.137..3134.167] |           0.446 [0.423..0.484] |    0.000 | 
+2GiB/300MiB   | pager/64KiB | cold | start a job and read all its data            |  3084.811 [2959.253..3166.083] |  3026.741 [2979.155..3035.986] |    0.981 | 
+load average at end: 18.11 16.28 14.98 14/9204 3128092
+```
+
+### Raw Output ("before")
+
+```text
+load average at start: 18.58 16.41 15.03 31/9154 3131371
+temp dir: /tmp
+ms as median [min..max]; cold over 3 fresh workers per side, warm over 8 rounds with a fresh pair of disks each, sides in alternating order; ratio is lazy/copied of the medians
+disk          | base  |      | operation                                    |                      copied ms |                        lazy ms |    ratio |
+record,disk,write_disk_tree_ms
+record,disk,fetch_unit_bytes,repeat,disk_mode,milestone,sidecar_reads,sidecar_bytes,heads,gets,get_bytes,ranges,range_bytes
+write_disk_tree,128MiB/32MiB,44.064
+128MiB/32MiB  | store | cold | start a job and read one page                |        50.276 [34.817..56.667] |           0.054 [0.027..0.061] |    0.001 | 
+128MiB/32MiB  | store | cold | start a job and read all its data            |        53.614 [37.728..59.908] |           3.368 [3.274..5.481] |    0.063 | 
+128MiB/32MiB  | store | warm | start a job                                  |        11.570 [10.509..20.622] |           0.061 [0.053..1.401] |    0.005 | 
+128MiB/32MiB  | store | warm | read one page                                |           0.004 [0.002..0.005] |           0.019 [0.008..0.023] |    4.475 | 
+128MiB/32MiB  | store | warm | read all its data, 64 KiB at a time          |           3.347 [2.843..3.560] |           3.639 [2.873..3.790] |    1.087 | 
+128MiB/32MiB  | store | warm | read all its data again                      |           3.297 [2.946..3.566] |           3.635 [2.636..3.750] |    1.103 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB reads of data              |           4.735 [4.558..5.959] |           5.184 [4.682..6.747] |    1.095 | 
+128MiB/32MiB  | store | warm | 8192 random 4 KiB writes                     |        22.081 [16.286..30.899] |        28.933 [18.617..45.365] |    1.310 | 
+128MiB/32MiB  | store | warm | the same 8192 writes again                   |         12.135 [7.960..13.714] |          8.897 [7.396..18.423] |    0.733 | 
+128MiB/32MiB  | store | warm | 512 bytes into each of 6364 unwritten pages  |           4.209 [3.881..8.468] |        26.520 [18.081..41.515] |    6.301 | 
+128MiB/32MiB  | store | warm | flush                                        |     143.110 [114.602..176.473] |     157.469 [115.445..181.259] |    1.100 | 
+128MiB/32MiB  | store | warm | capture                                      |        67.240 [50.645..79.648] |        55.598 [50.991..72.823] |    0.827 | 
+128MiB/32MiB  | store | warm | write a quarter of the disk, 64 MiB at most  |        19.387 [14.820..28.407] |        20.786 [15.627..24.690] |    1.072 | 
+128MiB/32MiB  | store | warm | capture again                                |        89.078 [63.106..95.046] |        82.975 [63.798..98.908] |    0.931 | 
+128MiB/32MiB  | store | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.7 MiB, lazy 71.7 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 4, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+128MiB/32MiB  | pager | cold | lazy first_page, unit 8388608 B, repeat 1 | sidecar 1 (0 B), HEAD 1, GET 1 (8388608 B), range 2 (8396800 B)
+cold_reads,128MiB/32MiB,8388608,1,lazy,first_page,1,0,1,1,8388608,2,8396800
+128MiB/32MiB  | pager | cold | lazy all_data, unit 8388608 B, repeat 1 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 8 (33587200 B)
+cold_reads,128MiB/32MiB,8388608,1,lazy,all_data,4,0,4,4,33554432,8,33587200
+128MiB/32MiB  | pager | cold | copied first_page, unit 8388608 B, repeat 1 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 8 (33587200 B)
+cold_reads,128MiB/32MiB,8388608,1,copied,first_page,4,0,4,4,33554432,8,33587200
+128MiB/32MiB  | pager | cold | copied all_data, unit 8388608 B, repeat 1 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 8 (33587200 B)
+cold_reads,128MiB/32MiB,8388608,1,copied,all_data,4,0,4,4,33554432,8,33587200
+128MiB/32MiB  | pager | cold | copied first_page, unit 8388608 B, repeat 2 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 8 (33587200 B)
+cold_reads,128MiB/32MiB,8388608,2,copied,first_page,4,0,4,4,33554432,8,33587200
+128MiB/32MiB  | pager | cold | copied all_data, unit 8388608 B, repeat 2 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 8 (33587200 B)
+cold_reads,128MiB/32MiB,8388608,2,copied,all_data,4,0,4,4,33554432,8,33587200
+128MiB/32MiB  | pager | cold | lazy first_page, unit 8388608 B, repeat 2 | sidecar 1 (0 B), HEAD 1, GET 1 (8388608 B), range 2 (8396800 B)
+cold_reads,128MiB/32MiB,8388608,2,lazy,first_page,1,0,1,1,8388608,2,8396800
+128MiB/32MiB  | pager | cold | lazy all_data, unit 8388608 B, repeat 2 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 8 (33587200 B)
+cold_reads,128MiB/32MiB,8388608,2,lazy,all_data,4,0,4,4,33554432,8,33587200
+128MiB/32MiB  | pager | cold | lazy first_page, unit 8388608 B, repeat 3 | sidecar 1 (0 B), HEAD 1, GET 1 (8388608 B), range 2 (8396800 B)
+cold_reads,128MiB/32MiB,8388608,3,lazy,first_page,1,0,1,1,8388608,2,8396800
+128MiB/32MiB  | pager | cold | lazy all_data, unit 8388608 B, repeat 3 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 8 (33587200 B)
+cold_reads,128MiB/32MiB,8388608,3,lazy,all_data,4,0,4,4,33554432,8,33587200
+128MiB/32MiB  | pager | cold | copied first_page, unit 8388608 B, repeat 3 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 8 (33587200 B)
+cold_reads,128MiB/32MiB,8388608,3,copied,first_page,4,0,4,4,33554432,8,33587200
+128MiB/32MiB  | pager | cold | copied all_data, unit 8388608 B, repeat 3 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 8 (33587200 B)
+cold_reads,128MiB/32MiB,8388608,3,copied,all_data,4,0,4,4,33554432,8,33587200
+128MiB/32MiB  | pager/8192KiB | cold | start a job and read one page                |        81.468 [74.172..85.926] |         11.955 [9.334..12.643] |    0.147 | 
+128MiB/32MiB  | pager/8192KiB | cold | start a job and read all its data            |        85.017 [77.430..89.151] |        45.379 [40.051..64.084] |    0.534 | 
+128MiB/32MiB  | pager/8192KiB | warm | start a job                                  |        11.311 [10.197..11.737] |           0.047 [0.042..0.061] |    0.004 | 
+128MiB/32MiB  | pager/8192KiB | warm | read one page                                |           0.004 [0.004..0.008] |           0.118 [0.084..0.220] |   26.306 | 
+128MiB/32MiB  | pager/8192KiB | warm | read all its data, 64 KiB at a time          |           3.405 [2.907..3.445] |           3.820 [3.111..3.966] |    1.122 | 
+128MiB/32MiB  | pager/8192KiB | warm | read all its data again                      |           3.288 [2.844..3.504] |           3.642 [2.615..3.686] |    1.108 | 
+128MiB/32MiB  | pager/8192KiB | warm | 8192 random 4 KiB reads of data              |           5.437 [4.698..5.704] |           5.311 [4.917..5.929] |    0.977 | 
+128MiB/32MiB  | pager/8192KiB | warm | 8192 random 4 KiB writes                     |        16.979 [15.786..22.917] |        20.227 [18.701..28.781] |    1.191 | 
+128MiB/32MiB  | pager/8192KiB | warm | the same 8192 writes again                   |          8.687 [7.911..16.680] |          8.468 [7.614..14.325] |    0.975 | 
+128MiB/32MiB  | pager/8192KiB | warm | 512 bytes into each of 6364 unwritten pages  |           4.195 [4.093..7.698] |        22.216 [19.076..27.117] |    5.296 | 
+128MiB/32MiB  | pager/8192KiB | warm | flush                                        |     130.060 [110.371..210.003] |     117.714 [108.126..136.489] |    0.905 | 
+128MiB/32MiB  | pager/8192KiB | warm | capture                                      |        53.003 [48.257..62.224] |        55.398 [48.967..60.451] |    1.045 | 
+128MiB/32MiB  | pager/8192KiB | warm | write a quarter of the disk, 64 MiB at most  |        16.073 [13.498..18.898] |        17.441 [15.819..22.519] |    1.085 | 
+128MiB/32MiB  | pager/8192KiB | warm | capture again                                |       72.572 [65.095..104.283] |        71.333 [65.492..74.228] |    0.983 | 
+128MiB/32MiB  | pager/8192KiB | warm | a job's file when it starts: copied 32.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 71.7 MiB, lazy 71.7 MiB; last capture stored 55.6 MiB and 55.6 MiB of data; lazy disk LazyDiskStats { base_resolves: 4, base_bytes_read: 126734336, base_bytes_touched: 33554432, upper_bytes_read: 0, bytes_written: 103921664, pages_copied_up: 6364 }
+128MiB/32MiB  | pager | cold | lazy first_page, unit 65536 B, repeat 1 | sidecar 1 (0 B), HEAD 1, GET 1 (8388608 B), range 2 (73728 B)
+cold_reads,128MiB/32MiB,65536,1,lazy,first_page,1,0,1,1,8388608,2,73728
+128MiB/32MiB  | pager | cold | lazy all_data, unit 65536 B, repeat 1 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 516 (33587200 B)
+cold_reads,128MiB/32MiB,65536,1,lazy,all_data,4,0,4,4,33554432,516,33587200
+128MiB/32MiB  | pager | cold | copied first_page, unit 65536 B, repeat 1 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 516 (33587200 B)
+cold_reads,128MiB/32MiB,65536,1,copied,first_page,4,0,4,4,33554432,516,33587200
+128MiB/32MiB  | pager | cold | copied all_data, unit 65536 B, repeat 1 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 516 (33587200 B)
+cold_reads,128MiB/32MiB,65536,1,copied,all_data,4,0,4,4,33554432,516,33587200
+128MiB/32MiB  | pager | cold | copied first_page, unit 65536 B, repeat 2 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 516 (33587200 B)
+cold_reads,128MiB/32MiB,65536,2,copied,first_page,4,0,4,4,33554432,516,33587200
+128MiB/32MiB  | pager | cold | copied all_data, unit 65536 B, repeat 2 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 516 (33587200 B)
+cold_reads,128MiB/32MiB,65536,2,copied,all_data,4,0,4,4,33554432,516,33587200
+128MiB/32MiB  | pager | cold | lazy first_page, unit 65536 B, repeat 2 | sidecar 1 (0 B), HEAD 1, GET 1 (8388608 B), range 2 (73728 B)
+cold_reads,128MiB/32MiB,65536,2,lazy,first_page,1,0,1,1,8388608,2,73728
+128MiB/32MiB  | pager | cold | lazy all_data, unit 65536 B, repeat 2 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 516 (33587200 B)
+cold_reads,128MiB/32MiB,65536,2,lazy,all_data,4,0,4,4,33554432,516,33587200
+128MiB/32MiB  | pager | cold | lazy first_page, unit 65536 B, repeat 3 | sidecar 1 (0 B), HEAD 1, GET 1 (8388608 B), range 2 (73728 B)
+cold_reads,128MiB/32MiB,65536,3,lazy,first_page,1,0,1,1,8388608,2,73728
+128MiB/32MiB  | pager | cold | lazy all_data, unit 65536 B, repeat 3 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 516 (33587200 B)
+cold_reads,128MiB/32MiB,65536,3,lazy,all_data,4,0,4,4,33554432,516,33587200
+128MiB/32MiB  | pager | cold | copied first_page, unit 65536 B, repeat 3 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 516 (33587200 B)
+cold_reads,128MiB/32MiB,65536,3,copied,first_page,4,0,4,4,33554432,516,33587200
+128MiB/32MiB  | pager | cold | copied all_data, unit 65536 B, repeat 3 | sidecar 4 (0 B), HEAD 4, GET 4 (33554432 B), range 516 (33587200 B)
+cold_reads,128MiB/32MiB,65536,3,copied,all_data,4,0,4,4,33554432,516,33587200
+128MiB/32MiB  | pager/64KiB | cold | start a job and read one page                |     335.079 [331.218..336.330] |           3.890 [3.774..6.365] |    0.012 | 
+128MiB/32MiB  | pager/64KiB | cold | start a job and read all its data            |     338.722 [334.998..339.528] |     315.796 [306.016..323.766] |    0.932 | 
+write_disk_tree,2GiB/300MiB,254.817
+2GiB/300MiB   | store | cold | start a job and read one page                |     285.592 [276.527..329.923] |           0.123 [0.108..0.198] |    0.000 | 
+2GiB/300MiB   | store | cold | start a job and read all its data            |     325.587 [312.893..373.583] |        37.998 [37.366..44.830] |    0.117 | 
+2GiB/300MiB   | store | warm | start a job                                  |     109.859 [101.581..127.224] |           0.181 [0.146..0.220] |    0.002 | 
+2GiB/300MiB   | store | warm | read one page                                |           0.006 [0.004..1.938] |           0.025 [0.013..0.031] |    4.325 | 
+2GiB/300MiB   | store | warm | read all its data, 64 KiB at a time          |        30.795 [30.175..38.707] |        37.415 [36.552..48.842] |    1.215 | 
+2GiB/300MiB   | store | warm | read all its data again                      |        31.107 [30.037..41.996] |        37.029 [36.023..38.242] |    1.190 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB reads of data              |           8.840 [8.419..9.725] |           7.747 [7.646..8.005] |    0.876 | 
+2GiB/300MiB   | store | warm | 8192 random 4 KiB writes                     |        23.926 [22.954..28.734] |        24.260 [23.221..27.332] |    1.014 | 
+2GiB/300MiB   | store | warm | the same 8192 writes again                   |        11.918 [11.320..19.590] |        10.954 [10.191..13.191] |    0.919 | 
+2GiB/300MiB   | store | warm | 512 bytes into each of 8192 unwritten pages  |        12.963 [11.354..15.900] |        31.292 [29.557..36.849] |    2.414 | 
+2GiB/300MiB   | store | warm | flush                                        |     267.255 [243.210..287.769] |     457.969 [427.439..549.350] |    1.714 | 
+2GiB/300MiB   | store | warm | capture                                      |     175.808 [153.268..199.530] |     179.673 [152.794..196.084] |    1.022 | 
+2GiB/300MiB   | store | warm | write a quarter of the disk, 64 MiB at most  |        30.854 [21.520..39.005] |        32.793 [29.997..42.048] |    1.063 | 
+2GiB/300MiB   | store | warm | capture again                                |     235.398 [207.710..273.014] |     226.771 [202.327..262.418] |    0.963 | 
+2GiB/300MiB   | store | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.8 MiB, lazy 124.9 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 38, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+2GiB/300MiB   | pager | cold | lazy first_page, unit 8388608 B, repeat 1 | sidecar 1 (0 B), HEAD 1, GET 1 (8388608 B), range 2 (8396800 B)
+cold_reads,2GiB/300MiB,8388608,1,lazy,first_page,1,0,1,1,8388608,2,8396800
+2GiB/300MiB   | pager | cold | lazy all_data, unit 8388608 B, repeat 1 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 76 (314884096 B)
+cold_reads,2GiB/300MiB,8388608,1,lazy,all_data,38,0,38,38,314572800,76,314884096
+2GiB/300MiB   | pager | cold | copied first_page, unit 8388608 B, repeat 1 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 76 (314884096 B)
+cold_reads,2GiB/300MiB,8388608,1,copied,first_page,38,0,38,38,314572800,76,314884096
+2GiB/300MiB   | pager | cold | copied all_data, unit 8388608 B, repeat 1 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 76 (314884096 B)
+cold_reads,2GiB/300MiB,8388608,1,copied,all_data,38,0,38,38,314572800,76,314884096
+2GiB/300MiB   | pager | cold | copied first_page, unit 8388608 B, repeat 2 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 76 (314884096 B)
+cold_reads,2GiB/300MiB,8388608,2,copied,first_page,38,0,38,38,314572800,76,314884096
+2GiB/300MiB   | pager | cold | copied all_data, unit 8388608 B, repeat 2 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 76 (314884096 B)
+cold_reads,2GiB/300MiB,8388608,2,copied,all_data,38,0,38,38,314572800,76,314884096
+2GiB/300MiB   | pager | cold | lazy first_page, unit 8388608 B, repeat 2 | sidecar 1 (0 B), HEAD 1, GET 1 (8388608 B), range 2 (8396800 B)
+cold_reads,2GiB/300MiB,8388608,2,lazy,first_page,1,0,1,1,8388608,2,8396800
+2GiB/300MiB   | pager | cold | lazy all_data, unit 8388608 B, repeat 2 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 76 (314884096 B)
+cold_reads,2GiB/300MiB,8388608,2,lazy,all_data,38,0,38,38,314572800,76,314884096
+2GiB/300MiB   | pager | cold | lazy first_page, unit 8388608 B, repeat 3 | sidecar 1 (0 B), HEAD 1, GET 1 (8388608 B), range 2 (8396800 B)
+cold_reads,2GiB/300MiB,8388608,3,lazy,first_page,1,0,1,1,8388608,2,8396800
+2GiB/300MiB   | pager | cold | lazy all_data, unit 8388608 B, repeat 3 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 76 (314884096 B)
+cold_reads,2GiB/300MiB,8388608,3,lazy,all_data,38,0,38,38,314572800,76,314884096
+2GiB/300MiB   | pager | cold | copied first_page, unit 8388608 B, repeat 3 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 76 (314884096 B)
+cold_reads,2GiB/300MiB,8388608,3,copied,first_page,38,0,38,38,314572800,76,314884096
+2GiB/300MiB   | pager | cold | copied all_data, unit 8388608 B, repeat 3 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 76 (314884096 B)
+cold_reads,2GiB/300MiB,8388608,3,copied,all_data,38,0,38,38,314572800,76,314884096
+2GiB/300MiB   | pager/8192KiB | cold | start a job and read one page                |     587.314 [584.461..593.487] |          8.997 [8.832..11.961] |    0.015 | 
+2GiB/300MiB   | pager/8192KiB | cold | start a job and read all its data            |     618.017 [615.066..623.567] |     378.662 [373.280..416.352] |    0.613 | 
+2GiB/300MiB   | pager/8192KiB | warm | start a job                                  |     113.568 [101.554..126.483] |           0.129 [0.102..0.242] |    0.001 | 
+2GiB/300MiB   | pager/8192KiB | warm | read one page                                |           0.007 [0.005..1.223] |           0.122 [0.084..0.306] |   18.537 | 
+2GiB/300MiB   | pager/8192KiB | warm | read all its data, 64 KiB at a time          |        30.578 [29.726..31.583] |        40.382 [36.541..42.258] |    1.321 | 
+2GiB/300MiB   | pager/8192KiB | warm | read all its data again                      |        30.456 [29.463..31.006] |        35.389 [34.582..35.688] |    1.162 | 
+2GiB/300MiB   | pager/8192KiB | warm | 8192 random 4 KiB reads of data              |           8.704 [8.049..9.155] |           7.473 [7.282..7.817] |    0.859 | 
+2GiB/300MiB   | pager/8192KiB | warm | 8192 random 4 KiB writes                     |        23.496 [22.811..29.029] |        23.999 [23.052..27.219] |    1.021 | 
+2GiB/300MiB   | pager/8192KiB | warm | the same 8192 writes again                   |        11.797 [11.081..12.786] |        10.753 [10.116..14.266] |    0.911 | 
+2GiB/300MiB   | pager/8192KiB | warm | 512 bytes into each of 8192 unwritten pages  |        12.807 [11.835..17.816] |        29.962 [28.545..34.087] |    2.340 | 
+2GiB/300MiB   | pager/8192KiB | warm | flush                                        |     265.602 [249.325..296.861] |     453.247 [439.012..495.128] |    1.706 | 
+2GiB/300MiB   | pager/8192KiB | warm | capture                                      |     158.509 [154.696..181.079] |     160.825 [149.039..177.800] |    1.015 | 
+2GiB/300MiB   | pager/8192KiB | warm | write a quarter of the disk, 64 MiB at most  |        21.439 [19.620..35.173] |        28.171 [26.641..35.207] |    1.314 | 
+2GiB/300MiB   | pager/8192KiB | warm | capture again                                |     208.982 [202.436..213.823] |     213.011 [194.690..228.254] |    1.019 | 
+2GiB/300MiB   | pager/8192KiB | warm | a job's file when it starts: copied 300.0 MiB allocated, lazy 0.0 MiB; at the end of a round: copied 371.9 MiB, lazy 124.9 MiB; last capture stored 76.7 MiB and 76.7 MiB of data; lazy disk LazyDiskStats { base_resolves: 38, base_bytes_read: 696258560, base_bytes_touched: 314572800, upper_bytes_read: 0, bytes_written: 138412032, pages_copied_up: 8192 }
+2GiB/300MiB   | pager | cold | lazy first_page, unit 65536 B, repeat 1 | sidecar 1 (0 B), HEAD 1, GET 1 (8388608 B), range 2 (73728 B)
+cold_reads,2GiB/300MiB,65536,1,lazy,first_page,1,0,1,1,8388608,2,73728
+2GiB/300MiB   | pager | cold | lazy all_data, unit 65536 B, repeat 1 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 4838 (314884096 B)
+cold_reads,2GiB/300MiB,65536,1,lazy,all_data,38,0,38,38,314572800,4838,314884096
+2GiB/300MiB   | pager | cold | copied first_page, unit 65536 B, repeat 1 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 4838 (314884096 B)
+cold_reads,2GiB/300MiB,65536,1,copied,first_page,38,0,38,38,314572800,4838,314884096
+2GiB/300MiB   | pager | cold | copied all_data, unit 65536 B, repeat 1 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 4838 (314884096 B)
+cold_reads,2GiB/300MiB,65536,1,copied,all_data,38,0,38,38,314572800,4838,314884096
+2GiB/300MiB   | pager | cold | copied first_page, unit 65536 B, repeat 2 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 4838 (314884096 B)
+cold_reads,2GiB/300MiB,65536,2,copied,first_page,38,0,38,38,314572800,4838,314884096
+2GiB/300MiB   | pager | cold | copied all_data, unit 65536 B, repeat 2 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 4838 (314884096 B)
+cold_reads,2GiB/300MiB,65536,2,copied,all_data,38,0,38,38,314572800,4838,314884096
+2GiB/300MiB   | pager | cold | lazy first_page, unit 65536 B, repeat 2 | sidecar 1 (0 B), HEAD 1, GET 1 (8388608 B), range 2 (73728 B)
+cold_reads,2GiB/300MiB,65536,2,lazy,first_page,1,0,1,1,8388608,2,73728
+2GiB/300MiB   | pager | cold | lazy all_data, unit 65536 B, repeat 2 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 4838 (314884096 B)
+cold_reads,2GiB/300MiB,65536,2,lazy,all_data,38,0,38,38,314572800,4838,314884096
+2GiB/300MiB   | pager | cold | lazy first_page, unit 65536 B, repeat 3 | sidecar 1 (0 B), HEAD 1, GET 1 (8388608 B), range 2 (73728 B)
+cold_reads,2GiB/300MiB,65536,3,lazy,first_page,1,0,1,1,8388608,2,73728
+2GiB/300MiB   | pager | cold | lazy all_data, unit 65536 B, repeat 3 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 4838 (314884096 B)
+cold_reads,2GiB/300MiB,65536,3,lazy,all_data,38,0,38,38,314572800,4838,314884096
+2GiB/300MiB   | pager | cold | copied first_page, unit 65536 B, repeat 3 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 4838 (314884096 B)
+cold_reads,2GiB/300MiB,65536,3,copied,first_page,38,0,38,38,314572800,4838,314884096
+2GiB/300MiB   | pager | cold | copied all_data, unit 65536 B, repeat 3 | sidecar 38 (0 B), HEAD 38, GET 38 (314572800 B), range 4838 (314884096 B)
+cold_reads,2GiB/300MiB,65536,3,copied,all_data,38,0,38,38,314572800,4838,314884096
+2GiB/300MiB   | pager/64KiB | cold | start a job and read one page                |  3175.763 [3174.402..4494.576] |           6.146 [6.038..6.224] |    0.002 | 
+2GiB/300MiB   | pager/64KiB | cold | start a job and read all its data            |  3206.210 [3204.822..4524.681] |  3103.229 [3091.067..3825.312] |    0.968 | 
+load average at end: 15.08 15.86 14.96 12/9011 3177103
+```

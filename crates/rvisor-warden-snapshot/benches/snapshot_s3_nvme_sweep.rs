@@ -23,8 +23,8 @@
 //! 1. **Suite 1 — `blob_cap` sweep (`2 MiB`, `4 MiB`, `8 MiB`, `16 MiB`):**
 //!    Full snapshot of `W MiB` (75% unique patterned + 12.5% zero-folded + 12.5% repeated 2 MiB
 //!    blocks) followed by a `5%` dirty Delta snapshot.
-//! 2. **Suite 2 — `fetch_unit` sweep (`64 KiB` / 16p, `256 KiB` / 64p, `512 KiB` / 128p, `1 MiB` / 256p):**
-//!    Cold sequential (up to `16 MiB`) and random (`256`-page) 4 KiB page faults via
+//! 2. **Suite 2 — `fetch_unit` sweep (`64 KiB` through the default `8 MiB` blob cap):**
+//!    Cold ascending and descending (up to `16 MiB`) and random (`256`-page) 4 KiB page faults via
 //!    `SnapshotExtentBacking` (`page_in`) against the `8 MiB` `blob_cap` Full snapshot.
 //! 3. **Suite 3 — `BlobProfile` `max_gap_bytes` coalescing sweep (`0`, `64 KiB`, `256 KiB`):**
 //!    Strided working sets (up to 256 4 KiB pages spaced at `16 KiB`, `32 KiB`, and `128 KiB` gaps)
@@ -36,7 +36,7 @@
 //! Each invocation runs every cell once; spread comes from repeated invocations.
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -75,7 +75,7 @@ const GUEST_VA: u64 = 0x1000_0000;
 const GUEST_BASE_PAGE: u64 = GUEST_VA / PAGE_SIZE_U64;
 
 const BLOB_CAPS_MIB: [usize; 4] = [2, 4, 8, 16];
-const FETCH_UNITS_PAGES: [u32; 4] = [16, 64, 128, 256];
+const FETCH_UNITS_PAGES: [u32; 6] = [16, 64, 128, 256, 1024, 2048];
 const STRIDE_GAPS_KIB: [usize; 3] = [16, 32, 128];
 const MAX_GAP_THRESHOLDS_BYTES: [u32; 3] = [0, 64 * 1024, 256 * 1024];
 
@@ -736,12 +736,19 @@ struct Suite1Row {
 #[derive(Clone, Debug)]
 struct Suite2Row {
     fetch_unit_pages: u32,
+    /// `RestoreOptions::blob_aligned_fetch`.
+    aligned: bool,
     seq_ms: f64,
     seq_blob_reads: u64,
     seq_read_amp: f64,
+    desc_ms: f64,
+    desc_blob_reads: u64,
+    desc_read_amp: f64,
     rand_p50_us: f64,
     rand_p95_us: f64,
+    rand_total_ms: f64,
     rand_blob_reads: u64,
+    rand_read_amp: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -932,7 +939,7 @@ fn run_backend_suites(
     let manifest_id = default_cap_manifest.expect("8 MiB manifest_id must be present");
 
     // -----------------------------------------------------------------------
-    // Suite 2: fetch_unit sweep (64 KiB, 256 KiB, 512 KiB, 1 MiB)
+    // Suite 2: fetch_unit sweep up to one full-sized blob
     // -----------------------------------------------------------------------
     let seq_pages = ((16 * MIB) / PAGE_SIZE).min(unique_pages_count);
     let seq_bytes = (seq_pages * PAGE_SIZE) as f64;
@@ -949,66 +956,76 @@ fn run_backend_suites(
         out
     };
 
+    let rand_touched_bytes = rand_pages.iter().collect::<HashSet<_>>().len() * PAGE_SIZE;
     let mut suite2 = Vec::with_capacity(FETCH_UNITS_PAGES.len());
     let mut page_out = [0u8; PAGE_SIZE];
 
-    for &fetch_unit_pages in &FETCH_UNITS_PAGES {
-        // Sequential fault pass
-        let (seq_ms, seq_blob_reads, seq_bytes_read) = {
-            let q = QuiescenceDomain::new();
-            let ts = TableSet::new(Arc::clone(&q));
-            let mm = MmManager::new(
-                &ts,
-                Arc::new(ExtentPool::new()),
-                BenchPlatform::new(),
-                MmConfig::default(),
-            )
-            .unwrap();
-            let reg = q.register();
-            let sr = SchemaRegistry::new();
-            let clk = ClockRebase::new();
+    let seq_pass = |aligned: bool,
+                    fetch_unit_pages: u32,
+                    descending: bool|
+     -> Result<(f64, u64, u64), String> {
+        let mut page_out = [0u8; PAGE_SIZE];
+        let q = QuiescenceDomain::new();
+        let ts = TableSet::new(Arc::clone(&q));
+        let mm = MmManager::new(
+            &ts,
+            Arc::new(ExtentPool::new()),
+            BenchPlatform::new(),
+            MmConfig::default(),
+        )
+        .unwrap();
+        let reg = q.register();
+        let sr = SchemaRegistry::new();
+        let clk = ClockRebase::new();
 
-            let mut r_opts = RestoreOptions::resume(1);
-            r_opts.fetch_unit_pages = fetch_unit_pages;
-            let rest = {
-                let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] =
-                    [];
-                let mut r_in = RestoreInput {
-                    schema_registry: &sr,
-                    clock_rebase: &clk,
-                    tasks: None,
-                    mm: Some(&mm),
-                    thread: Some(&reg),
-                    deferred: None,
-                    tables: &mut empty_tables,
-                    resource_rebuilders: &[],
-                    identity_hook: None,
-                    clone_hooks: &[],
-                };
-                SnapshotEngine::restore_snapshot(&store, &manifest_id, r_opts, &mut r_in)
-                    .map_err(|e| scrub_snapshot_error(&e))?
+        let mut r_opts = RestoreOptions::resume(1);
+        r_opts.fetch_unit_pages = fetch_unit_pages;
+        r_opts.blob_aligned_fetch = aligned;
+        let rest = {
+            let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] = [];
+            let mut r_in = RestoreInput {
+                schema_registry: &sr,
+                clock_rebase: &clk,
+                tasks: None,
+                mm: Some(&mm),
+                thread: Some(&reg),
+                deferred: None,
+                tables: &mut empty_tables,
+                resource_rebuilders: &[],
+                identity_hook: None,
+                clone_hooks: &[],
             };
-            let ras = rest.restored_spaces[0].1;
-
-            let t0 = Instant::now();
-            for p in 0..seq_pages {
-                mm.copy_in(ras, GUEST_VA + (p as u64) * PAGE_SIZE_U64, &mut page_out)
-                    .map_err(|e| format!("seq copy_in failed: {e:?}"))?;
-            }
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-
-            let reads: u64 = rest.backings.iter().map(|b| b.stats().blob_reads).sum();
-            let bytes: u64 = rest.backings.iter().map(|b| b.stats().bytes_read).sum();
-
-            let _ = mm.destroy_address_space(&reg, ras);
-            for fc in rest.lazy_backing_files {
-                let _ = mm.destroy_file_content(&reg, fc);
-            }
-            (elapsed_ms, reads, bytes)
+            SnapshotEngine::restore_snapshot(&store, &manifest_id, r_opts, &mut r_in)
+                .map_err(|e| scrub_snapshot_error(&e))?
         };
+        let ras = rest.restored_spaces[0].1;
+
+        let t0 = Instant::now();
+        for i in 0..seq_pages {
+            let p = if descending { seq_pages - 1 - i } else { i };
+            mm.copy_in(ras, GUEST_VA + (p as u64) * PAGE_SIZE_U64, &mut page_out)
+                .map_err(|e| format!("seq copy_in failed: {e:?}"))?;
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+
+        let reads: u64 = rest.backings.iter().map(|b| b.stats().blob_reads).sum();
+        let bytes: u64 = rest.backings.iter().map(|b| b.stats().bytes_read).sum();
+
+        let _ = mm.destroy_address_space(&reg, ras);
+        for fc in rest.lazy_backing_files {
+            let _ = mm.destroy_file_content(&reg, fc);
+        }
+        Ok((elapsed_ms, reads, bytes))
+    };
+
+    let unit_cases = [false, true]
+        .into_iter()
+        .flat_map(|aligned| FETCH_UNITS_PAGES.iter().map(move |&unit| (aligned, unit)));
+    for (aligned, fetch_unit_pages) in unit_cases {
+        let (seq_ms, seq_blob_reads, seq_bytes_read) = seq_pass(aligned, fetch_unit_pages, false)?;
 
         // Random 256-page fault pass
-        let (rand_p50_us, rand_p95_us, rand_blob_reads) = {
+        let (rand_p50_us, rand_p95_us, rand_total_ms, rand_blob_reads, rand_bytes_read) = {
             let q = QuiescenceDomain::new();
             let ts = TableSet::new(Arc::clone(&q));
             let mm = MmManager::new(
@@ -1024,6 +1041,7 @@ fn run_backend_suites(
 
             let mut r_opts = RestoreOptions::resume(1);
             r_opts.fetch_unit_pages = fetch_unit_pages;
+            r_opts.blob_aligned_fetch = aligned;
             let rest = {
                 let mut empty_tables: [&mut dyn rvisor_warden_snapshot::SnapshotTableTarget; 0] =
                     [];
@@ -1051,27 +1069,43 @@ fn run_backend_suites(
                     .map_err(|e| format!("rand copy_in failed: {e:?}"))?;
                 latencies_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
             }
+            let total_ms = latencies_us.iter().sum::<f64>() / 1_000.0;
             latencies_us.sort_by(|a, b| a.total_cmp(b));
             let p50 = percentile_us(&latencies_us, 0.50);
             let p95 = percentile_us(&latencies_us, 0.95);
             let reads: u64 = rest.backings.iter().map(|b| b.stats().blob_reads).sum();
+            let bytes: u64 = rest.backings.iter().map(|b| b.stats().bytes_read).sum();
 
             let _ = mm.destroy_address_space(&reg, ras);
             for fc in rest.lazy_backing_files {
                 let _ = mm.destroy_file_content(&reg, fc);
             }
-            (p50, p95, reads)
+            (p50, p95, total_ms, reads, bytes)
         };
 
         suite2.push(Suite2Row {
             fetch_unit_pages,
+            aligned,
             seq_ms,
             seq_blob_reads,
             seq_read_amp: (seq_bytes_read as f64) / seq_bytes,
+            desc_ms: 0.0,
+            desc_blob_reads: 0,
+            desc_read_amp: 0.0,
             rand_p50_us,
             rand_p95_us,
+            rand_total_ms,
             rand_blob_reads,
+            rand_read_amp: rand_bytes_read as f64 / rand_touched_bytes as f64,
         });
+    }
+    // Last, so that the gigabytes a descending pass reads from the fault are not fetched
+    // between the timed passes of the other rows.
+    for row in &mut suite2 {
+        let (ms, reads, bytes) = seq_pass(row.aligned, row.fetch_unit_pages, true)?;
+        row.desc_ms = ms;
+        row.desc_blob_reads = reads;
+        row.desc_read_amp = bytes as f64 / seq_bytes;
     }
 
     // -----------------------------------------------------------------------
@@ -1275,6 +1309,10 @@ fn fetch_unit_label(pages: u32) -> String {
     }
 }
 
+fn read_from_label(aligned: bool) -> &'static str {
+    if aligned { "blob unit" } else { "fault" }
+}
+
 fn fmt_reqs(c: &S3RequestCounts) -> String {
     format!(
         "{} (PUT {} GET {} HEAD {})",
@@ -1390,19 +1428,23 @@ fn print_suite2(
     println!(
         "\n--- Suite 2a: fetch_unit sequential {seq_mib:.1} MiB cold fault (8 MiB blob_cap Full; BlobReads/ReadAmp from LocalDirStore) ---"
     );
-    println!(
-        "{:<15} | {:>9} | {:>7} | {:>16} | {:>16} | {:>16}",
-        "fetch_unit", "BlobReads", "ReadAmp", "LocalDirStore", "MockS3", "AWS S3"
-    );
-    println!(
-        "{:-<15}-+-{:-<9}-+-{:-<7}-+-{:-<16}-+-{:-<16}-+-{:-<16}",
-        "", "", "", "", "", ""
-    );
+    let seq_header = || {
+        println!(
+            "{:<15} | {:<10} | {:>9} | {:>7} | {:>16} | {:>16} | {:>16}",
+            "fetch_unit", "read from", "BlobReads", "ReadAmp", "LocalDirStore", "MockS3", "AWS S3"
+        );
+        println!(
+            "{:-<15}-+-{:-<10}-+-{:-<9}-+-{:-<7}-+-{:-<16}-+-{:-<16}-+-{:-<16}",
+            "", "", "", "", "", "", ""
+        );
+    };
+    seq_header();
     let fmt_seq = |r: &Suite2Row| format!("{:>13.2} ms", r.seq_ms);
     for (i, l) in local.suite2.iter().enumerate() {
         println!(
-            "{:<15} | {:>9} | {:>6.2}x | {:>16} | {:>16} | {:>16}",
+            "{:<15} | {:<10} | {:>9} | {:>6.2}x | {:>16} | {:>16} | {:>16}",
             fetch_unit_label(l.fetch_unit_pages),
+            read_from_label(l.aligned),
             l.seq_blob_reads,
             l.seq_read_amp,
             fmt_seq(l),
@@ -1412,22 +1454,47 @@ fn print_suite2(
     }
 
     println!(
-        "\n--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault (BlobReads from LocalDirStore) ---"
+        "\n--- Suite 2c: fetch_unit descending {seq_mib:.1} MiB cold fault, last page first (BlobReads/ReadAmp from LocalDirStore) ---"
     );
-    println!(
-        "{:<15} | {:>9} | {:<20} | {:<20} | {:<20}",
-        "fetch_unit", "BlobReads", "LocalDirStore", "MockS3", "AWS S3"
-    );
-    println!(
-        "{:-<15}-+-{:-<9}-+-{:-<20}-+-{:-<20}-+-{:-<20}",
-        "", "", "", "", ""
-    );
-    let fmt_lat = |r: &Suite2Row| format!("{:>7.1} / {:>7.1} us", r.rand_p50_us, r.rand_p95_us);
+    seq_header();
+    let fmt_desc = |r: &Suite2Row| format!("{:>13.2} ms", r.desc_ms);
     for (i, l) in local.suite2.iter().enumerate() {
         println!(
-            "{:<15} | {:>9} | {:<20} | {:<20} | {:<20}",
+            "{:<15} | {:<10} | {:>9} | {:>6.2}x | {:>16} | {:>16} | {:>16}",
             fetch_unit_label(l.fetch_unit_pages),
+            read_from_label(l.aligned),
+            l.desc_blob_reads,
+            l.desc_read_amp,
+            fmt_desc(l),
+            fmt_desc(&mock.suite2[i]),
+            fmt_opt(aws.map(|r| &r.suite2[i]), fmt_desc),
+        );
+    }
+
+    println!(
+        "\n--- Suite 2b: fetch_unit random 256-page cold fault p50 / p95 per 4 KiB fault, total for the pass (BlobReads and fetched / distinct touched bytes from LocalDirStore) ---"
+    );
+    println!(
+        "{:<15} | {:<10} | {:>9} | {:>7} | {:<29} | {:<29} | {:<29}",
+        "fetch_unit", "read from", "BlobReads", "ReadAmp", "LocalDirStore", "MockS3", "AWS S3"
+    );
+    println!(
+        "{:-<15}-+-{:-<10}-+-{:-<9}-+-{:-<7}-+-{:-<29}-+-{:-<29}-+-{:-<29}",
+        "", "", "", "", "", "", ""
+    );
+    let fmt_lat = |r: &Suite2Row| {
+        format!(
+            "{:>6.1} / {:>6.1} us, {:>6.2} ms",
+            r.rand_p50_us, r.rand_p95_us, r.rand_total_ms
+        )
+    };
+    for (i, l) in local.suite2.iter().enumerate() {
+        println!(
+            "{:<15} | {:<10} | {:>9} | {:>6.2}x | {:<29} | {:<29} | {:<29}",
+            fetch_unit_label(l.fetch_unit_pages),
+            read_from_label(l.aligned),
             l.rand_blob_reads,
+            l.rand_read_amp,
             fmt_lat(l),
             fmt_lat(&mock.suite2[i]),
             fmt_opt(aws.map(|r| &r.suite2[i]), fmt_lat),

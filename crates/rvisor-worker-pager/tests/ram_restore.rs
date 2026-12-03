@@ -3,14 +3,14 @@
 //! End-to-end integration tests for [`rvisor_worker_pager::ram_restore`] against a real
 //! [`PagerDaemon`] and counting [`PagerBlobStore`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::BorrowedFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,9 +22,10 @@ use rvisor_blob::{
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_ring::RingPair;
 use rvisor_worker_pager::{
-    PagerBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError, PagerRequest, PagerResponse,
-    RamPiece, RamRegion, RamRestorePlan, RamRestoreResolver, SandboxRegistration, decode_request,
-    default_pager_ring_config, encode_response,
+    FetchedImageRanges, PagerBlobStore, PagerClient, PagerConfig, PagerDaemon, PagerError,
+    PagerRequest, PagerResponse, RamPiece, RamRegion, RamRestorePlan, RamRestoreResolver,
+    RamRestoreRetryPolicy, SandboxRegistration, decode_request, default_pager_ring_config,
+    encode_response, fetch_image_ranges,
 };
 
 // ---------------------------------------------------------------------------
@@ -57,6 +58,11 @@ impl Drop for TempDir {
     }
 }
 
+struct FailWindow {
+    duration: Duration,
+    started: Option<Instant>,
+}
+
 struct CountingStore<S> {
     inner: S,
     get_calls: AtomicU64,
@@ -66,6 +72,8 @@ struct CountingStore<S> {
     bytes_read: AtomicU64,
     range_delay_ms: AtomicU64,
     ranges_fetched: Mutex<Vec<(BlobId, u64, usize)>>,
+    fail_range_remaining: Mutex<HashMap<(BlobId, u64), usize>>,
+    fail_range_window: Mutex<HashMap<(BlobId, u64), FailWindow>>,
 }
 
 impl<S> CountingStore<S> {
@@ -79,12 +87,31 @@ impl<S> CountingStore<S> {
             bytes_read: AtomicU64::new(0),
             range_delay_ms: AtomicU64::new(0),
             ranges_fetched: Mutex::new(Vec::new()),
+            fail_range_remaining: Mutex::new(HashMap::new()),
+            fail_range_window: Mutex::new(HashMap::new()),
         }
     }
 
     fn set_range_delay(&self, delay: Duration) {
         self.range_delay_ms
             .store(delay.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn fail_range_times(&self, blob_id: BlobId, offset: u64, times: usize) {
+        self.fail_range_remaining
+            .lock()
+            .unwrap()
+            .insert((blob_id, offset), times);
+    }
+
+    fn fail_range_for(&self, blob_id: BlobId, offset: u64, duration: Duration) {
+        self.fail_range_window.lock().unwrap().insert(
+            (blob_id, offset),
+            FailWindow {
+                duration,
+                started: None,
+            },
+        );
     }
 
     fn reset_counters(&self) {
@@ -140,6 +167,31 @@ impl<S: BlobStore> BlobStore for CountingStore<S> {
         }
         self.get_range_calls.fetch_add(1, Ordering::Relaxed);
         self.ranges_fetched.lock().unwrap().push((*id, offset, len));
+        let should_fail = {
+            let mut guard = self.fail_range_remaining.lock().unwrap();
+            if let Some(rem) = guard.get_mut(&(*id, offset))
+                && *rem > 0
+            {
+                *rem -= 1;
+                true
+            } else {
+                false
+            }
+        } || {
+            let mut guard = self.fail_range_window.lock().unwrap();
+            if let Some(window) = guard.get_mut(&(*id, offset)) {
+                let first = *window.started.get_or_insert_with(Instant::now);
+                first.elapsed() < window.duration
+            } else {
+                false
+            }
+        };
+        if should_fail {
+            return Err(BlobError::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "injected transient backing-store failure",
+            )));
+        }
         let bytes = self.inner.get_range(id, offset, len)?;
         self.bytes_read
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -188,9 +240,12 @@ enum RecordedOp {
     },
 }
 
+type MapPieceHook = Box<dyn FnMut(u64, u64) + Send>;
+
 struct TestRamRegion {
     page_size: u64,
     inner: Mutex<(Vec<u8>, Vec<RecordedOp>)>,
+    on_map_piece: Mutex<Option<MapPieceHook>>,
 }
 
 impl TestRamRegion {
@@ -198,7 +253,17 @@ impl TestRamRegion {
         Self {
             page_size,
             inner: Mutex::new((vec![0u8; ram_bytes], Vec::new())),
+            on_map_piece: Mutex::new(None),
         }
+    }
+
+    fn set_on_map_piece(&self, hook: impl FnMut(u64, u64) + Send + 'static) {
+        *self.on_map_piece.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn write_guest_bytes(&self, offset: usize, bytes: &[u8]) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.0[offset..offset + bytes.len()].copy_from_slice(bytes);
     }
 
     fn image(&self) -> Vec<u8> {
@@ -229,21 +294,26 @@ impl RamRegion for TestRamRegion {
         let mut buf = vec![0u8; len as usize];
         dup.read_exact_at(&mut buf, file_offset)?;
 
-        let mut guard = self.inner.lock().unwrap();
-        let start = image_offset as usize;
-        let end = start + buf.len();
-        if end > guard.0.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "map_piece out of region bounds",
-            ));
+        {
+            let mut guard = self.inner.lock().unwrap();
+            let start = image_offset as usize;
+            let end = start + buf.len();
+            if end > guard.0.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "map_piece out of region bounds",
+                ));
+            }
+            guard.0[start..end].copy_from_slice(&buf);
+            guard.1.push(RecordedOp::MapPiece {
+                image_offset,
+                file_offset,
+                len,
+            });
         }
-        guard.0[start..end].copy_from_slice(&buf);
-        guard.1.push(RecordedOp::MapPiece {
-            image_offset,
-            file_offset,
-            len,
-        });
+        if let Some(hook) = self.on_map_piece.lock().unwrap().as_mut() {
+            hook(image_offset, len);
+        }
         Ok(())
     }
 
@@ -1044,6 +1114,15 @@ fn ram_restore_dedup_runs_and_multi_run_zero_gap_over_real_daemon() {
         RamRestorePlan::build(&dedup_tree, dedup_len as u64, &mut client_warm).unwrap();
     assert_eq!(backing.total_fetch_calls(), 0);
     assert_eq!(plan_warm.resident_pieces(), 2);
+    let files: Vec<&Arc<File>> = plan_warm
+        .pieces()
+        .iter()
+        .filter_map(|piece| match piece {
+            RamPiece::Resident { file, .. } => Some(file),
+            _ => None,
+        })
+        .collect();
+    assert!(Arc::ptr_eq(files[0], files[1]));
     let region_warm = Arc::new(TestRamRegion::new(dedup_len, EXTENT_PAGE_SIZE));
     plan_warm.apply_resident(&region_warm).unwrap();
     assert_eq!(region_warm.image(), expected_dedup);
@@ -1121,3 +1200,586 @@ fn ram_restore_dedup_runs_and_multi_run_zero_gap_over_real_daemon() {
     assert_eq!(c.bytes_mapped + c.bytes_filled, expected_bytes);
     assert_eq!(backing.get_calls(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// 8. Pager daemon restart between faults & during a fault, and transient store errors
+// ---------------------------------------------------------------------------
+
+fn start_daemon_on(
+    cache_dir: &Path,
+    sock_path: &Path,
+    fetch_unit_bytes: usize,
+    backing: Arc<CountingStore<LocalDirStore>>,
+    job: JobId,
+) -> PagerDaemon {
+    let mut cfg = PagerConfig::new(cache_dir);
+    cfg.fetch_unit_bytes = fetch_unit_bytes;
+    cfg.boot_id_override = Some("test-boot".into());
+    let daemon =
+        PagerDaemon::new(cfg, backing as Arc<dyn PagerBlobStore>).expect("start pager daemon");
+    daemon
+        .register_sandbox(SandboxRegistration::new(job, 7, PlacementEpoch(1)))
+        .expect("register sandbox");
+    daemon.bind_unix(sock_path).expect("bind unix");
+    daemon
+}
+
+#[test]
+fn ram_restore_pager_restart_between_faults() {
+    let tmp = TempDir::new("restart-between");
+    let unit = 64 * 1024usize;
+    let store_dir = tmp.path().join("store");
+    let cache_dir = tmp.path().join("cache");
+    let sock_path = tmp.path().join("pager.sock");
+    let backing = Arc::new(CountingStore::new(
+        LocalDirStore::open(&store_dir).expect("open store"),
+    ));
+    let job = JobId::new(42, 10);
+    let daemon1 = start_daemon_on(&cache_dir, &sock_path, unit, Arc::clone(&backing), job);
+
+    // Three distinct blobs across a 4-unit RAM image:
+    // - b0 (1 unit, guest [0..64K)): warm at plan time
+    // - b1 (1 unit, guest [64K..128K)): faulted before pager restart
+    // - b2 (2 units, guest [128K..256K)): faulted after pager restart
+    let b0_data = non_zero_pattern(unit, 81);
+    let b1_data = non_zero_pattern(unit, 82);
+    let b2_data = non_zero_pattern(2 * unit, 83);
+    let (b0, _) = backing.put_data(&b0_data).unwrap();
+    let (b1, _) = backing.put_data(&b1_data).unwrap();
+    let (b2, _) = backing.put_data(&b2_data).unwrap();
+
+    let ram_len = 4 * unit;
+    let leaf = ExtentTreeNode::Leaf {
+        bucket_index: 0,
+        runs: vec![
+            ExtentRun {
+                guest_offset: 0,
+                len: unit as u64,
+                source: ExtentSource::Blob {
+                    blob_id: b0,
+                    blob_offset: 0,
+                },
+            },
+            ExtentRun {
+                guest_offset: unit as u64,
+                len: unit as u64,
+                source: ExtentSource::Blob {
+                    blob_id: b1,
+                    blob_offset: 0,
+                },
+            },
+            ExtentRun {
+                guest_offset: (2 * unit) as u64,
+                len: (2 * unit) as u64,
+                source: ExtentSource::Blob {
+                    blob_id: b2,
+                    blob_offset: 0,
+                },
+            },
+        ],
+    };
+    let (root, _) = backing.put_index(&leaf.to_envelope().unwrap()).unwrap();
+    let tree = ExtentTree::load(backing.as_ref(), root, ram_len as u64).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+
+    // Pre-warm b0 only.
+    daemon1.cache().prefetch_range(b0, 0, unit as u64).unwrap();
+    let b0_path = daemon1.cache().blob_file_path(&b0).unwrap();
+    let b0_ino_before = fs::metadata(&b0_path).unwrap().ino();
+    backing.reset_counters();
+
+    let client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let region = Arc::new(TestRamRegion::new(ram_len, EXTENT_PAGE_SIZE));
+    let (plan, resolver) =
+        RamRestoreResolver::prepare(tree, ram_len as u64, client, Arc::clone(&region), 16).unwrap();
+    let resolver = resolver.with_retry_policy(RamRestoreRetryPolicy {
+        max_elapsed: Duration::from_secs(5),
+        retry_delay: Duration::from_millis(15),
+        ..RamRestoreRetryPolicy::default()
+    });
+    assert_eq!(plan.resident_bytes(), unit as u64);
+
+    // Fault 1 on daemon1 (brings in b1 and pins it).
+    resolver.on_missing(unit as u64, EXTENT_PAGE_SIZE).unwrap();
+    assert!(daemon1.cache().is_pinned(&b0));
+    assert!(daemon1.cache().is_pinned(&b1));
+    let b1_path = daemon1.cache().blob_file_path(&b1).unwrap();
+    let b1_ino_before = fs::metadata(&b1_path).unwrap().ino();
+
+    // Simulate guest writes into already-in-place b0 and b1 so we can prove neither is placed again.
+    let dirty_b0 = vec![0xA1u8; 4096];
+    let dirty_b1 = vec![0xB2u8; 4096];
+    region.write_guest_bytes(4096, &dirty_b0);
+    region.write_guest_bytes(unit + 4096, &dirty_b1);
+    let ops_before_restart = region.ops().len();
+
+    // Shut down daemon1 completely, then start daemon2 on a background thread after a short delay
+    // so the fault thread observes the pager down and reconnects when daemon2 comes up.
+    daemon1.shutdown();
+    drop(daemon1);
+
+    let cache_dir2 = cache_dir.clone();
+    let sock_path2 = sock_path.clone();
+    let backing2 = Arc::clone(&backing);
+    let restart_handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        start_daemon_on(&cache_dir2, &sock_path2, unit, backing2, job)
+    });
+
+    // Fault 2 triggers reconnect + pin redeclaration against daemon2.
+    resolver
+        .on_missing((2 * unit) as u64, EXTENT_PAGE_SIZE)
+        .unwrap();
+    let daemon2 = restart_handle.join().expect("daemon2 restart thread");
+
+    // Pins held before restart (b0 and b1) were redeclared on daemon2, and b2 is now pinned too.
+    assert!(
+        daemon2.cache().is_pinned(&b0),
+        "b0 pin must be redeclared after pager restart"
+    );
+    assert!(
+        daemon2.cache().is_pinned(&b1),
+        "b1 pin must be redeclared after pager restart"
+    );
+    assert!(daemon2.cache().is_pinned(&b2));
+    assert!(
+        resolver.counters().retries >= 1,
+        "expected >= 1 retry across pager restart"
+    );
+
+    // Cache file inodes for recovered blobs stayed identical across the restart.
+    assert_eq!(fs::metadata(&b0_path).unwrap().ino(), b0_ino_before);
+    assert_eq!(fs::metadata(&b1_path).unwrap().ino(), b1_ino_before);
+
+    // Fault remaining unit of b2.
+    resolver
+        .on_missing((3 * unit) as u64, EXTENT_PAGE_SIZE)
+        .unwrap();
+
+    // Nothing already in place was placed again; guest writes survived intact.
+    assert_eq!(
+        &region.ops()[ops_before_restart..],
+        &[
+            RecordedOp::MapPiece {
+                image_offset: (2 * unit) as u64,
+                file_offset: 0,
+                len: unit as u64,
+            },
+            RecordedOp::MapPiece {
+                image_offset: (3 * unit) as u64,
+                file_offset: unit as u64,
+                len: unit as u64,
+            },
+        ]
+    );
+    let img = region.image();
+    assert_eq!(&img[0..4096], &b0_data[0..4096]);
+    assert_eq!(&img[4096..8192], &dirty_b0[..]);
+    assert_eq!(&img[8192..unit], &b0_data[8192..unit]);
+    assert_eq!(&img[unit..unit + 4096], &b1_data[0..4096]);
+    assert_eq!(&img[unit + 4096..unit + 8192], &dirty_b1[..]);
+    assert_eq!(&img[unit + 8192..2 * unit], &b1_data[8192..unit]);
+    assert_eq!(&img[2 * unit..4 * unit], &b2_data[..]);
+
+    drop(resolver);
+    daemon2.shutdown();
+}
+
+#[test]
+fn ram_restore_pager_restart_during_fault() {
+    let tmp = TempDir::new("restart-during");
+    let unit = 64 * 1024usize;
+    let store_dir = tmp.path().join("store");
+    let cache_dir = tmp.path().join("cache");
+    let sock_path = tmp.path().join("pager.sock");
+    let backing = Arc::new(CountingStore::new(
+        LocalDirStore::open(&store_dir).expect("open store"),
+    ));
+    let job = JobId::new(42, 11);
+    let daemon1 = start_daemon_on(&cache_dir, &sock_path, unit, Arc::clone(&backing), job);
+
+    // Three 1-unit runs:
+    // - b0 at [0..64K): resident at plan time
+    // - b1 at [64K..128K) and b2 at [128K..192K): resolved together in ONE on_missing call;
+    //   daemon1 is shut down and restarted as daemon2 right after b1 is mapped, mid-fault!
+    let b0_data = non_zero_pattern(unit, 91);
+    let b1_data = non_zero_pattern(unit, 92);
+    let b2_data = non_zero_pattern(unit, 93);
+    let (b0, _) = backing.put_data(&b0_data).unwrap();
+    let (b1, _) = backing.put_data(&b1_data).unwrap();
+    let (b2, _) = backing.put_data(&b2_data).unwrap();
+
+    let ram_len = 3 * unit;
+    let leaf = ExtentTreeNode::Leaf {
+        bucket_index: 0,
+        runs: vec![
+            ExtentRun {
+                guest_offset: 0,
+                len: unit as u64,
+                source: ExtentSource::Blob {
+                    blob_id: b0,
+                    blob_offset: 0,
+                },
+            },
+            ExtentRun {
+                guest_offset: unit as u64,
+                len: unit as u64,
+                source: ExtentSource::Blob {
+                    blob_id: b1,
+                    blob_offset: 0,
+                },
+            },
+            ExtentRun {
+                guest_offset: (2 * unit) as u64,
+                len: unit as u64,
+                source: ExtentSource::Blob {
+                    blob_id: b2,
+                    blob_offset: 0,
+                },
+            },
+        ],
+    };
+    let (root, _) = backing.put_index(&leaf.to_envelope().unwrap()).unwrap();
+    let tree = ExtentTree::load(backing.as_ref(), root, ram_len as u64).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+
+    daemon1.cache().prefetch_range(b0, 0, unit as u64).unwrap();
+    backing.reset_counters();
+
+    let client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let region = Arc::new(TestRamRegion::new(ram_len, EXTENT_PAGE_SIZE));
+    let (_plan, resolver) =
+        RamRestoreResolver::prepare(tree, ram_len as u64, client, Arc::clone(&region), 16).unwrap();
+    let resolver = resolver.with_retry_policy(RamRestoreRetryPolicy {
+        max_elapsed: Duration::from_secs(5),
+        retry_delay: Duration::from_millis(15),
+        ..RamRestoreRetryPolicy::default()
+    });
+
+    let (trigger_tx, trigger_rx) = mpsc::channel::<()>();
+    let (down_tx, down_rx) = mpsc::channel::<()>();
+    let cache_dir2 = cache_dir.clone();
+    let sock_path2 = sock_path.clone();
+    let backing2 = Arc::clone(&backing);
+    let restarter = thread::spawn(move || {
+        trigger_rx.recv().expect("wait for mid-fault trigger");
+        daemon1.shutdown();
+        drop(daemon1);
+        // Signal that daemon1 is completely gone before b2's resolve_blob runs.
+        down_tx.send(()).unwrap();
+        // Keep the socket absent briefly so reconnect retries before daemon2 binds.
+        thread::sleep(Duration::from_millis(60));
+        start_daemon_on(&cache_dir2, &sock_path2, unit, backing2, job)
+    });
+
+    let mut fired = false;
+    region.set_on_map_piece(move |image_offset, _len| {
+        if image_offset == unit as u64 && !fired {
+            fired = true;
+            trigger_tx.send(()).unwrap();
+            down_rx.recv().unwrap();
+        }
+    });
+
+    // One on_missing covering both b1 and b2: b1 resolves on daemon1, daemon1 restarts into
+    // daemon2 mid-fault, and b2 resolves after reconnect without re-placing b0 or b1.
+    resolver.on_missing(unit as u64, (2 * unit) as u64).unwrap();
+    let daemon2 = restarter.join().expect("restarter thread");
+
+    assert!(daemon2.cache().is_pinned(&b0));
+    assert!(daemon2.cache().is_pinned(&b1));
+    assert!(daemon2.cache().is_pinned(&b2));
+    assert!(
+        resolver.counters().retries >= 1,
+        "expected >= 1 retry across mid-fault pager restart"
+    );
+
+    let mut expected = vec![0u8; ram_len];
+    expected[0..unit].copy_from_slice(&b0_data);
+    expected[unit..2 * unit].copy_from_slice(&b1_data);
+    expected[2 * unit..3 * unit].copy_from_slice(&b2_data);
+    assert_eq!(region.image(), expected);
+
+    // Exactly 3 placements total: b0 at plan apply, b1 before restart, b2 after restart.
+    assert_eq!(
+        region.ops(),
+        vec![
+            RecordedOp::MapPiece {
+                image_offset: 0,
+                file_offset: 0,
+                len: unit as u64,
+            },
+            RecordedOp::MapPiece {
+                image_offset: unit as u64,
+                file_offset: 0,
+                len: unit as u64,
+            },
+            RecordedOp::MapPiece {
+                image_offset: (2 * unit) as u64,
+                file_offset: 0,
+                len: unit as u64,
+            },
+        ]
+    );
+
+    drop(resolver);
+    daemon2.shutdown();
+}
+
+#[test]
+fn ram_restore_transient_store_fetch_errors_over_real_daemon() {
+    let tmp = TempDir::new("store-retry");
+    let unit = 64 * 1024usize;
+    let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
+
+    let ram = non_zero_pattern(2 * unit, 95);
+    let (tree, _) = ExtentTree::write_full(backing.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+    let ExtentSource::Blob { blob_id, .. } = tree.all_runs()[0].source else {
+        panic!("expected Blob run");
+    };
+    backing.reset_counters();
+
+    // Fail the first K = 3 upstream range fetches of unit 0, then succeed.
+    backing.fail_range_times(blob_id, 0, 3);
+
+    let client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let region = Arc::new(TestRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+    let (_plan, resolver) =
+        RamRestoreResolver::prepare(tree, ram.len() as u64, client, Arc::clone(&region), 16)
+            .unwrap();
+    let resolver = resolver.with_retry_policy(RamRestoreRetryPolicy {
+        max_elapsed: Duration::from_secs(5),
+        retry_delay: Duration::from_millis(10),
+        ..RamRestoreRetryPolicy::default()
+    });
+
+    resolver.on_missing(0, EXTENT_PAGE_SIZE).unwrap();
+    assert_eq!(&region.image()[0..unit], &ram[0..unit]);
+    assert_eq!(backing.get_range_calls(), 4);
+    assert_eq!(resolver.counters().retries, 3);
+
+    // Fault unit 1 cleanly too.
+    resolver.on_missing(unit as u64, EXTENT_PAGE_SIZE).unwrap();
+    assert_eq!(region.image(), ram);
+    assert_eq!(backing.get_range_calls(), 5);
+
+    drop(resolver);
+    daemon.shutdown();
+}
+
+#[test]
+fn ram_restore_store_outage_window_stays_below_pager_failure_limiter() {
+    let tmp = TempDir::new("store-outage-window");
+    let unit = 64 * 1024usize;
+    let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
+
+    let ram = non_zero_pattern(2 * unit, 96);
+    let (tree, _) = ExtentTree::write_full(backing.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+    let ExtentSource::Blob { blob_id, .. } = tree.all_runs()[0].source else {
+        panic!("expected Blob run");
+    };
+    backing.reset_counters();
+
+    // Fail upstream range fetches for unit 0 for 1.2 s from the first attempt, then succeed.
+    // This is comfortably above the ~0.4 s cliff where a fixed 50 ms retry exhausts the pager's
+    // per-job failed-resolve burst (8 tokens, refill 1/s) and comfortably inside the 5 s default
+    // retry bound (~3.45 s headroom after the ~1.55 s recovery attempt).
+    let outage_window = Duration::from_millis(1_200);
+    backing.fail_range_for(blob_id, 0, outage_window);
+
+    let client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let region = Arc::new(TestRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+    let (_plan, resolver) =
+        RamRestoreResolver::prepare(tree, ram.len() as u64, client, Arc::clone(&region), 16)
+            .unwrap();
+    assert_eq!(resolver.retry_policy(), RamRestoreRetryPolicy::default());
+
+    let started = Instant::now();
+    let res = resolver.on_missing(0, EXTENT_PAGE_SIZE);
+    let elapsed = started.elapsed();
+    let stats_after_fault = daemon.cache_stats();
+    if let Err(err) = res {
+        panic!(
+            "on_missing failed during {outage_window:?} store outage after {elapsed:?} \
+             (retries={}, get_range_calls={}, quota_denials={}): {err:?}",
+            resolver.counters().retries,
+            backing.get_range_calls(),
+            stats_after_fault.quota_denials,
+        );
+    }
+
+    assert_eq!(
+        stats_after_fault.quota_denials, 0,
+        "pager must never answer QuotaExceeded during a recoverable store outage"
+    );
+    assert!(
+        elapsed >= outage_window,
+        "fault returned before outage window elapsed ({elapsed:?} < {outage_window:?})"
+    );
+    assert_eq!(&region.image()[0..unit], &ram[0..unit]);
+    let retries = resolver.counters().retries;
+    assert!(retries >= 1, "expected >= 1 retry across outage window");
+    assert_eq!(backing.get_range_calls(), retries + 1);
+    println!(
+        "outage_window={outage_window:?} elapsed={elapsed:?} retries={retries} quota_denials={}",
+        stats_after_fault.quota_denials
+    );
+
+    // Fault unit 1 cleanly afterward and verify the full guest image.
+    resolver.on_missing(unit as u64, EXTENT_PAGE_SIZE).unwrap();
+    assert_eq!(region.image(), ram);
+    assert_eq!(daemon.cache_stats().quota_denials, 0);
+
+    drop(resolver);
+    daemon.shutdown();
+}
+
+#[test]
+fn ram_restore_pager_restart_with_different_fetch_unit() {
+    let tmp = TempDir::new("restart-unit-change");
+    let old_unit = 64 * 1024usize;
+    let new_unit = 256 * 1024usize;
+    let store_dir = tmp.path().join("store");
+    let cache_dir = tmp.path().join("cache");
+    let sock_path = tmp.path().join("pager.sock");
+    let backing = Arc::new(CountingStore::new(
+        LocalDirStore::open(&store_dir).expect("open store"),
+    ));
+    let job = JobId::new(42, 12);
+    let daemon1 = start_daemon_on(&cache_dir, &sock_path, old_unit, Arc::clone(&backing), job);
+
+    // One 256 KiB blob run: warm [0..64K) under old_unit = 64 KiB, then restart pager with
+    // new_unit = 256 KiB. Recover resets presence to empty while keeping the inode; faulting
+    // [64K..68K) fetches the full 256 KiB unit and returns [0..256K), and on_missing must place
+    // ONLY [64K..256K) without touching guest writes in [0..64K).
+    let ram = non_zero_pattern(new_unit, 99);
+    let (tree, _) = ExtentTree::write_full(backing.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+    let ExtentSource::Blob { blob_id, .. } = tree.all_runs()[0].source else {
+        panic!("expected Blob run");
+    };
+
+    daemon1
+        .cache()
+        .prefetch_range(blob_id, 0, old_unit as u64)
+        .unwrap();
+    let blob_path = daemon1.cache().blob_file_path(&blob_id).unwrap();
+    let ino_before = fs::metadata(&blob_path).unwrap().ino();
+    backing.reset_counters();
+
+    let client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let region = Arc::new(TestRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+    let (plan, resolver) =
+        RamRestoreResolver::prepare(tree, ram.len() as u64, client, Arc::clone(&region), 16)
+            .unwrap();
+    assert_eq!(plan.resident_bytes(), old_unit as u64);
+
+    let guest_dirty = vec![0xE7u8; 4096];
+    region.write_guest_bytes(4096, &guest_dirty);
+    let ops_before = region.ops().len();
+
+    daemon1.shutdown();
+    drop(daemon1);
+    let daemon2 = start_daemon_on(&cache_dir, &sock_path, new_unit, Arc::clone(&backing), job);
+
+    resolver
+        .on_missing(old_unit as u64, EXTENT_PAGE_SIZE)
+        .unwrap();
+
+    // Same cache file inode kept across fetch_unit_bytes change.
+    assert_eq!(fs::metadata(&blob_path).unwrap().ino(), ino_before);
+    assert!(daemon2.cache().is_pinned(&blob_id));
+    assert_eq!(resolver.counters().retries, 1);
+    // Only the missing [64K..256K) tail was placed; [0..64K) was not re-placed or overwritten.
+    assert_eq!(
+        &region.ops()[ops_before..],
+        &[RecordedOp::MapPiece {
+            image_offset: old_unit as u64,
+            file_offset: old_unit as u64,
+            len: (new_unit - old_unit) as u64,
+        }]
+    );
+    let img = region.image();
+    assert_eq!(&img[0..4096], &ram[0..4096]);
+    assert_eq!(&img[4096..8192], &guest_dirty[..]);
+    assert_eq!(&img[8192..old_unit], &ram[8192..old_unit]);
+    assert_eq!(&img[old_unit..new_unit], &ram[old_unit..new_unit]);
+
+    drop(resolver);
+    daemon2.shutdown();
+}
+
+#[test]
+fn fetched_image_ranges_are_resident_in_the_plan_over_real_daemon() {
+    let tmp = TempDir::new("fetch-ranges");
+    let unit = DEFAULT_FETCH_UNIT;
+    let (backing, daemon, sock_path, job) = setup_daemon(&tmp, unit);
+
+    // [0..256K) zero, [256K..320K) data, [320K..512K) zero, [512K..1536K) data (4 fetch units),
+    // [1536K..1792K) zero.
+    let mut ram = vec![0u8; 7 * unit];
+    ram[unit..unit + 64 * 1024].copy_from_slice(&non_zero_pattern(64 * 1024, 20));
+    ram[2 * unit..6 * unit].copy_from_slice(&non_zero_pattern(4 * unit, 21));
+    let (tree, _) = ExtentTree::write_full(backing.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+    attach_leaf_manifests(backing.as_ref(), &tree);
+    let multi_run = tree
+        .all_runs()
+        .into_iter()
+        .find(|r| r.guest_offset == (2 * unit) as u64)
+        .unwrap();
+    let ExtentSource::Blob {
+        blob_id: multi_blob,
+        blob_offset: 0,
+    } = multi_run.source
+    else {
+        panic!("expected 4-unit Blob run at blob_offset 0");
+    };
+    backing.reset_counters();
+
+    // One page in the third unit of the 4-unit run, and a zero page.
+    let mut client = PagerClient::connect_unix(job, &sock_path).unwrap();
+    let ranges = [
+        ((4 * unit) as u64 + 8192, EXTENT_PAGE_SIZE),
+        (0, EXTENT_PAGE_SIZE),
+    ];
+    let fetched = fetch_image_ranges(&tree, &ranges, &mut client).unwrap();
+    assert_eq!(
+        fetched,
+        FetchedImageRanges {
+            requests: 1,
+            blob_bytes: EXTENT_PAGE_SIZE
+        }
+    );
+    assert_eq!(backing.get_calls(), 0);
+    assert_eq!(
+        backing.ranges_fetched(),
+        vec![(multi_blob, (2 * unit) as u64, unit)]
+    );
+    assert!(client.held_pins().contains(&multi_blob));
+    assert!(daemon.cache().is_pinned(&multi_blob));
+
+    let mut plan = RamRestorePlan::build(&tree, ram.len() as u64, &mut client).unwrap();
+    assert_eq!(plan.resident_bytes(), unit as u64);
+    assert_eq!(
+        plan.missing_ranges(),
+        vec![
+            (unit as u64, 64 * 1024),
+            ((2 * unit) as u64, (2 * unit) as u64),
+            ((5 * unit) as u64, unit as u64),
+        ]
+    );
+    assert_eq!(backing.get_calls(), 0);
+    assert_eq!(backing.get_range_calls(), 1);
+
+    let region = Arc::new(TestRamRegion::new(ram.len(), EXTENT_PAGE_SIZE));
+    plan.apply_resident(&region).unwrap();
+    assert_eq!(
+        &region.image()[4 * unit..5 * unit],
+        &ram[4 * unit..5 * unit]
+    );
+}
+
+#[path = "vivid_snapshot/restore.rs"]
+mod vivid_snapshot;

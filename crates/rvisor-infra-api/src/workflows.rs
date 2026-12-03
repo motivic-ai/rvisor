@@ -23,11 +23,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use rvisor_protocol::{JobRuntime, JobTier, TenantId};
+use rvisor_protocol::{JobId, JobRuntime, JobTier, TenantId};
 
 use crate::http::{HttpRequest, HttpResponse, trim_ascii_ows};
 use crate::json::{JsonObject, JsonValue, parse_json};
-use crate::routes::{ApiState, DEFAULT_TENANT_ID, get_non_null, now_unix_ms, parse_json_u32};
+use crate::routes::{
+    ApiState, DEFAULT_TENANT_ID, get_non_null, now_unix_ms, parse_job_id, parse_json_u32,
+};
 use crate::routes_m5::{parse_json_body_object, require_authenticated};
 use crate::tenancy::AuthIdentity;
 
@@ -187,6 +189,8 @@ pub struct WorkflowStepRecord {
     pub status: WorkflowStepStatus,
     pub output_digest: Option<String>,
     pub error: Option<String>,
+    /// The job that last advanced this attempt, when it said who it was.
+    pub job_id: Option<JobId>,
     pub updated_at_unix_ms: u64,
 }
 
@@ -202,6 +206,9 @@ pub struct WorkflowRun {
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
     pub completed_at_unix_ms: Option<u64>,
+    /// The job driving this run, and how many times a runner has claimed it (0: never).
+    pub runner_job_id: Option<JobId>,
+    pub runner_attempt: u32,
     pub steps: BTreeMap<String, WorkflowStepRecord>,
 }
 
@@ -240,6 +247,7 @@ pub struct StepCheckpointInput {
     pub error: Option<String>,
     pub attempt: Option<u32>,
     pub complete_run: Option<WorkflowRunStatus>,
+    pub job_id: Option<JobId>,
 }
 
 /// Errors returned by [`WorkflowStore`] operations.
@@ -554,6 +562,8 @@ impl WorkflowStore {
             created_at_unix_ms: now_ms,
             updated_at_unix_ms: now_ms,
             completed_at_unix_ms: None,
+            runner_job_id: None,
+            runner_attempt: 0,
             steps: BTreeMap::new(),
         };
 
@@ -755,6 +765,7 @@ impl WorkflowStore {
                     existing.status = input.status;
                     existing.output_digest = normalized_digest;
                     existing.error = input.error;
+                    existing.job_id = input.job_id.or(existing.job_id);
                     existing.updated_at_unix_ms = now_ms;
                     (existing.clone(), true)
                 } else {
@@ -772,6 +783,7 @@ impl WorkflowStore {
                 existing.status = input.status;
                 existing.output_digest = normalized_digest;
                 existing.error = input.error;
+                existing.job_id = input.job_id;
                 existing.updated_at_unix_ms = now_ms;
                 (existing.clone(), true)
             }
@@ -787,6 +799,7 @@ impl WorkflowStore {
                 status: input.status,
                 output_digest: normalized_digest,
                 error: input.error,
+                job_id: input.job_id,
                 updated_at_unix_ms: now_ms,
             };
             run.steps.insert(step_key.to_owned(), rec.clone());
@@ -802,6 +815,70 @@ impl WorkflowStore {
         }
 
         Ok((run.clone(), updated_step))
+    }
+
+    /// Record `job_id` as the runner of a run. The attempt must be higher than the recorded one
+    /// (0 for a run nobody claimed), so a first claim is 1 or more and a takeover may skip
+    /// numbers. Repeating the current claim changes nothing. The id is the caller's word: it is
+    /// not looked up, and need not name a job that exists or belongs to the tenant.
+    pub fn claim_runner(
+        &self,
+        tenant_id: TenantId,
+        workflow_name: &str,
+        run_id: &str,
+        job_id: JobId,
+        attempt: u32,
+        now_ms: u64,
+    ) -> Result<WorkflowRun, WorkflowError> {
+        validate_workflow_name(workflow_name)?;
+        validate_run_id(run_id)?;
+        if attempt == 0 {
+            return Err(WorkflowError::InvalidInput(
+                "`attempt` must be >= 1".to_owned(),
+            ));
+        }
+
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(run) = guard
+            .runs
+            .get_mut(&(tenant_id, workflow_name.to_owned()))
+            .and_then(|m| m.get_mut(run_id))
+        else {
+            return Err(WorkflowError::NotFound(format!(
+                "workflow run `{run_id}` not found"
+            )));
+        };
+        if run.status.is_terminal() {
+            return Err(WorkflowError::Conflict {
+                code: "run_terminal",
+                message: format!(
+                    "cannot claim terminal workflow run `{run_id}` (status `{}`)",
+                    run.status.as_str()
+                ),
+            });
+        }
+        if attempt < run.runner_attempt {
+            return Err(WorkflowError::Conflict {
+                code: "stale_runner_attempt",
+                message: format!(
+                    "runner attempt {attempt} is less than recorded attempt {}",
+                    run.runner_attempt
+                ),
+            });
+        }
+        if attempt == run.runner_attempt {
+            if run.runner_job_id != Some(job_id) {
+                return Err(WorkflowError::Conflict {
+                    code: "runner_conflict",
+                    message: format!("runner attempt {attempt} is held by another job"),
+                });
+            }
+            return Ok(run.clone());
+        }
+        run.runner_job_id = Some(job_id);
+        run.runner_attempt = attempt;
+        run.updated_at_unix_ms = now_ms;
+        Ok(run.clone())
     }
 }
 
@@ -992,6 +1069,7 @@ fn parse_workflow_runtime(raw: &str) -> Result<JobRuntime, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "rvisor" => Ok(JobRuntime::Rvisor),
         "bare" => Ok(JobRuntime::Bare),
+        "vivid" => Err("runtime `vivid` is reserved and not yet implemented".to_owned()),
         other => Err(format!(
             "invalid `runtime` `{other}`: expected `rvisor` or `bare`"
         )),
@@ -1002,6 +1080,7 @@ const fn job_runtime_to_str(runtime: JobRuntime) -> &'static str {
     match runtime {
         JobRuntime::Rvisor => "rvisor",
         JobRuntime::Bare => "bare",
+        JobRuntime::Vivid => "vivid",
     }
 }
 
@@ -1104,6 +1183,17 @@ pub(crate) fn dispatch_workflows(
         },
         [name, "runs", run_id, "cancel"] => match req.method.as_str() {
             "POST" => handle_cancel_run(req, name, run_id, auth, state),
+            _ => HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use POST",
+            )
+            .with_header("Allow", "POST"),
+        },
+        [name, "runs", run_id, "runner"] => match req.method.as_str() {
+            "POST" => handle_claim_runner(req, name, run_id, auth, state),
             _ => HttpResponse::error(
                 true,
                 405,
@@ -1651,6 +1741,48 @@ fn handle_cancel_run(
     }
 }
 
+fn handle_claim_runner(
+    req: &HttpRequest,
+    name: &str,
+    run_id: &str,
+    auth: AuthIdentity,
+    state: &ApiState,
+) -> HttpResponse {
+    let obj = match parse_json_body_object(req) {
+        Ok(o) => o,
+        Err(msg) => return bad_request(&msg),
+    };
+    let body_tid = match parse_body_tenant_id(&obj) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let tenant_id = match resolve_tenant(auth, req, body_tid) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let job_id = match get_non_null(&obj, "job_id").and_then(JsonValue::as_str) {
+        Some(raw) => match parse_job_id(raw) {
+            Ok(id) => id,
+            Err(msg) => return bad_request(&msg),
+        },
+        None => return bad_request("missing or non-string required field `job_id`"),
+    };
+    let attempt = match get_non_null(&obj, "attempt").map(|v| parse_json_u32(v, "attempt")) {
+        Some(Ok(0)) => return bad_request("`attempt` must be >= 1"),
+        Some(Ok(n)) => n,
+        Some(Err(msg)) => return bad_request(&msg),
+        None => return bad_request("missing required field `attempt`"),
+    };
+
+    match state
+        .workflows
+        .claim_runner(tenant_id, name, run_id, job_id, attempt, now_unix_ms())
+    {
+        Ok(run) => HttpResponse::json(200, "OK", &workflow_run_to_json(&run)),
+        Err(err) => workflow_error_response(err),
+    }
+}
+
 fn handle_record_step(
     req: &HttpRequest,
     name: &str,
@@ -1728,12 +1860,22 @@ fn handle_record_step(
         None => None,
     };
 
+    let job_id = match get_non_null(&obj, "job_id") {
+        Some(v) => match v.as_str().map(parse_job_id) {
+            Some(Ok(id)) => Some(id),
+            Some(Err(msg)) => return bad_request(&msg),
+            None => return bad_request("`job_id` must be a job id string"),
+        },
+        None => None,
+    };
+
     let input = StepCheckpointInput {
         status,
         output_digest,
         error,
         attempt,
         complete_run,
+        job_id,
     };
 
     match state
@@ -1915,6 +2057,9 @@ fn workflow_step_to_json(step: &WorkflowStepRecord) -> JsonValue {
     if let Some(ref e) = step.error {
         obj.insert("error".into(), JsonValue::from(e.as_str()));
     }
+    if let Some(job_id) = step.job_id {
+        obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
+    }
     obj.insert(
         "updated_at_unix_ms".into(),
         JsonValue::from(step.updated_at_unix_ms),
@@ -1948,6 +2093,10 @@ fn workflow_run_to_json(run: &WorkflowRun) -> JsonValue {
     );
     if let Some(ts) = run.completed_at_unix_ms {
         obj.insert("completed_at_unix_ms".into(), JsonValue::from(ts));
+    }
+    if let Some(job_id) = run.runner_job_id {
+        obj.insert("runner_job_id".into(), JsonValue::from(job_id.to_string()));
+        obj.insert("runner_attempt".into(), JsonValue::from(run.runner_attempt));
     }
     let steps: Vec<JsonValue> = run.steps.values().map(workflow_step_to_json).collect();
     obj.insert("steps".into(), JsonValue::Array(steps));
@@ -2066,6 +2215,8 @@ mod tests {
             assert_eq!(parse_workflow_runtime(s).unwrap(), rt);
         }
         assert!(parse_workflow_runtime("vm").is_err());
+        let reserved = parse_workflow_runtime("vivid").unwrap_err();
+        assert!(reserved.contains("`vivid` is reserved"), "{reserved}");
     }
 
     #[test]
@@ -2100,6 +2251,7 @@ mod tests {
                     error: None,
                     attempt: Some(1),
                     complete_run: None,
+                    job_id: None,
                 },
                 1_010,
             )
@@ -2117,6 +2269,7 @@ mod tests {
                     error: None,
                     attempt: Some(1),
                     complete_run: None,
+                    job_id: None,
                 },
                 1_011,
             )
@@ -2134,6 +2287,7 @@ mod tests {
                     error: None,
                     attempt: Some(1),
                     complete_run: None,
+                    job_id: None,
                 },
                 1_012,
             )
@@ -2154,6 +2308,7 @@ mod tests {
                     error: None,
                     attempt: Some(1),
                     complete_run: None,
+                    job_id: None,
                 },
                 1_013,
             )
@@ -2173,6 +2328,7 @@ mod tests {
                 error: None,
                 attempt: Some(1),
                 complete_run: None,
+                job_id: None,
             },
             1_014,
         );
@@ -2191,6 +2347,7 @@ mod tests {
                     error: Some("transient".to_owned()),
                     attempt: Some(2),
                     complete_run: None,
+                    job_id: None,
                 },
                 1_015,
             )
@@ -2207,6 +2364,7 @@ mod tests {
                 error: None,
                 attempt: Some(1),
                 complete_run: None,
+                job_id: None,
             },
             1_016,
         );
@@ -2231,6 +2389,7 @@ mod tests {
                     error: None,
                     attempt: Some(1),
                     complete_run: Some(WorkflowRunStatus::Succeeded),
+                    job_id: None,
                 },
                 1_020,
             )
@@ -2249,6 +2408,7 @@ mod tests {
                 error: None,
                 attempt: Some(1),
                 complete_run: None,
+                job_id: None,
             },
             1_021,
         );
@@ -2259,6 +2419,94 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn runs_and_steps_carry_the_jobs_that_drove_them() {
+        let store = WorkflowStore::new();
+        store
+            .create_workflow(10, sample_input("etl"), 1_000)
+            .expect("create");
+        let (run, _) = store.start_run(10, "etl", None, 1_001).expect("start");
+        assert_eq!((run.runner_job_id, run.runner_attempt), (None, 0));
+        let run_id = run.run_id.as_str();
+        let (a, b) = (JobId::new(0, 7), JobId::new(0, 9));
+        let conflict = |res: Result<WorkflowRun, WorkflowError>| match res {
+            Err(WorkflowError::Conflict { code, .. }) => code,
+            other => panic!("expected a conflict, got {other:?}"),
+        };
+
+        // A first claim, its repeat, and a second job at the same attempt.
+        let claimed = store.claim_runner(10, "etl", run_id, a, 1, 1_002).unwrap();
+        assert_eq!(
+            (
+                claimed.runner_job_id,
+                claimed.runner_attempt,
+                claimed.updated_at_unix_ms
+            ),
+            (Some(a), 1, 1_002)
+        );
+        assert_eq!(
+            store.claim_runner(10, "etl", run_id, a, 1, 1_003).unwrap(),
+            claimed
+        );
+        assert_eq!(
+            conflict(store.claim_runner(10, "etl", run_id, b, 1, 1_003)),
+            "runner_conflict"
+        );
+        assert!(matches!(
+            store.claim_runner(10, "etl", run_id, b, 0, 1_003),
+            Err(WorkflowError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.claim_runner(10, "etl", "run-missing", b, 1, 1_003),
+            Err(WorkflowError::NotFound(_))
+        ));
+
+        // A takeover, after which the first runner's claim is stale.
+        let taken = store.claim_runner(10, "etl", run_id, b, 2, 1_004).unwrap();
+        assert_eq!((taken.runner_job_id, taken.runner_attempt), (Some(b), 2));
+        assert_eq!(
+            conflict(store.claim_runner(10, "etl", run_id, a, 1, 1_005)),
+            "stale_runner_attempt"
+        );
+
+        let record = |status, attempt, job_id, complete_run| {
+            store
+                .record_step(
+                    10,
+                    "etl",
+                    run_id,
+                    "fetch",
+                    StepCheckpointInput {
+                        status,
+                        output_digest: None,
+                        error: None,
+                        attempt: Some(attempt),
+                        complete_run,
+                        job_id,
+                    },
+                    1_010,
+                )
+                .map(|(run, step)| (run, step.job_id))
+        };
+        use WorkflowStepStatus::{Running, Succeeded};
+        // The job that starts an attempt is recorded; a later write without one keeps it.
+        assert_eq!(record(Running, 1, Some(a), None).unwrap().1, Some(a));
+        assert_eq!(record(Succeeded, 1, None, None).unwrap().1, Some(a));
+        // The first commit wins: the same result from another job replays and changes nothing.
+        assert_eq!(record(Succeeded, 1, Some(b), None).unwrap().1, Some(a));
+        // A new attempt belongs to whoever made it, or to nobody named.
+        assert_eq!(record(Running, 2, Some(b), None).unwrap().1, Some(b));
+        assert_eq!(record(Running, 3, None, None).unwrap().1, None);
+
+        let (done, _) = record(Succeeded, 3, Some(b), Some(WorkflowRunStatus::Succeeded)).unwrap();
+        assert_eq!(done.steps["fetch"].job_id, Some(b));
+        assert_eq!((done.runner_job_id, done.runner_attempt), (Some(b), 2));
+        assert_eq!(
+            conflict(store.claim_runner(10, "etl", run_id, b, 3, 1_020)),
+            "run_terminal"
+        );
     }
 
     #[test]
@@ -2299,6 +2547,7 @@ mod tests {
                         error: None,
                         attempt: Some(1),
                         complete_run: None,
+                        job_id: None,
                     },
                     100,
                 )
@@ -2315,6 +2564,7 @@ mod tests {
                 error: None,
                 attempt: Some(1),
                 complete_run: None,
+                job_id: None,
             },
             100,
         );

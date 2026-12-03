@@ -18,9 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rvisor_protocol::{
     AdmitDecision, Attempt, BlobClass, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader,
-    HashAlgorithm, JobId, JobLimits, JoinResponse, LeaderTerm, LeaseTerm, PROTOCOL_VERSION,
-    PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnBatch, SpawnItem, SpawnMode,
-    SpawnSource, TerminateRequest, TerminateStatus, WorkerMessage,
+    HashAlgorithm, JobId, JobLimits, JobRuntime, JoinResponse, LeaderTerm, LeaseTerm,
+    PROTOCOL_VERSION, PlacementEpoch, RECORD_VERSION, ReadyOutcome, RefusalReason, SpawnBatch,
+    SpawnItem, SpawnMode, SpawnSource, TerminateRequest, TerminateStatus, WorkerMessage,
 };
 use rvisor_warden_control::{ControlCommand, WardenControlServer};
 
@@ -144,6 +144,8 @@ fn fake_warden_522_helper() {
                     attempt: start.attempt,
                     exit_code: 9,
                     exited_at_unix_ms: now_unix_ms(),
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
                 };
                 write_exit_journal_atomic(&exit_journal, &rec);
                 let _ = server.notify_exited(rec);
@@ -281,6 +283,7 @@ fn make_spawn_item(job_id: JobId, epoch: PlacementEpoch, req_seed: u64) -> Spawn
         epoch,
         tenant_id: 1,
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         source: SpawnSource::ColdBoot {
             spec: BlobId::new(
                 BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -292,6 +295,8 @@ fn make_spawn_item(job_id: JobId, epoch: PlacementEpoch, req_seed: u64) -> Spawn
             memory_mib: 256,
         },
         deadline_unix_ms: now_unix_ms() + 60_000,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     }
 }
 

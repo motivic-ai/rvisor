@@ -1,7 +1,7 @@
 //! Interface and routing table for a sandbox (`lo`, `eth0`, IPv4/IPv6 addresses and routes).
 //!
 //! All state is plain owned data supporting mutable updates, deterministic binary
-//! snapshot/restore, and clone renumbering (assigning a new [`SandboxId`] updates
+//! snapshot/restore, and clone renumbering (assigning a new [`JobId`] updates
 //! `eth0`'s IPv6 address, MAC, and routes while preserving loopback and the fixed
 //! local IPv4 address).
 
@@ -13,8 +13,8 @@ use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{AF_INET, AF_INET6, AF_UNSPEC, SandboxEpoch, SnapshotError, net_errno};
 use crate::addr::{
-    DEFAULT_LOCAL_IPV4_PREFIX_LEN, DEFAULT_PRIVATE_IPV6_PREFIX_LEN, Ipv6Prefix48, LOOPBACK_IPV4,
-    LOOPBACK_IPV4_PREFIX_LEN, LOOPBACK_IPV6, LOOPBACK_IPV6_PREFIX_LEN, SandboxId,
+    DEFAULT_LOCAL_IPV4_PREFIX_LEN, DEFAULT_PRIVATE_IPV6_PREFIX_LEN, Ipv6Prefix48, JobId,
+    LOOPBACK_IPV4, LOOPBACK_IPV4_PREFIX_LEN, LOOPBACK_IPV6, LOOPBACK_IPV6_PREFIX_LEN,
     SandboxNetworkIdentity,
 };
 
@@ -833,14 +833,14 @@ impl InterfaceTable {
 
     /// Renumber `eth0` and routing table entries for a cloned sandbox.
     ///
-    /// Updates `eth0`'s sandbox IPv6 address and MAC address to match `new_sandbox_id`,
+    /// Updates `eth0`'s sandbox IPv6 address and MAC address to match `new_job_id`,
     /// rewrites IPv6 routes referencing the old sandbox IPv6 address, preserves loopback,
     /// fixed local IPv4, and any netlink-configured addresses/routes/rules, and bumps the
     /// sandbox epoch.
-    pub fn renumber_for_clone(&mut self, new_sandbox_id: SandboxId) {
+    pub fn renumber_for_clone(&mut self, new_job_id: JobId) {
         self.with_materialized_mut(|this| {
             let old_ipv6 = this.identity.ipv6_addr;
-            this.identity.renumber_for_clone(new_sandbox_id);
+            this.identity.renumber_for_clone(new_job_id);
             let new_ipv6 = this.identity.ipv6_addr;
             let new_mac = this.identity.mac;
 
@@ -902,10 +902,10 @@ impl InterfaceTable {
     }
 
     /// Restore in Clone mode: restores all interfaces and routes, then renumbers `eth0` IPv6,
-    /// MAC, and IPv6 route entries to `new_sandbox_id`.
-    pub fn restore_clone(snap: &InterfaceTableSnapshot, new_sandbox_id: SandboxId) -> Self {
+    /// MAC, and IPv6 route entries to `new_job_id`.
+    pub fn restore_clone(snap: &InterfaceTableSnapshot, new_job_id: JobId) -> Self {
         let mut table = Self::restore_resume(snap);
-        table.renumber_for_clone(new_sandbox_id);
+        table.renumber_for_clone(new_job_id);
         table
     }
 
@@ -1490,7 +1490,7 @@ impl InterfaceTableSnapshot {
         let mut out = Vec::with_capacity(512);
         out.extend_from_slice(&IFACE_SNAP_MAGIC);
         out.extend_from_slice(&IFACE_SNAP_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.identity.sandbox_id.to_be_bytes());
+        out.extend_from_slice(&self.identity.job_id.to_be_bytes());
         out.extend_from_slice(&self.identity.private_prefix.octets());
         out.extend_from_slice(&self.identity.control_prefix.octets());
         out.extend_from_slice(&self.identity.local_ipv4.octets());
@@ -1558,18 +1558,13 @@ impl InterfaceTableSnapshot {
             return Err(SnapshotError::UnsupportedVersion(version));
         }
 
-        let sandbox_id = SandboxId::from_be_bytes(cur.read_array::<10>()?);
+        let job_id = JobId::from_be_bytes(cur.read_array::<10>()?);
         let private_prefix = Ipv6Prefix48(cur.read_array::<6>()?);
         let control_prefix = Ipv6Prefix48(cur.read_array::<6>()?);
         let local_ipv4 = Ipv4Addr::from(cur.read_array::<4>()?);
         let epoch = SandboxEpoch(cur.read_u64()?);
-        let identity = SandboxNetworkIdentity::new(
-            sandbox_id,
-            private_prefix,
-            control_prefix,
-            local_ipv4,
-            epoch,
-        );
+        let identity =
+            SandboxNetworkIdentity::new(job_id, private_prefix, control_prefix, local_ipv4, epoch);
 
         let next_ifindex = cur.read_u32()?;
         let generation = cur.read_u64()?;

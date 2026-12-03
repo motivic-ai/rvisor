@@ -524,6 +524,58 @@ fn poll_and_epoll_rdnorm_wrnorm_nonblocking_and_blocking_dual_arch() {
 }
 
 #[test]
+fn ppoll_reports_emfile_at_external_pin_limit() {
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        let (rfd, wfd) = env.pipe2(0);
+        let entries = env.put(
+            &[
+                encode_pollfd(rfd as i32, PollEvents::IN.bits() as u16),
+                encode_pollfd(wfd as i32, PollEvents::OUT.bits() as u16),
+            ]
+            .concat(),
+        );
+        let timeout = env.put(&encode_timespec(0, 0));
+        let pinned = env
+            .fds
+            .get_and_pin(&env.thread, env.vfs.file_table(), wfd)
+            .unwrap();
+        env.vfs.file_table().set_external_pins_for_test(
+            &env.thread.pin(),
+            pinned.handle(),
+            (1 << 31) - 1,
+        );
+        let result = env.call("ppoll", &[entries, 2, timeout, 0, 8]);
+        env.vfs
+            .file_table()
+            .set_external_pins_for_test(&env.thread.pin(), pinned.handle(), 2);
+        env.vfs.unpin_file(&env.thread, pinned);
+        assert_eq!(result, SyscallOutcome::Error(Errno::EMFILE));
+
+        let reader = env
+            .fds
+            .get_and_pin(&env.thread, env.vfs.file_table(), rfd)
+            .unwrap();
+        assert_eq!(
+            env.vfs
+                .file_table()
+                .pin_counts(&env.thread.pin(), reader.handle())
+                .unwrap()
+                .external_pins,
+            2
+        );
+        env.vfs.unpin_file(&env.thread, reader);
+        env.close_fd(wfd);
+        assert_eq!(env.ok("ppoll", &[entries + 8, 1, timeout, 0, 8]), 1);
+        assert_eq!(
+            decode_pollfd_revents(&env.get(entries + 8, 8)),
+            PollEvents::NVAL.bits() as u16
+        );
+        env.close_fd(rfd);
+    }
+}
+
+#[test]
 fn ppoll_null_fds_timeout_writeback_and_sigmask_blocks_signal_dual_arch() {
     for arch in ARCHES {
         let mut env = Env::new(arch);

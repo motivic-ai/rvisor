@@ -24,7 +24,6 @@ mod linux_x86_64 {
     use rvisor_warden::guestfs_bridge::parse_blob_id_hex;
     use rvisor_warden::image::ResolvedColdBoot;
     use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
-    use rvisor_warden_guestfs::format_job_id;
     use rvisor_warden_snapshot::{CaptureOptions, RestoreOptions};
 
     const PAGE_SIZE: usize = 4096;
@@ -689,7 +688,7 @@ mod linux_x86_64 {
             "cloned guest should read resolved cloned outcome from original snap_fd:\n{clone_out}"
         );
         assert!(
-            clone_out.contains(&format!("job_id {}", format_job_id(clone_job))),
+            clone_out.contains(&format!("job_id {}", clone_job)),
             "cloned guest should see new clone job_id:\n{clone_out}"
         );
         assert!(

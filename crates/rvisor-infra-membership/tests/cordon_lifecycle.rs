@@ -23,6 +23,8 @@ fn sample_probe(reclaimable: bool) -> HostProbe {
         total_memory_mib: 16_384,
         total_cpu_millis: 8_000,
         has_kvm: true,
+        vivid: false,
+        vivid_partial_restore: false,
         reclaimable,
         reclaim_notice_ms: if reclaimable { 120_000 } else { 0 },
         gpu_count: 0,
@@ -41,6 +43,7 @@ fn sample_join(identity: &str, port: u16, reclaimable: bool) -> JoinRequest {
         max_protocol_version: PROTOCOL_VERSION,
         identity: identity.into(),
         listen_addr: format!("127.0.0.1:{port}"),
+        tunnel_addr: String::new(),
         probe: sample_probe(reclaimable),
     }
 }
@@ -372,6 +375,7 @@ fn cordoned_status_survives_snapshot_and_restore_round_trip() {
         negotiated_protocol_version: PROTOCOL_VERSION,
         identity: "snap-cordoned-w1".into(),
         listen_addr: "127.0.0.1:43010".into(),
+        tunnel_addr: String::new(),
         probe: sample_probe(false),
         locality: Locality::new("us-west-2", "us-west-2a", "vpc-snap"),
         lease_duration_ms: 30_000,

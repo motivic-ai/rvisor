@@ -3,22 +3,25 @@
 use rvisor_protocol::{
     AdmitDecision, AffinityHint, Attempt, BlobClass, BlobId, BlobTag, CancelRequest,
     CancelResponse, CancelStatus, CreateFlags, CreateMode, DEFAULT_FRAME_VERSION, DrainRequest,
-    DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, HashAlgorithm, HostArch,
-    HostProbe, JobCreateRequest, JobId, JobKind, JobLimits, JobRuntime, JobTier, JoinRequest,
-    JoinResponse, LeaderTerm, LeaseTerm, MAX_FRAME_PAYLOAD_LEN, MIN_SUPPORTED_PROTOCOL_VERSION,
+    DrainResponse, ExitReason, ExitRecord, ExitReport, FrameHeader, GpuClass, GpuSlotClass,
+    HashAlgorithm, HostArch, HostProbe, JOIN_GPU_CLASSES_VERSION, JobCreateRequest, JobId, JobKind,
+    JobLimits, JobRuntime, JobTier, JoinRequest, JoinResponse, LeaderTerm, LeaseTerm,
+    LifecycleEvent, MAX_AGENT_INFO_STRING_LEN, MAX_FRAME_PAYLOAD_LEN, MAX_MESH_MEMBERSHIPS,
+    MAX_QUIESCE_TIMEOUT_MS, MESH_ID_BIT, MIN_SUPPORTED_PROTOCOL_VERSION,
     MIN_SUPPORTED_RECORD_VERSION, PROTOCOL_VERSION, PlacementEpoch, PlacementKind, PlacementRecord,
     PreemptionOutcome, RECORD_VERSION, ReadyOutcome, RefusalReason, SPAWN_BARE_PROTOCOL_VERSION,
     SPAWN_TENANT_PROTOCOL_VERSION, SnapshotMode, SnapshotParts, SpawnAdmitReply, SpawnBatch,
     SpawnItem, SpawnMode, SpawnReadyEvent, SpawnSource, TerminateRequest, TerminateResponse,
     TerminateStatus, WardenControlMessage, WardenSnapshot, WardenSnapshotCommitted,
     WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate, WireError,
-    WorkerMessage, deterministic_cron_firing_id, is_supported_record_version, is_supported_version,
-    negotiate_protocol_version,
+    WorkerMessage, canonical_mesh_ids, deterministic_cron_firing_id, is_supported_record_version,
+    is_supported_version, negotiate_protocol_version, validate_mesh_ids,
 };
 
 #[test]
-fn create_record_fixed_192_bytes_and_flags() {
-    assert_eq!(JobCreateRequest::WIRE_LEN, 192);
+fn create_record_fixed_256_bytes_and_flags() {
+    assert_eq!(JobCreateRequest::WIRE_LEN, 256);
+    assert_eq!(MAX_MESH_MEMBERSHIPS, 4);
     assert!(is_supported_version(PROTOCOL_VERSION));
     assert!(!is_supported_version(0));
     assert!(!is_supported_version(PROTOCOL_VERSION + 1));
@@ -58,10 +61,14 @@ fn create_record_fixed_192_bytes_and_flags() {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 17,
+        mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 2, 0, 0],
+        attribution_id: [0xCD; 16],
+        origin_request_id: [0; 16],
     };
 
     let bytes = req.encode().unwrap();
-    assert_eq!(bytes.len(), 192);
+    assert_eq!(bytes.len(), 256);
     assert_eq!(JobCreateRequest::decode(&bytes).unwrap(), req);
 
     // The on-demand tier keeps discriminant 0 and stays the default.
@@ -107,14 +114,24 @@ fn create_record_fixed_192_bytes_and_flags() {
     let rbytes = resume.encode().unwrap();
     assert_eq!(JobCreateRequest::decode(&rbytes).unwrap(), resume);
 
-    // Byte 146 is the runtime: `rvisor` (0), `bare` (1), and anything else is refused.
+    // Byte 146 is the runtime: `rvisor` (0), `bare` (1), `vivid` (2), and anything else is refused.
     assert_eq!(rbytes[146], JobRuntime::Rvisor as u8);
     assert_eq!(JobRuntime::Rvisor as u8, 0);
     assert_eq!(JobRuntime::Bare as u8, 1);
+    assert_eq!(JobRuntime::Vivid as u8, 2);
     assert_eq!(JobRuntime::default(), JobRuntime::Rvisor);
     assert_eq!(JobRuntime::Rvisor.as_str(), "rvisor");
     assert_eq!(JobRuntime::Bare.as_str(), "bare");
-    for value in [2u8, 0x7F, 0xFF] {
+    assert_eq!(JobRuntime::Vivid.as_str(), "vivid");
+    // A vivid job has a snapshot, so it round-trips as a create and as a resume.
+    for vivid_bytes in [bytes, rbytes] {
+        let mut vivid_bytes = vivid_bytes;
+        vivid_bytes[146] = JobRuntime::Vivid as u8;
+        let vivid = JobCreateRequest::decode(&vivid_bytes).unwrap();
+        assert_eq!(vivid.runtime, JobRuntime::Vivid);
+        assert_eq!(vivid.encode().unwrap(), vivid_bytes);
+    }
+    for value in [3u8, 0x7F, 0xFF] {
         let mut unknown_runtime = rbytes;
         unknown_runtime[146] = value;
         assert_eq!(
@@ -168,18 +185,15 @@ fn create_record_fixed_192_bytes_and_flags() {
     ));
 
     // Reserved bytes must be zero.
-    let mut dirty = rbytes;
-    dirty[147] = 1;
-    assert_eq!(
-        JobCreateRequest::decode(&dirty),
-        Err(WireError::NonZeroReserved("create_record.reserved"))
-    );
-    let mut dirty = rbytes;
-    dirty[191] = 1;
-    assert_eq!(
-        JobCreateRequest::decode(&dirty),
-        Err(WireError::NonZeroReserved("create_record.reserved"))
-    );
+    for idx in [147usize, 151, 172, 175, 240, 255] {
+        let mut dirty = rbytes;
+        dirty[idx] = 1;
+        assert_eq!(
+            JobCreateRequest::decode(&dirty),
+            Err(WireError::NonZeroReserved("create_record.reserved")),
+            "reserved byte {idx}"
+        );
+    }
 }
 
 #[test]
@@ -208,6 +222,10 @@ fn bare_runtime_requires_terminate_preemption_outcome() {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
 
     // Bare + Terminate round-trips cleanly across tiers.
@@ -287,6 +305,10 @@ fn compute_request(
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -338,7 +360,7 @@ fn batch_tier_carries_a_wall_clock_start_deadline_at_bytes_152_to_160() {
     assert!(
         bytes[147..152]
             .iter()
-            .chain(&bytes[160..192])
+            .chain(&bytes[160..256])
             .all(|&b| b == 0)
     );
     let decoded = JobCreateRequest::decode(&bytes).unwrap();
@@ -382,7 +404,7 @@ fn batch_tier_carries_a_wall_clock_start_deadline_at_bytes_152_to_160() {
     );
 
     // The bytes around the field stay reserved.
-    for i in [147usize, 151, 168, 191] {
+    for i in [147usize, 151, 172, 175, 240, 255] {
         let mut b = bytes;
         b[i] = 1;
         assert_eq!(
@@ -393,27 +415,60 @@ fn batch_tier_carries_a_wall_clock_start_deadline_at_bytes_152_to_160() {
 }
 
 #[test]
-fn v1_records_written_before_the_batch_field_still_decode() {
-    // A record from an older build: every byte from 147 on is zero, record version 1.
-    let req = compute_request(JobKind::Sandbox, JobTier::Spot, 0);
-    let mut old = [0u8; JobCreateRequest::WIRE_LEN];
-    old[0..2].copy_from_slice(&1u16.to_le_bytes());
-    old[2] = req.blob_tag.0;
-    old[3] = 0;
-    old[4..8].copy_from_slice(&req.shape_class.to_le_bytes());
-    old[8..16].copy_from_slice(&req.tenant_id.to_le_bytes());
-    old[16..32].copy_from_slice(&req.request_id);
-    old[32..64].copy_from_slice(&req.manifest_digest);
-    old[64..96].copy_from_slice(&req.spec_digest);
-    old[96..100].copy_from_slice(&req.cpu_millis.to_le_bytes());
-    old[100..104].copy_from_slice(&req.memory_mib.to_le_bytes());
-    old[104..112].copy_from_slice(&req.deadline_unix_ms.to_le_bytes());
-    old[112..116].copy_from_slice(&req.flags.raw().to_le_bytes());
-    old[116..120].copy_from_slice(&req.policy_id.to_le_bytes());
-    old[120..136].copy_from_slice(&req.affinity_hint.to_le_bytes());
-    assert_eq!(RECORD_VERSION, 1);
-    assert_eq!(JobCreateRequest::decode(&old).unwrap(), req);
-    assert_eq!(req.encode().unwrap(), old);
+fn version_1_records_are_refused_for_every_record_kind() {
+    assert_eq!(RECORD_VERSION, 2);
+    assert_eq!(MIN_SUPPORTED_RECORD_VERSION, 2);
+    assert!(!is_supported_record_version(1));
+
+    let mut create = compute_request(JobKind::Sandbox, JobTier::Spot, 0);
+    let mut create_bytes = create.encode().unwrap();
+    create_bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        JobCreateRequest::decode(&create_bytes),
+        Err(WireError::UnsupportedVersion(1))
+    );
+    create.record_version = 1;
+    assert_eq!(create.validate(), Err(WireError::UnsupportedVersion(1)));
+    assert_eq!(create.encode(), Err(WireError::UnsupportedVersion(1)));
+
+    let mut placement = PlacementRecord::assigned(
+        JobId::new(1, 2),
+        10,
+        Attempt(1),
+        PlacementEpoch(1),
+        0,
+        0,
+        1_800_000_000_000,
+    );
+    let mut placement_bytes = placement.encode().unwrap();
+    placement_bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        PlacementRecord::decode(&placement_bytes),
+        Err(WireError::UnsupportedVersion(1))
+    );
+    placement.record_version = 1;
+    assert_eq!(placement.encode(), Err(WireError::UnsupportedVersion(1)));
+
+    let mut exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: JobId::new(1, 2),
+        reason: ExitReason::Exited,
+        worker_id: 10,
+        epoch: PlacementEpoch(1),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: 1_800_000_005_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
+    };
+    let mut exit_bytes = exit.encode().unwrap();
+    exit_bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        ExitRecord::decode(&exit_bytes),
+        Err(WireError::UnsupportedVersion(1))
+    );
+    exit.record_version = 1;
+    assert_eq!(exit.encode(), Err(WireError::UnsupportedVersion(1)));
 }
 
 #[test]
@@ -459,6 +514,7 @@ fn placement_and_exit_records_fixed_64_bytes() {
         network_id: 0xDEAD_BEEF,
         egress_block: 0xCAFE_BABE,
         attempt: Attempt(2),
+        placed_at_unix_ms: 1_800_000_001_234,
     };
     let p_bytes = p.encode().unwrap();
     assert_eq!(PlacementRecord::decode(&p_bytes).unwrap(), p);
@@ -472,20 +528,19 @@ fn placement_and_exit_records_fixed_64_bytes() {
         attempt: p.attempt,
         exit_code: 0,
         exited_at_unix_ms: 1_800_000_005_000,
+        cpu_usec_total: 123_456,
+        mem_byte_ms_total: 789_012_345,
     };
     let e_bytes = e.encode().unwrap();
     assert_eq!(ExitRecord::decode(&e_bytes).unwrap(), e);
 }
 
-/// Raising `PROTOCOL_VERSION` must not change a frame built without naming a version: a peer one
-/// version behind reads those before, or without, any negotiation.
+/// Default frames use `PROTOCOL_VERSION` (6); older versions 1..=5 are refused.
 #[test]
-fn default_frames_stay_one_version_behind() {
-    assert_eq!(DEFAULT_FRAME_VERSION, PROTOCOL_VERSION - 1);
-    let previous_build_reads = |frame: &[u8]| {
-        let version = u16::from_le_bytes([frame[4], frame[5]]);
-        (MIN_SUPPORTED_PROTOCOL_VERSION..PROTOCOL_VERSION).contains(&version)
-    };
+fn default_frames_use_protocol_version_6_and_refuse_older() {
+    assert_eq!(DEFAULT_FRAME_VERSION, PROTOCOL_VERSION);
+    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 6);
 
     let terminate = WorkerMessage::TerminateRequest(TerminateRequest {
         leader_term: LeaderTerm(1),
@@ -498,25 +553,20 @@ fn default_frames_stay_one_version_behind() {
     assert_eq!(
         frame,
         terminate
-            .encode_frame_with_version(DEFAULT_FRAME_VERSION, 7)
-            .unwrap()
-    );
-    assert!(previous_build_reads(&frame));
-    assert!(!previous_build_reads(
-        &terminate
             .encode_frame_with_version(PROTOCOL_VERSION, 7)
             .unwrap()
-    ));
+    );
+    assert_eq!(FrameHeader::decode_worker(&frame).unwrap().version, 6);
 
     let ready = WardenControlMessage::Ready;
     let frame = ready.encode_frame(7).unwrap();
     assert_eq!(
         frame,
         ready
-            .encode_frame_with_version(DEFAULT_FRAME_VERSION, 7)
+            .encode_frame_with_version(PROTOCOL_VERSION, 7)
             .unwrap()
     );
-    assert!(previous_build_reads(&frame));
+    assert_eq!(FrameHeader::decode(&frame).unwrap().version, 6);
 }
 
 #[test]
@@ -533,25 +583,29 @@ fn spawn_source_bare_has_its_own_wire_tag() {
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Bare,
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
         tenant_id: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
     };
     let batch = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
         items: vec![item],
     });
-    let frame = batch.encode_frame_with_version(3, 1).unwrap();
+    let frame = batch
+        .encode_frame_with_version(PROTOCOL_VERSION, 1)
+        .unwrap();
     // Header, two terms, count, request id, job id, attempt, epoch, then the source tag.
     let tag_at = FrameHeader::WIRE_LEN + 8 + 8 + 4 + 16 + 10 + 4 + 8;
     assert_eq!(frame[tag_at], 2);
     assert_eq!(WorkerMessage::decode_frame(&frame).unwrap().1, batch);
+    assert_eq!(batch.encode_frame(1).unwrap(), frame);
 
-    // The tag exists from version 3: no older frame is built with it or read with it.
-    assert_eq!(SPAWN_BARE_PROTOCOL_VERSION, 3);
-    assert_eq!(batch.encode_frame(1), Err(WireError::UnsupportedVersion(2)));
-    for version in [1, 2] {
+    assert_eq!(SPAWN_BARE_PROTOCOL_VERSION, PROTOCOL_VERSION);
+    for version in 1u16..PROTOCOL_VERSION {
         assert_eq!(
             batch.encode_frame_with_version(version, 1),
             Err(WireError::UnsupportedVersion(version))
@@ -560,10 +614,7 @@ fn spawn_source_bare_has_its_own_wire_tag() {
         older[4..6].copy_from_slice(&version.to_le_bytes());
         assert_eq!(
             WorkerMessage::decode_frame(&older),
-            Err(WireError::InvalidDiscriminant {
-                field: "spawn_item.source",
-                value: 2
-            })
+            Err(WireError::UnsupportedVersion(version))
         );
     }
     let mut unknown = frame.clone();
@@ -591,9 +642,12 @@ fn spawn_source_image_build_has_its_own_wire_tag() {
             ),
         },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
         tenant_id: 7,
+        environment_id: 3,
+        mesh_ids: [MESH_ID_BIT | 0x10, 0, 0, 0],
     };
     let batch = WorkerMessage::SpawnBatch(SpawnBatch {
         leader_term: LeaderTerm(1),
@@ -654,6 +708,8 @@ fn exit_report_result_wire_layout() {
         attempt: Attempt(1),
         exit_code: 0,
         exited_at_unix_ms: 1_900_000_010_000,
+        cpu_usec_total: 0,
+        mem_byte_ms_total: 0,
     };
     let expected_payload_len = 8 + ExitRecord::WIRE_LEN + BlobId::WIRE_LEN;
 
@@ -722,7 +778,13 @@ fn exit_report_result_wire_layout() {
 }
 
 #[test]
-fn spawn_item_tenant_is_on_the_wire_from_version_3() {
+fn spawn_item_tenant_env_and_meshes_are_on_the_wire_from_version_3() {
+    let mesh_ids = [
+        MESH_ID_BIT | 0x10,
+        MESH_ID_BIT | 0x20,
+        MESH_ID_BIT | 0x30,
+        MESH_ID_BIT | 0x40,
+    ];
     let item = SpawnItem {
         request_id: [4; 16],
         job_id: JobId::new(1, 2),
@@ -730,32 +792,79 @@ fn spawn_item_tenant_is_on_the_wire_from_version_3() {
         epoch: PlacementEpoch(1),
         source: SpawnSource::ColdBoot { spec: BlobId::ZERO },
         mode: SpawnMode::Clone,
+        runtime: JobRuntime::Rvisor,
         limits: JobLimits::default(),
         deadline_unix_ms: 1,
         tenant_id: 0x0123_4567_89AB_CDEF,
+        environment_id: 0x1122_3344,
+        mesh_ids,
     };
-    let batch = |tenant_id| {
+    let batch = |tenant_id, environment_id, mesh_ids| {
         WorkerMessage::SpawnBatch(SpawnBatch {
             leader_term: LeaderTerm(1),
             lease_term: LeaseTerm(1),
-            items: vec![SpawnItem { tenant_id, ..item }],
+            items: vec![SpawnItem {
+                tenant_id,
+                environment_id,
+                mesh_ids,
+                ..item
+            }],
         })
     };
-    assert_eq!(SPAWN_TENANT_PROTOCOL_VERSION, 3);
-    let v3 = batch(item.tenant_id)
-        .encode_frame_with_version(3, 1)
+    assert_eq!(SPAWN_TENANT_PROTOCOL_VERSION, PROTOCOL_VERSION);
+    let v5 = batch(item.tenant_id, item.environment_id, item.mesh_ids)
+        .encode_frame_with_version(PROTOCOL_VERSION, 1)
         .unwrap();
-    let v2 = batch(item.tenant_id)
-        .encode_frame_with_version(2, 1)
-        .unwrap();
-    assert_eq!(v3.len(), v2.len() + 8);
-    assert_eq!(&v3[v3.len() - 8..], &item.tenant_id.to_le_bytes());
+    // 8 bytes tenant_id + 4 bytes environment_id + 32 bytes mesh_ids = 44 bytes at the tail.
+    let tail = &v5[v5.len() - 44..];
+    assert_eq!(&tail[0..8], &item.tenant_id.to_le_bytes());
+    assert_eq!(&tail[8..12], &item.environment_id.to_le_bytes());
+    for (i, m) in mesh_ids.iter().enumerate() {
+        assert_eq!(&tail[12 + i * 8..20 + i * 8], &m.to_le_bytes());
+    }
     assert_eq!(
-        WorkerMessage::decode_frame(&v3).unwrap().1,
-        batch(item.tenant_id)
+        WorkerMessage::decode_frame(&v5).unwrap().1,
+        batch(item.tenant_id, item.environment_id, item.mesh_ids)
     );
-    // A version 2 frame has no tenant: it decodes as tenant 0, byte for byte as before.
-    assert_eq!(WorkerMessage::decode_frame(&v2).unwrap().1, batch(0));
+    // Versions below 5 are refused on both encode and decode.
+    for old_ver in 1u16..PROTOCOL_VERSION {
+        assert_eq!(
+            batch(item.tenant_id, item.environment_id, item.mesh_ids)
+                .encode_frame_with_version(old_ver, 1),
+            Err(WireError::UnsupportedVersion(old_ver))
+        );
+        let mut old_frame = v5.clone();
+        old_frame[4..6].copy_from_slice(&old_ver.to_le_bytes());
+        assert_eq!(
+            WorkerMessage::decode_frame(&old_frame),
+            Err(WireError::UnsupportedVersion(old_ver))
+        );
+    }
+
+    // Non-canonical mesh_ids in SpawnItem are refused on both encode and decode.
+    let bad_forms = [
+        [1, 0, 0, 0],
+        [0, MESH_ID_BIT | 1, 0, 0],
+        [MESH_ID_BIT | 2, MESH_ID_BIT | 1, 0, 0],
+        [MESH_ID_BIT | 1, MESH_ID_BIT | 1, 0, 0],
+        [MESH_ID_BIT | 1, 0, MESH_ID_BIT | 2, 0],
+    ];
+    for bad_meshes in bad_forms {
+        let bad_batch = batch(item.tenant_id, item.environment_id, bad_meshes);
+        assert!(matches!(
+            bad_batch.encode_frame_with_version(PROTOCOL_VERSION, 1),
+            Err(WireError::InvalidField(_))
+        ));
+        let mut mutated = v5.clone();
+        let mesh_start = mutated.len() - 32;
+        for (i, m) in bad_meshes.iter().enumerate() {
+            mutated[mesh_start + i * 8..mesh_start + (i + 1) * 8].copy_from_slice(&m.to_le_bytes());
+        }
+        assert!(matches!(
+            WorkerMessage::decode_frame(&mutated),
+            Err(WireError::InvalidField(_))
+        ));
+    }
 }
 
 #[test]
@@ -769,12 +878,15 @@ fn worker_and_warden_messages_roundtrip() {
             max_protocol_version: PROTOCOL_VERSION,
             identity: "worker-a".into(),
             listen_addr: "127.0.0.1:41234".into(),
+            tunnel_addr: "10.0.0.7:45000".into(),
             probe: HostProbe {
                 arch: HostArch::Arm64,
                 cpu_feature_fingerprint: [0x33; 32],
                 total_memory_mib: 16384,
                 total_cpu_millis: 8000,
                 has_kvm: false,
+                vivid: false,
+                vivid_partial_restore: false,
                 reclaimable: true,
                 reclaim_notice_ms: 120_000,
                 gpu_count: 0,
@@ -808,12 +920,15 @@ fn worker_and_warden_messages_roundtrip() {
                         spec: BlobId::new(idx_tag, [0xAA; 32]),
                     },
                     mode: SpawnMode::Clone,
+                    runtime: JobRuntime::Rvisor,
                     limits: JobLimits {
                         cpu_millis: 1000,
                         memory_mib: 256,
                     },
                     deadline_unix_ms: 1_900_000_000_000,
                     tenant_id: 0x0123_4567_89AB_CDEF,
+                    environment_id: 5,
+                    mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 2, 0, 0],
                 },
                 SpawnItem {
                     request_id: [2; 16],
@@ -825,12 +940,15 @@ fn worker_and_warden_messages_roundtrip() {
                         spec: BlobId::ZERO,
                     },
                     mode: SpawnMode::Resume,
+                    runtime: JobRuntime::Rvisor,
                     limits: JobLimits {
                         cpu_millis: 2000,
                         memory_mib: 1024,
                     },
                     deadline_unix_ms: 1_900_000_000_000,
                     tenant_id: 0,
+                    environment_id: 0,
+                    mesh_ids: [0; 4],
                 },
                 SpawnItem {
                     request_id: [3; 16],
@@ -841,12 +959,15 @@ fn worker_and_warden_messages_roundtrip() {
                         spec: BlobId::new(idx_tag, [0xDD; 32]),
                     },
                     mode: SpawnMode::Clone,
+                    runtime: JobRuntime::Bare,
                     limits: JobLimits {
                         cpu_millis: 500,
                         memory_mib: 128,
                     },
                     deadline_unix_ms: 1_900_000_000_000,
                     tenant_id: 9,
+                    environment_id: 0,
+                    mesh_ids: [0; 4],
                 },
                 SpawnItem {
                     request_id: [4; 16],
@@ -857,12 +978,15 @@ fn worker_and_warden_messages_roundtrip() {
                         spec: BlobId::new(idx_tag, [0xEE; 32]),
                     },
                     mode: SpawnMode::Clone,
+                    runtime: JobRuntime::Rvisor,
                     limits: JobLimits {
                         cpu_millis: 500,
                         memory_mib: 128,
                     },
                     deadline_unix_ms: 1_900_000_000_000,
                     tenant_id: 9,
+                    environment_id: 0,
+                    mesh_ids: [0; 4],
                 },
             ],
         }),
@@ -941,6 +1065,8 @@ fn worker_and_warden_messages_roundtrip() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_900_000_010_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::ZERO,
         }),
@@ -955,6 +1081,8 @@ fn worker_and_warden_messages_roundtrip() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: 1_900_000_020_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
             result: BlobId::new(idx_tag, [0xFE; 32]),
         }),
@@ -1011,6 +1139,8 @@ fn worker_and_warden_messages_roundtrip() {
             attempt: Attempt(1),
             exit_code: 0,
             exited_at_unix_ms: 1_900_000_010_000,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
         }),
         WardenControlMessage::Error {
             code: -1,
@@ -1104,6 +1234,10 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     };
     assert!(matches!(
         bad_tag_req.encode(),
@@ -1112,20 +1246,25 @@ fn versioning_negotiation_frame_cap_and_blob_tag_validation() {
 }
 
 #[test]
-fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
+fn protocol_v6_messages_round_trip_and_older_versions_are_refused() {
     use rvisor_protocol::{
         LeaseRenewRequest, LeaseRenewResponse, ShardWatermark, SnapshotRequest, SnapshotResponse,
         SnapshotStatus, TelemetryBatch,
     };
 
-    assert_eq!(PROTOCOL_VERSION, 3);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
-    assert_eq!(negotiate_protocol_version(1, 3), Some(3));
-    assert_eq!(negotiate_protocol_version(1, 1), Some(1));
-    assert_eq!(negotiate_protocol_version(1, 2), Some(2));
-    assert_eq!(negotiate_protocol_version(2, 2), Some(2));
+    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 6);
+    assert_eq!(negotiate_protocol_version(1, 6), Some(6));
+    assert_eq!(negotiate_protocol_version(6, 6), Some(6));
+    assert_eq!(negotiate_protocol_version(1, 5), None);
+    assert_eq!(negotiate_protocol_version(5, 5), None);
+    assert_eq!(negotiate_protocol_version(1, 4), None);
+    assert_eq!(negotiate_protocol_version(1, 1), None);
+    assert_eq!(negotiate_protocol_version(1, 2), None);
+    assert_eq!(negotiate_protocol_version(2, 3), None);
+    assert_eq!(negotiate_protocol_version(4, 4), None);
 
-    let v2_worker_msgs = [
+    let current_worker_msgs = [
         WorkerMessage::TelemetryBatch(TelemetryBatch {
             worker_id: 42,
             lease_term: LeaseTerm(7),
@@ -1194,29 +1333,31 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
         }),
     ];
 
-    for (i, msg) in v2_worker_msgs.iter().enumerate() {
-        // v2 round-trip succeeds.
+    for (i, msg) in current_worker_msgs.iter().enumerate() {
         let frame = msg
-            .encode_frame_with_version(2, 500 + i as u64)
-            .expect("encode v2 worker message");
-        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode v2 worker message");
-        assert_eq!(hdr.version, 2);
+            .encode_frame_with_version(PROTOCOL_VERSION, 500 + i as u64)
+            .expect("encode worker message");
+        let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode worker message");
+        assert_eq!(hdr.version, PROTOCOL_VERSION);
         assert_eq!(hdr.correlation_id, 500 + i as u64);
         assert_eq!(&decoded, msg);
 
-        // Encoding with v1 is rejected cleanly.
-        assert_eq!(
-            msg.encode_frame_with_version(1, 500 + i as u64),
-            Err(WireError::UnsupportedVersion(1))
-        );
-        // Decoding a v2 msg_type tagged with header version 1 is rejected cleanly.
-        assert_eq!(
-            WorkerMessage::decode_payload(1, hdr.msg_type, &frame[FrameHeader::WIRE_LEN..]),
-            Err(WireError::UnsupportedVersion(1))
-        );
+        for old_ver in 1u16..PROTOCOL_VERSION {
+            assert_eq!(
+                msg.encode_frame_with_version(old_ver, 500 + i as u64),
+                Err(WireError::UnsupportedVersion(old_ver))
+            );
+            assert_eq!(
+                WorkerMessage::decode_payload(
+                    old_ver,
+                    hdr.msg_type,
+                    &frame[FrameHeader::WIRE_LEN..]
+                ),
+                Err(WireError::UnsupportedVersion(old_ver))
+            );
+        }
     }
 
-    // WardenControlMessage v2-only messages round-trip and are rejected at v1.
     let manifest = BlobId::new(
         BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         [0x6D; 32],
@@ -1251,20 +1392,26 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
     .enumerate()
     {
         let frame = msg
-            .encode_frame_with_version(2, 900 + i as u64)
-            .expect("encode v2 warden message");
+            .encode_frame_with_version(PROTOCOL_VERSION, 900 + i as u64)
+            .expect("encode warden message");
         let (hdr, decoded) =
-            WardenControlMessage::decode_frame(&frame).expect("decode v2 warden message");
-        assert_eq!(hdr.version, 2);
+            WardenControlMessage::decode_frame(&frame).expect("decode warden message");
+        assert_eq!(hdr.version, PROTOCOL_VERSION);
         assert_eq!(&decoded, msg);
-        assert_eq!(
-            msg.encode_frame_with_version(1, 900 + i as u64),
-            Err(WireError::UnsupportedVersion(1))
-        );
-        assert_eq!(
-            WardenControlMessage::decode_payload(1, hdr.msg_type, &frame[FrameHeader::WIRE_LEN..]),
-            Err(WireError::UnsupportedVersion(1))
-        );
+        for old_ver in 1u16..PROTOCOL_VERSION {
+            assert_eq!(
+                msg.encode_frame_with_version(old_ver, 900 + i as u64),
+                Err(WireError::UnsupportedVersion(old_ver))
+            );
+            assert_eq!(
+                WardenControlMessage::decode_payload(
+                    old_ver,
+                    hdr.msg_type,
+                    &frame[FrameHeader::WIRE_LEN..],
+                ),
+                Err(WireError::UnsupportedVersion(old_ver))
+            );
+        }
     }
 
     assert_eq!(
@@ -1300,13 +1447,13 @@ fn protocol_v2_messages_round_trip_and_v1_rejects_v2_only_messages() {
         })
     );
 
-    // Wire v1 messages continue to round-trip identically under version 1 (N - 1).
-    let v1_ready = WardenControlMessage::Ready
-        .encode_frame_with_version(1, 77)
-        .expect("encode v1 Ready");
-    let (hdr, decoded) = WardenControlMessage::decode_frame(&v1_ready).expect("decode v1 Ready");
-    assert_eq!(hdr.version, 1);
-    assert_eq!(decoded, WardenControlMessage::Ready);
+    // Older versions (1..=4) are refused even for simple messages like Ready.
+    for old_ver in 1u16..PROTOCOL_VERSION {
+        assert_eq!(
+            WardenControlMessage::Ready.encode_frame_with_version(old_ver, 77),
+            Err(WireError::UnsupportedVersion(old_ver))
+        );
+    }
 }
 
 #[test]
@@ -1352,7 +1499,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             parts: valid_parts,
         });
         let req_frame = req
-            .encode_frame_with_version(2, 100)
+            .encode_frame_with_version(PROTOCOL_VERSION, 100)
             .expect("encode valid SnapshotRequest");
         let (_, decoded_req) =
             WorkerMessage::decode_frame(&req_frame).expect("decode valid SnapshotRequest");
@@ -1368,7 +1515,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             message: String::new(),
         });
         let resp_frame = resp
-            .encode_frame_with_version(2, 101)
+            .encode_frame_with_version(PROTOCOL_VERSION, 101)
             .expect("encode valid SnapshotResponse");
         let (_, decoded_resp) =
             WorkerMessage::decode_frame(&resp_frame).expect("decode valid SnapshotResponse");
@@ -1385,7 +1532,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
         mode: SnapshotMode::Stop,
         parts: SnapshotParts::FS_AND_MEMORY,
     })
-    .encode_frame_with_version(2, 200)
+    .encode_frame_with_version(PROTOCOL_VERSION, 200)
     .expect("encode base request");
     let req_parts_idx = base_req_frame.len() - 1;
     assert_eq!(
@@ -1402,7 +1549,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
         dirty_bytes: 0,
         message: String::new(),
     })
-    .encode_frame_with_version(2, 201)
+    .encode_frame_with_version(PROTOCOL_VERSION, 201)
     .expect("encode base response");
     // Layout after FrameHeader: job_id(10) + epoch(8) + status(1) + captured_parts(1)
     let resp_parts_idx = FrameHeader::WIRE_LEN + 10 + 8 + 1;
@@ -1467,7 +1614,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             parts: SnapshotParts(raw),
         });
         assert_eq!(
-            bad_req.encode_frame_with_version(2, 202),
+            bad_req.encode_frame_with_version(PROTOCOL_VERSION, 202),
             Err(req_err.clone())
         );
         base_req_frame[req_parts_idx] = raw;
@@ -1483,7 +1630,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             message: String::new(),
         });
         assert_eq!(
-            bad_resp.encode_frame_with_version(2, 203),
+            bad_resp.encode_frame_with_version(PROTOCOL_VERSION, 203),
             Err(resp_err.clone())
         );
         base_resp_frame[resp_parts_idx] = raw;
@@ -1507,7 +1654,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             message: "not committed".into(),
         });
         let mut frame = ok_resp
-            .encode_frame_with_version(2, 300)
+            .encode_frame_with_version(PROTOCOL_VERSION, 300)
             .expect("encode non-committed response with NONE");
         let (_, decoded) = WorkerMessage::decode_frame(&frame).expect("decode non-committed");
         assert_eq!(decoded, ok_resp);
@@ -1522,7 +1669,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             message: String::new(),
         });
         assert_eq!(
-            bad_non_empty.encode_frame_with_version(2, 301),
+            bad_non_empty.encode_frame_with_version(PROTOCOL_VERSION, 301),
             Err(WireError::InvalidField("snapshot_response.captured_parts"))
         );
         frame[resp_parts_idx] = SnapshotParts::FILESYSTEM.0;
@@ -1540,7 +1687,7 @@ fn snapshot_parts_validation_enforced_on_encode_and_decode() {
             message: String::new(),
         });
         assert_eq!(
-            bad_reserved.encode_frame_with_version(2, 302),
+            bad_reserved.encode_frame_with_version(PROTOCOL_VERSION, 302),
             Err(WireError::NonZeroReserved(
                 "snapshot_response.captured_parts"
             ))
@@ -1604,7 +1751,9 @@ fn console_messages_and_frames_roundtrip() {
         }),
     ];
     for (i, msg) in messages.iter().enumerate() {
-        let frame = msg.encode_frame_with_version(3, i as u64).unwrap();
+        let frame = msg
+            .encode_frame_with_version(PROTOCOL_VERSION, i as u64)
+            .unwrap();
         let (hdr, decoded) = WorkerMessage::decode_frame(&frame).unwrap();
         assert_eq!(hdr.correlation_id, i as u64);
         assert_eq!(&decoded, msg);
@@ -1612,7 +1761,7 @@ fn console_messages_and_frames_roundtrip() {
     let tags: Vec<u16> = messages[..4]
         .iter()
         .map(|m| {
-            FrameHeader::decode(&m.encode_frame_with_version(3, 0).unwrap())
+            FrameHeader::decode(&m.encode_frame_with_version(PROTOCOL_VERSION, 0).unwrap())
                 .unwrap()
                 .msg_type
         })
@@ -1620,23 +1769,26 @@ fn console_messages_and_frames_roundtrip() {
     assert_eq!(tags, [19, 20, 21, 22]);
 
     for (i, msg) in messages.iter().enumerate() {
-        assert_eq!(
-            msg.encode_frame(i as u64),
-            Err(WireError::UnsupportedVersion(2)),
-            "console messages exist only from version 3"
-        );
+        for old_ver in 1u16..PROTOCOL_VERSION {
+            assert_eq!(
+                msg.encode_frame_with_version(old_ver, i as u64),
+                Err(WireError::UnsupportedVersion(old_ver)),
+                "console messages refused below v5"
+            );
+        }
     }
-    let mut old = messages[0].encode_frame_with_version(3, 0).unwrap();
+    let mut old = messages[0]
+        .encode_frame_with_version(PROTOCOL_VERSION, 0)
+        .unwrap();
     old[4..6].copy_from_slice(&2u16.to_le_bytes());
-    assert!(matches!(
+    assert_eq!(
         WorkerMessage::decode_frame(&old),
-        Err(WireError::InvalidDiscriminant {
-            field: "frame_header.msg_type",
-            value: 19
-        })
-    ));
+        Err(WireError::UnsupportedVersion(2))
+    );
 
-    let mut bad = messages[1].encode_frame_with_version(3, 0).unwrap();
+    let mut bad = messages[1]
+        .encode_frame_with_version(PROTOCOL_VERSION, 0)
+        .unwrap();
     *bad.last_mut().unwrap() = 9;
     assert_eq!(
         WorkerMessage::decode_frame(&bad),
@@ -1702,7 +1854,9 @@ fn peer_auth_input_and_mac_test_vector() {
         input,
         "auth is not covered"
     );
-    let frame = attach.encode_frame_with_version(3, 1).unwrap();
+    let frame = attach
+        .encode_frame_with_version(PROTOCOL_VERSION, 1)
+        .unwrap();
     assert_eq!(&frame[frame.len() - 32..], tag.as_ref());
 
     let mut other_job = attach.clone();
@@ -1756,8 +1910,8 @@ fn warden_console_resize_roundtrip_and_version_gating() {
         &[42u16.to_le_bytes(), 132u16.to_le_bytes()].concat()
     );
 
-    // Rejected on encode and decode at v1 and v2 (and via default v2 encode_frame).
-    for old in [1u16, 2u16] {
+    // Rejected on encode and decode at versions 1..=4.
+    for old in 1u16..PROTOCOL_VERSION {
         assert_eq!(
             msg.encode_frame_with_version(old, 1),
             Err(WireError::UnsupportedVersion(old))
@@ -1767,12 +1921,7 @@ fn warden_console_resize_roundtrip_and_version_gating() {
             Err(WireError::UnsupportedVersion(old))
         );
     }
-    assert_eq!(
-        msg.encode_frame(1),
-        Err(WireError::UnsupportedVersion(
-            rvisor_protocol::DEFAULT_FRAME_VERSION
-        ))
-    );
+    assert_eq!(msg.encode_frame(777).unwrap(), frame);
 
     // Truncated and oversized payloads are rejected.
     assert_eq!(
@@ -1793,6 +1942,170 @@ fn warden_console_resize_roundtrip_and_version_gating() {
             &[24, 0, 80, 0, 99]
         ),
         Err(WireError::TrailingBytes(1))
+    );
+}
+
+#[test]
+fn vivid_agent_messages_roundtrip_and_refuse_fields_out_of_bounds() {
+    let info = |len: usize| WardenControlMessage::AgentInfo {
+        agent_version: "0.1.0".to_owned(),
+        guest_os: "g".repeat(len),
+        guest_arch: "x86_64".to_owned(),
+    };
+    let samples = [
+        (118, info(MAX_AGENT_INFO_STRING_LEN)),
+        (
+            119,
+            WardenControlMessage::Quiesce {
+                operation_id: 1,
+                timeout_ms: 1,
+            },
+        ),
+        (
+            119,
+            WardenControlMessage::Quiesce {
+                operation_id: u64::MAX,
+                timeout_ms: MAX_QUIESCE_TIMEOUT_MS,
+            },
+        ),
+        (120, WardenControlMessage::Quiesced),
+        (
+            121,
+            WardenControlMessage::Lifecycle {
+                event: LifecycleEvent::Resumed,
+                operation_id: 0x0102_0304_0506_0708,
+                wall_time_unix_ns: 1_700_000_000_123_456_789,
+            },
+        ),
+        (
+            121,
+            WardenControlMessage::Lifecycle {
+                event: LifecycleEvent::Cloned,
+                operation_id: u64::MAX,
+                wall_time_unix_ns: u64::MAX,
+            },
+        ),
+        (
+            121,
+            WardenControlMessage::Lifecycle {
+                event: LifecycleEvent::Continued,
+                operation_id: 1,
+                wall_time_unix_ns: 0,
+            },
+        ),
+        (122, WardenControlMessage::LifecycleAck),
+    ];
+    for (msg_type, msg) in &samples {
+        let frame = msg.encode_frame(41).unwrap();
+        let (hdr, decoded) = WardenControlMessage::decode_frame(&frame).unwrap();
+        assert_eq!(
+            (hdr.version, hdr.msg_type, hdr.correlation_id),
+            (PROTOCOL_VERSION, *msg_type, 41)
+        );
+        assert_eq!(&decoded, msg);
+        // One byte more than the message has is refused, not ignored.
+        let mut payload = frame[FrameHeader::WIRE_LEN..].to_vec();
+        payload.push(0);
+        assert_eq!(
+            WardenControlMessage::decode_payload(PROTOCOL_VERSION, *msg_type, &payload),
+            Err(WireError::TrailingBytes(1))
+        );
+    }
+
+    // A string over the bound is refused by the writer, and by the reader whoever wrote it.
+    assert_eq!(
+        info(MAX_AGENT_INFO_STRING_LEN + 1).encode_frame(0),
+        Err(WireError::InvalidField("agent_info.guest_os"))
+    );
+    let mut long = Vec::new();
+    for field in [
+        "0.1.0".to_owned(),
+        "g".repeat(MAX_AGENT_INFO_STRING_LEN + 1),
+    ] {
+        long.extend_from_slice(&(field.len() as u16).to_le_bytes());
+        long.extend_from_slice(field.as_bytes());
+    }
+    assert_eq!(
+        WardenControlMessage::decode_payload(PROTOCOL_VERSION, 118, &long),
+        Err(WireError::InvalidField("agent_info.guest_os"))
+    );
+
+    // The layouts: a quiesce is the operation and then the timeout; a lifecycle is the event
+    // byte, the operation, the wall time.
+    let quiesce = |operation_id: u64, timeout_ms: u64| {
+        [operation_id.to_le_bytes(), timeout_ms.to_le_bytes()].concat()
+    };
+    let lifecycle = |event: u8, operation_id: u64, wall_time_unix_ns: u64| {
+        let mut payload = vec![event];
+        payload.extend_from_slice(&operation_id.to_le_bytes());
+        payload.extend_from_slice(&wall_time_unix_ns.to_le_bytes());
+        payload
+    };
+    let decode = |msg_type, payload: &[u8]| {
+        WardenControlMessage::decode_payload(PROTOCOL_VERSION, msg_type, payload)
+    };
+    assert_eq!(
+        decode(119, &quiesce(7, 250)),
+        Ok(WardenControlMessage::Quiesce {
+            operation_id: 7,
+            timeout_ms: 250
+        })
+    );
+    assert_eq!(
+        decode(121, &lifecycle(2, 7, 9)),
+        Ok(WardenControlMessage::Lifecycle {
+            event: LifecycleEvent::Continued,
+            operation_id: 7,
+            wall_time_unix_ns: 9
+        })
+    );
+
+    for timeout_ms in [0, MAX_QUIESCE_TIMEOUT_MS + 1] {
+        let refused = WireError::InvalidField("quiesce.timeout_ms");
+        let msg = WardenControlMessage::Quiesce {
+            operation_id: 7,
+            timeout_ms,
+        };
+        assert_eq!(msg.encode_frame(0), Err(refused.clone()));
+        assert_eq!(decode(119, &quiesce(7, timeout_ms)), Err(refused));
+    }
+
+    // Operation zero names nothing, on a quiesce and on every lifecycle event.
+    let no_quiesce_operation = WireError::InvalidField("quiesce.operation_id");
+    assert_eq!(
+        WardenControlMessage::Quiesce {
+            operation_id: 0,
+            timeout_ms: 250
+        }
+        .encode_frame(0),
+        Err(no_quiesce_operation.clone())
+    );
+    assert_eq!(decode(119, &quiesce(0, 250)), Err(no_quiesce_operation));
+    let no_lifecycle_operation = WireError::InvalidField("lifecycle.operation_id");
+    for (byte, event) in [
+        (0, LifecycleEvent::Resumed),
+        (1, LifecycleEvent::Cloned),
+        (2, LifecycleEvent::Continued),
+    ] {
+        assert_eq!(event as u8, byte);
+        let msg = WardenControlMessage::Lifecycle {
+            event,
+            operation_id: 0,
+            wall_time_unix_ns: 9,
+        };
+        assert_eq!(msg.encode_frame(0), Err(no_lifecycle_operation.clone()));
+        assert_eq!(
+            decode(121, &lifecycle(byte, 0, 9)),
+            Err(no_lifecycle_operation.clone())
+        );
+    }
+
+    assert_eq!(
+        decode(121, &lifecycle(3, 7, 9)),
+        Err(WireError::InvalidDiscriminant {
+            field: "lifecycle.event",
+            value: 3
+        })
     );
 }
 
@@ -1970,11 +2283,11 @@ fn create_flags_sensitive_bit_and_reserved_bits() {
         assert_eq!(decoded.flags.is_sensitive(), is_sensitive);
     }
 
-    // Reserved bits 4..=7 and 20..=31 must still be rejected on validate(), encode(), and decode().
+    // Reserved bits 5..=7 and 20..=31 must still be rejected on validate(), encode(), and decode().
     let valid_wire = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0)
         .encode()
         .unwrap();
-    for bit in (4u32..=7).chain(20u32..=31) {
+    for bit in (5u32..=7).chain(20u32..=31) {
         let bad_flags = CreateFlags(sensitive.raw() | (1u32 << bit));
         assert_eq!(
             bad_flags.validate(),
@@ -1998,4 +2311,719 @@ fn create_flags_sensitive_bit_and_reserved_bits() {
             "decode must reject reserved bit {bit}"
         );
     }
+}
+
+#[test]
+fn create_flags_claims_manifest_is_bit_4_of_a_create_that_names_a_manifest() {
+    let base = CreateFlags::new(
+        CreateMode::Create,
+        JobTier::Spot,
+        PreemptionOutcome::Stop,
+        false,
+    );
+    assert!(!base.claims_manifest());
+    let claims = base.with_claims_manifest(true);
+    assert_eq!(claims.raw(), base.raw() | (1 << 4));
+    assert!(claims.claims_manifest());
+    assert_eq!(claims.validate(), Ok(()));
+    assert_eq!(
+        (claims.tier(), claims.preemption_outcome()),
+        (Ok(JobTier::Spot), Ok(PreemptionOutcome::Stop))
+    );
+    assert_eq!(claims.with_claims_manifest(false), base);
+
+    let mut req = compute_request(JobKind::Sandbox, JobTier::Spot, 0);
+    req.flags = claims;
+    let wire = req.encode().unwrap();
+    assert_eq!(wire[112] & 0x10, 0x10);
+    let decoded = JobCreateRequest::decode(&wire).unwrap();
+    assert_eq!(decoded, req);
+    assert!(decoded.flags.claims_manifest());
+
+    // A claim needs a manifest to claim.
+    let no_manifest = WireError::InvalidField(
+        "create_flags.claims_manifest on a create requires a non-zero manifest_digest",
+    );
+    req.manifest_digest = [0; 32];
+    assert_eq!(req.encode(), Err(no_manifest.clone()));
+    let mut bare_wire = wire;
+    bare_wire[32..64].fill(0);
+    assert_eq!(JobCreateRequest::decode(&bare_wire), Err(no_manifest));
+
+    // The record a job holds after a resume keeps the bit and the request of the create that
+    // made the job, so it still says how the job was made. It claims nothing, so it needs no
+    // manifest for the bit's sake.
+    let resume = CreateFlags::new(
+        CreateMode::Resume,
+        JobTier::Spot,
+        PreemptionOutcome::Stop,
+        false,
+    )
+    .with_claims_manifest(true);
+    assert_eq!(resume.validate(), Ok(()));
+    for manifest in [[0xA7; 32], [0; 32]] {
+        let resumed = JobCreateRequest {
+            flags: resume,
+            job_id: JobId::new(0, 7),
+            manifest_digest: manifest,
+            origin_request_id: [0xC4; 16],
+            ..req
+        };
+        let wire = resumed.encode().unwrap();
+        assert_eq!(wire[224..240], [0xC4; 16]);
+        let decoded = JobCreateRequest::decode(&wire).unwrap();
+        assert_eq!(decoded, resumed);
+        assert!(decoded.flags.claims_manifest());
+        assert_eq!(decoded.creating_request_id(), [0xC4; 16]);
+        // What follows it is still reserved.
+        let mut past = wire;
+        past[240] = 1;
+        assert_eq!(
+            JobCreateRequest::decode(&past),
+            Err(WireError::NonZeroReserved("create_record.reserved"))
+        );
+    }
+
+    // A create is its own origin and names no other.
+    req.manifest_digest = [0xA7; 32];
+    assert_eq!(req.creating_request_id(), req.request_id);
+    let named = WireError::InvalidField("origin_request_id must be zero for CreateMode::Create");
+    let mut create_wire = req.encode().unwrap();
+    req.origin_request_id = [0xC4; 16];
+    assert_eq!(req.encode(), Err(named.clone()));
+    create_wire[224..240].fill(0xC4);
+    assert_eq!(JobCreateRequest::decode(&create_wire), Err(named));
+}
+
+#[test]
+fn canonical_mesh_ids_helper_sorts_dedups_and_rejects_invalid() {
+    assert_eq!(MAX_MESH_MEMBERSHIPS, 4);
+    assert_eq!(MESH_ID_BIT, 1u64 << 63);
+
+    // Empty slice -> all zeros.
+    assert_eq!(canonical_mesh_ids(&[]), Ok([0; 4]));
+
+    let m1 = MESH_ID_BIT | 0x0010;
+    let m2 = MESH_ID_BIT | 0x0020;
+    let m3 = MESH_ID_BIT | 0x0030;
+    let m4 = MESH_ID_BIT | 0x0040;
+    let m5 = MESH_ID_BIT | 0x0050;
+
+    // Single, unsorted, and deduplicated inputs.
+    assert_eq!(canonical_mesh_ids(&[m3]), Ok([m3, 0, 0, 0]));
+    assert_eq!(canonical_mesh_ids(&[m4, m1, m3, m2]), Ok([m1, m2, m3, m4]));
+    assert_eq!(
+        canonical_mesh_ids(&[m3, m1, m3, m2, m1]),
+        Ok([m1, m2, m3, 0])
+    );
+    // 5 inputs collapsing to 4 unique IDs succeeds.
+    assert_eq!(
+        canonical_mesh_ids(&[m4, m2, m4, m1, m3]),
+        Ok([m1, m2, m3, m4])
+    );
+
+    // More than 4 distinct IDs refused.
+    assert!(matches!(
+        canonical_mesh_ids(&[m1, m2, m3, m4, m5]),
+        Err(WireError::InvalidField(_))
+    ));
+
+    // Zero or any ID without bit 63 set refused.
+    for bad in [0u64, 1, 0x7FFF_FFFF_FFFF_FFFF] {
+        assert!(matches!(
+            canonical_mesh_ids(&[bad]),
+            Err(WireError::InvalidField(_))
+        ));
+        assert!(matches!(
+            canonical_mesh_ids(&[m1, bad]),
+            Err(WireError::InvalidField(_))
+        ));
+    }
+}
+
+#[test]
+fn create_record_mesh_ids_non_canonical_forms_refused() {
+    let m1 = MESH_ID_BIT | 1;
+    let m2 = MESH_ID_BIT | 2;
+    let m3 = MESH_ID_BIT | 3;
+
+    let valid_forms = [
+        [0, 0, 0, 0],
+        [m1, 0, 0, 0],
+        [m1, m2, 0, 0],
+        [m1, m2, m3, 0],
+        [m1, m2, m3, MESH_ID_BIT | 4],
+    ];
+    for meshes in valid_forms {
+        assert_eq!(validate_mesh_ids(&meshes), Ok(()));
+        let mut req = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0);
+        req.mesh_ids = meshes;
+        assert_eq!(req.validate(), Ok(()));
+        let wire = req.encode().unwrap();
+        assert_eq!(JobCreateRequest::decode(&wire).unwrap(), req);
+    }
+
+    let invalid_forms = [
+        // Duplicate IDs.
+        [m1, m1, 0, 0],
+        [m1, m2, m2, 0],
+        [m1, m2, m3, m3],
+        // Unsorted / descending.
+        [m2, m1, 0, 0],
+        [m1, m3, m2, 0],
+        // Zero before or between used IDs.
+        [0, m1, 0, 0],
+        [m1, 0, m2, 0],
+        [0, 0, 0, m1],
+        // Missing bit 63.
+        [1, 0, 0, 0],
+        [m1, 2, 0, 0],
+        [m1, m2, 0x7FFF_FFFF_FFFF_FFFF, 0],
+    ];
+    let base_wire = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0)
+        .encode()
+        .unwrap();
+    for bad in invalid_forms {
+        assert!(
+            matches!(validate_mesh_ids(&bad), Err(WireError::InvalidField(_))),
+            "validate_mesh_ids must reject {bad:#x?}"
+        );
+        let mut req = compute_request(JobKind::Sandbox, JobTier::OnDemand, 0);
+        req.mesh_ids = bad;
+        assert!(
+            matches!(req.validate(), Err(WireError::InvalidField(_))),
+            "validate must reject {bad:#x?}"
+        );
+        assert!(
+            matches!(req.encode(), Err(WireError::InvalidField(_))),
+            "encode must reject {bad:#x?}"
+        );
+        let mut wire = base_wire;
+        for (i, id) in bad.iter().enumerate() {
+            let start = 176 + i * 8;
+            wire[start..start + 8].copy_from_slice(&id.to_le_bytes());
+        }
+        assert!(
+            matches!(
+                JobCreateRequest::decode(&wire),
+                Err(WireError::InvalidField(_))
+            ),
+            "decode must reject {bad:#x?}"
+        );
+    }
+}
+
+#[test]
+fn all_three_records_reject_every_truncation_trailing_bytes_and_every_reserved_byte() {
+    let create = JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind: JobKind::Sandbox,
+        runtime: JobRuntime::Rvisor,
+        shape_class: 1,
+        tenant_id: 9,
+        request_id: [0x11; 16],
+        manifest_digest: [0x22; 32],
+        spec_digest: [0x33; 32],
+        cpu_millis: 1000,
+        memory_mib: 512,
+        deadline_unix_ms: 1_900_000_000_000,
+        flags: CreateFlags::new(
+            CreateMode::Create,
+            JobTier::Spot,
+            PreemptionOutcome::Move,
+            false,
+        ),
+        policy_id: 2,
+        affinity_hint: AffinityHint::default(),
+        job_id: JobId::ZERO,
+        batch_start_deadline_unix_ms: 0,
+        expected_incarnation: 0,
+        environment_id: 42,
+        mesh_ids: [MESH_ID_BIT | 1, MESH_ID_BIT | 9, 0, 0],
+        attribution_id: [0x77; 16],
+        origin_request_id: [0; 16],
+    };
+    let create_wire = create.encode().unwrap();
+    for len in 0..JobCreateRequest::WIRE_LEN {
+        assert_eq!(
+            JobCreateRequest::decode(&create_wire[..len]),
+            Err(WireError::BufferTooShort {
+                expected: JobCreateRequest::WIRE_LEN,
+                actual: len,
+            }),
+            "create truncation at {len}"
+        );
+    }
+    for extra in [1usize, 4] {
+        let mut extended = create_wire.to_vec();
+        extended.resize(JobCreateRequest::WIRE_LEN + extra, 0);
+        assert_eq!(
+            JobCreateRequest::decode(&extended),
+            Err(WireError::TrailingBytes(extra)),
+            "create trailing {extra}"
+        );
+    }
+    for idx in (147..152).chain(172..176).chain(240..256) {
+        let mut dirty = create_wire;
+        dirty[idx] = 0x80;
+        assert_eq!(
+            JobCreateRequest::decode(&dirty),
+            Err(WireError::NonZeroReserved("create_record.reserved")),
+            "create reserved byte {idx}"
+        );
+    }
+
+    let placement = PlacementRecord::assigned(
+        JobId::new(1, 2),
+        10,
+        Attempt(1),
+        PlacementEpoch(3),
+        4,
+        5,
+        1_900_000_000_123,
+    );
+    let placement_wire = placement.encode().unwrap();
+    for len in 0..PlacementRecord::WIRE_LEN {
+        assert_eq!(
+            PlacementRecord::decode(&placement_wire[..len]),
+            Err(WireError::BufferTooShort {
+                expected: PlacementRecord::WIRE_LEN,
+                actual: len,
+            }),
+            "placement truncation at {len}"
+        );
+    }
+    for extra in [1usize, 4] {
+        let mut extended = placement_wire.to_vec();
+        extended.resize(PlacementRecord::WIRE_LEN + extra, 0);
+        assert_eq!(
+            PlacementRecord::decode(&extended),
+            Err(WireError::TrailingBytes(extra)),
+            "placement trailing {extra}"
+        );
+    }
+    for idx in (5..8).chain(60..64) {
+        let mut dirty = placement_wire;
+        dirty[idx] = 0x01;
+        assert_eq!(
+            PlacementRecord::decode(&dirty),
+            Err(WireError::NonZeroReserved("placement_record.reserved")),
+            "placement reserved byte {idx}"
+        );
+    }
+
+    let exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: JobId::new(1, 2),
+        reason: ExitReason::Exited,
+        worker_id: 10,
+        epoch: PlacementEpoch(3),
+        attempt: Attempt(1),
+        exit_code: 0,
+        exited_at_unix_ms: 1_900_000_001_000,
+        cpu_usec_total: 42_000,
+        mem_byte_ms_total: 99_000_000,
+    };
+    let exit_wire = exit.encode().unwrap();
+    for len in 0..ExitRecord::WIRE_LEN {
+        assert_eq!(
+            ExitRecord::decode(&exit_wire[..len]),
+            Err(WireError::BufferTooShort {
+                expected: ExitRecord::WIRE_LEN,
+                actual: len,
+            }),
+            "exit truncation at {len}"
+        );
+    }
+    for extra in [1usize, 4] {
+        let mut extended = exit_wire.to_vec();
+        extended.resize(ExitRecord::WIRE_LEN + extra, 0);
+        assert_eq!(
+            ExitRecord::decode(&extended),
+            Err(WireError::TrailingBytes(extra)),
+            "exit trailing {extra}"
+        );
+    }
+    for idx in 5..8 {
+        let mut dirty = exit_wire;
+        dirty[idx] = 0x01;
+        assert_eq!(
+            ExitRecord::decode(&dirty),
+            Err(WireError::NonZeroReserved("exit_record.reserved")),
+            "exit reserved byte {idx}"
+        );
+    }
+}
+
+#[test]
+fn golden_bytes_for_fully_populated_v2_records() {
+    let create = JobCreateRequest {
+        record_version: RECORD_VERSION,
+        blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+        kind: JobKind::Function,
+        runtime: JobRuntime::Rvisor,
+        shape_class: 0x0102_0304,
+        tenant_id: 0x0102_0304_0506_0708,
+        request_id: [
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D,
+            0x1E, 0x1F,
+        ],
+        manifest_digest: [
+            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D,
+            0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B,
+            0x3C, 0x3D, 0x3E, 0x3F,
+        ],
+        spec_digest: [
+            0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D,
+            0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B,
+            0x5C, 0x5D, 0x5E, 0x5F,
+        ],
+        cpu_millis: 2000,
+        memory_mib: 1024,
+        deadline_unix_ms: 0x0000_01A2_B3C4_D5E6,
+        flags: CreateFlags::new(
+            CreateMode::Resume,
+            JobTier::Batch,
+            PreemptionOutcome::Stop,
+            true,
+        )
+        .with_sensitive(true),
+        policy_id: 0x1122_3344,
+        affinity_hint: AffinityHint {
+            worker_id: 0x0102_0304_0506_0708,
+            az_id: 0x0A0B_0C0D,
+            region_id: 0x0E0F,
+            flags: 0x0001,
+        },
+        job_id: JobId::new(0x0102, 0x0807_0605_0403_0201),
+        batch_start_deadline_unix_ms: 0x0000_01A2_B3C4_0001,
+        expected_incarnation: 9,
+        environment_id: 0xAABB_CCDD,
+        mesh_ids: [
+            MESH_ID_BIT | 1,
+            MESH_ID_BIT | 2,
+            MESH_ID_BIT | 3,
+            MESH_ID_BIT | 4,
+        ],
+        attribution_id: [
+            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD,
+            0xAE, 0xAF,
+        ],
+        origin_request_id: [0; 16],
+    };
+    let expected_create: [u8; 256] = [
+        // 0..16: version(2), blob_tag(1), kind(1), shape_class(4), tenant_id(8)
+        0x02, 0x00, 0x81, 0x02, 0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02,
+        0x01, // 16..32: request_id
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E,
+        0x1F, // 32..64: manifest_digest
+        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E,
+        0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D,
+        0x3E, 0x3F, // 64..96: spec_digest
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E,
+        0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D,
+        0x5E, 0x5F, // 96..112: cpu_millis(4), memory_mib(4), deadline_unix_ms(8)
+        0xD0, 0x07, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0xE6, 0xD5, 0xC4, 0xB3, 0xA2, 0x01, 0x00,
+        0x00, // 112..120: flags(4), policy_id(4)
+        0x07, 0x02, 0x01, 0x00, 0x44, 0x33, 0x22, 0x11, // 120..136: affinity_hint(16)
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x0D, 0x0C, 0x0B, 0x0A, 0x0F, 0x0E, 0x01,
+        0x00, // 136..152: job_id(10), runtime(1), reserved(5)
+        0x02, 0x01, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, // 152..168: batch_start_deadline_unix_ms(8), expected_incarnation(8)
+        0x01, 0x00, 0xC4, 0xB3, 0xA2, 0x01, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, // 168..176: environment_id(4), reserved(4)
+        0xDD, 0xCC, 0xBB, 0xAA, 0x00, 0x00, 0x00, 0x00, // 176..208: mesh_ids(32)
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x80, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x80, // 208..224: attribution_id(16)
+        0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE,
+        0xAF, // 224..256: origin_request_id(16), reserved(16)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+    assert_eq!(create.encode().unwrap(), expected_create);
+    assert_eq!(JobCreateRequest::decode(&expected_create).unwrap(), create);
+
+    let placement = PlacementRecord {
+        record_version: RECORD_VERSION,
+        kind: PlacementKind::MoveIntent,
+        job_id: JobId::new(0x0304, 0x0102_0304_0506_0708),
+        worker_id: 0x1112_1314_1516_1718,
+        epoch: PlacementEpoch(0x2122_2324_2526_2728),
+        network_id: 0x3132_3334_3536_3738,
+        egress_block: 0x4142_4344_4546_4748,
+        attempt: Attempt(0x5152_5354),
+        placed_at_unix_ms: 0x6162_6364_6566_6768,
+    };
+    let expected_placement: [u8; 64] = [
+        // 0..8: version(2), shard(2), kind(1), reserved(3)
+        0x02, 0x00, 0x04, 0x03, 0x01, 0x00, 0x00, 0x00, // 8..16: sequence
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // 16..24: worker_id
+        0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // 24..32: epoch
+        0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21, // 32..40: network_id
+        0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31, // 40..48: egress_block
+        0x48, 0x47, 0x46, 0x45, 0x44, 0x43, 0x42,
+        0x41, // 48..64: attempt(4), placed_at_unix_ms(8), reserved(4)
+        0x54, 0x53, 0x52, 0x51, 0x68, 0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61, 0x00, 0x00, 0x00,
+        0x00,
+    ];
+    assert_eq!(placement.encode().unwrap(), expected_placement);
+    assert_eq!(
+        PlacementRecord::decode(&expected_placement).unwrap(),
+        placement
+    );
+
+    let exit = ExitRecord {
+        record_version: RECORD_VERSION,
+        job_id: JobId::new(0x0506, 0x0102_0304_0506_0708),
+        reason: ExitReason::Signaled,
+        worker_id: 0x1112_1314_1516_1718,
+        epoch: PlacementEpoch(0x2122_2324_2526_2728),
+        attempt: Attempt(0x3132_3334),
+        exit_code: -9,
+        exited_at_unix_ms: 0x4142_4344_4546_4748,
+        cpu_usec_total: 0x5152_5354_5556_5758,
+        mem_byte_ms_total: 0x6162_6364_6566_6768,
+    };
+    let expected_exit: [u8; 64] = [
+        // 0..8: version(2), shard(2), reason(1), reserved(3)
+        0x02, 0x00, 0x06, 0x05, 0x01, 0x00, 0x00, 0x00, // 8..16: sequence
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // 16..24: worker_id
+        0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // 24..32: epoch
+        0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21, // 32..40: attempt(4), exit_code(4)
+        0x34, 0x33, 0x32, 0x31, 0xF7, 0xFF, 0xFF, 0xFF, // 40..48: exited_at_unix_ms
+        0x48, 0x47, 0x46, 0x45, 0x44, 0x43, 0x42, 0x41, // 48..56: cpu_usec_total
+        0x58, 0x57, 0x56, 0x55, 0x54, 0x53, 0x52, 0x51, // 56..64: mem_byte_ms_total
+        0x68, 0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61,
+    ];
+    assert_eq!(exit.encode().unwrap(), expected_exit);
+    assert_eq!(ExitRecord::decode(&expected_exit).unwrap(), exit);
+}
+
+#[test]
+fn join_request_tunnel_addr_roundtrip_truncation_and_bounds() {
+    let base_probe = |gpu_classes: Vec<GpuSlotClass>| HostProbe {
+        arch: HostArch::X86_64,
+        cpu_feature_fingerprint: [0x33; 32],
+        total_memory_mib: 16384,
+        total_cpu_millis: 8000,
+        has_kvm: true,
+        vivid: false,
+        vivid_partial_restore: false,
+        reclaimable: false,
+        reclaim_notice_ms: 0,
+        gpu_count: u16::try_from(gpu_classes.len()).unwrap(),
+        kernel_major: 6,
+        kernel_minor: 18,
+        page_size_bytes: 4096,
+        user_va_bits: 47,
+        warden_build_digest: [0x44; 32],
+        gpu_classes,
+    };
+
+    // Round-trip across every join frame version (1..=3 and JOIN_GPU_CLASSES_VERSION = 4)
+    // for empty, IPv4, and IPv6 tunnel_addr values.
+    for version in [
+        MIN_SUPPORTED_PROTOCOL_VERSION,
+        DEFAULT_FRAME_VERSION,
+        PROTOCOL_VERSION,
+        JOIN_GPU_CLASSES_VERSION,
+    ] {
+        for tunnel_addr in ["", "10.20.0.7:45000", "[fd00::7]:45000"] {
+            let gpu_classes = if version >= JOIN_GPU_CLASSES_VERSION {
+                vec![GpuSlotClass {
+                    class: GpuClass {
+                        pci_vendor_id: 0x10de,
+                        pci_device_id: 0x2330,
+                        memory_mib: 81_920,
+                        driver_version: "580.105.08".into(),
+                        mig_profile: String::new(),
+                    },
+                    model: "NVIDIA H100".into(),
+                    count: 1,
+                }]
+            } else {
+                Vec::new()
+            };
+            let msg = WorkerMessage::JoinRequest(JoinRequest {
+                min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+                max_protocol_version: PROTOCOL_VERSION,
+                identity: "worker-tunnel".into(),
+                listen_addr: "10.20.0.7:41234".into(),
+                tunnel_addr: tunnel_addr.into(),
+                probe: base_probe(gpu_classes),
+            });
+            let frame = msg
+                .encode_frame_with_version(version, 99)
+                .expect("encode join frame");
+            let (hdr, decoded) = WorkerMessage::decode_frame(&frame).expect("decode join frame");
+            assert_eq!(hdr.version, version);
+            assert_eq!(hdr.correlation_id, 99);
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    // Truncation at every byte offset of the payload fails with BufferTooShort.
+    let sample = WorkerMessage::JoinRequest(JoinRequest {
+        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        max_protocol_version: PROTOCOL_VERSION,
+        identity: "worker-trunc".into(),
+        listen_addr: "10.20.0.7:41234".into(),
+        tunnel_addr: "10.20.0.7:45000".into(),
+        probe: base_probe(Vec::new()),
+    });
+    let frame = sample.encode_frame(1).expect("encode sample");
+    let header_len = FrameHeader::WIRE_LEN;
+    let payload = &frame[header_len..];
+    for cut in 0..payload.len() {
+        let mut truncated = frame[..header_len + cut].to_vec();
+        truncated[8..12].copy_from_slice(&(cut as u32).to_le_bytes());
+        assert!(
+            matches!(
+                WorkerMessage::decode_frame(&truncated),
+                Err(WireError::BufferTooShort { .. })
+            ),
+            "expected BufferTooShort at payload cut {cut}"
+        );
+    }
+
+    // Invalid UTF-8 bytes inside tunnel_addr are rejected with the field name.
+    let mut bad_utf8 = frame.clone();
+    // Payload layout: min(2) + max(2) + identity(2 + 12) + listen_addr(2 + 15) + tunnel_len(2) + tunnel_bytes
+    let tunnel_bytes_offset = header_len + 2 + 2 + (2 + 12) + (2 + 15) + 2;
+    assert_eq!(
+        &bad_utf8[tunnel_bytes_offset..tunnel_bytes_offset + 15],
+        b"10.20.0.7:45000"
+    );
+    bad_utf8[tunnel_bytes_offset] = 0xff;
+    assert_eq!(
+        WorkerMessage::decode_frame(&bad_utf8),
+        Err(WireError::InvalidField("join_request.tunnel_addr"))
+    );
+
+    // String length bounds match listen_addr (u16::MAX accepted, u16::MAX + 1 rejected).
+    let max_len_join = WorkerMessage::JoinRequest(JoinRequest {
+        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        max_protocol_version: PROTOCOL_VERSION,
+        identity: "w".into(),
+        listen_addr: "127.0.0.1:4000".into(),
+        tunnel_addr: "a".repeat(u16::MAX as usize),
+        probe: base_probe(Vec::new()),
+    });
+    let max_frame = max_len_join.encode_frame(2).expect("u16::MAX must encode");
+    let (_, decoded) = WorkerMessage::decode_frame(&max_frame).expect("u16::MAX must decode");
+    assert_eq!(decoded, max_len_join);
+
+    let over_len_join = WorkerMessage::JoinRequest(JoinRequest {
+        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        max_protocol_version: PROTOCOL_VERSION,
+        identity: "w".into(),
+        listen_addr: "127.0.0.1:4000".into(),
+        tunnel_addr: "a".repeat(u16::MAX as usize + 1),
+        probe: base_probe(Vec::new()),
+    });
+    assert_eq!(
+        over_len_join.encode_frame(3),
+        Err(WireError::InvalidField("string_len"))
+    );
+}
+
+#[test]
+fn worker_protocol_refuses_versions_1_through_5_at_header_decode_for_every_message_type() {
+    assert_eq!(PROTOCOL_VERSION, 6);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 6);
+
+    // Every WorkerMessage tag (1..=26) and WardenControlMessage tag (100..=116)
+    // must be refused by FrameHeader::decode / decode_worker at versions 0..=5 and 7
+    // BEFORE any payload bytes are inspected.
+    let all_msg_types: Vec<u16> = (1..=26).chain(100..=116).collect();
+    for version in [0u16, 1, 2, 3, 4, 5, 7] {
+        for &msg_type in &all_msg_types {
+            let hdr = FrameHeader {
+                version,
+                msg_type,
+                payload_len: 0,
+                correlation_id: 7,
+            }
+            .encode();
+            assert_eq!(
+                FrameHeader::decode(&hdr),
+                Err(WireError::UnsupportedVersion(version)),
+                "FrameHeader::decode accepted version {version} msg_type {msg_type}"
+            );
+            assert_eq!(
+                FrameHeader::decode_worker(&hdr),
+                Err(WireError::UnsupportedVersion(version)),
+                "FrameHeader::decode_worker accepted version {version} msg_type {msg_type}"
+            );
+            assert_eq!(
+                WorkerMessage::decode_frame(&hdr),
+                Err(WireError::UnsupportedVersion(version)),
+                "WorkerMessage::decode_frame accepted version {version} msg_type {msg_type}"
+            );
+            assert_eq!(
+                WardenControlMessage::decode_frame(&hdr),
+                Err(WireError::UnsupportedVersion(version)),
+                "WardenControlMessage::decode_frame accepted version {version} msg_type {msg_type}"
+            );
+        }
+    }
+}
+
+#[test]
+fn old_v4_join_request_without_tunnel_addr_is_refused_by_version_not_misparsed() {
+    // Build a hand-crafted pre-change v4 JoinRequest body WITHOUT `tunnel_addr`:
+    // min_proto(2) + max_proto(2) + identity + listen_addr + probe + gpu_classes(0).
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u16.to_le_bytes());
+    payload.extend_from_slice(&3u16.to_le_bytes());
+    let identity = b"old-worker";
+    payload.extend_from_slice(&(identity.len() as u16).to_le_bytes());
+    payload.extend_from_slice(identity);
+    let listen = b"10.0.0.1:9000";
+    payload.extend_from_slice(&(listen.len() as u16).to_le_bytes());
+    payload.extend_from_slice(listen);
+    // No tunnel_addr — probe starts immediately with arch = X86_64 (2) and fingerprint.
+    payload.push(HostArch::X86_64 as u8);
+    payload.extend_from_slice(&[0x33; 32]);
+    payload.extend_from_slice(&16_384u32.to_le_bytes());
+    payload.extend_from_slice(&8_000u32.to_le_bytes());
+    payload.push(1); // has_kvm
+    payload.push(0); // reclaimable
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&0u16.to_le_bytes()); // gpu_count
+    payload.extend_from_slice(&6u16.to_le_bytes()); // kernel_major
+    payload.extend_from_slice(&18u16.to_le_bytes()); // kernel_minor
+    payload.extend_from_slice(&4096u32.to_le_bytes());
+    payload.push(47); // user_va_bits
+    payload.extend_from_slice(&[0x44; 32]); // warden_build_digest
+    payload.extend_from_slice(&0u16.to_le_bytes()); // gpu_classes.len() == 0
+
+    let hdr = FrameHeader {
+        version: 4,
+        msg_type: 1, // MSG_JOIN_REQ
+        payload_len: payload.len() as u32,
+        correlation_id: 99,
+    }
+    .encode();
+    let mut frame = Vec::with_capacity(FrameHeader::WIRE_LEN + payload.len());
+    frame.extend_from_slice(&hdr);
+    frame.extend_from_slice(&payload);
+
+    // Must be rejected at header decode as UnsupportedVersion(4), never misparsed into
+    // BufferTooShort / InvalidField / InvalidDiscriminant.
+    assert_eq!(
+        FrameHeader::decode_worker(&frame),
+        Err(WireError::UnsupportedVersion(4))
+    );
+    assert_eq!(
+        WorkerMessage::decode_frame(&frame),
+        Err(WireError::UnsupportedVersion(4))
+    );
+    assert_eq!(
+        WorkerMessage::decode_payload(4, 1, &payload),
+        Err(WireError::UnsupportedVersion(4))
+    );
 }

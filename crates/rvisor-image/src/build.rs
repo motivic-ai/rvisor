@@ -960,7 +960,13 @@ pub struct CopySourceFs<'a, S: BlobStore + ?Sized> {
 /// 5. For `COPY`/`ADD`: exact resolved `(dest_path, kind, mode, uid, gid, size, rdev,
 ///    hardlink_target, content_blob_ids / symlink_target)` of every matched source entry,
 ///    ignoring source `mtime` (immune to unrelated context files, pack-offset shifts, and
-///    fresh-checkout timestamps)
+///    fresh-checkout timestamps). A regular file contributes its extent count and each
+///    extent's file offset, length and content ID for those bytes. With default options,
+///    digest commits reference uploads above 64 KiB as one extent. Files up to and including
+///    the 8 MiB tar chunk cap key identically across transports. Above the cap, tar ingest
+///    writes multiple extents, so a `COPY` of the same file through the other transport can
+///    populate a second step-cache entry. An unchanged repeat on either transport hits its
+///    populated entry.
 pub fn compute_step_cache_key<S: BlobStore + ?Sized>(
     parent: &StepParent,
     platform: &TargetPlatform,

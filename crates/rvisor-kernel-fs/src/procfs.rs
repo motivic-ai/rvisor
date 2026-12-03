@@ -37,7 +37,7 @@ use crate::attr::{AttrContext, AttrFileStore, AttrOps, AttrReadMode, ReadOnlyAtt
 use crate::fd_table::FdTable;
 use crate::fs::{
     BackingEntry, BackingMetaExtra, CreateInodeSpec, DENTRY_FLAG_DEAD, DENTRY_FLAG_UNLINKED,
-    Filesystem, FilesystemConfig, FsBacking, FsBudget, MagicLink, TableMemoryTracker,
+    Filesystem, FilesystemConfig, FsBacking, FsBudget, MagicLink, Revalidated, TableMemoryTracker,
 };
 use crate::mount::MountInfo;
 use crate::name::host_to_errno;
@@ -1187,11 +1187,12 @@ impl ProcContext {
         }
     }
 
-    /// File table of process `pid`: the provider's, else the one its leader runs with.
     fn fd_table(&self, pid: u32) -> Option<Arc<FdTable>> {
-        self.proc_info(pid)
-            .fd_table
-            .or_else(|| self.vfs.as_ref()?.upgrade()?.proc_files(pid))
+        self.vfs
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .and_then(|vfs| vfs.proc_files(pid))
+            .or_else(|| self.proc_info(pid).fd_table)
     }
 
     /// Open file description behind `fd` of process `pid`.
@@ -1265,11 +1266,12 @@ impl ProcContext {
                     continue;
                 }
                 let target = match &vfs_opt {
-                    Some(vfs) => describe_file_description(vfs, thread, file_h)
-                        .unwrap_or_else(|| format!("anon_inode:[fd-{fd}]")),
-                    None => format!("anon_inode:[fd-{fd}]"),
+                    Some(vfs) => describe_file_description(vfs, thread, file_h),
+                    None => Some(format!("anon_inode:[fd-{fd}]")),
                 };
-                map.insert(fd, target);
+                if let Some(target) = target {
+                    map.insert(fd, target);
+                }
             }
         }
         for (fd, target) in info.custom_fds {
@@ -1292,11 +1294,10 @@ impl ProcContext {
             for (open_fd, file_h) in fd_table.list_open_fds() {
                 if open_fd == fd {
                     let vfs_opt = self.vfs.as_ref().and_then(Weak::upgrade);
-                    return Some(match &vfs_opt {
-                        Some(vfs) => describe_file_description(vfs, thread, file_h)
-                            .unwrap_or_else(|| format!("anon_inode:[fd-{fd}]")),
-                        None => format!("anon_inode:[fd-{fd}]"),
-                    });
+                    return match &vfs_opt {
+                        Some(vfs) => describe_file_description(vfs, thread, file_h),
+                        None => Some(format!("anon_inode:[fd-{fd}]")),
+                    };
                 }
             }
         }
@@ -2173,8 +2174,8 @@ impl FsBacking for ProcFsBacking {
         true
     }
 
-    fn revalidate(&self, thread: &RegisteredThread, ino: u64) -> bool {
-        match decode_proc_ino(ino) {
+    fn revalidate(&self, thread: &RegisteredThread, ino: u64) -> Revalidated {
+        let live = match decode_proc_ino(ino) {
             DecodedProcIno::Static => true,
             DecodedProcIno::PidDir(pid) | DecodedProcIno::PidFile(pid, _) => {
                 self.ctx.is_pid_live(pid)
@@ -2188,7 +2189,8 @@ impl FsBacking for ProcFsBacking {
             DecodedProcIno::TaskDir(pid, tid) | DecodedProcIno::TaskFile(pid, tid, _) => {
                 self.ctx.find_task_in_group(thread, pid, tid).is_some()
             }
-        }
+        };
+        live.into()
     }
 
     fn has_dynamic_symlinks(&self) -> bool {

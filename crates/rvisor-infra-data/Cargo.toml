@@ -78,3 +78,15 @@ harness = false
 [[bench]]
 name = "queue_peek"
 harness = false
+
+[[bench]]
+name = "reaper"
+harness = false
+
+[[bench]]
+name = "shared_object"
+harness = false
+
+[[bench]]
+name = "job_grant"
+harness = false

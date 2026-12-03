@@ -29,10 +29,11 @@ use rvisor_warden_gpu::scrub::{
     MockGpuHealthChecker, MockGpuScrubber, ScrubError, ScrubManagerError,
 };
 use rvisor_warden_gpu::snapshot::{
-    CheckpointStorageMode, CudaDriverError, DeviceMappingFault, GPU_SNAPSHOT_MAGIC,
-    GPU_SNAPSHOT_VERSION, GpuSnapshotImage, GpuSnapshotOrchestrator, InMemoryCustomStorageSink,
-    MockCudaCheckpointDriver, MockCudaProcessState, MockSandboxProcessControl,
-    SandboxProcessControl, SnapshotConfig, SnapshotError, TaskInfo,
+    CheckpointArtifact, CheckpointStorageMode, CudaCheckpointDriver, CudaDriverError,
+    CustomStorageSink, DeviceMappingFault, DeviceRemapping, GPU_SNAPSHOT_MAGIC,
+    GPU_SNAPSHOT_VERSION, GpuHardwareSpec, GpuSnapshotImage, GpuSnapshotOrchestrator,
+    InMemoryCustomStorageSink, MockCudaCheckpointDriver, MockCudaProcessState,
+    MockSandboxProcessControl, SandboxProcessControl, SnapshotConfig, SnapshotError, TaskInfo,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -277,7 +278,7 @@ fn live_snapshot_resume_and_clone_with_uuid_remap_and_inherited_headroom() {
 }
 
 #[test]
-fn restore_enforces_exact_card_model_pci_id_and_driver_version_match() {
+fn restore_enforces_pci_id_and_driver_version_match() {
     let src_gpu = h100_gpu(0, 0x100, 0x11);
     let src_proxy = NvidiaProxy::new(
         MockNvidiaBroker::new(vec![src_gpu.clone()]),
@@ -309,24 +310,24 @@ fn restore_enforces_exact_card_model_pci_id_and_driver_version_match() {
         )
         .unwrap();
 
-    // 1. Different model name -> rejected.
-    let mut wrong_model = h100_gpu(0, 0x100, 0x22);
-    wrong_model.model_name = "NVIDIA A100 80GB SXM4".into();
+    // 1. Different display model_name with matching PCI IDs / driver / MIG profile -> accepted.
+    let mut alt_model = h100_gpu(0, 0x100, 0x22);
+    alt_model.model_name = "H100 80GB (alternate spelling)".into();
     let p1 = NvidiaProxy::new(
-        MockNvidiaBroker::new(vec![wrong_model.clone()]),
-        vec![wrong_model],
+        MockNvidiaBroker::new(vec![alt_model.clone()]),
+        vec![alt_model],
         CapabilityMask::DEFAULT_COMPUTE,
     );
-    assert!(matches!(
+    assert!(
         orch.restore_from_snapshot(
             &image,
             &p1,
             &mut MockSandboxProcessControl::new(1024 * 1024, 0),
             &mut MockCudaCheckpointDriver::new(true),
             None,
-        ),
-        Err(SnapshotError::HardwareMismatch { .. })
-    ));
+        )
+        .is_ok()
+    );
 
     // 2. Different PCI device ID -> rejected.
     let mut wrong_pci = h100_gpu(0, 0x100, 0x33);
@@ -365,6 +366,105 @@ fn restore_enforces_exact_card_model_pci_id_and_driver_version_match() {
         ),
         Err(SnapshotError::HardwareMismatch { .. })
     ));
+}
+
+#[test]
+fn pci_id_zero_is_rejected_for_snapshot_and_remapping() {
+    let to_assigned = |gpu: HostGpuConfig| {
+        NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![gpu.clone()]),
+            vec![gpu],
+            CapabilityMask::DEFAULT_COMPUTE,
+        )
+        .assigned_gpus()
+        .to_vec()
+    };
+
+    let mut unknown_dev = h100_gpu(0, 0x100, 0x11);
+    unknown_dev.pci_device_id = 0;
+    let unknown_dev_assigned = to_assigned(unknown_dev);
+    let err = GpuHardwareSpec::from_assigned(&unknown_dev_assigned).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("unknown")),
+        "expected unknown PCI ID refusal from from_assigned, got {err:?}"
+    );
+
+    let mut unknown_vendor = h100_gpu(0, 0x100, 0x12);
+    unknown_vendor.pci_vendor_id = 0;
+    let unknown_vendor_assigned = to_assigned(unknown_vendor);
+    let err = GpuHardwareSpec::from_assigned(&unknown_vendor_assigned).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("unknown")),
+        "expected unknown PCI vendor refusal from from_assigned, got {err:?}"
+    );
+
+    let valid_assigned = to_assigned(h100_gpu(0, 0x100, 0x21));
+    let valid_spec = GpuHardwareSpec::from_assigned(&valid_assigned).unwrap();
+
+    // Target with pci_device_id == 0 is rejected.
+    let err = DeviceRemapping::compute(&valid_spec, &unknown_dev_assigned).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("PCI ID mismatch")),
+        "expected a PCI ID mismatch for an unknown target, got {err:?}"
+    );
+
+    // Source with pci_device_id == 0 is rejected even if target is also 0.
+    let mut unknown_spec = valid_spec.clone();
+    unknown_spec.pci_device_id = 0;
+    let err = DeviceRemapping::compute(&unknown_spec, &unknown_dev_assigned).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("unknown")),
+        "expected unknown source PCI ID refusal when both are 0, got {err:?}"
+    );
+
+    // Source with pci_vendor_id == 0 is rejected.
+    let mut unknown_vendor_spec = valid_spec;
+    unknown_vendor_spec.pci_vendor_id = 0;
+    let err = DeviceRemapping::compute(&unknown_vendor_spec, &valid_assigned).unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("unknown")),
+        "expected unknown source PCI vendor refusal, got {err:?}"
+    );
+}
+
+#[test]
+fn a_mixed_set_of_gpus_is_refused_when_the_snapshot_is_taken() {
+    let assigned = |gpus: Vec<HostGpuConfig>| {
+        NvidiaProxy::new(
+            MockNvidiaBroker::new(gpus.clone()),
+            gpus,
+            CapabilityMask::DEFAULT_COMPUTE,
+        )
+        .assigned_gpus()
+        .to_vec()
+    };
+    let same = assigned(vec![h100_gpu(0, 0x100, 0x11), h100_gpu(1, 0x200, 0x12)]);
+    GpuHardwareSpec::from_assigned(&same).unwrap();
+
+    let mut other_card = h100_gpu(1, 0x200, 0x12);
+    other_card.pci_device_id = 0x2900;
+    let mut other_vendor = h100_gpu(1, 0x200, 0x12);
+    other_vendor.pci_vendor_id = 0x1002;
+    let mut other_driver = h100_gpu(1, 0x200, 0x12);
+    other_driver.driver_version = "615.71.09".into();
+    let mut slice = h100_gpu(1, 0x200, 0x12);
+    slice.mig_slice = Some(MigSliceAssignment {
+        gi_id: 1,
+        ci_id: 0,
+        gi_cap_minor: 1,
+        ci_cap_minor: 2,
+        slice_profile: "1g.10gb".into(),
+        mig_uuid: GpuUuid([0xBB; 16]),
+        memory_bytes: 10 * 1024 * 1024 * 1024,
+    });
+    for second in [other_card, other_vendor, other_driver, slice] {
+        let mixed = assigned(vec![h100_gpu(0, 0x100, 0x11), second]);
+        let err = GpuHardwareSpec::from_assigned(&mixed).unwrap_err();
+        assert!(
+            matches!(err, SnapshotError::HardwareMismatch { ref reason } if reason.contains("mixed set")),
+            "{err:?}"
+        );
+    }
 }
 
 #[test]
@@ -1028,6 +1128,138 @@ fn lease_deadline_fence_cancels_wait_on_blocking_ioctl_immediately() {
 
     // Cleanly reap background ioctl thread so no threads leak.
     ioctl_thread.join().unwrap();
+}
+
+struct AbandonOnUnlockDriver<'a> {
+    inner: MockCudaCheckpointDriver,
+    proxy: &'a NvidiaProxy<MockNvidiaBroker>,
+    armed: bool,
+}
+
+impl CudaCheckpointDriver for AbandonOnUnlockDriver<'_> {
+    fn uses_job_file_ipc(&self) -> bool {
+        self.inner.uses_job_file_ipc()
+    }
+    fn lock_process(&mut self, tgid: u32, timeout: Duration) -> Result<(), CudaDriverError> {
+        self.inner.lock_process(tgid, timeout)
+    }
+    fn unlock_process(&mut self, tgid: u32) -> Result<(), CudaDriverError> {
+        if self.armed {
+            self.proxy.abandon_broker();
+        }
+        self.inner.unlock_process(tgid)
+    }
+    fn get_restore_thread_id(&self, tgid: u32) -> Result<Option<u32>, CudaDriverError> {
+        self.inner.get_restore_thread_id(tgid)
+    }
+    fn checkpoint_process<'s>(
+        &mut self,
+        tgid: u32,
+        mode: CheckpointStorageMode,
+        process_ctrl: &mut dyn SandboxProcessControl,
+        custom_sink: Option<&mut (dyn CustomStorageSink + 's)>,
+    ) -> Result<CheckpointArtifact, CudaDriverError> {
+        self.inner
+            .checkpoint_process(tgid, mode, process_ctrl, custom_sink)
+    }
+    fn restore_process<'s>(
+        &mut self,
+        tgid: u32,
+        artifact: &CheckpointArtifact,
+        remapping: &DeviceRemapping,
+        process_ctrl: &mut dyn SandboxProcessControl,
+        custom_sink: Option<&(dyn CustomStorageSink + 's)>,
+    ) -> Result<(), CudaDriverError> {
+        self.inner
+            .restore_process(tgid, artifact, remapping, process_ctrl, custom_sink)
+    }
+}
+
+#[test]
+fn abandoned_proxy_refuses_source_resume_without_resuming_tasks() {
+    const MIB: u64 = 1024 * 1024;
+    let orch = GpuSnapshotOrchestrator::new(SnapshotConfig::default());
+
+    // No task holds a GPU fd: the image has no CUDA process to restore.
+    {
+        let gpu = h100_gpu(0, 0x100, 0x41);
+        let proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![gpu.clone()]),
+            vec![gpu],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let mut ctrl = MockSandboxProcessControl::new(8 * MIB, 0);
+        let mut driver = MockCudaCheckpointDriver::new(true);
+        let image = orch
+            .take_snapshot(
+                &proxy,
+                &PinnedExtentTracker::new(),
+                &InMemoryExtentBacking::new(),
+                &mut ctrl,
+                &mut driver,
+                None,
+            )
+            .unwrap();
+        assert!(image.cuda_processes.is_empty());
+        assert!(ctrl.is_world_stopped());
+
+        proxy.abandon_broker();
+
+        assert_eq!(
+            orch.resume_source(&image, &proxy, &mut ctrl, &mut driver, None),
+            Err(SnapshotError::Fenced)
+        );
+        assert_eq!(ctrl.resume_all_count, 0);
+        assert!(ctrl.is_world_stopped());
+        assert_eq!(proxy.gate().state(), GateState::Fenced);
+    }
+
+    // The abandon lands while the last CUDA process is being unlocked.
+    {
+        let gpu = h100_gpu(0, 0x100, 0x42);
+        let proxy = NvidiaProxy::new(
+            MockNvidiaBroker::new(vec![gpu.clone()]),
+            vec![gpu.clone()],
+            CapabilityMask::DEFAULT_COMPUTE,
+        );
+        let ctl = proxy.open_ctl(0).unwrap();
+        seed_checkpointable_vram(&proxy, 0x42, 2 * MIB);
+        let mut ctrl = MockSandboxProcessControl::new(8 * MIB, 2 * MIB);
+        ctrl.add_task(TaskInfo {
+            tid: 100,
+            tgid: 100,
+            is_leader: true,
+            open_device_fds: vec![ctl.guest_fd],
+        });
+        let mut inner = MockCudaCheckpointDriver::new(true);
+        inner.register_process(100, gpu.uuid, vec![0xAB; (2 * MIB) as usize], Some(102));
+        let mut driver = AbandonOnUnlockDriver {
+            inner,
+            proxy: &proxy,
+            armed: false,
+        };
+        let image = orch
+            .take_snapshot(
+                &proxy,
+                &PinnedExtentTracker::new(),
+                &InMemoryExtentBacking::new(),
+                &mut ctrl,
+                &mut driver,
+                None,
+            )
+            .unwrap();
+        assert_eq!(image.cuda_processes.len(), 1);
+
+        driver.armed = true;
+        assert_eq!(
+            orch.resume_source(&image, &proxy, &mut ctrl, &mut driver, None),
+            Err(SnapshotError::Fenced)
+        );
+        assert_eq!(ctrl.resume_all_count, 0);
+        assert!(ctrl.is_world_stopped());
+        assert_eq!(ctrl.memory_headroom_bytes(), 0);
+        assert_eq!(ctrl.memory_usage_bytes(), 2 * MIB);
+    }
 }
 
 #[test]

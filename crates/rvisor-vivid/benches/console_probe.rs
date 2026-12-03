@@ -223,6 +223,7 @@ mod bench {
             MachineConfig {
                 ram_bytes: GUEST_RAM_BYTES,
                 vcpus: 1,
+                initrd: None,
                 extra_cmdline: String::from(EXTRA_CMDLINE),
                 console: ConsoleConfig {
                     output_capacity: 64 * 1024,
@@ -231,6 +232,8 @@ mod bench {
                 },
                 root_disk: Some(block),
                 output_capacity: CAPTURE_CAPACITY,
+                agent_channel: None,
+                extra: Default::default(),
             },
             &mut kernel,
         )

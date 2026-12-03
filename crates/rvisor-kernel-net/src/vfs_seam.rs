@@ -21,9 +21,9 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use rvisor_kernel_core::kind::{FileDescription, FsContext, WaitQueue};
 use rvisor_kernel_fs::{
     AttrOps, AttrReadMode, AttrTree, EpollRegistry, FdTable, FileDescDropAction, FileKind,
-    FileOpContext, FileOps, GuestMemoryIo, IoctlFileContext, MountFlags, O_NONBLOCK, OpenFlags,
-    PinnedFile, PollEvents, ReadOnlyAttr, ReadWriteAttr, ReadinessListener, S_IFMT, S_IFSOCK, Stat,
-    Vfs,
+    FileOpContext, FileOps, GcCandidateHook, GuestMemoryIo, IoctlFileContext, MountFlags,
+    O_NONBLOCK, OpenFlags, PinnedFile, PollEvents, ReadOnlyAttr, ReadWriteAttr, ReadinessListener,
+    S_IFMT, S_IFSOCK, Stat, Vfs,
 };
 use rvisor_kernel_table::{DeferredList, Handle, RegisteredThread, held_lock_count};
 use rvisor_kernel_task::TaskTables;
@@ -33,7 +33,7 @@ use crate::abi::{
     IPPROTO_TCP, IPPROTO_UDP, MsgFlags, PeerCredentials, Readiness, SCM_MAX_FD, SOCK_DGRAM,
     SOCK_RAW, SOCK_STREAM, ShutdownHow, WaitToken, net_errno,
 };
-use crate::addr::SandboxId;
+use crate::addr::JobId;
 use crate::icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpSocketId};
 use crate::netlink::{NetlinkAddr, NetlinkPortTable, NetlinkRecvResult, NetlinkSocket};
 use crate::sockabi::{
@@ -45,8 +45,8 @@ use crate::sockopt;
 use crate::stack::NetStack;
 use crate::tcp::{ConnHandle, SocketAddr, TcpSocketId, TcpState};
 use crate::udp::{UdpSendOverrides, UdpSocketId};
-use crate::unix::UnixTable;
 use crate::unix::types::{RecvControlLimit, SendControl, UnixAddr, UnixSockType};
+use crate::unix::{GcStats, UnixGcCounters, UnixTable};
 use crate::wire::icmp::ICMP_HDR_LEN;
 use crate::wire::ip::IpAddrBytes;
 use crate::wire::nic::{NicFrameMeta, TxFrameSink};
@@ -520,44 +520,9 @@ struct DrainGuard;
 impl Drop for DrainGuard {
     fn drop(&mut self) {
         DRAINING_DEFERRED_FDS.with(|c| c.set(false));
-    }
-}
-
-/// Release in-flight `FileDescription` handles iteratively with O(1) stack depth and
-/// strictly zero locks held.
-fn release_inflight_file_descs(
-    vfs: &Vfs,
-    thread: &RegisteredThread,
-    handles: impl IntoIterator<Item = Handle<FileDescription>>,
-) {
-    PENDING_DEFERRED_FDS.with(|q| {
-        q.borrow_mut().extend(handles);
-    });
-    let already_draining = DRAINING_DEFERRED_FDS.with(|c| {
-        if c.get() {
-            true
-        } else {
-            c.set(true);
-            false
-        }
-    });
-    if already_draining {
-        return;
-    }
-    let _guard = DrainGuard;
-    loop {
-        let next = PENDING_DEFERRED_FDS.with(|q| q.borrow_mut().pop_front());
-        let Some(file_h) = next else {
-            break;
-        };
-        let action = {
-            let pin = thread.pin();
-            vfs.file_table().remove_inflight(&pin, file_h)
-        };
-        if action == FileDescDropAction::ReleaseNow {
-            vfs.file_table()
-                .finish_release(thread, vfs.mounts(), vfs.ops_registry(), file_h);
-        }
+        // A normal exit leaves the list empty. After an unwind it may not be: drop what is
+        // left, so a later drain on this thread never releases handles from this one.
+        PENDING_DEFERRED_FDS.with(|q| q.borrow_mut().clear());
     }
 }
 
@@ -626,9 +591,9 @@ impl NetSubsystem {
         Self::with_unix_table(stack, Arc::new(UnixTable::new()))
     }
 
-    /// Construct a new [`NetSubsystem`] with default [`NetStack`] for `sandbox_id`.
-    pub fn new_default(sandbox_id: SandboxId) -> Arc<Self> {
-        Self::new(Arc::new(NetStack::new_default(sandbox_id)))
+    /// Construct a new [`NetSubsystem`] with default [`NetStack`] for `job_id`.
+    pub fn new_default(job_id: JobId) -> Arc<Self> {
+        Self::new(Arc::new(NetStack::new_default(job_id)))
     }
 
     /// Construct a new [`NetSubsystem`] with an explicit [`UnixTable`] (e.g., with a custom `UnixPathHook`).
@@ -787,6 +752,10 @@ impl NetSubsystem {
                 net: Arc::clone(self),
             }),
         );
+        vfs.file_table()
+            .register_gc_candidate_hook(Arc::new(UnixGcCandidateHook {
+                net: Arc::clone(self),
+            }));
     }
 
     /// Mount `/proc/net` and `/proc/sys/net` synthetic [`AttrTree`] filesystems into `vfs`
@@ -838,6 +807,232 @@ impl NetSubsystem {
     /// Number of currently live `AF_NETLINK` sockets.
     pub fn live_netlink_count(&self) -> usize {
         self.netlink.lock().unwrap().live_count()
+    }
+
+    /// Cumulative Unix domain socket `SCM_RIGHTS` cycle-collector counters.
+    pub fn unix_gc_counters(&self) -> UnixGcCounters {
+        self.unix.gc_counters()
+    }
+
+    /// Run one Unix domain socket `SCM_RIGHTS` cycle-collection pass and return its
+    /// [`GcStats`].
+    ///
+    /// Only tests and the `unix_gc` benchmark call this method directly. Guest activity
+    /// reaches the same pass through `maybe_collect_for_candidate` when the last external pin
+    /// drops with rights still in flight or when a rights drain leaves a candidate.
+    ///
+    /// The warden does not call this pass during stop-the-world snapshot capture. File
+    /// operations run by the pass can send signals. For example, releasing the last reference
+    /// to a controlling terminal's master sends `SIGHUP` followed by `SIGCONT` to its
+    /// foreground process group, if set. A caller under a stop must account for the
+    /// possibility that `SIGCONT` ends a job-control stop before capture, as well as for the
+    /// locks below.
+    ///
+    /// # Caller Guarantees
+    /// - `thread` must be registered with the same [`rvisor_kernel_table::QuiescenceDomain`]
+    ///   as the [`Vfs`] passed to [`Self::register_with_vfs`] (asserted at runtime).
+    /// - The caller must hold no `rvisor-kernel-table` levelled lock. With a live registered
+    ///   `Vfs`, the pass asserts `held_lock_count() == 0`. The caller must also leave free
+    ///   every lock the pass or any of its callees may acquire, including during readiness
+    ///   callbacks, wait-queue and `epoll` wakes, file-release hooks, file operations of any
+    ///   kind, filesystem teardown, and any further collection they trigger. A caller may
+    ///   hold another lock only if the call can complete without waiting, directly or through
+    ///   other threads, for the caller to release it.
+    /// - May be called with guest tasks stopped or running:
+    ///   - Under a stop-the-world pause, one scan moves the rights-bearing messages of every
+    ///     unreachable group to the hitlist, including groups reachable only from another
+    ///     unreachable group. The outermost release drain completes the queued releases and
+    ///     their peer wakes.
+    ///   - With guest tasks running, it never takes anything from a reachable socket. An
+    ///     `epoll` readiness check holds a poll pin. The scan still empties an unreachable
+    ///     group's rights-bearing messages, and a dead member with outstanding poll pins is
+    ///     released when the last poll pin drops.
+    /// - If the calling thread is already draining releases, this pass delivers its
+    ///   scan-generated peer wakes and leaves its queued releases and the wakes they trigger
+    ///   to that thread's outermost drain.
+    /// - Returns [`GcStats::default()`] without running if [`Self::register_with_vfs`]
+    ///   has not been called or the `Vfs` has already been dropped.
+    pub fn collect_unix_garbage(&self, thread: &RegisteredThread) -> GcStats {
+        let Some(vfs) = self.vfs.read().unwrap().as_ref().and_then(Weak::upgrade) else {
+            return GcStats::default();
+        };
+        self.collect_unix_garbage_with_vfs(&vfs, thread)
+    }
+
+    fn collect_unix_garbage_with_vfs(&self, vfs: &Vfs, thread: &RegisteredThread) -> GcStats {
+        assert!(
+            Arc::ptr_eq(thread.domain(), vfs.quiescence()),
+            "NetSubsystem::collect_unix_garbage thread must belong to the Vfs's QuiescenceDomain"
+        );
+        assert_eq!(
+            held_lock_count(),
+            0,
+            "NetSubsystem::collect_unix_garbage must be called with zero table-levelled locks held (holding {})",
+            held_lock_count()
+        );
+        let mut deferred = DeferredActions::new();
+        let stats = self.unix.collect_garbage_vfs(
+            |idx, generation| {
+                let fh = Handle::<FileDescription>::from_raw_parts(idx, generation);
+                let pin = thread.pin();
+                vfs.file_table()
+                    .pin_counts(&pin, fh)
+                    .map(|p| (p.external_pins, p.inflight_count, p.dead))
+            },
+            &mut deferred,
+        );
+
+        // Deliver peer wakeups and drop the hitlist's in-flight references after dropping the
+        // scan's locks, subject to the caller's lock preconditions.
+        // Unreachable sockets reach zero references by ordinary counting and run `finish_release`.
+        self.execute_deferred(deferred, Some(vfs), Some(thread));
+
+        stats
+    }
+
+    /// Cheap trigger filter for candidate description `file` of endpoint `E`.
+    ///
+    /// No trigger is lost by skipping when `E`'s rescue stamp equals `(latest_id, current_gen)`:
+    /// - `E` was reachable at `(latest_id, current_gen)` and had `ext == 0` during that scan.
+    /// - Any edge added (`sendmsg`), popped (non-peek `recvmsg`), or dropped
+    ///   (`release_inflight_file_descs`) bumps `current_gen`, invalidating prior stamps.
+    /// - Otherwise `E` can become unreachable only when an external pin drops on some
+    ///   description `X` that had `ext > 0` during `latest_id`; `X` was not stamped in that
+    ///   pass, so `X`'s hook runs a new collection (bumping `latest_id`).
+    /// - An `epoll` readiness check holds a poll pin, which a collection does not read and
+    ///   whose release runs no trigger: it changes nothing here.
+    fn maybe_collect_for_candidate(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        file: Handle<FileDescription>,
+    ) -> bool {
+        let ep = {
+            let pin = thread.pin();
+            let Some(pins) = vfs.file_table().pin_counts(&pin, file) else {
+                return false;
+            };
+            if !pins.is_gc_candidate() {
+                return false;
+            }
+            let Some(meta) = vfs.file_table().meta_lockfree(&pin, file) else {
+                return false;
+            };
+            if FileKind::from_raw(meta.kind) != FileKind::UNIX_SOCKET {
+                return false;
+            }
+            let Some(flags) = vfs.file_table().status_flags(&pin, file) else {
+                return false;
+            };
+            if flags.contains(OpenFlags::PATH) {
+                return false;
+            }
+            decode_unix_endpoint(meta.backend_id)
+        };
+
+        if !self.unix.should_collect_candidate(ep) {
+            return false;
+        }
+
+        let _ = self.collect_unix_garbage_with_vfs(vfs, thread);
+        true
+    }
+
+    /// Release in-flight `FileDescription` handles iteratively with O(1) stack depth and
+    /// zero table-levelled locks held.
+    ///
+    /// Keeps `DrainGuard` active across post-drain candidate triggers so any hitlist
+    /// produced by a triggered collection appends to the same thread-local queue instead
+    /// of recursing. Every queued `FileDescription` is always drained. At most
+    /// `MAX_GC_PASSES_PER_DRAIN` follow-up collections are started by one drain; candidates
+    /// left over at that bound are not collected here (counted in
+    /// `UnixGcCounters::drain_pass_limit_hits`) and wait for the next trigger or an explicit
+    /// [`Self::collect_unix_garbage`].
+    fn release_inflight_file_descs(
+        &self,
+        vfs: &Vfs,
+        thread: &RegisteredThread,
+        handles: impl IntoIterator<Item = Handle<FileDescription>>,
+    ) {
+        let mut pushed_any = false;
+        PENDING_DEFERRED_FDS.with(|q| {
+            let mut q = q.borrow_mut();
+            let before = q.len();
+            q.extend(handles);
+            pushed_any = q.len() > before;
+        });
+        if pushed_any {
+            self.unix.bump_gc_graph_gen();
+        }
+        let already_draining = DRAINING_DEFERRED_FDS.with(|c| {
+            if c.get() {
+                true
+            } else {
+                c.set(true);
+                false
+            }
+        });
+        if already_draining {
+            return;
+        }
+        const MAX_GC_PASSES_PER_DRAIN: usize = 64;
+        let _guard = DrainGuard;
+        let mut remaining_candidates: VecDeque<Handle<FileDescription>> = VecDeque::new();
+        let mut gc_passes = 0usize;
+        loop {
+            let mut drained_any = false;
+            while let Some(file_h) = PENDING_DEFERRED_FDS.with(|q| q.borrow_mut().pop_front()) {
+                drained_any = true;
+                let action = {
+                    let pin = thread.pin();
+                    vfs.file_table().remove_inflight(&pin, file_h)
+                };
+                if action == FileDescDropAction::ReleaseNow {
+                    vfs.file_table().finish_release(
+                        thread,
+                        vfs.mounts(),
+                        vfs.ops_registry(),
+                        file_h,
+                    );
+                } else {
+                    // Dropping an in-flight edge (e.g. closing an open carrier socket or
+                    // MSG_CTRUNC) can remove the last external path into an already-closed cycle
+                    // without firing `unpin_external`. Record any description that remained
+                    // `is_gc_candidate()` so the cheap trigger checks it once the drain finishes.
+                    let is_cand = {
+                        let pin = thread.pin();
+                        vfs.file_table()
+                            .pin_counts(&pin, file_h)
+                            .is_some_and(|p| p.is_gc_candidate())
+                    };
+                    if is_cand {
+                        remaining_candidates.push_back(file_h);
+                    }
+                }
+            }
+            if drained_any {
+                // Bump again after `remove_inflight` completes so a collection that ran
+                // concurrently before the decrement cannot stamp with the final generation.
+                self.unix.bump_gc_graph_gen();
+            }
+            let mut ran_gc = false;
+            if gc_passes < MAX_GC_PASSES_PER_DRAIN {
+                while let Some(file_h) = remaining_candidates.pop_front() {
+                    if self.maybe_collect_for_candidate(vfs, thread, file_h) {
+                        gc_passes += 1;
+                        ran_gc = true;
+                        break;
+                    }
+                }
+            } else if !remaining_candidates.is_empty() {
+                remaining_candidates.clear();
+                self.unix.note_gc_drain_limit_hit();
+            }
+            let has_more_pending = PENDING_DEFERRED_FDS.with(|q| !q.borrow().is_empty());
+            if !has_more_pending && !ran_gc {
+                break;
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1102,11 +1297,11 @@ impl NetSubsystem {
                 .collect();
             if let Some(thread) = thread_opt {
                 if let Some(vfs) = vfs_opt {
-                    release_inflight_file_descs(vfs, thread, handles);
+                    self.release_inflight_file_descs(vfs, thread, handles);
                 } else {
                     let upgraded = self.vfs.read().unwrap().as_ref().and_then(Weak::upgrade);
                     if let Some(vfs_arc) = upgraded {
-                        release_inflight_file_descs(&vfs_arc, thread, handles);
+                        self.release_inflight_file_descs(&vfs_arc, thread, handles);
                     }
                 }
             }
@@ -1167,8 +1362,8 @@ impl NetSubsystem {
     /// and `TaskTables`/`WaitTable` `sandbox_epoch` (triggering `EpollRegistry` rescan),
     /// eagerly reset inherited active TCP connections, and deliver `EPOLLERR | EPOLLHUP`
     /// wakes to all registered `ReadinessListener`s and `WaitQueue`s outside locks.
-    pub fn on_clone(&self, new_sandbox_id: SandboxId) -> usize {
-        let (reset_count, actions) = self.stack.on_clone(new_sandbox_id);
+    pub fn on_clone(&self, new_job_id: JobId) -> usize {
+        let (reset_count, actions) = self.stack.on_clone(new_job_id);
         if let Some(tasks) = self.resolve_tasks() {
             tasks.bump_sandbox_epoch();
         }
@@ -1240,7 +1435,9 @@ impl NetSubsystem {
                 return Err(e);
             }
         };
-        match fd_table.alloc_fd(file.handle(), cloexec) {
+        let fh = file.handle();
+        self.unix.set_file_desc(ep, (fh.index, fh.generation));
+        match fd_table.alloc_fd(fh, cloexec) {
             Ok(fd) => Ok(fd),
             Err(e) => {
                 // `unpin_file` invokes `UnixSocketFileOps::release`, which closes `ep` in
@@ -1492,6 +1689,9 @@ impl NetSubsystem {
             }
         };
 
+        let fh_a = file_a.handle();
+        self.unix.set_file_desc(ep_a, (fh_a.index, fh_a.generation));
+
         let file_b = match vfs.create_anon_file(
             thread,
             FileKind::UNIX_SOCKET,
@@ -1508,8 +1708,10 @@ impl NetSubsystem {
                 return Err(e);
             }
         };
+        let fh_b = file_b.handle();
+        self.unix.set_file_desc(ep_b, (fh_b.index, fh_b.generation));
 
-        let fd_a = match fd_table.alloc_fd(file_a.handle(), decoded.cloexec) {
+        let fd_a = match fd_table.alloc_fd(fh_a, decoded.cloexec) {
             Ok(fd) => fd,
             Err(e) => {
                 vfs.unpin_file(thread, file_a);
@@ -1517,7 +1719,7 @@ impl NetSubsystem {
                 return Err(e);
             }
         };
-        let fd_b = match fd_table.alloc_fd(file_b.handle(), decoded.cloexec) {
+        let fd_b = match fd_table.alloc_fd(fh_b, decoded.cloexec) {
             Ok(fd) => fd,
             Err(e) => {
                 let _ = vfs.close(thread, fd_table, fd_a);
@@ -2411,8 +2613,9 @@ impl NetSubsystem {
             }
         }
 
-        // Step 2: Increment `inflight_count` on every `FileDescription`, then release our
-        // temporary external syscall pins (safe because `inflight_count >= 1` holds them alive!).
+        // Step 2: Increment `inflight_count` on every `FileDescription` while keeping
+        // `pinned_rights` alive across `self.unix.sendmsg` so a concurrent `close` cannot
+        // fire `BecameGcCandidate` before the rights land in the target queue.
         let mut inflight_handles: Vec<Handle<FileDescription>> =
             Vec::with_capacity(pinned_rights.len());
         let mut rights_handles: Vec<FdHandle> = Vec::with_capacity(pinned_rights.len());
@@ -2430,11 +2633,11 @@ impl NetSubsystem {
                 }
             }
         }
-        for p in pinned_rights {
-            vfs.unpin_file(thread, p);
-        }
         if let Some(e) = add_err {
-            release_inflight_file_descs(vfs, thread, inflight_handles);
+            self.release_inflight_file_descs(vfs, thread, inflight_handles);
+            for p in pinned_rights {
+                vfs.unpin_file(thread, p);
+            }
             return Err(e);
         }
 
@@ -2456,11 +2659,17 @@ impl NetSubsystem {
         match res {
             Ok(n) => {
                 self.execute_deferred(deferred, Some(vfs), Some(thread));
+                for p in pinned_rights {
+                    vfs.unpin_file(thread, p);
+                }
                 Ok(n)
             }
             Err(e) => {
-                release_inflight_file_descs(vfs, thread, inflight_handles);
+                self.release_inflight_file_descs(vfs, thread, inflight_handles);
                 self.execute_deferred(deferred, Some(vfs), Some(thread));
+                for p in pinned_rights {
+                    vfs.unpin_file(thread, p);
+                }
                 Err(e)
             }
         }
@@ -2802,7 +3011,7 @@ impl NetSubsystem {
         };
 
         let mut deferred = DeferredActions::new();
-        let out = self.unix.recvmsg(
+        let out = self.unix.recvmsg_taking_rights(
             ep,
             buf,
             flags,
@@ -2810,9 +3019,17 @@ impl NetSubsystem {
                 max_rights: max_rights.min(SCM_MAX_FD),
             },
             &mut deferred,
+            |fd_h, peek| {
+                let file_h = Handle::<FileDescription>::from_raw_parts(fd_h.index, fd_h.generation);
+                let pin = thread.pin();
+                if peek {
+                    vfs.file_table().try_pin_external(&pin, file_h)
+                } else {
+                    vfs.file_table().transfer_inflight_to_external(&pin, file_h)
+                }
+            },
         )?;
 
-        let peek = flags.contains(MsgFlags::PEEK);
         let cloexec = flags.contains(MsgFlags::CMSG_CLOEXEC);
         // Linux `af_unix.c` does not emit `MSG_EOR` in `msg_flags` to userspace.
         let mut out_flags = MsgFlags::from_bits(out.flags.bits() & !MsgFlags::EOR.bits());
@@ -2820,17 +3037,6 @@ impl NetSubsystem {
 
         for fd_h in out.rights {
             let file_h = Handle::<FileDescription>::from_raw_parts(fd_h.index, fd_h.generation);
-            let pinned_ok = if peek {
-                let pin = thread.pin();
-                vfs.file_table().try_pin_external(&pin, file_h)
-            } else {
-                let pin = thread.pin();
-                vfs.file_table().transfer_inflight_to_external(&pin, file_h)
-            };
-            if !pinned_ok {
-                out_flags |= MsgFlags::CTRUNC;
-                continue;
-            }
             match fd_table.alloc_fd(file_h, cloexec) {
                 Ok(new_fd) => installed_fds.push(new_fd as i32),
                 Err(_) => {
@@ -3492,6 +3698,26 @@ impl FileOps for InetSocketFileOps {
     }
 }
 
+struct UnixGcCandidateHook {
+    net: Arc<NetSubsystem>,
+}
+
+impl GcCandidateHook for UnixGcCandidateHook {
+    fn on_gc_candidate(&self, thread: &RegisteredThread, file: Handle<FileDescription>) {
+        let Some(vfs) = self
+            .net
+            .vfs
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        else {
+            return;
+        };
+        let _ = self.net.maybe_collect_for_candidate(&vfs, thread, file);
+    }
+}
+
 struct UnixSocketFileOps {
     net: Arc<NetSubsystem>,
 }
@@ -3625,6 +3851,19 @@ impl FileOps for UnixSocketFileOps {
     ) -> Result<(u64, u64), String> {
         let (ep, sock_type) = self.net.unix.restore_listening_abstract_snapshot(bytes)?;
         Ok((encode_unix_endpoint(ep), sock_type.to_raw() as u64))
+    }
+
+    fn snapshot_restored(
+        &self,
+        _thread: &RegisteredThread,
+        file: Handle<FileDescription>,
+        backend_id: u64,
+        _backend_aux: u64,
+    ) {
+        let ep = decode_unix_endpoint(backend_id);
+        self.net
+            .unix
+            .set_file_desc(ep, (file.index, file.generation));
     }
 
     fn abort_open(&self, thread: &RegisteredThread, backend_id: u64, _backend_aux: u64) {

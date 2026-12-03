@@ -22,7 +22,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -65,11 +65,11 @@ use rvisor_infra_log::raft::{
 use rvisor_protocol::{JobId, PlacementEpoch, RequestId, TenantId};
 use rvisor_worker_switch::{
     AliasDirectory, DNS_TYPE_AAAA, DnsMessage, EgressBlock as SwitchEgressBlock, EgressPolicy,
-    InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort, IpCidr, ManualClock,
-    MockUpstreamResolver, NicFrame, RCODE_NOERROR, RCODE_NXDOMAIN, RateLimits, SandboxRegistration,
-    Switch, SwitchConfig, TransportMeta, UdpTunnelTransport, build_dns_query,
-    build_ipv4_tcp_packet as switch_build_ipv4_tcp, build_ipv6_udp_packet, parse_ip_packet,
-    tcp_flags,
+    InMemoryAliasDirectory, InMemoryLocationDirectory, InMemoryNicPort, IpCidr, MESH_ID_BIT,
+    ManualClock, MeshSet, MockUpstreamResolver, NicFrame, RCODE_NOERROR, RCODE_NXDOMAIN,
+    RateLimits, SandboxRegistration, Switch, SwitchConfig, TransportMeta, UdpTunnelTransport,
+    build_dns_query, build_ipv4_tcp_packet as switch_build_ipv4_tcp, build_ipv6_udp_packet,
+    parse_ip_packet, tcp_flags,
 };
 
 // ===========================================================================
@@ -1628,8 +1628,8 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
             "scale_from_zero": false,
             "drain_timeout_ms": 5000,
             "replicas": [
-                { "job_id": "0:10", "endpoint": "127.0.0.1:28010", "state": "ready", "reported_load_score": 10 },
-                { "job_id": "0:11", "endpoint": "127.0.0.1:28011", "state": "ready", "reported_load_score": 50 }
+                { "job_id": "job-000000000000000a", "endpoint": "127.0.0.1:28010", "state": "ready", "reported_load_score": 10 },
+                { "job_id": "job-000000000000000b", "endpoint": "127.0.0.1:28011", "state": "ready", "reported_load_score": 50 }
             ]
         }
     }"#;
@@ -1729,9 +1729,9 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
                 "scale_from_zero": false,
                 "drain_timeout_ms": 5000,
                 "replicas": [
-                    {{ "job_id": "0:10", "endpoint": "127.0.0.1:28010", "state": "{r10_state}", "reported_load_score": 10 }},
-                    {{ "job_id": "0:11", "endpoint": "127.0.0.1:28011", "state": "{r11_state}", "reported_load_score": 20 }},
-                    {{ "job_id": "0:12", "endpoint": "127.0.0.1:28012", "state": "ready", "reported_load_score": 5 }}
+                    {{ "job_id": "job-000000000000000a", "endpoint": "127.0.0.1:28010", "state": "{r10_state}", "reported_load_score": 10 }},
+                    {{ "job_id": "job-000000000000000b", "endpoint": "127.0.0.1:28011", "state": "{r11_state}", "reported_load_score": 20 }},
+                    {{ "job_id": "job-000000000000000c", "endpoint": "127.0.0.1:28012", "state": "ready", "reported_load_score": 5 }}
                 ]
             }}
         }}"#
@@ -1819,22 +1819,43 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     // Endpoint 3: `GET /v1/internal/aliases` wired into real Switch DNS Proxy!
     // =========================================================================
 
-    let target_alias_job = JobId::new(0, 42);
+    let create = || {
+        let resp = raw_http_request(
+            api_addr,
+            "POST",
+            "/v1/sandboxes",
+            &[("Authorization", &tenant_auth)],
+            "{}",
+        );
+        assert_eq!(resp.status, 201, "{}", resp.body);
+        extract_json_str(&resp.body, "job_id")
+            .unwrap()
+            .parse::<JobId>()
+            .unwrap()
+    };
+    let target_alias_job = create();
+    let other_job = create();
+    let alias_network = target_alias_job.private_network_id().unwrap();
     let alias_put = raw_http_request(
         api_addr,
         "PUT",
         "/v1/aliases/db-primary",
         &admin_hdrs,
-        r#"{"tenant_id":10,"network_id":100,"job_id":"0:42"}"#,
+        &format!(r#"{{"job_id":"{target_alias_job}"}}"#),
     );
     assert_eq!(alias_put.status, 200, "put alias body={}", alias_put.body);
 
     // Direct `ApiIngressDirectory::lookup_alias` check against live `rvisor-infra-api`.
     assert_eq!(
-        api_dir.lookup_alias(100, "db-primary").unwrap(),
+        api_dir.lookup_alias(alias_network, "db-primary").unwrap(),
         Some(target_alias_job)
     );
-    assert_eq!(api_dir.lookup_alias(100, "no-such-alias").unwrap(), None);
+    assert_eq!(
+        api_dir
+            .lookup_alias(alias_network, "no-such-alias")
+            .unwrap(),
+        None
+    );
 
     // Wire `ApiIngressDirectory` directly into a real `rvisor-worker-switch::Switch` DNS proxy
     // and verify a real IPv6 UDP/53 `AAAA` query resolves `db-primary.rvisor.internal`!
@@ -1855,100 +1876,106 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     )
     .expect("spawn DNS switch");
 
-    let (nic_dns, warden_dns) = InMemoryNicPort::pair(64);
-    let caller_v6 = sw_dns
-        .register_sandbox(SandboxRegistration {
-            job_id: JobId::new(0, 1),
-            tenant_id: 10,
-            network_id: 100,
-            epoch: PlacementEpoch(1),
-            lease_deadline_ms: 100_000,
-            egress_blocks: vec![],
-            dedicated_ingress_ips: vec![],
-            egress_policy: EgressPolicy::deny_all(),
-            rate_limits: RateLimits::UNLIMITED,
-            nic: Arc::new(nic_dns),
-            imported_state: None,
-        })
-        .expect("register sandbox on DNS switch");
-    let (nic_target, _warden_target) = InMemoryNicPort::pair(64);
-    sw_dns
-        .register_sandbox(SandboxRegistration {
-            job_id: target_alias_job,
-            tenant_id: 10,
-            network_id: 100,
-            epoch: PlacementEpoch(1),
-            lease_deadline_ms: 100_000,
-            egress_blocks: vec![],
-            dedicated_ingress_ips: vec![],
-            egress_policy: EgressPolicy::deny_all(),
-            rate_limits: RateLimits::UNLIMITED,
-            nic: Arc::new(nic_target),
-            imported_state: None,
-        })
-        .expect("register alias target sandbox on DNS switch");
-
-    let dns_ip = sw_dns.address_config().dns_ipv6;
-    let query_wire = build_dns_query(0xBEEF, "db-primary.rvisor.internal", DNS_TYPE_AAAA);
-    let udp_pkt = build_ipv6_udp_packet(caller_v6, dns_ip, 53001, 53, &query_wire);
-    warden_dns.tx_send(NicFrame::new_ip(udp_pkt)).unwrap();
-    sw_dns.poll_once();
-
-    let mut dns_rx = Vec::new();
-    poll_until(&[&sw_dns], Duration::from_secs(3), || {
-        warden_dns.rx_recv_batch(&mut dns_rx, 8);
-        !dns_rx.is_empty()
-    });
-    let parsed_ip = parse_ip_packet(&dns_rx[0].payload).expect("valid IPv6 DNS reply");
-    let TransportMeta::Udp {
-        payload_offset,
-        payload_len,
-        ..
-    } = parsed_ip.transport
-    else {
-        panic!("expected UDP DNS reply");
+    let register = |job: JobId| {
+        let (nic, warden) = InMemoryNicPort::pair(64);
+        let ip = sw_dns
+            .register_sandbox(SandboxRegistration {
+                job_id: job,
+                tenant_id: 10,
+                network_id: job.private_network_id().unwrap(),
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: 100_000,
+                egress_blocks: vec![],
+                dedicated_ingress_ips: vec![],
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic: Arc::new(nic),
+                imported_state: None,
+            })
+            .expect("register sandbox on DNS switch");
+        (ip, warden)
     };
-    let dns_msg =
-        DnsMessage::parse(&dns_rx[0].payload[payload_offset..payload_offset + payload_len])
-            .expect("parse DNS reply");
-    assert_eq!(dns_msg.id, 0xBEEF);
-    assert_eq!(dns_msg.flags & 0x000F, RCODE_NOERROR);
-    assert_eq!(dns_msg.answers.len(), 1);
-    assert_eq!(dns_msg.answers[0].rtype, DNS_TYPE_AAAA);
-    let expected_v6 = sw_dns.address_config().sandbox_ipv6(target_alias_job);
-    let got_v6 = Ipv6Addr::from(
-        <[u8; 16]>::try_from(dns_msg.answers[0].rdata.as_slice()).expect("16-byte AAAA rdata"),
+    let (target_ip, target_nic) = register(target_alias_job);
+    let (other_ip, other_nic) = register(other_job);
+    let query = |ip, nic: &rvisor_worker_switch::WardenNicHandle, id, name| {
+        let wire = build_dns_query(id, name, DNS_TYPE_AAAA);
+        let packet = build_ipv6_udp_packet(ip, sw_dns.address_config().dns_ipv6, 53001, 53, &wire);
+        nic.tx_send(NicFrame::new_ip(packet)).unwrap();
+        let mut rx = Vec::new();
+        poll_until(&[&sw_dns], Duration::from_secs(3), || {
+            nic.rx_recv_batch(&mut rx, 8);
+            !rx.is_empty()
+        });
+        let parsed = parse_ip_packet(&rx[0].payload).expect("valid IPv6 DNS reply");
+        let TransportMeta::Udp {
+            payload_offset,
+            payload_len,
+            ..
+        } = parsed.transport
+        else {
+            panic!("expected UDP DNS reply");
+        };
+        let msg = DnsMessage::parse(&rx[0].payload[payload_offset..payload_offset + payload_len])
+            .unwrap();
+        assert_eq!(msg.id, id);
+        msg
+    };
+    let names_the_target = |answer: DnsMessage| {
+        assert_eq!(answer.flags & 0x000F, RCODE_NOERROR);
+        assert_eq!(answer.answers.len(), 1);
+        assert_eq!(answer.answers[0].rtype, DNS_TYPE_AAAA);
+        assert_eq!(
+            answer.answers[0].rdata.as_slice(),
+            sw_dns
+                .address_config()
+                .sandbox_ipv6(target_alias_job)
+                .octets()
+        );
+    };
+    let name = "db-primary.rvisor.internal";
+    names_the_target(query(target_ip, &target_nic, 0xBEEF, name));
+    for (ip, nic, name) in [
+        (other_ip, &other_nic, name),
+        (target_ip, &target_nic, "missing.rvisor.internal"),
+        (other_ip, &other_nic, "db-mesh.rvisor.internal"),
+    ] {
+        let miss = query(ip, nic, 0xCAFE, name);
+        assert_eq!(miss.flags & 0x000F, RCODE_NXDOMAIN);
+    }
+
+    // A name one sandbox uses for another lives on a mesh both hold.
+    let mesh_id = MESH_ID_BIT | 7;
+    let mesh_put = raw_http_request(
+        api_addr,
+        "PUT",
+        "/v1/aliases/db-mesh",
+        &admin_hdrs,
+        &format!(r#"{{"job_id":"{target_alias_job}","network_id":{mesh_id}}}"#),
     );
     assert_eq!(
-        got_v6, expected_v6,
-        "Switch DNS proxy backed by live rvisor-infra-api must return exact ULA IPv6 for JobId(0:42)"
+        mesh_put.status, 200,
+        "put mesh alias body={}",
+        mesh_put.body
     );
-
-    // Missing alias returns NXDOMAIN from Switch DNS proxy.
-    let miss_q = build_dns_query(0xCAFE, "missing.rvisor.internal", DNS_TYPE_AAAA);
-    warden_dns
-        .tx_send(NicFrame::new_ip(build_ipv6_udp_packet(
-            caller_v6, dns_ip, 53002, 53, &miss_q,
-        )))
-        .unwrap();
-    let mut miss_rx = Vec::new();
-    poll_until(&[&sw_dns], Duration::from_secs(3), || {
-        warden_dns.rx_recv_batch(&mut miss_rx, 8);
-        !miss_rx.is_empty()
-    });
-    let miss_ip = parse_ip_packet(&miss_rx[0].payload).expect("valid IPv6 DNS miss reply");
-    let TransportMeta::Udp {
-        payload_offset,
-        payload_len,
-        ..
-    } = miss_ip.transport
-    else {
-        panic!("expected UDP DNS miss reply");
-    };
-    let miss_msg =
-        DnsMessage::parse(&miss_rx[0].payload[payload_offset..payload_offset + payload_len])
-            .expect("parse DNS miss reply");
-    assert_eq!(miss_msg.flags & 0x000F, RCODE_NXDOMAIN);
+    assert_eq!(
+        api_dir.lookup_alias(mesh_id, "db-mesh").unwrap(),
+        Some(target_alias_job)
+    );
+    let mesh = MeshSet::new(&[mesh_id]).unwrap();
+    for job in [target_alias_job, other_job] {
+        sw_dns.set_mesh_memberships(job, 0, mesh).unwrap();
+    }
+    names_the_target(query(
+        other_ip,
+        &other_nic,
+        0xF00D,
+        "db-mesh.rvisor.internal",
+    ));
+    assert_eq!(
+        query(other_ip, &other_nic, 0xCAFE, name).flags & 0x000F,
+        RCODE_NXDOMAIN,
+        "a mesh does not open the target's home network"
+    );
 
     // =========================================================================
     // Endpoint 4: `POST /v1/internal/ingress/wakeup` + ScaleFromZeroCoordinator
@@ -2031,7 +2058,7 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
                     "scale_from_zero": true,
                     "drain_timeout_ms": 5000,
                     "replicas": [
-                        {{ "job_id": "0:77", "endpoint": "{cold_backend_addr}", "state": "ready", "reported_load_score": 5 }}
+                        {{ "job_id": "job-000000000000002d", "endpoint": "{cold_backend_addr}", "state": "ready", "reported_load_score": 5 }}
                     ]
                 }}
             }}"#

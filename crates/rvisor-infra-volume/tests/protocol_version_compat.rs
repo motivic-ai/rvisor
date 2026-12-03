@@ -44,18 +44,22 @@ impl Drop for TempDir {
 
 #[test]
 fn rvvm_version_window_and_frame_codec_boundaries() {
-    // Document current version floor v2 (v1 refused with no compatibility branch).
-    assert_eq!(MIN_VOLUME_PROTO_VERSION, 2);
-    assert_eq!(VOLUME_PROTO_VERSION, 2);
-    assert!(is_supported_volume_version(2));
+    // Document current version floor v4 (v1 through v3 refused with no compatibility branch).
+    assert_eq!(MIN_VOLUME_PROTO_VERSION, 4);
+    assert_eq!(VOLUME_PROTO_VERSION, 4);
+    assert!(is_supported_volume_version(4));
+    assert!(!is_supported_volume_version(3));
+    assert!(!is_supported_volume_version(2));
     assert!(!is_supported_volume_version(1));
     assert!(!is_supported_volume_version(0));
     assert!(!is_supported_volume_version(VOLUME_PROTO_VERSION + 1));
 
-    // Negotiation window checks (current N=2, overlapping future range, legacy v1, ancient 0, future N+1, inverted).
-    assert_eq!(negotiate_volume_version(2, 2), Some(2));
-    assert_eq!(negotiate_volume_version(2, 3), Some(2));
-    assert_eq!(negotiate_volume_version(1, 2), Some(2));
+    // Negotiation window checks (current N=4, overlapping future range, legacy versions, ancient 0, future N+1, inverted).
+    assert_eq!(negotiate_volume_version(4, 4), Some(4));
+    assert_eq!(negotiate_volume_version(4, 5), Some(4));
+    assert_eq!(negotiate_volume_version(3, 4), Some(4));
+    assert_eq!(negotiate_volume_version(3, 3), None);
+    assert_eq!(negotiate_volume_version(1, 2), None);
     assert_eq!(negotiate_volume_version(1, 1), None);
     assert_eq!(negotiate_volume_version(0, 1), None);
     assert_eq!(negotiate_volume_version(0, 0), None);
@@ -63,9 +67,9 @@ fn rvvm_version_window_and_frame_codec_boundaries() {
         negotiate_volume_version(VOLUME_PROTO_VERSION + 1, VOLUME_PROTO_VERSION + 2),
         None
     );
-    assert_eq!(negotiate_volume_version(3, 2), None);
+    assert_eq!(negotiate_volume_version(5, 4), None);
 
-    // Frame encoder rejects unsupported versions cleanly (0, legacy v1, and future N+1).
+    // Frame encoder rejects unsupported versions cleanly (0, legacy versions, and future N+1).
     let hello = VolumeMessage::Hello {
         min_version: MIN_VOLUME_PROTO_VERSION,
         max_version: VOLUME_PROTO_VERSION,
@@ -79,11 +83,15 @@ fn rvvm_version_window_and_frame_codec_boundaries() {
         Err(WireError::UnsupportedVersion(1))
     ));
     assert!(matches!(
+        hello.encode_frame_version(2, 1),
+        Err(WireError::UnsupportedVersion(2))
+    ));
+    assert!(matches!(
         hello.encode_frame_version(VOLUME_PROTO_VERSION + 1, 1),
         Err(WireError::UnsupportedVersion(v)) if v == VOLUME_PROTO_VERSION + 1
     ));
 
-    // Frame header decoder rejects version 0, legacy v1, version N+1, and bad magic cleanly.
+    // Frame header decoder rejects version 0, legacy versions, version N+1, and bad magic cleanly.
     let valid_hdr = VolumeFrameHeader {
         version: VOLUME_PROTO_VERSION,
         msg_type: 1,
@@ -108,6 +116,20 @@ fn rvvm_version_window_and_frame_codec_boundaries() {
     assert!(matches!(
         VolumeFrameHeader::decode(&v1_hdr),
         Err(WireError::UnsupportedVersion(1))
+    ));
+
+    let mut v2_hdr = valid_hdr;
+    v2_hdr[4..6].copy_from_slice(&2u16.to_le_bytes());
+    assert!(matches!(
+        VolumeFrameHeader::decode(&v2_hdr),
+        Err(WireError::UnsupportedVersion(2))
+    ));
+
+    let mut v3_hdr = valid_hdr;
+    v3_hdr[4..6].copy_from_slice(&3u16.to_le_bytes());
+    assert!(matches!(
+        VolumeFrameHeader::decode(&v3_hdr),
+        Err(WireError::UnsupportedVersion(3))
     ));
 
     let mut v_future_hdr = valid_hdr;
@@ -143,19 +165,21 @@ fn rvvm_live_server_negotiation_rejects_incompatible_versions_and_stays_healthy(
         panic!("expected TCP bound address");
     };
 
-    // 1. Valid N=1 handshake succeeds cleanly.
+    // 1. Current-version handshake succeeds cleanly.
     let mut client1 = VolumeClient::connect_tcp(addr).expect("connect valid client");
     assert_eq!(
-        client1.handshake().expect("handshake v1"),
+        client1.handshake().expect("handshake"),
         VOLUME_PROTO_VERSION
     );
 
-    // 2. Incompatible Hello version ranges (ancient 0, legacy v1, and future N+1) return explicit error code 24.
+    // 2. Incompatible Hello version ranges (ancient 0, legacy versions, and future N+1) return explicit error code 24.
     for (min_v, max_v, corr_id) in [
         (0u16, 0u16, 10u64),
         (1u16, 1u16, 13u64),
+        (3u16, 3u16, 17u64),
+        (2u16, 2u16, 14u64),
         (VOLUME_PROTO_VERSION + 1, VOLUME_PROTO_VERSION + 2, 11u64),
-        (3u16, 2u16, 12u64),
+        (4u16, 3u16, 12u64),
     ] {
         let mut raw = TcpStream::connect(addr).expect("connect raw tcp");
         raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -183,8 +207,8 @@ fn rvvm_live_server_negotiation_rejects_incompatible_versions_and_stays_healthy(
         }
     }
 
-    // 3. Raw frame with unsupported header version (0, legacy v1, and N+1) is rejected without crashing server.
-    for bad_ver in [0u16, 1u16, VOLUME_PROTO_VERSION + 1] {
+    // 3. Raw frame with unsupported header version (0, legacy versions, and N+1) is rejected without crashing server.
+    for bad_ver in [0u16, 1u16, 2u16, 3u16, VOLUME_PROTO_VERSION + 1] {
         let mut raw = TcpStream::connect(addr).expect("connect raw tcp");
         raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut frame = [0u8; VolumeFrameHeader::WIRE_LEN + 4];
@@ -207,7 +231,7 @@ fn rvvm_live_server_negotiation_rejects_incompatible_versions_and_stays_healthy(
     // 4. Subsequent valid N=1 client connects, handshakes, creates a volume, and queries it.
     let mut client2 = VolumeClient::connect_tcp(addr).expect("connect subsequent valid client");
     assert_eq!(
-        client2.handshake().expect("handshake v1"),
+        client2.handshake().expect("handshake"),
         VOLUME_PROTO_VERSION
     );
     let created = client2
@@ -240,4 +264,34 @@ fn rvvm_live_server_negotiation_rejects_incompatible_versions_and_stays_healthy(
     ));
 
     server.shutdown();
+}
+
+#[test]
+fn client_rejects_hello_ack_outside_offered_range() {
+    for selected in [MIN_VOLUME_PROTO_VERSION - 1, VOLUME_PROTO_VERSION + 1] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (hdr, hello) = VolumeMessage::read_from(&mut stream).unwrap().unwrap();
+            assert_eq!(
+                hello,
+                VolumeMessage::Hello {
+                    min_version: MIN_VOLUME_PROTO_VERSION,
+                    max_version: VOLUME_PROTO_VERSION
+                }
+            );
+            VolumeMessage::HelloAck {
+                negotiated_version: selected,
+            }
+            .write_to(&mut stream, hdr.correlation_id)
+            .unwrap();
+        });
+        let result = VolumeClient::connect_tcp(addr).unwrap().handshake();
+        peer.join().unwrap();
+        assert!(
+            matches!(result, Err(rvisor_infra_volume::VolumeError::Wire(WireError::UnsupportedVersion(v))) if v == selected),
+            "{result:?}"
+        );
+    }
 }

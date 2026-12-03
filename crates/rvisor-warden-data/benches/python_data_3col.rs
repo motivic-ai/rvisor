@@ -486,6 +486,8 @@ print(f"PYTHON_BENCH_OK mode={mode} endpoint={resolved}", flush=True)
                                     .arg("--data-worker-socket")
                                     .arg(&sock_in_root)
                                     .args([
+                                        "--job-id",
+                                        "job-0000000000000001",
                                         "--data-namespace",
                                         "py-bench",
                                         "--run",

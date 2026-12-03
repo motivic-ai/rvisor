@@ -273,6 +273,7 @@ mod bench {
         MachineConfig {
             ram_bytes: params.ram_bytes,
             vcpus: params.vcpus,
+            initrd: None,
             extra_cmdline: String::from(LINUX_EXTRA_CMDLINE),
             console: ConsoleConfig {
                 output_capacity: LINUX_CONSOLE_OUT_CAP,
@@ -281,6 +282,8 @@ mod bench {
             },
             root_disk: Some(block),
             output_capacity: 0,
+            agent_channel: None,
+            extra: Default::default(),
         }
     }
 
@@ -288,6 +291,7 @@ mod bench {
         MachineConfig {
             ram_bytes,
             vcpus: 1,
+            initrd: None,
             extra_cmdline: String::new(),
             console: ConsoleConfig {
                 output_capacity: 4096,
@@ -296,6 +300,8 @@ mod bench {
             },
             root_disk: None,
             output_capacity: 4096,
+            agent_channel: None,
+            extra: Default::default(),
         }
     }
 

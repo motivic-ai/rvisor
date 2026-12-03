@@ -30,6 +30,7 @@ use rvisor_kernel_sys::{
 };
 use rvisor_kernel_table::{DeferredList, Handle, PrivateOwner, QuiescenceDomain, RegisteredThread};
 use rvisor_kernel_task::{SpawnedTask, TaskHandleSet, TaskTables};
+use rvisor_protocol::JobId;
 use rvisor_warden_data::{DATA_FILE_DIR, DataFile, WorkerRelayDataFile};
 
 pub const GUEST_SRC: &str = include_str!("../../guest/data_guest.rs");
@@ -338,7 +339,7 @@ enum GuestDataMount<'a> {
     Direct(&'a Path),
     WorkerRelay {
         sock: &'a Path,
-        sandbox_id: u64,
+        job_id: JobId,
         namespace: Option<String>,
     },
 }
@@ -376,7 +377,7 @@ pub fn run_rvisor_worker_relay<P: Platform + 'static>(
     elf: &[u8],
     argv: &[&str],
     relay_sock: &Path,
-    sandbox_id: u64,
+    job_id: JobId,
     namespace: Option<String>,
     timeout: Duration,
 ) -> Result<String, String> {
@@ -386,7 +387,7 @@ pub fn run_rvisor_worker_relay<P: Platform + 'static>(
         argv,
         GuestDataMount::WorkerRelay {
             sock: relay_sock,
-            sandbox_id,
+            job_id,
             namespace,
         },
         timeout,
@@ -454,7 +455,7 @@ fn run_rvisor_mounted<P: Platform + 'static>(
         ),
         GuestDataMount::WorkerRelay {
             sock,
-            sandbox_id,
+            job_id,
             namespace,
         } => InstalledDataFile::WorkerRelay(
             WorkerRelayDataFile::install(
@@ -463,7 +464,7 @@ fn run_rvisor_mounted<P: Platform + 'static>(
                 fs_ctx,
                 DATA_FILE_DIR,
                 sock,
-                sandbox_id,
+                job_id,
                 namespace,
             )
             .map_err(|e| err("WorkerRelayDataFile::install", &e))?,

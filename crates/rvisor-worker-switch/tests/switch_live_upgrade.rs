@@ -22,12 +22,13 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_kernel_net::abi::{AF_INET6, Errno};
-use rvisor_kernel_net::addr::SandboxId;
+use rvisor_kernel_net::addr::JobId as NetJobId;
 use rvisor_kernel_net::stack::NetStack;
 use rvisor_kernel_net::tcp::{SocketAddr as NetSocketAddr, TcpSocketId, TcpState};
 use rvisor_kernel_net::tls::{
@@ -36,7 +37,10 @@ use rvisor_kernel_net::tls::{
 };
 use rvisor_kernel_net::wire::{CapturedFrame, NicFrameMeta as NetNicMeta, VecTxSink};
 use rvisor_protocol::{JobId, PlacementEpoch};
-use rvisor_ring::{DEFAULT_SPIN_ITERS, NicFrameMeta as RingNicMeta, RingConfig, RingError};
+use rvisor_ring::{
+    DEFAULT_SPIN_ITERS, NicFrameMeta as RingNicMeta, RingConfig, RingError, SpinPolicy,
+};
+use rvisor_worker_switch::MonotonicClock;
 use rvisor_worker_switch::{
     CaptureEgressSink, CidrProto, CidrRule, DNS_TYPE_A, DNS_TYPE_AAAA, DnsMessage, DomainPattern,
     DomainRule, EgressBlock, EgressPolicy, EgressSink, InMemoryAliasDirectory,
@@ -168,6 +172,17 @@ impl Drop for RunningSwitch {
 
 fn make_switch_config(worker_id: u64, key: [u8; 32]) -> SwitchConfig {
     SwitchConfig::new(worker_id, 1, [0x42; 32], key)
+}
+
+#[track_caller]
+fn commit_all_jobs(standby: StandbySwitch, sock: impl AsFd) -> Switch {
+    let imported = standby.commit_from_peer(sock).expect("commit_from_peer");
+    assert!(
+        imported.left_out.is_empty(),
+        "left out: {:?}",
+        imported.left_out
+    );
+    imported.switch
 }
 
 fn make_udp_transport() -> Arc<UdpTunnelTransport> {
@@ -354,11 +369,11 @@ fn standby_switch_abort_leaves_active_switch_and_live_tcp_untouched() {
         })
         .unwrap();
 
-    let stack_a = Arc::new(NetStack::new_default(SandboxId::new(
+    let stack_a = Arc::new(NetStack::new_default(NetJobId::new(
         job_a.shard,
         job_a.sequence,
     )));
-    let stack_b = Arc::new(NetStack::new_default(SandboxId::new(
+    let stack_b = Arc::new(NetStack::new_default(NetJobId::new(
         job_b.shard,
         job_b.sequence,
     )));
@@ -557,11 +572,11 @@ fn live_switch_self_upgrade_preserves_active_tcp_and_learned_policy_with_zero_re
         .unwrap();
 
     // Start real NetStack + WardenShmNicPump for sandboxes A and B.
-    let stack_a = Arc::new(NetStack::new_default(SandboxId::new(
+    let stack_a = Arc::new(NetStack::new_default(NetJobId::new(
         job_a.shard,
         job_a.sequence,
     )));
-    let stack_b = Arc::new(NetStack::new_default(SandboxId::new(
+    let stack_b = Arc::new(NetStack::new_default(NetJobId::new(
         job_b.shard,
         job_b.sequence,
     )));
@@ -693,7 +708,7 @@ fn live_switch_self_upgrade_preserves_active_tcp_and_learned_policy_with_zero_re
             .commit_upgrade_handover(&sock_active)
             .unwrap()
     });
-    let switch_b = Arc::new(standby.commit_from_peer(&sock_standby).unwrap());
+    let switch_b = Arc::new(commit_all_jobs(standby, &sock_standby));
     let commit_summary = commit_thread.join().unwrap();
     assert_eq!(commit_summary.sandbox_count, 3);
     assert_eq!(commit_summary.shm_port_count, 3);
@@ -863,11 +878,11 @@ fn warden_standby_commit_and_abort_preserves_live_tls13_record_numbers() {
         })
         .unwrap();
 
-    let client_stack = Arc::new(NetStack::new_default(SandboxId::new(
+    let client_stack = Arc::new(NetStack::new_default(NetJobId::new(
         client_job.shard,
         client_job.sequence,
     )));
-    let server_stack = Arc::new(NetStack::new_default(SandboxId::new(
+    let server_stack = Arc::new(NetStack::new_default(NetJobId::new(
         server_job.shard,
         server_job.sequence,
     )));
@@ -1250,7 +1265,7 @@ fn upgrade_handover_rejects_tampered_hmac_and_wrong_magic() {
     let small_cfg = RingConfig {
         capacity: 64 * 1024,
         max_msg_len: 4096,
-        spin_iters: 0,
+        spin: SpinPolicy::Iters(0),
     };
     let (small_port, _small_warden) = SharedMemNicPort::pair_with_ring_config(small_cfg).unwrap();
     let (fds, meta) = small_port.try_clone_handover_fds().unwrap();
@@ -1297,7 +1312,6 @@ fn egress_policy_upgrade_codec_roundtrip() {
         ],
         allow_http_host_on_port_80: false,
         block_metadata_and_local: false,
-        allowed_peer_networks: vec![1, 42, u64::MAX],
     };
 
     let wire = encode_egress_policy(&rich).unwrap();
@@ -1443,7 +1457,7 @@ fn upgrade_handover_roundtrips_policy_with_ports() {
 
     let sw = Arc::clone(&old_switch);
     let commit_thread = thread::spawn(move || sw.commit_upgrade_handover(&tx).unwrap());
-    let new_switch = standby.commit_from_peer(&rx).unwrap();
+    let new_switch = commit_all_jobs(standby, &rx);
     let commit_summary = commit_thread.join().unwrap();
     assert_eq!(commit_summary.sandbox_count, 1);
 
@@ -1837,7 +1851,7 @@ fn upgrade_handover_roundtrips_sandbox_mesh_memberships() {
 
     let sw = Arc::clone(&old_switch);
     let commit_thread = thread::spawn(move || sw.commit_upgrade_handover(&tx).unwrap());
-    let new_switch = standby.commit_from_peer(&rx).unwrap();
+    let new_switch = commit_all_jobs(standby, &rx);
     commit_thread.join().unwrap();
 
     assert_eq!(new_switch.mesh_memberships(job_a), Some(updated_a));
@@ -2002,7 +2016,7 @@ fn run_tunnel_socket_handover_test(
     // Phase 2 commit: new switch owns the inherited socket at `old_addr`.
     let sw_commit = Arc::clone(&old_switch);
     let commit_thread = thread::spawn(move || sw_commit.commit_upgrade_handover(&tx).unwrap());
-    let new_switch = Arc::new(standby.commit_from_peer(&rx).unwrap());
+    let new_switch = Arc::new(commit_all_jobs(standby, &rx));
     commit_thread.join().unwrap();
 
     assert_eq!(new_switch.local_tunnel_addr(), old_addr);
@@ -2607,7 +2621,7 @@ fn supplied_transport_prepare_ignores_sent_socket_and_uses_supplied_addr() {
 
     let sw_commit = Arc::clone(&old_switch);
     let commit_thread = thread::spawn(move || sw_commit.commit_upgrade_handover(&tx).unwrap());
-    let new_switch = Arc::new(standby.commit_from_peer(&rx).unwrap());
+    let new_switch = Arc::new(commit_all_jobs(standby, &rx));
     commit_thread.join().unwrap();
 
     assert_eq!(new_switch.local_tunnel_addr(), supplied_addr);
@@ -2812,7 +2826,7 @@ fn upgrade_handover_preserves_sandbox_and_location_environment_id() {
 
     let sw = Arc::clone(&old_switch);
     let commit_thread = thread::spawn(move || sw.commit_upgrade_handover(&tx).unwrap());
-    let new_switch = standby.commit_from_peer(&rx).unwrap();
+    let new_switch = commit_all_jobs(standby, &rx);
     commit_thread.join().unwrap();
 
     assert_eq!(new_switch.environment_id(job_a), Some(3));
@@ -3019,7 +3033,7 @@ fn upgrade_handover_enforces_mesh_removal_same_switch() {
         // Phase 2 commit.
         let sw_commit = Arc::clone(&old_switch);
         let commit_thread = thread::spawn(move || sw_commit.commit_upgrade_handover(&tx).unwrap());
-        let new_switch = standby.commit_from_peer(&rx).unwrap();
+        let new_switch = commit_all_jobs(standby, &rx);
         commit_thread.join().unwrap();
 
         assert_eq!(new_switch.mesh_memberships(job_a), Some(mesh));
@@ -3287,7 +3301,7 @@ fn upgrade_handover_enforces_mesh_removal_two_switches() {
         // Phase 2 commit.
         let sw_commit = Arc::clone(&old_sw2);
         let commit_thread = thread::spawn(move || sw_commit.commit_upgrade_handover(&tx).unwrap());
-        let new_sw2 = standby.commit_from_peer(&rx).unwrap();
+        let new_sw2 = commit_all_jobs(standby, &rx);
         commit_thread.join().unwrap();
 
         assert_eq!(new_sw2.local_tunnel_addr(), sw2_addr);
@@ -3501,7 +3515,7 @@ fn upgrade_handover_preserves_and_updates_mesh_names_across_prepare_and_commit()
     // Phase 2 commit.
     let sw_commit = Arc::clone(&old_switch);
     let commit_thread = thread::spawn(move || sw_commit.commit_upgrade_handover(&tx).unwrap());
-    let new_switch = standby.commit_from_peer(&rx).unwrap();
+    let new_switch = commit_all_jobs(standby, &rx);
     commit_thread.join().unwrap();
 
     // Verify preserved names (B) and Phase 2 delta-updated names (A) with NO further setter call.
@@ -3913,4 +3927,646 @@ fn upgrade_rejects_malformed_mesh_names_and_old_switch_keeps_serving() {
         .expect("old switch must keep forwarding after rejected upgrades");
     assert!(got.payload.ends_with(b"old-switch-still-serving"));
     assert_eq!(old_switch.stats().mesh_forwarded_frames, 1);
+}
+
+fn handover_socket_pair() -> (UnixStream, UnixStream) {
+    let (tx, rx) = UnixStream::pair().unwrap();
+    let timeout = Some(Duration::from_secs(5));
+    tx.set_write_timeout(timeout).unwrap();
+    rx.set_read_timeout(timeout).unwrap();
+    (tx, rx)
+}
+
+struct TwoJobUpgrade {
+    #[cfg(target_os = "linux")]
+    standby_tunnel_fd: std::os::fd::RawFd,
+    active: Switch,
+    standby: StandbySwitch,
+    tx: UnixStream,
+    rx: UnixStream,
+    jobs: [(Arc<SharedMemNicPort>, WardenShmNicHandle); 2],
+}
+
+impl TwoJobUpgrade {
+    const IDS: [JobId; 2] = [JobId::new(1, 1), JobId::new(1, 2)];
+
+    fn register(active: &Switch, job_id: JobId, network_id: u64, nic: Arc<SharedMemNicPort>) {
+        active
+            .register_sandbox(SandboxRegistration {
+                job_id,
+                tenant_id: 7,
+                network_id,
+                epoch: PlacementEpoch(1),
+                lease_deadline_ms: 10_000,
+                egress_blocks: Vec::new(),
+                dedicated_ingress_ips: Vec::new(),
+                egress_policy: EgressPolicy::deny_all(),
+                rate_limits: RateLimits::UNLIMITED,
+                nic,
+                imported_state: None,
+            })
+            .unwrap();
+    }
+
+    fn prepare(send_prepare: impl FnOnce(&Switch, &UnixStream)) -> Self {
+        Self::prepare_with_clock(send_prepare, Arc::new(ManualClock::new(0)))
+    }
+
+    fn prepare_with_clock(
+        send_prepare: impl FnOnce(&Switch, &UnixStream),
+        standby_clock: Arc<dyn MonotonicClock>,
+    ) -> Self {
+        Self::prepare_with_config(
+            send_prepare,
+            standby_clock,
+            make_switch_config(1, [0x52; 32]),
+        )
+    }
+
+    fn prepare_with_config(
+        send_prepare: impl FnOnce(&Switch, &UnixStream),
+        standby_clock: Arc<dyn MonotonicClock>,
+        config: SwitchConfig,
+    ) -> Self {
+        let locations = Arc::new(InMemoryLocationDirectory::new());
+        let aliases = Arc::new(InMemoryAliasDirectory::new());
+        let upstream = Arc::new(MockUpstreamResolver::new());
+        let active = Switch::new(
+            make_switch_config(1, [0x52; 32]),
+            make_udp_transport(),
+            locations.clone(),
+            aliases.clone(),
+            upstream.clone(),
+            Arc::new(ManualClock::new(0)),
+            None,
+        )
+        .unwrap();
+        let jobs = Self::IDS.map(|id| {
+            let (port, warden) = SharedMemNicPort::pair().unwrap();
+            let port = Arc::new(port);
+            Self::register(&active, id, 55, port.clone());
+            (port, warden)
+        });
+        let (tx, rx) = handover_socket_pair();
+        send_prepare(&active, &tx);
+        let transport = make_udp_transport();
+        #[cfg(target_os = "linux")]
+        let standby_tunnel_fd = transport.recv_fd().unwrap();
+        let standby = StandbySwitch::recv_upgrade_prepare(
+            config,
+            transport,
+            locations,
+            aliases,
+            upstream,
+            standby_clock,
+            None,
+            &rx,
+            DEFAULT_SPIN_ITERS,
+        )
+        .unwrap();
+        assert_eq!(standby.shm_port_count(), 2);
+        Self {
+            #[cfg(target_os = "linux")]
+            standby_tunnel_fd,
+            active,
+            standby,
+            tx,
+            rx,
+            jobs,
+        }
+    }
+
+    fn change_second_network(&self) {
+        let second = Self::IDS[1];
+        self.active.unregister_sandbox(second).unwrap();
+        Self::register(&self.active, second, 56, self.jobs[1].0.clone());
+    }
+
+    // Moving away caches the destination. A later local registration shadows that entry.
+    fn cache_then_reregister(&self, index: usize, target: SocketAddr) {
+        let id = Self::IDS[index];
+        self.active
+            .begin_move_out(id, 0, 2, target, 1, PlacementEpoch(2))
+            .unwrap();
+        Self::register(&self.active, id, 55, self.jobs[index].0.clone());
+        assert!(self.active.cached_location(id).is_some());
+    }
+
+    fn hand_off(self) -> (StandbySwitch, UnixStream, [WardenShmNicHandle; 2]) {
+        assert_eq!(
+            self.active
+                .commit_upgrade_handover(&self.tx)
+                .unwrap()
+                .shm_port_count,
+            2
+        );
+        let wardens = self.jobs.map(|(_, warden)| warden);
+        assert!(wardens.iter().all(|warden| !warden.is_closed()));
+        (self.standby, self.rx, wardens)
+    }
+
+    fn commit(self) -> (SwitchUpgradeError, [WardenShmNicHandle; 2]) {
+        let (standby, rx, wardens) = self.hand_off();
+        let err = standby
+            .commit_from_peer(&rx)
+            .err()
+            .expect("import must fail");
+        (err, wardens)
+    }
+}
+
+fn send_prepare(active: &Switch, tx: &UnixStream) {
+    active.send_upgrade_prepare(tx).unwrap();
+}
+
+fn assert_wardens_can_send(wardens: &mut [WardenShmNicHandle; 2]) {
+    for (i, warden) in wardens.iter_mut().enumerate() {
+        assert!(!warden.is_closed(), "job {} saw a closed ring", i + 1);
+        warden.tx_send(&NicFrame::new_ip(vec![0x45; 20])).unwrap();
+    }
+}
+
+#[test]
+fn final_token_mismatch_keeps_both_jobs_rings_open() {
+    use rvisor_worker_switch::{StateTokenError, SwitchError};
+    use std::io::Read;
+
+    let upgrade = TwoJobUpgrade::prepare(send_prepare);
+    upgrade.change_second_network();
+
+    // Activation clears the consumer's waiting bit. An armed TX notification surviving the
+    // rejection distinguishes checking every token first from activating and then detaching.
+    let first = &upgrade.jobs[0].0;
+    let (fds, _) = first.try_clone_handover_fds().unwrap();
+    let mut wake = std::fs::File::from(fds.tx_wake_rx_fd);
+    assert!(first.arm_tx_wakeup().unwrap());
+
+    let (err, mut wardens) = upgrade.commit();
+    assert!(
+        matches!(
+            err,
+            SwitchUpgradeError::Switch(SwitchError::InvalidStateToken(
+                StateTokenError::IdentityMismatch
+            ))
+        ),
+        "{err:?}"
+    );
+    assert_wardens_can_send(&mut wardens);
+    assert!(
+        wake.read(&mut [0; 8])
+            .expect("first job's TX wake must remain armed")
+            > 0
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wake_registration_failure_leaves_only_that_job_out() {
+    use rvisor_ring::{recv_all_fds, send_all_fds};
+    use rvisor_worker_switch::SwitchError;
+
+    let upgrade = TwoJobUpgrade::prepare(|active, tx| {
+        let (sender, relay) = handover_socket_pair();
+        active.send_upgrade_prepare(&sender).unwrap();
+        // Relay the manifest and both NIC bundles, substituting job two's own ring memfd
+        // for its TX wake receiver. It survives standby attachment but epoll rejects it.
+        for part in 0..3 {
+            let (wire, fds) = recv_all_fds(&relay, 4096, 7).unwrap();
+            let mut borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+            if part == 2 {
+                borrowed[4] = borrowed[3];
+            }
+            send_all_fds(tx, &wire, &borrowed).unwrap();
+        }
+    });
+    let tunnel_fd = upgrade.standby_tunnel_fd;
+    let (standby, rx, mut wardens) = upgrade.hand_off();
+    let imported = standby.commit_from_peer(&rx).unwrap();
+    let [job] = imported.left_out.as_slice() else {
+        panic!("unexpected omissions: {:?}", imported.left_out)
+    };
+    assert_eq!(job.job_id, TwoJobUpgrade::IDS[1]);
+    assert!(
+        matches!(&job.error, SwitchUpgradeError::Switch(SwitchError::Io(e))
+        if e.raw_os_error() == Some(rustix::io::Errno::PERM.raw_os_error())),
+        "{job:?}"
+    );
+    // The waker, tunnel, and one sandbox TX descriptor are the only epoll watches.
+    assert_eq!(epoll_watch_count(tunnel_fd), 3);
+    assert_one_job_served(&imported.switch, &mut wardens, 1);
+}
+
+#[cfg(target_os = "linux")]
+fn epoll_watch_count(tunnel_fd: std::os::fd::RawFd) -> usize {
+    use std::os::unix::fs::MetadataExt;
+
+    fn targets(info: &str) -> impl Iterator<Item = &str> {
+        info.lines().filter_map(|line| line.strip_prefix("tfd:"))
+    }
+
+    let socket = std::fs::metadata(format!("/proc/self/fd/{tunnel_fd}")).unwrap();
+    let tfd = tunnel_fd.to_string();
+    let inode = format!("ino:{:x}", socket.ino());
+    // fdinfo prints the kernel dev_t (12-bit major, 20-bit minor) in hex.
+    let dev = socket.dev();
+    let sdev = format!(
+        "sdev:{:x}",
+        rustix::fs::major(dev) << 20 | rustix::fs::minor(dev)
+    );
+
+    let mut matches = Vec::new();
+    for fd in std::fs::read_dir("/proc/self/fd").unwrap() {
+        let fd = fd.unwrap();
+        if !std::fs::read_link(fd.path())
+            .is_ok_and(|p| p == std::path::Path::new("anon_inode:[eventpoll]"))
+        {
+            continue;
+        }
+        // Parallel tests can close their epoll between read_link and the fdinfo read.
+        let Ok(info) =
+            std::fs::read_to_string(std::path::Path::new("/proc/self/fdinfo").join(fd.file_name()))
+        else {
+            continue;
+        };
+        if targets(&info).any(|row| {
+            let mut fields = row.split_whitespace();
+            fields.next() == Some(tfd.as_str())
+                && fields.clone().any(|f| f == inode)
+                && fields
+                    .find(|f| f.starts_with("sdev:"))
+                    .is_none_or(|f| f == sdev)
+        }) {
+            matches.push(info);
+        }
+    }
+    // A live Switch holds its Poll and a cloned Registry. Both describe the same
+    // quiescent watch list. Any second epoll watching this socket adds another fdinfo.
+    let [poll, registry] = matches.as_slice() else {
+        panic!(
+            "expected the switch's two epoll descriptors for tunnel fd {tfd} {inode} {sdev}, found {}",
+            matches.len()
+        )
+    };
+    assert!(
+        targets(poll).eq(targets(registry)),
+        "switch epoll descriptors disagree on watches"
+    );
+    targets(poll).count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn epoll_watch_count_ignores_a_reused_target_fd() {
+    use rustix::event::epoll;
+    use std::os::fd::AsRawFd;
+
+    let old = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut target = old.as_fd().try_clone_to_owned().unwrap();
+    let stale = epoll::create(epoll::CreateFlags::CLOEXEC).unwrap();
+    epoll::add(
+        &stale,
+        &target,
+        epoll::EventData::new_u64(0),
+        epoll::EventFlags::IN,
+    )
+    .unwrap();
+
+    // Keep the old socket open while reusing its registered fd for the new tunnel.
+    let tunnel = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rustix::io::dup2(&tunnel, &mut target).unwrap();
+    let tunnel_fd = target.as_raw_fd();
+    let transport = Arc::new(UdpTunnelTransport::from_socket(target.into()).unwrap());
+    let make_switch = || {
+        Switch::new(
+            make_switch_config(1, [0x52; 32]),
+            transport.clone(),
+            Arc::new(InMemoryLocationDirectory::new()),
+            Arc::new(InMemoryAliasDirectory::new()),
+            Arc::new(MockUpstreamResolver::new()),
+            Arc::new(ManualClock::new(0)),
+            None,
+        )
+        .unwrap()
+    };
+    assert!(std::panic::catch_unwind(|| epoll_watch_count(tunnel_fd)).is_err());
+    let _first = make_switch();
+    assert_eq!(epoll_watch_count(tunnel_fd), 2);
+    let _second = make_switch();
+    assert!(std::panic::catch_unwind(|| epoll_watch_count(tunnel_fd)).is_err());
+}
+
+fn assert_one_job_served(switch: &Switch, wardens: &mut [WardenShmNicHandle; 2], omitted: usize) {
+    let missing = TwoJobUpgrade::IDS[omitted];
+    let healthy = TwoJobUpgrade::IDS[1 - omitted];
+    assert_eq!(switch.registered_sandbox_count(), 1);
+    assert_eq!(switch.mesh_memberships(missing), None);
+    assert_eq!(switch.mesh_membership_names(missing), None);
+    assert!(matches!(
+        switch.deliver_egress_return(missing, NicFrame::new_ip(vec![0x45; 20])),
+        Err(rvisor_worker_switch::ReturnError::Gone)
+    ));
+    assert_eq!(switch.stats().egress_return_drops, 1);
+    assert_eq!(switch.stats().lease_fenced_drops, 0);
+    assert!(!wardens[omitted].is_closed());
+    wardens[omitted]
+        .tx_send(&NicFrame::new_ip(vec![0x45; 20]))
+        .unwrap();
+    assert_eq!(switch.poll_sandbox_tx(), 0);
+
+    let ip = switch.address_config().sandbox_ipv6(healthy);
+    let (_, reply) = query_dns_aaaa_wire_shm(
+        switch,
+        &mut wardens[1 - omitted],
+        ip,
+        1,
+        &format_sandbox_internal_name(healthy),
+    );
+    assert_eq!(parse_single_aaaa_answer(&reply), ip);
+}
+
+fn corrupt_tx_head(port: &SharedMemNicPort) -> std::fs::File {
+    use std::os::unix::fs::FileExt;
+    let (fds, _) = port.try_clone_handover_fds().unwrap();
+    let ring = std::fs::File::from(fds.tx_shm_fd);
+    ring.write_all_at(&1u64.to_ne_bytes(), rvisor_ring::HEADER_OFF_HEAD as u64)
+        .unwrap();
+    ring
+}
+
+fn repair_tx_head(ring: std::fs::File) {
+    use std::os::unix::fs::FileExt;
+    ring.write_all_at(&0u64.to_ne_bytes(), rvisor_ring::HEADER_OFF_HEAD as u64)
+        .unwrap();
+}
+
+fn assert_cursor_error(job: &rvisor_worker_switch::LeftOutJob, id: JobId) {
+    assert_eq!(job.job_id, id);
+    assert!(
+        matches!(
+            job.error,
+            SwitchUpgradeError::ShmNic(ShmNicError::Ring(RingError::Corrupted(
+                "standby commit observed unaligned ring head or tail"
+            )))
+        ),
+        "{job:?}"
+    );
+}
+
+fn check_one_bad_cursor(omitted: usize) {
+    let upgrade = TwoJobUpgrade::prepare(send_prepare);
+    let destination = make_udp_transport();
+    upgrade.cache_then_reregister(omitted, destination.local_addr());
+    upgrade.cache_then_reregister(1 - omitted, destination.local_addr());
+    let ring = corrupt_tx_head(&upgrade.jobs[omitted].0);
+    let (standby, rx, mut wardens) = upgrade.hand_off();
+    let imported = standby.commit_from_peer(&rx).unwrap();
+    let [job] = imported.left_out.as_slice() else {
+        panic!("unexpected omissions: {:?}", imported.left_out)
+    };
+    assert_cursor_error(job, TwoJobUpgrade::IDS[omitted]);
+    assert!(!wardens[omitted].is_closed());
+    repair_tx_head(ring);
+    assert_one_job_served(&imported.switch, &mut wardens, omitted);
+
+    assert_eq!(imported.switch.cached_location(job.job_id), None);
+    assert!(
+        imported
+            .switch
+            .cached_location(TwoJobUpgrade::IDS[1 - omitted])
+            .is_some()
+    );
+    let src = imported
+        .switch
+        .address_config()
+        .sandbox_ipv6(TwoJobUpgrade::IDS[1 - omitted]);
+    let (_, reply) = query_dns_aaaa_wire_shm(
+        &imported.switch,
+        &mut wardens[1 - omitted],
+        src,
+        2,
+        &format_sandbox_internal_name(job.job_id),
+    );
+    assert_eq!(reply.rcode(), rvisor_worker_switch::RCODE_NXDOMAIN);
+    assert!(reply.answers.is_empty());
+    let dst = imported.switch.address_config().sandbox_ipv6(job.job_id);
+    wardens[1 - omitted]
+        .tx_send(&NicFrame::new_ip(build_ipv6_udp_packet(
+            src, dst, 4100, 5100, b"missing",
+        )))
+        .unwrap();
+    imported.switch.poll_once();
+    assert_eq!(imported.switch.stats().location_miss_drops, 1);
+    assert_eq!(imported.switch.stats().tunnel_tx_datagrams, 0);
+    assert!(destination.try_recv_from(&mut [0; 2048]).unwrap().is_none());
+}
+
+#[test]
+fn second_job_cursor_failure_keeps_first_job_serving() {
+    check_one_bad_cursor(1);
+}
+
+#[test]
+fn first_job_cursor_failure_keeps_second_job_serving() {
+    check_one_bad_cursor(0);
+}
+
+#[test]
+fn both_cursor_failures_return_an_empty_switch_with_open_rings() {
+    let upgrade = TwoJobUpgrade::prepare(send_prepare);
+    let rings = upgrade
+        .jobs
+        .each_ref()
+        .map(|(port, _)| corrupt_tx_head(port));
+    let (standby, rx, mut wardens) = upgrade.hand_off();
+    let imported = standby.commit_from_peer(&rx).unwrap();
+    assert_eq!(imported.switch.registered_sandbox_count(), 0);
+    assert_eq!(imported.left_out.len(), 2);
+    for ((job, id), ring) in imported.left_out.iter().zip(TwoJobUpgrade::IDS).zip(rings) {
+        assert_cursor_error(job, id);
+        repair_tx_head(ring);
+    }
+    assert_wardens_can_send(&mut wardens);
+}
+
+struct ImportClock<F> {
+    reads: AtomicUsize,
+    on_read: F,
+}
+
+impl<F: Fn(usize) -> u64 + Send + Sync> ImportClock<F> {
+    fn new(on_read: F) -> Arc<Self> {
+        Arc::new(Self {
+            reads: AtomicUsize::new(0),
+            on_read,
+        })
+    }
+}
+
+impl<F: Fn(usize) -> u64 + Send + Sync> MonotonicClock for ImportClock<F> {
+    fn now_ms(&self) -> u64 {
+        (self.on_read)(self.reads.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[test]
+fn token_validation_time_counts_against_imported_lease() {
+    use rvisor_worker_switch::{ReturnError, StateTokenError, SwitchError};
+
+    // Token verification has no clock callback. Count the reads up to a real token rejection,
+    // then replay that prefix at 0 ms and every read after validation at 2 ms.
+    let clock = ImportClock::new(|_| 0);
+    let probe = TwoJobUpgrade::prepare_with_clock(send_prepare, clock.clone());
+    probe.change_second_network();
+    let (err, _) = probe.commit();
+    assert!(matches!(
+        err,
+        SwitchUpgradeError::Switch(SwitchError::InvalidStateToken(
+            StateTokenError::IdentityMismatch
+        ))
+    ));
+    let reads_before_validation_ends = clock.reads.load(Ordering::Relaxed);
+
+    // Cross-check the successful token path at the first construction check. A read
+    // specific to either probe would otherwise silently shift the replay boundary.
+    let clock = ImportClock::new(|_| 0);
+    let mut config = make_switch_config(1, [0x52; 32]);
+    config.address_config.private_prefix = config.address_config.control_prefix;
+    let (err, _) = TwoJobUpgrade::prepare_with_config(send_prepare, clock.clone(), config).commit();
+    assert!(matches!(
+        err,
+        SwitchUpgradeError::Switch(SwitchError::InvalidConfig(
+            "private_prefix and control_prefix must be distinct /48 prefixes"
+        ))
+    ));
+    assert_eq!(
+        clock.reads.load(Ordering::Relaxed),
+        reads_before_validation_ends
+    );
+
+    let clock = ImportClock::new(move |read| {
+        if read < reads_before_validation_ends {
+            0
+        } else {
+            2
+        }
+    });
+    let upgrade = TwoJobUpgrade::prepare_with_clock(send_prepare, clock);
+    let job = TwoJobUpgrade::IDS[0];
+    upgrade.active.update_lease_deadline(job, 1).unwrap();
+    let (standby, rx, _wardens) = upgrade.hand_off();
+    let switch = commit_all_jobs(standby, &rx);
+    let result = switch.deliver_egress_return(job, NicFrame::new_ip(vec![0x45; 20]));
+    assert!(matches!(result, Err(ReturnError::Gone)), "{result:?}");
+    assert_eq!(switch.stats().lease_fenced_drops, 1);
+}
+
+#[test]
+fn receive_time_counts_against_imported_lease() {
+    struct CommitSocket {
+        rx: UnixStream,
+        clock: Arc<ManualClock>,
+    }
+
+    impl AsFd for CommitSocket {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.clock.advance_ms(2);
+            self.rx.as_fd()
+        }
+    }
+
+    let clock = Arc::new(ManualClock::new(0));
+    let upgrade = TwoJobUpgrade::prepare_with_clock(send_prepare, clock.clone());
+    let job = TwoJobUpgrade::IDS[0];
+    upgrade.active.update_lease_deadline(job, 1).unwrap();
+    let (standby, rx, _wardens) = upgrade.hand_off();
+    let switch = commit_all_jobs(standby, CommitSocket { rx, clock });
+    let result = switch.deliver_egress_return(job, NicFrame::new_ip(vec![0x45; 20]));
+    assert!(
+        matches!(result, Err(rvisor_worker_switch::ReturnError::Gone)),
+        "{result:?}"
+    );
+    assert_eq!(switch.stats().lease_fenced_drops, 1);
+}
+
+#[test]
+fn location_install_panic_keeps_both_jobs_rings_open() {
+    check_location_install_panic(false);
+}
+
+#[test]
+fn location_install_panic_after_omission_keeps_both_jobs_rings_open() {
+    check_location_install_panic(true);
+}
+
+fn check_location_install_panic(omit_second: bool) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    // Give each read its ordinal as a timestamp. Verify which read actually started
+    // the imported entry's TTL by looking it up on each side of its expiry.
+    let destination = make_udp_transport();
+    let prepare = |clock: Arc<dyn MonotonicClock>| {
+        let upgrade = TwoJobUpgrade::prepare_with_clock(send_prepare, clock);
+        upgrade.cache_then_reregister(0, destination.local_addr());
+        let ring = omit_second.then(|| corrupt_tx_head(&upgrade.jobs[1].0));
+        (upgrade, ring)
+    };
+    let clock = ImportClock::new(|read| read as u64);
+    let (probe, _ring) = prepare(clock.clone());
+    let (standby, rx, _wardens) = probe.hand_off();
+    let imported = standby.commit_from_peer(&rx).unwrap();
+    if omit_second {
+        let [job] = imported.left_out.as_slice() else {
+            panic!("unexpected omissions: {:?}", imported.left_out)
+        };
+        assert_cursor_error(job, TwoJobUpgrade::IDS[1]);
+    } else {
+        assert!(
+            imported.left_out.is_empty(),
+            "left out: {:?}",
+            imported.left_out
+        );
+    }
+    let registered = if omit_second { 1 } else { 2 };
+    assert_eq!(imported.switch.registered_sandbox_count(), registered);
+    let install_read = clock.reads.load(Ordering::Relaxed) - 1;
+    let ttl = make_switch_config(1, [0x52; 32]).location_cache_ttl_ms as usize;
+    clock.reads.store(install_read + ttl - 1, Ordering::Relaxed);
+    assert!(
+        imported
+            .switch
+            .cached_location(TwoJobUpgrade::IDS[0])
+            .is_some()
+    );
+    assert!(
+        imported
+            .switch
+            .cached_location(TwoJobUpgrade::IDS[0])
+            .is_none()
+    );
+
+    #[cfg(target_os = "linux")]
+    let tunnel = Arc::new(std::sync::OnceLock::new());
+    #[cfg(target_os = "linux")]
+    let watched = Arc::clone(&tunnel);
+    let clock = ImportClock::new(move |read| {
+        if read == install_read {
+            // Waker, tunnel, and one TX descriptor per registered sandbox.
+            #[cfg(target_os = "linux")]
+            assert_eq!(epoll_watch_count(*watched.get().unwrap()), 2 + registered);
+            panic!("location installation");
+        }
+        read as u64
+    });
+    let (upgrade, ring) = prepare(clock);
+    #[cfg(target_os = "linux")]
+    tunnel.set(upgrade.standby_tunnel_fd).unwrap();
+    let (standby, rx, mut wardens) = upgrade.hand_off();
+    let panic = catch_unwind(AssertUnwindSafe(|| standby.commit_from_peer(&rx)))
+        .err()
+        .expect("location installation must panic");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"location installation"));
+    if let Some(ring) = ring {
+        repair_tx_head(ring);
+    }
+    assert_wardens_can_send(&mut wardens);
 }

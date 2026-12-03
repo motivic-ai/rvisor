@@ -47,10 +47,11 @@ use crate::directory::{
 use crate::functions::{DEFAULT_MAX_REPLICAS, DEFAULT_TARGET_CONCURRENCY};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
+use crate::locations::LOCATIONS_PREFIX;
 use crate::router_tokens::{
     RouterTokenScope, dispatch_internal_router_tokens, router_scope_forbidden,
 };
-use crate::routes::{ApiState, extract_bearer_token, format_job_id, get_non_null};
+use crate::routes::{ApiState, extract_bearer_token, get_non_null};
 use crate::routes_m5::{parse_json_body_object, require_admin};
 use crate::service_auth::{
     SERVICE_AUTH_SNAPSHOT_PATH, SERVICE_AUTH_VERIFY_PATH, handle_internal_service_auth_snapshot,
@@ -1091,16 +1092,17 @@ pub fn build_tls13_server_cert_verify_payload(transcript_hash: &[u8]) -> Result<
 // ============================================================================
 
 /// Returns `true` for internal signer-token-capable endpoints (`/certs/fetch`, `/sign`,
-/// `/service-auth*`, and `/version`).
+/// `/service-auth*`, `/version`, and `/v1/internal/locations/<job_id>`).
 pub(crate) fn is_internal_signer_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/v1/internal/ingress/certs/fetch"
-            | "/v1/internal/ingress/sign"
-            | SERVICE_AUTH_SNAPSHOT_PATH
-            | SERVICE_AUTH_VERIFY_PATH
-            | INGRESS_VERSION_PATH
-    )
+    path.starts_with(LOCATIONS_PREFIX)
+        || matches!(
+            path,
+            "/v1/internal/ingress/certs/fetch"
+                | "/v1/internal/ingress/sign"
+                | SERVICE_AUTH_SNAPSHOT_PATH
+                | SERVICE_AUTH_VERIFY_PATH
+                | INGRESS_VERSION_PATH
+        )
 }
 
 /// Dispatch internal admin-only endpoints (`/v1/internal/aliases`, `/v1/internal/ingress/wakeup`).
@@ -1209,17 +1211,26 @@ impl InternalSignerAuth {
 
 /// Dispatch internal signer endpoints (`/v1/internal/ingress/certs/fetch`, `/v1/internal/ingress/sign`,
 /// `/v1/internal/ingress/service-auth`, `/v1/internal/ingress/service-auth/verify`,
-/// `/v1/internal/ingress/version`).
+/// `/v1/internal/ingress/version`, `/v1/internal/locations/<job_id>`).
 ///
 /// Strictly requires EITHER a constant-time match against `ingress_signer_token` (when
-/// configured), `AuthIdentity::Admin`, or (for `service-auth` snapshot, `sign`, and `version`
-/// only) a scoped service router credential. Never permits tenant API keys (`403`) or
-/// unauthenticated callers (`401`).
+/// configured), `AuthIdentity::Admin`, or (for `service-auth` snapshot, `sign`, `version`, and
+/// the location of a job in its own pool only) a scoped service router credential. Never permits
+/// tenant API keys (`403`) or unauthenticated callers (`401`).
 pub(crate) fn dispatch_internal_signer(req: &HttpRequest, state: &ApiState) -> HttpResponse {
     let signer_auth = match authenticate_ingress_signer(req, state) {
         Ok(auth) => auth,
         Err(resp) => return resp,
     };
+
+    if let Some(job_id) = req.path.strip_prefix(LOCATIONS_PREFIX) {
+        return crate::locations::handle_internal_location(
+            req,
+            job_id,
+            state,
+            signer_auth.router_scope(),
+        );
+    }
 
     if req.path == SERVICE_AUTH_SNAPSHOT_PATH {
         if req.method != "GET" && req.method != "HEAD" {
@@ -1412,7 +1423,7 @@ fn handle_internal_alias_lookup(req: &HttpRequest, state: &ApiState) -> HttpResp
     obj.insert("network_id".into(), JsonValue::from(network_id));
     obj.insert("alias".into(), JsonValue::from(normalized_alias));
     obj.insert("tenant_id".into(), JsonValue::from(tenant_id));
-    obj.insert("job_id".into(), JsonValue::from(format_job_id(job_id)));
+    obj.insert("job_id".into(), JsonValue::from(job_id.to_string()));
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
@@ -1618,7 +1629,7 @@ fn handle_internal_ingress_wakeup(
             let mut out = JsonObject::new();
             out.insert("ready".into(), JsonValue::from(true));
             out.insert("endpoint".into(), JsonValue::from(res.endpoint.to_string()));
-            out.insert("job_id".into(), JsonValue::from(format_job_id(res.job_id)));
+            out.insert("job_id".into(), JsonValue::from(res.job_id.to_string()));
             out.insert(
                 "directory_version".into(),
                 JsonValue::from(res.directory_version),

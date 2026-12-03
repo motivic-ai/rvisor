@@ -135,6 +135,10 @@ fn job_create_req(
         job_id: JobId::ZERO,
         batch_start_deadline_unix_ms: 0,
         expected_incarnation: 0,
+        environment_id: 0,
+        mesh_ids: [0; 4],
+        attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -759,7 +763,8 @@ fn http_server_family_profile_global_gc_and_shard_log_lifecycle() {
         )
         .expect("append_create");
     let job_id = create_out.job_id;
-    let placement = PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0);
+    let placement =
+        PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0, 1_000);
     shared_log
         .append_placement(term, placement)
         .expect("append_placement");
@@ -798,6 +803,8 @@ fn http_server_family_profile_global_gc_and_shard_log_lifecycle() {
                 attempt: Attempt(1),
                 exit_code: 0,
                 exited_at_unix_ms: start_ms + 20_000,
+                cpu_usec_total: 0,
+                mem_byte_ms_total: 0,
             },
         )
         .expect("append_exit");
@@ -1274,7 +1281,7 @@ fn global_gc_with_live_job_on_family_snapshot_succeeds_and_keeps_reachable_blobs
     shared_log
         .append_placement(
             term,
-            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0),
+            PlacementRecord::assigned(job_id, 1, Attempt(1), PlacementEpoch(1), 1, 0, 1_000),
         )
         .unwrap();
     clock.advance(5_000);

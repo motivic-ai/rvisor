@@ -11,8 +11,6 @@
 //! before the tests). Without it these tests skip loudly (fail under `CI`).
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,62 +19,9 @@ use rvisor_warden::fs_mount::{RootSource, SandboxFsConfig};
 use rvisor_warden::image::ResolvedColdBoot;
 use rvisor_warden::runtime::{PlatformBackend, RunningSandbox, set_console_sink};
 
-/// The busybox fixture, or `None` (test skipped) when it has not been built.
-/// Under CI (`CI` set) a missing fixture fails instead.
-fn busybox() -> Option<Vec<u8>> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let subdir = if cfg!(target_arch = "x86_64") {
-        "x86_64-linux-musl"
-    } else {
-        "aarch64-linux-musl"
-    };
-    let bin = root.join("target/fixtures").join(subdir).join("busybox");
-    match std::fs::read(&bin) {
-        Ok(b) => Some(b),
-        Err(_) if std::env::var_os("CI").is_some() => {
-            panic!(
-                "{} missing: CI must run `cargo xtask fixtures` first",
-                bin.display()
-            )
-        }
-        Err(_) => {
-            eprintln!(
-                "SKIPPED: {} not built; run `cargo xtask fixtures` to enable the M2 busybox acceptance",
-                bin.display()
-            );
-            None
-        }
-    }
-}
-
-/// Host directory with `/bin/busybox` and `/bin/<applet> -> busybox` symlinks.
-struct RootDir(PathBuf);
-
-impl RootDir {
-    fn with_busybox(elf: &[u8], applets: &[&str]) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-m2-busybox-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let bin = dir.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("busybox"), elf).unwrap();
-        std::fs::set_permissions(bin.join("busybox"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-        for applet in applets {
-            std::os::unix::fs::symlink("busybox", bin.join(applet)).unwrap();
-        }
-        Self(dir)
-    }
-}
-
-impl Drop for RootDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "common/busybox.rs"]
+mod fixture;
+use fixture::{RootDir, busybox};
 
 fn run_sh(root: &RootDir, backend: PlatformBackend, script: &str) -> (TaskExit, String, usize) {
     let argv = ["/bin/sh", "-c", script];
@@ -142,6 +87,34 @@ fn busybox_sh_subshell_fork_and_wait() {
         (exit, out.as_str(), frames),
         (TaskExit::GroupExited(0), "3\nsub\n", 0)
     );
+}
+
+/// A child task whose page fault fails for a host reason (here the warden's
+/// descriptor limit) ends the sandbox as a warden failure, with the error on stderr.
+#[test]
+fn child_task_host_fault_error_ends_sandbox_as_warden_failure() {
+    let Some(elf) = busybox() else { return };
+    let root = RootDir::with_busybox(&elf, &[]);
+    let out = std::process::Command::new("sh")
+        .args(["-c", "ulimit -n 100 && exec timeout 120 \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_rvisor-warden"))
+        .arg("--run")
+        .arg(root.0.join("bin/busybox"))
+        .args(["--", "sh", "-c"])
+        .arg("( x=aaaaaaaaaaaaaaaa; while :; do x=$x$x; done ); echo survived $?")
+        .output()
+        .expect("run rvisor-warden");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(125),
+        "stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(stderr.contains("guest run loop error"), "stderr={stderr:?}");
+    assert!(!stdout.contains("survived"), "stdout={stdout:?}");
 }
 
 /// A `#!` script as init runs under its interpreter, as `execve` would run it:

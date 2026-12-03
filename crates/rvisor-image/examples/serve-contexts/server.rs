@@ -62,11 +62,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use rvisor_blob::{Digest, LocalDirStore, hex_decode_32, hex_encode};
+use rvisor_blob::{BlobError, Digest, LocalDirStore, hex_decode_32, hex_encode};
+use rvisor_image::ImageError;
 use rvisor_image::context_upload::{
-    CommitResult, ContextEntry, ContextEntryKind, ContextUploadError, ContextUploadOptions,
-    MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS, MAX_PUT_FILE_BYTES, MAX_PUT_FILES_COUNT,
-    MAX_PUT_FILES_TOTAL_BYTES, commit, index_blob_id, ingest_tar, listing, missing, put_files,
+    CommitResult, ContextEntry, ContextEntryKind, ContextReceiver, ContextUploadError,
+    ContextUploadOptions, MAX_CONTEXT_ENTRIES, MAX_MISSING_DIGESTS, MAX_PUT_FILE_BYTES,
+    MAX_PUT_FILES_COUNT, MAX_PUT_FILES_TOTAL_BYTES, index_blob_id, ingest_tar, listing, missing,
+    put_files,
 };
 use rvisor_image::json::{JsonValue, push_json_string};
 
@@ -172,10 +174,8 @@ pub fn serve_contexts(
     listen_addr: &str,
     config: ServerConfig,
 ) -> Result<(), String> {
-    let store = Arc::new(
-        LocalDirStore::open(store_dir)
-            .map_err(|e| format!("cannot open store dir `{}`: {e}", store_dir.display()))?,
-    );
+    let store = LocalDirStore::open(store_dir)
+        .map_err(|e| format!("cannot open store dir `{}`: {e}", store_dir.display()))?;
     let listener =
         TcpListener::bind(listen_addr).map_err(|e| format!("cannot bind `{listen_addr}`: {e}"))?;
     let local_addr = listener
@@ -189,7 +189,7 @@ pub fn serve_contexts(
             .map_err(|e| format!("stdout flush failed: {e}"))?;
     }
 
-    let opts = Arc::new(ContextUploadOptions::default());
+    let receiver = Arc::new(ContextReceiver::new(store, ContextUploadOptions::default()));
     let config = Arc::new(config);
     let active_connections = Arc::new(AtomicUsize::new(0));
 
@@ -216,15 +216,14 @@ pub fn serve_contexts(
             continue;
         };
 
-        let store = Arc::clone(&store);
-        let opts = Arc::clone(&opts);
+        let receiver = Arc::clone(&receiver);
         let cfg = Arc::clone(&config);
         let spawn_res = thread::Builder::new()
             .name("serve-contexts-conn".into())
             .spawn(move || {
                 let _permit = permit;
                 let _ = catch_unwind(AssertUnwindSafe(|| {
-                    handle_connection(stream, &store, &opts, &cfg);
+                    handle_connection(stream, &receiver, &cfg);
                 }));
             });
         if let Err(e) = spawn_res {
@@ -338,8 +337,7 @@ fn status_reason(status: u16) -> &'static str {
 
 fn handle_connection(
     stream: TcpStream,
-    store: &LocalDirStore,
-    opts: &ContextUploadOptions,
+    receiver: &ContextReceiver<LocalDirStore>,
     cfg: &ServerConfig,
 ) {
     let _ = stream.set_nodelay(true);
@@ -364,7 +362,7 @@ fn handle_connection(
 
         let mut close_after = req.close_after;
         let result = catch_unwind(AssertUnwindSafe(|| {
-            dispatch_request(&mut reader, &req, store, opts, cfg)
+            dispatch_request(&mut reader, &req, receiver, cfg)
         }));
 
         let resp = match result {
@@ -393,8 +391,7 @@ fn handle_connection(
 fn dispatch_request(
     reader: &mut BufReader<TcpStream>,
     req: &ParsedRequest,
-    store: &LocalDirStore,
-    opts: &ContextUploadOptions,
+    receiver: &ContextReceiver<LocalDirStore>,
     cfg: &ServerConfig,
 ) -> (Response, bool) {
     // Any method this server does not serve (including HEAD) receives 405 with Content-Length: 0,
@@ -489,11 +486,13 @@ fn dispatch_request(
 
     let mut body = BodyReader::new(reader, req.framing, max_body_bytes);
 
+    let store = receiver.store();
+    let opts = receiver.options();
     let resp = match route {
         Route::Tar => handle_tar(&mut body, tar_zstd, store, opts),
         Route::Missing => handle_missing(&mut body, store, opts),
         Route::Files => handle_files(&mut body, store, opts),
-        Route::Commit => handle_commit(&mut body, store, opts),
+        Route::Commit => handle_commit(&mut body, receiver),
         Route::Listing(digest) => handle_listing(digest, store, opts, cfg.max_listing_json_bytes),
     };
 
@@ -708,9 +707,9 @@ fn handle_files(
 
 fn handle_commit(
     body: &mut BodyReader<'_, TcpStream>,
-    store: &LocalDirStore,
-    opts: &ContextUploadOptions,
+    receiver: &ContextReceiver<LocalDirStore>,
 ) -> Response {
+    let opts = receiver.options();
     // Drop the raw request bytes immediately after JSON parsing and drop the parsed DOM before
     // running `commit` so peak memory stays bounded on large manifests.
     let doc = {
@@ -754,7 +753,7 @@ fn handle_commit(
     };
     drop(doc);
 
-    match commit(store, &entries, opts) {
+    match receiver.commit(&entries) {
         Ok(CommitResult::Committed {
             context_id,
             store_put_bytes,
@@ -929,6 +928,10 @@ fn map_upload_error(err: ContextUploadError, store_put_bytes: u64) -> Response {
         ContextUploadError::InvalidInput(_) => Response::error(400, &msg, store_put_bytes, false),
         ContextUploadError::LimitExceeded(_) => Response::error(413, &msg, store_put_bytes, true),
         ContextUploadError::NotFound(_) => Response::error(404, &msg, store_put_bytes, false),
+        ContextUploadError::Image(ImageError::Io(_))
+        | ContextUploadError::Blob(BlobError::Io(_)) => {
+            Response::error(500, "internal storage error", store_put_bytes, false)
+        }
         ContextUploadError::Image(_) => Response::error(400, &msg, store_put_bytes, false),
         ContextUploadError::Blob(_) => Response::error(500, &msg, store_put_bytes, false),
         ContextUploadError::Io(_) => Response::error(400, &msg, store_put_bytes, true),
