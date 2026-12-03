@@ -988,7 +988,7 @@ class _FutureTracker:
         self.resolved_before_final: set[str] = set()
         self.final_reads: set[tuple[str, str]] = set()
         self.pending_polls: list[Mapping[str, Any]] = []
-        self.first_resolved: dict[tuple[str, str], tuple[int, int]] = {}
+        self.first_resolved: dict[tuple[str, str], int] = {}
         self.first_timeout: dict[tuple[str, str], tuple[int, int]] = {}
         self.fanout: dict[str, int] = {}
         self.counts: dict[int, dict[str, int]] = {}
@@ -1052,7 +1052,7 @@ class _FutureTracker:
             # With conflicting candidate deliveries, no observation can be chosen as the winner.
             if len(matching) == 1 and (not acks or len(values) == 1):
                 value = matching.pop()
-                self.candidates[key, value] = [rec for rec in resolves if rec["value"] == value]
+                self.candidates[key, value] = [rec for rec in candidates if rec["value"] == value]
 
     def observe_pass2(self, rec: Mapping[str, Any], vt: _ViolationTracker) -> None:
         op, key, value = rec["op"], rec["key"], rec["value"]
@@ -1070,7 +1070,7 @@ class _FutureTracker:
                 self.pending_polls.append(rec)
             return
         if not any(
-            write["client"] != client or not self.clock_domains[client] or write["start_ns"] <= rec["end_ns"]
+            write["client"] != client or self.clock_domains[client] is None or write["start_ns"] <= rec["end_ns"]
             for write in self.candidates.get((key, value), ())
         ):
             vt.add("future_wrong_value", f"{key!r} has no consistent resolve for the returned bytes", rec)
@@ -1094,7 +1094,7 @@ class _FutureTracker:
                     self.latencies[count].setdefault("resolve_to_wake_ms", array("Q")).append(elapsed)
 
     def _record_local_resolution(self, ck: tuple[str, str], rec: Mapping[str, Any]) -> None:
-        end = (rec["end_ns"], rec["seq"])
+        end = rec["end_ns"]
         self.first_resolved[ck] = min(self.first_resolved.get(ck, end), end)
 
     def finalize(self, vt: _ViolationTracker) -> None:
@@ -1105,8 +1105,7 @@ class _FutureTracker:
                 resolved = key in self.resolved_before_final
             else:
                 prior = self.first_resolved.get((client, key))
-                resolved = (self.clock_domains[client] is not None and prior is not None
-                            and prior < (rec["start_ns"], rec["seq"]))
+                resolved = self.clock_domains[client] is not None and prior is not None and prior < rec["start_ns"]
             if resolved:
                 vt.add("future_missed_wake", f"{key!r} was resolved before {rec['op']}", rec)
 

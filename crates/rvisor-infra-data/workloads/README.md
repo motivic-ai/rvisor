@@ -68,7 +68,7 @@ runtimes.
     a waiter, which calls `open_future(handle_bytes).wait(timeout)`. A finite
     timeout is in seconds, with zero for a single read. The result is the
     original bytes (including empty bytes) or `None`. With a positive timeout,
-    `None` means the SDK deadline expired, possibly before any await reached the
+    `None` means the SDK deadline expired, possibly before the SDK sent an await to the
     service. With a zero timeout, `None` means the service answered pending.
     rvisor uses `Future(codec="bytes")`, `FutureHandle.serialize/deserialize`,
     `FutureHandle.get` and `FutureControl.result`. An already-resolved
@@ -287,7 +287,12 @@ no step ever waits on another client.
     sets the wait deadline in seconds (default `5`). A failed create leaves
     a recorded attempt and no usable handle for that round. The loopback
     integration uses 25 s waits at fanouts 1, 8 and 64 and requires all 73
-    primary deliveries within 5 s of their round's resolve start.
+    successful primary deliveries within 5 s of their round's resolve start.
+    Every wait must still have more than 5 s on its timer when resolve starts.
+    Otherwise the run fails as inconclusive about notification. A descheduled
+    caller can miss the client completion deadline even after receiving the bytes.
+    The fixture cannot count parked RPCs or attribute a return to a notification.
+    A separate pending control expects eight primary timeouts.
   - The history key identifies the round. Each start carries
     `meta.waiter_count` and `meta.clock_domain`. The `resolve` start and
     successful `wait` / `final_read` ends carry the entire byte string in
@@ -304,22 +309,32 @@ no step ever waits on another client.
     rejected resolve's value alone, or two different values for a future
     violates `future_wrong_value`. When ambiguous candidates explain conflicting
     observations, all those observations count as wrong. A delivery needs a
-    candidate write of the returned bytes in that round. With a consistent
-    clock declaration, exclude each write the reader started strictly after
-    the read returned. Equal ticks leave the candidate possible.
-  - A positive primary timeout counts only as a timeout. A pending primary
-    poll with an explicit zero timeout also violates `future_missed_wake` if
-    that client had already completed a valid value read or an acknowledged
-    resolve of the round before starting the poll. An overlapping operation
-    alone supplies no such evidence. Conflicting clock declarations by one
-    client suppress verdicts based on comparing its timestamps.
+    candidate write of the returned bytes in that round. An acknowledgement
+    rules out ambiguous writes, even ones with identical bytes. The checker
+    excludes a write the reader started strictly after the read returned.
+    This comparison uses the reader's own clock even if its domain is omitted
+    or empty. Equal ticks leave the write possible. Contradictory declarations
+    by the reader suppress the comparison.
+  - The checker tests candidates per delivery. With several matching ambiguous
+    writes, the writer's identity can remain uncertain. Two clients can each
+    read the same bytes before attempting their own write. Both reads can pass
+    because each could be explained by the other client's write, although no
+    single winner explains both. Conversely, an individually impossible read
+    of one candidate value can make a separately explainable read of a
+    different candidate value count as wrong too.
+  - A positive primary deadline may expire before the SDK sends an await.
+    A successful zero-timeout primary poll that returns pending is a service
+    observation. It violates `future_missed_wake` only if that client's valid
+    value read or acknowledged resolve for the round ended strictly before the
+    poll started on its consistent local clock. Overlaps, tied ticks and
+    contradictory clock declarations leave the poll inconclusive.
   - After the resolver and all primary waits finish, each timed-out waiter can
     make one zero-timeout `final_read`. A pending reply violates
     `future_missed_wake` if a resolve was acknowledged or any primary wait
     delivered valid bytes for that round. A valid primary delivery proves the
-    value was visible before the final reads. If only one candidate can explain
-    the delivery, it also identifies the write that committed. Different
-    clients' final reads have no relative ordering.
+    value was visible before the final reads. In a round with a sole candidate
+    write, a valid delivery identifies the winner even if the resolve reply was
+    lost. Different clients' final reads have no relative ordering.
   - A valid final read after the waiter's timeout counts as one late wake.
     The checker rejects a second final read by the same waiter in the same
     round as bad history. The history cannot say whether the original deadline

@@ -38,8 +38,15 @@ def check_wait_timing(resolver_history, waiter_history):
             waits = by_round[rec["key"]]
             if len(waits) != rec["meta"]["waiter_count"] or any(w["start_ns"] > rec["start_ns"] for w in waits):
                 raise AssertionError(f"{rec['key']}: expected every wait start before resolve")
+            deadline_ns = RETURN_DEADLINE_S * 1_000_000_000
+            for wait in waits:
+                wait_timeout_ns = int(wait["meta"]["timeout_s"] * 1_000_000_000)
+                remaining_ns = wait_timeout_ns - (rec["start_ns"] - wait["start_ns"])
+                if remaining_ns <= deadline_ns:
+                    raise AssertionError(f"{rec['key']}: inconclusive about notification: a wait timer had "
+                                         f"{RETURN_DEADLINE_S}s or less remaining at resolve start")
             elapsed_ns = max(w["end_ns"] for w in waits) - rec["start_ns"]
-            if elapsed_ns > RETURN_DEADLINE_S * 1_000_000_000:
+            if elapsed_ns > deadline_ns:
                 raise AssertionError(f"{rec['key']}: last wait returned {elapsed_ns / 1e9:.3f}s after resolve start"
                                      f" (deadline {RETURN_DEADLINE_S}s)")
 
