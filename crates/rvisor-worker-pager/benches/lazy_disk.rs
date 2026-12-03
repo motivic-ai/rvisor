@@ -11,11 +11,16 @@
 //!
 //! - **cold worker**: nothing prepared. What it takes until a job has read its first page, and
 //!   until it has read all the disk's data. Each repeat uses a fresh base cache and pager cache.
+//!   The pager runs with both the default fill unit and a 64 KiB fill unit.
 //!   The store's own files stay in the host's page cache throughout: no row measures a disk read.
 //! - **warm worker**: the base is materialised and every blob is in the pager cache. A fresh pair
 //!   of disks per round, the two sides timed in alternating order.
 //!
 //! `-- --test` runs one small disk for two rounds.
+
+#[path = "../tests/support/counting_store.rs"]
+mod counting_store;
+use counting_store::{CountingStore, Reads};
 
 use std::fs::{self, File};
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -25,14 +30,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{
-    BlobClass, BlobId, BlobStore, DEFAULT_LEAF_SIZE, EXTENT_PAGE_SIZE, ExtentSource, ExtentTree,
-    LeafManifest, LocalDirStore,
+    BlobId, DEFAULT_FILL_UNIT, DEFAULT_LEAF_SIZE, EXTENT_PAGE_SIZE, ExtentTree, LocalDirStore,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_pager::{
-    BaseDiskCache, BlobRangeSource, DiskTreeWriteOptions, JobDisk, LazyJobDisk, PagerBlobStore,
-    PagerClient, PagerConfig, PagerDaemon, PagerError, ResolvedRange, SandboxRegistration,
-    write_disk_tree,
+    BaseDiskCache, BlobRangeSource, DiskTreeWriteOptions, JobDisk, LazyJobDisk, PagerClient,
+    PagerConfig, PagerDaemon, PagerError, ResolvedRange, SandboxRegistration, write_disk_tree,
 };
 
 const PAGE: u64 = EXTENT_PAGE_SIZE;
@@ -109,22 +112,23 @@ impl BlobRangeSource for Source {
 /// A worker: where sources come from, and its cache of materialised bases.
 struct Worker {
     store: Arc<LocalDirStore>,
-    pager: Option<(PagerDaemon, PathBuf)>,
+    pager: Option<(PagerDaemon, PathBuf, Arc<CountingStore>)>,
     bases: BaseDiskCache,
     dir: TempDir,
 }
 
 impl Worker {
-    fn new(store: &Arc<LocalDirStore>, with_pager: bool) -> Self {
+    fn new(store: &Arc<LocalDirStore>, unit: Option<usize>) -> Self {
         let dir = TempDir::new("worker");
-        let pager = with_pager.then(|| {
+        let pager = unit.map(|unit| {
             let mut cfg = PagerConfig::new(dir.0.join("pager-cache"));
             cfg.max_cache_bytes = 8 * GIB;
-            let daemon = PagerDaemon::new(cfg, Arc::clone(store) as Arc<dyn PagerBlobStore>)
-                .expect("start pager");
+            cfg.fetch_unit_bytes = unit;
+            let origin = Arc::new(CountingStore::new(Arc::clone(store)));
+            let daemon = PagerDaemon::new(cfg, origin.clone()).expect("start pager");
             let sock = dir.0.join("pager.sock");
             daemon.bind_unix(&sock).expect("bind pager socket");
-            (daemon, sock)
+            (daemon, sock, origin)
         });
         Self {
             store: Arc::clone(store),
@@ -140,7 +144,7 @@ impl Worker {
         static JOBS: AtomicU64 = AtomicU64::new(1);
         match &self.pager {
             None => Source::Store(Arc::clone(&self.store)),
-            Some((daemon, sock)) => {
+            Some((daemon, sock, _)) => {
                 let job = JobId::new(7, JOBS.fetch_add(1, Ordering::Relaxed));
                 daemon
                     .register_sandbox(SandboxRegistration::new(job, 1, PlacementEpoch(1)))
@@ -235,9 +239,14 @@ fn fill_pattern(buf: &mut [u8], seed: u64) {
 }
 
 /// A sparse image of `logical` bytes with `data` bytes in 16 evenly spaced regions, as a disk
-/// tree in `store` with a verification sidecar beside every blob. Returns the tree and the
+/// tree in `store`. Returns the tree and the
 /// `(offset, len)` of each region.
-fn base(store: &LocalDirStore, logical: u64, data: u64) -> (ExtentTree, Vec<(u64, u64)>) {
+fn base(
+    label: &str,
+    store: &LocalDirStore,
+    logical: u64,
+    data: u64,
+) -> (ExtentTree, Vec<(u64, u64)>) {
     let dir = TempDir::new("image");
     let path = dir.0.join("source.img");
     let file = File::create_new(&path).expect("create image");
@@ -258,21 +267,13 @@ fn base(store: &LocalDirStore, logical: u64, data: u64) -> (ExtentTree, Vec<(u64
         }
     }
     let file = File::open(&path).expect("reopen image");
+    let start = Instant::now();
     let (tree, _) =
         write_disk_tree(store, &file, DiskTreeWriteOptions::default()).expect("write_disk_tree");
-    let mut seen = std::collections::HashSet::new();
-    for run in tree.all_runs() {
-        if let ExtentSource::Blob { blob_id, .. } = run.source
-            && seen.insert(blob_id)
-        {
-            let bytes = store.get(&blob_id).expect("read blob");
-            let (_, manifest) = LeafManifest::compute(BlobClass::Data, &bytes, DEFAULT_LEAF_SIZE)
-                .expect("leaf manifest");
-            store
-                .put_leaf_manifest_sidecar(&blob_id, &manifest)
-                .expect("put sidecar");
-        }
-    }
+    println!(
+        "write_disk_tree,{label},{:.3}",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
     (tree, regions)
 }
 
@@ -326,27 +327,64 @@ fn read_all(disk: &Disk, regions: &[(u64, u64)], buf: &mut [u8]) {
     }
 }
 
-fn run(label: &str, logical: u64, data: u64, with_pager: bool, rounds: usize, colds: usize) {
-    let source = if with_pager { "pager" } else { "store" };
-    let store_dir = TempDir::new("store");
-    let store = Arc::new(LocalDirStore::open(store_dir.0.join("store")).expect("open store"));
-    let (tree, regions) = base(&store, logical, data);
+fn print_reads(label: &str, unit: usize, repeat: usize, lazy: bool, phase: &str, reads: Reads) {
+    let side = if lazy { "lazy" } else { "copied" };
+    let Reads {
+        sidecar,
+        sidecar_bytes,
+        head,
+        get,
+        get_bytes,
+        range,
+        range_bytes,
+    } = reads;
+    println!(
+        "{label:<13} | pager | cold | {side} {phase}, unit {unit} B, repeat {repeat} | sidecar {sidecar} ({sidecar_bytes} B), HEAD {head}, GET {get} ({get_bytes} B), range {range} ({range_bytes} B)"
+    );
+    println!(
+        "cold_reads,{label},{unit},{repeat},{side},{phase},{sidecar},{sidecar_bytes},{head},{get},{get_bytes},{range},{range_bytes}"
+    );
+}
+
+fn run(
+    label: &str,
+    store: &Arc<LocalDirStore>,
+    tree: &ExtentTree,
+    regions: &[(u64, u64)],
+    unit: Option<usize>,
+    rounds: usize,
+    colds: usize,
+) {
+    let logical = tree.total_size();
+    let source = match unit {
+        None => "store".to_string(),
+        Some(bytes) => format!("pager/{}KiB", bytes / 1024),
+    };
+    let source = source.as_str();
     let mut buf = vec![0u8; READ_BYTES];
 
     // Cold worker: a fresh worker for each side of each repeat.
     let (mut first, mut all) = (Row::default(), Row::default());
     for repeat in 0..colds {
         for lazy in [repeat % 2 == 0, repeat % 2 != 0] {
-            let worker = Worker::new(&store, with_pager);
+            let worker = Worker::new(store, unit);
             let source = worker.source();
             let mut disk = None;
             let to_first = timed(|| {
-                let started = Disk::start(lazy, &worker, &tree, source);
+                let started = Disk::start(lazy, &worker, tree, source);
                 started.read(regions[8].0, &mut buf[..PAGE as usize]);
                 disk = Some(started);
             });
             let disk = disk.expect("disk started");
-            let to_all = to_first + timed(|| read_all(&disk, &regions, &mut buf));
+            let first_reads = worker
+                .pager
+                .as_ref()
+                .map(|(_, _, store)| (store, store.reads()));
+            let to_all = to_first + timed(|| read_all(&disk, regions, &mut buf));
+            if let (Some(unit), Some((store, first_reads))) = (unit, first_reads) {
+                print_reads(label, unit, repeat + 1, lazy, "first_page", first_reads);
+                print_reads(label, unit, repeat + 1, lazy, "all_data", store.reads());
+            }
             if lazy {
                 first.lazy.push(to_first);
                 all.lazy.push(to_all);
@@ -373,11 +411,14 @@ fn run(label: &str, logical: u64, data: u64, with_pager: bool, rounds: usize, co
         "",
     );
 
+    if unit == Some(DEFAULT_LEAF_SIZE as usize) {
+        return;
+    }
     // Warm worker: the base materialised and, through one lazy disk, every blob in the cache.
-    let worker = Worker::new(&store, with_pager);
+    let worker = Worker::new(store, unit);
     for lazy in [false, true] {
-        let disk = Disk::start(lazy, &worker, &tree, worker.source());
-        read_all(&disk, &regions, &mut buf);
+        let disk = Disk::start(lazy, &worker, tree, worker.source());
+        read_all(&disk, regions, &mut buf);
     }
 
     let pages = logical / PAGE;
@@ -443,7 +484,7 @@ fn run(label: &str, logical: u64, data: u64, with_pager: bool, rounds: usize, co
         for lazy in order {
             let source = worker.source();
             let mut disk = None;
-            let d = timed(|| disk = Some(Disk::start(lazy, &worker, &tree, source)));
+            let d = timed(|| disk = Some(Disk::start(lazy, &worker, tree, source)));
             at_start[usize::from(lazy)] = disk.as_ref().map_or(0, Disk::allocated);
             disks[usize::from(lazy)] = disk;
             let row = &mut rows[0];
@@ -458,7 +499,7 @@ fn run(label: &str, logical: u64, data: u64, with_pager: bool, rounds: usize, co
                 };
                 let d = match op {
                     1 => timed(|| disk.read(regions[8].0, &mut buf[..PAGE as usize])),
-                    2 | 3 => timed(|| read_all(disk, &regions, &mut buf)),
+                    2 | 3 => timed(|| read_all(disk, regions, &mut buf)),
                     4 => timed(|| {
                         for &p in &read_pages {
                             disk.read(p * PAGE, &mut buf[..PAGE as usize]);
@@ -543,9 +584,20 @@ fn main() {
             ("2GiB/300MiB", 2 * GIB, 300 * MIB),
         ]
     };
+    println!("record,disk,write_disk_tree_ms");
+    println!(
+        "record,disk,fetch_unit_bytes,repeat,disk_mode,milestone,sidecar_reads,sidecar_bytes,heads,gets,get_bytes,ranges,range_bytes"
+    );
     for &(label, logical, data) in disks {
-        for with_pager in [false, true] {
-            run(label, logical, data, with_pager, rounds, colds);
+        let store_dir = TempDir::new("store");
+        let store = Arc::new(LocalDirStore::open(store_dir.0.join("store")).expect("open store"));
+        let (tree, regions) = base(label, &store, logical, data);
+        for unit in [
+            None,
+            Some(DEFAULT_FILL_UNIT),
+            Some(DEFAULT_LEAF_SIZE as usize),
+        ] {
+            run(label, &store, &tree, &regions, unit, rounds, colds);
         }
     }
     println!("load average at end: {}", load().trim());

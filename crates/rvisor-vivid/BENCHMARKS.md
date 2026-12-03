@@ -10932,6 +10932,8 @@ A trial is one machine, one vCPU, 1024 MiB:
 
 Between `prepare_ms` and the start of `ready_ms` nothing is timed: the benchmark opens the disk or the two disks, copies the initial RAM disk's bytes for `lower-upper` (the file was read once in set-up) and opens the kernel. After the write's read-back is compared and before the timed stop, the trial checks that PID 1's root is the mount it should be (ext4, or the overlay). The two arms alternate, and the arm that goes first swaps every trial; `ext4-copy` is first in the first trial of every invocation. An invocation ends by comparing the lower's SHA-256 with the one taken before the first trial. A failed check in a trial, or an exec that times out, fails the invocation with the guest's console tail; a changed lower fails it with one line.
 
+The benchmark has since changed: from the section "The whole tree enumerated, and every file read and verified, a machine each" on, `walk_ms` is replaced by `enumerate_ms`, a `verify_ms` is added, and a trial is one machine with one of those two workloads. The table and the paragraph above describe the benchmark as the sittings before that section ran it.
+
 ### Environment
 
 - **Machine:** Intel Xeon 6975P-C, 96 CPUs online (192 CPU ids), 743 GiB RAM, itself a KVM guest (`Hypervisor vendor: KVM`), so every guest here is nested. Shared with other users. One-minute `/proc/loadavg` was between 17.20 and 24.46 at the starts and ends of the ten invocations.
@@ -11089,6 +11091,7 @@ None is taken here: the layout is #1971's to decide, and neither arm wins every 
 - **For the copy:** a walk of the whole tree, in every round at 50,000 files (ratios of the medians of 1.20 to 1.27) and in 9 of 10 at 2,000,000 files, where the size of the difference is not established.
 - **Not separated by these runs:** boot to the agent's answer, the first exec, reads of the sample below 2,000,000 files and the synced write.
 - **Where the host's file system clones** (the XFS sitting below): the copy's preparation has medians of about a millisecond or less, with a first clone of an invocation that took 605.7 ms once at 2,000,000 files. From 50,000 files up the walk still favours the copy and the sample read favours the lower and upper; the first exec favours the lower and upper at every size. Host cache residency was not measured there.
+- **The two whole-tree workloads at 50,000 files, a machine each** (the last section before "Not measured"): enumeration was slower on the lower and upper in 58 of 60 rounds, by ratios of the medians of 1.19 to 1.23, with the ranges apart on ext4 and XFS and overlapping on tmpfs; reading and verifying every file did not separate the arms in any of the six invocations.
 - **Where the host copies onto a network volume at 2,000,000 files** (the orchestrator's two invocations on a second host, below): the copy's preparation has medians of 24.6 and 57.1 s and its boot to the agent's answer 13.9 and 9.5 s, against 1.40 and 4.97 ms and 174.4 and 175.4 ms for the lower and upper. The sum of the timed intervals through the walk was lower for the lower and upper in 10 of 10 pairs, with the ranges apart in one invocation and overlapping in the other. The walk favours the copy there too, in 9 of 10 pairs. The first exec and the sample read follow the order within a pair and are not separated between the arms.
 
 ### The stopped third sitting
@@ -11303,9 +11306,120 @@ For a job that walks its whole tree once, the sum within each trial of `prepare`
 
 What it adds for #1971, on that host: with a full copy on a network volume at 2,000,000 files, preparing the copy and booting on it together took 32.3 to 112.1 s a machine against 171.8 to 238.8 ms, and in each of the ten pairs that difference was larger than the difference on the walk, which favoured the copy in nine. The walk favours the copy here as in the sittings above. The first exec and the sample read follow the order within a pair and are not separated between the arms. On tmpfs on the first host the medians of the same five-interval sum through the walk favoured the copy in both invocations; that is another host and other storage, so the two stand side by side and no size is taken from the pair.
 
+### The whole tree enumerated, and every file read and verified, a machine each (`enumerate` and `verify`, #2561)
+
+#2561 asks for two workloads over the whole tree on each layout, timed apart: one directory enumeration, and one open, read and verify of every file, each with the entry and byte counts it verified. From this section on the benchmark has them, and it gives each a machine of its own, as storage asked there for the blob-backed disk that is to follow. The sittings above ran the benchmark as it was before; their `walk` is a different command from `enumerate` here, it ran in a machine that had done other steps, and no figure of theirs is pooled or compared with these.
+
+| field | what it times |
+|---|---|
+| `enumerate_ms` | In place of `walk_ms`. BusyBox `find` over the corpus's top-level directories, piped to `wc -l`. `find` reads every directory and calls `lstat` on every entry; it opens directories and reads no regular file. The count must equal the corpus manifest's regular files, directories, symlinks and hard-link names exactly, in every trial. The names are not compared. |
+| `verify_ms` | New. One pipeline in the guest: for every directory that holds corpus files, in the shell's sorted order, every regular file in sorted order goes through `sha256sum` by `xargs -0`, and that listing of `<sha256>  <path>` lines goes through `sha256sum` once more. Set-up builds the same listing on the host from `CorpusSpec`, hashing each file's generated content (`phase=tree`), and the trial compares the one digest. A match verifies every regular file's path and content, so the verified counts are the corpus's own. Symlinks and the second names of hard links are not read. |
+
+A trial is now one machine with one workload: `prepare`, agent ready, first exec, the read of the sampled files (259 of them in these sittings), then `enumerate` or `verify`, then the synced write, the check of PID 1's root and stop. A round is four machines, one for each arm and workload, each with a private disk of its own. `ext4-copy` goes first in odd rounds and `lower-upper` in even ones, and within an arm `enumerate` goes first in odd rounds and `verify` in even ones. So each workload starts in a guest that has booted, run one command and read the sample. `verify` includes hashing every byte in the guest on its one vCPU and starting `sha256sum` once for each batch `xargs` makes; neither is timed apart from the reads. Both commands are printed by every invocation and are in the raw output:
+
+```sh
+set -o pipefail; /busybox find /empty /links /nested /wide /names /deep | /busybox wc -l
+set -o pipefail; { for d in /nested/*/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /wide/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /names/; do printf '%s\0' "$d"*; done; for d in /deep/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/; do printf '%s\0' "$d"*; done; } | /busybox xargs -0 /busybox sha256sum | /busybox sha256sum
+```
+
+- **Machine, OS, guest, fixture and toolchain:** as under "Environment". Three sittings, one after the other from one script with one binary: tmpfs, ext4 on the host's root volume (the network volume of the second sitting above), and XFS on the local array of the XFS sitting above. Six invocations between 2026-12-03T06:52:32Z and 2026-12-03T07:07:37Z, all exit 0. One-minute load was between 10.88 and 19.52 at their starts and ends.
+- **This author's other work on the host:** none during the six invocations, by their own account: no build, test or delegate of theirs used the host in that time. Read by working directory just before the start, nothing ran under this author's directories but the shell that read it. The raw output's line `cargo or rustc processes of this account at start, all users of it` printed 16, 18 and 21 at the three starts; the account is shared, and three counts do not show whose work ran throughout.
+- **Commit:** `77ca4c00c32f98c49d24cf073790e91812507a63`, the head of this change's branch when the sittings ran. The SHA-256 of `benches/root_layouts.rs` as it ran, `25728895dfda6dbaae2fbd54288a48940739e4fc458f7f11a0a9271b5a5298ba`, is in the raw output.
+- **Host cache:** as in the sittings above, `drop_caches` is not writable and `fincore` is absent, so resident pages were not sampled and every `run` line says `host_cache=as_left_by_setup_and_prior_runs`. On XFS every `ext4-copy` `run` line says `reflink=true`: the copy there is a clone. As in the XFS sitting above, set-up has just read the lower and a clone is a new file; what either had resident in the host's cache when a workload began was not measured.
+- **Corpus:** `files-50000`, seed 1971, one image id in all six invocations. In every one of the 120 `enumerate` machines 50,771 entries were counted, and in every one of the 120 `verify` machines 50,000 files, 149,762,908 bytes, were verified; the expected listing's SHA-256 is the same in all six invocations. `files-2000000` is not in this section.
+
+```sh
+# the two paths are placeholders: the fixture directory and a new work directory
+export RVISOR_VIVID_FIXTURE=/path/to/fixture
+cargo bench -j 8 -p rvisor-vivid --bench root_layouts -- files-50000 --work /path/to/workdir --trials 10
+```
+
+Twice in each sitting, back to back; `--trials` counts rounds. Each cell lists the two invocations' medians over the ten machines of that arm and workload. `through` is the sum within a machine of `prepare`, `ready`, first exec, sample read and the workload: recorded intervals, not one continuous clock.
+
+| work directory | corpus | arm | enumerate (ms) | through enumerate (ms) | verify (ms) | through verify (ms) |
+|---|---|---|---|---|---|---|
+| tmpfs | files-50000 | `ext4-copy` | 482.7, 475.2 | 871.4, 836.8 | 6046.0, 5965.2 | 6442.9, 6330.2 |
+| tmpfs | files-50000 | `lower-upper` | 579.3, 578.8 | 807.9, 800.3 | 6261.7, 6056.5 | 6490.5, 6279.6 |
+| ext4 | files-50000 | `ext4-copy` | 476.9, 488.5 | 976.0, 939.4 | 5938.3, 6126.5 | 6441.2, 6568.7 |
+| ext4 | files-50000 | `lower-upper` | 580.7, 598.5 | 810.4, 832.4 | 6015.8, 6224.6 | 6244.8, 6459.1 |
+| xfs | files-50000 | `ext4-copy` | 488.1, 493.5 | 752.0, 756.2 | 6147.6, 6240.2 | 6404.7, 6491.0 |
+| xfs | files-50000 | `lower-upper` | 594.0, 587.4 | 823.2, 815.8 | 6117.9, 6171.7 | 6338.5, 6395.1 |
+
+#### Each invocation, a machine for each workload
+
+Median (minimum–maximum) over the ten machines of the row. `the workload` is `enumerate_ms` or `verify_ms`, as the row says.
+
+**tmpfs, files-50000, invocation 1** — exit 0, 2026-12-03T06:52:32Z to 2026-12-03T06:55:03Z, load 19.46 20.95 24.40 then 19.52 21.98 24.41; 10 rounds, guest 1024 MiB, 1 vCPU, file system tmpfs; set-up: tar 0.4 s (190668800 bytes), ingest 0.4 s, ext4 disk 0.2 s (469762048 bytes, 300699648 allocated), lower 0.2 s (291504128 bytes), expected listing 0.3 s; sample 259 files, 693129 bytes; enumerate 50771 entries; verify 50000 files, 149762908 bytes; host cache `as_left_by_setup_and_prior_runs`; reflink `unknown`; private quota `false`; lower unchanged
+
+| arm | workload | prepare (ms) | build (ms) | start (ms) | ready (ms) | first exec (ms) | sample read (ms) | the workload (ms) | write (ms) | stop (ms) | private disk allocated after the trial (bytes) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| ext4-copy | enumerate | 172.83 (155.69–181.90) | 10.0 (9.3–15.7) | 10.1 (9.4–15.8) | 152.7 (150.4–159.3) | 1.36 (1.31–1.70) | 60.3 (59.3–64.5) | 482.7 (472.0–624.3) | 4.3 (3.8–5.5) | 0.28 (0.10–0.39) | 469762048 |
+| ext4-copy | verify | 173.55 (162.65–183.58) | 10.0 (9.4–12.7) | 10.1 (9.6–12.9) | 151.2 (148.3–156.2) | 1.45 (1.32–1.82) | 61.4 (59.5–63.6) | 6046.0 (5775.0–6214.1) | 12.0 (8.8–35.1) | 0.35 (0.28–0.55) | 469762048 |
+| lower-upper | enumerate | 0.18 (0.16–0.48) | 10.6 (10.1–11.2) | 10.7 (10.2–11.4) | 160.9 (153.3–176.5) | 1.66 (1.35–2.75) | 62.5 (59.7–66.6) | 579.3 (573.9–591.9) | 1.9 (1.7–3.1) | 0.43 (0.23–0.92) | 163840 |
+| lower-upper | verify | 0.16 (0.15–0.19) | 10.5 (9.7–11.4) | 10.9 (9.9–11.6) | 158.5 (154.4–176.3) | 1.47 (1.40–2.57) | 63.0 (60.3–86.4) | 6261.7 (5956.5–6462.9) | 4.9 (4.3–5.7) | 0.49 (0.25–0.99) | 184320 |
+
+**tmpfs, files-50000, invocation 2** — exit 0, 2026-12-03T06:55:03Z to 2026-12-03T06:57:31Z, load 19.52 21.98 24.41 then 13.73 18.16 22.58; 10 rounds, guest 1024 MiB, 1 vCPU, file system tmpfs; set-up: tar 0.4 s (190668800 bytes), ingest 0.4 s, ext4 disk 0.2 s (469762048 bytes, 300699648 allocated), lower 0.1 s (291504128 bytes), expected listing 0.3 s; sample 259 files, 693129 bytes; enumerate 50771 entries; verify 50000 files, 149762908 bytes; host cache `as_left_by_setup_and_prior_runs`; reflink `unknown`; private quota `false`; lower unchanged
+
+| arm | workload | prepare (ms) | build (ms) | start (ms) | ready (ms) | first exec (ms) | sample read (ms) | the workload (ms) | write (ms) | stop (ms) | private disk allocated after the trial (bytes) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| ext4-copy | enumerate | 146.37 (134.24–153.73) | 9.6 (9.0–11.1) | 9.7 (9.1–11.5) | 151.2 (148.5–222.4) | 1.42 (1.29–1.67) | 60.8 (59.5–79.2) | 475.2 (471.1–692.0) | 4.4 (4.0–7.0) | 0.56 (0.15–0.80) | 469762048 |
+| ext4-copy | verify | 148.02 (132.03–155.71) | 9.6 (8.8–12.9) | 9.9 (8.9–13.0) | 150.0 (147.0–156.2) | 1.42 (1.28–1.62) | 60.6 (60.2–79.9) | 5965.2 (5878.6–6231.4) | 33.6 (8.6–35.7) | 0.33 (0.14–0.72) | 469762048 |
+| lower-upper | enumerate | 0.53 (0.15–0.87) | 10.3 (9.8–11.1) | 11.0 (10.0–11.9) | 158.8 (152.8–162.5) | 1.84 (1.36–2.93) | 60.8 (59.0–65.7) | 578.8 (575.0–587.8) | 2.3 (1.6–2.8) | 0.60 (0.16–0.90) | 163840 |
+| lower-upper | verify | 0.51 (0.14–2.01) | 10.1 (9.7–11.5) | 10.6 (9.8–11.6) | 158.8 (152.9–163.9) | 2.26 (1.29–2.75) | 60.7 (59.5–62.7) | 6056.5 (5911.2–6094.5) | 4.7 (3.9–5.7) | 0.64 (0.34–0.98) | 184320 |
+
+**ext4, files-50000, invocation 1** — exit 0, 2026-12-03T06:57:31Z to 2026-12-03T07:00:03Z, load 13.73 18.16 22.58 then 17.32 18.87 22.27; 10 rounds, guest 1024 MiB, 1 vCPU, file system ext4; set-up: tar 0.5 s (190668800 bytes), ingest 0.4 s, ext4 disk 0.3 s (469762048 bytes, 300699648 allocated), lower 0.3 s (291504128 bytes), expected listing 0.3 s; sample 259 files, 693129 bytes; enumerate 50771 entries; verify 50000 files, 149762908 bytes; host cache `as_left_by_setup_and_prior_runs`; reflink `false`; private quota `false`; lower unchanged
+
+| arm | workload | prepare (ms) | build (ms) | start (ms) | ready (ms) | first exec (ms) | sample read (ms) | the workload (ms) | write (ms) | stop (ms) | private disk allocated after the trial (bytes) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| ext4-copy | enumerate | 216.39 (179.50–255.91) | 9.7 (9.1–10.6) | 9.9 (9.2–10.8) | 216.8 (203.8–226.3) | 1.45 (1.31–1.52) | 60.7 (58.3–77.7) | 476.9 (462.7–492.9) | 10.5 (8.2–11.2) | 0.32 (0.16–0.56) | 469766144 |
+| ext4-copy | verify | 200.91 (179.99–712.69) | 9.8 (8.9–10.4) | 9.9 (9.1–10.5) | 211.3 (200.6–903.8) | 1.32 (1.28–2.29) | 59.9 (58.3–61.9) | 5938.3 (5740.8–6121.7) | 19.0 (14.5–43.3) | 0.44 (0.14–0.86) | 469766144 |
+| lower-upper | enumerate | 0.20 (0.18–0.47) | 10.5 (9.6–11.2) | 10.6 (9.8–11.3) | 165.5 (160.2–191.9) | 1.42 (1.30–3.93) | 61.1 (60.2–73.0) | 580.7 (564.9–602.8) | 11.4 (5.5–79.1) | 0.29 (0.15–0.40) | 167936 |
+| lower-upper | verify | 0.19 (0.18–2.35) | 10.0 (9.2–13.7) | 10.4 (9.3–13.8) | 164.3 (160.1–170.1) | 2.13 (1.38–2.55) | 60.7 (59.3–65.9) | 6015.8 (5893.5–6241.6) | 13.7 (10.9–119.0) | 0.40 (0.13–0.59) | 188416 |
+
+**ext4, files-50000, invocation 2** — exit 0, 2026-12-03T07:00:03Z to 2026-12-03T07:02:38Z, load 17.32 18.87 22.27 then 13.13 18.05 21.56; 10 rounds, guest 1024 MiB, 1 vCPU, file system ext4; set-up: tar 0.5 s (190668800 bytes), ingest 0.4 s, ext4 disk 0.2 s (469762048 bytes, 300699648 allocated), lower 0.2 s (291504128 bytes), expected listing 0.3 s; sample 259 files, 693129 bytes; enumerate 50771 entries; verify 50000 files, 149762908 bytes; host cache `as_left_by_setup_and_prior_runs`; reflink `false`; private quota `false`; lower unchanged
+
+| arm | workload | prepare (ms) | build (ms) | start (ms) | ready (ms) | first exec (ms) | sample read (ms) | the workload (ms) | write (ms) | stop (ms) | private disk allocated after the trial (bytes) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| ext4-copy | enumerate | 164.79 (156.41–219.12) | 10.0 (9.0–10.6) | 10.2 (9.2–10.9) | 214.3 (205.5–259.8) | 1.33 (1.29–1.52) | 59.5 (58.3–62.5) | 488.5 (473.7–518.6) | 7.4 (6.3–10.7) | 0.30 (0.17–0.64) | 469766144 |
+| ext4-copy | verify | 173.44 (155.67–295.57) | 10.2 (9.2–10.8) | 10.3 (9.3–11.0) | 212.2 (203.0–297.4) | 1.38 (1.29–2.68) | 59.9 (59.0–65.3) | 6126.5 (5889.5–6346.8) | 27.8 (14.3–57.3) | 0.38 (0.17–0.56) | 469766144 |
+| lower-upper | enumerate | 0.22 (0.18–0.33) | 10.7 (10.0–11.6) | 10.9 (10.2–11.8) | 168.6 (162.8–200.5) | 1.58 (1.35–2.29) | 60.8 (59.9–68.3) | 598.5 (571.4–627.7) | 11.2 (6.7–15.8) | 0.59 (0.35–0.76) | 167936 |
+| lower-upper | verify | 0.22 (0.19–0.24) | 10.8 (9.8–11.8) | 11.0 (10.0–12.0) | 168.2 (159.7–180.1) | 1.68 (1.32–2.84) | 63.9 (61.1–68.0) | 6224.6 (6126.5–6390.9) | 14.4 (11.1–18.1) | 0.37 (0.23–0.65) | 188416 |
+
+**xfs, files-50000, invocation 1** — exit 0, 2026-12-03T07:02:38Z to 2026-12-03T07:05:06Z, load 13.13 18.05 21.56 then 10.88 15.78 20.22; 10 rounds, guest 1024 MiB, 1 vCPU, file system xfs; set-up: tar 0.4 s (190668800 bytes), ingest 0.4 s, ext4 disk 0.1 s (469762048 bytes, 300699648 allocated), lower 0.1 s (291504128 bytes), expected listing 0.3 s; sample 259 files, 693129 bytes; enumerate 50771 entries; verify 50000 files, 149762908 bytes; host cache `as_left_by_setup_and_prior_runs`; reflink `true`; private quota `false`; lower unchanged
+
+| arm | workload | prepare (ms) | build (ms) | start (ms) | ready (ms) | first exec (ms) | sample read (ms) | the workload (ms) | write (ms) | stop (ms) | private disk allocated after the trial (bytes) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| ext4-copy | enumerate | 0.17 (0.15–14.25) | 10.6 (9.6–12.7) | 10.7 (9.7–12.9) | 161.3 (155.5–171.2) | 3.21 (2.80–3.60) | 96.5 (91.5–103.8) | 488.1 (478.4–540.8) | 6.0 (5.3–6.8) | 0.56 (0.28–0.86) | 314929152 |
+| ext4-copy | verify | 0.17 (0.15–0.48) | 9.9 (9.4–10.8) | 10.1 (9.6–11.0) | 155.4 (151.2–161.5) | 2.95 (2.74–5.55) | 94.6 (87.3–104.2) | 6147.6 (6037.6–6671.7) | 26.3 (11.7–40.8) | 0.27 (0.18–0.66) | 316424192 |
+| lower-upper | enumerate | 0.24 (0.22–0.33) | 11.2 (10.4–12.3) | 11.3 (10.5–12.5) | 162.3 (158.2–168.0) | 1.60 (1.32–2.86) | 62.1 (59.7–70.1) | 594.0 (571.5–708.7) | 3.4 (2.2–5.2) | 0.68 (0.22–0.88) | 163840 |
+| lower-upper | verify | 0.22 (0.19–0.23) | 10.8 (10.0–11.3) | 10.9 (10.1–11.9) | 158.2 (155.6–201.6) | 1.44 (1.33–2.50) | 61.5 (60.1–64.3) | 6117.9 (5908.1–6415.3) | 5.6 (4.4–13.8) | 0.43 (0.23–0.83) | 184320 |
+
+**xfs, files-50000, invocation 2** — exit 0, 2026-12-03T07:05:06Z to 2026-12-03T07:07:37Z, load 10.88 15.78 20.22 then 13.45 15.93 19.68; 10 rounds, guest 1024 MiB, 1 vCPU, file system xfs; set-up: tar 0.4 s (190668800 bytes), ingest 0.4 s, ext4 disk 0.1 s (469762048 bytes, 300699648 allocated), lower 0.1 s (291504128 bytes), expected listing 0.3 s; sample 259 files, 693129 bytes; enumerate 50771 entries; verify 50000 files, 149762908 bytes; host cache `as_left_by_setup_and_prior_runs`; reflink `true`; private quota `false`; lower unchanged
+
+| arm | workload | prepare (ms) | build (ms) | start (ms) | ready (ms) | first exec (ms) | sample read (ms) | the workload (ms) | write (ms) | stop (ms) | private disk allocated after the trial (bytes) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| ext4-copy | enumerate | 0.17 (0.16–15.75) | 10.5 (9.5–11.6) | 10.7 (9.7–11.8) | 164.5 (154.8–180.5) | 3.29 (2.99–3.94) | 95.9 (89.5–131.1) | 493.5 (476.7–542.8) | 6.9 (4.9–18.2) | 0.30 (0.16–0.83) | 314929152 |
+| ext4-copy | verify | 0.16 (0.14–0.18) | 9.9 (9.1–10.5) | 10.1 (9.4–10.7) | 157.0 (152.6–179.6) | 3.24 (2.92–4.03) | 97.7 (89.5–109.4) | 6240.2 (5872.1–6680.7) | 31.0 (11.3–45.8) | 0.29 (0.18–0.61) | 316424192 |
+| lower-upper | enumerate | 0.24 (0.20–0.50) | 11.2 (9.9–14.1) | 11.4 (10.0–14.3) | 164.6 (154.8–189.4) | 1.62 (1.33–2.73) | 61.2 (59.5–72.2) | 587.4 (570.4–645.2) | 3.3 (2.4–7.7) | 0.48 (0.29–0.96) | 163840 |
+| lower-upper | verify | 0.21 (0.20–0.24) | 10.9 (10.1–19.0) | 11.1 (10.5–19.1) | 160.1 (156.0–180.9) | 1.64 (1.36–2.71) | 61.1 (60.2–62.4) | 6171.7 (6011.7–6550.2) | 6.6 (4.7–10.9) | 0.45 (0.23–1.10) | 184320 |
+
+#### What the 50,000-file sittings say
+
+Sixty rounds, ten an invocation, read as the rounds above are: overlapping ranges decide nothing, and ranges apart in two invocations of ten on a shared host are an observation, not a settled size. Only the two workloads and the sums that end in them are read here; the other steps' figures are in the tables.
+
+- **Enumerating the tree.** `lower-upper` was slower in 58 of 60 rounds, and the two arms' ranges are apart in 4 of the six invocations. On tmpfs it was slower in 9 of 10 and 9 of 10 rounds, by 98.7 and 103.5 ms (medians of the per-round difference): medians of 579.3 and 578.8 ms against 482.7 and 475.2 ms, ratios of the medians of 1.20 and 1.22, the ranges overlapping in both invocations. On ext4 it was slower in 10 of 10 and 10 of 10 rounds, by 102.5 and 109.7 ms (medians of the per-round difference): medians of 580.7 and 598.5 ms against 476.9 and 488.5 ms, ratios of the medians of 1.22 and 1.23, the ranges apart in both invocations. On XFS it was slower in 10 of 10 and 10 of 10 rounds, by 105.4 and 95.2 ms (medians of the per-round difference): medians of 594.0 and 587.4 ms against 488.1 and 493.5 ms, ratios of the medians of 1.22 and 1.19, the ranges apart in both invocations.
+- **Reading and verifying every file.** The two arms' ranges are apart in none of the six invocations. On tmpfs: medians of 6046.0 and 5965.2 ms for `ext4-copy` and 6261.7 and 6056.5 ms for `lower-upper`; `lower-upper` faster in 2 of 10 and 2 of 10 rounds, the medians of the per-round difference +184.0 and +74.6 ms, the ranges overlapping in both invocations. On ext4: medians of 5938.3 and 6126.5 ms for `ext4-copy` and 6015.8 and 6224.6 ms for `lower-upper`; `lower-upper` faster in 2 of 10 and 2 of 10 rounds, the medians of the per-round difference +85.8 and +50.6 ms, the ranges overlapping in both invocations. On XFS: medians of 6147.6 and 6240.2 ms for `ext4-copy` and 6117.9 and 6171.7 ms for `lower-upper`; `lower-upper` faster in 5 of 10 and 6 of 10 rounds, the medians of the per-round difference −21.3 and −82.7 ms, the ranges overlapping in both invocations.
+- **What a file costs in `verify`.** The invocations' medians are 118.8 to 125.2 µs a file across both arms and the three sittings, for files of 2995 bytes on average. How much of that is the read, the hashing, or starting `sha256sum` was not measured.
+- **Sums through the enumeration, with preparation counted.** On tmpfs `lower-upper` had the lower sum in 10 of 10 and 10 of 10 rounds, the ranges apart in both invocations; the medians differ by 63.6 and 36.5 ms and the wider arm's ten machines span 149.6 and 300.2 ms. On ext4 `lower-upper` had the lower sum in 10 of 10 and 10 of 10 rounds, the ranges apart in both invocations; the medians differ by 165.6 and 107.0 ms and the wider arm's ten machines span 56.8 and 112.4 ms. On XFS `ext4-copy` had the lower sum in 10 of 10 and 10 of 10 rounds, the ranges overlapping in both invocations; the medians differ by 71.2 and 59.6 ms and the wider arm's ten machines span 151.4 and 140.0 ms. Only in the first invocation on ext4 is the difference between the medians larger than the wider arm's span, so these sums give a direction in the rounds observed and do not establish a choice.
+- **Sums through `verify`.** `lower-upper` has the lower sum in 5 of 10 and 8 of 10 rounds on tmpfs, 9 of 10 and 8 of 10 on ext4 and 7 of 10 and 6 of 10 on XFS; the ranges overlap in all six invocations.
+- **The lower's SHA-256 was the same before and after** each of the six invocations, and every machine of both arms passed its check: the exact entry count, or the listing digest.
+
+What it adds for #2561, on this host at 50,000 files: the two commands run on both layouts, each in a machine of its own, and verify the same counts. Enumeration was slower on the lower and upper in 58 of 60 rounds, by ratios of the medians of 1.19 to 1.23, with the ranges apart in the four invocations on a disk and overlapping in the two on tmpfs: a direction in these runs, not a settled size. Reading and verifying every file does not separate the layouts: the ranges overlap in all six invocations. With preparation counted, the sum through the enumeration was lower for the lower and upper in all 40 rounds on tmpfs and ext4, where the host copies, and lower for the copy in all 20 rounds on XFS, where it clones. In five of those six invocations the wider arm's machines span more than the difference between the medians, and on XFS the ranges overlap, so that is a direction in the rounds observed and not an established choice. The three sittings differ in storage as well as in copying or cloning; nothing here varies cloning alone. It says nothing about 2,000,000 files or about a blob-backed disk.
+
 ### Not measured
 
 - **Completed pairs with a full copy at `files-2000000` and the work directory on a disk, on this record's own host.** The second sitting skipped it for want of free space, the third was stopped after one arm, and on XFS the copy is a clone. The orchestrator's two invocations on a second host are that case there; their section says what of them this record does not hold.
+- **`enumerate` and `verify` at `files-2000000`, and on a blob-backed lower** (#2561). In `verify`, the read apart from the hashing and from starting `sha256sum`.
 - **A cold host cache, or a known one.** `/proc/sys/vm/drop_caches` is not writable on this host, so `--drop-caches` was not used; the resident pages of the images were not sampled, and no device read counters were recorded. On XFS that leaves the clone's and the lower's cache states unknown and possibly different.
 - **More than one machine at a time**, and so what sharing one lower saves or costs when many machines read it together; the host's memory for a machine or for its page cache; the guest's own memory and CPU during the walk.
 - **Exclusive storage after guest writes, and concurrent clones.** `reflink=false` on ext4 and `unknown` on tmpfs, where `prepare` for `ext4-copy` is a full copy in every trial; on XFS it is a clone, and how many of its blocks a machine makes private, and what many clones of one image cost the volume, were not measured.
@@ -12290,6 +12404,751 @@ repetition,trial,arm,prepare_ms,ready_ms,exec_ms,read_ms,walk_ms,write_ms,privat
 2,4,ext4-copy,57143.736,9544.179,11.223,1220.441,34198.855,19.062,17113059328.0,102118.434
 2,5,ext4-copy,20339.187,11954.404,11.316,1209.816,32003.752,16.162,17113088000.0,65518.475000000006
 2,5,lower-upper,4.97,175.403,13.271,485.076,40542.448,35.65,1314816.0,41221.168
+```
+
+</details>
+
+<details><summary>sitting on tmpfs with `enumerate` and `verify`, files-50000</summary>
+
+The script's output as written, except that a block device's name on the `work filesystem` line is replaced by `<block device>`.
+
+```text
+sitting=tmpfs
+Thu Dec  3 06:52:32 UTC 2026
+Linux 7.0.0-1017-aws x86_64
+CPU(s):                                  192
+On-line CPU(s) list:                     0-95
+Model name:                              Intel(R) Xeon(R) 6975P-C
+Hypervisor vendor:                       KVM
+Mem:             743          60          51           4         641         683
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+kernel_version=6.1.193
+source_archive_sha256=e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80
+config_fragment_sha256=c624200eb2447c0f6a7d4f931a20b732db5a5bbc9e1ae6102f64c7e3c1658b20
+vmlinux_sha256=ea2a20aff978ca6cb4f0e176433ace825e8e8fffd986049bb280beeed8736717
+bzImage_sha256=e330844d32cf75539ce3716793da6a3fb0e6a8a21e80b134fd5977b9d72070fb
+kernel.config_sha256=d05e9f8ee9a6f3c203f87b19b83e6f9208d5e03ebee664f2f597c28b02c61457
+rootfs.ext4_sha256=df4f0b762eb088d626a8804a9eb5de6b19e419105ea41247e97364b3949d725d
+rootfs-quota.ext4_sha256=57762b87e29ef88d64d614ae0093bafa026e06f674905aeac5034a96b087549f
+vivid_agent_sha256=bb6af439620205bf047920e0498f4f703f4bf0ba38acef9baaeffa0b892377e7
+initrd.cpio_sha256=2c2baff344e6e67858bb2b289f748b6651e8eea4fab20ee57934afa5476b0288
+initrd.cpio_size=1056256
+25728895dfda6dbaae2fbd54288a48940739e4fc458f7f11a0a9271b5a5298ba  crates/rvisor-vivid/benches/root_layouts.rs
+work filesystem: tmpfs  tmpfs
+drop_caches: not writable  fincore: absent
+cargo or rustc processes of this account at start, all users of it: 16
+=== begin utc=2026-12-03T06:52:32Z corpus=files-50000 trials=10 repetition=1 load="19.46 20.95 24.40"
+corpus=files-50000 seed=1971 files=50000 trials=10 guest_mib=1024 vcpus=1 filesystem=tmpfs
+phase=corpus_tar ms=400.492 tar_bytes=190668800 corpus_tar_sha256=45f0999aa5fa0a64cd4337ff6c3811f79ebc7dd67a74a40fb11b10f5fed89a5e
+phase=ingest ms=423.699 image_id=81946e5b45ecfe43d1dbbbcd32f41e343788d7289bf92e9b9a7fc1f76715715352
+phase=build_ext4 ms=178.185 size_bytes=469762048 allocated_bytes=300699648
+phase=build_lower ms=151.087 size_bytes=291504128 allocated_bytes=290750464
+phase=sample files=259 bytes=693129
+phase=tree ms=256.857 entries=50771 files=50000 bytes=149762908 listing_sha256=078ccdb911dd2299084f2e0e13b0afa9e75dc8096e7e36a945a819b016306fb4
+enumerate: set -o pipefail; /busybox find /empty /links /nested /wide /names /deep | /busybox wc -l
+verify: set -o pipefail; { for d in /nested/*/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /wide/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /names/; do printf '%s\0' "$d"*; done; for d in /deep/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/; do printf '%s\0' "$d"*; done; } | /busybox xargs -0 /busybox sha256sum | /busybox sha256sum
+phase=lower_before sha256=b47a563586e1a9a01f19a2c953521cb8b0caa2e8fdfe74ae41f2f217b8b75551
+drop_caches_requested=false drop_caches_open=unavailable
+phase=begin trial=1 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=15.651 enumerate_ms=483.362 exec_ms=1.418 prepare_ms=155.693 private_allocated_bytes=469762048.000 read_ms=61.589 ready_ms=159.324 start_ms=15.848 stop_ms=0.099 write_ms=4.563
+phase=begin trial=1 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=9.920 exec_ms=1.414 prepare_ms=162.652 private_allocated_bytes=469762048.000 read_ms=62.725 ready_ms=148.299 start_ms=10.062 stop_ms=0.284 verify_ms=6214.095 write_ms=10.915
+phase=begin trial=1 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.896 enumerate_ms=581.447 exec_ms=1.653 prepare_ms=0.483 private_allocated_bytes=163840.000 read_ms=62.931 ready_ms=160.891 start_ms=11.123 stop_ms=0.280 write_ms=2.088
+phase=begin trial=1 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.509 exec_ms=1.449 prepare_ms=0.190 private_allocated_bytes=184320.000 read_ms=61.104 ready_ms=160.564 start_ms=10.695 stop_ms=0.369 verify_ms=6462.942 write_ms=5.407
+phase=begin trial=2 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.500 exec_ms=1.816 prepare_ms=0.154 private_allocated_bytes=184320.000 read_ms=68.018 ready_ms=165.206 start_ms=11.099 stop_ms=0.530 verify_ms=6257.090 write_ms=4.720
+phase=begin trial=2 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.169 enumerate_ms=577.249 exec_ms=1.430 prepare_ms=0.164 private_allocated_bytes=163840.000 read_ms=60.870 ready_ms=161.063 start_ms=10.359 stop_ms=0.325 write_ms=1.693
+phase=begin trial=2 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=12.747 exec_ms=1.684 prepare_ms=170.391 private_allocated_bytes=469762048.000 read_ms=62.285 ready_ms=156.213 start_ms=12.894 stop_ms=0.352 verify_ms=6128.837 write_ms=13.182
+phase=begin trial=2 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=9.998 enumerate_ms=483.968 exec_ms=1.350 prepare_ms=174.386 private_allocated_bytes=469762048.000 read_ms=60.789 ready_ms=153.779 start_ms=10.141 stop_ms=0.239 write_ms=4.171
+phase=begin trial=3 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=9.311 enumerate_ms=482.944 exec_ms=1.489 prepare_ms=169.540 private_allocated_bytes=469762048.000 read_ms=59.273 ready_ms=155.951 start_ms=9.444 stop_ms=0.263 write_ms=4.675
+phase=begin trial=3 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=9.477 exec_ms=1.345 prepare_ms=175.144 private_allocated_bytes=469762048.000 read_ms=63.625 ready_ms=155.011 start_ms=9.601 stop_ms=0.554 verify_ms=6086.566 write_ms=8.825
+phase=begin trial=3 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.250 enumerate_ms=589.007 exec_ms=1.659 prepare_ms=0.256 private_allocated_bytes=163840.000 read_ms=64.954 ready_ms=163.950 start_ms=11.395 stop_ms=0.920 write_ms=1.994
+phase=begin trial=3 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.079 exec_ms=1.398 prepare_ms=0.187 private_allocated_bytes=184320.000 read_ms=60.310 ready_ms=154.949 start_ms=10.245 stop_ms=0.249 verify_ms=6326.325 write_ms=4.574
+phase=begin trial=4 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.422 exec_ms=1.630 prepare_ms=0.194 private_allocated_bytes=184320.000 read_ms=86.429 ready_ms=170.494 start_ms=11.619 stop_ms=0.341 verify_ms=6319.330 write_ms=5.401
+phase=begin trial=4 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.419 enumerate_ms=581.826 exec_ms=1.916 prepare_ms=0.166 private_allocated_bytes=163840.000 read_ms=66.649 ready_ms=157.766 start_ms=10.566 stop_ms=0.377 write_ms=3.070
+phase=begin trial=4 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=10.036 exec_ms=1.551 prepare_ms=174.814 private_allocated_bytes=469762048.000 read_ms=60.540 ready_ms=150.754 start_ms=10.172 stop_ms=0.324 verify_ms=5774.993 write_ms=13.580
+phase=begin trial=4 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=11.561 enumerate_ms=482.524 exec_ms=1.695 prepare_ms=181.633 private_allocated_bytes=469762048.000 read_ms=60.667 ready_ms=155.227 start_ms=11.702 stop_ms=0.271 write_ms=4.067
+phase=begin trial=5 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=9.418 enumerate_ms=474.411 exec_ms=1.698 prepare_ms=171.279 private_allocated_bytes=469762048.000 read_ms=60.222 ready_ms=150.703 start_ms=9.554 stop_ms=0.387 write_ms=3.944
+phase=begin trial=5 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=10.247 exec_ms=1.331 prepare_ms=167.022 private_allocated_bytes=469762048.000 read_ms=60.106 ready_ms=151.102 start_ms=10.390 stop_ms=0.297 verify_ms=5898.120 write_ms=8.879
+phase=begin trial=5 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.584 enumerate_ms=574.285 exec_ms=1.403 prepare_ms=0.199 private_allocated_bytes=163840.000 read_ms=59.719 ready_ms=155.907 start_ms=10.770 stop_ms=0.424 write_ms=1.749
+phase=begin trial=5 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.210 exec_ms=1.439 prepare_ms=0.146 private_allocated_bytes=184320.000 read_ms=63.465 ready_ms=157.395 start_ms=11.369 stop_ms=0.562 verify_ms=6266.361 write_ms=5.305
+phase=begin trial=6 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.912 exec_ms=1.409 prepare_ms=0.152 private_allocated_bytes=184320.000 read_ms=61.014 ready_ms=158.641 start_ms=11.361 stop_ms=0.426 verify_ms=6051.957 write_ms=5.717
+phase=begin trial=6 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.851 enumerate_ms=576.780 exec_ms=2.745 prepare_ms=0.164 private_allocated_bytes=163840.000 read_ms=61.013 ready_ms=162.811 start_ms=11.023 stop_ms=0.596 write_ms=2.798
+phase=begin trial=6 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=10.006 exec_ms=1.821 prepare_ms=183.581 private_allocated_bytes=469762048.000 read_ms=61.165 ready_ms=154.970 start_ms=10.154 stop_ms=0.435 verify_ms=6044.210 write_ms=33.008
+phase=begin trial=6 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=10.043 enumerate_ms=480.114 exec_ms=1.359 prepare_ms=174.381 private_allocated_bytes=469762048.000 read_ms=60.363 ready_ms=151.120 start_ms=10.190 stop_ms=0.354 write_ms=4.596
+phase=begin trial=7 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=9.969 enumerate_ms=472.006 exec_ms=1.317 prepare_ms=176.504 private_allocated_bytes=469762048.000 read_ms=64.491 ready_ms=151.158 start_ms=10.115 stop_ms=0.363 write_ms=4.002
+phase=begin trial=7 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=9.571 exec_ms=1.489 prepare_ms=172.295 private_allocated_bytes=469762048.000 read_ms=61.590 ready_ms=153.048 start_ms=9.709 stop_ms=0.371 verify_ms=6101.024 write_ms=35.100
+phase=begin trial=7 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.051 enumerate_ms=573.878 exec_ms=1.351 prepare_ms=0.210 private_allocated_bytes=163840.000 read_ms=61.152 ready_ms=153.296 start_ms=10.231 stop_ms=0.234 write_ms=1.680
+phase=begin trial=7 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.687 exec_ms=1.500 prepare_ms=0.166 private_allocated_bytes=184320.000 read_ms=64.837 ready_ms=158.442 start_ms=9.853 stop_ms=0.521 verify_ms=6200.045 write_ms=4.997
+phase=begin trial=8 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.436 exec_ms=2.087 prepare_ms=0.152 private_allocated_bytes=184320.000 read_ms=62.506 ready_ms=154.392 start_ms=10.645 stop_ms=0.541 verify_ms=5956.530 write_ms=4.395
+phase=begin trial=8 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.436 enumerate_ms=577.081 exec_ms=2.111 prepare_ms=0.164 private_allocated_bytes=163840.000 read_ms=62.689 ready_ms=176.505 start_ms=10.611 stop_ms=0.673 write_ms=1.927
+phase=begin trial=8 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=9.431 exec_ms=1.552 prepare_ms=176.938 private_allocated_bytes=469762048.000 read_ms=61.895 ready_ms=151.147 start_ms=9.550 stop_ms=0.348 verify_ms=6021.021 write_ms=33.735
+phase=begin trial=8 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=9.794 enumerate_ms=479.917 exec_ms=1.366 prepare_ms=181.897 private_allocated_bytes=469762048.000 read_ms=60.079 ready_ms=150.379 start_ms=9.915 stop_ms=0.328 write_ms=4.358
+phase=begin trial=9 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=10.211 enumerate_ms=488.374 exec_ms=1.313 prepare_ms=168.436 private_allocated_bytes=469762048.000 read_ms=60.122 ready_ms=155.862 start_ms=10.391 stop_ms=0.283 write_ms=3.820
+phase=begin trial=9 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=10.057 exec_ms=1.342 prepare_ms=169.648 private_allocated_bytes=469762048.000 read_ms=59.762 ready_ms=151.019 start_ms=10.215 stop_ms=0.307 verify_ms=6019.122 write_ms=9.169
+phase=begin trial=9 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.543 enumerate_ms=591.887 exec_ms=1.900 prepare_ms=0.192 private_allocated_bytes=163840.000 read_ms=63.856 ready_ms=159.126 start_ms=10.708 stop_ms=0.444 write_ms=1.782
+phase=begin trial=9 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.346 exec_ms=1.397 prepare_ms=0.165 private_allocated_bytes=184320.000 read_ms=64.636 ready_ms=156.662 start_ms=11.511 stop_ms=0.987 verify_ms=5985.538 write_ms=4.333
+phase=begin trial=10 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.266 exec_ms=2.573 prepare_ms=0.158 private_allocated_bytes=184320.000 read_ms=61.514 ready_ms=176.278 start_ms=10.435 stop_ms=0.458 verify_ms=6359.740 write_ms=4.582
+phase=begin trial=10 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.785 enumerate_ms=585.905 exec_ms=1.505 prepare_ms=0.168 private_allocated_bytes=163840.000 read_ms=62.284 ready_ms=160.834 start_ms=10.945 stop_ms=0.492 write_ms=1.902
+phase=begin trial=10 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=9.508 exec_ms=1.318 prepare_ms=180.063 private_allocated_bytes=469762048.000 read_ms=59.503 ready_ms=151.317 start_ms=9.629 stop_ms=0.364 verify_ms=6047.872 write_ms=10.127
+phase=begin trial=10 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=9.803 enumerate_ms=624.296 exec_ms=1.346 prepare_ms=170.477 private_allocated_bytes=469762048.000 read_ms=60.207 ready_ms=151.537 start_ms=9.923 stop_ms=0.202 write_ms=5.522
+phase=lower_after sha256=b47a563586e1a9a01f19a2c953521cb8b0caa2e8fdfe74ae41f2f217b8b75551
+summary arm=ext4-copy workload=enumerate stat=min build_ms=9.311 enumerate_ms=472.006 exec_ms=1.313 prepare_ms=155.693 private_allocated_bytes=469762048.000 read_ms=59.273 ready_ms=150.379 start_ms=9.444 stop_ms=0.099 write_ms=3.820
+summary arm=ext4-copy workload=enumerate stat=median build_ms=9.983 enumerate_ms=482.734 exec_ms=1.363 prepare_ms=172.830 private_allocated_bytes=469762048.000 read_ms=60.293 ready_ms=152.658 start_ms=10.128 stop_ms=0.277 write_ms=4.264
+summary arm=ext4-copy workload=enumerate stat=max build_ms=15.651 enumerate_ms=624.296 exec_ms=1.698 prepare_ms=181.897 private_allocated_bytes=469762048.000 read_ms=64.491 ready_ms=159.324 start_ms=15.848 stop_ms=0.387 write_ms=5.522
+summary arm=ext4-copy workload=verify stat=min build_ms=9.431 exec_ms=1.318 prepare_ms=162.652 private_allocated_bytes=469762048.000 read_ms=59.503 ready_ms=148.299 start_ms=9.550 stop_ms=0.284 verify_ms=5774.993 write_ms=8.825
+summary arm=ext4-copy workload=verify stat=median build_ms=9.963 exec_ms=1.451 prepare_ms=173.555 private_allocated_bytes=469762048.000 read_ms=61.377 ready_ms=151.232 start_ms=10.108 stop_ms=0.350 verify_ms=6046.041 write_ms=12.048
+summary arm=ext4-copy workload=verify stat=max build_ms=12.747 exec_ms=1.821 prepare_ms=183.581 private_allocated_bytes=469762048.000 read_ms=63.625 ready_ms=156.213 start_ms=12.894 stop_ms=0.554 verify_ms=6214.095 write_ms=35.100
+summary arm=lower-upper workload=enumerate stat=min build_ms=10.051 enumerate_ms=573.878 exec_ms=1.351 prepare_ms=0.164 private_allocated_bytes=163840.000 read_ms=59.719 ready_ms=153.296 start_ms=10.231 stop_ms=0.234 write_ms=1.680
+summary arm=lower-upper workload=enumerate stat=median build_ms=10.564 enumerate_ms=579.348 exec_ms=1.656 prepare_ms=0.180 private_allocated_bytes=163840.000 read_ms=62.487 ready_ms=160.863 start_ms=10.739 stop_ms=0.434 write_ms=1.915
+summary arm=lower-upper workload=enumerate stat=max build_ms=11.250 enumerate_ms=591.887 exec_ms=2.745 prepare_ms=0.483 private_allocated_bytes=163840.000 read_ms=66.649 ready_ms=176.505 start_ms=11.395 stop_ms=0.920 write_ms=3.070
+summary arm=lower-upper workload=verify stat=min build_ms=9.687 exec_ms=1.397 prepare_ms=0.146 private_allocated_bytes=184320.000 read_ms=60.310 ready_ms=154.392 start_ms=9.853 stop_ms=0.249 verify_ms=5956.530 write_ms=4.333
+summary arm=lower-upper workload=verify stat=median build_ms=10.505 exec_ms=1.475 prepare_ms=0.162 private_allocated_bytes=184320.000 read_ms=62.985 ready_ms=158.541 start_ms=10.897 stop_ms=0.490 verify_ms=6261.725 write_ms=4.859
+summary arm=lower-upper workload=verify stat=max build_ms=11.422 exec_ms=2.573 prepare_ms=0.194 private_allocated_bytes=184320.000 read_ms=86.429 ready_ms=176.278 start_ms=11.619 stop_ms=0.987 verify_ms=6462.942 write_ms=5.717
+=== end utc=2026-12-03T06:55:03Z corpus=files-50000 trials=10 repetition=1 exit=0 load="19.52 21.98 24.41"
+=== begin utc=2026-12-03T06:55:03Z corpus=files-50000 trials=10 repetition=2 load="19.52 21.98 24.41"
+corpus=files-50000 seed=1971 files=50000 trials=10 guest_mib=1024 vcpus=1 filesystem=tmpfs
+phase=corpus_tar ms=383.845 tar_bytes=190668800 corpus_tar_sha256=45f0999aa5fa0a64cd4337ff6c3811f79ebc7dd67a74a40fb11b10f5fed89a5e
+phase=ingest ms=394.686 image_id=81946e5b45ecfe43d1dbbbcd32f41e343788d7289bf92e9b9a7fc1f76715715352
+phase=build_ext4 ms=154.264 size_bytes=469762048 allocated_bytes=300699648
+phase=build_lower ms=128.367 size_bytes=291504128 allocated_bytes=290750464
+phase=sample files=259 bytes=693129
+phase=tree ms=264.069 entries=50771 files=50000 bytes=149762908 listing_sha256=078ccdb911dd2299084f2e0e13b0afa9e75dc8096e7e36a945a819b016306fb4
+enumerate: set -o pipefail; /busybox find /empty /links /nested /wide /names /deep | /busybox wc -l
+verify: set -o pipefail; { for d in /nested/*/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /wide/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /names/; do printf '%s\0' "$d"*; done; for d in /deep/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/; do printf '%s\0' "$d"*; done; } | /busybox xargs -0 /busybox sha256sum | /busybox sha256sum
+phase=lower_before sha256=b47a563586e1a9a01f19a2c953521cb8b0caa2e8fdfe74ae41f2f217b8b75551
+drop_caches_requested=false drop_caches_open=unavailable
+phase=begin trial=1 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=9.320 enumerate_ms=692.013 exec_ms=1.596 prepare_ms=134.236 private_allocated_bytes=469762048.000 read_ms=79.227 ready_ms=222.447 start_ms=9.530 stop_ms=0.668 write_ms=3.952
+phase=begin trial=1 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=8.954 exec_ms=1.279 prepare_ms=132.026 private_allocated_bytes=469762048.000 read_ms=79.858 ready_ms=146.972 start_ms=9.068 stop_ms=0.722 verify_ms=6231.432 write_ms=17.448
+phase=begin trial=1 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.869 enumerate_ms=576.694 exec_ms=2.282 prepare_ms=0.234 private_allocated_bytes=163840.000 read_ms=62.025 ready_ms=160.197 start_ms=11.584 stop_ms=0.424 write_ms=2.817
+phase=begin trial=1 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.142 exec_ms=1.286 prepare_ms=0.148 private_allocated_bytes=184320.000 read_ms=61.015 ready_ms=154.897 start_ms=11.166 stop_ms=0.977 verify_ms=5992.240 write_ms=4.642
+phase=begin trial=2 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.554 exec_ms=1.320 prepare_ms=0.166 private_allocated_bytes=184320.000 read_ms=61.447 ready_ms=161.545 start_ms=10.670 stop_ms=0.361 verify_ms=6049.893 write_ms=5.122
+phase=begin trial=2 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.158 enumerate_ms=587.844 exec_ms=1.953 prepare_ms=0.560 private_allocated_bytes=163840.000 read_ms=65.723 ready_ms=157.213 start_ms=11.098 stop_ms=0.393 write_ms=2.202
+phase=begin trial=2 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=8.774 exec_ms=1.617 prepare_ms=150.753 private_allocated_bytes=469762048.000 read_ms=60.287 ready_ms=147.998 start_ms=8.867 stop_ms=0.329 verify_ms=5988.898 write_ms=34.696
+phase=begin trial=2 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=9.904 enumerate_ms=471.106 exec_ms=1.492 prepare_ms=148.192 private_allocated_bytes=469762048.000 read_ms=60.710 ready_ms=149.570 start_ms=10.011 stop_ms=0.337 write_ms=4.461
+phase=begin trial=3 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=9.123 enumerate_ms=475.996 exec_ms=1.449 prepare_ms=143.034 private_allocated_bytes=469762048.000 read_ms=60.354 ready_ms=148.505 start_ms=9.572 stop_ms=0.628 write_ms=4.345
+phase=begin trial=3 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=9.680 exec_ms=1.344 prepare_ms=144.370 private_allocated_bytes=469762048.000 read_ms=61.592 ready_ms=150.467 start_ms=10.092 stop_ms=0.293 verify_ms=5930.119 write_ms=35.654
+phase=begin trial=3 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=9.875 enumerate_ms=579.415 exec_ms=1.369 prepare_ms=0.865 private_allocated_bytes=163840.000 read_ms=60.548 ready_ms=152.773 start_ms=9.999 stop_ms=0.645 write_ms=2.747
+phase=begin trial=3 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.692 exec_ms=1.469 prepare_ms=1.173 private_allocated_bytes=184320.000 read_ms=60.576 ready_ms=153.690 start_ms=9.838 stop_ms=0.605 verify_ms=6094.464 write_ms=4.918
+phase=begin trial=4 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.801 exec_ms=1.771 prepare_ms=2.010 private_allocated_bytes=184320.000 read_ms=60.752 ready_ms=163.856 start_ms=10.924 stop_ms=0.830 verify_ms=6090.222 write_ms=4.130
+phase=begin trial=4 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.362 enumerate_ms=578.185 exec_ms=1.732 prepare_ms=0.866 private_allocated_bytes=163840.000 read_ms=62.985 ready_ms=158.069 start_ms=10.478 stop_ms=0.659 write_ms=1.552
+phase=begin trial=4 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=8.831 exec_ms=1.468 prepare_ms=149.928 private_allocated_bytes=469762048.000 read_ms=60.479 ready_ms=154.610 start_ms=9.578 stop_ms=0.518 verify_ms=6049.669 write_ms=9.071
+phase=begin trial=4 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=9.412 enumerate_ms=476.228 exec_ms=1.391 prepare_ms=148.029 private_allocated_bytes=469762048.000 read_ms=61.549 ready_ms=174.203 start_ms=9.527 stop_ms=0.483 write_ms=4.222
+phase=begin trial=5 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=8.960 enumerate_ms=472.719 exec_ms=1.387 prepare_ms=143.627 private_allocated_bytes=469762048.000 read_ms=62.264 ready_ms=153.082 start_ms=9.053 stop_ms=0.242 write_ms=7.028
+phase=begin trial=5 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=9.558 exec_ms=1.394 prepare_ms=146.110 private_allocated_bytes=469762048.000 read_ms=60.952 ready_ms=148.785 start_ms=9.990 stop_ms=0.664 verify_ms=6019.629 write_ms=33.717
+phase=begin trial=5 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.304 enumerate_ms=581.920 exec_ms=2.929 prepare_ms=0.858 private_allocated_bytes=163840.000 read_ms=65.516 ready_ms=162.126 start_ms=11.593 stop_ms=0.163 write_ms=1.606
+phase=begin trial=5 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.016 exec_ms=2.396 prepare_ms=0.139 private_allocated_bytes=184320.000 read_ms=59.452 ready_ms=154.741 start_ms=10.138 stop_ms=0.681 verify_ms=6073.001 write_ms=5.725
+phase=begin trial=6 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.005 exec_ms=2.119 prepare_ms=0.472 private_allocated_bytes=184320.000 read_ms=60.245 ready_ms=158.864 start_ms=11.154 stop_ms=0.823 verify_ms=6063.029 write_ms=4.308
+phase=begin trial=6 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.113 enumerate_ms=580.553 exec_ms=1.358 prepare_ms=0.530 private_allocated_bytes=163840.000 read_ms=59.139 ready_ms=154.024 start_ms=10.222 stop_ms=0.750 write_ms=2.312
+phase=begin trial=6 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=9.872 exec_ms=1.337 prepare_ms=151.234 private_allocated_bytes=469762048.000 read_ms=60.584 ready_ms=156.202 start_ms=9.966 stop_ms=0.135 verify_ms=5941.571 write_ms=33.342
+phase=begin trial=6 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=10.508 enumerate_ms=474.490 exec_ms=1.305 prepare_ms=153.728 private_allocated_bytes=469762048.000 read_ms=59.470 ready_ms=151.558 start_ms=10.602 stop_ms=0.798 write_ms=5.020
+phase=begin trial=7 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=9.364 enumerate_ms=474.139 exec_ms=1.669 prepare_ms=143.696 private_allocated_bytes=469762048.000 read_ms=60.252 ready_ms=149.570 start_ms=9.460 stop_ms=0.798 write_ms=3.954
+phase=begin trial=7 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=12.909 exec_ms=1.524 prepare_ms=145.142 private_allocated_bytes=469762048.000 read_ms=60.172 ready_ms=152.589 start_ms=13.003 stop_ms=0.227 verify_ms=5991.011 write_ms=35.121
+phase=begin trial=7 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.875 enumerate_ms=577.682 exec_ms=1.510 prepare_ms=0.475 private_allocated_bytes=163840.000 read_ms=59.987 ready_ms=159.566 start_ms=10.993 stop_ms=0.366 write_ms=2.663
+phase=begin trial=7 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.967 exec_ms=2.581 prepare_ms=0.550 private_allocated_bytes=184320.000 read_ms=61.595 ready_ms=159.492 start_ms=10.094 stop_ms=0.423 verify_ms=6079.281 write_ms=4.779
+phase=begin trial=8 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.996 exec_ms=2.524 prepare_ms=0.854 private_allocated_bytes=184320.000 read_ms=60.544 ready_ms=158.717 start_ms=10.479 stop_ms=0.345 verify_ms=6041.170 write_ms=3.890
+phase=begin trial=8 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.687 enumerate_ms=581.333 exec_ms=1.688 prepare_ms=0.148 private_allocated_bytes=163840.000 read_ms=60.001 ready_ms=162.453 start_ms=11.878 stop_ms=0.581 write_ms=2.388
+phase=begin trial=8 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=9.874 exec_ms=1.372 prepare_ms=155.712 private_allocated_bytes=469762048.000 read_ms=61.454 ready_ms=154.229 start_ms=9.970 stop_ms=0.238 verify_ms=5911.511 write_ms=35.002
+phase=begin trial=8 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=9.713 enumerate_ms=471.222 exec_ms=1.369 prepare_ms=147.231 private_allocated_bytes=469762048.000 read_ms=60.805 ready_ms=149.311 start_ms=9.833 stop_ms=0.671 write_ms=4.358
+phase=begin trial=9 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=10.816 enumerate_ms=480.805 exec_ms=1.294 prepare_ms=147.844 private_allocated_bytes=469762048.000 read_ms=61.832 ready_ms=150.899 start_ms=10.933 stop_ms=0.275 write_ms=4.613
+phase=begin trial=9 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=9.757 exec_ms=1.490 prepare_ms=144.624 private_allocated_bytes=469762048.000 read_ms=60.270 ready_ms=148.708 start_ms=9.863 stop_ms=0.321 verify_ms=5878.637 write_ms=8.583
+phase=begin trial=9 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=9.813 enumerate_ms=574.959 exec_ms=2.107 prepare_ms=0.152 private_allocated_bytes=163840.000 read_ms=60.983 ready_ms=160.451 start_ms=10.001 stop_ms=0.901 write_ms=2.522
+phase=begin trial=9 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.708 exec_ms=2.680 prepare_ms=0.428 private_allocated_bytes=184320.000 read_ms=62.690 ready_ms=152.896 start_ms=9.842 stop_ms=0.604 verify_ms=6029.880 write_ms=3.881
+phase=begin trial=10 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.501 exec_ms=2.747 prepare_ms=1.128 private_allocated_bytes=184320.000 read_ms=60.272 ready_ms=159.986 start_ms=11.623 stop_ms=0.711 verify_ms=5911.186 write_ms=5.055
+phase=begin trial=10 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.101 enumerate_ms=576.866 exec_ms=2.359 prepare_ms=0.538 private_allocated_bytes=163840.000 read_ms=58.995 ready_ms=156.245 start_ms=11.589 stop_ms=0.610 write_ms=1.791
+phase=begin trial=10 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=unknown build_ms=9.131 exec_ms=1.452 prepare_ms=151.858 private_allocated_bytes=469762048.000 read_ms=60.662 ready_ms=149.564 start_ms=9.236 stop_ms=0.354 verify_ms=5926.311 write_ms=33.428
+phase=begin trial=10 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=unknown build_ms=11.070 enumerate_ms=489.497 exec_ms=1.656 prepare_ms=145.503 private_allocated_bytes=469762048.000 read_ms=60.055 ready_ms=151.655 start_ms=11.524 stop_ms=0.147 write_ms=6.375
+phase=lower_after sha256=b47a563586e1a9a01f19a2c953521cb8b0caa2e8fdfe74ae41f2f217b8b75551
+summary arm=ext4-copy workload=enumerate stat=min build_ms=8.960 enumerate_ms=471.106 exec_ms=1.294 prepare_ms=134.236 private_allocated_bytes=469762048.000 read_ms=59.470 ready_ms=148.505 start_ms=9.053 stop_ms=0.147 write_ms=3.952
+summary arm=ext4-copy workload=enumerate stat=median build_ms=9.562 enumerate_ms=475.243 exec_ms=1.420 prepare_ms=146.367 private_allocated_bytes=469762048.000 read_ms=60.757 ready_ms=151.229 start_ms=9.703 stop_ms=0.556 write_ms=4.410
+summary arm=ext4-copy workload=enumerate stat=max build_ms=11.070 enumerate_ms=692.013 exec_ms=1.669 prepare_ms=153.728 private_allocated_bytes=469762048.000 read_ms=79.227 ready_ms=222.447 start_ms=11.524 stop_ms=0.798 write_ms=7.028
+summary arm=ext4-copy workload=verify stat=min build_ms=8.774 exec_ms=1.279 prepare_ms=132.026 private_allocated_bytes=469762048.000 read_ms=60.172 ready_ms=146.972 start_ms=8.867 stop_ms=0.135 verify_ms=5878.637 write_ms=8.583
+summary arm=ext4-copy workload=verify stat=median build_ms=9.619 exec_ms=1.423 prepare_ms=148.019 private_allocated_bytes=469762048.000 read_ms=60.623 ready_ms=150.015 start_ms=9.915 stop_ms=0.325 verify_ms=5965.235 write_ms=33.573
+summary arm=ext4-copy workload=verify stat=max build_ms=12.909 exec_ms=1.617 prepare_ms=155.712 private_allocated_bytes=469762048.000 read_ms=79.858 ready_ms=156.202 start_ms=13.003 stop_ms=0.722 verify_ms=6231.432 write_ms=35.654
+summary arm=lower-upper workload=enumerate stat=min build_ms=9.813 enumerate_ms=574.959 exec_ms=1.358 prepare_ms=0.148 private_allocated_bytes=163840.000 read_ms=58.995 ready_ms=152.773 start_ms=9.999 stop_ms=0.163 write_ms=1.552
+summary arm=lower-upper workload=enumerate stat=median build_ms=10.333 enumerate_ms=578.800 exec_ms=1.843 prepare_ms=0.534 private_allocated_bytes=163840.000 read_ms=60.766 ready_ms=158.817 start_ms=11.046 stop_ms=0.595 write_ms=2.350
+summary arm=lower-upper workload=enumerate stat=max build_ms=11.101 enumerate_ms=587.844 exec_ms=2.929 prepare_ms=0.866 private_allocated_bytes=163840.000 read_ms=65.723 ready_ms=162.453 start_ms=11.878 stop_ms=0.901 write_ms=2.817
+summary arm=lower-upper workload=verify stat=min build_ms=9.692 exec_ms=1.286 prepare_ms=0.139 private_allocated_bytes=184320.000 read_ms=59.452 ready_ms=152.896 start_ms=9.838 stop_ms=0.345 verify_ms=5911.186 write_ms=3.881
+summary arm=lower-upper workload=verify stat=median build_ms=10.079 exec_ms=2.257 prepare_ms=0.511 private_allocated_bytes=184320.000 read_ms=60.664 ready_ms=158.790 start_ms=10.575 stop_ms=0.643 verify_ms=6056.461 write_ms=4.711
+summary arm=lower-upper workload=verify stat=max build_ms=11.501 exec_ms=2.747 prepare_ms=2.010 private_allocated_bytes=184320.000 read_ms=62.690 ready_ms=163.856 start_ms=11.623 stop_ms=0.977 verify_ms=6094.464 write_ms=5.725
+=== end utc=2026-12-03T06:57:31Z corpus=files-50000 trials=10 repetition=2 exit=0 load="13.73 18.16 22.58"
+entries left in the work directory: 0
+Thu Dec  3 06:57:31 UTC 2026
+SERIES-DONE
+```
+
+</details>
+
+<details><summary>sitting on ext4 with `enumerate` and `verify`, files-50000</summary>
+
+The script's output as written, except that a block device's name on the `work filesystem` line is replaced by `<block device>`.
+
+```text
+sitting=ext4
+Thu Dec  3 06:57:31 UTC 2026
+Linux 7.0.0-1017-aws x86_64
+CPU(s):                                  192
+On-line CPU(s) list:                     0-95
+Model name:                              Intel(R) Xeon(R) 6975P-C
+Hypervisor vendor:                       KVM
+Mem:             743          52          47           4         652         690
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+kernel_version=6.1.193
+source_archive_sha256=e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80
+config_fragment_sha256=c624200eb2447c0f6a7d4f931a20b732db5a5bbc9e1ae6102f64c7e3c1658b20
+vmlinux_sha256=ea2a20aff978ca6cb4f0e176433ace825e8e8fffd986049bb280beeed8736717
+bzImage_sha256=e330844d32cf75539ce3716793da6a3fb0e6a8a21e80b134fd5977b9d72070fb
+kernel.config_sha256=d05e9f8ee9a6f3c203f87b19b83e6f9208d5e03ebee664f2f597c28b02c61457
+rootfs.ext4_sha256=df4f0b762eb088d626a8804a9eb5de6b19e419105ea41247e97364b3949d725d
+rootfs-quota.ext4_sha256=57762b87e29ef88d64d614ae0093bafa026e06f674905aeac5034a96b087549f
+vivid_agent_sha256=bb6af439620205bf047920e0498f4f703f4bf0ba38acef9baaeffa0b892377e7
+initrd.cpio_sha256=2c2baff344e6e67858bb2b289f748b6651e8eea4fab20ee57934afa5476b0288
+initrd.cpio_size=1056256
+25728895dfda6dbaae2fbd54288a48940739e4fc458f7f11a0a9271b5a5298ba  crates/rvisor-vivid/benches/root_layouts.rs
+work filesystem: ext4   <block device>
+drop_caches: not writable  fincore: absent
+cargo or rustc processes of this account at start, all users of it: 18
+=== begin utc=2026-12-03T06:57:31Z corpus=files-50000 trials=10 repetition=1 load="13.73 18.16 22.58"
+corpus=files-50000 seed=1971 files=50000 trials=10 guest_mib=1024 vcpus=1 filesystem=ext4
+phase=corpus_tar ms=489.289 tar_bytes=190668800 corpus_tar_sha256=45f0999aa5fa0a64cd4337ff6c3811f79ebc7dd67a74a40fb11b10f5fed89a5e
+phase=ingest ms=423.932 image_id=81946e5b45ecfe43d1dbbbcd32f41e343788d7289bf92e9b9a7fc1f76715715352
+phase=build_ext4 ms=254.924 size_bytes=469762048 allocated_bytes=300699648
+phase=build_lower ms=250.146 size_bytes=291504128 allocated_bytes=290750464
+phase=sample files=259 bytes=693129
+phase=tree ms=258.575 entries=50771 files=50000 bytes=149762908 listing_sha256=078ccdb911dd2299084f2e0e13b0afa9e75dc8096e7e36a945a819b016306fb4
+enumerate: set -o pipefail; /busybox find /empty /links /nested /wide /names /deep | /busybox wc -l
+verify: set -o pipefail; { for d in /nested/*/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /wide/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /names/; do printf '%s\0' "$d"*; done; for d in /deep/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/; do printf '%s\0' "$d"*; done; } | /busybox xargs -0 /busybox sha256sum | /busybox sha256sum
+phase=lower_before sha256=b47a563586e1a9a01f19a2c953521cb8b0caa2e8fdfe74ae41f2f217b8b75551
+drop_caches_requested=false drop_caches_open=unavailable
+phase=begin trial=1 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=10.582 enumerate_ms=475.019 exec_ms=1.455 prepare_ms=255.908 private_allocated_bytes=469766144.000 read_ms=66.295 ready_ms=207.653 start_ms=10.781 stop_ms=0.342 write_ms=9.158
+phase=begin trial=1 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=9.249 exec_ms=1.492 prepare_ms=194.081 private_allocated_bytes=469766144.000 read_ms=59.966 ready_ms=206.003 start_ms=9.380 stop_ms=0.362 verify_ms=6121.697 write_ms=19.183
+phase=begin trial=1 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.168 enumerate_ms=582.677 exec_ms=1.475 prepare_ms=0.468 private_allocated_bytes=167936.000 read_ms=68.390 ready_ms=169.399 start_ms=11.335 stop_ms=0.191 write_ms=11.313
+phase=begin trial=1 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.056 exec_ms=1.818 prepare_ms=0.312 private_allocated_bytes=188416.000 read_ms=60.382 ready_ms=162.417 start_ms=10.177 stop_ms=0.571 verify_ms=6171.751 write_ms=15.346
+phase=begin trial=2 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.665 exec_ms=1.376 prepare_ms=0.179 private_allocated_bytes=188416.000 read_ms=62.886 ready_ms=166.067 start_ms=11.142 stop_ms=0.379 verify_ms=6106.998 write_ms=13.727
+phase=begin trial=2 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.549 enumerate_ms=579.864 exec_ms=1.311 prepare_ms=0.180 private_allocated_bytes=167936.000 read_ms=60.432 ready_ms=165.949 start_ms=10.676 stop_ms=0.201 write_ms=15.454
+phase=begin trial=2 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=10.346 exec_ms=2.290 prepare_ms=198.421 private_allocated_bytes=469766144.000 read_ms=59.728 ready_ms=206.100 start_ms=10.447 stop_ms=0.857 verify_ms=6030.206 write_ms=43.315
+phase=begin trial=2 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=9.578 enumerate_ms=492.883 exec_ms=1.315 prepare_ms=217.402 private_allocated_bytes=469766144.000 read_ms=58.654 ready_ms=213.265 start_ms=9.693 stop_ms=0.347 write_ms=9.944
+phase=begin trial=3 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=9.889 enumerate_ms=480.877 exec_ms=1.494 prepare_ms=179.499 private_allocated_bytes=469766144.000 read_ms=77.651 ready_ms=224.904 start_ms=9.995 stop_ms=0.164 write_ms=10.517
+phase=begin trial=3 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=9.621 exec_ms=1.291 prepare_ms=179.990 private_allocated_bytes=469766144.000 read_ms=60.602 ready_ms=200.566 start_ms=9.731 stop_ms=0.136 verify_ms=6050.377 write_ms=37.192
+phase=begin trial=3 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.476 enumerate_ms=602.791 exec_ms=3.932 prepare_ms=0.189 private_allocated_bytes=167936.000 read_ms=73.027 ready_ms=167.431 start_ms=10.601 stop_ms=0.404 write_ms=11.189
+phase=begin trial=3 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.299 exec_ms=2.131 prepare_ms=0.179 private_allocated_bytes=188416.000 read_ms=61.228 ready_ms=160.136 start_ms=9.776 stop_ms=0.411 verify_ms=5989.829 write_ms=10.940
+phase=begin trial=4 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=13.712 exec_ms=1.470 prepare_ms=0.200 private_allocated_bytes=188416.000 read_ms=59.350 ready_ms=165.793 start_ms=13.840 stop_ms=0.444 verify_ms=5975.969 write_ms=13.207
+phase=begin trial=4 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.303 enumerate_ms=581.582 exec_ms=1.880 prepare_ms=0.185 private_allocated_bytes=167936.000 read_ms=61.296 ready_ms=168.180 start_ms=11.109 stop_ms=0.353 write_ms=10.759
+phase=begin trial=4 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=10.011 exec_ms=1.335 prepare_ms=201.076 private_allocated_bytes=469766144.000 read_ms=61.889 ready_ms=219.654 start_ms=10.112 stop_ms=0.519 verify_ms=5940.256 write_ms=35.999
+phase=begin trial=4 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=9.623 enumerate_ms=475.781 exec_ms=1.407 prepare_ms=238.661 private_allocated_bytes=469766144.000 read_ms=58.276 ready_ms=223.253 start_ms=10.042 stop_ms=0.253 write_ms=11.198
+phase=begin trial=5 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=9.152 enumerate_ms=462.706 exec_ms=1.311 prepare_ms=211.500 private_allocated_bytes=469766144.000 read_ms=58.467 ready_ms=215.526 start_ms=9.282 stop_ms=0.290 write_ms=8.244
+phase=begin trial=5 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=10.340 exec_ms=1.318 prepare_ms=234.186 private_allocated_bytes=469766144.000 read_ms=58.601 ready_ms=227.658 start_ms=10.463 stop_ms=0.317 verify_ms=5936.437 write_ms=18.857
+phase=begin trial=5 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=9.640 enumerate_ms=588.341 exec_ms=1.370 prepare_ms=0.209 private_allocated_bytes=167936.000 read_ms=62.729 ready_ms=161.356 start_ms=9.795 stop_ms=0.152 write_ms=11.384
+phase=begin trial=5 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.395 exec_ms=2.332 prepare_ms=0.200 private_allocated_bytes=188416.000 read_ms=60.650 ready_ms=160.774 start_ms=10.535 stop_ms=0.402 verify_ms=6073.949 write_ms=13.097
+phase=begin trial=6 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.936 exec_ms=2.137 prepare_ms=0.183 private_allocated_bytes=188416.000 read_ms=59.329 ready_ms=161.880 start_ms=10.626 stop_ms=0.401 verify_ms=6029.963 write_ms=12.507
+phase=begin trial=6 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.691 enumerate_ms=571.560 exec_ms=1.423 prepare_ms=0.183 private_allocated_bytes=167936.000 read_ms=60.633 ready_ms=161.459 start_ms=10.813 stop_ms=0.379 write_ms=11.333
+phase=begin trial=6 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=9.392 exec_ms=1.320 prepare_ms=253.365 private_allocated_bytes=469766144.000 read_ms=59.521 ready_ms=216.531 start_ms=9.507 stop_ms=0.521 verify_ms=5779.353 write_ms=16.971
+phase=begin trial=6 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=10.286 enumerate_ms=472.407 exec_ms=1.384 prepare_ms=215.381 private_allocated_bytes=469766144.000 read_ms=60.336 ready_ms=219.054 start_ms=10.737 stop_ms=0.215 write_ms=10.558
+phase=begin trial=7 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=9.131 enumerate_ms=477.954 exec_ms=1.517 prepare_ms=241.299 private_allocated_bytes=469766144.000 read_ms=59.408 ready_ms=215.366 start_ms=9.233 stop_ms=0.158 write_ms=10.476
+phase=begin trial=7 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=10.424 exec_ms=1.280 prepare_ms=189.953 private_allocated_bytes=469766144.000 read_ms=59.801 ready_ms=218.713 start_ms=10.532 stop_ms=0.229 verify_ms=5906.372 write_ms=15.881
+phase=begin trial=7 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=9.988 enumerate_ms=564.933 exec_ms=2.213 prepare_ms=0.456 private_allocated_bytes=167936.000 read_ms=60.733 ready_ms=165.097 start_ms=10.115 stop_ms=0.304 write_ms=13.294
+phase=begin trial=7 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.224 exec_ms=2.233 prepare_ms=0.190 private_allocated_bytes=188416.000 read_ms=62.333 ready_ms=170.114 start_ms=9.347 stop_ms=0.587 verify_ms=6001.184 write_ms=13.817
+phase=begin trial=8 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.895 exec_ms=2.440 prepare_ms=0.187 private_allocated_bytes=188416.000 read_ms=65.947 ready_ms=165.516 start_ms=11.435 stop_ms=0.317 verify_ms=6241.583 write_ms=13.663
+phase=begin trial=8 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=9.655 enumerate_ms=577.545 exec_ms=1.416 prepare_ms=0.194 private_allocated_bytes=167936.000 read_ms=60.217 ready_ms=160.150 start_ms=9.790 stop_ms=0.377 write_ms=5.490
+phase=begin trial=8 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=8.950 exec_ms=1.285 prepare_ms=200.745 private_allocated_bytes=469766144.000 read_ms=58.308 ready_ms=204.571 start_ms=9.064 stop_ms=0.746 verify_ms=5740.841 write_ms=24.718
+phase=begin trial=8 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=10.081 enumerate_ms=482.419 exec_ms=1.449 prepare_ms=203.504 private_allocated_bytes=469766144.000 read_ms=61.984 ready_ms=203.837 start_ms=10.487 stop_ms=0.347 write_ms=9.756
+phase=begin trial=9 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=9.267 enumerate_ms=479.636 exec_ms=1.445 prepare_ms=193.443 private_allocated_bytes=469766144.000 read_ms=63.949 ready_ms=218.128 start_ms=9.376 stop_ms=0.413 write_ms=10.662
+phase=begin trial=9 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=9.758 exec_ms=1.331 prepare_ms=205.331 private_allocated_bytes=469766144.000 read_ms=60.341 ready_ms=204.214 start_ms=9.867 stop_ms=0.819 verify_ms=5906.855 write_ms=14.515
+phase=begin trial=9 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.055 enumerate_ms=569.611 exec_ms=1.371 prepare_ms=0.200 private_allocated_bytes=167936.000 read_ms=60.866 ready_ms=163.230 start_ms=11.189 stop_ms=0.151 write_ms=14.951
+phase=begin trial=9 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.487 exec_ms=1.904 prepare_ms=2.353 private_allocated_bytes=188416.000 read_ms=60.699 ready_ms=163.536 start_ms=9.617 stop_ms=0.132 verify_ms=6001.717 write_ms=24.816
+phase=begin trial=10 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.814 exec_ms=2.550 prepare_ms=0.186 private_allocated_bytes=188416.000 read_ms=59.772 ready_ms=165.032 start_ms=9.931 stop_ms=0.239 verify_ms=5893.502 write_ms=118.966
+phase=begin trial=10 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.441 enumerate_ms=582.957 exec_ms=1.303 prepare_ms=0.321 private_allocated_bytes=167936.000 read_ms=62.695 ready_ms=191.905 start_ms=10.567 stop_ms=0.285 write_ms=79.085
+phase=begin trial=10 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=9.916 exec_ms=1.318 prepare_ms=712.692 private_allocated_bytes=469766144.000 read_ms=60.629 ready_ms=903.783 start_ms=10.028 stop_ms=0.315 verify_ms=6043.180 write_ms=15.732
+phase=begin trial=10 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=9.726 enumerate_ms=473.202 exec_ms=1.450 prepare_ms=224.393 private_allocated_bytes=469766144.000 read_ms=61.068 ready_ms=226.284 start_ms=9.862 stop_ms=0.556 write_ms=10.790
+phase=lower_after sha256=b47a563586e1a9a01f19a2c953521cb8b0caa2e8fdfe74ae41f2f217b8b75551
+summary arm=ext4-copy workload=enumerate stat=min build_ms=9.131 enumerate_ms=462.706 exec_ms=1.311 prepare_ms=179.499 private_allocated_bytes=469766144.000 read_ms=58.276 ready_ms=203.837 start_ms=9.233 stop_ms=0.158 write_ms=8.244
+summary arm=ext4-copy workload=enumerate stat=median build_ms=9.674 enumerate_ms=476.868 exec_ms=1.447 prepare_ms=216.391 private_allocated_bytes=469766144.000 read_ms=60.702 ready_ms=216.827 start_ms=9.928 stop_ms=0.316 write_ms=10.497
+summary arm=ext4-copy workload=enumerate stat=max build_ms=10.582 enumerate_ms=492.883 exec_ms=1.517 prepare_ms=255.908 private_allocated_bytes=469766144.000 read_ms=77.651 ready_ms=226.284 start_ms=10.781 stop_ms=0.556 write_ms=11.198
+summary arm=ext4-copy workload=verify stat=min build_ms=8.950 exec_ms=1.280 prepare_ms=179.990 private_allocated_bytes=469766144.000 read_ms=58.308 ready_ms=200.566 start_ms=9.064 stop_ms=0.136 verify_ms=5740.841 write_ms=14.515
+summary arm=ext4-copy workload=verify stat=median build_ms=9.837 exec_ms=1.319 prepare_ms=200.910 private_allocated_bytes=469766144.000 read_ms=59.884 ready_ms=211.315 start_ms=9.947 stop_ms=0.441 verify_ms=5938.347 write_ms=19.020
+summary arm=ext4-copy workload=verify stat=max build_ms=10.424 exec_ms=2.290 prepare_ms=712.692 private_allocated_bytes=469766144.000 read_ms=61.889 ready_ms=903.783 start_ms=10.532 stop_ms=0.857 verify_ms=6121.697 write_ms=43.315
+summary arm=lower-upper workload=enumerate stat=min build_ms=9.640 enumerate_ms=564.933 exec_ms=1.303 prepare_ms=0.180 private_allocated_bytes=167936.000 read_ms=60.217 ready_ms=160.150 start_ms=9.790 stop_ms=0.151 write_ms=5.490
+summary arm=lower-upper workload=enumerate stat=median build_ms=10.458 enumerate_ms=580.723 exec_ms=1.419 prepare_ms=0.197 private_allocated_bytes=167936.000 read_ms=61.081 ready_ms=165.523 start_ms=10.638 stop_ms=0.294 write_ms=11.358
+summary arm=lower-upper workload=enumerate stat=max build_ms=11.168 enumerate_ms=602.791 exec_ms=3.932 prepare_ms=0.468 private_allocated_bytes=167936.000 read_ms=73.027 ready_ms=191.905 start_ms=11.335 stop_ms=0.404 write_ms=79.085
+summary arm=lower-upper workload=verify stat=min build_ms=9.224 exec_ms=1.376 prepare_ms=0.179 private_allocated_bytes=188416.000 read_ms=59.329 ready_ms=160.136 start_ms=9.347 stop_ms=0.132 verify_ms=5893.502 write_ms=10.940
+summary arm=lower-upper workload=verify stat=median build_ms=9.996 exec_ms=2.134 prepare_ms=0.189 private_allocated_bytes=188416.000 read_ms=60.675 ready_ms=164.284 start_ms=10.356 stop_ms=0.402 verify_ms=6015.840 write_ms=13.695
+summary arm=lower-upper workload=verify stat=max build_ms=13.712 exec_ms=2.550 prepare_ms=2.353 private_allocated_bytes=188416.000 read_ms=65.947 ready_ms=170.114 start_ms=13.840 stop_ms=0.587 verify_ms=6241.583 write_ms=118.966
+=== end utc=2026-12-03T07:00:03Z corpus=files-50000 trials=10 repetition=1 exit=0 load="17.32 18.87 22.27"
+=== begin utc=2026-12-03T07:00:03Z corpus=files-50000 trials=10 repetition=2 load="17.32 18.87 22.27"
+corpus=files-50000 seed=1971 files=50000 trials=10 guest_mib=1024 vcpus=1 filesystem=ext4
+phase=corpus_tar ms=507.166 tar_bytes=190668800 corpus_tar_sha256=45f0999aa5fa0a64cd4337ff6c3811f79ebc7dd67a74a40fb11b10f5fed89a5e
+phase=ingest ms=430.437 image_id=81946e5b45ecfe43d1dbbbcd32f41e343788d7289bf92e9b9a7fc1f76715715352
+phase=build_ext4 ms=233.369 size_bytes=469762048 allocated_bytes=300699648
+phase=build_lower ms=177.427 size_bytes=291504128 allocated_bytes=290750464
+phase=sample files=259 bytes=693129
+phase=tree ms=260.027 entries=50771 files=50000 bytes=149762908 listing_sha256=078ccdb911dd2299084f2e0e13b0afa9e75dc8096e7e36a945a819b016306fb4
+enumerate: set -o pipefail; /busybox find /empty /links /nested /wide /names /deep | /busybox wc -l
+verify: set -o pipefail; { for d in /nested/*/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /wide/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /names/; do printf '%s\0' "$d"*; done; for d in /deep/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/; do printf '%s\0' "$d"*; done; } | /busybox xargs -0 /busybox sha256sum | /busybox sha256sum
+phase=lower_before sha256=b47a563586e1a9a01f19a2c953521cb8b0caa2e8fdfe74ae41f2f217b8b75551
+drop_caches_requested=false drop_caches_open=unavailable
+phase=begin trial=1 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=10.641 enumerate_ms=473.739 exec_ms=1.340 prepare_ms=219.125 private_allocated_bytes=469766144.000 read_ms=60.240 ready_ms=259.829 start_ms=10.864 stop_ms=0.165 write_ms=10.712
+phase=begin trial=1 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=10.025 exec_ms=1.346 prepare_ms=208.321 private_allocated_bytes=469766144.000 read_ms=59.522 ready_ms=226.632 start_ms=10.176 stop_ms=0.563 verify_ms=6315.446 write_ms=57.304
+phase=begin trial=1 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.713 enumerate_ms=599.943 exec_ms=1.623 prepare_ms=0.330 private_allocated_bytes=167936.000 read_ms=59.995 ready_ms=167.946 start_ms=10.923 stop_ms=0.570 write_ms=10.592
+phase=begin trial=1 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.787 exec_ms=2.347 prepare_ms=0.218 private_allocated_bytes=188416.000 read_ms=61.052 ready_ms=163.981 start_ms=10.936 stop_ms=0.474 verify_ms=6126.472 write_ms=13.551
+phase=begin trial=2 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.997 exec_ms=1.367 prepare_ms=0.187 private_allocated_bytes=188416.000 read_ms=67.974 ready_ms=166.289 start_ms=10.173 stop_ms=0.239 verify_ms=6215.218 write_ms=13.071
+phase=begin trial=2 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.188 enumerate_ms=597.026 exec_ms=2.295 prepare_ms=0.180 private_allocated_bytes=167936.000 read_ms=62.196 ready_ms=162.832 start_ms=10.341 stop_ms=0.455 write_ms=11.404
+phase=begin trial=2 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=10.345 exec_ms=1.470 prepare_ms=295.567 private_allocated_bytes=469766144.000 read_ms=59.768 ready_ms=297.367 start_ms=10.467 stop_ms=0.392 verify_ms=5889.530 write_ms=20.585
+phase=begin trial=2 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=10.409 enumerate_ms=486.714 exec_ms=1.330 prepare_ms=215.375 private_allocated_bytes=469766144.000 read_ms=58.573 ready_ms=205.533 start_ms=10.571 stop_ms=0.251 write_ms=7.088
+phase=begin trial=3 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=9.790 enumerate_ms=479.884 exec_ms=1.522 prepare_ms=170.417 private_allocated_bytes=469766144.000 read_ms=59.891 ready_ms=242.964 start_ms=9.927 stop_ms=0.299 write_ms=7.155
+phase=begin trial=3 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=10.820 exec_ms=1.393 prepare_ms=184.574 private_allocated_bytes=469766144.000 read_ms=59.972 ready_ms=202.952 start_ms=10.971 stop_ms=0.367 verify_ms=6122.529 write_ms=43.129
+phase=begin trial=3 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.360 enumerate_ms=619.891 exec_ms=1.350 prepare_ms=0.244 private_allocated_bytes=167936.000 read_ms=62.810 ready_ms=168.969 start_ms=11.559 stop_ms=0.672 write_ms=12.000
+phase=begin trial=3 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.918 exec_ms=2.323 prepare_ms=0.229 private_allocated_bytes=188416.000 read_ms=62.905 ready_ms=167.632 start_ms=10.069 stop_ms=0.227 verify_ms=6233.992 write_ms=18.123
+phase=begin trial=4 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.374 exec_ms=1.321 prepare_ms=0.188 private_allocated_bytes=188416.000 read_ms=61.261 ready_ms=163.548 start_ms=11.529 stop_ms=0.351 verify_ms=6131.557 write_ms=13.967
+phase=begin trial=4 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.000 enumerate_ms=594.728 exec_ms=1.350 prepare_ms=0.220 private_allocated_bytes=167936.000 read_ms=68.259 ready_ms=170.408 start_ms=10.191 stop_ms=0.353 write_ms=15.807
+phase=begin trial=4 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=10.393 exec_ms=1.359 prepare_ms=169.068 private_allocated_bytes=469766144.000 read_ms=59.087 ready_ms=204.026 start_ms=10.529 stop_ms=0.330 verify_ms=6210.463 write_ms=39.390
+phase=begin trial=4 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=10.133 enumerate_ms=489.465 exec_ms=1.327 prepare_ms=179.153 private_allocated_bytes=469766144.000 read_ms=59.161 ready_ms=206.160 start_ms=10.290 stop_ms=0.425 write_ms=10.595
+phase=begin trial=5 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=9.414 enumerate_ms=473.782 exec_ms=1.295 prepare_ms=157.798 private_allocated_bytes=469766144.000 read_ms=58.274 ready_ms=210.687 start_ms=9.568 stop_ms=0.350 write_ms=8.098
+phase=begin trial=5 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=10.540 exec_ms=1.294 prepare_ms=158.752 private_allocated_bytes=469766144.000 read_ms=59.371 ready_ms=206.698 start_ms=10.665 stop_ms=0.418 verify_ms=6124.425 write_ms=14.274
+phase=begin trial=5 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.257 enumerate_ms=586.092 exec_ms=1.352 prepare_ms=0.254 private_allocated_bytes=167936.000 read_ms=60.291 ready_ms=169.704 start_ms=10.432 stop_ms=0.761 write_ms=11.045
+phase=begin trial=5 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.064 exec_ms=2.410 prepare_ms=0.230 private_allocated_bytes=188416.000 read_ms=66.652 ready_ms=170.270 start_ms=11.215 stop_ms=0.653 verify_ms=6168.290 write_ms=12.539
+phase=begin trial=6 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.105 exec_ms=1.633 prepare_ms=0.239 private_allocated_bytes=188416.000 read_ms=64.825 ready_ms=168.836 start_ms=11.245 stop_ms=0.616 verify_ms=6253.863 write_ms=14.828
+phase=begin trial=6 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.711 enumerate_ms=627.704 exec_ms=1.916 prepare_ms=0.204 private_allocated_bytes=167936.000 read_ms=60.154 ready_ms=168.221 start_ms=10.863 stop_ms=0.425 write_ms=6.733
+phase=begin trial=6 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=9.631 exec_ms=2.677 prepare_ms=158.207 private_allocated_bytes=469766144.000 read_ms=65.345 ready_ms=214.047 start_ms=9.757 stop_ms=0.307 verify_ms=6199.006 write_ms=15.195
+phase=begin trial=6 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=10.008 enumerate_ms=518.603 exec_ms=1.319 prepare_ms=173.028 private_allocated_bytes=469766144.000 read_ms=62.452 ready_ms=210.504 start_ms=10.140 stop_ms=0.169 write_ms=7.695
+phase=begin trial=7 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=9.322 enumerate_ms=498.285 exec_ms=1.370 prepare_ms=157.545 private_allocated_bytes=469766144.000 read_ms=59.917 ready_ms=226.413 start_ms=9.447 stop_ms=0.324 write_ms=10.298
+phase=begin trial=7 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=10.675 exec_ms=1.292 prepare_ms=199.269 private_allocated_bytes=469766144.000 read_ms=61.090 ready_ms=210.278 start_ms=10.799 stop_ms=0.549 verify_ms=6346.794 write_ms=38.010
+phase=begin trial=7 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.119 enumerate_ms=602.765 exec_ms=1.610 prepare_ms=0.228 private_allocated_bytes=167936.000 read_ms=62.466 ready_ms=176.164 start_ms=11.281 stop_ms=0.760 write_ms=12.040
+phase=begin trial=7 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.892 exec_ms=2.838 prepare_ms=0.224 private_allocated_bytes=188416.000 read_ms=61.617 ready_ms=172.992 start_ms=10.037 stop_ms=0.258 verify_ms=6390.852 write_ms=16.430
+phase=begin trial=8 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.849 exec_ms=1.736 prepare_ms=0.202 private_allocated_bytes=188416.000 read_ms=65.358 ready_ms=180.127 start_ms=12.009 stop_ms=0.351 verify_ms=6340.265 write_ms=15.403
+phase=begin trial=8 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.178 enumerate_ms=610.806 exec_ms=1.673 prepare_ms=0.198 private_allocated_bytes=167936.000 read_ms=61.231 ready_ms=200.520 start_ms=11.682 stop_ms=0.438 write_ms=10.460
+phase=begin trial=8 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=9.843 exec_ms=1.682 prepare_ms=177.816 private_allocated_bytes=469766144.000 read_ms=63.278 ready_ms=223.055 start_ms=9.987 stop_ms=0.334 verify_ms=5939.142 write_ms=17.123
+phase=begin trial=8 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=10.032 enumerate_ms=489.952 exec_ms=1.521 prepare_ms=156.624 private_allocated_bytes=469766144.000 read_ms=58.701 ready_ms=216.816 start_ms=10.179 stop_ms=0.238 write_ms=6.327
+phase=begin trial=9 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=9.048 enumerate_ms=488.535 exec_ms=1.290 prepare_ms=156.410 private_allocated_bytes=469766144.000 read_ms=58.725 ready_ms=223.655 start_ms=9.167 stop_ms=0.644 write_ms=6.959
+phase=begin trial=9 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=9.643 exec_ms=1.697 prepare_ms=155.674 private_allocated_bytes=469766144.000 read_ms=58.996 ready_ms=220.956 start_ms=9.770 stop_ms=0.171 verify_ms=6128.583 write_ms=34.964
+phase=begin trial=9 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.616 enumerate_ms=571.366 exec_ms=1.364 prepare_ms=0.238 private_allocated_bytes=167936.000 read_ms=60.000 ready_ms=167.491 start_ms=11.781 stop_ms=0.629 write_ms=10.832
+phase=begin trial=9 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.824 exec_ms=1.383 prepare_ms=0.225 private_allocated_bytes=188416.000 read_ms=65.216 ready_ms=159.720 start_ms=9.993 stop_ms=0.389 verify_ms=6174.855 write_ms=11.076
+phase=begin trial=10 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.860 exec_ms=1.394 prepare_ms=0.209 private_allocated_bytes=188416.000 read_ms=62.657 ready_ms=173.024 start_ms=11.033 stop_ms=0.644 verify_ms=6325.230 write_ms=14.887
+phase=begin trial=10 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.373 enumerate_ms=590.400 exec_ms=1.540 prepare_ms=0.214 private_allocated_bytes=167936.000 read_ms=59.904 ready_ms=164.404 start_ms=10.541 stop_ms=0.611 write_ms=13.538
+phase=begin trial=10 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=false build_ms=9.192 exec_ms=1.307 prepare_ms=157.644 private_allocated_bytes=469766144.000 read_ms=60.447 ready_ms=207.042 start_ms=9.316 stop_ms=0.485 verify_ms=6070.778 write_ms=16.403
+phase=begin trial=10 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=false build_ms=10.166 enumerate_ms=488.530 exec_ms=1.358 prepare_ms=159.163 private_allocated_bytes=469766144.000 read_ms=62.177 ready_ms=211.826 start_ms=10.294 stop_ms=0.297 write_ms=6.823
+phase=lower_after sha256=b47a563586e1a9a01f19a2c953521cb8b0caa2e8fdfe74ae41f2f217b8b75551
+summary arm=ext4-copy workload=enumerate stat=min build_ms=9.048 enumerate_ms=473.739 exec_ms=1.290 prepare_ms=156.410 private_allocated_bytes=469766144.000 read_ms=58.274 ready_ms=205.533 start_ms=9.167 stop_ms=0.165 write_ms=6.327
+summary arm=ext4-copy workload=enumerate stat=median build_ms=10.020 enumerate_ms=488.533 exec_ms=1.335 prepare_ms=164.790 private_allocated_bytes=469766144.000 read_ms=59.526 ready_ms=214.321 start_ms=10.159 stop_ms=0.298 write_ms=7.425
+summary arm=ext4-copy workload=enumerate stat=max build_ms=10.641 enumerate_ms=518.603 exec_ms=1.522 prepare_ms=219.125 private_allocated_bytes=469766144.000 read_ms=62.452 ready_ms=259.829 start_ms=10.864 stop_ms=0.644 write_ms=10.712
+summary arm=ext4-copy workload=verify stat=min build_ms=9.192 exec_ms=1.292 prepare_ms=155.674 private_allocated_bytes=469766144.000 read_ms=58.996 ready_ms=202.952 start_ms=9.316 stop_ms=0.171 verify_ms=5889.530 write_ms=14.274
+summary arm=ext4-copy workload=verify stat=median build_ms=10.185 exec_ms=1.376 prepare_ms=173.442 private_allocated_bytes=469766144.000 read_ms=59.870 ready_ms=212.162 start_ms=10.322 stop_ms=0.380 verify_ms=6126.504 write_ms=27.775
+summary arm=ext4-copy workload=verify stat=max build_ms=10.820 exec_ms=2.677 prepare_ms=295.567 private_allocated_bytes=469766144.000 read_ms=65.345 ready_ms=297.367 start_ms=10.971 stop_ms=0.563 verify_ms=6346.794 write_ms=57.304
+summary arm=lower-upper workload=enumerate stat=min build_ms=10.000 enumerate_ms=571.366 exec_ms=1.350 prepare_ms=0.180 private_allocated_bytes=167936.000 read_ms=59.904 ready_ms=162.832 start_ms=10.191 stop_ms=0.353 write_ms=6.733
+summary arm=lower-upper workload=enumerate stat=median build_ms=10.712 enumerate_ms=598.484 exec_ms=1.575 prepare_ms=0.224 private_allocated_bytes=167936.000 read_ms=60.761 ready_ms=168.595 start_ms=10.893 stop_ms=0.591 write_ms=11.224
+summary arm=lower-upper workload=enumerate stat=max build_ms=11.616 enumerate_ms=627.704 exec_ms=2.295 prepare_ms=0.330 private_allocated_bytes=167936.000 read_ms=68.259 ready_ms=200.520 start_ms=11.781 stop_ms=0.761 write_ms=15.807
+summary arm=lower-upper workload=verify stat=min build_ms=9.824 exec_ms=1.321 prepare_ms=0.187 private_allocated_bytes=188416.000 read_ms=61.052 ready_ms=159.720 start_ms=9.993 stop_ms=0.227 verify_ms=6126.472 write_ms=11.076
+summary arm=lower-upper workload=verify stat=median build_ms=10.824 exec_ms=1.685 prepare_ms=0.221 private_allocated_bytes=188416.000 read_ms=63.865 ready_ms=168.234 start_ms=10.984 stop_ms=0.370 verify_ms=6224.605 write_ms=14.398
+summary arm=lower-upper workload=verify stat=max build_ms=11.849 exec_ms=2.838 prepare_ms=0.239 private_allocated_bytes=188416.000 read_ms=67.974 ready_ms=180.127 start_ms=12.009 stop_ms=0.653 verify_ms=6390.852 write_ms=18.123
+=== end utc=2026-12-03T07:02:38Z corpus=files-50000 trials=10 repetition=2 exit=0 load="13.13 18.05 21.56"
+entries left in the work directory: 0
+Thu Dec  3 07:02:38 UTC 2026
+SERIES-DONE
+```
+
+</details>
+
+<details><summary>sitting on XFS with `enumerate` and `verify`, files-50000</summary>
+
+The script's output as written, except that a block device's name on the `work filesystem` line is replaced by `<block device>`.
+
+```text
+sitting=xfs
+Thu Dec  3 07:02:38 UTC 2026
+Linux 7.0.0-1017-aws x86_64
+CPU(s):                                  192
+On-line CPU(s) list:                     0-95
+Model name:                              Intel(R) Xeon(R) 6975P-C
+Hypervisor vendor:                       KVM
+Mem:             743          52          45           1         652         691
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+kernel_version=6.1.193
+source_archive_sha256=e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80
+config_fragment_sha256=c624200eb2447c0f6a7d4f931a20b732db5a5bbc9e1ae6102f64c7e3c1658b20
+vmlinux_sha256=ea2a20aff978ca6cb4f0e176433ace825e8e8fffd986049bb280beeed8736717
+bzImage_sha256=e330844d32cf75539ce3716793da6a3fb0e6a8a21e80b134fd5977b9d72070fb
+kernel.config_sha256=d05e9f8ee9a6f3c203f87b19b83e6f9208d5e03ebee664f2f597c28b02c61457
+rootfs.ext4_sha256=df4f0b762eb088d626a8804a9eb5de6b19e419105ea41247e97364b3949d725d
+rootfs-quota.ext4_sha256=57762b87e29ef88d64d614ae0093bafa026e06f674905aeac5034a96b087549f
+vivid_agent_sha256=bb6af439620205bf047920e0498f4f703f4bf0ba38acef9baaeffa0b892377e7
+initrd.cpio_sha256=2c2baff344e6e67858bb2b289f748b6651e8eea4fab20ee57934afa5476b0288
+initrd.cpio_size=1056256
+25728895dfda6dbaae2fbd54288a48940739e4fc458f7f11a0a9271b5a5298ba  crates/rvisor-vivid/benches/root_layouts.rs
+work filesystem: xfs    <block device>
+drop_caches: not writable  fincore: absent
+cargo or rustc processes of this account at start, all users of it: 21
+reflink=1
+=== begin utc=2026-12-03T07:02:38Z corpus=files-50000 trials=10 repetition=1 load="13.13 18.05 21.56"
+corpus=files-50000 seed=1971 files=50000 trials=10 guest_mib=1024 vcpus=1 filesystem=xfs
+phase=corpus_tar ms=367.094 tar_bytes=190668800 corpus_tar_sha256=45f0999aa5fa0a64cd4337ff6c3811f79ebc7dd67a74a40fb11b10f5fed89a5e
+phase=ingest ms=400.822 image_id=81946e5b45ecfe43d1dbbbcd32f41e343788d7289bf92e9b9a7fc1f76715715352
+phase=build_ext4 ms=140.393 size_bytes=469762048 allocated_bytes=300699648
+phase=build_lower ms=134.922 size_bytes=291504128 allocated_bytes=291504128
+phase=sample files=259 bytes=693129
+phase=tree ms=257.833 entries=50771 files=50000 bytes=149762908 listing_sha256=078ccdb911dd2299084f2e0e13b0afa9e75dc8096e7e36a945a819b016306fb4
+enumerate: set -o pipefail; /busybox find /empty /links /nested /wide /names /deep | /busybox wc -l
+verify: set -o pipefail; { for d in /nested/*/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /wide/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /names/; do printf '%s\0' "$d"*; done; for d in /deep/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/; do printf '%s\0' "$d"*; done; } | /busybox xargs -0 /busybox sha256sum | /busybox sha256sum
+phase=lower_before sha256=b47a563586e1a9a01f19a2c953521cb8b0caa2e8fdfe74ae41f2f217b8b75551
+drop_caches_requested=false drop_caches_open=unavailable
+phase=begin trial=1 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=10.298 enumerate_ms=490.355 exec_ms=3.227 prepare_ms=14.253 private_allocated_bytes=314929152.000 read_ms=103.780 ready_ms=161.779 start_ms=10.482 stop_ms=0.857 write_ms=6.079
+phase=begin trial=1 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=9.599 exec_ms=5.546 prepare_ms=0.167 private_allocated_bytes=316424192.000 read_ms=104.154 ready_ms=159.128 start_ms=9.733 stop_ms=0.219 verify_ms=6671.700 write_ms=16.364
+phase=begin trial=1 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.515 enumerate_ms=614.137 exec_ms=1.321 prepare_ms=0.329 private_allocated_bytes=163840.000 read_ms=63.014 ready_ms=164.159 start_ms=11.715 stop_ms=0.219 write_ms=2.187
+phase=begin trial=1 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.756 exec_ms=1.370 prepare_ms=0.193 private_allocated_bytes=184320.000 read_ms=61.993 ready_ms=201.609 start_ms=10.915 stop_ms=0.616 verify_ms=6157.171 write_ms=4.392
+phase=begin trial=2 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.349 exec_ms=1.469 prepare_ms=0.218 private_allocated_bytes=184320.000 read_ms=61.587 ready_ms=160.338 start_ms=11.890 stop_ms=0.654 verify_ms=6218.356 write_ms=5.105
+phase=begin trial=2 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.372 enumerate_ms=708.672 exec_ms=2.800 prepare_ms=0.239 private_allocated_bytes=163840.000 read_ms=63.742 ready_ms=167.996 start_ms=10.517 stop_ms=0.865 write_ms=3.896
+phase=begin trial=2 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=9.964 exec_ms=2.946 prepare_ms=0.157 private_allocated_bytes=316424192.000 read_ms=97.328 ready_ms=161.419 start_ms=10.093 stop_ms=0.271 verify_ms=6168.431 write_ms=38.389
+phase=begin trial=2 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=12.732 enumerate_ms=524.177 exec_ms=2.952 prepare_ms=0.162 private_allocated_bytes=314929152.000 read_ms=91.548 ready_ms=159.524 start_ms=12.874 stop_ms=0.819 write_ms=6.141
+phase=begin trial=3 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=10.122 enumerate_ms=478.431 exec_ms=3.411 prepare_ms=0.167 private_allocated_bytes=314929152.000 read_ms=102.681 ready_ms=161.462 start_ms=10.271 stop_ms=0.606 write_ms=6.165
+phase=begin trial=3 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=10.716 exec_ms=2.782 prepare_ms=0.186 private_allocated_bytes=316424192.000 read_ms=91.361 ready_ms=151.188 start_ms=10.970 stop_ms=0.192 verify_ms=6231.146 write_ms=40.817
+phase=begin trial=3 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.877 enumerate_ms=662.067 exec_ms=1.563 prepare_ms=0.217 private_allocated_bytes=163840.000 read_ms=70.094 ready_ms=167.226 start_ms=11.021 stop_ms=0.412 write_ms=5.232
+phase=begin trial=3 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=9.981 exec_ms=1.437 prepare_ms=0.210 private_allocated_bytes=184320.000 read_ms=64.269 ready_ms=157.628 start_ms=10.138 stop_ms=0.465 verify_ms=6415.271 write_ms=13.783
+phase=begin trial=4 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.807 exec_ms=1.451 prepare_ms=0.221 private_allocated_bytes=184320.000 read_ms=60.192 ready_ms=160.046 start_ms=10.961 stop_ms=0.382 verify_ms=5985.380 write_ms=6.819
+phase=begin trial=4 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.890 enumerate_ms=571.507 exec_ms=1.621 prepare_ms=0.218 private_allocated_bytes=163840.000 read_ms=60.530 ready_ms=158.201 start_ms=11.078 stop_ms=0.881 write_ms=3.719
+phase=begin trial=4 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=9.437 exec_ms=2.736 prepare_ms=0.485 private_allocated_bytes=316424192.000 read_ms=93.453 ready_ms=152.827 start_ms=9.559 stop_ms=0.658 verify_ms=6132.645 write_ms=35.344
+phase=begin trial=4 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=12.267 enumerate_ms=500.534 exec_ms=3.335 prepare_ms=0.476 private_allocated_bytes=314929152.000 read_ms=94.667 ready_ms=161.072 start_ms=12.398 stop_ms=0.277 write_ms=6.462
+phase=begin trial=5 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=9.677 enumerate_ms=495.299 exec_ms=2.797 prepare_ms=0.153 private_allocated_bytes=314929152.000 read_ms=96.684 ready_ms=155.492 start_ms=9.799 stop_ms=0.568 write_ms=5.758
+phase=begin trial=5 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=9.853 exec_ms=2.822 prepare_ms=0.174 private_allocated_bytes=316424192.000 read_ms=100.056 ready_ms=161.460 start_ms=10.018 stop_ms=0.504 verify_ms=6162.654 write_ms=11.910
+phase=begin trial=5 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.910 enumerate_ms=601.087 exec_ms=1.368 prepare_ms=0.254 private_allocated_bytes=163840.000 read_ms=67.301 ready_ms=162.656 start_ms=12.093 stop_ms=0.742 write_ms=2.746
+phase=begin trial=5 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.299 exec_ms=1.376 prepare_ms=0.226 private_allocated_bytes=184320.000 read_ms=61.409 ready_ms=163.460 start_ms=10.478 stop_ms=0.402 verify_ms=6184.880 write_ms=5.019
+phase=begin trial=6 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.923 exec_ms=1.995 prepare_ms=0.229 private_allocated_bytes=184320.000 read_ms=62.952 ready_ms=158.746 start_ms=11.106 stop_ms=0.393 verify_ms=6036.567 write_ms=5.771
+phase=begin trial=6 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.708 enumerate_ms=627.282 exec_ms=2.863 prepare_ms=0.265 private_allocated_bytes=163840.000 read_ms=63.658 ready_ms=158.362 start_ms=10.889 stop_ms=0.880 write_ms=2.755
+phase=begin trial=6 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=9.842 exec_ms=3.812 prepare_ms=0.168 private_allocated_bytes=316424192.000 read_ms=92.414 ready_ms=155.737 start_ms=9.983 stop_ms=0.269 verify_ms=6086.793 write_ms=11.743
+phase=begin trial=6 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=11.439 enumerate_ms=483.163 exec_ms=2.942 prepare_ms=0.197 private_allocated_bytes=314929152.000 read_ms=96.668 ready_ms=157.677 start_ms=11.569 stop_ms=0.292 write_ms=6.006
+phase=begin trial=7 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=10.162 enumerate_ms=478.657 exec_ms=3.599 prepare_ms=0.158 private_allocated_bytes=314929152.000 read_ms=95.504 ready_ms=171.176 start_ms=10.305 stop_ms=0.689 write_ms=5.476
+phase=begin trial=7 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=9.711 exec_ms=3.006 prepare_ms=0.180 private_allocated_bytes=316424192.000 read_ms=87.328 ready_ms=152.818 start_ms=9.881 stop_ms=0.297 verify_ms=6052.579 write_ms=36.780
+phase=begin trial=7 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=12.212 enumerate_ms=583.658 exec_ms=2.125 prepare_ms=0.242 private_allocated_bytes=163840.000 read_ms=61.137 ready_ms=160.463 start_ms=12.406 stop_ms=0.520 write_ms=3.517
+phase=begin trial=7 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.518 exec_ms=2.500 prepare_ms=0.225 private_allocated_bytes=184320.000 read_ms=60.112 ready_ms=157.255 start_ms=10.673 stop_ms=0.830 verify_ms=6130.507 write_ms=5.541
+phase=begin trial=8 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.335 exec_ms=1.334 prepare_ms=0.229 private_allocated_bytes=184320.000 read_ms=60.763 ready_ms=156.912 start_ms=11.825 stop_ms=0.310 verify_ms=6066.025 write_ms=6.062
+phase=begin trial=8 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.399 enumerate_ms=587.000 exec_ms=1.551 prepare_ms=0.233 private_allocated_bytes=163840.000 read_ms=59.733 ready_ms=158.204 start_ms=10.556 stop_ms=0.691 write_ms=3.116
+phase=begin trial=8 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=10.042 exec_ms=2.957 prepare_ms=0.164 private_allocated_bytes=316424192.000 read_ms=96.898 ready_ms=154.911 start_ms=10.194 stop_ms=0.244 verify_ms=6058.320 write_ms=36.626
+phase=begin trial=8 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=11.996 enumerate_ms=484.414 exec_ms=3.185 prepare_ms=0.198 private_allocated_bytes=314929152.000 read_ms=102.605 ready_ms=163.187 start_ms=12.128 stop_ms=0.335 write_ms=5.592
+phase=begin trial=9 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=9.621 enumerate_ms=485.924 exec_ms=3.005 prepare_ms=0.173 private_allocated_bytes=314929152.000 read_ms=94.534 ready_ms=155.875 start_ms=9.749 stop_ms=0.562 write_ms=5.337
+phase=begin trial=9 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=10.500 exec_ms=2.779 prepare_ms=0.154 private_allocated_bytes=316424192.000 read_ms=95.774 ready_ms=159.457 start_ms=10.958 stop_ms=0.180 verify_ms=6037.580 write_ms=12.921
+phase=begin trial=9 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=12.308 enumerate_ms=574.995 exec_ms=1.585 prepare_ms=0.258 private_allocated_bytes=163840.000 read_ms=60.131 ready_ms=161.981 start_ms=12.460 stop_ms=0.665 write_ms=3.238
+phase=begin trial=9 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.280 exec_ms=2.420 prepare_ms=0.232 private_allocated_bytes=184320.000 read_ms=60.240 ready_ms=155.610 start_ms=10.435 stop_ms=0.747 verify_ms=5908.111 write_ms=5.708
+phase=begin trial=10 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.892 exec_ms=1.387 prepare_ms=0.212 private_allocated_bytes=184320.000 read_ms=61.812 ready_ms=157.754 start_ms=11.047 stop_ms=0.235 verify_ms=6105.242 write_ms=4.775
+phase=begin trial=10 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.421 enumerate_ms=581.519 exec_ms=2.833 prepare_ms=0.238 private_allocated_bytes=163840.000 read_ms=61.200 ready_ms=167.974 start_ms=11.577 stop_ms=0.634 write_ms=3.842
+phase=begin trial=10 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=10.763 exec_ms=3.473 prepare_ms=0.148 private_allocated_bytes=316424192.000 read_ms=92.123 ready_ms=155.141 start_ms=10.890 stop_ms=0.388 verify_ms=6255.192 write_ms=17.206
+phase=begin trial=10 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=10.865 enumerate_ms=540.762 exec_ms=3.255 prepare_ms=0.170 private_allocated_bytes=314929152.000 read_ms=96.306 ready_ms=169.007 start_ms=11.003 stop_ms=0.511 write_ms=6.822
+phase=lower_after sha256=b47a563586e1a9a01f19a2c953521cb8b0caa2e8fdfe74ae41f2f217b8b75551
+summary arm=ext4-copy workload=enumerate stat=min build_ms=9.621 enumerate_ms=478.431 exec_ms=2.797 prepare_ms=0.153 private_allocated_bytes=314929152.000 read_ms=91.548 ready_ms=155.492 start_ms=9.749 stop_ms=0.277 write_ms=5.337
+summary arm=ext4-copy workload=enumerate stat=median build_ms=10.581 enumerate_ms=488.140 exec_ms=3.206 prepare_ms=0.171 private_allocated_bytes=314929152.000 read_ms=96.487 ready_ms=161.267 start_ms=10.743 stop_ms=0.565 write_ms=6.042
+summary arm=ext4-copy workload=enumerate stat=max build_ms=12.732 enumerate_ms=540.762 exec_ms=3.599 prepare_ms=14.253 private_allocated_bytes=314929152.000 read_ms=103.780 ready_ms=171.176 start_ms=12.874 stop_ms=0.857 write_ms=6.822
+summary arm=ext4-copy workload=verify stat=min build_ms=9.437 exec_ms=2.736 prepare_ms=0.148 private_allocated_bytes=316424192.000 read_ms=87.328 ready_ms=151.188 start_ms=9.559 stop_ms=0.180 verify_ms=6037.580 write_ms=11.743
+summary arm=ext4-copy workload=verify stat=median build_ms=9.909 exec_ms=2.952 prepare_ms=0.168 private_allocated_bytes=316424192.000 read_ms=94.614 ready_ms=155.439 start_ms=10.056 stop_ms=0.270 verify_ms=6147.649 write_ms=26.275
+summary arm=ext4-copy workload=verify stat=max build_ms=10.763 exec_ms=5.546 prepare_ms=0.485 private_allocated_bytes=316424192.000 read_ms=104.154 ready_ms=161.460 start_ms=10.970 stop_ms=0.658 verify_ms=6671.700 write_ms=40.817
+summary arm=lower-upper workload=enumerate stat=min build_ms=10.372 enumerate_ms=571.507 exec_ms=1.321 prepare_ms=0.217 private_allocated_bytes=163840.000 read_ms=59.733 ready_ms=158.201 start_ms=10.517 stop_ms=0.219 write_ms=2.187
+summary arm=lower-upper workload=enumerate stat=median build_ms=11.155 enumerate_ms=594.043 exec_ms=1.603 prepare_ms=0.241 private_allocated_bytes=163840.000 read_ms=62.107 ready_ms=162.318 start_ms=11.327 stop_ms=0.678 write_ms=3.377
+summary arm=lower-upper workload=enumerate stat=max build_ms=12.308 enumerate_ms=708.672 exec_ms=2.863 prepare_ms=0.329 private_allocated_bytes=163840.000 read_ms=70.094 ready_ms=167.996 start_ms=12.460 stop_ms=0.881 write_ms=5.232
+summary arm=lower-upper workload=verify stat=min build_ms=9.981 exec_ms=1.334 prepare_ms=0.193 private_allocated_bytes=184320.000 read_ms=60.112 ready_ms=155.610 start_ms=10.138 stop_ms=0.235 verify_ms=5908.111 write_ms=4.392
+summary arm=lower-upper workload=verify stat=median build_ms=10.781 exec_ms=1.444 prepare_ms=0.223 private_allocated_bytes=184320.000 read_ms=61.498 ready_ms=158.250 start_ms=10.938 stop_ms=0.434 verify_ms=6117.874 write_ms=5.625
+summary arm=lower-upper workload=verify stat=max build_ms=11.349 exec_ms=2.500 prepare_ms=0.232 private_allocated_bytes=184320.000 read_ms=64.269 ready_ms=201.609 start_ms=11.890 stop_ms=0.830 verify_ms=6415.271 write_ms=13.783
+=== end utc=2026-12-03T07:05:06Z corpus=files-50000 trials=10 repetition=1 exit=0 load="10.88 15.78 20.22"
+=== begin utc=2026-12-03T07:05:06Z corpus=files-50000 trials=10 repetition=2 load="10.88 15.78 20.22"
+corpus=files-50000 seed=1971 files=50000 trials=10 guest_mib=1024 vcpus=1 filesystem=xfs
+phase=corpus_tar ms=362.606 tar_bytes=190668800 corpus_tar_sha256=45f0999aa5fa0a64cd4337ff6c3811f79ebc7dd67a74a40fb11b10f5fed89a5e
+phase=ingest ms=405.555 image_id=81946e5b45ecfe43d1dbbbcd32f41e343788d7289bf92e9b9a7fc1f76715715352
+phase=build_ext4 ms=141.357 size_bytes=469762048 allocated_bytes=300699648
+phase=build_lower ms=129.770 size_bytes=291504128 allocated_bytes=291504128
+phase=sample files=259 bytes=693129
+phase=tree ms=259.570 entries=50771 files=50000 bytes=149762908 listing_sha256=078ccdb911dd2299084f2e0e13b0afa9e75dc8096e7e36a945a819b016306fb4
+enumerate: set -o pipefail; /busybox find /empty /links /nested /wide /names /deep | /busybox wc -l
+verify: set -o pipefail; { for d in /nested/*/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /wide/*/; do printf '%s\0' "$d"f[0-9]*; done; for d in /names/; do printf '%s\0' "$d"*; done; for d in /deep/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/; do printf '%s\0' "$d"*; done; } | /busybox xargs -0 /busybox sha256sum | /busybox sha256sum
+phase=lower_before sha256=b47a563586e1a9a01f19a2c953521cb8b0caa2e8fdfe74ae41f2f217b8b75551
+drop_caches_requested=false drop_caches_open=unavailable
+phase=begin trial=1 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=9.674 enumerate_ms=542.811 exec_ms=3.472 prepare_ms=15.748 private_allocated_bytes=314929152.000 read_ms=131.137 ready_ms=180.505 start_ms=9.923 stop_ms=0.285 write_ms=12.596
+phase=begin trial=1 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=10.329 exec_ms=3.715 prepare_ms=0.163 private_allocated_bytes=316424192.000 read_ms=109.389 ready_ms=167.502 start_ms=10.495 stop_ms=0.418 verify_ms=6680.749 write_ms=26.663
+phase=begin trial=1 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=14.137 enumerate_ms=645.185 exec_ms=2.496 prepare_ms=0.504 private_allocated_bytes=163840.000 read_ms=72.216 ready_ms=189.376 start_ms=14.334 stop_ms=0.356 write_ms=7.666
+phase=begin trial=1 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=1 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=18.958 exec_ms=1.436 prepare_ms=0.214 private_allocated_bytes=184320.000 read_ms=60.554 ready_ms=180.891 start_ms=19.111 stop_ms=0.747 verify_ms=6550.222 write_ms=7.735
+phase=begin trial=2 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.107 exec_ms=2.551 prepare_ms=0.198 private_allocated_bytes=184320.000 read_ms=61.171 ready_ms=175.965 start_ms=11.261 stop_ms=0.229 verify_ms=6390.631 write_ms=7.379
+phase=begin trial=2 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.646 enumerate_ms=604.760 exec_ms=1.751 prepare_ms=0.198 private_allocated_bytes=163840.000 read_ms=60.134 ready_ms=174.100 start_ms=10.791 stop_ms=0.532 write_ms=3.975
+phase=begin trial=2 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=9.441 exec_ms=3.508 prepare_ms=0.165 private_allocated_bytes=316424192.000 read_ms=95.185 ready_ms=154.602 start_ms=9.592 stop_ms=0.277 verify_ms=6310.921 write_ms=43.827
+phase=begin trial=2 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=2 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=11.644 enumerate_ms=516.953 exec_ms=3.518 prepare_ms=0.161 private_allocated_bytes=314929152.000 read_ms=92.313 ready_ms=165.730 start_ms=11.787 stop_ms=0.190 write_ms=8.950
+phase=begin trial=3 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=10.566 enumerate_ms=497.315 exec_ms=3.630 prepare_ms=0.162 private_allocated_bytes=314929152.000 read_ms=98.271 ready_ms=165.732 start_ms=10.702 stop_ms=0.395 write_ms=18.182
+phase=begin trial=3 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=10.483 exec_ms=3.387 prepare_ms=0.165 private_allocated_bytes=316424192.000 read_ms=104.377 ready_ms=171.690 start_ms=10.601 stop_ms=0.384 verify_ms=6551.927 write_ms=45.756
+phase=begin trial=3 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=12.278 enumerate_ms=614.132 exec_ms=1.395 prepare_ms=0.227 private_allocated_bytes=163840.000 read_ms=65.362 ready_ms=172.874 start_ms=12.443 stop_ms=0.354 write_ms=5.393
+phase=begin trial=3 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=3 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.634 exec_ms=1.643 prepare_ms=0.231 private_allocated_bytes=184320.000 read_ms=60.986 ready_ms=170.606 start_ms=11.806 stop_ms=0.335 verify_ms=6421.514 write_ms=10.897
+phase=begin trial=4 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.876 exec_ms=1.633 prepare_ms=0.195 private_allocated_bytes=184320.000 read_ms=61.279 ready_ms=175.325 start_ms=12.036 stop_ms=0.698 verify_ms=6044.663 write_ms=5.661
+phase=begin trial=4 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.403 enumerate_ms=582.910 exec_ms=1.752 prepare_ms=0.243 private_allocated_bytes=163840.000 read_ms=61.135 ready_ms=159.946 start_ms=10.570 stop_ms=0.433 write_ms=3.177
+phase=begin trial=4 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=9.113 exec_ms=3.178 prepare_ms=0.175 private_allocated_bytes=316424192.000 read_ms=101.873 ready_ms=154.532 start_ms=9.731 stop_ms=0.185 verify_ms=6181.832 write_ms=38.201
+phase=begin trial=4 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=4 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=9.999 enumerate_ms=494.868 exec_ms=3.945 prepare_ms=0.336 private_allocated_bytes=314929152.000 read_ms=108.524 ready_ms=167.260 start_ms=10.694 stop_ms=0.833 write_ms=6.298
+phase=begin trial=5 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=10.582 enumerate_ms=491.391 exec_ms=3.118 prepare_ms=0.174 private_allocated_bytes=314929152.000 read_ms=94.692 ready_ms=154.764 start_ms=10.714 stop_ms=0.160 write_ms=4.904
+phase=begin trial=5 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=10.369 exec_ms=4.031 prepare_ms=0.155 private_allocated_bytes=316424192.000 read_ms=97.779 ready_ms=157.741 start_ms=10.498 stop_ms=0.606 verify_ms=6199.776 write_ms=40.134
+phase=begin trial=5 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.249 enumerate_ms=602.534 exec_ms=1.331 prepare_ms=0.239 private_allocated_bytes=163840.000 read_ms=71.318 ready_ms=167.324 start_ms=11.401 stop_ms=0.663 write_ms=3.413
+phase=begin trial=5 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=5 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.851 exec_ms=1.356 prepare_ms=0.244 private_allocated_bytes=184320.000 read_ms=60.241 ready_ms=158.279 start_ms=11.020 stop_ms=0.255 verify_ms=6255.721 write_ms=6.883
+phase=begin trial=6 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=11.026 exec_ms=2.715 prepare_ms=0.237 private_allocated_bytes=184320.000 read_ms=61.921 ready_ms=161.096 start_ms=11.184 stop_ms=0.463 verify_ms=6056.749 write_ms=5.240
+phase=begin trial=6 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=9.862 enumerate_ms=570.418 exec_ms=1.385 prepare_ms=0.250 private_allocated_bytes=163840.000 read_ms=59.475 ready_ms=154.805 start_ms=10.039 stop_ms=0.350 write_ms=2.948
+phase=begin trial=6 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=9.692 exec_ms=3.252 prepare_ms=0.136 private_allocated_bytes=316424192.000 read_ms=89.520 ready_ms=152.556 start_ms=9.954 stop_ms=0.293 verify_ms=6251.992 write_ms=13.448
+phase=begin trial=6 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=6 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=11.360 enumerate_ms=483.364 exec_ms=2.988 prepare_ms=0.158 private_allocated_bytes=314929152.000 read_ms=89.450 ready_ms=157.689 start_ms=11.505 stop_ms=0.175 write_ms=5.012
+phase=begin trial=7 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=9.538 enumerate_ms=476.685 exec_ms=3.460 prepare_ms=0.165 private_allocated_bytes=314929152.000 read_ms=103.088 ready_ms=158.248 start_ms=9.669 stop_ms=0.212 write_ms=17.713
+phase=begin trial=7 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=10.546 exec_ms=2.919 prepare_ms=0.183 private_allocated_bytes=316424192.000 read_ms=91.427 ready_ms=156.183 start_ms=10.685 stop_ms=0.222 verify_ms=5872.117 write_ms=14.165
+phase=begin trial=7 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.691 enumerate_ms=584.304 exec_ms=2.735 prepare_ms=0.233 private_allocated_bytes=163840.000 read_ms=59.530 ready_ms=157.010 start_ms=11.856 stop_ms=0.288 write_ms=2.358
+phase=begin trial=7 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=7 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.613 exec_ms=1.632 prepare_ms=0.216 private_allocated_bytes=184320.000 read_ms=60.412 ready_ms=155.992 start_ms=10.772 stop_ms=0.446 verify_ms=6011.744 write_ms=4.664
+phase=begin trial=8 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.340 exec_ms=2.043 prepare_ms=0.210 private_allocated_bytes=184320.000 read_ms=60.284 ready_ms=158.354 start_ms=10.499 stop_ms=1.102 verify_ms=6101.337 write_ms=7.294
+phase=begin trial=8 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=10.996 enumerate_ms=588.492 exec_ms=1.498 prepare_ms=0.234 private_allocated_bytes=163840.000 read_ms=61.168 ready_ms=166.933 start_ms=11.145 stop_ms=0.962 write_ms=3.803
+phase=begin trial=8 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=9.643 exec_ms=3.235 prepare_ms=0.158 private_allocated_bytes=316424192.000 read_ms=94.555 ready_ms=179.618 start_ms=9.763 stop_ms=0.206 verify_ms=5921.626 write_ms=15.053
+phase=begin trial=8 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=8 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=10.525 enumerate_ms=501.047 exec_ms=3.030 prepare_ms=0.504 private_allocated_bytes=314929152.000 read_ms=95.750 ready_ms=164.624 start_ms=10.763 stop_ms=0.308 write_ms=6.887
+phase=begin trial=9 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=9.632 enumerate_ms=492.101 exec_ms=3.059 prepare_ms=0.161 private_allocated_bytes=314929152.000 read_ms=96.014 ready_ms=156.026 start_ms=9.787 stop_ms=0.442 write_ms=6.586
+phase=begin trial=9 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=10.092 exec_ms=3.160 prepare_ms=0.158 private_allocated_bytes=316424192.000 read_ms=106.142 ready_ms=162.908 start_ms=10.243 stop_ms=0.232 verify_ms=6313.734 write_ms=35.243
+phase=begin trial=9 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=12.020 enumerate_ms=573.871 exec_ms=1.789 prepare_ms=0.227 private_allocated_bytes=163840.000 read_ms=60.200 ready_ms=162.064 start_ms=12.180 stop_ms=0.524 write_ms=3.006
+phase=begin trial=9 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=9 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.114 exec_ms=2.484 prepare_ms=0.208 private_allocated_bytes=184320.000 read_ms=62.433 ready_ms=158.728 start_ms=10.580 stop_ms=0.871 verify_ms=6149.890 write_ms=5.183
+phase=begin trial=10 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=lower-upper workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=na build_ms=10.288 exec_ms=1.625 prepare_ms=0.226 private_allocated_bytes=184320.000 read_ms=61.966 ready_ms=159.171 start_ms=10.457 stop_ms=0.355 verify_ms=6193.442 write_ms=6.273
+phase=begin trial=10 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=lower-upper workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=na build_ms=11.149 enumerate_ms=586.356 exec_ms=1.361 prepare_ms=0.324 private_allocated_bytes=163840.000 read_ms=62.917 ready_ms=162.322 start_ms=11.319 stop_ms=0.523 write_ms=3.043
+phase=begin trial=10 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=ext4-copy workload=verify host_cache=as_left_by_setup_and_prior_runs verify_files=50000 verify_bytes=149762908 private_quota=false reflink=true build_ms=9.252 exec_ms=3.003 prepare_ms=0.158 private_allocated_bytes=316424192.000 read_ms=97.683 ready_ms=155.274 start_ms=9.406 stop_ms=0.383 verify_ms=6228.345 write_ms=11.310
+phase=begin trial=10 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs
+run trial=10 arm=ext4-copy workload=enumerate host_cache=as_left_by_setup_and_prior_runs enumerate_entries=50771 private_quota=false reflink=true build_ms=11.132 enumerate_ms=484.029 exec_ms=3.030 prepare_ms=0.167 private_allocated_bytes=314929152.000 read_ms=91.801 ready_ms=164.311 start_ms=11.252 stop_ms=0.376 write_ms=6.928
+phase=lower_after sha256=b47a563586e1a9a01f19a2c953521cb8b0caa2e8fdfe74ae41f2f217b8b75551
+summary arm=ext4-copy workload=enumerate stat=min build_ms=9.538 enumerate_ms=476.685 exec_ms=2.988 prepare_ms=0.158 private_allocated_bytes=314929152.000 read_ms=89.450 ready_ms=154.764 start_ms=9.669 stop_ms=0.160 write_ms=4.904
+summary arm=ext4-copy workload=enumerate stat=median build_ms=10.545 enumerate_ms=493.484 exec_ms=3.289 prepare_ms=0.166 private_allocated_bytes=314929152.000 read_ms=95.882 ready_ms=164.468 start_ms=10.708 stop_ms=0.296 write_ms=6.908
+summary arm=ext4-copy workload=enumerate stat=max build_ms=11.644 enumerate_ms=542.811 exec_ms=3.945 prepare_ms=15.748 private_allocated_bytes=314929152.000 read_ms=131.137 ready_ms=180.505 start_ms=11.787 stop_ms=0.833 write_ms=18.182
+summary arm=ext4-copy workload=verify stat=min build_ms=9.113 exec_ms=2.919 prepare_ms=0.136 private_allocated_bytes=316424192.000 read_ms=89.520 ready_ms=152.556 start_ms=9.406 stop_ms=0.185 verify_ms=5872.117 write_ms=11.310
+summary arm=ext4-copy workload=verify stat=median build_ms=9.892 exec_ms=3.243 prepare_ms=0.161 private_allocated_bytes=316424192.000 read_ms=97.731 ready_ms=156.962 start_ms=10.098 stop_ms=0.285 verify_ms=6240.169 write_ms=30.953
+summary arm=ext4-copy workload=verify stat=max build_ms=10.546 exec_ms=4.031 prepare_ms=0.183 private_allocated_bytes=316424192.000 read_ms=109.389 ready_ms=179.618 start_ms=10.685 stop_ms=0.606 verify_ms=6680.749 write_ms=45.756
+summary arm=lower-upper workload=enumerate stat=min build_ms=9.862 enumerate_ms=570.418 exec_ms=1.331 prepare_ms=0.198 private_allocated_bytes=163840.000 read_ms=59.475 ready_ms=154.805 start_ms=10.039 stop_ms=0.288 write_ms=2.358
+summary arm=lower-upper workload=enumerate stat=median build_ms=11.199 enumerate_ms=587.424 exec_ms=1.625 prepare_ms=0.237 private_allocated_bytes=163840.000 read_ms=61.152 ready_ms=164.627 start_ms=11.360 stop_ms=0.478 write_ms=3.295
+summary arm=lower-upper workload=enumerate stat=max build_ms=14.137 enumerate_ms=645.185 exec_ms=2.735 prepare_ms=0.504 private_allocated_bytes=163840.000 read_ms=72.216 ready_ms=189.376 start_ms=14.334 stop_ms=0.962 write_ms=7.666
+summary arm=lower-upper workload=verify stat=min build_ms=10.114 exec_ms=1.356 prepare_ms=0.195 private_allocated_bytes=184320.000 read_ms=60.241 ready_ms=155.992 start_ms=10.457 stop_ms=0.229 verify_ms=6011.744 write_ms=4.664
+summary arm=lower-upper workload=verify stat=median build_ms=10.939 exec_ms=1.638 prepare_ms=0.215 private_allocated_bytes=184320.000 read_ms=61.078 ready_ms=160.134 start_ms=11.102 stop_ms=0.454 verify_ms=6171.666 write_ms=6.578
+summary arm=lower-upper workload=verify stat=max build_ms=18.958 exec_ms=2.715 prepare_ms=0.244 private_allocated_bytes=184320.000 read_ms=62.433 ready_ms=180.891 start_ms=19.111 stop_ms=1.102 verify_ms=6550.222 write_ms=10.897
+=== end utc=2026-12-03T07:07:37Z corpus=files-50000 trials=10 repetition=2 exit=0 load="13.45 15.93 19.68"
+entries left in the work directory: 0
+Thu Dec  3 07:07:37 UTC 2026
+SERIES-DONE
 ```
 
 </details>
