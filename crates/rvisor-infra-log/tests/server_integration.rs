@@ -82,6 +82,7 @@ fn make_create(
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -664,7 +665,7 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
 
     let m_stop = [0xAA; 32];
     client
-        .record_manifest_owner(job1, m_stop)
+        .record_manifest_owner(job1, m_stop, 1)
         .unwrap()
         .expect("record_manifest_owner");
     let q_snap1 = client.query_job(job1).unwrap();
@@ -708,7 +709,7 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
         .unwrap();
     let m_fork = [0xBB; 32];
     client
-        .record_manifest_owner(job2, m_fork)
+        .record_manifest_owner(job2, m_fork, 1)
         .unwrap()
         .expect("record_manifest_owner fork");
     client
@@ -771,7 +772,10 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
 
     // 4. Owner record on already-exited job1 records ownership without setting last_snapshot.
     let m_late = [0xC0; 32];
-    client.record_manifest_owner(job1, m_late).unwrap().unwrap();
+    client
+        .record_manifest_owner(job1, m_late, 1)
+        .unwrap()
+        .unwrap();
     assert!(client.manifest_owned(77, m_late).unwrap());
     let q_late = client.query_job(job1).unwrap();
     assert_eq!(q_late.last_snapshot, None);
@@ -792,7 +796,10 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
         .unwrap()
         .unwrap();
     let m_inc1 = [0xCC; 32];
-    client.record_manifest_owner(job3, m_inc1).unwrap().unwrap();
+    client
+        .record_manifest_owner(job3, m_inc1, 1)
+        .unwrap()
+        .unwrap();
     let q_pre_resume = client.query_job(job3).unwrap();
     assert_eq!(q_pre_resume.last_snapshot, Some(m_inc1));
     assert_eq!(q_pre_resume.last_snapshot_incarnation, 1);
@@ -834,7 +841,10 @@ fn tcp_roundtrip_query_job_last_snapshot_live_roots_and_remove_manifest_owner() 
     assert_eq!(q_resumed.incarnation, 2);
 
     let m_inc2 = [0xDD; 32];
-    client.record_manifest_owner(job3, m_inc2).unwrap().unwrap();
+    client
+        .record_manifest_owner(job3, m_inc2, 2)
+        .unwrap()
+        .unwrap();
     let q_snap2 = client.query_job(job3).unwrap();
     assert_eq!(q_snap2.last_snapshot, Some(m_inc2));
     assert_eq!(q_snap2.last_snapshot_incarnation, 2);

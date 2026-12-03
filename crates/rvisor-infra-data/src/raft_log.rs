@@ -409,7 +409,8 @@ impl<L: ReplicatedLog + ?Sized> RaftDataLog<L> {
             | RaftError::Corruption(_)
             | RaftError::Snapshot(_)
             | RaftError::Wire(_)
-            | RaftError::StateMachine(_) => DataError::InternalError(err.to_string()),
+            | RaftError::StateMachine(_)
+            | RaftError::StateMachineStopped(_) => DataError::InternalError(err.to_string()),
         }
     }
 }

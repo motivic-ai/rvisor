@@ -20,7 +20,7 @@ use crate::fdpass::{
     PeerCred, create_unix_socketpair, peer_cred, recv_all_fds, recv_fds, send_all_fds, send_fds,
 };
 use crate::ring::{
-    MIN_RING_VERSION, RING_VERSION, RingConfig, RingConsumer, RingProducer, ShmRing,
+    MIN_RING_VERSION, RING_VERSION, RingConfig, RingConsumer, RingProducer, ShmRing, SpinPolicy,
     is_supported_ring_version,
 };
 
@@ -279,9 +279,8 @@ impl RingPair {
     /// version compatibility, Linux memfd shrink seals, and shared-memory headers, and returns the
     /// attached [`RingEndpoint`].
     ///
-    /// `spin_iters` configures the adaptive busy-spin count on both the attached producer and
-    /// consumer rings.
-    pub fn attach_from_peer(sock: impl AsFd, spin_iters: u32) -> Result<RingEndpoint, RingError> {
+    /// `spin` sets the pre-sleep policy on both halves of the attached endpoint.
+    pub fn attach_from_peer(sock: impl AsFd, spin: SpinPolicy) -> Result<RingEndpoint, RingError> {
         let sock = sock.as_fd();
         let (payload, fds) = recv_all_fds(sock, HANDSHAKE_LEN, HANDSHAKE_FD_COUNT)?;
 
@@ -340,8 +339,8 @@ impl RingPair {
             .next()
             .ok_or(RingError::Protocol("missing resp cons wake tx fd"))?;
 
-        let rx = RingConsumer::attach(req_shm, req_cons_wake_rx, req_prod_wake_tx, spin_iters)?;
-        let tx = RingProducer::attach(resp_shm, resp_prod_wake_rx, resp_cons_wake_tx, spin_iters)?;
+        let rx = RingConsumer::attach(req_shm, req_cons_wake_rx, req_prod_wake_tx, spin)?;
+        let tx = RingProducer::attach(resp_shm, resp_prod_wake_rx, resp_cons_wake_tx, spin)?;
 
         // Cross-check handshake parameters against validated shared-memory headers.
         if rx.capacity() != req_capacity || rx.max_msg_len() != req_max_msg_len {

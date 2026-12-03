@@ -29,7 +29,7 @@ use crate::location::{
 };
 use crate::policy::{
     CidrProto, CidrRule, DedicatedIngressIp, DomainPattern, DomainRule, EgressBlock, EgressPolicy,
-    IpCidr, PortRange, RuleAction, unseal_sandbox_state,
+    IpCidr, PortRange, RuleAction,
 };
 use crate::ratelimit::RateLimits;
 use crate::shm_nic::{SharedMemNicPort, ShmNicError, StandbySwitchShmNicPort};
@@ -43,7 +43,12 @@ use crate::tunnel::{TunnelTransport, UdpTunnelTransport};
 pub const SWITCH_UPGRADE_MAGIC: [u8; 4] = *b"RVSU";
 
 /// Wire protocol version for switch live-upgrade control messages.
-pub const SWITCH_UPGRADE_VERSION: u16 = 8;
+///
+/// Version 9 has the bytes of version 8. It exists because the worker's rule for a sandbox's
+/// home network changed from its tenant's id to `JobId::private_network_id`: a switch that
+/// holds sandboxes registered under the old rule must not hand them to one that registers
+/// under the new, where a tenant's id can equal another job's own.
+pub const SWITCH_UPGRADE_VERSION: u16 = 9;
 
 const MSG_PHASE1_PREPARE: u8 = 1;
 const MSG_PHASE2_COMMIT: u8 = 2;
@@ -91,6 +96,8 @@ pub enum SwitchUpgradeError {
     UnsupportedVersion(u16),
     /// Phase 2 commit sandbox set did not match Phase 1 prepared descriptors.
     SandboxMismatch(JobId),
+    /// A prepared sandbox is registered on a home network that is not its job's own.
+    HomeNetworkMismatch { job_id: JobId, network_id: u64 },
 }
 
 impl fmt::Display for SwitchUpgradeError {
@@ -113,6 +120,11 @@ impl fmt::Display for SwitchUpgradeError {
                 f,
                 "switch upgrade commit sandbox {}-{} missing prepared handover state",
                 id.shard, id.sequence
+            ),
+            Self::HomeNetworkMismatch { job_id, network_id } => write!(
+                f,
+                "switch upgrade refused: sandbox {}-{} is on home network {network_id}, not its job's own; drain the old worker and restart it",
+                job_id.shard, job_id.sequence
             ),
         }
     }
@@ -197,7 +209,7 @@ fn verify_peer_cred(
 }
 
 // ============================================================================
-// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v8)
+// Wire Codec (HMAC-SHA256 Authenticated `"RVSU"` v9)
 // ============================================================================
 
 struct WireReader<'a> {
@@ -805,6 +817,28 @@ struct CommitDeltaEntry {
     shm_cursors: Option<(u64, u64)>,
 }
 
+struct SandboxImport {
+    meta: PreparedSandboxMeta,
+    port: StandbySwitchShmNicPort,
+    cursors: (u64, u64),
+    state: ImportedSandboxState,
+    remaining_lease_ms: u64,
+    environment_id: u32,
+    meshes: MeshMemberships,
+}
+
+// Hold a reference even when registration consumes the NIC and then fails.
+#[derive(Default)]
+struct ActivatingPorts(Vec<Arc<SharedMemNicPort>>);
+
+impl Drop for ActivatingPorts {
+    fn drop(&mut self) {
+        for port in &self.0 {
+            let _ = port.detach_for_handover();
+        }
+    }
+}
+
 struct DecodedCommit {
     sandboxes: Vec<CommitDeltaEntry>,
     location_entries: Vec<(LocationEntry, u64)>,
@@ -1140,6 +1174,8 @@ impl StandbySwitch {
             }
         };
 
+        config.validate_tunnel_addr(transport.local_addr())?;
+
         let mut sandboxes = Vec::with_capacity(decoded.sandboxes.len());
         for meta in decoded.sandboxes {
             let standby_port = if meta.has_shm_nic {
@@ -1170,6 +1206,13 @@ impl StandbySwitch {
     /// Number of sandboxes prepared for takeover.
     pub fn sandbox_count(&self) -> usize {
         self.sandboxes.len()
+    }
+
+    /// Home network ID recorded for each sandbox in the prepare bundle.
+    pub fn prepared_home_networks(&self) -> impl Iterator<Item = (JobId, u64)> + '_ {
+        self.sandboxes
+            .iter()
+            .map(|sandbox| (sandbox.meta.job_id, sandbox.meta.network_id))
     }
 
     /// Number of [`StandbySwitchShmNicPort`]s attached in read-only standby mode.
@@ -1221,19 +1264,43 @@ impl StandbySwitch {
             .map(|sb| (sb.meta.job_id, sb))
             .collect();
 
-        // Validate that every committed sandbox was prepared in Phase 1 before mutating any ring.
-        for delta in &commit.sandboxes {
-            let Some(prepared) = prepared_by_id.get(&delta.job_id) else {
-                return Err(SwitchUpgradeError::SandboxMismatch(delta.job_id));
+        let now = self.clock.now_ms();
+        // Consume each prepared entry once so duplicate commit IDs also fail before activation.
+        let mut imports = Vec::with_capacity(commit.sandboxes.len());
+        for delta in commit.sandboxes {
+            let prepared = prepared_by_id
+                .remove(&delta.job_id)
+                .ok_or(SwitchUpgradeError::SandboxMismatch(delta.job_id))?;
+            let (port, cursors) = match (prepared.standby_port, delta.shm_cursors) {
+                (Some(port), Some(cursors)) => (port, cursors),
+                (None, None) => {
+                    return Err(SwitchUpgradeError::InvalidWire(
+                        "non-SHM NicPort cannot be committed across switch self-upgrade",
+                    ));
+                }
+                _ => return Err(SwitchUpgradeError::SandboxMismatch(delta.job_id)),
             };
-            if delta.shm_cursors.is_some() != prepared.standby_port.is_some() {
-                return Err(SwitchUpgradeError::SandboxMismatch(delta.job_id));
-            }
-            if prepared.standby_port.is_none() {
-                return Err(SwitchUpgradeError::InvalidWire(
-                    "non-SHM NicPort cannot be committed across switch self-upgrade",
-                ));
-            }
+            let meta = prepared.meta;
+            let state = ImportedSandboxState::WorkerHeld(
+                meta.egress_policy
+                    .unseal_state(
+                        &delta.sealed_state_token,
+                        meta.job_id,
+                        meta.network_id,
+                        &self.config.policy_token_key,
+                    )
+                    .map_err(SwitchError::InvalidStateToken)?,
+            );
+            imports.push(SandboxImport {
+                meta,
+                port,
+                cursors,
+                state,
+                remaining_lease_ms: delta.remaining_lease_ms,
+                environment_id: delta.environment_id,
+                // decode_commit_body already validated the IDs and aligned names.
+                meshes: MeshMemberships::from_validated(delta.mesh_ids, &delta.mesh_names),
+            });
         }
 
         let switch = Switch::new(
@@ -1246,47 +1313,29 @@ impl StandbySwitch {
             self.egress_sink,
         )?;
 
-        let now = switch.clock_now_ms();
-        for delta in commit.sandboxes {
-            let prepared = prepared_by_id
-                .remove(&delta.job_id)
-                .ok_or(SwitchUpgradeError::SandboxMismatch(delta.job_id))?;
-            let (final_next_seq, final_drained_up_to) = delta
-                .shm_cursors
-                .ok_or(SwitchUpgradeError::SandboxMismatch(delta.job_id))?;
-            let standby_port = prepared
-                .standby_port
-                .ok_or(SwitchUpgradeError::SandboxMismatch(delta.job_id))?;
-
-            let committed_port =
-                standby_port.commit(Some(final_next_seq), Some(final_drained_up_to))?;
-
-            let reg = SandboxRegistration {
-                job_id: prepared.meta.job_id,
-                tenant_id: prepared.meta.tenant_id,
-                network_id: prepared.meta.network_id,
-                epoch: prepared.meta.epoch,
-                lease_deadline_ms: now.saturating_add(delta.remaining_lease_ms),
-                egress_blocks: prepared.meta.egress_blocks,
-                dedicated_ingress_ips: prepared.meta.dedicated_ingress_ips,
-                egress_policy: prepared.meta.egress_policy,
-                rate_limits: prepared.meta.rate_limits,
-                nic: Arc::new(committed_port),
-                imported_state: Some(ImportedSandboxState::SealedToken(delta.sealed_state_token)),
-            };
-            switch.register_sandbox(reg)?;
-            switch.set_mesh_memberships(
-                delta.job_id,
-                delta.environment_id,
-                MeshMemberships::from_validated(delta.mesh_ids, &delta.mesh_names),
-            )?;
+        let mut activating = ActivatingPorts::default();
+        for import in imports {
+            let (next_seq, drained_up_to) = import.cursors;
+            let port = Arc::new(import.port.commit(Some(next_seq), Some(drained_up_to))?);
+            activating.0.push(Arc::clone(&port));
+            let meta = import.meta;
+            switch.register_sandbox(SandboxRegistration {
+                job_id: meta.job_id,
+                tenant_id: meta.tenant_id,
+                network_id: meta.network_id,
+                epoch: meta.epoch,
+                lease_deadline_ms: now.saturating_add(import.remaining_lease_ms),
+                egress_blocks: meta.egress_blocks,
+                dedicated_ingress_ips: meta.dedicated_ingress_ips,
+                egress_policy: meta.egress_policy,
+                rate_limits: meta.rate_limits,
+                nic: port,
+                imported_state: Some(import.state),
+            })?;
+            switch.set_mesh_memberships(meta.job_id, import.environment_id, import.meshes)?;
         }
-
-        // Any remaining sandboxes in `prepared_by_id` were unregistered between Phase 1 and
-        // Phase 2; dropping `prepared_by_id` releases their standby handles cleanly.
-        drop(prepared_by_id);
-
         switch.install_upgraded_location_entries(&commit.location_entries);
+        activating.0.clear();
         Ok(switch)
     }
 }
@@ -1371,15 +1420,9 @@ fn decode_prepare_body(
         };
 
         let sealed_state_token = r.read_bytes(MAX_STATE_TOKEN_LEN)?;
-        let policy_digest = egress_policy.digest();
-        let _ = unseal_sandbox_state(
-            &sealed_state_token,
-            job_id,
-            network_id,
-            &policy_digest,
-            policy_token_key,
-        )
-        .map_err(|e| SwitchUpgradeError::Switch(SwitchError::InvalidStateToken(e)))?;
+        egress_policy
+            .unseal_state(&sealed_state_token, job_id, network_id, policy_token_key)
+            .map_err(SwitchError::InvalidStateToken)?;
 
         let has_shm_nic = match r.read_u8()? {
             0 => false,
@@ -1604,6 +1647,22 @@ mod tests {
 
         let err = open_envelope(&wire, MSG_PHASE1_PREPARE, &key).unwrap_err();
         assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(6)));
+    }
+
+    #[test]
+    fn open_envelope_rejects_version_8() {
+        let key = [0x44; 32];
+        let mut wire = Vec::with_capacity(ENVELOPE_HEADER_LEN + HMAC_TAG_LEN);
+        wire.extend_from_slice(&SWITCH_UPGRADE_MAGIC);
+        wire.extend_from_slice(&8u16.to_le_bytes());
+        wire.push(MSG_PHASE1_PREPARE);
+        wire.push(0);
+        let hmac_key = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        let tag = hmac::sign(&hmac_key, &wire);
+        wire.extend_from_slice(tag.as_ref());
+
+        let err = open_envelope(&wire, MSG_PHASE1_PREPARE, &key).unwrap_err();
+        assert!(matches!(err, SwitchUpgradeError::UnsupportedVersion(8)));
     }
 
     #[test]

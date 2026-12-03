@@ -103,7 +103,11 @@ pub enum ShardCommand {
     Compact { now_unix_ms: u64 },
     /// `manifest` is a committed snapshot of `job_id`; the job's tenant owns it.
     /// Gated on [`SHARD_SM_VERSION_V2`]: a leader that runs below it refuses to propose this.
-    ManifestOwner { job_id: JobId, manifest: Digest },
+    ManifestOwner {
+        job_id: JobId,
+        manifest: Digest,
+        capture_incarnation: u64,
+    },
     /// Raise the state-machine version on every replica at one Raft log index. A group now
     /// starts at its supported version, so only a log written before that holds this command.
     SetStateMachineVersion { version: ShardStateMachineVersion },
@@ -244,11 +248,16 @@ impl ShardCommand {
                 out.extend_from_slice(&now_unix_ms.to_le_bytes());
                 Ok(out)
             }
-            Self::ManifestOwner { job_id, manifest } => {
-                let mut out = Vec::with_capacity(1 + JobId::WIRE_LEN + 32);
+            Self::ManifestOwner {
+                job_id,
+                manifest,
+                capture_incarnation,
+            } => {
+                let mut out = Vec::with_capacity(1 + JobId::WIRE_LEN + 32 + 8);
                 out.push(CMD_MANIFEST_OWNER);
                 out.extend_from_slice(&job_id.to_le_bytes());
                 out.extend_from_slice(manifest);
+                out.extend_from_slice(&capture_incarnation.to_le_bytes());
                 Ok(out)
             }
             Self::SetStateMachineVersion { version } => {
@@ -702,16 +711,17 @@ impl ShardStateMachine {
     }
 
     fn apply_manifest_owner(&mut self, active_term: LeaderTerm, body: &[u8]) -> Vec<u8> {
-        let Some((job, manifest)) = body.split_at_checked(JobId::WIRE_LEN) else {
+        if body.len() != JobId::WIRE_LEN + 32 + 8 {
             return encode_err_reply("invalid manifest owner command length");
-        };
-        let (Ok(job), Ok(manifest)) = (job.try_into(), manifest.try_into()) else {
-            return encode_err_reply("invalid manifest owner command length");
-        };
-        match self
-            .log
-            .record_manifest_owner(active_term, JobId::from_le_bytes(job), manifest)
-        {
+        }
+        let (job, rest) = body.split_at(JobId::WIRE_LEN);
+        let (manifest, incarnation) = rest.split_at(32);
+        match self.log.record_manifest_owner(
+            active_term,
+            JobId::from_le_bytes(job.try_into().unwrap()),
+            manifest.try_into().unwrap(),
+            u64::from_le_bytes(incarnation.try_into().unwrap()),
+        ) {
             Ok(_) => vec![REPLY_OK],
             Err(e) => encode_err_reply(&e.to_string()),
         }
@@ -1332,7 +1342,12 @@ impl ReplicatedShardLog {
     /// Replicate that `manifest` is a snapshot of `job_id`, owned by the job's tenant.
     ///
     /// Refused before proposing to Raft whenever `effective_version() < SHARD_SM_VERSION_V2`.
-    pub fn record_manifest_owner(&self, job_id: JobId, manifest: Digest) -> Result<(), RaftError> {
+    pub fn record_manifest_owner(
+        &self,
+        job_id: JobId,
+        manifest: Digest,
+        capture_incarnation: u64,
+    ) -> Result<(), RaftError> {
         let eff = self.ensure_effective_version_activated()?;
         if eff < SHARD_SM_VERSION_V2 {
             return Err(RaftError::StateMachine(
@@ -1344,7 +1359,12 @@ impl ReplicatedShardLog {
                 .to_string(),
             ));
         }
-        let payload = ShardCommand::ManifestOwner { job_id, manifest }.encode()?;
+        let payload = ShardCommand::ManifestOwner {
+            job_id,
+            manifest,
+            capture_incarnation,
+        }
+        .encode()?;
         let receipt = self.node.propose(payload)?;
         check_ok_reply(&receipt.response).map(|_| ())
     }
@@ -1802,6 +1822,7 @@ mod tests {
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         }
     }
 
@@ -1934,6 +1955,7 @@ mod tests {
             ShardCommand::ManifestOwner {
                 job_id: JobId::new(7, seq),
                 manifest: [0xA1; 32],
+                capture_incarnation: 1,
             }
             .encode()
             .unwrap()
@@ -1944,20 +1966,155 @@ mod tests {
         assert!(sm.shard_log().manifest_owned(1, &[0xA1; 32]));
         assert!(!sm.shard_log().manifest_owned(2, &[0xA1; 32]));
 
+        let job = JobId::new(7, 1);
+        let term = LeaderTerm(1);
+        let old_owner = owner(1);
+        let reply = sm.apply(5, term, &old_owner[..old_owner.len() - 8]);
+        assert!(
+            check_ok_reply(&reply)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid manifest owner command length")
+        );
+
+        sm.log
+            .append_placement(
+                term,
+                PlacementRecord::assigned(job, 10, Attempt(1), PlacementEpoch(1), 0, 0, 1000),
+            )
+            .unwrap();
+        sm.log
+            .append_exit(
+                term,
+                ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id: job,
+                    worker_id: 10,
+                    epoch: PlacementEpoch(1),
+                    attempt: Attempt(1),
+                    exit_code: 0,
+                    reason: ExitReason::Moved,
+                    exited_at_unix_ms: 2000,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
+                },
+            )
+            .unwrap();
+        let resume = JobCreateRequest {
+            job_id: job,
+            blob_tag: BlobTag::new(
+                rvisor_protocol::HashAlgorithm::Sha256Leaf,
+                rvisor_protocol::BlobClass::Index,
+            ),
+            manifest_digest: [0xA1; 32],
+            flags: CreateFlags::new(
+                CreateMode::Resume,
+                JobTier::OnDemand,
+                PreemptionOutcome::Move,
+                false,
+            ),
+            ..make_req(7, 2)
+        };
+        sm.log.append_create(term, resume, 2001).unwrap();
+
+        let capture = |manifest, capture_incarnation| {
+            ShardCommand::ManifestOwner {
+                job_id: job,
+                manifest,
+                capture_incarnation,
+            }
+            .encode()
+            .unwrap()
+        };
+        let late = [0xAF; 32];
+        check_ok_reply(&sm.apply(6, term, &capture(late, 1))).unwrap();
         let mut follower = ShardStateMachine::new(7);
         follower
             .restore_snapshot(&sm.encode_snapshot().unwrap())
             .unwrap();
-        assert!(follower.shard_log().manifest_owned(1, &[0xA1; 32]));
-        assert!(!follower.shard_log().manifest_owned(2, &[0xA1; 32]));
+        for replica in [&sm, &follower] {
+            let log = replica.shard_log();
+            assert!(log.manifest_owned(1, &[0xA1; 32]));
+            assert!(!log.manifest_owned(2, &[0xA1; 32]));
+            assert!(log.manifest_owned(1, &late));
+            let entry = log.job(job).unwrap();
+            assert_eq!(
+                (
+                    entry.incarnation,
+                    entry.last_snapshot,
+                    entry.last_snapshot_incarnation
+                ),
+                (2, Some([0xA1; 32]), 1)
+            );
+        }
+        let current = [0xB2; 32];
+        check_ok_reply(&follower.apply(7, term, &capture(current, 2))).unwrap();
+        check_ok_reply(&follower.apply(8, term, &capture([0xCE; 32], 1))).unwrap();
+        let entry = follower.shard_log().job(job).unwrap();
         assert_eq!(
-            follower
-                .shard_log()
-                .job(JobId::new(7, 1))
-                .unwrap()
-                .last_snapshot_incarnation,
-            1
+            (entry.last_snapshot, entry.last_snapshot_incarnation),
+            (Some(current), 2)
         );
+        assert!(follower.shard_log().manifest_owned(1, &[0xCE; 32]));
+    }
+
+    #[test]
+    fn shard_sm_create_that_claims_its_manifest_owns_it_as_the_batch_is_applied() {
+        let manifest = [0xB1; 32];
+        let claim = JobCreateRequest {
+            blob_tag: BlobTag::new(
+                rvisor_protocol::HashAlgorithm::Sha256Leaf,
+                rvisor_protocol::BlobClass::Index,
+            ),
+            manifest_digest: manifest,
+            flags: make_req(7, 2).flags.with_claims_manifest(true),
+            ..make_req(7, 2)
+        };
+        let batch = ShardCommand::CreateBatch {
+            now_unix_ms: 1000,
+            requests: vec![make_req(7, 1), claim],
+        }
+        .encode()
+        .unwrap();
+        let apply = |sm: &mut ShardStateMachine, index| {
+            let reply = sm.apply(index, LeaderTerm(1), &batch);
+            let made = decode_create_batch_reply(index, LeaderTerm(1), &reply).unwrap();
+            (
+                made.created_count,
+                made.deduplicated_count,
+                made.error_count,
+            )
+        };
+
+        let mut sm = ShardStateMachine::new(7);
+        assert_eq!(apply(&mut sm, 1), (2, 0, 0));
+        assert!(sm.shard_log().manifest_owned(1, &manifest));
+        let other = sm.shard_log().job(JobId::new(7, 1)).unwrap();
+        assert_eq!(other.last_snapshot, None);
+
+        let mut follower = ShardStateMachine::new(7);
+        follower
+            .restore_snapshot(&sm.encode_snapshot().unwrap())
+            .unwrap();
+        assert!(follower.shard_log().manifest_owned(1, &manifest));
+
+        // The tenant deletes it; the batch again is two deduplicated creates and claims nothing.
+        let remove = ShardCommand::RemoveManifestOwner {
+            tenant_id: 1,
+            manifest,
+        }
+        .encode()
+        .unwrap();
+        sm.apply(2, LeaderTerm(1), &remove);
+        assert!(!sm.shard_log().manifest_owned(1, &manifest));
+        assert_eq!(apply(&mut sm, 3), (0, 2, 0));
+        assert!(!sm.shard_log().manifest_owned(1, &manifest));
+
+        // The owner set is v2 state: a v1 shard refuses the claiming create and makes the other.
+        let mut v1 = ShardStateMachine::with_versions(7, SHARD_SM_VERSION_V2, SHARD_SM_VERSION_V1);
+        assert_eq!(apply(&mut v1, 1), (1, 0, 1));
+        assert!(!v1.shard_log().manifest_owned(1, &manifest));
+        assert!(v1.shard_log().job(JobId::new(7, 2)).is_none());
     }
 
     #[test]
@@ -1992,6 +2149,7 @@ mod tests {
         let owner_cmd = ShardCommand::ManifestOwner {
             job_id: job,
             manifest: [0xE1; 32],
+            capture_incarnation: 1,
         }
         .encode()
         .unwrap();
@@ -2089,6 +2247,7 @@ mod tests {
         let owner_cmd = ShardCommand::ManifestOwner {
             job_id: JobId::new(7, 1),
             manifest: [0xF2; 32],
+            capture_incarnation: 1,
         }
         .encode()
         .unwrap();
@@ -2150,6 +2309,7 @@ mod tests {
             ShardCommand::ManifestOwner {
                 job_id: job,
                 manifest: [0xE1; 32],
+                capture_incarnation: 1,
             },
             ShardCommand::Exit {
                 record: moved,

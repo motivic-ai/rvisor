@@ -7,7 +7,7 @@
 //!   Raft §6 dynamic membership changes, and log compaction / `InstallSnapshot`).
 //! - [`wal`]: Dedicated async group-commit WAL writer thread + atomic snapshot
 //!   persistence (`RVLW` / `RVLS` CRC-32 framed format).
-//! - [`wire`] & [`transport`]: Stream-safe `RVRF` v2 binary wire framing and
+//! - [`wire`] & [`transport`]: Stream-safe `RVRF` v3 binary wire framing and
 //!   persistent `TCP_NODELAY` transport with bounded per-peer outbound queues.
 //! - [`node`]: Generic reusable [`RaftNode<S>`] and [`ReplicatedLog`] trait shared
 //!   across request-log shards (C1), worker membership (C0), and volumes (M9).

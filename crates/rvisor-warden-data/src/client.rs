@@ -158,9 +158,7 @@ impl WardenDataClient {
         let sock_timeout = timeout.map(|d| d.max(Duration::from_micros(1)));
         stream.set_read_timeout(sock_timeout)?;
         stream.set_write_timeout(sock_timeout)?;
-        let mut endpoint = RingPair::attach_from_peer(&stream, 0)?;
-        endpoint.tx_mut().set_spin_policy(spin_policy);
-        endpoint.rx_mut().set_spin_policy(spin_policy);
+        let endpoint = RingPair::attach_from_peer(&stream, spin_policy)?;
         let _ = stream.set_read_timeout(None);
         let _ = stream.set_write_timeout(None);
         drop(stream);

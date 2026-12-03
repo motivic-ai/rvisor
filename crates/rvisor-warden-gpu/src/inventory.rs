@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 
 use rvisor_protocol::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
 
+#[cfg(target_os = "linux")]
+use rvisor_warden_gpuio::nv_query::{MigMode, QueriedNvidiaGpu};
+
 use crate::nvidia::GpuUuid;
 use crate::scrub::GpuSlotKey;
 
@@ -78,8 +81,18 @@ pub struct GpuReadError {
     pub error: String,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DriverCardDetails {
+    mig_mode: Option<MigMode>,
+    /// The driver's card at this minor has another PCI address or UUID than procfs gives.
+    mismatch: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NvidiaHost {
+    #[cfg(target_os = "linux")]
+    driver_details: BTreeMap<u32, DriverCardDetails>,
     pub driver_version: String,
     /// GPUs ordered by device minor.
     pub gpus: Vec<NvidiaGpu>,
@@ -284,6 +297,8 @@ fn nvidia_host(root: &Path, majors: &BTreeMap<String, u32>) -> io::Result<Option
 
     let uvm_major = majors.get("nvidia-uvm").copied();
     Ok(Some(NvidiaHost {
+        #[cfg(target_os = "linux")]
+        driver_details: BTreeMap::new(),
         driver_version,
         gpus,
         gpu_errors,
@@ -341,14 +356,18 @@ impl NvidiaHost {
 
     /// Returns all schedulable GPU or MIG slots on this host in deterministic order.
     ///
-    /// Excluded GPUs and GPUs without a readable UUID are skipped (fail-closed).
+    /// Excluded GPUs, GPUs without a readable procfs UUID, and GPUs whose minor the driver's
+    /// last query gave another PCI address or UUID are skipped.
     /// For each remaining GPU:
     /// - If complete MIG slots (both GI and CI access capabilities) are present, one
     ///   [`GpuSlotKey`] is emitted per [`MigSlot`].
     /// - If MIG instance capabilities (`gpu<minor>/mig/gi*`) exist without any complete
     ///   GI+CI pair (e.g., a GI without a CI or orphan CI caps), zero slots are emitted
     ///   (fail-closed; never falls back to a whole-GPU slot).
-    /// - Otherwise one whole-GPU [`GpuSlotKey`] is emitted.
+    /// - Otherwise one whole-GPU [`GpuSlotKey`] is emitted unless MIG is enabled or changing.
+    ///
+    /// A remaining GPU whose mode the last driver query did not read keeps the capability
+    /// rules alone.
     pub fn assignable_slots(&self) -> Vec<GpuSlotKey> {
         let mut slots = Vec::new();
         for gpu in &self.gpus {
@@ -358,6 +377,19 @@ impl NvidiaHost {
             let Some(uuid) = gpu.uuid else {
                 continue;
             };
+            #[cfg(target_os = "linux")]
+            if let Some(details) = self.driver_details.get(&gpu.device.minor)
+                && (details.mismatch
+                    || (gpu.mig_slots.is_empty()
+                        && matches!(
+                            details.mig_mode,
+                            Some(
+                                MigMode::Enabled | MigMode::EnablePending | MigMode::DisablePending
+                            )
+                        )))
+            {
+                continue;
+            }
             if !gpu.mig_slots.is_empty() {
                 for mig in &gpu.mig_slots {
                     slots.push(GpuSlotKey::mig_slice(
@@ -374,13 +406,16 @@ impl NvidiaHost {
         slots
     }
 
-    /// Enriches discovered GPUs with NVIDIA RM `rm_gpu_id` and `vram_bytes` by querying
+    /// Enriches discovered GPUs with the RM id, VRAM, UUID check and MIG mode by querying
     /// `/dev/nvidiactl` and `/dev/nvidia<minor>` on Linux.
     ///
     /// Returns the number of GPUs matched from `NV_ESC_CARD_INFO`. If `/dev/nvidiactl`
     /// is absent or inaccessible (`NotFound` / `PermissionDenied`), or on non-Linux hosts,
     /// returns `Ok(0)` cleanly; other I/O errors (such as `ENOTTY` on a non-device file)
     /// are returned as `Err` so callers can treat driver enrichment as non-fatal if desired.
+    ///
+    /// A query that runs replaces what the one before recorded for [`Self::assignable_slots`];
+    /// one that does not run (`Ok(0)` for a missing node, or `Err`) leaves it.
     ///
     /// Note: on hosts without persistence mode enabled, opening each `/dev/nvidia<minor>`
     /// triggers a full GPU initialization and teardown (seconds per GPU on GSP cards).
@@ -406,6 +441,16 @@ impl NvidiaHost {
             Err(err) => return Err(err),
         };
 
+        Ok(self.record_driver_details(queried))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn record_driver_details(&mut self, queried: Vec<QueriedNvidiaGpu>) -> usize {
+        self.driver_details.clear();
+        let mismatch = DriverCardDetails {
+            mig_mode: None,
+            mismatch: true,
+        };
         let mut enriched = 0usize;
         for entry in queried {
             let Some(gpu) = self
@@ -418,13 +463,30 @@ impl NvidiaHost {
             if !gpu.bus_location.is_empty()
                 && !gpu.bus_location.eq_ignore_ascii_case(&entry.bus_location())
             {
+                self.driver_details
+                    .insert(entry.minor_number, mismatch.clone());
                 continue;
             }
+            let uuid_mismatch = gpu.uuid.is_some_and(|uuid| {
+                entry.uuid_binary.is_some_and(|bytes| bytes != uuid.0)
+                    || entry
+                        .uuid_ascii
+                        .as_deref()
+                        .and_then(parse_gpu_uuid)
+                        .is_some_and(|ascii| ascii != uuid)
+            });
+            self.driver_details.insert(
+                entry.minor_number,
+                DriverCardDetails {
+                    mig_mode: entry.mig_mode,
+                    mismatch: uuid_mismatch,
+                },
+            );
             gpu.rm_gpu_id = Some(entry.gpu_id);
             gpu.vram_bytes = entry.vram_bytes;
             enriched += 1;
         }
-        Ok(enriched)
+        enriched
     }
 
     /// Non-Linux stub for [`Self::populate_driver_details`]; always returns `Ok(0)`.
@@ -638,4 +700,157 @@ fn parse_gpu_information(root: &Path, text: &str) -> io::Result<NvidiaGpu> {
         caps: Vec::new(),
         mig_slots: Vec::new(),
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A fresh directory under the system's temporary one, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            loop {
+                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("rvisor-inventory-unit-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => panic!("create {}: {e}", dir.display()),
+                }
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn inventory() -> (NvidiaHost, QueriedNvidiaGpu) {
+        let uuid = GpuUuid([7; 16]);
+        let query = QueriedNvidiaGpu {
+            minor_number: 3,
+            gpu_id: 0x300,
+            pci_domain: 0,
+            pci_bus: 3,
+            pci_slot: 0,
+            pci_function: 0,
+            vram_bytes: None,
+            uuid_ascii: Some(uuid.to_string()),
+            uuid_binary: Some(uuid.0),
+            mig_mode: None,
+        };
+        let device = DeviceNode {
+            path: "dev/nvidia3".into(),
+            major: NVIDIA_MAJOR,
+            minor: 3,
+            present: true,
+        };
+        let gpu = NvidiaGpu {
+            bus_location: query.bus_location(),
+            model: "test".into(),
+            uuid: Some(uuid),
+            pci_vendor_id: None,
+            pci_device_id: None,
+            pci_subsystem_vendor_id: None,
+            pci_subsystem_device_id: None,
+            vram_bytes: None,
+            rm_gpu_id: None,
+            excluded: false,
+            device,
+            caps: Vec::new(),
+            mig_slots: Vec::new(),
+        };
+        let host = NvidiaHost {
+            driver_details: BTreeMap::new(),
+            driver_version: "615.71.09".into(),
+            gpus: vec![gpu],
+            gpu_errors: Vec::new(),
+            control: DeviceNode {
+                path: "dev/nvidiactl".into(),
+                major: NVIDIA_MAJOR,
+                minor: NVIDIA_CTL_MINOR,
+                present: true,
+            },
+            uvm: None,
+            uvm_tools: None,
+            caps: Vec::new(),
+        };
+        (host, query)
+    }
+
+    #[test]
+    fn whole_card_slots_follow_driver_mig_mode() {
+        let (mut host, mut query) = inventory();
+        let whole = GpuSlotKey::whole_gpu(3, GpuUuid([7; 16]));
+        assert_eq!(host.assignable_slots(), [whole]);
+        for (mode, allowed) in [
+            (Some(MigMode::Enabled), false),
+            (Some(MigMode::EnablePending), false),
+            (Some(MigMode::DisablePending), false),
+            (Some(MigMode::Disabled), true),
+            (Some(MigMode::Unsupported), true),
+            (Some(MigMode::Unknown(99)), true),
+            (None, true),
+        ] {
+            query.mig_mode = mode;
+            assert_eq!(host.record_driver_details(vec![query.clone()]), 1);
+            let expected = if allowed { vec![whole] } else { vec![] };
+            assert_eq!(host.assignable_slots(), expected, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn driver_uuid_mismatch_skips_whole_card_and_slices() {
+        let (mut host, mut query) = inventory();
+        query.uuid_binary = Some([8; 16]);
+        host.record_driver_details(vec![query.clone()]);
+        assert!(host.assignable_slots().is_empty());
+
+        let cap = host.gpus[0].device.clone();
+        host.gpus[0].mig_slots.push(MigSlot {
+            gi_id: 1,
+            ci_id: 2,
+            gi_cap: cap.clone(),
+            ci_cap: cap,
+        });
+        query.uuid_binary = None;
+        query.uuid_ascii = Some(GpuUuid([8; 16]).to_string());
+        query.mig_mode = Some(MigMode::Enabled);
+        host.record_driver_details(vec![query.clone()]);
+        assert!(host.assignable_slots().is_empty());
+
+        query.uuid_ascii = Some(GpuUuid([7; 16]).to_string());
+        host.record_driver_details(vec![query]);
+        assert_eq!(
+            host.assignable_slots(),
+            [GpuSlotKey::mig_slice(3, GpuUuid([7; 16]), 1, 2)]
+        );
+    }
+
+    #[test]
+    fn a_refresh_replaces_the_driver_table_and_a_pci_conflict_vetoes_the_minor() {
+        let (mut host, mut query) = inventory();
+        let whole = GpuSlotKey::whole_gpu(3, GpuUuid([7; 16]));
+        query.mig_mode = Some(MigMode::Enabled);
+        assert_eq!(host.record_driver_details(vec![query.clone()]), 1);
+        assert!(host.assignable_slots().is_empty());
+        assert_eq!(host.record_driver_details(Vec::new()), 0);
+        assert_eq!(host.assignable_slots(), [whole]);
+
+        query.mig_mode = Some(MigMode::Disabled);
+        query.pci_bus = 4;
+        assert_eq!(host.record_driver_details(vec![query]), 0);
+        assert!(host.assignable_slots().is_empty());
+
+        let dir = TempDir::new();
+        host.control.path = dir.0.join("nvidiactl");
+        assert_eq!(host.populate_driver_details().unwrap(), 0);
+        assert!(host.assignable_slots().is_empty());
+    }
 }

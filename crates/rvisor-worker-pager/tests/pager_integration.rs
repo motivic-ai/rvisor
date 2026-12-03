@@ -7,7 +7,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex, mpsc};
+use std::sync::{Arc, Barrier, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -56,6 +56,11 @@ impl Drop for TempDir {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
+
+/// A child that another test spawns holds copies of this process's descriptors until it execs, and
+/// with them the shared lock on a blob file a test has just closed, so an eviction leaves that blob.
+/// A spawn takes this for writing; a test that asserts an eviction holds it for reading throughout.
+static SPAWN_LOCK: RwLock<()> = RwLock::new(());
 
 fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
     let mut out = vec![0u8; len];
@@ -458,6 +463,7 @@ fn demo_3_working_set_record_envelope_and_cold_prefetch() {
 
 #[test]
 fn demo_4_restart_presence_recovery_pin_redeclare_and_budget_eviction() {
+    let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("demo4");
     let store_dir = tmp.path().join("store");
     let cache_dir = tmp.path().join("cache");
@@ -662,6 +668,7 @@ fn budget_cfg(cache_dir: &Path, max_cache_bytes: u64) -> PagerConfig {
 
 #[test]
 fn held_blobs_may_exceed_budget_until_their_descriptors_close() {
+    let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("held-over-budget");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let blobs: Vec<BlobId> = (0..3)
@@ -937,6 +944,7 @@ fn a_job_charge_outlives_its_session_and_ends_with_its_registration() {
 
 #[test]
 fn a_cache_file_is_charged_once_and_its_successor_again() {
+    let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("job-bound-refetch");
     let cache_dir = tmp.path().join("cache");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
@@ -1019,6 +1027,7 @@ fn tiny_blobs_cost_a_fetch_unit_each() {
 
 #[test]
 fn flock_facts_the_pager_relies_on() {
+    let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("flock-facts");
     let path = tmp.path().join("f");
     fs::write(&path, b"x").unwrap();
@@ -1065,6 +1074,7 @@ fn flock_facts_the_pager_relies_on() {
 
 #[test]
 fn a_job_locking_its_descriptor_stalls_no_other_job() {
+    let _no_spawn = SPAWN_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("flock-ex");
     let store: Arc<dyn PagerBlobStore> = Arc::new(MemoryStore::new());
     let blob = half_mib_blobs(store.as_ref(), 1, 0x60)[0];
@@ -1153,6 +1163,7 @@ struct LeaseHolder {
 
 impl LeaseHolder {
     fn spawn(file: File, args: &[&str]) -> (Self, String) {
+        let spawning = SPAWN_LOCK.write().unwrap_or_else(|e| e.into_inner());
         let mut child = Command::new("python3")
             .args(["-I", "-c", LEASE_HOLDER])
             .args(args)
@@ -1161,6 +1172,7 @@ impl LeaseHolder {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn python3");
+        drop(spawning);
         let mut line = String::new();
         BufReader::new(child.stderr.take().unwrap())
             .read_line(&mut line)
@@ -2436,6 +2448,18 @@ fn review_fixes_rvfb_magic_raw_blob_truncated_framed_and_peer_disconnect() {
     let raw_rvfb_id = hash_data(&raw_rvfb);
     store.put(&raw_rvfb_id, &raw_rvfb).unwrap();
 
+    // 1b. Raw blob whose content is a whole, valid frame of other bytes (no sidecar): a file a
+    //     guest wrote. Its id is the digest of these bytes, not of what the frame decodes to.
+    let (_, _, nested) = encode_framed(
+        BlobClass::Data,
+        &deterministic_bytes(64 * 1024, 0x55),
+        DEFAULT_LEAF_SIZE,
+        Codec::Lz4,
+    )
+    .unwrap();
+    let nested_id = hash_data(&nested);
+    store.put(&nested_id, &nested).unwrap();
+
     // 2. Genuine RVFB framed blob for truncated-range testing.
     let framed_plain = deterministic_bytes(256 * 1024, 0x44);
     let (framed_id, _, framed_bytes) = encode_framed(
@@ -2464,6 +2488,9 @@ fn review_fixes_rvfb_magic_raw_blob_truncated_framed_and_peer_disconnect() {
     let res = client.resolve_blob(raw_rvfb_id, 0, 1024).unwrap();
     assert_eq!(res.total_len, raw_rvfb.len() as u64);
     assert_eq!(read_at_exact(&res.file, 0, raw_rvfb.len()), raw_rvfb);
+    let res = client.resolve_blob(nested_id, 0, 1024).unwrap();
+    assert_eq!(res.total_len, nested.len() as u64);
+    assert_eq!(read_at_exact(&res.file, 0, nested.len()), nested);
 
     // Truncated upstream framed range returns VerificationFailed (never panics).
     store.truncate_after_header.store(true, Ordering::Relaxed);
@@ -2506,6 +2533,9 @@ fn review_fixes_rvfb_magic_raw_blob_truncated_framed_and_peer_disconnect() {
     let res2 = client2.resolve_blob(raw_rvfb_id, 0, 1024).unwrap();
     assert_eq!(res2.total_len, raw_rvfb.len() as u64);
     assert_eq!(read_at_exact(&res2.file, 0, raw_rvfb.len()), raw_rvfb);
+    let res2 = client2.resolve_blob(nested_id, 0, 1024).unwrap();
+    assert_eq!(res2.total_len, nested.len() as u64);
+    assert_eq!(read_at_exact(&res2.file, 0, nested.len()), nested);
 }
 
 #[test]
@@ -2518,8 +2548,8 @@ fn pager_client_applies_spin_budget_on_connect_and_reconnect() {
 
     // `default_pager_ring_config` stays at the ring crate's default iteration spin.
     let default_cfg = default_pager_ring_config();
-    assert_eq!(default_cfg.req.spin_iters, DEFAULT_SPIN_ITERS);
-    assert_eq!(default_cfg.resp.spin_iters, DEFAULT_SPIN_ITERS);
+    assert_eq!(default_cfg.req.spin, SpinPolicy::Iters(DEFAULT_SPIN_ITERS));
+    assert_eq!(default_cfg.resp.spin, SpinPolicy::Iters(DEFAULT_SPIN_ITERS));
 
     let tmp = TempDir::new("client-spin-budget");
     let sock_path = tmp.path().join("pager.sock");

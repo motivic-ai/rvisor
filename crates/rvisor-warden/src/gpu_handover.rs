@@ -1068,10 +1068,7 @@ mod tests {
     }
 
     fn init_test_vfs() -> (Arc<Vfs>, RegisteredThread, MemFs) {
-        static HOST: std::sync::OnceLock<rvisor_kernel_platform::host::PortableHost> =
-            std::sync::OnceLock::new();
-        let host = HOST.get_or_init(rvisor_kernel_platform::host::PortableHost::new);
-        let _ = rvisor_kernel_core::init_host(host);
+        let _ = crate::runtime::ensure_host_initialized();
         let q = QuiescenceDomain::new();
         let vfs = Vfs::new(Arc::clone(&q)).unwrap();
         let thread = q.register();

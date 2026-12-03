@@ -1323,7 +1323,12 @@ impl SharedShardLog {
     }
 
     /// Record `manifest` as a snapshot of `job_id`, owned by the job's tenant (idempotent).
-    pub fn record_manifest_owner(&self, job_id: JobId, manifest: Digest) -> Result<(), LogError> {
+    pub fn record_manifest_owner(
+        &self,
+        job_id: JobId,
+        manifest: Digest,
+        capture_incarnation: u64,
+    ) -> Result<(), LogError> {
         let mut solo = self.acquire_solo_write();
         let mut wal_guard = self.lock_wal();
         if let Some(wal) = wal_guard.as_ref() {
@@ -1334,7 +1339,7 @@ impl SharedShardLog {
             let term = guard.log.leader_term();
             guard
                 .log
-                .prepare_record_manifest_owner(term, job_id, manifest)?
+                .prepare_record_manifest_owner(term, job_id, manifest, capture_incarnation)?
         };
         let Some(rec) = rec else {
             return Ok(());
@@ -1553,14 +1558,16 @@ impl SharedShardLog {
             ControlMessage::LiveJobRoots => ControlMessage::LiveJobRootsReply {
                 roots: self.live_job_roots(),
             },
-            ControlMessage::RecordManifestOwner { job_id, manifest } => {
-                ControlMessage::RecordManifestOwnerReply {
-                    error: self
-                        .record_manifest_owner(job_id, manifest)
-                        .err()
-                        .map(|e| e.to_string()),
-                }
-            }
+            ControlMessage::RecordManifestOwner {
+                job_id,
+                manifest,
+                capture_incarnation,
+            } => ControlMessage::RecordManifestOwnerReply {
+                error: self
+                    .record_manifest_owner(job_id, manifest, capture_incarnation)
+                    .err()
+                    .map(|e| e.to_string()),
+            },
             ControlMessage::ManifestOwned {
                 tenant_id,
                 manifest,
@@ -2509,8 +2516,13 @@ impl LogClient {
         &mut self,
         job_id: JobId,
         manifest: Digest,
+        capture_incarnation: u64,
     ) -> Result<Result<(), String>, RpcError> {
-        match self.round_trip(&ControlMessage::RecordManifestOwner { job_id, manifest })? {
+        match self.round_trip(&ControlMessage::RecordManifestOwner {
+            job_id,
+            manifest,
+            capture_incarnation,
+        })? {
             ControlMessage::RecordManifestOwnerReply { error } => Ok(error.map_or(Ok(()), Err)),
             _ => Err(RpcError::Wire(WireError::InvalidField(
                 "record_manifest_owner_reply",
@@ -2663,6 +2675,7 @@ mod group_commit_tests {
             environment_id: 0,
             mesh_ids: [0; 4],
             attribution_id: [0; 16],
+            origin_request_id: [0; 16],
         }
     }
 
@@ -4326,7 +4339,7 @@ mod group_commit_tests {
         // WAL must be poisoned for subsequent group-commit and solo writes.
         let post_create = shared.append_create(Some(LeaderTerm(1)), make_create(99), 300);
         let post_exit = shared.append_exit_with_result(LeaderTerm(1), moved_exit, Some(m2));
-        let post_owner = shared.record_manifest_owner(job_id, [0x88; 32]);
+        let post_owner = shared.record_manifest_owner(job_id, [0x88; 32], 1);
         assert_poisoned_io(&post_create, "append_create after stop-exit panic");
         assert_poisoned_io(&post_exit, "append_exit after stop-exit panic");
         assert_poisoned_io(&post_owner, "record_manifest_owner after stop-exit panic");
@@ -4711,7 +4724,7 @@ mod group_commit_tests {
             .advance_leader_term(LeaderTerm(2))
             .expect("advance_leader_term");
         shared
-            .record_manifest_owner(job_id, [0x77; 32])
+            .record_manifest_owner(job_id, [0x77; 32], 1)
             .expect("record_manifest_owner");
         assert!(
             shared

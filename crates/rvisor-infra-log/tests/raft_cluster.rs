@@ -108,6 +108,7 @@ fn make_request(
         environment_id: 0,
         mesh_ids: [0; 4],
         attribution_id: [0; 16],
+        origin_request_id: [0; 16],
     }
 }
 
@@ -1537,7 +1538,7 @@ fn a_fresh_group_of_current_voters_refuses_a_learner_that_supports_less() {
         ref other => panic!("expected Created, got {other:?}"),
     };
     leader
-        .record_manifest_owner(job_id, [0xCD; 32])
+        .record_manifest_owner(job_id, [0xCD; 32], 1)
         .expect("an owner record on the group of four");
     let target = leader.commit_index();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1626,7 +1627,7 @@ fn a_group_grown_from_one_voter_holds_the_same_jobs_on_every_voter() {
         ))
         .expect("place job");
     leader
-        .record_manifest_owner(job_id, [0xAB; 32])
+        .record_manifest_owner(job_id, [0xAB; 32], 1)
         .expect("owner record");
     let stop = ExitRecord {
         record_version: RECORD_VERSION,
@@ -1841,7 +1842,7 @@ fn a_fresh_group_of_three_voters_starts_at_its_supported_version_and_keeps_it_ac
         .expect("place job 1");
     let before_owner = leader1.commit_index();
     leader1
-        .record_manifest_owner(job1, [0xAA; 32])
+        .record_manifest_owner(job1, [0xAA; 32], 1)
         .expect("record_manifest_owner on leader1");
     assert_eq!(
         leader1.commit_index(),
@@ -1928,7 +1929,7 @@ fn a_fresh_group_of_three_voters_starts_at_its_supported_version_and_keeps_it_ac
         ))
         .expect("place job 2");
     leader2
-        .record_manifest_owner(job2, [0xBB; 32])
+        .record_manifest_owner(job2, [0xBB; 32], 1)
         .expect("record_manifest_owner on leader2 after failover");
     let stop2 = ExitRecord {
         record_version: RECORD_VERSION,
@@ -1949,6 +1950,85 @@ fn a_fresh_group_of_three_voters_starts_at_its_supported_version_and_keeps_it_ac
 
     for (_, n) in nodes {
         n.shutdown();
+    }
+}
+
+#[test]
+fn first_create_that_claims_its_manifest_on_a_fresh_three_voter_shard_is_accepted() {
+    for packed in [false, true] {
+        let shard_id: ShardId = 21;
+        let cluster = ShardCluster::start_3node("first-claim", shard_id, WalDurability::Fdatasync);
+        let now_ms = now_unix_ms();
+        cluster
+            .wait_for_leader(Duration::from_secs(5), None)
+            .expect("leader");
+        // The group starts at its supported version, so the claim is its first record.
+        for (id, node) in &cluster.nodes {
+            assert_eq!(
+                node.applied_state_machine_version().unwrap(),
+                SHARD_SM_VERSION_V2,
+                "packed={packed}: voter {id} before the first record"
+            );
+        }
+
+        let mut claim = make_request(shard_id, 1, now_ms + 60_000, 0xC1);
+        claim.flags = claim.flags.with_claims_manifest(true);
+        let record = claim.encode().expect("encode the claim");
+
+        // A record that does not decode leaves no job and no claim behind it.
+        let mut malformed = record;
+        malformed[255] = 1;
+        let refused = cluster.with_leader(|l| {
+            l.append_packed_creates_timeout(now_ms, &malformed, Duration::from_secs(5))
+        });
+        assert!(
+            matches!(refused.items[0], CreateBatchItem::Error(_)),
+            "packed={packed}: {:?}",
+            refused.items[0]
+        );
+        let leader = cluster.current_leader().expect("leader");
+        cluster.wait_all_applied(&[1, 2, 3], leader.commit_index(), Duration::from_secs(10));
+        for (id, node) in &cluster.nodes {
+            let state = node.snapshot_state().unwrap();
+            assert_eq!(state.job_count(), 0, "packed={packed}: voter {id}");
+            assert!(
+                !state.manifest_owned(claim.tenant_id, &claim.manifest_digest),
+                "packed={packed}: voter {id} holds a claim from a record that did not decode"
+            );
+        }
+
+        let append = |l: &ReplicatedShardLog| {
+            if packed {
+                l.append_packed_creates_timeout(now_ms, &record, Duration::from_secs(5))
+            } else {
+                l.append_creates(now_ms, vec![claim])
+            }
+        };
+        let first = cluster.with_leader(append);
+        let CreateBatchItem::Created(job_id) = first.items[0] else {
+            panic!("packed={packed}: {:?}", first.items[0]);
+        };
+        let retry = cluster.with_leader(append);
+        assert_eq!(
+            retry.items[0],
+            CreateBatchItem::Deduplicated(job_id),
+            "packed={packed}"
+        );
+
+        let leader = cluster.current_leader().expect("leader");
+        cluster.wait_all_applied(&[1, 2, 3], leader.commit_index(), Duration::from_secs(10));
+        for (id, node) in &cluster.nodes {
+            let state = node.snapshot_state().unwrap();
+            assert_eq!(state.job_count(), 1, "packed={packed}: voter {id}");
+            assert!(
+                state.manifest_owned(claim.tenant_id, &claim.manifest_digest),
+                "packed={packed}: voter {id} does not hold the claim"
+            );
+            assert!(
+                !state.manifest_owned(claim.tenant_id ^ 1, &claim.manifest_digest),
+                "packed={packed}: voter {id} gave the claim to another tenant"
+            );
+        }
     }
 }
 
@@ -2079,7 +2159,7 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
 
     // Earlier live snapshot M1 recorded by API.
     leader
-        .record_manifest_owner(job_id, m1)
+        .record_manifest_owner(job_id, m1, 1)
         .expect("record live snapshot m1");
 
     // Stale epoch-1 Moved exit carrying a manifest is refused and does not record m_stale.
@@ -2145,7 +2225,7 @@ fn cluster_sandbox_moved_exit_with_manifest_replicates_to_followers_and_deduplic
 
     // A late live-snapshot owner record after exit records ownership without moving last_snapshot.
     leader
-        .record_manifest_owner(job_id, m_late)
+        .record_manifest_owner(job_id, m_late, 1)
         .expect("late record_manifest_owner after exit");
 
     let target_idx = leader.commit_index();
@@ -2282,7 +2362,9 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
             1_000,
         ))
         .expect("place inc 1");
-    leader.record_manifest_owner(job_id, m1).expect("record m1");
+    leader
+        .record_manifest_owner(job_id, m1, 1)
+        .expect("record m1");
     leader
         .append_exit(ExitRecord {
             record_version: RECORD_VERSION,
@@ -2308,16 +2390,58 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
     );
     resume_req.job_id = job_id;
     resume_req.manifest_digest = m1;
+    let missing = JobCreateRequest {
+        manifest_digest: [0; 32],
+        ..resume_req
+    };
+    let stopped = leader.snapshot_state().unwrap();
+    let foreign = JobCreateRequest {
+        tenant_id: resume_req.tenant_id + 1,
+        ..resume_req
+    };
+    let refused = leader
+        .append_creates(now_ms + 20, vec![missing, foreign])
+        .unwrap();
+    assert_eq!(refused.created_count, 0);
+    assert_eq!(
+        refused.items,
+        [
+            CreateBatchItem::Error(
+                rvisor_infra_log::LogError::ResumeMissingManifest(job_id).to_string()
+            ),
+            CreateBatchItem::Error(
+                rvisor_infra_log::LogError::ResumeTenantMismatch(job_id).to_string()
+            )
+        ]
+    );
+    let unchanged = leader.snapshot_state().unwrap();
+    assert_eq!(unchanged.log_index(), stopped.log_index());
+    assert_eq!(unchanged.job(job_id), stopped.job(job_id));
+
     let res2 = leader
         .append_creates(now_ms + 20, vec![resume_req])
         .expect("resume");
     assert_eq!(res2.created_count, 1);
+    assert_eq!(res2.items, [CreateBatchItem::Created(job_id)]);
+    let replay = leader
+        .append_creates(now_ms + 21, vec![missing, foreign])
+        .unwrap();
+    assert_eq!(
+        replay.items,
+        [
+            CreateBatchItem::Deduplicated(job_id),
+            CreateBatchItem::Deduplicated(job_id)
+        ]
+    );
 
     let idx_resumed = leader.commit_index();
     cluster.wait_all_applied(&[1, 2, 3], idx_resumed, Duration::from_secs(5));
     for id in [1u64, 2, 3] {
         let sm = cluster.nodes[&id].snapshot_state().expect("node snapshot");
         let entry = sm.job(job_id).expect("job replicated");
+        assert_eq!(sm.log_index(), stopped.log_index() + 1);
+        assert_eq!(entry.create_request.manifest_digest, m1);
+        assert_eq!(entry.create_request.tenant_id, resume_req.tenant_id);
         assert_eq!(
             (
                 entry.incarnation,
@@ -2341,7 +2465,9 @@ fn cluster_last_snapshot_incarnation_replicates_to_followers_and_survives_snapsh
             1_000,
         ))
         .expect("place inc 2");
-    leader.record_manifest_owner(job_id, m2).expect("record m2");
+    leader
+        .record_manifest_owner(job_id, m2, 2)
+        .expect("record m2");
     leader.compact(now_ms + 30).expect("compact");
 
     let idx_snap2 = leader.commit_index();
