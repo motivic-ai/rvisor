@@ -1,5 +1,7 @@
 //! A Vivid machine restored while its RAM image is only partly on the host, through the worker
-//! pager's planner and resolver over an in-process daemon, beside the local warm restore.
+//! pager's planner and resolver over an in-process daemon, beside the local warm restore. The
+//! `partial-prefetch` arm starts as `partial-cold` and, before it plans, fetches the ranges
+//! `restore_touched_ranges` gives for the state.
 //!
 //! `RVISOR_VIVID_FIXTURE=<dir> cargo bench -p rvisor-vivid --bench restore_partial`
 //!
@@ -50,17 +52,18 @@ mod bench {
     use rvisor_vivid::x86_64::{ConsoleConfig, MachineConfig, MachineExit, X86_64Machine};
     use rvisor_worker_pager::{
         PagerBlobStore, PagerClient, PagerConfig, PagerDaemon, RamRegion, RamRestoreCounters,
-        RamRestorePlan, RamRestoreResolver, SandboxRegistration,
+        RamRestorePlan, RamRestoreResolver, SandboxRegistration, fetch_image_ranges,
     };
 
     const MIB: u64 = 1 << 20;
     const TIMEOUT: Duration = Duration::from_secs(120);
     const HASH: &str = "value=$(/bin/busybox sha256sum /tmp/held)";
-    const ARMS: [&str; 4] = [
+    const ARMS: [&str; 5] = [
         "mapped",
         "partial-cold",
         "partial-replay",
         "partial-resident",
+        "partial-prefetch",
     ];
     type Span = (u64, u64);
 
@@ -539,19 +542,25 @@ mod bench {
         let mut live = None;
         let mut replay_calls = 0;
         let (mut plan_ms, mut prepare_ms) = (None, None);
+        let (mut prefetch_ms, mut prefetch_fetches) = (None, None);
         let start = Instant::now();
         let prepared = if let Some(mut client) = client {
+            if arm == "partial-prefetch" {
+                let touched = X86_64Machine::restore_touched_ranges(&s.state).unwrap();
+                fetch_image_ranges(&s.tree, &touched, &mut client).unwrap();
+                prefetch_ms = Some(ms(start.elapsed()));
+                prefetch_fetches = Some((s.store.counts()[0] - baseline[0]) as f64);
+            }
+            let t = Instant::now();
             let mut plan = RamRestorePlan::build(&s.tree, ram_bytes, &mut client).unwrap();
-            plan_ms = Some(ms(start.elapsed()));
-            let resident = arm == "partial-resident";
-            assert_eq!(
-                plan.resident_bytes(),
-                if resident { s.data_bytes } else { 0 }
-            );
-            assert_eq!(
-                plan.missing_bytes(),
-                if resident { 0 } else { s.data_bytes }
-            );
+            plan_ms = Some(ms(t.elapsed()));
+            let resident = plan.resident_bytes();
+            assert_eq!(resident + plan.missing_bytes(), s.data_bytes);
+            match arm {
+                "partial-resident" => assert_eq!(resident, s.data_bytes),
+                "partial-prefetch" => assert!(0 < resident && resident < s.data_bytes),
+                _ => assert_eq!(resident, 0),
+            }
             let missing = watch_ranges(&plan.missing_ranges(), &replay.placed);
             X86_64Machine::restore_partial(cfg, &s.state, &missing, |image| {
                 let t = Instant::now();
@@ -604,6 +613,14 @@ mod bench {
         };
         let restore = ms(start.elapsed());
         let restored = counters(live.as_ref(), &s.store, baseline, replay_calls);
+        if arm == "partial-prefetch" {
+            assert_eq!(
+                restored["demand_faults"],
+                Some(0.),
+                "prefetched restore faulted"
+            );
+            assert_eq!(restored["upstream_fetches"], prefetch_fetches);
+        }
         let mut guest = prepared.start().unwrap();
         assert_eq!(command(&mut guest, "reply", "value=$((20+22))"), "42");
         let reply = ms(start.elapsed());
@@ -616,6 +633,8 @@ mod bench {
         let first = counters(live.as_ref(), &s.store, baseline, replay_calls);
         let times: Metrics = [
             ("restore_ms", Some(restore)),
+            ("prefetch_ms", prefetch_ms),
+            ("prefetch_upstream_fetches", prefetch_fetches),
             ("plan_ms", plan_ms),
             ("prepare_ms", prepare_ms),
             ("first_reply_ms", Some(reply)),
@@ -751,12 +770,12 @@ mod bench {
                 .prefetch_range(*id, 0, meta.size)
                 .unwrap();
         }
-        let mut samples: [Vec<Metrics>; 4] = Default::default();
+        let mut samples: [Vec<Metrics>; 5] = Default::default();
         s.residency("before");
         for round in 0..trials {
             for pos in 0..ARMS.len() {
                 let idx = (round as usize + pos) % ARMS.len();
-                let fresh = matches!(idx, 1 | 2).then(|| Pager::new(&s));
+                let fresh = matches!(idx, 1 | 2 | 4).then(|| Pager::new(&s));
                 let pager = if idx == 3 {
                     Some(&resident)
                 } else {
