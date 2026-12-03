@@ -93,17 +93,21 @@ fn post_as(addr: SocketAddr, key: &str, body: &str) -> Resp {
 
 const ADMIN_KEY: &str = "inline-spec-admin";
 
-fn send(addr: SocketAddr, method: &str, path: &str, body: &str) -> Resp {
+fn send_as(addr: SocketAddr, key: &str, method: &str, path: &str, body: &str) -> Resp {
     let mut stream = TcpStream::connect(addr).expect("connect to API");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {ADMIN_KEY}\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(req.as_bytes()).expect("write request");
     read_response(stream)
+}
+
+fn send(addr: SocketAddr, method: &str, path: &str, body: &str) -> Resp {
+    send_as(addr, ADMIN_KEY, method, path, body)
 }
 
 fn get(addr: SocketAddr, path: &str) -> Resp {
@@ -367,6 +371,55 @@ fn a_function_revision_takes_what_its_replicas_run_as_a_sandbox_create_does() {
             400,
             "invalid_request",
         ),
+        (
+            "PATCH",
+            "/v1/functions/add",
+            r#"{"queue_object_id":10,"spec_digest":null,"image":"ubuntu","argv":["unique-null-patch"]}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"bad-tier","queue_object_id":11,"image":"ubuntu","argv":["unique-bad-tier"],"tier":"general"}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"bad-bounds","queue_object_id":11,"image":"ubuntu","argv":["unique-bad-bounds"],"min_replicas":2,"max_replicas":1}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"","queue_object_id":12,"image":"ubuntu","argv":["unique-bad-name"]}"#,
+            400,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/v1/functions",
+            r#"{"name":"add","queue_object_id":13,"image":"ubuntu","argv":["unique-dup-pool"]}"#,
+            409,
+            "already_exists",
+        ),
+        (
+            "PATCH",
+            "/v1/functions/does-not-exist",
+            r#"{"queue_object_id":14,"image":"ubuntu","argv":["unique-missing-pool"]}"#,
+            404,
+            "not_found",
+        ),
+        (
+            "PATCH",
+            "/v1/functions/add",
+            r#"{"image":"ubuntu","argv":["unique-no-new-queue"]}"#,
+            400,
+            "invalid_request",
+        ),
     ] {
         let r = send(addr, method, path, body);
         assert_eq!(
@@ -383,6 +436,32 @@ fn a_function_revision_takes_what_its_replicas_run_as_a_sandbox_create_does() {
     );
     let after = send(addr, "GET", "/v1/functions/add", "");
     assert!(digests(&after).contains(&second), "{}", after.body);
+
+    // Tenant key cannot pass a raw 66-hex blob id as `image` on POST /v1/functions.
+    let (tenants, tenant_key) = tenant_registry(TierQuota::new(100, 10, 1 << 20));
+    let tenant_stack = Stack::build(true, Some(ADMIN_KEY), Some(tenants), None);
+    let raw_id = tenant_stack.image_hex();
+    let tenant_raw = send_as(
+        tenant_stack.addr(),
+        &tenant_key,
+        "POST",
+        "/v1/functions",
+        &format!(
+            r#"{{"name":"raw-id","queue_object_id":15,"image":"{raw_id}","argv":["unique-tenant-raw"]}}"#
+        ),
+    );
+    assert_eq!(
+        (tenant_raw.status, tenant_raw.error()),
+        (400, Some("invalid_request")),
+        "{}",
+        tenant_raw.body
+    );
+    assert!(tenant_raw.body.contains("alias"), "{}", tenant_raw.body);
+    assert_eq!(
+        index_blobs(&tenant_stack.store),
+        0,
+        "refused tenant raw-id create stored a spec"
+    );
 
     let bare = Stack::start_with_key(false, Some(ADMIN_KEY));
     let r = send(
