@@ -542,9 +542,21 @@ pub fn poll_two(fd0: RawFd, fd1: RawFd) -> Result<(i16, i16)> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SendMode {
+    Retry,
+    Once,
+}
+
 /// Sends `[header, payload]` over an `AF_UNIX` `SOCK_STREAM` socket, attaching `fds`
 /// via `SCM_RIGHTS` on the first `sendmsg` call and setting `MSG_NOSIGNAL`.
-pub fn send_with_fds(sock_fd: RawFd, header: &[u8], payload: &[u8], fds: &[RawFd]) -> Result<()> {
+pub fn send_with_fds(
+    sock_fd: RawFd,
+    header: &[u8],
+    payload: &[u8],
+    fds: &[RawFd],
+    mode: SendMode,
+) -> Result<()> {
     if fds.len() > MAX_SCM_FDS {
         return Err(BrokerError::InvalidArgument(format!(
             "cannot send {} fds in one frame (max {MAX_SCM_FDS})",
@@ -637,7 +649,7 @@ pub fn send_with_fds(sock_fd: RawFd, header: &[u8], payload: &[u8], fds: &[RawFd
         let n = unsafe { libc::sendmsg(sock_fd, &msg, libc::MSG_NOSIGNAL) };
         if n < 0 {
             let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
+            if mode == SendMode::Retry && err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             if err.kind() == io::ErrorKind::BrokenPipe
@@ -650,7 +662,8 @@ pub fn send_with_fds(sock_fd: RawFd, header: &[u8], payload: &[u8], fds: &[RawFd
                 "sendmsg",
             ));
         }
-        if n == 0 {
+        // A second sendmsg would start a fresh SO_SNDTIMEO for a partial reply.
+        if n == 0 || (mode == SendMode::Once && n as usize != total_len) {
             return Err(BrokerError::Closed);
         }
         sent += n as usize;
