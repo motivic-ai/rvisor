@@ -5114,6 +5114,14 @@ impl DataService {
                 #[cfg(test)]
                 waiting.contended(entry.meta.object_id);
                 if Instant::now() >= deadline {
+                    #[cfg(test)]
+                    if let Some(hook) = abandoned::AT_READ_DEADLINE.take() {
+                        hook();
+                    }
+                    // The publisher may have marked the entry since the loop read it.
+                    if !self.creation_pending(entry) {
+                        break;
+                    }
                     return Err(DataError::Timeout(
                         "an object's creation is still being logged".into(),
                     ));
