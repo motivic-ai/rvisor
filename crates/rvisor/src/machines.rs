@@ -15,9 +15,9 @@ use rvisor_infra_ami::collect_linux_host_facts;
 use rvisor_infra_ami::{
     ARCH_AARCH64, ARCH_X86_64, AmiManifest, BinaryVersion, BootStageBudget, BootSummary, BootTrace,
     CloudProvider, CpuClassRequirement, HelloVerifyError, HillclimbPolicy, HillclimbReport,
-    HillclimbVerdict, HostHardwareFacts, MachineCatalogEntry, MachineCatalogSnapshot, MachineQuery,
-    MachineRegistry, StagePercentiles, SysfsProbePaths, VerifyTolerances, VersionRolloutWindow,
-    collect_host_hardware_facts, cpu_caps, evaluate_ami_candidate,
+    HillclimbVerdict, HostFeatures, HostHardwareFacts, MachineCatalogEntry, MachineCatalogSnapshot,
+    MachineQuery, MachineRegistry, StagePercentiles, SysfsProbePaths, VerifyTolerances,
+    VersionRolloutWindow, collect_host_hardware_facts, cpu_caps, evaluate_ami_candidate,
 };
 use rvisor_sdk::{JsonNumber, JsonObject, JsonValue, parse_json};
 
@@ -1465,6 +1465,27 @@ fn parse_manifest_json(val: &JsonValue, ctx: &str) -> Result<AmiManifest, Machin
         }
     };
 
+    let mut host_features = HostFeatures::NONE;
+    match obj.get("host_features") {
+        None | Some(JsonValue::Null) => {}
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                MachinesError::usage(format!(
+                    "{ctx}: `host_features` must be an array of strings"
+                ))
+            })?;
+            for item in arr {
+                let name = item.as_str().ok_or_else(|| {
+                    MachinesError::usage(format!("{ctx}: `host_features` entries must be strings"))
+                })?;
+                let feature = HostFeatures::from_name(name).ok_or_else(|| {
+                    MachinesError::usage(format!("{ctx}: unknown `host_features` entry `{name}`"))
+                })?;
+                host_features = host_features.with(feature);
+            }
+        }
+    }
+
     Ok(AmiManifest {
         ami_id,
         region,
@@ -1476,6 +1497,7 @@ fn parse_manifest_json(val: &JsonValue, ctx: &str) -> Result<AmiManifest, Machin
         kernel_cmdline,
         sysctl_profile,
         registry_digest,
+        host_features,
     })
 }
 

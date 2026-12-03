@@ -20,6 +20,37 @@ use crate::proto::{
     begin_frame, encode_ring_lagged_into, finish_frame,
 };
 
+// RVDR header + start, next, tail and count. The guest body has only next, tail and count.
+const FETCH_FIXED_LEN: usize = RVDR_HEADER_LEN + 28;
+fn check_fetch_size(
+    rvdr_len: usize,
+    count: usize,
+    frame_limit: usize,
+) -> Result<(), WorkerDataError> {
+    let guest_len = 20 + (rvdr_len - FETCH_FIXED_LEN) + 8 * count;
+    let guest_limit = frame_limit.min(crate::upstream::MAX_RVDT_FRAME_LEN);
+    if rvdr_len > frame_limit {
+        Err(WorkerDataError::MessageTooLarge {
+            len: rvdr_len,
+            max: frame_limit,
+        })
+    } else if guest_len > guest_limit {
+        Err(WorkerDataError::MessageTooLarge {
+            len: guest_len,
+            max: guest_limit,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn check_append_size(
+    item_len: usize,
+    frame_limit: usize,
+) -> Result<(), WorkerDataError> {
+    check_fetch_size(FETCH_FIXED_LEN + 4 + item_len, 1, frame_limit)
+}
+
 /// Result of a [`LocalRing::fetch`] call.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalRingFetch {
@@ -343,8 +374,33 @@ impl LocalRing {
         max_bytes: u32,
         max_frame_bytes: usize,
     ) -> Result<(), WorkerDataError> {
+        self.fetch_from_into_rvdr_frame(
+            tx_buf,
+            version,
+            req_id,
+            job_id,
+            reader_id,
+            u64::MAX,
+            max_items,
+            max_bytes,
+            max_frame_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fetch_from_into_rvdr_frame(
+        &self,
+        tx_buf: &mut Vec<u8>,
+        version: u16,
+        req_id: u64,
+        job_id: JobId,
+        reader_id: u64,
+        from_seq: u64,
+        max_items: u32,
+        max_bytes: u32,
+        max_frame_bytes: usize,
+    ) -> Result<(), WorkerDataError> {
         // Fixed header (20) + start_seq (8) + next_seq (8) + tail_seq (8) + count (4) = 48 bytes.
-        const FETCH_FIXED_LEN: usize = RVDR_HEADER_LEN + 28;
         if max_frame_bytes < FETCH_FIXED_LEN {
             return Err(WorkerDataError::MessageTooLarge {
                 len: FETCH_FIXED_LEN,
@@ -353,7 +409,25 @@ impl LocalRing {
         }
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let cursor = guard.reader_cursor_or_earliest(job_id, reader_id)?;
+        let key = (job_id, reader_id);
+        let stored = guard.readers.get(&key).copied();
+        if stored.is_none() && guard.readers.len() >= guard.max_readers {
+            return Err(WorkerDataError::InvalidRequest(format!(
+                "ring reader limit {} reached",
+                guard.max_readers
+            )));
+        }
+        let cursor = if from_seq == u64::MAX {
+            stored.unwrap_or(guard.earliest_seq)
+        } else {
+            from_seq
+        };
+        if cursor > guard.tail_seq {
+            return Err(WorkerDataError::InvalidRequest(format!(
+                "cannot seek cursor {cursor} past tail_seq {}",
+                guard.tail_seq
+            )));
+        }
         if cursor < guard.earliest_seq {
             return encode_ring_lagged_into(
                 tx_buf,
@@ -395,13 +469,9 @@ impl LocalRing {
                 let slot = &guard.slots[(seq % cap_u64) as usize];
                 let needed = 4usize.saturating_add(slot.len());
                 let next_len = tx_buf.len().saturating_add(needed);
-                if next_len > max_frame_bytes {
+                if let Err(err) = check_fetch_size(next_len, count as usize + 1, max_frame_bytes) {
                     if count == 0 {
-                        // Single entry itself exceeds hard frame cap; report MessageTooLarge cleanly.
-                        return Err(WorkerDataError::MessageTooLarge {
-                            len: next_len,
-                            max: max_frame_bytes,
-                        });
+                        return Err(err);
                     }
                     break;
                 }
@@ -418,8 +488,8 @@ impl LocalRing {
                 seq = seq.saturating_add(1);
                 count += 1;
             }
-            guard.readers.insert((job_id, reader_id), seq);
         }
+        guard.readers.insert(key, seq);
 
         tx_buf[28..36].copy_from_slice(&seq.to_le_bytes());
         tx_buf[44..48].copy_from_slice(&count.to_le_bytes());

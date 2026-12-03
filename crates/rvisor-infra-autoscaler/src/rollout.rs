@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use rvisor_protocol::{Digest, WorkerId};
+use rvisor_protocol::{Digest, WorkerId, format_worker_id};
 
 use crate::cloud::CloudInstanceId;
 use crate::error::AutoscalerError;
@@ -328,7 +328,8 @@ impl RolloutController {
                 self.failed_workers.insert(worker_id);
                 self.attempted_workers.insert(worker_id);
                 self.record_real_failure(format!(
-                    "worker {worker_id} health check failed on target build: {reason}"
+                    "worker {} health check failed on target build: {reason}",
+                    format_worker_id(worker_id)
                 ));
                 EventClassification::RealFailure
             }
@@ -344,7 +345,8 @@ impl RolloutController {
                 self.failed_workers.insert(worker_id);
                 self.attempted_workers.insert(worker_id);
                 self.record_real_failure(format!(
-                    "worker {worker_id} crashed on target build with exit code {exit_code}"
+                    "worker {} crashed on target build with exit code {exit_code}",
+                    format_worker_id(worker_id)
                 ));
                 EventClassification::RealFailure
             }

@@ -15,10 +15,10 @@ use super::error::WardenDataError;
 pub const WORKER_DATA_MAGIC: [u8; 4] = *b"RVDR";
 
 /// Current `RVDR` wire protocol version.
-pub const WORKER_DATA_PROTO_VERSION: u16 = 2;
+pub const WORKER_DATA_PROTO_VERSION: u16 = 3;
 
 /// Oldest `RVDR` wire protocol version supported.
-pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 2;
+pub const MIN_WORKER_DATA_PROTO_VERSION: u16 = 3;
 
 /// Fixed byte length of the `RVDR` frame header.
 pub const RVDR_HEADER_LEN: usize = 20;
@@ -51,6 +51,7 @@ pub const STATUS_UNAUTHORIZED: u16 = 7;
 pub const STATUS_UPSTREAM_UNAVAILABLE: u16 = 8;
 pub const STATUS_MESSAGE_TOO_LARGE: u16 = 9;
 pub const STATUS_INTERNAL: u16 = 10;
+pub const STATUS_OUTCOME_UNKNOWN: u16 = 11;
 
 /// Convert a [`Duration`] to milliseconds, rounding any non-zero sub-millisecond remainder UP so
 /// non-zero durations (`> 0`) never silently truncate to `0 ms`.
@@ -399,6 +400,11 @@ pub fn encode_hello_into(
     max_version: u16,
     job_id: JobId,
 ) -> Result<(), WardenDataError> {
+    if job_id.is_zero() {
+        return Err(WardenDataError::InvalidRequest(
+            "Hello job_id must not be zero".into(),
+        ));
+    }
     begin_frame(
         out,
         WORKER_DATA_PROTO_VERSION,
@@ -473,18 +479,21 @@ pub fn encode_ring_append_batch_into<B: AsRef<[u8]>>(
     finish_frame(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn encode_ring_fetch_into(
     out: &mut Vec<u8>,
     version: u16,
     req_id: u64,
     ring_id: u64,
     reader_id: u64,
+    from_seq: u64,
     max_items: u32,
     max_bytes: u32,
 ) -> Result<(), WardenDataError> {
     begin_frame(out, version, MSG_KIND_REQUEST, OP_RING_FETCH, req_id);
     out.extend_from_slice(&ring_id.to_le_bytes());
     out.extend_from_slice(&reader_id.to_le_bytes());
+    out.extend_from_slice(&from_seq.to_le_bytes());
     out.extend_from_slice(&max_items.to_le_bytes());
     out.extend_from_slice(&max_bytes.to_le_bytes());
     finish_frame(out)
@@ -649,7 +658,12 @@ pub fn decode_error_body(body: &[u8]) -> Result<WardenDataError, WardenDataError
     let code = r.get_u16()?;
     let message = r.get_str(MAX_NAME_LEN)?.to_owned();
     r.expect_eof()?;
-    Ok(WardenDataError::from_remote(code, message))
+    match WardenDataError::from_remote(code, message) {
+        WardenDataError::RemoteError { .. } => Err(WardenDataError::Protocol(format!(
+            "undefined RVDR error code {code}"
+        ))),
+        error => Ok(error),
+    }
 }
 
 /// Helper for decoding an `OP_RING_LAGGED` response body into [`WardenDataError::RingLagged`].

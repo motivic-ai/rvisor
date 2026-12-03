@@ -8,7 +8,7 @@ use rvisor_kernel_core::kind::{Dentry, FsContext, Inode, Mount};
 use rvisor_kernel_core::{HostError, LockLevel};
 use rvisor_kernel_table::{
     AtomicColumn, CachePadded, GuardedColumn, Handle, LockColumn, RegisteredThread, Table,
-    TableConfig, TableSet, define_plain,
+    TableConfig, TableSet, TableStats, define_plain,
 };
 
 use crate::mount::{MountTable, PathHandle, PinnedPath};
@@ -325,5 +325,10 @@ impl FsContextTable {
                 );
             }
         }
+    }
+
+    /// Snapshot statistics for diagnostics and leak checks.
+    pub fn stats(&self) -> TableStats {
+        self.table.stats()
     }
 }

@@ -1319,7 +1319,14 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
             break;
         }
 
-        let encode_res = handle_request(
+        let pure_read = match &frame.request {
+            RequestView::Ping | RequestView::Hello { .. } => true,
+            RequestView::UpstreamRelay { payload, .. } => payload.get(8..10).is_some_and(|op| {
+                crate::upstream::is_pure_read_opcode(u16::from_le_bytes([op[0], op[1]]))
+            }),
+            _ => false,
+        };
+        let result = handle_request(
             &shared,
             job_id,
             negotiated_version,
@@ -1330,27 +1337,18 @@ fn serve_session(shared: Arc<DaemonShared>, mut endpoint: RingEndpoint, _permit:
             &mut delivery_id_scratch,
         );
 
-        if let Err(err) = encode_res {
-            let (code, msg) = err.to_wire();
-            if encode_error_fitting_frame(
-                &mut tx_buf,
-                negotiated_version,
-                req_id,
-                code,
-                &msg,
-                max_frame_bytes,
-            )
-            .is_err()
-            {
-                break;
-            }
-        }
-
-        if tx_buf.len() > max_frame_bytes {
-            let err = WorkerDataError::MessageTooLarge {
-                len: tx_buf.len(),
+        let error = match result {
+            Err(err) => Some(err),
+            Ok(len) if len <= max_frame_bytes => None,
+            Ok(len) if pure_read => Some(WorkerDataError::MessageTooLarge {
+                len,
                 max: max_frame_bytes,
-            };
+            }),
+            Ok(len) => Some(WorkerDataError::UpstreamOutcomeUnknown(format!(
+                "executed request's {len}-byte reply exceeds frame limit {max_frame_bytes}"
+            ))),
+        };
+        if let Some(err) = error {
             let (code, msg) = err.to_wire();
             if encode_error_fitting_frame(
                 &mut tx_buf,
@@ -1430,7 +1428,7 @@ fn handle_request(
     max_frame_bytes: usize,
     tx_buf: &mut Vec<u8>,
     delivery_id_scratch: &mut Vec<u64>,
-) -> Result<(), WorkerDataError> {
+) -> Result<usize, WorkerDataError> {
     match req {
         RequestView::Hello { .. } => Err(WorkerDataError::Protocol(
             "unexpected duplicate Hello request".into(),
@@ -1451,22 +1449,27 @@ fn handle_request(
         }
         RequestView::RingAppendBatch { ring_id, items } => {
             let ring = shared.get_ring(ring_id)?;
+            for item in items {
+                crate::shm_ring::check_append_size(item.len(), max_frame_bytes)?;
+            }
             let (first_seq, last_seq, tail_seq) = ring.append_batch_slices(items);
             encode_ring_appended_into(tx_buf, version, req_id, first_seq, last_seq, tail_seq)
         }
         RequestView::RingFetch {
             ring_id,
             reader_id,
+            from_seq,
             max_items,
             max_bytes,
         } => {
             let ring = shared.get_ring(ring_id)?;
-            ring.fetch_into_rvdr_frame_scoped(
+            ring.fetch_from_into_rvdr_frame(
                 tx_buf,
                 version,
                 req_id,
                 job_id,
                 reader_id,
+                from_seq,
                 max_items,
                 max_bytes,
                 max_frame_bytes,
@@ -1531,7 +1534,7 @@ fn handle_request(
             let items = queue.get_capped_at(
                 consumer_id,
                 max_items as usize,
-                max_frame_bytes,
+                max_frame_bytes.min(crate::upstream::MAX_RVDT_FRAME_LEN + RVDR_HEADER_LEN),
                 vis,
                 Instant::now(),
             )?;
@@ -1565,9 +1568,15 @@ fn handle_request(
                 )
             })?;
             let reply = relay.forward(job_id, object_id, payload)?;
+            let len = RVDR_HEADER_LEN + 4 + reply.len();
+            if len > max_frame_bytes {
+                // Report the required length without copying an undeliverable service reply.
+                return Ok(len);
+            }
             encode_upstream_reply_into(tx_buf, version, req_id, &reply)
         }
-    }
+    }?;
+    Ok(tx_buf.len())
 }
 
 #[inline]

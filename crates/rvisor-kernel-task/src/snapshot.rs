@@ -82,6 +82,9 @@ impl TaskTables {
         if sig.exiting != 0 {
             return Err("the process is exiting");
         }
+        if sig.exec_task.is_valid() {
+            return Err("the process is in execve de-threading");
+        }
         if sig.stopped != 0 {
             return Err("the process is stopped by a job-control signal");
         }
@@ -1626,6 +1629,12 @@ impl TaskTables {
                         return Err(TaskTreeSnapshotError::UnsupportedState {
                             tgid: node.tgid,
                             reason: "thread group is exiting",
+                        });
+                    }
+                    if sig.exec_task.is_valid() {
+                        return Err(TaskTreeSnapshotError::UnsupportedState {
+                            tgid: node.tgid,
+                            reason: "thread group is in execve de-threading",
                         });
                     }
                     if sig.stopped != 0 {
