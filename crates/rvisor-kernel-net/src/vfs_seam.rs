@@ -824,9 +824,15 @@ impl NetSubsystem {
     /// # Caller Guarantees
     /// - `thread` must be registered with the same [`rvisor_kernel_table::QuiescenceDomain`]
     ///   as the [`Vfs`] passed to [`Self::register_with_vfs`] (asserted at runtime).
-    /// - The calling thread must hold no locks: `held_lock_count() == 0` is asserted at
-    ///   runtime for `rvisor-kernel-table`'s levelled locks, and the caller must also hold
-    ///   no uncounted locks (such as `UnixTable` or `Vfs` mutexes).
+    /// - The calling thread must hold no `rvisor-kernel-table` levelled lock
+    ///   (`held_lock_count() == 0`, asserted at runtime) and no other lock that this call can
+    ///   take, which the assertion does not see: the locks this subsystem and the [`Vfs`]
+    ///   take internally (`UnixTable`, the waiter maps, `Vfs` mutexes), and whatever the
+    ///   deferred work takes, which is every `ReadinessListener::on_ready` registered on a
+    ///   woken socket, the wait-queue and `epoll` wakes, and the release, through its file
+    ///   operations, of each file description whose last reference the hitlist held, of
+    ///   whatever file kind. A lock that none of those takes may be held, provided no other
+    ///   thread waits for it while holding one of them.
     /// - May be called with guest tasks stopped or running:
     ///   - Under a stop-the-world pause, one call is a fixpoint: every unreachable group
     ///     (including groups reachable only from another unreachable group) has its
