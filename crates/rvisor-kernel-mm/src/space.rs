@@ -3639,7 +3639,12 @@ impl<P: Platform> MmManager<P> {
     /// the edge of contiguous backing extends it by that backing's length (sequential
     /// growth, up to `fault_around_max_pages`); any other fault takes the aligned
     /// `fault_around_pages` window. Caller holds `active_lock` exclusively.
-    fn fault_around_window(&self, slot: &SpaceSlot, vma: &VmaEntry, page_va: u64) -> (u64, u32) {
+    pub(crate) fn fault_around_window(
+        &self,
+        slot: &SpaceSlot,
+        vma: &VmaEntry,
+        page_va: u64,
+    ) -> (u64, u32) {
         let page = self.layout.page_size;
         let active = slot
             .active
@@ -4875,7 +4880,7 @@ mod tests {
 
     use super::{MmConfig, MmManager, PAGE_SIZE_U64};
     use crate::error::MmError;
-    use crate::file_content::{FileBacking, PageInExtent};
+    use crate::file_content::{FileBacking, PageInOutcome};
 
     #[repr(C, align(4096))]
     struct UnitPage([AtomicU8; PAGE_SIZE]);
@@ -5030,8 +5035,12 @@ mod tests {
 
     struct ZeroBacking;
     impl FileBacking for ZeroBacking {
-        fn page_in(&self, _: u64, _: &ExtentPool) -> Result<Option<PageInExtent>, MmError> {
-            Ok(None)
+        fn page_in(&self, file_page: u64, _: &ExtentPool) -> Result<PageInOutcome, MmError> {
+            Ok(PageInOutcome::ZeroRun {
+                file_page_start: file_page,
+                page_count: 1,
+                direct_private: false,
+            })
         }
     }
 

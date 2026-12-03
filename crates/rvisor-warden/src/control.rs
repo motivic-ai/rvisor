@@ -538,6 +538,13 @@ fn truncate_wire_error(msg: &str, max_bytes: usize) -> String {
     out
 }
 
+fn format_gpu_resume_failure(msg: String, fatal_error: Option<&str>) -> WardenError {
+    match fatal_error {
+        Some(fatal) => WardenError::Gpu(format!("{msg}; kernel fatal_error={fatal}")),
+        None => WardenError::Gpu(msg),
+    }
+}
+
 fn report_manifest_start_failure(server: &WardenControlServer, err: &WardenError, timing: &str) {
     // Whoever reads stderr when the error arrives finds the timing lines there.
     if !timing.is_empty() {
@@ -687,10 +694,19 @@ fn start_sandbox_from_manifest(
         let end = Instant::now();
         let longest_gap = longest_gap.get().max(end - last_change.get());
         let after = sandbox.backing_stats();
+        let fatal_error = if resumed.is_err() {
+            sandbox.fatal_error()
+        } else {
+            None
+        };
+        let fatal_suffix = fatal_error
+            .as_deref()
+            .map(|f| format!(" fatal_error={f}"))
+            .unwrap_or_default();
         let timing = format!(
             concat!(
                 "rvisor-warden: GPU checkpoint resume {} {} ms\n",
-                "rvisor-warden: GPU checkpoint resume read: backend={:?} page_in_calls={} pages_faulted={} blob_reads={} bytes_read={} zero_faults={} warm_cache_hits={} longest_gap_ms={}\n"
+                "rvisor-warden: GPU checkpoint resume read: backend={:?} page_in_calls={} pages_faulted={} blob_reads={} bytes_read={} zero_faults={} warm_cache_hits={} longest_gap_ms={}{}\n"
             ),
             if resumed.is_ok() {
                 "took"
@@ -706,9 +722,10 @@ fn start_sandbox_from_manifest(
             after.zero_faults - before.zero_faults,
             after.warm_cache_hits - before.warm_cache_hits,
             longest_gap.as_millis(),
+            fatal_suffix,
         );
         if let Err(msg) = resumed {
-            let err = &WardenError::Gpu(msg);
+            let err = &format_gpu_resume_failure(msg, fatal_error.as_deref());
             watch_restore_teardown(
                 KILL_REAP_WAIT,
                 SNAPSHOT_TEARDOWN_TIMEOUT,
@@ -1651,6 +1668,61 @@ mod tests {
                 "{TIMING}rvisor-warden: start from manifest failed: GPU setup failed: frame\nprior report\nrvisor-warden: start from manifest failed: GPU setup failed: first\n{SECOND}"
             )
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gpu_resume_failure_surfaces_kernel_fatal_error() {
+        use rvisor_protocol::WardenControlMessage;
+        use rvisor_warden_control::{DEFAULT_MAX_FRAME_PAYLOAD_LEN, read_frame};
+        use std::os::unix::net::UnixStream;
+
+        let without_fatal = format_gpu_resume_failure("GPU resume failed (exit 137)".into(), None);
+        assert_eq!(
+            without_fatal.to_string(),
+            "GPU setup failed: GPU resume failed (exit 137)"
+        );
+
+        let with_fatal = format_gpu_resume_failure(
+            "GPU resume failed (exit 137)".into(),
+            Some("Fault(OutOfMemory)"),
+        );
+        assert!(
+            with_fatal
+                .to_string()
+                .contains("GPU resume failed (exit 137)")
+                && with_fatal
+                    .to_string()
+                    .contains("kernel fatal_error=Fault(OutOfMemory)"),
+            "unexpected formatted GPU resume error: {with_fatal}"
+        );
+
+        let tmp = TempDir::new();
+        let server = WardenControlServer::bind(tmp.0.join("control.sock")).unwrap();
+        let mut client = UnixStream::connect(server.socket_path()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        begin_test_start(&server, &mut client);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                report_manifest_start_failure(&server, &with_fatal, "");
+            });
+            let (hdr, msg) = read_frame(&mut client, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
+                .unwrap()
+                .unwrap();
+            assert_eq!(hdr.correlation_id, 1);
+            match msg {
+                WardenControlMessage::Error { message, .. } => {
+                    assert!(
+                        message.contains("GPU resume failed (exit 137)")
+                            && message.contains("kernel fatal_error=Fault(OutOfMemory)"),
+                        "control error message did not surface kernel fatal_error: {message}"
+                    );
+                }
+                other => panic!("expected WardenControlMessage::Error, got {other:?}"),
+            }
+        });
     }
 
     #[test]

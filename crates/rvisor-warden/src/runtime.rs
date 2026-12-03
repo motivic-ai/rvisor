@@ -288,6 +288,7 @@ pub struct RunningSandbox {
     host_cgroup_bridge: Option<Arc<HostCgroupBridge>>,
     data_file: Option<WardenDataFile>,
     exited: Arc<AtomicBool>,
+    fatal_error: Arc<Mutex<Option<String>>>,
     control: TaskControl,
     signal_delivery_lock: Arc<Mutex<()>>,
     done_rx: Option<mpsc::Receiver<SandboxCompletion>>,
@@ -1840,6 +1841,8 @@ impl RunningSandbox {
         let runner_quiescence = Arc::clone(&quiescence);
         let runner_tasks = Arc::clone(&tasks);
         let runner_exited = Arc::clone(&exited);
+        let fatal_error = Arc::new(Mutex::new(None));
+        let runner_fatal_error = Arc::clone(&fatal_error);
         let runner_gate = Arc::clone(&teardown_gate);
         let runner_commit_gate = Arc::clone(&commit_gate);
         let runner_mm_weak = Arc::downgrade(&mm);
@@ -1967,6 +1970,10 @@ impl RunningSandbox {
                         Some(err) => Err(err),
                         None => Ok(kernel.init_exit().unwrap_or(exit)),
                     });
+                    if let Err(ref err) = result {
+                        *runner_fatal_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("{err:?}"));
+                    }
                     let stats = result.is_ok().then(|| kernel.stats());
                     if let Ok(exit) = result {
                         runner_control.notify_exited(exit);
@@ -2089,6 +2096,7 @@ impl RunningSandbox {
             host_cgroup_bridge,
             data_file,
             exited,
+            fatal_error,
             control,
             signal_delivery_lock,
             done_rx: Some(done_rx),
@@ -2164,6 +2172,17 @@ impl RunningSandbox {
     /// `SnapshotExtentBacking` attached to this sandbox (zeroes for cold boots).
     pub fn backing_stats(&self) -> BackingStatsSnapshot {
         self.live_snapshot.backing_stats()
+    }
+
+    /// Return the formatted kernel fatal error (e.g. `Fault(OutOfMemory)`) if any guest
+    /// task terminated the sandbox with an unrecoverable kernel/fault error.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.live_snapshot.fatal_error().or_else(|| {
+            self.fatal_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
     }
 
     /// Finalize and return the [`BlobProfile`] recorded during this restored sandbox's

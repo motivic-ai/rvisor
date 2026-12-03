@@ -27,7 +27,7 @@ use rvisor_kernel_core::{
 use rvisor_kernel_frames::{ExtentId, ExtentPool, ExtentSlice, PAGE_SIZE};
 use rvisor_kernel_mm::{
     FaultError, FaultResolution, FileBacking, FileExtentInit, MappingKind, MmConfig, MmError,
-    MmManager, PageInExtent,
+    MmManager, PageInExtent, PageInOutcome,
 };
 use rvisor_kernel_table::{Handle, QuiescenceDomain, TableSet, held_lock_count};
 
@@ -83,7 +83,7 @@ struct TestLazyBacking {
 }
 
 impl FileBacking for TestLazyBacking {
-    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<Option<PageInExtent>, MmError> {
+    fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<PageInOutcome, MmError> {
         assert_eq!(
             held_lock_count(),
             0,
@@ -95,12 +95,20 @@ impl FileBacking for TestLazyBacking {
             return Err(MmError::BackingIo);
         }
         if self.hole_page == Some(file_page) {
-            return Ok(None);
+            return Ok(PageInOutcome::ZeroRun {
+                file_page_start: file_page,
+                page_count: 1,
+                direct_private: false,
+            });
         }
 
         let start_byte = (file_page as usize).saturating_mul(PAGE_SIZE);
         if start_byte >= self.data.len() {
-            return Ok(None);
+            return Ok(PageInOutcome::ZeroRun {
+                file_page_start: file_page,
+                page_count: 1,
+                direct_private: false,
+            });
         }
 
         let total_pages = self.data.len().div_ceil(PAGE_SIZE) as u64;
@@ -123,7 +131,7 @@ impl FileBacking for TestLazyBacking {
             return Err(MmError::BackingIo);
         }
 
-        Ok(Some(PageInExtent {
+        Ok(PageInOutcome::Loaded(PageInExtent {
             file_page_start: file_page,
             slice,
             cow_on_write: self.cow_on_write,
@@ -2458,13 +2466,9 @@ fn f3_audit4_map_fixed_error_after_unmap_leaves_no_orphan_active_or_ptes() {
 fn f3_audit5_populate_backing_overflow_and_partial_eof_error_no_livelock() {
     struct OverflowBacking;
     impl FileBacking for OverflowBacking {
-        fn page_in(
-            &self,
-            _file_page: u64,
-            pool: &ExtentPool,
-        ) -> Result<Option<PageInExtent>, MmError> {
+        fn page_in(&self, _file_page: u64, pool: &ExtentPool) -> Result<PageInOutcome, MmError> {
             let slice = pool.alloc_extent(2)?;
-            Ok(Some(PageInExtent {
+            Ok(PageInOutcome::Loaded(PageInExtent {
                 file_page_start: u64::MAX - 1,
                 slice,
                 cow_on_write: false,
@@ -2477,17 +2481,13 @@ fn f3_audit5_populate_backing_overflow_and_partial_eof_error_no_livelock() {
         calls: AtomicUsize,
     }
     impl FileBacking for BogusExtentBacking {
-        fn page_in(
-            &self,
-            file_page: u64,
-            _pool: &ExtentPool,
-        ) -> Result<Option<PageInExtent>, MmError> {
+        fn page_in(&self, file_page: u64, _pool: &ExtentPool) -> Result<PageInOutcome, MmError> {
             let n = self.calls.fetch_add(1, Ordering::Relaxed);
             assert!(
                 n < 4,
                 "livelock detected in populate_backing_page_unlocked (calls={n})!"
             );
-            Ok(Some(PageInExtent {
+            Ok(PageInOutcome::Loaded(PageInExtent {
                 file_page_start: file_page,
                 slice: ExtentSlice::new(ExtentId(999_999), 0, 1),
                 cow_on_write: self.cow_on_write,
@@ -3665,11 +3665,7 @@ fn f3_file_fault_around_does_not_overfetch_lazy_backing() {
     }
 
     impl FileBacking for SinglePageCountingBacking {
-        fn page_in(
-            &self,
-            file_page: u64,
-            pool: &ExtentPool,
-        ) -> Result<Option<PageInExtent>, MmError> {
+        fn page_in(&self, file_page: u64, pool: &ExtentPool) -> Result<PageInOutcome, MmError> {
             assert_eq!(held_lock_count(), 0);
             self.calls.fetch_add(1, Ordering::SeqCst);
             let slice = pool.alloc_extent(1)?;
@@ -3677,7 +3673,7 @@ fn f3_file_fault_around_does_not_overfetch_lazy_backing() {
             page[..8].copy_from_slice(&(0x5555_0000u64 + file_page).to_le_bytes());
             pool.copy_to_guest(slice.extent, slice.byte_offset(), &page)
                 .map_err(|_| MmError::BackingIo)?;
-            Ok(Some(PageInExtent {
+            Ok(PageInOutcome::Loaded(PageInExtent {
                 file_page_start: file_page,
                 slice,
                 cow_on_write: true,
@@ -4364,6 +4360,102 @@ fn prot_write_only_readable_file_private_and_shared() {
     assert_eq!(got, [0x5Au8; 16]);
 
     mm.destroy_address_space(&thread, as_h).unwrap();
+    mm.destroy_file_content(&thread, fc).unwrap();
+    assert_eq!(pool.live_frames(), 1, "only shared trampoline frame left");
+}
+
+#[test]
+fn f3_direct_private_zero_run_skips_file_content_and_supports_fork_cow() {
+    struct DirectPrivateZeroBacking {
+        total_pages: u64,
+        calls: AtomicUsize,
+    }
+    impl FileBacking for DirectPrivateZeroBacking {
+        fn page_in(&self, file_page: u64, _pool: &ExtentPool) -> Result<PageInOutcome, MmError> {
+            assert_eq!(held_lock_count(), 0);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let rem = self.total_pages.saturating_sub(file_page).clamp(1, 512) as u32;
+            Ok(PageInOutcome::ZeroRun {
+                file_page_start: file_page,
+                page_count: rem,
+                direct_private: true,
+            })
+        }
+    }
+
+    let host = mock_host();
+    let _guard = host.shared_guard();
+    let pool = Arc::new(ExtentPool::new());
+    let platform = MockPlatform::new_arm64_ptrace(host);
+    let mm = MmManager::new_standalone(Arc::clone(&pool), Arc::clone(&platform)).unwrap();
+    let thread = mm.quiescence().register();
+    let parent = mm.create_address_space(&thread).unwrap();
+
+    const PAGES: u64 = 1024;
+    let backing = Arc::new(DirectPrivateZeroBacking {
+        total_pages: PAGES,
+        calls: AtomicUsize::new(0),
+    });
+    let fc = mm
+        .create_file_content_with_backing(
+            &thread,
+            PAGES * PAGE_U64,
+            Arc::clone(&backing) as Arc<dyn FileBacking>,
+        )
+        .unwrap();
+    let va = mm
+        .mmap_file(
+            &thread,
+            parent,
+            0,
+            PAGES * PAGE_U64,
+            Prot::READ.union(Prot::WRITE),
+            MAP_PRIVATE,
+            fc,
+            0,
+        )
+        .unwrap();
+
+    // Sequential read + write across all 1024 pages should coalesce via fault_around_window
+    // and never populate FileContent.
+    let mut word = [0u8; 8];
+    for p in 0..PAGES {
+        let pva = va + p * PAGE_U64;
+        mm.copy_in(parent, pva, &mut word).unwrap();
+        assert_eq!(word, [0u8; 8]);
+    }
+    assert!(
+        backing.calls.load(Ordering::Relaxed) < 20,
+        "expected < 20 page_in calls for {PAGES} pages, got {}",
+        backing.calls.load(Ordering::Relaxed)
+    );
+    assert_eq!(
+        mm.file_content_info(fc).unwrap().cached_pages,
+        0,
+        "direct_private zero runs must not populate FileContent"
+    );
+
+    // Write parent page 10, fork child, diverge both parent and child on page 10!
+    mm.copy_out(parent, va + 10 * PAGE_U64, b"parent_v1")
+        .unwrap();
+    let child = mm.fork_cow(&thread, parent).unwrap();
+
+    let mut check = [0u8; 9];
+    mm.copy_in(child, va + 10 * PAGE_U64, &mut check).unwrap();
+    assert_eq!(&check, b"parent_v1");
+
+    mm.copy_out(child, va + 10 * PAGE_U64, b"child_v2!")
+        .unwrap();
+    mm.copy_out(parent, va + 10 * PAGE_U64, b"parent_v2")
+        .unwrap();
+
+    mm.copy_in(child, va + 10 * PAGE_U64, &mut check).unwrap();
+    assert_eq!(&check, b"child_v2!");
+    mm.copy_in(parent, va + 10 * PAGE_U64, &mut check).unwrap();
+    assert_eq!(&check, b"parent_v2");
+
+    mm.destroy_address_space(&thread, child).unwrap();
+    mm.destroy_address_space(&thread, parent).unwrap();
     mm.destroy_file_content(&thread, fc).unwrap();
     assert_eq!(pool.live_frames(), 1, "only shared trampoline frame left");
 }
