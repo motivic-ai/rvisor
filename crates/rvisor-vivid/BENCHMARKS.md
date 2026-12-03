@@ -10952,7 +10952,7 @@ cargo bench -j 8 -p rvisor-vivid --bench root_layouts -- files-50000 --work /pat
 cargo bench -j 8 -p rvisor-vivid --bench root_layouts -- files-2000000 --work /path/to/workdir --trials 5
 ```
 
-Each line twice, back to back, from one script with one binary: first with the work directory on tmpfs (six invocations), then on ext4 (four: the script skipped `files-2000000` there because the volume had 60 GiB free). All ten exited 0. A third sitting, `files-2000000` on ext4 alone, was stopped by hand after one trial of one arm; it is in no table and has its own section below. A further sitting on XFS, six invocations added after this record was first merged, has its own section and tables below as well.
+Each line twice, back to back, from one script with one binary: first with the work directory on tmpfs (six invocations), then on ext4 (four: the script skipped `files-2000000` there because the volume had 60 GiB free). All ten exited 0. A third sitting, `files-2000000` on ext4 alone, was stopped by hand after one trial of one arm; it is in no table and has its own section below. A further sitting on XFS, six invocations added after this record was first merged, has its own section and tables below as well. So have two invocations of `files-2000000` that the orchestrator ran on a second host, with the work directory on ext4 on a network volume.
 
 ### Result
 
@@ -11083,12 +11083,13 @@ For a job that walks its whole tree once, these runs do not settle whether the w
 
 ### Decision
 
-None is taken here: the layout is #1971's to decide, and neither arm wins every guest measure. What this record adds, for a Vivid guest on this host:
+None is taken here: the layout is #1971's to decide, and neither arm wins every guest measure. What this record adds, for a Vivid guest on this host and, in the last bullet, on the orchestrator's second host:
 
 - **For the lower and upper:** no per-machine copy (medians of 5.4 and 5.2 s of host time for each machine at 2,000,000 files on tmpfs, against 1.2 and 1.3 ms to make the upper), the sample read at 2,000,000 files, and a private disk of 1.3 MB after the trial against 17.1 GB.
 - **For the copy:** a walk of the whole tree, in every round at 50,000 files (ratios of the medians of 1.20 to 1.27) and in 9 of 10 at 2,000,000 files, where the size of the difference is not established.
 - **Not separated by these runs:** boot to the agent's answer, the first exec, reads of the sample below 2,000,000 files and the synced write.
 - **Where the host's file system clones** (the XFS sitting below): the copy's preparation has medians of about a millisecond or less, with a first clone of an invocation that took 605.7 ms once at 2,000,000 files. From 50,000 files up the walk still favours the copy and the sample read favours the lower and upper; the first exec favours the lower and upper at every size. Host cache residency was not measured there.
+- **Where the host copies onto a network volume at 2,000,000 files** (the orchestrator's two invocations on a second host, below): the copy's preparation has medians of 24.6 and 57.1 s and its boot to the agent's answer 13.9 and 9.5 s, against 1.40 and 4.97 ms and 174.4 and 175.4 ms for the lower and upper. The sum of the timed intervals through the walk was lower for the lower and upper in 10 of 10 pairs, with the ranges apart in one invocation and overlapping in the other. The walk favours the copy there too, in 9 of 10 pairs. The first exec and the sample read follow the order within a pair and are not separated between the arms.
 
 ### The stopped third sitting
 
@@ -11244,14 +11245,72 @@ For a job that walks its whole tree once at 2,000,000 files, the sum within each
 
 What it adds for #1971, on this host: where the work directory's file system clones, the copy's preparation has medians of 1.2 ms or less at every size, with a first clone of an invocation that took up to 605.7 ms at 2,000,000 files; the private bytes "Decision" counts for the lower and upper were not measured for a clone. From 50,000 files up the walk still favours the copy and the sample read favours the lower and upper; at 1,000 files the walk's medians favour the lower and upper and the read's ranges overlap. The first exec favours the lower and upper at every size. Host cache residency was not measured and may differ between the arms. It does not show what a clone costs once a machine has written much of its disk, nor what many clones of one image cost the volume.
 
+### Two invocations at `files-2000000` on ext4 on a network volume, run by the orchestrator on a second host
+
+The orchestrator ran `files-2000000` twice, five trials an arm, on a second host with the work directory on ext4 on an Amazon Elastic Block Store volume, and posted the result on #1971 ([the post](https://github.com/motivic-ai/rvisor/issues/1971#issuecomment-7368332735)). It is a case this record's own sittings do not have: completed pairs with a full copy on a disk at that size. This record's author did not run or observe it. This section holds the post's per-trial rows, the figures computed from them here, and the host conditions as the post states them. Its figures are in no table above and are not pooled with them.
+
+- **In the post, and under "Raw output" as posted:** twenty trials in ten pairs, each with `prepare_ms`, `ready_ms`, `exec_ms`, `read_ms`, `walk_ms`, `write_ms`, `private_allocated_bytes` and a column `to_walk_end`. That column is the sum of the first five in every row, to within 0.002 ms.
+- **Not in the post, so not in this record, among other things:** the benchmark's own output (its header, `phase`, `run` and summary lines, and with them the tar and ingest timings, the image sizes, the sample's bytes and the lower's digests), `build_ms`, `start_ms` and `stop_ms`, the walk's entry count, the `reflink`, `host_cache` and `private_quota` fields, the fixture's `MANIFEST`, the times of the invocations, `/proc/loadavg`, what else ran on the host, the toolchain, the build profile's settings, and where and at which commit the binary was built.
+- **Stated by the post and not shown by the rows:** both invocations exited 0; each arm checked the sample digests, the tree count and the synced write; the lower was hash-checked across the trials; both invocations produced the same image id; "the original interrupted trial is excluded", and the one `run` line of the stopped third sitting above is not among the rows. Set-up, per invocation: the ext4 disk in 9.23 and 7.52 s, the lower in 12.70 and 7.23 s.
+- **Host, as the post states it:** a shared Intel Xeon 6975P-C x86-64 KVM host, 192 logical CPUs, 371 GiB RAM, Ubuntu 24.04, Linux 7.0.0-1017-aws. Each guest one vCPU, 1 GiB, Linux 6.1.193. All image and private disk files on the ext4 volume. Host cache as set-up and earlier trials left it, with no forced eviction.
+- **Binary:** the post says a copied release executable was invoked twice as `root_layouts-d855d4da65f402fc files-2000000 --work "$work" --trials 5` with `RVISOR_VIVID_FIXTURE` set, gives the executable's SHA-256 as `5c7d81d12d272ccd66c525eb83986c9c1c220e3d05b36ba26143c3c7cb5c88c7` and the benchmark source's as `9349ffe4ec4eb775b633d79b6aeb88f8108345903f3fcb23bd645bec6725b182`. The second is the SHA-256 of `benches/root_layouts.rs` in the raw output of the sittings above. This author's binary on the first host had that file name; its SHA-256 was not taken before its build directory was removed, so the record does not show the two are one file, and a source digest does not say how a binary was built. The third line under "Command" runs the same benchmark, corpus and trial count from a checkout.
+
+The rows alternate the arm that goes first, `ext4-copy` first in pairs 1, 3 and 5 of each invocation, as the benchmark does. Each timing cell lists the two invocations' medians (five trials an arm).
+
+| work directory | corpus | arm | prepare (ms) | ready (ms) | first exec (ms) | sample read (ms) | walk (ms) | write (ms) | private disk allocated after the trial (bytes) |
+|---|---|---|---|---|---|---|---|---|---|
+| ext4, network volume, second host | files-2000000 | `ext4-copy` | 24639.48, 57143.74 | 13893.0, 9544.2 | 12.37, 11.32 | 1192.6, 1209.8 | 25092.4, 32003.8 | 24.4, 22.1 | 17113047040 to 17113382912 |
+| ext4, network volume, second host | files-2000000 | `lower-upper` | 1.40, 4.97 | 174.4, 175.4 | 9.61, 11.24 | 519.5, 485.1 | 38282.5, 40542.4 | 29.3, 31.3 | 1314816 |
+
+Median (minimum–maximum) over the five trials of each invocation, in milliseconds. `prepare + ready` and `through the walk` are sums within a trial of two and of five timed intervals (`prepare`, `ready`, first exec, sample read, walk), not one clock.
+
+| invocation | arm | prepare | ready | first exec | sample read | walk | write | prepare + ready | through the walk |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | ext4-copy | 24639.48 (15155.86–28102.68) | 13893.0 (11189.2–22329.2) | 12.37 (1.35–22.55) | 1192.6 (201.2–1258.1) | 25092.4 (18241.6–26940.4) | 24.4 (13.7–36.9) | 37784.1 (33640.8–39380.7) | 64729.8 (55983.8–66678.0) |
+| 1 | lower-upper | 1.40 (1.17–21.78) | 174.4 (167.0–181.9) | 9.61 (1.71–13.81) | 519.5 (216.6–715.3) | 38282.5 (35601.3–52877.3) | 29.3 (21.8–44.8) | 178.4 (174.3–188.8) | 38990.1 (36103.8–53273.0) |
+| 2 | ext4-copy | 57143.74 (20339.19–105658.10) | 9544.2 (5458.6–14670.1) | 11.32 (1.68–13.42) | 1209.8 (240.2–1319.6) | 32003.8 (18773.8–46061.0) | 22.1 (16.2–29.3) | 66687.9 (32293.6–112116.9) | 102118.4 (65518.5–140715.0) |
+| 2 | lower-upper | 4.97 (3.48–9.53) | 175.4 (167.7–232.5) | 11.24 (1.33–13.57) | 485.1 (185.3–877.9) | 40542.4 (35752.2–68677.5) | 31.3 (24.3–35.6) | 180.4 (171.8–238.8) | 41389.9 (36322.3–69500.1) |
+
+The first exec and the sample read of each machine, by its place in its pair, in milliseconds:
+
+| invocation | pair | first machine | its first exec | its sample read | second machine | its first exec | its sample read |
+|---|---|---|---|---|---|---|---|
+| 1 | 1 | ext4-copy | 1.35 | 255.7 | lower-upper | 13.81 | 605.6 |
+| 1 | 2 | lower-upper | 1.71 | 216.6 | ext4-copy | 12.37 | 1201.0 |
+| 1 | 3 | ext4-copy | 1.42 | 201.2 | lower-upper | 11.53 | 715.3 |
+| 1 | 4 | lower-upper | 3.98 | 324.2 | ext4-copy | 22.55 | 1258.1 |
+| 1 | 5 | ext4-copy | 12.55 | 1192.6 | lower-upper | 9.61 | 519.5 |
+| 2 | 1 | ext4-copy | 1.68 | 240.2 | lower-upper | 11.24 | 631.9 |
+| 2 | 2 | lower-upper | 1.33 | 185.3 | ext4-copy | 13.42 | 1319.6 |
+| 2 | 3 | ext4-copy | 11.38 | 1151.8 | lower-upper | 13.57 | 877.9 |
+| 2 | 4 | lower-upper | 3.54 | 333.3 | ext4-copy | 11.22 | 1220.4 |
+| 2 | 5 | ext4-copy | 11.32 | 1209.8 | lower-upper | 13.27 | 485.1 |
+
+#### What the rows say
+
+Ten pairs, read as the rounds above are: overlapping ranges decide nothing, and ranges apart in two invocations of five trials on a shared host are an observation.
+
+- **Preparation.** The copy took 24.6 and 57.1 s (medians of the invocations; 15.2 to 28.1 s and 20.3 to 105.7 s), the upper 1.40 and 4.97 ms (1.17 to 21.78 ms and 3.48 to 9.53 ms). The upper was faster in 10 of 10 pairs and the ranges are apart in both invocations. In the second invocation the copy's preparations span 85.3 s against 57.1 s between the medians, so the rows give a direction there and not a size.
+- **From `build` to the agent's answer** the copy took 13.9 and 9.5 s (11.2 to 22.3 s and 5.5 to 14.7 s) and the lower and upper 174.4 and 175.4 ms (167.0 to 181.9 ms and 167.7 to 232.5 ms): faster in 10 of 10 pairs, the ranges apart in both invocations. The rows have no `build_ms` or `start_ms`, so they do not say where in the interval the copy's seconds lie, and the post says the runs did not isolate whether writeback from preparing the copy affected it.
+- **The first exec follows a machine's place in its pair.** The second machine of a pair took 9.61 to 22.55 ms in all ten pairs. The first took 1.33 to 3.98 ms in seven and 11.32 to 12.55 ms in three, all three `ext4-copy`; it was the faster of the pair in 9 of 10. Between the arms `lower-upper` was faster in 3 of 5 and 2 of 5 pairs and the ranges overlap in both invocations.
+- **The sample read is not separated from that order either.** `lower-upper` read the sample faster in 3 of 5 and 4 of 5 pairs, medians of 519.5 and 485.1 ms against 1192.6 and 1209.8 ms, with the ranges overlapping in both invocations. The first machine of a pair read faster in 7 of 10. In the four pairs `lower-upper` began, it read in 185.3 to 333.3 ms and the copy after it in 1201.0 to 1319.6 ms. In the six the copy began, `lower-upper` read in 485.1 to 877.9 ms, and the copy in 201.2 to 255.7 ms in three and 1151.8 to 1209.8 ms in three. Nothing in the rows says why.
+- **Walking the whole tree favours the copy.** `lower-upper` was slower in 5 of 5 and 4 of 5 pairs: medians of 38.3 and 40.5 s against 25.1 and 32.0 s, ratios of the medians of 1.53 and 1.27. In the first invocation the ranges are apart (18.2 to 26.9 s against 35.6 to 52.9 s) and the per-pair difference, `lower-upper` less `ext4-copy`, runs from 11.3 to 26.1 s. In the second they overlap (18.8 to 46.1 s against 35.8 to 68.7 s) and it runs from 5.8 s in favour of `lower-upper` to 49.9 s against it. No size of penalty is established.
+- **The synced write:** the copy was faster in 4 of 5 and 5 of 5 pairs, by 4.9 and 3.3 ms (medians of the per-pair difference); the ranges overlap in both invocations.
+- **Private bytes after the trial:** 17,113,047,040 to 17,113,382,912 for the copy and 1,314,816 for the upper in every trial.
+- **The first pair of each invocation.** The copy that opens an invocation had the slowest `ready` of its invocation (22.3 and 14.7 s) and the fastest walk (18.2 and 18.8 s). The opening pairs are in every figure here. Without them the counts keep their direction: `lower-upper` ahead in 8 of 8 pairs on preparation, on `ready` and on the sum below, and the copy ahead in 7 of 8 walks.
+
+For a job that walks its whole tree once, the sum within each trial of `prepare`, `ready`, first exec, sample read and walk has medians of 64.7 and 102.1 s for `ext4-copy` and 39.0 and 41.4 s for `lower-upper`. `lower-upper` has the lower sum in 10 of 10 pairs, by 12.5 to 28.6 s in the first invocation and 11.0 to 88.1 s in the second. The ranges are apart in the first (56.0 to 66.7 s against 36.1 to 53.3 s) and overlap in the second (65.5 to 140.7 s against 36.3 to 69.5 s). These are sums of recorded intervals, not an end-to-end clock.
+
+What it adds for #1971, on that host: with a full copy on a network volume at 2,000,000 files, preparing the copy and booting on it together took 32.3 to 112.1 s a machine against 171.8 to 238.8 ms, and in each of the ten pairs that difference was larger than the difference on the walk, which favoured the copy in nine. The walk favours the copy here as in the sittings above. The first exec and the sample read follow the order within a pair and are not separated between the arms. On tmpfs on the first host the medians of the same five-interval sum through the walk favoured the copy in both invocations; that is another host and other storage, so the two stand side by side and no size is taken from the pair.
+
 ### Not measured
 
-- **A full copy at `files-2000000` with the work directory on a disk.** The second sitting skipped it for want of free space, the third was stopped after one arm, and on XFS the copy is a clone.
+- **Completed pairs with a full copy at `files-2000000` and the work directory on a disk, on this record's own host.** The second sitting skipped it for want of free space, the third was stopped after one arm, and on XFS the copy is a clone. The orchestrator's two invocations on a second host are that case there; their section says what of them this record does not hold.
 - **A cold host cache, or a known one.** `/proc/sys/vm/drop_caches` is not writable on this host, so `--drop-caches` was not used; the resident pages of the images were not sampled, and no device read counters were recorded. On XFS that leaves the clone's and the lower's cache states unknown and possibly different.
 - **More than one machine at a time**, and so what sharing one lower saves or costs when many machines read it together; the host's memory for a machine or for its page cache; the guest's own memory and CPU during the walk.
 - **Exclusive storage after guest writes, and concurrent clones.** `reflink=false` on ext4 and `unknown` on tmpfs, where `prepare` for `ext4-copy` is a full copy in every trial; on XFS it is a clone, and how many of its blocks a machine makes private, and what many clones of one image cost the volume, were not measured.
 - **Writes over the lower's files** (a copy-up), reopening a stopped private disk, and a second run of any step in a guest that is already warm.
-- **Quota features on the private disk** (`private_quota=false` in every run), a lower over mapped memory, guests of another size or with more vCPUs, images with larger files, and arm64.
+- **Quota features on the private disk** (`private_quota=false` in every run on this record's own host; the second host's rows do not carry the field), a lower over mapped memory, guests of another size or with more vCPUs, images with larger files, and arm64.
 - **Native Linux and `runsc`.** This compares two layouts under one runtime, not the runtime with others.
 
 ### Raw output
@@ -12201,6 +12260,36 @@ summary arm=lower-upper stat=max build_ms=19.590 exec_ms=2.236 prepare_ms=1.741 
 entries left in the work directory: 0
 Thu Dec  3 04:51:28 UTC 2026
 SERIES-DONE
+```
+
+</details>
+
+<details><summary>rows posted by the orchestrator for the second host (ext4 on a network volume)</summary>
+
+The per-trial CSV of the post linked in that section, as posted; times in milliseconds. `repetition` is the invocation and `trial` the pair. It is not the benchmark's own output, which the post does not carry.
+
+```csv
+repetition,trial,arm,prepare_ms,ready_ms,exec_ms,read_ms,walk_ms,write_ms,private_allocated_bytes,to_walk_end
+1,1,ext4-copy,15155.861,22329.2,1.353,255.714,18241.637,24.386,17113128960.0,55983.765
+1,1,lower-upper,1.396,181.864,13.812,605.584,42207.378,29.301,1314816.0,43010.034
+1,2,lower-upper,3.083,174.38,1.712,216.56,52877.264,21.82,1314816.0,53272.999
+1,2,ext4-copy,26594.934,11189.184,12.374,1200.998,26749.305,33.808,17113374720.0,65746.795
+1,3,ext4-copy,18216.36,15424.456,1.424,201.179,25092.363,23.127,17113382912.0,58935.782
+1,3,lower-upper,21.783,166.97,11.525,715.326,37954.241,23.27,1314816.0,38869.845
+1,4,lower-upper,1.166,173.169,3.983,324.2,35601.299,44.769,1314816.0,36103.816999999995
+1,4,ext4-copy,28102.677,11278.058,22.549,1258.061,24068.476,36.865,17113341952.0,64729.820999999996
+1,5,ext4-copy,24639.476,13892.988,12.549,1192.613,26940.379,13.745,17113346048.0,66678.005
+1,5,lower-upper,1.299,177.142,9.611,519.488,38282.521,39.31,1314816.0,38990.061
+2,1,ext4-copy,46816.057,14670.075,1.679,240.18,18773.811,29.269,17113325568.0,80501.802
+2,1,lower-upper,9.528,169.93,11.238,631.885,68677.533,31.317,1314816.0,69500.114
+2,2,lower-upper,4.111,167.707,1.33,185.261,52283.229,30.256,1314816.0,52641.638
+2,2,ext4-copy,105658.095,6458.85,13.423,1319.557,27265.11,26.917,17113051136.0,140715.035
+2,3,ext4-copy,64930.547,5458.609,11.376,1151.839,46061.016,22.069,17113047040.0,117613.387
+2,3,lower-upper,6.252,232.504,13.574,877.885,40259.732,24.251,1314816.0,41389.947
+2,4,lower-upper,3.485,229.766,3.541,333.31,35752.173,35.451,1314816.0,36322.275
+2,4,ext4-copy,57143.736,9544.179,11.223,1220.441,34198.855,19.062,17113059328.0,102118.434
+2,5,ext4-copy,20339.187,11954.404,11.316,1209.816,32003.752,16.162,17113088000.0,65518.475000000006
+2,5,lower-upper,4.97,175.403,13.271,485.076,40542.448,35.65,1314816.0,41221.168
 ```
 
 </details>

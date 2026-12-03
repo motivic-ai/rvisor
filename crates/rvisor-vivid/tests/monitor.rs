@@ -1903,7 +1903,10 @@ mod linux {
 }
 
 // CI reruns fully qualified names beginning with linux_ with capture disabled and checks for skips.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod linux_agent {
     use super::linux::*;
     use std::fs;
