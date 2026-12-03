@@ -325,7 +325,7 @@ pub struct CaptureOptions {
     /// [`SnapshotManifest::guest_cpu`] (Issue #457 / #960).
     pub guest_cpu: Option<GuestCpuFeatures>,
     /// When `true`, allow multi-thread / multi-process sandboxes whose task tree
-    /// is captured by the caller via `RVPT0001` (`FrozenSnapshot::push_raw_table_blob`)
+    /// is captured by the caller via `RVPT0002` (`FrozenSnapshot::push_raw_table_blob`)
     /// rather than failing closed inside STW on `capture_process_snapshot_state`.
     pub allow_multitask_capture: bool,
     /// Mounted shared volumes recorded in a version 4 manifest (written only when non-empty).
@@ -576,7 +576,7 @@ impl Drop for FrozenMemoryGuard {
 /// automatically on completion, error, or drop. Dropping an uncommitted
 /// `FrozenSnapshot` (or failing during commit) automatically rolls back the
 /// drained dirty-page state into `ExtentPool` before releasing frozen holds.
-/// Caller-supplied raw table payload (such as `RVPT0001` `TaskTreeSnapshot` bytes)
+/// Caller-supplied raw table payload (such as `RVPT0002` `TaskTreeSnapshot` bytes)
 /// committed as a self-contained [`TableImageIndex`] in `manifest.table_entries`.
 struct RawTableBlob {
     table_name: String,
@@ -648,7 +648,7 @@ impl FrozenSnapshot {
         self.options.volume_mounts = volume_mounts;
     }
 
-    /// Attach a self-contained raw table payload (e.g. `RVPT0001` `TaskTreeSnapshot` bytes)
+    /// Attach a self-contained raw table payload (e.g. `RVPT0002` `TaskTreeSnapshot` bytes)
     /// to be committed via [`TableImageIndex::store_full`] into `manifest.table_entries`.
     pub fn push_raw_table_blob(
         &mut self,
@@ -835,7 +835,7 @@ impl FrozenSnapshot {
         }
         lineage.tables = new_table_lineage;
 
-        // 1b. Commit self-contained raw table payloads (e.g. RVPT0001 task tree).
+        // 1b. Commit self-contained raw table payloads (e.g. RVPT0002 task tree).
         for raw in raw_table_blobs {
             let (idx_obj, idx_blob, data_b, idx_b) = TableImageIndex::store_full(
                 store.as_ref(),
@@ -1206,7 +1206,7 @@ impl SnapshotEngine {
             if options.allow_multitask_capture {
                 // Keep legacy single-task `live_tasks` populated when the single-task
                 // capture succeeds (backwards compatibility), and allow multi-thread /
-                // multi-process states to be carried by the caller's `RVPT0001` blob.
+                // multi-process states to be carried by the caller's `RVPT0002` blob.
                 if alive.len() == 1
                     && let Ok(state) = input
                         .tasks
