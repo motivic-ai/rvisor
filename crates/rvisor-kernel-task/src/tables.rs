@@ -242,7 +242,7 @@ define_atomic_row! {
         /// Number of currently live tasks in this thread group.
         pub live_tasks: AtomicU32,
         /// Counts the stop signals generated for the group; written under `tg_signal_lock`.
-        pub stop_generation: AtomicU32,
+        pub stop_generation: AtomicU64,
     }
 }
 
@@ -2416,7 +2416,7 @@ impl TaskTables {
             .task_meta(thread, task)
             .ok_or(Errno::ESRCH)?
             .thread_group;
-        self.send_signal(tg, Some(task), info, force_was_blocked, thread)
+        self.send_signal(tg, Some(task), info, force_was_blocked, false, thread)
     }
 
     /// Queue a process-directed (thread-group-wide) signal (`kill` / `SIGTERM` /
@@ -2438,7 +2438,23 @@ impl TaskTables {
             return Err(Errno::EINVAL);
         }
         info.signo = signo;
-        self.send_signal(tg, None, info, None, thread)
+        self.send_signal(tg, None, info, None, false, thread)
+    }
+
+    /// The signal a tracer supplies when it resumes `tg` (Linux `ptrace_signal`): a
+    /// thread that does not block it takes it as delivered, with no job-control effect;
+    /// one that every thread blocks is generated afresh.
+    pub(crate) fn queue_tracer_signal(
+        &self,
+        tg: Handle<ThreadGroup>,
+        signo: i32,
+        thread: &RegisteredThread,
+    ) -> Result<bool, Errno> {
+        let info = SigInfo {
+            signo,
+            ..SigInfo::default()
+        };
+        self.send_signal(tg, None, info, None, true, thread)
     }
 
     fn send_signal(
@@ -2447,6 +2463,7 @@ impl TaskTables {
         task: Option<Handle<Task>>,
         info: SigInfo,
         force_was_blocked: Option<bool>,
+        from_tracer: bool,
         thread: &RegisteredThread,
     ) -> Result<bool, Errno> {
         let signo = info.signo;
@@ -2460,23 +2477,27 @@ impl TaskTables {
             Ok(None)
         };
 
-        let job_control = force_was_blocked.is_none() && is_job_control_signal(signo);
         let mut discarded = Vec::new();
         let mut tg_guard = self.signal_guard(tg, task)?;
-        let continued = job_control
-            && self.prepare_job_control_signal(&mut tg_guard, signo, thread, &mut discarded);
-        let stops_before = self.stop_generation(tg);
-        if continued {
+        let job_control = force_was_blocked.is_none()
+            && is_job_control_signal(signo)
+            && !(from_tracer && self.some_thread_unblocks(&tg_guard, signo));
+        let mut discarded_since = false;
+        if job_control
+            && self.prepare_job_control_signal(&mut tg_guard, signo, thread, &mut discarded)
+        {
             // This sender ended a stop: the parent learns of it before a thread can take the signal.
+            let stops_before = self.stop_generation(tg);
             drop(tg_guard);
             for item in discarded.drain(..) {
                 let _ = self.signal_items.free(thread, item);
             }
             self.report_group_continued(tg, thread);
             tg_guard = self.signal_guard(tg, task)?;
+            // A stop signal generated since the stop ended has discarded this `SIGCONT`.
+            discarded_since = self.stop_generation(tg) != stops_before;
         }
-        // A stop signal generated since the stop ended has discarded this `SIGCONT`.
-        let queued = if self.stop_generation(tg) != stops_before {
+        let queued = if discarded_since {
             drop(tg_guard);
             Ok(false)
         } else {
@@ -2519,7 +2540,29 @@ impl TaskTables {
         Ok(tg_guard)
     }
 
-    fn stop_generation(&self, tg: Handle<ThreadGroup>) -> u32 {
+    fn some_thread_unblocks(&self, tg_guard: &RowWriteGuard<'_, ThreadGroup>, signo: i32) -> bool {
+        let mut cur = tg_guard.read(&self.tg_tasks).head;
+        while cur.is_valid() {
+            if self
+                .task_atomics
+                .get_guarded(&self.tasks, cur)
+                .is_some_and(|a| {
+                    !SigSet(a.blocked_mask.load(Ordering::Acquire))
+                        .without_uncatchable()
+                        .contains(signo)
+                })
+            {
+                return true;
+            }
+            cur = self
+                .task_tg_links
+                .try_read_from_write(tg_guard, &self.task_tg_owner, &self.tasks, cur)
+                .map_or(Handle::INVALID, |l| l.next);
+        }
+        false
+    }
+
+    fn stop_generation(&self, tg: Handle<ThreadGroup>) -> u64 {
         self.tg_atomics
             .get_guarded(&self.thread_groups, tg)
             .map_or(0, |a| a.stop_generation.load(Ordering::Relaxed))

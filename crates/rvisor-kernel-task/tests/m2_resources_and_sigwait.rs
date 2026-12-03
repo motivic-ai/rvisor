@@ -715,6 +715,43 @@ fn job_control_ptrace_stop_after_the_continue_keeps_its_sigcont() {
     assert_eq!(left, (true, true, false));
 }
 
+/// A stop signal the tracer supplies on resume is delivered, not generated, while the
+/// tracee does not block it: the `SIGCONT` is queued after it. One the tracee blocks is
+/// generated afresh and discards the `SIGCONT`. Schedules from the kernel lead's reviewer.
+#[test]
+fn job_control_stop_signal_from_the_tracer_discards_the_sigcont_only_when_blocked() {
+    let resumed_with_tstp = |blocked: bool| {
+        continue_held_after_its_report(|tasks, parent, child, thread| {
+            let tg = child.thread_group;
+            if blocked {
+                let mask = SigSet::of(SIGCONT).union(SigSet::of(SIGTSTP));
+                tasks.set_blocked_mask(&mut child.owner, mask);
+            } else {
+                let ignore = KernelSigAction {
+                    handler: SIG_IGN,
+                    flags: 0,
+                    restorer: 0,
+                    mask: SigSet::EMPTY,
+                };
+                tasks.sigaction(tg, SIGTSTP, Some(ignore), thread).unwrap();
+            }
+            tasks.ptrace_traceme(tg).unwrap();
+            let trap = tasks.ptrace_prepare_exec_stop(tg).unwrap();
+            assert_eq!(
+                tasks.enter_task_group_stop(tg, child.task, trap, false, thread),
+                GroupStop::Started
+            );
+            tasks
+                .ptrace_cont(parent.thread_group, tg, SIGTSTP, false, thread)
+                .unwrap();
+            let pending = tasks.pending_signals(&child.owner, thread);
+            assert_eq!(pending.contains(SIGTSTP), blocked);
+        })
+    };
+    assert_eq!(resumed_with_tstp(false), (true, false, false));
+    assert_eq!(resumed_with_tstp(true), (false, false, false));
+}
+
 /// The parent can collect the continue, and has its `SIGCHLD`, before a thread of the
 /// child can take the `SIGCONT`.
 #[test]

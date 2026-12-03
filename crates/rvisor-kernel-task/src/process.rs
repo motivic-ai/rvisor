@@ -2757,7 +2757,7 @@ impl TaskTables {
             }
         }
         if sig != 0 {
-            let _ = self.queue_group_signal(target, sig, SigInfo::default(), thread);
+            let _ = self.queue_tracer_signal(target, sig, thread);
         }
         self.ptrace_resume_group(target);
         Ok(())
