@@ -292,6 +292,12 @@ Optional:
             }
             _ => return Err("--lower-disk and --upper-disk must be given together".into()),
         };
+        if overlay.is_some() && cmdline.as_deref().is_some_and(sets_overlay_disk) {
+            return Err(
+                "--cmdline may not set rvisor.lower or rvisor.upper with --lower-disk and --upper-disk"
+                    .into(),
+            );
+        }
 
         if let Some(dir) = job_dir {
             let layout = WardenJobDir::new(dir);
@@ -320,6 +326,17 @@ Optional:
             memory_mib: memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
             cmdline: cmdline.unwrap_or_default(),
         })))
+    }
+
+    /// Whether the text names a disk to the runtime's init, which reads up to a bare `--`.
+    fn sets_overlay_disk(cmdline: &str) -> bool {
+        cmdline
+            .split_ascii_whitespace()
+            .take_while(|word| *word != "--")
+            .any(|word| {
+                let key = word.trim_start_matches('"').split('=').next();
+                matches!(key, Some("rvisor.lower" | "rvisor.upper"))
+            })
     }
 
     fn take_value<I>(flag: &str, inline: Option<OsString>, iter: &mut I) -> Result<OsString, String>
@@ -444,6 +461,8 @@ Optional:
                 "--lower-disk",
                 "lower",
                 "--upper-disk=upper",
+                "--cmdline",
+                "rvisor.lower_opts=dax=always -- rvisor.lower=/dev/x",
             ]))
             .expect("valid overlay");
             let Action::Run(cfg) = action else {
@@ -458,6 +477,10 @@ Optional:
             );
             assert_eq!(cfg.root_disk, None);
             assert_eq!(cfg.initrd, Some("initrd".into()));
+            assert_eq!(
+                cfg.cmdline,
+                "rvisor.lower_opts=dax=always -- rvisor.lower=/dev/x"
+            );
         }
 
         #[test]
@@ -475,6 +498,25 @@ Optional:
                     "--root-disk",
                 ),
                 (&["--lower-disk=l", "--upper-disk=u"], "--initrd"),
+                (
+                    &[
+                        "--lower-disk=l",
+                        "--upper-disk=u",
+                        "--initrd=i",
+                        "--cmdline",
+                        "quiet rvisor.upper=/dev/vdc",
+                    ],
+                    "--cmdline may not set",
+                ),
+                (
+                    &[
+                        "--lower-disk=l",
+                        "--upper-disk=u",
+                        "--initrd=i",
+                        "--cmdline=\"rvisor.lower=/dev/vdc\"",
+                    ],
+                    "--cmdline may not set",
+                ),
                 (
                     &["--lower-disk=l", "--lower-disk=m"],
                     "duplicate flag: --lower-disk",

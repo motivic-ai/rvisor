@@ -1024,7 +1024,7 @@ mod linux {
         let cmdline = sector.lines().next().unwrap_or_default();
         assert!(
             cmdline.ends_with(" rvisor.lower=/dev/vda rvisor.upper=/dev/vdb vivid.test=after")
-                && !cmdline.split(' ').any(|word| word == "--"),
+                && !cmdline.split_ascii_whitespace().any(|word| word == "--"),
             "unexpected /proc/cmdline: {cmdline:?}"
         );
     }
@@ -1513,6 +1513,20 @@ mod linux {
                     "--upper-disk=u",
                 ],
                 "--initrd",
+            ),
+            (
+                &[
+                    "--job-dir",
+                    job_dir,
+                    "--kernel",
+                    k,
+                    "--initrd=i",
+                    "--lower-disk=l",
+                    "--upper-disk=u",
+                    "--cmdline",
+                    "rvisor.upper=/dev/vdc",
+                ],
+                "--cmdline",
             ),
             (
                 &[
