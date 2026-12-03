@@ -152,7 +152,7 @@ fn classify_system_exit(exit: VmExit) -> ExitAction {
 impl VividArch for Arm64 {
     const MAX_VCPUS: u8 = LAYOUT_MAX_VCPUS as u8;
     const VIRTIO_MMIO_SIZE: u64 = VIRTIO_MMIO_SIZE;
-    const DEVICE_MEMORY_END: u64 = IPA_LIMIT;
+    const LAYOUT_END: u64 = IPA_LIMIT;
     const SNAPSHOT_MAGIC: &'static [u8; 8] = crate::snapshot::ARM64_MAGIC;
 
     fn ram_regions(ram_bytes: u64) -> Result<Vec<(GuestAddress, u64)>, Error> {
@@ -198,9 +198,6 @@ impl VividArch for Arm64 {
         kernel: LoadedKernel,
         params: &BootParams<'_>,
     ) -> Result<String, Error> {
-        if params.initrd.is_some() {
-            return Err(Error::InitrdUnsupported);
-        }
         let mut mpidrs = Vec::with_capacity(machine.vcpus.len());
         for vcpu in &machine.vcpus {
             mpidrs.push(Arm64::mpidr(vcpu).map_err(Error::Platform)?);
@@ -219,6 +216,7 @@ impl VividArch for Arm64 {
                 ram_bytes: params.ram_bytes,
                 mpidrs: &mpidrs,
                 cmdline: &cmdline,
+                initrd: params.initrd,
                 kernel,
                 virtio_devices: params.mmio_devices,
                 serial: true,

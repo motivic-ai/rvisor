@@ -98,21 +98,13 @@ pub fn load_image_kernel<R: Read + Seek>(
         });
     }
 
-    let start = ram_base
-        .raw()
-        .checked_add(text_offset)
-        .ok_or(Error::AddressOverflow {
-            addr: ram_base.raw(),
-            len: text_offset,
+    let start = ram_base.raw().saturating_add(text_offset);
+    let end = start.saturating_add(image_size);
+    mem.check_range(GuestAddress(start), image_size)
+        .map_err(|_| Error::KernelOutsideRam {
+            kernel_start: start,
+            kernel_end: end,
         })?;
-    let end = start
-        .checked_add(image_size)
-        .ok_or(Error::AddressOverflow {
-            addr: start,
-            len: image_size,
-        })?;
-
-    mem.check_range(GuestAddress(start), image_size)?;
 
     image
         .seek(SeekFrom::Start(0))
@@ -397,9 +389,9 @@ mod tests {
         let overflow_img = build_image(0x10_0000, 0x20_0000, 0, 64);
         assert_eq!(
             load_image_kernel(&mem, &mut Cursor::new(&overflow_img), high_aligned),
-            Err(Error::AddressOverflow {
-                addr: high_aligned.raw() + 0x10_0000,
-                len: 0x20_0000,
+            Err(Error::KernelOutsideRam {
+                kernel_start: high_aligned.raw() + 0x10_0000,
+                kernel_end: u64::MAX,
             })
         );
         check_untouched();
@@ -408,9 +400,9 @@ mod tests {
         let too_large = build_image(0x8_0000, 4 * 1024 * 1024, 0, 64);
         assert_eq!(
             load_image_kernel(&mem, &mut Cursor::new(&too_large), RAM_BASE),
-            Err(Error::OutOfRange {
-                addr: RAM_BASE.raw() + 0x8_0000,
-                len: 4 * 1024 * 1024,
+            Err(Error::KernelOutsideRam {
+                kernel_start: RAM_BASE.raw() + 0x8_0000,
+                kernel_end: RAM_BASE.raw() + 0x8_0000 + 4 * 1024 * 1024,
             })
         );
         check_untouched();

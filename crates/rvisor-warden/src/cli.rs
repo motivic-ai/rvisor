@@ -63,7 +63,7 @@ pub struct ControlSocketArgs {
     /// The GPU flags (`rvisor_warden_gpu::sandbox`); `None` for a sandbox without GPUs.
     pub gpus: Option<SandboxGpus>,
     /// `--gpu-resume-stall-ms <n>`: the longest the GPU resume after a start from a manifest
-    /// may go without a page being brought in from the snapshot.
+    /// may go without snapshot backing activity (a page read, zero-filled or served warm).
     pub gpu_resume_stall_ms: u64,
     /// `--export-root <file>`: export the `RVIM` root on exit 0 and write its 66-hex `BlobId`.
     pub export_root: Option<PathBuf>,
@@ -920,7 +920,7 @@ pub fn usage_text() -> &'static str {
      <guest-path> must be absolute, normalized, not /, and not under /proc, /sys, /dev, /run/rvisor)\n\
      --volume-epoch <n> sets the placement epoch for shared volumes in --image mode (default: 1)\n\
      --gpu-resume-stall-ms <n> (control-socket mode): after a start from a manifest, the GPU resume fails\n\
-     when no page is brought in from the snapshot for this long (default: 180000)\n\
+     after this long with no snapshot backing activity in the sandbox (default: 180000)\n\
      --tty makes the guest console a terminal on the warden's stdin/stdout; its size is\n\
      --tty-size (default 24x80), or the host terminal's when stdin is one\n\
      --nic-socket: with --control-socket the warden listens on it and the worker sends the NIC;\n\

@@ -216,6 +216,14 @@ struct SupervisedCommand {
     cancelled: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Ending {
+    /// Exit of init's last thread.
+    init_exit: Option<TaskExit>,
+    /// `kill_all` has begun: a task that starts now never runs.
+    killed: bool,
+}
+
 /// Sandbox-wide process state shared by every task of one sandbox.
 pub struct Kernel {
     platform: Arc<dyn Platform>,
@@ -240,7 +248,9 @@ pub struct Kernel {
     /// (without `CLONE_THREAD`), requiring `unshare_files` on `execve`.
     shared_files_tasks: Mutex<HashSet<Handle<Task>>>,
     exec_count: AtomicUsize,
-    init_exit: Mutex<Option<TaskExit>>,
+    /// One lock for both, taken by every task start and by `kill_all` before it scans: a
+    /// start either unlocks first, and its task is in the scan, or finds the sandbox ending.
+    ending: Mutex<Ending>,
     fatal_error: OnceLock<RunLoopError>,
     has_supervised: AtomicBool,
     supervised: Mutex<HashMap<Handle<ThreadGroup>, SupervisedCommand>>,
@@ -310,7 +320,7 @@ impl Kernel {
             unshared_files: Mutex::new(HashMap::new()),
             shared_files_tasks: Mutex::new(HashSet::new()),
             exec_count: AtomicUsize::new(0),
-            init_exit: Mutex::new(None),
+            ending: Mutex::default(),
             fatal_error: OnceLock::new(),
             has_supervised: AtomicBool::new(false),
             supervised: Mutex::new(HashMap::new()),
@@ -374,7 +384,11 @@ impl Kernel {
 
     /// Exit of the init process's last thread, once it has exited.
     pub fn init_exit(&self) -> Option<TaskExit> {
-        *self.init_exit.lock().unwrap_or_else(|e| e.into_inner())
+        self.ending().init_exit
+    }
+
+    fn ending(&self) -> std::sync::MutexGuard<'_, Ending> {
+        self.ending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The first run-loop error of any task before init's exit was recorded.
@@ -496,13 +510,18 @@ impl Kernel {
         self.spawner.spawn(Arc::clone(self), task)
     }
 
-    /// Queue `SIGKILL` to every live thread group and kick every vCPU.
+    /// Publish fatal group exit, signal every live group and kick every vCPU.
     pub fn kill_all(&self, thread: &RegisteredThread) {
+        self.ending().killed = true;
         let mut groups = HashSet::new();
         for t in self.tasks.alive_tasks() {
             if let Some(meta) = self.tasks.task_meta(thread, t)
                 && groups.insert(meta.thread_group)
             {
+                self.tasks.initiate_group_exit(
+                    meta.thread_group,
+                    crate::signal::encode_signal_exit_status(SIGKILL, false),
+                );
                 let _ = self.tasks.queue_group_signal(
                     meta.thread_group,
                     SIGKILL,
@@ -734,11 +753,6 @@ impl Kernel {
             }
         }
 
-        // A thread leaving after `exit_group` or a fatal signal reports the group's status.
-        let exit = match tasks.thread_group_exit_status(thread_group) {
-            Some((true, raw)) => crate::signal::decode_group_exit_status(raw),
-            _ => exit,
-        };
         let parent = tasks
             .thread_group_tree_info(thread_group)
             .map_or(Handle::INVALID, |(p, _)| p);
@@ -755,6 +769,12 @@ impl Kernel {
             .map(|(_, sid)| sid);
         let tgid = tasks.task_meta(thread, task).map(|m| m.tgid);
         let res = tasks.exit_task_with_status(owner, status, thread);
+        // The exit decided the group's status under its locks: report what a waiter reads.
+        let exit = if res.group_exited {
+            crate::signal::decode_wait_status(res.wait_status)
+        } else {
+            exit
+        };
         if !res.was_last_in_group && !tasks.is_group_exiting(thread_group) {
             tasks.exit_group_stop(thread_group, thread);
         }
@@ -786,7 +806,7 @@ impl Kernel {
                 let _ = observer.send(exit);
             }
             if is_init {
-                *self.init_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit);
+                self.ending().init_exit = Some(exit);
                 self.itimers.shutdown();
                 self.kill_all(thread);
             }
@@ -861,8 +881,9 @@ pub fn run_guest_task(
         fs_ctx,
     } = task;
     let handle = owner.handle();
-    // Created by a clone that raced init's death: `kill_all` may have missed it.
-    if kernel.init_exit().is_some() {
+    // Published around `kill_all`'s scan, or by a clone that raced init's death.
+    let ending = *kernel.ending();
+    if ending.killed || ending.init_exit.is_some() {
         let killed = TaskExit::Signaled {
             signo: SIGKILL,
             core_dump: false,

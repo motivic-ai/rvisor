@@ -611,6 +611,88 @@ impl RamRestorePlan {
     }
 }
 
+/// What [`fetch_image_ranges`] asked of its source.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct FetchedImageRanges {
+    /// Calls to [`BlobRangeSource::resolve_range`]: one for each blob run a range touches.
+    pub requests: u64,
+    /// Bytes of the given ranges that lie in blob runs, counted once for each range that names
+    /// them; saturating.
+    pub blob_bytes: u64,
+}
+
+/// Fetch what backs `ranges` of `tree`'s image, each `(image_offset, len)`, and return when it is
+/// in the cache, so that a [`RamRestorePlan`] built next on the same source finds it resident.
+///
+/// A range in a zero run or a hole needs nothing; an empty list, or an empty range within the
+/// image, does nothing. The source rounds each request out to its fetch units.
+///
+/// With a [`PagerClient`] every blob touched is pinned and charged to the job, as in
+/// [`RamRestorePlan::build`], and budget eviction skips a pinned blob. Build the plan on the same
+/// client and session: an unpin, a disconnect, a pager restart or a cache file the pager replaces
+/// in between can leave a fetched range missing in the plan.
+///
+/// An error stops the walk where it comes: no retry, no later request, and earlier resolves are
+/// left as they are. A plan built after an error can fail the same way; a quota error can recur
+/// when the plan charges the blob.
+pub fn fetch_image_ranges<S: BlobRangeSource + ?Sized>(
+    tree: &ExtentTree,
+    ranges: &[(u64, u64)],
+    source: &mut S,
+) -> Result<FetchedImageRanges, PagerError> {
+    let mut fetched = FetchedImageRanges::default();
+    if ranges.is_empty() {
+        return Ok(fetched);
+    }
+    let total = tree.total_size();
+    let runs = tree.all_runs();
+    for &(offset, len) in ranges {
+        let end = offset
+            .checked_add(len)
+            .filter(|end| *end <= total)
+            .ok_or(PagerError::OutOfBounds { offset, len, total })?;
+        if len == 0 {
+            continue;
+        }
+        let first = runs.partition_point(|run| run.end() <= offset);
+        for run in runs[first..]
+            .iter()
+            .take_while(|run| run.guest_offset < end)
+        {
+            let start = offset.max(run.guest_offset);
+            let piece_len = end.min(run.end()) - start;
+            match run.source {
+                ExtentSource::Zero => {}
+                ExtentSource::Peer {
+                    worker_id,
+                    job_id,
+                    placement_epoch,
+                    ..
+                } => {
+                    return Err(peer_run_error(
+                        run.guest_offset,
+                        run.len,
+                        worker_id,
+                        job_id,
+                        placement_epoch.0,
+                    ));
+                }
+                ExtentSource::Blob {
+                    blob_id,
+                    blob_offset,
+                } => {
+                    let blob_start = u64::from(blob_offset) + (start - run.guest_offset);
+                    let resolved = source.resolve_range(blob_id, blob_start, piece_len)?;
+                    check_covers(&resolved, blob_start, blob_start + piece_len)?;
+                    fetched.requests += 1;
+                    fetched.blob_bytes = fetched.blob_bytes.saturating_add(piece_len);
+                }
+            }
+        }
+    }
+    Ok(fetched)
+}
+
 // ---------------------------------------------------------------------------
 // Resolver
 // ---------------------------------------------------------------------------
@@ -1308,6 +1390,22 @@ fn enrich_resolve_error(
         PagerError::Remote { code, .. } => PagerError::Remote { code, message: msg },
         PagerError::Io(ref io_err) => PagerError::Io(io::Error::new(io_err.kind(), msg)),
         _ => PagerError::Io(io::Error::other(msg)),
+    }
+}
+
+fn check_covers(resolved: &ResolvedRange, start: u64, end: u64) -> Result<(), PagerError> {
+    match resolved.present_offset.checked_add(resolved.present_len) {
+        Some(present_end)
+            if resolved.present_offset <= start
+                && end <= present_end
+                && present_end <= resolved.total_len =>
+        {
+            Ok(())
+        }
+        _ => Err(PagerError::Protocol(format!(
+            "resolve_range returned a span of {} bytes at {} in a blob of {} for requested [{start}..{end})",
+            resolved.present_len, resolved.present_offset, resolved.total_len
+        ))),
     }
 }
 
@@ -2351,6 +2449,11 @@ mod tests {
         let peer_tree = ExtentTree::load(store.as_ref(), peer_root, 4096).unwrap();
         let mut source2 = InMemorySource::new("peer-err", Arc::clone(&store), 64 * 1024);
         let err = RamRestorePlan::build(&peer_tree, 4096, &mut source2).unwrap_err();
+        assert!(
+            matches!(err, PagerError::InvalidRequest(ref msg) if msg.contains("Peer")),
+            "expected clear Peer error, got {err:?}"
+        );
+        let err = fetch_image_ranges(&peer_tree, &[(0, 4096)], &mut source2).unwrap_err();
         assert!(
             matches!(err, PagerError::InvalidRequest(ref msg) if msg.contains("Peer")),
             "expected clear Peer error, got {err:?}"
@@ -4147,5 +4250,205 @@ mod tests {
             elapsed2 >= Duration::from_millis(50) && elapsed2 < Duration::from_millis(450),
             "transport reconnects must stay at fixed 10ms pacing (~60ms), took {elapsed2:?}"
         );
+    }
+
+    #[test]
+    fn fetched_image_ranges_are_resident_in_the_next_plan() {
+        let unit = DEFAULT_FETCH_UNIT;
+        let page = EXTENT_PAGE_SIZE;
+        let ram = build_sample_ram_image(unit);
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &[]).unwrap();
+        let mut source = InMemorySource::new("fetch-ranges", Arc::clone(&store), unit as u64);
+
+        assert_eq!(
+            fetch_image_ranges(&tree, &[], &mut source).unwrap(),
+            FetchedImageRanges::default()
+        );
+
+        // A page of the 3-unit run's middle unit, a zero page, an empty range and, out of order,
+        // a range from the small run's last page into the zeros after it.
+        let small_end = (unit + 32 * 1024) as u64;
+        let ranges = [
+            ((3 * unit) as u64 + page, page),
+            (0, page),
+            ((5 * unit) as u64, 0),
+            (small_end - page, 2 * page),
+        ];
+        let fetched = fetch_image_ranges(&tree, &ranges, &mut source).unwrap();
+        assert_eq!(
+            fetched,
+            FetchedImageRanges {
+                requests: 2,
+                blob_bytes: 2 * page
+            }
+        );
+        assert_eq!(source.total_unit_fetches(), 2);
+
+        let plan = RamRestorePlan::build(&tree, ram.len() as u64, &mut source).unwrap();
+        assert_eq!(plan.resident_bytes(), (32 * 1024 + unit) as u64);
+        assert_eq!(
+            plan.missing_ranges(),
+            vec![
+                ((2 * unit) as u64, unit as u64),
+                ((4 * unit) as u64, unit as u64)
+            ]
+        );
+        assert_eq!(source.total_unit_fetches(), 2);
+    }
+
+    /// Records every resolve and answers with the span asked for, or with `reply`
+    /// (`present_offset`, `present_len`, `total_len`); the call numbered `fail_at` fails.
+    #[derive(Default)]
+    struct RecordingSource {
+        calls: Vec<(BlobId, u64, u64)>,
+        fail_at: Option<usize>,
+        reply: Option<(u64, u64, u64)>,
+    }
+
+    impl BlobRangeSource for RecordingSource {
+        fn query_present(
+            &mut self,
+            _: BlobId,
+            _: u64,
+            _: u64,
+        ) -> Result<Option<ResolvedRange>, PagerError> {
+            unreachable!()
+        }
+
+        fn resolve_range(
+            &mut self,
+            blob_id: BlobId,
+            offset: u64,
+            len: u64,
+        ) -> Result<ResolvedRange, PagerError> {
+            self.calls.push((blob_id, offset, len));
+            if self.fail_at == Some(self.calls.len()) {
+                return Err(PagerError::InvalidRequest("scripted failure".into()));
+            }
+            let (present_offset, present_len, total_len) =
+                self.reply.unwrap_or((offset, len, offset + len));
+            Ok(ResolvedRange {
+                file: File::open("/dev/null")?,
+                present_offset,
+                present_len,
+                total_len,
+            })
+        }
+    }
+
+    #[test]
+    fn fetch_image_ranges_resolves_each_touched_run_at_its_blob_offset_and_stops_at_an_error() {
+        const K: u64 = 1024;
+        // Three runs packed into one blob, with holes between them:
+        //   guest [0..16K) -> blob [0..16K), guest [64K..84K) -> blob [16K..36K),
+        //   guest [192K..256K) -> blob [36K..100K); the image is 512K.
+        let layouts = [(0, 16 * K), (64 * K, 20 * K), (192 * K, 64 * K)];
+        let mut ram = vec![0u8; (512 * K) as usize];
+        for (seed, &(off, len)) in layouts.iter().enumerate() {
+            ram[off as usize..(off + len) as usize]
+                .copy_from_slice(&pattern_bytes(len as usize, 40 + seed as u8));
+        }
+        let store = Arc::new(MemoryStore::new());
+        let (tree, _) =
+            ExtentTree::write_full(store.as_ref(), &ram, 4 * 1024 * 1024, &layouts).unwrap();
+        let runs = tree.all_runs();
+        let ExtentSource::Blob { blob_id: blob, .. } = runs[0].source else {
+            panic!("expected Blob run");
+        };
+        let sources: Vec<_> = runs.iter().map(|run| run.source).collect();
+        assert_eq!(
+            sources,
+            [0u32, 16 * 1024, 36 * 1024].map(|blob_offset| ExtentSource::Blob {
+                blob_id: blob,
+                blob_offset
+            })
+        );
+
+        let ranges = [
+            (8 * K, 64 * K),   // the end of the first run, a hole, the start of the second
+            (68 * K, 4 * K),   // inside the second run, named already
+            (70 * K, 0),       // empty, inside a run
+            (100 * K, 50 * K), // wholly in a hole
+            (80 * K, 176 * K), // the end of the second run, a hole, all of the third
+            (508 * K, 4 * K),  // the image's last bytes, a hole
+        ];
+        let mut source = RecordingSource::default();
+        let fetched = fetch_image_ranges(&tree, &ranges, &mut source).unwrap();
+        assert_eq!(
+            source.calls,
+            vec![
+                (blob, 8 * K, 8 * K),
+                (blob, 16 * K, 8 * K),
+                (blob, 20 * K, 4 * K),
+                (blob, 32 * K, 4 * K),
+                (blob, 36 * K, 64 * K),
+            ]
+        );
+        assert_eq!(
+            fetched,
+            FetchedImageRanges {
+                requests: 5,
+                blob_bytes: 88 * K
+            }
+        );
+
+        let mut failing = RecordingSource {
+            fail_at: Some(2),
+            ..Default::default()
+        };
+        let err = fetch_image_ranges(&tree, &ranges, &mut failing).unwrap_err();
+        assert!(matches!(err, PagerError::InvalidRequest(ref msg) if msg == "scripted failure"));
+        assert_eq!(
+            failing.calls,
+            vec![(blob, 8 * K, 8 * K), (blob, 16 * K, 8 * K)]
+        );
+    }
+
+    #[test]
+    fn fetch_image_ranges_refuses_a_range_outside_the_image_and_a_reply_that_cannot_cover() {
+        let store = Arc::new(MemoryStore::new());
+        let ram = pattern_bytes(16 * 1024, 9);
+        let total = ram.len() as u64;
+        let (tree, _) = ExtentTree::write_full(store.as_ref(), &ram, 64 * 1024, &[]).unwrap();
+
+        let mut source = RecordingSource::default();
+        for range in [
+            (total, 1),
+            (total - 4096, 8192),
+            (u64::MAX, 4096),
+            (total + 1, 0),
+        ] {
+            assert!(matches!(
+                fetch_image_ranges(&tree, &[range], &mut source),
+                Err(PagerError::OutOfBounds { .. })
+            ));
+        }
+        fetch_image_ranges(&tree, &[(total, 0)], &mut source).unwrap();
+        assert!(source.calls.is_empty());
+
+        // Each reply is (present_offset, present_len, total_len) to a request for [4096, 8192).
+        let replies = [
+            ((4096, 4096, total), true),
+            ((0, total, total), true),
+            ((4096, 2048, total), false),        // ends early
+            ((6144, 4096, total), false),        // starts late
+            ((4096, 4096, 0), false),            // past the blob's end
+            ((4096, u64::MAX, u64::MAX), false), // overflows
+        ];
+        for (reply, covers) in replies {
+            let mut source = RecordingSource {
+                reply: Some(reply),
+                ..Default::default()
+            };
+            let result = fetch_image_ranges(&tree, &[(4096, 4096)], &mut source);
+            match result {
+                Ok(fetched) => assert!(covers && fetched.requests == 1, "{reply:?}"),
+                Err(err) => assert!(
+                    !covers && matches!(err, PagerError::Protocol(_)),
+                    "{reply:?}: {err:?}"
+                ),
+            }
+        }
     }
 }

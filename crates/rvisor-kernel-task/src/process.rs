@@ -92,6 +92,32 @@ pub const fn wstatus_signaled(signo: i32, core_dumped: bool) -> i32 {
     (signo & 0x7f) | if core_dumped { 0x80 } else { 0 }
 }
 
+const GROUP_EXIT_SIGNALED: i32 = 1 << 16;
+const GROUP_EXIT_CORE_DUMPED: i32 = 1 << 17;
+
+/// The status `TaskTables::initiate_group_exit` takes for a group killed by a signal.
+/// An `exit_group` passes its code (`0..=255`).
+#[inline]
+pub const fn group_exit_signaled(signo: i32, core_dumped: bool) -> i32 {
+    GROUP_EXIT_SIGNALED
+        | (signo & 0x7f)
+        | if core_dumped {
+            GROUP_EXIT_CORE_DUMPED
+        } else {
+            0
+        }
+}
+
+/// The Linux `wstatus` of a group whose exit was initiated with `status`.
+#[inline]
+pub const fn group_exit_wstatus(status: i32) -> i32 {
+    if status & GROUP_EXIT_SIGNALED != 0 {
+        wstatus_signaled(status, status & GROUP_EXIT_CORE_DUMPED != 0)
+    } else {
+        wstatus_exited(status)
+    }
+}
+
 /// Encode job-control stop as Linux `wstatus`: `((signo & 0xff) << 8) | 0x7f`.
 #[inline]
 pub const fn wstatus_stopped(signo: i32) -> i32 {
@@ -374,6 +400,8 @@ pub struct ExitTaskResult {
     pub was_last_in_group: bool,
     /// Encoded Linux `wstatus` recorded on the zombie `ThreadGroup` when `was_last_in_group == true`.
     pub wait_status: i32,
+    /// `true` if `wait_status` is a group exit's, recorded before the last thread left.
+    pub group_exited: bool,
     /// `true` if this exit newly orphaned a process group containing stopped members
     /// and sent `SIGHUP` + `SIGCONT` to it (`kill_orphaned_pgrp`).
     pub orphaned_pgrp_signaled: bool,
@@ -702,6 +730,7 @@ impl TaskTables {
                 robust_list_len,
                 was_last_in_group: false,
                 wait_status: status.to_wstatus(),
+                group_exited: false,
                 orphaned_pgrp_signaled: false,
                 exitkill_signaled: Vec::new(),
             };
@@ -731,6 +760,7 @@ impl TaskTables {
         let mut reparent_sig_notify: Option<(Handle<ThreadGroup>, i32, SigInfo)> = None;
         let mut orphaned_pgrps_to_kill: Vec<u32> = Vec::new();
         let mut final_wstatus = status.to_wstatus();
+        let mut group_exited = false;
         let mut auto_reap_wqs = (Handle::INVALID, Handle::INVALID);
         let mut auto_reap_sh = Handle::INVALID;
         let mut auto_reaped = false;
@@ -858,16 +888,13 @@ impl TaskTables {
                     self.tg_lifecycle
                         .write_with(&mut pt_guard, &self.thread_groups, tg)
                 {
+                    // Linux `do_group_exit`: the first recorded group status is the
+                    // process's, whatever its last thread exits with.
+                    group_exited = lc.wait_status_explicit != 0 || group_exiting_status.is_some();
                     if lc.wait_status_explicit != 0 {
                         final_wstatus = lc.wait_status;
-                    } else if let Some(ge_code) = group_exiting_status {
-                        // Respect status from legacy `initiate_group_exit(tg, code)` if called.
-                        final_wstatus = match status {
-                            ExitStatus::Signaled { .. } | ExitStatus::RawWstatus(_) => {
-                                status.to_wstatus()
-                            }
-                            ExitStatus::Normal(_) => wstatus_exited(ge_code),
-                        };
+                    } else if let Some(group_status) = group_exiting_status {
+                        final_wstatus = group_exit_wstatus(group_status);
                         lc.wait_status = final_wstatus;
                     } else {
                         final_wstatus = status.to_wstatus();
@@ -1070,6 +1097,7 @@ impl TaskTables {
             robust_list_len,
             was_last_in_group: last_in_group,
             wait_status: final_wstatus,
+            group_exited,
             orphaned_pgrp_signaled,
             exitkill_signaled,
         }
