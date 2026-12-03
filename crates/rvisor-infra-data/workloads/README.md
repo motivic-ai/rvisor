@@ -324,11 +324,16 @@ no step ever waits on another client.
     name leaves the other record's declaration in effect. Local timestamps
     are comparable, even across streams or without a name, unless the client
     declares two distinct nonempty names anywhere in its Future records.
+    Record order proves that an end precedes a target start when the end's
+    stream contains a later start by the same client with a sequence number
+    at or below the target's. The recorder assigns each client's sequence
+    numbers under the start-record lock. The later start may be the target
+    itself or an unfinished operation.
     On a consistent clock, equal ticks leave a candidate write possible.
     With consistent clock names, overlapping timestamps remain inconclusive
     regardless of record order. With conflicting names, the checker excludes
-    the reader's own candidate only if its read end record precedes the write
-    start record in the same stream.
+    the reader's own candidate only if record order proves the read ended
+    before the write started.
   - The checker tests candidates per delivery. With several matching ambiguous
     writes, the writer's identity can remain uncertain. Two clients can each
     read the same bytes before attempting their own write. Both reads can pass
@@ -341,9 +346,8 @@ no step ever waits on another client.
     observation. It violates `future_missed_wake` only if that client's valid
     value read or acknowledged resolve for the round ended before the poll
     started. On a consistent clock, the evidence end tick must be strictly
-    earlier, or the ticks must tie and the end record precede the poll start
-    in the same stream. With conflicting names, only an earlier end record
-    in the poll's own stream proves a miss.
+    earlier, or the ticks must tie and record order must prove the end preceded
+    the poll start. With conflicting names, only record order can prove a miss.
     A flattened record list or concatenated file must preserve each
     client's original record order, including the ends of overlapping operations.
     The driver below passes each expected history as a separate path.

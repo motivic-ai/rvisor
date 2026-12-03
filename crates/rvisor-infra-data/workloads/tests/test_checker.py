@@ -631,6 +631,83 @@ class FutureWakeupTests(unittest.TestCase):
                     self.assertEqual([(v["kind"], v["count"]) for v in info["violations"]],
                                      [("future_missed_wake", 1)])
 
+    def check_split_future_order(self, first_op, target_op, violation):
+        for marker in ("after end", "nested", "before evidence"):
+            with tempfile.TemporaryDirectory() as tmp:
+                recorded = Path(tmp) / "recorded.jsonl"
+                first, second = (Path(tmp) / name for name in ("first.jsonl", "second.jsonl"))
+                with HistoryRecorder(recorded) as rec:
+                    def start(op, key, tick, domain):
+                        meta = {"waiter_count": 1, "clock_domain": domain}
+                        if op == "wait":
+                            meta["timeout_s"] = 0
+                        return rec.start_op(workload="future_wakeup", client="R", op=op, key=key,
+                                            start_ns=tick, value="ab" if op == "resolve" else None, meta=meta)
+
+                    def end(seq, tick, value, meta=None):
+                        rec.end_op(workload="future_wakeup", client="R", seq=seq, outcome="ok",
+                                   end_ns=tick, value=value, meta=meta)
+
+                    def create():
+                        end(start("create", "other", 6, "B"), 7, None, {"clock_domain": ""})
+
+                    if marker == "before evidence":
+                        create()
+                    evidence = start(first_op, "k", 3, "A")
+                    if marker != "nested":
+                        end(evidence, 5, "ab")
+                    if marker != "before evidence":
+                        create()
+                    target = start(target_op, "k", 100, "A")
+                    end(target, 101, None if target_op == "wait" else "ab")
+                    if marker == "nested":
+                        end(evidence, 105, "ab")
+
+                # Keep complete operations together, with the target alone in the second file.
+                with first.open("wb") as left, second.open("wb") as right:
+                    for line in recorded.read_bytes().splitlines(keepends=True):
+                        (right if json.loads(line)["seq"] == target else left).write(line)
+                for paths in ((first, second), (second, first)):
+                    with self.subTest(marker=marker, first_file=paths[0].name):
+                        info = check_history_files(paths)["workloads"]["future_wakeup"]
+                        self.assertEqual([(v["kind"], v["count"]) for v in info["violations"]],
+                                         [(violation, 1)] if marker == "after end" else [])
+
+    def test_split_poll_after_ack_and_intervening_create(self):
+        self.check_split_future_order("resolve", "wait", "future_missed_wake")
+
+    def test_split_read_before_sole_write_with_intervening_create(self):
+        self.check_split_future_order("wait", "resolve", "future_wrong_value")
+
+    def test_tied_split_poll_with_unfinished_start(self):
+        ack = self.op("resolve", "ab", client="R", domain="A", start_ns=5, end_ns=5)
+        earlier_poll = self.op("wait", None, client="R", domain="A", timeout=0, start_ns=5, end_ns=5)
+        unfinished = self.op("create", None, client="R", key="other", domain="A", start_ns=5, end_ns=5)[:1]
+        later_poll = self.op("wait", None, client="R", domain="A", timeout=0, start_ns=5, end_ns=5)
+        for poll, expected in ((earlier_poll, []), (later_poll, [("future_missed_wake", 1)])):
+            for order, info in enumerate(self.check_file_orders([ack, unfinished], [poll])):
+                with self.subTest(poll_seq=poll[0]["seq"], order=order):
+                    self.assertEqual([(v["kind"], v["count"]) for v in info["violations"]], expected)
+
+    def test_first_delivery_precedes_poll_despite_later_delivery_at_lower_tick(self):
+        write = self.op("resolve", "ab", client="X", outcome="ambiguous")
+        first = self.op("wait", "ab", client="R", domain="B", start_ns=50, end_ns=50)
+        poll = self.op("wait", None, client="R", domain="D", timeout=0, start_ns=5, end_ns=5)
+        last = self.op("wait", "ab", client="R", domain="D", start_ns=1, end_ns=1)
+        for order, info in enumerate(self.check_file_orders([first, poll, last], [write])):
+            with self.subTest(order=order):
+                self.assertEqual([(v["kind"], v["count"]) for v in info["violations"]], [("future_missed_wake", 1)])
+                row = info["metrics"]["by_waiter_count"]["1"]
+                self.assertEqual((row["successful_wakeups"], row["timeouts"]), (2, 1))
+
+    def test_split_read_and_write_with_conflicting_clocks_and_no_intervening_start(self):
+        read = self.op("wait", "ab", client="R", domain="A", start_ns=3, end_ns=5)
+        write = self.op("resolve", "ab", client="R", domain="B", start_ns=100, end_ns=101)
+        for order, info in enumerate(self.check_file_orders([read], [write])):
+            with self.subTest(order=order):
+                self.assertEqual(info["violation_count"], 0)
+                self.assertEqual(info["metrics"]["by_waiter_count"]["1"]["successful_wakeups"], 1)
+
     def test_final_read_pending_after_ack(self):
         kinds, _ = self.check(self.op("wait", None), self.op("final_read", None), self.op("resolve", "ab"))
         self.assertEqual(kinds, {"future_missed_wake"})
