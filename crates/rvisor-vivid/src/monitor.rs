@@ -62,7 +62,7 @@ const O_NONBLOCK: i32 = 0o4000;
 /// Structured negative error codes reported on the warden control protocol.
 ///
 /// Reuses `rvisor-warden`'s `-11..=-16` codes (disjoint from
-/// `rvisor_warden_control::error_codes` `-1..=-6`) and Linux `-EOPNOTSUPP` (`-95`).
+/// `rvisor_warden_control::error_codes` `-1..=-7`) and Linux `-EOPNOTSUPP` (`-95`).
 pub mod error_codes {
     /// Kernel, initial RAM disk, or block disk image could not be opened.
     pub const IMAGE_RESOLVE_FAILED: i32 = -11;
