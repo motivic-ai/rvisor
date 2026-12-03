@@ -4,14 +4,17 @@
 //! handle on each request, and the check of every operation against the grant's entries.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustls::{ClientConfig, ServerConfig};
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
     BinWriter, BoundAddress, CreateOrOpenReq, DEFAULT_DATA_CLIENT_ROLES, DEFAULT_DATA_SVID_SHARD,
     DataClient, DataError, DataServer, DataServerHandle, DataService, DataServiceConfig,
-    FLAG_DURABLE, FLAG_GRANT, JobId, LocalWalDataLog, ObjectKind, Opcode, SystemClock,
+    DurabilityMode, FLAG_DURABLE, FLAG_GRANT, GrantRefusals, JobFence, JobId, LocalWalDataLog,
+    ObjectKind, Opcode, SystemClock,
 };
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, DataGrantIssuer,
@@ -70,12 +73,17 @@ struct Node {
     authority: TwoLoopAuthority,
     issuer: DataGrantIssuer,
     clock: Arc<SystemClock>,
+    svc: Arc<DataService>,
     addr: SocketAddr,
     _handle: DataServerHandle,
 }
 
 impl Node {
     fn start() -> Self {
+        Self::start_on(LocalWalDataLog::in_memory())
+    }
+
+    fn start_on(log: LocalWalDataLog) -> Self {
         let authority = TwoLoopAuthority::new(
             TRUST_DOMAIN,
             now_unix_secs(),
@@ -88,7 +96,7 @@ impl Node {
         let svc = Arc::new(
             DataService::open(
                 DataServiceConfig::default(),
-                Arc::new(LocalWalDataLog::in_memory()),
+                Arc::new(log),
                 Arc::new(MemoryStore::new()),
                 Arc::clone(&clock) as _,
             )
@@ -98,10 +106,11 @@ impl Node {
             DataGrantVerifier::new([issuer.active_public_key()]),
             AUDIENCE
         ));
-        let handle = DataServer::bind_tcp_tls("127.0.0.1:0", svc, server_cfg(&authority))
-            .unwrap()
-            .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
-            .spawn();
+        let handle =
+            DataServer::bind_tcp_tls("127.0.0.1:0", Arc::clone(&svc), server_cfg(&authority))
+                .unwrap()
+                .with_tls_peer_identity(TRUST_DOMAIN, DEFAULT_DATA_SVID_SHARD)
+                .spawn();
         let addr = match handle.bound_addr() {
             BoundAddress::Tcp(addr) => *addr,
             #[cfg(unix)]
@@ -111,14 +120,19 @@ impl Node {
             authority,
             issuer,
             clock,
+            svc,
             addr,
             _handle: handle,
         }
     }
 
     fn connect(&self, role: &SvidRole) -> DataClient {
-        DataClient::connect_tcp_tls_default_name(self.addr, client_cfg(&self.authority, role))
-            .unwrap()
+        let client =
+            DataClient::connect_tcp_tls_default_name(self.addr, client_cfg(&self.authority, role))
+                .unwrap();
+        let timeout = Some(std::time::Duration::from_secs(10));
+        client.set_timeouts(timeout, timeout).unwrap();
+        client
     }
 
     fn api(&self) -> DataClient {
@@ -150,6 +164,10 @@ impl Node {
             holder: worker_uri(REGION, WORKER),
             entries,
         }
+    }
+
+    fn stop(self) {
+        self._handle.shutdown();
     }
 
     /// A worker connection that sends everything under `grant`.
@@ -301,7 +319,7 @@ fn what_no_job_may_call_is_refused_under_any_grant() {
     assert!(is_unauthorized(&job.list_objects(NS, None).unwrap_err()));
     assert!(is_unauthorized(&job.open_session(60_000, "s").unwrap_err()));
     assert!(is_unauthorized(
-        &job.session_open_fenced(60_000, JobId::new(0, 5), 1)
+        &job.session_open_fenced(60_000, JobId::new(0, 5), 1, 1)
             .unwrap_err()
     ));
 
@@ -428,6 +446,198 @@ fn a_newer_grant_for_a_job_takes_the_handle_and_an_older_one_is_refused() {
     worker.dict_put(dict, &[(b"k", b"w")], false).unwrap();
 }
 
+fn is_fenced(err: &DataError) -> bool {
+    matches!(err, DataError::FencingTokenStale(_))
+}
+
+/// The superseded placement: its handle is on another connection and its grant has not expired.
+#[test]
+fn a_newer_placements_grant_stops_the_older_handle_on_another_connection() {
+    let node = Node::start();
+    let mut api = node.api();
+    let dict = named(&mut api, ObjectKind::Dict, NS, "d");
+    api.dict_put(dict, &[(b"k", b"v")], false).unwrap();
+    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)];
+
+    let older = node.grant(&read);
+    let mut old_worker = node.job(&older);
+    old_worker.dict_get(dict, &[b"k"], false).unwrap();
+    assert_eq!(node.svc.grant_refusals(), GrantRefusals::default());
+
+    let mut newer = node.grant(&read);
+    newer.epoch = PlacementEpoch(2);
+    let mut new_worker = node.job(&newer);
+
+    let before = api.dict_get(dict, &[b"k"], false).unwrap();
+    let err = old_worker.dict_get(dict, &[b"k"], false).unwrap_err();
+    assert!(is_fenced(&err), "{err:?}");
+    let hello = old_worker.hello("old placement").unwrap();
+    assert_eq!(hello, api.hello("observer").unwrap());
+    assert_eq!(old_worker.ping(123).unwrap().0, 123);
+    assert!(is_fenced(&old_worker.cancel_stream(17).unwrap_err()));
+    assert_eq!(api.dict_get(dict, &[b"k"], false).unwrap(), before);
+    let mut cancel = 123u64.to_le_bytes().to_vec();
+    cancel.extend_from_slice(&0u32.to_le_bytes()); // first handle on old_worker's connection
+    old_worker
+        .send_pipelined(
+            Opcode::Ping,
+            FLAG_GRANT | rvisor_infra_data::FLAG_CANCEL,
+            &cancel,
+        )
+        .unwrap();
+    old_worker.flush().unwrap();
+    assert!(is_fenced(&old_worker.recv_raw().unwrap_err()));
+    // Nor does it get a handle again, on this connection or a new one.
+    let signed = node.issuer.issue(&older).unwrap();
+    assert!(is_fenced(&old_worker.present_grant(&signed).unwrap_err()));
+    assert!(is_fenced(
+        &node.worker().present_grant(&signed).unwrap_err()
+    ));
+    assert_eq!(
+        node.svc.grant_refusals(),
+        GrantRefusals {
+            expired: 0,
+            fenced: 5
+        }
+    );
+
+    new_worker.dict_get(dict, &[b"k"], false).unwrap();
+    // The same placement on a second connection raises nothing and is not fenced.
+    node.job(&newer).dict_get(dict, &[b"k"], false).unwrap();
+    new_worker.dict_get(dict, &[b"k"], false).unwrap();
+    // Another job's fence is its own.
+    let mut other = node.grant(&read);
+    other.job_id = JobId::new(0, 6);
+    node.job(&other).dict_get(dict, &[b"k"], false).unwrap();
+    new_worker.dict_get(dict, &[b"k"], false).unwrap();
+    assert_eq!(node.svc.grant_refusals().fenced, 5);
+}
+
+#[test]
+fn a_later_incarnation_fences_every_epoch_of_the_one_before() {
+    let node = Node::start();
+    let mut api = node.api();
+    let dict = named(&mut api, ObjectKind::Dict, NS, "d");
+    let read = [(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)];
+
+    let mut before = node.grant(&read);
+    before.epoch = PlacementEpoch(9);
+    let mut old_worker = node.job(&before);
+
+    let mut resumed = node.grant(&read);
+    resumed.incarnation = 2;
+    resumed.epoch = PlacementEpoch(1);
+    let mut new_worker = node.job(&resumed);
+
+    assert!(is_fenced(&old_worker.dict_len(dict, false).unwrap_err()));
+    new_worker.dict_len(dict, false).unwrap();
+    assert_eq!(
+        node.svc.highest_fence(JobId::new(0, 5)),
+        Some(JobFence {
+            incarnation: 2,
+            epoch: 1
+        })
+    );
+}
+
+/// A grant fences what a fenced session of the same job does: the older placement's session
+/// goes, with what it owned.
+#[test]
+fn presenting_a_newer_grant_revokes_the_older_placements_session() {
+    let node = Node::start();
+    let mut api = node.api();
+    let (session, _) = api
+        .session_open_fenced(60_000, JobId::new(0, 5), 1, 1)
+        .unwrap();
+    api.heartbeat_session(session, 60_000).unwrap();
+    let owned = api
+        .create_or_open(&CreateOrOpenReq::ephemeral(ObjectKind::Dict, NS, session))
+        .unwrap()
+        .object_id;
+    api.dict_len(owned, false).unwrap();
+
+    let mut newer = node.grant(&[]);
+    newer.epoch = PlacementEpoch(2);
+    let _job = node.job(&newer);
+
+    let err = api.heartbeat_session(session, 60_000).unwrap_err();
+    assert!(is_fenced(&err), "{err:?}");
+    assert!(is_not_found(&api.dict_len(owned, false).unwrap_err()));
+    // And a session cannot bring the older placement back.
+    let err = api
+        .session_open_fenced(60_000, JobId::new(0, 5), 1, 1)
+        .unwrap_err();
+    assert!(is_fenced(&err), "{err:?}");
+}
+
+#[test]
+fn a_request_refused_for_an_expired_grant_is_counted() {
+    let node = Node::start();
+    let mut api = node.api();
+    let dict = named(&mut api, ObjectKind::Dict, NS, "d");
+    let mut job = node.job(&node.grant(&[(dict, ObjectKind::Dict, DATA_GRANT_OP_BIT0)]));
+    job.dict_len(dict, false).unwrap();
+    node.clock.advance_ms((HOUR_MS + 60_000) as i64);
+    assert!(is_unauthorized(&job.dict_len(dict, false).unwrap_err()));
+    assert!(is_unauthorized(&job.dict_len(dict, false).unwrap_err()));
+    assert_eq!(
+        node.svc.grant_refusals(),
+        GrantRefusals {
+            expired: 2,
+            fenced: 0
+        }
+    );
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-data-grants-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The raise is in the log, so the superseded placement stays out after the node restarts.
+#[test]
+fn the_fence_a_grant_raised_is_there_after_a_restart() {
+    let dir = TempDir::new();
+    let open = || LocalWalDataLog::open(&dir.0, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
+    {
+        let node = Node::start_on(open());
+        let mut newer = node.grant(&[]);
+        newer.epoch = PlacementEpoch(2);
+        let _job = node.job(&newer);
+        node.stop();
+    }
+
+    let node = Node::start_on(open());
+    assert_eq!(
+        node.svc.highest_fence(JobId::new(0, 5)),
+        Some(JobFence {
+            incarnation: 1,
+            epoch: 2
+        })
+    );
+    let older = node.issuer.issue(&node.grant(&[])).unwrap();
+    assert!(is_fenced(&node.worker().present_grant(&older).unwrap_err()));
+    let mut current = node.grant(&[]);
+    current.epoch = PlacementEpoch(2);
+    node.job(&current).ping(1).unwrap();
+}
+
 /// Durable frames sent in one write are not batched across grants: each runs under the handle
 /// it carries, so one job's frame between two of another's is checked against its own grant.
 #[test]
@@ -536,4 +746,108 @@ fn open_by_name_is_refused_under_a_grant_for_another_namespace() {
     wrong_ns.namespace = "tenant-b".into();
     let mut job = node.job(&wrong_ns);
     assert!(is_not_found(&job.open_object(NS, "d", None).unwrap_err()));
+}
+
+#[test]
+fn failed_presentation_on_full_connection_does_not_fence_live_handle() {
+    let node = Node::start();
+    let counter = named(&mut node.api(), ObjectKind::Counter, NS, "full");
+    let mut grant = node.grant(&[(counter, ObjectKind::Counter, DATA_GRANT_OP_BIT0)]);
+    let mut live = node.job(&grant);
+    let mut full = node.worker();
+    // Pipeline independent, unflagged presentations to fill all real handle slots.
+    for batch in 0..64 {
+        for offset in 0..64 {
+            let mut other = grant.clone();
+            other.job_id = JobId::new(9, batch * 64 + offset);
+            full.send_pipelined(Opcode::GrantPresent, 0, &node.issuer.issue(&other).unwrap())
+                .unwrap();
+        }
+        full.flush().unwrap();
+        for _ in 0..64 {
+            full.recv_raw().unwrap();
+        }
+    }
+    grant.epoch = PlacementEpoch(2);
+    let rejected = full
+        .present_grant(&node.issuer.issue(&grant).unwrap())
+        .unwrap_err();
+    assert!(matches!(rejected, DataError::InvalidArgument(_)));
+    assert_eq!(node.svc.highest_fence(grant.job_id).unwrap().epoch, 1);
+    assert_eq!(live.counter_get(counter, false).unwrap(), 0);
+    grant.job_id = JobId::new(9, 17);
+    assert_eq!(
+        full.present_grant(&node.issuer.issue(&grant).unwrap())
+            .unwrap(),
+        17
+    );
+    assert_eq!(node.svc.highest_fence(grant.job_id).unwrap().epoch, 2);
+}
+
+#[test]
+fn expired_presentation_is_counted() {
+    let node = Node::start();
+    let mut g = node.grant(&[]);
+    g.not_after_unix_ms = unix_ms() - 1;
+    let result = node.worker().present_grant(&node.issuer.issue(&g).unwrap());
+    assert!(is_unauthorized(&result.unwrap_err()));
+    assert_eq!(node.svc.grant_refusals().expired, 1);
+}
+
+#[test]
+fn flagged_presentation_cannot_raise_a_fence() {
+    let node = Node::start();
+    let grant = node.grant(&[]);
+    let signed = node.issuer.issue(&grant).unwrap();
+    let mut worker = node.worker();
+    for bytes in [
+        signed.clone(),
+        [signed, 0u32.to_le_bytes().to_vec()].concat(),
+    ] {
+        worker
+            .send_pipelined(Opcode::GrantPresent, FLAG_GRANT, &bytes)
+            .unwrap();
+        worker.flush().unwrap();
+        assert!(matches!(worker.recv_raw(), Err(DataError::InvalidFrame(_))));
+        assert_eq!(node.svc.highest_fence(grant.job_id), None);
+    }
+}
+
+#[test]
+fn a_committed_add_can_deliver_its_reply_after_the_raise() {
+    let node = Node::start();
+    let mut api = node.api();
+    let counter = named(&mut api, ObjectKind::Counter, NS, "delayed-reply");
+    let mut grant = node.grant(&[(
+        counter,
+        ObjectKind::Counter,
+        DATA_GRANT_OP_BIT0 | DATA_GRANT_OP_BIT1,
+    )]);
+    let mut old = node.worker();
+    let handle = old
+        .present_grant(&node.issuer.issue(&grant).unwrap())
+        .unwrap();
+    let mut add = BinWriter::new();
+    add.write_u64(counter);
+    add.write_i64(7);
+    add.write_u32(handle);
+    let stream = old
+        .send_pipelined(
+            Opcode::CounterAdd,
+            FLAG_DURABLE | FLAG_GRANT,
+            add.as_slice(),
+        )
+        .unwrap();
+    old.flush().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while api.counter_get(counter, false).unwrap() != 7 {
+        assert!(std::time::Instant::now() < deadline, "add did not commit");
+        std::thread::yield_now();
+    }
+    grant.epoch = PlacementEpoch(2);
+    let mut current = node.job(&grant);
+    assert_eq!(current.counter_get(counter, false).unwrap(), 7);
+    let (header, reply) = old.recv_raw().unwrap();
+    assert_eq!(header.stream_id, stream);
+    assert_eq!(reply, 7i64.to_le_bytes());
 }

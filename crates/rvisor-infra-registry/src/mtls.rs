@@ -6,6 +6,9 @@
 //! for:
 //! - Inbound `RegistryHttpServer` mTLS 1.3 listeners ([`build_registry_server_tls`], enforcing
 //!   an explicit `SvidRoleKind` allowlist in the configured trust domain and optional region).
+//! - Outbound `LogClientLiveRootSource` live-job root queries ([`build_log_client_tls`],
+//!   authorizing `SvidRoleKind::Log` servers in the configured trust domain, region, and optional
+//!   log shard).
 //! - Outbound `VolumeServiceRootSource` GC root walks ([`build_volume_client_tls`], authorizing
 //!   `SvidRoleKind::Log` servers in the configured trust domain, region, and optional volume
 //!   shard cluster).
@@ -23,6 +26,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme}
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rvisor_blob::{BlobId, hash_data};
+use rvisor_infra_log::LogMtlsConnector;
 use rvisor_infra_svid::{
     Ed25519KeyMaterial, LeafSvid, ParsedCert, PeerPolicy, RotatingSvidStore, SvidId, SvidRole,
     SvidRoleKind, SvidRotationWorker, SvidServerCertVerifier, TrustBundle, TrustBundleStore,
@@ -37,6 +41,9 @@ pub const DEFAULT_SVID_RELOAD_INTERVAL_MS: u64 = 5_000;
 /// Default on-disk X.509-SVID PEM hot-reload polling interval (`5 s`).
 pub const DEFAULT_SVID_RELOAD_INTERVAL: Duration =
     Duration::from_millis(DEFAULT_SVID_RELOAD_INTERVAL_MS);
+
+/// Default SNI server name used when dialing `rvisor-infra-log` over TLS 1.3 mTLS.
+pub const DEFAULT_LOG_TLS_SERVER_NAME: &str = rvisor_infra_log::DEFAULT_LOG_TLS_SERVER_NAME;
 
 /// Default SNI server name used when dialing `rvisor-infra-volume` over TLS 1.3 mTLS.
 pub const DEFAULT_VOLUME_TLS_SERVER_NAME: &str = "rvisor-volume.internal";
@@ -706,6 +713,49 @@ fn build_log_shard_client_tls(
         .with_client_cert_resolver(resolver);
     cfg.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(cfg))
+}
+
+/// Build a TLS 1.3 mTLS [`LogMtlsConnector`] for [`crate::LogClientLiveRootSource`] targeting
+/// `rvisor-infra-log` shards in `(trust_domain, region)` (and optional exact `expected_shard`).
+///
+/// Backed by `material.resolver` and `material.trust_bundle` via
+/// [`LogMtlsConnector::from_rotating_stores`] so SVID and trust-bundle hot-reloads take effect
+/// automatically on subsequent connections. Enforces that the remote server presents a valid
+/// X.509-SVID with role [`SvidRoleKind::Log`] in `trust_domain` and `region`, and (when
+/// `expected_shard` is `Some`) an exact shard match.
+pub fn build_log_client_tls(
+    material: &RegistrySvidPemMaterial,
+    trust_domain: impl Into<String>,
+    region: impl Into<String>,
+    expected_shard: Option<String>,
+) -> Result<LogMtlsConnector, RegistryError> {
+    let trust_domain = trust_domain.into();
+    let region = region.into();
+    if trust_domain.is_empty() {
+        return Err(RegistryError::InvalidInput(
+            "mTLS trust_domain must be non-empty".into(),
+        ));
+    }
+    if region.is_empty() {
+        return Err(RegistryError::InvalidInput(
+            "mTLS region must be non-empty".into(),
+        ));
+    }
+    if expected_shard.as_deref() == Some("") {
+        return Err(RegistryError::InvalidInput(
+            "mTLS log shard must be non-empty when set".into(),
+        ));
+    }
+    LogMtlsConnector::from_rotating_stores(
+        trust_domain,
+        region,
+        expected_shard,
+        Arc::clone(&material.resolver),
+        material.trust_bundle.clone(),
+    )
+    .map_err(|e| {
+        RegistryError::InvalidInput(format!("failed to build log client mTLS config: {e}"))
+    })
 }
 
 /// Build a TLS 1.3 mTLS [`ClientConfig`] for [`crate::VolumeServiceRootSource`] targeting an

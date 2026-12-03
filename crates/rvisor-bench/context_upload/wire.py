@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import http.client
 import json
+import math
 import resource
 import select
 import socket
@@ -239,6 +240,40 @@ class _ByteCounter:
         self.bytes_received = 0
 
 
+class _OutboundPacer:
+    """Wall-clock outbound socket pacer capping wire send rate to bytes_per_s."""
+
+    __slots__ = ("_bytes_per_s", "chunk_size", "_idle_reset_s", "active", "_next_at")
+
+    def __init__(self, bytes_per_s: float) -> None:
+        if not math.isfinite(bytes_per_s) or bytes_per_s <= 0.0:
+            raise ValueError(f"bytes_per_s must be finite and > 0, got {bytes_per_s!r}")
+        self._bytes_per_s = float(bytes_per_s)
+        # Target ~10 ms pacing quanta, clamped to [4 KiB, 64 KiB].
+        self.chunk_size = min(65536, max(4096, int(self._bytes_per_s * 0.01)))
+        self._idle_reset_s = max(0.02, self.chunk_size / self._bytes_per_s)
+        self.active = True
+        self._next_at = 0.0
+
+    def reset(self) -> None:
+        self._next_at = 0.0
+
+    def on_bytes_sent(self, n: int) -> None:
+        if not self.active or n <= 0:
+            return
+        now = time.perf_counter()
+        # Reset after pauses (read/hash/wait) so idle time never banks burst credit,
+        # while preserving continuous-stream cadence across small OS sleep overshoots.
+        if self._next_at == 0.0 or (now - self._next_at) > self._idle_reset_s:
+            base = now
+        else:
+            base = self._next_at
+        self._next_at = base + n / self._bytes_per_s
+        sleep_s = self._next_at - now
+        if sleep_s > 0.0:
+            time.sleep(sleep_s)
+
+
 class _CountingReader:
     def __init__(self, fp: Any, counter: _ByteCounter) -> None:
         self._fp = fp
@@ -276,17 +311,31 @@ class _CountingReader:
 
 
 class _CountingSocket:
-    def __init__(self, sock: socket.socket, counter: _ByteCounter) -> None:
+    def __init__(
+        self,
+        sock: socket.socket,
+        counter: _ByteCounter,
+        pacer: _OutboundPacer | None = None,
+    ) -> None:
         self._sock = sock
         self._counter = counter
+        self._pacer = pacer
 
     @property
     def raw_sock(self) -> socket.socket:
         return self._sock
 
     def send(self, data: Any, flags: int = 0) -> int:
-        n = self._sock.send(data, flags)
+        if self._pacer is not None and self._pacer.active:
+            view = memoryview(data).cast("B")
+            if len(view) > self._pacer.chunk_size:
+                view = view[: self._pacer.chunk_size]
+            n = self._sock.send(view, flags)
+        else:
+            n = self._sock.send(data, flags)
         self._counter.bytes_sent += n
+        if self._pacer is not None:
+            self._pacer.on_bytes_sent(n)
         return n
 
     def sendall(self, data: Any, flags: int = 0) -> None:
@@ -294,11 +343,17 @@ class _CountingSocket:
         total = len(view)
         sent = 0
         while sent < total:
-            n = self._sock.send(view[sent:], flags)
+            if self._pacer is not None and self._pacer.active:
+                end = min(total, sent + self._pacer.chunk_size)
+                n = self._sock.send(view[sent:end], flags)
+            else:
+                n = self._sock.send(view[sent:], flags)
             if n == 0:
                 raise BrokenPipeError("socket connection broken during sendall")
             sent += n
             self._counter.bytes_sent += n
+            if self._pacer is not None:
+                self._pacer.on_bytes_sent(n)
 
     def recv(self, bufsize: int, flags: int = 0) -> bytes:
         data = self._sock.recv(bufsize, flags)
@@ -323,23 +378,35 @@ class _CountingSocket:
         return getattr(self._sock, name)
 
 
-def _wrap_socket(sock: socket.socket, counter: _ByteCounter) -> _CountingSocket:
+def _wrap_socket(
+    sock: socket.socket,
+    counter: _ByteCounter,
+    pacer: _OutboundPacer | None = None,
+) -> _CountingSocket:
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
         pass
-    return _CountingSocket(sock, counter)
+    return _CountingSocket(sock, counter, pacer)
 
 
 class _CountingHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, host: str, port: int, counter: _ByteCounter, timeout: float) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        counter: _ByteCounter,
+        timeout: float,
+        pacer: _OutboundPacer | None = None,
+    ) -> None:
         super().__init__(host, port, timeout=timeout)
         self._counter = counter
+        self._pacer = pacer
 
     def connect(self) -> None:
         super().connect()
         assert self.sock is not None
-        self.sock = _wrap_socket(self.sock, self._counter)
+        self.sock = _wrap_socket(self.sock, self._counter, self._pacer)
 
 
 class _CountingHTTPSConnection(http.client.HTTPSConnection):
@@ -350,14 +417,16 @@ class _CountingHTTPSConnection(http.client.HTTPSConnection):
         counter: _ByteCounter,
         timeout: float,
         context: ssl.SSLContext,
+        pacer: _OutboundPacer | None = None,
     ) -> None:
         super().__init__(host, port, timeout=timeout, context=context)
         self._counter = counter
+        self._pacer = pacer
 
     def connect(self) -> None:
         super().connect()
         assert self.sock is not None
-        self.sock = _wrap_socket(self.sock, self._counter)
+        self.sock = _wrap_socket(self.sock, self._counter, self._pacer)
 
 
 def _parse_int_header(headers: Mapping[str, str], name: str) -> int | None:
@@ -373,11 +442,22 @@ def _parse_int_header(headers: Mapping[str, str], name: str) -> int | None:
 class WireClient:
     """Single keep-alive HTTP/1.1 connection with exact socket byte accounting."""
 
-    def __init__(self, base_url: str, timeout: float = 120.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 120.0,
+        *,
+        rate_limit_mbps: float | None = None,
+    ) -> None:
         parsed = urllib.parse.urlsplit(base_url.strip())
         scheme = parsed.scheme.lower()
         if scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"unsupported server URL: {base_url!r}")
+        if rate_limit_mbps is not None:
+            if not math.isfinite(rate_limit_mbps) or rate_limit_mbps <= 0.0:
+                raise ValueError(
+                    f"rate_limit_mbps must be finite and > 0, got {rate_limit_mbps!r}"
+                )
         self.base_url = base_url.rstrip("/")
         self._scheme = scheme
         self._host = parsed.hostname
@@ -385,6 +465,11 @@ class WireClient:
         self._base_path = parsed.path.rstrip("/")
         self._timeout = timeout
         self._counter = _ByteCounter()
+        self._pacer = (
+            _OutboundPacer(rate_limit_mbps * 1_000_000.0 / 8.0)
+            if rate_limit_mbps is not None
+            else None
+        )
         self._conn: http.client.HTTPConnection | None = None
         self._conn_used = False
         self.requests = 0
@@ -406,6 +491,8 @@ class WireClient:
         self.requests = 0
         self.reconnects = 0
         self.total_store_put_bytes = 0
+        if self._pacer is not None:
+            self._pacer.reset()
 
     def close(self) -> None:
         if self._conn is not None:
@@ -429,9 +516,10 @@ class WireClient:
                 self._counter,
                 timeout=self._timeout,
                 context=ssl.create_default_context(),
+                pacer=self._pacer,
             )
         return _CountingHTTPConnection(
-            self._host, self._port, self._counter, timeout=self._timeout
+            self._host, self._port, self._counter, timeout=self._timeout, pacer=self._pacer
         )
 
     def _check_idle_closed(self) -> bool:
@@ -525,12 +613,19 @@ class WireClient:
         raise WireError(f"{method} {path} failed after idle reconnect")
 
     def warm_connection(self) -> int:
-        resp = self.request(
-            "POST",
-            "/v1/contexts/missing",
-            body=b'{"digests":[]}',
-            headers={"Content-Type": "application/json"},
-        )
+        prev_active = self._pacer.active if self._pacer is not None else False
+        if self._pacer is not None:
+            self._pacer.active = False
+        try:
+            resp = self.request(
+                "POST",
+                "/v1/contexts/missing",
+                body=b'{"digests":[]}',
+                headers={"Content-Type": "application/json"},
+            )
+        finally:
+            if self._pacer is not None:
+                self._pacer.active = prev_active
         if resp.status != 200:
             raise WireError(
                 f"warmup request failed with HTTP {resp.status}: {resp.body.decode('utf-8', 'replace')}",
