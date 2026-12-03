@@ -1369,7 +1369,7 @@ mod linux_e2e {
         frame
     }
 
-    fn check_edge_mac(probe: &UdpSocket, edge: SocketAddr, job: JobId, key: &[u8; 32]) {
+    fn check_edge_mac(probe: &UdpSocket, edge: SocketAddr, job: JobId, tunnel_key: &[u8; 32]) {
         use rvisor_infra_edge::tunnel::decode_intra_region_frame;
         use rvisor_kernel_net::wire::tcp::parse_ip_tcp;
         use rvisor_worker_switch::{build_ipv6_tcp_packet, tcp_flags};
@@ -1378,7 +1378,8 @@ mod linux_e2e {
         let port = listener.local_addr().unwrap().port();
         let ip = derive_sandbox_ipv6(DEFAULT_DATA_PREFIX_48, job);
         let src_port = probe.local_addr().unwrap().port();
-        let ack_frame = |marker| {
+        let mac_key = rvisor_worker_switch::intra_region_mac_key(tunnel_key);
+        let ack_frame = |marker, key: &[u8; 32]| {
             signed_frame(
                 job,
                 &build_ipv6_tcp_packet(
@@ -1404,7 +1405,8 @@ mod linux_e2e {
                     .unwrap();
                 match probe.recv_from(&mut buf) {
                     Ok((n, peer)) if peer == edge => {
-                        let (hdr, inner) = decode_intra_region_frame(&buf[..n], Some(key)).unwrap();
+                        let (hdr, inner) =
+                            decode_intra_region_frame(&buf[..n], Some(&mac_key)).unwrap();
                         if hdr.job_id == job
                             && parse_ip_tcp(inner, ChecksumMode::Software).is_some_and(|tcp| {
                                 tcp.src_ip == IpAddrBytes::from_v6(EDGE_INGRESS_IP)
@@ -1431,17 +1433,24 @@ mod linux_e2e {
             }
             false
         };
-        probe.send_to(&ack_frame(0xabc001), edge).unwrap();
+        probe.send_to(&ack_frame(0xabc001, &mac_key), edge).unwrap();
         assert!(
             got_reset(0xabc001, Duration::from_secs(3)),
             "missing tagged reset from edge for signed ACK"
         );
-        let mut forged = ack_frame(0xabc002);
+        let mut forged = ack_frame(0xabc002, &mac_key);
         *forged.last_mut().unwrap() ^= 1;
         probe.send_to(&forged, edge).unwrap();
         assert!(
             !got_reset(0xabc002, Duration::from_secs(1)),
             "waited for the edge host's reset for the bad-MAC ACK and received it"
+        );
+        probe
+            .send_to(&ack_frame(0xabc003, tunnel_key), edge)
+            .unwrap();
+        assert!(
+            !got_reset(0xabc003, Duration::from_secs(1)),
+            "edge accepted an ACK signed with the raw tunnel key"
         );
     }
 
@@ -1652,8 +1661,9 @@ mod linux_e2e {
                     b"unlisted edge probe",
                     ChecksumMode::Software,
                 );
-                let unlisted_frame = signed_frame(JOB, &unlisted_packet, &key);
-                let sandbox = start_sandbox(&[tunnel], transport, key, Some(unlisted_packet));
+                let mac_key = rvisor_worker_switch::intra_region_mac_key(&key);
+                let unlisted_frame = signed_frame(JOB, &unlisted_packet, &mac_key);
+                let sandbox = start_sandbox(&[tunnel], transport, mac_key, Some(unlisted_packet));
                 member_port.set(sandbox.port).unwrap();
                 let before = sandbox.sw.stats();
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -1709,8 +1719,8 @@ mod linux_e2e {
                 assert!(
                     output
                         .lines()
-                        .any(|line| line == "service-router stopped tunnel_auth_drops=1"),
-                    "edge did not count exactly one rejected tunnel authentication: {output}"
+                        .any(|line| line == "service-router stopped tunnel_auth_drops=2"),
+                    "edge did not count both rejected tunnel authentications: {output}"
                 );
                 for name in ["edge0", "edge1"] {
                     assert!(!tappers::Interface::new(name).unwrap().exists().unwrap());
