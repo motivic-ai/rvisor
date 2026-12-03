@@ -704,9 +704,9 @@ mod linux {
 
     #[cfg(target_arch = "x86_64")]
     fn overlay_init() -> Vec<u8> {
-        const CODE_LEN: u8 = 196;
+        const CODE_LEN: u8 = 208;
         let mut code = Vec::new();
-        code.extend_from_slice(&[0x48, 0x8d, 0x1d, CODE_LEN - 7, 0x00, 0x00, 0x00]); // lea rbx, [rip + 0xbd] (names)
+        code.extend_from_slice(&[0x48, 0x8d, 0x1d, CODE_LEN - 7, 0x00, 0x00, 0x00]); // lea rbx, [rip + 0xc9] (names)
         code.extend_from_slice(&[0x48, 0x81, 0xec, 0x00, 0x02, 0x00, 0x00]); // sub rsp, 512
         code.extend_from_slice(&[0x48, 0x89, 0xdf]); // mov rdi, rbx (devtmpfs)
         code.extend_from_slice(&[0x48, 0x8d, 0x73, 0x09]); // lea rsi, [rbx + 9] (/dev)
@@ -741,6 +741,10 @@ mod linux {
         code.extend_from_slice(&[0xbe, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1 (O_WRONLY)
         code.extend_from_slice(&[0xb8, 0x02, 0x00, 0x00, 0x00]); // mov eax, 2 (open)
         code.extend_from_slice(&[0x0f, 0x05]); // syscall
+        code.extend_from_slice(&[0x89, 0xc7]); // mov edi, eax (lower fd, or the open's error)
+        code.extend_from_slice(&[0x48, 0x89, 0xe6]); // mov rsi, rsp
+        code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (write)
+        code.extend_from_slice(&[0x0f, 0x05]); // syscall
         code.extend_from_slice(&[0x48, 0x89, 0x04, 0x24]); // mov [rsp], rax
         code.extend_from_slice(&[0x89, 0xef]); // mov edi, ebp
         code.extend_from_slice(&[0x48, 0x89, 0xe6]); // mov rsi, rsp
@@ -770,7 +774,7 @@ mod linux {
 
     #[cfg(target_arch = "aarch64")]
     fn overlay_init() -> Vec<u8> {
-        const WORDS: usize = 63;
+        const WORDS: usize = 67;
         let program: [u32; WORDS] = [
             0x1000_0009 | ((WORDS as u32) << 5), // adr x9, names
             0xd108_03ff,                         // sub sp, sp, #512
@@ -807,6 +811,10 @@ mod linux {
             0x9100_8921,                         // add x1, x9, #34 (/dev/vda)
             0xd280_0022,                         // movz x2, #1 (O_WRONLY)
             0xd280_0708,                         // movz x8, #56 (openat)
+            0xd400_0001,                         // svc #0 (lower fd, or the open's error)
+            0x9100_03e1,                         // mov x1, sp
+            0xd280_4002,                         // movz x2, #512
+            0xd280_0808,                         // movz x8, #64 (write)
             0xd400_0001,                         // svc #0
             0xf900_03e0,                         // str x0, [sp]
             0xaa0a_03e0,                         // mov x0, x10
@@ -969,8 +977,9 @@ mod linux {
 
     /// With the pair the guest has the lower as `/dev/vda`, read-only, and the upper as
     /// `/dev/vdb`, and the monitor's two words come before `--cmdline`'s text. The RAM disk's
-    /// `/init` writes three sectors to the upper: the lower's first, what opening the lower for
-    /// writing returned, and `/proc/cmdline`.
+    /// `/init` writes three sectors to the upper: the lower's first, what a write to the lower
+    /// returned (this kernel opens a read-only disk for writing and refuses the write), and
+    /// `/proc/cmdline`.
     #[test]
     fn monitor_boots_with_a_lower_and_an_upper_disk() {
         let Some(kernel) = initrd_kernel() else {
@@ -1010,14 +1019,13 @@ mod linux {
         let written = fs::read(upper).expect("read upper disk");
         assert_eq!(&written[..512], &original[..512]);
         let result = i64::from_le_bytes(written[512..520].try_into().unwrap());
-        assert!(result < 0, "open of /dev/vda for writing returned {result}");
-        let cmdline = b"rvisor.lower=/dev/vda rvisor.upper=/dev/vdb vivid.test=after";
+        assert!(result < 0, "a write to /dev/vda returned {result}");
+        let sector = String::from_utf8_lossy(&written[1024..1536]);
+        let cmdline = sector.lines().next().unwrap_or_default();
         assert!(
-            written[1024..1536]
-                .windows(cmdline.len())
-                .any(|w| w == cmdline),
-            "unexpected /proc/cmdline: {:?}",
-            String::from_utf8_lossy(&written[1024..1536])
+            cmdline.ends_with(" rvisor.lower=/dev/vda rvisor.upper=/dev/vdb vivid.test=after")
+                && !cmdline.split(' ').any(|word| word == "--"),
+            "unexpected /proc/cmdline: {cmdline:?}"
         );
     }
 
@@ -1211,12 +1219,15 @@ mod linux {
         }
     }
 
-    /// A start fails on a lower or an upper that is not there, and the upper is not created.
+    /// A start fails, without waiting, on a lower or an upper that is not there or is a FIFO
+    /// nobody writes to, and a missing upper is not created.
     #[test]
-    fn monitor_start_failure_missing_overlay_disk() {
-        for (lower, upper, missing) in [
+    fn monitor_refuses_an_overlay_disk_it_cannot_open() {
+        for (lower, upper, reason) in [
             ("missing.img", "present.img", "lower disk"),
             ("present.img", "missing.img", "upper disk"),
+            ("fifo", "present.img", "lower disk"),
+            ("present.img", "fifo", "upper disk"),
         ] {
             let dir = TempDir::new("missing-overlay-disk");
             let kernel = dir.path().join("dummy-vmlinux");
@@ -1227,6 +1238,11 @@ mod linux {
             newc_entry(&mut archive, "TRAILER!!!", 0, (0, 0), &[]);
             fs::write(&initrd, archive).expect("write initial RAM disk");
             fs::write(dir.path().join("present.img"), [0; 512]).expect("write disk");
+            let made = Command::new("mkfifo")
+                .arg(dir.path().join("fifo"))
+                .status()
+                .expect("run mkfifo");
+            assert!(made.success());
             let mut child = ChildGuard::spawn(&[
                 "--job-dir",
                 dir.path().to_str().unwrap(),
@@ -1249,16 +1265,25 @@ mod linux {
             let (hdr, msg) = recv_msg(&mut client, CONTROL_TIMEOUT);
             assert_eq!(hdr.correlation_id, 42);
             let WardenControlMessage::Error { code, message } = msg else {
-                panic!("expected Error for missing {missing}, got {msg:?}");
+                panic!("expected Error for {lower} and {upper}, got {msg:?}");
             };
             assert_eq!(code, error_codes::IMAGE_RESOLVE_FAILED, "{message}");
-            assert!(message.contains(missing), "{message}");
+            assert!(message.contains(reason), "{message}");
+            let kind = if lower == "fifo" || upper == "fifo" {
+                "not a regular file"
+            } else {
+                "No such file"
+            };
+            assert!(message.contains(kind), "{message}");
             drop(client);
             let (status, stdout, stderr) =
                 child.wait_with_deadline(Instant::now() + EXIT_WAIT_DEADLINE);
             assert_eq!(status.code(), Some(0), "stderr: {stderr}");
             assert!(stdout.is_empty(), "unexpected stdout: {stdout:?}");
-            assert_dir_entries(dir.path(), &["dummy-vmlinux", "initrd.cpio", "present.img"]);
+            assert_dir_entries(
+                dir.path(),
+                &["dummy-vmlinux", "fifo", "initrd.cpio", "present.img"],
+            );
         }
     }
 

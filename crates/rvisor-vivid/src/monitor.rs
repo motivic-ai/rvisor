@@ -48,6 +48,7 @@ const START_FAILED_FLUSH_WAIT: Duration = Duration::from_millis(50);
 const EXITED_FLUSH_WAIT: Duration = Duration::from_millis(500);
 const FLUSH_POLL: Duration = Duration::from_millis(2);
 const SIGKILL: i32 = 9;
+const O_NONBLOCK: i32 = 0o4000;
 
 /// Structured negative error codes reported on the warden control protocol.
 ///
@@ -421,15 +422,20 @@ fn open_disk(
     name: &str,
     read_only: bool,
 ) -> Result<Block<Box<dyn BlockBackend>>, StartFailure> {
-    let file = if read_only {
-        File::open(path)
-    } else {
-        OpenOptions::new().read(true).write(true).open(path)
-    }
-    .map_err(|err| StartFailure {
+    let fail = |what: &dyn fmt::Display| StartFailure {
         code: error_codes::IMAGE_RESOLVE_FAILED,
-        message: format!("failed to open {name} disk {}: {err}", path.display()),
-    })?;
+        message: format!("failed to open {name} disk {}: {what}", path.display()),
+    };
+    // Without `O_NONBLOCK` a read-only open of a FIFO waits for a writer that may never come.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(!read_only)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .map_err(|err| fail(&err))?;
+    if !file.metadata().map_err(|err| fail(&err))?.is_file() {
+        return Err(fail(&"not a regular file"));
+    }
     let backend = FileBlockBackend::new(file).map_err(|err| StartFailure {
         code: error_codes::RUNTIME_INIT_FAILED,
         message: format!("invalid {name} disk {}: {err}", path.display()),
@@ -480,7 +486,6 @@ fn machine_config(ram_bytes: u64, vcpus: u8) -> MachineConfig {
 /// Reads a regular file of at most `ram_bytes`. A pipe or a device is refused without waiting
 /// for it, so the read cannot outlast the start's lease on a writer that never comes.
 fn read_initrd(path: &Path, ram_bytes: u64) -> Result<Vec<u8>, StartFailure> {
-    const O_NONBLOCK: i32 = 0o4000;
     let fail = |what: &dyn fmt::Display| StartFailure {
         code: error_codes::IMAGE_RESOLVE_FAILED,
         message: format!("failed to read initial RAM disk {}: {what}", path.display()),
