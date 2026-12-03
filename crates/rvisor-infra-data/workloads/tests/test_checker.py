@@ -667,27 +667,59 @@ class FutureWakeupTests(unittest.TestCase):
                 with first.open("wb") as left, second.open("wb") as right:
                     for line in recorded.read_bytes().splitlines(keepends=True):
                         (right if json.loads(line)["seq"] == target else left).write(line)
-                for paths in ((first, second), (second, first)):
-                    with self.subTest(marker=marker, first_file=paths[0].name):
+                # One stream orders the end and the target start; two streams give no verdict.
+                for paths in ((recorded,), (first, second), (second, first)):
+                    with self.subTest(marker=marker, files=[path.name for path in paths]):
                         info = check_history_files(paths)["workloads"]["future_wakeup"]
                         self.assertEqual([(v["kind"], v["count"]) for v in info["violations"]],
-                                         [(violation, 1)] if marker == "after end" else [])
+                                         [(violation, 1)] if marker != "nested" and len(paths) == 1 else [])
 
-    def test_split_poll_after_ack_and_intervening_create(self):
+    def test_poll_after_ack_is_ordered_in_one_stream_only(self):
         self.check_split_future_order("resolve", "wait", "future_missed_wake")
 
-    def test_split_read_before_sole_write_with_intervening_create(self):
+    def test_read_before_sole_write_is_ordered_in_one_stream_only(self):
         self.check_split_future_order("wait", "resolve", "future_wrong_value")
 
-    def test_tied_split_poll_with_unfinished_start(self):
+    def test_tied_poll_in_another_file_is_not_ordered_by_a_later_start(self):
         ack = self.op("resolve", "ab", client="R", domain="A", start_ns=5, end_ns=5)
         earlier_poll = self.op("wait", None, client="R", domain="A", timeout=0, start_ns=5, end_ns=5)
         unfinished = self.op("create", None, client="R", key="other", domain="A", start_ns=5, end_ns=5)[:1]
         later_poll = self.op("wait", None, client="R", domain="A", timeout=0, start_ns=5, end_ns=5)
-        for poll, expected in ((earlier_poll, []), (later_poll, [("future_missed_wake", 1)])):
+        for poll in (earlier_poll, later_poll):
             for order, info in enumerate(self.check_file_orders([ack, unfinished], [poll])):
                 with self.subTest(poll_seq=poll[0]["seq"], order=order):
-                    self.assertEqual([(v["kind"], v["count"]) for v in info["violations"]], expected)
+                    self.assertEqual(info["violations"], [])
+
+    def test_fresh_recorder_for_the_same_waiter_orders_nothing(self):
+        # A recorder numbers a client's starts from zero, so sequence numbers from two files do not compare.
+        for clocks in (("A", "B", 1), ("A", "A", 0)):
+            with tempfile.TemporaryDirectory() as tmp:
+                paths = [Path(tmp) / name for name in ("first.jsonl", "second.jsonl")]
+                ticks = iter(range(10, 1000, clocks[2])) if clocks[2] else iter([5] * 100)
+
+                def call(rec, workload, client, op, key, value, result, domain, **meta):
+                    seq = rec.start_op(workload=workload, client=client, op=op, key=key, value=value,
+                                       start_ns=next(ticks), meta={"clock_domain": domain, **meta})
+                    rec.end_op(workload=workload, client=client, seq=seq, outcome="ok", end_ns=next(ticks), value=result)
+
+                with HistoryRecorder(paths[0]) as rec:
+                    call(rec, "future_wakeup", "X", "create", "k", None, None, "A", waiter_count=1)
+                    call(rec, "counter_contend", "R", "add", "c", 1, 1, "A")
+                    call(rec, "counter_contend", "R", "add", "c", 1, 2, "A")
+                    call(rec, "future_wakeup", "R", "wait", "k", None, None, "A", waiter_count=1, timeout_s=0)
+                    call(rec, "future_wakeup", "X", "resolve", "k", "ab", "ab", "A", waiter_count=1)
+                with HistoryRecorder(paths[1]) as rec:
+                    call(rec, "future_wakeup", "R", "wait", "k", None, "ab", "A", waiter_count=1, timeout_s=RESOLVED_WAIT_S)
+                    call(rec, "future_wakeup", "R", "create", "other", None, None, clocks[1], waiter_count=1)
+                records = [json.loads(line) for path in paths for line in path.read_text().splitlines()]
+                checks = {"paths": check_history_files(paths), "reversed": check_history_files(paths[::-1]),
+                          "list": check_history_records(records)}
+                for name, summary in checks.items():
+                    with self.subTest(clocks=clocks, input=name):
+                        info = summary["workloads"]["future_wakeup"]
+                        self.assertEqual(info["violations"], [])
+                        row = info["metrics"]["by_waiter_count"]["1"]
+                        self.assertEqual((row["successful_wakeups"], row["timeouts"]), (1, 1))
 
     def test_first_delivery_precedes_poll_despite_later_delivery_at_lower_tick(self):
         write = self.op("resolve", "ab", client="X", outcome="ambiguous")
