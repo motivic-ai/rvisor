@@ -3082,3 +3082,305 @@ mod undecodable {
         r.finish().unwrap();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Test 8: Remote Global create pre-forward session check and post-home local failure (#2345)
+// ---------------------------------------------------------------------------
+
+type CreateAnswerHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// Relays RVDT v2 frames between a forwarding region and its home peer. When a one-shot hook is
+/// armed, it runs right after the home peer sends a complete `CreateOrOpenObject` (opcode `0x0006`)
+/// response frame and before those bytes are delivered back to the forwarding region.
+struct CreateAnswerInterceptRelay {
+    sock_path: PathBuf,
+    on_create_answer: CreateAnswerHook,
+    stop: Arc<AtomicBool>,
+    accept: Option<thread::JoinHandle<Vec<Pump>>>,
+}
+
+impl CreateAnswerInterceptRelay {
+    fn spawn(sock_path: &Path, upstream: &Path) -> Self {
+        let listener = UnixListener::bind(sock_path).expect("bind intercept relay socket");
+        let on_create_answer: CreateAnswerHook = Arc::new(std::sync::Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept = {
+            let on_create_answer = Arc::clone(&on_create_answer);
+            let stop = Arc::clone(&stop);
+            let upstream = upstream.to_path_buf();
+            thread::spawn(move || {
+                let mut pumps = Vec::new();
+                for down in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(down) = down else { break };
+                    let Ok(up) = UnixStream::connect(&upstream) else {
+                        continue;
+                    };
+                    let clone = |s: &UnixStream| s.try_clone().expect("clone relay stream");
+                    let (mut down_read, mut up_write) = (clone(&down), clone(&up));
+                    pumps.push((
+                        clone(&down),
+                        thread::spawn(move || {
+                            let _ = std::io::copy(&mut down_read, &mut up_write);
+                            let _ = up_write.shutdown(Shutdown::Both);
+                        }),
+                    ));
+                    let on_create_answer = Arc::clone(&on_create_answer);
+                    pumps.push((
+                        clone(&up),
+                        thread::spawn(move || {
+                            let (mut up, mut down) = (up, down);
+                            let mut hdr = [0u8; 24];
+                            while up.read_exact(&mut hdr).is_ok() {
+                                let payload_len =
+                                    u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]])
+                                        as usize;
+                                let mut payload = vec![0u8; payload_len];
+                                if up.read_exact(&mut payload).is_err() {
+                                    break;
+                                }
+                                let opcode = u16::from_le_bytes([hdr[8], hdr[9]]);
+                                if opcode == 0x0006 {
+                                    let cb = on_create_answer
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .take();
+                                    if let Some(cb) = cb {
+                                        cb();
+                                    }
+                                }
+                                if down.write_all(&hdr).is_err()
+                                    || down.write_all(&payload).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            let _ = down.shutdown(Shutdown::Both);
+                            let _ = up.shutdown(Shutdown::Both);
+                        }),
+                    ));
+                }
+                pumps
+            })
+        };
+        Self {
+            sock_path: sock_path.to_path_buf(),
+            on_create_answer,
+            stop,
+            accept: Some(accept),
+        }
+    }
+
+    fn arm_on_create_answer(&self, f: impl FnOnce() + Send + 'static) {
+        *self
+            .on_create_answer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    }
+}
+
+impl Drop for CreateAnswerInterceptRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.sock_path);
+        let pumps = self.accept.take().and_then(|accept| accept.join().ok());
+        let pumps: Vec<Pump> = pumps.into_iter().flatten().collect();
+        for (stream, _) in &pumps {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        for (_, pump) in pumps {
+            let _ = pump.join();
+        }
+        let _ = fs::remove_file(&self.sock_path);
+    }
+}
+
+#[test]
+fn remote_global_ephemeral_create_refuses_missing_local_session_before_forwarding() {
+    let dir = TempDirGuard::new("remote-create-missing-session");
+    let east_sock = dir.path().join("us-east.sock");
+    let west_sock = dir.path().join("us-west.sock");
+    let east_uri = format!("unix://{}", east_sock.display());
+    let west_uri = format!("unix://{}", west_sock.display());
+
+    let (_east_svc, east_srv) = spawn_wal_region(
+        "us-east",
+        1,
+        &dir.path().join("east-wal"),
+        &east_sock,
+        HashMap::new(),
+        3,
+    );
+    let (_west_svc, west_srv) = spawn_wal_region(
+        "us-west",
+        2,
+        &dir.path().join("west-wal"),
+        &west_sock,
+        HashMap::from([("us-east".into(), east_uri.clone())]),
+        3,
+    );
+
+    // Session 1 exists at home (us-east) only, not on away (us-west).
+    let mut east_cli = connect_client(&east_uri);
+    let (east_sid, _) = east_cli.open_session(60_000, "home-only").unwrap();
+    assert_eq!(east_sid, 1);
+
+    let mut west_cli = connect_client(&west_uri);
+    let mut ctr_req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "global-ns", east_sid);
+    ctr_req.consistency = Consistency::Global;
+    ctr_req.home_region = "us-east".into();
+
+    // First and repeated attempts must fail locally with definite NotFound and leave zero objects
+    // at home.
+    for attempt in 1..=2 {
+        let err = west_cli.create_or_open(&ctr_req).unwrap_err();
+        assert!(
+            matches!(err, DataError::NotFound(_)) && !err.outcome_unknown(),
+            "attempt {attempt}: expected definite NotFound, got {err:?}"
+        );
+        let home_objs = east_cli.list_objects("global-ns", None).unwrap();
+        assert!(
+            home_objs.is_empty(),
+            "attempt {attempt}: home must not have created any orphan objects, found {home_objs:?}"
+        );
+    }
+
+    assert_eq!(east_cli.close_session(east_sid).unwrap(), 0);
+    west_srv.shutdown();
+    east_srv.shutdown();
+}
+
+#[test]
+fn remote_global_ephemeral_create_returns_timeout_when_local_session_closes_after_home_creates() {
+    let dir = TempDirGuard::new("remote-create-session-race");
+    let east_sock = dir.path().join("us-east.sock");
+    let west_sock = dir.path().join("us-west.sock");
+    let relay_sock = dir.path().join("relay.sock");
+    let east_uri = format!("unix://{}", east_sock.display());
+    let west_uri = format!("unix://{}", west_sock.display());
+    let relay_uri = format!("unix://{}", relay_sock.display());
+
+    let (_east_svc, east_srv) = spawn_wal_region(
+        "us-east",
+        1,
+        &dir.path().join("east-wal"),
+        &east_sock,
+        HashMap::new(),
+        3,
+    );
+    let relay = CreateAnswerInterceptRelay::spawn(&relay_sock, &east_sock);
+    let (_west_svc, west_srv) = spawn_wal_region(
+        "us-west",
+        2,
+        &dir.path().join("west-wal"),
+        &west_sock,
+        HashMap::from([("us-east".into(), relay_uri)]),
+        u32::MAX,
+    );
+
+    // Open session 1 on both home and away so pre-forward validation succeeds.
+    let mut east_cli = connect_client(&east_uri);
+    let (east_sid, _) = east_cli.open_session(60_000, "shared-session").unwrap();
+    let mut west_cli = connect_client(&west_uri);
+    let (west_sid, _) = west_cli.open_session(60_000, "shared-session").unwrap();
+    assert_eq!(east_sid, 1);
+    assert_eq!(west_sid, 1);
+
+    // Close session 1 on away after home has created the object and answered, before away attaches.
+    let west_uri_cb = west_uri.clone();
+    relay.arm_on_create_answer(move || {
+        let mut killer = connect_client(&west_uri_cb);
+        killer
+            .close_session(west_sid)
+            .expect("close away session before local attach");
+    });
+
+    let mut ctr_req = CreateOrOpenReq::ephemeral(ObjectKind::Counter, "global-ns", west_sid);
+    ctr_req.consistency = Consistency::Global;
+    ctr_req.home_region = "us-east".into();
+
+    let err = west_cli.create_or_open(&ctr_req).unwrap_err();
+    assert!(
+        matches!(err, DataError::Timeout(_)) && err.outcome_unknown(),
+        "post-home local attachment failure must be unknown (Timeout), got {err:?}"
+    );
+
+    // Home did create the object before away failed to attach it.
+    let home_objs = east_cli.list_objects("global-ns", None).unwrap();
+    assert_eq!(
+        home_objs.len(),
+        1,
+        "home should hold the created object, found {home_objs:?}"
+    );
+
+    west_srv.shutdown();
+    drop(relay);
+    east_srv.shutdown();
+}
+
+#[test]
+fn remote_global_named_create_returns_timeout_when_local_kind_conflicts_after_home_creates() {
+    let dir = TempDirGuard::new("remote-create-kind-race");
+    let east_sock = dir.path().join("us-east.sock");
+    let west_sock = dir.path().join("us-west.sock");
+    let relay_sock = dir.path().join("relay.sock");
+    let east_uri = format!("unix://{}", east_sock.display());
+    let west_uri = format!("unix://{}", west_sock.display());
+    let relay_uri = format!("unix://{}", relay_sock.display());
+
+    let (_east_svc, east_srv) = spawn_wal_region(
+        "us-east",
+        1,
+        &dir.path().join("east-wal"),
+        &east_sock,
+        HashMap::new(),
+        3,
+    );
+    let relay = CreateAnswerInterceptRelay::spawn(&relay_sock, &east_sock);
+    let (_west_svc, west_srv) = spawn_wal_region(
+        "us-west",
+        2,
+        &dir.path().join("west-wal"),
+        &west_sock,
+        HashMap::from([("us-east".into(), relay_uri)]),
+        u32::MAX,
+    );
+
+    // After home creates the Global Counter, insert a conflicting local Dict of the same name on
+    // away before away receives home's reply.
+    let west_uri_cb = west_uri.clone();
+    relay.arm_on_create_answer(move || {
+        let mut racer = connect_client(&west_uri_cb);
+        let dict_req = CreateOrOpenReq::named(ObjectKind::Dict, "global-ns", "shared");
+        racer
+            .create_or_open(&dict_req)
+            .expect("create conflicting local Dict before remote reply arrives");
+    });
+
+    let mut west_cli = connect_client(&west_uri);
+    let mut ctr_req = CreateOrOpenReq::named(ObjectKind::Counter, "global-ns", "shared");
+    ctr_req.consistency = Consistency::Global;
+    ctr_req.home_region = "us-east".into();
+
+    let err = west_cli.create_or_open(&ctr_req).unwrap_err();
+    assert!(
+        matches!(err, DataError::Timeout(_)) && err.outcome_unknown(),
+        "post-home local KindMismatch must be unknown (Timeout), got {err:?}"
+    );
+
+    let mut east_cli = connect_client(&east_uri);
+    let home_objs = east_cli
+        .list_objects("global-ns", Some(ObjectKind::Counter))
+        .unwrap();
+    assert_eq!(
+        home_objs.len(),
+        1,
+        "home should hold the created Global Counter, found {home_objs:?}"
+    );
+
+    west_srv.shutdown();
+    drop(relay);
+    east_srv.shutdown();
+}
