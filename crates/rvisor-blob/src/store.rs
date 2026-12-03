@@ -12,7 +12,7 @@ use std::time::UNIX_EPOCH;
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 
 use rvisor_protocol::{BlobClass, BlobId, BlobTag, HashAlgorithm};
 
@@ -324,10 +324,25 @@ impl LocalDirStore {
         Ok(self.root.join(key))
     }
 
-    /// Open the stored blob file for `id` read-only.
+    /// Open the stored blob file for `id` read-only. The store writes regular files only:
+    /// anything else at the path is an error, and the open does not wait for it, as it would
+    /// for a FIFO with no writer.
     pub fn open_file(&self, id: &BlobId) -> Result<File, BlobError> {
-        let path = self.blob_path(id)?;
-        File::open(&path).map_err(|e| map_not_found(e, *id))
+        let key = format_key(id)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let file = options
+            .open(self.root.join(&key))
+            .map_err(|e| map_not_found(e, *id))?;
+        if !file.metadata()?.is_file() {
+            return Err(BlobError::Io(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("blob {key} is not a regular file"),
+            )));
+        }
+        Ok(file)
     }
 
     /// Store a verified [`LeafManifest`] sidecar under `<root>/lm/` atomically.
@@ -469,8 +484,9 @@ impl BlobStore for LocalDirStore {
     }
 
     fn get(&self, id: &BlobId) -> Result<Vec<u8>, BlobError> {
-        let path = self.blob_path(id)?;
-        fs::read(&path).map_err(|e| map_not_found(e, *id))
+        let mut data = Vec::new();
+        io::Read::read_to_end(&mut self.open_file(id)?, &mut data)?;
+        Ok(data)
     }
 
     fn get_range(&self, id: &BlobId, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
@@ -711,6 +727,53 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_blob_path_that_is_not_a_regular_file_is_refused_without_waiting() {
+        let dir = TempDir::new("not-regular");
+        let store = Arc::new(LocalDirStore::open(&dir.0).unwrap());
+        let data = b"a blob";
+        let id = hash_data(data);
+        store.put(&id, data).unwrap();
+        let path = store.blob_path(&id).unwrap();
+        let refused = |res: Result<(), BlobError>| matches!(res, Err(BlobError::Io(err)) if err.kind() == ErrorKind::InvalidInput);
+
+        fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader = {
+            let store = Arc::clone(&store);
+            thread::spawn(move || {
+                let got = [
+                    store.get(&id).map(drop),
+                    store.get_range(&id, 0, 1).map(drop),
+                    store.open_file(&id).map(drop),
+                ];
+                let _ = done_tx.send(());
+                got
+            })
+        };
+        let waited = done_rx.recv_timeout(Duration::from_secs(20)).is_err();
+        // A reader that waits in an open is let go by a writer, so the test fails and ends.
+        while waited && done_rx.recv_timeout(Duration::from_millis(50)).is_err() {
+            let _ = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path);
+        }
+        let got = reader.join().unwrap();
+        assert!(!waited, "a read waited on a FIFO");
+        assert!(got.into_iter().all(refused));
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(refused(store.get(&id).map(drop)));
     }
 
     #[test]
