@@ -598,6 +598,9 @@ struct WorkerEntry {
     lease_term: LeaseTerm,
     lease_expires_at: Instant,
     draining: bool,
+    /// Per-connection wire frame sequence number of the latest accepted `LeaseRenewRequest`.
+    /// A `TelemetryBatch` read from the wire before that sequence must not overwrite `draining`.
+    last_renew_frame_seq: u64,
     outbound: Arc<WorkerOutbound>,
 }
 
@@ -2616,7 +2619,7 @@ impl SchedulerServer {
     /// `NoCapacity` exclusions when capacity frees up (`Issue #521`), and reconciling
     /// stale prior-term placements when a rejoined worker reports zero active jobs (`Issue #520`).
     pub fn apply_telemetry(&self, batch: WorkerTelemetryBatch) -> TelemetryReconcileOutcome {
-        apply_telemetry_internal(&self.shared, batch, 0)
+        apply_telemetry_internal(&self.shared, batch, 0, None)
     }
 
     /// Reconcile a live worker's reported active `(job_id, epoch)` set against this
@@ -3446,9 +3449,10 @@ fn handle_accepted_stream(mut stream: TcpStream, shared: Arc<SchedulerShared>) {
     // In standalone `--log` mode or on unrecognized magic, drop stream cleanly.
 }
 
-/// A worker frame as it waits for its session thread: undecoded, so that what it holds is its
-/// wire bytes and not whatever those decode to.
-type QueuedFrame = (FrameHeader, Vec<u8>);
+/// A worker frame as it waits for its session thread: its per-connection wire sequence number
+/// paired with undecoded wire bytes, so that what it holds is its wire bytes and not whatever
+/// those decode to.
+type QueuedFrame = (u64, FrameHeader, Vec<u8>);
 
 fn queued_bytes(payload: &Vec<u8>) -> usize {
     size_of::<QueuedFrame>() + payload.capacity()
@@ -3514,9 +3518,9 @@ fn next_session_frame(
     rx: &mpsc::Receiver<QueuedFrame>,
     backlog: &SessionBacklog,
 ) -> Option<QueuedFrame> {
-    let (hdr, payload) = rx.recv().ok()?;
+    let (frame_seq, hdr, payload) = rx.recv().ok()?;
     backlog.remove(queued_bytes(&payload));
-    Some((hdr, payload))
+    Some((frame_seq, hdr, payload))
 }
 
 /// What one worker's reader has waited for room in a full session backlog since the last
@@ -3692,6 +3696,7 @@ fn handle_worker_connection(
                 lease_term,
                 lease_expires_at,
                 draining: false,
+                last_renew_frame_seq: 0,
                 outbound: Arc::clone(&outbound),
             };
             let summary = entry.to_summary(&state.worker_table, &state.reservations);
@@ -3780,7 +3785,7 @@ fn handle_worker_connection(
                     }
                     let _close = ClosePipeline(&pipeline);
                     while pipeline.until(&shared, |s| s.outstanding < MAX_EXIT_BATCH)
-                        && let Some((hdr, payload)) = next_session_frame(&rx, &backlog)
+                        && let Some((frame_seq, hdr, payload)) = next_session_frame(&rx, &backlog)
                     {
                         if !matches!(hdr.msg_type, EXIT_REPORT | TERMINATE_RESPONSE)
                             && !pipeline.until(&shared, |s| s.outstanding == 0)
@@ -3827,7 +3832,14 @@ fn handle_worker_connection(
                                     );
                                 }
                             }
-                            msg => handle_worker_message(&shared, worker_id, lease_term, corr, msg),
+                            msg => handle_worker_message(
+                                &shared,
+                                worker_id,
+                                lease_term,
+                                corr,
+                                frame_seq,
+                                msg,
+                            ),
                         }
                     }
                 });
@@ -3836,6 +3848,7 @@ fn handle_worker_connection(
     let session = session.ok();
     let budget = backlog.budget;
     let mut backlog_wait = BacklogWait::default();
+    let mut frame_seq: u64 = 0;
     while let Some(session) = &session
         && !shared.is_shutdown()
     {
@@ -3847,9 +3860,12 @@ fn handle_worker_connection(
         let Ok(msg) = decode_worker_payload(&hdr, &payload) else {
             break;
         };
+        frame_seq = frame_seq.saturating_add(1);
         if let WorkerMessage::LeaseRenewRequest(req) = msg {
             let corr = hdr.correlation_id;
-            handle_lease_renew_request(&shared, worker_id, lease_term, &outbound, corr, req);
+            handle_lease_renew_request(
+                &shared, worker_id, lease_term, frame_seq, &outbound, corr, req,
+            );
             if let Some((frames, waited)) = backlog_wait.take() {
                 shared.diagnostics.send(format!(
                     "rvisor-infra-scheduler: worker {worker_id}: a lease renewal was read after {frames} frames ahead of it waited {waited:?} in all for room in its full session backlog of {budget} bytes"
@@ -3871,7 +3887,7 @@ fn handle_worker_connection(
                 break;
             }
         }
-        if tx.send((hdr, payload)).is_err() {
+        if tx.send((frame_seq, hdr, payload)).is_err() {
             break;
         }
         if let Some(full_since) = full_since {
@@ -3963,6 +3979,7 @@ fn handle_worker_message(
     worker_id: WorkerId,
     lease_term: LeaseTerm,
     corr: u64,
+    frame_seq: u64,
     msg: WorkerMessage,
 ) {
     match msg {
@@ -4007,7 +4024,7 @@ fn handle_worker_message(
                     })
                     .collect(),
             };
-            let _ = apply_telemetry_internal(shared, batch, tb.pending_exits);
+            let _ = apply_telemetry_internal(shared, batch, tb.pending_exits, Some(frame_seq));
         }
         _ => {
             // Ignore unexpected message directions on an established worker session.
@@ -4019,6 +4036,7 @@ fn apply_telemetry_internal(
     shared: &SchedulerShared,
     batch: WorkerTelemetryBatch,
     pending_exits_count: u32,
+    frame_seq: Option<u64>,
 ) -> TelemetryReconcileOutcome {
     let (outcome, updated_summary, stale_exits) = {
         let reconcile_prior = batch.active_jobs == 0 && pending_exits_count == 0;
@@ -4035,22 +4053,29 @@ fn apply_telemetry_internal(
         };
         let outcome = state.reservations.reconcile_telemetry(&batch, current_lt);
         if matches!(outcome, TelemetryReconcileOutcome::Applied { .. }) {
-            if let Some(w) = state.workers.get_mut(&batch.worker_id) {
-                w.draining = batch.draining;
-            }
+            let effective_draining = if let Some(w) = state.workers.get_mut(&batch.worker_id) {
+                if frame_seq.is_some_and(|seq| seq < w.last_renew_frame_seq) {
+                    w.draining
+                } else {
+                    w.draining = batch.draining;
+                    batch.draining
+                }
+            } else {
+                batch.draining
+            };
             state.worker_table.apply_telemetry_snapshot(
                 batch.worker_id,
                 batch.observed_at_ms,
                 batch.free_cpu_millis,
                 batch.free_memory_mib,
                 batch.active_jobs,
-                batch.draining,
+                effective_draining,
                 batch.reclaim_notice_ms,
             );
 
             // Clear transient `NoCapacity` exclusions early when fresh telemetry shows
             // sufficient free capacity for the job (`Issue #521`). Never clear `InvalidSpec`.
-            if !batch.draining {
+            if !effective_draining {
                 let (free_cpu, free_mem, _) = state.reservations.apply_to_capacity(
                     batch.worker_id,
                     batch.free_cpu_millis,
@@ -4140,6 +4165,7 @@ fn handle_lease_renew_request(
     shared: &SchedulerShared,
     worker_id: WorkerId,
     lease_term: LeaseTerm,
+    frame_seq: u64,
     outbound: &WorkerOutbound,
     correlation_id: u64,
     req: LeaseRenewRequest,
@@ -4169,17 +4195,21 @@ fn handle_lease_renew_request(
         match (worker, expires_at) {
             (Some(worker), Some(expires_at)) => {
                 worker.lease_expires_at = expires_at;
-                let newly_draining = req.draining && !worker.draining;
-                worker.draining |= req.draining;
+                worker.last_renew_frame_seq = frame_seq;
+                let draining_changed = worker.draining != req.draining;
+                worker.draining = req.draining;
                 state
                     .worker_table
                     .set_lease_expires_at(worker_id, expires_at);
                 state.extend_session_lease(worker_id, lease_term, expires_at);
-                if newly_draining {
-                    state.worker_table.set_draining(worker_id, true);
+                if draining_changed {
+                    state.worker_table.set_draining(worker_id, req.draining);
+                    if !req.draining {
+                        shared.placement_cv.notify_all();
+                    }
                 }
                 Some(
-                    newly_draining
+                    draining_changed
                         .then(|| state.worker_summary(worker_id))
                         .flatten(),
                 )
@@ -5942,6 +5972,7 @@ mod tests {
                     lease_term,
                     lease_expires_at,
                     draining: false,
+                    last_renew_frame_seq: 0,
                     outbound: Arc::clone(&outbound),
                 },
             );
