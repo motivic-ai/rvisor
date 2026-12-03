@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1734,6 +1734,229 @@ fn anonymous_spool(dir: &Path) -> io::Result<File> {
     }
 }
 
+/// Maximum number of distinct payloads tracked per `(fxhash64, len)` bucket during small-file
+/// deduplication.
+///
+/// Bounding the chain keeps worst-case byte-for-byte verification work strictly
+/// `O(total_input_bytes)` (`<= 4 * file_len` per file) even under adversarially crafted hash
+/// collisions. Any 5th+ distinct colliding payload is packed as its own run without growing the
+/// bucket.
+const SMALL_DEDUPE_MAX_BUCKET_CHAIN: usize = 4;
+
+/// Maximum number of overflow entries beyond the primary slot in a `(fxhash64, len)` bucket.
+const SMALL_DEDUPE_MAX_OVERFLOW: usize = SMALL_DEDUPE_MAX_BUCKET_CHAIN - 1;
+
+/// High-bit tag in `SmallFileDeduper` source descriptors: when set, the low 63 bits index
+/// `SmallFileDeduper::in_mem`; when clear, the value is a byte offset in the anonymous spool file.
+const SMALL_DEDUPE_IN_MEM_TAG: u64 = 1 << 63;
+
+/// Fast word-at-a-time 64-bit non-cryptographic hash with SplitMix64 finalizer, used for
+/// small-file deduplication with exact byte-for-byte verification.
+#[inline]
+fn fxhash64(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = (bytes.len() as u64).wrapping_mul(K);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        let word = u64::from_le_bytes(tail);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+#[cfg(unix)]
+fn spool_read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn spool_read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    use std::io::{Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)
+}
+
+fn push_packed_run<S: BlobStore + ?Sized>(
+    packer: &mut ExtentPacker<'_, S>,
+    bytes: &[u8],
+) -> Result<u32, ImageError> {
+    let run = packer.push(bytes)?;
+    u32::try_from(run)
+        .ok()
+        .filter(|&r| r != u32::MAX)
+        .ok_or_else(|| ImageError::InvalidFormat("packed run index exceeds u32".into()))
+}
+
+enum SmallContentInput<'a> {
+    InMemory(Arc<Vec<u8>>),
+    Spooled { offset: u64, bytes: &'a [u8] },
+}
+
+impl SmallContentInput<'_> {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::InMemory(arc) => arc.as_slice(),
+            Self::Spooled { bytes, .. } => bytes,
+        }
+    }
+}
+
+/// Content-deduplication table for Phase 2 small-file packing.
+///
+/// Keys are `(fxhash64(bytes), len as u32)` with exact byte-for-byte verification against either
+/// the retained `in_mem` `Arc<Vec<u8>>` or the on-disk anonymous spool file. Collision chains are
+/// capped at [`SMALL_DEDUPE_MAX_BUCKET_CHAIN`] entries so adversarial collisions cannot trigger
+/// quadratic verification work.
+#[derive(Default)]
+struct SmallFileDeduper {
+    /// First entry for each `(hash, len)` bucket: `(source_tag, run_idx)`.
+    primary: HashMap<(u64, u32), (u64, u32)>,
+    /// Up to `SMALL_DEDUPE_MAX_OVERFLOW` additional distinct entries for colliding keys.
+    overflow: HashMap<(u64, u32), Vec<(u64, u32)>>,
+    /// One `Arc<Vec<u8>>` per unique retained in-memory small file, dropped with this table before
+    /// `ExtentPacker::finish_packed`.
+    in_mem: Vec<Arc<Vec<u8>>>,
+}
+
+impl SmallFileDeduper {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn dedupe_or_insert<F>(
+        &mut self,
+        input: SmallContentInput<'_>,
+        spool: Option<&mut File>,
+        verify_scratch: &mut Vec<u8>,
+        pack: F,
+    ) -> Result<u32, ImageError>
+    where
+        F: FnOnce(&[u8]) -> Result<u32, ImageError>,
+    {
+        let hash = fxhash64(input.as_bytes());
+        self.dedupe_or_insert_with_hash(hash, input, spool, verify_scratch, pack)
+    }
+
+    fn dedupe_or_insert_with_hash<F>(
+        &mut self,
+        hash: u64,
+        input: SmallContentInput<'_>,
+        mut spool: Option<&mut File>,
+        verify_scratch: &mut Vec<u8>,
+        pack: F,
+    ) -> Result<u32, ImageError>
+    where
+        F: FnOnce(&[u8]) -> Result<u32, ImageError>,
+    {
+        let bytes = input.as_bytes();
+        let len = u32::try_from(bytes.len()).map_err(|_| {
+            ImageError::InvalidFormat("packable small file length exceeds u32".into())
+        })?;
+        let key = (hash, len);
+
+        if let Some(&(cand_tag, cand_run)) = self.primary.get(&key) {
+            if Self::candidate_matches(&self.in_mem, cand_tag, bytes, &mut spool, verify_scratch)? {
+                return Ok(cand_run);
+            }
+            if let Some(chain) = self.overflow.get(&key) {
+                for &(cand_tag, cand_run) in chain {
+                    if Self::candidate_matches(
+                        &self.in_mem,
+                        cand_tag,
+                        bytes,
+                        &mut spool,
+                        verify_scratch,
+                    )? {
+                        return Ok(cand_run);
+                    }
+                }
+            }
+        }
+
+        let run = pack(bytes)?;
+
+        match self.primary.entry(key) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let tag = Self::encode_source(&mut self.in_mem, input)?;
+                e.insert((tag, run));
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                let chain = self.overflow.entry(key).or_default();
+                if chain.len() < SMALL_DEDUPE_MAX_OVERFLOW {
+                    let tag = Self::encode_source(&mut self.in_mem, input)?;
+                    chain.push((tag, run));
+                }
+            }
+        }
+
+        Ok(run)
+    }
+
+    fn candidate_matches(
+        in_mem: &[Arc<Vec<u8>>],
+        source_tag: u64,
+        bytes: &[u8],
+        spool: &mut Option<&mut File>,
+        verify_scratch: &mut Vec<u8>,
+    ) -> io::Result<bool> {
+        if source_tag & SMALL_DEDUPE_IN_MEM_TAG != 0 {
+            let idx = (source_tag & !SMALL_DEDUPE_IN_MEM_TAG) as usize;
+            Ok(in_mem[idx].as_slice() == bytes)
+        } else {
+            let file = spool.as_mut().expect("spooled dedup entry has a spool");
+            verify_scratch.resize(bytes.len(), 0);
+            spool_read_exact_at(file, source_tag, verify_scratch)?;
+            Ok(verify_scratch.as_slice() == bytes)
+        }
+    }
+
+    fn encode_source(
+        in_mem: &mut Vec<Arc<Vec<u8>>>,
+        input: SmallContentInput<'_>,
+    ) -> Result<u64, ImageError> {
+        match input {
+            SmallContentInput::InMemory(arc) => {
+                let idx = u64::try_from(in_mem.len())
+                    .ok()
+                    .filter(|&i| i & SMALL_DEDUPE_IN_MEM_TAG == 0)
+                    .ok_or_else(|| {
+                        ImageError::InvalidFormat(
+                            "in-memory small file count exceeds tag range".into(),
+                        )
+                    })?;
+                in_mem.push(arc);
+                Ok(idx | SMALL_DEDUPE_IN_MEM_TAG)
+            }
+            SmallContentInput::Spooled { offset, .. } => {
+                if offset & SMALL_DEDUPE_IN_MEM_TAG != 0 {
+                    return Err(ImageError::InvalidFormat(
+                        "spool offset exceeds tag range".into(),
+                    ));
+                }
+                Ok(offset)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn bucket_len(&self, hash: u64, len: u32) -> usize {
+        let key = (hash, len);
+        usize::from(self.primary.contains_key(&key)) + self.overflow.get(&key).map_or(0, Vec::len)
+    }
+}
+
 pub(crate) struct TreeState {
     nodes: Vec<Node>,
     max_inodes: u32,
@@ -2475,7 +2698,7 @@ impl TreeState {
         // Phase 2: Pack surviving small files in canonical order and resolve stored extents.
         let mut small_run_by_ino: Vec<u32> = vec![u32::MAX; ordered_nodes.len()];
         let mut split_extents: HashMap<usize, Vec<BlobSlice>> = HashMap::new();
-        let mut small_dedupe = HashMap::<[u8; 32], u32>::new();
+        let mut small_dedupe = SmallFileDeduper::new();
         let mut spool = self
             .spool
             .take()
@@ -2483,6 +2706,7 @@ impl TreeState {
             .transpose()
             .map_err(|e| e.into_error())?;
         let mut scratch = Vec::new();
+        let mut verify_scratch = Vec::new();
         let mut small_blob_dedupe: HashMap<BlobId, u32> = HashMap::new();
         let mut split_blob_dedupe: HashMap<BlobId, Vec<BlobSlice>> = HashMap::new();
         let mut packer = ExtentPacker::new(store, opts.blob_cap)?;
@@ -2506,39 +2730,41 @@ impl TreeState {
 
             match content {
                 FileContent::InMemory(_) | FileContent::Spooled { .. } => {
-                    let bytes = match &*content {
-                        FileContent::InMemory(bytes) => bytes.as_slice(),
+                    // Replace the node body immediately so duplicate `Arc<Vec<u8>>` payloads are
+                    // released right away and unique in-memory payloads live only inside
+                    // `small_dedupe` until it is dropped before `packer.finish_packed()`.
+                    let prev = std::mem::replace(content, FileContent::Packed { size });
+                    match prev {
+                        FileContent::InMemory(arc) => {
+                            if !arc.is_empty() {
+                                let run = small_dedupe.dedupe_or_insert(
+                                    SmallContentInput::InMemory(arc),
+                                    spool.as_mut(),
+                                    &mut verify_scratch,
+                                    |bytes| push_packed_run(&mut packer, bytes),
+                                )?;
+                                small_run_by_ino[ino_idx] = run;
+                            }
+                        }
                         FileContent::Spooled { offset, len } => {
-                            let file = spool.as_mut().expect("spooled content has a spool");
-                            file.seek(SeekFrom::Start(*offset))?;
-                            scratch.resize(*len, 0);
-                            file.read_exact(&mut scratch)?;
-                            &scratch
+                            if len > 0 {
+                                let file = spool.as_mut().expect("spooled content has a spool");
+                                scratch.resize(len, 0);
+                                spool_read_exact_at(file, offset, &mut scratch)?;
+                                let run = small_dedupe.dedupe_or_insert(
+                                    SmallContentInput::Spooled {
+                                        offset,
+                                        bytes: &scratch,
+                                    },
+                                    spool.as_mut(),
+                                    &mut verify_scratch,
+                                    |bytes| push_packed_run(&mut packer, bytes),
+                                )?;
+                                small_run_by_ino[ino_idx] = run;
+                            }
                         }
                         _ => unreachable!(),
-                    };
-                    if !bytes.is_empty() {
-                        let key = Sha256::digest(bytes).into();
-                        let run = match small_dedupe.entry(key) {
-                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                            std::collections::hash_map::Entry::Vacant(e) => {
-                                let run = packer.push(bytes)?;
-                                let run_u32 = u32::try_from(run)
-                                    .ok()
-                                    .filter(|&r| r != u32::MAX)
-                                    .ok_or_else(|| {
-                                        ImageError::InvalidFormat(
-                                            "packed run index exceeds u32".into(),
-                                        )
-                                    })?;
-                                *e.insert(run_u32)
-                            }
-                        };
-                        small_run_by_ino[ino_idx] = run;
                     }
-                    // Release the `Arc<Vec<u8>>` payload (or spool handle) immediately so small
-                    // file contents do not stay resident through packing, Phase 3, and encoding.
-                    *content = FileContent::Packed { size };
                 }
                 FileContent::Stored { .. } => {}
                 FileContent::DataBlob { size, blob_id } => {
@@ -2558,15 +2784,7 @@ impl TreeState {
                                         actual: bytes.len() as u64,
                                     }));
                                 }
-                                let run = packer.push(&bytes)?;
-                                let run_u32 = u32::try_from(run)
-                                    .ok()
-                                    .filter(|&r| r != u32::MAX)
-                                    .ok_or_else(|| {
-                                        ImageError::InvalidFormat(
-                                            "packed run index exceeds u32".into(),
-                                        )
-                                    })?;
+                                let run_u32 = push_packed_run(&mut packer, &bytes)?;
                                 small_blob_dedupe.insert(blob_id, run_u32);
                                 run_u32
                             }
@@ -2615,6 +2833,7 @@ impl TreeState {
         drop(split_blob_dedupe);
         drop(spool);
         drop(scratch);
+        drop(verify_scratch);
 
         let packed_runs = packer.finish_packed()?;
 
@@ -4293,5 +4512,309 @@ mod tests {
             assert!(after_encode.index_inodes_bytes > 0);
             assert!(after_encode.envelope_bytes > 0);
         }
+    }
+
+    #[test]
+    fn small_file_dedupe_matches_across_in_memory_and_spooled_storage() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-image-dedupe-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let tmp = TempDir(dir);
+
+        let alpha = b"alpha-content-0123456789"; // 24 bytes
+        let beta = b"beta--content-abcdefghij"; // 24 bytes
+        let gamma = b"gamma-content-9876543210"; // 24 bytes
+        let files: [(&str, &[u8]); 5] = [
+            ("a_mem.txt", alpha),
+            ("b_mem_dup.txt", alpha),
+            ("c_spooled.txt", beta),
+            ("d_spooled_dup.txt", beta),
+            ("e_distinct.txt", gamma),
+        ];
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (name, data) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(EntryType::Regular);
+                header.set_mode(0o644);
+                header.set_size(data.len() as u64);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, name, data)
+                    .expect("append tar entry");
+            }
+            builder.finish().expect("finish tar");
+        }
+
+        // With a 4096-byte budget all five files remain in memory (both-in-mem dedup).
+        let opts_in_mem = IngestOptions::default()
+            .with_small_file_memory_budget(4096)
+            .with_spool_dir(tmp.0.clone());
+        let store_in_mem = rvisor_blob::MemoryStore::new();
+        let res_in_mem = ingest_rootfs_tar(
+            &store_in_mem,
+            tar_bytes.as_slice(),
+            ImageConfig::default(),
+            &opts_in_mem,
+        )
+        .expect("in-memory ingest");
+
+        // With a 32-byte budget only `a_mem.txt` (24 B) fits in memory; `b_mem_dup.txt` spills to
+        // spool (in-mem + spooled dedup), and `c_spooled.txt` / `d_spooled_dup.txt` both spill
+        // (both-spooled dedup).
+        let opts_spooled = IngestOptions::default()
+            .with_small_file_memory_budget(32)
+            .with_spool_dir(tmp.0.clone());
+        let store_spooled = rvisor_blob::MemoryStore::new();
+        let res_spooled = ingest_rootfs_tar(
+            &store_spooled,
+            tar_bytes.as_slice(),
+            ImageConfig::default(),
+            &opts_spooled,
+        )
+        .expect("spooled ingest");
+
+        assert_eq!(res_spooled, res_in_mem);
+        assert_eq!(res_spooled.stats.file_count, 5);
+        assert_eq!(res_spooled.stats.logical_bytes, (24 * 5) as u64);
+        assert_eq!(res_spooled.stats.unique_blob_bytes, (24 * 3) as u64);
+
+        for (store, res) in [(&store_in_mem, res_in_mem), (&store_spooled, res_spooled)] {
+            let reader =
+                crate::reader::ImageReader::load(store, &res.image_id).expect("load image");
+            let ino_a = reader.resolve_path("/a_mem.txt").unwrap().unwrap();
+            let ino_b = reader.resolve_path("/b_mem_dup.txt").unwrap().unwrap();
+            let ino_c = reader.resolve_path("/c_spooled.txt").unwrap().unwrap();
+            let ino_d = reader.resolve_path("/d_spooled_dup.txt").unwrap().unwrap();
+            let ino_e = reader.resolve_path("/e_distinct.txt").unwrap().unwrap();
+
+            let ext_a = reader.file_extents(ino_a).unwrap();
+            let ext_b = reader.file_extents(ino_b).unwrap();
+            let ext_c = reader.file_extents(ino_c).unwrap();
+            let ext_d = reader.file_extents(ino_d).unwrap();
+            let ext_e = reader.file_extents(ino_e).unwrap();
+
+            assert_eq!(ext_a, ext_b, "in-mem and duplicate share exact extent");
+            assert_eq!(ext_c, ext_d, "spooled and duplicate share exact extent");
+            assert_ne!(ext_a, ext_c);
+            assert_ne!(ext_a, ext_e);
+            assert_ne!(ext_c, ext_e);
+
+            assert_eq!(reader.read_file(store, ino_a).unwrap().as_slice(), alpha);
+            assert_eq!(reader.read_file(store, ino_b).unwrap().as_slice(), alpha);
+            assert_eq!(reader.read_file(store, ino_c).unwrap().as_slice(), beta);
+            assert_eq!(reader.read_file(store, ino_d).unwrap().as_slice(), beta);
+            assert_eq!(reader.read_file(store, ino_e).unwrap().as_slice(), gamma);
+        }
+    }
+
+    #[test]
+    fn small_file_deduper_handles_hash_collisions_and_caps_bucket_chain() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rvisor-image-collision-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let tmp = TempDir(dir);
+
+        let mut spool = anonymous_spool(&tmp.0).expect("create anonymous spool");
+        let p0 = b"payload-00000000";
+        let p1 = b"payload-11111111";
+        let p2 = b"payload-22222222";
+        let p3 = b"payload-33333333";
+        let p4 = b"payload-44444444";
+        let p5 = b"payload-55555555";
+        spool.write_all(p1).expect("write p1");
+        spool.write_all(p3).expect("write p3");
+        spool.write_all(p5).expect("write p5");
+        spool.flush().expect("flush spool");
+
+        const FORCED_HASH: u64 = 0xdead_beef_cafe_babe;
+        let len = p0.len() as u32;
+
+        let mut deduper = SmallFileDeduper::new();
+        let mut packed: Vec<Vec<u8>> = Vec::new();
+        let mut verify_scratch = Vec::new();
+
+        fn push_run(packed: &mut Vec<Vec<u8>>, bytes: &[u8]) -> Result<u32, ImageError> {
+            let id = packed.len() as u32;
+            packed.push(bytes.to_vec());
+            Ok(id)
+        }
+
+        // 1. Two distinct payloads with the same (hash, len) are never conflated.
+        let run0 = deduper
+            .dedupe_or_insert_with_hash(
+                FORCED_HASH,
+                SmallContentInput::InMemory(Arc::new(p0.to_vec())),
+                Some(&mut spool),
+                &mut verify_scratch,
+                |b| push_run(&mut packed, b),
+            )
+            .expect("insert p0");
+        let run1 = deduper
+            .dedupe_or_insert_with_hash(
+                FORCED_HASH,
+                SmallContentInput::Spooled {
+                    offset: 0,
+                    bytes: p1,
+                },
+                Some(&mut spool),
+                &mut verify_scratch,
+                |b| push_run(&mut packed, b),
+            )
+            .expect("insert p1");
+        assert_ne!(run0, run1);
+        assert_eq!(packed[run0 as usize].as_slice(), p0);
+        assert_eq!(packed[run1 as usize].as_slice(), p1);
+        assert_eq!(deduper.bucket_len(FORCED_HASH, len), 2);
+
+        // Fill the remaining two slots of the bounded collision chain (up to 4).
+        let run2 = deduper
+            .dedupe_or_insert_with_hash(
+                FORCED_HASH,
+                SmallContentInput::InMemory(Arc::new(p2.to_vec())),
+                Some(&mut spool),
+                &mut verify_scratch,
+                |b| push_run(&mut packed, b),
+            )
+            .expect("insert p2");
+        let run3 = deduper
+            .dedupe_or_insert_with_hash(
+                FORCED_HASH,
+                SmallContentInput::Spooled {
+                    offset: u64::from(len),
+                    bytes: p3,
+                },
+                Some(&mut spool),
+                &mut verify_scratch,
+                |b| push_run(&mut packed, b),
+            )
+            .expect("insert p3");
+        assert_eq!([run0, run1, run2, run3], [0, 1, 2, 3]);
+        assert_eq!(
+            deduper.bucket_len(FORCED_HASH, len),
+            SMALL_DEDUPE_MAX_BUCKET_CHAIN
+        );
+
+        // 2. Duplicates of any of the first 4 colliding payloads match their exact run ID via
+        //    byte-for-byte verification (across both InMemory and Spooled inputs).
+        let dup0 = deduper
+            .dedupe_or_insert_with_hash(
+                FORCED_HASH,
+                SmallContentInput::Spooled {
+                    offset: 0,
+                    bytes: p0,
+                },
+                Some(&mut spool),
+                &mut verify_scratch,
+                |b| push_run(&mut packed, b),
+            )
+            .expect("dup p0");
+        let dup1 = deduper
+            .dedupe_or_insert_with_hash(
+                FORCED_HASH,
+                SmallContentInput::InMemory(Arc::new(p1.to_vec())),
+                Some(&mut spool),
+                &mut verify_scratch,
+                |b| push_run(&mut packed, b),
+            )
+            .expect("dup p1");
+        let dup2 = deduper
+            .dedupe_or_insert_with_hash(
+                FORCED_HASH,
+                SmallContentInput::InMemory(Arc::new(p2.to_vec())),
+                Some(&mut spool),
+                &mut verify_scratch,
+                |b| push_run(&mut packed, b),
+            )
+            .expect("dup p2");
+        let dup3 = deduper
+            .dedupe_or_insert_with_hash(
+                FORCED_HASH,
+                SmallContentInput::Spooled {
+                    offset: u64::from(len),
+                    bytes: p3,
+                },
+                Some(&mut spool),
+                &mut verify_scratch,
+                |b| push_run(&mut packed, b),
+            )
+            .expect("dup p3");
+        assert_eq!([dup0, dup1, dup2, dup3], [run0, run1, run2, run3]);
+        assert_eq!(packed.len(), 4);
+
+        // 3. A 5th+ distinct colliding payload is packed cleanly as its own run without growing
+        //    the bucket past SMALL_DEDUPE_MAX_BUCKET_CHAIN (4).
+        let run4 = deduper
+            .dedupe_or_insert_with_hash(
+                FORCED_HASH,
+                SmallContentInput::InMemory(Arc::new(p4.to_vec())),
+                Some(&mut spool),
+                &mut verify_scratch,
+                |b| push_run(&mut packed, b),
+            )
+            .expect("insert p4");
+        let run5 = deduper
+            .dedupe_or_insert_with_hash(
+                FORCED_HASH,
+                SmallContentInput::Spooled {
+                    offset: u64::from(len) * 2,
+                    bytes: p5,
+                },
+                Some(&mut spool),
+                &mut verify_scratch,
+                |b| push_run(&mut packed, b),
+            )
+            .expect("insert p5");
+        assert_eq!(run4, 4);
+        assert_eq!(run5, 5);
+        assert_eq!(packed[run4 as usize].as_slice(), p4);
+        assert_eq!(packed[run5 as usize].as_slice(), p5);
+        assert_eq!(
+            deduper.bucket_len(FORCED_HASH, len),
+            SMALL_DEDUPE_MAX_BUCKET_CHAIN
+        );
+        // Only the two unique InMemory entries stored in the bucket (p0, p2) are retained.
+        assert_eq!(deduper.in_mem.len(), 2);
+
+        // Re-inserting p4 (which was never added to the full bucket) packs its own run rather than
+        // conflating with p0..p3 or expanding the bucket.
+        let run4_again = deduper
+            .dedupe_or_insert_with_hash(
+                FORCED_HASH,
+                SmallContentInput::InMemory(Arc::new(p4.to_vec())),
+                Some(&mut spool),
+                &mut verify_scratch,
+                |b| push_run(&mut packed, b),
+            )
+            .expect("re-insert p4");
+        assert_eq!(run4_again, 6);
+        assert_eq!(packed[run4_again as usize].as_slice(), p4);
+        assert_eq!(
+            deduper.bucket_len(FORCED_HASH, len),
+            SMALL_DEDUPE_MAX_BUCKET_CHAIN
+        );
+        assert_eq!(deduper.in_mem.len(), 2);
     }
 }
