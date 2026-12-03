@@ -1324,25 +1324,35 @@ pub fn forward_raw_tcp_to_peer(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
 
-    const IO_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Bounds a hang only; no assertion depends on anything finishing sooner.
+    const HANG: Duration = Duration::from_secs(60);
 
     /// Fails the first connection's start and keeps its stream open until the accept loop ends.
-    fn fail_first_handler()
-    -> impl FnMut(SniConnection) -> io::Result<JoinHandle<()>> + Send + 'static {
+    /// Later handlers start as in production; `done` hears when each has returned.
+    fn fail_first_handler(
+        done: mpsc::Sender<()>,
+    ) -> impl FnMut(SniConnection) -> io::Result<JoinHandle<()>> + Send + 'static {
         let mut held = Vec::new();
         move |conn| {
             if conn.conn_id == 1 {
                 held.push(conn.client);
                 return Err(io::Error::other("injected handler start failure"));
             }
-            conn.spawn()
+            let handler = conn.spawn()?;
+            let done = done.clone();
+            thread::Builder::new().spawn(move || {
+                let _ = handler.join();
+                let _ = done.send(());
+            })
         }
     }
 
     fn assert_client_closed(mut client: TcpStream) {
-        client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        client.set_read_timeout(Some(HANG)).unwrap();
         let read = client.read(&mut [0]).map_err(|e| e.kind());
         assert!(
             matches!(read, Ok(0) | Err(io::ErrorKind::ConnectionReset)),
@@ -1350,15 +1360,22 @@ mod tests {
         );
     }
 
-    #[track_caller]
-    fn wait_until(mut ready: impl FnMut() -> bool) {
-        let deadline = Instant::now() + IO_TIMEOUT;
-        while !ready() {
-            if Instant::now() >= deadline {
-                assert!(ready(), "timed out waiting for proxy");
-                return;
+    fn accept_before_hang(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + HANG;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(HANG)).unwrap();
+                    return stream;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "the proxy never connected");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("accept: {e}"),
             }
-            thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -1367,11 +1384,12 @@ mod tests {
         let mut proxy = SniProxyServer::start_with_spawn(
             SniProxyConfig::default(),
             Arc::new(InMemorySniDirectory::default()),
-            fail_first_handler(),
+            fail_first_handler(mpsc::channel().0),
         )
         .unwrap();
+        // The accept loop counts and unregisters before it shuts the socket down.
         assert_client_closed(TcpStream::connect(proxy.local_addr()).unwrap());
-        wait_until(|| proxy.active_connections() == 0);
+        assert_eq!(proxy.active_connections(), 0);
         assert_eq!(
             proxy.metrics(),
             SniProxyMetrics {
@@ -1380,7 +1398,7 @@ mod tests {
                 ..Default::default()
             }
         );
-        let report = proxy.begin_drain(Duration::from_secs(30));
+        let report = proxy.begin_drain(HANG);
         assert_eq!((report.drained_gracefully, report.forcibly_reset), (0, 0));
     }
 
@@ -1395,22 +1413,22 @@ mod tests {
                 backend_addr: listener.local_addr().unwrap(),
             },
         );
+        let (done, handler_done) = mpsc::channel();
         let mut proxy = SniProxyServer::start_with_spawn(
             SniProxyConfig::default(),
             directory,
-            fail_first_handler(),
+            fail_first_handler(done),
         )
         .unwrap();
         assert_client_closed(TcpStream::connect(proxy.local_addr()).unwrap());
 
         let mut client = TcpStream::connect(proxy.local_addr()).unwrap();
-        client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        client.set_read_timeout(Some(HANG)).unwrap();
         let hello = build_tls_client_hello("app.example", 0, 0);
         client.write_all(&hello).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
 
-        let (mut backend, _) = listener.accept().unwrap();
-        backend.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        let mut backend = accept_before_hang(&listener);
         let mut received = Vec::new();
         backend.read_to_end(&mut received).unwrap();
         let (header, len) = ProxyV2Header::decode(&received).unwrap();
@@ -1424,11 +1442,12 @@ mod tests {
         client.read_to_end(&mut reply).unwrap();
         assert_eq!(reply, b"ok");
 
-        wait_until(|| proxy.active_connections() == 0);
+        handler_done.recv_timeout(HANG).unwrap();
+        assert_eq!(proxy.active_connections(), 0);
         let metrics = proxy.metrics();
         assert_eq!(metrics.connections_accepted, 2);
         assert_eq!(metrics.connections_handler_start_failed, 1);
-        assert_eq!(proxy.begin_drain(IO_TIMEOUT).forcibly_reset, 0);
+        assert_eq!(proxy.begin_drain(HANG).forcibly_reset, 0);
     }
 
     #[test]
