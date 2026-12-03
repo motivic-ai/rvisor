@@ -24,8 +24,8 @@ use rvisor_ring::{PeerCred, RingError, peer_cred, recv_all_fds, send_all_fds};
 
 use crate::dns::{AliasDirectory, UpstreamResolver};
 use crate::location::{
-    LocationEntry, LocationLookup, MAX_DNS_LABEL_LEN, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT,
-    MeshMemberships, MeshNames, MeshSet, MeshSetError,
+    LocationEntry, LocationLookup, MAX_DNS_LABEL_LEN, MAX_MESH_MEMBERSHIPS, MESH_ID_BIT, MeshNames,
+    MeshSet, MeshSetError,
 };
 use crate::policy::{
     CidrProto, CidrRule, DedicatedIngressIp, DomainPattern, DomainRule, EgressBlock, EgressPolicy,
@@ -824,7 +824,8 @@ struct SandboxImport {
     state: ImportedSandboxState,
     remaining_lease_ms: u64,
     environment_id: u32,
-    meshes: MeshMemberships,
+    mesh_ids: MeshSet,
+    mesh_names: MeshNames,
 }
 
 impl SandboxImport {
@@ -838,7 +839,7 @@ impl SandboxImport {
         let port = Arc::new(self.port.commit(Some(next_seq), Some(drained_up_to))?);
         activating.0.push(Arc::clone(&port));
         let meta = self.meta;
-        let result = switch.register_sandbox(SandboxRegistration {
+        let registered = switch.register_sandbox(SandboxRegistration {
             job_id: meta.job_id,
             tenant_id: meta.tenant_id,
             network_id: meta.network_id,
@@ -851,16 +852,18 @@ impl SandboxImport {
             nic: port,
             imported_state: Some(self.state),
         });
-        let result = result.and_then(|_| {
-            switch
-                .set_mesh_memberships(meta.job_id, self.environment_id, self.meshes)
-                .inspect_err(|_| switch.discard_imported_sandbox(meta.job_id))
-        });
-        if result.is_err() {
+        if let Err(error) = registered {
             let port = activating.0.pop().unwrap();
             let _ = port.detach_for_handover();
+            return Err(error.into());
         }
-        result.map_err(SwitchUpgradeError::from)
+        switch.set_imported_mesh_memberships(
+            meta.job_id,
+            self.environment_id,
+            self.mesh_ids,
+            self.mesh_names,
+        );
+        Ok(())
     }
 }
 
@@ -1347,7 +1350,8 @@ impl StandbySwitch {
                 remaining_lease_ms: delta.remaining_lease_ms,
                 environment_id: delta.environment_id,
                 // decode_commit_body already validated the IDs and aligned names.
-                meshes: MeshMemberships::from_validated(delta.mesh_ids, &delta.mesh_names),
+                mesh_ids: delta.mesh_ids,
+                mesh_names: delta.mesh_names,
             });
         }
 
