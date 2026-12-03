@@ -1802,6 +1802,7 @@ fn forced_resync_hides_the_snapshot_fence_until_the_suffix_is_applied() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let (job, signed) = placement_grants(&[&svc], vec![]);
     let low = svc.verify_grant(&signed(1), HOLDER).unwrap();
     let snapshot = svc.encode_snapshot(1, log.leader_term()).unwrap();
@@ -1866,6 +1867,7 @@ fn a_raise_waits_for_an_old_writers_wal_handoff() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
         .unwrap()
@@ -1933,6 +1935,7 @@ fn review_raise_waits_for_serial_counter_set() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
         .unwrap()
@@ -2245,6 +2248,7 @@ fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
         .unwrap()
@@ -2313,6 +2317,7 @@ fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc2.start_serving().unwrap();
     assert!(svc2.require_grants(DataGrantVerifier::new([issuer.active_public_key()]), "aud",));
     let signed2 = |epoch: u64| {
         issuer
@@ -2846,6 +2851,7 @@ mod undecodable {
         fs::remove_file(&root).unwrap();
         fs::rename(backup, &root).unwrap();
         assert_eq!(svc.sync_from_log().unwrap(), index);
+        svc.start_serving().unwrap();
         (dir, svc)
     }
 
