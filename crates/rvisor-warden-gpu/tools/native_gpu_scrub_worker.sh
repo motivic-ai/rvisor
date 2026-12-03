@@ -24,11 +24,11 @@
 #            job's record then says stopped with that manifest. After it has read the scrub
 #            line that follows, the script resumes the same job with `rvisor resume`: the job
 #            is admitted and runs under another epoch, the warden prints its line for the GPU
-#            checkpoint resume, and the checkpoint helper in the guest reports the process
-#            running. Given one line of input, the guest launches its kernel once more,
-#            compares all of its device memory with what that many launches give, prints
-#            VERIFY ok and exits 0. It has printed no second READY, which a restart of the
-#            program would.
+#            checkpoint resume, and `ckpt state`, run in the guest with `rvisor exec`, prints
+#            the driver's checkpoint state of the process as running. Given one line of
+#            input, the guest launches its kernel once more, compares all of its device
+#            memory with what that many launches give, prints VERIFY ok and exits 0. It has
+#            printed no second READY, which a restart of the program would.
 #
 # These are readings and an order of events, not causes. A mark that came and went between two
 # checks, a scrub that wrote no line, when a line was written, and what the worker would have
@@ -188,7 +188,7 @@ expected = {
                "second scrub line clean, one mark",
                "resume of the same job, submitted after that line, admitted",
                "job running under another epoch, one GPU resume line from the warden",
-               "helper reports the restored process running",
+               "ckpt state in the guest reports the restored process running",
                "restored guest verified its device memory after one more launch, no second READY",
                "restored guest exited zero"]
 }[case]
@@ -859,7 +859,7 @@ try:
                  f"{job} epoch={again[1]} | {lines[0]}")
         state = ask("exec-state", ["exec", job, "--timeout-ms", "10000", "--", "/bench/ckpt", "state", ready[1]],
                     r"^state=running \(\d+\)\r?$", 30)
-        observed("helper reports the restored process running", f"pid={ready[1]} {state[0].strip()}")
+        observed("ckpt state in the guest reports the restored process running", f"pid={ready[1]} {state[0].strip()}")
         command("attach", [cli, "--url", api_url, "attach", job, "--no-tty"], checked=False, timeout=70,
                 feed=b"verify\n")
         verified = ask("output-verify", ["output", job], r"^VERIFY ok mismatches=0\r?$", 60)
