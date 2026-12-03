@@ -77,15 +77,20 @@ impl GuestExecutor {
     }
 
     pub(crate) fn exec(&self, req: WardenExec) -> WardenExecResult {
-        self.exec_inner(req, None)
+        self.exec_at(req, Instant::now(), None)
     }
 
     pub(crate) fn exec_watched(&self, req: WardenExec, watch: &ExecWatch<'_>) -> WardenExecResult {
-        self.exec_inner(req, Some(watch))
+        self.exec_at(req, Instant::now(), Some(watch))
     }
 
-    fn exec_inner(&self, req: WardenExec, watch: Option<&ExecWatch<'_>>) -> WardenExecResult {
-        match self.execute(req, watch) {
+    pub(crate) fn exec_at(
+        &self,
+        req: WardenExec,
+        admitted_at: Instant,
+        watch: Option<&ExecWatch<'_>>,
+    ) -> WardenExecResult {
+        match self.execute(req, admitted_at, watch) {
             Ok(out) => out,
             Err(errno) => WardenExecResult::Failed {
                 code: -errno.raw(),
@@ -100,11 +105,15 @@ impl GuestExecutor {
     fn execute(
         &self,
         req: WardenExec,
+        admitted_at: Instant,
         watch: Option<&ExecWatch<'_>>,
     ) -> Result<WardenExecResult, Errno> {
         req.validate().map_err(|_| Errno::EINVAL)?;
         let timeout = Duration::from_millis(req.timeout_ms);
-        let mut deadline = Instant::now() + timeout;
+        let mut deadline = admitted_at + timeout;
+        if Instant::now() >= deadline {
+            return Err(Errno::ETIMEDOUT);
+        }
         // Acquire the teardown gate before registering a thread. Sleeping in a
         // host lock must never strand an online thread across a quiescent barrier.
         let active = match self.teardown.try_read() {
