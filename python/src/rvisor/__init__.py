@@ -101,6 +101,15 @@ from .errors import (
 from .registry import RegistryClient
 from .sdk import App, Image, Sandbox, reset_default_client, rvisor
 from .deploy import CallResult, DeployedCall, DeployedFunction, FunctionCallError, FunctionDeadlineError, deploy_function
+from .workflow_deploy import (
+    DeployedWorkflow,
+    DeployedWorkflowResult,
+    DeployedWorkflowRun,
+    DeployedWorkflowSpec,
+    WorkflowRunError,
+    deploy_workflow,
+)
+from .workflow_runner import current_workflow_run_id, workflow_step
 from .types import (
     AcmeChallenge,
     AliasBinding,
@@ -319,6 +328,14 @@ __all__ = [
     "FunctionCallError",
     "FunctionDeadlineError",
     "deploy_function",
+    "DeployedWorkflow",
+    "DeployedWorkflowResult",
+    "DeployedWorkflowRun",
+    "DeployedWorkflowSpec",
+    "WorkflowRunError",
+    "current_workflow_run_id",
+    "deploy_workflow",
+    "workflow_step",
     "FunctionPoolList",
     "FunctionRevision",
     "FunctionQueueSample",

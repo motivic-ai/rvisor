@@ -39,6 +39,11 @@ Tiers:
                 then a cold call and a warm call from fresh processes answered by the same guest
                 job, and a call that outlives its deadline. Needs the `ubuntu` image to hold Python
                 and the SDK (`e2e/python_image.py`); clean SKIP without it unless `--strict`.
+  - `wf`:       A deployed two-step Python Workflow on a real stack (named only, #1932): Process A
+                deploys a runner Function and two step Functions, starts a run, prints `run_id`,
+                and exits; step 2 forces one retry; Process B attaches by `run_id` and checks the
+                verified output, runner/step `job_id`s, and that step 1 committed once. Needs the
+                `ubuntu` image to hold Python and the SDK (`e2e/python_image.py`).
   - `remote`:   Only when named (not in `all`). Against a stack this run did not start (`--client-env`,
                 the file `rvisor local up --client-env` writes, or `--api-url`, `--api-key-file`, `--spec-digest`):
                 unauthenticated GET -> 401, boot the seeded fixture, SIGTERM it, read exit status,
@@ -66,13 +71,14 @@ import platform
 import secrets
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 
@@ -1615,6 +1621,8 @@ class _ManagedLocalStack:
         api_key: str | None = None,
         shell: bool = False,
         ubuntu_tarball: str | None = None,
+        bind_host: str | None = None,
+        egress_uplink_allow: Sequence[str] | None = None,
         startup_timeout: float = 15.0,
     ) -> None:
         self._tmpdir = tempfile.TemporaryDirectory(prefix="rvisor-e2e-stack-")
@@ -1667,6 +1675,10 @@ class _ManagedLocalStack:
                 cmd.append("--shell")
             if ubuntu_tarball:
                 cmd.extend(["--ubuntu-tarball", ubuntu_tarball])
+            if bind_host:
+                cmd.extend(["--bind-host", bind_host])
+            for cidr in egress_uplink_allow or ():
+                cmd.extend(["--egress-uplink-allow", cidr])
 
             self._log_fh = open(self._log_path, "wb")
             self._proc = subprocess.Popen(
@@ -1919,6 +1931,232 @@ def run_fn_tier(*, strict: bool, python_image: bool) -> list[CaseResult]:
                 client.close()
 
     return [_run_case("fn", "deployed_function_cold_warm_deadline", case_deployed_function, strict=strict)]
+
+
+def _host_reachable_ipv4() -> str | None:
+    """Return a non-loopback host IPv4 address reachable from guest sandboxes via host uplink."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    return None
+
+
+_WF_MODULE = """import rvisor
+
+_TENANT_NS = "tenant-1"
+
+
+def step_double(x, run_id):
+    counts = rvisor.Dict("e2e-wf-step1-counts", namespace=_TENANT_NS, codec="bytes")
+    raw = counts.get(run_id)
+    n = int(raw.decode("ascii")) + 1 if raw is not None else 1
+    counts.put(run_id, str(n).encode("ascii"))
+    return x * 2
+
+
+def step_add_ten_flaky(x, run_id):
+    marker = rvisor.Dict("e2e-wf-step2-flaky", namespace=_TENANT_NS, codec="bytes")
+    if marker.get(run_id) is None:
+        marker.put(run_id, b"1")
+        raise RuntimeError("forced transient step2 failure on attempt 1")
+    return x + 10
+
+
+def two_step_pipeline(x):
+    run_id = rvisor.current_workflow_run_id()
+    doubled = rvisor.workflow_step("double", x, run_id)
+    return rvisor.workflow_step("add-ten", doubled, run_id)
+"""
+
+_WF_SUBMITTER = """import importlib.util, json, sys, time
+import rvisor
+
+wf_name, mod_path, tenant_id = sys.argv[1], sys.argv[2], int(sys.argv[3])
+spec = importlib.util.spec_from_file_location("e2e_wf_app", mod_path)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["e2e_wf_app"] = mod
+spec.loader.exec_module(mod)
+
+t0 = time.monotonic()
+rvisor.deploy_workflow(
+    mod.two_step_pipeline,
+    steps={"double": mod.step_double, "add-ten": mod.step_add_ten_flaky},
+    name=wf_name,
+    image="ubuntu",
+    python="/usr/bin/python3",
+    env={"PYTHONPATH": "/app"},
+    tenant_id=tenant_id,
+    max_retries=2,
+    runner_pool={"min_replicas": 0, "max_replicas": 1},
+    step_pool={"min_replicas": 0, "max_replicas": 1},
+)
+deploy_s = time.monotonic() - t0
+t1 = time.monotonic()
+run = rvisor.DeployedWorkflow(wf_name, tenant_id=tenant_id).start(21, _deadline=180.0)
+submit_s = time.monotonic() - t1
+print(json.dumps({"run_id": run.run_id, "deploy_s": deploy_s, "submit_s": submit_s}))
+"""
+
+_WF_READER = """import json, sys, time
+import rvisor
+
+wf_name, run_id, tenant_id = sys.argv[1], sys.argv[2], int(sys.argv[3])
+t0 = time.monotonic()
+res = rvisor.DeployedWorkflow(wf_name, tenant_id=tenant_id).get_run(run_id).wait(timeout=180.0)
+wait_s = time.monotonic() - t0
+print(json.dumps({
+    "value": res.value,
+    "output_digest": res.output_digest,
+    "wait_s": wait_s,
+    "status": res.record.status.value,
+    "runner_job_id": res.record.runner_job_id,
+    "runner_attempt": res.record.runner_attempt,
+    "steps": [
+        {
+            "step_key": s.step_key,
+            "attempt": s.attempt,
+            "status": s.status.value,
+            "job_id": s.job_id,
+            "output_digest": s.output_digest,
+        }
+        for s in res.record.steps
+    ],
+    "journal": res.journal,
+}))
+"""
+
+
+def run_wf_tier(*, strict: bool, python_image: bool) -> list[CaseResult]:
+    """Deployed two-step Workflow (#1932): Process A deploys & starts a run then exits;
+    step 2 forces one retry; Process B retrieves verified output, job IDs, and journal by run_id."""
+    why = None
+    if not python_image:
+        why = "needs a stack whose `ubuntu` image holds Python and the SDK (e2e/python_image.py)"
+    elif not _safe_data_url():
+        why = "needs RVISOR_DATA_URL, the data service the stack's guests use"
+    if why:
+        return [CaseResult("wf", "deployed_workflow_two_step_retry", "fail" if strict else "skip", 0.0, why)]
+
+    def case_deployed_workflow() -> str:
+        client = rvisor.Client()
+        data = rvisor.DataClient()
+        wf_name = f"e2e-wf-{secrets.token_hex(4)}"
+        sub_env = {**os.environ, "PYTHONPATH": _SDK_SRC, "PYTHONDONTWRITEBYTECODE": "1"}
+
+        try:
+            with rvisor.Sandbox(image="ubuntu", argv=["/bin/sleep", "60"]) as probe:
+                res = probe.exec(
+                    "/usr/bin/python3", "-c", "import rvisor.workflow_runner", env={"PYTHONPATH": "/app"}
+                )
+                if res.exit_code != 0:
+                    raise AssertionError(
+                        f"the `ubuntu` image cannot import rvisor.workflow_runner: {res.stderr[-200:]}"
+                    )
+
+            with tempfile.TemporaryDirectory(prefix="rvisor-e2e-wf-") as tmp:
+                mod_path = Path(tmp) / "e2e_wf_app.py"
+                mod_path.write_text(_WF_MODULE, encoding="utf-8")
+
+                # Process A: deploy workflow, start run, print run_id, and EXIT.
+                proc_a = subprocess.run(
+                    [sys.executable, "-B", "-c", _WF_SUBMITTER, wf_name, str(mod_path), str(_FN_TENANT)],
+                    capture_output=True,
+                    text=True,
+                    timeout=120.0,
+                    env=sub_env,
+                    check=False,
+                )
+                if proc_a.returncode != 0:
+                    raise AssertionError(f"submitter process exited {proc_a.returncode}: {proc_a.stderr[-600:]}")
+                sub = json.loads(proc_a.stdout)
+                run_id = sub["run_id"]
+
+            # Process A has exited and its tempdir is gone; Process B attaches with ONLY (wf_name, run_id).
+            proc_b = subprocess.run(
+                [sys.executable, "-B", "-c", _WF_READER, wf_name, run_id, str(_FN_TENANT)],
+                capture_output=True,
+                text=True,
+                timeout=200.0,
+                env=sub_env,
+                check=False,
+            )
+            if proc_b.returncode != 0:
+                raise AssertionError(f"reader process exited {proc_b.returncode}: {proc_b.stderr[-600:]}")
+            out = json.loads(proc_b.stdout)
+
+            if out["value"] != 52:
+                raise AssertionError(f"expected verified output 52, got {out}")
+            if out["status"] != "succeeded":
+                raise AssertionError(f"expected succeeded run status, got {out}")
+            runner_job = out.get("runner_job_id")
+            if not runner_job or out.get("runner_attempt") != 1:
+                raise AssertionError(f"missing runner identity: {out}")
+
+            steps = {s["step_key"]: s for s in out["steps"]}
+            s1, s2 = steps.get("double"), steps.get("add-ten")
+            if not s1 or s1["attempt"] != 1 or s1["status"] != "succeeded" or not s1["job_id"]:
+                raise AssertionError(f"unexpected step1 record: {s1}")
+            if not s2 or s2["attempt"] != 2 or s2["status"] != "succeeded" or not s2["job_id"]:
+                raise AssertionError(f"unexpected step2 record: {s2}")
+            if len({runner_job, s1["job_id"], s2["job_id"]}) != 3:
+                raise AssertionError(
+                    f"expected distinct runner/step1/step2 replica jobs, got runner={runner_job} s1={s1['job_id']} s2={s2['job_id']}"
+                )
+
+            # Verify every scheduled job ID is a real control-plane job.
+            for label, jid in (("runner", runner_job), ("step1", s1["job_id"]), ("step2", s2["job_id"])):
+                sb_info = client.get_sandbox(jid)
+                if sb_info.job_id != jid:
+                    raise AssertionError(f"{label} job lookup mismatch: {sb_info}")
+
+            # Verify durable journal shows step1 once and step2 failed -> succeeded.
+            journal = out["journal"]
+            if len(journal) != 3:
+                raise AssertionError(f"expected 3 journal events, got {journal}")
+            if (journal[0]["step_key"], journal[0]["attempt"], journal[0]["status"]) != ("double", 1, "succeeded"):
+                raise AssertionError(f"unexpected journal[0]: {journal[0]}")
+            if (journal[1]["step_key"], journal[1]["attempt"], journal[1]["status"]) != ("add-ten", 1, "failed"):
+                raise AssertionError(f"unexpected journal[1]: {journal[1]}")
+            if (journal[2]["step_key"], journal[2]["attempt"], journal[2]["status"]) != ("add-ten", 2, "succeeded"):
+                raise AssertionError(f"unexpected journal[2]: {journal[2]}")
+
+            # Independent side-effect counter inside step1 proves step1 ran literally once.
+            step1_count = rvisor.Dict(
+                "e2e-wf-step1-counts", namespace=f"tenant-{_FN_TENANT}", codec="bytes", data_client=data
+            ).get(run_id)
+            if step1_count != b"1":
+                raise AssertionError(f"expected step1 execution count b'1', got {step1_count!r}")
+
+            return (
+                f"run_id={run_id} value=52 runner={runner_job} step1={s1['job_id']}(att=1) "
+                f"step2={s2['job_id']}(att=2) deploy={sub['deploy_s']:.2f}s "
+                f"submit={sub['submit_s']:.2f}s wait={out['wait_s']:.2f}s"
+            )
+        finally:
+            try:
+                client.delete_workflow(wf_name, tenant_id=_FN_TENANT)
+            except rvisor.RvisorError:
+                pass
+            for fn_name in (f"{wf_name}-runner", f"{wf_name}-s-double", f"{wf_name}-s-add-ten"):
+                try:
+                    client.delete_function(fn_name, tenant_id=_FN_TENANT)
+                except rvisor.RvisorError:
+                    pass
+            data.close()
+            client.close()
+
+    return [_run_case("wf", "deployed_workflow_two_step_retry", case_deployed_workflow, strict=strict)]
 
 
 def run_data_tier(*, strict: bool) -> list[CaseResult]:
@@ -4011,7 +4249,7 @@ def _format_runtime_table(rc: dict[str, Any]) -> str:
 
 
 _ALL_TIERS = ("g1", "rpc", "frontend", "m2", "m3", "m5", "net", "data", "compute", "perf")
-_NAMED_ONLY_TIERS = ("remote", "shell", "fn")
+_NAMED_ONLY_TIERS = ("remote", "shell", "fn", "wf")
 
 
 def _positive_int(raw: str) -> int:
@@ -4209,7 +4447,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "`--tier shell` / `--shell` with `--local-stack` requires `--worker real` or `--local-mode sim`"
         )
-    needs_api = any(t in tiers for t in ("g1", "rpc", "frontend", "m2", "m3", "m5", "net", "perf", "remote", "shell", "fn"))
+    needs_api = any(t in tiers for t in ("g1", "rpc", "frontend", "m2", "m3", "m5", "net", "perf", "remote", "shell", "fn", "wf"))
     needs_data = any(t in tiers for t in ("data", "compute"))
 
     mock_srv = None
@@ -4275,11 +4513,17 @@ def main(argv: list[str] | None = None) -> int:
                 )
             local_api_key = (
                 f"rvk_e2e_{secrets.token_hex(12)}"
-                if ("m5" in tiers or "net" in tiers or "rpc" in tiers or "remote" in tiers or "compute" in tiers or "fn" in tiers)
+                if ("m5" in tiers or "net" in tiers or "rpc" in tiers or "remote" in tiers or "compute" in tiers or "fn" in tiers or "wf" in tiers)
                 else None
             )
             needs_guest_root = "shell" in tiers or ("m2" in tiers and args.worker != "null")
             want_local_shell = bool(args.shell or args.ubuntu_tarball or (needs_guest_root and args.local_mode != "sim"))
+            wf_bind_host: str | None = None
+            wf_uplink_allow: list[str] | None = None
+            if "wf" in tiers and args.local_mode != "sim" and args.worker == "real":
+                wf_bind_host = _host_reachable_ipv4()
+                if wf_bind_host:
+                    wf_uplink_allow = [f"{wf_bind_host}/32"]
             local_stack = _ManagedLocalStack(
                 rvisor_bin,
                 mode=args.local_mode,
@@ -4289,6 +4533,8 @@ def main(argv: list[str] | None = None) -> int:
                 api_key=local_api_key,
                 shell=want_local_shell,
                 ubuntu_tarball=args.ubuntu_tarball,
+                bind_host=wf_bind_host,
+                egress_uplink_allow=wf_uplink_allow,
                 startup_timeout=45.0 if (want_local_shell and args.worker != "null") else 15.0,
             )
             assert local_stack.api_url is not None
@@ -4342,6 +4588,13 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ["RVISOR_DATA_URL"] = data_url
             all_results.extend(
                 run_fn_tier(strict=args.strict, python_image=ubuntu and not args.self_test)
+            )
+        if "wf" in tiers:
+            data_url = (local_stack.data_url if local_stack else None) or client_env.get("RVISOR_DATA_URL")
+            if data_url and not args.self_test:
+                os.environ["RVISOR_DATA_URL"] = data_url
+            all_results.extend(
+                run_wf_tier(strict=args.strict, python_image=ubuntu and not args.self_test)
             )
         if "m5" in tiers:
             all_results.extend(run_m5_tier(strict=args.strict))
