@@ -13,7 +13,7 @@ import types
 import unittest
 from unittest import mock
 
-from tests.future_process import check_wait_starts
+from tests.future_process import check_wait_timing
 
 from data_workloads.__main__ import main as cli_main
 from data_workloads.checker import check_history_files, check_history_records
@@ -76,6 +76,7 @@ from data_workloads.workloads import (
     _drain_until_idle,
     _raise_first,
     encode_item_payload,
+    future_labels,
     run_workload_threaded,
 )
 
@@ -374,10 +375,10 @@ class FutureWakeupTests(unittest.TestCase):
     def setUp(self) -> None:
         self.builder = _PairBuilder()
 
-    def op(self, op, value, *, key="round-0", client=None, count=1, domain=None, **kwargs):
+    def op(self, op, value, *, key="round-0", client=None, count=1, domain=None, timeout=0.2, **kwargs):
         meta = {"waiter_count": count}
         if op == "wait":
-            meta["timeout_s"] = 0.2
+            meta["timeout_s"] = timeout
         if domain is not None:
             meta["clock_domain"] = domain
         return self.builder.op("future_wakeup", client or ("r" if op == "resolve" else "w"),
@@ -406,7 +407,7 @@ class FutureWakeupTests(unittest.TestCase):
         self.assertEqual(info["violation_count"], 0)
         resolves = [r for r in rec.records if r.get("op") == "resolve"]
         self.assertEqual(len({r["value"] for r in resolves}), 2 * len(cfg.waiter_counts))
-        check_wait_starts(rec.records, rec.records)
+        check_wait_timing(rec.records, rec.records)
         for n in cfg.waiter_counts:
             row = info["metrics"]["by_waiter_count"][str(n)]
             self.assertEqual(row["successful_wakeups"], 2 * n)
@@ -482,6 +483,56 @@ class FutureWakeupTests(unittest.TestCase):
         kinds, row = self.check(self.op("resolve", "ab"), rec.records)
         self.assertFalse(kinds)
         self.assertEqual((row["successful_wakeups"], row["timeouts"], row["late_wakes"]), (1, 1, 1))
+
+    def sdk_future(self, **kwargs):
+        sdk_path = Path(__file__).resolve().parents[4] / "python" / "src"
+        with mock.patch.object(sys, "path", [str(sdk_path), *sys.path]):
+            import rvisor
+
+        client = mock.Mock(url="rvdt://example:1")
+        client.create_or_open_object.return_value = types.SimpleNamespace(object_id=1, read_token=2, write_token=3)
+        with mock.patch.object(rvisor, "DataClient", return_value=client):
+            adapter = RvisorAdapter(client.url, sdk=rvisor, **kwargs)
+        self.addCleanup(adapter.close)
+        return adapter, client
+
+    def test_sdk_zero_timeout_primary_poll_after_empty_delivery(self):
+        adapter, client = self.sdk_future()
+        from rvisor import TransportError
+        from rvisor.data_client import RawFutureAwait
+
+        cfg, rec = WorkloadConfig(), InMemoryRecorder()
+        with mock.patch("data_workloads.workloads.encode_item_payload", return_value=b""):
+            resolver = FutureResolverClient(adapter, cfg, "r", 0, 1)
+        handle = resolver.create(rec)
+        client.future_resolve.side_effect = TransportError("lost reply")
+        self.assertEqual(resolver.step(rec), "ambiguous")
+        reader = FutureWaiterClient(adapter, cfg, "w", resolver.key, 1, handle)
+        client.future_await.side_effect = [RawFutureAwait(resolved, False, 0, b"") for resolved in (True, False, True)]
+        self.assertEqual(reader.step(rec, timeout=0), ("ok", b""))
+        self.assertEqual(reader.step(rec, timeout=0), ("ok", None))
+        reader.final_read(rec)
+        self.assertEqual(client.future_await.call_args_list, [mock.call(1, 2, wait_ms=0)] * 3)
+        kinds, row = self.check(rec.records)
+        self.assertEqual(kinds, {"future_missed_wake"})
+        self.assertEqual((row["successful_wakeups"], row["timeouts"], row["late_wakes"]), (1, 1, 1))
+
+    def test_pending_primary_poll_requires_prior_local_evidence(self):
+        for evidence in ("read", "ack", "overlap", "other client", "wrong bytes"):
+            with self.subTest(evidence=evidence):
+                resolve = self.op("resolve", "", outcome="ambiguous" if evidence in ("read", "wrong bytes") else "ok",
+                                  start_ns=1, end_ns=9)
+                reads = []
+                if evidence in ("read", "wrong bytes"):
+                    reads = self.op("wait", "" if evidence == "read" else "ab", timeout=0, start_ns=4, end_ns=5)
+                start = 5 if evidence == "overlap" else 10
+                poll = self.op("wait", None, timeout=0, client="r" if evidence in ("ack", "overlap") else "w",
+                               start_ns=start, end_ns=12)
+                kinds, row = self.check(resolve, reads, poll)
+                expected = ({"future_missed_wake"} if evidence in ("read", "ack") else
+                            {"future_wrong_value"} if evidence == "wrong bytes" else set())
+                self.assertEqual(kinds, expected)
+                self.assertEqual(row["timeouts"], 1)
 
     def test_timeout_before_resolution_order_is_unknown(self):
         kinds, row = self.check(self.op("resolve", "ab"), self.op("wait", None, start_ns=4000, end_ns=5000))
@@ -651,12 +702,54 @@ class FutureWakeupTests(unittest.TestCase):
                     self.assertEqual(row["successful_wakeups"], 0)
                     self.assertIsNone(row["resolve_to_wake_ms"])
 
+    def test_only_matching_candidates_can_explain_a_primary_delivery(self):
+        for other_value, local_start, valid in (("cd", 6, False), ("ab", 6, True), ("cd", 5, True)):
+            with self.subTest(other_value=other_value, local_start=local_start):
+                other = self.op("resolve", other_value, client="X", domain="X", count=2, outcome="ambiguous",
+                                start_ns=1, end_ns=2)
+                read = self.op("wait", "ab", client="R", domain="R", count=2, start_ns=3, end_ns=5)
+                local = self.op("resolve", "ab", client="R", domain="R", count=2, outcome="ambiguous",
+                                start_ns=local_start, end_ns=8)
+                pending = [self.op("wait", None, count=2), self.op("final_read", None, count=2)]
+                for order, info in enumerate(self.check_file_orders([other], [read, local], pending)):
+                    with self.subTest(order=order):
+                        expected = "future_missed_wake" if valid else "future_wrong_value"
+                        self.assertEqual([(v["kind"], v["count"]) for v in info["violations"]], [(expected, 1)])
+                        row = info["metrics"]["by_waiter_count"]["2"]
+                        self.assertEqual((row["successful_wakeups"], row["timeouts"], row["errors"]),
+                                         (1, 1, 0) if valid else (0, 1, 1))
+
+    def test_conflicting_local_domains_cannot_rule_out_a_resolve(self):
+        for unrelated in (False, True):
+            with self.subTest(unrelated=unrelated):
+                resolve = self.op("resolve", "ab", client="r", domain="A", start_ns=100, end_ns=101,
+                                  outcome="ambiguous" if unrelated else "ok")
+                other = self.op("resolve", "cd", client="x", outcome="ambiguous") if unrelated else []
+                read = self.op("wait", "ab", client="r", domain="B", start_ns=1, end_ns=2)
+                kinds, row = self.check(resolve, other, read)
+                self.assertFalse(kinds)
+                self.assertEqual(row["successful_wakeups"], 1)
+                self.assertIsNone(row["resolve_to_wake_ms"])
+
+    def test_fixture_accepts_wait_and_resolve_starts_on_one_tick(self):
+        resolver = self.op("resolve", "ab", count=2, start_ns=100, end_ns=100)
+        waits = self.op("wait", "ab", count=2, start_ns=100, end_ns=100)
+        waits += self.op("wait", "ab", client="w2", count=2, start_ns=100, end_ns=100)
+        check_wait_timing(resolver, waits)
+
+    def test_fixture_rejects_one_timer_driven_return(self):
+        resolver = self.op("resolve", "ab", count=2, start_ns=2, end_ns=4)
+        waits = self.op("wait", "ab", count=2, start_ns=1, end_ns=5)
+        waits += self.op("wait", "ab", client="w2", count=2, start_ns=1, end_ns=25_000_000_001)
+        with self.assertRaisesRegex(AssertionError, "last wait returned"):
+            check_wait_timing(resolver, waits)
+
     def test_resolve_before_all_shared_clock_wait_starts_fails_fixture(self):
         resolver = self.op("resolve", "ab", count=2, start_ns=2, end_ns=4)
         waiters = self.op("wait", "ab", count=2, start_ns=1, end_ns=5)
         waiters += self.op("wait", "ab", client="w2", count=2, start_ns=3, end_ns=6)
         with self.assertRaisesRegex(AssertionError, "every wait start before resolve"):
-            check_wait_starts(resolver, waiters)
+            check_wait_timing(resolver, waiters)
 
     def test_rvisor_cli_reports_effective_future_durability(self):
         # Exercise the real CLI and adapter labels with local future operations.
@@ -671,6 +764,16 @@ class FutureWakeupTests(unittest.TestCase):
                                                "--workloads", "future_wakeup", "--ops", "1", "--out-dir", tmp]), 0)
                     info = check_history_files([Path(tmp) / "future_wakeup.jsonl"])["workloads"]["future_wakeup"]
                     self.assertEqual(info["labels"]["durability"], expected)
+
+    def test_split_resolver_records_effective_future_durability(self):
+        adapter, client = self.sdk_future(durable=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "resolver.jsonl"
+            with HistoryRecorder(path, workload="future_wakeup", adapter=adapter.name, labels=future_labels(adapter)) as rec:
+                resolver = FutureResolverClient(adapter, WorkloadConfig(), "r", 0, 1)
+                self.assertIsNotNone(resolver.create(rec))
+            self.assertTrue(client.create_or_open_object.call_args.kwargs["durable_default"])
+            self.assertEqual(check_history_files([path])["workloads"]["future_wakeup"]["labels"]["durability"], "durable")
 
     def test_latency_requires_shared_clock(self):
         for domain, expected in (("A", 3.0), ("B", None), (None, None)):

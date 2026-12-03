@@ -9,9 +9,14 @@ import threading
 import time
 
 from data_workloads.__main__ import main
+from data_workloads.checker import _iter_resolved_ops
 from data_workloads.history import HistoryRecorder, iter_history_file
 from data_workloads.rvisor_adapter import RvisorAdapter
-from data_workloads.workloads import FutureResolverClient, FutureWaiterClient, WorkloadConfig
+from data_workloads.workloads import FutureResolverClient, FutureWaiterClient, WorkloadConfig, future_labels
+
+
+RESOLVED_WAIT_S = 25
+RETURN_DEADLINE_S = 5
 
 
 def await_file(path):
@@ -22,17 +27,21 @@ def await_file(path):
         time.sleep(0.005)
 
 
-def check_wait_starts(resolver_history, waiter_history):
+def check_wait_timing(resolver_history, waiter_history):
     # The two processes explicitly share the loopback host's monotonic clock.
-    starts = defaultdict(list)
-    for rec in waiter_history:
-        if rec["type"] == "start" and rec["op"] == "wait":
-            starts[rec["key"]].append(rec["start_ns"])
+    by_round = defaultdict(list)
+    for kind, rec in _iter_resolved_ops(waiter_history, is_records=True):
+        if kind == "op" and rec["op"] == "wait":
+            by_round[rec["key"]].append(rec)
     for rec in resolver_history:
         if rec["type"] == "start" and rec["op"] == "resolve":
-            waits = starts[rec["key"]]
-            if len(waits) != rec["meta"]["waiter_count"] or max(waits) >= rec["start_ns"]:
+            waits = by_round[rec["key"]]
+            if len(waits) != rec["meta"]["waiter_count"] or any(w["start_ns"] > rec["start_ns"] for w in waits):
                 raise AssertionError(f"{rec['key']}: expected every wait start before resolve")
+            elapsed_ns = max(w["end_ns"] for w in waits) - rec["start_ns"]
+            if elapsed_ns > RETURN_DEADLINE_S * 1_000_000_000:
+                raise AssertionError(f"{rec['key']}: last wait returned {elapsed_ns / 1e9:.3f}s after resolve start"
+                                     f" (deadline {RETURN_DEADLINE_S}s)")
 
 
 def run(role, mode, addr):
@@ -56,15 +65,15 @@ def run(role, mode, addr):
             latency = row["resolve_to_wake_ms"]
             if (pending and latency is not None) or (not pending and (latency or {}).get("count") != n):
                 raise AssertionError(row)
-        check_wait_starts(iter_history_file("resolver.jsonl"), iter_history_file("waiters.jsonl"))
+        check_wait_timing(iter_history_file("resolver.jsonl"), iter_history_file("waiters.jsonl"))
         print(json.dumps({"fanout": rows, "client_operation_ms": info["latency_ms"]}, separators=(",", ":")))
         return 0
 
-    cfg = WorkloadConfig(future_clock_domain="loopback-test", future_wait_timeout_s=0.2 if pending else 10)
+    cfg = WorkloadConfig(future_clock_domain="loopback-test", future_wait_timeout_s=0.2 if pending else RESOLVED_WAIT_S)
     adapter = RvisorAdapter(addr)
     try:
         with HistoryRecorder(
-            f"{role}.jsonl", workload="future_wakeup", adapter=adapter.name, labels=adapter.labels(),
+            f"{role}.jsonl", workload="future_wakeup", adapter=adapter.name, labels=future_labels(adapter),
             extra={"command": sys.argv, "placement": "resolver, waiters and service in separate processes on loopback"},
         ) as rec:
             for i, count in enumerate(counts):
@@ -98,7 +107,7 @@ def run(role, mode, addr):
                                 raise TimeoutError("waiting for flushed wait starts")
                         ready.touch()
                         for step in steps:
-                            step.result(timeout=15)
+                            step.result(timeout=15 if pending else RESOLVED_WAIT_S + 5)
     finally:
         adapter.close()
     return 0

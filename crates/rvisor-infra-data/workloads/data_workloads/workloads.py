@@ -1062,6 +1062,13 @@ class RingReaderClient:
 _PROCESS_NONCE = secrets.token_hex(16)
 
 
+def future_labels(adapter: Adapter) -> dict[str, str]:
+    labels = adapter.labels()
+    if labels.get("runtime") == "rvisor" and labels["durability"] == "memory":
+        return {**labels, "durability": "durable"}
+    return labels
+
+
 def _future_meta(config: WorkloadConfig, waiter_count: int) -> dict[str, Any]:
     if waiter_count < 1:
         raise ValueError("waiter_count must be positive")
@@ -1136,7 +1143,7 @@ class FutureWaiterClient:
         return outcome, value
 
     def final_read(self, recorder: Any, *, intended_ns: int | None = None) -> None:
-        """After the resolver has finished, check the future once without blocking."""
+        """After the resolver and all primary waits finish, read the future once without blocking."""
         _recorded_op(
             recorder, WORKLOAD_FUTURE_WAKEUP, self._client_id, "final_read", self._key, None,
             lambda: self._reader.wait(0.0), intended_ns=intended_ns, start_meta=self._meta,
