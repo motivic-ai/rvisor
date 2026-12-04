@@ -134,7 +134,7 @@ impl TunnelCurrent {
         self.to_json_value().to_json_string()
     }
 
-    pub(crate) fn to_json_value(self) -> JsonValue {
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("tunnel_id".into(), JsonValue::from(self.tunnel_id.as_str()));
         obj.insert("auth".into(), JsonValue::from(self.auth.as_str()));
@@ -181,7 +181,7 @@ impl TunnelGenerationCurrent {
         self.to_json_value().to_json_string()
     }
 
-    pub(crate) fn to_json_value(self) -> JsonValue {
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert("tunnel_id".into(), JsonValue::from(self.tunnel_id.as_str()));
         obj.insert("generation".into(), JsonValue::from(self.generation));
@@ -250,7 +250,7 @@ impl TunnelInfo {
         self.to_json_value().to_json_string()
     }
 
-    pub(crate) fn to_json_value(self) -> JsonValue {
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         self.to_json_value_with_token(true)
     }
 
@@ -417,7 +417,7 @@ impl TunnelList {
         self.to_json_value().to_json_string()
     }
 
-    pub(crate) fn to_json_value(self) -> JsonValue {
+    pub(crate) fn to_json_value(&self) -> JsonValue {
         let mut obj = JsonObject::new();
         obj.insert(
             "tunnels".into(),
