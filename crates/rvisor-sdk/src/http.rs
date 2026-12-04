@@ -381,7 +381,7 @@ impl HttpTransport {
             self.connect_fresh()?
         };
 
-        match self.exchange(first, method, &req_bytes, true) {
+        match self.exchange(first, method, &req_bytes, true, self.request_timeout) {
             Ok(resp) => return Ok(resp),
             Err(ExchangeError::RetryableStale) => {}
             Err(ExchangeError::Fatal(Error::Transport(ref err))) if is_stale_socket_err(err) => {}
@@ -391,7 +391,7 @@ impl HttpTransport {
         }
 
         let fresh = self.connect_fresh()?;
-        match self.exchange(fresh, method, &req_bytes, false) {
+        match self.exchange(fresh, method, &req_bytes, false, self.request_timeout) {
             Ok(resp) => Ok(resp),
             Err(ExchangeError::RetryableStale) => Err(Error::Transport(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
