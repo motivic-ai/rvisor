@@ -1449,19 +1449,72 @@ pub(crate) fn decode_ownership_map(r: &mut BinReader<'_>) -> Result<OwnershipMap
     }
 }
 
+/// Encoded wire length of one [`ExtentDelta`] carrying [`ExtentBacking::Blob`]:
+/// `file_offset (8) + len (8) + backing_tag (1) + blob_id (BlobId::WIRE_LEN) + offset (4) + len (4)`.
+pub(crate) const BLOB_EXTENT_DELTA_WIRE_LEN: usize = 8 + 8 + 1 + BlobId::WIRE_LEN + 4 + 4;
+
+/// Fixed frame header bytes for a [`VolumeRequest::PublishDirBatch`] request frame.
+const DIR_BATCH_FRAME_HEADER_LEN: usize = VolumeFrameHeader::WIRE_LEN + 8 + 8 + 2 + 8 + 8 + 4;
+
+/// Exact encoded frame length (including [`VolumeFrameHeader`]) of a [`VolumeMessage::Request`]
+/// carrying [`VolumeRequest::Publish`] with `delta_count` [`ExtentBacking::Blob`] deltas and an
+/// optional `expected_base_versions` list of length `expected_versions_count`.
+pub(crate) fn publish_request_frame_len(
+    delta_count: usize,
+    expected_versions_count: Option<usize>,
+) -> usize {
+    // VolumeFrameHeader (20) + session_id (8) + seq (8) + tag (2)
+    // + inode (8) + lease_epoch (8) + deltas_len (4) + mtime_unix_ms (8) + expected_opt_tag (1).
+    const FIXED: usize = VolumeFrameHeader::WIRE_LEN + 8 + 8 + 2 + 8 + 8 + 4 + 8 + 1;
+    let deltas_bytes = delta_count.saturating_mul(BLOB_EXTENT_DELTA_WIRE_LEN);
+    let versions_bytes = match expected_versions_count {
+        None => 0,
+        Some(n) => 4usize.saturating_add(n.saturating_mul(16)),
+    };
+    FIXED
+        .saturating_add(deltas_bytes)
+        .saturating_add(versions_bytes)
+}
+
+/// Maximum number of [`ExtentBacking::Blob`] [`ExtentDelta`] entries that fit inside a
+/// single-op [`VolumeRequest::PublishDirBatch`] carrying [`DirBatchOp::CreateFile`] with
+/// filename `name` under `frame_limit`.
+///
+/// Returns `Err(WireError::FrameTooLarge { .. })` when even zero extents exceed `frame_limit`.
+pub(crate) fn create_file_extent_capacity(
+    name: &str,
+    frame_limit: usize,
+) -> Result<usize, WireError> {
+    if name.len() > MAX_WIRE_STRING_LEN {
+        return Err(WireError::InvalidField("string exceeds wire max length"));
+    }
+    // op_tag (1) + parent (8) + inode (8) + name_len (4) + name.len()
+    // + mode (4) + uid (4) + gid (4) + extents_len (4) + size (8) + mtime_unix_ms (8).
+    const CREATE_FILE_FIXED: usize = 1 + 8 + 8 + 4 + 4 + 4 + 4 + 4 + 8 + 8;
+    let base_frame_len = DIR_BATCH_FRAME_HEADER_LEN
+        .saturating_add(CREATE_FILE_FIXED)
+        .saturating_add(name.len());
+    if base_frame_len > frame_limit {
+        return Err(WireError::FrameTooLarge {
+            len: base_frame_len.try_into().unwrap_or(u32::MAX),
+            max: frame_limit.try_into().unwrap_or(u32::MAX),
+        });
+    }
+    Ok(((frame_limit - base_frame_len) / BLOB_EXTENT_DELTA_WIRE_LEN).min(MAX_WIRE_VEC_LEN))
+}
+
 /// Account for the transport's complete-frame limit, including RVVM's
 /// header, session and sequence, request tag, directory, epoch and operation count.
 pub(crate) fn dir_batch_prefix(ops: &[DirBatchOp], frame_limit: usize) -> Result<usize, WireError> {
-    const HEADER: usize = VolumeFrameHeader::WIRE_LEN + 8 + 8 + 2 + 8 + 8 + 4;
     let mut w = BinWriter::new();
     for (index, op) in ops.iter().enumerate() {
         encode_dir_batch_op(&mut w, op)?;
-        let frame_len = HEADER + w.buf.len();
+        let frame_len = DIR_BATCH_FRAME_HEADER_LEN + w.buf.len();
         if frame_len > frame_limit {
             if index == 0 {
                 return Err(WireError::FrameTooLarge {
                     len: frame_len.try_into().unwrap_or(u32::MAX),
-                    max: frame_limit as u32,
+                    max: frame_limit.try_into().unwrap_or(u32::MAX),
                 });
             }
             return Ok(index);
@@ -2365,5 +2418,148 @@ fn decode_response(r: &mut BinReader<'_>) -> Result<VolumeResponse, WireError> {
             field: "volume_response",
             value: u64::from(other),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvisor_protocol::{BlobClass, BlobTag, HashAlgorithm};
+
+    fn sample_blob_delta(index: usize) -> ExtentDelta {
+        ExtentDelta {
+            file_offset: (index as u64) * EXTENT_ALIGN,
+            len: EXTENT_ALIGN,
+            backing: ExtentBacking::Blob(BlobSlice {
+                blob_id: BlobId::new(
+                    BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Data),
+                    [0xAB; 32],
+                ),
+                offset: (index as u32) * (EXTENT_ALIGN as u32),
+                len: EXTENT_ALIGN as u32,
+            }),
+        }
+    }
+
+    #[test]
+    fn publish_request_frame_len_matches_encoded_frame_exact() {
+        let cases = [
+            (0usize, None),
+            (1, None),
+            (17, None),
+            (0, Some(0)),
+            (1, Some(1)),
+            (5, Some(12)),
+            (256, Some(512)),
+        ];
+        for (delta_count, expected_versions_count) in cases {
+            let deltas: Vec<ExtentDelta> = (0..delta_count).map(sample_blob_delta).collect();
+            let expected_base_versions = expected_versions_count.map(|n| {
+                (0..n)
+                    .map(|i| ((i as u64) * EXTENT_ALIGN, i as u64))
+                    .collect::<Vec<_>>()
+            });
+            let encoded = VolumeMessage::Request(VolumeRequestEnvelope {
+                session_id: 42,
+                seq: 7,
+                request: VolumeRequest::Publish {
+                    inode: 99,
+                    lease_epoch: 3,
+                    deltas,
+                    mtime_unix_ms: 1_700_000_000_000,
+                    expected_base_versions,
+                },
+            })
+            .encode_frame(11)
+            .expect("encode Publish frame");
+            assert_eq!(
+                publish_request_frame_len(delta_count, expected_versions_count),
+                encoded.len(),
+                "mismatch for delta_count={delta_count}, expected_versions_count={expected_versions_count:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_file_extent_capacity_matches_encoded_frame_and_dir_batch_prefix() {
+        for (name, frame_limit) in [
+            ("large", 120 * 1024),
+            ("a-longer-file-name.dat", 120 * 1024),
+            ("x", 256),
+            (
+                "exact-zero",
+                DIR_BATCH_FRAME_HEADER_LEN + 53 + "exact-zero".len(),
+            ),
+        ] {
+            let cap = create_file_extent_capacity(name, frame_limit)
+                .expect("frame_limit must fit at least 0 extents");
+
+            let make_op = |n: usize| DirBatchOp::CreateFile {
+                parent: ROOT_INODE,
+                inode: 100,
+                name: name.to_string(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                extents: (0..n).map(sample_blob_delta).collect(),
+                size: (n as u64) * EXTENT_ALIGN,
+                mtime_unix_ms: 1_700_000_000_000,
+            };
+
+            let op_at_cap = make_op(cap);
+            let encoded_at_cap = VolumeMessage::Request(VolumeRequestEnvelope {
+                session_id: 1,
+                seq: 2,
+                request: VolumeRequest::PublishDirBatch {
+                    dir_inode: ROOT_INODE,
+                    epoch: 3,
+                    ops: vec![op_at_cap.clone()],
+                },
+            })
+            .encode_frame(1)
+            .expect("encode CreateFile at capacity");
+            assert!(
+                encoded_at_cap.len() <= frame_limit,
+                "at-cap frame {} exceeded limit {frame_limit}",
+                encoded_at_cap.len()
+            );
+            assert!(
+                frame_limit - encoded_at_cap.len() < BLOB_EXTENT_DELTA_WIRE_LEN,
+                "at-cap frame left room for another extent: {} vs {frame_limit}",
+                encoded_at_cap.len()
+            );
+            assert_eq!(dir_batch_prefix(&[op_at_cap], frame_limit).unwrap(), 1);
+
+            let op_over_cap = make_op(cap + 1);
+            let encoded_over_cap = VolumeMessage::Request(VolumeRequestEnvelope {
+                session_id: 1,
+                seq: 2,
+                request: VolumeRequest::PublishDirBatch {
+                    dir_inode: ROOT_INODE,
+                    epoch: 3,
+                    ops: vec![op_over_cap.clone()],
+                },
+            })
+            .encode_frame(1)
+            .expect("encode CreateFile over capacity");
+            assert!(
+                encoded_over_cap.len() > frame_limit,
+                "over-cap frame {} must exceed limit {frame_limit}",
+                encoded_over_cap.len()
+            );
+            assert!(matches!(
+                dir_batch_prefix(&[op_over_cap], frame_limit),
+                Err(WireError::FrameTooLarge { .. })
+            ));
+        }
+
+        // One byte smaller than the zero-extent CreateFile frame must fail with FrameTooLarge.
+        let name = "too-small";
+        let min_frame = DIR_BATCH_FRAME_HEADER_LEN + 53 + name.len();
+        assert_eq!(create_file_extent_capacity(name, min_frame).unwrap(), 0);
+        assert!(matches!(
+            create_file_extent_capacity(name, min_frame - 1),
+            Err(WireError::FrameTooLarge { .. })
+        ));
     }
 }
