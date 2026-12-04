@@ -21,51 +21,52 @@ pub(crate) fn handle_internal_location(
     state: &ApiState,
     scope: Option<&RouterTokenScope>,
 ) -> HttpResponse {
-    if let Some(scope) = scope {
+    let (job_id, loc) = if let Some(scope) = scope {
         // One answer for every request outside the scope, whatever its method. A pool can list
-        // a job that is not its tenant's, so the job's own record decides, before its shard's
-        // workers are read. A read that fails is refused the same way: its error can depend on
-        // what the log holds for the job.
-        let in_scope = parse_job_id(raw_job_id).is_ok_and(|job_id| {
-            (req.method == "GET" || req.method == "HEAD")
-                && state
-                    .ingress
-                    .pool_has_replica(scope.tenant_id, &scope.service_id, job_id)
-                && state
-                    .backend
-                    .query_job(job_id)
-                    .is_ok_and(|status| in_tenant(scope, status.create_request.as_ref()))
-        });
-        if !in_scope {
+        // a job that is not its tenant's, so the job's own record decides. A read that fails is
+        // refused the same way: its error can depend on what the log holds for the job.
+        let Ok(job_id) = parse_job_id(raw_job_id) else {
+            return router_scope_forbidden(None);
+        };
+        if (req.method != "GET" && req.method != "HEAD")
+            || !state
+                .ingress
+                .pool_has_replica(scope.tenant_id, &scope.service_id, job_id)
+        {
             return router_scope_forbidden(None);
         }
-    }
-    if req.method != "GET" && req.method != "HEAD" {
-        return HttpResponse::error(
-            true,
-            405,
-            "Method Not Allowed",
-            "method_not_allowed",
-            "use GET",
-        )
-        .with_header("Allow", "GET, HEAD");
-    }
-    let job_id = match parse_job_id(raw_job_id) {
-        Ok(id) => id,
-        Err(msg) => return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg),
+        let Ok(loc) = state.backend.job_location(job_id) else {
+            return router_scope_forbidden(None);
+        };
+        if !in_tenant(scope, loc.create_request.as_ref()) {
+            return router_scope_forbidden(None);
+        }
+        (job_id, loc)
+    } else {
+        if req.method != "GET" && req.method != "HEAD" {
+            return HttpResponse::error(
+                true,
+                405,
+                "Method Not Allowed",
+                "method_not_allowed",
+                "use GET",
+            )
+            .with_header("Allow", "GET, HEAD");
+        }
+        let job_id = match parse_job_id(raw_job_id) {
+            Ok(id) => id,
+            Err(msg) => {
+                return HttpResponse::error(true, 400, "Bad Request", "invalid_request", &msg);
+            }
+        };
+        let loc = match state.backend.job_location(job_id) {
+            Ok(read) => read,
+            Err(err) => return backend_unavailable_response(&err, true),
+        };
+        (job_id, loc)
     };
-    let (status, workers) = match state.backend.job_and_workers(job_id) {
-        Ok(read) => read,
-        Err(err) => return backend_unavailable_response(&err, true),
-    };
-    // The answer is built from this read, so its record decides again.
-    if let Some(scope) = scope
-        && !in_tenant(scope, status.create_request.as_ref())
-    {
-        return router_scope_forbidden(None);
-    }
     // The log holds a placement only while the job is on a worker: an exit and a resume clear it.
-    let (Some(create), Some(placement)) = (status.create_request, status.placement) else {
+    let (Some(create), Some(placement)) = (loc.create_request, loc.placement) else {
         return HttpResponse::error(
             true,
             404,
@@ -88,11 +89,8 @@ pub(crate) fn handle_internal_location(
         );
     }
     // The placement's worker id was assigned by the job's shard; another shard's scheduler may
-    // have given the same number to another worker, so only that shard's registrations count.
-    let Some(worker) = workers
-        .into_iter()
-        .find(|w| w.worker_id == placement.worker_id)
-    else {
+    // have given the same number to another worker, so only that shard's registration counts.
+    let Some(worker) = loc.worker else {
         return HttpResponse::error(
             true,
             503,

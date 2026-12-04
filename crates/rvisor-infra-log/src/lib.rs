@@ -25,7 +25,7 @@ pub use mtls::{
     LogMtlsError, LogMtlsListener, LogPeerRole, VerifiedLogPeer, verify_log_peer,
 };
 pub use server::{
-    JobQueryStatus, JobReadyStatus, LogClient, LogServer, MAX_LONG_POLL_WAIT_MS,
+    JobLocation, JobQueryStatus, JobReadyStatus, LogClient, LogServer, MAX_LONG_POLL_WAIT_MS,
     MAX_POLL_PENDING_BATCH, PendingCreatesBatch, ReadyReport, SLOW_WAL_WRITE_BOUND, SharedShardLog,
     handle_control_stream, handle_control_stream_mtls, probe_shard_capabilities,
 };

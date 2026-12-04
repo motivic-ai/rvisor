@@ -3141,6 +3141,130 @@ fn query_job_reply_and_remove_manifest_owner_rpc_backward_compat() {
         let (_, dec) = ControlMessage::decode_frame(&rep.encode_frame(4).unwrap()).unwrap();
         assert_eq!(dec, rep);
     }
+
+    // Verify QueryJobLocation / QueryJobLocationReply wire round-trip and invariant rejections (#2247).
+    let loc_job = JobId::new(3, 42);
+    let loc_req = ControlMessage::QueryJobLocation { job_id: loc_job };
+    let (_, dec_loc_req) = ControlMessage::decode_frame(&loc_req.encode_frame(5).unwrap()).unwrap();
+    assert_eq!(dec_loc_req, loc_req);
+
+    let loc_create = make_create([0xB2; 16], 10_000);
+    let loc_placement = PlacementRecord::assigned(
+        loc_job,
+        77,
+        Attempt(1),
+        PlacementEpoch(3),
+        loc_job.private_network_id().unwrap(),
+        0,
+        2_000,
+    );
+    let loc_worker = WorkerSummary {
+        worker_id: 77,
+        identity: "worker-77".into(),
+        listen_addr: "10.0.0.7:9000".into(),
+        tunnel_addr: "10.0.0.7:7000".into(),
+        arch: HostArch::X86_64,
+        lease_term: LeaseTerm(9),
+        total_cpu_millis: 8_000,
+        free_cpu_millis: 6_000,
+        total_memory_mib: 16_384,
+        free_memory_mib: 12_288,
+        reclaimable: false,
+        draining: false,
+        active_jobs: 2,
+    };
+
+    for rep in [
+        ControlMessage::QueryJobLocationReply {
+            shard_id: 3,
+            found: false,
+            job_id: loc_job,
+            create_request: None,
+            placement: None,
+            worker: None,
+        },
+        ControlMessage::QueryJobLocationReply {
+            shard_id: 3,
+            found: true,
+            job_id: loc_job,
+            create_request: Some(loc_create),
+            placement: None,
+            worker: None,
+        },
+        ControlMessage::QueryJobLocationReply {
+            shard_id: 3,
+            found: true,
+            job_id: loc_job,
+            create_request: Some(loc_create),
+            placement: Some(loc_placement),
+            worker: None,
+        },
+        ControlMessage::QueryJobLocationReply {
+            shard_id: 3,
+            found: true,
+            job_id: loc_job,
+            create_request: Some(loc_create),
+            placement: Some(loc_placement),
+            worker: Some(loc_worker.clone()),
+        },
+    ] {
+        let (_, dec) = ControlMessage::decode_frame(&rep.encode_frame(6).unwrap()).unwrap();
+        assert_eq!(dec, rep);
+    }
+
+    let mut mismatched_worker = loc_worker.clone();
+    mismatched_worker.worker_id = 88;
+    for (invalid, expected_field) in [
+        (
+            ControlMessage::QueryJobLocationReply {
+                shard_id: 3,
+                found: false,
+                job_id: loc_job,
+                create_request: Some(loc_create),
+                placement: None,
+                worker: None,
+            },
+            "query_job_location_reply.found",
+        ),
+        (
+            ControlMessage::QueryJobLocationReply {
+                shard_id: 3,
+                found: true,
+                job_id: loc_job,
+                create_request: None,
+                placement: None,
+                worker: None,
+            },
+            "query_job_location_reply.create_request",
+        ),
+        (
+            ControlMessage::QueryJobLocationReply {
+                shard_id: 3,
+                found: true,
+                job_id: loc_job,
+                create_request: Some(loc_create),
+                placement: None,
+                worker: Some(loc_worker),
+            },
+            "query_job_location_reply.worker",
+        ),
+        (
+            ControlMessage::QueryJobLocationReply {
+                shard_id: 3,
+                found: true,
+                job_id: loc_job,
+                create_request: Some(loc_create),
+                placement: Some(loc_placement),
+                worker: Some(mismatched_worker),
+            },
+            "query_job_location_reply.worker_id",
+        ),
+    ] {
+        assert_eq!(
+            invalid.encode_frame(7),
+            Err(WireError::InvalidField(expected_field))
+        );
+    }
 }
 
 #[test]
