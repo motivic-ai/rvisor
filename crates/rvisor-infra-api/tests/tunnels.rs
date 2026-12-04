@@ -1258,8 +1258,9 @@ fn replica_member_shape_validation_and_roundtrip() {
     );
     assert_eq!(zero_port.status, 400, "{}", zero_port.body);
 
-    // `endpoint` member round-trips unchanged with no `port`.
-    let ep_create = http_send(
+    // Tenant specifying `endpoint` is refused with 403 (#2237); admin keeps `endpoint`
+    // and round-trips it unchanged with no `port`.
+    let tenant_ep_refused = http_send(
         addr,
         "POST",
         "/v1/ingress/routes",
@@ -1268,7 +1269,26 @@ fn replica_member_shape_validation_and_roundtrip() {
             ("Content-Type", "application/json"),
         ],
         &format!(
-            r#"{{"hostname":"ep-shape.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-ep","network_id":1,"replicas":[{{"job_id":"{id1}","endpoint":"10.0.0.9:8080"}}]}}}}"#
+            r#"{{"hostname":"ep-tenant.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-ep-tenant","network_id":1,"replicas":[{{"job_id":"{id1}","endpoint":"10.0.0.9:8080"}}]}}}}"#
+        ),
+    );
+    assert_eq!(tenant_ep_refused.status, 403, "{}", tenant_ep_refused.body);
+    assert!(
+        tenant_ep_refused.body.contains("endpoint"),
+        "{}",
+        tenant_ep_refused.body
+    );
+
+    let ep_create = http_send(
+        addr,
+        "POST",
+        "/v1/ingress/routes",
+        &[
+            ("Authorization", &c.auth_admin),
+            ("Content-Type", "application/json"),
+        ],
+        &format!(
+            r#"{{"tenant_id":1,"hostname":"ep-shape.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-ep","tenant_id":1,"network_id":1,"replicas":[{{"job_id":"{id1}","endpoint":"10.0.0.9:8080"}}]}}}}"#
         ),
     );
     assert_eq!(ep_create.status, 201, "{}", ep_create.body);
@@ -1282,6 +1302,29 @@ fn replica_member_shape_validation_and_roundtrip() {
     assert_eq!(ep_lookup.status, 200);
     assert!(ep_lookup.body.contains(r#""endpoint":"10.0.0.9:8080""#));
     assert!(!ep_lookup.body.contains(r#""port""#));
+
+    // Tenant attempting to inherit the admin-created `endpoint` pool via omitted `replicas`
+    // must also be refused with 403 (#2237).
+    let inherit_ep_refused = http_send(
+        addr,
+        "POST",
+        "/v1/ingress/routes",
+        &[
+            ("Authorization", &c.auth_a1),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"hostname":"ep-inherit.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-ep","network_id":1}}"#,
+    );
+    assert_eq!(
+        inherit_ep_refused.status, 403,
+        "{}",
+        inherit_ep_refused.body
+    );
+    assert!(
+        inherit_ep_refused.body.contains("endpoint"),
+        "{}",
+        inherit_ep_refused.body
+    );
 
     // `port` member round-trips with no `endpoint`.
     let port_create = http_send(

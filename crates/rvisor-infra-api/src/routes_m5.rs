@@ -1502,6 +1502,20 @@ fn handle_ingress_upsert_route(
                         "replica_pool target tenant_id does not match authenticated tenant",
                     );
                 }
+                if patch
+                    .replicas
+                    .iter()
+                    .flatten()
+                    .any(|rep| matches!(rep.address, ReplicaAddress::Endpoint(_)))
+                {
+                    return HttpResponse::error(
+                        true,
+                        403,
+                        "Forbidden",
+                        "forbidden",
+                        "tenants may not specify replica `endpoint`; use `port` instead",
+                    );
+                }
                 let redact_job_id = patch.replicas.is_none();
                 for attempt in 0..=MAX_INGRESS_POOL_CAS_RETRIES {
                     // B3: Unconditionally resolve and validate the full effective pool state
@@ -1524,6 +1538,18 @@ fn handle_ingress_upsert_route(
                             "Forbidden",
                             "forbidden",
                             "network_id does not match tenant's owned network",
+                        );
+                    }
+                    if resolved_reps
+                        .iter()
+                        .any(|rep| matches!(rep.address, ReplicaAddress::Endpoint(_)))
+                    {
+                        return HttpResponse::error(
+                            true,
+                            403,
+                            "Forbidden",
+                            "forbidden",
+                            "replica pool contains an admin-managed `endpoint`; tenants must specify `port` replicas",
                         );
                     }
                     for rep in &resolved_reps {
@@ -2870,7 +2896,7 @@ mod tests {
             )
         };
         let seed = route(&format!(
-            r#"{{"hostname":"pool.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"pool","replicas":[{{"job_id":"{owned}","endpoint":"[fd00::1]:80"}}]}}}}"#
+            r#"{{"hostname":"pool.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"pool","replicas":[{{"job_id":"{owned}","port":80}}]}}}}"#
         ));
         assert_eq!(seed.status, 201);
         let mut admin_pool = dir.service_pool(10, "pool").0.unwrap();
@@ -2879,7 +2905,7 @@ mod tests {
         };
         replicas.push(ReplicaEndpoint {
             job_id: foreign,
-            address: ReplicaAddress::Endpoint("[fd00::2]:80".into()),
+            address: ReplicaAddress::Port(80),
             state: ReplicaState::Ready,
             reported_load_score: 0,
         });
@@ -3001,7 +3027,7 @@ mod tests {
                 max_held: None,
                 replicas: vec![ReplicaEndpoint {
                     job_id: job1,
-                    address: ReplicaAddress::Endpoint("127.0.0.1:19801".to_owned()),
+                    address: ReplicaAddress::Port(19801),
                     state: ReplicaState::Ready,
                     reported_load_score: 0,
                 }],
@@ -3035,17 +3061,13 @@ mod tests {
                                 replicas: vec![
                                     ReplicaEndpoint {
                                         job_id: job1,
-                                        address: ReplicaAddress::Endpoint(
-                                            "127.0.0.1:19801".to_owned(),
-                                        ),
+                                        address: ReplicaAddress::Port(19801),
                                         state: ReplicaState::Ready,
                                         reported_load_score: 0,
                                     },
                                     ReplicaEndpoint {
                                         job_id: job2,
-                                        address: ReplicaAddress::Endpoint(
-                                            "127.0.0.1:19802".to_owned(),
-                                        ),
+                                        address: ReplicaAddress::Port(19802),
                                         state: ReplicaState::Ready,
                                         reported_load_score: 0,
                                     },
@@ -3151,5 +3173,88 @@ mod tests {
                 IngressLookupOutcome::NotFound { .. }
             ));
         }
+    }
+
+    #[test]
+    fn tenant_replica_pool_refuses_explicit_and_inherited_endpoints() {
+        let log = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        let owned = seed_job(&log, 10, 1);
+        let dir = IngressDirectory::new("apps.rvisor.local").unwrap();
+        let srv = ApiServer::start(
+            ApiConfig::new("127.0.0.1:0".parse().unwrap(), ApiBackend::EmbeddedLog(log))
+                .with_ingress(dir.clone()),
+        )
+        .unwrap();
+        let state = srv.test_state();
+
+        // 1. Tenant specifying explicit `endpoint` is refused with 403 and nothing is written.
+        let explicit = handle_ingress_upsert_route(
+            &json_req(
+                "POST",
+                "/v1/ingress/routes",
+                &format!(
+                    r#"{{"hostname":"explicit.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-ep","replicas":[{{"job_id":"{owned}","endpoint":"127.0.0.1:8080"}}]}}}}"#
+                ),
+            ),
+            AuthIdentity::Tenant(10),
+            state,
+        );
+        assert_eq!(explicit.status, 403);
+        assert!(matches!(
+            dir.lookup("explicit.apps.rvisor.local"),
+            IngressLookupOutcome::NotFound { .. }
+        ));
+
+        // 2. Admin seeds the pool with an explicit `endpoint`; tenant cannot inherit it
+        //    (including when inserted concurrently between read and CAS commit).
+        let admin_seed = handle_ingress_upsert_route(
+            &json_req(
+                "POST",
+                "/v1/ingress/routes",
+                &format!(
+                    r#"{{"tenant_id":10,"hostname":"admin-ep.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-admin-ep","tenant_id":10,"replicas":[{{"job_id":"{owned}","endpoint":"127.0.0.1:9090"}}]}}}}"#
+                ),
+            ),
+            AuthIdentity::Admin,
+            state,
+        );
+        assert_eq!(admin_seed.status, 201);
+
+        let inherit = handle_ingress_upsert_route(
+            &json_req(
+                "POST",
+                "/v1/ingress/routes",
+                r#"{"hostname":"inherit-ep.apps.rvisor.local","target":{"kind":"replica_pool","service_id":"svc-admin-ep"}}"#,
+            ),
+            AuthIdentity::Tenant(10),
+            state,
+        );
+        assert_eq!(inherit.status, 403);
+        assert!(matches!(
+            dir.lookup("inherit-ep.apps.rvisor.local"),
+            IngressLookupOutcome::NotFound { .. }
+        ));
+
+        // 3. Tenant replacing replicas with `port` entries succeeds.
+        let replace_port = handle_ingress_upsert_route(
+            &json_req(
+                "POST",
+                "/v1/ingress/routes",
+                &format!(
+                    r#"{{"hostname":"port-ok.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-admin-ep","replicas":[{{"job_id":"{owned}","port":8080}}]}}}}"#
+                ),
+            ),
+            AuthIdentity::Tenant(10),
+            state,
+        );
+        assert_eq!(replace_port.status, 201);
+        let IngressLookupOutcome::Resolved(rec) = dir.lookup("port-ok.apps.rvisor.local") else {
+            panic!("expected port-ok to resolve");
+        };
+        let IngressTarget::ReplicaPool { replicas, .. } = rec.target else {
+            panic!("expected replica_pool");
+        };
+        assert_eq!(replicas.len(), 1);
+        assert_eq!(replicas[0].address, ReplicaAddress::Port(8080));
     }
 }

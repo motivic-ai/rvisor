@@ -847,7 +847,7 @@ fn vivid_aliases_and_ingress_refused_for_tenant_and_admin() {
                 "POST",
                 "/v1/ingress/routes",
                 format!(
-                    r#"{{"tenant_id":1,"hostname":"pool.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc","replicas":[{{"job_id":"{id}","endpoint":"localhost"}}]}}}}"#
+                    r#"{{"tenant_id":1,"hostname":"pool.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc","replicas":[{{"job_id":"{id}","port":8080}}]}}}}"#
                 ),
                 "ingress",
             ),
