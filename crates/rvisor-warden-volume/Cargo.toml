@@ -21,3 +21,11 @@ rvisor-kernel-frames = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "mount_bench"
+harness = false
+
+[[bench]]
+name = "vfs_workload_bench"
+harness = false

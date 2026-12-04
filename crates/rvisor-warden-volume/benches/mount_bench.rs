@@ -1,8 +1,8 @@
-//! Reproducible benchmarks for `rvisor-warden-volume` (M9 V2 + V3).
+//! Reproducible benchmarks for `rvisor-warden-volume`.
 //!
 //! Run optimised benchmarks with:
 //! ```sh
-//! cargo test --release -p rvisor-warden-volume --test bench -- --ignored --nocapture --test-threads=1
+//! cargo bench -p rvisor-warden-volume --bench mount_bench
 //! ```
 //!
 //! Automatically scales iteration counts down under debug builds so
@@ -550,8 +550,6 @@ fn spawn_ring_relay(srv: Arc<BenchService>) -> (Arc<RingVolumeTransport>, thread
     spawn_ring_relay_with_spin(srv, 4096)
 }
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-warden-volume --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_exclusive_lease_local_io_vs_shared_write_rpc() {
     let tx_count: usize = if cfg!(debug_assertions) { 100 } else { 5_000 };
     let page = [0x5Au8; 4096];
@@ -635,8 +633,6 @@ fn bench_exclusive_lease_local_io_vs_shared_write_rpc() {
     relay.join().unwrap();
 }
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-warden-volume --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_dir_lease_1000_creates_batched_vs_unbatched() {
     let file_count: usize = if cfg!(debug_assertions) { 200 } else { 1_000 };
     let subdir_count: usize = 10;
@@ -734,8 +730,6 @@ fn bench_dir_lease_1000_creates_batched_vs_unbatched() {
     relay.join().unwrap();
 }
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-warden-volume --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_ring_volume_rpc_rtt() {
     let iters: usize = if cfg!(debug_assertions) { 200 } else { 20_000 };
 
@@ -819,8 +813,6 @@ impl BlobReader for VerifyBenchBlobs {
     }
 }
 
-#[test]
-#[ignore = "benchmark: run with cargo test --release -p rvisor-warden-volume --test bench -- --ignored --nocapture --test-threads=1"]
 fn bench_concurrent_subpage_extent_conflict_policies() {
     let uncontended_iters: usize = if cfg!(debug_assertions) { 100 } else { 2_000 };
     let rounds_2w: usize = if cfg!(debug_assertions) { 20 } else { 500 };
@@ -1055,4 +1047,37 @@ fn bench_concurrent_subpage_extent_conflict_policies() {
 
     run_contended(2, rounds_2w);
     run_contended(4, rounds_4w);
+}
+
+fn main() {
+    let filters: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    let benchmarks: [(&str, fn()); 4] = [
+        (
+            "bench_exclusive_lease_local_io_vs_shared_write_rpc",
+            bench_exclusive_lease_local_io_vs_shared_write_rpc,
+        ),
+        (
+            "bench_dir_lease_1000_creates_batched_vs_unbatched",
+            bench_dir_lease_1000_creates_batched_vs_unbatched,
+        ),
+        ("bench_ring_volume_rpc_rtt", bench_ring_volume_rpc_rtt),
+        (
+            "bench_concurrent_subpage_extent_conflict_policies",
+            bench_concurrent_subpage_extent_conflict_policies,
+        ),
+    ];
+    let mut ran = 0usize;
+    for (name, func) in benchmarks {
+        if filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())) {
+            println!("running {name} ...");
+            func();
+            ran += 1;
+        }
+    }
+    if ran == 0 {
+        eprintln!("no benchmarks matched filters: {filters:?}");
+    }
 }
