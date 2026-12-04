@@ -10,7 +10,7 @@
 //! - `METHOD_CREATE_SANDBOX`, `METHOD_RESTORE_SANDBOX`, `METHOD_GET_SANDBOX`, and
 //!   `METHOD_LIST_SANDBOXES` run inline
 //!   on the connection's `mio` event loop (`handle_unary`, zero thread spawn) for minimal
-//!   steady-state unary latency. Note that `CreateSandbox` with `wait_ready: true` blocks
+//!   steady-state unary latency. Note that `CreateSandbox` with `wait: true` blocks
 //!   while waiting for placement/readiness up to `min(call_deadline, default_wait_timeout_ms)`;
 //!   multiplexed callers expecting long readiness waits on a shared `ClientConn` should set
 //!   a tight `CallOptions::deadline` or use a dedicated connection to avoid head-of-line
@@ -66,7 +66,7 @@ struct EdgeCreate {
     job_id: JobId,
     tier: edge::JobTier,
     preemption: edge::PreemptionOutcome,
-    wait_ready: bool,
+    wait: bool,
     cpu_millis: u32,
     memory_mib: u32,
     name: String,
@@ -115,7 +115,7 @@ impl ApiRpcHandler {
                 job_id: JobId::ZERO,
                 tier: req.tier,
                 preemption: req.preemption,
-                wait_ready: req.wait_ready,
+                wait: req.wait,
                 cpu_millis: req.cpu_millis,
                 memory_mib: req.memory_mib,
                 name: req.name,
@@ -167,7 +167,7 @@ impl ApiRpcHandler {
                 job_id,
                 tier: req.tier,
                 preemption: req.preemption,
-                wait_ready: req.wait_ready,
+                wait: req.wait,
                 cpu_millis: req.cpu_millis,
                 memory_mib: req.memory_mib,
                 name: req.name,
@@ -204,7 +204,7 @@ impl ApiRpcHandler {
         {
             return Err(RpcError::new(
                 StatusCode::InvalidArgument,
-                "JobTier::Batch is disabled on this API front (--enable-batch-tier)",
+                "tier `batch` is not enabled",
             ));
         }
         let preemption = from_rpc_preemption(req.preemption);
@@ -403,7 +403,7 @@ impl ApiRpcHandler {
                 .map_err(map_directory_error_rpc)?;
         }
 
-        let ready = if req.wait_ready {
+        let ready = if req.wait {
             let remaining = ctx.deadline_at.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(RpcError::new(
@@ -416,7 +416,7 @@ impl ApiRpcHandler {
             let wait_ms = if self.state.default_wait_timeout_ms == 0 {
                 0
             } else {
-                // Ceil sub-millisecond remainder so `wait_ready` does not return 0.5 ms before `ctx.deadline_at`.
+                // Ceil sub-millisecond remainder so `wait` does not return 0.5 ms before `ctx.deadline_at`.
                 let rem_ms = u64::try_from(remaining.as_nanos().div_ceil(1_000_000))
                     .unwrap_or(u64::MAX)
                     .max(1);

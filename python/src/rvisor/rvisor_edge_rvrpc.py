@@ -50,7 +50,7 @@ class CreateSandboxRequest:
     image_digest: bytes
     tier: JobTier
     preemption: PreemptionOutcome
-    wait_ready: bool
+    wait: bool
     cpu_millis: int
     memory_mib: int
     name: str
@@ -65,7 +65,7 @@ class CreateSandboxRequest:
         parts.append(self.image_digest)
         parts.append(struct.pack('<B', int(self.tier)))
         parts.append(struct.pack('<B', int(self.preemption)))
-        parts.append(struct.pack('<B', 1 if self.wait_ready else 0))
+        parts.append(struct.pack('<B', 1 if self.wait else 0))
         parts.append(struct.pack('<I', self.cpu_millis))
         parts.append(struct.pack('<I', self.memory_mib))
         _b = self.name.encode('utf-8')
@@ -95,10 +95,10 @@ class CreateSandboxRequest:
         tier = JobTier(sub[cur]); cur += 1
         if cur + 1 > sub_len: raise ValueError('truncated enum field preemption')
         preemption = PreemptionOutcome(sub[cur]); cur += 1
-        if cur + 1 > sub_len: raise ValueError('truncated bool field wait_ready')
-        _wait_ready_b = sub[cur]; cur += 1
-        if _wait_ready_b not in (0, 1): raise ValueError(f'invalid bool byte {_wait_ready_b} for wait_ready')
-        wait_ready = _wait_ready_b == 1
+        if cur + 1 > sub_len: raise ValueError('truncated bool field wait')
+        _wait_b = sub[cur]; cur += 1
+        if _wait_b not in (0, 1): raise ValueError(f'invalid bool byte {_wait_b} for wait')
+        wait = _wait_b == 1
         if cur + 4 > sub_len: raise ValueError('truncated u32 field cpu_millis')
         (cpu_millis,) = struct.unpack_from('<I', sub, cur); cur += 4
         if cur + 4 > sub_len: raise ValueError('truncated u32 field memory_mib')
@@ -114,7 +114,7 @@ class CreateSandboxRequest:
             image_digest=image_digest,
             tier=tier,
             preemption=preemption,
-            wait_ready=wait_ready,
+            wait=wait,
             cpu_millis=cpu_millis,
             memory_mib=memory_mib,
             name=name,
@@ -503,7 +503,7 @@ class RestoreSandboxRequest:
     job_id: str
     tier: JobTier
     preemption: PreemptionOutcome
-    wait_ready: bool
+    wait: bool
     cpu_millis: int
     memory_mib: int
     name: str
@@ -519,7 +519,7 @@ class RestoreSandboxRequest:
         parts.append(struct.pack('<I', len(_b)) + _b)
         parts.append(struct.pack('<B', int(self.tier)))
         parts.append(struct.pack('<B', int(self.preemption)))
-        parts.append(struct.pack('<B', 1 if self.wait_ready else 0))
+        parts.append(struct.pack('<B', 1 if self.wait else 0))
         parts.append(struct.pack('<I', self.cpu_millis))
         parts.append(struct.pack('<I', self.memory_mib))
         _b = self.name.encode('utf-8')
@@ -553,10 +553,10 @@ class RestoreSandboxRequest:
         tier = JobTier(sub[cur]); cur += 1
         if cur + 1 > sub_len: raise ValueError('truncated enum field preemption')
         preemption = PreemptionOutcome(sub[cur]); cur += 1
-        if cur + 1 > sub_len: raise ValueError('truncated bool field wait_ready')
-        _wait_ready_b = sub[cur]; cur += 1
-        if _wait_ready_b not in (0, 1): raise ValueError(f'invalid bool byte {_wait_ready_b} for wait_ready')
-        wait_ready = _wait_ready_b == 1
+        if cur + 1 > sub_len: raise ValueError('truncated bool field wait')
+        _wait_b = sub[cur]; cur += 1
+        if _wait_b not in (0, 1): raise ValueError(f'invalid bool byte {_wait_b} for wait')
+        wait = _wait_b == 1
         if cur + 4 > sub_len: raise ValueError('truncated u32 field cpu_millis')
         (cpu_millis,) = struct.unpack_from('<I', sub, cur); cur += 4
         if cur + 4 > sub_len: raise ValueError('truncated u32 field memory_mib')
@@ -573,7 +573,7 @@ class RestoreSandboxRequest:
             job_id=job_id,
             tier=tier,
             preemption=preemption,
-            wait_ready=wait_ready,
+            wait=wait,
             cpu_millis=cpu_millis,
             memory_mib=memory_mib,
             name=name,

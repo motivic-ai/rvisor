@@ -471,7 +471,7 @@ fn base_create_req(req_id: [u8; 16], name: &str) -> CreateSandboxRequest {
         image_digest: [0x22; 32],
         tier: JobTier::OnDemand,
         preemption: PreemptionOutcome::Move,
-        wait_ready: false,
+        wait: false,
         cpu_millis: 1000,
         memory_mib: 512,
         name: name.to_owned(),
@@ -539,7 +539,7 @@ fn resume_request(id: JobId, n: u8) -> RestoreSandboxRequest {
         job_id: id.to_string(),
         tier: JobTier::OnDemand,
         preemption: PreemptionOutcome::Move,
-        wait_ready: false,
+        wait: false,
         cpu_millis: 0,
         memory_mib: 0,
         name: String::new(),
@@ -788,13 +788,11 @@ fn resumed_batch_uses_the_fronts_batch_gate() {
     // Direct RVRP Batch create respects enable_batch_tier.
     let mut batch_create = base_create_req([0x99; 16], "rpc-batch");
     batch_create.tier = JobTier::Batch;
-    assert_eq!(
-        disabled_client
-            .create_sandbox(&batch_create, &opts)
-            .unwrap_err()
-            .code,
-        StatusCode::InvalidArgument
-    );
+    let batch_err = disabled_client
+        .create_sandbox(&batch_create, &opts)
+        .unwrap_err();
+    assert_eq!(batch_err.code, StatusCode::InvalidArgument);
+    assert_eq!(batch_err.message, "tier `batch` is not enabled");
     let batch_created = client.create_sandbox(&batch_create, &opts).unwrap();
     let batch_got = client
         .get_sandbox(
@@ -988,7 +986,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
     assert_eq!(g1.memory_mib, 1024);
     assert_eq!(g1.name, "alpha-sb");
 
-    // Create sandbox #2 with `wait_ready: true`, default CPU/mem (0 -> 1000/512),
+    // Create sandbox #2 with `wait: true`, default CPU/mem (0 -> 1000/512),
     // and image_digest fallback when spec_digest is zero.
     let log_bg = shared_log.clone();
     let expected_job2 = JobId::new(0, c1_id.sequence + 1);
@@ -1031,7 +1029,7 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
         image_digest: [0xAB; 32],
         tier: JobTier::OnDemand,
         preemption: PreemptionOutcome::Move,
-        wait_ready: true,
+        wait: true,
         cpu_millis: 0,
         memory_mib: 0,
         name: "beta-sb".to_owned(),
@@ -1148,9 +1146,9 @@ fn plaintext_crud_wait_ready_and_terminate_against_mock_worker() {
         .expect_err("unknown method must fail");
     assert_eq!(err_unimpl.code, StatusCode::Unimplemented);
 
-    // Deadline enforcement on `wait_ready: true` against an unplaced sandbox.
+    // Deadline enforcement on `wait: true` against an unplaced sandbox.
     let mut slow_req = base_create_req([0x03; 16], "never-placed");
-    slow_req.wait_ready = true;
+    slow_req.wait = true;
     let t0 = Instant::now();
     let err_dl = client
         .create_sandbox(

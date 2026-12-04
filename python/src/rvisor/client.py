@@ -757,7 +757,7 @@ class Client(WorkflowsMixin):
                 preemption_outcome=po_enum or PreemptionOutcome.MOVE,
                 cpu_millis=cpu_millis,
                 memory_mib=memory_mib,
-                wait_ready=eff_wait,
+                wait=eff_wait,
                 name=name,
             )
 
@@ -792,7 +792,7 @@ class Client(WorkflowsMixin):
                     preemption_outcome=po_enum or PreemptionOutcome.MOVE,
                     cpu_millis=cpu_millis,
                     memory_mib=memory_mib,
-                    wait_ready=eff_wait,
+                    wait=eff_wait,
                     name=name,
                 )
 
