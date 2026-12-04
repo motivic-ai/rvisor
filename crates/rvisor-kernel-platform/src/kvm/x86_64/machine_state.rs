@@ -48,6 +48,8 @@ const LISTED_MSRS: &[u32] = &[
     0x0000_0174, // IA32_SYSENTER_CS
     0x0000_0175, // IA32_SYSENTER_ESP
     0x0000_0176, // IA32_SYSENTER_EIP
+    0x0000_017a, // IA32_MCG_STATUS
+    0x0000_017b, // IA32_MCG_CTL
     0x0000_01a0, // IA32_MISC_ENABLE
     0x0000_01c4, // IA32_XFD
     0x0000_01c5, // IA32_XFD_ERR
@@ -1044,5 +1046,74 @@ mod tests {
         for vcpu in &dest.vcpus {
             assert_eq!(tsc_khz(vcpu.lock().unwrap().as_raw_fd()).unwrap(), scaled);
         }
+    }
+
+    #[test]
+    fn mce_control_msrs_are_selected_when_kvm_lists_them() {
+        const MCG_STATUS: u32 = 0x0000_017a;
+        const MCG_CTL: u32 = 0x0000_017b;
+        let listed = [0x10, 0x176, MCG_STATUS, MCG_CTL, 0x1a0];
+        let selected = select_save_msrs(&listed, |_, _| Ok(false)).unwrap();
+        assert_eq!(selected[..5], listed);
+        assert_eq!(selected[5..], *ALWAYS_SAVED_MSRS);
+
+        let without_mce = select_save_msrs(&[0x10, 0x176, 0x1a0], |_, _| Ok(false)).unwrap();
+        assert!(!without_mce.contains(&MCG_STATUS));
+        assert!(!without_mce.contains(&MCG_CTL));
+    }
+
+    #[test]
+    fn restore_preserves_listed_mce_control_msrs() {
+        const MCG_STATUS: u32 = 0x0000_017a;
+        const MCG_CTL: u32 = 0x0000_017b;
+        let kvm = match Kvm::open() {
+            Ok(kvm) => kvm,
+            Err(PlatformError::Unsupported) => {
+                eprintln!("skipping MCE MSR test: /dev/kvm unavailable");
+                return;
+            }
+            Err(e) => panic!("open KVM: {e}"),
+        };
+        let src = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).unwrap();
+        if !src.irqchip.save_msrs.contains(&MCG_STATUS) {
+            eprintln!("skipping MCE MSR test: KVM does not list IA32_MCG_STATUS");
+            return;
+        }
+        assert!(
+            src.irqchip.save_msrs.contains(&MCG_CTL),
+            "KVM listed IA32_MCG_STATUS without IA32_MCG_CTL"
+        );
+
+        let read_msr = |fd: RawFd, index: u32| -> u64 {
+            let mut one = [1u64, u64::from(index), 0];
+            let count = kvm_ioctl(fd, KVM_GET_MSRS, one.as_mut_ptr() as c_long).unwrap();
+            assert_eq!(count, 1);
+            one[2]
+        };
+        let write_msr = |fd: RawFd, index: u32, val: u64| {
+            let one = [1u64, u64::from(index), val];
+            let count = kvm_ioctl(fd, KVM_SET_MSRS, one.as_ptr() as c_long).unwrap();
+            assert_eq!(count, 1);
+        };
+
+        // Write a non-zero IA32_MCG_STATUS (RIPV | MCIP = 0x5) on src, save, and restore to dest.
+        let expected_status = 0x5u64;
+        let expected_ctl = {
+            let vcpu = src.vcpus[0].lock().unwrap();
+            write_msr(vcpu.as_raw_fd(), MCG_STATUS, expected_status);
+            assert_eq!(read_msr(vcpu.as_raw_fd(), MCG_STATUS), expected_status);
+            read_msr(vcpu.as_raw_fd(), MCG_CTL)
+        };
+
+        let mut state = Vec::new();
+        save(&src, &mut state).unwrap();
+
+        let dest = X86_64::build(&kvm, &X86_64VmConfig, &[X86_64VcpuConfig]).unwrap();
+        X86_64::prepare_restore(&dest, X86_64::machine_view(&src), &state).unwrap();
+        X86_64::restore_state(&dest, &state).unwrap();
+
+        let dest_vcpu = dest.vcpus[0].lock().unwrap();
+        assert_eq!(read_msr(dest_vcpu.as_raw_fd(), MCG_STATUS), expected_status);
+        assert_eq!(read_msr(dest_vcpu.as_raw_fd(), MCG_CTL), expected_ctl);
     }
 }
