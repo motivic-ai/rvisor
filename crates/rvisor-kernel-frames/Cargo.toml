@@ -9,7 +9,6 @@ readme.workspace = true
 
 [dependencies]
 rvisor-kernel-core = { workspace = true }
-rvisor-kernel-table = { workspace = true }
 
 [dev-dependencies]
 rvisor-kernel-core = { workspace = true, features = ["test-host"] }
