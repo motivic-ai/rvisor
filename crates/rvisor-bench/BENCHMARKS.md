@@ -1197,6 +1197,109 @@ Not run here / not verified on this machine:
 - **Bare-metal (non-nested) KVM:** not run here (`--rvisor-platforms` was left at default `auto` -> `systrap`, and `/dev/kvm` on this WSL2 host is nested).
 - **Quiet dedicated host:** this is a shared WSL2 host (load average `6.12–6.31` on 32 threads during the runs); spreads are tight here except `runsc` TCP bulk (`509–2,052 Mbps`), so exact bulk ratios still need a quiet dedicated machine.
 
+### 0e. 3-Column Runtime Scoreboard on `main` (post-#2856 ELF/fork prefaulting & #2861 ExtentPool 1 GiB slabs, `ef16a1fb5`, 3 Back-to-Back Runs, Issue #2886)
+
+Updated 3-column (`native | runsc | rvisor` with `RVISOR_PLATFORM=auto` -> `systrap`) release measurement after adaptive fault-around (`16 -> 512` pages in `MmManager::fault_around_window`), ELF/fork prefaulting (`#2856`), and `ExtentPool` growing slabs up to 1 GiB (`#2861`) landed on `origin/main` (`ef16a1fb5`).
+
+- **Commit:** `rvisor-warden` at `ef16a1fb5b573025fa786a416ed572d2158ffc1c` (`origin/main`); `rvisor-bench` harness at `89d2d5590` (adds `snapshot-verify`/`residency` modes to the freestanding probe without changing `runtime` measurement paths or `rvisor-warden`)
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0`); freestanding zero-libc static ELF64 probe compiled on the fly with `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), ~78 GiB RAM (`53 GiB` available), Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`. Quiet host (`vmstat 1 2` reported `r=0, id=100%` immediately before run 1; 1-minute load average `4.80`, `4.41`, `4.41` decaying from the preceding release build on 32 threads).
+- **gVisor comparator:** `runsc version release-20261123.2` (`spec: 1.2.1`), `--platform=systrap` (`--rootless --ignore-cgroups --network=none do -quiet` for startup/syscall/fault/memory/TCP; `unshare -Urm` OCI for snapshot/restore)
+- **Command:**
+
+```bash
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release -p rvisor-bench -p rvisor-warden
+for r in 1 2 3; do
+  echo "== runtime run $r $(date -u +%H:%M:%SZ) loadavg $(cut -d' ' -f1-3 /proc/loadavg)"
+  timeout 600 target/release/rvisor-bench runtime --warden-bin target/release/rvisor-warden
+  echo "exit=$?"
+done
+```
+
+3-run min–max ranges (and median across the 3 runs; all 3 runs exited `0`, default flags `--startup-iters 10 --syscall-iters 200000 --pagefault-pages 1024`, `RVISOR_PLATFORM=auto` -> `systrap`):
+
+| Metric | `native` (host) | `runsc` `release-20261123.2` (`--platform=systrap`) | `rvisor` (`auto` -> `systrap`) |
+|---|---|---|---|
+| Start-up (p50) | `0.21–0.22 ms` (med `0.21`) | `36.44–37.41 ms` (med `36.55`) | `20.56–20.76 ms` (med `20.66`) |
+| Syscall (`getpid`) | `79.58–82.21 ns/call` (med `79.76`) | `2,193.60–2,317.73 ns/call` (med `2,239.05`) | `1,486.58–1,554.91 ns/call` (med `1,516.24`) |
+| Syscall (`getpid`, libc-shaped site) | `80.05–83.26 ns/call` (med `80.10`) | `402.23–436.87 ns/call` (med `435.15`) | `233.42–561.04 ns/call` (med `533.17`) |
+| Page fault (4 KiB anon, 1,024 pages) | `1.27–1.40 us/4KiB` (med `1.36`) | `2.25–2.44 us/4KiB` (med `2.31`) | `2.45–2.47 us/4KiB` (med `2.46`) |
+| Memory per sandbox (host PSS) | `52.00 KiB` (all 3 runs) | `46,964–51,825 KiB` (med `48,672`) | `7,797–7,975 KiB` (med `7,927`) |
+| Snapshot (1,024 pages / 4 MiB) | *(no meaning for native)* | `11.86–12.58 ms` (med `12.47`) | `9.45–9.56 ms` (med `9.49`, stw `0.32–0.46 ms`) |
+| Restore (1,024 pages / 4 MiB) | *(no meaning for native)* | `31.80–33.05 ms` (med `31.98`, `background=true`) | `2.70–2.88 ms` (med `2.78`, `lazy`) |
+| Loopback TCP 64 B RTT (p50) | `10.41–10.58 us` (p99 `14.35–29.21 us`) | `78.16–83.91 us` (p99 `305.27–324.67 us`) | `13.64–13.73 us` (p99 `28.26–31.13 us`) |
+| Loopback TCP bulk (16 MiB) | `33,656–39,027 Mbps` (`3.44–3.99 ms`) | `2,169–2,249 Mbps` (`59.69–61.87 ms`) | `6,263–6,947 Mbps` (`19.32–21.43 ms`) |
+
+What the 3-run spreads settle (`rvisor` vs `runsc`, zero overlap across all 3 runs):
+
+- **Page fault (4 KiB anon, 4 MiB):** `rvisor` (`2.45–2.47 us/4KiB`, tight `0.02 us` spread) is **~4.1x faster** than the pre-fault-around §0a baseline (`9.97–10.42 us` at `07a05b5`) and sits within `0.01–0.22 us` (`1.00–1.10x`) of `runsc` (`2.25–2.44 us/4KiB`). `runsc` remains narrowly faster on the 4 MiB (1,024-page) anonymous fault micro-benchmark with no overlap (`2.44` max vs `2.45` min).
+- **Start-up (p50):** `rvisor` (`20.56–20.76 ms`) stays **1.76–1.82x faster** than `runsc` (`36.44–37.41 ms`), though notably higher than `9e836b29` (`5.34–5.56 ms` in §0d) — worth investigating as a separate kernel startup follow-up.
+- **Unpatched `getpid`:** `rvisor` (`1,487–1,555 ns/call`) is **1.41–1.56x faster** than `runsc` (`2,194–2,318 ns/call`).
+- **Memory per sandbox (host PSS):** `rvisor` (`7.6–7.8 MiB`) is **5.9–6.6x lower** than `runsc` (`45.9–50.6 MiB`), down ~1.3 MiB from `9e836b29` (`9.0–9.1 MiB`).
+- **Snapshot & Restore (4 MiB):** `rvisor` snapshot (`9.45–9.56 ms`, stw `0.32–0.46 ms`) is **1.24–1.33x faster** than `runsc` (`11.86–12.58 ms`), and `rvisor` lazy restore (`2.70–2.88 ms`) is **11.0–12.2x faster** than `runsc` background restore (`31.80–33.05 ms`).
+- **Loopback TCP:** `rvisor` p50 RTT (`13.64–13.73 us`) is **5.7–6.1x lower** than `runsc` (`78.16–83.91 us`), and bulk throughput (`6,263–6,947 Mbps`) is **2.8–3.2x higher** than `runsc` (`2,169–2,249 Mbps`).
+
+Not settled / not measured here:
+
+- **Libc-shaped `getpid`:** `rvisor` ranged `233.42–561.04 ns/call` across the 3 runs (vs `runsc` `402.23–436.87 ns/call`); because the `rvisor` spread overlaps `runsc` here, this single 3-run batch does not settle the libc-site ratio (in an immediately preceding unedited-`ef16a1fb5` 3-run check on the same host, `rvisor` measured `240.90–352.51 ns/call` vs `runsc` `387.26–456.14 ns/call`).
+- **arm64 and bare-metal KVM:** not run on this x86-64 WSL2 host (`/dev/kvm` here is nested).
+
+<details>
+<summary>Verbatim raw 3-trial runtime scoreboard output (`ef16a1fb5` warden / `89d2d5590` harness)</summary>
+
+```text
+== runtime run 1 10:36:10Z loadavg 4.80 3.89 2.78
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | binary_version: v1 | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=auto) |
+|---|---|---|---|
+| Start-up (p50) | 0.21 ms (min=0.20, max=0.26) | 36.44 ms (min=35.44, max=37.77) | 20.66 ms (min=20.54, max=20.81) |
+| Syscall (`getpid`) | 82.21 ns/call | 2317.73 ns/call | 1554.91 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 80.05 ns/call | 402.23 ns/call | 533.17 ns/call |
+| Page fault (4 KiB anon) | 1.27 us/4KiB (mmap+fault=1.27 us/4KiB) | 2.44 us/4KiB (mmap+fault=2.58 us/4KiB) | 2.45 us/4KiB (mmap+fault=2.47 us/4KiB) |
+| Memory per sandbox (host PSS) | 52.00 KiB (procs=1, anon=36 KiB, rss=52 KiB, guest_rss=48 KiB) | 51825.00 KiB (procs=8, anon=15488 KiB, rss=69984 KiB, guest_rss=164 KiB) | 7797.00 KiB (procs=3, anon=3460 KiB, rss=13444 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 12.58 ms (min=11.50, max=13.06, pages=1024, ckpt=4166 KiB, unshare -Urm) | 9.45 ms (min=8.79, max=9.95, pages=1024, stw=0.46 ms, data=4128 KiB) |
+| Restore | (no meaning for native host process) | 33.05 ms (min=32.62, max=34.13, background=true, unshare -Urm) | 2.78 ms (min=2.67, max=2.98, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 10.57 us (p99=14.35 us, n=1000) | 80.00 us (p99=305.27 us, n=1000) | 13.64 us (p99=28.26 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 33655.92 Mbps (3.99 ms) | 2169.38 Mbps (61.87 ms) | 6262.90 Mbps (21.43 ms) |
+exit=0
+== runtime run 2 10:36:13Z loadavg 4.41 3.82 2.77
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | binary_version: v1 | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=auto) |
+|---|---|---|---|
+| Start-up (p50) | 0.22 ms (min=0.20, max=0.49) | 37.41 ms (min=36.25, max=38.49) | 20.76 ms (min=20.64, max=20.96) |
+| Syscall (`getpid`) | 79.76 ns/call | 2239.05 ns/call | 1516.24 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 80.10 ns/call | 436.87 ns/call | 233.42 ns/call |
+| Page fault (4 KiB anon) | 1.40 us/4KiB (mmap+fault=1.40 us/4KiB) | 2.31 us/4KiB (mmap+fault=2.44 us/4KiB) | 2.46 us/4KiB (mmap+fault=2.48 us/4KiB) |
+| Memory per sandbox (host PSS) | 52.00 KiB (procs=1, anon=36 KiB, rss=52 KiB, guest_rss=48 KiB) | 46964.00 KiB (procs=8, anon=15304 KiB, rss=69632 KiB, guest_rss=1960 KiB) | 7927.00 KiB (procs=3, anon=3460 KiB, rss=13508 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 12.47 ms (min=12.13, max=12.97, pages=1024, ckpt=4166 KiB, unshare -Urm) | 9.56 ms (min=9.09, max=9.66, pages=1024, stw=0.32 ms, data=4128 KiB) |
+| Restore | (no meaning for native host process) | 31.80 ms (min=31.09, max=32.08, background=true, unshare -Urm) | 2.88 ms (min=2.81, max=2.90, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 10.41 us (p99=29.21 us, n=1000) | 78.16 us (p99=313.93 us, n=1000) | 13.71 us (p99=29.82 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 37264.22 Mbps (3.60 ms) | 2248.55 Mbps (59.69 ms) | 6905.81 Mbps (19.44 ms) |
+exit=0
+== runtime run 3 10:36:15Z loadavg 4.41 3.82 2.77
+=== rvisor 3-column runtime scoreboard (native | runsc | rvisor) ===
+host: linux/x86_64 (32 CPUs) | binary_version: v1 | workload: freestanding-static-elf (zero-libc: noop, getpid, mmap-fault, VmRSS, loopback TCP) | startup_iters=10 | syscall_iters=200000 | pagefault_pages=1024
+
+| Metric | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=auto) |
+|---|---|---|---|
+| Start-up (p50) | 0.21 ms (min=0.20, max=0.25) | 36.55 ms (min=36.35, max=37.74) | 20.56 ms (min=19.74, max=22.17) |
+| Syscall (`getpid`) | 79.58 ns/call | 2193.60 ns/call | 1486.58 ns/call |
+| Syscall (`getpid`, libc-shaped site) | 83.26 ns/call | 435.15 ns/call | 561.04 ns/call |
+| Page fault (4 KiB anon) | 1.36 us/4KiB (mmap+fault=1.36 us/4KiB) | 2.25 us/4KiB (mmap+fault=2.38 us/4KiB) | 2.47 us/4KiB (mmap+fault=2.48 us/4KiB) |
+| Memory per sandbox (host PSS) | 52.00 KiB (procs=1, anon=36 KiB, rss=52 KiB, guest_rss=48 KiB) | 48672.00 KiB (procs=8, anon=15356 KiB, rss=70136 KiB, guest_rss=1928 KiB) | 7975.00 KiB (procs=3, anon=3460 KiB, rss=13688 KiB, guest_rss=0 KiB) |
+| Snapshot | (no meaning for native host process) | 11.86 ms (min=11.63, max=12.10, pages=1024, ckpt=4166 KiB, unshare -Urm) | 9.49 ms (min=9.35, max=9.66, pages=1024, stw=0.32 ms, data=4128 KiB) |
+| Restore | (no meaning for native host process) | 31.98 ms (min=31.63, max=32.06, background=true, unshare -Urm) | 2.70 ms (min=2.67, max=3.02, lazy) |
+| Loopback TCP 64 B RTT (p50, in-sandbox; runsc --network=none keeps netstack loopback) | 10.58 us (p99=21.30 us, n=1000) | 83.91 us (p99=324.67 us, n=1000) | 13.73 us (p99=31.13 us, n=1000) |
+| Loopback TCP bulk (16 MiB one way, in-sandbox) | 39027.24 Mbps (3.44 ms) | 2200.88 Mbps (60.98 ms) | 6947.20 Mbps (19.32 ms) |
+exit=0
+```
+
+</details>
+
 ### 1. Three-Column Runtime Scoreboard — Freestanding Probe + `runsc` OCI Checkpoint/Restore (`35910e6`, 3 Back-to-Back Runs, Issue #140)
 
 Command:
@@ -3092,6 +3195,161 @@ host: linux/x86_64 (32 CPUs) | workload: freestanding-static-elf (`probe snapsho
 | 1 | total 16404 KiB (16404.0 KiB/clone), priv_dirty 16404 KiB, lat p50/max 5.05/5.05 ms, procs=1 | total 44158 KiB (44158.0 KiB/clone), priv_dirty 26284 KiB, lat p50/max 34.06/34.06 ms, procs=5; shared ro image-path | total 7410 KiB (7410.0 KiB/clone), priv_dirty 2096 KiB, lat p50/max 10.44/10.44 ms, procs=2; worker_pss=1722 KiB |
 | 4 | total 65584 KiB (16396.0 KiB/clone), priv_dirty 65572 KiB, lat p50/max 5.58/5.91 ms, procs=4 | total 138781 KiB (34695.2 KiB/clone), priv_dirty 104488 KiB, lat p50/max 39.94/43.76 ms, procs=20; shared ro image-path | total 13995 KiB (3498.8 KiB/clone), priv_dirty 8376 KiB, lat p50/max 20.83/23.12 ms, procs=8; worker_pss=1774 KiB |
 | 8 | total 131156 KiB (16394.5 KiB/clone), priv_dirty 131148 KiB, lat p50/max 5.88/6.14 ms, procs=8 | total 244580 KiB (30572.5 KiB/clone), priv_dirty 208628 KiB, lat p50/max 52.08/56.66 ms, procs=40 [VmRSS fallback]; shared ro image-path | total 22582 KiB (2822.8 KiB/clone), priv_dirty 16752 KiB, lat p50/max 33.71/42.25 ms, procs=16; worker_pss=1903 KiB |
+```
+
+</details>
+
+### Multi-GiB CPU-Only Snapshot & Full-Scan Verified Restore vs `runsc` (`4 MiB` – `4 GiB`, Issues #2886 & #2097)
+
+Apples-to-apples multi-GiB (`4 MiB`, `256 MiB`, `1 GiB`, `4 GiB`) CPU-only snapshot & restore comparison using the same freestanding zero-libc static probe (`probe snapshot-verify <pages>`). The probe allocates `pages * 4 KiB`, writes deterministic non-zero 64-bit tags at both the start (`offset 0`) and end (`offset 4088`) of every 4 KiB page while computing an order-dependent 64-bit checksum, prints `ready pages=<N> expected=<hex>`, and blocks awaiting restore wake. After snapshot/checkpoint and teardown of the source sandbox:
+
+1. **Pre-restore cache residency (#2097):** Immediately before each restore, the harness runs `probe residency` (`mincore(2)` in 64 MiB windows) over every regular file in the checkpoint/blob directory and records exact `resident_pages / total_pages` (`residency_pct`). For `rvisor`, `/proc/<warden_pid>/io` `read_bytes` delta across the restore+scan window is also sampled. Both storage paths — default `/tmp` (`ext4 (/)`) and `--work-dir /dev/shm` (`tmpfs (/dev/shm)`) — were measured across 3 back-to-back trials each.
+2. **Restore-to-ready (`restore-ready`):** For `runsc`, wall time of `runsc restore --background=true --detach`. For `rvisor`, wall time from `WardenStartFromManifest(SpawnMode::Resume)` on a freshly spawned control-socket warden until `WardenControlMessage::Ready`.
+3. **Restore-to-full-scan-verified (`restore+verify` & guest `scan`):** Immediately upon ready, the harness wakes the restored guest (`runsc kill <cid> USR1` -> `rt_sigtimedwait` for `runsc`; `\n` on warden stdin -> `read(0)` for `rvisor`). The guest scans and verifies every single 4 KiB page, printing `verified pages=<N> mismatches=0 checksum=<expected> scan_ns=<dt>`. Every single trial across both runtimes and both storage paths verified 100% of pages with `mismatches=0` and exact checksum match.
+
+- **Commit:** `rvisor-warden` at `ef16a1fb5b573025fa786a416ed572d2158ffc1c` (`origin/main`, including `#2856` and `#2861`); `rvisor-bench` at `89d2d5590`
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`, `--release` (`CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0`); `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`
+- **Machine:** x86-64, AMD Ryzen 9 9950X3D (16 cores / 32 threads), ~78 GiB RAM (`53 GiB` available), Ubuntu 24.04 under WSL2, `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`. Quiet host (`vmstat 1 2` `r=0, id=100%` before start; 1-min loadavg `4.22 -> 2.06` during `ext4` trials and `2.06 -> 2.95` during `tmpfs` trials).
+- **Comparator:** `runsc version release-20261123.2` (`spec: 1.2.1`), `--platform=systrap` (`unshare -Urm` rootless OCI `checkpoint` + `restore --background=true --detach`)
+- **rvisor platform:** `RVISOR_PLATFORM=systrap`, `SnapshotMode::Stop` (`FS_AND_MEMORY`) + `SpawnMode::Resume` via `--control-socket` + `LocalDirStore`
+- **Exact commands:**
+
+```bash
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release -p rvisor-bench -p rvisor-warden
+# Path 1: ext4 (/)
+for r in 1 2 3; do
+  timeout 1200 target/release/rvisor-bench snapshot \
+    --sizes 4m,256m,1g,4g --skip-density --verify-scan \
+    --warden-bin target/release/rvisor-warden
+done
+# Path 2: tmpfs (/dev/shm)
+for r in 1 2 3; do
+  timeout 1200 target/release/rvisor-bench snapshot \
+    --sizes 4m,256m,1g,4g --skip-density --verify-scan \
+    --work-dir /dev/shm \
+    --warden-bin target/release/rvisor-warden
+done
+```
+
+#### 3-Trial Summary — `ext4 (/)` (default `/tmp`, pre-restore `mincore` residency `100.0%` on every run, `rvisor` `io_read = 0 KiB`)
+
+| Dirty Size | `runsc` `ckpt` (ms) | `rvisor` `snap` stop (ms) | `runsc` `restore-ready` (ms) | `rvisor` `restore-ready` (ms) | `runsc` `restore+verify` / `scan` (ms) | `rvisor` `restore+verify` / `scan` (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| **4 MiB** (`1,024 p`) | `11.65–14.04` (med `12.38`) | `7.98–8.16` (med `8.04`) | `31.28–34.07` (med `31.40`) | `19.04–19.38` (med `19.16`) | `37.22–39.41` (`0.52–0.71`) | `23.71–24.11` (`3.83–4.06`) |
+| **256 MiB** (`65,536 p`) | `112.08–203.74` (med `112.25`) | `174.56–264.16` (med `174.85`) | `33.34–35.69` (med `34.25`) | `19.19–19.50` (med `19.24`) | `83.04–88.09` (`40.13–46.21`) | `253.86–270.48` (`233.69–249.91`) |
+| **1 GiB** (`262,144 p`) | `699.12–733.03` (med `730.41`) | `625.43–1,025.16` (med `646.56`) | `35.20–57.24` (med `37.69`) | `19.06–19.32` (med `19.11`) | `219.27–237.74` (`173.71–192.59`) | `1,010.20–1,043.88` (`990.16–1,023.78`) |
+| **4 GiB** (`1,048,576 p`) | `2,561.43–2,660.32` (med `2,624.75`) | `4,087.50–4,153.98` (med `4,149.92`) | `35.37–37.70` (med `36.03`) | `19.10–19.17` (med `19.11`) | `729.13–749.77` (`683.36–707.83`) | `3,812.32–3,881.97` (`3,792.22–3,861.87`) |
+
+On-disk sizes (`ext4` & `tmpfs` identical): `runsc` `4,170 / 262,218 / 1,048,650 / 4,194,378 KiB`; `rvisor` `4,155 / 262,205 / 1,048,644 / 4,194,397 KiB`. Pre-restore `mincore(2)` residency: `100.0%` on every size for both `runsc` (`1,044 / 65,556 / 262,164 / 1,048,596` pages) and `rvisor` (`1,049 / 65,561 / 262,174 / 1,048,618` pages); `rvisor` `/proc/<pid>/io` `read_bytes` delta was `0 KiB` across all 12 size runs.
+
+#### 3-Trial Summary — `tmpfs (/dev/shm)` (pre-restore `mincore` residency `100.0%` on every run, `rvisor` `io_read = 0 KiB`)
+
+| Dirty Size | `runsc` `ckpt` (ms) | `rvisor` `snap` stop (ms) | `runsc` `restore-ready` (ms) | `rvisor` `restore-ready` (ms) | `runsc` `restore+verify` / `scan` (ms) | `rvisor` `restore+verify` / `scan` (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| **4 MiB** (`1,024 p`) | `10.65–11.07` (med `10.67`) | `8.46–10.09` (med `8.51`) | `30.11–32.86` (med `32.81`) | `18.91–20.18` (med `19.06`) | `35.67–38.86` (`0.51–0.67`) | `23.73–26.86` (`4.26–5.79`) |
+| **256 MiB** (`65,536 p`) | `155.47–161.13` (med `157.04`) | `198.25–241.03` (med `209.28`) | `31.25–36.19` (med `32.65`) | `18.94–19.54` (med `19.45`) | `82.91–91.45` (`44.84–47.18`) | `290.41–299.02` (`270.14–279.34`) |
+| **1 GiB** (`262,144 p`) | `542.10–570.50` (med `549.37`) | `751.91–811.49` (med `763.43`) | `33.26–36.13` (med `34.01`) | `18.97–19.40` (med `19.38`) | `219.21–237.66` (`178.41–192.19`) | `1,088.89–1,181.39` (`1,069.10–1,160.85`) |
+| **4 GiB** (`1,048,576 p`) | `2,640.01–3,380.80` (med `2,714.77`) | `3,270.46–3,603.16` (med `3,571.32`) | `32.16–37.79` (med `32.95`) | `19.43–19.53` (med `19.48`) | `675.80–781.49` (`636.93–734.60`) | `4,063.29–4,188.47` (`4,042.94–4,167.70`) |
+
+#### What Is Settled vs Open (Multi-GiB CPU-Only Snapshot/Restore)
+
+- **Settled (zero overlap across all 3 trials on both `ext4` and `tmpfs`):**
+  - **Restore-to-ready scales O(1) for `rvisor` (`18.9–20.2 ms` from `4 MiB` through `4 GiB`)** and beats `runsc` (`30.1–57.2 ms`) by **1.6–1.9x** at every tested size up to `4 GiB`.
+  - **Restore-to-full-scan-verified (100% working-set touch) scales linearly with dirty RAM on both runtimes, and `runsc` is ~5.2–5.5x faster than `rvisor` at multi-GiB scale:** at `4 GiB`, `runsc` finishes full-scan verification in `729–750 ms` (`ext4`, guest scan `683–708 ms` -> `~5.8 GiB/s` / `~0.66 us/page`) and `676–781 ms` (`tmpfs`), whereas `rvisor` takes `3,812–3,882 ms` (`ext4`, guest scan `3,792–3,862 ms` -> `~1.05 GiB/s` / `~3.66 us/page`) and `4,063–4,188 ms` (`tmpfs`, `~0.98 GiB/s` / `~3.86 us/page`). At `4 MiB`, `rvisor` (`23.7–26.9 ms`) still finishes full-scan verification faster than `runsc` (`35.7–39.4 ms`) because of its lower restore startup overhead.
+  - **The `rvisor` full-scan bottleneck is CPU/fault-path/SHA-256 verification per restored window, not storage I/O:** `mincore(2)` confirmed `100.0%` warm page-cache residency before every restore on both `ext4 (/)` and `tmpfs (/dev/shm)`, `rvisor` `/proc/<pid>/io` `read_bytes` was `0 KiB` on every run, and `tmpfs` did not speed up `rvisor` `scan_ms` vs `ext4` (`4,043–4,168 ms` vs `3,792–3,862 ms` at `4 GiB`).
+  - **Stop-snapshot throughput at `4 GiB`:** `rvisor` writes `4 GiB` in `4.09–4.15 s` on `ext4` (`~0.99 GiB/s`, `1.56–1.62x` slower than `runsc`'s `2.56–2.66 s` / `~1.56 GiB/s`) and `3.27–3.60 s` on `tmpfs` (`~1.12–1.25 GiB/s`, `1.07–1.36x` vs `runsc`'s `2.64–3.38 s`). At `4 MiB`, `rvisor` (`7.98–10.09 ms`) is faster than `runsc` (`10.65–14.04 ms`).
+- **Not measured here / open follow-up:**
+  - **Cold (evicted page-cache) disk restore:** all runs above were verified 100% warm in page cache (`mincore = 100.0%`, `io_read = 0 KiB`); cold network-volume / evicted-cache restore requires `POSIX_FADV_DONTNEED` or root `drop_caches` on a real block/network volume.
+  - **arm64 Linux and bare-metal KVM:** not run on this x86-64 WSL2 host.
+  - **Restored page-fault throughput gap (~3.66 us/page vs ~0.66 us/page):** `rvisor`'s demand-paged restore currently pays per-fault/chunk SHA-256 verification and host fault-handling overhead on 100% sequential scans; eager/background prefetching or larger verified chunks during sequential restore faults is a clear kernel/storage optimization target.
+
+<details>
+<summary>Verbatim raw 3-trial multi-GiB snapshot/restore output (`ext4 (/)` and `tmpfs (/dev/shm)`, commit `89d2d5590` / warden `ef16a1fb5`)</summary>
+
+```text
+================ PART 2: 3-TRIAL MULTI-GIB SNAPSHOT/RESTORE (ext4 /) ================
+== snapshot-ext4 run 1 10:36:18Z loadavg 4.22 3.79 2.76
+=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ===
+host: linux/x86_64 (32 CPUs) | binary_version: v1 | mode: full-scan-verified | storage: ext4 (/) | workload: freestanding-static-elf (`probe snapshot-verify <pages>`) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap)
+
+### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 11.65 ms, restore-ready 31.40 ms, restore+verify 37.39 ms (scan 0.71 ms), img 4170 KiB, cache 100.0% (1044/1044p) | snap 8.16 ms (stop), lazy restore-ready 19.38 ms, restore+verify 24.11 ms (scan 4.06 ms), data 4155 KiB, cache 100.0% (1049/1049p), io_read 0 KiB |
+| 256 MiB (65536 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 203.74 ms, restore-ready 34.25 ms, restore+verify 88.09 ms (scan 46.21 ms), img 262218 KiB, cache 100.0% (65556/65556p) | snap 264.16 ms (stop), lazy restore-ready 19.19 ms, restore+verify 267.59 ms (scan 247.48 ms), data 262205 KiB, cache 100.0% (65561/65561p), io_read 0 KiB |
+| 1 GiB (262144 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 730.41 ms, restore-ready 35.20 ms, restore+verify 219.27 ms (scan 176.64 ms), img 1048650 KiB, cache 100.0% (262164/262164p) | snap 1025.16 ms (stop), lazy restore-ready 19.32 ms, restore+verify 1043.87 ms (scan 1023.71 ms), data 1048644 KiB, cache 100.0% (262174/262174p), io_read 0 KiB |
+| 4 GiB (1048576 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 2561.43 ms, restore-ready 36.03 ms, restore+verify 733.42 ms (scan 690.74 ms), img 4194378 KiB, cache 100.0% (1048596/1048596p) | snap 4153.98 ms (stop), lazy restore-ready 19.11 ms, restore+verify 3856.96 ms (scan 3836.90 ms), data 4194397 KiB, cache 100.0% (1048618/1048618p), io_read 0 KiB |
+exit=0
+== snapshot-ext4 run 2 10:36:46Z loadavg 3.39 3.63 2.74
+=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ===
+host: linux/x86_64 (32 CPUs) | binary_version: v1 | mode: full-scan-verified | storage: ext4 (/) | workload: freestanding-static-elf (`probe snapshot-verify <pages>`) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap)
+
+### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 14.04 ms, restore-ready 31.28 ms, restore+verify 37.22 ms (scan 0.55 ms), img 4170 KiB, cache 100.0% (1044/1044p) | snap 8.04 ms (stop), lazy restore-ready 19.04 ms, restore+verify 23.85 ms (scan 3.94 ms), data 4155 KiB, cache 100.0% (1049/1049p), io_read 0 KiB |
+| 256 MiB (65536 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 112.25 ms, restore-ready 35.69 ms, restore+verify 84.32 ms (scan 40.13 ms), img 262218 KiB, cache 100.0% (65556/65556p) | snap 174.56 ms (stop), lazy restore-ready 19.50 ms, restore+verify 270.48 ms (scan 249.91 ms), data 262205 KiB, cache 100.0% (65561/65561p), io_read 0 KiB |
+| 1 GiB (262144 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 733.03 ms, restore-ready 57.24 ms, restore+verify 237.74 ms (scan 173.71 ms), img 1048650 KiB, cache 100.0% (262164/262164p) | snap 646.56 ms (stop), lazy restore-ready 19.11 ms, restore+verify 1010.20 ms (scan 990.16 ms), data 1048644 KiB, cache 100.0% (262174/262174p), io_read 0 KiB |
+| 4 GiB (1048576 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 2660.32 ms, restore-ready 35.37 ms, restore+verify 749.77 ms (scan 707.83 ms), img 4194378 KiB, cache 100.0% (1048596/1048596p) | snap 4087.50 ms (stop), lazy restore-ready 19.17 ms, restore+verify 3881.97 ms (scan 3861.87 ms), data 4194397 KiB, cache 100.0% (1048618/1048618p), io_read 0 KiB |
+exit=0
+== snapshot-ext4 run 3 10:37:13Z loadavg 2.50 3.39 2.69
+=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ===
+host: linux/x86_64 (32 CPUs) | binary_version: v1 | mode: full-scan-verified | storage: ext4 (/) | workload: freestanding-static-elf (`probe snapshot-verify <pages>`) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap)
+
+### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 12.38 ms, restore-ready 34.07 ms, restore+verify 39.41 ms (scan 0.52 ms), img 4170 KiB, cache 100.0% (1044/1044p) | snap 7.98 ms (stop), lazy restore-ready 19.16 ms, restore+verify 23.71 ms (scan 3.83 ms), data 4155 KiB, cache 100.0% (1049/1049p), io_read 0 KiB |
+| 256 MiB (65536 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 112.08 ms, restore-ready 33.34 ms, restore+verify 83.04 ms (scan 42.14 ms), img 262218 KiB, cache 100.0% (65556/65556p) | snap 174.85 ms (stop), lazy restore-ready 19.24 ms, restore+verify 253.86 ms (scan 233.69 ms), data 262205 KiB, cache 100.0% (65561/65561p), io_read 0 KiB |
+| 1 GiB (262144 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 699.12 ms, restore-ready 37.69 ms, restore+verify 236.76 ms (scan 192.59 ms), img 1048650 KiB, cache 100.0% (262164/262164p) | snap 625.43 ms (stop), lazy restore-ready 19.06 ms, restore+verify 1043.88 ms (scan 1023.78 ms), data 1048644 KiB, cache 100.0% (262174/262174p), io_read 0 KiB |
+| 4 GiB (1048576 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 2624.75 ms, restore-ready 37.70 ms, restore+verify 729.13 ms (scan 683.36 ms), img 4194378 KiB, cache 100.0% (1048596/1048596p) | snap 4149.92 ms (stop), lazy restore-ready 19.10 ms, restore+verify 3812.32 ms (scan 3792.22 ms), data 4194397 KiB, cache 100.0% (1048618/1048618p), io_read 0 KiB |
+exit=0
+== post-snapshot-ext4 loadavg 2.06 3.22 2.64
+
+================ PART 3: 3-TRIAL MULTI-GIB SNAPSHOT/RESTORE (tmpfs /dev/shm) ================
+== snapshot-tmpfs run 1 10:37:41Z loadavg 2.06 3.22 2.64
+=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ===
+host: linux/x86_64 (32 CPUs) | binary_version: v1 | mode: full-scan-verified | storage: tmpfs (/dev/shm) | workload: freestanding-static-elf (`probe snapshot-verify <pages>`) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap)
+
+### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 10.65 ms, restore-ready 30.11 ms, restore+verify 35.67 ms (scan 0.61 ms), img 4170 KiB, cache 100.0% (1044/1044p) | snap 8.46 ms (stop), lazy restore-ready 18.91 ms, restore+verify 23.73 ms (scan 4.26 ms), data 4155 KiB, cache 100.0% (1049/1049p), io_read 0 KiB |
+| 256 MiB (65536 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 155.47 ms, restore-ready 32.65 ms, restore+verify 84.76 ms (scan 45.22 ms), img 262218 KiB, cache 100.0% (65556/65556p) | snap 209.28 ms (stop), lazy restore-ready 18.94 ms, restore+verify 299.02 ms (scan 279.34 ms), data 262205 KiB, cache 100.0% (65561/65561p), io_read 0 KiB |
+| 1 GiB (262144 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 549.37 ms, restore-ready 34.01 ms, restore+verify 219.21 ms (scan 178.41 ms), img 1048650 KiB, cache 100.0% (262164/262164p) | snap 763.43 ms (stop), lazy restore-ready 19.40 ms, restore+verify 1094.72 ms (scan 1074.33 ms), data 1048644 KiB, cache 100.0% (262174/262174p), io_read 0 KiB |
+| 4 GiB (1048576 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 3380.80 ms, restore-ready 32.95 ms, restore+verify 675.80 ms (scan 636.93 ms), img 4194378 KiB, cache 100.0% (1048596/1048596p) | snap 3603.16 ms (stop), lazy restore-ready 19.43 ms, restore+verify 4064.46 ms (scan 4044.15 ms), data 4194397 KiB, cache 100.0% (1048618/1048618p), io_read 0 KiB |
+exit=0
+== snapshot-tmpfs run 2 10:38:09Z loadavg 1.77 3.03 2.60
+=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ===
+host: linux/x86_64 (32 CPUs) | binary_version: v1 | mode: full-scan-verified | storage: tmpfs (/dev/shm) | workload: freestanding-static-elf (`probe snapshot-verify <pages>`) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap)
+
+### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 11.07 ms, restore-ready 32.81 ms, restore+verify 38.51 ms (scan 0.67 ms), img 4170 KiB, cache 100.0% (1044/1044p) | snap 10.09 ms (stop), lazy restore-ready 20.18 ms, restore+verify 26.86 ms (scan 5.79 ms), data 4155 KiB, cache 100.0% (1049/1049p), io_read 0 KiB |
+| 256 MiB (65536 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 157.04 ms, restore-ready 31.25 ms, restore+verify 82.91 ms (scan 44.84 ms), img 262218 KiB, cache 100.0% (65556/65556p) | snap 198.25 ms (stop), lazy restore-ready 19.45 ms, restore+verify 290.41 ms (scan 270.14 ms), data 262205 KiB, cache 100.0% (65561/65561p), io_read 0 KiB |
+| 1 GiB (262144 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 542.10 ms, restore-ready 33.26 ms, restore+verify 231.85 ms (scan 190.18 ms), img 1048650 KiB, cache 100.0% (262164/262164p) | snap 751.91 ms (stop), lazy restore-ready 18.97 ms, restore+verify 1088.89 ms (scan 1069.10 ms), data 1048644 KiB, cache 100.0% (262174/262174p), io_read 0 KiB |
+| 4 GiB (1048576 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 2714.77 ms, restore-ready 37.79 ms, restore+verify 781.49 ms (scan 734.60 ms), img 4194378 KiB, cache 100.0% (1048596/1048596p) | snap 3571.32 ms (stop), lazy restore-ready 19.53 ms, restore+verify 4188.47 ms (scan 4167.70 ms), data 4194397 KiB, cache 100.0% (1048618/1048618p), io_read 0 KiB |
+exit=0
+== snapshot-tmpfs run 3 10:38:37Z loadavg 2.36 3.06 2.62
+=== rvisor 3-column snapshot scaling & multi-clone density scoreboard (S7) ===
+host: linux/x86_64 (32 CPUs) | binary_version: v1 | mode: full-scan-verified | storage: tmpfs (/dev/shm) | workload: freestanding-static-elf (`probe snapshot-verify <pages>`) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap)
+
+### Part A: Snapshot & Restore Scaling by Dirty Memory Size
+
+| Dirty Size | native (host) | runsc (runsc version release-20261123.2, --platform=systrap) | rvisor (RVISOR_PLATFORM=systrap) |
+|---|---|---|---|
+| 4 MiB (1024 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 10.67 ms, restore-ready 32.86 ms, restore+verify 38.86 ms (scan 0.51 ms), img 4170 KiB, cache 100.0% (1044/1044p) | snap 8.51 ms (stop), lazy restore-ready 19.06 ms, restore+verify 24.37 ms (scan 4.46 ms), data 4155 KiB, cache 100.0% (1049/1049p), io_read 0 KiB |
+| 256 MiB (65536 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 161.13 ms, restore-ready 36.19 ms, restore+verify 91.45 ms (scan 47.18 ms), img 262218 KiB, cache 100.0% (65556/65556p) | snap 241.03 ms (stop), lazy restore-ready 19.54 ms, restore+verify 295.55 ms (scan 275.15 ms), data 262205 KiB, cache 100.0% (65561/65561p), io_read 0 KiB |
+| 1 GiB (262144 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 570.50 ms, restore-ready 36.13 ms, restore+verify 237.66 ms (scan 192.19 ms), img 1048650 KiB, cache 100.0% (262164/262164p) | snap 811.49 ms (stop), lazy restore-ready 19.38 ms, restore+verify 1181.39 ms (scan 1160.85 ms), data 1048644 KiB, cache 100.0% (262174/262174p), io_read 0 KiB |
+| 4 GiB (1048576 pages) | (n/a: native host process has no sandbox snapshot) | ckpt 2640.01 ms, restore-ready 32.16 ms, restore+verify 737.88 ms (scan 694.12 ms), img 4194378 KiB, cache 100.0% (1048596/1048596p) | snap 3270.46 ms (stop), lazy restore-ready 19.48 ms, restore+verify 4063.29 ms (scan 4042.94 ms), data 4194397 KiB, cache 100.0% (1048618/1048618p), io_read 0 KiB |
+exit=0
+== post-snapshot-tmpfs loadavg 2.95 3.15 2.67
 ```
 
 </details>

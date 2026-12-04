@@ -118,6 +118,8 @@ mod tests {
             runsc_release: None,
             runsc_platform: "systrap".to_owned(),
             rvisor_platform: "systrap".to_owned(),
+            verify_scan: false,
+            work_dir_fs: "ext4 (/)".to_owned(),
             density_size_bytes: 4096,
             scaling: vec![],
             density: vec![],

@@ -42,16 +42,20 @@ typedef __UINT8_TYPE__ uint8_t;
 typedef __UINTPTR_TYPE__ uintptr_t;
 
 #if defined(__linux__) && defined(__x86_64__)
-#define SYS_READ          0L
-#define SYS_WRITE         1L
-#define SYS_CLOSE         3L
-#define SYS_MMAP          9L
-#define SYS_MUNMAP        11L
-#define SYS_NANOSLEEP     35L
-#define SYS_GETPID        39L
-#define SYS_CLOCK_GETTIME 228L
-#define SYS_EXIT_GROUP    231L
-#define SYS_OPENAT        257L
+#define SYS_READ            0L
+#define SYS_WRITE           1L
+#define SYS_CLOSE           3L
+#define SYS_LSEEK           8L
+#define SYS_MMAP            9L
+#define SYS_MUNMAP          11L
+#define SYS_RT_SIGPROCMASK  14L
+#define SYS_MINCORE         27L
+#define SYS_NANOSLEEP       35L
+#define SYS_GETPID          39L
+#define SYS_RT_SIGTIMEDWAIT 128L
+#define SYS_CLOCK_GETTIME   228L
+#define SYS_EXIT_GROUP      231L
+#define SYS_OPENAT          257L
 #define SYS_SOCKET        41L
 #define SYS_CONNECT       42L
 #define SYS_BIND          49L
@@ -145,16 +149,20 @@ static inline int64_t getpid_libc_site(void) {
 }
 
 #elif defined(__linux__) && defined(__aarch64__)
-#define SYS_OPENAT        56L
-#define SYS_CLOSE         57L
-#define SYS_READ          63L
-#define SYS_WRITE         64L
-#define SYS_EXIT_GROUP    94L
-#define SYS_NANOSLEEP     101L
-#define SYS_CLOCK_GETTIME 113L
-#define SYS_GETPID        172L
-#define SYS_MUNMAP        215L
-#define SYS_MMAP          222L
+#define SYS_OPENAT          56L
+#define SYS_CLOSE           57L
+#define SYS_LSEEK           62L
+#define SYS_READ            63L
+#define SYS_WRITE           64L
+#define SYS_EXIT_GROUP      94L
+#define SYS_NANOSLEEP       101L
+#define SYS_CLOCK_GETTIME   113L
+#define SYS_RT_SIGPROCMASK  135L
+#define SYS_RT_SIGTIMEDWAIT 137L
+#define SYS_GETPID          172L
+#define SYS_MUNMAP          215L
+#define SYS_MMAP            222L
+#define SYS_MINCORE         232L
 #define SYS_EPOLL_CREATE1 20L
 #define SYS_EPOLL_CTL     21L
 #define SYS_EPOLL_PWAIT   22L
@@ -243,6 +251,9 @@ static inline int64_t getpid_libc_site(void) {
 #define MAP_ANONYMOUS   0x20L
 #define AT_FDCWD        -100L
 #define O_RDONLY        0L
+#define SEEK_END        2L
+#define SIG_BLOCK       0L
+#define SIGUSR1         10L
 
 struct timespec_k {
     int64_t tv_sec;
@@ -306,6 +317,14 @@ static char *append_u64(char *p, uint64_t v) {
         v /= 10ULL;
     }
     while (n > 0) *p++ = tmp[--n];
+    return p;
+}
+
+static char *append_hex_u64(char *p, uint64_t v) {
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        uint64_t nib = (v >> shift) & 0xfULL;
+        *p++ = (char)(nib < 10ULL ? ('0' + nib) : ('a' + (nib - 10ULL)));
+    }
     return p;
 }
 
@@ -766,6 +785,193 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
+    if (str_eq(argv[1], "snapshot-verify")) {
+        uint64_t pages = (argc >= 3) ? parse_u64(argv[2], 1024ULL) : 1024ULL;
+        if (pages > (1ULL << 40)) return 3;
+        uint64_t len = pages * 4096ULL;
+        int64_t mapped = raw_syscall6(
+            SYS_MMAP, 0, (int64_t)len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0
+        );
+        if ((uint64_t)mapped >= (uint64_t)-4095LL) return 2;
+
+        uint64_t sigmask = 1ULL << (SIGUSR1 - 1);
+        raw_syscall4(SYS_RT_SIGPROCMASK, SIG_BLOCK, (int64_t)&sigmask, 0, 8);
+
+        volatile uint64_t *buf = (volatile uint64_t *)(uintptr_t)mapped;
+        uint64_t expected = 0x123456789abcdef0ULL;
+        for (uint64_t i = 0; i < pages; i++) {
+            uint64_t v0 = ((i ^ 0x9e3779b97f4a7c15ULL) * 0xbf58476d1ce4e5b9ULL) | 1ULL;
+            uint64_t v1 = v0 ^ 0x55aa55aa55aa55aaULL;
+            buf[i * 512ULL] = v0;
+            buf[i * 512ULL + 511ULL] = v1;
+            expected = ((expected << 7) | (expected >> 57)) ^ v0;
+            expected = ((expected << 11) | (expected >> 53)) ^ v1;
+        }
+
+        p = append_str(p, "ready pages=");
+        p = append_u64(p, pages);
+        p = append_str(p, " expected=");
+        p = append_hex_u64(p, expected);
+        *p++ = '\n';
+        write_stdout(out, (uint64_t)(p - out));
+
+        char ch = 0;
+        int woken = 0;
+        for (;;) {
+            int64_t rr = raw_syscall3(SYS_READ, 0, (int64_t)&ch, 1);
+            if (rr > 0) {
+                woken = 1;
+                break;
+            }
+            if (rr == -EINTR) continue;
+            break;
+        }
+        if (!woken) {
+            struct timespec_k ts;
+            ts.tv_sec = 1800;
+            ts.tv_nsec = 0;
+            for (;;) {
+                int64_t sr = raw_syscall4(SYS_RT_SIGTIMEDWAIT, (int64_t)&sigmask, 0, (int64_t)&ts, 8);
+                if (sr == SIGUSR1) {
+                    woken = 1;
+                    break;
+                }
+                if (sr == -EINTR) continue;
+                break;
+            }
+        }
+        if (!woken) {
+            raw_syscall2(SYS_MUNMAP, mapped, (int64_t)len);
+            return 4;
+        }
+
+        uint64_t t0 = mono_ns();
+        uint64_t checksum = 0x123456789abcdef0ULL;
+        uint64_t mismatches = 0;
+        for (uint64_t i = 0; i < pages; i++) {
+            uint64_t v0 = ((i ^ 0x9e3779b97f4a7c15ULL) * 0xbf58476d1ce4e5b9ULL) | 1ULL;
+            uint64_t v1 = v0 ^ 0x55aa55aa55aa55aaULL;
+            uint64_t g0 = buf[i * 512ULL];
+            uint64_t g1 = buf[i * 512ULL + 511ULL];
+            if (g0 != v0 || g1 != v1) mismatches++;
+            checksum = ((checksum << 7) | (checksum >> 57)) ^ g0;
+            checksum = ((checksum << 11) | (checksum >> 53)) ^ g1;
+        }
+        uint64_t scan_ns = mono_ns() - t0;
+
+        p = out;
+        p = append_str(p, "verified pages=");
+        p = append_u64(p, pages);
+        p = append_str(p, " mismatches=");
+        p = append_u64(p, mismatches);
+        p = append_str(p, " checksum=");
+        p = append_hex_u64(p, checksum);
+        p = append_str(p, " scan_ns=");
+        p = append_u64(p, scan_ns);
+        *p++ = '\n';
+        write_stdout(out, (uint64_t)(p - out));
+
+        raw_syscall2(SYS_MUNMAP, mapped, (int64_t)len);
+        return (mismatches == 0 && checksum == expected) ? 0 : 5;
+    }
+
+    if (str_eq(argv[1], "residency")) {
+        /* Read newline-separated file paths from stdin and sample page-cache residency via mincore(2). */
+        uint8_t vec[16384];
+        char inbuf[4096];
+        char pathbuf[4096];
+        uint64_t path_len = 0;
+        uint64_t resident_pages = 0;
+        uint64_t total_pages = 0;
+        uint64_t total_bytes = 0;
+        uint64_t files = 0;
+        uint64_t errors = 0;
+        const uint64_t win_pages = 16384ULL;
+        const uint64_t win_bytes = win_pages * 4096ULL;
+
+        for (;;) {
+            int64_t n = raw_syscall3(SYS_READ, 0, (int64_t)inbuf, (int64_t)sizeof(inbuf));
+            if (n < 0) {
+                if (n == -EINTR) continue;
+                errors++;
+                break;
+            }
+            for (int64_t k = 0; k <= n; k++) {
+                int at_end = (k == n);
+                if (!at_end && inbuf[k] != '\n' && inbuf[k] != '\r') {
+                    if (path_len + 1 < sizeof(pathbuf)) {
+                        pathbuf[path_len++] = inbuf[k];
+                    }
+                    continue;
+                }
+                if (at_end && n > 0) break;
+                if (path_len == 0) {
+                    if (n == 0) break;
+                    continue;
+                }
+                pathbuf[path_len] = '\0';
+                path_len = 0;
+
+                int64_t fd = raw_syscall4(SYS_OPENAT, AT_FDCWD, (int64_t)pathbuf, O_RDONLY, 0);
+                if (fd < 0) {
+                    errors++;
+                    continue;
+                }
+                int64_t sz = raw_syscall3(SYS_LSEEK, fd, 0, SEEK_END);
+                if (sz < 0) {
+                    raw_syscall1(SYS_CLOSE, fd);
+                    errors++;
+                    continue;
+                }
+                files++;
+                uint64_t ulen = (uint64_t)sz;
+                total_bytes += ulen;
+                uint64_t off = 0;
+                while (off < ulen) {
+                    uint64_t rem = ulen - off;
+                    uint64_t chunk = rem > win_bytes ? win_bytes : rem;
+                    uint64_t chunk_pages = (chunk + 4095ULL) / 4096ULL;
+                    int64_t addr = raw_syscall6(
+                        SYS_MMAP, 0, (int64_t)chunk, PROT_READ, MAP_PRIVATE, fd, (int64_t)off
+                    );
+                    if ((uint64_t)addr >= (uint64_t)-4095LL) {
+                        errors++;
+                        break;
+                    }
+                    int64_t mr = raw_syscall3(SYS_MINCORE, addr, (int64_t)chunk, (int64_t)vec);
+                    if (mr < 0) {
+                        raw_syscall2(SYS_MUNMAP, addr, (int64_t)chunk);
+                        errors++;
+                        break;
+                    }
+                    total_pages += chunk_pages;
+                    for (uint64_t pi = 0; pi < chunk_pages; pi++) {
+                        if (vec[pi] & 1U) resident_pages++;
+                    }
+                    raw_syscall2(SYS_MUNMAP, addr, (int64_t)chunk);
+                    off += chunk;
+                }
+                raw_syscall1(SYS_CLOSE, fd);
+                if (n == 0) break;
+            }
+            if (n == 0) break;
+        }
+
+        p = append_str(p, "residency_pages=");
+        p = append_u64(p, resident_pages);
+        p = append_str(p, " total_pages=");
+        p = append_u64(p, total_pages);
+        p = append_str(p, " total_bytes=");
+        p = append_u64(p, total_bytes);
+        p = append_str(p, " files=");
+        p = append_u64(p, files);
+        p = append_str(p, " errors=");
+        p = append_u64(p, errors);
+        *p++ = '\n';
+        write_stdout(out, (uint64_t)(p - out));
+        return errors == 0 ? 0 : 6;
+    }
+
     return 1;
 }
 
@@ -811,6 +1017,8 @@ __asm__(
 const PROBE_WORKLOAD_LIBC_C: &str = r#"
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -923,6 +1131,62 @@ int main(int argc, char **argv) {
         }
         munmap(buf, len);
         return 0;
+    }
+    if (strcmp(argv[1], "snapshot-verify") == 0) {
+        long pages = (argc >= 3) ? strtol(argv[2], NULL, 10) : 1024;
+        if (pages < 1) pages = 1;
+        if ((unsigned long long)pages > (1ULL << 40)) return 3;
+        size_t len = (size_t)pages * 4096ULL;
+        void *mapped = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped == MAP_FAILED) return 2;
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGUSR1);
+        sigprocmask(SIG_BLOCK, &set, NULL);
+        volatile uint64_t *buf = (volatile uint64_t *)mapped;
+        uint64_t expected = 0x123456789abcdef0ULL;
+        for (uint64_t i = 0; i < (uint64_t)pages; i++) {
+            uint64_t v0 = ((i ^ 0x9e3779b97f4a7c15ULL) * 0xbf58476d1ce4e5b9ULL) | 1ULL;
+            uint64_t v1 = v0 ^ 0x55aa55aa55aa55aaULL;
+            buf[i * 512ULL] = v0;
+            buf[i * 512ULL + 511ULL] = v1;
+            expected = ((expected << 7) | (expected >> 57)) ^ v0;
+            expected = ((expected << 11) | (expected >> 53)) ^ v1;
+        }
+        printf("ready pages=%ld expected=%016llx\n", pages, (unsigned long long)expected);
+        fflush(stdout);
+        char ch = 0;
+        ssize_t rr = read(0, &ch, 1);
+        if (rr <= 0) {
+            int sig = 0;
+            if (sigwait(&set, &sig) != 0 || sig != SIGUSR1) {
+                munmap(mapped, len);
+                return 4;
+            }
+        }
+        uint64_t t0 = now_ns();
+        uint64_t checksum = 0x123456789abcdef0ULL;
+        uint64_t mismatches = 0;
+        for (uint64_t i = 0; i < (uint64_t)pages; i++) {
+            uint64_t v0 = ((i ^ 0x9e3779b97f4a7c15ULL) * 0xbf58476d1ce4e5b9ULL) | 1ULL;
+            uint64_t v1 = v0 ^ 0x55aa55aa55aa55aaULL;
+            uint64_t g0 = buf[i * 512ULL];
+            uint64_t g1 = buf[i * 512ULL + 511ULL];
+            if (g0 != v0 || g1 != v1) mismatches++;
+            checksum = ((checksum << 7) | (checksum >> 57)) ^ g0;
+            checksum = ((checksum << 11) | (checksum >> 53)) ^ g1;
+        }
+        uint64_t scan_ns = now_ns() - t0;
+        printf(
+            "verified pages=%ld mismatches=%llu checksum=%016llx scan_ns=%llu\n",
+            pages,
+            (unsigned long long)mismatches,
+            (unsigned long long)checksum,
+            (unsigned long long)scan_ns
+        );
+        fflush(stdout);
+        munmap(mapped, len);
+        return (mismatches == 0 && checksum == expected) ? 0 : 5;
     }
     return 1;
 }
