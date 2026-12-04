@@ -12,11 +12,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use rvisor_blob::{BlobClass, BlobId};
-#[cfg(unix)]
 use rvisor_protocol::{
-    Attempt, ExitReason, ExitRecord, FrameHeader, JobId, PROTOCOL_VERSION, PlacementEpoch,
-    RECORD_VERSION, SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage,
+    Attempt, BlobId, BlobTag, ExitReason, ExitRecord, FrameHeader, JobId, PROTOCOL_VERSION,
+    PlacementEpoch, RECORD_VERSION, SnapshotMode, SnapshotParts, SpawnMode, WardenControlMessage,
     WardenSnapshotCommitted,
 };
 
@@ -155,7 +153,7 @@ pub fn run_mock_warden_from_env() {
                 }
                 other => panic!("expected Snapshot, got {other:?}"),
             }
-            let manifest = BlobId::new(BlobClass::Index, [0xde; 32]);
+            let manifest = BlobId::new(BlobTag::Index, [0xde; 32]);
             write_frame(
                 &mut conn,
                 seq,
