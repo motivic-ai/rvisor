@@ -7840,25 +7840,37 @@ exec sleep 20"#,
                 );
                 let failed = AtomicBool::new(false);
                 let gave_up = AtomicBool::new(false);
-                let acks_before_deadline = AtomicU64::new(0);
+                let sent_before_deadline = AtomicU64::new(0);
                 thread::scope(|acks| {
                     acks.spawn(|| {
                         let safety_cap = Instant::now() + Duration::from_secs(30);
-                        // Send acknowledgements until just before the deadline so `renew_acks` > 0
+                        let mut sent = 0u64;
+                        // Send acknowledgements until shortly before the deadline so `sent > 0`
                         // proves the launch reached the wait loop well before the deadline.
                         while !failed.load(Ordering::Acquire)
-                            && now_unix_ms() + 10 < item.deadline_unix_ms
+                            && now_unix_ms() + 6 < item.deadline_unix_ms
                         {
-                            let _ = try_send(WardenControlMessage::RenewLeaseAck, 1);
-                            thread::sleep(Duration::from_millis(5));
+                            if try_send(WardenControlMessage::RenewLeaseAck, 1).is_ok() {
+                                sent += 1;
+                            }
+                            thread::sleep(Duration::from_millis(4));
                         }
-                        let wait_ack = Instant::now() + Duration::from_millis(100);
-                        while control.renew_acks() == 0 && Instant::now() < wait_ack {
+                        // Send one final pre-deadline ack around `deadline - 4 ms` and wait for
+                        // the worker to process every pre-deadline ack so it re-enters `read_once`
+                        // right before `deadline` (20 ms timeout cannot expire until ~`deadline + 16 ms`).
+                        if !failed.load(Ordering::Acquire)
+                            && now_unix_ms() < item.deadline_unix_ms
+                            && try_send(WardenControlMessage::RenewLeaseAck, 1).is_ok()
+                        {
+                            sent += 1;
+                        }
+                        let wait_ack = Instant::now() + Duration::from_millis(50);
+                        while control.renew_acks() < sent && Instant::now() < wait_ack {
                             thread::sleep(Duration::from_millis(1));
                         }
-                        acks_before_deadline.store(control.renew_acks(), Ordering::Release);
-                        // Cross the deadline within one 20 ms poll window (< 12 ms gap), then keep
-                        // sending renewals until the worker fails so a post-deadline ack is read.
+                        sent_before_deadline.store(sent, Ordering::Release);
+                        // Cross the deadline well inside the 20 ms poll window, then keep sending
+                        // renewals until the worker fails so a post-deadline ack is processed.
                         while !failed.load(Ordering::Acquire)
                             && now_unix_ms() < item.deadline_unix_ms + 2
                         {
@@ -7887,7 +7899,7 @@ exec sleep 20"#,
                     !gave_up.load(Ordering::Acquire),
                     "the launch outlived its create deadline while renewals were answered"
                 );
-                let before = acks_before_deadline.load(Ordering::Acquire);
+                let before = sent_before_deadline.load(Ordering::Acquire);
                 let total = control.renew_acks();
                 assert!(
                     before > 0,
@@ -7895,7 +7907,7 @@ exec sleep 20"#,
                 );
                 assert!(
                     total > before,
-                    "worker must have processed a renewal ack after the create deadline (before={before}, total={total})"
+                    "worker must have processed a renewal ack after the create deadline (sent_before={before}, total={total})"
                 );
                 return;
             }

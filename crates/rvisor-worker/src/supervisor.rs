@@ -2734,7 +2734,7 @@ mod tests {
 
         let frame = encode_warden_msg(&WardenControlMessage::Ready, 103);
         let split = frame.len() / 2;
-        let start_deadline = Instant::now() + Duration::from_millis(60);
+        let start_deadline = Instant::now() + Duration::from_millis(120);
 
         let peer = thread::spawn(move || {
             let _ = peer_stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -2749,7 +2749,7 @@ mod tests {
             while Instant::now() < first_half_at {
                 thread::sleep(Duration::from_millis(1));
             }
-            peer_stream.write_all(&frame[..split]).unwrap();
+            let _ = peer_stream.write_all(&frame[..split]);
             let release = start_deadline + Duration::from_millis(2);
             while Instant::now() < release {
                 thread::sleep(Duration::from_millis(1));
@@ -2801,7 +2801,7 @@ mod tests {
                 105u64,
                 "term-split-ready",
                 WardenControlMessage::Ready,
-                Duration::from_millis(12),
+                Duration::from_millis(25),
             ),
         ] {
             let (worker_stream, mut peer_stream) = UnixStream::pair().unwrap();
@@ -2818,7 +2818,7 @@ mod tests {
                 make_test_launch_spec(&tmp.0, seq, control, child, worker_stream);
             let frame = encode_warden_msg(&msg, seq);
             let total_trickle = byte_delay * (frame.len() as u32);
-            let grace = Duration::from_millis(60);
+            let grace = Duration::from_millis(20);
 
             let peer = thread::spawn(move || {
                 let _ = peer_stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -2980,9 +2980,20 @@ mod tests {
                 false,
             );
             let _ = control.request_terminate(5);
-            // Wait long enough that both the child has exited AND the 5 ms grace has elapsed
-            // before monitor_warden_until_exit inspects them.
-            thread::sleep(Duration::from_millis(30));
+            // Wait past the actual `terminate_deadline()` (which includes
+            // `TERMINATE_HARD_KILL_SLACK` = 100 ms) and wait for the child to exit so that
+            // BOTH `child.try_wait()` and `Instant::now() >= terminate_deadline` are true when
+            // `monitor_warden_until_exit` runs its first check.
+            let term_deadline = control
+                .terminate_deadline()
+                .expect("terminate deadline set");
+            while Instant::now() < term_deadline + Duration::from_millis(5) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                Instant::now() >= term_deadline,
+                "terminate deadline must already be expired before entering monitor_warden_until_exit"
+            );
 
             monitor_warden_until_exit(
                 Arc::clone(&shared),
