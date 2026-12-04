@@ -1,0 +1,399 @@
+//! Listening Unix domain socket control server for `rvisor-warden`.
+//!
+//! A warden binds one listening Unix socket and **never** connects out; the
+//! worker (and future M2 exec/PTY clients) connects to it and speaks framed
+//! [`WardenControlMessage`] messages.
+
+mod connection;
+mod dispatch;
+mod handle;
+mod state;
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[cfg(doc)]
+use rvisor_protocol::WardenControlMessage;
+use rvisor_protocol::{
+    ExitRecord, WardenExec, WardenExecResult, WardenSnapshot, WardenSnapshotCommitted,
+    WardenStartColdBoot, WardenStartFromManifest, WardenStatus, WardenTerminate,
+};
+
+use crate::error::ControlError;
+use crate::frame::DEFAULT_MAX_FRAME_PAYLOAD_LEN;
+use crate::lease::LeaseFence;
+
+use connection::{accept_loop, bind_unix_listener};
+use state::{BackgroundThreads, LifecycleState, ServerState, Shared};
+
+pub use handle::ControlHandle;
+
+const DEFAULT_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_MAX_CLIENTS: usize = 16;
+
+/// Configuration options for [`WardenControlServer`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WardenControlConfig {
+    /// Maximum payload length (in bytes) accepted for incoming frames.
+    pub max_payload_len: usize,
+    /// Once a frame's first byte has arrived, no read for the rest of it starts after this
+    /// long; a read already waiting ends at the socket's receive timeout (100 ms at most).
+    ///
+    /// Idle connections between frames do not time out.
+    pub frame_read_timeout: Duration,
+    /// Write timeout applied to outgoing frames so a stalled client cannot block the warden.
+    pub write_timeout: Duration,
+    /// Maximum number of concurrently connected control clients.
+    pub max_clients: usize,
+    /// Maximum number of Exec and Snapshot commands waiting for the runtime across all clients.
+    pub max_pending_commands: usize,
+    /// Optional per-connection `SO_SNDBUF` size (in bytes) applied to accepted client sockets
+    /// on Linux; `None` leaves the host's default buffer size untouched.
+    ///
+    /// Linux doubles the requested byte count to account for kernel bookkeeping overhead and
+    /// clamps the result below to its socket minimum and above to `net.core.wmem_max`, so the
+    /// configured value must not be read as the exact effective send-buffer budget.
+    pub send_buffer_size: Option<usize>,
+}
+
+impl Default for WardenControlConfig {
+    fn default() -> Self {
+        Self {
+            max_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+            frame_read_timeout: DEFAULT_FRAME_READ_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            max_clients: DEFAULT_MAX_CLIENTS,
+            max_pending_commands: 256,
+            send_buffer_size: None,
+        }
+    }
+}
+
+/// Lifecycle commands delivered from connected control clients to the warden runtime.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ControlCommand {
+    /// Cold-boot the sandbox using the provided spec/image blobs and lease fence.
+    StartColdBoot(WardenStartColdBoot),
+    /// Terminate the sandbox (SIGTERM, followed by hard kill after `grace_ms`).
+    Terminate(WardenTerminate),
+    /// Restore or clone the sandbox from a snapshot manifest and lease fence.
+    StartFromManifest(WardenStartFromManifest),
+    /// Run a new program in the active guest and reply on the requesting connection.
+    Exec {
+        request: WardenExec,
+        admitted_at: Instant,
+        client_id: u64,
+        correlation_id: u64,
+    },
+    /// Take a live snapshot; answer with [`ControlHandle::notify_snapshot_result`].
+    Snapshot {
+        request: WardenSnapshot,
+        client_id: u64,
+        correlation_id: u64,
+    },
+    /// Update the guest console terminal window size (`rows`, `cols`).
+    ConsoleResize { rows: u16, cols: u16 },
+}
+
+/// Wakeup callback invoked when a control command is queued or the server shuts down.
+pub type CommandWaker = Arc<dyn Fn() + Send + Sync>;
+
+/// Listening Unix domain socket control server for `rvisor-warden`.
+///
+/// Binds `--control-socket <path>` cleanly (never connecting out), serves
+/// framed [`WardenControlMessage`] requests across worker disconnects and
+/// reconnections, delivers runtime commands over a channel, and removes the
+/// socket path cleanly on drop.
+pub struct WardenControlServer {
+    socket_path: PathBuf,
+    shared: Arc<Shared>,
+    cmd_rx: Mutex<mpsc::Receiver<ControlCommand>>,
+    accept_thread: Mutex<Option<JoinHandle<()>>>,
+    socket_removed: AtomicBool,
+}
+
+impl WardenControlServer {
+    /// Bind a new listening Unix domain socket at `socket_path` with default settings.
+    pub fn bind(socket_path: impl AsRef<Path>) -> Result<Self, ControlError> {
+        Self::bind_with_config(socket_path, WardenControlConfig::default())
+    }
+
+    /// Bind a new listening Unix domain socket at `socket_path` with explicit configuration.
+    pub fn bind_with_config(
+        socket_path: impl AsRef<Path>,
+        config: WardenControlConfig,
+    ) -> Result<Self, ControlError> {
+        if config.max_clients == 0 {
+            return Err(ControlError::InvalidArgument(
+                "max_clients must be at least 1",
+            ));
+        }
+
+        let socket_path = socket_path.as_ref().to_path_buf();
+        let listener = bind_unix_listener(&socket_path)?;
+
+        if let Err(err) = listener.set_nonblocking(true) {
+            drop(listener);
+            let _ = fs::remove_file(&socket_path);
+            return Err(ControlError::Io(err));
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            config,
+            state: Mutex::new(ServerState {
+                shutdown: false,
+                pending_commands: 0,
+                admission_closed: false,
+                lifecycle: LifecycleState::Idle,
+                guest_ready: false,
+                last_terminate_corr_id: None,
+                lease_fence: None,
+                next_client_id: 1,
+                clients: HashMap::new(),
+                cmd_tx: Some(cmd_tx),
+                command_waker: None,
+            }),
+            terminate_requested: AtomicBool::new(false),
+            shutdown_mu: Mutex::new(false),
+            shutdown_cvar: Condvar::new(),
+            threads: Mutex::new(BackgroundThreads {
+                closed: false,
+                handles: Vec::new(),
+            }),
+        });
+
+        let accept_shared = Arc::clone(&shared);
+        let accept_handle = match thread::Builder::new()
+            .name("warden-ctrl-accept".into())
+            .spawn(move || accept_loop(listener, accept_shared))
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = fs::remove_file(&socket_path);
+                return Err(ControlError::Io(err));
+            }
+        };
+
+        Ok(Self {
+            socket_path,
+            shared,
+            cmd_rx: Mutex::new(cmd_rx),
+            accept_thread: Mutex::new(Some(accept_handle)),
+            socket_removed: AtomicBool::new(false),
+        })
+    }
+
+    /// Return the bound listening Unix socket path.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Return a cloneable [`ControlHandle`] for reporting lifecycle events from another thread.
+    pub fn handle(&self) -> ControlHandle {
+        ControlHandle::new(Arc::clone(&self.shared))
+    }
+
+    /// Return the current [`WardenStatus`] (`Idle`, `Running`, or `Exited`).
+    pub fn status(&self) -> WardenStatus {
+        self.handle().status()
+    }
+
+    /// See [`ControlHandle::terminate_requested`].
+    pub fn terminate_requested(&self) -> bool {
+        self.handle().terminate_requested()
+    }
+
+    /// Return the recorded [`ExitRecord`] once [`Self::notify_exited`] has been called.
+    pub fn exit_record(&self) -> Option<ExitRecord> {
+        self.handle().exit_record()
+    }
+
+    /// Return the monotonic [`LeaseFence`] anchored when `StartColdBoot` was received.
+    pub fn lease_fence(&self) -> Option<LeaseFence> {
+        self.handle().lease_fence()
+    }
+
+    /// Return the number of currently connected control clients.
+    pub fn connected_clients(&self) -> usize {
+        self.handle().connected_clients()
+    }
+
+    /// Block until the next [`ControlCommand`] arrives from a client, or return
+    /// [`ControlError::Shutdown`] if the server shuts down.
+    pub fn recv_command(&self) -> Result<ControlCommand, ControlError> {
+        let rx = self.cmd_rx.lock().unwrap_or_else(|e| e.into_inner());
+        rx.recv()
+            .map(|cmd| self.command_taken(cmd))
+            .map_err(|_| ControlError::Shutdown)
+    }
+
+    /// Block for up to `timeout` waiting for the next [`ControlCommand`].
+    ///
+    /// Returns `Ok(None)` if `timeout` elapses with no command, or
+    /// [`ControlError::Shutdown`] if the server shuts down.
+    pub fn recv_command_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<ControlCommand>, ControlError> {
+        let rx = self.cmd_rx.lock().unwrap_or_else(|e| e.into_inner());
+        match rx.recv_timeout(timeout) {
+            Ok(cmd) => Ok(Some(self.command_taken(cmd))),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(ControlError::Shutdown),
+        }
+    }
+
+    /// Non-blockingly poll for the next [`ControlCommand`].
+    pub fn try_recv_command(&self) -> Result<Option<ControlCommand>, ControlError> {
+        let rx = self.cmd_rx.lock().unwrap_or_else(|e| e.into_inner());
+        match rx.try_recv() {
+            Ok(cmd) => Ok(Some(self.command_taken(cmd))),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(ControlError::Shutdown),
+        }
+    }
+
+    fn command_taken(&self, cmd: ControlCommand) -> ControlCommand {
+        if matches!(
+            cmd,
+            ControlCommand::Exec { .. } | ControlCommand::Snapshot { .. }
+        ) {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending_commands -= 1;
+        }
+        cmd
+    }
+
+    /// Set or clear an optional wakeup callback invoked (outside internal locks) whenever
+    /// a new [`ControlCommand`] is queued or the server shuts down.
+    pub fn set_command_waker(&self, waker: Option<CommandWaker>) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.command_waker = waker;
+    }
+
+    /// See [`ControlHandle::close_admission`].
+    pub fn close_admission(&self) {
+        self.handle().close_admission();
+    }
+
+    /// Signal that the sandbox is live and reply [`WardenControlMessage::Ready`].
+    pub fn notify_ready(&self) -> Result<(), ControlError> {
+        self.handle().notify_ready()
+    }
+
+    /// Record guest application readiness and broadcast [`WardenControlMessage::GuestReady`].
+    pub fn notify_guest_ready(&self) -> Result<(), ControlError> {
+        self.handle().notify_guest_ready()
+    }
+
+    /// Signal that cold-boot startup failed before reaching [`WardenStatus::Running`].
+    pub fn notify_start_failed(
+        &self,
+        code: i32,
+        message: impl Into<String>,
+    ) -> Result<(), ControlError> {
+        self.handle().notify_start_failed(code, message)
+    }
+
+    /// Record the terminal [`ExitRecord`] and broadcast [`WardenControlMessage::Exited`]
+    /// to all currently connected clients.
+    pub fn notify_exited(&self, record: ExitRecord) -> Result<(), ControlError> {
+        self.handle().notify_exited(record)
+    }
+
+    /// Answer a [`ControlCommand::Snapshot`] on the client connection that asked for it.
+    pub fn notify_snapshot_result(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+        result: Result<WardenSnapshotCommitted, (i32, String)>,
+    ) -> Result<(), ControlError> {
+        self.handle()
+            .notify_snapshot_result(client_id, correlation_id, result)
+    }
+
+    /// Deliver the guest command's result exclusively to its originating connection.
+    pub fn notify_exec_result(
+        &self,
+        client_id: u64,
+        correlation_id: u64,
+        result: WardenExecResult,
+    ) -> Result<(), ControlError> {
+        self.handle()
+            .notify_exec_result(client_id, correlation_id, result)
+    }
+
+    /// Stop accepting new clients, close active client connections, join all
+    /// background threads, and remove the bound Unix socket path.
+    ///
+    /// Idempotent; also invoked automatically on [`Drop`].
+    pub fn shutdown(&self) {
+        let waker = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            state.cmd_tx = None;
+            for entry in state.clients.values() {
+                entry.conn.shutdown();
+            }
+            state.command_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+
+        {
+            let mut flag = self
+                .shared
+                .shutdown_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *flag = true;
+            self.shared.shutdown_cvar.notify_all();
+        }
+
+        // Join accept thread first so no additional connection threads can be spawned.
+        let accept_handle = self
+            .accept_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = accept_handle {
+            let _ = handle.join();
+        }
+
+        // Join all connection and broadcast threads without holding any lock.
+        let conn_handles = {
+            let mut threads = self
+                .shared
+                .threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            threads.closed = true;
+            std::mem::take(&mut threads.handles)
+        };
+        for handle in conn_handles {
+            let _ = handle.join();
+        }
+
+        if !self.socket_removed.swap(true, Ordering::AcqRel) {
+            let _ = fs::remove_file(&self.socket_path);
+        }
+    }
+}
+
+impl Drop for WardenControlServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
