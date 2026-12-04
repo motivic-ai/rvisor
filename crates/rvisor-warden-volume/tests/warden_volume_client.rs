@@ -181,6 +181,12 @@ struct MockVolumeState {
     disconnect_after_apply: usize,
     /// Optional delay inside `Rename` and `PublishDirBatch` to stress concurrent interleaving.
     rename_delay: Option<Duration>,
+    /// Optional cap on extents returned per `Getattr` / `LeaseGranted` / `GetExtents` page.
+    max_extents_per_page: Option<usize>,
+    /// Optional queued fault/override responses for `GetExtents`.
+    get_extents_overrides: VecDeque<Result<VolumeResponse, VolumeClientError>>,
+    /// When true, `Lock` replies set `extent_versions_truncated = true` with empty `extent_versions`.
+    force_lock_extent_versions_truncated: bool,
 }
 
 impl MockVolumeState {
@@ -225,6 +231,27 @@ impl MockVolumeState {
             disconnect_before_apply: 0,
             disconnect_after_apply: 0,
             rename_delay: None,
+            max_extents_per_page: None,
+            get_extents_overrides: VecDeque::new(),
+            force_lock_extent_versions_truncated: false,
+        }
+    }
+
+    fn slice_extent_page(
+        extents: &BTreeMap<u64, Extent>,
+        after_offset: Option<u64>,
+        max_per_page: Option<usize>,
+    ) -> (Vec<Extent>, bool) {
+        let mut iter = extents
+            .values()
+            .filter(|e| after_offset.is_none_or(|off| e.file_offset > off));
+        match max_per_page {
+            Some(cap) if cap > 0 => {
+                let page: Vec<Extent> = iter.by_ref().take(cap).cloned().collect();
+                let has_more = iter.next().is_some();
+                (page, has_more)
+            }
+            _ => (iter.cloned().collect(), false),
         }
     }
 
@@ -785,9 +812,35 @@ impl MockVolumeServer {
                     .inodes
                     .get(&inode)
                     .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                let (extents, has_more_extents) =
+                    MockVolumeState::slice_extent_page(&n.extents, None, st.max_extents_per_page);
                 Ok(VolumeResponse::Getattr {
                     attr: n.attr.clone(),
-                    extents: n.extents.values().cloned().collect(),
+                    extents,
+                    has_more_extents,
+                })
+            }
+            VolumeRequest::GetExtents {
+                inode,
+                after_offset,
+                ..
+            } => {
+                if let Some(ov) = st.get_extents_overrides.pop_front() {
+                    return ov;
+                }
+                let n = st
+                    .inodes
+                    .get(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                let (extents, has_more) = MockVolumeState::slice_extent_page(
+                    &n.extents,
+                    after_offset,
+                    st.max_extents_per_page,
+                );
+                Ok(VolumeResponse::Extents {
+                    size: n.attr.size,
+                    extents,
+                    has_more,
                 })
             }
             VolumeRequest::Setattr {
@@ -1144,11 +1197,16 @@ impl MockVolumeServer {
                     && existing.mode == mode
                 {
                     let node = &st.inodes[&inode];
+                    let (extents, has_more_extents) = MockVolumeState::slice_extent_page(
+                        &node.extents,
+                        None,
+                        st.max_extents_per_page,
+                    );
                     return Ok(VolumeResponse::LeaseGranted {
                         epoch: existing.epoch,
-                        extent_versions: MockVolumeState::extent_versions_list(&node.extents),
                         size: node.attr.size,
-                        extents: node.extents.values().cloned().collect(),
+                        extents,
+                        has_more_extents,
                     });
                 }
                 let epoch = st.next_lease_epoch;
@@ -1162,11 +1220,16 @@ impl MockVolumeServer {
                     },
                 );
                 let node = &st.inodes[&inode];
+                let (extents, has_more_extents) = MockVolumeState::slice_extent_page(
+                    &node.extents,
+                    None,
+                    st.max_extents_per_page,
+                );
                 Ok(VolumeResponse::LeaseGranted {
                     epoch,
-                    extent_versions: MockVolumeState::extent_versions_list(&node.extents),
                     size: node.attr.size,
-                    extents: node.extents.values().cloned().collect(),
+                    extents,
+                    has_more_extents,
                 })
             }
             VolumeRequest::ReleaseLease { inode, epoch } => {
@@ -1257,11 +1320,17 @@ impl MockVolumeServer {
                     .get_mut(&inode)
                     .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
                 let result = node.locks.lock(owner, kind, start, len);
-                let extent_versions = MockVolumeState::extent_versions_list(&node.extents);
+                let (extent_versions, extent_versions_truncated) =
+                    if st.force_lock_extent_versions_truncated {
+                        (Vec::new(), true)
+                    } else {
+                        (MockVolumeState::extent_versions_list(&node.extents), false)
+                    };
                 Ok(VolumeResponse::Lock {
                     result,
                     revalidated_size: node.attr.size,
                     extent_versions,
+                    extent_versions_truncated,
                 })
             }
             VolumeRequest::HandoverLocks {
@@ -3032,8 +3101,8 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
         VolumeFrameHeader, VolumeMessage, WireVolumeError, negotiate_volume_version,
     };
 
-    assert_eq!(MIN_VOLUME_PROTO_VERSION, 5);
-    assert_eq!(VOLUME_PROTO_VERSION, 5);
+    assert_eq!(MIN_VOLUME_PROTO_VERSION, 6);
+    assert_eq!(VOLUME_PROTO_VERSION, 6);
     assert_eq!(
         negotiate_volume_version(MIN_VOLUME_PROTO_VERSION, VOLUME_PROTO_VERSION),
         Some(VOLUME_PROTO_VERSION)
@@ -3042,7 +3111,8 @@ fn wire_protocol_roundtrip_and_malformed_frame_rejection() {
     assert_eq!(negotiate_volume_version(2, 2), None);
     assert_eq!(negotiate_volume_version(3, 3), None);
     assert_eq!(negotiate_volume_version(4, 4), None);
-    assert_eq!(negotiate_volume_version(6, 2), None);
+    assert_eq!(negotiate_volume_version(5, 5), None);
+    assert_eq!(negotiate_volume_version(7, 2), None);
     assert_eq!(negotiate_volume_version(99, 100), None);
 
     let blob_id = BlobId::new(
@@ -6708,9 +6778,9 @@ fn reconnect_replayed_acquire_does_not_overwrite_newer_tracked_epoch() {
         .acquire_file_override_responses
         .push_back(VolumeResponse::LeaseGranted {
             epoch: e1,
-            extent_versions: Vec::new(),
             size: 0,
             extents: Vec::new(),
+            has_more_extents: false,
         });
     let rec = mount.reconnect(PlacementEpoch(2)).unwrap();
     assert!(rec.replayed.iter().any(|(_, r)| matches!(
@@ -16560,4 +16630,257 @@ fn concurrent_failing_opens_on_uncached_inode_release_orphaned_session_epoch() {
         !srv.has_file_lease(f.inode, JobId::new(1, 1)),
         "service must not retain an orphaned file lease after both opens fail"
     );
+}
+
+#[test]
+fn extent_pagination_getattr_and_acquire_lease_reassemble_all_pages() {
+    let srv = MockVolumeServer::new(490);
+    let blobs = MockBlobStore::new();
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(490, JobId::new(1, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(490, JobId::new(2, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let f = mount_a
+        .create(ROOT_INODE, "paged.bin", 0o644, 0, 0)
+        .unwrap();
+    let hw = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    for i in 0..10usize {
+        mount_a
+            .write(hw, (i as u64) * 8192, &[(i as u8) + 1; 4096])
+            .unwrap();
+    }
+    mount_a.publish_dirty(f.inode).unwrap();
+    mount_a.close(hw).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    // Force small 3-extent pages -> 10 extents require 1 initial reply + 3 GetExtents RPCs.
+    srv.state.lock().unwrap().max_extents_per_page = Some(3);
+    srv.state.lock().unwrap().rpc_log.clear();
+
+    // 1. Read-only open exercises Getattr + GetExtents pagination.
+    let hr = mount_b.open(f.inode, OpenFlags::READ_ONLY).unwrap();
+    for i in 0..10usize {
+        let got = mount_b.read(hr, (i as u64) * 8192, 4096).unwrap();
+        assert_eq!(got, vec![(i as u8) + 1; 4096], "page {i} mismatch");
+    }
+    let get_extents_ro = srv
+        .state
+        .lock()
+        .unwrap()
+        .rpc_log
+        .iter()
+        .filter(|r| matches!(r.request, VolumeRequest::GetExtents { .. }))
+        .count();
+    assert_eq!(get_extents_ro, 3);
+    mount_b.close(hr).unwrap();
+
+    // 2. Write open exercises AcquireLease + GetExtents pagination.
+    srv.state.lock().unwrap().rpc_log.clear();
+    let hbw = mount_b.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    let get_extents_rw = srv
+        .state
+        .lock()
+        .unwrap()
+        .rpc_log
+        .iter()
+        .filter(|r| matches!(r.request, VolumeRequest::GetExtents { .. }))
+        .count();
+    assert_eq!(get_extents_rw, 3);
+    assert_eq!(mount_b.read(hbw, 9 * 8192, 4096).unwrap(), vec![10u8; 4096]);
+    mount_b.close(hbw).unwrap();
+    mount_b.release_idle_leases().unwrap();
+}
+
+#[test]
+fn acquire_lease_mid_pagination_error_releases_newly_granted_lease() {
+    let srv = MockVolumeServer::new(491);
+    let blobs = MockBlobStore::new();
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(491, JobId::new(1, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(491, JobId::new(2, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let f = mount_a
+        .create(ROOT_INODE, "midfail.bin", 0o644, 0, 0)
+        .unwrap();
+    let hw = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    for i in 0..5usize {
+        mount_a.write(hw, (i as u64) * 8192, &[0x55; 4096]).unwrap();
+    }
+    mount_a.publish_dirty(f.inode).unwrap();
+    mount_a.close(hw).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.max_extents_per_page = Some(2);
+        st.get_extents_overrides
+            .push_back(Err(VolumeClientError::PermissionDenied(
+                "injected GetExtents failure".into(),
+            )));
+    }
+
+    let err = mount_b
+        .open(f.inode, OpenFlags::EXCLUSIVE_WRITE)
+        .expect_err("mid-pagination GetExtents failure must fail open");
+    assert!(matches!(err, VolumeClientError::PermissionDenied(_)));
+    assert!(
+        !mount_b.may_hold_any_lease(),
+        "mount_b must release newly acquired lease when continuation GetExtents fails"
+    );
+    assert!(
+        !srv.has_file_lease(f.inode, JobId::new(2, 1)),
+        "service must not keep an orphaned file lease after mid-pagination failure"
+    );
+}
+
+#[test]
+fn extent_pagination_rejects_malformed_empty_or_non_ascending_pages() {
+    let srv = MockVolumeServer::new(492);
+    let blobs = MockBlobStore::new();
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(492, JobId::new(1, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(492, JobId::new(2, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let f = mount_a
+        .create(ROOT_INODE, "malformed.bin", 0o644, 0, 0)
+        .unwrap();
+    let hw = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    for i in 0..4usize {
+        mount_a.write(hw, (i as u64) * 8192, &[0x33; 4096]).unwrap();
+    }
+    mount_a.publish_dirty(f.inode).unwrap();
+    mount_a.close(hw).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    let first_ext = srv.state.lock().unwrap().inodes[&f.inode]
+        .extents
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+
+    // 1. Empty page with has_more=true fails closed.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.max_extents_per_page = Some(2);
+        st.get_extents_overrides
+            .push_back(Ok(VolumeResponse::Extents {
+                size: 4 * 8192,
+                extents: Vec::new(),
+                has_more: true,
+            }));
+    }
+    let err1 = mount_b
+        .open(f.inode, OpenFlags::READ_ONLY)
+        .expect_err("empty page with has_more=true must fail closed");
+    assert!(matches!(err1, VolumeClientError::InconsistentState(_)));
+
+    // 2. Non-ascending offset (repeats offset 0 after page 1 ended at 8192) fails closed.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.get_extents_overrides
+            .push_back(Ok(VolumeResponse::Extents {
+                size: 4 * 8192,
+                extents: vec![first_ext],
+                has_more: false,
+            }));
+    }
+    let err2 = mount_b
+        .open(f.inode, OpenFlags::READ_ONLY)
+        .expect_err("non-ascending extent offset must fail closed");
+    assert!(matches!(err2, VolumeClientError::InconsistentState(_)));
+}
+
+#[test]
+fn lock_extent_versions_truncated_triggers_paginated_getattr_refresh() {
+    let srv = MockVolumeServer::new(493);
+    let blobs = MockBlobStore::new();
+    let mount_a = SharedVolumeMount::mount(
+        MountConfig::new(493, JobId::new(1, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+    let mount_b = SharedVolumeMount::mount(
+        MountConfig::new(493, JobId::new(2, 1), PlacementEpoch(1)),
+        Arc::clone(&srv),
+        Arc::clone(&blobs),
+        Arc::clone(&blobs),
+    )
+    .unwrap();
+
+    let f = mount_a
+        .create(ROOT_INODE, "lock_trunc.bin", 0o644, 0, 0)
+        .unwrap();
+    let hwa = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    for i in 0..6usize {
+        mount_a
+            .write(hwa, (i as u64) * 8192, &[0x11; 4096])
+            .unwrap();
+    }
+    mount_a.publish_dirty(f.inode).unwrap();
+    mount_a.close(hwa).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    // mount_b caches old bytes via READ_ONLY open.
+    let hrb = mount_b.open(f.inode, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(mount_b.read(hrb, 5 * 8192, 4096).unwrap(), vec![0x11; 4096]);
+
+    // mount_a updates the tail extent without changing file size.
+    let hwa2 = mount_a.open(f.inode, OpenFlags::EXCLUSIVE_WRITE).unwrap();
+    mount_a.write(hwa2, 5 * 8192, &[0x99; 4096]).unwrap();
+    mount_a.publish_dirty(f.inode).unwrap();
+    mount_a.close(hwa2).unwrap();
+    mount_a.release_idle_leases().unwrap();
+
+    // Force Lock to report `extent_versions_truncated = true` AND paginate Getattr at 2 extents/page.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.force_lock_extent_versions_truncated = true;
+        st.max_extents_per_page = Some(2);
+    }
+    assert_eq!(
+        mount_b
+            .lock(f.inode, 1, LockKind::Shared, 0, 0)
+            .expect("lock with truncated extent_versions"),
+        LockResult::Acquired
+    );
+    // mount_b must have refreshed all 6 extents via paginated Getattr + GetExtents and see 0x99!
+    assert_eq!(mount_b.read(hrb, 5 * 8192, 4096).unwrap(), vec![0x99; 4096]);
+    mount_b.unlock(f.inode, 1, 0, 0).unwrap();
+    mount_b.close(hrb).unwrap();
 }

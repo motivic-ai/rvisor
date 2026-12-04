@@ -1610,15 +1610,15 @@ fn raft_sm_undecodable_record_does_not_advance_applied_index_and_poisons_node() 
 }
 
 #[test]
-fn snapshot_legacy_versions_refused_and_v6_validates_session_volume_and_tenant() {
+fn snapshot_legacy_versions_refused_and_v7_validates_session_volume_and_tenant() {
     assert_eq!(
-        VOLUME_RAFT_SNAPSHOT_VERSION, 6,
-        "RVVR snapshot version must be 6"
+        VOLUME_RAFT_SNAPSHOT_VERSION, 7,
+        "RVVR snapshot version must be 7"
     );
 
-    // 1. Valid CRC32C v1..v5 RVVR snapshots must be refused cleanly on restore_from_bytes,
+    // 1. Valid CRC32C v1..v6 RVVR snapshots must be refused cleanly on restore_from_bytes,
     //    StateMachine::restore_snapshot (InstallSnapshot path), and RaftNode::spawn.
-    for legacy_ver in [1u16, 2u16, 3u16, 4u16, 5u16] {
+    for legacy_ver in [1u16, 2u16, 3u16, 4u16, 5u16, 6u16] {
         let legacy_snap = build_empty_legacy_rvvr_snapshot(legacy_ver, 5, 1);
         let mut sm = VolumeRaftStateMachine::new();
         let err = sm

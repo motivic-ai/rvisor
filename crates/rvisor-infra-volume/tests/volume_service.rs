@@ -360,12 +360,14 @@ fn close_to_open_recall_stale_epoch_and_shared_mmap_rules() {
     {
         VolumeResponse::LeaseGranted {
             epoch,
-            extent_versions,
             size,
+            extents,
             ..
         } => {
             assert_eq!(size, 4096);
-            assert_eq!(extent_versions, vec![(0, 2)]);
+            let versions: Vec<(u64, u64)> =
+                extents.iter().map(|e| (e.file_offset, e.version)).collect();
+            assert_eq!(versions, vec![(0, 2)]);
             epoch
         }
         other => panic!("unexpected: {other:?}"),
@@ -6517,4 +6519,151 @@ fn poll_recalls_is_idempotent_until_lease_released_downgraded_or_revoked() {
 
     clock.advance_ms(cfg.recall_silence_ms + 1);
     assert!(poll_rpc(sess_a, job(1)).is_empty());
+}
+
+#[test]
+fn get_extents_pagination_and_inline_page_budget_on_service() {
+    let dir = TempDir::new("get-extents-page");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let (store, _log, svc) = make_service(&dir, clock, None, VolumeServiceConfig::default());
+    let vol = 799;
+    svc.create_volume(vol, VolumeConfig::default()).unwrap();
+    let (sess, _, _) = svc
+        .open_session(vol, 0, job(1), PlacementEpoch(1), vec![])
+        .unwrap();
+
+    let ino = match call(
+        &svc,
+        sess,
+        1,
+        VolumeRequest::Create {
+            parent: ROOT_INODE,
+            name: "sparse_paged.bin".into(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            exclusive: true,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Attr { attr } => attr.inode,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let ep = match call(
+        &svc,
+        sess,
+        2,
+        VolumeRequest::AcquireLease {
+            inode: ino,
+            mode: LeaseMode::Exclusive,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::LeaseGranted { epoch, .. } => epoch,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let (blob_id, _) = store.put_data(&[0xAA; 4096]).unwrap();
+    let total_extents = 2_000usize;
+    let mut seq = 3u64;
+    for chunk_start in (0..total_extents).step_by(500) {
+        let chunk_end = (chunk_start + 500).min(total_extents);
+        let deltas: Vec<ExtentDelta> = (chunk_start..chunk_end)
+            .map(|i| ExtentDelta {
+                file_offset: (i as u64) * 8192,
+                len: 4096,
+                backing: ExtentBacking::Blob(BlobSlice {
+                    blob_id,
+                    offset: 0,
+                    len: 4096,
+                }),
+            })
+            .collect();
+        call(
+            &svc,
+            sess,
+            seq,
+            VolumeRequest::Publish {
+                inode: ino,
+                lease_epoch: ep,
+                deltas,
+                mtime_unix_ms: 100,
+                expected_base_versions: None,
+            },
+        )
+        .unwrap();
+        seq += 1;
+    }
+
+    // 1. Getattr paginates automatically within DEFAULT_EXTENT_PAGE_BYTES (112 KiB).
+    let (mut collected, mut has_more) =
+        match call(&svc, sess, seq, VolumeRequest::Getattr { inode: ino }).unwrap() {
+            VolumeResponse::Getattr {
+                extents,
+                has_more_extents,
+                ..
+            } => {
+                assert!(has_more_extents);
+                assert!(extents.len() < total_extents);
+                (extents, has_more_extents)
+            }
+            other => panic!("unexpected: {other:?}"),
+        };
+    seq += 1;
+    while has_more {
+        let after = collected.last().unwrap().file_offset;
+        match call(
+            &svc,
+            sess,
+            seq,
+            VolumeRequest::GetExtents {
+                inode: ino,
+                after_offset: Some(after),
+                max_bytes: 0,
+            },
+        )
+        .unwrap()
+        {
+            VolumeResponse::Extents {
+                extents,
+                has_more: more,
+                ..
+            } => {
+                collected.extend(extents);
+                has_more = more;
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        seq += 1;
+    }
+    assert_eq!(collected.len(), total_extents);
+    for (i, ext) in collected.iter().enumerate() {
+        assert_eq!(ext.file_offset, (i as u64) * 8192);
+    }
+
+    // 2. Explicit small `max_bytes` on GetExtents returns tightly bounded pages (2 * 66 = 132 B).
+    match call(
+        &svc,
+        sess,
+        seq,
+        VolumeRequest::GetExtents {
+            inode: ino,
+            after_offset: None,
+            max_bytes: 132,
+        },
+    )
+    .unwrap()
+    {
+        VolumeResponse::Extents {
+            extents, has_more, ..
+        } => {
+            assert_eq!(extents.len(), 2);
+            assert!(has_more);
+            assert_eq!(extents[0].file_offset, 0);
+            assert_eq!(extents[1].file_offset, 8192);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
 }

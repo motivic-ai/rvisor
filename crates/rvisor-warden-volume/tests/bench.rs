@@ -156,6 +156,28 @@ impl BenchService {
                 Ok(VolumeResponse::Getattr {
                     attr: n.attr.clone(),
                     extents: n.extents.values().cloned().collect(),
+                    has_more_extents: false,
+                })
+            }
+            VolumeRequest::GetExtents {
+                inode,
+                after_offset,
+                ..
+            } => {
+                let n = st
+                    .inodes
+                    .get(&inode)
+                    .ok_or_else(|| VolumeClientError::NotFound(format!("inode {inode}")))?;
+                let extents = n
+                    .extents
+                    .values()
+                    .filter(|e| after_offset.is_none_or(|off| e.file_offset > off))
+                    .cloned()
+                    .collect();
+                Ok(VolumeResponse::Extents {
+                    size: n.attr.size,
+                    extents,
+                    has_more: false,
                 })
             }
             VolumeRequest::Create {
@@ -246,13 +268,9 @@ impl BenchService {
                 let n = &st.inodes[&inode];
                 Ok(VolumeResponse::LeaseGranted {
                     epoch,
-                    extent_versions: n
-                        .extents
-                        .values()
-                        .map(|e| (e.file_offset, e.version))
-                        .collect(),
                     size: n.attr.size,
                     extents: n.extents.values().cloned().collect(),
+                    has_more_extents: false,
                 })
             }
             VolumeRequest::ReleaseLease { inode, .. } => {
@@ -330,6 +348,7 @@ impl BenchService {
                     result,
                     revalidated_size: n.attr.size,
                     extent_versions: vers,
+                    extent_versions_truncated: false,
                 })
             }
             VolumeRequest::AcquireDirLease {

@@ -1806,6 +1806,7 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                         Ok(res) => res,
                         Err(err) => {
                             drop(acquire_guard);
+                            let _ = self.release_file_lease_guarded(inode, None, false, true);
                             let _ = self.maybe_release_idle_lease(inode);
                             return Err(err);
                         }
@@ -2094,7 +2095,14 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 self.config.job_id,
             )?;
             let (mode, epoch, size, extents) =
-                self.acquire_write_lease(inode, None, &acquire_guard)?;
+                match self.acquire_write_lease(inode, None, &acquire_guard) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        drop(acquire_guard);
+                        let _ = self.release_file_lease_guarded(inode, None, false, true);
+                        return Err(err);
+                    }
+                };
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.inodes.get_mut(&inode) {
                 if entry.lease.is_some_and(|l| l.recalling && l.epoch >= epoch) {
@@ -2447,17 +2455,25 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             start,
             len,
         })?;
-        let (result, revalidated_size, extent_versions) = match resp {
+        let (result, revalidated_size, extent_versions, extent_versions_truncated) = match resp {
             VolumeResponse::Lock {
                 result,
                 revalidated_size,
                 extent_versions,
-            } => (result, revalidated_size, extent_versions),
+                extent_versions_truncated,
+            } => (
+                result,
+                revalidated_size,
+                extent_versions,
+                extent_versions_truncated,
+            ),
             _ => return Err(VolumeClientError::UnexpectedResponse("Lock")),
         };
 
         if result == LockResult::Acquired {
-            let needs_refresh = {
+            let needs_refresh = if extent_versions_truncated {
+                true
+            } else {
                 let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 match cache.inodes.get_mut(&inode) {
                     Some(entry) => entry.revalidate_versions(revalidated_size, &extent_versions),
@@ -3458,11 +3474,72 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
         }
     }
 
+    fn fetch_remaining_extents(
+        &self,
+        inode: InodeId,
+        mut extents: Vec<Extent>,
+        mut size: u64,
+        mut has_more: bool,
+    ) -> Result<(u64, Vec<Extent>), VolumeClientError> {
+        while has_more {
+            let Some(after_offset) = extents.last().map(|e| e.file_offset) else {
+                return Err(VolumeClientError::InconsistentState(
+                    "extent pagination returned empty page with has_more=true".into(),
+                ));
+            };
+            let resp = self.rpc(VolumeRequest::GetExtents {
+                inode,
+                after_offset: Some(after_offset),
+                max_bytes: 0,
+            })?;
+            let (page_size, page, next_has_more) = match resp {
+                VolumeResponse::Extents {
+                    size,
+                    extents,
+                    has_more,
+                } => (size, extents, has_more),
+                _ => return Err(VolumeClientError::UnexpectedResponse("Extents")),
+            };
+            if page.is_empty() && next_has_more {
+                return Err(VolumeClientError::InconsistentState(
+                    "GetExtents returned empty page with has_more=true".into(),
+                ));
+            }
+            let mut prev = after_offset;
+            for ext in &page {
+                if ext.file_offset <= prev {
+                    return Err(VolumeClientError::InconsistentState(format!(
+                        "GetExtents page offset {} is not strictly ascending above {prev}",
+                        ext.file_offset
+                    )));
+                }
+                prev = ext.file_offset;
+            }
+            size = page_size;
+            extents.extend(page);
+            has_more = next_has_more;
+        }
+        extents.retain(|e| e.file_offset < size);
+        Ok((size, extents))
+    }
+
     fn fetch_getattr(&self, inode: InodeId) -> Result<(InodeAttr, Vec<Extent>), VolumeClientError> {
         let resp = self.rpc(VolumeRequest::Getattr { inode })?;
-        match resp {
-            VolumeResponse::Getattr { attr, extents } => Ok((attr, extents)),
-            _ => Err(VolumeClientError::UnexpectedResponse("Getattr")),
+        let (mut attr, extents, has_more_extents) = match resp {
+            VolumeResponse::Getattr {
+                attr,
+                extents,
+                has_more_extents,
+            } => (attr, extents, has_more_extents),
+            _ => return Err(VolumeClientError::UnexpectedResponse("Getattr")),
+        };
+        if has_more_extents {
+            let (size, all_extents) =
+                self.fetch_remaining_extents(inode, extents, attr.size, true)?;
+            attr.size = size;
+            Ok((attr, all_extents))
+        } else {
+            Ok((attr, extents))
         }
     }
 
@@ -3540,8 +3617,8 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                 epoch,
                 size,
                 extents,
-                ..
-            }) => Ok((mode, epoch, size, extents)),
+                has_more_extents,
+            }) => Ok((mode, epoch, size, extents, has_more_extents)),
             Ok(VolumeResponse::LeasePendingRecall { holder_job_id }) => {
                 Err(VolumeClientError::LeasePendingRecall {
                     inode,
@@ -3558,10 +3635,16 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
             Err(err) => Err(err),
         };
         match res {
-            Ok((granted_mode, epoch, size, extents)) => {
+            Ok((granted_mode, epoch, size, extents, has_more_extents)) => {
                 self.session.track_file_lease(inode, granted_mode, epoch);
                 self.clear_possible_orphan_on_acquire(target, observed_seq);
-                Ok((granted_mode, epoch, size, extents))
+                if has_more_extents {
+                    let (final_size, all_extents) =
+                        self.fetch_remaining_extents(inode, extents, size, true)?;
+                    Ok((granted_mode, epoch, final_size, all_extents))
+                } else {
+                    Ok((granted_mode, epoch, size, extents))
+                }
             }
             Err(err) => {
                 if dropped_after_disconnect || err.acquire_may_have_been_applied() {
@@ -3749,7 +3832,14 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                     self.config.job_id,
                 )?;
                 let (mode, ep, _size, extents) =
-                    self.acquire_write_lease(inode, None, &acquire_guard)?;
+                    match self.acquire_write_lease(inode, None, &acquire_guard) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            drop(acquire_guard);
+                            let _ = self.release_file_lease_guarded(inode, None, false, true);
+                            return Err(err);
+                        }
+                    };
                 acquired_ephemeral_lease = true;
 
                 // Fast check against server extent versions returned by AcquireLease before
@@ -4309,7 +4399,9 @@ impl<T: VolumeTransport, U: BlobUploader, R: BlobReader> SharedVolumeMount<T, U,
                             {
                                 Some(ep)
                             }
-                            (None, Some(l)) if !l.recalling => Some(l.epoch),
+                            (None, Some(l)) if !require_uninstalled_lease && !l.recalling => {
+                                Some(l.epoch)
+                            }
                             (None, None) => self.session.tracked_file_lease_epoch(inode),
                             _ => None,
                         }

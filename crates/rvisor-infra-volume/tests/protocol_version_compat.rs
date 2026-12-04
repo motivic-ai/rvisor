@@ -44,10 +44,11 @@ impl Drop for TempDir {
 
 #[test]
 fn rvvm_version_window_and_frame_codec_boundaries() {
-    // Document current version floor v5 (v1 through v4 refused with no compatibility branch).
-    assert_eq!(MIN_VOLUME_PROTO_VERSION, 5);
-    assert_eq!(VOLUME_PROTO_VERSION, 5);
-    assert!(is_supported_volume_version(5));
+    // Document current version floor v6 (v1 through v5 refused with no compatibility branch).
+    assert_eq!(MIN_VOLUME_PROTO_VERSION, 6);
+    assert_eq!(VOLUME_PROTO_VERSION, 6);
+    assert!(is_supported_volume_version(6));
+    assert!(!is_supported_volume_version(5));
     assert!(!is_supported_volume_version(4));
     assert!(!is_supported_volume_version(3));
     assert!(!is_supported_volume_version(2));
@@ -55,10 +56,11 @@ fn rvvm_version_window_and_frame_codec_boundaries() {
     assert!(!is_supported_volume_version(0));
     assert!(!is_supported_volume_version(VOLUME_PROTO_VERSION + 1));
 
-    // Negotiation window checks (current N=5, overlapping future range, legacy versions, ancient 0, future N+1, inverted).
-    assert_eq!(negotiate_volume_version(5, 5), Some(5));
-    assert_eq!(negotiate_volume_version(5, 6), Some(5));
-    assert_eq!(negotiate_volume_version(4, 5), Some(5));
+    // Negotiation window checks (current N=6, overlapping future range, legacy versions, ancient 0, future N+1, inverted).
+    assert_eq!(negotiate_volume_version(6, 6), Some(6));
+    assert_eq!(negotiate_volume_version(6, 7), Some(6));
+    assert_eq!(negotiate_volume_version(5, 6), Some(6));
+    assert_eq!(negotiate_volume_version(5, 5), None);
     assert_eq!(negotiate_volume_version(4, 4), None);
     assert_eq!(negotiate_volume_version(3, 3), None);
     assert_eq!(negotiate_volume_version(1, 2), None);
@@ -69,7 +71,7 @@ fn rvvm_version_window_and_frame_codec_boundaries() {
         negotiate_volume_version(VOLUME_PROTO_VERSION + 1, VOLUME_PROTO_VERSION + 2),
         None
     );
-    assert_eq!(negotiate_volume_version(6, 5), None);
+    assert_eq!(negotiate_volume_version(7, 6), None);
 
     // Frame encoder rejects unsupported versions cleanly (0, legacy versions, and future N+1).
     let hello = VolumeMessage::Hello {
@@ -141,6 +143,13 @@ fn rvvm_version_window_and_frame_codec_boundaries() {
         Err(WireError::UnsupportedVersion(4))
     ));
 
+    let mut v5_hdr = valid_hdr;
+    v5_hdr[4..6].copy_from_slice(&5u16.to_le_bytes());
+    assert!(matches!(
+        VolumeFrameHeader::decode(&v5_hdr),
+        Err(WireError::UnsupportedVersion(5))
+    ));
+
     let mut v_future_hdr = valid_hdr;
     v_future_hdr[4..6].copy_from_slice(&(VOLUME_PROTO_VERSION + 1).to_le_bytes());
     assert!(matches!(
@@ -188,8 +197,9 @@ fn rvvm_live_server_negotiation_rejects_incompatible_versions_and_stays_healthy(
         (2u16, 2u16, 14u64),
         (3u16, 3u16, 17u64),
         (4u16, 4u16, 18u64),
+        (5u16, 5u16, 19u64),
         (VOLUME_PROTO_VERSION + 1, VOLUME_PROTO_VERSION + 2, 11u64),
-        (5u16, 4u16, 12u64),
+        (6u16, 5u16, 12u64),
     ] {
         let mut raw = TcpStream::connect(addr).expect("connect raw tcp");
         raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -218,7 +228,7 @@ fn rvvm_live_server_negotiation_rejects_incompatible_versions_and_stays_healthy(
     }
 
     // 3. Raw frame with unsupported header version (0, legacy versions, and N+1) is rejected without crashing server.
-    for bad_ver in [0u16, 1u16, 2u16, 3u16, 4u16, VOLUME_PROTO_VERSION + 1] {
+    for bad_ver in [0u16, 1u16, 2u16, 3u16, 4u16, 5u16, VOLUME_PROTO_VERSION + 1] {
         let mut raw = TcpStream::connect(addr).expect("connect raw tcp");
         raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut frame = [0u8; VolumeFrameHeader::WIRE_LEN + 4];

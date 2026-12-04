@@ -291,9 +291,8 @@ fn classify_outbound_frame(frame: &[u8]) -> OutboundVolumeFrame {
             | VolumeRequest::ReleaseDirLease { .. }
             | VolumeRequest::PublishDirBatch { .. }
             | VolumeRequest::ReportRecallProgress { .. }
-            | VolumeRequest::CheckWritableSharedMmap { .. } => {
-                OutboundVolumeFrame::SessionOp(session_id)
-            }
+            | VolumeRequest::CheckWritableSharedMmap { .. }
+            | VolumeRequest::GetExtents { .. } => OutboundVolumeFrame::SessionOp(session_id),
         },
         _ => OutboundVolumeFrame::Other,
     }

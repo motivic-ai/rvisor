@@ -1906,14 +1906,10 @@ fn oversized_extents_publish_and_readback_through_pager_relay() {
     mount_a.close(h_sl).unwrap();
     mount_a.release_idle_leases().unwrap();
 
-    // Verify all 2,200 sparse extents + trailing size on the real VolumeService and read back
-    // every extent's bytes through the real PagerDaemon blob store. (A 2,200-extent Getattr /
-    // LeaseGranted reply itself exceeds the 120 KiB relay reply ceiling, tracked separately.)
-    let verify_pager_blobs = PagerBlobBridge {
-        client: Arc::new(Mutex::new(
-            PagerClient::connect_unix(job_b, &pager_sock).unwrap(),
-        )),
-    };
+    // Verify via direct Getattr that pagination actually triggers (has_more_extents == true),
+    // and read back the ENTIRE 2,200-extent sparse file through `mount_b` over the real 120 KiB
+    // PagerDaemon relay — exercising both `Getattr` + `GetExtents` (READ_ONLY) and `AcquireLease`
+    // + `GetExtents` (EXCLUSIVE_WRITE) pagination end-to-end!
     let mut admin_session_client = VolumeClient::connect_tcp(vol_addr).unwrap();
     let admin_sid = match admin_session_client
         .call(
@@ -1934,36 +1930,88 @@ fn oversized_extents_publish_and_readback_through_pager_relay() {
         other => panic!("unexpected OpenSession response: {other:?}"),
     };
     let mut admin_seq = 2u64;
-    let mut verify_sparse_inode = |inode: u64, expected_size: u64, modulus: usize| {
-        let (attr, extents) = match admin_session_client
+    let mut assert_paginated_on_service = |inode: u64, expected_size: u64| {
+        match admin_session_client
             .call(admin_sid, admin_seq, VolumeRequest::Getattr { inode })
             .unwrap()
         {
-            VolumeResponse::Getattr { attr, extents } => (attr, extents),
+            VolumeResponse::Getattr {
+                attr,
+                extents,
+                has_more_extents,
+            } => {
+                assert_eq!(attr.size, expected_size);
+                assert!(
+                    has_more_extents,
+                    "2,200-extent file must paginate Getattr within the 120 KiB relay budget"
+                );
+                assert!(extents.len() < num_pages);
+            }
             other => panic!("unexpected Getattr response: {other:?}"),
-        };
+        }
         admin_seq += 1;
-        assert_eq!(attr.size, expected_size);
-        assert_eq!(extents.len(), num_pages);
-        for (i, ext) in extents.iter().enumerate() {
-            assert_eq!(ext.file_offset, (i as u64) * 8192);
-            assert_eq!(ext.len, 4096);
-            match &ext.backing {
-                rvisor_infra_volume::proto::ExtentBacking::Blob(slice) => {
-                    let data = verify_pager_blobs
-                        .read_extent(&slice.blob_id, slice.offset, slice.len)
-                        .unwrap();
-                    assert_eq!(
-                        data,
-                        vec![(i % modulus) as u8; 4096],
-                        "sparse extent {i} bytes mismatch"
+    };
+    assert_paginated_on_service(sparse_leased_attr.inode, trailing_size);
+
+    let verify_sparse_via_relay =
+        |mount: &SharedVolumeMount<_, _, _>, name: &str, expected_size: u64, modulus: usize| {
+            let attr = mount.lookup(ROOT_INODE, name).unwrap();
+            assert_eq!(attr.size, expected_size);
+            let h = mount.open(attr.inode, OpenFlags::READ_ONLY).unwrap();
+            let all = mount.read(h, 0, expected_size as usize).unwrap();
+            assert_eq!(all.len(), expected_size as usize);
+            for i in 0..num_pages {
+                let page_start = i * 8192;
+                assert_eq!(
+                    &all[page_start..page_start + 4096],
+                    &vec![(i % modulus) as u8; 4096][..],
+                    "sparse data page {i} mismatch through pager relay"
+                );
+                let hole_end = (page_start + 8192).min(expected_size as usize);
+                if hole_end > page_start + 4096 {
+                    assert!(
+                        all[page_start + 4096..hole_end].iter().all(|&b| b == 0),
+                        "sparse hole after page {i} must be zero"
                     );
                 }
-                other => panic!("expected Blob backing, got {other:?}"),
             }
-        }
-    };
-    verify_sparse_inode(sparse_leased_attr.inode, trailing_size, 241);
+            if expected_size as usize > last_dirty_end as usize {
+                assert!(
+                    all[last_dirty_end as usize..].iter().all(|&b| b == 0),
+                    "trailing truncated region must be zero"
+                );
+            }
+            mount.close(h).unwrap();
+            mount.release_idle_leases().unwrap();
+            attr.inode
+        };
+
+    let b_leased_ino =
+        verify_sparse_via_relay(&mount_b, "sparse_leased_2200.bin", trailing_size, 241);
+
+    // Also exercise `AcquireLease` + `GetExtents` pagination over the real 120 KiB pager relay by
+    // opening the 2,200-extent file for exclusive write on `mount_b`, overwriting the last extent,
+    // publishing, and verifying `mount_a` reads the updated tail through the relay.
+    let hb_write = mount_b
+        .open(b_leased_ino, OpenFlags::EXCLUSIVE_WRITE)
+        .unwrap();
+    let tail_off = ((num_pages - 1) as u64) * 8192;
+    let updated_tail = [0xEEu8; 4096];
+    assert_eq!(
+        mount_b.write(hb_write, tail_off, &updated_tail).unwrap(),
+        4096
+    );
+    mount_b.publish_dirty(b_leased_ino).unwrap();
+    mount_b.close(hb_write).unwrap();
+    mount_b.release_idle_leases().unwrap();
+
+    let ha_check = mount_a.open(b_leased_ino, OpenFlags::READ_ONLY).unwrap();
+    assert_eq!(
+        mount_a.read(ha_check, tail_off, 4096).unwrap(),
+        updated_tail.to_vec()
+    );
+    mount_a.close(ha_check).unwrap();
+    mount_a.release_idle_leases().unwrap();
 
     // Case 3: 2,200-page sparse non-coalescible unleased `publish_dirty` (with expected_base_versions).
     assert!(mount_a.dir_lease(ROOT_INODE).is_none());
@@ -1984,7 +2032,8 @@ fn oversized_extents_publish_and_readback_through_pager_relay() {
     mount_a.close(h_su).unwrap();
     mount_a.release_idle_leases().unwrap();
 
-    verify_sparse_inode(sparse_unleased_attr.inode, last_dirty_end, 239);
+    assert_paginated_on_service(sparse_unleased_attr.inode, last_dirty_end);
+    verify_sparse_via_relay(&mount_b, "sparse_unleased_2200.bin", last_dirty_end, 239);
 
     drop(mount_b);
     drop(mount_a);
