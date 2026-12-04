@@ -109,8 +109,25 @@ struct PendingTermination {
 struct EnforcerState {
     job_watermarks: HashMap<(JobId, Attempt), u64>,
     exhausted_tenants: HashSet<TenantId>,
+    funded_tenants: HashSet<TenantId>,
     notified_jobs: HashSet<(JobId, Attempt)>,
     pending_terminations: HashMap<(JobId, Attempt), PendingTermination>,
+    in_flight_heartbeats: usize,
+    exited_during_heartbeat: HashSet<(JobId, Attempt)>,
+}
+
+struct HeartbeatFlightGuard<'a> {
+    state: &'a Mutex<EnforcerState>,
+}
+
+impl Drop for HeartbeatFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight_heartbeats = state.in_flight_heartbeats.saturating_sub(1);
+        if state.in_flight_heartbeats == 0 {
+            state.exited_during_heartbeat.clear();
+        }
+    }
 }
 
 /// Live heartbeat-driven billing and quota preemption enforcer.
@@ -138,8 +155,28 @@ impl QuotaBillingEnforcer {
         state.exhausted_tenants.contains(&tenant_id)
     }
 
-    /// Fast admission check refusing exhausted tenants (and checking the backing ledger
-    /// when not already cached as exhausted).
+    /// Non-blocking in-memory admission check safe to call while holding the global
+    /// scheduler state lock (never performs synchronous backend I/O).
+    pub fn check_admission_cached(&self, tenant_id: TenantId) -> Result<(), QuotaAdmissionDenied> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.exhausted_tenants.contains(&tenant_id) {
+            return Err(QuotaAdmissionDenied {
+                tenant_id,
+                balance: Some(0),
+            });
+        }
+        if self.config.fail_closed_on_missing_account && !state.funded_tenants.contains(&tenant_id)
+        {
+            return Err(QuotaAdmissionDenied {
+                tenant_id,
+                balance: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Admission check refusing exhausted tenants and querying the backing ledger when
+    /// not already cached as exhausted. Call outside global scheduler state locks.
     pub fn check_admission(&self, tenant_id: TenantId) -> Result<(), QuotaAdmissionDenied> {
         {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -153,13 +190,18 @@ impl QuotaBillingEnforcer {
         match self.backend.query_balance(tenant_id) {
             Ok(Some(acct)) if acct.balance <= 0 => {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.funded_tenants.remove(&tenant_id);
                 state.exhausted_tenants.insert(tenant_id);
                 Err(QuotaAdmissionDenied {
                     tenant_id,
                     balance: Some(acct.balance),
                 })
             }
-            Ok(Some(_)) => Ok(()),
+            Ok(Some(_)) => {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.funded_tenants.insert(tenant_id);
+                Ok(())
+            }
             Ok(None) if self.config.fail_closed_on_missing_account => Err(QuotaAdmissionDenied {
                 tenant_id,
                 balance: None,
@@ -171,9 +213,11 @@ impl QuotaBillingEnforcer {
     /// Seed the initial billing watermark for a newly started job attempt.
     pub fn record_job_started(&self, job: ActiveBilledJob, started_at_ms: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (job.job_id, job.attempt);
+        state.exited_during_heartbeat.remove(&key);
         state
             .job_watermarks
-            .entry((job.job_id, job.attempt))
+            .entry(key)
             .and_modify(|prev| {
                 if started_at_ms > *prev {
                     *prev = started_at_ms;
@@ -190,6 +234,9 @@ impl QuotaBillingEnforcer {
         state.job_watermarks.remove(&key);
         state.notified_jobs.remove(&key);
         state.pending_terminations.remove(&key);
+        if state.in_flight_heartbeats > 0 {
+            state.exited_during_heartbeat.insert(key);
+        }
     }
 
     /// Bill all active jobs hosted on `worker_id` for elapsed time up to `observed_at_ms`
@@ -205,8 +252,9 @@ impl QuotaBillingEnforcer {
         let mut items: Vec<DictDebitItem> = Vec::new();
         let mut billed_jobs: Vec<ActiveBilledJob> = Vec::new();
 
-        {
+        let _flight_guard = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.in_flight_heartbeats += 1;
             for job in active_jobs {
                 if job.worker_id != worker_id {
                     continue;
@@ -244,7 +292,8 @@ impl QuotaBillingEnforcer {
                 });
                 billed_jobs.push(*job);
             }
-        }
+            HeartbeatFlightGuard { state: &self.state }
+        };
 
         let outcomes = if items.is_empty() {
             Vec::new()
@@ -261,15 +310,12 @@ impl QuotaBillingEnforcer {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for (job, outcome) in billed_jobs.iter().zip(outcomes.iter()) {
             let key = (job.job_id, job.attempt);
-            state
-                .job_watermarks
-                .entry(key)
-                .and_modify(|prev| {
-                    if observed_at_ms > *prev {
-                        *prev = observed_at_ms;
-                    }
-                })
-                .or_insert(observed_at_ms);
+            if !state.exited_during_heartbeat.contains(&key)
+                && let Some(prev) = state.job_watermarks.get_mut(&key)
+                && observed_at_ms > *prev
+            {
+                *prev = observed_at_ms;
+            }
 
             if outcome.deduplicated {
                 report.deduplicated_items += 1;
@@ -279,10 +325,13 @@ impl QuotaBillingEnforcer {
                 || (outcome.status == DictDebitStatus::Missing
                     && self.config.fail_closed_on_missing_account);
             if is_exhausted {
+                state.funded_tenants.remove(&job.tenant_id);
                 state.exhausted_tenants.insert(job.tenant_id);
                 if newly_exhausted.insert(job.tenant_id) {
                     report.exhausted_tenants.push(job.tenant_id);
                 }
+            } else if outcome.status == DictDebitStatus::Applied && outcome.new_balance > 0 {
+                state.funded_tenants.insert(job.tenant_id);
             }
         }
 
@@ -293,6 +342,9 @@ impl QuotaBillingEnforcer {
                 continue;
             }
             let key = (job.job_id, job.attempt);
+            if state.exited_during_heartbeat.contains(&key) {
+                continue;
+            }
             if !state.notified_jobs.insert(key) {
                 continue;
             }
@@ -364,6 +416,7 @@ impl QuotaBillingEnforcer {
         if outcome.status == DictDebitStatus::Applied && outcome.new_balance > 0 {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.exhausted_tenants.remove(&tenant_id);
+            state.funded_tenants.insert(tenant_id);
         }
         Ok(outcome)
     }

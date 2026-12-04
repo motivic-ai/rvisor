@@ -201,3 +201,154 @@ fn replayed_heartbeat_window_is_deduplicated_exact_once_across_restart() {
     assert_eq!(rep_b.deduplicated_items, 1);
     assert_eq!(backend.query_balance(42).unwrap().unwrap().balance, 8_000);
 }
+
+#[test]
+fn check_admission_cached_never_invokes_backend_query_balance() {
+    struct NoQueryBackend {
+        inner: InMemoryQuotaBackend,
+    }
+
+    impl QuotaDebitBackend for NoQueryBackend {
+        fn debit_batch(
+            &self,
+            items: &[rvisor_infra_data::proto::DictDebitItem],
+        ) -> Result<Vec<rvisor_infra_data::proto::DictDebitOutcome>, QuotaDebitError> {
+            self.inner.debit_batch(items)
+        }
+
+        fn credit_tenant(
+            &self,
+            tenant_id: rvisor_protocol::TenantId,
+            amount: i64,
+            credit_id: u128,
+        ) -> Result<rvisor_infra_data::proto::DictDebitOutcome, QuotaDebitError> {
+            self.inner.credit_tenant(tenant_id, amount, credit_id)
+        }
+
+        fn query_balance(
+            &self,
+            _tenant_id: rvisor_protocol::TenantId,
+        ) -> Result<Option<rvisor_infra_data::proto::QuotaAccountValue>, QuotaDebitError> {
+            panic!("check_admission_cached must never invoke backend.query_balance");
+        }
+    }
+
+    let backend = Arc::new(NoQueryBackend {
+        inner: InMemoryQuotaBackend::new(),
+    });
+    let config = QuotaBillingConfig {
+        rate_card: BillingRateCard {
+            micro_credits_per_vcpu_sec: 1_000,
+            micro_credits_per_gib_sec: 0,
+            micro_credits_per_gpu_sec: 0,
+            min_debit_micro_credits: 1,
+        },
+        grace_ms: 5_000,
+        fail_closed_on_missing_account: true,
+    };
+    let enforcer = QuotaBillingEnforcer::new(backend, config);
+
+    // Fail-closed unknown tenant is denied purely from cache without calling query_balance.
+    assert!(enforcer.check_admission_cached(11).is_err());
+
+    // Top-up marks tenant funded in cache.
+    enforcer.top_up_tenant(11, 1_000, 1).unwrap();
+    assert!(enforcer.check_admission_cached(11).is_ok());
+
+    // Exhausting via heartbeat marks tenant exhausted in cache.
+    let job = sample_job(5, 11, 1);
+    enforcer.record_job_started(job, 1_000);
+    enforcer
+        .process_worker_heartbeat(1, 2_000, &[job], Instant::now())
+        .unwrap();
+    assert!(enforcer.check_admission_cached(11).is_err());
+}
+
+#[test]
+fn concurrent_job_exit_during_debit_batch_is_not_resurrected_or_preempted() {
+    use std::sync::Mutex;
+
+    struct ExitOnDebitBackend {
+        inner: InMemoryQuotaBackend,
+        on_debit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl QuotaDebitBackend for ExitOnDebitBackend {
+        fn debit_batch(
+            &self,
+            items: &[rvisor_infra_data::proto::DictDebitItem],
+        ) -> Result<Vec<rvisor_infra_data::proto::DictDebitOutcome>, QuotaDebitError> {
+            if let Some(cb) = self.on_debit.lock().unwrap().take() {
+                cb();
+            }
+            self.inner.debit_batch(items)
+        }
+
+        fn credit_tenant(
+            &self,
+            tenant_id: rvisor_protocol::TenantId,
+            amount: i64,
+            credit_id: u128,
+        ) -> Result<rvisor_infra_data::proto::DictDebitOutcome, QuotaDebitError> {
+            self.inner.credit_tenant(tenant_id, amount, credit_id)
+        }
+
+        fn query_balance(
+            &self,
+            tenant_id: rvisor_protocol::TenantId,
+        ) -> Result<Option<rvisor_infra_data::proto::QuotaAccountValue>, QuotaDebitError> {
+            self.inner.query_balance(tenant_id)
+        }
+    }
+
+    let backend = Arc::new(ExitOnDebitBackend {
+        inner: InMemoryQuotaBackend::new(),
+        on_debit: Mutex::new(None),
+    });
+    let config = QuotaBillingConfig {
+        rate_card: BillingRateCard {
+            micro_credits_per_vcpu_sec: 1_000,
+            micro_credits_per_gib_sec: 0,
+            micro_credits_per_gpu_sec: 0,
+            min_debit_micro_credits: 1,
+        },
+        grace_ms: 100,
+        fail_closed_on_missing_account: false,
+    };
+    let enforcer = Arc::new(QuotaBillingEnforcer::new(Arc::clone(&backend) as _, config));
+    enforcer.top_up_tenant(19, 1_000, 1).unwrap();
+
+    let job_exiting = sample_job(100, 19, 1);
+    let job_running = sample_job(101, 19, 2);
+    enforcer.record_job_started(job_exiting, 1_000);
+    enforcer.record_job_started(job_running, 1_000);
+
+    let enforcer_cb = Arc::clone(&enforcer);
+    *backend.on_debit.lock().unwrap() = Some(Box::new(move || {
+        enforcer_cb.record_job_exited(job_exiting.job_id, job_exiting.attempt);
+    }));
+
+    let t0 = Instant::now();
+    let report = enforcer
+        .process_worker_heartbeat(1, 2_500, &[job_exiting, job_running], t0)
+        .expect("heartbeat succeeds");
+    assert_eq!(report.exhausted_tenants, vec![19]);
+    // Only the still-running job should be notified; the exited job must not be preempted.
+    assert_eq!(report.actions.len(), 1);
+    match &report.actions[0] {
+        PreemptionAction::NotifyMaintenance { request, .. } => {
+            assert_eq!(request.job_id, job_running.job_id);
+        }
+        other => panic!("expected NotifyMaintenance, got {other:?}"),
+    }
+
+    // After grace window, only job_running has a pending termination.
+    let due = enforcer.poll_due_terminations(t0 + Duration::from_millis(200));
+    assert_eq!(due.len(), 1);
+    match &due[0] {
+        PreemptionAction::Terminate { request, .. } => {
+            assert_eq!(request.job_id, job_running.job_id);
+        }
+        other => panic!("expected Terminate, got {other:?}"),
+    }
+}

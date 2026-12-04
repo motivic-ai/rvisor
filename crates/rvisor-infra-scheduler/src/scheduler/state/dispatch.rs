@@ -52,11 +52,12 @@ impl SchedulerState {
     }
 
     /// Returns `true` when [`Self::billing`] is configured and refuses new placement for
-    /// `tenant_id` (`quota_exhausted`).
+    /// `tenant_id` (`quota_exhausted`), using the non-blocking in-memory cache so the
+    /// global `SchedulerState` lock is never held across backend RPCs.
     pub(in crate::scheduler) fn is_tenant_quota_denied(&self, tenant_id: TenantId) -> bool {
         self.billing
             .as_ref()
-            .is_some_and(|billing| billing.check_admission(tenant_id).is_err())
+            .is_some_and(|billing| billing.check_admission_cached(tenant_id).is_err())
     }
 
     fn build_hook_chain_context(&self, cand: &CandidateJob) -> BurstPlacementContext {
