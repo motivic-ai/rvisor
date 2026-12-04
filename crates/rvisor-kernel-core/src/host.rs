@@ -169,6 +169,15 @@ pub trait Host: Send + Sync + 'static {
         bitmap_out: &mut [u64],
     ) -> Result<usize, HostError>;
 
+    /// Advisory hint that the 2 MiB-aligned dense subrange `[offset, offset + len)`
+    /// inside `region` may benefit from transparent hugepages (`MADV_HUGEPAGE`).
+    ///
+    /// Strictly opt-in for large known-dense slabs/allocations (`>= 2 MiB`) so sparse
+    /// 4 KiB sandboxes keep baseline RSS and 4 KiB dirty-page granularity.
+    /// Implementations gracefully ignore unsupported kernels (`EINVAL`) or unaligned
+    /// ranges. Defaults to a no-op.
+    fn advise_hugepage(&self, _region: RegionId, _offset: usize, _len: usize) {}
+
     /// Fill `buf` with cryptographically secure random bytes from the host OS
     /// (used for `AT_RANDOM`, `getrandom`, and clone reseeding).
     fn fill_random(&self, buf: &mut [u8]) -> Result<(), HostError>;

@@ -160,7 +160,7 @@ pub(super) fn restore_shared_anon_extent(
     lineage: &mut SnapshotLineage,
 ) -> Result<ExtentSlice, SnapshotError> {
     let pool = guard.pool;
-    let slice = pool.alloc_extent(total_pages)?;
+    let slice = pool.alloc_dense_extent(total_pages)?;
     guard.slices.push(slice);
 
     let warm_runs = cache.take_contiguous_runs_in_range(oid, 0, u64::from(total_pages));
@@ -312,7 +312,7 @@ pub(super) fn populate_fc_from_warm_runs<P: Platform>(
                     SnapshotError::InvalidManifest("warm run below VMA base page".into())
                 })?;
 
-            let ext_slice = pool.alloc_extent(chunk_pages)?;
+            let ext_slice = pool.alloc_dense_extent(chunk_pages)?;
             if let Err(err) = copy_warm_slices_to_extent(pool, ext_slice.extent, 0, chunk) {
                 let _ = pool.release_range(ext_slice);
                 return Err(err);

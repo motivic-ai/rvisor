@@ -69,6 +69,8 @@ pub enum Madvise {
     DontFork,
     /// `MADV_DOFORK` (restore normal inheritance across `fork`).
     DoFork,
+    /// `MADV_HUGEPAGE` (selective 2 MiB dense-slab opt-in on anonymous VMAs >= 2 MiB).
+    Hugepage,
 }
 
 /// Bitmask of mapping attributes stored in [`MappingRow::flags`].
