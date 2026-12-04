@@ -1339,6 +1339,28 @@ impl ObjectEntry {
     }
 
     #[inline]
+    fn retire_confirmed_deleted(&self) {
+        let mut cur = self.retired.load(Ordering::Acquire);
+        loop {
+            if matches!(
+                Retirement::from_u8(cur),
+                Some(Retirement::Deleted | Retirement::Resynced)
+            ) {
+                return;
+            }
+            match self.retired.compare_exchange_weak(
+                cur,
+                Retirement::Deleted as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    #[inline]
     fn retire_resynced(&self) {
         self.retire_over_unconfirmed_delete(Retirement::Resynced);
     }
@@ -2489,7 +2511,9 @@ impl DataService {
             .wal_create_mu
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if logged {
+        let must_log_delete = logged
+            || (self.log.is_replicated() && entry.create_append_timed_out.load(Ordering::Acquire));
+        if must_log_delete {
             let mut w = BinWriter::with_capacity(16);
             w.write_u8(WAL_CMD_DELETE_OBJECT);
             w.write_u64(entry.meta.object_id);
@@ -2499,9 +2523,9 @@ impl DataService {
                 }
                 return Err(err);
             }
-            entry.retire_deleted();
+            entry.retire_confirmed_deleted();
         }
-        Ok(logged)
+        Ok(must_log_delete)
     }
 
     /// Trigger automatic Raft log compaction when applied log bytes or entries since the last
@@ -2852,6 +2876,7 @@ impl DataService {
                 .filter(|e| {
                     !e.meta.ephemeral
                         && e.meta.consistency == Consistency::Regional
+                        && !self.creation_pending(e)
                         && matches!(e.body, PrimitiveBody::Dict(_) | PrimitiveBody::Counter(_))
                 })
                 .cloned()
@@ -3170,7 +3195,7 @@ impl DataService {
             Some(Retirement::Resynced) => {
                 return Err(self.leadership_error("object state was replaced by a resync"));
             }
-            Some(Retirement::Unconfirmed) => {
+            Some(Retirement::Unconfirmed) if !(allow_delete_retry && self.log.is_replicated()) => {
                 return Err(DataError::NotFound(format!(
                     "creation of object {} was not confirmed",
                     entry.meta.object_id
@@ -3182,7 +3207,7 @@ impl DataService {
                     entry.meta.object_id
                 )));
             }
-            Some(Retirement::DeleteUnconfirmed) | None => {}
+            Some(Retirement::Unconfirmed | Retirement::DeleteUnconfirmed) | None => {}
         }
         let admitted = ADMITTED_TERM.get();
         if admitted != 0
@@ -3735,7 +3760,7 @@ impl DataService {
         );
         self.commit_wal_bytes(w.as_slice()).inspect_err(|err| {
             if matches!(err, DataError::Timeout(_)) {
-                entry.create_append_timed_out.store(true, Ordering::Relaxed);
+                entry.create_append_timed_out.store(true, Ordering::Release);
             }
         })?;
         #[cfg(test)]
@@ -3765,18 +3790,22 @@ impl DataService {
         object_id: u64,
         opcode: Opcode,
     ) -> Result<Arc<ObjectEntry>, DataError> {
-        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = cat.by_id.get(&object_id) else {
-            return Err(DataError::NotFound(format!("object {object_id} not found")));
+        let entry = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = cat.by_id.get(&object_id) else {
+                return Err(DataError::NotFound(format!("object {object_id} not found")));
+            };
+            Arc::clone(entry)
         };
+        if self.creation_pending(&entry) {
+            self.resolve_pending_lookup(&entry, object_id, opcode)?;
+        }
         if let Err(unauth) = authorize_reserved(caller, entry.meta.reserved_namespace, opcode) {
             if can_read_reserved(caller) {
                 return Err(unauth);
             }
             return Err(DataError::NotFound(format!("object {object_id} not found")));
         }
-        let entry = Arc::clone(entry);
-        drop(cat);
         if let Caller::Job(grant) = caller {
             self.check_granted_object(grant, opcode, &entry.meta)?;
             let raised_at = grant.raised_at();
@@ -3788,6 +3817,26 @@ impl DataService {
             }
         }
         Ok(entry)
+    }
+
+    #[cold]
+    fn resolve_pending_lookup(
+        &self,
+        entry: &Arc<ObjectEntry>,
+        object_id: u64,
+        opcode: Opcode,
+    ) -> Result<(), DataError> {
+        self.settle_pending(std::slice::from_ref(entry))?;
+        if !self.creation_pending(entry) {
+            return Ok(());
+        }
+        if opcode == Opcode::DeleteObject
+            && self.log.is_replicated()
+            && entry.create_append_timed_out.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        Err(DataError::NotFound(format!("object {object_id} not found")))
     }
 
     /// A placement that took a job over sees what was ordered on the object before its fence
@@ -6510,6 +6559,10 @@ impl DataService {
                 .durable_gate(&entry)
                 .and_then(|_gate| self.ensure_object_logged(&entry))
         {
+            #[cfg(test)]
+            if let Some(before_rollback) = abandoned::BEFORE_CREATE_ROLLBACK.take() {
+                before_rollback();
+            }
             let err = {
                 let _gate = entry.durable_gate.lock().unwrap_or_else(|e| e.into_inner());
                 let logged = *entry
@@ -6517,7 +6570,7 @@ impl DataService {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let err = if (logged
-                    || entry.create_append_timed_out.load(Ordering::Relaxed)
+                    || entry.create_append_timed_out.load(Ordering::Acquire)
                     || is_remote_global)
                     && !matches!(err, DataError::Timeout(_))
                 {
@@ -6533,7 +6586,7 @@ impl DataService {
                 if logged {
                     return Err(err);
                 }
-                entry.retire_if_live(if entry.create_append_timed_out.load(Ordering::Relaxed) {
+                entry.retire_if_live(if entry.create_append_timed_out.load(Ordering::Acquire) {
                     Retirement::Unconfirmed
                 } else {
                     Retirement::Deleted

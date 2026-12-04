@@ -971,6 +971,8 @@ thread_local! {
     pub(super) static AFTER_ADD_LOOKUP: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static AFTER_CATALOG_INSERT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    pub(super) static BEFORE_CREATE_ROLLBACK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[derive(Default)]
@@ -1094,6 +1096,8 @@ fn publisher_reports_timeout_when_a_helper_logged_its_create() {
         &server,
         "resync",
         Box::new(move || {
+            let entry = service.lookup_object_unchecked(seed + 1).unwrap();
+            service.ensure_object_logged(&entry).unwrap();
             assert_eq!(helper.counter_add(seed + 1, 9, true).unwrap(), 9);
             service.recover_leadership().unwrap();
             assert_eq!(helper.counter_get(seed + 1, false).unwrap(), 9);
@@ -1111,10 +1115,13 @@ fn publisher_reports_timeout_when_a_helper_logged_its_create() {
         .filter(|n| !Arc::ptr_eq(n, &leader))
         .cloned()
         .collect();
+    let service = server.service().clone();
     let answer = publish_after_insert(
         &server,
         "gate-timeout",
         Box::new(move || {
+            let entry = service.lookup_object_unchecked(seed + 2).unwrap();
+            service.ensure_object_logged(&entry).unwrap();
             assert_eq!(helper.counter_add(seed + 2, 9, true).unwrap(), 9);
             for node in followers {
                 node.set_partitioned(true);
@@ -1159,10 +1166,11 @@ fn publisher_reports_timeout_when_a_helpers_timed_out_create_commits() {
         &server,
         "late",
         Box::new(move || {
+            let entry = svc.lookup_object_unchecked(id).unwrap();
             for node in &followers {
                 node.set_partitioned(true);
             }
-            let add = helper.counter_add(id, 1, true);
+            let add = svc.ensure_object_logged(&entry);
             for node in &followers {
                 node.set_partitioned(false);
             }
@@ -1425,6 +1433,8 @@ fn publisher_keeps_a_logged_entry_when_its_gate_refuses_the_create() {
         &server,
         "logged",
         Box::new(move || {
+            let entry = svc.lookup_object_unchecked(1).unwrap();
+            svc.ensure_object_logged(&entry).unwrap();
             assert_eq!(helper.counter_add(1, 9, true).unwrap(), 9);
             svc.signal_shutdown();
         }),
@@ -1688,8 +1698,9 @@ fn publisher_rollback_preserves_the_held_writers_resync_refusal() {
         publisher_cluster(),
         |svc, nodes, leader, client, follower, finish| {
             let id = 1;
+            let entry = svc.lookup_object_unchecked(id).unwrap();
             partition_followers(nodes, leader, true);
-            let helper = client.counter_add(id, 1, true);
+            let helper = svc.ensure_object_logged(&entry);
             partition_followers(nodes, leader, false);
             let committed = wait_for(|| nodes.iter().all(|n| n.applied_index() == 2));
             let handle = follower.open_object_with_flags(
@@ -1707,39 +1718,29 @@ fn publisher_rollback_preserves_the_held_writers_resync_refusal() {
                     "add={helper:?}, committed={committed}, open={handle:?}, publisher={published:?}"
                 );
             }
-            let (hook, lookup, release) = super::parked_export::pause();
-            std::thread::scope(|scope| {
-                let writer = scope.spawn(move || {
-                    AFTER_ADD_LOOKUP.set(Some(hook));
-                    dispatch_add(svc, id)
-                });
-                let entered = lookup.recv_timeout(Duration::from_secs(8));
-                let recovered = svc.recover_leadership();
-                let open = client.open_object("pending", "counter", Some(ObjectKind::Counter));
-                let publisher = finish();
-                let _ = release.send(());
-                let held = writer.join().unwrap();
-                entered.unwrap();
-                assert_eq!((recovered.unwrap(), open.unwrap().object_id), (2, id));
-                assert!(
-                    matches!(publisher, Err(DataError::Timeout(_))),
-                    "{publisher:?}"
-                );
-                let before = leader.applied_index();
-                let fresh = client
-                    .open_object("pending", "counter", Some(ObjectKind::Counter))
-                    .unwrap()
-                    .object_id;
-                let added = client.counter_add(fresh, 7, true).unwrap();
-                assert_eq!(
-                    (fresh, before, added, leader.applied_index()),
-                    (id, 2, 7, 3)
-                );
-                assert!(
-                    matches!(&held, Err(DataError::NotLeader {msg, ..}) if msg == "object state was replaced by a resync"),
-                    "{held:?}"
-                );
-            });
+            let recovered = svc.recover_leadership();
+            let open = client.open_object("pending", "counter", Some(ObjectKind::Counter));
+            let publisher = finish();
+            let held = svc.durable_gate(&entry).map(drop);
+            assert_eq!((recovered.unwrap(), open.unwrap().object_id), (2, id));
+            assert!(
+                matches!(publisher, Err(DataError::Timeout(_))),
+                "{publisher:?}"
+            );
+            let before = leader.applied_index();
+            let fresh = client
+                .open_object("pending", "counter", Some(ObjectKind::Counter))
+                .unwrap()
+                .object_id;
+            let added = client.counter_add(fresh, 7, true).unwrap();
+            assert_eq!(
+                (fresh, before, added, leader.applied_index()),
+                (id, 2, 7, 3)
+            );
+            assert!(
+                matches!(&held, Err(DataError::NotLeader {msg, ..}) if msg == "object state was replaced by a resync"),
+                "{held:?}"
+            );
         },
     );
 }
@@ -1908,3 +1909,6 @@ fn local_named_opener_waits_for_the_publishers_group_commit() {
 
 #[path = "publication.rs"]
 mod publication;
+
+#[path = "pending_by_id.rs"]
+mod pending_by_id;

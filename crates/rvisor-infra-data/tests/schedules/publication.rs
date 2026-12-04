@@ -348,7 +348,6 @@ fn open_and_named_grant_wait_for_the_follower_issued_handle() {
         .open_object_with_flags(NS, "counter", None, FLAG_STALE_OK)
         .unwrap()
         .object_id;
-    let before = client.counter_get(id, false);
     let waits = svc.durable_timing().gate_waits;
     thread::scope(|scope| {
         let (seen, waits_on) = mpsc::channel();
@@ -359,23 +358,39 @@ fn open_and_named_grant_wait_for_the_follower_issued_handle() {
                 open(svc, "counter", grant)
             })
         };
+        let before = {
+            let seen = seen.clone();
+            scope.spawn(move || {
+                READ_WAIT.set(Some(seen));
+                let mut body = BinWriter::new();
+                body.write_u64(id);
+                let mut out = BinWriter::new();
+                svc.dispatch_frame(Opcode::CounterGet, 0, 1, body.into_vec(), &mut out)
+                    .0?;
+                BinReader::new(out.as_slice()).read_i64()
+            })
+        };
         let plain = start_open(None);
         let allowed = start_open(Some(grant_for(id)));
         let denied = start_open(Some(grant_for(id + 1)));
         let until = Instant::now() + Duration::from_millis(250);
         let first = waits_on.recv_timeout(until.saturating_duration_since(Instant::now()));
         let second = waits_on.recv_timeout(until.saturating_duration_since(Instant::now()));
+        let third = waits_on.recv_timeout(until.saturating_duration_since(Instant::now()));
         while !denied.is_finished() && Instant::now() < until {
             thread::sleep(Duration::from_millis(1));
         }
         let waiting = first == Ok(id)
             && second == Ok(id)
+            && third == Ok(id)
+            && !before.is_finished()
             && !plain.is_finished()
             && !allowed.is_finished()
             && svc.durable_timing().gate_waits == waits;
         let prompt = denied.is_finished();
         let published = publishing.finish();
-        let (plain, allowed, denied) = (
+        let (before, plain, allowed, denied) = (
+            before.join().unwrap(),
             plain.join().unwrap(),
             allowed.join().unwrap(),
             denied.join().unwrap(),
