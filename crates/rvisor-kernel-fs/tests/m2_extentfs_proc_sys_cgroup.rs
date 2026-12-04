@@ -5694,3 +5694,91 @@ fn proc_maps_deduplicates_deleted_fallback_lookups_per_origin() {
     let _ = env.tasks.exit_task(spawned.owner, 0, &env.thread);
     assert_eq!(held_lock_count(), 0);
 }
+
+#[test]
+fn proc_pid_fd_socket_symlinks_use_file_handle_inode() {
+    let env = TestEnv::new();
+    env.vfs
+        .mkdir(&env.thread, env.fs_ctx, b"/proc", 0o555)
+        .unwrap();
+    let procfs = env
+        .vfs
+        .mount_procfs(&env.thread, env.fs_ctx, b"/proc", ProcFsConfig::default())
+        .unwrap();
+    let registry = procfs.process_registry().expect("default registry");
+    let init = env
+        .tasks
+        .spawn_init_process(&env.thread, TaskHandleSet::default())
+        .expect("init");
+    assert_eq!(init.tgid, 1);
+
+    let child_fds = FdTable::with_default_limit();
+    registry.set_fd_table(1, Arc::clone(&child_fds));
+
+    // Use distinct backend_ids far away from the FileDescription handles so a
+    // regression back to `meta.backend_id` fails immediately.
+    let cases = [
+        (rvisor_kernel_fs::FileKind::UNIX_SOCKET, 0x10_0001u64),
+        (rvisor_kernel_fs::FileKind::INET_SOCKET, 0x20_0002u64),
+        (rvisor_kernel_fs::FileKind::NETLINK_SOCKET, 0x30_0003u64),
+    ];
+
+    let mut opened = Vec::new();
+    for (kind, backend_id) in cases {
+        let fd = env
+            .vfs
+            .create_anon_fd(
+                &env.thread,
+                &child_fds,
+                kind,
+                OpenFlags::RDWR,
+                backend_id,
+                0,
+            )
+            .unwrap();
+        let file_h = child_fds
+            .list_open_fds()
+            .into_iter()
+            .find_map(|(n, h)| (n == fd).then_some(h))
+            .expect("socket fd installed");
+        let expected_ino = file_h.to_u64().max(1);
+        assert_ne!(
+            expected_ino, backend_id,
+            "test invariant: handle inode must differ from backend_id"
+        );
+        let expected = format!("socket:[{expected_ino}]");
+        let link = String::from_utf8(
+            env.vfs
+                .readlink(
+                    &env.thread,
+                    env.fs_ctx,
+                    format!("/proc/1/fd/{fd}").as_bytes(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(link, expected, "kind={kind:?}");
+
+        // Duplicated FDs share the same FileDescription handle and socket inode.
+        let dup_fd = env.vfs.dup(&env.thread, &child_fds, fd).unwrap();
+        let dup_link = String::from_utf8(
+            env.vfs
+                .readlink(
+                    &env.thread,
+                    env.fs_ctx,
+                    format!("/proc/1/fd/{dup_fd}").as_bytes(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dup_link, expected, "dup kind={kind:?}");
+        opened.push(dup_fd);
+        opened.push(fd);
+    }
+
+    for fd in opened {
+        env.vfs.close(&env.thread, &child_fds, fd).unwrap();
+    }
+    let _ = env.tasks.exit_task(init.owner, 0, &env.thread);
+    assert_eq!(held_lock_count(), 0);
+}

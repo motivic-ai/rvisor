@@ -38,11 +38,13 @@ use rvisor_kernel_arch::x86_64::syscall as x86_sys;
 use rvisor_kernel_arch::{AddressSpaceLayout, ArchKind};
 use rvisor_kernel_core::kind::{AddressSpace, FsContext, Task, ThreadGroup};
 use rvisor_kernel_core::{Access, Host, HostError, HostRegion, RegionId, init_host};
-use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, OpenFlags, PtyIoctl, Vfs};
+use rvisor_kernel_fs::{
+    CreateInodeSpec, FdTable, MemFs, MountFlags, OpenFlags, ProcFsConfig, PtyIoctl, Vfs,
+};
 use rvisor_kernel_mm::{FaultError, FaultResolution, MmError};
 use rvisor_kernel_net::abi::{
-    AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, MsgFlags, PeerCredentials, SHUT_WR, SOCK_DGRAM,
-    SOCK_STREAM, SOL_SOCKET, SandboxEpoch, net_errno,
+    AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, IPPROTO_TCP, MsgFlags, PeerCredentials, SHUT_WR,
+    SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SandboxEpoch, net_errno,
 };
 use rvisor_kernel_net::addr::{
     DEFAULT_CONTROL_PREFIX, DEFAULT_PRIVATE_PREFIX, JobId, SandboxNetworkIdentity,
@@ -4192,4 +4194,174 @@ fn epoll_pwait2_timespec_sigmask_stw_and_dual_arch() {
 
         env.teardown();
     }
+}
+
+#[test]
+fn proc_fd_socket_symlink_matches_fstat_and_proc_net() {
+    ensure_host();
+    let domain = QuiescenceDomain::new();
+    let tasks = Arc::new(TaskTables::new(Arc::clone(&domain)).expect("TaskTables::new"));
+    let vfs = Vfs::with_tasks(Arc::clone(&tasks)).expect("Vfs::with_tasks");
+    let thread = domain.register();
+    let root_mem = MemFs::new(Arc::clone(&domain), &thread, Arc::clone(vfs.mem_store())).unwrap();
+    vfs.mount_root(&thread, root_mem.filesystem(), MountFlags::EMPTY)
+        .unwrap();
+    let fs_ctx = vfs.create_root_fs_context(&thread, 0o022).unwrap();
+    let fds = FdTable::with_default_limit();
+
+    // Mount real /proc first, then /proc/net over it (matching warden setup).
+    vfs.mkdir(&thread, fs_ctx, b"/proc", 0o555).unwrap();
+    let procfs = vfs
+        .mount_procfs(&thread, fs_ctx, b"/proc", ProcFsConfig::default())
+        .unwrap();
+    let proc = procfs.filesystem();
+    let dir = CreateInodeSpec::directory(0o555);
+    let (sys_dir, pinned_sys) =
+        match proc.create_entry(&thread, proc.root_dentry(), b"sys", &dir, false) {
+            Ok((d, _)) => (d, false),
+            Err(Errno::EEXIST) => (
+                proc.lookup_child_pinned(&thread, proc.root_dentry(), b"sys")
+                    .unwrap(),
+                true,
+            ),
+            Err(e) => panic!("create /proc/sys: {e:?}"),
+        };
+    proc.create_entry(&thread, proc.root_dentry(), b"net", &dir, false)
+        .unwrap();
+    proc.create_entry(&thread, sys_dir, b"net", &dir, false)
+        .unwrap();
+    if pinned_sys {
+        proc.unpin_dentry(&thread, sys_dir);
+    }
+    let init = tasks
+        .spawn_init_process(&thread, TaskHandleSet::default())
+        .expect("spawn_init_process");
+    assert_eq!(init.tgid, 1);
+    let registry = procfs.process_registry().expect("default registry");
+    registry.set_fd_table(1, Arc::clone(&fds));
+
+    let id = SandboxNetworkIdentity::new(
+        JobId::new(1, 2820),
+        DEFAULT_PRIVATE_PREFIX,
+        DEFAULT_CONTROL_PREFIX,
+        Ipv4Addr::new(10, 0, 0, 1),
+        SandboxEpoch(1),
+    );
+    let stack = Arc::new(NetStack::new(id, 4, TcpConfig::default()));
+    let net = NetSubsystem::new(stack);
+    net.register_with_vfs(&vfs);
+    let _proc_net = net.mount_proc_net(&vfs, &thread, fs_ctx).unwrap();
+
+    // Create TCP, UDP, UNIX, and NETLINK sockets and bind them so they appear in /proc/net/*.
+    let tcp_fd = net
+        .socket(&vfs, &thread, &fds, i32::from(AF_INET), SOCK_STREAM, 0)
+        .unwrap();
+    net.bind(
+        &vfs,
+        &thread,
+        &fds,
+        tcp_fd,
+        &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0),
+    )
+    .unwrap();
+    net.listen(&vfs, &thread, &fds, tcp_fd, 8).unwrap();
+
+    let udp_fd = net
+        .socket(&vfs, &thread, &fds, i32::from(AF_INET), SOCK_DGRAM, 0)
+        .unwrap();
+    net.bind(
+        &vfs,
+        &thread,
+        &fds,
+        udp_fd,
+        &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 0),
+    )
+    .unwrap();
+
+    let unix_fd = net
+        .socket(&vfs, &thread, &fds, i32::from(AF_UNIX), SOCK_STREAM, 0)
+        .unwrap();
+    net.bind(
+        &vfs,
+        &thread,
+        &fds,
+        unix_fd,
+        &LinuxSockAddr::Unix(rvisor_kernel_net::unix::types::UnixAddr::Abstract(
+            b"proc_fd_ino_test".to_vec(),
+        )),
+    )
+    .unwrap();
+
+    let nl_fd = net
+        .socket(&vfs, &thread, &fds, i32::from(AF_NETLINK), SOCK_DGRAM, 0)
+        .unwrap();
+
+    let read_proc = |path: &[u8]| -> String {
+        let fd = vfs
+            .open(&thread, fs_ctx, &fds, path, OpenFlags::RDONLY, 0)
+            .unwrap();
+        let mut buf = vec![0u8; 8192];
+        let n = vfs.read(&thread, &fds, fd, &mut buf).unwrap();
+        vfs.close(&thread, &fds, fd).unwrap();
+        String::from_utf8(buf[..n].to_vec()).unwrap()
+    };
+
+    let check_fd_matches_fstat = |fd: u32, label: &str| -> u64 {
+        let st = vfs.fstat(&thread, &fds, fd).unwrap();
+        let link = String::from_utf8(
+            vfs.readlink(&thread, fs_ctx, format!("/proc/1/fd/{fd}").as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            link,
+            format!("socket:[{}]", st.ino),
+            "{label}: /proc/1/fd/{fd} symlink must match fstat st_ino"
+        );
+        st.ino
+    };
+
+    let tcp_ino = check_fd_matches_fstat(tcp_fd, "tcp");
+    let udp_ino = check_fd_matches_fstat(udp_fd, "udp");
+    let unix_ino = check_fd_matches_fstat(unix_fd, "unix");
+    let _nl_ino = check_fd_matches_fstat(nl_fd, "netlink");
+
+    // Verify /proc/net/{tcp,udp,unix} report the exact same inode as fstat and /proc/1/fd/*.
+    let proc_tcp = read_proc(b"/proc/net/tcp");
+    let tcp_inodes: Vec<u64> = proc_tcp
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().nth(9)?.parse::<u64>().ok())
+        .collect();
+    assert!(
+        tcp_inodes.contains(&tcp_ino),
+        "tcp inode {tcp_ino} missing from /proc/net/tcp:\n{proc_tcp}"
+    );
+
+    let proc_udp = read_proc(b"/proc/net/udp");
+    let udp_inodes: Vec<u64> = proc_udp
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().nth(9)?.parse::<u64>().ok())
+        .collect();
+    assert!(
+        udp_inodes.contains(&udp_ino),
+        "udp inode {udp_ino} missing from /proc/net/udp:\n{proc_udp}"
+    );
+
+    let proc_unix = read_proc(b"/proc/net/unix");
+    let unix_inodes: Vec<u64> = proc_unix
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().nth(6)?.parse::<u64>().ok())
+        .collect();
+    assert!(
+        unix_inodes.contains(&unix_ino),
+        "unix inode {unix_ino} missing from /proc/net/unix:\n{proc_unix}"
+    );
+
+    for fd in [tcp_fd, udp_fd, unix_fd, nl_fd] {
+        vfs.close(&thread, &fds, fd).unwrap();
+    }
+    let _ = tasks.exit_task(init.owner, 0, &thread);
 }
