@@ -99,7 +99,7 @@ impl Fixture {
 
     fn age_ms(&self) -> Option<u64> {
         self.queue
-            .stats(self.clock.now_ms())
+            .stats(self.clock.now_unix_ms())
             .oldest_queued_age
             .map(|age| age.as_millis() as u64)
     }
@@ -115,7 +115,7 @@ impl MonotonicExpired {
     }
 
     fn sample(&mut self, f: &Fixture) -> QueueStatsResp {
-        let st = f.queue.stats(f.clock.now_ms());
+        let st = f.queue.stats(f.clock.now_unix_ms());
         assert!(
             st.total_expired >= self.max_seen,
             "total_expired decreased from {} to {}",

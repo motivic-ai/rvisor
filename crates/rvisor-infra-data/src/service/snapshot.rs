@@ -484,7 +484,7 @@ impl DataService {
                 }
                 PrimitiveBody::Queue(queue) => {
                     let mut br = BinReader::new(body_bytes);
-                    queue.restore_snapshot(&self.spiller, &mut br, self.clock.now_ms())?;
+                    queue.restore_snapshot(&self.spiller, &mut br, self.clock.now_unix_ms())?;
                     br.finish()?;
                 }
                 PrimitiveBody::Dict(dict) => {

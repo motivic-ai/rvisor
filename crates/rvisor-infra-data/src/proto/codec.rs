@@ -1,8 +1,14 @@
 use rvisor_blob::BlobId;
+use rvisor_common::bin::{BinError, BinReader as CommonBinReader};
 
 use crate::error::{DataError, StatusCode};
 
 /// Reusable little-endian binary writer backed by a single `Vec<u8>`.
+///
+/// Retains direct ownership of its `Vec<u8>` buffer (rather than wrapping
+/// `rvisor_common::bin::BinWriter`, whose internal buffer is private) so hot-path
+/// encoders can reuse allocations via [`Self::clear`], [`Self::reserve`], and
+/// in-place length/count backpatching via [`Self::patch_u32`].
 #[derive(Clone, Debug, Default)]
 pub struct BinWriter {
     buf: Vec<u8>,
@@ -147,45 +153,52 @@ impl BinWriter {
     }
 }
 
-/// Zero-copy little-endian binary reader with strict bounds and trailing-byte validation.
-#[derive(Clone, Copy, Debug)]
+#[inline]
+fn map_bin_err(err: BinError) -> DataError {
+    match err {
+        BinError::UnexpectedEof { needed, remaining } => DataError::InvalidFrame(format!(
+            "truncated payload: needed {needed} bytes, {remaining} remaining"
+        )),
+        BinError::TrailingBytes(n) => {
+            DataError::InvalidFrame(format!("{n} trailing bytes in frame payload"))
+        }
+        other => DataError::InvalidFrame(other.to_string()),
+    }
+}
+
+/// Zero-copy little-endian binary reader backed by [`rvisor_common::bin::BinReader`] with
+/// strict bounds and trailing-byte validation mapped to [`DataError::InvalidFrame`].
+#[derive(Clone, Debug)]
 pub struct BinReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+    inner: CommonBinReader<'a>,
 }
 
 impl<'a> BinReader<'a> {
     #[inline]
     pub const fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            inner: CommonBinReader::new(buf),
+        }
     }
 
     #[inline]
     pub const fn pos(&self) -> usize {
-        self.pos
+        self.inner.position()
     }
 
     #[inline]
     pub const fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
+        self.inner.remaining()
     }
 
     #[inline]
     fn take(&mut self, n: usize) -> Result<&'a [u8], DataError> {
-        if self.remaining() < n {
-            return Err(DataError::InvalidFrame(format!(
-                "truncated payload: needed {n} bytes, {} remaining",
-                self.remaining()
-            )));
-        }
-        let start = self.pos;
-        self.pos += n;
-        Ok(&self.buf[start..start + n])
+        self.inner.get_slice(n).map_err(map_bin_err)
     }
 
     #[inline]
     pub fn read_u8(&mut self) -> Result<u8, DataError> {
-        Ok(self.take(1)?[0])
+        self.inner.get_u8().map_err(map_bin_err)
     }
 
     #[inline]
@@ -201,36 +214,28 @@ impl<'a> BinReader<'a> {
 
     #[inline]
     pub fn read_u16(&mut self) -> Result<u16, DataError> {
-        let b = self.take(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        self.inner.get_u16().map_err(map_bin_err)
     }
 
     #[inline]
     pub fn read_u32(&mut self) -> Result<u32, DataError> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.inner.get_u32().map_err(map_bin_err)
     }
 
     #[inline]
     pub fn read_u64(&mut self) -> Result<u64, DataError> {
-        let b = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        self.inner.get_u64().map_err(map_bin_err)
     }
 
     #[inline]
     pub fn read_i64(&mut self) -> Result<i64, DataError> {
-        let b = self.take(8)?;
-        Ok(i64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        self.inner.get_i64().map_err(map_bin_err)
     }
 
     #[inline]
     pub fn read_u128(&mut self) -> Result<u128, DataError> {
-        let b = self.take(16)?;
-        Ok(u128::from_le_bytes(b.try_into().unwrap()))
+        let bytes = self.inner.get_exact::<16>().map_err(map_bin_err)?;
+        Ok(u128::from_le_bytes(bytes))
     }
 
     #[inline]
@@ -250,8 +255,8 @@ impl<'a> BinReader<'a> {
                 self.remaining()
             )));
         }
-        let start = self.pos as u32;
-        self.pos += len_usize;
+        let start = self.pos() as u32;
+        let _ = self.take(len_usize)?;
         Ok((start, len))
     }
 
@@ -347,13 +352,7 @@ impl<'a> BinReader<'a> {
     /// Ensure all payload bytes were consumed; reject trailing bytes with [`DataError::InvalidFrame`].
     #[inline]
     pub fn finish(self) -> Result<(), DataError> {
-        if self.remaining() != 0 {
-            return Err(DataError::InvalidFrame(format!(
-                "{} trailing bytes in frame payload",
-                self.remaining()
-            )));
-        }
-        Ok(())
+        self.inner.finish_exact().map_err(map_bin_err)
     }
 }
 

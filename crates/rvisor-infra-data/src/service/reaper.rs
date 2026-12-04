@@ -236,7 +236,7 @@ impl DataService {
                         }
                     }
                     PrimitiveBody::Dict(d) => {
-                        let now_ms = *now_ms_local.get_or_insert_with(|| self.clock.now_ms());
+                        let now_ms = *now_ms_local.get_or_insert_with(|| self.clock.now_unix_ms());
                         d.drop_index_if_idle(now_ms, idle_ms);
                         if !d.has_scan_index() {
                             self.reaper.unregister_local_if_idle(&entry);
@@ -266,7 +266,7 @@ impl DataService {
             return;
         };
         let mut ctx = RequestCtx::with_admitted_term(term);
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
 
         // 1. Reap expired sessions and their ephemeral objects.
         let expired = self

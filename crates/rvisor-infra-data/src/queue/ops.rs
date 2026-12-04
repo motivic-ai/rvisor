@@ -179,7 +179,7 @@ impl QueueObject {
     ) -> QueuePutResp {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.wal_tracked = true;
-        let now_ms = clock.now_ms();
+        let now_ms = clock.now_unix_ms();
         g.maybe_drop_idle_peek_index(now_ms);
         if items.is_empty() {
             g.reap_wait_expired_locked(now_ms);
@@ -249,7 +249,7 @@ impl QueueObject {
         clock: &dyn Clock,
     ) -> Result<QueuePutResp, DataError> {
         let mut g = check.locked(|| self.inner.lock().unwrap_or_else(|e| e.into_inner()))?;
-        let now_ms = clock.now_ms();
+        let now_ms = clock.now_unix_ms();
         g.maybe_drop_idle_peek_index(now_ms);
         if items.is_empty() {
             g.reap_wait_expired_locked(now_ms);
@@ -309,7 +309,7 @@ impl QueueObject {
             }
             let mut wait_dur = dl.saturating_duration_since(now_inst);
             if let Some(next_exp) = g.next_expiry_ms() {
-                let now_ms = clock.now_ms();
+                let now_ms = clock.now_unix_ms();
                 let until_exp = Duration::from_millis(next_exp.saturating_sub(now_ms).max(1));
                 if until_exp < wait_dur {
                     wait_dur = until_exp;
@@ -701,7 +701,7 @@ impl QueueObject {
                     let expires_at_ms = if fast_path {
                         0
                     } else {
-                        let now_ms = clock.now_ms();
+                        let now_ms = clock.now_unix_ms();
                         g.maybe_drop_idle_peek_index(now_ms);
                         g.visibility_deadline_ms(now_ms, visibility_timeout_ms)
                     };
@@ -770,7 +770,7 @@ impl QueueObject {
                 {
                     let mut g =
                         check.locked(|| self.inner.lock().unwrap_or_else(|e| e.into_inner()))?;
-                    let now_ms = clock.now_ms();
+                    let now_ms = clock.now_unix_ms();
                     g.maybe_drop_idle_peek_index(now_ms);
                     *swept |= g.reap_if_needed_at(now_ms);
                     let expires_at_ms = g.visibility_deadline_ms(now_ms, visibility_timeout_ms);

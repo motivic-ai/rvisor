@@ -8,10 +8,8 @@
 //! object's dirty generation, and converges once the busy write clears.
 
 use std::collections::HashMap;
-use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,30 +29,11 @@ use rvisor_protocol::LeaderTerm;
 const SLOW_DISK_CHECK_QUORUM_MS: u64 = 5_000;
 const ELECTION_TIMEOUT_MIN_MS: u64 = 400;
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-data-sync-busy-{label}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-sync-busy-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn connect_client(addr: &str) -> DataClient {
@@ -423,7 +402,7 @@ struct LocalNode {
     svc: Arc<DataService>,
     server: Option<DataServerHandle>,
     addr: String,
-    _dir: TempDirGuard,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for LocalNode {
@@ -435,7 +414,7 @@ impl Drop for LocalNode {
 }
 
 fn spawn_local_receiver(label: &str) -> (LocalNode, Arc<ControllableLog<LocalWalDataLog>>) {
-    let dir = TempDirGuard::new(label);
+    let dir = temp_dir(label);
     let wal = LocalWalDataLog::open(
         dir.path().join("wal.log"),
         DurabilityMode::WalFdatasyncGroupCommit,
@@ -473,7 +452,7 @@ fn spawn_local_receiver(label: &str) -> (LocalNode, Arc<ControllableLog<LocalWal
 }
 
 fn spawn_sender(label: &str, receiver_addr: &str) -> LocalNode {
-    let dir = TempDirGuard::new(label);
+    let dir = temp_dir(label);
     let wal = LocalWalDataLog::open(dir.path().join("wal.log"), DurabilityMode::InMemory)
         .expect("open sender log");
     let mut remote_regions = HashMap::new();
@@ -808,12 +787,12 @@ struct RaftReceiverCluster {
     nodes: HashMap<NodeId, Arc<RaftNode<DataRaftStateMachine>>>,
     raft_logs: HashMap<NodeId, Arc<RaftDataLog<RaftNode<DataRaftStateMachine>>>>,
     _clock: Arc<ManualClock>,
-    _dir: TempDirGuard,
+    _dir: tempfile::TempDir,
 }
 
 impl RaftReceiverCluster {
     fn start_3node(label: &str) -> Self {
-        let dir = TempDirGuard::new(label);
+        let dir = temp_dir(label);
         let clock = Arc::new(ManualClock::new(1_000));
         let ids: [NodeId; 3] = [1, 2, 3];
 

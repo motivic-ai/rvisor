@@ -6,7 +6,7 @@ use super::*;
 
 #[test]
 fn epoch_fenced_session_supersedes_origin_lock_and_ephemeral_objects() {
-    let dir = TempDirGuard::new("fenced-supersede");
+    let dir = temp_dir("fenced-supersede");
     let log = Arc::new(
         LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
     );
@@ -135,7 +135,7 @@ fn epoch_fenced_session_supersedes_origin_lock_and_ephemeral_objects() {
 fn epoch_fencing_persists_across_wal_restart_and_raft_failover() {
     // Part A: Single-node WAL restart (`WalFdatasyncGroupCommit`).
     {
-        let dir = TempDirGuard::new("wal-restart");
+        let dir = temp_dir("wal-restart");
         let job = JobId::new(2, 7);
 
         {
@@ -295,7 +295,7 @@ fn epoch_fencing_persists_across_wal_restart_and_raft_failover() {
 
 #[test]
 fn regional_crdt_blackout_partition_and_recovery_convergence() {
-    let dir = TempDirGuard::new("crdt-blackout");
+    let dir = temp_dir("crdt-blackout");
     let east_wal = dir.path().join("east-wal");
     let west_wal = dir.path().join("west-wal");
     let east_sock = dir.path().join("us-east.sock");
@@ -500,7 +500,7 @@ fn regional_crdt_blackout_partition_and_recovery_convergence() {
 
 #[test]
 fn global_object_home_region_blackout_degrades_writes_preserves_stale_reads_and_recovers() {
-    let dir = TempDirGuard::new("global-blackout");
+    let dir = temp_dir("global-blackout");
     let east_wal = dir.path().join("east-wal");
     let west_wal = dir.path().join("west-wal");
     let east_sock = dir.path().join("us-east.sock");

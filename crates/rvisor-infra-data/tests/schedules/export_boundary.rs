@@ -103,7 +103,7 @@ fn foreground_queue_expiry_and_put_refuses_snapshot_between_steps() {
     let PrimitiveBody::Queue(queue) = &entry.body else {
         unreachable!()
     };
-    assert_eq!(queue.stats(clock.now_ms()).total_expired, 1);
+    assert_eq!(queue.stats(clock.now_unix_ms()).total_expired, 1);
 
     let (hook, at_cut, release) = pause();
     let service = server.service().clone();
@@ -114,7 +114,7 @@ fn foreground_queue_expiry_and_put_refuses_snapshot_between_steps() {
     at_cut.recv_timeout(WAIT).unwrap();
 
     // Between the expiry step and the replacement put, the live queue holds only the expiry.
-    let mid = queue.stats(clock.now_ms());
+    let mid = queue.stats(clock.now_unix_ms());
     assert_eq!((mid.queued, mid.total_expired), (0, 1));
 
     let node = &nodes[leader];
@@ -139,7 +139,7 @@ fn foreground_queue_expiry_and_put_refuses_snapshot_between_steps() {
     let PrimitiveBody::Queue(restored_queue) = &restored_entry.body else {
         unreachable!()
     };
-    let end = restored_queue.stats(clock.now_ms());
+    let end = restored_queue.stats(clock.now_unix_ms());
     assert_eq!((end.queued, end.total_expired), (1, 1));
 }
 

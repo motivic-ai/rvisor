@@ -1,7 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 #[cfg(target_os = "linux")]
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -31,40 +31,17 @@ fn join_all<T>(handles: Vec<thread::JoinHandle<T>>) -> Vec<thread::Result<T>> {
         .collect()
 }
 
-/// A fresh directory, removed on drop so a failing test leaves nothing behind.
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-impl std::ops::Deref for TempDir {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl AsRef<Path> for TempDir {
-    fn as_ref(&self) -> &Path {
-        &self.0
-    }
-}
-fn fresh_dir(tag: &str) -> TempDir {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let id = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("rvisor-wal-unit-{tag}-{}-{id}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create unit dir");
-    TempDir(dir)
+fn fresh_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-wal-unit-{tag}-"))
+        .tempdir()
+        .expect("create unit dir")
 }
 
 #[test]
 fn unsupported_wal_versions_are_rejected() {
     let dir = fresh_dir("version");
-    let wal = dir.join("data.wal");
+    let wal = dir.path().join("data.wal");
     {
         let log = LocalWalDataLog::open(&*dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
         log.append(b"record").unwrap();
@@ -103,7 +80,7 @@ impl GroupCommitHandle {
 #[test]
 fn group_commit_io_error_permanently_poisons_committer() {
     let dir = fresh_dir("poison");
-    let path = dir.join("readonly.wal");
+    let path = dir.path().join("readonly.wal");
     fs::write(&path, b"RVDW\x01\x00\x00\x00\x00\x00\x00\x00").expect("seed wal");
     // Open read-only so the leader's write_all fails with EBADF!
     let ro_file = OpenOptions::new().read(true).open(&path).expect("open ro");
@@ -127,7 +104,7 @@ fn group_commit_io_error_permanently_poisons_committer() {
 #[test]
 fn group_commit_wait_synced_rejects_unissued_token() {
     let dir = fresh_dir("unissued");
-    let gc = GroupCommitHandle::new(rw_file(&dir.join("wal.bin")));
+    let gc = GroupCommitHandle::new(rw_file(&dir.path().join("wal.bin")));
     let seq = gc.enqueue(b"one").unwrap();
     let err = gc.wait_synced(seq + 5).unwrap_err();
     assert!(matches!(err, DataError::InternalError(_)), "{err:?}");
@@ -139,7 +116,7 @@ fn group_commit_wait_synced_rejects_unissued_token() {
 /// returns `(writes, syncs)`.
 fn concurrent_writers_land_in_token_order(threads: u32, per_thread: u32) -> (u64, u64) {
     let dir = fresh_dir("concurrent");
-    let path = dir.join("wal.bin");
+    let path = dir.path().join("wal.bin");
     let gc = Arc::new(GroupCommitHandle::new(rw_file(&path)));
     let handles = (0..threads)
         .map(|tid| {
@@ -206,7 +183,7 @@ fn write_and_wait(gc: &GroupCommitHandle, records: usize) {
 #[test]
 fn group_commit_lone_writer_bursts_share_one_sync_and_never_wait_for_company() {
     let dir = fresh_dir("lone");
-    let gc = GroupCommitHandle::new(rw_file(&dir.join("wal.bin")));
+    let gc = GroupCommitHandle::new(rw_file(&dir.path().join("wal.bin")));
     for (done, burst) in [1, 16, 1, 3, 1, 1, 8, 1].into_iter().enumerate() {
         write_and_wait(&gc, burst);
         assert_eq!(gc.stats().syncs, done as u64 + 1);
@@ -218,7 +195,7 @@ fn group_commit_lone_writer_bursts_share_one_sync_and_never_wait_for_company() {
 #[test]
 fn group_commit_stops_waiting_for_company_two_syncs_after_it_leaves() {
     let dir = fresh_dir("company");
-    let gc = Arc::new(GroupCommitHandle::new(rw_file(&dir.join("wal.bin"))));
+    let gc = Arc::new(GroupCommitHandle::new(rw_file(&dir.path().join("wal.bin"))));
     let writers = (0..8)
         .map(|_| {
             let gc = gc.clone();
@@ -246,7 +223,7 @@ fn group_commit_writes_the_same_wal_bytes_as_the_buffered_writer() {
             log.append(b"").unwrap();
             log.flush().unwrap();
         }
-        fs::read(dir.join("data.wal")).unwrap()
+        fs::read(dir.path().join("data.wal")).unwrap()
     };
     let buffered = wal_bytes(DurabilityMode::WalBuffered);
     assert_eq!(&buffered[..6], b"RVDW\x03\x00");
@@ -258,7 +235,7 @@ fn group_commit_writes_the_same_wal_bytes_as_the_buffered_writer() {
 #[test]
 fn group_commit_failed_sync_fails_every_waiter_and_never_advances() {
     let dir = fresh_dir("fail-after-ok");
-    let path = dir.join("wal.bin");
+    let path = dir.path().join("wal.bin");
     let gc = Arc::new(GroupCommitHandle::new(rw_file(&path)));
     let ok_seq = gc.enqueue(b"durable").unwrap();
     gc.wait_synced(ok_seq).unwrap();
@@ -302,7 +279,7 @@ fn fail_every_later_write(gc: &GroupCommitHandle, path: &Path) {
 #[test]
 fn group_commit_token_synced_before_a_failed_batch_still_waits_ok() {
     let dir = fresh_dir("synced-then-fail");
-    let path = dir.join("wal.bin");
+    let path = dir.path().join("wal.bin");
     let gc = GroupCommitHandle::new(rw_file(&path));
     let ok_seq = gc.enqueue(b"durable").unwrap();
     gc.wait_synced(ok_seq).unwrap();
@@ -321,7 +298,7 @@ fn group_commit_token_synced_before_a_failed_batch_still_waits_ok() {
 #[test]
 fn group_commit_leader_panic_poisons_the_log_and_wakes_every_waiter() {
     let dir = fresh_dir("leader-panic");
-    let path = dir.join("wal.bin");
+    let path = dir.path().join("wal.bin");
     let gc = Arc::new(GroupCommitHandle::new(rw_file(&path)));
     let ok_seq = gc.enqueue(b"durable").unwrap();
     gc.wait_synced(ok_seq).unwrap();
@@ -359,8 +336,8 @@ fn group_commit_leader_panic_poisons_the_log_and_wakes_every_waiter() {
 #[test]
 fn group_commit_pause_holds_leaders_until_resume_installs_new_file() {
     let dir = fresh_dir("pause");
-    let old_path = dir.join("old.bin");
-    let new_path = dir.join("new.bin");
+    let old_path = dir.path().join("old.bin");
+    let new_path = dir.path().join("new.bin");
     let gc = Arc::new(GroupCommitHandle::new(rw_file(&old_path)));
     let a = gc.enqueue(b"A").unwrap();
     gc.pause_and_drain().unwrap();
@@ -397,7 +374,7 @@ fn payloads(dir: &Path) -> Vec<Vec<u8>> {
 fn fail_after_kept(dir: &Path, fails: u32, batch: &[Vec<u8>]) -> (DataError, DataError, u64) {
     let log = LocalWalDataLog::open(dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap();
     log.append(b"kept").unwrap();
-    let len = fs::metadata(dir.join("data.wal")).unwrap().len();
+    let len = fs::metadata(dir.path().join("data.wal")).unwrap().len();
     log.fail_next_syncs(fails);
     let failed = log.append_batch(batch).unwrap_err();
     let refused = log.append(b"refused").unwrap_err();
@@ -411,7 +388,10 @@ fn failed_sync_is_cut_off_the_log_and_reported_not_applied() {
     assert!(matches!(failed, DataError::Io(_)), "{failed:?}");
     assert!(failed.to_string().contains("injected"), "{failed}");
     assert!(matches!(refused, DataError::Io(_)), "{refused:?}");
-    assert_eq!(fs::metadata(dir.join("data.wal")).unwrap().len(), len);
+    assert_eq!(
+        fs::metadata(dir.path().join("data.wal")).unwrap().len(),
+        len
+    );
     assert_eq!(payloads(&dir), [b"kept".to_vec()]);
 }
 
@@ -431,7 +411,7 @@ fn torn_tail_of_a_failed_batch_is_dropped_on_restart() {
     let batch = [b"whole".to_vec(), vec![7u8; 64]];
     let (failed, _, _) = fail_after_kept(&dir, 2, &batch);
     assert!(matches!(failed, DataError::Timeout(_)), "{failed:?}");
-    let wal = dir.join("data.wal");
+    let wal = dir.path().join("data.wal");
     let torn_len = fs::metadata(&wal).unwrap().len() - 30;
     OpenOptions::new()
         .write(true)
@@ -455,7 +435,7 @@ fn buffered_mid_batch_failure_truncates_written_prefix_and_reports_not_applied()
     let dir = fresh_dir("buffered-truncate");
     let log = LocalWalDataLog::open(&*dir, DurabilityMode::WalBuffered).unwrap();
     log.append(b"kept").unwrap();
-    let wal = dir.join("data.wal");
+    let wal = dir.path().join("data.wal");
     let len_before = fs::metadata(&wal).unwrap().len();
 
     log.fail_buffered_write_after(1, false);

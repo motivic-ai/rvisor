@@ -72,7 +72,7 @@ impl DataService {
                 self.sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .validate_active_session(sid, self.clock.now_ms())?;
+                    .validate_active_session(sid, self.clock.now_unix_ms())?;
             }
             let _gate = self.durable_gate(ctx, &entry)?;
             let _commit_guard = lock.begin_commit_guard();
@@ -80,7 +80,7 @@ impl DataService {
                 holder_id,
                 mode,
                 ttl_ms,
-                self.clock.now_ms(),
+                self.clock.now_unix_ms(),
                 &self.shutdown,
                 cancel_ref,
             ) {
@@ -114,7 +114,7 @@ impl DataService {
                             lock.force_release_holder(
                                 holder_id,
                                 granted.fencing_token,
-                                self.clock.now_ms(),
+                                self.clock.now_unix_ms(),
                             );
                             return Err(err);
                         }
@@ -184,11 +184,11 @@ impl DataService {
             self.sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .validate_active_session(sid, self.clock.now_ms())?;
+                .validate_active_session(sid, self.clock.now_unix_ms())?;
         }
         let _gate = self.durable_gate(ctx, &entry)?;
         let _commit_guard = lock.begin_commit_guard();
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
         let _ = lock.preview_release(holder_id, fencing_token, now_ms)?;
 
         self.ensure_object_logged(ctx, &entry)?;
@@ -251,11 +251,12 @@ impl DataService {
             self.sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .validate_active_session(sid, self.clock.now_ms())?;
+                .validate_active_session(sid, self.clock.now_unix_ms())?;
         }
         let _gate = self.durable_gate(ctx, &entry)?;
         let _commit_guard = lock.begin_commit_guard();
-        let plan = lock.preview_renew(holder_id, fencing_token, ttl_ms, self.clock.now_ms())?;
+        let plan =
+            lock.preview_renew(holder_id, fencing_token, ttl_ms, self.clock.now_unix_ms())?;
 
         self.ensure_object_logged(ctx, &entry)?;
         let mut w = BinWriter::with_capacity(48 + holder_id.len());
@@ -299,7 +300,7 @@ impl DataService {
         let PrimitiveBody::Lock(ref lock) = entry.body else {
             unreachable!();
         };
-        let resp = lock.check(holder_id, fencing_token, self.clock.now_ms())?;
+        let resp = lock.check(holder_id, fencing_token, self.clock.now_unix_ms())?;
         out.write_u64(resp.fencing_token);
         out.write_u64(resp.expires_at_ms);
         out.write_u32(resp.reentrant_depth);

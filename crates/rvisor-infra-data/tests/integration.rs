@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,32 +27,11 @@ use rvisor_infra_data::{
     StatusCode, SystemClock,
 };
 
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-data-test-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self { path: dir }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-test-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard {
@@ -279,7 +257,7 @@ fn wire_protocol_validation_and_error_roundtrips() {
 
 #[test]
 fn catalog_sessions_ephemeral_and_blob_spilling() {
-    let tmp = TempDirGuard::new("catalog-blob");
+    let tmp = temp_dir("catalog-blob");
     let clock = Arc::new(ManualClock::new(1_000_000));
     let blob_store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).expect("blob store"));
     let log = Arc::new(LocalWalDataLog::in_memory());
@@ -1077,7 +1055,7 @@ fn future_capabilities_write_once_and_at_least_once_fanout() {
 
 #[test]
 fn wal_crash_restart_torn_tail_and_compaction_recovery() {
-    let tmp = TempDirGuard::new("wal-recovery");
+    let tmp = temp_dir("wal-recovery");
     let state_dir = tmp.path().join("state");
     let blob_dir = tmp.path().join("blobs");
     let big_val: Vec<u8> = (0..(96 * 1024)).map(|i| ((i * 7) % 256) as u8).collect();
@@ -1272,7 +1250,7 @@ fn wal_crash_restart_torn_tail_and_compaction_recovery() {
 fn two_region_crdt_convergence_and_global_forwarding_stale_ok() {
     // Use Unix domain sockets inside a fresh TempDirGuard to wire bidirectional remote_regions
     // with ZERO TCP port drop-and-rebind TOCTOU race!
-    let tmp = TempDirGuard::new("two-region");
+    let tmp = temp_dir("two-region");
     let sock_a = tmp.path().join("region-a.sock");
     let sock_b = tmp.path().join("region-b.sock");
     let addr_a = format!("unix://{}", sock_a.display());
@@ -1409,7 +1387,7 @@ fn two_region_crdt_convergence_and_global_forwarding_stale_ok() {
 #[cfg(unix)]
 #[test]
 fn unix_socket_and_standalone_binary_lifecycle() {
-    let tmp = TempDirGuard::new("unix-cli");
+    let tmp = temp_dir("unix-cli");
 
     // 1. Unix socket transport test
     let sock_path = tmp.path().join("data.sock");
@@ -1521,7 +1499,7 @@ fn unix_socket_and_standalone_binary_lifecycle() {
 
 #[test]
 fn concurrent_group_commit_wal_and_dict_concurrency() {
-    let tmp = TempDirGuard::new("group-commit");
+    let tmp = temp_dir("group-commit");
     let state_dir = tmp.path().join("wal");
     let blob_dir = tmp.path().join("blobs");
 
@@ -1939,7 +1917,7 @@ fn b3_wal_concurrent_compaction_term_durability_and_corrupt_tail_guard() {
     use rvisor_protocol::LeaderTerm;
 
     // 1. Concurrent append() + compact_up_to() MUST NOT lose a single entry to an unlinked WAL!
-    let tmp = TempDirGuard::new("b3-wal-compact");
+    let tmp = temp_dir("b3-wal-compact");
     let wal_dir = tmp.path().join("wal");
     let log =
         Arc::new(LocalWalDataLog::open(&wal_dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap());
@@ -1994,7 +1972,7 @@ fn b3_wal_concurrent_compaction_term_durability_and_corrupt_tail_guard() {
     }
 
     // 2. advance_leader_term durability WITHOUT calling flush()!
-    let tmp_term = TempDirGuard::new("b3-term");
+    let tmp_term = temp_dir("b3-term");
     let log_t =
         LocalWalDataLog::open(tmp_term.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
     assert_eq!(
@@ -2010,7 +1988,7 @@ fn b3_wal_concurrent_compaction_term_durability_and_corrupt_tail_guard() {
 
     // 3. Corrupt-tail oversized payload_len (claims 15 MiB when file is tiny) MUST NOT OOM and
     // MUST recover all prior valid records!
-    let tmp_corrupt = TempDirGuard::new("b3-corrupt-tail");
+    let tmp_corrupt = temp_dir("b3-corrupt-tail");
     {
         let l = LocalWalDataLog::open(tmp_corrupt.path(), DurabilityMode::WalFdatasyncGroupCommit)
             .unwrap();
@@ -2291,7 +2269,7 @@ fn b4_wal_before_mutate_catalog_rollback_and_queue_first_seq_replay() {
 
     // 6. Mixed non-durable + durable QueuePut followed by durable QueueAck + restart:
     // WAL_CMD_QUEUE_PUT_V2 records explicit `first_seq` so WAL_CMD_QUEUE_ACK_SEQS aligns across restart!
-    let tmp = TempDirGuard::new("b4-queue-seq");
+    let tmp = temp_dir("b4-queue-seq");
     {
         let wlog = Arc::new(
             LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
@@ -2635,7 +2613,7 @@ fn m2_remote_region_pool_no_non_idempotent_retry_and_concurrent_pooling() {
 
     // 3. Pooled concurrent forwarding: a long-poll Global FutureAwait does NOT head-of-line block
     // concurrent forwarded Global DictPut/DictGet!
-    let tmp = TempDirGuard::new("m2-pool");
+    let tmp = temp_dir("m2-pool");
     let home_sock = tmp.path().join("home.sock");
     let edge_sock = tmp.path().join("edge.sock");
     let home_addr = format!("unix://{}", home_sock.display());
@@ -2760,7 +2738,7 @@ fn m3_server_bounds_max_connections() {
 
 #[test]
 fn m4_reaped_durable_ephemeral_objects_do_not_resurrect_after_restart() {
-    let tmp = TempDirGuard::new("m4-reap-restart");
+    let tmp = temp_dir("m4-reap-restart");
     let clock = Arc::new(ManualClock::new(100_000));
     {
         let log = Arc::new(
@@ -2870,7 +2848,7 @@ fn m5_lock_cancel_rwlock_shared_replay() {
     // Set cancel AND release h1 so waiter wakes up when lock IS free -> MUST return Cancelled,
     // NOT steal the lock!
     cancel.store(true, Ordering::SeqCst);
-    lock.release("h1", g1.fencing_token, clock.now_ms())
+    lock.release("h1", g1.fencing_token, clock.now_unix_ms())
         .unwrap();
     assert_eq!(
         waiter.join().unwrap().unwrap_err().status_code(),
@@ -2891,7 +2869,7 @@ fn m5_lock_cancel_rwlock_shared_replay() {
     assert!(g3.fencing_token > g1.fencing_token);
 
     // 2. RWLock replay_grant evicts expired non-Shared grants when replaying Shared!
-    let tmp = TempDirGuard::new("m5-rwlock-replay");
+    let tmp = temp_dir("m5-rwlock-replay");
     let clk = Arc::new(ManualClock::new(10_000));
     let excl_tok;
     {
@@ -3222,7 +3200,7 @@ fn minor_fixes_rlock_ttl_dict_tx_replay_global_sync_and_delete_forward() {
     );
 
     // 3. DictTx WAL replay applies atomically with a SINGLE version bump!
-    let tmp = TempDirGuard::new("minor-dict-tx");
+    let tmp = temp_dir("minor-dict-tx");
     let tx_ver;
     {
         let log = Arc::new(
@@ -3289,7 +3267,7 @@ fn minor_fixes_rlock_ttl_dict_tx_replay_global_sync_and_delete_forward() {
     }
 
     // 4. handle_delete_object propagates forwarding errors on remote Global objects!
-    let tmp_g = TempDirGuard::new("minor-del-global");
+    let tmp_g = temp_dir("minor-del-global");
     let home_sock = tmp_g.path().join("home.sock");
     let edge_sock = tmp_g.path().join("edge.sock");
     let home_svc = Arc::new(
@@ -3350,7 +3328,7 @@ fn pipelined_durable_burst_ordering_errors_and_crash_recovery() {
     use std::io::Read;
     use std::net::TcpStream;
 
-    let tmp = TempDirGuard::new("durable-burst-recover");
+    let tmp = temp_dir("durable-burst-recover");
     let wal_dir = tmp.path().join("wal");
 
     let send_raw_burst = |addr: &BoundAddress, frames: &[(Opcode, u16, u64, Vec<u8>)]| {
@@ -3621,7 +3599,7 @@ fn pipelined_durable_burst_mixed_sign_regional_counter_survives_restart() {
     use std::io::Read;
     use std::net::TcpStream;
 
-    let tmp = TempDirGuard::new("durable-burst-pn");
+    let tmp = temp_dir("durable-burst-pn");
     let wal_dir = tmp.path().join("wal");
     let open_svc = || {
         let log = Arc::new(
@@ -3699,7 +3677,7 @@ fn pipelined_durable_burst_from_one_connection_shares_one_fdatasync() {
     use std::io::Read;
     use std::net::TcpStream;
 
-    let tmp = TempDirGuard::new("burst-one-sync");
+    let tmp = temp_dir("burst-one-sync");
     let log = Arc::new(
         LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
     );
@@ -3842,7 +3820,7 @@ fn pipelined_durable_burst_wal_failure_no_mutation_b3_b4() {
         }
     }
 
-    let tmp = TempDirGuard::new("burst-wal-fail");
+    let tmp = temp_dir("burst-wal-fail");
     let log = Arc::new(FailBurstLog {
         inner: LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
         fail: AtomicBool::new(false),
@@ -3928,7 +3906,7 @@ fn pipelined_durable_burst_wal_failure_no_mutation_b3_b4() {
 
 #[test]
 fn zero_copy_inline_ring_wal_recovery_and_compaction() {
-    let tmp = TempDirGuard::new("ring-inline-wal");
+    let tmp = temp_dir("ring-inline-wal");
     let wal_dir = tmp.path().join("wal");
     let blob_dir = tmp.path().join("blobs");
 
@@ -4159,7 +4137,7 @@ fn queue_stats_reports_the_oldest_queued_age() {
 
 #[test]
 fn queue_oldest_age_is_measured_from_wal_replay_after_a_restart() {
-    let tmp = TempDirGuard::new("queue-age-restart");
+    let tmp = temp_dir("queue-age-restart");
     let clock = Arc::new(ManualClock::new(10_000));
     let open = || {
         let log =
@@ -4408,7 +4386,7 @@ fn queue_max_wait_in_flight_ack_vs_nack_and_visibility_timeout() {
 
 #[test]
 fn queue_max_wait_durable_wal_restart_and_snapshot_restore() {
-    let tmp = TempDirGuard::new("queue-max-wait-durable");
+    let tmp = temp_dir("queue-max-wait-durable");
     let clock = Arc::new(ManualClock::new(40_000));
     let mut req = CreateOrOpenReq::named(ObjectKind::Queue, "max-wait", "durable");
     req.durable_default = true;
@@ -4551,7 +4529,7 @@ fn queue_max_wait_rejects_v1_hello_old_snapshot_and_retired_wal_cmd() {
     }
 
     // 3. Retired WAL_CMD_QUEUE_PUT (= 4) is refused on WAL replay with a clear error.
-    let tmp = TempDirGuard::new("retired-wal-cmd-4");
+    let tmp = temp_dir("retired-wal-cmd-4");
     {
         let log =
             LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap();
@@ -5554,7 +5532,7 @@ fn dict_scan_index_matches_model_across_all_mutations_snapshot_and_wal() {
         rng
     };
 
-    let dir = TempDirGuard::new("dict-scan-model");
+    let dir = temp_dir("dict-scan-model");
     let wal = Arc::new(LocalWalDataLog::open(dir.path(), DurabilityMode::WalBuffered).unwrap());
     let blob_store: Arc<dyn BlobStore> = Arc::new(MemoryStore::new());
     let clock = Arc::new(ManualClock::new(1_000_000));
@@ -6675,7 +6653,7 @@ fn open_object_resolves_all_kinds_and_never_creates() {
 fn open_object_does_not_forward_unopened_remote_global() {
     // Two regions configured as peers: a Global object created only in region B has never been
     // opened in region A, so region A's OpenObject must answer NotFound without forwarding.
-    let dir_b = TempDirGuard::new("open-global-b");
+    let dir_b = temp_dir("open-global-b");
     let log_b = Arc::new(
         LocalWalDataLog::open(dir_b.path(), DurabilityMode::WalBuffered).expect("open wal b"),
     );
@@ -6700,7 +6678,7 @@ fn open_object_does_not_forward_unopened_remote_global() {
     let created_b = cli_b.create_or_open(&req).expect("create in B");
     assert!(created_b.created);
 
-    let dir_a = TempDirGuard::new("open-global-a");
+    let dir_a = temp_dir("open-global-a");
     let log_a = Arc::new(
         LocalWalDataLog::open(dir_a.path(), DurabilityMode::WalBuffered).expect("open wal a"),
     );
@@ -7035,7 +7013,7 @@ fn object_scan_respects_frame_cap() {
 #[test]
 fn object_scan_counts_agree_and_do_not_mutate_queue() {
     let clock = Arc::new(ManualClock::new(10_000));
-    let dir = TempDirGuard::new("scan-counts");
+    let dir = temp_dir("scan-counts");
     let log =
         Arc::new(LocalWalDataLog::open(dir.path(), DurabilityMode::WalBuffered).expect("open wal"));
     let svc = Arc::new(
@@ -7353,7 +7331,7 @@ fn object_scan_walk_guarantee_under_concurrent_churn() {
 
 #[test]
 fn open_object_and_object_scan_survive_wal_replay_and_snapshot_restore() {
-    let dir = TempDirGuard::new("scan-wal-snap");
+    let dir = temp_dir("scan-wal-snap");
     let log =
         Arc::new(LocalWalDataLog::open(dir.path(), DurabilityMode::WalBuffered).expect("open wal"));
     let svc = Arc::new(

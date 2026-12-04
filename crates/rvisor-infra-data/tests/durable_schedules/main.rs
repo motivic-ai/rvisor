@@ -117,7 +117,7 @@ thread_local! {
 }
 
 impl rvisor_infra_data::Clock for ScheduledLog {
-    fn now_ms(&self) -> u64 {
+    fn now_unix_ms(&self) -> u64 {
         if thread::current().name() == Some("old-standalone-tick") {
             self.snapshot_taken.store(true, Ordering::Release);
             hold(&self.release_snapshot);

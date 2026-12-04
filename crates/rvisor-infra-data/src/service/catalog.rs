@@ -304,7 +304,7 @@ impl DataService {
             ctx.admitted_term
         };
         ctx.with_scoped_admitted_term(term, |ctx| {
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
         if let (Some(lo), Some(hi)) = (req.min_val, req.max_val)
             && lo > hi
         {
@@ -948,7 +948,7 @@ impl DataService {
                                 entry.meta.object_id,
                                 entry.meta.kind,
                                 &entry.meta.namespace,
-                                self.clock.now_ms(),
+                                self.clock.now_unix_ms(),
                             )
                             .is_ok(),
                         _ => true,
@@ -1131,7 +1131,7 @@ impl DataService {
                 PrimitiveBody::Dict(d) => d.len(),
                 PrimitiveBody::Queue(q) => {
                     let eval_clock = (!follower_read)
-                        .then(|| *now_ms.get_or_insert_with(|| self.clock.now_ms()));
+                        .then(|| *now_ms.get_or_insert_with(|| self.clock.now_unix_ms()));
                     q.live_count_readonly(eval_clock)
                 }
                 PrimitiveBody::Ring(r) => r.stats().len,

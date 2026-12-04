@@ -33,30 +33,11 @@ use rvisor_protocol::{Attempt, DataGrant, PlacementEpoch};
 const SLOW_DISK_CHECK_QUORUM_MS: u64 = 5_000;
 const ELECTION_TIMEOUT_MIN_MS: u64 = 400;
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-data-blackout-{label}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-blackout-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn connect_client(addr: &str) -> DataClient {
@@ -98,12 +79,12 @@ impl RaftReplica {
 struct RaftCluster {
     replicas: HashMap<NodeId, RaftReplica>,
     clock: Arc<ManualClock>,
-    _temp_dir: TempDirGuard,
+    _temp_dir: tempfile::TempDir,
 }
 
 impl RaftCluster {
     fn start_3node(label: &str, start_ms: u64) -> Self {
-        let temp_dir = TempDirGuard::new(label);
+        let temp_dir = temp_dir(label);
         let clock = Arc::new(ManualClock::new(start_ms));
         let ids: [NodeId; 3] = [1, 2, 3];
 

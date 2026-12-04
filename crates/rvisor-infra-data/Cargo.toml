@@ -11,6 +11,7 @@ readme.workspace = true
 bench = []
 
 [dependencies]
+rvisor-common = { workspace = true }
 rvisor-protocol = { workspace = true }
 rvisor-lease = { workspace = true }
 rvisor-blob = { workspace = true }
@@ -19,20 +20,17 @@ rvisor-infra-svid = { workspace = true }
 rvisor-rpc = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
-crc32c = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = { workspace = true }
 
 [dev-dependencies]
 rvisor-infra-registry = { workspace = true }
+tempfile = { workspace = true }
 
 [[bench]]
 name = "object_scan"
 harness = false
-
-[lints]
-workspace = true
 
 [[bench]]
 name = "dict_scan"
@@ -94,3 +92,6 @@ harness = false
 [[bench]]
 name = "job_grant"
 harness = false
+
+[lints]
+workspace = true

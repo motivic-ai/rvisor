@@ -21,7 +21,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -63,30 +63,11 @@ const VALKEY_LOCK_RELEASE_LUA: &[u8] =
 // Test Isolation & Process Lifecycle Guards
 // ============================================================================
 
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            env::temp_dir().join(format!("rvisor-data-cmp-{tag}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-cmp-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard {
@@ -166,12 +147,12 @@ impl RvisorMode {
 struct RvisorServerGuard {
     addr: SocketAddr,
     _child: ChildGuard,
-    _tmp: TempDirGuard,
+    _tmp: tempfile::TempDir,
 }
 
 impl RvisorServerGuard {
     fn spawn(tag: &str, mode: RvisorMode) -> Self {
-        let tmp = TempDirGuard::new(&format!("rvisor-{tag}"));
+        let tmp = temp_dir(&format!("rvisor-{tag}"));
         let addr_file = tmp.path().join("addr.txt");
         let log_file = tmp.path().join("rvisor.log");
         let (stdout, stderr) = open_log_stdio(&log_file);
@@ -251,14 +232,14 @@ enum ValkeyMode {
 struct ValkeyServerGuard {
     addr: SocketAddr,
     _child: ChildGuard,
-    _tmp: TempDirGuard,
+    _tmp: tempfile::TempDir,
 }
 
 impl ValkeyServerGuard {
     fn spawn(bin: &Path, tag: &str, mode: ValkeyMode) -> Self {
         let mut last_err = String::new();
         for attempt in 0..6 {
-            let tmp = TempDirGuard::new(&format!("valkey-{tag}-a{attempt}"));
+            let tmp = temp_dir(&format!("valkey-{tag}-a{attempt}"));
             let log_file = tmp.path().join("valkey.log");
             let (stdout, stderr) = open_log_stdio(&log_file);
 
@@ -346,12 +327,12 @@ enum NatsMode {
 struct NatsServerGuard {
     addr: SocketAddr,
     _child: ChildGuard,
-    _tmp: TempDirGuard,
+    _tmp: tempfile::TempDir,
 }
 
 impl NatsServerGuard {
     fn spawn(bin: &Path, tag: &str, mode: NatsMode) -> Self {
-        let tmp = TempDirGuard::new(&format!("nats-{tag}"));
+        let tmp = temp_dir(&format!("nats-{tag}"));
         let js_dir = tmp.path().join("js");
         fs::create_dir_all(&js_dir).expect("create js dir");
         let log_file = tmp.path().join("nats.log");
@@ -3135,7 +3116,7 @@ fn bench_5_commit_counters() {
         .ok()
         .and_then(|t| t.parse().ok())
         .unwrap_or(0);
-    let tmp = TempDirGuard::new("c5-counters");
+    let tmp = temp_dir("c5-counters");
     let log = Arc::new(
         LocalWalDataLog::open(tmp.path(), DurabilityMode::WalFdatasyncGroupCommit)
             .expect("open WAL"),

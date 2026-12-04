@@ -26,7 +26,7 @@ impl DataService {
         let ttl_ms = r.read_u64()?;
         let label = r.read_string()?;
         r.finish()?;
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
         if self.log.is_replicated() {
             let (sid, ttl_ms, exp) = self
                 .sessions
@@ -125,7 +125,7 @@ impl DataService {
         let _view = self.serving_fences()?;
         let cell = self.fence_cell(job_id);
         let _order = cell.order.write().unwrap_or_else(|e| e.into_inner());
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
         let (sid, eff_ttl_ms, exp, superseded_oids) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(highest) = sessions.highest_fence(job_id)
@@ -296,7 +296,7 @@ impl DataService {
             .session_lifecycle_gate
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.clock.now_unix_ms();
         let (ttl_ms, exp) = self
             .sessions
             .lock()
@@ -469,7 +469,7 @@ impl DataService {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .close_with_locks(session_id);
-                self.release_session_locks(locks, self.clock.now_ms());
+                self.release_session_locks(locks, self.clock.now_unix_ms());
                 return Ok(reaped);
             }
             for id in ids {
@@ -560,7 +560,7 @@ impl DataService {
             e.retire_deleted();
             e.close_and_wake();
         }
-        self.release_session_locks(held_locks, self.clock.now_ms());
+        self.release_session_locks(held_locks, self.clock.now_unix_ms());
         removed
     }
 }

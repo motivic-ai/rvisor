@@ -19,8 +19,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use harness::{
-    Ack, Client, Cluster, Load, Proc, RETRY_FOR, TempDir, Unknown, WRITERS, audit, find_leader, ms,
-    named, published_addr, server_bin, wait_for,
+    Ack, Client, Cluster, Load, Proc, RETRY_FOR, Unknown, WRITERS, audit, find_leader, ms, named,
+    published_addr, server_bin, temp_dir, wait_for,
 };
 use rvisor_infra_data::{
     CreateOrOpenReq, DataClient, DataError, FRAME_HEADER_LEN, ObjectKind, Opcode, RawFrameHeader,
@@ -30,7 +30,7 @@ use rvisor_infra_data::{
 // --- single node ---
 
 struct Single {
-    dir: TempDir,
+    dir: tempfile::TempDir,
     runs: u32,
     durability: &'static str,
 }
@@ -38,7 +38,7 @@ struct Single {
 impl Single {
     fn new(label: &str, durability: &'static str) -> Self {
         Self {
-            dir: TempDir::new(label),
+            dir: temp_dir(label),
             runs: 0,
             durability,
         }
@@ -46,15 +46,15 @@ impl Single {
 
     fn start(&mut self, extra: &[&str]) -> (Proc, Vec<String>) {
         self.runs += 1;
-        let addr_file = self.dir.0.join(format!("addr-{}", self.runs));
+        let addr_file = self.dir.path().join(format!("addr-{}", self.runs));
         let mut cmd = Command::new(server_bin());
         cmd.arg("--state-dir")
-            .arg(self.dir.0.join("state"))
+            .arg(self.dir.path().join("state"))
             .args(["--durability", self.durability])
             .arg("--addr-file")
             .arg(&addr_file)
             .args(extra);
-        let mut proc = Proc::spawn(cmd, self.dir.0.join(format!("stderr-{}", self.runs)));
+        let mut proc = Proc::spawn(cmd, self.dir.path().join(format!("stderr-{}", self.runs)));
         let addr = published_addr(&mut proc, &addr_file)
             .unwrap_or_else(|| panic!("server exited at startup: {}", proc.stderr()));
         (proc, vec![addr])

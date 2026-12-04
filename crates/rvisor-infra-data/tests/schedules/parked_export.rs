@@ -297,7 +297,7 @@ fn snapshot_between_piggybacked_expiry_and_put_is_refused() {
     let PrimitiveBody::Queue(queue) = &entry.body else {
         unreachable!()
     };
-    assert_eq!(queue.stats(src.clock.now_ms()).total_expired, 1);
+    assert_eq!(queue.stats(src.clock.now_unix_ms()).total_expired, 1);
     let target = src.nodes[src.leader].applied_index() + 1;
     src.partition(true);
     assert!(matches!(
@@ -313,7 +313,7 @@ fn snapshot_between_piggybacked_expiry_and_put_is_refused() {
     })));
     src.server.service().tick_reaper();
     let capture = rx.recv_timeout(WAIT).unwrap();
-    let end = queue.stats(src.clock.now_ms());
+    let end = queue.stats(src.clock.now_unix_ms());
     assert_eq!((end.queued, end.total_expired), (1, 1));
     if let Ok(bytes) = &capture {
         let restored = DataService::in_memory();
@@ -322,7 +322,7 @@ fn snapshot_between_piggybacked_expiry_and_put_is_refused() {
         let PrimitiveBody::Queue(queue) = &entry.body else {
             unreachable!()
         };
-        let stats = queue.stats(src.clock.now_ms());
+        let stats = queue.stats(src.clock.now_unix_ms());
         panic!(
             "restored index {idx} queued {} expired {}",
             stats.queued, stats.total_expired
@@ -466,7 +466,7 @@ fn sleeping_consumer_receives_late_put_and_completed_state_can_be_exported() {
     let PrimitiveBody::Queue(queue) = &entry.body else {
         unreachable!()
     };
-    let stats = queue.stats(src.clock.now_ms());
+    let stats = queue.stats(src.clock.now_unix_ms());
     assert_eq!((stats.queued, stats.total_acked), (0, 1));
     assert_eq!(src.server.service().sync_cross_region_once(), 1);
     assert_eq!(keys(peer.service(), peer_id), [b"a"]);

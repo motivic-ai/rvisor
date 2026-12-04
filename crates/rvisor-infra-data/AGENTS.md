@@ -11,21 +11,28 @@ and Unix domain sockets, backed by either a local group-commit WAL or Raft conse
 
 ## Module Layout
 
-- **Primitives:** `src/ring.rs`, `src/queue.rs`, `src/dict.rs`, `src/counter.rs`, `src/lock.rs`,
-  `src/future.rs`.
-- **Service & catalog:** `src/service.rs` (`DataService`, dispatch, durable apply, snapshots,
-  reaper, grants), `src/catalog.rs` (`ObjectMeta`, `BlobSpiller`, `StoredValue`, `JobFence`),
-  `src/auth.rs` (role rules, reserved namespace auth, `JobGrant` checks).
-- **Durability & replication:** `src/log.rs` (`DataLog`, `LocalWalDataLog`, group-commit WAL with
-  CRC32C), `src/raft_log.rs` (`RaftDataLog`, `DataRaftStateMachine`, `raft_log/undecodable.rs`),
-  `src/replication.rs` (cross-region blackout / health tracking).
-- **Transport & wire:** `src/proto.rs` (`RVDT` v2 framing, `BinReader`/`BinWriter`, opcodes/flags),
-  `src/server.rs` (`DataServer`, TCP/Unix/mTLS listener, pipelined burst dispatch), `src/client.rs`
-  (`DataClient`), `src/tls.rs` (mTLS 1.3 X.509-SVID config & reload), `src/rpc.rs` (`RVRP`
-  benchmark/experimental handler).
-- **Utilities & CLI:** `src/error.rs`, `src/util.rs`, `src/main.rs`.
-- **Verification & benchmarks:** `tests/` (integration, Raft, mTLS, schedules, Python workloads),
-  `benches/` (`harness = false` targets), `workloads/` (Python linearizability/soak checker).
+- **Primitives:** `src/ring.rs`, `src/queue/` (`mod.rs`, `inner.rs`, `ops.rs`, `ack_expiry.rs`,
+  `tests/`), `src/dict/` (`mod.rs`, `store.rs`, `ops.rs`, `scan.rs`, `crdt.rs`, `snapshot.rs`,
+  `tests.rs`), `src/counter.rs`, `src/lock.rs`, `src/future.rs` (`src/future_test.rs`).
+- **Service & catalog:** `src/service/` (`DataService`, dispatch, durable apply, snapshots,
+  reaper, grants, `tests/`), `src/catalog.rs` (`ObjectMeta`, `BlobSpiller`, `StoredValue`,
+  `JobFence`, `src/catalog_test.rs`), `src/auth.rs` (role rules, reserved namespace auth,
+  `JobGrant` checks, `src/auth_test.rs`).
+- **Durability & replication:** `src/log/` (`DataLog`, `LocalWalDataLog`, group-commit WAL with
+  CRC32C, `tests.rs`), `src/raft_log/` (`RaftDataLog`, `DataRaftStateMachine`, `undecodable/`,
+  `tests.rs`), `src/replication/` (cross-region blackout / health tracking, `tests.rs`).
+- **Transport & wire:** `src/proto/` (`RVDT` v2 framing, `BinReader` backed by
+  `rvisor_common::bin::BinReader`, reusable `BinWriter`, opcodes/flags, `tests.rs`), `src/server/`
+  (`DataServer`, TCP/Unix/mTLS listener, pipelined burst dispatch, `write_addr_file` via
+  `rvisor_common::fs::atomic_write_file`, `tests.rs`), `src/client/` (`DataClient`), `src/tls/`
+  (mTLS 1.3 X.509-SVID config & reload, `tests.rs`), `src/rpc/` (`RVRP` benchmark/experimental
+  handler).
+- **Utilities & CLI:** `src/error.rs`, `src/util.rs` (`rvisor_common::{clock, crc32c}` re-exports,
+  offset-capable `SystemClock`, `FastBuildHasher`, `src/util_test.rs`), `src/main.rs` (`lexopt`
+  CLI via `rvisor_common::cli`, `src/main_test.rs`).
+- **Verification & benchmarks:** `tests/` (integration, Raft, mTLS, schedules, Python workloads;
+  temp dirs via `tempfile::TempDir`), `benches/` (`harness = false` targets), `workloads/` (Python
+  linearizability/soak checker).
 
 ## Core Invariants
 

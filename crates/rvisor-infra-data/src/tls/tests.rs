@@ -207,29 +207,11 @@ fn verify_data_raft_peer_checks_trust_domain_region_role_and_shard() {
     assert!(verify_data_raft_peer(&wrong_role, "rvisor.test", "us-west", "data").is_err());
 }
 
-struct TempDir(std::path::PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-data-tls-unit-{label}-{}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-tls-unit-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn write_pem_bundle(
@@ -273,7 +255,7 @@ fn parse_svid_role_list_parses_dedups_and_rejects_invalid() {
 
 #[test]
 fn data_node_mtls_from_pem_maps_canonical_errors_and_checks_role() {
-    let dir = TempDir::new("pem-loader");
+    let dir = temp_dir("pem-loader");
     let now = now_unix_secs();
     let authority = rvisor_infra_svid::TwoLoopAuthority::new(
         "rvisor.test",
@@ -509,7 +491,7 @@ fn handshake_presented_leaves(
 
 #[test]
 fn data_node_mtls_config_reload_valid_and_fail_safe() {
-    let dir = TempDir::new("node-reload");
+    let dir = temp_dir("node-reload");
     let now = now_unix_secs();
     let authority = rvisor_infra_svid::TwoLoopAuthority::new(
         "rvisor.test",

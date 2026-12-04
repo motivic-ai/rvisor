@@ -1729,38 +1729,23 @@ fn drive(specs: &[(u64, String)], cfg: &Config) {
 // Local mode and entry points
 // ============================================================================
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!(
-            "rvisor-data-multihost-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-multihost-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// Three node agents, each this bench binary re-run as `multihost_node` on `127.0.0.1:0`.
 struct LocalNodes {
     agents: Vec<ChildGuard>,
     specs: Vec<(u64, String)>,
-    _dir: TempDirGuard,
+    _dir: tempfile::TempDir,
 }
 
 impl LocalNodes {
     fn spawn(tag: &str) -> Self {
-        let dir = TempDirGuard::new(tag);
+        let dir = temp_dir(tag);
         let exe = env::current_exe().expect("bench binary path");
         let mut agents = Vec::new();
         for id in 1..=NODES {
@@ -1768,17 +1753,17 @@ impl LocalNodes {
             cmd.arg("multihost_node")
                 .env("RVISOR_NODE_ID", id.to_string())
                 .env("RVISOR_LISTEN", "127.0.0.1:0")
-                .env("RVISOR_DATA_DIR", dir.0.join(format!("n{id}")))
-                .env("RVISOR_ADDR_FILE", dir.0.join(format!("n{id}.addr")))
+                .env("RVISOR_DATA_DIR", dir.path().join(format!("n{id}")))
+                .env("RVISOR_ADDR_FILE", dir.path().join(format!("n{id}.addr")))
                 .env_remove("RVISOR_BENCH_NODES");
             agents.push(
-                ChildGuard::spawn(cmd, dir.0.join(format!("n{id}.log"))).expect("spawn agent"),
+                ChildGuard::spawn(cmd, dir.path().join(format!("n{id}.log"))).expect("spawn agent"),
             );
         }
         let specs = (1..=NODES)
             .zip(&mut agents)
             .map(|(id, a)| {
-                let file = dir.0.join(format!("n{id}.addr"));
+                let file = dir.path().join(format!("n{id}.addr"));
                 let addr = wait_for(a, "agent addr file", || read_trimmed(&file))
                     .unwrap_or_else(|e| panic!("node {id}: {e}"));
                 (id, addr)
@@ -1816,11 +1801,11 @@ fn run_local(cfg: &Config, tag: &str) {
 
 #[allow(dead_code)]
 pub(crate) fn run_smoke() {
-    let dir = TempDirGuard::new("smoke");
+    let dir = temp_dir("smoke");
     let mut threads = Vec::new();
     for id in 1..=NODES {
-        let node_dir = dir.0.join(format!("n{id}"));
-        let addr_file = dir.0.join(format!("n{id}.addr"));
+        let node_dir = dir.path().join(format!("n{id}"));
+        let addr_file = dir.path().join(format!("n{id}.addr"));
         threads.push(thread::spawn(move || {
             run_node_with(id, "127.0.0.1:0", node_dir, Some(&addr_file))
         }));
@@ -1828,7 +1813,7 @@ pub(crate) fn run_smoke() {
     let specs: Vec<(u64, String)> = (1..=NODES)
         .zip(&threads)
         .map(|(id, h)| {
-            let file = dir.0.join(format!("n{id}.addr"));
+            let file = dir.path().join(format!("n{id}.addr"));
             let deadline = Instant::now() + STARTUP;
             loop {
                 if let Some(addr) = read_trimmed(&file) {

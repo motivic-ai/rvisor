@@ -5,24 +5,13 @@ use crate::server::{BoundAddress, DataServer, DataServerHandle, ListenEndpoint};
 use crate::{DataClient, DurabilityMode};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-pub(super) struct TempDir(pub(super) PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-pub(super) fn fresh_dir(tag: &str) -> TempDir {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let id = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("rvisor-data-svc-{tag}-{}-{id}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    TempDir(dir)
+pub(super) fn fresh_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-svc-{tag}-"))
+        .tempdir()
+        .unwrap()
 }
 
 struct Node {

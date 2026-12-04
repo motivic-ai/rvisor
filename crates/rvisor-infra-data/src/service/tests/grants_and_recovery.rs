@@ -153,8 +153,8 @@ fn a_grant_ending_during_a_blob_read_preserves_the_message_cursor_and_dict_value
             )
             .unwrap_err();
         assert!(matches!(err, DataError::Unauthorized(_)));
-        assert_eq!(queue.stats(clock.now_ms()).queued, 1);
-        assert_eq!(queue.stats(clock.now_ms()).in_flight, 0);
+        assert_eq!(queue.stats(clock.now_unix_ms()).queued, 1);
+        assert_eq!(queue.stats(clock.now_unix_ms()).in_flight, 0);
     }
     let ring = RingObject::new(10, 1024);
     ring.append_batch(vec![spilled.clone()]);
@@ -205,7 +205,7 @@ fn a_grant_ending_during_a_blob_read_preserves_the_message_cursor_and_dict_value
 fn unlogged_object_changes_check_the_grant_after_lookup() {
     struct ClockAtLookup(AtomicUsize);
     impl Clock for ClockAtLookup {
-        fn now_ms(&self) -> u64 {
+        fn now_unix_ms(&self) -> u64 {
             if self.0.fetch_add(1, Ordering::Relaxed) < 2 {
                 1
             } else {
@@ -453,7 +453,7 @@ fn a_checked_counter_add_cannot_be_ordered_after_the_raise() {
         Mutex<std::sync::mpsc::Receiver<()>>,
     );
     impl Clock for PausingClock {
-        fn now_ms(&self) -> u64 {
+        fn now_unix_ms(&self) -> u64 {
             if std::thread::current().name() == Some("old-counter-writer") {
                 let n = READS.with(|c| {
                     let n = c.get() + 1;

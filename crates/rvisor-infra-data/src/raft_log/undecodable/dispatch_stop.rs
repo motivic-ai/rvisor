@@ -431,7 +431,7 @@ fn direct_ready_ring_fetch_refuses_stop_during_blob_read() {
 
 #[test]
 fn serving_restore_refuses_stop_during_decode() {
-    // Build a valid replacement snapshot containing a Queue (whose decode calls clock.now_ms())
+    // Build a valid replacement snapshot containing a Queue (whose decode calls clock.now_unix_ms())
     // and Counter value 99 at a higher index.
     let donor = DataService::in_memory();
     let mut cw = BinWriter::new();

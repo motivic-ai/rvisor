@@ -320,7 +320,7 @@ fn durable_apply_panic_aborts_and_reopens_from_the_wal() {
         if std::env::var_os(REPLAY).is_some() {
             struct PanicClock;
             impl Clock for PanicClock {
-                fn now_ms(&self) -> u64 {
+                fn now_unix_ms(&self) -> u64 {
                     panic!("injected clock fault during queue replay")
                 }
             }

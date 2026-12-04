@@ -7,10 +7,7 @@
 //! cargo bench -p rvisor-infra-data --bench loopback
 //! ```
 
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rvisor_blob::MemoryStore;
@@ -19,28 +16,11 @@ use rvisor_infra_data::{
     ListenEndpoint, LocalWalDataLog, LockMode, OBJ_FLAG_SINGLE_READER, ObjectKind, SystemClock,
 };
 
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-data-bench-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create bench dir");
-        Self { path: dir }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-bench-{tag}-"))
+        .tempdir()
+        .expect("create bench dir")
 }
 
 pub(crate) fn spawn_bench_server(
@@ -68,10 +48,10 @@ pub(crate) fn spawn_bench_server(
 }
 
 fn bench_tcp_loopback_scoreboard() {
-    let tmp = TempDirGuard::new("scoreboard");
+    let tmp = temp_dir("scoreboard");
     let (_mem_srv, mut mem_c) = spawn_bench_server(DurabilityMode::InMemory, None);
     let (_wal_srv, mut wal_c) =
-        spawn_bench_server(DurabilityMode::WalFdatasyncGroupCommit, Some(&tmp.path));
+        spawn_bench_server(DurabilityMode::WalFdatasyncGroupCommit, Some(tmp.path()));
 
     println!("\n=== rvisor-infra-data TCP loopback microbenchmarks ===");
 

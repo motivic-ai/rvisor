@@ -4,12 +4,9 @@
 //! durable bursts, and long-poll wakeups, driven with `rvisor_rpc::SyncClientConn`.
 
 use std::collections::HashMap;
-use std::env;
-use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,25 +27,11 @@ use rvisor_rpc::{
     UnaryCall,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let p = env::temp_dir().join(format!(
-            "rvisor-data-rvrp-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).expect("create temp dir");
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-rvrp-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn start(service: DataService) -> DataRpcServer {
@@ -108,8 +91,9 @@ fn counter_add_body(id: u64, delta: i64) -> Vec<u8> {
     w.into_vec()
 }
 
-fn wal_service(dir: &TempDir) -> DataService {
-    let log = LocalWalDataLog::open(&dir.0, DurabilityMode::WalFdatasyncGroupCommit).expect("wal");
+fn wal_service(dir: &tempfile::TempDir) -> DataService {
+    let log =
+        LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).expect("wal");
     DataService::open(
         DataServiceConfig::default(),
         Arc::new(log),
@@ -223,7 +207,7 @@ fn queue_stats_carries_the_oldest_queued_age_and_total_expired() {
 
 #[test]
 fn pipelined_durable_counter_burst_replies_in_order_and_survives_restart() {
-    let dir = TempDir::new("burst");
+    let dir = temp_dir("burst");
     let id;
     {
         let server = start(wal_service(&dir));
@@ -461,9 +445,10 @@ fn i64_of(reply: &Result<Vec<u8>, RpcError>) -> i64 {
 
 #[test]
 fn pipelined_durable_burst_shares_one_fdatasync() {
-    let dir = TempDir::new("one-sync");
-    let log =
-        Arc::new(LocalWalDataLog::open(&dir.0, DurabilityMode::WalFdatasyncGroupCommit).unwrap());
+    let dir = temp_dir("one-sync");
+    let log = Arc::new(
+        LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
     let server = start(service_on(Arc::clone(&log) as Arc<dyn DataLog>));
     let mut c = connect(&server);
     let cnt = create(&mut c, ObjectKind::Counter, "c");
@@ -494,9 +479,9 @@ fn pipelined_durable_burst_shares_one_fdatasync() {
 
 #[test]
 fn failed_burst_sync_fails_every_call_and_applies_none() {
-    let dir = TempDir::new("fail-sync");
+    let dir = temp_dir("fail-sync");
     let log = Arc::new(FailSyncLog {
-        inner: LocalWalDataLog::open(&dir.0, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+        inner: LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
         fail_next_sync: AtomicBool::new(false),
         poisoned: AtomicBool::new(false),
     });
@@ -552,7 +537,7 @@ fn failed_burst_sync_fails_every_call_and_applies_none() {
 
 #[test]
 fn calls_between_durable_writes_keep_connection_order() {
-    let dir = TempDir::new("order");
+    let dir = temp_dir("order");
     let server = start(wal_service(&dir));
     let mut c = connect(&server);
     let cnt = create(&mut c, ObjectKind::Counter, "c");
@@ -581,7 +566,7 @@ fn calls_between_durable_writes_keep_connection_order() {
 
 #[test]
 fn durable_default_writes_without_the_wire_flag_complete() {
-    let dir = TempDir::new("durable-default");
+    let dir = temp_dir("durable-default");
     let server = start(wal_service(&dir));
     let mut c = connect(&server);
     let mut req = CreateOrOpenReq::named(ObjectKind::Counter, "t", "dd");
@@ -603,14 +588,15 @@ fn durable_default_writes_without_the_wire_flag_complete() {
 }
 
 fn wal_server(dir: &TempDir) -> (DataRpcServer, Arc<LocalWalDataLog>) {
-    let log =
-        Arc::new(LocalWalDataLog::open(&dir.0, DurabilityMode::WalFdatasyncGroupCommit).unwrap());
+    let log = Arc::new(
+        LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+    );
     (start(service_on(Arc::clone(&log) as Arc<dyn DataLog>)), log)
 }
 
 #[test]
 fn burst_frame_cap_commits_mid_chunk_in_order() {
-    let dir = TempDir::new("frame-cap");
+    let dir = temp_dir("frame-cap");
     let (server, log) = wal_server(&dir);
     let mut c = connect(&server);
     let cnt = create(&mut c, ObjectKind::Counter, "c");
@@ -644,7 +630,7 @@ fn burst_frame_cap_commits_mid_chunk_in_order() {
 
 #[test]
 fn durable_writes_spanning_read_chunks_all_commit() {
-    let dir = TempDir::new("byte-cap");
+    let dir = temp_dir("byte-cap");
     let (server, log) = wal_server(&dir);
     let mut c = connect(&server);
     let dict = create(&mut c, ObjectKind::Dict, "d");
@@ -768,7 +754,7 @@ fn i64_body(reply: &Result<Vec<u8>, u32>) -> i64 {
 
 #[test]
 fn burst_cut_by_a_ping_commits_both_segments_in_order() {
-    let dir = TempDir::new("ping-cut");
+    let dir = temp_dir("ping-cut");
     let (server, log) = wal_server(&dir);
     let mut c = connect(&server);
     let cnt = create(&mut c, ObjectKind::Counter, "c");
@@ -803,7 +789,7 @@ fn burst_cut_by_a_ping_commits_both_segments_in_order() {
 
 #[test]
 fn cancel_of_a_held_burst_member_is_not_applied() {
-    let dir = TempDir::new("cancel-member");
+    let dir = temp_dir("cancel-member");
     let server = start(wal_service(&dir));
     let mut c = connect(&server);
     let cnt = create(&mut c, ObjectKind::Counter, "c");
@@ -1088,7 +1074,8 @@ struct UnknownOutcomeLog {
 impl UnknownOutcomeLog {
     fn open(dir: &TempDir) -> Arc<Self> {
         Arc::new(Self {
-            inner: LocalWalDataLog::open(&dir.0, DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
+            inner: LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit)
+                .unwrap(),
             armed: AtomicBool::new(false),
             held: Mutex::new(HashMap::new()),
         })
@@ -1206,7 +1193,7 @@ fn counter_with_an_unresolved_add(
 
 #[test]
 fn a_write_answered_timeout_is_applied_in_its_place_once_the_log_says_it_committed() {
-    let dir = TempDir::new("unknown-committed");
+    let dir = temp_dir("unknown-committed");
     let (log, _server, mut c, cnt) = counter_with_an_unresolved_add(&dir);
     log.resolve(UnresolvedSync::Committed(0));
     assert_eq!(add(&mut c, cnt, 100).expect("later add"), 111);
@@ -1216,7 +1203,7 @@ fn a_write_answered_timeout_is_applied_in_its_place_once_the_log_says_it_committ
 
 #[test]
 fn a_write_answered_timeout_is_dropped_once_the_log_says_it_was_lost() {
-    let dir = TempDir::new("unknown-lost");
+    let dir = temp_dir("unknown-lost");
     let (log, _server, mut c, cnt) = counter_with_an_unresolved_add(&dir);
     log.resolve(UnresolvedSync::Lost);
     assert_eq!(add(&mut c, cnt, 100).expect("later add"), 101);
@@ -1226,7 +1213,7 @@ fn a_write_answered_timeout_is_dropped_once_the_log_says_it_was_lost() {
 
 #[test]
 fn a_later_write_is_not_applied_ahead_of_one_whose_outcome_is_unknown() {
-    let dir = TempDir::new("unknown-order");
+    let dir = temp_dir("unknown-order");
     let (log, server, mut c, cnt) = counter_with_an_unresolved_add(&dir);
     let later = thread::spawn({
         let mut c2 = connect(&server);

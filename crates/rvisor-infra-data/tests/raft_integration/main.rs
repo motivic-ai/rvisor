@@ -37,29 +37,11 @@ const SLOW_DISK_CHECK_QUORUM_MS: u64 = 5_000;
 /// when a loaded host delays a 25 ms heartbeat by a few hundred milliseconds.
 const ELECTION_TIMEOUT_MIN_MS: u64 = 1_000;
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-data-raft-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-raft-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct RaftDataReplica {
@@ -82,7 +64,7 @@ struct RaftDataCluster {
     replicas: HashMap<NodeId, RaftDataReplica>,
     clock: Arc<ManualClock>,
     durability: WalDurability,
-    temp_dir: TempDirGuard,
+    temp_dir: tempfile::TempDir,
     compact_bytes: u64,
     compact_entries: u64,
     compact_trailing_entries: u64,
@@ -192,7 +174,7 @@ impl RaftDataCluster {
         with_snapshot_provider: bool,
         configure: impl Fn(&mut RaftConfig) + 'static,
     ) -> Self {
-        let temp_dir = TempDirGuard::new(label);
+        let temp_dir = temp_dir(label);
         let clock = Arc::new(ManualClock::new(start_ms));
         let ids: [NodeId; 3] = [1, 2, 3];
 

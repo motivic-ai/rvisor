@@ -68,7 +68,7 @@ fn counter_grant_entry(oid: u64) -> Vec<rvisor_protocol::DataGrantEntry> {
 
 #[test]
 fn the_new_placements_first_read_waits_for_an_add_the_local_log_took_before_the_raise() {
-    let dir = TempDirGuard::new("grant-handoff-read-local");
+    let dir = temp_dir("grant-handoff-read-local");
     let log = Arc::new(PauseOnWalCmdLog::on(
         LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
     ));
@@ -290,7 +290,7 @@ fn delete_before_raise_scenario(
 fn the_new_placements_first_read_waits_for_a_delete_the_local_log_committed_before_the_raise() {
     const WAL_CMD_DELETE_OBJECT: u8 = 2;
     const WAL_CMD_FENCE_RAISE: u8 = 28;
-    let dir = TempDirGuard::new("grant-handoff-delete-local");
+    let dir = temp_dir("grant-handoff-delete-local");
     let log = Arc::new(PauseOnWalCmdLog::on(
         LocalWalDataLog::open(dir.path(), DurabilityMode::WalFdatasyncGroupCommit).unwrap(),
     ));
@@ -555,7 +555,7 @@ fn the_new_placements_first_read_waits_for_a_session_close_the_leader_committed_
 
 fn ungranted_writer_before_raise(sweep_fence_cell: bool) -> (i64, bool) {
     use rvisor_infra_data::{BinWriter, FLAG_DURABLE, Opcode};
-    let dir = TempDirGuard::new(if sweep_fence_cell {
+    let dir = temp_dir(if sweep_fence_cell {
         "grant-handoff-swept-cell"
     } else {
         "grant-handoff-ungranted-writer"
@@ -765,7 +765,7 @@ impl Drop for CreateAnswerInterceptRelay {
 
 #[test]
 fn remote_global_ephemeral_create_refuses_missing_local_session_before_forwarding() {
-    let dir = TempDirGuard::new("remote-create-missing-session");
+    let dir = temp_dir("remote-create-missing-session");
     let east_sock = dir.path().join("us-east.sock");
     let west_sock = dir.path().join("us-west.sock");
     let east_uri = format!("unix://{}", east_sock.display());
@@ -820,7 +820,7 @@ fn remote_global_ephemeral_create_refuses_missing_local_session_before_forwardin
 
 #[test]
 fn remote_global_ephemeral_create_returns_timeout_when_local_session_closes_after_home_creates() {
-    let dir = TempDirGuard::new("remote-create-session-race");
+    let dir = temp_dir("remote-create-session-race");
     let east_sock = dir.path().join("us-east.sock");
     let west_sock = dir.path().join("us-west.sock");
     let relay_sock = dir.path().join("relay.sock");
@@ -888,7 +888,7 @@ fn remote_global_ephemeral_create_returns_timeout_when_local_session_closes_afte
 
 #[test]
 fn remote_global_named_create_returns_timeout_when_local_kind_conflicts_after_home_creates() {
-    let dir = TempDirGuard::new("remote-create-kind-race");
+    let dir = temp_dir("remote-create-kind-race");
     let east_sock = dir.path().join("us-east.sock");
     let west_sock = dir.path().join("us-west.sock");
     let relay_sock = dir.path().join("relay.sock");

@@ -6,7 +6,7 @@ use super::*;
 fn failed_durable_write_is_reported_truly_and_never_applied_twice() {
     for (fails, unknown, after_restart) in [(1, false, 7), (2, true, 47)] {
         let dir = fresh_dir("single");
-        let mut node = start(&dir.0);
+        let mut node = start(dir.path());
         assert_eq!(node.client.counter_add(node.counter, 7, true).unwrap(), 7);
         node.log.fail_next_syncs(fails);
 
@@ -24,7 +24,7 @@ fn failed_durable_write_is_reported_truly_and_never_applied_twice() {
         assert!(!refused.outcome_unknown());
         assert_eq!(node.counter(), 7);
 
-        assert_eq!(node.counter_after_restart(&dir.0), after_restart);
+        assert_eq!(node.counter_after_restart(dir.path()), after_restart);
     }
 }
 
@@ -35,7 +35,7 @@ fn failed_pipelined_durable_burst_is_reported_truly_and_never_applied_twice() {
         (2, StatusCode::Timeout, 47),
     ] {
         let dir = fresh_dir("burst");
-        let mut node = start(&dir.0);
+        let mut node = start(dir.path());
         let before = node.log.sync_count();
         assert_eq!(node.pipelined_adds(&[3, 4]), [StatusCode::Ok; 2]);
         assert_eq!(node.log.sync_count() - before, 1, "one burst, one sync");
@@ -48,7 +48,7 @@ fn failed_pipelined_durable_burst_is_reported_truly_and_never_applied_twice() {
         );
         assert_eq!(node.counter(), 7);
 
-        assert_eq!(node.counter_after_restart(&dir.0), after_restart);
+        assert_eq!(node.counter_after_restart(dir.path()), after_restart);
     }
 }
 

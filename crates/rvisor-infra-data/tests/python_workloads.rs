@@ -9,7 +9,6 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,29 +35,11 @@ const ALL_WORKLOADS: [&str; 8] = [
 // Isolation helpers (TempDir + RAII ChildGuard, never killing by process name)
 // ---------------------------------------------------------------------------
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!(
-            "rvisor-data-pywl-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-pywl-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard {
@@ -210,13 +191,13 @@ struct RaftMember {
 }
 
 struct RaftCluster {
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
     members: Vec<RaftMember>,
 }
 
 impl RaftCluster {
     fn start(label: &str) -> Self {
-        let dir = TempDir::new(label);
+        let dir = temp_dir(label);
         let file = |id: u64, kind: &str| dir.path().join(format!("node-{id}.{kind}"));
         let ids = [1u64, 2, 3];
         let mut procs: Vec<ChildGuard> = ids
@@ -391,7 +372,7 @@ fn python_workloads_three_node_raft_leader_kill() {
         cluster.members[initial_leader].id, addrs[initial_leader]
     );
 
-    let run_dir = TempDir::new("run");
+    let run_dir = temp_dir("run");
     let out_dir = run_dir.path().join("out");
     fs::create_dir_all(&out_dir).expect("create out dir");
     let mark_file = run_dir.path().join("kill.mark");
@@ -525,7 +506,7 @@ fn python_workloads_three_node_raft_leader_kill() {
     eprintln!("python_workloads: ring_fanout ring_redelivered={ring_redelivered}");
 }
 
-fn start_single_node(dir: &TempDir) -> (ChildGuard, String) {
+fn start_single_node(dir: &tempfile::TempDir) -> (ChildGuard, String) {
     let addr_file = dir.path().join("node-1.addr");
     let mut srv_cmd = Command::new(BIN);
     srv_cmd
@@ -545,7 +526,7 @@ fn start_single_node(dir: &TempDir) -> (ChildGuard, String) {
 
 #[test]
 fn a_started_single_node_accepts_a_create() {
-    let dir = TempDir::new("single-node-ready");
+    let dir = temp_dir("single-node-ready");
     let (_server, addr) = start_single_node(&dir);
     let mut cli = DataClient::connect_str(&addr).expect("connect to the single node");
     let req = CreateOrOpenReq::named(ObjectKind::Counter, "ready", "first");
@@ -554,7 +535,7 @@ fn a_started_single_node_accepts_a_create() {
 }
 
 fn future_wakeup_processes(mode: &str) {
-    let dir = TempDir::new("future-wakeup");
+    let dir = temp_dir("future-wakeup");
     let (_server, addr) = start_single_node(&dir);
     let pythonpath = env::join_paths([workloads_dir(), repo_root().join("python/src")]).unwrap();
     let spawn = |role: &str| {
@@ -616,7 +597,7 @@ fn future_wakeup_unresolved_times_out() {
 fn python_workloads_single_node_dict_hot_and_queue_ack_modes() {
     require_python3();
 
-    let dir = TempDir::new("single-node");
+    let dir = temp_dir("single-node");
     let (server, addr) = start_single_node(&dir);
 
     let py_path = env::join_paths([workloads_dir(), repo_root().join("python").join("src")])
@@ -706,7 +687,7 @@ fn python_workloads_three_node_raft_queue_auto_ack_leader_kill() {
         cluster.members[initial_leader].id, addrs[initial_leader]
     );
 
-    let run_dir = TempDir::new("run-auto-ack");
+    let run_dir = temp_dir("run-auto-ack");
     let out_dir = run_dir.path().join("out");
     fs::create_dir_all(&out_dir).expect("create out dir");
     let mark_file = run_dir.path().join("kill.mark");
@@ -911,7 +892,7 @@ fn cross_host_dirs_all_stopped(work_dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn cross_host_script_kills_the_leader_and_cleans_up_on_every_exit() {
     require_python3();
-    let tmp = TempDir::new("cross-host");
+    let tmp = temp_dir("cross-host");
 
     let mut clean = CrossHostRun::start(tmp.path(), "clean", BIN, "15");
     let code = clean.exit_code(Duration::from_secs(240));

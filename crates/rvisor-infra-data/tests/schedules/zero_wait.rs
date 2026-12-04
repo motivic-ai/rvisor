@@ -177,7 +177,7 @@ fn deadline_retry_observes_cancellation_close_and_shutdown_before_auto_ack() {
                 answer.unwrap();
                 assert_eq!(body, 0u32.to_le_bytes(), "{stop}");
             }
-            assert_eq!(queue.stats(svc.clock().now_ms()).queued, 1, "{stop}");
+            assert_eq!(queue.stats(svc.clock().now_unix_ms()).queued, 1, "{stop}");
         });
     }
 }
@@ -266,7 +266,7 @@ fn interrupt_gate_retry(close: bool) {
         drop(gate);
         let answer = get.join().unwrap();
         assert!(at_deadline && retry && stopped);
-        let queued = q.stats(svc.clock.now_ms()).queued;
+        let queued = q.stats(svc.clock.now_unix_ms()).queued;
         let after = svc.log().last_index();
         if close {
             assert_eq!((answer.unwrap(), queued, after), (0, 1, before));

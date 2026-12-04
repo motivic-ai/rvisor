@@ -8,42 +8,19 @@
 //! `cargo bench -p rvisor-infra-data --bench raft_rss`
 
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_infra_data::{CreateOrOpenReq, DataClient, DataError, ObjectKind};
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-data-rss-bench-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-data-rss-bench-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 struct ChildGuard(Option<Child>);
@@ -81,12 +58,12 @@ struct BenchNode {
 
 struct BenchCluster {
     nodes: Vec<BenchNode>,
-    _temp_dir: TempDirGuard,
+    _temp_dir: tempfile::TempDir,
 }
 
 impl BenchCluster {
     fn start(label: &str, durability: &str) -> Self {
-        let temp_dir = TempDirGuard::new(label);
+        let temp_dir = temp_dir(label);
         let dir = temp_dir.path();
         let file = |id: u64, kind: &str| dir.join(format!("node-{id}.{kind}"));
         let ids = [1u64, 2, 3];
