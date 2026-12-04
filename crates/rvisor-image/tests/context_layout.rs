@@ -504,12 +504,12 @@ fn floor_zero_matches_the_directory_image() {
     let entries = floor_fixture(&store);
     let mut hybrid = LayoutReceiver::new(&store, &opts, ContextLayout::HybridDirectory);
     let id = committed(hybrid.commit(&entries).unwrap()).0;
-    // The content-addressed index on main at f1b07ff34 for this fixture.
+    // The content-addressed RVIM v2 index digest for this fixture.
     assert_eq!(
         id.digest,
         [
-            32, 130, 174, 24, 91, 32, 103, 247, 24, 96, 60, 106, 194, 163, 244, 116, 30, 208, 62,
-            2, 191, 212, 83, 211, 1, 39, 203, 133, 22, 205, 175, 85
+            41, 233, 188, 175, 227, 137, 5, 43, 157, 250, 62, 158, 193, 83, 232, 234, 199, 175, 67,
+            196, 84, 233, 233, 142, 167, 193, 19, 203, 1, 39, 17, 73
         ]
     );
     let mut floor = LayoutReceiver::new(&store, &opts, ContextLayout::HybridFloor { floor: 0 });

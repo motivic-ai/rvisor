@@ -67,7 +67,7 @@ pub use format::{
     DIRENT_RECORD_LEN, EXTENT_RECORD_LEN, IMAGE_HEADER_LEN, IMAGE_MAGIC, IMAGE_VERSION,
     INODE_RECORD_LEN, ImageConfig, ImageDirent, ImageExtent, ImageIndex, ImageInode, ImageInodeId,
     ImageXattr, InodeKind, MAX_TOTAL_XATTR_BYTES_PER_IMAGE, MAX_XATTR_NAME_LEN,
-    MAX_XATTR_VALUE_LEN, MAX_XATTRS_PER_INODE, MIN_IMAGE_VERSION, MODE_PERM_MASK, ROOT_INODE_ID,
+    MAX_XATTR_VALUE_LEN, MAX_XATTRS_PER_INODE, MODE_PERM_MASK, ROOT_INODE_ID,
     XATTR_SECURITY_CAPABILITY, encode_linux_rdev, validate_xattr_name, validate_xattr_value,
 };
 pub use gpu_layer::{

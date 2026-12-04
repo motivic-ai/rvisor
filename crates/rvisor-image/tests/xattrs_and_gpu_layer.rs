@@ -12,8 +12,8 @@ use rvisor_image::{
     GpuDeviceNodeSpec, GpuLayerEntry, GpuUserspaceLayerConfig, IMAGE_HEADER_LEN, IMAGE_MAGIC,
     IMAGE_VERSION, ImageConfig, ImageDirent, ImageError, ImageIndex, ImageInode, ImageInodeId,
     ImageReader, ImageXattr, IngestOptions, InodeKind, MAX_TOTAL_XATTR_BYTES_PER_IMAGE,
-    MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN, MAX_XATTRS_PER_INODE, MIN_IMAGE_VERSION,
-    ROOT_INODE_ID, XATTR_SECURITY_CAPABILITY, encode_linux_rdev, ingest_gpu_userspace_layer,
+    MAX_XATTR_NAME_LEN, MAX_XATTR_VALUE_LEN, MAX_XATTRS_PER_INODE, ROOT_INODE_ID,
+    XATTR_SECURITY_CAPABILITY, encode_linux_rdev, ingest_gpu_userspace_layer,
     ingest_gpu_userspace_layer_from_dir, ingest_oci_tar, ingest_rootfs_tar,
 };
 use sha2::{Digest as _, Sha256};
@@ -214,31 +214,42 @@ fn minimal_two_inode_index() -> ImageIndex {
     }
 }
 
-/// 1. v1 backward compatibility: an image with zero xattrs encodes byte-identically to v1,
-///    and a hand-crafted v1 RVIM payload decodes cleanly with empty xattrs.
+/// 1. v2-only encoding: an image with zero xattrs always encodes as `IMAGE_VERSION` (`2`)
+///    with a 4-byte zero xattrs section, and legacy v1 payloads are rejected with
+///    `ImageError::UnsupportedVersion(1)`.
 #[test]
-fn v1_backward_compatibility_and_zero_xattr_encoding() {
+fn v2_only_zero_xattr_encoding_and_v1_rejected() {
     let index = minimal_two_inode_index();
-    let payload = index.encode_payload().expect("encode v1 payload");
+    let payload = index.encode_payload().expect("encode v2 payload");
 
-    // Version field in header MUST be 1 when no xattrs are present.
+    // Version field in header MUST always be IMAGE_VERSION (2).
     assert_eq!(&payload[0..4], &IMAGE_MAGIC);
     let version = u16::from_le_bytes([payload[4], payload[5]]);
     let flags = u16::from_le_bytes([payload[6], payload[7]]);
-    assert_eq!(version, MIN_IMAGE_VERSION);
+    assert_eq!(version, IMAGE_VERSION);
     assert_eq!(flags, 0);
 
-    // Hand-craft the exact expected v1 payload length:
-    // 32 (header) + 2*64 (inodes) + 1*16 (dirents) + 0 (extents) + 4 (string_pool) + 20 (empty config).
-    let expected_v1_len = IMAGE_HEADER_LEN + 2 * 64 + 16 + 4 + 20;
-    assert_eq!(payload.len(), expected_v1_len);
+    // Exact expected v2 payload length:
+    // 32 (header) + 2*64 (inodes) + 1*16 (dirents) + 0 (extents) + 4 (string_pool)
+    // + 20 (empty config) + 4 (empty xattrs count = 0u32).
+    let expected_v2_len = IMAGE_HEADER_LEN + 2 * 64 + 16 + 4 + 20 + 4;
+    assert_eq!(payload.len(), expected_v2_len);
+    assert_eq!(&payload[payload.len() - 4..], &0u32.to_le_bytes());
 
-    // Decode the hand-crafted v1 payload and verify empty xattrs via ImageReader.
-    let decoded = ImageIndex::decode_payload(Vec::new(), &payload).expect("decode v1");
+    // Legacy v1 payload (version=1, no trailing xattrs section) MUST be rejected.
+    let mut legacy_v1 = payload[..payload.len() - 4].to_vec();
+    legacy_v1[4..6].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        ImageIndex::decode_payload(Vec::new(), &legacy_v1),
+        Err(ImageError::UnsupportedVersion(1))
+    ));
+
+    // Decode the v2 payload and verify empty xattrs via ImageReader.
+    let decoded = ImageIndex::decode_payload(Vec::new(), &payload).expect("decode v2");
     assert_eq!(decoded, index);
     assert!(!decoded.has_xattrs());
 
-    let tmp = TempDir::new("v1-compat");
+    let tmp = TempDir::new("v2-empty-xattrs");
     let store = LocalDirStore::open(&tmp.path).expect("open store");
     let env = decoded.to_envelope().expect("to_envelope");
     let (image_id, _) = store.put_index(&env).expect("put_index");
@@ -536,15 +547,15 @@ fn corrupt_and_out_of_bounds_xattrs_rejected() {
     trailing.push(0x00);
     assert!(ImageIndex::decode_payload(Vec::new(), &trailing).is_err());
 
-    // v2 header with zero xattrs section bytes fails closed.
-    let mut v1_as_v2 = minimal_two_inode_index().encode_payload().unwrap();
-    v1_as_v2[4..6].copy_from_slice(&IMAGE_VERSION.to_le_bytes());
-    assert!(ImageIndex::decode_payload(Vec::new(), &v1_as_v2).is_err());
+    // v2 header with missing xattrs section bytes fails closed.
+    let v2_empty = minimal_two_inode_index().encode_payload().unwrap();
+    let missing_xattrs = &v2_empty[..v2_empty.len() - 4];
+    assert!(ImageIndex::decode_payload(Vec::new(), missing_xattrs).is_err());
 
-    // v2 header with inode_xattr_count == 0 fails closed.
-    let mut v2_zero = v1_as_v2.clone();
-    v2_zero.extend_from_slice(&0u32.to_le_bytes());
-    assert!(ImageIndex::decode_payload(Vec::new(), &v2_zero).is_err());
+    // v2 header with inode_xattr_count == 0 and trailing garbage fails closed.
+    let mut v2_zero_trailing = v2_empty;
+    v2_zero_trailing.push(0x00);
+    assert!(ImageIndex::decode_payload(Vec::new(), &v2_zero_trailing).is_err());
 
     // 4k. PAX tar ingest rejects empty xattr name and oversized xattr value.
     let tmp = TempDir::new("pax-reject");
