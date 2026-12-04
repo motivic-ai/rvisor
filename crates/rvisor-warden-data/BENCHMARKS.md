@@ -634,9 +634,11 @@ Workloads (every reply status and payload count verified):
 
 ### Command
 
+```sh
+cargo bench -p rvisor-warden-data --bench shm_vs_unix
 ```
-cargo test --release -p rvisor-warden-data --test guest_worker_relay bench_shm_vs_unix_same_run -- --ignored --nocapture --test-threads=1
-```
+
+*(Moved from `tests/guest_worker_relay.rs::bench_shm_vs_unix_same_run` to [`benches/shm_vs_unix.rs`](benches/shm_vs_unix.rs); the historical run below was recorded under the prior `cargo test --release -p rvisor-warden-data --test guest_worker_relay bench_shm_vs_unix_same_run -- --ignored --nocapture --test-threads=1` invocation.)*
 
 ### Environment
 

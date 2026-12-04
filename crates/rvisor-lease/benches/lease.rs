@@ -1,13 +1,10 @@
 //! Reproducible performance and indexing-decision benchmarks for `rvisor-lease`.
 //!
-//! Run in release mode for accurate numbers:
+//! Run in release mode:
 //! ```sh
-//! cargo test --release -p rvisor-lease --test bench -- --ignored --nocapture --test-threads=1
+//! cargo bench -p rvisor-lease --bench lease
+//! cargo bench -p rvisor-lease --bench lease -- bench_1_uncontended_cycle_tps_and_latency
 //! ```
-//!
-//! Marked `#[ignore]` so default `cargo test --workspace` stays fast. Under `debug_assertions`,
-//! iteration counts scale down so `cargo xtask test rvisor-lease` (`--include-ignored`) verifies
-//! all benchmark paths cleanly in < 1 second without bitrot.
 
 #![forbid(unsafe_code)]
 
@@ -287,8 +284,6 @@ impl StdHashBTreeSetEngine {
 // 1. Uncontended acquire + check + renew + release across 1, 100, 10,000 resources
 // ---------------------------------------------------------------------------
 
-#[test]
-#[ignore = "benchmark: run with `cargo test --release -p rvisor-lease --test bench -- --ignored --nocapture --test-threads=1`"]
 fn bench_1_uncontended_cycle_tps_and_latency() {
     let rounds = scale(3, 1);
     let cycles = scale(200_000, 2_000);
@@ -389,8 +384,6 @@ fn bench_1_uncontended_cycle_tps_and_latency() {
 // 2. RLock nested acquire/release + RWLock 16 concurrent readers
 // ---------------------------------------------------------------------------
 
-#[test]
-#[ignore = "benchmark: run with `cargo test --release -p rvisor-lease --test bench -- --ignored --nocapture --test-threads=1`"]
 fn bench_2_rlock_nested_and_rwlock_shared_readers() {
     let rounds = scale(3, 1);
     let rlock_cycles = scale(100_000, 1_000);
@@ -480,8 +473,6 @@ fn bench_2_rlock_nested_and_rwlock_shared_readers() {
 // 3. Codec + apply WAL round-trip & 10,000-lease snapshot encode/decode
 // ---------------------------------------------------------------------------
 
-#[test]
-#[ignore = "benchmark: run with `cargo test --release -p rvisor-lease --test bench -- --ignored --nocapture --test-threads=1`"]
 fn bench_3_codec_wal_apply_and_snapshot_10k() {
     let rounds = scale(3, 1);
     let wal_cycles = scale(100_000, 1_000);
@@ -603,8 +594,6 @@ fn bench_3_codec_wal_apply_and_snapshot_10k() {
 //      vs BTreeMap + Eager BTreeSet
 // ---------------------------------------------------------------------------
 
-#[test]
-#[ignore = "benchmark: run with `cargo test --release -p rvisor-lease --test bench -- --ignored --nocapture --test-threads=1`"]
 fn bench_4_indexing_comparison_fastmap_heap_vs_stdhash_vs_btreemap() {
     let rounds = scale(3, 1);
     let cycles = scale(150_000, 1_500);
@@ -779,4 +768,47 @@ fn bench_4_indexing_comparison_fastmap_heap_vs_stdhash_vs_btreemap() {
         btree_tick_ms[0],
         btree_tick_ms[rounds - 1],
     );
+}
+
+fn main() {
+    let cases: &[(&str, fn())] = &[
+        (
+            "bench_1_uncontended_cycle_tps_and_latency",
+            bench_1_uncontended_cycle_tps_and_latency,
+        ),
+        (
+            "bench_2_rlock_nested_and_rwlock_shared_readers",
+            bench_2_rlock_nested_and_rwlock_shared_readers,
+        ),
+        (
+            "bench_3_codec_wal_apply_and_snapshot_10k",
+            bench_3_codec_wal_apply_and_snapshot_10k,
+        ),
+        (
+            "bench_4_indexing_comparison_fastmap_heap_vs_stdhash_vs_btreemap",
+            bench_4_indexing_comparison_fastmap_heap_vs_stdhash_vs_btreemap,
+        ),
+    ];
+
+    let filters: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--bench")
+        .collect();
+
+    let mut ran = 0usize;
+    for &(name, func) in cases {
+        if filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())) {
+            func();
+            ran += 1;
+        }
+    }
+    if ran == 0 {
+        let valid: Vec<&str> = cases.iter().map(|(n, _)| *n).collect();
+        eprintln!(
+            "no rvisor-lease bench matched filters {:?}\nvalid cases: {}",
+            filters,
+            valid.join(", ")
+        );
+        std::process::exit(1);
+    }
 }

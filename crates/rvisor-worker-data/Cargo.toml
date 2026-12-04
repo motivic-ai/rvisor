@@ -35,3 +35,7 @@ workspace = true
 [[bench]]
 name = "ring_spin"
 harness = false
+
+[[bench]]
+name = "worker_data"
+harness = false

@@ -12,8 +12,11 @@ pub mod error;
 pub mod future;
 pub mod lock;
 pub mod log;
+#[cfg(feature = "bench")]
 #[doc(hidden)]
 pub mod longpoll_probe;
+#[cfg(not(feature = "bench"))]
+pub(crate) mod longpoll_probe;
 pub mod proto;
 pub mod queue;
 pub mod raft_log;
