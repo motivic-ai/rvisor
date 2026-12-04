@@ -7,6 +7,7 @@ mod extentfs_proc_common;
 
 use extentfs_proc_common::{TestEnv, TestPlatform, test_host};
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_core::Host;
 use rvisor_kernel_frames::ExtentPool;
 use rvisor_kernel_fs::{
     AttrTree, CgroupConfig, CreateInodeSpec, FdTable, OpenFlags, ProcArch, ProcFsConfig,
