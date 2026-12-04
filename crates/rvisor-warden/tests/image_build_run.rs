@@ -581,6 +581,7 @@ RUN printf 'cwd=%s\nbase=%s\ntag=%s\narg=%s\n' "$(pwd)" "$BASE_ENV" "$BUILD_TAG"
         env: vec!["PATH=/bin".into()],
         cwd: "/tmp",
         network: StepNetwork::None,
+        mounts: Vec::new(),
         cancel: &cancel,
         deadline: None,
     };

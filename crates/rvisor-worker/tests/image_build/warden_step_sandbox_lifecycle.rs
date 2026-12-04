@@ -89,6 +89,7 @@ fn warden_step_sandbox_exit_0_missing_or_garbage_export_file_fails() {
         env: vec![],
         cwd: "/",
         network: StepNetwork::None,
+        mounts: Vec::new(),
         cancel: &cancel,
         deadline: None,
     };
@@ -172,6 +173,7 @@ fn warden_step_sandbox_nonzero_exit_captures_both_streams_and_bounds_tail() {
         env: vec![],
         cwd: "/",
         network: StepNetwork::Default,
+        mounts: Vec::new(),
         cancel: &cancel,
         deadline: None,
     };
@@ -257,6 +259,7 @@ fn warden_step_sandbox_signal_and_spawn_failure() {
         env: vec![],
         cwd: "/",
         network: StepNetwork::Default,
+        mounts: Vec::new(),
         cancel: &cancel,
         deadline: None,
     };
@@ -330,6 +333,7 @@ fn warden_step_sandbox_cancel_and_deadline_kill_sleeping_process() {
                 env: vec![],
                 cwd: "/",
                 network: StepNetwork::None,
+                mounts: Vec::new(),
                 cancel: cancel_bg.as_ref(),
                 deadline: None,
             };
@@ -390,6 +394,7 @@ fn warden_step_sandbox_cancel_and_deadline_kill_sleeping_process() {
                 env: vec![],
                 cwd: "/",
                 network: StepNetwork::None,
+                mounts: Vec::new(),
                 cancel: dl_cancel_bg.as_ref(),
                 deadline: Some(deadline_at),
             };

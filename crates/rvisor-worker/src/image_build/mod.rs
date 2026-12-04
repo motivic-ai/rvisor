@@ -10,6 +10,15 @@
 //! observability counters ([`ImageBuildStats`]), and translates build outcomes
 //! into protocol [`ExitRecord`]s.
 
+mod mounts;
+#[cfg(test)]
+mod mounts_test;
+mod recipe_exec;
+#[cfg(test)]
+mod recipe_exec_test;
+mod registry_resolver;
+#[cfg(test)]
+mod registry_resolver_test;
 mod runner;
 mod sandbox;
 #[cfg(test)]
@@ -27,6 +36,8 @@ use rvisor_protocol::{
     Attempt, ExitReason, ExitRecord, JobId, PlacementEpoch, RECORD_VERSION, WorkerId,
 };
 
+pub use mounts::{StepBindMount, StepCacheMount, StepMount, StepMountSession, StepTmpfsMount};
+pub use registry_resolver::NamedRegistryBaseResolver;
 pub use runner::ImageBuildJobRunner;
 pub use sandbox::{
     CancellableStepRunner, StepNetwork, StepSandbox, StepSandboxError, StepSandboxExit,

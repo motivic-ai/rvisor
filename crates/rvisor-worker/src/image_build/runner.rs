@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use rvisor_blob::{BlobClass, BlobError, BlobId, BlobStore, LocalDirStore};
 use rvisor_image::{
-    BaseImageResolver, ImageBuildExecutor, ImageBuildReceipt, ImageBuildSpec, StepRunner,
+    BaseImageResolver, BuildCacheStore, ImageBuildExecutor, ImageBuildReceipt, ImageBuildSpec,
+    ImageError, ResolvedBaseImage, StepRunner, TargetPlatform,
 };
-use rvisor_protocol::JobId;
+use rvisor_protocol::{JobId, TenantId};
 
 use super::sandbox::{CancellableStepRunner, SandboxStepRunner, StepSandbox};
 use super::{
@@ -73,6 +74,7 @@ pub struct ImageBuildJobRunner {
     step_runner: Option<Arc<dyn StepRunner + Send + Sync>>,
     step_sandbox: Option<Arc<dyn StepSandbox>>,
     base_resolver: Option<Arc<dyn BaseImageResolver + Send + Sync>>,
+    cache_store: Option<Arc<BuildCacheStore>>,
     stats: AtomicImageBuildStats,
 }
 
@@ -85,6 +87,7 @@ impl ImageBuildJobRunner {
             step_runner: None,
             step_sandbox: None,
             base_resolver: None,
+            cache_store: None,
             stats: AtomicImageBuildStats::default(),
         }
     }
@@ -119,6 +122,29 @@ impl ImageBuildJobRunner {
         self
     }
 
+    /// Attach a [`BuildCacheStore`] for provisioning and persisting
+    /// `RUN --mount=type=cache,...` build caches.
+    pub fn with_cache_store(mut self, cache_store: Arc<BuildCacheStore>) -> Self {
+        self.cache_store = Some(cache_store);
+        self
+    }
+
+    pub(super) fn shared_store(&self) -> &Arc<dyn BlobStore> {
+        &self.shared_store
+    }
+
+    pub(super) fn base_resolver(&self) -> Option<&Arc<dyn BaseImageResolver + Send + Sync>> {
+        self.base_resolver.as_ref()
+    }
+
+    pub(super) fn record_failed(&self) {
+        self.stats.failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_cancelled(&self) {
+        self.stats.cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Return the active [`ImageBuildConfig`].
     pub fn config(&self) -> &ImageBuildConfig {
         &self.config
@@ -129,7 +155,8 @@ impl ImageBuildJobRunner {
         self.stats.snapshot()
     }
 
-    /// Execute one `JobKind::ImageBuild` job identified by `(job_id, spec_blob_id)`.
+    /// Execute one `JobKind::ImageBuild` job identified by `(job_id, spec_blob_id)`
+    /// under the default tenant (`TenantId = 0`).
     ///
     /// Loads and strictly validates the `RVBS` [`ImageBuildSpec`] from the
     /// shared store, optionally provisions an RAII-cleaned per-build isolated
@@ -138,6 +165,20 @@ impl ImageBuildJobRunner {
     pub fn execute_job(
         &self,
         job_id: JobId,
+        spec_blob_id: BlobId,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<ImageBuildOutcome, ImageBuildError> {
+        self.execute_job_for_tenant(job_id, 0, spec_blob_id, cancel)
+    }
+
+    /// Execute one `JobKind::ImageBuild` job identified by `(job_id, tenant_id, spec_blob_id)`.
+    ///
+    /// `tenant_id` namespaces all `RUN --mount=type=cache` leases acquired from the
+    /// configured [`BuildCacheStore`].
+    pub fn execute_job_for_tenant(
+        &self,
+        job_id: JobId,
+        tenant_id: TenantId,
         spec_blob_id: BlobId,
         cancel: Arc<AtomicBool>,
     ) -> Result<ImageBuildOutcome, ImageBuildError> {
@@ -229,6 +270,13 @@ impl ImageBuildJobRunner {
             (None, Some(sandbox)) => CancellableStepRunner::new(
                 Arc::new(SandboxStepRunner {
                     sandbox: Arc::clone(sandbox),
+                    shared_store: Arc::clone(&self.shared_store),
+                    cache_store: self.cache_store.clone(),
+                    tenant_id,
+                    target_platform: spec.target_platform.to_string(),
+                    context_blob: spec.context_blob,
+                    stage_base_blobs: spec.stage_base_blobs.clone(),
+                    ingest_options: self.config.ingest_options.clone(),
                     export_blob_dir: isolated_step_store
                         .as_ref()
                         .map(|isolated| isolated.dir().to_path_buf()),
@@ -244,14 +292,21 @@ impl ImageBuildJobRunner {
             cancellable_runner = cancellable_runner.with_deadline(d);
         }
 
+        let spec_fallback_resolver =
+            self.base_resolver
+                .as_ref()
+                .map(|resolver| SpecFallbackBaseResolver {
+                    primary: resolver.as_ref(),
+                    spec: &spec,
+                });
         let mut executor = ImageBuildExecutor::new(self.shared_store.as_ref())
             .with_step_runner(&cancellable_runner)
             .with_ingest_options(self.config.ingest_options.clone());
         if let Some(ref isolated) = isolated_step_store {
             executor = executor.with_step_store(isolated.store());
         }
-        if let Some(ref resolver) = self.base_resolver {
-            executor = executor.with_base_resolver(resolver.as_ref());
+        if let Some(ref resolver) = spec_fallback_resolver {
+            executor = executor.with_base_resolver(resolver);
         }
 
         let result = executor.execute_spec(&spec);
@@ -319,5 +374,34 @@ impl ImageBuildJobRunner {
                 }
             }
         }
+    }
+}
+
+/// Composite [`BaseImageResolver`] that resolves pre-pinned `spec.stage_base_blobs`
+/// first (for example `ImageBase::Blob` or bases already pinned by
+/// [`rvisor_image::ImageRecipe::to_build_spec`]) and delegates unpinned references to
+/// the custom primary resolver.
+struct SpecFallbackBaseResolver<'a> {
+    primary: &'a dyn BaseImageResolver,
+    spec: &'a ImageBuildSpec,
+}
+
+impl BaseImageResolver for SpecFallbackBaseResolver<'_> {
+    fn resolve_base_image(
+        &self,
+        image_ref: &str,
+        platform: &TargetPlatform,
+        store: &dyn BlobStore,
+    ) -> Result<ResolvedBaseImage, ImageError> {
+        if let Some(&blob_id) = self.spec.stage_base_blobs.get(image_ref) {
+            if store.head(&blob_id)?.is_none() {
+                return Err(ImageError::Blob(BlobError::NotFound(blob_id)));
+            }
+            return Ok(ResolvedBaseImage {
+                image_id: blob_id,
+                manifest_digest: None,
+            });
+        }
+        self.primary.resolve_base_image(image_ref, platform, store)
     }
 }
