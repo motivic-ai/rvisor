@@ -349,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "`--tier shell` / `--shell` with `--local-stack` requires `--worker real` or `--local-mode sim`"
         )
-    needs_api = any(t in tiers for t in ("g1", "rpc", "frontend", "m2", "m3", "m5", "net", "perf", "remote", "shell", "fn", "wf"))
+    needs_api = any(t in tiers for t in ("g1", "rpc", "frontend", "m2", "m3", "m5", "net", "compute", "perf", "remote", "shell", "fn", "wf"))
     needs_data = any(t in tiers for t in ("data", "compute"))
 
     mock_srv = None
