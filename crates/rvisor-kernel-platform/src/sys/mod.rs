@@ -6,12 +6,19 @@
 #![allow(dead_code)]
 
 use core::cell::Cell;
-use core::ffi::c_int;
+use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Once;
 
-use rvisor_kernel_abi::errno::Errno;
+#[allow(unused_imports)]
+pub use rvisor_kernel_abi::errno::Errno;
+#[allow(unused_imports)]
+pub use rvisor_kernel_abi::mm::{
+    MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE,
+    PROT_READ, PROT_WRITE,
+};
 use rvisor_kernel_abi::time::Timespec;
+use rvisor_kernel_core::PlatformError;
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -32,18 +39,37 @@ pub const O_CLOEXEC: usize = 0o200_0000;
 pub const O_ACCMODE: usize = 3;
 pub const F_GETFL: usize = 3;
 pub const F_DUPFD_CLOEXEC: usize = 1030;
+pub const F_ADD_SEALS: usize = 1033;
+pub const F_SEAL_SEAL: usize = 0x0001;
+pub const F_SEAL_SHRINK: usize = 0x0002;
+pub const F_SEAL_GROW: usize = 0x0004;
+pub const F_SEAL_WRITE: usize = 0x0008;
 pub const MFD_CLOEXEC: usize = 0x0001;
+pub const MFD_ALLOW_SEALING: usize = 0x0002;
 pub const MFD_HUGETLB: usize = 0x0004;
 pub const HUGETLBFS_MAGIC: i64 = 0x9584_58f6;
 pub const POLLIN: i16 = 0x0001;
+pub const MAP_NORESERVE: u32 = 0x4000;
+pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 pub const MADV_DONTNEED: usize = 4;
 pub const MADV_NOHUGEPAGE: usize = 15;
 pub const MADV_PAGEOUT: usize = 21;
+pub const MADV_POPULATE_READ: usize = 22;
 pub const MADV_COLLAPSE: usize = 25;
 pub const SEEK_DATA: usize = 3;
 pub const SEEK_HOLE: usize = 4;
 pub const FALLOC_FL_KEEP_SIZE: usize = 0x01;
 pub const FALLOC_FL_PUNCH_HOLE: usize = 0x02;
+
+pub const AF_UNIX: usize = 1;
+pub const SOCK_SEQPACKET: usize = 5;
+pub const SOCK_CLOEXEC: usize = 0x8_0000;
+pub const SOL_SOCKET: c_int = 1;
+pub const SCM_RIGHTS: c_int = 1;
+pub const MSG_PEEK: usize = 0x0002;
+pub const MSG_DONTWAIT: usize = 0x0040;
+pub const MSG_NOSIGNAL: usize = 0x4000;
+pub const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
 
 pub const WNOHANG: usize = 0x0000_0001;
 pub const WUNTRACED: usize = 0x0000_0002;
@@ -60,9 +86,10 @@ pub const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 pub const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 
 pub const FUTEX_WAIT: usize = 0;
+pub const FUTEX_WAKE: usize = 1;
 pub const FUTEX_PRIVATE_FLAG: usize = 128;
 pub const FUTEX_WAIT_PRIVATE: usize = FUTEX_WAIT | FUTEX_PRIVATE_FLAG;
-pub const FUTEX_WAKE_PRIVATE: usize = 1 | FUTEX_PRIVATE_FLAG;
+pub const FUTEX_WAKE_PRIVATE: usize = FUTEX_WAKE | FUTEX_PRIVATE_FLAG;
 
 pub const PR_SET_PDEATHSIG: usize = 1;
 
@@ -75,6 +102,7 @@ pub const PTRACE_SETOPTIONS: usize = 0x4200;
 pub const PTRACE_GETSIGINFO: usize = 0x4202;
 pub const PTRACE_GETREGSET: usize = 0x4204;
 pub const PTRACE_SETREGSET: usize = 0x4205;
+pub const PTRACE_SEIZE: usize = 0x4206;
 
 pub const PTRACE_O_TRACESYSGOOD: usize = 1;
 pub const PTRACE_O_TRACEEXIT: usize = 1 << 6;
@@ -129,6 +157,17 @@ pub fn decode_ret(ret: isize) -> Result<usize, i32> {
         Err((-ret) as i32)
     } else {
         Ok(ret as usize)
+    }
+}
+
+/// Map a positive Linux errno to [`PlatformError`].
+#[inline]
+pub(crate) fn errno_to_platform_error(errno: i32) -> PlatformError {
+    match errno {
+        e if e == Errno::ENOMEM.raw() => PlatformError::OutOfMemory,
+        e if e == Errno::EINVAL.raw() => PlatformError::InvalidArgument,
+        e if e == Errno::ENOSYS.raw() => PlatformError::Unsupported,
+        other => PlatformError::Backend(other),
     }
 }
 
@@ -792,5 +831,29 @@ mod tests {
         assert_eq!(child_cached, child_raw);
         assert_ne!(child_cached, main_raw);
         assert_eq!(gettid(), main_raw);
+    }
+
+    #[test]
+    fn errno_to_platform_error_maps_standard_errnos() {
+        assert_eq!(
+            errno_to_platform_error(Errno::ENOMEM.raw()),
+            PlatformError::OutOfMemory
+        );
+        assert_eq!(
+            errno_to_platform_error(Errno::EINVAL.raw()),
+            PlatformError::InvalidArgument
+        );
+        assert_eq!(
+            errno_to_platform_error(Errno::ENOSYS.raw()),
+            PlatformError::Unsupported
+        );
+        assert_eq!(
+            errno_to_platform_error(Errno::ESRCH.raw()),
+            PlatformError::Backend(Errno::ESRCH.raw())
+        );
+        assert_eq!(
+            errno_to_platform_error(Errno::EIO.raw()),
+            PlatformError::Backend(Errno::EIO.raw())
+        );
     }
 }

@@ -87,3 +87,117 @@ pub use vdso::{
     read_vvar_consistent, ticks_to_nanos, ticks_to_nanos_ceil, try_read_vvar_consistent,
     vdso_page_for_layout, vvar_page_for_layout,
 };
+
+/// Platform-independent validation helpers for `RVISOR_*` environment variables.
+pub(crate) mod env_parse {
+    use std::ffi::OsStr;
+
+    /// Parse a stub-pool target size from a raw string (`RVISOR_SYSTRAP_STUB_POOL`,
+    /// `RVISOR_PTRACE_STUB_POOL`), trimming whitespace and capping at `max`.
+    ///
+    /// Returns `None` for empty, negative, overflowing, or non-numeric strings.
+    pub(crate) fn parse_stub_pool_env(val: &str, max: usize) -> Option<usize> {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        trimmed.parse::<usize>().ok().map(|n| n.min(max))
+    }
+
+    /// Parse a boolean toggle from a raw string (e.g. `RVISOR_SYSTRAP_PATCH`),
+    /// trimming whitespace and matching ASCII case-insensitively:
+    /// - `"0"` | `"false"` | `"off"` | `"no"` -> `Some(false)`
+    /// - `"1"` | `"true"` | `"on"` | `"yes"` -> `Some(true)`
+    /// - anything else (including empty) -> `None`
+    pub(crate) fn parse_bool_env(val: &str) -> Option<bool> {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => Some(false),
+            "1" | "true" | "on" | "yes" => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Read and validate a stub-pool size environment variable, warning to stderr
+    /// and returning `None` if set to an invalid value.
+    pub(crate) fn read_stub_pool_env(name: &str, max: usize) -> Option<usize> {
+        let raw = std::env::var_os(name)?;
+        match raw.to_str().and_then(|s| parse_stub_pool_env(s, max)) {
+            Some(n) => Some(n),
+            None => {
+                warn_invalid_env(name, &raw);
+                None
+            }
+        }
+    }
+
+    /// Read and validate a boolean environment variable, warning to stderr and
+    /// returning `None` if set to an invalid value.
+    pub(crate) fn read_bool_env(name: &str) -> Option<bool> {
+        let raw = std::env::var_os(name)?;
+        match raw.to_str().and_then(parse_bool_env) {
+            Some(b) => Some(b),
+            None => {
+                warn_invalid_env(name, &raw);
+                None
+            }
+        }
+    }
+
+    fn warn_invalid_env(name: &str, raw: &OsStr) {
+        eprintln!("rvisor-kernel-platform: ignoring invalid {name}={raw:?}");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parse_stub_pool_env_accepts_valid_and_caps_at_max() {
+            assert_eq!(parse_stub_pool_env("0", 8), Some(0));
+            assert_eq!(parse_stub_pool_env("1", 8), Some(1));
+            assert_eq!(parse_stub_pool_env("8", 8), Some(8));
+            assert_eq!(parse_stub_pool_env("9", 8), Some(8));
+            assert_eq!(parse_stub_pool_env("999", 8), Some(8));
+            assert_eq!(parse_stub_pool_env("  3 \t\n", 8), Some(3));
+            assert_eq!(parse_stub_pool_env("+1", 8), Some(1));
+            assert_eq!(parse_stub_pool_env(" 42 ", 4), Some(4));
+            assert_eq!(parse_stub_pool_env("5", 0), Some(0));
+        }
+
+        #[test]
+        fn parse_stub_pool_env_rejects_invalid_values() {
+            assert_eq!(parse_stub_pool_env("", 8), None);
+            assert_eq!(parse_stub_pool_env("   \t\n", 8), None);
+            assert_eq!(parse_stub_pool_env("-1", 8), None);
+            assert_eq!(parse_stub_pool_env("abc", 8), None);
+            assert_eq!(parse_stub_pool_env("1.5", 8), None);
+            assert_eq!(parse_stub_pool_env("1 2", 8), None);
+            assert_eq!(parse_stub_pool_env("true", 8), None);
+            assert_eq!(
+                parse_stub_pool_env("9999999999999999999999999999999999999999", 8),
+                None
+            );
+        }
+
+        #[test]
+        fn parse_bool_env_accepts_standard_spellings() {
+            for truthy in [
+                "1", "true", "TRUE", "True", "on", "ON", "yes", "YES", "  yes \n",
+            ] {
+                assert_eq!(parse_bool_env(truthy), Some(true), "input={truthy:?}");
+            }
+            for falsy in [
+                "0", "false", "FALSE", "False", "off", "OFF", "no", "NO", "\t0 ",
+            ] {
+                assert_eq!(parse_bool_env(falsy), Some(false), "input={falsy:?}");
+            }
+        }
+
+        #[test]
+        fn parse_bool_env_rejects_invalid_values() {
+            for bad in ["", "   ", "2", "-1", "maybe", "y", "n", "enabled", "00"] {
+                assert_eq!(parse_bool_env(bad), None, "input={bad:?}");
+            }
+        }
+    }
+}

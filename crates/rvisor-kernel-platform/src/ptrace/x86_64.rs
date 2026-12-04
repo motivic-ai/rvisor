@@ -41,6 +41,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::signal::{
     SEGV_ACCERR, SEGV_MAPERR, SIG_SETMASK, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGUSR1,
     SigInfo,
@@ -55,7 +56,13 @@ use rvisor_kernel_core::{
 };
 
 use crate::host::BackingRegistry;
-use crate::sys;
+use crate::sys::{
+    self, __WALL as WALL, AF_UNIX, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE, MAP_ANONYMOUS,
+    MAP_FIXED_NOREPLACE, MAP_PRIVATE, MSG_NOSIGNAL, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    PTRACE_CONT, PTRACE_GETREGSET, PTRACE_GETSIGINFO, PTRACE_O_EXITKILL, PTRACE_O_TRACESYSGOOD,
+    PTRACE_SEIZE, PTRACE_SETREGSET, PTRACE_SYSEMU, PTRACE_SYSEMU_SINGLESTEP, SCM_RIGHTS,
+    SOCK_CLOEXEC, SOCK_SEQPACKET, SOL_SOCKET, WNOHANG, errno_to_platform_error,
+};
 use crate::xsave::HostXsave;
 
 use super::{prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range};
@@ -79,9 +86,6 @@ const SYS_SCHED_SETAFFINITY: usize = 203;
 const SYS_SCHED_GETAFFINITY: usize = 204;
 const SYS_TGKILL: usize = 234;
 
-const FUTEX_WAIT_PRIVATE: usize = 128;
-const FUTEX_WAKE_PRIVATE: usize = 129;
-
 const CLONE_SPAWNER_FLAGS: usize = sys::CLONE_VM
     | sys::CLONE_FS
     | sys::CLONE_FILES
@@ -90,48 +94,19 @@ const CLONE_SPAWNER_FLAGS: usize = sys::CLONE_VM
     | sys::CLONE_SETTLS;
 const SPAWNER_STACK_SIZE: usize = 16 * 1024;
 
-// ---- Linux errno constants ----
-const ESRCH: i32 = 3;
-const EINTR: i32 = 4;
-const EIO: i32 = 5;
-const ECHILD: i32 = 10;
-const ENOMEM: i32 = 12;
-const EEXIST: i32 = 17;
-const EINVAL: i32 = 22;
+// ---- Linux errno constants (sourced from `rvisor-kernel-abi`) ----
+const ESRCH: i32 = Errno::ESRCH.raw();
+const EINTR: i32 = Errno::EINTR.raw();
+const EIO: i32 = Errno::EIO.raw();
+const ECHILD: i32 = Errno::ECHILD.raw();
+const ENOMEM: i32 = Errno::ENOMEM.raw();
+const EEXIST: i32 = Errno::EEXIST.raw();
+const EINVAL: i32 = Errno::EINVAL.raw();
 
-// ---- Linux socket / mmap / wait / ptrace constants ----
-const AF_UNIX: usize = 1;
-const SOCK_SEQPACKET: usize = 5;
-const SOCK_CLOEXEC: usize = 0x8_0000;
-const SOL_SOCKET: c_int = 1;
-const SCM_RIGHTS: c_int = 1;
-const MSG_NOSIGNAL: usize = 0x4000;
-
-const PROT_NONE: usize = 0x0;
-const PROT_READ: usize = 0x1;
-const PROT_WRITE: usize = 0x2;
-const PROT_EXEC: usize = 0x4;
-
-const MAP_PRIVATE: usize = 0x02;
-const MAP_ANONYMOUS: usize = 0x20;
-const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
-
-const PTRACE_CONT: usize = 7;
+// ---- x86-64-only ptrace constants ----
 const PTRACE_GETREGS: usize = 12;
 const PTRACE_SETREGS: usize = 13;
-const PTRACE_SYSEMU: usize = 31;
-const PTRACE_SYSEMU_SINGLESTEP: usize = 32;
-const PTRACE_GETSIGINFO: usize = 0x4202;
-const PTRACE_GETREGSET: usize = 0x4204;
-const PTRACE_SETREGSET: usize = 0x4205;
-const PTRACE_SEIZE: usize = 0x4206;
-
-const PTRACE_O_TRACESYSGOOD: usize = 0x1;
-const PTRACE_O_EXITKILL: usize = 0x10_0000;
 const PTRACE_SYSCALL_STOP: i32 = SIGTRAP | 0x80;
-
-const WNOHANG: usize = 0x0000_0001;
-const WALL: usize = 0x4000_0000;
 
 /// 47-bit x86-64 Linux `TASK_SIZE_MAX` (`(1 << 47) - PAGE_SIZE`).
 const TASK_SIZE_MAX: u64 = CANONICAL_USER_MAX - PAGE_SIZE;
@@ -773,15 +748,6 @@ fn check_syscall(ret: isize) -> Result<usize, i32> {
 }
 
 #[inline]
-fn errno_to_platform_error(errno: i32) -> PlatformError {
-    match errno {
-        ENOMEM => PlatformError::OutOfMemory,
-        EINVAL => PlatformError::InvalidArgument,
-        other => PlatformError::Backend(other),
-    }
-}
-
-#[inline]
 fn current_pid() -> i32 {
     // SAFETY: `getpid(2)` has no arguments or memory effects.
     unsafe { raw_syscall0(SYS_GETPID) as i32 }
@@ -1202,9 +1168,9 @@ fn init_stub_template() -> Result<StubTemplate, i32> {
 
     while hint <= max_start {
         let flags = if use_noreplace {
-            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
+            (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE) as usize
         } else {
-            MAP_PRIVATE | MAP_ANONYMOUS
+            (MAP_PRIVATE | MAP_ANONYMOUS) as usize
         };
         // SAFETY: Anonymous `PROT_NONE` reservation at `hint` without clobbering
         // existing mappings (`MAP_FIXED_NOREPLACE`, or non-fixed hint fallback).
@@ -1213,7 +1179,7 @@ fn init_stub_template() -> Result<StubTemplate, i32> {
                 SYS_MMAP,
                 hint as usize,
                 STUB_REGION_SIZE,
-                PROT_NONE,
+                PROT_NONE as usize,
                 flags,
                 usize::MAX,
                 0,
@@ -1254,7 +1220,7 @@ fn init_stub_template() -> Result<StubTemplate, i32> {
             SYS_MPROTECT,
             base as usize,
             STUB_CODE_LEN,
-            PROT_READ | PROT_WRITE,
+            (PROT_READ | PROT_WRITE) as usize,
         )
     }) {
         return cleanup(e);
@@ -1270,7 +1236,7 @@ fn init_stub_template() -> Result<StubTemplate, i32> {
             SYS_MPROTECT,
             base as usize,
             STUB_CODE_LEN,
-            PROT_READ | PROT_EXEC,
+            (PROT_READ | PROT_EXEC) as usize,
         )
     }) {
         return cleanup(e);
@@ -1283,7 +1249,7 @@ fn init_stub_template() -> Result<StubTemplate, i32> {
             SYS_MPROTECT,
             (base as usize) + STUB_SCRATCH_OFF,
             STUB_SCRATCH_AND_STACK_LEN,
-            PROT_READ | PROT_WRITE,
+            (PROT_READ | PROT_WRITE) as usize,
         )
     }) {
         return cleanup(e);
@@ -1295,7 +1261,7 @@ fn init_stub_template() -> Result<StubTemplate, i32> {
             SYS_MPROTECT,
             (base as usize) + STUB_VCPU_STACK_PAGE_OFF,
             STUB_CODE_LEN,
-            PROT_READ | PROT_WRITE,
+            (PROT_READ | PROT_WRITE) as usize,
         )
     }) {
         return cleanup(e);
@@ -1359,8 +1325,8 @@ fn init_stub_spawner() -> Result<&'static StubSpawner, i32> {
             SYS_MMAP,
             0,
             SPAWNER_STACK_SIZE,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
+            (PROT_READ | PROT_WRITE) as usize,
+            (MAP_PRIVATE | MAP_ANONYMOUS) as usize,
             usize::MAX,
             0,
         )
@@ -1618,12 +1584,10 @@ const REFILL_BACKOFF_MAX: Duration = Duration::from_secs(1);
 fn env_stub_pool_size() -> Option<usize> {
     static ENV: OnceLock<Option<usize>> = OnceLock::new();
     *ENV.get_or_init(|| {
-        std::env::var("RVISOR_PTRACE_STUB_POOL")
-            .ok()?
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .map(|n| n.min(PtracePlatform::MAX_STUB_POOL_SIZE))
+        crate::env_parse::read_stub_pool_env(
+            "RVISOR_PTRACE_STUB_POOL",
+            PtracePlatform::MAX_STUB_POOL_SIZE,
+        )
     })
 }
 

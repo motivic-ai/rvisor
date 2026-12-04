@@ -8,6 +8,19 @@
 //!
 //! Architecture-specific implementations live beside one another (`x86_64.rs`
 //! and `arm64.rs`) while sharing [`SeccompTrapConfig`].
+//!
+//! ## Stub pool defaults (x86-64 vs arm64)
+//!
+//! Both architectures implement the pre-booted stub pool (`stub_pool_size`,
+//! capped at [`SeccompTrapConfig::MAX_STUB_POOL_SIZE`] and overridable via
+//! `RVISOR_SYSTRAP_STUB_POOL=N`):
+//! - On x86-64, [`SeccompTrapConfig::DEFAULT_STUB_POOL_SIZE`] is `1`
+//!   (`BENCHMARKS.md`, "x86-64 `SeccompTrapPlatform` fresh-stub pool").
+//! - On arm64, [`SeccompTrapConfig::DEFAULT_STUB_POOL_SIZE`] is `0`
+//!   (`BENCHMARKS.md`, #1756 / #1757: arm64 `fork_cost` showed wall-time
+//!   savings at a CPU-time cost that is not worth enabling unconditionally by
+//!   default; callers can opt in via [`SeccompTrapConfig::with_stub_pool_size`]
+//!   or `RVISOR_SYSTRAP_STUB_POOL=N`).
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod arm64;
@@ -70,12 +83,10 @@ pub struct SeccompTrapConfig {
 fn env_stub_pool_size() -> Option<usize> {
     static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *ENV.get_or_init(|| {
-        std::env::var("RVISOR_SYSTRAP_STUB_POOL")
-            .ok()?
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .map(|n| n.min(SeccompTrapConfig::MAX_STUB_POOL_SIZE))
+        crate::env_parse::read_stub_pool_env(
+            "RVISOR_SYSTRAP_STUB_POOL",
+            SeccompTrapConfig::MAX_STUB_POOL_SIZE,
+        )
     })
 }
 
@@ -162,17 +173,22 @@ impl SeccompTrapConfig {
 
 impl Default for SeccompTrapConfig {
     /// Adaptive spin window [`Self::DEFAULT_SPIN_NS`] and patching after
-    /// [`Self::DEFAULT_PATCH_THRESHOLD`] traps; `RVISOR_SYSTRAP_PATCH=0` turns patching
-    /// off and `RVISOR_SYSTRAP_STUB_POOL=N` overrides the stub pool target
-    /// (capped at [`Self::MAX_STUB_POOL_SIZE`]).
+    /// [`Self::DEFAULT_PATCH_THRESHOLD`] traps.
+    ///
+    /// Environment overrides:
+    /// - `RVISOR_SYSTRAP_PATCH`: boolean (`0`/`false`/`off`/`no` disables patching,
+    ///   `1`/`true`/`on`/`yes` enables it; invalid values warn and fall back to the default).
+    /// - `RVISOR_SYSTRAP_STUB_POOL`: non-negative integer overriding the stub pool target
+    ///   (capped at [`Self::MAX_STUB_POOL_SIZE`]; invalid values warn and fall back to
+    ///   [`Self::DEFAULT_STUB_POOL_SIZE`]).
     fn default() -> Self {
-        let off = std::env::var_os("RVISOR_SYSTRAP_PATCH").is_some_and(|v| v == "0");
+        let patch_enabled = crate::env_parse::read_bool_env("RVISOR_SYSTRAP_PATCH").unwrap_or(true);
         let stub_pool_size = env_stub_pool_size().unwrap_or(Self::DEFAULT_STUB_POOL_SIZE);
         Self::adaptive_spin_ns(Self::DEFAULT_SPIN_NS)
-            .with_patch_threshold(if off {
-                0
-            } else {
+            .with_patch_threshold(if patch_enabled {
                 Self::DEFAULT_PATCH_THRESHOLD
+            } else {
+                0
             })
             .with_stub_pool_size(stub_pool_size)
     }

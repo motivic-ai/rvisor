@@ -168,7 +168,8 @@ use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{
-    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE,
+    MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ,
+    PROT_WRITE,
 };
 use rvisor_kernel_abi::signal::{
     SI_KERNEL, SIG_SETMASK, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGSYS, SIGTRAP,
@@ -189,7 +190,11 @@ use crate::host::{BackingRegistry, OwnedFd, RegionKind};
 use crate::ptrace::{
     prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range,
 };
-use crate::sys;
+use crate::sys::{
+    self, AF_UNIX, F_ADD_SEALS, F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE, FUTEX_WAIT,
+    FUTEX_WAKE, MAP_NORESERVE, MFD_ALLOW_SEALING, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, SCM_RIGHTS,
+    SOCK_CLOEXEC, SOCK_SEQPACKET, SOL_SOCKET, errno_to_platform_error,
+};
 use crate::xsave::HostXsave;
 
 // ---------------------------------------------------------------------------
@@ -390,35 +395,15 @@ const SYS_PRLIMIT64: usize = 302;
 const SYS_PIDFD_SEND_SIGNAL: usize = 424;
 const SYS_PIDFD_OPEN: usize = 434;
 
-const MFD_ALLOW_SEALING: usize = 0x0002;
-const F_ADD_SEALS: usize = 1033;
-const F_SEAL_SEAL: usize = 0x0001;
-const F_SEAL_SHRINK: usize = 0x0002;
-const F_SEAL_GROW: usize = 0x0004;
-const F_SEAL_WRITE: usize = 0x0008;
-
-const MAP_FIXED_NOREPLACE: u32 = 0x10_0000;
 const MAP_RESERVE_FLAGS: u32 = (MAP_PRIVATE | MAP_ANONYMOUS) | MAP_FIXED_NOREPLACE;
 const MAP_SHARED_FIXED: u32 = MAP_SHARED | MAP_FIXED;
 const MAP_ANON_FIXED: u32 = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
-const MAP_NORESERVE: u32 = 0x4000;
 const MAP_ANON_FIXED_NORESERVE: u32 = MAP_ANON_FIXED | MAP_NORESERVE;
 const PROT_R: u32 = PROT_READ;
 const PROT_RX: u32 = PROT_READ | PROT_EXEC;
 const PROT_RW: u32 = PROT_READ | PROT_WRITE;
 
-const AF_UNIX: usize = 1;
-const SOCK_SEQPACKET: usize = 5;
-const SOCK_CLOEXEC: usize = 0x8_0000;
-const SOL_SOCKET: c_int = 1;
-const SCM_RIGHTS: c_int = 1;
-const MSG_PEEK: usize = 0x0002;
-const MSG_DONTWAIT: usize = 0x0040;
 const MSG_PEEK_DONTWAIT: u32 = (MSG_PEEK | MSG_DONTWAIT) as u32;
-const MSG_NOSIGNAL: usize = 0x4000;
-
-const FUTEX_WAIT: usize = 0;
-const FUTEX_WAKE: usize = 1;
 
 /// Per-iteration futex timeout (50 ms) so warden periodically checks stub liveness
 /// and re-issues `FUTEX_WAKE` if a hostile guest cleared `mm_sleeping`/`stub_sleeping`.
@@ -2752,15 +2737,6 @@ global_asm!(
 // ---------------------------------------------------------------------------
 // Host calibration, auxv detection, and sealed read-only stub code memfd
 // ---------------------------------------------------------------------------
-
-#[inline]
-fn errno_to_platform_error(errno: i32) -> PlatformError {
-    match errno {
-        e if e == Errno::ENOMEM.raw() => PlatformError::OutOfMemory,
-        e if e == Errno::EINVAL.raw() => PlatformError::InvalidArgument,
-        other => PlatformError::Backend(other),
-    }
-}
 
 /// Reinterpret a raw `*const AtomicU32` field pointer (obtained via `&raw const (*base).field`)
 /// as `&AtomicU32` without ever constructing an intermediate `&Parent` reference.

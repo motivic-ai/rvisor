@@ -45,7 +45,7 @@ use rvisor_kernel_core::{
 };
 
 use crate::host::BackingRegistry;
-use crate::sys;
+use crate::sys::{self, errno_to_platform_error};
 
 use super::{prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range};
 
@@ -849,14 +849,6 @@ fn platform_err_to_errno(err: PlatformError) -> i32 {
     }
 }
 
-fn errno_to_platform(errno: i32) -> PlatformError {
-    if errno == Errno::ENOMEM.raw() {
-        PlatformError::OutOfMemory
-    } else {
-        PlatformError::Backend(errno)
-    }
-}
-
 /// Kill `stub_pid` and reap it synchronously until it is completely gone.
 fn kill_and_reap_stub(stub_pid: i32) {
     let _ = sys::kill(stub_pid, SIGKILL);
@@ -1250,7 +1242,7 @@ impl CtrlHandle {
                 0,
             )
         }
-        .map_err(errno_to_platform)?;
+        .map_err(errno_to_platform_error)?;
         // SAFETY: `[stack_map_base + CTRL_GUARD_SIZE, stack_map_base + CTRL_MAP_SIZE)`
         // lies strictly inside the fresh anonymous mapping we just created.
         if let Err(e) = unsafe {
@@ -1261,7 +1253,7 @@ impl CtrlHandle {
             )
         } {
             let _ = unsafe { sys::munmap(stack_map_base, CTRL_MAP_SIZE) };
-            return Err(errno_to_platform(e));
+            return Err(errno_to_platform_error(e));
         }
         let stack_top = (stack_map_base + CTRL_MAP_SIZE) & !15usize;
 
@@ -1297,7 +1289,7 @@ impl CtrlHandle {
                 let _ = sys::munmap(stack_map_base, CTRL_MAP_SIZE);
                 drop(Box::from_raw(shared_ptr));
             }
-            return Err(errno_to_platform(e));
+            return Err(errno_to_platform_error(e));
         }
 
         // SAFETY: `stack_top` is 16-byte aligned top of `CTRL_STACK_SIZE` RW mapping;
@@ -1315,7 +1307,7 @@ impl CtrlHandle {
                 let _ = sys::munmap(stack_map_base, CTRL_MAP_SIZE);
                 drop(Box::from_raw(shared_ptr));
             }
-            return Err(errno_to_platform(e));
+            return Err(errno_to_platform_error(e));
         }
 
         // Wait for `ctrl_thread_entry` to complete `start_stub_leader`.
@@ -1520,7 +1512,7 @@ extern "C" fn ctrl_thread_entry(shared_ptr: *const CtrlShared) -> ! {
                         offset,
                     ],
                 )
-                .map_err(errno_to_platform)
+                .map_err(errno_to_platform_error)
                 .and_then(|mapped| {
                     if mapped as u64 == addr {
                         Ok(())
@@ -1538,7 +1530,7 @@ extern "C" fn ctrl_thread_entry(shared_ptr: *const CtrlShared) -> ! {
                     [addr, len, prot as u64, 0, 0, 0],
                 )
                 .map(|_| ())
-                .map_err(errno_to_platform);
+                .map_err(errno_to_platform_error);
                 CtrlResp::Unit(res)
             }
             CtrlCmd::Unmap { addr, len } => {
@@ -1549,7 +1541,7 @@ extern "C" fn ctrl_thread_entry(shared_ptr: *const CtrlShared) -> ! {
                     [addr, len, 0, 0, 0, 0],
                 )
                 .map(|_| ())
-                .map_err(errno_to_platform);
+                .map_err(errno_to_platform_error);
                 CtrlResp::Unit(res)
             }
             CtrlCmd::CloneExecThread => {
@@ -1590,7 +1582,7 @@ fn start_stub_leader(stub: StubPage) -> Result<(i32, UserPtRegs), PlatformError>
 
     // SAFETY: `stub.start` points to our RX stub machine code inside `stub_reserved`.
     let raw = unsafe { clone_to_stub(flags, stub.start, ppid) };
-    let stub_pid = sys::decode_ret(raw).map_err(errno_to_platform)? as i32;
+    let stub_pid = sys::decode_ret(raw).map_err(errno_to_platform_error)? as i32;
 
     let mut already_reaped = false;
     let setup_res = (|| -> Result<UserPtRegs, i32> {
@@ -1648,7 +1640,7 @@ fn start_stub_leader(stub: StubPage) -> Result<(i32, UserPtRegs), PlatformError>
             if !already_reaped {
                 kill_and_reap_stub(stub_pid);
             }
-            Err(errno_to_platform(e))
+            Err(errno_to_platform_error(e))
         }
     }
 }
@@ -1674,11 +1666,11 @@ fn clone_exec_thread_in_stub(
         sys::SYS_CLONE,
         [flags as u64, dummy_sp, 0, 0, 0, 0],
     )
-    .map_err(errno_to_platform)? as i32;
+    .map_err(errno_to_platform_error)? as i32;
 
     // Wait for the `CLONE_PTRACE` initial `SIGSTOP` on `new_tid`.
     let (_, status) =
-        sys::wait4(new_tid, sys::__WALL | sys::WUNTRACED).map_err(errno_to_platform)?;
+        sys::wait4(new_tid, sys::__WALL | sys::WUNTRACED).map_err(errno_to_platform_error)?;
     if !sys::wifstopped(status) || sys::wstopsig(status) != SIGSTOP {
         return Err(PlatformError::Backend(Errno::EIO.raw()));
     }
@@ -1687,7 +1679,7 @@ fn clone_exec_thread_in_stub(
     // until an `ExecRunner` OS thread calls `PTRACE_ATTACH`.
     // SAFETY: `new_tid` is stopped in ptrace-stop owned by this thread.
     unsafe { sys::ptrace(sys::PTRACE_DETACH, new_tid, 0, SIGSTOP as usize) }
-        .map_err(errno_to_platform)?;
+        .map_err(errno_to_platform_error)?;
 
     Ok(new_tid)
 }
@@ -2028,9 +2020,10 @@ fn exec_runner_main(stub_tgid: i32, exec_tid: i32, shared_ptr: *const RunnerShar
     let shared = unsafe { &*shared_ptr };
     let attach_res = (|| -> Result<(), PlatformError> {
         // SAFETY: `exec_tid` is a stopped thread inside `stub_tgid` detached with `SIGSTOP`.
-        unsafe { sys::ptrace(sys::PTRACE_ATTACH, exec_tid, 0, 0) }.map_err(errno_to_platform)?;
+        unsafe { sys::ptrace(sys::PTRACE_ATTACH, exec_tid, 0, 0) }
+            .map_err(errno_to_platform_error)?;
         let (_, status) =
-            sys::wait4(exec_tid, sys::__WALL | sys::WUNTRACED).map_err(errno_to_platform)?;
+            sys::wait4(exec_tid, sys::__WALL | sys::WUNTRACED).map_err(errno_to_platform_error)?;
         if !sys::wifstopped(status) || sys::wstopsig(status) != SIGSTOP {
             return Err(PlatformError::Backend(Errno::EIO.raw()));
         }
@@ -2044,7 +2037,7 @@ fn exec_runner_main(stub_tgid: i32, exec_tid: i32, shared_ptr: *const RunnerShar
                 sys::PTRACE_O_TRACESYSGOOD,
             )
         }
-        .map_err(errno_to_platform)?;
+        .map_err(errno_to_platform_error)?;
         Ok(())
     })();
 
@@ -2134,9 +2127,10 @@ fn exec_runner_main(stub_tgid: i32, exec_tid: i32, shared_ptr: *const RunnerShar
 fn drain_pending_signal(exec_tid: i32, expected_sig: i32) -> Result<(), PlatformError> {
     loop {
         // SAFETY: `exec_tid` is stopped in ptrace-stop owned by this thread.
-        unsafe { sys::ptrace(sys::PTRACE_SYSEMU, exec_tid, 0, 0) }.map_err(errno_to_platform)?;
+        unsafe { sys::ptrace(sys::PTRACE_SYSEMU, exec_tid, 0, 0) }
+            .map_err(errno_to_platform_error)?;
         let (_, status) =
-            sys::wait4(exec_tid, sys::__WALL | sys::WUNTRACED).map_err(errno_to_platform)?;
+            sys::wait4(exec_tid, sys::__WALL | sys::WUNTRACED).map_err(errno_to_platform_error)?;
         if !sys::wifstopped(status) {
             return Err(PlatformError::Backend(Errno::ESRCH.raw()));
         }
@@ -2202,7 +2196,7 @@ fn run_guest_once(
             guard.running = None;
             guard.sent_sig = false;
             *cached_tpidr_el0 = None;
-            return Err(errno_to_platform(e));
+            return Err(errno_to_platform_error(e));
         }
 
         let (_, status) = match sys::wait4(exec_tid, sys::__WALL | sys::WUNTRACED) {
@@ -2212,7 +2206,7 @@ fn run_guest_once(
                 guard.running = None;
                 guard.sent_sig = false;
                 *cached_tpidr_el0 = None;
-                return Err(errno_to_platform(e));
+                return Err(errno_to_platform_error(e));
             }
         };
 
@@ -2270,7 +2264,7 @@ fn run_guest_once(
                     SIG_KICK
                 } else {
                     sys::tgkill(stub_tgid, exec_tid, SIG_X7_WORKAROUND)
-                        .map_err(errno_to_platform)?;
+                        .map_err(errno_to_platform_error)?;
                     SIG_X7_WORKAROUND
                 };
                 drain_pending_signal(exec_tid, expected_sig)?;
@@ -2289,7 +2283,7 @@ fn run_guest_once(
                     SIG_KICK
                 } else {
                     sys::tgkill(stub_tgid, exec_tid, SIG_X7_WORKAROUND)
-                        .map_err(errno_to_platform)?;
+                        .map_err(errno_to_platform_error)?;
                     SIG_X7_WORKAROUND
                 };
                 drain_pending_signal(exec_tid, expected_sig)?;
