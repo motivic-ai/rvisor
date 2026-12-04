@@ -10,40 +10,6 @@ use core::ops::{BitAnd, BitOr, BitOrAssign};
 
 pub use rvisor_kernel_abi::errno::Errno;
 
-/// Linux socket-specific `Errno` constants from `include/uapi/asm-generic/errno.h`.
-///
-/// Defined locally on top of [`Errno`] so `rvisor-kernel-net` works without
-/// modifying `rvisor-kernel-abi`.
-pub mod net_errno {
-    use super::Errno;
-
-    pub const ENOMSG: Errno = Errno(42);
-    pub const ENOTSOCK: Errno = Errno(88);
-    pub const EDESTADDRREQ: Errno = Errno(89);
-    pub const EMSGSIZE: Errno = Errno(90);
-    pub const EPROTOTYPE: Errno = Errno(91);
-    pub const ENOPROTOOPT: Errno = Errno(92);
-    pub const EPROTONOSUPPORT: Errno = Errno(93);
-    pub const ESOCKTNOSUPPORT: Errno = Errno(94);
-    pub const EOPNOTSUPP: Errno = Errno(95);
-    pub const EAFNOSUPPORT: Errno = Errno(97);
-    pub const EADDRINUSE: Errno = Errno(98);
-    pub const EADDRNOTAVAIL: Errno = Errno(99);
-    pub const ENETDOWN: Errno = Errno(100);
-    pub const ENETUNREACH: Errno = Errno(101);
-    pub const ECONNABORTED: Errno = Errno(103);
-    pub const ECONNRESET: Errno = Errno(104);
-    pub const ENOBUFS: Errno = Errno(105);
-    pub const EISCONN: Errno = Errno(106);
-    pub const ENOTCONN: Errno = Errno(107);
-    pub const ESHUTDOWN: Errno = Errno(108);
-    pub const ETOOMANYREFS: Errno = Errno(109);
-    pub const ECONNREFUSED: Errno = Errno(111);
-    pub const EHOSTUNREACH: Errno = Errno(113);
-    pub const EALREADY: Errno = Errno(114);
-    pub const EINPROGRESS: Errno = Errno(115);
-}
-
 // Address families (`include/linux/socket.h`).
 pub const AF_UNSPEC: u16 = 0;
 pub const AF_UNIX: u16 = 1;

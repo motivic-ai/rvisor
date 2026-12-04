@@ -1,6 +1,6 @@
 use rvisor_kernel_abi::errno::Errno;
 
-use crate::abi::{IPPROTO_TCP, net_errno};
+use crate::abi::{IPPROTO_TCP};
 use crate::sockopt::{SockoptTarget, read_i32, write_i32};
 
 pub const LEVEL: i32 = IPPROTO_TCP;
@@ -12,14 +12,14 @@ const MAX_TCP_MAXSEG: i32 = 65_535;
 
 pub fn get(target: &mut dyn SockoptTarget, out: &mut [u8]) -> Result<usize, Errno> {
     if !target.supports_tcp_opts() {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(Errno::EOPNOTSUPP);
     }
     write_i32(out, target.options().tcp_maxseg)
 }
 
 pub fn set(target: &mut dyn SockoptTarget, val: &[u8]) -> Result<(), Errno> {
     if !target.supports_tcp_opts() {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(Errno::EOPNOTSUPP);
     }
     let v = read_i32(val)?;
     if !(MIN_TCP_MAXSEG..=MAX_TCP_MAXSEG).contains(&v) {

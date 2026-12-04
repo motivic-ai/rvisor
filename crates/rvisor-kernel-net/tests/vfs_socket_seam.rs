@@ -31,7 +31,6 @@ use rvisor_kernel_fs::{
 use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, Errno, IPPROTO_TCP, IPPROTO_UDP, MsgFlags,
     PeerCredentials, SCM_MAX_FD, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, ShutdownHow,
-    net_errno,
 };
 use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::icmp::IPPROTO_ICMP;
@@ -246,7 +245,7 @@ fn tcp_ipv4_ipv6_full_lifecycle_through_vfs_and_fd_table() {
         .unwrap();
     assert_eq!(
         sb.net.listen(&sb.vfs, &sb.thread, &sb.fds, reg_fd, 16),
-        Err(net_errno::ENOTSOCK)
+        Err(Errno::ENOTSOCK)
     );
     sb.vfs.close(&sb.thread, &sb.fds, reg_fd).unwrap();
 
@@ -328,7 +327,7 @@ fn tcp_ipv4_ipv6_full_lifecycle_through_vfs_and_fd_table() {
     );
     assert_eq!(
         sb.net.getpeername(&sb.vfs, &sb.thread, &sb.fds, srv_fd),
-        Err(net_errno::ENOTCONN)
+        Err(Errno::ENOTCONN)
     );
     assert_eq!(
         sb.vfs.poll_readiness(&sb.thread, &sb.fds, srv_fd).unwrap(),
@@ -625,7 +624,7 @@ fn udp_v4_v6_and_icmp_ping_through_vfs_with_sockaddr_codecs() {
     assert_ne!(srv_port, 0);
     assert_eq!(
         sb.net.getpeername(&sb.vfs, &sb.thread, &sb.fds, srv),
-        Err(net_errno::ENOTCONN)
+        Err(Errno::ENOTCONN)
     );
 
     let cli = sb
@@ -715,7 +714,7 @@ fn udp_v4_v6_and_icmp_ping_through_vfs_with_sockaddr_codecs() {
         .unwrap();
     assert_eq!(
         sb.net.getpeername(&sb.vfs, &sb.thread, &sb.fds, cli),
-        Err(net_errno::ENOTCONN)
+        Err(Errno::ENOTCONN)
     );
 
     // UDPv6 loopback
@@ -1513,7 +1512,7 @@ fn readiness_listeners_fire_outside_locks_on_rx_close_nic_and_on_clone() {
             ext_cli,
             &LinuxSockAddr::Inet(Ipv4Addr::new(198, 51, 100, 10), 80),
         ),
-        Err(net_errno::EINPROGRESS)
+        Err(Errno::EINPROGRESS)
     );
     assert!(tx_wakes.load(Ordering::Acquire) >= 1);
     let mut tx_sink = VecTxSink::new();
@@ -1973,12 +1972,12 @@ fn sockabi_codecs_truncation_alignment_and_bounds() {
         Errno::EBADF,
         Errno::EAGAIN,
         Errno::EINVAL,
-        net_errno::ENOTSOCK,
-        net_errno::EADDRINUSE,
-        net_errno::ECONNRESET,
-        net_errno::EISCONN,
-        net_errno::ENOTCONN,
-        net_errno::EINPROGRESS,
+        Errno::ENOTSOCK,
+        Errno::EADDRINUSE,
+        Errno::ECONNRESET,
+        Errno::EISCONN,
+        Errno::ENOTCONN,
+        Errno::EINPROGRESS,
     ] {
         let abi = net_errno_to_abi(e);
         assert_eq!(abi_errno_to_net(abi), e);
@@ -2027,10 +2026,7 @@ fn sockabi_codecs_truncation_alignment_and_bounds() {
         decode_sockaddr(&[10, 0, 0, 0, 0, 0, 0, 0]),
         Err(Errno::EINVAL)
     ); // too short for AF_INET6
-    assert_eq!(
-        decode_sockaddr(&[99, 0, 0, 0]),
-        Err(net_errno::EAFNOSUPPORT)
-    );
+    assert_eq!(decode_sockaddr(&[99, 0, 0, 0]), Err(Errno::EAFNOSUPPORT));
 
     // LinuxIovec (16 B) & LinuxMsgHdr (56 B)
     let iov = LinuxIovec {
@@ -2542,7 +2538,7 @@ fn wave1_unix_pathname_bind_creates_vfs_socket_node() {
         .unwrap();
     assert_eq!(
         sb.net.bind(&sb.vfs, &sb.thread, &sb.fds, s2, &addr),
-        Err(net_errno::EADDRINUSE)
+        Err(Errno::EADDRINUSE)
     );
     sb.vfs.unlink(&sb.thread, sb.fs_ctx, path).unwrap();
     sb.net
@@ -2602,12 +2598,12 @@ fn wave1_unix_seqpacket_no_eor_and_non_sol_socket_eopnotsupp() {
     assert_eq!(
         sb.net
             .getsockopt(&sb.vfs, &sb.thread, &sb.fds, a, 263, 3, &mut opt),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
     assert_eq!(
         sb.net
             .setsockopt(&sb.vfs, &sb.thread, &sb.fds, a, 263, 16, &opt),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
 
     sb.vfs.close(&sb.thread, &sb.fds, a).unwrap();
@@ -2800,7 +2796,7 @@ fn wave1_udp_shutdown_reuseaddr_and_netlink_uevent_sockopts() {
     assert_eq!(
         sb.net
             .shutdown(&sb.vfs, &sb.thread, &sb.fds, u, ShutdownHow::Read),
-        Err(net_errno::ENOTCONN)
+        Err(Errno::ENOTCONN)
     );
     sb.net
         .connect(&sb.vfs, &sb.thread, &sb.fds, u, &bound)
@@ -2998,7 +2994,7 @@ fn wave1_unix_unlinked_pathname_connect_sendto_and_rebind_einval() {
     assert_eq!(
         sb.net
             .connect(&sb.vfs, &sb.thread, &sb.fds, cli, &stream_addr),
-        Err(net_errno::ECONNREFUSED)
+        Err(Errno::ECONNREFUSED)
     );
     sb.vfs.unlink(&sb.thread, sb.fs_ctx, stream_path).unwrap();
 
@@ -3018,7 +3014,7 @@ fn wave1_unix_unlinked_pathname_connect_sendto_and_rebind_einval() {
     assert_eq!(
         sb.net
             .connect(&sb.vfs, &sb.thread, &sb.fds, cli, &stream_addr),
-        Err(net_errno::ECONNREFUSED)
+        Err(Errno::ECONNREFUSED)
     );
     sb.vfs.unlink(&sb.thread, sb.fs_ctx, stream_path).unwrap();
 
@@ -3152,7 +3148,7 @@ fn tcp_connect_to_refused_port_never_returns_ok() {
             lo_cli,
             &LinuxSockAddr::Inet(Ipv4Addr::LOCALHOST, 44_444),
         ),
-        Err(net_errno::ECONNREFUSED),
+        Err(Errno::ECONNREFUSED),
         "loopback connect to closed port must fail with ECONNREFUSED, not Ok(())"
     );
     sb.vfs.close(&sb.thread, &sb.fds, lo_cli).unwrap();
@@ -3206,7 +3202,7 @@ fn tcp_connect_to_refused_port_never_returns_ok() {
             ext_cli,
             &LinuxSockAddr::Inet6(peer_ip, 9_999, 0, 0),
         ),
-        Err(net_errno::ECONNREFUSED),
+        Err(Errno::ECONNREFUSED),
         "external connect refused by peer RST before state check must fail with ECONNREFUSED"
     );
     sb.net.set_tx_waker(None);
@@ -4131,7 +4127,7 @@ fn wave3_udp_connect_zero_port_and_bind_unspec_disconnect() {
         .unwrap();
     assert_eq!(
         sb.net.getpeername(&sb.vfs, &sb.thread, &sb.fds, s),
-        Err(net_errno::ENOTCONN)
+        Err(Errno::ENOTCONN)
     );
     sb.net
         .connect(&sb.vfs, &sb.thread, &sb.fds, s, &LinuxSockAddr::Unspec)
@@ -4176,7 +4172,7 @@ fn wave3_udp_connect_zero_port_and_bind_unspec_disconnect() {
     );
     assert_eq!(
         sb.net.getpeername(&sb.vfs, &sb.thread, &sb.fds, c),
-        Err(net_errno::ENOTCONN)
+        Err(Errno::ENOTCONN)
     );
 
     sb.vfs.close(&sb.thread, &sb.fds, c).unwrap();
@@ -4275,7 +4271,7 @@ fn wave3_tcp_loopback_16kb_full_delivery_and_timewait_shutdown_enotconn() {
     assert_eq!(
         sb.net
             .shutdown(&sb.vfs, &sb.thread, &sb.fds, acc, ShutdownHow::Write),
-        Err(net_errno::ENOTCONN)
+        Err(Errno::ENOTCONN)
     );
 
     for fd in [acc, cli, srv] {
@@ -4746,7 +4742,7 @@ fn wave4_udp_tos_tclass_ttl_hoplimit_pktinfo_pmtud_rcvbuf_and_timestamp() {
     assert_eq!(
         sb.net
             .getsockopt(&sb.vfs, &sb.thread, &sb.fds, rx4, 41, 66, &mut out4),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
 
     // 3. IP_PKTINFO + IP_RECVTTL + IP_RECVTOS + SO_TIMESTAMP cmsgs on IPv4 UDP.
@@ -6285,7 +6281,7 @@ fn unix_listening_abstract_all_sol_socket_options_round_trip() {
             4,
             &1i32.to_ne_bytes(),
         ),
-        Err(net_errno::ENOPROTOOPT)
+        Err(Errno::ENOPROTOOPT)
     );
     sb.net
         .listen(&sb.vfs, &sb.thread, &sb.fds, listener, 4)
@@ -6405,7 +6401,7 @@ fn unix_listening_abstract_all_sol_socket_options_round_trip() {
             26,
             &mut opt_buf,
         ),
-        Err(net_errno::ENOPROTOOPT)
+        Err(Errno::ENOPROTOOPT)
     );
     net2.setsockopt(&vfs2, &thread2, fds2, listener, SOL_SOCKET, 27, &[])
         .unwrap();
@@ -6421,7 +6417,7 @@ fn unix_listening_abstract_all_sol_socket_options_round_trip() {
     let patched_data = match &mut snap_with_err.open_files[0].target {
         rvisor_kernel_fs::OpenFileTarget::Opaque { data, .. } => {
             let len = data.len();
-            data[len - 4..len].copy_from_slice(&net_errno::ECONNRESET.0.to_le_bytes());
+            data[len - 4..len].copy_from_slice(&Errno::ECONNRESET.0.to_le_bytes());
             data.clone()
         }
         other => panic!("expected Opaque target, got {other:?}"),
@@ -6437,7 +6433,7 @@ fn unix_listening_abstract_all_sol_socket_options_round_trip() {
         .iter()
         .find_map(|s| s.endpoint.as_ref().map(|ep| ep.options))
         .expect("restored Unix listener endpoint");
-    assert_eq!(err_opts.last_error, net_errno::ECONNRESET.0);
+    assert_eq!(err_opts.last_error, Errno::ECONNRESET.0);
     let recapped = rvisor_kernel_fs::VfsSnapshot::capture(
         &vfs3,
         &thread3,
@@ -6456,7 +6452,7 @@ fn unix_listening_abstract_all_sol_socket_options_round_trip() {
         .unwrap();
     assert_eq!(
         i32::from_ne_bytes(opt_buf[..n].try_into().unwrap()),
-        net_errno::ECONNRESET.0
+        Errno::ECONNRESET.0
     );
     let n = net3
         .getsockopt(&vfs3, &thread3, fds3, listener, SOL_SOCKET, 4, &mut opt_buf)
@@ -6520,7 +6516,7 @@ fn unix_snapshot_abort_open_releases_endpoint_and_name() {
         .unwrap();
     assert_eq!(
         net2.bind(&vfs2, &thread2, &fds2, probe, &addr),
-        Err(net_errno::EADDRINUSE)
+        Err(Errno::EADDRINUSE)
     );
     vfs2.close(&thread2, &fds2, probe).unwrap();
     assert_eq!(net2.unix().live_count(), 1);

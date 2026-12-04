@@ -1,6 +1,6 @@
 use rvisor_kernel_abi::errno::Errno;
 
-use crate::abi::{IPPROTO_IP, net_errno};
+use crate::abi::{IPPROTO_IP};
 use crate::sockopt::SockoptTarget;
 
 pub const LEVEL: i32 = IPPROTO_IP;
@@ -9,7 +9,7 @@ pub const NAME: &str = "IP_TOS";
 
 pub fn get(target: &mut dyn SockoptTarget, out: &mut [u8]) -> Result<usize, Errno> {
     if !target.supports_ip_opts() {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(Errno::EOPNOTSUPP);
     }
     let tos = target.options().ip_tos;
     if out.len() >= 4 {
@@ -25,7 +25,7 @@ pub fn get(target: &mut dyn SockoptTarget, out: &mut [u8]) -> Result<usize, Errn
 
 pub fn set(target: &mut dyn SockoptTarget, val: &[u8]) -> Result<(), Errno> {
     if !target.supports_ip_opts() {
-        return Err(net_errno::EOPNOTSUPP);
+        return Err(Errno::EOPNOTSUPP);
     }
     let v = if val.len() >= 4 {
         i32::from_ne_bytes([val[0], val[1], val[2], val[3]]) as u8

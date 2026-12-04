@@ -9,7 +9,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::abi::{
     AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, AF_UNSPEC, Errno, PeerCredentials, SCM_CREDENTIALS,
-    SCM_MAX_FD, SCM_RIGHTS, SOL_SOCKET, net_errno,
+    SCM_MAX_FD, SCM_RIGHTS, SOL_SOCKET,
 };
 use crate::unix::types::{UNIX_PATH_MAX, UnixAddr};
 
@@ -221,7 +221,7 @@ pub fn decode_sockaddr(bytes: &[u8]) -> Result<LinuxSockAddr, Errno> {
             let groups = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
             Ok(LinuxSockAddr::Netlink { pid, groups })
         }
-        _ => Err(net_errno::EAFNOSUPPORT),
+        _ => Err(Errno::EAFNOSUPPORT),
     }
 }
 

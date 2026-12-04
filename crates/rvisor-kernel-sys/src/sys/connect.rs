@@ -3,7 +3,7 @@
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::x86_64::syscall::SYS_CONNECT as SYS_CONNECT_X86_64;
 use rvisor_kernel_fs::PollEvents;
-use rvisor_kernel_net::abi::{SOL_SOCKET, net_errno};
+use rvisor_kernel_net::abi::{SOL_SOCKET};
 
 use crate::signal::restart_record_matches;
 use crate::sys::_sock::{
@@ -62,13 +62,13 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
 
         match net.connect_with_creds(vfs, ctx.thread, fd_table, fd, &addr, creds) {
             Ok(()) => return SyscallOutcome::Return(0),
-            Err(err) if err == net_errno::EINPROGRESS => {
+            Err(err) if err == Errno::EINPROGRESS => {
                 let nonblock = match is_fd_nonblock(vfs, ctx.thread, fd_table, fd) {
                     Ok(nb) => nb,
                     Err(e) => return e.into(),
                 };
                 if nonblock {
-                    return net_errno::EINPROGRESS.into();
+                    return Errno::EINPROGRESS.into();
                 }
                 fd
             }

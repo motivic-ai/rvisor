@@ -19,7 +19,7 @@ use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, Vfs};
 use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, Errno, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_UDP, MsgFlags, PeerCredentials,
-    SOCK_DGRAM, SOL_SOCKET, net_errno,
+    SOCK_DGRAM, SOL_SOCKET,
 };
 use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::sockabi::{LinuxCmsg, LinuxSockAddr, SOCK_NONBLOCK};
@@ -298,11 +298,11 @@ fn ipv6_multicast_if_sockopt() {
     // AF_INET socket -> EOPNOTSUPP.
     assert_eq!(
         sb.getsockopt_i32(fd4, IPPROTO_IPV6, IPV6_MULTICAST_IF),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
     assert_eq!(
         sb.setsockopt_i32(fd4, IPPROTO_IPV6, IPV6_MULTICAST_IF, 1),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
 }
 
@@ -361,11 +361,11 @@ fn ipv6_multicast_hops_sockopt() {
     // AF_INET socket -> EOPNOTSUPP.
     assert_eq!(
         sb.getsockopt_i32(fd4, IPPROTO_IPV6, IPV6_MULTICAST_HOPS),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
     assert_eq!(
         sb.setsockopt_i32(fd4, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, 5),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
 }
 
@@ -412,11 +412,11 @@ fn ipv6_multicast_loop_sockopt() {
     // AF_INET socket -> EOPNOTSUPP.
     assert_eq!(
         sb.getsockopt_i32(fd4, IPPROTO_IPV6, IPV6_MULTICAST_LOOP),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
     assert_eq!(
         sb.setsockopt_i32(fd4, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, 0),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
 }
 
@@ -433,11 +433,11 @@ fn ipv6_membership_sockopt_validation() {
     let mut out = [0u8; 20];
     assert_eq!(
         sb.getsockopt(fd6, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, &mut out),
-        Err(net_errno::ENOPROTOOPT)
+        Err(Errno::ENOPROTOOPT)
     );
     assert_eq!(
         sb.getsockopt(fd6, IPPROTO_IPV6, IPV6_DROP_MEMBERSHIP, &mut out),
-        Err(net_errno::ENOPROTOOPT)
+        Err(Errno::ENOPROTOOPT)
     );
 
     // Short buffer (< 20 bytes) -> EINVAL.
@@ -478,17 +478,17 @@ fn ipv6_membership_sockopt_validation() {
     let mreq0 = encode_ipv6_mreq(group, 0);
     assert_eq!(
         sb.setsockopt(fd4, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, &mreq0),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
     assert_eq!(
         sb.setsockopt(fd4, IPPROTO_IPV6, IPV6_DROP_MEMBERSHIP, &mreq0),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
 
     // Drop before add -> EADDRNOTAVAIL.
     assert_eq!(
         sb.setsockopt(fd6, IPPROTO_IPV6, IPV6_DROP_MEMBERSHIP, &mreq0),
-        Err(net_errno::EADDRNOTAVAIL)
+        Err(Errno::EADDRNOTAVAIL)
     );
 
     // Add on default ifindex (0 -> resolved to 2), then duplicate on 0 or 2 -> EADDRINUSE.
@@ -496,12 +496,12 @@ fn ipv6_membership_sockopt_validation() {
         .unwrap();
     assert_eq!(
         sb.setsockopt(fd6, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, &mreq0),
-        Err(net_errno::EADDRINUSE)
+        Err(Errno::EADDRINUSE)
     );
     let mreq2 = encode_ipv6_mreq(group, 2);
     assert_eq!(
         sb.setsockopt(fd6, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, &mreq2),
-        Err(net_errno::EADDRINUSE)
+        Err(Errno::EADDRINUSE)
     );
 
     // Same group on distinct interface (1 = lo) succeeds independently.
@@ -514,13 +514,13 @@ fn ipv6_membership_sockopt_validation() {
         .unwrap();
     assert_eq!(
         sb.setsockopt(fd6, IPPROTO_IPV6, IPV6_DROP_MEMBERSHIP, &mreq0),
-        Err(net_errno::EADDRNOTAVAIL)
+        Err(Errno::EADDRNOTAVAIL)
     );
     sb.setsockopt(fd6, IPPROTO_IPV6, IPV6_DROP_MEMBERSHIP, &mreq1)
         .unwrap();
     assert_eq!(
         sb.setsockopt(fd6, IPPROTO_IPV6, IPV6_DROP_MEMBERSHIP, &mreq1),
-        Err(net_errno::EADDRNOTAVAIL)
+        Err(Errno::EADDRNOTAVAIL)
     );
 }
 

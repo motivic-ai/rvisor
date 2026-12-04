@@ -9,7 +9,7 @@
 //!    `RST` or timer expiry releases both slot and port cleanly.
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_net::abi::{AF_INET, SOL_SOCKET, net_errno};
+use rvisor_kernel_net::abi::{AF_INET, SOL_SOCKET};
 use rvisor_kernel_net::stack::{TEST_PEER_IPV4, TestNet};
 use rvisor_kernel_net::tcp::{SocketAddr, TcpSocketId, TcpState};
 use rvisor_kernel_net::wire::ip::IpAddrBytes;
@@ -87,7 +87,7 @@ fn listener_close_sends_rst_to_queued_unaccepted_and_preserves_accepted() {
         let mut buf = [0u8; 16];
         assert_eq!(
             stack.tcp_recv(cli, &mut buf, false, now).map(|(n, _)| n),
-            Err(net_errno::ECONNRESET),
+            Err(Errno::ECONNRESET),
             "unaccepted client recv must see ECONNRESET, not EOF"
         );
         stack.tcp_close(cli, now).unwrap();
@@ -200,7 +200,7 @@ fn listener_shutdown_rd_and_rdwr_send_rst_to_queued_unaccepted() {
             );
             assert_eq!(
                 get_i32(&net, cli, SOL_SOCKET, SO_ERROR),
-                net_errno::ECONNRESET.0
+                Errno::ECONNRESET.0
             );
             stack.tcp_close(cli, now).unwrap();
         }
@@ -253,7 +253,7 @@ fn fin_wait2_and_time_wait_reserve_ports_and_reuseaddr_over_time_wait() {
     let probe1 = net.stack.tcp_socket(AF_INET).unwrap();
     assert_eq!(
         net.stack.tcp_bind(probe1, cli_addr),
-        Err(net_errno::EADDRINUSE),
+        Err(Errno::EADDRINUSE),
         "bind without SO_REUSEADDR must fail while FIN_WAIT2 holds port"
     );
     net.stack.tcp_close(probe1, net.now_us).unwrap();
@@ -263,7 +263,7 @@ fn fin_wait2_and_time_wait_reserve_ports_and_reuseaddr_over_time_wait() {
     assert_eq!(
         net.stack
             .tcp_bind(probe_any, SocketAddr::new(IpAddrBytes::UNSPEC_V4, 45_000)),
-        Err(net_errno::EADDRINUSE),
+        Err(Errno::EADDRINUSE),
         "wildcard bind without SO_REUSEADDR must conflict with FIN_WAIT2 port"
     );
     net.stack.tcp_close(probe_any, net.now_us).unwrap();
@@ -274,7 +274,7 @@ fn fin_wait2_and_time_wait_reserve_ports_and_reuseaddr_over_time_wait() {
     set_i32(&net, probe_reuse_fw2, SOL_SOCKET, SO_REUSEADDR, 1);
     assert_eq!(
         net.stack.tcp_bind(probe_reuse_fw2, cli_addr),
-        Err(net_errno::EADDRINUSE),
+        Err(Errno::EADDRINUSE),
         "bind with SO_REUSEADDR must not override non-reuseaddr FIN_WAIT2 socket"
     );
     net.stack.tcp_close(probe_reuse_fw2, net.now_us).unwrap();
@@ -302,7 +302,7 @@ fn fin_wait2_and_time_wait_reserve_ports_and_reuseaddr_over_time_wait() {
     let probe_tw = net.stack.tcp_socket(AF_INET).unwrap();
     assert_eq!(
         net.stack.tcp_bind(probe_tw, cli_addr),
-        Err(net_errno::EADDRINUSE),
+        Err(Errno::EADDRINUSE),
         "bind without SO_REUSEADDR must fail while TIME_WAIT holds port"
     );
     net.stack.tcp_close(probe_tw, net.now_us).unwrap();
@@ -368,7 +368,7 @@ fn non_orphaned_time_wait_allows_reuseaddr_bind() {
 
     // Without SO_REUSEADDR -> EADDRINUSE.
     let s1 = net.stack.tcp_socket(AF_INET).unwrap();
-    assert_eq!(net.stack.tcp_bind(s1, cli_addr), Err(net_errno::EADDRINUSE));
+    assert_eq!(net.stack.tcp_bind(s1, cli_addr), Err(Errno::EADDRINUSE));
     net.stack.tcp_close(s1, net.now_us).unwrap();
 
     // With SO_REUSEADDR -> SUCCEEDS even though `cli` has not been closed yet!
@@ -439,7 +439,7 @@ fn orphaned_fin_wait2_cleans_up_on_peer_rst_and_timer_expiry() {
 
         // Before timer expiry, port is still reserved.
         let p1 = net.stack.tcp_socket(AF_INET).unwrap();
-        assert_eq!(net.stack.tcp_bind(p1, cli_addr), Err(net_errno::EADDRINUSE));
+        assert_eq!(net.stack.tcp_bind(p1, cli_addr), Err(Errno::EADDRINUSE));
         net.stack.tcp_close(p1, net.now_us).unwrap();
 
         // Advance past tcp_fin_timeout (60s) and poll timers.

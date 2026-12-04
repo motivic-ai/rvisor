@@ -41,8 +41,32 @@ impl Errno {
     pub const ENOSYS: Self = Self(38);
     pub const ENOTEMPTY: Self = Self(39);
     pub const ELOOP: Self = Self(40);
+    pub const ENOMSG: Self = Self(42);
+    pub const ENOTSOCK: Self = Self(88);
+    pub const EDESTADDRREQ: Self = Self(89);
+    pub const EMSGSIZE: Self = Self(90);
+    pub const EPROTOTYPE: Self = Self(91);
+    pub const ENOPROTOOPT: Self = Self(92);
+    pub const EPROTONOSUPPORT: Self = Self(93);
+    pub const ESOCKTNOSUPPORT: Self = Self(94);
     pub const EOPNOTSUPP: Self = Self(95);
+    pub const EAFNOSUPPORT: Self = Self(97);
+    pub const EADDRINUSE: Self = Self(98);
+    pub const EADDRNOTAVAIL: Self = Self(99);
+    pub const ENETDOWN: Self = Self(100);
+    pub const ENETUNREACH: Self = Self(101);
+    pub const ECONNABORTED: Self = Self(103);
+    pub const ECONNRESET: Self = Self(104);
+    pub const ENOBUFS: Self = Self(105);
+    pub const EISCONN: Self = Self(106);
+    pub const ENOTCONN: Self = Self(107);
+    pub const ESHUTDOWN: Self = Self(108);
+    pub const ETOOMANYREFS: Self = Self(109);
     pub const ETIMEDOUT: Self = Self(110);
+    pub const ECONNREFUSED: Self = Self(111);
+    pub const EHOSTUNREACH: Self = Self(113);
+    pub const EALREADY: Self = Self(114);
+    pub const EINPROGRESS: Self = Self(115);
 
     // Kernel-internal restart codes (never returned directly to userspace).
     pub const ERESTARTSYS: Self = Self(512);

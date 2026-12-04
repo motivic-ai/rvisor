@@ -121,7 +121,7 @@ fn generate_sockopt_code(sockopt_dir: &Path, modules: &[String]) -> String {
         ));
     }
     out.push_str(
-        "        _ => Err(crate::abi::net_errno::ENOPROTOOPT),\n\
+        "        _ => Err(crate::abi::Errno::ENOPROTOOPT),\n\
          \x20   }\n\
          }\n\n",
     );
@@ -143,7 +143,7 @@ fn generate_sockopt_code(sockopt_dir: &Path, modules: &[String]) -> String {
         ));
     }
     out.push_str(
-        "        _ => Err(crate::abi::net_errno::ENOPROTOOPT),\n\
+        "        _ => Err(crate::abi::Errno::ENOPROTOOPT),\n\
          \x20   }\n\
          }\n",
     );

@@ -4,7 +4,7 @@
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_arch::x86_64::syscall::SYS_SENDMSG as SYS_SENDMSG_X86_64;
 use rvisor_kernel_fs::PollEvents;
-use rvisor_kernel_net::abi::{MsgFlags, SOCK_STREAM, SOL_SOCKET, net_errno};
+use rvisor_kernel_net::abi::{MsgFlags, SOCK_STREAM, SOL_SOCKET};
 use rvisor_kernel_net::sockabi::{LinuxIovec, LinuxMsgHdr, decode_cmsgs};
 use rvisor_kernel_net::vfs_seam::SendMsgControl;
 
@@ -40,7 +40,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
         Err(err) => return err.into(),
     };
     if mh.msg_iovlen > UIO_MAXIOV as u64 {
-        return net_errno::EMSGSIZE.into();
+        return Errno::EMSGSIZE.into();
     }
 
     let dest = if mh.msg_name != 0 && mh.msg_namelen > 0 {
@@ -55,7 +55,7 @@ pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let control = if mh.msg_controllen > 0 {
         let ctrl_len = match usize::try_from(mh.msg_controllen) {
             Ok(l) if l <= MAX_CMSG_LEN => l,
-            _ => return net_errno::ENOBUFS.into(),
+            _ => return Errno::ENOBUFS.into(),
         };
         let mut ctrl_buf = vec![0u8; ctrl_len];
         if let Err(err) = ctx.copy_in(mh.msg_control, &mut ctrl_buf) {

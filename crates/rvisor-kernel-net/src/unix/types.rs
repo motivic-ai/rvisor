@@ -6,7 +6,7 @@ use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{
     AF_UNIX, EndpointId, FdHandle, MsgFlags, PeerCredentials, SOCK_DGRAM, SOCK_SEQPACKET,
-    SOCK_STREAM, net_errno,
+    SOCK_STREAM,
 };
 use crate::sockopt::{SocketOptions, SockoptTarget};
 
@@ -33,7 +33,7 @@ impl UnixSockType {
             SOCK_STREAM => Ok(Self::Stream),
             SOCK_DGRAM => Ok(Self::Dgram),
             SOCK_SEQPACKET => Ok(Self::SeqPacket),
-            _ => Err(net_errno::ESOCKTNOSUPPORT),
+            _ => Err(Errno::ESOCKTNOSUPPORT),
         }
     }
 

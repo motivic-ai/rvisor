@@ -23,7 +23,7 @@ use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{
     DeferredActions, EndpointId, MsgFlags, PeerCredentials, Readiness, SCM_MAX_FD, SandboxEpoch,
-    ShutdownHow, net_errno,
+    ShutdownHow,
 };
 use crate::sockopt;
 use crate::unix::types::{
@@ -466,11 +466,7 @@ impl UnixTable {
         let arc = self.slot_arc(id.index)?;
         let mut guard = arc.lock().expect("slot lock poisoned");
         let ep = guard.live_mut(id)?;
-        ep.refs.fd_refs = ep
-            .refs
-            .fd_refs
-            .checked_add(1)
-            .ok_or(net_errno::ETOOMANYREFS)?;
+        ep.refs.fd_refs = ep.refs.fd_refs.checked_add(1).ok_or(Errno::ETOOMANYREFS)?;
         Ok(())
     }
 
@@ -487,7 +483,7 @@ impl UnixTable {
             .refs
             .blocker_pins
             .checked_add(1)
-            .ok_or(net_errno::ETOOMANYREFS)?;
+            .ok_or(Errno::ETOOMANYREFS)?;
         Ok(())
     }
 
@@ -642,7 +638,7 @@ impl UnixTable {
                     let mut wake = Readiness::IN | Readiness::HUP | Readiness::RDHUP;
                     if item.had_unread_data {
                         peer_ep.peer_reset = true;
-                        peer_ep.options.last_error = net_errno::ECONNRESET.0;
+                        peer_ep.options.last_error = Errno::ECONNRESET.0;
                         wake |= Readiness::ERR;
                     }
                     deferred.push_wake(peer_id.wait_token(), wake);
@@ -735,7 +731,7 @@ impl UnixTable {
                 // Strict lock order: abstract_ns -> Slot(id).
                 let mut ns = self.abstract_ns.lock().expect("abstract_ns poisoned");
                 if ns.contains_key(&name) {
-                    return Err(net_errno::EADDRINUSE);
+                    return Err(Errno::EADDRINUSE);
                 }
                 let mut guard = arc.lock().expect("slot lock poisoned");
                 let ep = guard.live_mut(id)?;
@@ -778,7 +774,7 @@ impl UnixTable {
                     // Strict lock order: path_ns -> Slot(id).
                     let mut ns = self.path_ns.lock().expect("path_ns poisoned");
                     if ns.contains_key(&path) {
-                        return Err(net_errno::EADDRINUSE);
+                        return Err(Errno::EADDRINUSE);
                     }
                     let mut guard = arc.lock().expect("slot lock poisoned");
                     let ep = guard.live_mut(id)?;
@@ -848,9 +844,9 @@ impl UnixTable {
         }
         let ns = self.path_ns.lock().expect("path_ns poisoned");
         match ns.get(path) {
-            Some(&(_, Some(bound_ino))) if bound_ino != vfs_ino => Err(net_errno::ECONNREFUSED),
+            Some(&(_, Some(bound_ino))) if bound_ino != vfs_ino => Err(Errno::ECONNREFUSED),
             Some(_) => Ok(()),
-            None => Err(net_errno::ECONNREFUSED),
+            None => Err(Errno::ECONNREFUSED),
         }
     }
 
@@ -879,7 +875,7 @@ impl UnixTable {
         let ep = guard.live_mut(id)?;
 
         if !ep.sock_type.is_connection_oriented() {
-            return Err(net_errno::EOPNOTSUPP);
+            return Err(Errno::EOPNOTSUPP);
         }
         if ep.local_addr.is_unbound() {
             return Err(Errno::EINVAL);
@@ -914,7 +910,7 @@ impl UnixTable {
             UnixAddr::Unbound => Err(Errno::EINVAL),
             UnixAddr::Abstract(name) => {
                 let ns = self.abstract_ns.lock().expect("abstract_ns poisoned");
-                ns.get(name).copied().ok_or(net_errno::ECONNREFUSED)
+                ns.get(name).copied().ok_or(Errno::ECONNREFUSED)
             }
             UnixAddr::Pathname(path) => {
                 if let Some(hook) = &self.path_hook {
@@ -959,9 +955,9 @@ impl UnixTable {
         let wrong_type_err = if is_abstract {
             // Linux `unix_find_socket_byname` matches abstract sockets by (name, sk_type),
             // so a type mismatch appears as not-found (`ECONNREFUSED`).
-            net_errno::ECONNREFUSED
+            Errno::ECONNREFUSED
         } else {
-            net_errno::EPROTOTYPE
+            Errno::EPROTOTYPE
         };
 
         if client_type == UnixSockType::Dgram {
@@ -980,7 +976,7 @@ impl UnixTable {
                 (client_slot, Some(server_slot)) => {
                     let server_ep = server_slot
                         .live_ref(server_id)
-                        .map_err(|_| net_errno::ECONNREFUSED)?;
+                        .map_err(|_| Errno::ECONNREFUSED)?;
                     if server_ep.sock_type != UnixSockType::Dgram {
                         return Err(wrong_type_err);
                     }
@@ -1027,7 +1023,7 @@ impl UnixTable {
                 let client_ep = client_slot.live_ref(client_id)?;
                 match client_ep.state {
                     UnixConnState::Unconnected => {}
-                    UnixConnState::Connected { .. } => return Err(net_errno::EISCONN),
+                    UnixConnState::Connected { .. } => return Err(Errno::EISCONN),
                     UnixConnState::Listening { .. } => return Err(Errno::EINVAL),
                 }
 
@@ -1038,7 +1034,7 @@ impl UnixTable {
                     .1;
                 let server_ep = server_slot
                     .live_ref(server_id)
-                    .map_err(|_| net_errno::ECONNREFUSED)?;
+                    .map_err(|_| Errno::ECONNREFUSED)?;
                 if server_ep.sock_type != client_ep.sock_type {
                     return Err(wrong_type_err);
                 }
@@ -1051,7 +1047,7 @@ impl UnixTable {
                             return Err(Errno::EAGAIN);
                         }
                     }
-                    _ => return Err(net_errno::ECONNREFUSED),
+                    _ => return Err(Errno::ECONNREFUSED),
                 }
                 Ok((
                     server_ep.sock_type,
@@ -1131,7 +1127,7 @@ impl UnixTable {
             let mut guard = listener_arc.lock().expect("slot lock poisoned");
             let ep = guard.live_mut(listener_id)?;
             if !ep.sock_type.is_connection_oriented() {
-                return Err(net_errno::EOPNOTSUPP);
+                return Err(Errno::EOPNOTSUPP);
             }
             match &mut ep.state {
                 UnixConnState::Listening { accept_queue, .. } => {
@@ -1146,11 +1142,7 @@ impl UnixTable {
             let mut guard = acc_arc.lock().expect("slot lock poisoned");
             let ep = guard.live_mut(accepted_id)?;
             ep.refs.inflight_refs = ep.refs.inflight_refs.saturating_sub(1);
-            ep.refs.fd_refs = ep
-                .refs
-                .fd_refs
-                .checked_add(1)
-                .ok_or(net_errno::ETOOMANYREFS)?;
+            ep.refs.fd_refs = ep.refs.fd_refs.checked_add(1).ok_or(Errno::ETOOMANYREFS)?;
             ep.connected_peer()
         };
 
@@ -1224,13 +1216,13 @@ impl UnixTable {
                 UnixSockType::Stream => {
                     if dest_addr.is_some() {
                         return match ep.state {
-                            UnixConnState::Connected { .. } => Err(net_errno::EISCONN),
-                            _ => Err(net_errno::EOPNOTSUPP),
+                            UnixConnState::Connected { .. } => Err(Errno::EISCONN),
+                            _ => Err(Errno::EOPNOTSUPP),
                         };
                     }
                     let peer = match ep.state {
                         UnixConnState::Connected { peer } => peer,
-                        _ => return Err(net_errno::ENOTCONN),
+                        _ => return Err(Errno::ENOTCONN),
                     };
                     (ep.sock_type, Some(peer), ep.local_addr.clone())
                 }
@@ -1240,7 +1232,7 @@ impl UnixTable {
                     // destination address once connected.
                     let peer = match ep.state {
                         UnixConnState::Connected { peer } => peer,
-                        _ => return Err(net_errno::ENOTCONN),
+                        _ => return Err(Errno::ENOTCONN),
                     };
                     (ep.sock_type, Some(peer), ep.local_addr.clone())
                 }
@@ -1259,13 +1251,13 @@ impl UnixTable {
         {
             self.resolve_addr(addr)?
         } else {
-            maybe_peer.ok_or(net_errno::EDESTADDRREQ)?
+            maybe_peer.ok_or(Errno::EDESTADDRREQ)?
         };
         let target_arc = self.slot_arc(target_id.index).map_err(|_| {
             if sender_type.is_connection_oriented() {
                 Errno::EPIPE
             } else {
-                net_errno::ECONNREFUSED
+                Errno::ECONNREFUSED
             }
         })?;
 
@@ -1274,9 +1266,9 @@ impl UnixTable {
         let discard_zero_stream = sender_type == UnixSockType::Stream && data.is_empty();
         let had_rights = !control.rights.is_empty();
         let wrong_type_err = if matches!(dest_addr, Some(UnixAddr::Abstract(_))) {
-            net_errno::ECONNREFUSED
+            Errno::ECONNREFUSED
         } else {
-            net_errno::EPROTOTYPE
+            Errno::EPROTOTYPE
         };
 
         // Phase 2: Pre-increment `inflight_refs` for any Unix sockets inside `SCM_RIGHTS`
@@ -1293,7 +1285,7 @@ impl UnixTable {
                             .refs
                             .inflight_refs
                             .checked_add(1)
-                            .ok_or(net_errno::ETOOMANYREFS)?;
+                            .ok_or(Errno::ETOOMANYREFS)?;
                         Ok(())
                     })();
                     if let Err(e) = res {
@@ -1379,7 +1371,7 @@ impl UnixTable {
                                 if sender_type.is_connection_oriented() {
                                     Errno::EPIPE
                                 } else {
-                                    net_errno::ECONNREFUSED
+                                    Errno::ECONNREFUSED
                                 }
                             });
                             match target_res {
@@ -1524,17 +1516,17 @@ impl UnixTable {
                     if ep.peer_reset {
                         if !peek {
                             ep.peer_reset = false;
-                            if ep.options.last_error == net_errno::ECONNRESET.0 {
+                            if ep.options.last_error == Errno::ECONNRESET.0 {
                                 ep.options.last_error = 0;
                             }
                         }
-                        return Err(net_errno::ECONNRESET);
+                        return Err(Errno::ECONNRESET);
                     }
                     if ep.peer_closed || ep.peer_shut_wr {
                         return Ok(RecvOutput::default());
                     }
                     if matches!(ep.state, UnixConnState::Unconnected) {
-                        return Err(net_errno::ENOTCONN);
+                        return Err(Errno::ENOTCONN);
                     }
                 }
                 return Err(Errno::EAGAIN);
@@ -1891,15 +1883,11 @@ impl UnixTable {
         let peer_id = {
             let guard = arc.lock().expect("slot lock poisoned");
             let ep = guard.live_ref(id)?;
-            ep.connected_peer().ok_or(net_errno::ENOTCONN)?
+            ep.connected_peer().ok_or(Errno::ENOTCONN)?
         };
-        let peer_arc = self
-            .slot_arc(peer_id.index)
-            .map_err(|_| net_errno::ENOTCONN)?;
+        let peer_arc = self.slot_arc(peer_id.index).map_err(|_| Errno::ENOTCONN)?;
         let peer_guard = peer_arc.lock().expect("peer slot lock poisoned");
-        let peer_ep = peer_guard
-            .live_ref(peer_id)
-            .map_err(|_| net_errno::ENOTCONN)?;
+        let peer_ep = peer_guard.live_ref(peer_id).map_err(|_| Errno::ENOTCONN)?;
         Ok(peer_ep.local_addr.clone())
     }
 
@@ -1915,7 +1903,7 @@ impl UnixTable {
         let arc = self.slot_arc(id.index)?;
         let mut guard = arc.lock().expect("slot lock poisoned");
         let ep = guard.live_mut(id)?;
-        let had_reset_err = ep.options.last_error == net_errno::ECONNRESET.0;
+        let had_reset_err = ep.options.last_error == Errno::ECONNRESET.0;
         let res = sockopt::getsockopt(ep, level, optname, out);
         if had_reset_err && ep.options.last_error == 0 {
             ep.peer_reset = false;
@@ -2233,7 +2221,7 @@ fn enqueue_into_target(
         // queueing up to `max(target.rcvbuf, sender.sndbuf)` so increasing `SO_SNDBUF`
         // on the sender unblocks writes and permits large datagrams.
         if data.len() > sender_sndbuf {
-            return Err(net_errno::EMSGSIZE);
+            return Err(Errno::EMSGSIZE);
         }
         let limit = target.recv_buf_limit().max(sender_sndbuf);
         if sock_type == UnixSockType::Dgram && target.recv_queue.len() >= UNIX_MAX_DGRAM_QLEN {

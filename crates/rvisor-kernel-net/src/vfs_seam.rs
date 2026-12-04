@@ -31,7 +31,7 @@ use rvisor_kernel_task::TaskTables;
 use crate::abi::{
     AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, DeferredActions, EndpointId, Errno, FdHandle,
     IPPROTO_TCP, IPPROTO_UDP, MsgFlags, PeerCredentials, Readiness, SCM_MAX_FD, SOCK_DGRAM,
-    SOCK_RAW, SOCK_STREAM, ShutdownHow, WaitToken, net_errno,
+    SOCK_RAW, SOCK_STREAM, ShutdownHow, WaitToken,
 };
 use crate::addr::JobId;
 use crate::icmp::{IPPROTO_ICMP, IPPROTO_ICMPV6, IcmpSocketId};
@@ -331,7 +331,7 @@ impl NetlinkTable {
                 })
                 .map(|(&k, _)| k);
             let Some(target_key) = target_key else {
-                return Err(net_errno::ECONNREFUSED);
+                return Err(Errno::ECONNREFUSED);
             };
             let src = NetlinkAddr {
                 port_id: sender_pid,
@@ -340,7 +340,7 @@ impl NetlinkTable {
             let target = self
                 .sockets
                 .get_mut(&target_key)
-                .ok_or(net_errno::ECONNREFUSED)?;
+                .ok_or(Errno::ECONNREFUSED)?;
             target.enqueue_unicast_from(src, data, deferred)?;
         }
 
@@ -1526,7 +1526,7 @@ impl NetSubsystem {
             }
             FileKind::UNIX_SOCKET => ResolvedSocket::Unix(decode_unix_endpoint(meta.backend_id)),
             FileKind::NETLINK_SOCKET => ResolvedSocket::Netlink(NetlinkSocketId(meta.backend_id)),
-            _ => return Err(net_errno::ENOTSOCK),
+            _ => return Err(Errno::ENOTSOCK),
         };
         Ok((guard, resolved, flags))
     }
@@ -1603,13 +1603,13 @@ impl NetSubsystem {
     ) -> Result<u32, Errno> {
         let decoded = decode_sock_type(sock_type_and_flags)?;
         let open_flags = make_socket_open_flags(decoded.nonblock, decoded.cloexec);
-        let domain_u16 = u16::try_from(domain).map_err(|_| net_errno::EAFNOSUPPORT)?;
+        let domain_u16 = u16::try_from(domain).map_err(|_| Errno::EAFNOSUPPORT)?;
 
         match domain_u16 {
             AF_INET | AF_INET6 => match decoded.sock_type {
                 SOCK_STREAM => {
                     if protocol != 0 && protocol != IPPROTO_TCP {
-                        return Err(net_errno::EPROTONOSUPPORT);
+                        return Err(Errno::EPROTONOSUPPORT);
                     }
                     let sock = self.stack.tcp_socket(domain_u16)?;
                     let TcpSocketId::Control(id) = sock else {
@@ -1701,15 +1701,15 @@ impl NetSubsystem {
                             }
                         }
                     } else {
-                        Err(net_errno::EPROTONOSUPPORT)
+                        Err(Errno::EPROTONOSUPPORT)
                     }
                 }
                 SOCK_RAW => Err(Errno::EPERM),
-                _ => Err(net_errno::ESOCKTNOSUPPORT),
+                _ => Err(Errno::ESOCKTNOSUPPORT),
             },
             AF_UNIX => {
                 if protocol != 0 && protocol != i32::from(AF_UNIX) {
-                    return Err(net_errno::EPROTONOSUPPORT);
+                    return Err(Errno::EPROTONOSUPPORT);
                 }
                 // Linux `af_unix.c`: `SOCK_RAW` is silently treated as `SOCK_DGRAM`.
                 let effective_type = if decoded.sock_type == SOCK_RAW {
@@ -1750,7 +1750,7 @@ impl NetSubsystem {
                     }
                 }
             }
-            _ => Err(net_errno::EAFNOSUPPORT),
+            _ => Err(Errno::EAFNOSUPPORT),
         }
     }
 
@@ -1788,20 +1788,20 @@ impl NetSubsystem {
         creds: PeerCredentials,
     ) -> Result<(u32, u32), Errno> {
         let decoded = decode_sock_type(sock_type_and_flags)?;
-        let domain_u16 = u16::try_from(domain).map_err(|_| net_errno::EAFNOSUPPORT)?;
+        let domain_u16 = u16::try_from(domain).map_err(|_| Errno::EAFNOSUPPORT)?;
         match domain_u16 {
             AF_UNIX => {}
             AF_INET | AF_INET6 => {
                 if !matches!(decoded.sock_type, SOCK_STREAM | SOCK_DGRAM | SOCK_RAW) {
-                    return Err(net_errno::ESOCKTNOSUPPORT);
+                    return Err(Errno::ESOCKTNOSUPPORT);
                 }
-                return Err(net_errno::EOPNOTSUPP);
+                return Err(Errno::EOPNOTSUPP);
             }
-            AF_NETLINK => return Err(net_errno::EOPNOTSUPP),
-            _ => return Err(net_errno::EAFNOSUPPORT),
+            AF_NETLINK => return Err(Errno::EOPNOTSUPP),
+            _ => return Err(Errno::EAFNOSUPPORT),
         }
         if protocol != 0 && protocol != i32::from(AF_UNIX) {
-            return Err(net_errno::EPROTONOSUPPORT);
+            return Err(Errno::EPROTONOSUPPORT);
         }
         let effective_type = if decoded.sock_type == SOCK_RAW {
             SOCK_DGRAM
@@ -1940,7 +1940,7 @@ impl NetSubsystem {
                                     }
                                 }
                             }
-                            Err(Errno::EEXIST) => Err(net_errno::EADDRINUSE),
+                            Err(Errno::EEXIST) => Err(Errno::EADDRINUSE),
                             Err(e) => Err(e),
                         };
                         vfs.unpin_fs_context(thread, fs_ctx);
@@ -2006,12 +2006,10 @@ impl NetSubsystem {
                     self.stack.tcp_listen(TcpSocketId::Control(id), bl)
                 }
                 InetSocketKey::TcpConn { .. } => Err(Errno::EINVAL),
-                InetSocketKey::Udp { .. } | InetSocketKey::Icmp { .. } => {
-                    Err(net_errno::EOPNOTSUPP)
-                }
+                InetSocketKey::Udp { .. } | InetSocketKey::Icmp { .. } => Err(Errno::EOPNOTSUPP),
             },
             ResolvedSocket::Unix(ep) => self.unix.listen(ep, backlog, creds),
-            ResolvedSocket::Netlink(_) => Err(net_errno::EOPNOTSUPP),
+            ResolvedSocket::Netlink(_) => Err(Errno::EOPNOTSUPP),
         }
     }
 
@@ -2068,9 +2066,7 @@ impl NetSubsystem {
                     Ok((child_fd, inet_addr_to_linux(domain, peer)))
                 }
                 InetSocketKey::TcpConn { .. } => Err(Errno::EINVAL),
-                InetSocketKey::Udp { .. } | InetSocketKey::Icmp { .. } => {
-                    Err(net_errno::EOPNOTSUPP)
-                }
+                InetSocketKey::Udp { .. } | InetSocketKey::Icmp { .. } => Err(Errno::EOPNOTSUPP),
             },
             ResolvedSocket::Unix(ep) => {
                 let mut deferred = DeferredActions::new();
@@ -2105,7 +2101,7 @@ impl NetSubsystem {
                 self.execute_deferred(deferred, Some(vfs), Some(thread));
                 Ok((child_fd, LinuxSockAddr::Unix(peer_addr)))
             }
-            ResolvedSocket::Netlink(_) => Err(net_errno::EOPNOTSUPP),
+            ResolvedSocket::Netlink(_) => Err(Errno::EOPNOTSUPP),
         }
     }
 
@@ -2125,7 +2121,7 @@ impl NetSubsystem {
         vfs.unpin_fs_context(thread, fs_ctx);
         let st = stat_res?;
         if (st.mode & S_IFMT) != S_IFSOCK {
-            return Err(net_errno::ECONNREFUSED);
+            return Err(Errno::ECONNREFUSED);
         }
         self.unix.verify_pathname_vfs_ino(path, st.ino)
     }
@@ -2134,7 +2130,7 @@ impl NetSubsystem {
     ///
     /// For loopback TCP connections, the 3-way handshake completes synchronously and
     /// returns `Ok(())`. For external TCP connections still in `SYN_SENT`, returns
-    /// `Err(net_errno::EINPROGRESS)` so non-blocking callers return immediately and
+    /// `Err(Errno::EINPROGRESS)` so non-blocking callers return immediately and
     /// blocking syscall layers can wait on `POLLOUT`.
     pub fn connect(
         &self,
@@ -2169,7 +2165,7 @@ impl NetSubsystem {
                         if in_progress {
                             return match state {
                                 Some(TcpState::SynSent) | Some(TcpState::SynReceived) => {
-                                    Err(net_errno::EALREADY)
+                                    Err(Errno::EALREADY)
                                 }
                                 Some(TcpState::Closed) | None => {
                                     let mut err_buf = [0u8; 4];
@@ -2195,7 +2191,7 @@ impl NetSubsystem {
                                     if err_code != 0 {
                                         Err(Errno(err_code))
                                     } else {
-                                        Err(net_errno::ECONNABORTED)
+                                        Err(Errno::ECONNABORTED)
                                     }
                                 }
                                 _ => {
@@ -2205,12 +2201,12 @@ impl NetSubsystem {
                             };
                         }
                         return match state {
-                            Some(TcpState::SynSent) => Err(net_errno::EALREADY),
+                            Some(TcpState::SynSent) => Err(Errno::EALREADY),
                             Some(TcpState::Established)
                             | Some(TcpState::CloseWait)
                             | Some(TcpState::FinWait1)
-                            | Some(TcpState::FinWait2) => Err(net_errno::EISCONN),
-                            _ => Err(net_errno::EISCONN),
+                            | Some(TcpState::FinWait2) => Err(Errno::EISCONN),
+                            _ => Err(Errno::EISCONN),
                         };
                     }
                     let sa = linux_to_inet_addr(domain, addr)?;
@@ -2226,12 +2222,12 @@ impl NetSubsystem {
                     self.execute_deferred(actions, Some(vfs), Some(thread));
                     self.maybe_wake_tx();
                     if nonblock {
-                        return Err(net_errno::EINPROGRESS);
+                        return Err(Errno::EINPROGRESS);
                     }
                     match self.stack.tcp_state(TcpSocketId::Conn(h)) {
                         Some(TcpState::Established) | Some(TcpState::CloseWait) => Ok(()),
                         Some(TcpState::SynSent) | Some(TcpState::SynReceived) => {
-                            Err(net_errno::EINPROGRESS)
+                            Err(Errno::EINPROGRESS)
                         }
                         Some(TcpState::Closed) | None => {
                             let mut err_buf = [0u8; 4];
@@ -2247,10 +2243,10 @@ impl NetSubsystem {
                                     if code != 0 {
                                         Errno(code)
                                     } else {
-                                        net_errno::ECONNREFUSED
+                                        Errno::ECONNREFUSED
                                     }
                                 }
-                                _ => net_errno::ECONNREFUSED,
+                                _ => Errno::ECONNREFUSED,
                             };
                             if let Some(fh) = self.stack.tcp_disconnect_failed_connect(tcp_id) {
                                 self.promoted_tokens
@@ -2263,7 +2259,7 @@ impl NetSubsystem {
                         _ => Ok(()),
                     }
                 }
-                InetSocketKey::TcpConn { .. } => Err(net_errno::EISCONN),
+                InetSocketKey::TcpConn { .. } => Err(Errno::EISCONN),
                 InetSocketKey::Udp { id, domain } => {
                     if matches!(addr, LinuxSockAddr::Unspec) {
                         let unspec = SocketAddr::new(
@@ -2691,7 +2687,7 @@ impl NetSubsystem {
 
         let ResolvedSocket::Unix(ep) = sock else {
             if !control.rights_fds.is_empty() || control.creds.is_some() {
-                return Err(net_errno::EOPNOTSUPP);
+                return Err(Errno::EOPNOTSUPP);
             }
             if let ResolvedSocket::Inet(InetSocketKey::Udp { id, domain }) = sock
                 && control.has_ip_overrides()
@@ -3297,7 +3293,7 @@ impl NetSubsystem {
                     }
                     Ok(())
                 }
-                InetSocketKey::Icmp { .. } => Err(net_errno::ENOTCONN),
+                InetSocketKey::Icmp { .. } => Err(Errno::ENOTCONN),
             },
             ResolvedSocket::Unix(ep) => {
                 let mut deferred = DeferredActions::new();
@@ -3441,7 +3437,7 @@ impl NetSubsystem {
                         IpAddr::V4(ip) => Some(ip),
                         IpAddr::V6(_) => None,
                     })
-                    .ok_or(net_errno::EADDRNOTAVAIL)?;
+                    .ok_or(Errno::EADDRNOTAVAIL)?;
                 let (encoded, _) = encode_sockaddr(&LinuxSockAddr::Inet(v4, 0), 16);
                 ifreq[16..32].copy_from_slice(&encoded);
                 Ok(())
@@ -3454,7 +3450,7 @@ impl NetSubsystem {
                         IpAddr::V4(_) => Some(a.prefix_len),
                         IpAddr::V6(_) => None,
                     })
-                    .ok_or(net_errno::EADDRNOTAVAIL)?;
+                    .ok_or(Errno::EADDRNOTAVAIL)?;
                 let mask_bits: u32 = if prefix_len == 0 {
                     0
                 } else if prefix_len >= 32 {
@@ -3760,7 +3756,7 @@ impl FileOps for InetSocketFileOps {
                 mem.copy_in(data_ptr, &mut cmd_buf)?;
                 let ethtool_cmd = u32::from_ne_bytes(cmd_buf);
                 if ethtool_cmd != ETHTOOL_GET_TS_INFO {
-                    return Err(net_errno::EOPNOTSUPP);
+                    return Err(Errno::EOPNOTSUPP);
                 }
                 // `struct ethtool_ts_info` (44 bytes on Linux: 11 x 4-byte fields):
                 // cmd (u32), so_timestamping (u32), phc_index (i32), tx_types (u32),
@@ -4312,7 +4308,7 @@ fn linux_to_inet_addr(domain: u8, addr: &LinuxSockAddr) -> Result<SocketAddr, Er
         (AF_INET6, LinuxSockAddr::Inet6(v6, port, _, _)) => {
             Ok(SocketAddr::new(IpAddrBytes::from_v6(*v6), *port))
         }
-        _ => Err(net_errno::EAFNOSUPPORT),
+        _ => Err(Errno::EAFNOSUPPORT),
     }
 }
 

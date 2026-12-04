@@ -21,7 +21,7 @@ use rvisor_kernel_fs::{
     PollFd, PollOutcome, PollPin, ReadinessListener, Vfs,
 };
 use rvisor_kernel_net::abi::{
-    AF_UNIX, DeferredActions, Errno, MsgFlags, PeerCredentials, SOCK_DGRAM, SOCK_STREAM, net_errno,
+    AF_UNIX, DeferredActions, Errno, MsgFlags, PeerCredentials, SOCK_DGRAM, SOCK_STREAM,
 };
 use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::sockabi::{LinuxSockAddr, SOCK_CLOEXEC};
@@ -283,7 +283,7 @@ impl TestSandbox {
         );
         assert_eq!(
             err,
-            Err(net_errno::EADDRINUSE),
+            Err(Errno::EADDRINUSE),
             "expected abstract socket name to remain bound"
         );
         self.vfs.close(&self.thread, &self.fds, probe).unwrap();
@@ -1952,7 +1952,7 @@ fn gate_gc_races_sendmsg_recvmsg_close_and_transient_pin() {
         sb.drain_hitlist(&mut deferred);
         let send_res = sender_thread.join().unwrap();
         assert!(
-            send_res == Ok(4) || send_res == Err(net_errno::ECONNREFUSED),
+            send_res == Ok(4) || send_res == Err(Errno::ECONNREFUSED),
             "unexpected sendmsg result racing GC: {send_res:?}"
         );
         assert_eq!(stats.collected, 2);

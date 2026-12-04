@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::thread;
 
 use rvisor_kernel_abi::errno::Errno;
-use rvisor_kernel_net::abi::{AF_INET, AF_INET6, MsgFlags, Readiness, SandboxEpoch, net_errno};
+use rvisor_kernel_net::abi::{AF_INET, AF_INET6, MsgFlags, Readiness, SandboxEpoch};
 use rvisor_kernel_net::addr::{DEFAULT_LOCAL_IPV4, JobId, SandboxNetworkIdentity};
 use rvisor_kernel_net::nat::{
     DomainPolicy, EgressPortBlock, NatOutcome, NatTable, NatTableSnapshot,
@@ -216,7 +216,7 @@ fn t2_icmp_v4_v6_echo_responder_ping_sockets_and_udp_error_propagation() {
         net.stack
             .udp_recvfrom(udp, &mut rbuf, MsgFlags::EMPTY)
             .unwrap_err(),
-        net_errno::EMSGSIZE
+        Errno::EMSGSIZE
     );
 
     // Second: ICMP Port Unreachable -> ECONNREFUSED!
@@ -231,7 +231,7 @@ fn t2_icmp_v4_v6_echo_responder_ping_sockets_and_udp_error_propagation() {
         net.stack
             .udp_recvfrom(udp, &mut rbuf, MsgFlags::EMPTY)
             .unwrap_err(),
-        net_errno::ECONNREFUSED
+        Errno::ECONNREFUSED
     );
 }
 
@@ -779,7 +779,7 @@ fn t8_hazard_b_f5_4_clone_resets_active_tcp_preserves_listeners_and_wakes_epoll(
             clone
                 .tcp_recv(sock, &mut buf, false, net.now_us)
                 .unwrap_err(),
-            net_errno::ECONNRESET
+            Errno::ECONNRESET
         );
     }
 

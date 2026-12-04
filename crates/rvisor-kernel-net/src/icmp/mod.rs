@@ -8,7 +8,7 @@ use rvisor_kernel_abi::errno::Errno;
 
 use crate::abi::{
     AF_INET, AF_INET6, DeferredActions, PeerCredentials, Readiness, SOCK_DGRAM, SnapshotError,
-    WaitToken, net_errno,
+    WaitToken,
 };
 use crate::buf::{ColumnStore, DirtyColumnPages};
 use crate::sockopt::{SocketOptions, SockoptTarget};
@@ -310,7 +310,7 @@ impl IcmpEngine {
         let ip_ver = match domain {
             AF_INET => 4u8,
             AF_INET6 => 6u8,
-            _ => return Err(net_errno::EAFNOSUPPORT),
+            _ => return Err(Errno::EAFNOSUPPORT),
         };
         let idx = if let Some(slot) = self.free_list.pop() {
             slot as usize
@@ -393,7 +393,7 @@ impl IcmpEngine {
             return Ok(());
         }
         if peer_ip.version != row.ip_version {
-            return Err(net_errno::EAFNOSUPPORT);
+            return Err(Errno::EAFNOSUPPORT);
         }
         if row.bound == 0 {
             let eid = self.alloc_echo_id(row.ip_version)?;
@@ -411,7 +411,7 @@ impl IcmpEngine {
         }
         let idx = id.index as usize;
         let Some(peer) = self.remote_ips[idx] else {
-            return Err(net_errno::ENOTCONN);
+            return Err(Errno::ENOTCONN);
         };
         Ok(crate::tcp::SocketAddr::new(peer, 0))
     }
@@ -514,11 +514,11 @@ impl IcmpEngine {
         let idx = id.index as usize;
         let dst_ip = match dst_ip {
             Some(d) => d,
-            None => self.remote_ips[idx].ok_or(net_errno::EDESTADDRREQ)?,
+            None => self.remote_ips[idx].ok_or(Errno::EDESTADDRREQ)?,
         };
         let mut row = IcmpSockRow::decode(self.rows.row_bytes(idx));
         if dst_ip.version != row.ip_version {
-            return Err(net_errno::EAFNOSUPPORT);
+            return Err(Errno::EAFNOSUPPORT);
         }
         let max_exceeded = if row.ip_version == 4 {
             icmp_packet_len(4, payload.len()) > 65_535
@@ -526,7 +526,7 @@ impl IcmpEngine {
             ICMP_HDR_LEN.saturating_add(payload.len()) > 65_535
         };
         if max_exceeded {
-            return Err(net_errno::EMSGSIZE);
+            return Err(Errno::EMSGSIZE);
         }
         if row.bound == 0 {
             let eid = self.alloc_echo_id(row.ip_version)?;

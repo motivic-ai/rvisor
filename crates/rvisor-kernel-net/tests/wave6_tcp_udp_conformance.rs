@@ -20,7 +20,7 @@ use rvisor_kernel_core::{Host, HostError, HostRegion, RegionId, init_host};
 use rvisor_kernel_fs::{FdTable, MemFs, MountFlags, PollEvents, Vfs};
 use rvisor_kernel_net::abi::{
     AF_INET, AF_INET6, Errno, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, MsgFlags,
-    SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, ShutdownHow, net_errno,
+    SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, ShutdownHow,
 };
 use rvisor_kernel_net::addr::JobId;
 use rvisor_kernel_net::sockabi::{LinuxCmsg, LinuxSockAddr, SOCK_NONBLOCK};
@@ -256,7 +256,7 @@ fn tcp_nonblocking_connect_lifecycle_and_remote_close() {
             .unwrap();
         assert_eq!(
             sb.net.connect(&sb.vfs, &sb.thread, &sb.fds, client, &addr),
-            Err(net_errno::EINPROGRESS)
+            Err(Errno::EINPROGRESS)
         );
         let (accepted, _) = sb
             .net
@@ -274,7 +274,7 @@ fn tcp_nonblocking_connect_lifecycle_and_remote_close() {
         );
         assert_eq!(
             sb.net.connect(&sb.vfs, &sb.thread, &sb.fds, client, &addr),
-            Err(net_errno::EISCONN)
+            Err(Errno::EISCONN)
         );
         assert_eq!(sb.get_so_error(client), 0);
 
@@ -320,17 +320,17 @@ fn tcp_nonblocking_connect_no_listener_so_error_read_peek_and_econnaborted() {
             .unwrap();
         assert_eq!(
             sb.net.connect(&sb.vfs, &sb.thread, &sb.fds, s1, &addr),
-            Err(net_errno::EINPROGRESS)
+            Err(Errno::EINPROGRESS)
         );
         let ev = sb.poll_fd(s1);
         assert!(ev.contains(PollEvents::ERR));
         assert!(ev.contains(PollEvents::HUP));
-        assert_eq!(sb.get_so_error(s1), net_errno::ECONNREFUSED.0);
+        assert_eq!(sb.get_so_error(s1), Errno::ECONNREFUSED.0);
         let mut byte = [0u8; 1];
         assert_eq!(sb.vfs.read(&sb.thread, &sb.fds, s1, &mut byte), Ok(0));
         assert_eq!(
             sb.net.connect(&sb.vfs, &sb.thread, &sb.fds, s1, &addr),
-            Err(net_errno::ECONNABORTED)
+            Err(Errno::ECONNABORTED)
         );
         sb.vfs.close(&sb.thread, &sb.fds, s1).unwrap();
 
@@ -348,12 +348,12 @@ fn tcp_nonblocking_connect_no_listener_so_error_read_peek_and_econnaborted() {
             .unwrap();
         assert_eq!(
             sb.net.connect(&sb.vfs, &sb.thread, &sb.fds, s2, &addr),
-            Err(net_errno::EINPROGRESS)
+            Err(Errno::EINPROGRESS)
         );
         assert_eq!(
             sb.net
                 .recvfrom(&sb.vfs, &sb.thread, &sb.fds, s2, &mut byte, MsgFlags::PEEK),
-            Err(net_errno::ECONNREFUSED)
+            Err(Errno::ECONNREFUSED)
         );
         assert_eq!(
             sb.net
@@ -363,7 +363,7 @@ fn tcp_nonblocking_connect_no_listener_so_error_read_peek_and_econnaborted() {
         );
         assert_eq!(
             sb.net.connect(&sb.vfs, &sb.thread, &sb.fds, s2, &addr),
-            Err(net_errno::ECONNABORTED)
+            Err(Errno::ECONNABORTED)
         );
         sb.vfs.close(&sb.thread, &sb.fds, s2).unwrap();
         sb.vfs.close(&sb.thread, &sb.fds, bound).unwrap();
@@ -415,7 +415,7 @@ fn tcp_blocking_connect_refused_cleanup_and_retry() {
         assert_eq!(
             sb.net
                 .connect(&sb.vfs, &sb.thread, &sb.fds, client, &bound_addr),
-            Err(net_errno::ECONNREFUSED)
+            Err(Errno::ECONNREFUSED)
         );
 
         // Client's bound port must be released immediately on ECONNREFUSED.
@@ -438,7 +438,7 @@ fn tcp_blocking_connect_refused_cleanup_and_retry() {
         assert_eq!(
             sb.net
                 .connect(&sb.vfs, &sb.thread, &sb.fds, client, &bound_addr),
-            Err(net_errno::ECONNREFUSED)
+            Err(Errno::ECONNREFUSED)
         );
 
         // Now start listening and retry connect -> succeeds!
@@ -525,7 +525,7 @@ fn tcp_shutdown_connecting_socket_all_modes_sets_pollhup_pollerr() {
             assert_eq!(
                 sb.net
                     .connect(&sb.vfs, &sb.thread, &sb.fds, connecting, &addr),
-                Err(net_errno::EINPROGRESS)
+                Err(Errno::EINPROGRESS)
             );
             sb.net
                 .shutdown(&sb.vfs, &sb.thread, &sb.fds, connecting, how)
@@ -702,7 +702,7 @@ fn udp_recverr_conn_refused_other_af_and_ipv6_payload_too_big() {
             IPV6_RECVERR,
             &on
         ),
-        Err(net_errno::ENOPROTOOPT)
+        Err(Errno::ENOPROTOOPT)
     );
     let mut opt_out = [0u8; 4];
     assert_eq!(
@@ -715,7 +715,7 @@ fn udp_recverr_conn_refused_other_af_and_ipv6_payload_too_big() {
             IPV6_RECVERR,
             &mut opt_out,
         ),
-        Err(net_errno::EOPNOTSUPP)
+        Err(Errno::EOPNOTSUPP)
     );
     sb.vfs.close(&sb.thread, &sb.fds, v4_sock).unwrap();
 
@@ -838,7 +838,7 @@ fn udp_recverr_conn_refused_other_af_and_ipv6_payload_too_big() {
         assert_eq!(*cmsg_type, opt);
         assert_eq!(
             u32::from_ne_bytes(data[0..4].try_into().unwrap()),
-            net_errno::ECONNREFUSED.0 as u32
+            Errno::ECONNREFUSED.0 as u32
         );
         assert_eq!(data[4], exp_origin);
         assert_eq!(data[5], exp_type);
@@ -885,7 +885,7 @@ fn udp_recverr_conn_refused_other_af_and_ipv6_payload_too_big() {
             MsgFlags::EMPTY,
             None
         ),
-        Err(net_errno::EMSGSIZE)
+        Err(Errno::EMSGSIZE)
     );
     let mut rx_big = vec![0u8; 16];
     let out = sb
@@ -915,7 +915,7 @@ fn udp_recverr_conn_refused_other_af_and_ipv6_payload_too_big() {
     assert_eq!(data.len(), 16 + 28);
     assert_eq!(
         u32::from_ne_bytes(data[0..4].try_into().unwrap()),
-        net_errno::EMSGSIZE.0 as u32
+        Errno::EMSGSIZE.0 as u32
     );
     assert_eq!(data[4], 1); // SO_EE_ORIGIN_LOCAL
     assert_eq!(data[5], 0);
