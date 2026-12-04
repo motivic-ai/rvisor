@@ -790,3 +790,63 @@ fn validation_failures_leave_ram_untouched() {
         .is_ok()
     );
 }
+
+#[test]
+fn desktop_ram_layout_and_four_virtio_devices_in_fdt() {
+    // DesktopSandbox guests (#2895) typically use 1–2 GiB RAM, SMP vCPUs, and four
+    // virtio-mmio slots (root block, console hvc0, agent hvc1, virtio-net eth0).
+    let desktop_ram = 2 * 1024 * 1024 * 1024_u64;
+    let regions = ram_regions(desktop_ram).expect("2 GiB RAM layout");
+    assert_eq!(regions, vec![(RAM_BASE, desktop_ram)]);
+
+    let virtio_slots: Vec<(u64, u32)> = (0..4)
+        .map(|idx| {
+            (
+                crate::arm64::layout::virtio_mmio_addr(idx)
+                    .expect("virtio mmio addr")
+                    .raw(),
+                crate::arm64::layout::virtio_mmio_spi(idx).expect("virtio spi"),
+            )
+        })
+        .collect();
+    let cfg = BootConfig {
+        ram_bytes: desktop_ram,
+        mpidrs: &[0, 1, 2, 3],
+        cmdline: "console=hvc0 root=/dev/vda rw",
+        initrd: None,
+        kernel: LoadedKernel {
+            entry: GuestAddress(RAM_BASE.raw() + 0x20_0000),
+            start: GuestAddress(RAM_BASE.raw() + 0x20_0000),
+            end: GuestAddress(RAM_BASE.raw() + 0x100_0000),
+        },
+        virtio_devices: &virtio_slots,
+        serial: true,
+    };
+
+    let fdt = build_fdt(&cfg, &virtio_slots, None).expect("build desktop FDT");
+    let parsed = parse_fdt(&fdt);
+    let mem_node = parsed
+        .root
+        .child(&format!("memory@{:x}", RAM_BASE.raw()))
+        .expect("memory node");
+    assert_eq!(
+        mem_node.prop_cells("reg").expect("memory reg"),
+        vec![
+            (RAM_BASE.raw() >> 32) as u32,
+            RAM_BASE.raw() as u32,
+            (desktop_ram >> 32) as u32,
+            desktop_ram as u32,
+        ]
+    );
+    for &(addr, spi) in &virtio_slots {
+        let node = parsed
+            .root
+            .child(&format!("virtio_mmio@{addr:x}"))
+            .expect("virtio_mmio node");
+        assert_eq!(node.prop_str("compatible"), Some("virtio,mmio"));
+        assert_eq!(
+            node.prop_cells("interrupts").expect("virtio interrupts"),
+            vec![GIC_SPI, spi, IRQ_TYPE_EDGE_RISING]
+        );
+    }
+}
