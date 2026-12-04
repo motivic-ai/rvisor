@@ -90,18 +90,24 @@ fn busybox_sh_subshell_fork_and_wait() {
 }
 
 /// A child task whose page fault fails for a host reason (here the warden's
-/// descriptor limit) ends the sandbox as a warden failure, with the error on stderr.
+/// virtual-memory limit, `RLIMIT_AS`, failing `ExtentPool` backing `mmap` with
+/// `ENOMEM`) ends the sandbox as a warden failure, with the error on stderr.
 #[test]
 fn child_task_host_fault_error_ends_sandbox_as_warden_failure() {
     let Some(elf) = busybox() else { return };
     let root = RootDir::with_busybox(&elf, &[]);
+    // Cap glibc malloc arena virtual reservations (`MALLOC_ARENA_MAX=2`) so warden
+    // startup stays well below the 768 MiB `RLIMIT_AS` ceiling regardless of host
+    // CPU count, while the child's allocation loop deterministically trips `ENOMEM`
+    // in `ExtentPool` backing allocation under growing slabs without multi-GiB growth.
     let out = std::process::Command::new("sh")
-        .args(["-c", "ulimit -n 100 && exec timeout 120 \"$@\"", "sh"])
+        .env("MALLOC_ARENA_MAX", "2")
+        .args(["-c", "ulimit -v 786432 && exec timeout 120 \"$@\"", "sh"])
         .arg(env!("CARGO_BIN_EXE_rvisor-warden"))
         .arg("--run")
         .arg(root.0.join("bin/busybox"))
         .args(["--", "sh", "-c"])
-        .arg("( x=aaaaaaaaaaaaaaaa; while :; do x=$x$x; done ); echo survived $?")
+        .arg("( echo child_started; x=aaaaaaaaaaaaaaaa; while :; do x=$x$x; done ); echo survived $?")
         .output()
         .expect("run rvisor-warden");
     let (stdout, stderr) = (
@@ -113,7 +119,15 @@ fn child_task_host_fault_error_ends_sandbox_as_warden_failure() {
         Some(125),
         "stdout={stdout:?} stderr={stderr:?}"
     );
+    assert!(
+        stdout.contains("child_started"),
+        "child task did not start before fault: stdout={stdout:?} stderr={stderr:?}"
+    );
     assert!(stderr.contains("guest run loop error"), "stderr={stderr:?}");
+    assert!(
+        stderr.contains("unrecoverable fault error"),
+        "stderr={stderr:?}"
+    );
     assert!(!stdout.contains("survived"), "stdout={stdout:?}");
 }
 
