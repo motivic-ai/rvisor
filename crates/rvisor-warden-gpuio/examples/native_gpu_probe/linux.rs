@@ -7,8 +7,8 @@ use std::os::linux::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
-use rvisor_warden_gpu::abi::constants as c;
-use rvisor_warden_gpu::abi::{AbiProfile, DriverAbi, DriverVersion};
+use crate::abi::constants as c;
+use crate::abi::{AbiProfile, DriverAbi, DriverVersion, IoctlKind};
 
 use crate::hop::{self, HopSpec};
 use crate::issuer::{Broker, Direct, Issuer, Nested, broker_err};
@@ -207,9 +207,7 @@ fn rm_hop(abi: &DriverAbi, rounds: usize, iters: usize) -> Result<(), String> {
         let spec = abi
             .rm_control(cmd)
             .ok_or(format!("control {cmd:#x} not in ABI"))?;
-        let rvisor_warden_gpu::abi::IoctlKind::Simple { size } = spec.kind else {
-            return Err(format!("{} is not a flat control", spec.name()));
-        };
+        let IoctlKind::Simple { size } = spec.kind;
         let hop_spec = |root: u32| HopSpec {
             request: nv::RM_CONTROL_REQUEST,
             arg: nv::rm_control_bytes(root, root, cmd, size as usize),
@@ -565,7 +563,7 @@ fn self_test_static(f: &mut usize) {
             .and_then(|(abi, _)| abi.rm_control(cmd))
             .map(|s| s.kind)
     };
-    use rvisor_warden_gpu::abi::IoctlKind::Simple;
+    use crate::abi::IoctlKind::Simple;
     expect(
         f,
         "GET_BUILD_VERSION_V2 size 776 (R550) / 1032 (R580)",

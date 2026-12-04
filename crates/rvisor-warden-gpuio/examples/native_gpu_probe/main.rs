@@ -6,6 +6,8 @@
 //! `cargo run --release -p rvisor-warden-gpuio --example native_gpu_probe [-- --self-test]`
 
 #[cfg(target_os = "linux")]
+mod abi;
+#[cfg(target_os = "linux")]
 mod hop;
 #[cfg(target_os = "linux")]
 mod issuer;

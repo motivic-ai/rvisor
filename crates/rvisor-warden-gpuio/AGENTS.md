@@ -51,9 +51,8 @@ To keep `cargo xtask check` (`cargo check --workspace --all-targets` and `cargo 
     struct-embedded descriptor patches (`examples/patch_bench/linux.rs`; non-Linux stub exits `1`).
   - `examples/native_gpu_probe` — native NVIDIA confirmation probe (broker hop on a real RM control,
     cross-process device-fd `mmap`, UVM process binding; `--self-test` runs without a GPU). It
-    reads NVIDIA struct layouts from `rvisor-warden-gpu::abi` through a Linux-only
-    dev-dependency; that dev-dependency cycle (`rvisor-warden-gpu` depends on this crate) is
-    intended and only affects examples and tests. Driven by
+    carries its own minimal self-contained NVIDIA ABI definitions (`examples/native_gpu_probe/abi.rs`)
+    so `rvisor-warden-gpuio` has no dev-dependency on `rvisor-warden-gpu`. Driven by
     `crates/rvisor-warden-gpu/tools/native_gpu_probe.sh`; see that crate's `BENCHMARKS.md`.
 
 ## Device cgroup confinement
@@ -166,21 +165,13 @@ restores the patched bytes and copies the block back. Patched fields are input-o
 into a patched block must itself be patched; nested buffers that are not must live in another
 lease.
 
-## `nv_interpose` and the experiment knobs
-
-`examples/nv_interpose/` is an `LD_PRELOAD` bring-up and measuring tool: a native process's
-`/dev/nvidia*` calls go through `NvidiaProxy` and a broker child (see its module doc and
-`crates/rvisor-warden-gpu/tools/native_gpu_scoreboard.sh`). It is not an isolation boundary.
-Its OS-descriptor region backing (`standin.rs`) exists only because a native process's memory
-is not region-backed; rvisor's guest memory is. `tests/nv_interpose.rs` keeps it alive in CI.
+## Experiment knobs
 
 Experiment-only knobs, not tuning interfaces and not defaults: `RVISOR_GPUIO_SPIN_NS` (how long
 both sides of the ring spin before the futex, in nanoseconds, read once per process; the default is
 `ring::DEFAULT_SPIN_BUDGET_NS`, 20 us), `RVISOR_GPUIO_SPIN` (spin a count of iterations instead,
 which is what the ring did before; `u32::MAX` makes waiting threads busy-spin;
-`RVISOR_GPUIO_SPIN_NS` wins when both are set),
-`ring::set_thread_ring_timing` /
+`RVISOR_GPUIO_SPIN_NS` wins when both are set), and `ring::set_thread_ring_timing` /
 `ring::take_thread_ring_ns` (per-thread time from ring submission to completion; off by default so
-the normal hot path pays one TLS load and zero clock reads), and the interposer's
-`RVISOR_NV_PASSTHROUGH` and `RVISOR_NV_BROKER_CPU`. What they measured is in
-`crates/rvisor-warden-gpu/BENCHMARKS.md`, "Where the interposed overhead goes".
+the normal hot path pays one TLS load and zero clock reads). What they measured is in
+`crates/rvisor-warden-gpu/BENCHMARKS.md` and `crates/rvisor-warden-gpuio/BENCHMARKS.md`.

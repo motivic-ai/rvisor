@@ -1,14 +1,27 @@
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 
-use rvisor_warden_gpu::abi::constants as c;
-use rvisor_warden_gpu::abi::structs::{
-    NvIoctlRegisterFd, NvIoctlXfer, Nvos21Parameters, Nvos54Parameters, Nvos64Parameters,
-};
-use rvisor_warden_gpu::abi::{DriverAbi, NvHandle, NvP64};
+const NV_IOCTL_MAGIC: u32 = 70; // b'F'
+const NV_ESC_RM_CONTROL: u32 = 0x2a;
+const NV_ESC_RM_ALLOC: u32 = 0x2b;
+const NV_ESC_REGISTER_FD: u32 = 0xc9;
+const NV_ESC_CHECK_VERSION_STR: u32 = 0xd2;
+const NV_ESC_IOCTL_XFER_CMD: u32 = 0xd3;
 
-const CLIENT: NvHandle = NvHandle(0xc1d0_0001);
-const UVM_INITIALIZE: u64 = c::UVM_INITIALIZE as u64;
+const NV0000_CTRL_CMD_SYSTEM_GET_FEATURES: u32 = 0x1f0;
+const NV01_ROOT_CLIENT: u32 = 0x0000_0041;
+const NV01_DEVICE_0: u32 = 0x0000_0080;
+/// `sizeof(NV0080_ALLOC_PARAMETERS)` across R550–R620.
+const NV0080_ALLOC_PARAMETERS_SIZE: usize = 56;
+
+const NVOS21_SIZE: usize = 32;
+const NVOS54_SIZE: usize = 32;
+const NVOS64_SIZE: usize = 48;
+const NV_IOCTL_XFER_SIZE: usize = 16;
+const NV_IOCTL_REGISTER_FD_SIZE: usize = 4;
+
+const CLIENT: u32 = 0xc1d0_0001;
+const UVM_INITIALIZE: u64 = 0x3000_0001;
 /// A class no driver knows: the proxy must deny it whatever handlers exist.
 pub const UNKNOWN_CLASS: u32 = 0x00de_ad00;
 
@@ -21,7 +34,7 @@ extern "C" fn close_and_exit(fd: *mut libc::c_void) -> libc::c_int {
 }
 
 fn iowr(nr: u32, size: usize) -> u64 {
-    (3 << 30) | ((size as u64) << 16) | (u64::from(c::NV_IOCTL_MAGIC) << 8) | u64::from(nr)
+    (3 << 30) | ((size as u64) << 16) | (u64::from(NV_IOCTL_MAGIC) << 8) | u64::from(nr)
 }
 
 fn ioctl(file: &File, request: u64, block: &mut [u8]) {
@@ -29,33 +42,59 @@ fn ioctl(file: &File, request: u64, block: &mut [u8]) {
     unsafe { libc::ioctl(file.as_raw_fd(), request as libc::Ioctl, block.as_mut_ptr()) };
 }
 
-fn alloc64(file: &File, parent: NvHandle, new: u32, class: u32, params: &mut [u8]) {
-    let p = Nvos64Parameters {
-        h_root: CLIENT,
-        h_object_parent: parent,
-        h_object_new: NvHandle(new),
-        h_class: class,
-        p_alloc_parms: NvP64(params.as_mut_ptr() as u64),
-        params_size: params.len() as u32,
-        ..Default::default()
-    };
-    ioctl(
-        file,
-        iowr(c::NV_ESC_RM_ALLOC, Nvos64Parameters::SIZE),
-        &mut p.to_bytes(),
-    );
+fn encode_nvos21(h_object_new: u32, h_class: u32) -> [u8; NVOS21_SIZE] {
+    let mut b = [0u8; NVOS21_SIZE];
+    b[8..12].copy_from_slice(&h_object_new.to_le_bytes());
+    b[12..16].copy_from_slice(&h_class.to_le_bytes());
+    b
 }
 
-fn control(cmd: u32, params: &mut [u8]) -> Vec<u8> {
-    Nvos54Parameters {
-        h_client: CLIENT,
-        h_object: CLIENT,
-        cmd,
-        params: NvP64(params.as_mut_ptr() as u64),
-        params_size: params.len() as u32,
-        ..Default::default()
-    }
-    .to_bytes()
+fn encode_nvos64(
+    h_root: u32,
+    h_object_parent: u32,
+    h_object_new: u32,
+    h_class: u32,
+    p_alloc_parms: u64,
+    params_size: u32,
+) -> [u8; NVOS64_SIZE] {
+    let mut b = [0u8; NVOS64_SIZE];
+    b[0..4].copy_from_slice(&h_root.to_le_bytes());
+    b[4..8].copy_from_slice(&h_object_parent.to_le_bytes());
+    b[8..12].copy_from_slice(&h_object_new.to_le_bytes());
+    b[12..16].copy_from_slice(&h_class.to_le_bytes());
+    b[16..24].copy_from_slice(&p_alloc_parms.to_le_bytes());
+    b[32..36].copy_from_slice(&params_size.to_le_bytes());
+    b
+}
+
+fn encode_xfer(cmd: u32, size: u32, ptr: u64) -> [u8; NV_IOCTL_XFER_SIZE] {
+    let mut b = [0u8; NV_IOCTL_XFER_SIZE];
+    b[0..4].copy_from_slice(&cmd.to_le_bytes());
+    b[4..8].copy_from_slice(&size.to_le_bytes());
+    b[8..16].copy_from_slice(&ptr.to_le_bytes());
+    b
+}
+
+fn alloc64(file: &File, parent: u32, new: u32, class: u32, params: &mut [u8]) {
+    let mut p = encode_nvos64(
+        CLIENT,
+        parent,
+        new,
+        class,
+        params.as_mut_ptr() as u64,
+        params.len() as u32,
+    );
+    ioctl(file, iowr(NV_ESC_RM_ALLOC, NVOS64_SIZE), &mut p);
+}
+
+fn control(cmd: u32, params: &mut [u8]) -> [u8; NVOS54_SIZE] {
+    let mut b = [0u8; NVOS54_SIZE];
+    b[0..4].copy_from_slice(&CLIENT.to_le_bytes());
+    b[4..8].copy_from_slice(&CLIENT.to_le_bytes());
+    b[8..12].copy_from_slice(&cmd.to_le_bytes());
+    b[16..24].copy_from_slice(&(params.as_mut_ptr() as u64).to_le_bytes());
+    b[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    b
 }
 
 /// Times `n` control-shaped ioctls on `path`: what one call costs with and without the recorder.
@@ -65,8 +104,8 @@ fn bench(n: &str, path: &str) -> i32 {
         return 2;
     };
     let mut features = [0u8; 4];
-    let request = iowr(c::NV_ESC_RM_CONTROL, Nvos54Parameters::SIZE);
-    let mut block = control(c::NV0000_CTRL_CMD_SYSTEM_GET_FEATURES, &mut features);
+    let request = iowr(NV_ESC_RM_CONTROL, NVOS54_SIZE);
+    let mut block = control(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES, &mut features);
     let start = std::time::Instant::now();
     for _ in 0..n {
         ioctl(&file, request, &mut block);
@@ -92,50 +131,38 @@ pub fn run() -> i32 {
         eprintln!("nv_trace_selftest: cannot open the stand-in devices");
         return 1;
     };
-    let abi = DriverAbi::for_version(DriverAbi::supported_versions()[0], true).expect("abi");
-    let device_params = abi.rm_alloc(c::NV01_DEVICE_0).map_or(0, |s| s.max_payload);
 
-    let root = Nvos21Parameters {
-        h_object_new: CLIENT,
-        h_class: c::NV01_ROOT_CLIENT.raw(),
-        ..Default::default()
-    };
-    ioctl(
-        &ctl,
-        iowr(c::NV_ESC_RM_ALLOC, Nvos21Parameters::SIZE),
-        &mut root.to_bytes(),
-    );
+    let mut root = encode_nvos21(CLIENT, NV01_ROOT_CLIENT);
+    ioctl(&ctl, iowr(NV_ESC_RM_ALLOC, NVOS21_SIZE), &mut root);
     alloc64(
         &ctl,
         CLIENT,
         0x5c00_0001,
-        c::NV01_DEVICE_0.raw(),
-        &mut vec![0u8; device_params as usize],
+        NV01_DEVICE_0,
+        &mut [0u8; NV0080_ALLOC_PARAMETERS_SIZE],
     );
     alloc64(&ctl, CLIENT, 0x5c00_0002, UNKNOWN_CLASS, &mut [0u8; 24]);
 
     let mut features = [0u8; 4];
-    let request = iowr(c::NV_ESC_RM_CONTROL, Nvos54Parameters::SIZE);
-    let mut block = control(c::NV0000_CTRL_CMD_SYSTEM_GET_FEATURES, &mut features);
+    let request = iowr(NV_ESC_RM_CONTROL, NVOS54_SIZE);
+    let mut block = control(NV0000_CTRL_CMD_SYSTEM_GET_FEATURES, &mut features);
     ioctl(&ctl, request, &mut block);
-    let xfer = NvIoctlXfer {
-        cmd: c::NV_ESC_RM_CONTROL,
-        size: block.len() as u32,
-        ptr: NvP64(block.as_mut_ptr() as u64),
-    };
+    let mut xfer = encode_xfer(
+        NV_ESC_RM_CONTROL,
+        block.len() as u32,
+        block.as_mut_ptr() as u64,
+    );
     ioctl(
         &ctl,
-        iowr(c::NV_ESC_IOCTL_XFER_CMD, NvIoctlXfer::SIZE),
-        &mut xfer.to_bytes(),
+        iowr(NV_ESC_IOCTL_XFER_CMD, NV_IOCTL_XFER_SIZE),
+        &mut xfer,
     );
 
-    let register = NvIoctlRegisterFd {
-        ctl_fd: ctl.as_raw_fd(),
-    };
+    let mut register = ctl.as_raw_fd().to_le_bytes();
     ioctl(
         &gpu,
-        iowr(c::NV_ESC_REGISTER_FD, NvIoctlRegisterFd::SIZE),
-        &mut register.to_bytes(),
+        iowr(NV_ESC_REGISTER_FD, NV_IOCTL_REGISTER_FD_SIZE),
+        &mut register,
     );
 
     let mut init = [0u8; 16];
@@ -170,7 +197,7 @@ pub fn run() -> i32 {
         let dup = libc::dup(gpu.as_raw_fd());
         libc::ioctl(
             dup,
-            iowr(c::NV_ESC_CHECK_VERSION_STR, 0) as libc::Ioctl,
+            iowr(NV_ESC_CHECK_VERSION_STR, 0) as libc::Ioctl,
             0usize,
         );
         libc::close(dup);

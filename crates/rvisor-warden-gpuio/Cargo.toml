@@ -12,10 +12,6 @@ libc = { workspace = true }
 rvisor-protocol = { workspace = true }
 signal-hook = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-rvisor-kernel-core = { workspace = true }
-rvisor-warden-gpu = { workspace = true }
-
 [[bin]]
 name = "rvisor-warden-gpuio"
 path = "src/main.rs"
@@ -23,11 +19,6 @@ path = "src/main.rs"
 [[bin]]
 name = "rvisor-gpu-checkpoint"
 path = "src/bin/rvisor-gpu-checkpoint.rs"
-
-[[example]]
-name = "nv_interpose"
-path = "examples/nv_interpose/lib.rs"
-crate-type = ["cdylib"]
 
 [lints]
 workspace = true
