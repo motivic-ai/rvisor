@@ -1686,7 +1686,7 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
         "POST",
         "/v1/ingress/routes",
         &format!(
-            r#"{{"hostname":"a.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-shared","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth_mode":"public","replicas":[{{"job_id":"{job1}","endpoint":"127.0.0.1:19301","state":"ready","reported_load_score":3}}]}}}}"#
+            r#"{{"hostname":"a.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-shared","network_id":10,"balancing_policy":"least_in_flight","scale_from_zero":true,"drain_timeout_ms":12345,"hold_timeout_ms":9000,"max_held":24,"auth_mode":"public","replicas":[{{"job_id":"{job1}","port":19301,"state":"ready","reported_load_score":3}}]}}}}"#
         ),
     );
     assert_eq!(create_a.status, 201, "body={}", create_a.body);
@@ -1718,7 +1718,7 @@ fn multi_hostname_service_omitted_fields_inherit_explicit_empty_clears_and_delet
     assert_eq!(json_u64(&la.body, "directory_version"), Some(v_b));
     assert_eq!(json_u64(&lb.body, "directory_version"), Some(v_b));
     for resp in [&la.body, &lb.body] {
-        assert!(resp.contains(r#""endpoint":"127.0.0.1:19301""#), "{resp}");
+        assert!(resp.contains(r#""port":19301"#), "{resp}");
         assert!(resp.contains(r#""kind":"least_in_flight""#), "{resp}");
         assert!(resp.contains(r#""scale_from_zero":true"#), "{resp}");
         assert_eq!(json_u64(resp, "drain_timeout_ms"), Some(12345));
@@ -2046,7 +2046,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
         "POST",
         "/v1/ingress/routes",
         &format!(
-            r#"{{"hostname":"a1.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-foreign-rep","replicas":[{{"job_id":"{job_a}","endpoint":"127.0.0.1:19501"}}]}}}}"#
+            r#"{{"hostname":"a1.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-foreign-rep","replicas":[{{"job_id":"{job_a}","port":19501}}]}}}}"#
         ),
     );
     assert_eq!(owned.status, 201, "{}", owned.body);
@@ -2060,7 +2060,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
         "POST",
         "/v1/ingress/routes",
         &format!(
-            r#"{{"hostname":"a1.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-foreign-rep","network_id":10,"replicas":[{{"job_id":"{job_b}","endpoint":"127.0.0.1:19501","state":"ready"}}]}}}}"#
+            r#"{{"hostname":"a1.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-foreign-rep","network_id":10,"replicas":[{{"job_id":"{job_b}","port":19501,"state":"ready"}}]}}}}"#
         ),
     );
     assert_eq!(
@@ -2101,7 +2101,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
         Some(ADMIN_KEY),
         "POST",
         "/v1/ingress/routes",
-        r#"{"hostname":"a2.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-missing-rep","network_id":10,"replicas":[{"job_id":"job-00000000000009rf","endpoint":"127.0.0.1:19502","state":"ready"}]}}"#,
+        r#"{"hostname":"a2.apps.rvisor.local","tenant_id":10,"target":{"kind":"replica_pool","service_id":"svc-missing-rep","network_id":10,"replicas":[{"job_id":"job-00000000000009rf","port":19502,"state":"ready"}]}}"#,
     );
     assert_eq!(
         seed_missing_rep.status, 201,
@@ -2139,7 +2139,7 @@ fn tenant_cannot_inherit_foreign_network_or_replica_on_replica_pool_upsert() {
         "POST",
         "/v1/ingress/routes",
         &format!(
-            r#"{{"hostname":"a3.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-foreign-net","network_id":77,"replicas":[{{"job_id":"{job_a}","endpoint":"127.0.0.1:19503","state":"ready"}}]}}}}"#
+            r#"{{"hostname":"a3.apps.rvisor.local","tenant_id":10,"target":{{"kind":"replica_pool","service_id":"svc-foreign-net","network_id":77,"replicas":[{{"job_id":"{job_a}","port":19503,"state":"ready"}}]}}}}"#
         ),
     );
     assert_eq!(
@@ -2540,7 +2540,7 @@ fn cross_tenant_service_id_patch_returns_ownership_refusal_without_leaking_owner
         "POST",
         "/v1/ingress/routes",
         &format!(
-            r#"{{"hostname":"a-own.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-owned-by-a","network_id":1001,"replicas":[{{"job_id":"{job_a}","endpoint":"127.0.0.1:19888","state":"ready"}}]}}}}"#
+            r#"{{"hostname":"a-own.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"svc-owned-by-a","network_id":1001,"replicas":[{{"job_id":"{job_a}","port":19888,"state":"ready"}}]}}}}"#
         ),
     );
     assert_eq!(create_a.status, 201, "body={}", create_a.body);

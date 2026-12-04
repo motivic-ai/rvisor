@@ -1295,8 +1295,8 @@ fn ingress_directory_domain_isolation_fail_closed_verification_and_cert_redactio
                     "scale_from_zero": true,
                     "drain_timeout_ms": 12000,
                     "replicas": [
-                        {{"job_id": "{s1_id}", "endpoint": "[fd00::1]:8443", "state": "ready", "reported_load_score": 10}},
-                        {{"job_id": "{s2_id}", "endpoint": "[fd00::2]:8443", "state": "draining", "reported_load_score": 80}}
+                        {{"job_id": "{s1_id}", "port": 8443, "state": "ready", "reported_load_score": 10}},
+                        {{"job_id": "{s2_id}", "port": 8443, "state": "draining", "reported_load_score": 80}}
                     ]
                 }}
             }}"#
@@ -3118,7 +3118,7 @@ fn incompatible_placement_refused_on_every_home_network_route() {
         let alias = format!(r#"{{"job_id":"{job}"}}"#);
         let single = format!(r#"{{"hostname":"one.apps.rvisor.local","job_id":"{job}"}}"#);
         let pool = format!(
-            r#"{{"hostname":"pool.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"pool","replicas":[{{"job_id":"{job}","endpoint":"[fd00::1]:80"}}]}}}}"#
+            r#"{{"hostname":"pool.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"pool","replicas":[{{"job_id":"{job}","port":80}}]}}}}"#
         );
         for (method, path, body) in [
             ("PUT", "/v1/aliases/web", alias),
@@ -3143,7 +3143,7 @@ fn tenant_pool_accepts_pending_and_privately_placed_replicas() {
     let a = h.job(&h.owner, None);
     let b = h.job(&h.owner, None);
     let publish = |network| {
-        h.request(&h.owner, "POST", "/v1/ingress/routes", &format!(r#"{{"hostname":"pool.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"pool"{network},"replicas":[{{"job_id":"{a}","endpoint":"[fd00::1]:80"}},{{"job_id":"{b}","endpoint":"[fd00::2]:80"}}]}}}}"#))
+        h.request(&h.owner, "POST", "/v1/ingress/routes", &format!(r#"{{"hostname":"pool.apps.rvisor.local","target":{{"kind":"replica_pool","service_id":"pool"{network},"replicas":[{{"job_id":"{a}","port":80}},{{"job_id":"{b}","port":80}}]}}}}"#))
     };
     let pending = publish("");
     assert_eq!(pending.status, 201, "{}", pending.body);
@@ -3393,8 +3393,8 @@ fn security_b3_b4_ingress_route_and_alias_ownership_fail_closed() {
                         "service_id": "mix",
                         "network_id": 20,
                         "replicas": [
-                            {{"job_id": "{b_id_str}", "endpoint": "[fd00::2]:80"}},
-                            {{"job_id": "{a_id_str}", "endpoint": "[fd00::1]:80"}}
+                            {{"job_id": "{b_id_str}", "port": 80}},
+                            {{"job_id": "{a_id_str}", "port": 80}}
                         ]
                     }}
                 }}"#
@@ -5927,7 +5927,7 @@ fn internal_ingress_service_id_isolation_and_wakeup_hardening() {
                         "scale_from_zero": true,
                         "replicas": [{{
                             "job_id": "{job_b}",
-                            "endpoint": "127.0.0.1:29999",
+                            "port": 29999,
                             "state": "ready",
                             "reported_load_score": 0
                         }}]
@@ -5956,22 +5956,24 @@ fn internal_ingress_service_id_isolation_and_wakeup_hardening() {
     assert_eq!(wake_cold.status, 504, "body={}", wake_cold.body);
     assert!(!wake_cold.body.contains("127.0.0.1:29999"));
 
-    // 3. Same tenant (Tenant A) CAN bind a second hostname to the same `service_id: "web"`.
-    //    Also verify an unparseable endpoint on one sibling route never masks a healthy sibling.
+    // 3. Admin CAN bind a second hostname to Tenant A's `service_id: "web"` with explicit
+    //    endpoints; verify an unparseable endpoint on one sibling route never masks a healthy sibling.
     let bind_a_bad_ep = http_send(
         addr,
         "POST",
         "/v1/ingress/routes",
         &[
-            ("Authorization", &auth_a),
+            ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
         ],
         &format!(
             r#"{{
+                "tenant_id": 10,
                 "hostname": "shop.apps.rvisor.local",
                 "target": {{
                     "kind": "replica_pool",
                     "service_id": "web",
+                    "tenant_id": 10,
                     "network_id": 10,
                     "scale_from_zero": true,
                     "replicas": [{{
@@ -5991,15 +5993,17 @@ fn internal_ingress_service_id_isolation_and_wakeup_hardening() {
         "POST",
         "/v1/ingress/routes",
         &[
-            ("Authorization", &auth_a),
+            ("Authorization", admin_hdr),
             ("Content-Type", "application/json"),
         ],
         &format!(
             r#"{{
+                "tenant_id": 10,
                 "hostname": "shop-eu.apps.rvisor.local",
                 "target": {{
                     "kind": "replica_pool",
                     "service_id": "web",
+                    "tenant_id": 10,
                     "network_id": 10,
                     "scale_from_zero": true,
                     "replicas": [{{
