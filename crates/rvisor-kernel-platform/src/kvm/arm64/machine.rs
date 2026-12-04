@@ -174,7 +174,7 @@ impl Arm64 {
     /// injection has followed it, and while `vcpu` is inside [`VcpuFd::run`].
     pub fn inject_external_data_abort(vcpu: &VcpuFd) -> Result<(), PlatformError> {
         let mut guard = vcpu.lock()?;
-        if !guard.take_nisv() {
+        if !guard.is_nisv() {
             return Err(PlatformError::InvalidArgument);
         }
         // A zero `serror_pending` leaves a pending SError as it is.
@@ -188,6 +188,9 @@ impl Arm64 {
             (&raw const events) as c_long,
         )
         .map_err(errno_to_platform_error)?;
+        // Clear the NISV latch only after KVM accepts the event injection so a
+        // failed ioctl does not silently lose the pending abort state.
+        guard.clear_nisv();
         Ok(())
     }
 }

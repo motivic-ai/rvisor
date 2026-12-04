@@ -116,11 +116,12 @@ fn handle_uart_mmio(
 ) -> Result<(), PlatformError> {
     let access_len = usize::from(len);
     if write {
-        let (tx, tx_len) = if let Some(slice) = data.get(..access_len) {
+        let slice = data
+            .get(..access_len)
+            .ok_or(PlatformError::InvalidArgument)?;
+        let (tx, tx_len) = {
             let mut uart = lock_unpoison(&shared.serial);
             uart_mmio_write(&mut uart, offset, slice)
-        } else {
-            ([0u8; 8], 0)
         };
         if tx_len > 0
             && let Some(bytes) = tx.get(..tx_len)
@@ -129,13 +130,14 @@ fn handle_uart_mmio(
         }
     } else {
         let mut out = [0xffu8; 8];
-        if let Some(slice) = out.get_mut(..access_len) {
-            let uart = lock_unpoison(&shared.serial);
-            uart_mmio_read(&uart, offset, slice);
-            drop(uart);
-            if let Some(vcpu) = shared.machine.vcpus.get(vcpu_idx) {
-                vcpu.complete_read(slice)?;
-            }
+        let slice = out
+            .get_mut(..access_len)
+            .ok_or(PlatformError::InvalidArgument)?;
+        let uart = lock_unpoison(&shared.serial);
+        uart_mmio_read(&uart, offset, slice);
+        drop(uart);
+        if let Some(vcpu) = shared.machine.vcpus.get(vcpu_idx) {
+            vcpu.complete_read(slice)?;
         }
     }
     Ok(())

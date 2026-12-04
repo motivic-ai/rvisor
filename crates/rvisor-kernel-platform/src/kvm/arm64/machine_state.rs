@@ -444,19 +444,19 @@ fn read_gic_dist(gic_fd: RawFd) -> Result<GicDistState, PlatformError> {
 
     let mut ipriorityr = [0u32; SPI_PRIO_REGS];
     for (i, slot) in ipriorityr.iter_mut().enumerate() {
-        let off = GICD_IPRIORITYR + u64::try_from((8 + i) * 4).unwrap();
+        let off = GICD_IPRIORITYR + ((8 + i) * 4) as u64;
         *slot = get_device_attr_u32(gic_fd, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off)?;
     }
 
     let mut icfgr = [0u32; SPI_CFG_REGS];
     for (i, slot) in icfgr.iter_mut().enumerate() {
-        let off = GICD_ICFGR + u64::try_from((2 + i) * 4).unwrap();
+        let off = GICD_ICFGR + ((2 + i) * 4) as u64;
         *slot = get_device_attr_u32(gic_fd, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off)?;
     }
 
     let mut irouter = [0u64; SPI_ROUTER_REGS];
     for (i, slot) in irouter.iter_mut().enumerate() {
-        let intid = 32 + u64::try_from(i).unwrap();
+        let intid = 32 + i as u64;
         *slot = get_device_attr_u64_pair(
             gic_fd,
             KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
@@ -528,7 +528,7 @@ fn read_gic_redist(gic_fd: RawFd, mpidr_attr: u64) -> Result<GicRedistState, Pla
 
     let mut ipriorityr = [0u32; REDIST_PRIO_REGS];
     for (i, slot) in ipriorityr.iter_mut().enumerate() {
-        let off = GICR_IPRIORITYR0 + u64::try_from(i * 4).unwrap();
+        let off = GICR_IPRIORITYR0 + (i * 4) as u64;
         *slot = get_device_attr_u32(gic_fd, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS, mpidr_attr | off)?;
     }
 
@@ -646,7 +646,7 @@ fn read_gic_line_levels(
     let spi_mpidr = mpidr_attrs[0];
     let mut spi_levels = [0u32; SPI_WORDS];
     for (i, slot) in spi_levels.iter_mut().enumerate() {
-        let intid = u64::try_from((i + 1) * 32).unwrap();
+        let intid = ((i + 1) * 32) as u64;
         *slot = get_device_attr_u32(
             gic_fd,
             KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO,
@@ -1115,7 +1115,7 @@ fn write_gic_dist(gic_fd: RawFd, dist: &GicDistState) -> Result<(), PlatformErro
     )?;
 
     for (i, &val) in dist.igroupr.iter().enumerate() {
-        let word_off = u64::try_from((i + 1) * 4).unwrap();
+        let word_off = ((i + 1) * 4) as u64;
         set_device_attr_u32(
             gic_fd,
             KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
@@ -1124,15 +1124,15 @@ fn write_gic_dist(gic_fd: RawFd, dist: &GicDistState) -> Result<(), PlatformErro
         )?;
     }
     for (i, &val) in dist.icfgr.iter().enumerate() {
-        let off = GICD_ICFGR + u64::try_from((2 + i) * 4).unwrap();
+        let off = GICD_ICFGR + ((2 + i) * 4) as u64;
         set_device_attr_u32(gic_fd, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off, val)?;
     }
     for (i, &val) in dist.ipriorityr.iter().enumerate() {
-        let off = GICD_IPRIORITYR + u64::try_from((8 + i) * 4).unwrap();
+        let off = GICD_IPRIORITYR + ((8 + i) * 4) as u64;
         set_device_attr_u32(gic_fd, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, off, val)?;
     }
     for (i, &val) in dist.irouter.iter().enumerate() {
-        let intid = 32 + u64::try_from(i).unwrap();
+        let intid = 32 + i as u64;
         set_device_attr_u64_pair(
             gic_fd,
             KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
@@ -1144,7 +1144,7 @@ fn write_gic_dist(gic_fd: RawFd, dist: &GicDistState) -> Result<(), PlatformErro
     // while dist->enabled is false, so writing ISPENDR before GICD_CTLR drops pending SPIs from ap_list.
     set_device_attr_u32(gic_fd, KVM_DEV_ARM_VGIC_GRP_DIST_REGS, GICD_CTLR, dist.ctlr)?;
     for i in 0..SPI_WORDS {
-        let word_off = u64::try_from((i + 1) * 4).unwrap();
+        let word_off = ((i + 1) * 4) as u64;
         set_device_attr_u32(
             gic_fd,
             KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
@@ -1227,7 +1227,7 @@ fn write_gic_redist(
         redist.icfgr1,
     )?;
     for (i, &val) in redist.ipriorityr.iter().enumerate() {
-        let off = GICR_IPRIORITYR0 + u64::try_from(i * 4).unwrap();
+        let off = GICR_IPRIORITYR0 + (i * 4) as u64;
         set_device_attr_u32(
             gic_fd,
             KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
@@ -1338,7 +1338,7 @@ fn write_gic_line_levels(
     }
     let spi_mpidr = mpidr_attrs[0];
     for (i, &level) in levels.spi_levels.iter().enumerate() {
-        let intid = u64::try_from((i + 1) * 32).unwrap();
+        let intid = ((i + 1) * 32) as u64;
         set_device_attr_u32(
             gic_fd,
             KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO,
@@ -1347,6 +1347,18 @@ fn write_gic_line_levels(
         )?;
     }
     Ok(())
+}
+
+/// Compare the saved vCPU register set against the destination's `KVM_GET_REG_LIST`
+/// independent of kernel iteration order, matching [`super::machine_view::compare`].
+fn reg_lists_match(saved: &[SavedReg], mut dest_ids: Vec<u64>) -> bool {
+    if saved.len() != dest_ids.len() {
+        return false;
+    }
+    let mut saved_ids: Vec<u64> = saved.iter().map(|r| r.id).collect();
+    saved_ids.sort_unstable();
+    dest_ids.sort_unstable();
+    saved_ids.windows(2).all(|w| w[0] != w[1]) && saved_ids == dest_ids
 }
 
 fn checked_restore_state<'a>(
@@ -1368,7 +1380,7 @@ fn checked_restore_state<'a>(
 
     for (guard, vcpu_state) in guards.iter().zip(&decoded.vcpus) {
         let dest_ids = get_reg_list(guard.as_raw_fd())?;
-        if !vcpu_state.regs.iter().map(|r| r.id).eq(dest_ids) {
+        if !reg_lists_match(&vcpu_state.regs, dest_ids) {
             return Err(PlatformError::InvalidArgument);
         }
     }
@@ -1434,3 +1446,7 @@ pub(super) fn restore(m: &Machine<Arm64>, state: &[u8]) -> Result<(), PlatformEr
 
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "machine_state_tests.rs"]
+mod tests;
