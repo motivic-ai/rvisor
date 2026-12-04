@@ -3,7 +3,6 @@ pub(crate) use std::collections::BTreeSet;
 pub(crate) use std::fs::{self, File};
 pub(crate) use std::io::{Read, Write};
 pub(crate) use std::os::fd::{AsFd, FromRawFd, OwnedFd};
-pub(crate) use std::path::{Path, PathBuf};
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 pub(crate) use std::sync::mpsc::{self, RecvTimeoutError};
 pub(crate) use std::sync::{Arc, Mutex};
@@ -133,30 +132,11 @@ pub(crate) fn build_single_vcpu_with_ram(
     (host, region, ram, machine)
 }
 
-static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    pub(crate) fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-{prefix}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create unique temp dir");
-        Self { path }
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+pub(crate) fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-{prefix}-"))
+        .tempdir()
+        .expect("create unique temp dir")
 }
 
 pub(crate) fn copy_ram_bytes(ram: &GuestRam) -> Vec<u8> {

@@ -5,27 +5,12 @@ use super::dirty::{
 
 use super::*;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-linuxhost-{tag}-{pid}-{seq}"));
-        std::fs::create_dir_all(&path).expect("create isolated temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-linuxhost-{tag}-"))
+        .tempdir()
+        .expect("create isolated temp dir")
 }
 
 #[test]
@@ -182,8 +167,8 @@ fn dirty_pages_pread64_fallback_matches_live_pagemap_scan_byte_for_byte() {
     // 2. PrivateFile (`map_readonly_private`): verify clean reads report 0 dirty pages
     //    and CoW-dirtied writes (after `mprotect(PROT_READ | PROT_WRITE)`) report exact
     //    ground-truth dirty counts and bitmaps on both live and fallback hosts.
-    let tmp = TempDir::new("pfile-parity");
-    let file_path = tmp.0.join("backing.bin");
+    let tmp = temp_dir("pfile-parity");
+    let file_path = tmp.path().join("backing.bin");
     let file_host_pages = 65usize;
     let file_guest_pages = file_host_pages * gp_per_hp;
     let file_len = file_host_pages * host_ps;

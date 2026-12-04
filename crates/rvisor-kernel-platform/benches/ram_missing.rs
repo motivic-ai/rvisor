@@ -30,7 +30,6 @@ mod bench {
     use std::fs::{self, File};
     use std::io::Read;
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
@@ -196,24 +195,11 @@ mod bench {
         }
     }
 
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir =
-                std::env::temp_dir().join(format!("rvisor-{prefix}-{}-{n}", std::process::id()));
-            fs::create_dir_all(&dir).expect("create temp dir");
-            Self(dir)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir(prefix: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-{prefix}-"))
+            .tempdir()
+            .expect("create temp dir")
     }
 
     #[derive(Clone, Copy)]
@@ -501,7 +487,7 @@ mod bench {
         guest_code: Vec<u8>,
         source_buf: Arc<Vec<u8>>,
         backing_file: Arc<File>,
-        _tmp: TempDir,
+        _tmp: tempfile::TempDir,
     }
 
     fn run_guest_arm(ctx: &BenchCtx, arm: Arm) -> Option<Sample> {
@@ -1065,7 +1051,7 @@ mod bench {
             expected_sum = expected_sum.wrapping_add(val);
         }
 
-        let tmp = TempDir::new("ram-missing-bench");
+        let tmp = temp_dir("ram-missing-bench");
         let backing_path = tmp.path().join("backing.bin");
         fs::write(&backing_path, &source).expect("write backing file");
         let mut backing_file = File::open(&backing_path).expect("open backing file");

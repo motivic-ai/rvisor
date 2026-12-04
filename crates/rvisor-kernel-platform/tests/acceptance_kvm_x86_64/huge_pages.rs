@@ -448,8 +448,8 @@ fn kvm_x86_64_huge_2m_dirty_tracking_and_readonly_private_file_invariant() {
     write_bytes(code_reg.base, 0x10, write_two);
 
     // Create a 2 MiB read-only file backing for testing the RO invariant on huge PDEs.
-    let tmp = TempDir::new("huge-ro");
-    let file_path = tmp.0.join("ro_2m.bin");
+    let tmp = temp_dir("huge-ro");
+    let file_path = tmp.path().join("ro_2m.bin");
     {
         let mut f = File::create(&file_path).expect("create ro file");
         let mut data = vec![0u8; HUGE_2M];
@@ -621,8 +621,8 @@ fn kvm_x86_64_huge_2m_edge_cases_prot_none_split_ro_split_and_mixed_alignment() 
     write_u64(big_reg.base, 20 * PAGE, 0x3333_cccc);
 
     // 2 MiB read-only PrivateFile backing for RO-split invariant test.
-    let tmp = TempDir::new("huge-ro-split");
-    let ro_path = tmp.0.join("ro_split.bin");
+    let tmp = temp_dir("huge-ro-split");
+    let ro_path = tmp.path().join("ro_split.bin");
     {
         let mut f = File::create(&ro_path).expect("create ro file");
         let mut data = vec![0u8; HUGE_2M];

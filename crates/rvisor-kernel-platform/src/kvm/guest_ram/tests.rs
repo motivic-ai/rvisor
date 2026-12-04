@@ -485,32 +485,18 @@ fn write_straddling_page_boundary_marks_same_pages_as_bytewise() {
     host.release_region(region.id).expect("release_region");
 }
 
-struct TempDir(std::path::PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-guest-ram-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
+fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-guest-ram-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn write_pattern_file(dir: &TempDir, name: &str, pages: usize) -> (std::path::PathBuf, Vec<u8>) {
+fn write_pattern_file(
+    dir: &tempfile::TempDir,
+    name: &str,
+    pages: usize,
+) -> (std::path::PathBuf, Vec<u8>) {
     let ps = crate::sys::host_page_size();
     let mut data = vec![0u8; pages * ps];
     for p in 0..pages {
@@ -584,7 +570,7 @@ fn private_runs_are_the_pages_written_since_a_piece_was_mapped() {
     use std::os::fd::AsFd;
 
     let ps = crate::sys::host_page_size() as u64;
-    let tmp = TempDir::new("private-runs");
+    let tmp = temp_dir("private-runs");
     let (path, original) = write_pattern_file(&tmp, "img.bin", 4);
     let file = std::fs::File::open(&path).expect("open image");
 
@@ -632,7 +618,7 @@ fn reserve_map_piece_reads_isolates_siblings_and_leaves_uncovered_zero() {
     use std::os::fd::AsFd;
 
     let ps = crate::sys::host_page_size() as u64;
-    let tmp = TempDir::new("map-piece-iso");
+    let tmp = temp_dir("map-piece-iso");
     let (path, original) = write_pattern_file(&tmp, "img.bin", 4);
     let file = std::fs::File::open(&path).expect("open image");
 
@@ -727,7 +713,7 @@ fn reserve_map_piece_written_bitmap_and_populate_read() {
     use std::os::fd::AsFd;
 
     let ps = crate::sys::host_page_size() as u64;
-    let tmp = TempDir::new("map-piece-written");
+    let tmp = temp_dir("map-piece-written");
     let (path, _) = write_pattern_file(&tmp, "img.bin", 4);
     let file = std::fs::File::open(&path).expect("open image");
 
@@ -787,7 +773,7 @@ fn reserve_and_map_piece_refusals_leave_mapping_untouched() {
         Some(PlatformError::InvalidArgument)
     );
 
-    let tmp = TempDir::new("map-piece-refusals");
+    let tmp = temp_dir("map-piece-refusals");
     let (path, _) = write_pattern_file(&tmp, "img.bin", 2);
     let file = std::fs::File::open(&path).expect("open image");
 
@@ -1000,7 +986,7 @@ fn missing_watch_monitor_read_blocks_until_map_piece_and_preserves_writes() {
 
     let ps = crate::sys::host_page_size();
     let ps_u64 = ps as u64;
-    let tmp = TempDir::new("missing-map-piece");
+    let tmp = temp_dir("missing-map-piece");
     let (path, original) = write_pattern_file(&tmp, "img.bin", 2);
     let file = Arc::new(std::fs::File::open(&path).expect("open image"));
 
@@ -1073,7 +1059,7 @@ fn missing_watch_several_monitor_threads_resolve_with_one_supply() {
 
     let ps = crate::sys::host_page_size();
     let ps_u64 = ps as u64;
-    let tmp = TempDir::new("missing-multi-thread");
+    let tmp = temp_dir("missing-multi-thread");
     let (path, file_bytes) = write_pattern_file(&tmp, "unit.bin", 4);
     let file = Arc::new(std::fs::File::open(&path).expect("open image"));
 
@@ -1246,7 +1232,7 @@ fn missing_watch_fill_idempotent_non_missing_skipped_and_refusals() {
 
     // A range that holds a file piece is refused and the region stays unwatched, whether
     // the file is in the temporary directory or in memory (which the host would accept).
-    let tmp = TempDir::new("watch-file-vma");
+    let tmp = temp_dir("watch-file-vma");
     let (path, _) = write_pattern_file(&tmp, "f.bin", 1);
     let file = std::fs::File::open(&path).expect("open");
     ram.map_piece(2 * ps_u64, file.as_fd(), 0, ps_u64)
@@ -1629,7 +1615,7 @@ fn missing_watch_fill_that_fails_part_way_keeps_the_pages_it_placed() {
 
     // Pages 0 and 1 are in place, so a write to one survives a second resolution of the range.
     ram.write(0, b"guest").expect("write page 0");
-    let tmp = TempDir::new("partial-fill");
+    let tmp = temp_dir("partial-fill");
     let (path, file_bytes) = write_pattern_file(&tmp, "img.bin", 4);
     let file = std::fs::File::open(&path).expect("open image");
     ram.map_piece(0, file.as_fd(), 0, 4 * ps_u64)
@@ -1657,7 +1643,7 @@ fn missing_watch_concurrent_overlapping_fill_and_map_piece() {
     use std::os::fd::AsFd;
     let ps = crate::sys::host_page_size() as u64;
     let pages = 16usize;
-    let tmp = TempDir::new("missing-concurrent-overlap");
+    let tmp = temp_dir("missing-concurrent-overlap");
     let img = tmp.path().join("backing.bin");
     std::fs::write(&img, vec![0x33u8; pages * ps as usize]).expect("write backing");
     let file = std::fs::File::open(&img).expect("open backing");

@@ -1,7 +1,6 @@
 pub(crate) use std::fs::{self, File, OpenOptions};
 pub(crate) use std::io::Write;
-pub(crate) use std::path::PathBuf;
-pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+pub(crate) use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) use std::sync::{Arc, Barrier};
 pub(crate) use std::time::{Duration, Instant};
 
@@ -30,24 +29,11 @@ pub(crate) fn fx_image<P: Platform + ?Sized>(plat: &P, fp: &FpState) -> Vec<u8> 
     rvisor_kernel_arch::x86_64::xsave_image(fp, None, plat.caps().fp_state.size as usize)
 }
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) struct TempDir(pub(crate) PathBuf);
-
-impl TempDir {
-    pub(crate) fn new(tag: &str) -> Self {
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-systrap-{tag}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create isolated temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+pub(crate) fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-systrap-{tag}-"))
+        .tempdir()
+        .expect("create isolated temp dir")
 }
 
 pub(crate) fn write_region_bytes(base: usize, offset: usize, bytes: &[u8]) {

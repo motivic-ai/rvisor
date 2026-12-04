@@ -853,7 +853,7 @@ fn guest_ram_map_rejects_unknown_and_private_regions() {
     host.release_region(priv_anon.id)
         .expect("release priv_anon");
 
-    let tmp = TempDir::new("guest-ram-private-file");
+    let tmp = temp_dir("guest-ram-private-file");
     let path = tmp.path().join("backing.bin");
     fs::write(&path, vec![0x33u8; PAGE]).expect("write temp file");
     let src = host

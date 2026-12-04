@@ -1,7 +1,6 @@
 pub(crate) use core::ffi::{c_int, c_long};
 pub(crate) use std::fs::{self, File};
 pub(crate) use std::io::Write;
-pub(crate) use std::path::PathBuf;
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(crate) use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 pub(crate) use std::sync::{Arc, Mutex};
@@ -79,24 +78,11 @@ pub(crate) fn write_u64(base: usize, offset: usize, val: u64) {
     write_bytes(base, offset, &val.to_le_bytes());
 }
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) struct TempDir(pub(crate) PathBuf);
-
-impl TempDir {
-    pub(crate) fn new(tag: &str) -> Self {
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-kvm-{tag}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+pub(crate) fn temp_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-kvm-{tag}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// Runs `body` on its own thread and fails with the step it last noted when it has not

@@ -538,8 +538,8 @@ fn systrap_x86_64_gp_fpe_bus_int80_and_eflags_tf() {
     }
 
     // 6. `SIGBUS` (access a file-backed page after truncating the file to 0 bytes).
-    let tmp = TempDir::new("sigbus");
-    let bus_path = tmp.0.join("trunc.bin");
+    let tmp = temp_dir("sigbus");
+    let bus_path = tmp.path().join("trunc.bin");
     fs::write(&bus_path, vec![0xabu8; PAGE_SIZE as usize]).expect("write trunc.bin");
     let bus_src = host
         .register_readonly_file(File::open(&bus_path).expect("open trunc.bin"))
