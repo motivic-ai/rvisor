@@ -248,3 +248,7 @@ impl FlowMap {
         self.entries.len() * core::mem::size_of::<FlowEntry>()
     }
 }
+
+#[cfg(test)]
+#[path = "flow_map_test.rs"]
+mod tests;

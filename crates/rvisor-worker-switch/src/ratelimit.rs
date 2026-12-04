@@ -132,27 +132,5 @@ impl SandboxRateLimiter {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn token_bucket_enforces_bytes_and_packets_and_refills() {
-        let mut limiter = SandboxRateLimiter::new(
-            RateLimits {
-                bytes_per_sec: 1000,
-                burst_bytes: 1000,
-                packets_per_sec: 2,
-                burst_packets: 2,
-            },
-            0,
-        );
-        assert!(limiter.allow(400, 1, 0));
-        assert!(limiter.allow(400, 1, 0));
-        // Packet burst exhausted even though 200 bytes remain
-        assert!(!limiter.allow(100, 1, 0));
-        // After 500 ms: +1 packet, +500 bytes -> allowed
-        assert!(limiter.allow(500, 1, 500));
-        // Now 200 bytes left, 0 packets -> rejected
-        assert!(!limiter.allow(100, 1, 500));
-    }
-}
+#[path = "ratelimit_test.rs"]
+mod tests;
