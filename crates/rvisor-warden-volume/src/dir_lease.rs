@@ -924,7 +924,9 @@ impl DirLeaseManager {
                 m.remove(old_name);
             }
             if moved_attr.kind == FileKind::Directory && new_root != Some(old_root) {
-                detached_dirs.extend(entry.detach_dir_subtree(moved_attr.inode));
+                for dir_ino in entry.detach_dir_subtree(moved_attr.inode) {
+                    detached_dirs.push((old_root, dir_ino));
+                }
             }
         }
 
@@ -939,13 +941,17 @@ impl DirLeaseManager {
                 && prev_attr.kind == FileKind::Directory
                 && prev_attr.inode != moved_attr.inode
             {
-                detached_dirs.extend(entry.detach_dir_subtree(prev_attr.inode));
+                for dir_ino in entry.detach_dir_subtree(prev_attr.inode) {
+                    detached_dirs.push((new_root, dir_ino));
+                }
             }
         }
 
-        for dir_ino in detached_dirs {
-            st.dir_to_root.remove(&dir_ino);
-            st.unpublished_dirs.remove(&dir_ino);
+        for (owner_root, dir_ino) in detached_dirs {
+            if st.dir_to_root.get(&dir_ino) == Some(&owner_root) {
+                st.dir_to_root.remove(&dir_ino);
+                st.unpublished_dirs.remove(&dir_ino);
+            }
         }
     }
 
