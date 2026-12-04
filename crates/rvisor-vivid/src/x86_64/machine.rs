@@ -1,6 +1,7 @@
 //! x86-64 Vivid machine architecture implementation.
 
 use std::io::{Read, Seek};
+use std::sync::Mutex;
 
 use rvisor_kernel_core::PlatformError;
 use rvisor_kernel_platform::kvm::x86_64::{
@@ -13,6 +14,7 @@ use crate::loader::{EM_X86_64, LoadedKernel, load_elf_kernel};
 use crate::machine::{BootParams, ExitAction, SharedState, VividArch};
 use crate::mem::{GuestAddress, GuestMemory};
 use crate::output::lock_unpoison;
+use crate::serial::Serial8250;
 use crate::x86_64::boot::{BootConfig, MAX_VCPUS, virtio_mmio_cmdline, write_boot_data};
 use crate::x86_64::layout::{
     ACPI_PM1_CNT_LEN, ACPI_PM1_EVT_LEN, ACPI_PM1_SCI_EN, ACPI_PM1_SLP_EN, ACPI_PM1_SLP_TYP_SHIFT,
@@ -36,6 +38,7 @@ pub type X86_64Machine = crate::machine::Machine<X86_64>;
 const SERIAL_PORT_BASE: u16 = 0x3f8;
 const SERIAL_PORT_END: u16 = 0x400;
 
+#[derive(Debug, Eq, PartialEq)]
 enum PioAction {
     Continue,
     Reset,
@@ -76,6 +79,34 @@ fn handle_pio(
     write: bool,
     data: &[u8; 4],
 ) -> Result<PioAction, PlatformError> {
+    handle_pio_inner(
+        &shared.serial,
+        &shared.serial_output,
+        port,
+        size,
+        write,
+        data,
+        |slice| {
+            if let Some(vcpu) = shared.machine.vcpus.get(vcpu_idx) {
+                vcpu.complete_read(slice)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+fn handle_pio_inner<F>(
+    serial: &Mutex<Serial8250>,
+    serial_output: &ConsoleOutput,
+    port: u16,
+    size: u8,
+    write: bool,
+    data: &[u8; 4],
+    mut complete_read: F,
+) -> Result<PioAction, PlatformError>
+where
+    F: FnMut(&[u8]) -> Result<(), PlatformError>,
+{
     let access_len = usize::from(size);
 
     if port == KBD_CMD_PORT {
@@ -86,10 +117,8 @@ fn handle_pio(
             return Ok(PioAction::Continue);
         }
         let zeros = [0u8; 4];
-        if let Some(slice) = zeros.get(..access_len)
-            && let Some(vcpu) = shared.machine.vcpus.get(vcpu_idx)
-        {
-            vcpu.complete_read(slice)?;
+        if let Some(slice) = zeros.get(..access_len) {
+            complete_read(slice)?;
         }
         return Ok(PioAction::Continue);
     }
@@ -97,10 +126,8 @@ fn handle_pio(
     if (ACPI_PM1A_EVT_PORT..ACPI_PM1A_EVT_PORT + u16::from(ACPI_PM1_EVT_LEN)).contains(&port) {
         if !write {
             let zeros = [0u8; 4];
-            if let Some(slice) = zeros.get(..access_len)
-                && let Some(vcpu) = shared.machine.vcpus.get(vcpu_idx)
-            {
-                vcpu.complete_read(slice)?;
+            if let Some(slice) = zeros.get(..access_len) {
+                complete_read(slice)?;
             }
         }
         return Ok(PioAction::Continue);
@@ -124,10 +151,8 @@ fn handle_pio(
             resp[0] = sci[0];
             resp[1] = sci[1];
         }
-        if let Some(slice) = resp.get(..access_len)
-            && let Some(vcpu) = shared.machine.vcpus.get(vcpu_idx)
-        {
-            vcpu.complete_read(slice)?;
+        if let Some(slice) = resp.get(..access_len) {
+            complete_read(slice)?;
         }
         return Ok(PioAction::Continue);
     }
@@ -137,7 +162,7 @@ fn handle_pio(
             let mut tx = [0u8; 4];
             let mut tx_len = 0usize;
             {
-                let mut uart = lock_unpoison(&shared.serial);
+                let mut uart = lock_unpoison(serial);
                 for (i, &byte) in data.iter().take(access_len).enumerate() {
                     let Some(p) = port.checked_add(i as u16) else {
                         break;
@@ -156,12 +181,12 @@ fn handle_pio(
             if tx_len > 0
                 && let Some(bytes) = tx.get(..tx_len)
             {
-                shared.serial_output.push(bytes);
+                serial_output.push(bytes);
             }
         } else {
             let mut out = [0xffu8; 4];
             {
-                let uart = lock_unpoison(&shared.serial);
+                let uart = lock_unpoison(serial);
                 for (i, dst) in out.iter_mut().take(access_len).enumerate() {
                     let Some(p) = port.checked_add(i as u16) else {
                         break;
@@ -172,10 +197,8 @@ fn handle_pio(
                     *dst = uart.read_reg(p - SERIAL_PORT_BASE);
                 }
             }
-            if let Some(slice) = out.get(..access_len)
-                && let Some(vcpu) = shared.machine.vcpus.get(vcpu_idx)
-            {
-                vcpu.complete_read(slice)?;
+            if let Some(slice) = out.get(..access_len) {
+                complete_read(slice)?;
             }
         }
         return Ok(PioAction::Continue);
@@ -183,10 +206,8 @@ fn handle_pio(
 
     if !write {
         let ones = [0xffu8; 4];
-        if let Some(slice) = ones.get(..access_len)
-            && let Some(vcpu) = shared.machine.vcpus.get(vcpu_idx)
-        {
-            vcpu.complete_read(slice)?;
+        if let Some(slice) = ones.get(..access_len) {
+            complete_read(slice)?;
         }
     }
     Ok(PioAction::Continue)
@@ -406,5 +427,75 @@ mod tests {
                 "error for {bad_q} must name input_queue_size, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn handle_pio_kbd_reset_acpi_pm1_serial_and_unknown_port() {
+        let serial = Mutex::new(Serial8250::new());
+        let output = ConsoleOutput::new(256);
+        let pio = |port: u16, size: u8, is_write: bool, data: &[u8; 4]| {
+            let mut read_buf = Vec::new();
+            let res = handle_pio_inner(&serial, &output, port, size, is_write, data, |s| {
+                read_buf.extend_from_slice(s);
+                Ok(())
+            });
+            (res, read_buf)
+        };
+
+        // i8042 reset and non-reset writes / read.
+        assert_eq!(
+            pio(KBD_CMD_PORT, 1, true, &[KBD_CMD_RESET, 0, 0, 0]).0,
+            Ok(PioAction::Reset)
+        );
+        assert_eq!(
+            pio(KBD_CMD_PORT, 1, true, &[0x00, 0, 0, 0]).0,
+            Ok(PioAction::Continue)
+        );
+        let (res, read_buf) = pio(KBD_CMD_PORT, 1, false, &[0; 4]);
+        assert_eq!(res, Ok(PioAction::Continue));
+        assert_eq!(read_buf, [0]);
+
+        // ACPI PM1a_CNT read reports SCI_EN; S5 + SLP_EN triggers PowerOff.
+        let (res, read_buf) = pio(ACPI_PM1A_CNT_PORT, 2, false, &[0; 4]);
+        assert_eq!(res, Ok(PioAction::Continue));
+        assert_eq!(read_buf, ACPI_PM1_SCI_EN.to_le_bytes());
+
+        let s5 = (ACPI_PM1_SLP_EN | (u16::from(ACPI_SLP_TYP_S5) << ACPI_PM1_SLP_TYP_SHIFT))
+            .to_le_bytes();
+        assert_eq!(
+            pio(ACPI_PM1A_CNT_PORT, 2, true, &[s5[0], s5[1], 0, 0]).0,
+            Ok(PioAction::PowerOff)
+        );
+        let no_slp_en = (u16::from(ACPI_SLP_TYP_S5) << ACPI_PM1_SLP_TYP_SHIFT).to_le_bytes();
+        assert_eq!(
+            pio(
+                ACPI_PM1A_CNT_PORT,
+                2,
+                true,
+                &[no_slp_en[0], no_slp_en[1], 0, 0]
+            )
+            .0,
+            Ok(PioAction::Continue)
+        );
+
+        // ACPI PM1a_EVT read returns zeros.
+        let (res, read_buf) = pio(ACPI_PM1A_EVT_PORT, 2, false, &[0; 4]);
+        assert_eq!(res, Ok(PioAction::Continue));
+        assert_eq!(read_buf, [0, 0]);
+
+        // 8250 multi-byte write (THR='A', IER=0x03) and multi-byte read across LCR/MCR/LSR/MSR.
+        assert_eq!(
+            pio(SERIAL_PORT_BASE, 2, true, &[b'A', 0x03, 0, 0]).0,
+            Ok(PioAction::Continue)
+        );
+        assert_eq!(output.snapshot(), b"A");
+        let (res, read_buf) = pio(SERIAL_PORT_BASE, 2, false, &[0; 4]);
+        assert_eq!(res, Ok(PioAction::Continue));
+        assert_eq!(read_buf[1], 0x03);
+
+        // Unknown port read returns all 0xff bytes.
+        let (res, read_buf) = pio(0x0080, 4, false, &[0; 4]);
+        assert_eq!(res, Ok(PioAction::Continue));
+        assert_eq!(read_buf, [0xff, 0xff, 0xff, 0xff]);
     }
 }

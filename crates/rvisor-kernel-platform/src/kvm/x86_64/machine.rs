@@ -61,7 +61,7 @@ pub struct X86_64IrqChip {
     pub(super) xsave_size: usize,
     pub(super) save_msrs: Vec<u32>,
     machine_view: Vec<u8>,
-    boot_state_set: AtomicBool,
+    pub(super) boot_state_set: AtomicBool,
 }
 
 /// Initial register state of the boot vCPU.

@@ -24,7 +24,8 @@
 //!   - Guest backing slots (`GPA >= 0x1_0000_0000`): one whole-region KVM memslot
 //!     per distinct shareable [`RegionId`] backed by a `KvmPlatform`-owned `mmap`
 //!     from [`BackingRegistry`], with a reverse map for native dirty tracking
-//!     (`KVM_MEM_LOG_DIRTY_PAGES` + `KVM_GET_DIRTY_LOG`).
+//!     (`KVM_MEM_LOG_DIRTY_PAGES` with per-vCPU `KVM_CAP_DIRTY_LOG_RING` by default
+//!     and `KVM_GET_DIRTY_LOG` fallback).
 //! - FP/XSAVE & CPUID consistency: `caps().fp_state` advertises the host+KVM
 //!   standard-format XSAVE layout intersected with `FPSSE | YMM | AVX-512` (within
 //!   `KvmXsave`'s 4096-byte buffer), falling back to 512-byte
@@ -122,7 +123,7 @@ pub enum KvmDirtyMode {
 /// unblocked so cross-thread `kick` and TLB shootdowns interrupt `KVM_RUN` promptly.
 ///
 /// Lock hierarchy (outermost to innermost, never inverted):
-/// `vcpu.exec` -> `vcpu_table` -> `memslots` -> `vcpu.dirty_ring.fetch_index` -> `pending_dirty`.
+/// `dirty_tracking_lock` -> `vcpu.exec` -> `vcpu_table` -> `memslots` -> `vcpu.dirty_ring.fetch_index` -> `pending_dirty`.
 /// Never hold `memslots.write()` while locking `vcpu_table`, per-vCPU dirty rings, or `pending_dirty`.
 pub struct KvmPlatform {
     /// Backing registry shared with [`crate::LinuxHost`] for resolving `RegionId`s.
@@ -153,6 +154,10 @@ pub struct KvmPlatform {
     sys_ram_base: usize,
     /// GPA of the shared supervisor-only kernel PDPT installed at `PML4[256]`.
     kernel_pdpt_gpa: u64,
+    /// Serializes `set_dirty_tracking` enable/disable transitions so a concurrent
+    /// enable cannot race between flipping memslots and draining dirty rings /
+    /// flushing deferred slot IDs during disable.
+    dirty_tracking_lock: Mutex<()>,
     /// VM-wide native dirty logging toggle.
     dirty_tracking: AtomicBool,
     /// Strictly increasing generation bumped on every `set_dirty_tracking(false)`
@@ -324,15 +329,14 @@ impl KvmPlatform {
         // Configure dirty-page tracking mode on `vm` BEFORE creating any vCPUs.
         let (dirty_mode, dirty_ring_size) = match requested_dirty_mode {
             KvmDirtyMode::LegacyBitmap => (KvmDirtyMode::LegacyBitmap, 0),
-            KvmDirtyMode::Auto | KvmDirtyMode::DirtyRing => {
-                let enabled = vm.enable_dirty_ring();
-                match (enabled, requested_dirty_mode) {
-                    (Some(ring_bytes), _) => (KvmDirtyMode::DirtyRing, ring_bytes),
-                    (None, KvmDirtyMode::DirtyRing) => return Err(PlatformError::Unsupported),
-                    (None, KvmDirtyMode::Auto) => (KvmDirtyMode::LegacyBitmap, 0),
-                    (None, KvmDirtyMode::LegacyBitmap) => unreachable!(),
-                }
-            }
+            KvmDirtyMode::Auto => match vm.enable_dirty_ring() {
+                Some(ring_bytes) => (KvmDirtyMode::DirtyRing, ring_bytes),
+                None => (KvmDirtyMode::LegacyBitmap, 0),
+            },
+            KvmDirtyMode::DirtyRing => match vm.enable_dirty_ring() {
+                Some(ring_bytes) => (KvmDirtyMode::DirtyRing, ring_bytes),
+                None => return Err(PlatformError::Unsupported),
+            },
         };
 
         // Install the process-wide `SIGUSR1` kick handler only AFTER `/dev/kvm`,
@@ -407,6 +411,7 @@ impl KvmPlatform {
             supported_cpuid,
             sys_ram_base,
             kernel_pdpt_gpa,
+            dirty_tracking_lock: Mutex::new(()),
             dirty_tracking: AtomicBool::new(false),
             dirty_epoch: AtomicU64::new(0),
             dirty_ring_unknown: AtomicBool::new(false),

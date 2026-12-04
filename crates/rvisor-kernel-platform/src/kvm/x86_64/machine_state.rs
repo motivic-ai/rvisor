@@ -2,6 +2,7 @@
 
 use core::ffi::c_long;
 use core::mem::size_of;
+use core::sync::atomic::Ordering;
 use std::os::fd::RawFd;
 
 use rvisor_kernel_core::PlatformError;
@@ -788,6 +789,7 @@ pub(super) fn restore(m: &Machine<X86_64>, state: &[u8]) -> Result<(), PlatformE
         .map_err(errno_to_platform_error)?;
     }
 
+    m.irqchip.boot_state_set.store(true, Ordering::Release);
     Ok(())
 }
 

@@ -13,14 +13,12 @@ pub(super) mod probe {
     //! (via `xgetbv(0)` when `OSXSAVE` is set), cache-line flush size, and
     //! physical/virtual address widths.
 
-    use core::arch::asm;
     use core::arch::x86_64::{__cpuid, __cpuid_count};
 
     use rvisor_kernel_arch::x86_64::{CpuFeatures, cpuid_guest};
 
-    /// Intel AMX `XTILE_DATA` (`XCR0` bit 18), which Linux omits from default
-    /// task state until `arch_prctl(ARCH_REQ_XCOMP_PERM)` is requested.
-    const XFEATURE_MASK_XTILE_DATA: u64 = 1 << 18;
+    use crate::xsave::{XFEATURE_MASK_XTILE_DATA, read_xcr0};
+
     const AT_PAGESZ: u64 = 6;
     const FALLBACK_PAGE_SIZE: u32 = 4096;
     pub(in crate::cpu) const EXT_LEAF7_EDX_INVARIANT_TSC: u32 = 1 << 8;
@@ -29,29 +27,6 @@ pub(super) mod probe {
 
     unsafe extern "C" {
         fn getauxval(kind: u64) -> u64;
-    }
-
-    /// Read `XCR0` via `xgetbv(0)`.
-    ///
-    /// # Safety
-    /// Caller must have verified `CPUID(1).ECX[27]` (`OSXSAVE`) is set so
-    /// `xgetbv` is permitted at Ring 3 without raising `#UD`.
-    #[inline]
-    unsafe fn read_xcr0() -> u64 {
-        let eax: u32;
-        let edx: u32;
-        // SAFETY: Caller verified OSXSAVE is set; `xgetbv` with ECX=0 only
-        // reads XCR0 into EDX:EAX and touches no memory or flags.
-        unsafe {
-            asm!(
-                "xgetbv",
-                in("ecx") 0u32,
-                out("eax") eax,
-                out("edx") edx,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-        ((edx as u64) << 32) | (eax as u64)
     }
 
     /// Probe the host x86-64 CPU via `CPUID` and `XGETBV(0)`.

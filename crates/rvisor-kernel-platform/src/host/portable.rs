@@ -449,3 +449,41 @@ fn io_err_to_host(err: std::io::Error) -> HostError {
         _ => HostError::Io(err.raw_os_error().unwrap_or(5)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_readonly_private_edge_cases_and_discard_unsupported() {
+        let host = PortableHost::with_registry(Arc::new(BackingRegistry::new()));
+        let src_id = host.register_readonly_bytes(vec![0xAB; PORTABLE_PAGE_SIZE]);
+
+        // Zero length and unaligned offset are rejected.
+        assert_eq!(
+            host.map_readonly_private(src_id, 0, 0),
+            Err(HostError::InvalidArgument)
+        );
+        assert_eq!(
+            host.map_readonly_private(src_id, 128, PORTABLE_PAGE_SIZE),
+            Err(HostError::InvalidArgument)
+        );
+
+        // Offset at or beyond source length succeeds with a zero-filled mapping.
+        let past_end = host
+            .map_readonly_private(src_id, PORTABLE_PAGE_SIZE as u64, PORTABLE_PAGE_SIZE)
+            .expect("offset >= len should succeed with zeroed pages");
+        assert_eq!(past_end.len, PORTABLE_PAGE_SIZE);
+        let mut bitmap = [0u64; 1];
+        assert_eq!(host.dirty_pages(past_end.id, 0, 1, &mut bitmap), Ok(0));
+
+        // `discard_pages` on a `PrivateFile` region returns `Unsupported`.
+        assert_eq!(
+            host.discard_pages(past_end.id, 0, 1),
+            Err(HostError::Unsupported)
+        );
+
+        host.release_region(past_end.id).expect("release_region");
+        host.unregister_source(src_id).expect("unregister_source");
+    }
+}

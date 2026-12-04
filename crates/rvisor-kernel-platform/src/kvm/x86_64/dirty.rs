@@ -197,6 +197,14 @@ impl KvmPlatform {
     }
 
     pub(super) fn set_dirty_tracking_impl(&self, enabled: bool) -> Result<(), PlatformError> {
+        // Serialize enable/disable transitions (outermost lock: `dirty_tracking_lock` ->
+        // `vcpu_table` -> `memslots` -> `vcpu.dirty_ring` -> `pending_dirty`) so a
+        // concurrent `set_dirty_tracking(true)` cannot race between dropping `memslots`
+        // and `discard_all_dirty_rings()` / `flush_deferred_slot_ids()`.
+        let _tracking_guard = self
+            .dirty_tracking_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut ms = self
             .memslots
             .write()
@@ -458,5 +466,105 @@ impl KvmPlatform {
             None => coalesce_dirty_pages(dirty_pages),
         };
         Some(DirtyFrames { ranges })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_coalesced_dirty_ranges_handles_tail_mask_cross_word_and_zero_splits() {
+        let r = RegionId(7);
+
+        // 67 pages: word 0 covers 0..64, word 1 covers 64..67 (bits 3..63 are out-of-range tail).
+        // Set bit 63 in word 0, bits 0..2 and out-of-range bits 3, 63 in word 1.
+        let bitmap = [1u64 << 63, 0b1011 | (1u64 << 63)];
+        let mut out = Vec::new();
+        append_coalesced_dirty_ranges(r, 67, &bitmap, &mut out);
+        assert_eq!(
+            out,
+            vec![DirtyRange {
+                region: r,
+                page_offset: 63,
+                page_count: 3, // pages 63, 64, 65 (bit 2 is 0; bits 3 and 63 masked out)
+            }]
+        );
+
+        // Zero-word split: bits in word 0, zero word 1, bits in word 2.
+        let bitmap2 = [
+            (1u64 << 0) | (1u64 << 1) | (1u64 << 63),
+            0,
+            (1u64 << 0) | (1u64 << 2),
+        ];
+        let mut out2 = Vec::new();
+        append_coalesced_dirty_ranges(r, 192, &bitmap2, &mut out2);
+        assert_eq!(
+            out2,
+            vec![
+                DirtyRange {
+                    region: r,
+                    page_offset: 0,
+                    page_count: 2,
+                },
+                DirtyRange {
+                    region: r,
+                    page_offset: 63,
+                    page_count: 1,
+                },
+                DirtyRange {
+                    region: r,
+                    page_offset: 128,
+                    page_count: 1,
+                },
+                DirtyRange {
+                    region: r,
+                    page_offset: 130,
+                    page_count: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesce_dirty_pages_sorts_dedups_and_splits_regions() {
+        assert!(coalesce_dirty_pages(Vec::new()).is_empty());
+
+        let pages = vec![
+            (RegionId(2), 10),
+            (RegionId(1), 5),
+            (RegionId(1), 3),
+            (RegionId(1), 4),
+            (RegionId(1), 4), // duplicate
+            (RegionId(2), 11),
+            (RegionId(2), 10), // duplicate
+            (RegionId(1), 10), // same offset as RegionId(2), must stay separate
+            (RegionId(3), 12), // adjacent offset to RegionId(2)'s 11, different region
+        ];
+        assert_eq!(
+            coalesce_dirty_pages(pages),
+            vec![
+                DirtyRange {
+                    region: RegionId(1),
+                    page_offset: 3,
+                    page_count: 3,
+                },
+                DirtyRange {
+                    region: RegionId(1),
+                    page_offset: 10,
+                    page_count: 1,
+                },
+                DirtyRange {
+                    region: RegionId(2),
+                    page_offset: 10,
+                    page_count: 2,
+                },
+                DirtyRange {
+                    region: RegionId(3),
+                    page_offset: 12,
+                    page_count: 1,
+                },
+            ]
+        );
     }
 }

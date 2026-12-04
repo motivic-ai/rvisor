@@ -24,21 +24,17 @@
 use std::sync::OnceLock;
 
 use rvisor_kernel_arch::FpStateLayout;
+#[cfg(test)]
+use rvisor_kernel_arch::x86_64::XFEATURE_MASK_OPMASK;
 use rvisor_kernel_arch::x86_64::{
-    FXSAVE_FP_LAYOUT, FXSAVE_REGS_SIZE, FpState, XFEATURE_MASK_FP, XFEATURE_MASK_FPSSE,
-    XFEATURE_MASK_HI16_ZMM, XFEATURE_MASK_OPMASK, XFEATURE_MASK_SSE, XFEATURE_MASK_VECTOR,
-    XFEATURE_MASK_YMM, XFEATURE_MASK_ZMM_HI256, XSAVE_XSTATE_BV_OFFSET, XSTATE_MIN_SIZE,
-    xsave_fp_layout,
+    FXSAVE_FP_LAYOUT, FXSAVE_REGS_SIZE, FpState, XFEATURE_MASK_AVX512, XFEATURE_MASK_FP,
+    XFEATURE_MASK_FPSSE, XFEATURE_MASK_SSE, XFEATURE_MASK_VECTOR, XFEATURE_MASK_YMM,
+    XSAVE_XSTATE_BV_OFFSET, XSTATE_MIN_SIZE, xsave_fp_layout,
 };
-
-/// Architectural AVX-512 XCR0 component triplet (all three must be set or clear together,
-/// and require `XFEATURE_MASK_YMM`).
-const XFEATURE_MASK_AVX512: u64 =
-    XFEATURE_MASK_OPMASK | XFEATURE_MASK_ZMM_HI256 | XFEATURE_MASK_HI16_ZMM;
 
 /// AMX tile data: enabled in `XCR0` by Linux but absent from signal frames and task state
 /// until a process asks for it (`ARCH_REQ_XCOMP_PERM`), which a guest cannot do natively.
-const XFEATURE_MASK_XTILE_DATA: u64 = 1 << 18;
+pub(crate) const XFEATURE_MASK_XTILE_DATA: u64 = 1 << 18;
 const MXCSR_OFFSET: usize = 24;
 const MXCSR_MASK_OFFSET: usize = 28;
 const XMM_OFFSET: usize = 160;
@@ -81,7 +77,8 @@ impl HostXsave {
                 components: Vec::new(),
             };
         }
-        let mut user_mask = xgetbv0() & !XFEATURE_MASK_XTILE_DATA;
+        // SAFETY: CPUID.1:ECX.OSXSAVE was verified non-zero above.
+        let mut user_mask = unsafe { read_xcr0() } & !XFEATURE_MASK_XTILE_DATA;
         let mut size = XSTATE_MIN_SIZE;
         let mut components = Vec::new();
         for i in 2..63 {
@@ -115,6 +112,17 @@ impl HostXsave {
             user_mask: XFEATURE_MASK_FPSSE,
             guest_mask: XFEATURE_MASK_FPSSE,
             mxcsr_mask: host_mxcsr_mask(),
+            components: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(size: usize, user_mask: u64) -> Self {
+        Self {
+            size,
+            user_mask,
+            guest_mask: user_mask & XFEATURE_MASK_VECTOR,
+            mxcsr_mask: FpState::FALLBACK_MXCSR_MASK,
             components: Vec::new(),
         }
     }
@@ -275,9 +283,16 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
-fn xgetbv0() -> u64 {
+/// Read `XCR0` via `xgetbv(0)`.
+///
+/// # Safety
+/// Caller must have verified `CPUID(1).ECX[27]` (`OSXSAVE`) is set so
+/// `xgetbv` is permitted at Ring 3 without raising `#UD`.
+#[inline]
+pub(crate) unsafe fn read_xcr0() -> u64 {
     let (lo, hi): (u32, u32);
-    // SAFETY: the caller checked CPUID.1:ECX.OSXSAVE, so `xgetbv` with `ecx = 0` is defined.
+    // SAFETY: Caller verified `CPUID.1:ECX.OSXSAVE` is set; `xgetbv` with
+    // `ecx = 0` only reads `XCR0` into `edx:eax` and touches no memory or flags.
     unsafe {
         core::arch::asm!(
             "xgetbv",
