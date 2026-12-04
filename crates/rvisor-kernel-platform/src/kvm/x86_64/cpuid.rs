@@ -232,7 +232,7 @@ fn xsave_compacted_size_for_mask(supported: &[KvmCpuidEntry2], mask: u64) -> u32
                 .find(|e| e.function == 0x0000_000d && e.index == i)
         {
             if (e.ecx & (1 << 1)) != 0 {
-                size = (size + 63) & !63;
+                size = size.saturating_add(63) & !63;
             }
             size = size.saturating_add(e.eax);
         }
@@ -488,3 +488,7 @@ pub(super) fn build_vcpu_cpuid(
 
     (entries, guest_has_xsave, guest_xcr0)
 }
+
+#[cfg(test)]
+#[path = "cpuid_test.rs"]
+mod tests;

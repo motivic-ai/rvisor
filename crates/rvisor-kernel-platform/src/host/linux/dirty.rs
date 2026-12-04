@@ -155,7 +155,11 @@ impl LinuxHost {
             }
             RegionKind::SharedMemfd => {
                 let fd = owned.fd.as_ref().ok_or(HostError::Unsupported)?.as_raw_fd();
-                let off_i64 = i64::try_from(byte_off).map_err(|_| HostError::InvalidArgument)?;
+                let fd_off = owned
+                    .fd_offset
+                    .checked_add(u64::try_from(byte_off).map_err(|_| HostError::InvalidArgument)?)
+                    .ok_or(HostError::InvalidArgument)?;
+                let off_i64 = i64::try_from(fd_off).map_err(|_| HostError::InvalidArgument)?;
                 let len_i64 = i64::try_from(byte_len).map_err(|_| HostError::InvalidArgument)?;
                 sys::fallocate(
                     fd,
@@ -214,11 +218,17 @@ impl LinuxHost {
             let byte_len = page_count
                 .checked_mul(GUEST_PAGE_SIZE)
                 .ok_or(HostError::InvalidArgument)?;
+            let fd_byte_start_u64 = owned
+                .fd_offset
+                .checked_add(u64::try_from(byte_start).map_err(|_| HostError::InvalidArgument)?)
+                .ok_or(HostError::InvalidArgument)?;
+            let fd_byte_start =
+                usize::try_from(fd_byte_start_u64).map_err(|_| HostError::InvalidArgument)?;
 
             if self.cachestat_state.load(Ordering::Relaxed) != SCAN_STATE_UNSUPPORTED
                 && let Some(cs) = try_cachestat(
                     memfd,
-                    byte_start as u64,
+                    fd_byte_start_u64,
                     byte_len as u64,
                     &self.cachestat_state,
                 )?
@@ -246,7 +256,13 @@ impl LinuxHost {
                 }
             }
 
-            return scan_memfd_seek_data(memfd, byte_start, byte_len, bitmap_out, &owned.seek_lock);
+            return scan_memfd_seek_data(
+                memfd,
+                fd_byte_start,
+                byte_len,
+                bitmap_out,
+                &owned.seek_lock,
+            );
         }
 
         let pm_fd = self.get_pagemap_fd()?;
@@ -532,4 +548,126 @@ pub(super) fn read_pagemap_exact(
         dst = &mut dst[n..];
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::FileExt;
+    use std::sync::Arc;
+
+    use rvisor_kernel_core::{Host, RegionId};
+
+    use super::super::super::{BackingRegistry, RegionKind};
+    use super::super::{ExportedRegion, GUEST_PAGE_SIZE, LinuxHost};
+    use crate::sys;
+
+    fn import_offset_memfd(
+        host: &LinuxHost,
+        fd_offset: usize,
+        region_len: usize,
+    ) -> (rvisor_kernel_core::HostRegion, File) {
+        let total_len = fd_offset + region_len;
+        let raw_fd =
+            sys::memfd_create(b"dirty-offset-test\0", sys::MFD_CLOEXEC).expect("memfd_create");
+        sys::ftruncate(raw_fd, total_len as i64).expect("ftruncate");
+        let dup_fd = sys::fcntl_dupfd_cloexec(raw_fd).expect("dupfd");
+        // SAFETY: Both `raw_fd` and `dup_fd` are freshly created owned file descriptors.
+        let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
+        // SAFETY: `dup_fd` is a freshly duplicated owned file descriptor.
+        let file = unsafe { File::from_raw_fd(dup_fd) };
+
+        let region = host
+            .import_region(ExportedRegion {
+                region_id: RegionId(BackingRegistry::next_id()),
+                kind: RegionKind::SharedMemfd,
+                fd_offset: fd_offset as u64,
+                len: region_len as u64,
+                source_id: None,
+                fd: owned_fd,
+            })
+            .expect("import_region");
+        (region, file)
+    }
+
+    #[test]
+    fn shared_memfd_with_fd_offset_dirty_and_discard() {
+        let ps = sys::host_page_size();
+        let guest_pages_per_host = ps / GUEST_PAGE_SIZE;
+        let fd_offset = 2 * ps;
+        let region_len = 4 * ps;
+        let total_guest_pages = region_len / GUEST_PAGE_SIZE;
+
+        for disable_cachestat in [false, true] {
+            let mut host = LinuxHost::with_registry(Arc::new(BackingRegistry::new()));
+            if disable_cachestat {
+                host = host.with_cachestat_disabled();
+            }
+
+            let (region, file) = import_offset_memfd(&host, fd_offset, region_len);
+
+            // Populate pages before `fd_offset` with a sentinel pattern.
+            file.write_all_at(&[0xA5], 0).expect("write prefix page 0");
+            file.write_all_at(&[0x5A], ps as u64)
+                .expect("write prefix page 1");
+
+            // Prefix pages outside `[fd_offset, fd_offset + region_len)` must not appear dirty.
+            let mut bitmap = vec![0u64; total_guest_pages.div_ceil(64)];
+            let count = host
+                .dirty_pages(region.id, 0, total_guest_pages, &mut bitmap)
+                .expect("dirty_pages on clean offset slice");
+            assert_eq!(count, 0, "disable_cachestat={disable_cachestat}");
+            assert!(bitmap.iter().all(|&w| w == 0));
+
+            // Dirty host page 1 (guest page `guest_pages_per_host`) inside the imported slice.
+            let target_guest_page = guest_pages_per_host;
+            let target_file_off = (fd_offset + target_guest_page * GUEST_PAGE_SIZE) as u64;
+            file.write_all_at(&[0xCC], target_file_off)
+                .expect("write target page in offset slice");
+
+            let count = host
+                .dirty_pages(region.id, 0, total_guest_pages, &mut bitmap)
+                .expect("dirty_pages after write");
+            assert_eq!(
+                count, guest_pages_per_host,
+                "disable_cachestat={disable_cachestat}"
+            );
+            for gp in 0..total_guest_pages {
+                let bit = (bitmap[gp / 64] >> (gp % 64)) & 1;
+                let expected = u64::from(
+                    gp >= target_guest_page && gp < target_guest_page + guest_pages_per_host,
+                );
+                assert_eq!(
+                    bit, expected,
+                    "guest page {gp} mismatch (disable_cachestat={disable_cachestat})"
+                );
+            }
+
+            // Discard the dirty host page inside the imported slice.
+            host.discard_pages(region.id, target_guest_page, guest_pages_per_host)
+                .expect("discard_pages on offset slice");
+
+            // Pages before `fd_offset` must remain untouched.
+            let mut b0 = [0u8; 1];
+            let mut b1 = [0u8; 1];
+            let mut b_target = [0u8; 1];
+            file.read_exact_at(&mut b0, 0).expect("read prefix page 0");
+            file.read_exact_at(&mut b1, ps as u64)
+                .expect("read prefix page 1");
+            file.read_exact_at(&mut b_target, target_file_off)
+                .expect("read discarded target page");
+            assert_eq!(b0[0], 0xA5, "prefix page 0 clobbered by discard_pages");
+            assert_eq!(b1[0], 0x5A, "prefix page 1 clobbered by discard_pages");
+            assert_eq!(b_target[0], 0x00, "target page was not punched");
+
+            // After discarding, the imported slice must report zero dirty pages.
+            let count = host
+                .dirty_pages(region.id, 0, total_guest_pages, &mut bitmap)
+                .expect("dirty_pages after discard");
+            assert_eq!(count, 0, "disable_cachestat={disable_cachestat}");
+
+            host.release_region(region.id).expect("release_region");
+        }
+    }
 }

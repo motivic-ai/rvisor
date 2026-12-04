@@ -62,12 +62,21 @@ impl Platform for KvmPlatform {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let vm_raw = self.vm.as_raw_fd();
-        let pml4 = st.arena.alloc_page(vm_raw, || {
-            self.memslots
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .alloc_slot_id()
-        })?;
+        let pml4 = st.arena.alloc_page(
+            vm_raw,
+            || {
+                self.memslots
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .alloc_slot_id()
+            },
+            |slot_id| {
+                self.memslots
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .free_slot_id(slot_id);
+            },
+        )?;
 
         // Install the shared supervisor-only kernel subtree at `PML4[256]` (`U/S = 0`).
         st.arena.pte_store(

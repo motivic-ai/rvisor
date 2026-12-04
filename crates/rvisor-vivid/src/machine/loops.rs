@@ -105,8 +105,8 @@ pub(super) fn run_device_loop(
             Lifecycle::Running => {}
         }
 
-        if dev.notify.wait().is_err() {
-            break;
+        if let Err(err) = dev.notify.wait() {
+            return (control.lifecycle() != Lifecycle::Ended).then_some(err);
         }
         match control.lifecycle() {
             Lifecycle::Ended => break,
@@ -214,20 +214,20 @@ fn run_agent_channel_loop(
                 PollFd::new(dev.notify.as_fd(), POLLIN),
                 PollFd::new(agent_sock.as_fd(), sock_events),
             ];
-            if poll_fds(&mut fds).is_err() {
-                break;
+            if let Err(err) = poll_fds(&mut fds) {
+                return (control.lifecycle() != Lifecycle::Ended).then_some(err);
             }
             fds[0].revents() != 0
         } else {
             let mut fds = [PollFd::new(dev.notify.as_fd(), POLLIN)];
-            if poll_fds(&mut fds).is_err() {
-                break;
+            if let Err(err) = poll_fds(&mut fds) {
+                return (control.lifecycle() != Lifecycle::Ended).then_some(err);
             }
             fds[0].revents() != 0
         };
 
-        if notify_ready && dev.notify.wait().is_err() {
-            break;
+        if notify_ready && let Err(err) = dev.notify.wait() {
+            return (control.lifecycle() != Lifecycle::Ended).then_some(err);
         }
         match control.lifecycle() {
             Lifecycle::Ended => break,
@@ -315,20 +315,20 @@ pub(super) fn run_net_loop(
                 PollFd::new(dev.notify.as_fd(), POLLIN),
                 PollFd::new(rx_wake_fd, POLLIN),
             ];
-            if poll_fds(&mut fds).is_err() {
-                break;
+            if let Err(err) = poll_fds(&mut fds) {
+                return (control.lifecycle() != Lifecycle::Ended).then_some(err);
             }
             fds[0].revents() != 0
         } else {
             let mut fds = [PollFd::new(dev.notify.as_fd(), POLLIN)];
-            if poll_fds(&mut fds).is_err() {
-                break;
+            if let Err(err) = poll_fds(&mut fds) {
+                return (control.lifecycle() != Lifecycle::Ended).then_some(err);
             }
             fds[0].revents() != 0
         };
 
-        if notify_ready && dev.notify.wait().is_err() {
-            break;
+        if notify_ready && let Err(err) = dev.notify.wait() {
+            return (control.lifecycle() != Lifecycle::Ended).then_some(err);
         }
         match control.lifecycle() {
             Lifecycle::Ended => break,

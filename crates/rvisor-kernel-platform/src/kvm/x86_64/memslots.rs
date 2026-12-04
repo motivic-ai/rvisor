@@ -150,6 +150,10 @@ impl MemSlots {
         Ok(id)
     }
 
+    pub(super) fn free_slot_id(&mut self, slot_id: u32) {
+        self.free_slot_ids.push(slot_id);
+    }
+
     fn alloc_gpa(&mut self, len: u64) -> Result<u64, PlatformError> {
         // Align backings of 2 MiB or larger to a 2 MiB GPA boundary so aligned
         // guest mappings can install 2 MiB leaf PDEs (`PDE_PS`) even after
@@ -302,8 +306,8 @@ impl MemSlots {
         counts: &HashMap<u32, u64>,
     ) {
         for (&slot_id, &count) in counts {
-            if let Some(slot) = self.slots.iter_mut().find(|s| s.slot_id == slot_id) {
-                slot.mapped_pages = slot.mapped_pages.saturating_sub(count);
+            if let Some(&idx) = self.slot_id_to_idx.get(&slot_id) {
+                self.slots[idx].mapped_pages = self.slots[idx].mapped_pages.saturating_sub(count);
             }
         }
         self.reclaim_released_slots(vm_fd, registry);
@@ -553,4 +557,72 @@ pub(super) fn unregister_sys_ram_slot(vm_raw: RawFd) {
         KVM_SET_USER_MEMORY_REGION,
         (&raw const clear_sys) as c_long,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_memslots(max_memslots: u32) -> MemSlots {
+        MemSlots::new(max_memslots, true, true, Arc::new(AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn alloc_gpa_aligns_2m_and_splits_lead_gap() {
+        let mut ms = test_memslots(16);
+
+        let small = ms.alloc_gpa(PAGE_SIZE).expect("first 4 KiB alloc");
+        assert_eq!(small, BACKING_GPA_START);
+
+        let huge = ms.alloc_gpa(HUGE_PAGE_SIZE).expect("2 MiB alloc");
+        assert_eq!(huge, BACKING_GPA_START + HUGE_PAGE_SIZE);
+        assert_eq!(
+            ms.free_gpa_ranges,
+            vec![(BACKING_GPA_START + PAGE_SIZE, HUGE_PAGE_SIZE - PAGE_SIZE)]
+        );
+
+        // Next 4 KiB allocation reuses the lead gap left by the 2 MiB alignment.
+        let reused = ms.alloc_gpa(PAGE_SIZE).expect("reuse lead gap");
+        assert_eq!(reused, BACKING_GPA_START + PAGE_SIZE);
+        assert_eq!(
+            ms.free_gpa_ranges,
+            vec![(
+                BACKING_GPA_START + 2 * PAGE_SIZE,
+                HUGE_PAGE_SIZE - 2 * PAGE_SIZE
+            )]
+        );
+    }
+
+    #[test]
+    fn free_gpa_coalesces_both_sides_and_splits_aligned_middle() {
+        let mut ms = test_memslots(16);
+        let a = BACKING_GPA_START;
+        let b = a + PAGE_SIZE;
+        let c = b + 2 * PAGE_SIZE;
+
+        ms.free_gpa(a, PAGE_SIZE);
+        ms.free_gpa(c, PAGE_SIZE);
+        assert_eq!(ms.free_gpa_ranges, vec![(a, PAGE_SIZE), (c, PAGE_SIZE)]);
+
+        // Freeing the middle bridges both neighbors into a single contiguous range.
+        ms.free_gpa(b, 2 * PAGE_SIZE);
+        assert_eq!(ms.free_gpa_ranges, vec![(a, 4 * PAGE_SIZE)]);
+
+        // Freeing zero length is a no-op.
+        ms.free_gpa(a, 0);
+        assert_eq!(ms.free_gpa_ranges, vec![(a, 4 * PAGE_SIZE)]);
+    }
+
+    #[test]
+    fn slot_id_exhaustion_and_recycling() {
+        // Slots 0 and 1 are reserved (System RAM and initial PT slab).
+        let mut ms = test_memslots(4);
+        assert_eq!(ms.alloc_slot_id(), Ok(2));
+        assert_eq!(ms.alloc_slot_id(), Ok(3));
+        assert_eq!(ms.alloc_slot_id(), Err(PlatformError::OutOfMemory));
+
+        ms.free_slot_id(2);
+        assert_eq!(ms.alloc_slot_id(), Ok(2));
+        assert_eq!(ms.alloc_slot_id(), Err(PlatformError::OutOfMemory));
+    }
 }

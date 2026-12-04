@@ -321,3 +321,176 @@ fn restore_preserves_listed_mce_control_msrs() {
     assert_eq!(read_msr(dest_vcpu.as_raw_fd(), MCG_STATUS), expected_status);
     assert_eq!(read_msr(dest_vcpu.as_raw_fd(), MCG_CTL), expected_ctl);
 }
+
+fn build_synthetic_state(
+    vcpu_count: usize,
+    sregs: &KvmSregs,
+    msrs: &[(u32, u64)],
+    xsave_size: usize,
+    tsc_khz_val: u32,
+) -> Vec<u8> {
+    let config = (X86_64VmConfig, vec![X86_64VcpuConfig; vcpu_count]);
+    let mut bytes = STATE_MAGIC.to_vec();
+    let mut cfg = Vec::new();
+    encode_config(&config.0, &config.1, &mut cfg);
+    push_section(&mut bytes, &cfg).unwrap();
+    push_uapi_section(&mut bytes, &KvmClockData::default()).unwrap();
+    push_uapi_section(&mut bytes, &KvmPitState2::default()).unwrap();
+    for chip_id in IRQCHIP_IDS {
+        push_uapi_section(
+            &mut bytes,
+            &KvmIrqchip {
+                chip_id,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    for _ in 0..vcpu_count {
+        push_uapi_section(&mut bytes, &KvmMpState::default()).unwrap();
+        push_uapi_section(&mut bytes, &KvmRegs::default()).unwrap();
+        push_uapi_section(&mut bytes, sregs).unwrap();
+        push_uapi_section(&mut bytes, &KvmXcrs::default()).unwrap();
+        push_section(&mut bytes, &vec![0u8; xsave_size]).unwrap();
+        push_uapi_section(&mut bytes, &KvmLapicState::default()).unwrap();
+        push_uapi_section(&mut bytes, &KvmVcpuEvents::default()).unwrap();
+        push_uapi_section(&mut bytes, &KvmDebugregs::default()).unwrap();
+        let mut msr_sec = Vec::new();
+        msr_sec.extend_from_slice(&(msrs.len() as u32).to_le_bytes());
+        for &(idx, val) in msrs {
+            msr_sec.extend_from_slice(&idx.to_le_bytes());
+            msr_sec.extend_from_slice(&val.to_le_bytes());
+        }
+        push_section(&mut bytes, &msr_sec).unwrap();
+    }
+    push_section(&mut bytes, &tsc_khz_val.to_le_bytes()).unwrap();
+    bytes
+}
+
+#[test]
+fn decode_state_rejects_malformed_blobs() {
+    let config = (X86_64VmConfig, vec![X86_64VcpuConfig]);
+    let expected_msrs = [WALL_CLOCK_NEW, SYSTEM_TIME_NEW];
+    let valid = build_synthetic_state(
+        1,
+        &KvmSregs::default(),
+        &[(WALL_CLOCK_NEW, 0), (SYSTEM_TIME_NEW, 0)],
+        KVM_XSAVE_MAX_SIZE,
+        2_000_000,
+    );
+    assert!(decode_state(&valid, &config, KVM_XSAVE_MAX_SIZE, &expected_msrs).is_ok());
+
+    // Bad magic.
+    let mut bad_magic = valid.clone();
+    bad_magic[0] ^= 0xff;
+    assert_eq!(
+        decode_state(&bad_magic, &config, KVM_XSAVE_MAX_SIZE, &expected_msrs).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+
+    // Config mismatch (blob has 2 vCPUs, caller expects 1).
+    let two_vcpu = build_synthetic_state(
+        2,
+        &KvmSregs::default(),
+        &[(WALL_CLOCK_NEW, 0), (SYSTEM_TIME_NEW, 0)],
+        KVM_XSAVE_MAX_SIZE,
+        2_000_000,
+    );
+    assert_eq!(
+        decode_state(&two_vcpu, &config, KVM_XSAVE_MAX_SIZE, &expected_msrs).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+
+    // Wrong XSAVE size.
+    assert_eq!(
+        decode_state(&valid, &config, KVM_XSAVE_MAX_SIZE + 64, &expected_msrs).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+
+    // Wrong MSR count.
+    assert_eq!(
+        decode_state(&valid, &config, KVM_XSAVE_MAX_SIZE, &[WALL_CLOCK_NEW]).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+
+    // Wrong MSR index ordering.
+    assert_eq!(
+        decode_state(
+            &valid,
+            &config,
+            KVM_XSAVE_MAX_SIZE,
+            &[SYSTEM_TIME_NEW, WALL_CLOCK_NEW],
+        )
+        .err(),
+        Some(PlatformError::InvalidArgument)
+    );
+
+    // Trailing bytes.
+    let mut with_trailing = valid.clone();
+    with_trailing.push(0);
+    assert_eq!(
+        decode_state(&with_trailing, &config, KVM_XSAVE_MAX_SIZE, &expected_msrs).err(),
+        Some(PlatformError::InvalidArgument)
+    );
+
+    // Truncated blob.
+    assert_eq!(
+        decode_state(
+            &valid[..valid.len() - 1],
+            &config,
+            KVM_XSAVE_MAX_SIZE,
+            &expected_msrs,
+        )
+        .err(),
+        Some(PlatformError::InvalidArgument)
+    );
+}
+
+#[test]
+fn restore_guest_ranges_reports_pae_and_pvclock_pages() {
+    use super::super::machine::{CR0_PG, CR4_PAE, EFER_LMA};
+
+    let config = (X86_64VmConfig, vec![X86_64VcpuConfig]);
+    let msr_list = [WALL_CLOCK_NEW, SYSTEM_TIME_NEW];
+    let view = super::super::machine_view::encode(&mut [], &msr_list, KVM_XSAVE_MAX_SIZE as u32);
+
+    // Legacy PAE paging + enabled wall clock + in-page system time.
+    let pae_sregs = KvmSregs {
+        cr0: CR0_PG,
+        cr4: CR4_PAE,
+        efer: 0,
+        cr3: 0x2000 | 0x1f,
+        ..KvmSregs::default()
+    };
+    let state = build_synthetic_state(
+        1,
+        &pae_sregs,
+        &[(WALL_CLOCK_NEW, 0x3000), (SYSTEM_TIME_NEW, 0x4000 | 1)],
+        KVM_XSAVE_MAX_SIZE,
+        2_000_000,
+    );
+    assert_eq!(
+        X86_64::restore_guest_ranges(&config, &view, &state),
+        Ok(vec![(0x2000, 32), (0x3000, 12), (0x4000, 32)])
+    );
+
+    // Long mode (EFER.LMA set), wall clock zero, system time straddling page boundary -> empty.
+    let lm_sregs = KvmSregs {
+        cr0: CR0_PG,
+        cr4: CR4_PAE,
+        efer: EFER_LMA,
+        cr3: 0x2000,
+        ..KvmSregs::default()
+    };
+    let state_empty = build_synthetic_state(
+        1,
+        &lm_sregs,
+        &[(WALL_CLOCK_NEW, 0), (SYSTEM_TIME_NEW, 0x4ff0 | 1)],
+        KVM_XSAVE_MAX_SIZE,
+        2_000_000,
+    );
+    assert_eq!(
+        X86_64::restore_guest_ranges(&config, &view, &state_empty),
+        Ok(Vec::new())
+    );
+}

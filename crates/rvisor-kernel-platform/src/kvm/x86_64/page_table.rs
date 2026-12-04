@@ -122,13 +122,15 @@ impl PageTableArena {
         Ok(())
     }
 
-    pub(super) fn alloc_page<F>(
+    pub(super) fn alloc_page<F, G>(
         &mut self,
         vm_fd: RawFd,
         alloc_slot: F,
+        free_slot: G,
     ) -> Result<PtPage, PlatformError>
     where
         F: FnOnce() -> Result<u32, PlatformError>,
+        G: FnOnce(u32),
     {
         if let Some(page) = self.free_list.pop() {
             // SAFETY: `page.host_base` is a 4 KiB page owned by an active arena slab.
@@ -150,7 +152,10 @@ impl PageTableArena {
         }
 
         let new_slot = alloc_slot()?;
-        self.add_slab(vm_fd, new_slot)?;
+        if let Err(err) = self.add_slab(vm_fd, new_slot) {
+            free_slot(new_slot);
+            return Err(err);
+        }
         let slab = self.slabs.last_mut().expect("slab just pushed");
         let off = slab.next_offset;
         slab.next_offset += PAGE_SIZE_USIZE;
@@ -234,9 +239,10 @@ pub(super) fn build_kernel_pt_subtree(
     vm_fd: RawFd,
 ) -> Result<u64, PlatformError> {
     let dummy_slot = || Err(PlatformError::OutOfMemory);
-    let pdpt = arena.alloc_page(vm_fd, dummy_slot)?;
-    let pd = arena.alloc_page(vm_fd, dummy_slot)?;
-    let pt = arena.alloc_page(vm_fd, dummy_slot)?;
+    let noop_free = |_| {};
+    let pdpt = arena.alloc_page(vm_fd, dummy_slot, noop_free)?;
+    let pd = arena.alloc_page(vm_fd, dummy_slot, noop_free)?;
+    let pt = arena.alloc_page(vm_fd, dummy_slot, noop_free)?;
 
     // Page 0: IDT (supervisor RO, NX)
     arena.pte_store(
@@ -310,15 +316,17 @@ pub(super) const fn is_huge_pde(pde: u64) -> bool {
 }
 
 /// Walk `PML4 -> PDPT -> PD` allocating missing intermediate tables.
-pub(super) fn ensure_pd_for_va<F>(
+pub(super) fn ensure_pd_for_va<F, G>(
     arena: &mut PageTableArena,
     vm_fd: RawFd,
     pml4_host: usize,
     va: u64,
     alloc_slot: &mut F,
+    free_slot: &mut G,
 ) -> Result<usize, PlatformError>
 where
     F: FnMut() -> Result<u32, PlatformError>,
+    G: FnMut(u32),
 {
     let indices = [((va >> 39) & 0x1ff) as usize, ((va >> 30) & 0x1ff) as usize];
     let mut table_host = pml4_host;
@@ -330,7 +338,7 @@ where
                 .gpa_to_host(child_gpa)
                 .ok_or(PlatformError::Backend(EFAULT))?;
         } else {
-            let child = arena.alloc_page(vm_fd, &mut *alloc_slot)?;
+            let child = arena.alloc_page(vm_fd, &mut *alloc_slot, &mut *free_slot)?;
             let new_entry = child.gpa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
             arena.pte_store(table_host, idx, new_entry, Ordering::Release);
             table_host = child.host_base;
@@ -361,17 +369,19 @@ pub(super) fn find_pd_for_va(arena: &PageTableArena, pml4_host: usize, va: u64) 
 /// `Ordering::Release`. When `(pde & PTE_PRESENT) != 0`, callers MUST hold a
 /// [`super::vcpu::SpaceQuiesceGuard`] before publishing so no vCPU can observe a live
 /// `PS: 1 -> 0` transition and incur an x86-64 TLB multihit.
-pub(super) fn prepare_split_huge_pde<F>(
+pub(super) fn prepare_split_huge_pde<F, G>(
     arena: &mut PageTableArena,
     vm_fd: RawFd,
     pde: u64,
     alloc_slot: &mut F,
+    free_slot: &mut G,
 ) -> Result<PtPage, PlatformError>
 where
     F: FnMut() -> Result<u32, PlatformError>,
+    G: FnMut(u32),
 {
     debug_assert!(is_huge_pde(pde));
-    let pt = arena.alloc_page(vm_fd, &mut *alloc_slot)?;
+    let pt = arena.alloc_page(vm_fd, &mut *alloc_slot, &mut *free_slot)?;
     let base_gpa = pde & PDE_HUGE_ADDR_MASK;
     let leaf_flags = pde & LEAF_PRESERVE_MASK;
     for i in 0..512usize {
@@ -516,3 +526,7 @@ pub(super) fn collect_user_pt_stats(arena: &PageTableArena, pml4: PtPage) -> Kvm
     }
     stats
 }
+
+#[cfg(test)]
+#[path = "page_table_test.rs"]
+mod tests;

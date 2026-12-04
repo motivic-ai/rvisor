@@ -772,3 +772,52 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_ranges_sorts_and_merges_adjacent() {
+        let ps = 4096u64;
+        assert_eq!(normalize_ranges(&[], 16 * ps, ps), Ok(Vec::new()));
+        assert_eq!(
+            normalize_ranges(&[(2 * ps, 2 * ps), (0, 2 * ps), (6 * ps, ps)], 16 * ps, ps),
+            Ok(vec![(0, 4 * ps), (6 * ps, ps)])
+        );
+    }
+
+    #[test]
+    fn normalize_ranges_rejects_overlap_overflow_and_misalignment() {
+        let ps = 4096u64;
+        // Overlapping ranges.
+        assert_eq!(
+            normalize_ranges(&[(0, 2 * ps), (ps, 2 * ps)], 16 * ps, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        // Zero length.
+        assert_eq!(
+            normalize_ranges(&[(0, 0)], 16 * ps, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        // Unaligned offset or length.
+        assert_eq!(
+            normalize_ranges(&[(128, ps)], 16 * ps, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        assert_eq!(
+            normalize_ranges(&[(0, ps + 1)], 16 * ps, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        // Overflow in `off + len`.
+        assert_eq!(
+            normalize_ranges(&[(u64::MAX - ps + 1, ps)], u64::MAX, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+        // Past region_len.
+        assert_eq!(
+            normalize_ranges(&[(15 * ps, 2 * ps)], 16 * ps, ps),
+            Err(PlatformError::InvalidArgument)
+        );
+    }
+}

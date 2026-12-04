@@ -100,13 +100,18 @@ pub(super) fn validate_restore_inputs<'a, A: VividArch>(
         });
     }
 
+    // Match `GuestMemory::check_range`, which accepts both RAM and mapped device regions.
+    let mut accessible_regions = Vec::with_capacity(regions.len() + placed.len());
+    accessible_regions.extend_from_slice(&regions);
+    accessible_regions.extend_from_slice(&placed);
+
     let transports = &decoded.devices.transports;
     let mut next_transport = 0;
     validate_next_transport(
         transports,
         &mut next_transport,
         &console_dev,
-        &regions,
+        &accessible_regions,
         "missing console transport state",
     )?;
     if let Some(block_dev) = config.root_disk.as_ref() {
@@ -114,7 +119,7 @@ pub(super) fn validate_restore_inputs<'a, A: VividArch>(
             transports,
             &mut next_transport,
             block_dev,
-            &regions,
+            &accessible_regions,
             "missing block transport state",
         )?;
     }
@@ -130,7 +135,7 @@ pub(super) fn validate_restore_inputs<'a, A: VividArch>(
                 transports,
                 &mut next_transport,
                 &agent_dev,
-                &regions,
+                &accessible_regions,
                 "missing agent channel transport state",
             )?;
             Some((agent_dev, peer))
@@ -142,7 +147,7 @@ pub(super) fn validate_restore_inputs<'a, A: VividArch>(
             transports,
             &mut next_transport,
             disk,
-            &regions,
+            &accessible_regions,
             "missing extra disk transport state",
         )?;
     }
@@ -152,7 +157,7 @@ pub(super) fn validate_restore_inputs<'a, A: VividArch>(
             transports,
             &mut next_transport,
             &pmem,
-            &regions,
+            &accessible_regions,
             "missing mapped device transport state",
         )?;
     }
@@ -161,7 +166,7 @@ pub(super) fn validate_restore_inputs<'a, A: VividArch>(
             transports,
             &mut next_transport,
             net_dev,
-            &regions,
+            &accessible_regions,
             "missing net transport state",
         )?;
     }
@@ -222,13 +227,19 @@ pub(super) fn touched_pages_for_regions(
     let mut pages = Vec::new();
     let mut image_base = 0;
     for &(base, len) in regions {
+        let region_start = base.raw();
+        let region_end = region_start.saturating_add(len);
         for &(addr, width) in accesses {
-            if width == 0 {
+            if width == 0 || len == 0 {
                 continue;
             }
-            if let Some(off) = addr.checked_sub(base.raw()).filter(|&off| off < len) {
-                let last = off + width.min(len - off) - 1;
-                pages.extend((off / page..=last / page).map(|p| image_base + p * page));
+            let access_end = addr.saturating_add(width);
+            let overlap_start = addr.max(region_start);
+            let overlap_end = access_end.min(region_end);
+            if overlap_start < overlap_end {
+                let first_off = overlap_start - region_start;
+                let last_off = overlap_end - region_start - 1;
+                pages.extend((first_off / page..=last_off / page).map(|p| image_base + p * page));
             }
         }
         image_base += len;
@@ -256,3 +267,7 @@ pub(super) fn io_error_to_platform(err: &io::Error) -> PlatformError {
         _ => PlatformError::Backend(5), // EIO
     }
 }
+
+#[cfg(test)]
+#[path = "restore_test.rs"]
+mod tests;

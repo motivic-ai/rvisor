@@ -59,12 +59,12 @@ pub const VDSO_PAGE_SIZE: usize = 4096;
 /// Page index of `vvar` relative to `layout.sigreturn_trampoline_page` inside `vdso_reserved`.
 ///
 /// Page 0 is the signal-return trampoline and Page 1 is an unmapped guard page.
-pub const VDSO_VVAR_PAGE_OFFSET: u64 = 2;
+pub use rvisor_kernel_arch::layout::VDSO_VVAR_PAGE_OFFSET;
 
 /// Page index of the vDSO ELF64 image relative to `layout.sigreturn_trampoline_page`.
 ///
 /// Always sits immediately after `vvar` (`vdso - vvar == page_size`).
-pub const VDSO_CODE_PAGE_OFFSET: u64 = 3;
+pub use rvisor_kernel_arch::layout::VDSO_CODE_PAGE_OFFSET;
 
 /// Largest deviation from the measured counter frequency that
 /// [`VvarUpdater::recalibrate_tracking`] publishes (Linux NTP's `MAXFREQ`).
@@ -96,33 +96,13 @@ pub const SAMPLE_MAX_NS: u64 = 20_000;
 /// Compute the fixed guest virtual address of the `vvar` page for `layout`,
 /// returning `None` if `layout.vdso_reserved` is too small to contain it.
 pub const fn vvar_page_for_layout(layout: &AddressSpaceLayout) -> Option<u64> {
-    let Some(offset) = layout.page_size.checked_mul(VDSO_VVAR_PAGE_OFFSET) else {
-        return None;
-    };
-    let Some(addr) = layout.sigreturn_trampoline_page.checked_add(offset) else {
-        return None;
-    };
-    if layout.vdso_reserved.contains_range(addr, layout.page_size) {
-        Some(addr)
-    } else {
-        None
-    }
+    layout.vvar_page()
 }
 
 /// Compute the fixed guest virtual address of the vDSO ELF64 page (`AT_SYSINFO_EHDR`)
 /// for `layout`, returning `None` if `layout.vdso_reserved` is too small to contain it.
 pub const fn vdso_page_for_layout(layout: &AddressSpaceLayout) -> Option<u64> {
-    let Some(offset) = layout.page_size.checked_mul(VDSO_CODE_PAGE_OFFSET) else {
-        return None;
-    };
-    let Some(addr) = layout.sigreturn_trampoline_page.checked_add(offset) else {
-        return None;
-    };
-    if layout.vdso_reserved.contains_range(addr, layout.page_size) {
-        Some(addr)
-    } else {
-        None
-    }
+    layout.vdso_page()
 }
 
 /// `(vvar_va, vdso_va, image)` of the vDSO a warden maps into guests on this host,
@@ -222,7 +202,7 @@ impl std::error::Error for VdsoInstallError {}
 
 /// Shared, zero-padding `vvar` data block mapped read-only into guests at `vvar` offset `0`.
 ///
-/// Shared across `arm64` and future `x86_64` vDSOs so calibration, monotonic clamping,
+/// Shared across `arm64` and `x86_64` vDSOs so calibration, monotonic clamping,
 /// clone generation tracking, and cross-platform tests share one ABI.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[repr(C, align(64))]
@@ -231,7 +211,7 @@ pub struct VvarData {
     pub seq: u32,
     /// Explicit padding to keep all 64-bit fields naturally aligned with zero implicit padding.
     pub _pad0: u32,
-    /// Counter reading (`CNTVCT_EL0` on arm64) at last calibration.
+    /// Counter reading (`CNTVCT_EL0` on arm64, `RDTSC` on x86-64) at last calibration.
     pub cntvct_base: u64,
     /// Clamped `CLOCK_MONOTONIC` nanoseconds at `cntvct_base`.
     pub mono_base_ns: u64,
@@ -241,7 +221,7 @@ pub struct VvarData {
     pub mult: u32,
     /// Fixed-point right-shift exponent (`1 <= shift <= 63`).
     pub shift: u32,
-    /// Counter frequency in Hz (`CNTFRQ_EL0` on arm64).
+    /// Counter frequency in Hz (`CNTFRQ_EL0` on arm64, calibrated TSC rate on x86-64).
     pub cntfrq_hz: u64,
     /// Monotonic sandbox clone/restore generation counter (for guest RNG reseeding / epoch).
     pub clone_generation: u64,
@@ -270,7 +250,7 @@ impl VvarData {
     /// Compute `CLOCK_MONOTONIC` nanoseconds at `raw_counter` using the saturating-delta
     /// fixed-point formula mirrored by the guest vDSO.
     ///
-    /// Note: this Rust helper saturates at `u64::MAX`, whereas the AArch64 vDSO uses
+    /// Note: this Rust helper saturates at `u64::MAX`, whereas the guest vDSO uses
     /// 64-bit wrapping `add` (identical for all timestamps up to `u64::MAX` ns, i.e.
     /// ~584 years of monotonic uptime / Unix epoch year 2554).
     #[inline]
@@ -283,7 +263,7 @@ impl VvarData {
     /// Compute `CLOCK_REALTIME` nanoseconds at `raw_counter` using the saturating-delta
     /// fixed-point formula mirrored by the guest vDSO.
     ///
-    /// Note: this Rust helper saturates at `u64::MAX`, whereas the AArch64 vDSO uses
+    /// Note: this Rust helper saturates at `u64::MAX`, whereas the guest vDSO uses
     /// 64-bit wrapping `add` (identical for all Unix timestamps prior to year 2554).
     #[inline]
     pub const fn realtime_at(&self, raw_counter: u64) -> u64 {
@@ -608,7 +588,7 @@ impl VvarUpdater {
 
     /// Reattach a [`VvarUpdater`] to an already-populated [`VvarData`] slot on the
     /// **same host** (for example during a live warden upgrade where the hardware counter
-    /// domain `CNTVCT_EL0` / `CNTFRQ_EL0` is unchanged).
+    /// domain is unchanged).
     ///
     /// For cross-host snapshot restore (where the destination host's counter origin or
     /// frequency may differ), use [`Self::from_restored_raw`] instead.
@@ -650,7 +630,7 @@ impl VvarUpdater {
     /// the destination host calls [`Self::calibrate`] or `calibrate_from_host`.
     ///
     /// This guarantees that the source host's `cntvct_base` is NEVER subtracted from the
-    /// destination host's `CNTVCT_EL0` (preventing multi-day/year forward clock jumps or
+    /// destination host's hardware counter (preventing multi-day/year forward clock jumps or
     /// backward dips across host migrations).
     ///
     /// # Safety
@@ -783,7 +763,7 @@ impl VvarUpdater {
     /// using the source host's `raw_counter` right before capturing a sandbox snapshot.
     ///
     /// Call this on the source host after pausing guest vCPUs and before copying guest memory,
-    /// so that a subsequent restore onto a host with a lower `CNTVCT_EL0` or lower host
+    /// so that a subsequent restore onto a host with a lower hardware counter or lower host
     /// `CLOCK_MONOTONIC` (via [`Self::from_restored_raw`] + [`Self::calibrate`]) can never
     /// observe monotonic time step backward. Keeps `(mult, shift, cntfrq_hz)` intact so
     /// resuming the same sandbox on the source host continues at full vDSO speed.
@@ -1226,10 +1206,32 @@ impl VvarUpdater {
         )
     }
 
-    /// [`Self::fall_back_with`] on `RDTSC`.
+    /// [`Self::fall_back_with`] on `RDTSC` (or [`Self::set_fallback_required`] when
+    /// invariant userspace TSC is unavailable so `rdtsc` is not executed).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn fall_back_from_host(&mut self, raise_syscall_clock: impl FnOnce(u64)) -> VvarData {
-        self.fall_back_with(x86_64::read_tsc, raise_syscall_clock)
+        self.fall_back_from_host_with_tsc(
+            x86_64::has_invariant_tsc(),
+            x86_64::read_tsc,
+            raise_syscall_clock,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn fall_back_from_host_with_tsc<FRead>(
+        &mut self,
+        invariant_tsc: bool,
+        read_tsc_fn: FRead,
+        raise_syscall_clock: impl FnOnce(u64),
+    ) -> VvarData
+    where
+        FRead: FnOnce() -> u64,
+    {
+        if invariant_tsc {
+            self.fall_back_with(read_tsc_fn, raise_syscall_clock)
+        } else {
+            self.set_fallback_required()
+        }
     }
 
     /// Hosts without a wired vDSO counter are always in syscall-fallback mode.

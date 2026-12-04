@@ -134,6 +134,12 @@ impl KvmPlatform {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .alloc_slot_id()
                 };
+                let mut free_slot = |slot_id| {
+                    self.memslots
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .free_slot_id(slot_id);
+                };
 
                 let mut slot_acc = SlotCountAcc::new(&self.memslots);
                 let mut retired_pts = Vec::new();
@@ -145,14 +151,20 @@ impl KvmPlatform {
 
                 while off < at.len {
                     let va = at.start + off;
-                    let pd_host =
-                        match ensure_pd_for_va(arena, vm_raw, pml4_host, va, &mut alloc_slot) {
-                            Ok(h) => h,
-                            Err(e) => {
-                                res = Err(e);
-                                break;
-                            }
-                        };
+                    let pd_host = match ensure_pd_for_va(
+                        arena,
+                        vm_raw,
+                        pml4_host,
+                        va,
+                        &mut alloc_slot,
+                        &mut free_slot,
+                    ) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    };
                     let pd_idx = ((va >> 21) & 0x1ff) as usize;
                     let remaining = at.len - off;
                     let gpa = slot_gpa_base + run.offset + off;
@@ -216,7 +228,13 @@ impl KvmPlatform {
                             });
                             overwrote_present = true;
                         }
-                        match prepare_split_huge_pde(arena, vm_raw, pde, &mut alloc_slot) {
+                        match prepare_split_huge_pde(
+                            arena,
+                            vm_raw,
+                            pde,
+                            &mut alloc_slot,
+                            &mut free_slot,
+                        ) {
                             Ok(pt) => {
                                 pending_split_pt = Some(pt);
                                 pt.host_base
@@ -235,7 +253,7 @@ impl KvmPlatform {
                             }
                         }
                     } else {
-                        match arena.alloc_page(vm_raw, alloc_slot) {
+                        match arena.alloc_page(vm_raw, alloc_slot, free_slot) {
                             Ok(child) => {
                                 let new_entry = child.gpa | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
                                 arena.pte_store(pd_host, pd_idx, new_entry, Ordering::Release);
@@ -390,6 +408,12 @@ impl KvmPlatform {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .alloc_slot_id()
             };
+            let mut free_slot = |slot_id| {
+                self.memslots
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .free_slot_id(slot_id);
+            };
 
             let mut quiesce_guard: Option<SpaceQuiesceGuard> = None;
             let mut needs_shootdown = false;
@@ -431,6 +455,7 @@ impl KvmPlatform {
                                     vm_raw,
                                     pde,
                                     &mut alloc_slot,
+                                    &mut free_slot,
                                 ) {
                                     Ok(pt) => pt,
                                     Err(e) => {
@@ -529,6 +554,12 @@ impl KvmPlatform {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .alloc_slot_id()
             };
+            let mut free_slot = |slot_id| {
+                self.memslots
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .free_slot_id(slot_id);
+            };
 
             let mut slot_acc = SlotCountAcc::new(&self.memslots);
             let mut retired_pts = Vec::new();
@@ -568,6 +599,7 @@ impl KvmPlatform {
                                     vm_raw,
                                     pde,
                                     &mut alloc_slot,
+                                    &mut free_slot,
                                 ) {
                                     Ok(pt) => pt,
                                     Err(e) => {
