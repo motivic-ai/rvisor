@@ -329,6 +329,9 @@ pub struct GpuBrokerHandle {
     /// Initial live tracked VRAM exposure bytes at broker launch (`0` until live
     /// guest allocations are reported via `WorkerShared::update_job_gpu_bytes`).
     pub initial_gpu_bytes: u64,
+    /// Total device memory (MiB) across assigned GPU slots when reported by host
+    /// inventory (`0` if any assigned slot did not report VRAM, e.g. under a stub).
+    pub total_gpu_vram_mib: u64,
 }
 
 /// Result of cleaning up one orphaned broker record during worker restart reconciliation.
@@ -794,6 +797,8 @@ impl GpuBrokerManager {
 
         let mut seen_minors = HashSet::new();
         let mut nvidia_gpus = Vec::new();
+        let mut total_gpu_vram_mib: u64 = 0;
+        let mut all_vram_known = !slots.is_empty();
         for slot in slots {
             if !seen_minors.insert(slot.host_minor) {
                 continue;
@@ -808,7 +813,19 @@ impl GpuBrokerManager {
                         format!("no GPU with minor {}", slot.host_minor),
                     ))
                 })?;
+            match gpu.vram_bytes {
+                Some(bytes) if bytes > 0 => {
+                    total_gpu_vram_mib =
+                        total_gpu_vram_mib.saturating_add(bytes.div_ceil(1024 * 1024));
+                }
+                _ => {
+                    all_vram_known = false;
+                }
+            }
             nvidia_gpus.push(format_nvidia_gpu_flag(gpu, slot)?);
+        }
+        if !all_vram_known {
+            total_gpu_vram_mib = 0;
         }
 
         let is_checkpointable = slots
@@ -910,6 +927,7 @@ impl GpuBrokerManager {
             warden_flags,
             is_checkpointable,
             initial_gpu_bytes: 0,
+            total_gpu_vram_mib,
         })
     }
 

@@ -1218,6 +1218,7 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
             .gpu_cleanup
             .register_gpuio_broker(spec.item.job_id, handle.socket_path.clone());
         shared.set_job_checkpointable(spec.item.job_id, handle.is_checkpointable);
+        shared.set_job_gpu_vram_mib(spec.item.job_id, handle.total_gpu_vram_mib);
         shared.update_job_gpu_bytes(spec.item.job_id, handle.initial_gpu_bytes);
         gpu_warden_args = handle.warden_flags.to_args();
         gpu_slots = Some(slots);
@@ -1277,6 +1278,10 @@ fn run_fresh_supervisor(shared: Arc<WorkerShared>, mut spec: FreshLaunchSpec) {
                             shared.set_job_checkpointable(
                                 spec.item.job_id,
                                 new_handle.is_checkpointable,
+                            );
+                            shared.set_job_gpu_vram_mib(
+                                spec.item.job_id,
+                                new_handle.total_gpu_vram_mib,
                             );
                             shared.update_job_gpu_bytes(
                                 spec.item.job_id,

@@ -61,6 +61,10 @@ const DEFAULT_MAX_OPEN_FDS: u32 = 1024;
 const DEFAULT_EGRESS_KBPS: u32 = 0;
 pub(crate) const DEFAULT_DEADLINE_OFFSET_MS: u64 = 300_000;
 pub(crate) const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
+/// Default wait-ready timeout for resuming/restoring a GPU sandbox from a snapshot
+/// manifest when the caller omits `wait_timeout_ms` and the server uses the default
+/// CPU wait timeout (Issue #1951; matches the warden's 180 s GPU resume stall limit).
+const GPU_RESUME_WAIT_TIMEOUT_MS: u64 = 180_000;
 pub(crate) const DEFAULT_TERMINATE_GRACE_MS: u32 = 5_000;
 const TERMINATE_PLACE_SLICE_MS: u64 = 500;
 const TERMINATE_NOT_FOUND_RETRY_MS: u64 = 2_000;
@@ -1943,10 +1947,24 @@ fn create_sandbox(
         .and_then(|q| q.create_request)
         .map_or(parsed.spec_digest, |r| r.spec_digest);
 
+    let effective_gpu_count = verified_dedup_status
+        .as_ref()
+        .and_then(|q| q.create_request)
+        .map_or(job_req.gpu_count, |r| r.gpu_count);
+    let has_manifest = job_req.manifest_digest != [0; 32]
+        || fork_of.is_some()
+        || verified_dedup_status
+            .as_ref()
+            .and_then(|q| q.create_request)
+            .is_some_and(|r| r.manifest_digest != [0; 32]);
     let wait_ready = stream_shell || parsed.wait_ready.unwrap_or(false);
-    let wait_timeout_ms = parsed
-        .wait_timeout_ms
-        .unwrap_or(state.default_wait_timeout_ms);
+    let wait_timeout_ms = parsed.wait_timeout_ms.unwrap_or_else(|| {
+        default_wait_ready_timeout_ms(
+            state.default_wait_timeout_ms,
+            effective_gpu_count,
+            has_manifest,
+        )
+    });
 
     if wait_ready {
         let ready_status =
@@ -2550,9 +2568,33 @@ pub(crate) fn snapshot_error_response(
     }
 }
 
-/// Time a worker may take to answer a snapshot: the warden's snapshot timeout plus a stop's
-/// exit wait, with headroom.
+/// Time a worker may take to answer a CPU-only snapshot: the warden's 30 s snapshot
+/// timeout plus a stop's exit wait, with headroom.
 const SNAPSHOT_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Time a worker may take to answer a GPU snapshot: the worker's 210 s maximum GPU
+/// snapshot timeout plus 15 s stop/RPC headroom (Issue #1951).
+const GPU_SNAPSHOT_RPC_TIMEOUT: Duration = Duration::from_secs(225);
+
+fn snapshot_rpc_timeout(create_request: Option<&JobCreateRequest>) -> Duration {
+    if create_request.is_some_and(|r| r.gpu_count > 0) {
+        GPU_SNAPSHOT_RPC_TIMEOUT
+    } else {
+        SNAPSHOT_RPC_TIMEOUT
+    }
+}
+
+fn default_wait_ready_timeout_ms(
+    configured_default_ms: u64,
+    gpu_count: u16,
+    has_manifest: bool,
+) -> u64 {
+    if gpu_count > 0 && has_manifest && configured_default_ms == DEFAULT_WAIT_TIMEOUT_MS {
+        GPU_RESUME_WAIT_TIMEOUT_MS
+    } else {
+        configured_default_ms
+    }
+}
 
 pub(crate) struct SnapshotOk {
     pub(crate) manifest: BlobId,
@@ -2704,10 +2746,11 @@ fn snapshot_job(
         mode,
         parts: SnapshotParts::FS_AND_MEMORY,
     };
+    let rpc_timeout = snapshot_rpc_timeout(q.create_request.as_ref());
     let resp = send_snapshot_request(
         &worker.listen_addr,
         req,
-        SNAPSHOT_RPC_TIMEOUT,
+        rpc_timeout,
         state.peer_key.as_ref(),
         state.worker_mtls.as_deref(),
     )
@@ -4823,5 +4866,65 @@ mod tests {
         assert_eq!(applied.manifest_digest, [0xBB; 32]);
         assert_eq!(applied.affinity_hint.worker_id, 5);
         assert_eq!(applied.expected_incarnation, 1);
+    }
+
+    #[test]
+    fn gpu_snapshot_and_resume_wait_timeouts_scale_while_cpu_defaults_stay_unchanged() {
+        let mut cpu_req = JobCreateRequest {
+            record_version: RECORD_VERSION,
+            blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
+            kind: JobKind::Sandbox,
+            runtime: JobRuntime::Rvisor,
+            shape_class: 0,
+            tenant_id: 1,
+            request_id: [1; 16],
+            manifest_digest: [0; 32],
+            spec_digest: [0; 32],
+            cpu_millis: 1000,
+            memory_mib: 512,
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
+            deadline_unix_ms: u64::MAX,
+            flags: CreateFlags::new(
+                CreateMode::Create,
+                JobTier::OnDemand,
+                PreemptionOutcome::Move,
+                false,
+            ),
+            policy_id: 0,
+            affinity_hint: AffinityHint::default(),
+            job_id: JobId::ZERO,
+            batch_start_deadline_unix_ms: 0,
+            expected_incarnation: 0,
+            environment_id: 0,
+            mesh_ids: [0; 4],
+            attribution_id: [0; 16],
+            origin_request_id: [0; 16],
+        };
+        assert_eq!(snapshot_rpc_timeout(None), SNAPSHOT_RPC_TIMEOUT);
+        assert_eq!(snapshot_rpc_timeout(Some(&cpu_req)), SNAPSHOT_RPC_TIMEOUT);
+
+        cpu_req.gpu_count = 1;
+        assert_eq!(
+            snapshot_rpc_timeout(Some(&cpu_req)),
+            GPU_SNAPSHOT_RPC_TIMEOUT
+        );
+
+        // CPU create/resume and fresh GPU create keep the 10 s default wait.
+        assert_eq!(
+            default_wait_ready_timeout_ms(DEFAULT_WAIT_TIMEOUT_MS, 0, true),
+            DEFAULT_WAIT_TIMEOUT_MS
+        );
+        assert_eq!(
+            default_wait_ready_timeout_ms(DEFAULT_WAIT_TIMEOUT_MS, 1, false),
+            DEFAULT_WAIT_TIMEOUT_MS
+        );
+        // GPU manifest restore/resume raises the default wait to 180 s when un-overridden.
+        assert_eq!(
+            default_wait_ready_timeout_ms(DEFAULT_WAIT_TIMEOUT_MS, 1, true),
+            GPU_RESUME_WAIT_TIMEOUT_MS
+        );
+        // An explicit server override (e.g. test config) is respected.
+        assert_eq!(default_wait_ready_timeout_ms(500, 1, true), 500);
     }
 }
