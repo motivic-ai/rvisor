@@ -5962,7 +5962,7 @@ fn parked_write_read_index_can_split_a_two_record_proposal() {
 }
 
 #[test]
-fn delete_by_follower_handle_after_a_timed_out_create_reports_absent_until_recovery() {
+fn delete_by_follower_handle_after_a_timed_out_create_deletes_the_committed_object() {
     let (cl, leader, followers) = cluster_with_short_write_wait("delete-after-create-timeout");
     let replica = &cl.replicas[&leader];
     let mut publisher = replica.client();
@@ -5993,13 +5993,15 @@ fn delete_by_follower_handle_after_a_timed_out_create_reports_absent_until_recov
         .service()
         .recover_leadership()
         .unwrap();
-    let opened = publisher
-        .open_object("late", "dict", Some(ObjectKind::Dict))
-        .unwrap();
+    let reopened = publisher.open_object("late", "dict", Some(ObjectKind::Dict));
     assert_eq!(replica.raft.leader_term(), term);
     assert_eq!(
-        (deleted, committed, after_delete, opened.object_id),
-        (false, before + 1, committed, id)
+        (deleted, committed, after_delete),
+        (true, before + 1, committed + 1)
+    );
+    assert!(
+        matches!(reopened, Err(DataError::NotFound(_))),
+        "deleted object must stay absent after recovery, got {reopened:?}"
     );
 }
 
