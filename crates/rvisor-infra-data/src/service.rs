@@ -3788,6 +3788,9 @@ impl DataService {
         object_id: u64,
         opcode: Opcode,
     ) -> Result<Arc<ObjectEntry>, DataError> {
+        if let Caller::Job(grant) = caller {
+            self.check_expiry(grant.grant().job_id, grant.grant().not_after_unix_ms)?;
+        }
         let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = cat.by_id.get(&object_id) else {
             return Err(DataError::NotFound(format!("object {object_id} not found")));
@@ -3801,7 +3804,12 @@ impl DataService {
         let entry = Arc::clone(entry);
         drop(cat);
         if let Caller::Job(grant) = caller {
-            self.check_granted_object(grant, opcode, &entry.meta)?;
+            grant.check_object_permission(
+                opcode,
+                entry.meta.object_id,
+                entry.meta.kind,
+                &entry.meta.namespace,
+            )?;
             let raised_at = grant.raised_at();
             if entry.settled_through.load(Ordering::Acquire) < raised_at {
                 self.settle_before(&entry, raised_at)?;
@@ -4068,16 +4076,6 @@ impl DataService {
             )));
         }
         Ok(())
-    }
-
-    fn check_granted_object(
-        &self,
-        grant: &JobGrant,
-        opcode: Opcode,
-        meta: &ObjectMeta,
-    ) -> Result<(), DataError> {
-        self.check_expiry(grant.grant().job_id, grant.grant().not_after_unix_ms)?;
-        grant.check_object_permission(opcode, meta.object_id, meta.kind, &meta.namespace)
     }
 
     fn lookup_object_kind(
@@ -6881,6 +6879,9 @@ impl DataService {
         expected_kind: Option<ObjectKind>,
         out: &mut BinWriter,
     ) -> Result<(), DataError> {
+        if let Caller::Job(grant) = caller {
+            self.check_expiry(grant.grant().job_id, grant.grant().not_after_unix_ms)?;
+        }
         let not_found = || DataError::NotFound(format!("object '{namespace}/{name}' not found"));
         let pending = {
             let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
