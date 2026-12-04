@@ -4,13 +4,16 @@
 //!
 //! Usage:
 //! ```text
-//! rvisor-infra-membership --listen <host:port> --state-dir <dir>
-//!                         [--node-id <u64>] [--raft-listen <host:port>]
-//!                         [--peer <id=host:port> ...] [--addr-file <path>]
+//! rvisor-infra-membership --listen <host:port> [--state-dir <dir>]
+//!                         [--durability <memory|buffered|fdatasync>]
+//!                         [--raft-node-id <u64>] [--raft-listen <host:port>]
+//!                         [--raft-peer <id=host:port> ...]
+//!                         [--raft-addr-file <path>] [--addr-file <path>]
+//!                         [--region <region>]
 //!                         [--tls-cert <pem> --tls-key <pem>
 //!                          --tls-trust-bundle <pem>
 //!                          --tls-trust-domain <domain>
-//!                          --tls-region <region>]
+//!                          [--tls-region <region>]]
 //! ```
 
 use std::collections::BTreeMap;
@@ -29,6 +32,7 @@ use rvisor_infra_membership::{
     MembershipServerConfig, MembershipStateMachine,
 };
 use rvisor_infra_svid::{PemSvidReloader, SvidPemPaths, SvidRoleKind, load_svid_from_pem_files};
+use rvisor_protocol::BINARY_VERSION_TAG;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TlsCliConfig {
@@ -42,41 +46,67 @@ struct TlsCliConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CliArgs {
     listen: SocketAddr,
-    state_dir: PathBuf,
+    state_dir: Option<PathBuf>,
+    durability: WalDurability,
     node_id: NodeId,
     raft_listen: SocketAddr,
     peers: Vec<(NodeId, SocketAddr)>,
+    raft_addr_file: Option<PathBuf>,
     addr_file: Option<PathBuf>,
+    region: Option<String>,
     tls: Option<TlsCliConfig>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
 enum ParseOutcome {
     Run(Box<CliArgs>),
     Help,
+    Version,
+}
+
+fn version_string() -> String {
+    format!("rvisor-infra-membership {BINARY_VERSION_TAG}")
 }
 
 fn usage() -> &'static str {
-    "Usage: rvisor-infra-membership --listen <host:port> --state-dir <dir> \
-     [--node-id <u64>] [--raft-listen <host:port>] [--peer <id=host:port> ...] \
-     [--addr-file <path>] \
+    "Usage: rvisor-infra-membership --listen <host:port> [--state-dir <dir>] \
+     [--durability <memory|buffered|fdatasync>] \
+     [--raft-node-id <u64>] [--raft-listen <host:port>] \
+     [--raft-peer <id=host:port> ...] [--raft-addr-file <path>] \
+     [--addr-file <path>] [--region <region>] \
      [--tls-cert <pem> --tls-key <pem> --tls-trust-bundle <pem> \
-     --tls-trust-domain <domain> --tls-region <region>]"
+     --tls-trust-domain <domain> [--tls-region <region>]] [-V|--version] [-h|--help]\n\
+     Aliases: --node-id (for --raft-node-id), --peer (for --raft-peer).\n\
+     Note: --state-dir is required unless --durability memory is explicitly selected."
 }
 
-fn parse_peer(raw: &str) -> Result<(NodeId, SocketAddr), String> {
+fn parse_raft_peer(raw: &str) -> Result<(NodeId, SocketAddr), String> {
     let Some((id_str, addr_str)) = raw.split_once('=') else {
-        return Err(format!("invalid --peer '{raw}': expected <id=host:port>"));
+        return Err(format!(
+            "invalid --raft-peer '{raw}': expected <id=host:port>"
+        ));
     };
     let id = id_str
         .parse::<NodeId>()
-        .map_err(|e| format!("invalid --peer node id '{id_str}': {e}"))?;
+        .map_err(|e| format!("invalid --raft-peer node id '{id_str}': {e}"))?;
     if id == 0 {
-        return Err("invalid --peer node id '0': must be > 0".to_string());
+        return Err("invalid --raft-peer node id '0': must be > 0".to_string());
     }
     let addr = addr_str
         .parse::<SocketAddr>()
-        .map_err(|e| format!("invalid --peer address '{addr_str}': {e}"))?;
+        .map_err(|e| format!("invalid --raft-peer address '{addr_str}': {e}"))?;
     Ok((id, addr))
+}
+
+fn parse_durability(raw: &str) -> Result<WalDurability, String> {
+    match raw {
+        "memory" => Ok(WalDurability::InMemory),
+        "buffered" => Ok(WalDurability::WriteOnly),
+        "fdatasync" => Ok(WalDurability::Fdatasync),
+        other => Err(format!(
+            "invalid --durability '{other}': expected memory, buffered, or fdatasync"
+        )),
+    }
 }
 
 fn parse_args_from<I, S>(iter: I) -> Result<ParseOutcome, String>
@@ -84,13 +114,16 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let mut args = iter.into_iter().map(Into::into);
+    let args: Vec<String> = iter.into_iter().map(Into::into).collect();
     let mut listen: Option<SocketAddr> = None;
     let mut state_dir: Option<PathBuf> = None;
+    let mut durability = WalDurability::Fdatasync;
     let mut node_id: NodeId = 1;
     let mut raft_listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mut peers: Vec<(NodeId, SocketAddr)> = Vec::new();
+    let mut raft_addr_file: Option<PathBuf> = None;
     let mut addr_file: Option<PathBuf> = None;
+    let mut region: Option<String> = None;
 
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
@@ -98,108 +131,139 @@ where
     let mut tls_trust_domain: Option<String> = None;
     let mut tls_region: Option<String> = None;
 
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    let mut i = 0usize;
+    while i < args.len() {
+        let raw = &args[i];
+        match raw.as_str() {
             "-h" | "--help" => return Ok(ParseOutcome::Help),
+            "-V" | "--version" => return Ok(ParseOutcome::Version),
+            _ => {}
+        }
+
+        let (flag, inline_val) = match raw.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (raw.as_str(), None),
+        };
+
+        let mut next_val = |desc: &str| -> Result<String, String> {
+            if let Some(v) = inline_val {
+                return Ok(v.to_owned());
+            }
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| format!("{flag} requires {desc}"))
+        };
+
+        match flag {
             "--listen" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--listen requires a <host:port> value".to_string())?;
-                let parsed = raw
+                let val = next_val("a <host:port> value")?;
+                let parsed = val
                     .parse::<SocketAddr>()
-                    .map_err(|e| format!("invalid --listen '{raw}': {e}"))?;
+                    .map_err(|e| format!("invalid --listen '{val}': {e}"))?;
                 listen = Some(parsed);
             }
             "--state-dir" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--state-dir requires a <dir> value".to_string())?;
-                if raw.is_empty() {
+                let val = next_val("a <dir> value")?;
+                if val.is_empty() {
                     return Err("--state-dir must be non-empty".to_string());
                 }
-                state_dir = Some(PathBuf::from(raw));
+                state_dir = Some(PathBuf::from(val));
             }
-            "--node-id" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--node-id requires a <u64> value".to_string())?;
-                let parsed = raw
+            "--durability" => {
+                let val = next_val("a <memory|buffered|fdatasync> value")?;
+                durability = parse_durability(&val)?;
+            }
+            "--raft-node-id" | "--node-id" => {
+                let val = next_val("a <u64> value")?;
+                let parsed = val
                     .parse::<NodeId>()
-                    .map_err(|e| format!("invalid --node-id '{raw}': {e}"))?;
+                    .map_err(|e| format!("invalid {flag} '{val}': {e}"))?;
                 if parsed == 0 {
-                    return Err("invalid --node-id '0': must be > 0".to_string());
+                    return Err(format!("invalid {flag} '0': must be > 0"));
                 }
                 node_id = parsed;
             }
             "--raft-listen" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--raft-listen requires a <host:port> value".to_string())?;
-                raft_listen = raw
+                let val = next_val("a <host:port> value")?;
+                raft_listen = val
                     .parse::<SocketAddr>()
-                    .map_err(|e| format!("invalid --raft-listen '{raw}': {e}"))?;
+                    .map_err(|e| format!("invalid --raft-listen '{val}': {e}"))?;
             }
-            "--peer" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--peer requires an <id=host:port> value".to_string())?;
-                peers.push(parse_peer(&raw)?);
+            "--raft-peer" | "--peer" => {
+                let val = next_val("an <id=host:port> value")?;
+                peers.push(parse_raft_peer(&val)?);
+            }
+            "--raft-addr-file" => {
+                let val = next_val("a <path> value")?;
+                if val.is_empty() {
+                    return Err("--raft-addr-file must be non-empty".to_string());
+                }
+                raft_addr_file = Some(PathBuf::from(val));
             }
             "--addr-file" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--addr-file requires a <path> value".to_string())?;
-                if raw.is_empty() {
+                let val = next_val("a <path> value")?;
+                if val.is_empty() {
                     return Err("--addr-file must be non-empty".to_string());
                 }
-                addr_file = Some(PathBuf::from(raw));
+                addr_file = Some(PathBuf::from(val));
+            }
+            "--region" => {
+                let val = next_val("a <region> value")?;
+                if val.is_empty() {
+                    return Err("--region must be non-empty".to_string());
+                }
+                region = Some(val);
             }
             "--tls-cert" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--tls-cert requires a <pem> path".to_string())?;
-                tls_cert = Some(PathBuf::from(raw));
+                let val = next_val("a <pem> path")?;
+                tls_cert = Some(PathBuf::from(val));
             }
             "--tls-key" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--tls-key requires a <pem> path".to_string())?;
-                tls_key = Some(PathBuf::from(raw));
+                let val = next_val("a <pem> path")?;
+                tls_key = Some(PathBuf::from(val));
             }
             "--tls-trust-bundle" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--tls-trust-bundle requires a <pem> path".to_string())?;
-                tls_trust_bundle = Some(PathBuf::from(raw));
+                let val = next_val("a <pem> path")?;
+                tls_trust_bundle = Some(PathBuf::from(val));
             }
             "--tls-trust-domain" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--tls-trust-domain requires a <domain> value".to_string())?;
-                tls_trust_domain = Some(raw);
+                let val = next_val("a <domain> value")?;
+                tls_trust_domain = Some(val);
             }
             "--tls-region" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--tls-region requires a <region> value".to_string())?;
-                tls_region = Some(raw);
+                let val = next_val("a <region> value")?;
+                tls_region = Some(val);
             }
             other => {
                 return Err(format!("unknown argument: '{other}'\n{}", usage()));
             }
         }
+        i += 1;
     }
 
     let listen = listen.ok_or_else(|| format!("missing required --listen\n{}", usage()))?;
-    let state_dir =
-        state_dir.ok_or_else(|| format!("missing required --state-dir\n{}", usage()))?;
+    if durability != WalDurability::InMemory && state_dir.is_none() {
+        return Err(format!(
+            "missing required --state-dir (pass --durability memory to run without disk state)\n{}",
+            usage()
+        ));
+    }
 
-    // Check for duplicate --peer node IDs.
+    if let (Some(reg), Some(treg)) = (&region, &tls_region)
+        && reg != treg
+    {
+        return Err(format!(
+            "conflicting --region '{reg}' and --tls-region '{treg}'"
+        ));
+    }
+
+    // Check for duplicate --raft-peer node IDs.
     let mut seen_peers = BTreeMap::new();
     for &(peer_id, peer_addr) in &peers {
         if let Some(prev) = seen_peers.insert(peer_id, peer_addr) {
             return Err(format!(
-                "duplicate --peer entry for node id {peer_id} ({prev} and {peer_addr})"
+                "duplicate --raft-peer entry for node id {peer_id} ({prev} and {peer_addr})"
             ));
         }
     }
@@ -210,6 +274,8 @@ where
         || tls_trust_bundle.is_some()
         || tls_trust_domain.is_some()
         || tls_region.is_some();
+
+    let effective_region = tls_region.clone().or_else(|| region.clone());
 
     let tls = if tls_present {
         let cert = tls_cert.ok_or_else(|| {
@@ -226,14 +292,15 @@ where
             "partial TLS flags: --tls-trust-domain is required when any --tls-* flag is set"
                 .to_string()
         })?;
-        let region = tls_region.ok_or_else(|| {
-            "partial TLS flags: --tls-region is required when any --tls-* flag is set".to_string()
+        let resolved_region = effective_region.clone().ok_or_else(|| {
+            "partial TLS flags: --region (or --tls-region) is required when any --tls-* flag is set"
+                .to_string()
         })?;
         if cert.as_os_str().is_empty()
             || key.as_os_str().is_empty()
             || trust_bundle.as_os_str().is_empty()
             || trust_domain.is_empty()
-            || region.is_empty()
+            || resolved_region.is_empty()
         {
             return Err("all --tls-* flag values must be non-empty".to_string());
         }
@@ -242,7 +309,7 @@ where
             key,
             trust_bundle,
             trust_domain,
-            region,
+            region: resolved_region,
         })
     } else {
         None
@@ -251,10 +318,13 @@ where
     Ok(ParseOutcome::Run(Box::new(CliArgs {
         listen,
         state_dir,
+        durability,
         node_id,
         raft_listen,
         peers,
+        raft_addr_file,
         addr_file,
+        region: effective_region,
         tls,
     })))
 }
@@ -296,7 +366,7 @@ fn build_cluster_config(
         if peer_id == node_id {
             if peer_addr != raft_bound_addr {
                 return Err(format!(
-                    "--peer entry for self node {node_id} ({peer_addr}) does not match bound --raft-listen ({raft_bound_addr})"
+                    "--raft-peer entry for self node {node_id} ({peer_addr}) does not match bound --raft-listen ({raft_bound_addr})"
                 ));
             }
             continue;
@@ -313,15 +383,21 @@ fn run() -> Result<(), String> {
             println!("{}", usage());
             return Ok(());
         }
+        ParseOutcome::Version => {
+            println!("{}", version_string());
+            return Ok(());
+        }
         ParseOutcome::Run(args) => *args,
     };
 
-    fs::create_dir_all(&cli.state_dir).map_err(|e| {
-        format!(
-            "failed to create state directory {}: {e}",
-            cli.state_dir.display()
-        )
-    })?;
+    if let Some(state_dir) = &cli.state_dir {
+        fs::create_dir_all(state_dir).map_err(|e| {
+            format!(
+                "failed to create state directory {}: {e}",
+                state_dir.display()
+            )
+        })?;
+    }
 
     // Optional SVID mTLS 1.3 setup (fail closed before binding sockets).
     #[cfg(unix)]
@@ -348,7 +424,7 @@ fn run() -> Result<(), String> {
         }
         if role.region() != tls.region {
             return Err(format!(
-                "leaf SVID '{}' region '{}' does not match --tls-region '{}'",
+                "leaf SVID '{}' region '{}' does not match configured region '{}'",
                 loaded.svid_id,
                 role.region(),
                 tls.region
@@ -405,12 +481,21 @@ fn run() -> Result<(), String> {
         (bound, None)
     };
 
+    if let Some(raft_addr_file) = &cli.raft_addr_file {
+        write_addr_file_atomic(raft_addr_file, &bound_raft.addr.to_string()).map_err(|e| {
+            format!(
+                "failed to write raft addr file {}: {e}",
+                raft_addr_file.display()
+            )
+        })?;
+    }
+
     let cluster_cfg = build_cluster_config(cli.node_id, bound_raft.addr, &cli.peers)?;
     let mut raft_cfg = RaftConfig::new(
         cli.node_id,
         cluster_cfg,
-        WalDurability::Fdatasync,
-        Some(cli.state_dir.clone()),
+        cli.durability,
+        cli.state_dir.clone(),
     );
     if let Some(peer_mtls) = raft_peer_mtls {
         raft_cfg = raft_cfg.with_peer_mtls(peer_mtls);
@@ -461,131 +546,5 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_plaintext_defaults() {
-        let ParseOutcome::Run(cli) =
-            parse_args_from(["--listen", "127.0.0.1:0", "--state-dir", "/tmp/mem-state"]).unwrap()
-        else {
-            panic!("expected Run");
-        };
-        assert_eq!(cli.listen, "127.0.0.1:0".parse::<SocketAddr>().unwrap());
-        assert_eq!(cli.state_dir, PathBuf::from("/tmp/mem-state"));
-        assert_eq!(cli.node_id, 1);
-        assert_eq!(
-            cli.raft_listen,
-            "127.0.0.1:0".parse::<SocketAddr>().unwrap()
-        );
-        assert!(cli.peers.is_empty());
-        assert!(cli.addr_file.is_none());
-        assert!(cli.tls.is_none());
-    }
-
-    #[test]
-    fn parse_full_tls_and_cluster_flags() {
-        let ParseOutcome::Run(cli) = parse_args_from([
-            "--listen",
-            "127.0.0.1:7100",
-            "--state-dir",
-            "/var/lib/membership",
-            "--node-id",
-            "2",
-            "--raft-listen",
-            "127.0.0.1:7200",
-            "--peer",
-            "1=127.0.0.1:7201",
-            "--peer",
-            "3=127.0.0.1:7203",
-            "--addr-file",
-            "/run/mem.addr",
-            "--tls-cert",
-            "/etc/svid/cert.pem",
-            "--tls-key",
-            "/etc/svid/key.pem",
-            "--tls-trust-bundle",
-            "/etc/svid/bundle.pem",
-            "--tls-trust-domain",
-            "rvisor.internal",
-            "--tls-region",
-            "us-east-1",
-        ])
-        .unwrap() else {
-            panic!("expected Run");
-        };
-        assert_eq!(cli.node_id, 2);
-        assert_eq!(cli.peers.len(), 2);
-        assert_eq!(cli.addr_file.as_deref(), Some(Path::new("/run/mem.addr")));
-        let tls = cli.tls.expect("expected TLS config");
-        assert_eq!(tls.cert, PathBuf::from("/etc/svid/cert.pem"));
-        assert_eq!(tls.key, PathBuf::from("/etc/svid/key.pem"));
-        assert_eq!(tls.trust_bundle, PathBuf::from("/etc/svid/bundle.pem"));
-        assert_eq!(tls.trust_domain, "rvisor.internal");
-        assert_eq!(tls.region, "us-east-1");
-    }
-
-    #[test]
-    fn reject_partial_tls_flags() {
-        let err = parse_args_from([
-            "--listen",
-            "127.0.0.1:0",
-            "--state-dir",
-            "/tmp/s",
-            "--tls-cert",
-            "/tmp/cert.pem",
-            "--tls-key",
-            "/tmp/key.pem",
-        ])
-        .err()
-        .expect("partial TLS flags must fail");
-        assert!(err.contains("partial TLS flags"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn reject_zero_node_id_and_bad_peers() {
-        assert!(
-            parse_args_from([
-                "--listen",
-                "127.0.0.1:0",
-                "--state-dir",
-                "/tmp/s",
-                "--node-id",
-                "0",
-            ])
-            .is_err()
-        );
-        assert!(
-            parse_args_from([
-                "--listen",
-                "127.0.0.1:0",
-                "--state-dir",
-                "/tmp/s",
-                "--peer",
-                "not-a-peer",
-            ])
-            .is_err()
-        );
-        assert!(
-            parse_args_from([
-                "--listen",
-                "127.0.0.1:0",
-                "--state-dir",
-                "/tmp/s",
-                "--peer",
-                "2=127.0.0.1:7001",
-                "--peer",
-                "2=127.0.0.1:7002",
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn help_flag_returns_help() {
-        assert!(matches!(
-            parse_args_from(["--help"]),
-            Ok(ParseOutcome::Help)
-        ));
-    }
-}
+#[path = "main_test.rs"]
+mod tests;

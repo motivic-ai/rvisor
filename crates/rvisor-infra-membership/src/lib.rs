@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
 //! Replicated worker membership, monotonic leases, instant join-to-scheduler push,
-//! draining-until-T, and group-to-replica-set directory (`rvisor-infra-membership`,
-//! M5 Package C0).
+//! draining-until-T, region health tracking, and group-to-replica-set directory
+//! (`rvisor-infra-membership`).
 //!
-//! Built on C1's pure-Rust Multi-Raft engine (`rvisor_infra_log::raft::RaftNode`).
+//! Built on the pure-Rust Raft engine in `rvisor_infra_log::raft::RaftNode`.
 
 pub mod client;
 mod codec;

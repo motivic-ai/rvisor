@@ -1,4 +1,4 @@
-//! Replicated [`MembershipNode`] wrapping C1's [`RaftNode<MembershipStateMachine>`]
+//! Replicated [`MembershipNode`] wrapping [`RaftNode<MembershipStateMachine>`]
 //! with 1-RTT `join`, immediate subscriber push, monotonic lease-expiry sweep,
 //! and group-to-replica-set directory management.
 
