@@ -39,6 +39,7 @@ pub mod router;
 pub mod router_tokens;
 mod routes;
 mod rpc_edge;
+pub mod secrets;
 pub mod service_auth;
 pub mod spec;
 pub mod tenancy;
@@ -113,6 +114,14 @@ pub use router_tokens::{
     IssuedRouterToken, MAX_ROUTER_TOKEN_LABEL_LEN, MAX_ROUTER_TOKENS_PER_SERVICE,
     MAX_ROUTER_TOKENS_TOTAL, ROUTER_TOKEN_HASH_DOMAIN, RouterTokenError, RouterTokenMetadata,
     RouterTokenScope, RouterTokenStore, router_token_hash,
+};
+pub use secrets::{
+    CreateOrUpdateSecretRequest, DEFAULT_MAX_SECRETS_PER_TENANT, DEFAULT_SECRETS_DICT,
+    DEFAULT_SECRETS_NAMESPACE, DataClientSecretStore, InMemorySecretStore, MAX_SECRET_ALLOW_HOSTS,
+    MAX_SECRET_NAME_LEN, MAX_SECRET_VALUE_LEN, ResolvedSecretEntry, SecretMetadata,
+    SecretMountMode, SecretStoreBackend, SecretStoreError, SecretStoreHandle, parse_secret_mode,
+    secret_dict_key, secret_mode_as_str, secret_tenant_prefix, validate_allow_host,
+    validate_secret_name,
 };
 pub use service_auth::{
     DEFAULT_SERVICE_AUTH_REQUIRED, IssuedServiceToken, MAX_SERVICE_TOKENS_PER_TENANT,
@@ -204,6 +213,8 @@ pub struct ApiConfig {
     pub cron_triggers: CronTriggerStore,
     /// Tenant-isolated workflow definitions and durable step-state run store (Step 4).
     pub workflows: WorkflowStore,
+    /// Tenant-scoped encrypted secrets store (`/v1/secrets`, `/internal/v1/secrets/resolve`).
+    pub secrets: SecretStoreHandle,
     /// In-memory tenant-scoped image build context ownership, named cache, and built image store.
     pub image_builds: ImageBuildStore,
     /// Streaming byte and entry budgets enforced on `POST /v1/image-builds/contexts`.
@@ -315,6 +326,7 @@ impl fmt::Debug for ApiConfig {
             .field("router_tokens", &self.router_tokens)
             .field("cron_triggers", &self.cron_triggers)
             .field("workflows", &self.workflows)
+            .field("secrets", &self.secrets)
             .field(
                 "ingress_wakeup_handler",
                 &self.ingress_wakeup_handler.as_ref().map(|_| "<custom>"),
@@ -387,6 +399,7 @@ impl ApiConfig {
             router_tokens: RouterTokenStore::new(),
             cron_triggers: CronTriggerStore::new(),
             workflows: WorkflowStore::new(),
+            secrets: SecretStoreHandle::in_memory(),
             image_builds: ImageBuildStore::new(),
             context_upload_limits: ContextUploadLimits::default(),
             context_upload_deadline: CONTEXT_UPLOAD_DEADLINE,
@@ -553,6 +566,12 @@ impl ApiConfig {
     /// Supply a pre-populated [`WorkflowStore`] for `/v1/workflows`.
     pub fn with_workflows(mut self, workflows: WorkflowStore) -> Self {
         self.workflows = workflows;
+        self
+    }
+
+    /// Supply a custom [`SecretStoreHandle`] for `/v1/secrets` and `/internal/v1/secrets/resolve`.
+    pub fn with_secrets(mut self, secrets: SecretStoreHandle) -> Self {
+        self.secrets = secrets;
         self
     }
 
@@ -849,6 +868,7 @@ impl ApiServer {
             router_tokens: config.router_tokens,
             functions,
             workflows: config.workflows,
+            secrets: config.secrets,
             image_builds: config.image_builds,
             context_upload_limits: config.context_upload_limits,
             context_upload_slots: image_build_contexts::ContextUploadSlots::new(
