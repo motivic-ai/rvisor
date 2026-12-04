@@ -133,14 +133,10 @@ fn reconcile_job_status(state: &ApiState, job_id: JobId, status: &JobQueryStatus
         );
         return;
     }
-    let live_network_id = if status.state != JobState::Exited {
-        status.placement.map(|p| p.network_id)
-    } else {
-        None
-    };
+    let has_live_placement = status.state != JobState::Exited && status.placement.is_some();
     state
         .ingress
-        .sync_job_tunnel_members(job_id, live_network_id);
+        .sync_job_tunnel_members(job_id, has_live_placement);
 }
 
 /// Dispatch `/v1/sandboxes/<id>/tunnels`, `/v1/sandboxes/<id>/tunnels/<port>`, and
@@ -461,17 +457,11 @@ fn handle_put_tunnel(
     let tenant_id = status
         .create_request
         .map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
-    let network_id = status
-        .placement
-        .map(|p| p.network_id)
-        .filter(|&nid| nid != 0)
-        .unwrap_or(tenant_id);
     let has_placement = status.state != JobState::Exited && status.placement.is_some();
 
     match state.ingress.put_job_tunnel(
         job_id,
         tenant_id,
-        network_id,
         port,
         auth_mode,
         has_placement,

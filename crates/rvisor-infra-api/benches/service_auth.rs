@@ -75,7 +75,6 @@ fn directory_with(routes: usize) -> IngressDirectory {
         IngressTarget::ReplicaPool {
             service_id: "web".into(),
             tenant_id: 7,
-            network_id: 7,
             balancing_policy: BalancingPolicy::LeastInFlight,
             scale_from_zero: true,
             drain_timeout_ms: 1_000,

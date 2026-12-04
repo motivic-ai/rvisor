@@ -2996,6 +2996,7 @@ fn home_network_single_job_ingress_defaults_and_ownership() {
         assert_eq!(route(&h.owner, r#","network_id":99"#).status, 403);
         let explicit = route(HomeNetworkApi::ADMIN, r#","network_id":99"#);
         assert_eq!(explicit.status, 201, "{}", explicit.body);
+        assert_eq!(extract_json_u64(&explicit.body, "network_id"), Some(99));
         let stored = h.request(
             HomeNetworkApi::ADMIN,
             "GET",
@@ -3003,7 +3004,11 @@ fn home_network_single_job_ingress_defaults_and_ownership() {
             "",
         );
         assert_eq!(stored.status, 200, "{}", stored.body);
-        assert_eq!(extract_json_u64(&stored.body, "network_id"), Some(99));
+        assert!(
+            !stored.body.contains("network_id"),
+            "hostname lookup must omit network_id: {}",
+            stored.body
+        );
         let foreign = h.request(
             &h.other,
             "POST",
@@ -3167,9 +3172,17 @@ fn tenant_pool_accepts_pending_and_privately_placed_replicas() {
             )
             .unwrap();
     }
-    let placed = publish(r#","network_id":20"#);
+    let placed = publish("");
     assert_eq!(placed.status, 201, "{}", placed.body);
-    assert_eq!(publish(r#","network_id":2"#).status, 403);
+    assert!(!placed.body.contains("network_id"), "{}", placed.body);
+    // `network_id` is ignored on replica_pool writes (#2329).
+    let with_ignored_net = publish(r#","network_id":2"#);
+    assert_eq!(with_ignored_net.status, 201, "{}", with_ignored_net.body);
+    assert!(
+        !with_ignored_net.body.contains("network_id"),
+        "{}",
+        with_ignored_net.body
+    );
 }
 
 #[test]
@@ -4220,7 +4233,6 @@ impl IngressWakeupHandler for CustomWakeupHandler {
                     IngressTarget::ReplicaPool {
                         service_id: "svc-zero-custom".to_owned(),
                         tenant_id: 10,
-                        network_id: 10,
                         balancing_policy: BalancingPolicy::LeastInFlight,
                         scale_from_zero: true,
                         drain_timeout_ms: 5_000,
@@ -4349,7 +4361,6 @@ fn internal_ingress_authz_matrix_config_redaction_and_cli_signer_token() {
             IngressTarget::ReplicaPool {
                 service_id: "svc-warm".to_owned(),
                 tenant_id: 10,
-                network_id: 100,
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
@@ -4801,7 +4812,6 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
             IngressTarget::ReplicaPool {
                 service_id: "svc-warm".to_owned(),
                 tenant_id: 10,
-                network_id: 10,
                 balancing_policy: BalancingPolicy::LeastInFlight,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
@@ -4843,7 +4853,6 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
             IngressTarget::ReplicaPool {
                 service_id: "svc-cold".to_owned(),
                 tenant_id: 10,
-                network_id: 10,
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
@@ -4866,7 +4875,6 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
             IngressTarget::ReplicaPool {
                 service_id: "svc-no-sfz".to_owned(),
                 tenant_id: 10,
-                network_id: 10,
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: false,
                 drain_timeout_ms: 5_000,
@@ -4999,7 +5007,6 @@ fn internal_ingress_wakeup_ready_custom_handler_unknown_and_timeout() {
                 IngressTarget::ReplicaPool {
                     service_id: "svc-cold".to_owned(),
                     tenant_id: 10,
-                    network_id: 10,
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,

@@ -197,7 +197,6 @@ fn pool(service_id: &str, tid: TenantId, auth_mode: ServiceAuthMode) -> IngressT
     IngressTarget::ReplicaPool {
         service_id: service_id.into(),
         tenant_id: tid,
-        network_id: tid,
         balancing_policy: BalancingPolicy::RoundRobin,
         scale_from_zero: true,
         drain_timeout_ms: 1_000,

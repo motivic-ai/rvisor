@@ -542,7 +542,6 @@ pub enum IngressTarget {
     ReplicaPool {
         service_id: String,
         tenant_id: TenantId,
-        network_id: u64,
         balancing_policy: BalancingPolicy,
         scale_from_zero: bool,
         drain_timeout_ms: u32,
@@ -561,7 +560,6 @@ pub enum IngressTarget {
 pub(crate) struct ReplicaPoolPatch {
     pub(crate) service_id: String,
     pub(crate) tenant_id: TenantId,
-    pub(crate) network_id: Option<u64>,
     pub(crate) balancing_policy: Option<BalancingPolicy>,
     pub(crate) scale_from_zero: Option<bool>,
     pub(crate) drain_timeout_ms: Option<u32>,
@@ -574,7 +572,6 @@ pub(crate) struct ReplicaPoolPatch {
 impl ReplicaPoolPatch {
     pub(crate) fn resolve(self, existing: Option<&IngressTarget>) -> IngressTarget {
         let (
-            def_network_id,
             def_policy,
             def_sfz,
             def_drain,
@@ -584,7 +581,6 @@ impl ReplicaPoolPatch {
             def_auth_mode,
         ) = match existing {
             Some(IngressTarget::ReplicaPool {
-                network_id,
                 balancing_policy,
                 scale_from_zero,
                 drain_timeout_ms,
@@ -594,7 +590,6 @@ impl ReplicaPoolPatch {
                 auth_mode,
                 ..
             }) => (
-                *network_id,
                 balancing_policy.clone(),
                 *scale_from_zero,
                 *drain_timeout_ms,
@@ -604,7 +599,6 @@ impl ReplicaPoolPatch {
                 *auth_mode,
             ),
             _ => (
-                self.tenant_id,
                 BalancingPolicy::RoundRobin,
                 false,
                 10_000,
@@ -617,7 +611,6 @@ impl ReplicaPoolPatch {
         IngressTarget::ReplicaPool {
             service_id: self.service_id,
             tenant_id: self.tenant_id,
-            network_id: self.network_id.unwrap_or(def_network_id),
             balancing_policy: self.balancing_policy.unwrap_or(def_policy),
             scale_from_zero: self.scale_from_zero.unwrap_or(def_sfz),
             drain_timeout_ms: self.drain_timeout_ms.unwrap_or(def_drain),
@@ -1847,7 +1840,6 @@ impl IngressDirectory {
         &self,
         job_id: JobId,
         tenant_id: TenantId,
-        network_id: u64,
         port: u16,
         auth_mode: ServiceAuthMode,
         has_placement: bool,
@@ -1947,7 +1939,6 @@ impl IngressDirectory {
             target: IngressTarget::ReplicaPool {
                 service_id: service_id.clone(),
                 tenant_id,
-                network_id,
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: false,
                 drain_timeout_ms: 10_000,
@@ -2203,14 +2194,10 @@ impl IngressDirectory {
 
     /// Reconcile the member list of every tunnel owned by `job_id`.
     ///
-    /// `live_placement_network_id` is `Some(net_id)` when the job is live with a placement
-    /// (zero falls back to the route's tenant id) and `None` when the job is pending or
-    /// stopped (`Moved`). Bumps `directory_version` once iff at least one route changed.
-    pub(crate) fn sync_job_tunnel_members(
-        &self,
-        job_id: JobId,
-        live_placement_network_id: Option<u64>,
-    ) -> bool {
+    /// `has_live_placement` is `true` when the job is live with a placement and `false`
+    /// when the job is pending or stopped (`Moved`). Bumps `directory_version` once iff
+    /// at least one route changed.
+    pub(crate) fn sync_job_tunnel_members(&self, job_id: JobId, has_live_placement: bool) -> bool {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let Some(ports) = guard.job_tunnels.get(&job_id) else {
             return false;
@@ -2220,20 +2207,19 @@ impl IngressDirectory {
             .map(|(&p, e)| (p, e.hostname.clone()))
             .collect();
 
-        let mut updates: Vec<(String, u64, Vec<ReplicaEndpoint>)> = Vec::new();
+        let mut updates: Vec<(String, Vec<ReplicaEndpoint>)> = Vec::new();
         for (port, host) in entries {
             let Some(rec) = guard.routes.get(&host) else {
                 continue;
             };
             let IngressTarget::ReplicaPool {
-                network_id: cur_net,
                 replicas: cur_replicas,
                 ..
             } = &rec.target
             else {
                 continue;
             };
-            let desired_replicas = if live_placement_network_id.is_some() {
+            let desired_replicas = if has_live_placement {
                 vec![ReplicaEndpoint {
                     job_id,
                     address: ReplicaAddress::Port(port),
@@ -2243,13 +2229,8 @@ impl IngressDirectory {
             } else {
                 Vec::new()
             };
-            let desired_net = match live_placement_network_id {
-                Some(0) => rec.tenant_id,
-                Some(nid) => nid,
-                None => *cur_net,
-            };
-            if *cur_replicas != desired_replicas || *cur_net != desired_net {
-                updates.push((host, desired_net, desired_replicas));
+            if *cur_replicas != desired_replicas {
+                updates.push((host, desired_replicas));
             }
         }
 
@@ -2259,15 +2240,9 @@ impl IngressDirectory {
 
         let ver = guard.directory_version.bump(&self.version_signal);
         let now = now_unix_ms();
-        for (host, desired_net, desired_replicas) in updates {
+        for (host, desired_replicas) in updates {
             if let Some(rec) = guard.routes.get_mut(&host) {
-                if let IngressTarget::ReplicaPool {
-                    network_id,
-                    replicas,
-                    ..
-                } = &mut rec.target
-                {
-                    *network_id = desired_net;
+                if let IngressTarget::ReplicaPool { replicas, .. } = &mut rec.target {
                     *replicas = desired_replicas;
                 }
                 rec.version = ver;
@@ -3194,7 +3169,6 @@ mod tests {
             IngressTarget::ReplicaPool {
                 service_id: "svc-frontend".into(),
                 tenant_id: 1,
-                network_id: 10,
                 balancing_policy: BalancingPolicy::BoundedConsistentHash {
                     key: "session".into(),
                     load_bound: 125,
@@ -3457,7 +3431,6 @@ mod tests {
                 IngressTarget::ReplicaPool {
                     service_id: "  web  ".to_owned(),
                     tenant_id: 10,
-                    network_id: 10,
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
@@ -3489,7 +3462,6 @@ mod tests {
                 IngressTarget::ReplicaPool {
                     service_id: " web ".to_owned(),
                     tenant_id: 20,
-                    network_id: 20,
                     balancing_policy: BalancingPolicy::RoundRobin,
                     scale_from_zero: true,
                     drain_timeout_ms: 5_000,
@@ -3518,7 +3490,6 @@ mod tests {
             IngressTarget::ReplicaPool {
                 service_id: "web".to_owned(),
                 tenant_id: 10,
-                network_id: 10,
                 balancing_policy: BalancingPolicy::RoundRobin,
                 scale_from_zero: true,
                 drain_timeout_ms: 5_000,
@@ -3661,7 +3632,6 @@ mod tests {
     fn replica_pool(
         service_id: &str,
         tenant_id: TenantId,
-        network_id: u64,
         balancing_policy: BalancingPolicy,
         scale_from_zero: bool,
         drain_timeout_ms: u32,
@@ -3673,7 +3643,6 @@ mod tests {
         IngressTarget::ReplicaPool {
             service_id: service_id.to_owned(),
             tenant_id,
-            network_id,
             balancing_policy,
             scale_from_zero,
             drain_timeout_ms,
@@ -3702,7 +3671,6 @@ mod tests {
         let a_init = replica_pool(
             "svc-sync",
             10,
-            10,
             BalancingPolicy::RoundRobin,
             false,
             5_000,
@@ -3726,7 +3694,6 @@ mod tests {
         let b_updated = replica_pool(
             "svc-sync",
             10,
-            100,
             BalancingPolicy::LeastInFlight,
             true,
             12_000,
@@ -3799,7 +3766,6 @@ mod tests {
         let mut current = replica_pool(
             "svc-fields",
             10,
-            10,
             BalancingPolicy::RoundRobin,
             false,
             5_000,
@@ -3853,11 +3819,6 @@ mod tests {
             assert_both(&current);
         };
 
-        step("b.apps.rvisor.local", &|t| {
-            if let IngressTarget::ReplicaPool { network_id, .. } = t {
-                *network_id = 42;
-            }
-        });
         step("a.apps.rvisor.local", &|t| {
             if let IngressTarget::ReplicaPool {
                 balancing_policy, ..
@@ -3921,7 +3882,6 @@ mod tests {
         let target = replica_pool(
             "svc-del",
             10,
-            10,
             BalancingPolicy::LeastLoadedReported,
             true,
             9_000,
@@ -3977,7 +3937,6 @@ mod tests {
                 ExposureMode::SharedProxy,
                 replica_pool(
                     "svc-del",
-                    20,
                     20,
                     BalancingPolicy::RoundRobin,
                     false,
@@ -4036,7 +3995,6 @@ mod tests {
                 replica_pool(
                     "svc-conc",
                     10,
-                    10 + i,
                     policy,
                     i % 2 == 0,
                     1_000 + i as u32,
@@ -4132,7 +4090,6 @@ mod tests {
         let make_patch = |drain: Option<u32>| ReplicaPoolPatch {
             service_id: "svc-cas".to_owned(),
             tenant_id: 10,
-            network_id: None,
             balancing_policy: None,
             scale_from_zero: None,
             drain_timeout_ms: drain,
@@ -4153,7 +4110,6 @@ mod tests {
             replica_pool(
                 "svc-cas",
                 10,
-                77,
                 BalancingPolicy::RoundRobin,
                 false,
                 5000,
@@ -4194,7 +4150,6 @@ mod tests {
             ExposureMode::SharedProxy,
             replica_pool(
                 "svc-cas",
-                10,
                 10,
                 BalancingPolicy::LeastInFlight,
                 true,
@@ -4244,13 +4199,11 @@ mod tests {
         };
         assert_eq!(rec_b.hostname, "b.apps.rvisor.local");
         if let IngressTarget::ReplicaPool {
-            network_id,
             drain_timeout_ms,
             auth_mode,
             ..
         } = &rec_b.target
         {
-            assert_eq!(*network_id, 10);
             assert_eq!(*drain_timeout_ms, 9000);
             assert_eq!(*auth_mode, ServiceAuthMode::Public);
         } else {
