@@ -22,6 +22,7 @@ pub(crate) fn cmd_admin(global: &mut GlobalOpts, args: &[String]) -> Result<i32,
             Ok(EXIT_OK)
         }
         "workers" | "worker" => super::fleet::cmd_admin_worker(global, rest, cmd_workers),
+        "join-token" | "join-tokens" => super::fleet::cmd_admin_join_token(global, rest),
         "release" => super::fleet::cmd_admin_release(global, rest),
         "control-plane" => super::fleet::cmd_admin_control_plane(global, rest),
         "fleet" => super::fleet::cmd_admin_fleet(global, rest),

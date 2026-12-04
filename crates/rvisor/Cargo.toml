@@ -21,6 +21,10 @@ tempfile = { workspace = true }
 rustix = { workspace = true }
 signal-hook = { workspace = true }
 
+[dev-dependencies]
+rvisor-infra-svid = { workspace = true }
+rvisor-worker = { workspace = true }
+
 [[bench]]
 name = "shell_echo"
 harness = false

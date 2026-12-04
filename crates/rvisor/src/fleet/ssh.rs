@@ -250,6 +250,44 @@ pub fn build_worker_join_cmd(
     parts.join(" ")
 }
 
+/// Build the remote `rvisor worker join` command targeting a live SVID enrollment server (`--enroll-url`).
+///
+/// Uses `--join-token-stdin` so the minted join token is delivered over SSH stdin and never appears
+/// in remote `/proc/<pid>/cmdline`, `ps`, or audit logs.
+pub fn build_worker_join_enroll_cmd(
+    enroll_url: &str,
+    region: &str,
+    spot: bool,
+    supervise: SuperviseMode,
+    private_addr: Option<&str>,
+    advertise_addr: Option<&str>,
+) -> String {
+    let mut parts = vec![
+        "rvisor".to_owned(),
+        "worker".to_owned(),
+        "join".to_owned(),
+        "--enroll-url".to_owned(),
+        shell_quote(enroll_url),
+        "--join-token-stdin".to_owned(),
+        "--region".to_owned(),
+        shell_quote(region),
+        "--supervise".to_owned(),
+        shell_quote(supervise.as_str()),
+    ];
+    if spot {
+        parts.push("--spot".to_owned());
+    }
+    if let Some(addr) = private_addr {
+        parts.push("--private-addr".to_owned());
+        parts.push(shell_quote(addr));
+    }
+    if let Some(addr) = advertise_addr {
+        parts.push("--advertise-addr".to_owned());
+        parts.push(shell_quote(addr));
+    }
+    parts.join(" ")
+}
+
 /// Native `ssh`/`scp` runner using multiplexed control sockets inside a private temporary directory.
 pub struct SshRunner {
     control_dir: tempfile::TempDir,
