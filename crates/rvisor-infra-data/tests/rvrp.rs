@@ -54,7 +54,7 @@ impl Drop for TempDir {
 fn start(service: DataService) -> DataRpcServer {
     DataRpcServer::start(
         ListenEndpoint::Tcp("127.0.0.1:0".into()),
-        DataRpcHandler::new(Arc::new(service)),
+        DataRpcHandler::new(Arc::new(service)).expect("start serving for rvrp"),
         64,
     )
     .expect("start rvrp data server")
@@ -387,7 +387,10 @@ impl DataLog for FailSyncLog {
         self.check()?;
         self.inner.append_enqueue_prefixed(prefix, payload)
     }
-    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+    fn append_batch_enqueue(
+        &self,
+        payloads: &[Vec<u8>],
+    ) -> Result<(Vec<u64>, u64), rvisor_infra_data::BatchEnqueueError> {
         self.check()?;
         self.inner.append_batch_enqueue(payloads)
     }
@@ -1116,7 +1119,10 @@ impl DataLog for UnknownOutcomeLog {
     ) -> Result<(u64, u64), DataError> {
         self.inner.append_enqueue_prefixed(prefix, payload)
     }
-    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+    fn append_batch_enqueue(
+        &self,
+        payloads: &[Vec<u8>],
+    ) -> Result<(Vec<u64>, u64), rvisor_infra_data::BatchEnqueueError> {
         self.inner.append_batch_enqueue(payloads)
     }
     fn wait_synced(&self, tok: u64) -> Result<(), DataError> {
@@ -1251,6 +1257,7 @@ fn a_log_that_commits_inside_enqueue_has_its_write_applied_once_across_a_takeove
         Arc::new(SystemClock::new()),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(
             ObjectKind::Counter,

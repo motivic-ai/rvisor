@@ -751,8 +751,28 @@ fn regional_crdt_blackout_partition_and_recovery_convergence() {
         Some(RegionHealth::Recovering)
     );
 
-    east_svc.sync_cross_region_once();
-    west_svc2.sync_cross_region_once();
+    // A background sync tick may overlap the manual pass and temporarily hold the peer's
+    // durable gate, returning `TxConflict` until the in-flight sync finishes.
+    wait_until(
+        Duration::from_secs(5),
+        "east and west reach Healthy and converge after blackout",
+        || {
+            east_svc.sync_cross_region_once();
+            west_svc2.sync_cross_region_once();
+            east_svc.remote_region_health("us-west") == Some(RegionHealth::Healthy)
+                && west_svc2.remote_region_health("us-east") == Some(RegionHealth::Healthy)
+                && east_cli
+                    .dict_get(east_dict.object_id, &[b"west_after_restart"], false)
+                    .ok()
+                    .and_then(|v| v.into_iter().next().flatten())
+                    .is_some()
+                && west_cli2
+                    .dict_get(west_dict2.object_id, &[b"east_during_blackout"], false)
+                    .ok()
+                    .and_then(|v| v.into_iter().next().flatten())
+                    .is_some()
+        },
+    );
     assert_eq!(
         east_svc.remote_region_health("us-west"),
         Some(RegionHealth::Healthy)
@@ -1050,183 +1070,9 @@ fn raft_region_blackout_evacuation_with_epoch_fenced_failover() {
 //         concurrent session-bound LockAcquire / LockRenew
 // ---------------------------------------------------------------------------
 
-#[derive(PartialEq)]
-enum LogPause {
-    Append(u8),
-    /// After a record of this command has committed and before its writer applies it.
-    Appended(u8),
-    /// After a group commit has synced and before the writer that waited for it applies.
-    Synced,
-    Replay,
-}
-
-struct PauseOnWalCmdState {
-    pause_at: Option<LogPause>,
-    paused: bool,
-    released: bool,
-}
-
-struct PauseOnWalCmdLog {
-    inner: LocalWalDataLog,
-    snapshot: std::sync::Mutex<Option<(u64, Vec<u8>)>>,
-    fail_replay: AtomicBool,
-    state: std::sync::Mutex<PauseOnWalCmdState>,
-    cv: std::sync::Condvar,
-    /// Last command appended by a thread, paused on the thread's next `is_replicated()` check
-    /// (after the service has released the job's ordering lock and before it finishes apply).
-    appended_by: std::sync::Mutex<Option<(u8, thread::ThreadId)>>,
-}
-
-impl PauseOnWalCmdLog {
-    fn new() -> Self {
-        Self::on(LocalWalDataLog::in_memory())
-    }
-
-    fn on(inner: LocalWalDataLog) -> Self {
-        Self {
-            inner,
-            snapshot: Default::default(),
-            fail_replay: AtomicBool::new(false),
-            state: std::sync::Mutex::new(PauseOnWalCmdState {
-                pause_at: None,
-                paused: false,
-                released: false,
-            }),
-            cv: std::sync::Condvar::new(),
-            appended_by: Default::default(),
-        }
-    }
-
-    fn arm(&self, cmd: u8) {
-        self.arm_at(LogPause::Append(cmd));
-    }
-
-    fn arm_at(&self, at: LogPause) {
-        let mut g = self.state.lock().unwrap();
-        g.pause_at = Some(at);
-        g.paused = false;
-        g.released = false;
-    }
-
-    fn wait_until_paused(&self, timeout: Duration) {
-        let mut g = self.state.lock().unwrap();
-        let deadline = Instant::now() + timeout;
-        while !g.paused {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .expect("timed out waiting for WAL append pause");
-            let (ng, res) = self.cv.wait_timeout(g, rem).unwrap();
-            g = ng;
-            assert!(
-                !res.timed_out() || g.paused,
-                "timed out waiting for WAL append pause"
-            );
-        }
-    }
-
-    fn release(&self) {
-        let mut g = self.state.lock().unwrap();
-        g.released = true;
-        self.cv.notify_all();
-    }
-    fn pause(&self, at: LogPause) {
-        let mut g = self.state.lock().unwrap();
-        if g.pause_at == Some(at) {
-            g.pause_at = None;
-            g.paused = true;
-            self.cv.notify_all();
-            let (g, _) = self
-                .cv
-                .wait_timeout_while(g, Duration::from_secs(10), |g| !g.released)
-                .unwrap();
-            assert!(g.released, "test did not release log");
-        }
-    }
-}
-
-impl DataLog for PauseOnWalCmdLog {
-    fn append(&self, payload: &[u8]) -> Result<u64, DataError> {
-        if let Some(&cmd) = payload.first() {
-            self.pause(LogPause::Append(cmd));
-        }
-        let index = self.inner.append(payload)?;
-        if let Some(&cmd) = payload.first() {
-            *self.appended_by.lock().unwrap() = Some((cmd, thread::current().id()));
-        }
-        Ok(index)
-    }
-
-    fn is_replicated(&self) -> bool {
-        let appended = self
-            .appended_by
-            .lock()
-            .unwrap()
-            .take_if(|(_, by)| *by == thread::current().id());
-        if let Some((cmd, _)) = appended {
-            self.pause(LogPause::Appended(cmd));
-        }
-        false
-    }
-
-    fn append_enqueue(&self, payload: &[u8]) -> Result<(u64, u64), DataError> {
-        if let Some(&cmd) = payload.first() {
-            self.pause(LogPause::Append(cmd));
-        }
-        self.inner.append_enqueue(payload)
-    }
-
-    fn wait_synced(&self, sync_token: u64) -> Result<(), DataError> {
-        self.inner.wait_synced(sync_token)?;
-        self.pause(LogPause::Synced);
-        Ok(())
-    }
-
-    fn synced_token(&self) -> Option<u64> {
-        self.inner.synced_token()
-    }
-
-    fn append_batch(&self, payloads: &[Vec<u8>]) -> Result<Vec<u64>, DataError> {
-        self.inner.append_batch(payloads)
-    }
-
-    fn replay_from(
-        &self,
-        from_index: u64,
-    ) -> Result<Vec<rvisor_infra_data::DataLogEntry>, DataError> {
-        if self.fail_replay.swap(false, Ordering::Relaxed) {
-            return Err(DataError::Io("injected replay failure".into()));
-        }
-        self.pause(LogPause::Replay);
-        self.inner.replay_from(from_index)
-    }
-
-    fn state_snapshot(&self) -> Result<Option<(u64, Vec<u8>)>, DataError> {
-        Ok(self.snapshot.lock().unwrap().clone())
-    }
-
-    fn leader_term(&self) -> rvisor_protocol::LeaderTerm {
-        self.inner.leader_term()
-    }
-
-    fn advance_leader_term(
-        &self,
-        term: rvisor_protocol::LeaderTerm,
-    ) -> Result<rvisor_protocol::LeaderTerm, DataError> {
-        self.inner.advance_leader_term(term)
-    }
-
-    fn last_index(&self) -> u64 {
-        self.inner.last_index()
-    }
-
-    fn compact_up_to(&self, up_to_index: u64) -> Result<(), DataError> {
-        self.inner.compact_up_to(up_to_index)
-    }
-
-    fn flush(&self) -> Result<(), DataError> {
-        self.inner.flush()
-    }
-}
+#[path = "support/pause_on_wal_cmd.rs"]
+mod pause_on_wal_cmd;
+use pause_on_wal_cmd::{LogPause, PauseOnWalCmdLog};
 
 #[test]
 fn session_open_fenced_races_concurrent_lock_acquire_and_renew_without_toctou() {
@@ -2023,6 +1869,7 @@ fn forced_resync_hides_the_snapshot_fence_until_the_suffix_is_applied() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let (job, signed) = placement_grants(&[&svc], vec![]);
     let low = svc.verify_grant(&signed(1), HOLDER).unwrap();
     let snapshot = svc.encode_snapshot(1, log.leader_term()).unwrap();
@@ -2087,6 +1934,7 @@ fn a_raise_waits_for_an_old_writers_wal_handoff() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
         .unwrap()
@@ -2154,6 +2002,7 @@ fn review_raise_waits_for_serial_counter_set() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
         .unwrap()
@@ -2466,6 +2315,7 @@ fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
         .unwrap()
@@ -2534,6 +2384,7 @@ fn unconfirmed_raise_that_did_not_commit_writes_record_on_retry() {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc2.start_serving().unwrap();
     assert!(svc2.require_grants(DataGrantVerifier::new([issuer.active_public_key()]), "aud",));
     let signed2 = |epoch: u64| {
         issuer
@@ -3067,6 +2918,7 @@ mod undecodable {
         fs::remove_file(&root).unwrap();
         fs::rename(backup, &root).unwrap();
         assert_eq!(svc.sync_from_log().unwrap(), index);
+        svc.start_serving().unwrap();
         (dir, svc)
     }
 
@@ -3136,6 +2988,334 @@ mod undecodable {
         r.read_u64().unwrap();
         assert_eq!(r.read_bytes_slice().unwrap(), b"value");
         r.finish().unwrap();
+    }
+
+    fn assert_malformed_record_undecodable_under_broken_store(
+        kind: ObjectKind,
+        expected_reason: &str,
+        prepare: impl FnOnce(&mut BinWriter),
+    ) {
+        let dir = TempDirGuard::new("wal-malformed-broken-store");
+        let root = dir.path().join("blobs");
+        let store = rvisor_blob::LocalDirStore::open(&root).unwrap();
+        let wal = Arc::new(LocalWalDataLog::in_memory());
+        let svc = DataService::open(
+            DataServiceConfig {
+                blob_spill_threshold: 0,
+                ..Default::default()
+            },
+            wal.clone(),
+            Arc::new(store),
+            Arc::new(ManualClock::new(0)),
+        )
+        .unwrap();
+        append_create(&wal, 1, kind);
+        svc.sync_from_log().unwrap();
+
+        let mut record = BinWriter::new();
+        prepare(&mut record);
+        let index = wal.append(record.as_slice()).unwrap();
+
+        // Break the blob store so any premature spill fails with a storage error.
+        let backup = dir.path().join("backup");
+        fs::rename(&root, &backup).unwrap();
+        fs::write(&root, []).unwrap();
+
+        let broken_err = svc.sync_from_log().unwrap_err();
+        let broken_msg = broken_err.to_string();
+        assert!(
+            matches!(broken_err, DataError::InvalidFrame(_))
+                && broken_msg.contains(&format!("index {index}:"))
+                && broken_msg.contains(expected_reason),
+            "expected undecodable InvalidFrame at index {index} ({expected_reason}) under broken blob store, got: {broken_err:?}"
+        );
+
+        // Restore the blob store and confirm the exact same decode error is reported.
+        fs::remove_file(&root).unwrap();
+        fs::rename(backup, &root).unwrap();
+        let restored_err = svc.sync_from_log().unwrap_err();
+        assert_eq!(restored_err, broken_err);
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_ring_append() {
+        // Trailing garbage byte after a 1-item inline value that would spill.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "trailing bytes",
+            |r| {
+                r.write_u8(3); // WAL_CMD_RING_APPEND
+                r.write_u64(1);
+                r.write_u32(1);
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xAA);
+            },
+        );
+
+        // 2-item batch where item 1 would spill and item 2 is truncated.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "truncated",
+            |r| {
+                r.write_u8(3); // WAL_CMD_RING_APPEND
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_u8(0);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u8(0);
+                r.write_u32(10); // claims 10 bytes, provides only 2
+                r.write_raw(b"ab");
+            },
+        );
+
+        // 2-item batch where item 1 would spill and item 2 has an unknown StoredValue tag.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "invalid WAL StoredValue tag 99",
+            |r| {
+                r.write_u8(3); // WAL_CMD_RING_APPEND
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_u8(0);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u8(99);
+            },
+        );
+
+        // 2-item batch where item 1 would spill and item 2 has a spilled tag with invalid BlobTag.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "invalid WAL StoredValue blob tag 255",
+            |r| {
+                r.write_u8(3); // WAL_CMD_RING_APPEND
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_u8(0);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u8(1); // spilled
+                r.write_u8(255); // invalid BlobTag
+                r.write_raw(&[0u8; 32]);
+                r.write_u32(4);
+            },
+        );
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_ring_append_inline() {
+        // count == 1 with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "trailing bytes",
+            |r| {
+                r.write_u8(20); // WAL_CMD_RING_APPEND_INLINE
+                r.write_u64(1);
+                r.write_u32(1);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xFF);
+            },
+        );
+
+        // count == 2 where item 1 would spill and item 2 is truncated.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Ring,
+            "truncated",
+            |r| {
+                r.write_u8(20); // WAL_CMD_RING_APPEND_INLINE
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u32(8);
+                r.write_raw(b"hi");
+            },
+        );
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_queue_put_v2() {
+        // Standalone WAL_CMD_QUEUE_PUT_V2 with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Queue,
+            "trailing bytes",
+            |r| {
+                r.write_u8(25); // WAL_CMD_QUEUE_PUT_V2
+                r.write_u64(1);
+                r.write_u64(0);
+                r.write_u64(0);
+                r.write_u32(1);
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xEE);
+            },
+        );
+
+        // Wrapped inside WAL_CMD_QUEUE_WITH_EXPIRY with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Queue,
+            "trailing bytes",
+            |r| {
+                r.write_u8(27); // WAL_CMD_QUEUE_WITH_EXPIRY
+                r.write_u32(1);
+                r.write_u64(42);
+                r.write_u8(25); // WAL_CMD_QUEUE_PUT_V2
+                r.write_u64(1);
+                r.write_u64(0);
+                r.write_u64(0);
+                r.write_u32(1);
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xDD);
+            },
+        );
+
+        // 2-item batch where item 1 would spill and item 2 has an unknown StoredValue tag.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Queue,
+            "invalid WAL StoredValue tag 77",
+            |r| {
+                r.write_u8(25); // WAL_CMD_QUEUE_PUT_V2
+                r.write_u64(1);
+                r.write_u64(0);
+                r.write_u64(0);
+                r.write_u32(2);
+                r.write_u8(0);
+                r.write_bytes(b"item-1-would-spill");
+                r.write_u8(77);
+            },
+        );
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_dict_records() {
+        // WAL_CMD_DICT_PUT with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "trailing bytes",
+            |r| {
+                r.write_u8(6); // WAL_CMD_DICT_PUT
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u32(1);
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xCC);
+            },
+        );
+
+        // WAL_CMD_DICT_PUT 2-pair batch where pair 1 would spill and pair 2 is truncated.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "truncated",
+            |r| {
+                r.write_u8(6); // WAL_CMD_DICT_PUT
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u32(2);
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_bytes(b"k2");
+                r.write_u8(0);
+                r.write_u32(10);
+                r.write_raw(b"xy");
+            },
+        );
+
+        // WAL_CMD_DICT_MERGE_DELTA with trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "trailing bytes",
+            |r| {
+                r.write_u8(9); // WAL_CMD_DICT_MERGE_DELTA
+                r.write_u64(1);
+                r.write_u32(1);
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_u64(100);
+                r.write_u32(0);
+                r.write_u32(2);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xBB);
+            },
+        );
+
+        // WAL_CMD_DICT_MERGE_DELTA 2-delta batch where delta 2 is truncated after delta 1.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "truncated",
+            |r| {
+                r.write_u8(9); // WAL_CMD_DICT_MERGE_DELTA
+                r.write_u64(1);
+                r.write_u32(2);
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_u64(100);
+                r.write_u32(0);
+                r.write_u32(2);
+                r.write_bytes(b"would-spill");
+                r.write_bytes(b"k2");
+                r.write_u8(0);
+                r.write_u64(101);
+                r.write_u32(0);
+                r.write_u32(2);
+                r.write_u32(10); // claims 10 bytes, provides only 2
+                r.write_raw(b"xy");
+            },
+        );
+
+        // WAL_CMD_DICT_TX: valid Put op followed by invalid op tag.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "invalid WAL_CMD_DICT_TX op 99",
+            |r| {
+                r.write_u8(10); // WAL_CMD_DICT_TX
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u32(2);
+                r.write_u8(1); // Put
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(99); // invalid op
+                r.write_bytes(b"k2");
+            },
+        );
+
+        // WAL_CMD_DICT_TX: valid Put op followed by trailing garbage byte.
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Dict,
+            "trailing bytes",
+            |r| {
+                r.write_u8(10); // WAL_CMD_DICT_TX
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u32(1);
+                r.write_u8(1); // Put
+                r.write_bytes(b"k1");
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0xAA);
+            },
+        );
+    }
+
+    #[test]
+    fn broken_blob_store_does_not_mask_malformed_future_resolve() {
+        assert_malformed_record_undecodable_under_broken_store(
+            ObjectKind::Future,
+            "trailing bytes",
+            |r| {
+                r.write_u8(17); // WAL_CMD_FUTURE_RESOLVE
+                r.write_u64(1);
+                r.write_u64(100);
+                r.write_u8(0);
+                r.write_u32(0);
+                r.write_u8(0);
+                r.write_bytes(b"would-spill");
+                r.write_u8(0x99);
+            },
+        );
     }
 }
 
@@ -3218,6 +3398,7 @@ fn the_new_placements_first_read_waits_for_an_add_the_local_log_took_before_the_
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "c"))
         .unwrap()
@@ -3292,7 +3473,7 @@ impl DataLog for PauseAfterRaftAppend {
             .unwrap()
             .take_if(|(_, by)| *by == thread::current().id());
         if let Some((cmd, _)) = appended {
-            self.pause.pause(LogPause::Appended(cmd));
+            self.pause.pause(LogPause::Appended(cmd)).unwrap();
         }
         true
     }
@@ -3333,6 +3514,7 @@ fn the_new_placements_first_read_waits_for_an_add_the_leader_committed_before_th
         cluster.clock.clone(),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let (_, signed) = placement_grants(&[&svc], counter_grant_entry(oid));
     let low = svc.verify_grant(&signed(1), HOLDER).unwrap();
     log.pause.arm_at(LogPause::Appended(WAL_CMD_COUNTER_ADD));
@@ -3438,6 +3620,7 @@ fn the_new_placements_first_read_waits_for_a_delete_the_local_log_committed_befo
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "d"))
         .unwrap()
@@ -3499,6 +3682,7 @@ fn the_new_placements_first_read_waits_for_a_delete_the_leader_committed_before_
         cluster.clock.clone(),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let (_, signed) = placement_grants(
         &[&svc],
         vec![rvisor_protocol::DataGrantEntry::new(
@@ -3553,6 +3737,7 @@ fn the_new_placements_first_read_waits_for_a_session_close_the_leader_committed_
         cluster.clock.clone(),
     )
     .unwrap();
+    svc.start_serving().unwrap();
 
     // Open a session, create an ephemeral counter under it, and acquire `lock_oid` for it.
     let mut open_body = BinWriter::new();
@@ -3704,6 +3889,7 @@ fn ungranted_writer_before_raise(sweep_fence_cell: bool) -> (i64, bool) {
         Arc::new(ManualClock::new(100)),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     let oid = svc
         .create_or_open_internal(CreateOrOpenReq::named(ObjectKind::Counter, "ns", "s"))
         .unwrap()

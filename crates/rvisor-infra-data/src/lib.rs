@@ -22,6 +22,8 @@ pub mod ring;
 pub mod rpc;
 pub mod server;
 pub mod service;
+#[cfg(test)]
+mod test_support;
 pub mod tls;
 pub mod util;
 
@@ -42,8 +44,8 @@ pub use client::DataClient;
 pub use dict::{DEFAULT_DICT_SCAN_INDEX_IDLE_MS, DictScanIndexStats, PreparedDictTxWrite};
 pub use error::{DataError, StatusCode};
 pub use log::{
-    CommitStats, DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog, MAX_WAL_RECORD_PAYLOAD,
-    UnresolvedSync,
+    BatchEnqueueError, CommitStats, DataLog, DataLogEntry, DurabilityMode, LocalWalDataLog,
+    MAX_WAL_RECORD_PAYLOAD, UnresolvedSync,
 };
 pub use proto::{
     BinReader, BinWriter, Consistency, CounterCasResp, CounterDeltaSlot, CreateOrOpenReq,

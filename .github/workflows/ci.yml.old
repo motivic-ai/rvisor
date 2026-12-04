@@ -47,7 +47,7 @@ jobs:
            contains(github.event.pull_request.labels.*.name, 'ci:modal')))) &&
           format('rvisor-modal-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.arch) ||
           matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       # Cap concurrent rustc/linker jobs across ALL steps (not only Step 14) so
       # cold-cache rebuilds and Step 20 targeted test runs cannot OOM 4-vCPU

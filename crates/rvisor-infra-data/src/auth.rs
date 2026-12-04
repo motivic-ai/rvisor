@@ -42,6 +42,19 @@ impl FenceCell {
     }
 }
 
+pub(crate) fn check_grant_expiry(
+    job: rvisor_protocol::JobId,
+    not_after: u64,
+    now_ms: u64,
+) -> Result<(), DataError> {
+    if now_ms > not_after {
+        return Err(DataError::Unauthorized(format!(
+            "the grant for {job} expired"
+        )));
+    }
+    Ok(())
+}
+
 /// A grant that a connection presented with `GrantPresent` and the service verified.
 #[derive(Debug)]
 pub struct JobGrant {
@@ -114,13 +127,7 @@ impl JobGrant {
     /// Refuses once the node's clock is past the grant's `not_after_unix_ms`.
     #[inline]
     pub fn check_live(&self, now_ms: u64) -> Result<(), DataError> {
-        if now_ms > self.grant.not_after_unix_ms {
-            return Err(DataError::Unauthorized(format!(
-                "the grant for {} expired",
-                self.grant.job_id
-            )));
-        }
-        Ok(())
+        check_grant_expiry(self.grant.job_id, self.grant.not_after_unix_ms, now_ms)
     }
 
     fn entry(&self, object_id: u64, kind: ObjectKind) -> Option<&DataGrantEntry> {
@@ -150,6 +157,16 @@ impl JobGrant {
         now_ms: u64,
     ) -> Result<(), DataError> {
         self.check_live(now_ms)?;
+        self.check_object_permission(opcode, object_id, kind, namespace)
+    }
+
+    pub(crate) fn check_object_permission(
+        &self,
+        opcode: Opcode,
+        object_id: u64,
+        kind: ObjectKind,
+        namespace: &str,
+    ) -> Result<(), DataError> {
         let entry = self
             .entry(object_id, kind)
             .filter(|_| namespace == self.grant.namespace)

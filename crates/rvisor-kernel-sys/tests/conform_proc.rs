@@ -100,7 +100,7 @@ impl Platform for TestPlatform {
             cpu_feature_masking: false,
             native_dirty_tracking: false,
             precise_fault_access: false,
-            device_mapping: false,
+            device_mapping: true,
             vcpu_thread_movable: true,
             fp_state: match self.arch {
                 ArchKind::Arm64 => rvisor_kernel_arch::arm64::DEFAULT_FP_LAYOUT,
@@ -1667,5 +1667,471 @@ fn proc_maps_shows_file_names_splits_unlinks_and_fork() {
 
         env.tasks.exit_task(child.owner, 0, &env.thread);
         let _ = env.mm.put_address_space(&env.thread, child_as);
+    }
+}
+
+#[test]
+fn proc_maps_device_mapping_path_offset_splits_and_not_inherited_by_fork() {
+    use rvisor_kernel_core::CacheMode;
+    use rvisor_kernel_fs::{DeviceMapping, MmapRequest};
+
+    const MAP_SHARED: u64 = 1;
+    const CUSTOM_GPU_KIND: FileKind = FileKind::from_raw(FileKind::CUSTOM_BASE);
+
+    struct CustomGpuOps;
+    impl FileOps for CustomGpuOps {
+        fn read(&self, _ctx: &FileOpContext<'_>, _buf: &mut [u8]) -> Result<usize, Errno> {
+            Err(Errno::EINVAL)
+        }
+
+        fn write(&self, _ctx: &FileOpContext<'_>, _buf: &[u8]) -> Result<usize, Errno> {
+            Err(Errno::EINVAL)
+        }
+
+        fn mmap(
+            &self,
+            _ctx: &FileOpContext<'_>,
+            req: &MmapRequest,
+        ) -> Result<DeviceMapping, Errno> {
+            Ok(DeviceMapping {
+                device_id: 7,
+                offset: req.offset,
+                cache_mode: CacheMode::WriteBack,
+                path: Some(Arc::from("/dev/nvidia-uvm")),
+                io: None,
+                hold: Arc::new(()),
+            })
+        }
+    }
+
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        env.vfs
+            .register_file_ops(CUSTOM_GPU_KIND, Arc::new(CustomGpuOps));
+        env.vfs
+            .mkdir(&env.thread, env.fs_ctx, b"/dev", 0o755)
+            .unwrap();
+        let (devfs, _devpts) = env
+            .vfs
+            .mount_devfs(&env.thread, env.fs_ctx, b"/dev")
+            .unwrap();
+        let spec =
+            CreateInodeSpec::char_dev(0o666, rvisor_kernel_fs::makedev(235, 0), CUSTOM_GPU_KIND, 0);
+        devfs
+            .filesystem()
+            .create_entry(
+                &env.thread,
+                devfs.filesystem().root_dentry(),
+                b"custom-gpu",
+                &spec,
+                false,
+            )
+            .unwrap();
+
+        let dev_st = env
+            .vfs
+            .stat(&env.thread, env.fs_ctx, b"/dev/custom-gpu")
+            .unwrap();
+        let expected_dev = format!("{:02x}:{:02x}", major(dev_st.dev), minor(dev_st.dev));
+        let expected_ino = dev_st.ino.to_string();
+
+        let fd = env.open("/dev/custom-gpu", O_RDWR);
+        let va = env.ok(
+            "mmap",
+            &[
+                0,
+                3 * PAGE,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                2 * PAGE,
+            ],
+        );
+
+        let find_line = |maps: &str, start: u64, end: u64| -> String {
+            let prefix = format!("{start:08x}-{end:08x} ");
+            maps.lines()
+                .find(|l| l.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("{arch:?}: missing {prefix} in:\n{maps}"))
+                .to_string()
+        };
+        let parse_line = |line: &str| -> (String, String, String, String, Option<String>) {
+            let mut parts = line.split_whitespace();
+            let _range = parts.next().unwrap();
+            let perms = parts.next().unwrap().to_string();
+            let off = parts.next().unwrap().to_string();
+            let dev = parts.next().unwrap().to_string();
+            let ino = parts.next().unwrap().to_string();
+            let name = parts.next().map(|first| {
+                let rest: Vec<&str> = std::iter::once(first).chain(parts).collect();
+                rest.join(" ")
+            });
+            (perms, off, dev, ino, name)
+        };
+
+        // 1. Initial mapping reports DeviceMapping::path, non-zero offset, perms, and dev major:minor.
+        let maps = env.contents("/proc/self/maps");
+        let (perms, off, dev, ino, name) = parse_line(&find_line(&maps, va, va + 3 * PAGE));
+        assert_eq!(perms, "rw-s", "{arch:?}");
+        assert_eq!(off, format!("{:08x}", 2 * PAGE), "{arch:?}");
+        assert_eq!(dev, expected_dev, "{arch:?}");
+        assert_eq!(ino, expected_ino, "{arch:?}");
+        assert_eq!(name.as_deref(), Some("/dev/nvidia-uvm"), "{arch:?}");
+
+        // 2. Split via mprotect on middle page: offsets advance, path & dev stay intact.
+        env.ok("mprotect", &[va + PAGE, PAGE, PROT_READ]);
+        let maps = env.contents("/proc/self/maps");
+        for (i, want_perms) in ["rw-s", "r--s", "rw-s"].iter().enumerate() {
+            let s = va + (i as u64) * PAGE;
+            let (p, o, d, n_ino, n_path) = parse_line(&find_line(&maps, s, s + PAGE));
+            assert_eq!(p, *want_perms, "{arch:?} piece {i}");
+            assert_eq!(
+                o,
+                format!("{:08x}", (2 + i as u64) * PAGE),
+                "{arch:?} piece {i}"
+            );
+            assert_eq!(d, expected_dev, "{arch:?} piece {i}");
+            assert_eq!(n_ino, expected_ino, "{arch:?} piece {i}");
+            assert_eq!(
+                n_path.as_deref(),
+                Some("/dev/nvidia-uvm"),
+                "{arch:?} piece {i}"
+            );
+        }
+
+        // 3. Split via munmap of middle page: outer pieces keep path & offsets.
+        env.ok("munmap", &[va + PAGE, PAGE]);
+        let maps = env.contents("/proc/self/maps");
+        let (_, left_off, _, _, left_name) = parse_line(&find_line(&maps, va, va + PAGE));
+        assert_eq!(left_off, format!("{:08x}", 2 * PAGE), "{arch:?}");
+        assert_eq!(left_name.as_deref(), Some("/dev/nvidia-uvm"), "{arch:?}");
+        let (_, right_off, _, _, right_name) =
+            parse_line(&find_line(&maps, va + 2 * PAGE, va + 3 * PAGE));
+        assert_eq!(right_off, format!("{:08x}", 4 * PAGE), "{arch:?}");
+        assert_eq!(right_name.as_deref(), Some("/dev/nvidia-uvm"), "{arch:?}");
+
+        // 4. Device mappings are NOT inherited across fork.
+        let child_as = env.mm.fork_cow(&env.thread, env.as_handle).unwrap();
+        let child = env
+            .tasks
+            .fork_process(
+                env.owner.as_ref().unwrap(),
+                ForkOptions {
+                    handles: TaskHandleSet {
+                        address_space: child_as,
+                        ..TaskHandleSet::default()
+                    },
+                    ..ForkOptions::default()
+                },
+                &env.thread,
+            )
+            .unwrap();
+        let child_maps = env.contents(&format!("/proc/{}/maps", child.tgid));
+        assert!(
+            !child_maps.contains("/dev/nvidia-uvm"),
+            "{arch:?}: device mapping must not be inherited by fork:\n{child_maps}"
+        );
+
+        env.ok("close", &[fd]);
+        env.tasks.exit_task(child.owner, 0, &env.thread);
+        let _ = env.mm.put_address_space(&env.thread, child_as);
+    }
+}
+
+#[test]
+fn proc_maps_fixed_trims_brk_shrink_open_unlink_thread_stack_and_rename() {
+    const MAP_FIXED: u64 = 0x10;
+    const MAP_STACK: u64 = 0x20000;
+
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+
+        let find_line = |maps: &str, start: u64, end: u64| -> String {
+            let prefix = format!("{start:08x}-{end:08x} ");
+            maps.lines()
+                .find(|l| l.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("{arch:?}: missing {prefix} in:\n{maps}"))
+                .to_string()
+        };
+        let parse_line = |line: &str| -> (String, String, String, String, Option<String>) {
+            let mut parts = line.split_whitespace();
+            let _range = parts.next().unwrap();
+            let perms = parts.next().unwrap().to_string();
+            let off = parts.next().unwrap().to_string();
+            let dev = parts.next().unwrap().to_string();
+            let ino = parts.next().unwrap().to_string();
+            let name = parts.next().map(|first| {
+                let rest: Vec<&str> = std::iter::once(first).chain(parts).collect();
+                rest.join(" ")
+            });
+            (perms, off, dev, ino, name)
+        };
+
+        // 1. MAP_FIXED over part of a named mapping + left/right munmap trims.
+        let fd = env.open("/tmp/trims.dat", O_CREAT | O_RDWR);
+        env.write_fd(fd, &vec![b'T'; (6 * PAGE) as usize]);
+        let va = env.ok("mmap", &[0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, PAGE]);
+
+        // Overwrite page 2 (middle) with an anonymous MAP_FIXED mapping.
+        env.ok(
+            "mmap",
+            &[
+                va + 2 * PAGE,
+                PAGE,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                -1i64 as u64,
+                0,
+            ],
+        );
+        let maps = env.contents("/proc/self/maps");
+        let (_, off_l, _, _, name_l) = parse_line(&find_line(&maps, va, va + 2 * PAGE));
+        assert_eq!(off_l, format!("{PAGE:08x}"), "{arch:?}");
+        assert_eq!(name_l.as_deref(), Some("/tmp/trims.dat"), "{arch:?}");
+        let (_, _, _, _, name_mid) = parse_line(&find_line(&maps, va + 2 * PAGE, va + 3 * PAGE));
+        assert_eq!(name_mid, None, "{arch:?}: MAP_FIXED anon must be unnamed");
+        let (_, off_r, _, _, name_r) = parse_line(&find_line(&maps, va + 3 * PAGE, va + 5 * PAGE));
+        assert_eq!(off_r, format!("{:08x}", 4 * PAGE), "{arch:?}");
+        assert_eq!(name_r.as_deref(), Some("/tmp/trims.dat"), "{arch:?}");
+
+        // Left trim: munmap first page of left piece -> remaining [va+PAGE, va+2*PAGE) advances offset.
+        env.ok("munmap", &[va, PAGE]);
+        // Right trim: munmap last page of right piece -> remaining [va+3*PAGE, va+4*PAGE) keeps offset.
+        env.ok("munmap", &[va + 4 * PAGE, PAGE]);
+        let maps = env.contents("/proc/self/maps");
+        let (_, off_l2, _, _, name_l2) = parse_line(&find_line(&maps, va + PAGE, va + 2 * PAGE));
+        assert_eq!(off_l2, format!("{:08x}", 2 * PAGE), "{arch:?}");
+        assert_eq!(name_l2.as_deref(), Some("/tmp/trims.dat"), "{arch:?}");
+        let (_, off_r2, _, _, name_r2) =
+            parse_line(&find_line(&maps, va + 3 * PAGE, va + 4 * PAGE));
+        assert_eq!(off_r2, format!("{:08x}", 4 * PAGE), "{arch:?}");
+        assert_eq!(name_r2.as_deref(), Some("/tmp/trims.dat"), "{arch:?}");
+
+        // 2. Rename live path (Item 8): rename /tmp/trims.dat -> /tmp/renamed.dat while mapped.
+        let old_p = env.cstr("/tmp/trims.dat");
+        let new_p = env.cstr("/tmp/renamed.dat");
+        env.ok("renameat2", &[AT_FDCWD, old_p, AT_FDCWD, new_p, 0]);
+        let maps = env.contents("/proc/self/maps");
+        assert_eq!(
+            parse_line(&find_line(&maps, va + PAGE, va + 2 * PAGE))
+                .4
+                .as_deref(),
+            Some("/tmp/renamed.dat"),
+            "{arch:?}:\n{maps}"
+        );
+
+        // 3. Unlink while FD is STILL OPEN: immediately reports " (deleted)" with renamed path.
+        let unl_p = env.cstr("/tmp/renamed.dat");
+        env.ok("unlinkat", &[AT_FDCWD, unl_p, 0]);
+        let maps = env.contents("/proc/self/maps");
+        assert_eq!(
+            parse_line(&find_line(&maps, va + PAGE, va + 2 * PAGE))
+                .4
+                .as_deref(),
+            Some("/tmp/renamed.dat (deleted)"),
+            "{arch:?}:\n{maps}"
+        );
+        env.ok("close", &[fd]);
+
+        // 4. brk grow then shrink (partial shrink keeps [heap]; full shrink removes [heap]).
+        let layout = env.mm.layout();
+        let brk_base = layout.default_pie_base + 0x0100_0000;
+        env.mm.init_brk(env.as_handle, brk_base).unwrap();
+        assert_eq!(env.ok("brk", &[brk_base + 3 * PAGE]), brk_base + 3 * PAGE);
+        assert_eq!(env.ok("brk", &[brk_base + PAGE]), brk_base + PAGE);
+        let maps = env.contents("/proc/self/maps");
+        assert_eq!(
+            parse_line(&find_line(&maps, brk_base, brk_base + PAGE))
+                .4
+                .as_deref(),
+            Some("[heap]"),
+            "{arch:?}"
+        );
+        assert_eq!(env.ok("brk", &[brk_base]), brk_base);
+        let maps = env.contents("/proc/self/maps");
+        assert!(
+            !maps.contains("[heap]"),
+            "{arch:?}: full brk shrink must remove [heap]:\n{maps}"
+        );
+
+        // 5. Thread stacks allocated via mmap(MAP_STACK) stay unnamed (only main stack is [stack]).
+        let tstack = env.ok(
+            "mmap",
+            &[
+                0,
+                2 * PAGE,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK,
+                -1i64 as u64,
+                0,
+            ],
+        );
+        let maps = env.contents("/proc/self/maps");
+        assert_eq!(
+            parse_line(&find_line(&maps, tstack, tstack + 2 * PAGE)).4,
+            None,
+            "{arch:?}: thread stack must stay unnamed"
+        );
+    }
+}
+
+#[test]
+fn proc_maps_dynamic_executable_names_exe_and_interp() {
+    const DYN_VADDR: u64 = 0x0000_0000_0040_0000;
+
+    fn make_et_dyn_interp(arch: ArchKind) -> Vec<u8> {
+        let mut img = vec![0u8; PAGE as usize];
+        let put = |img: &mut Vec<u8>, at: usize, v: &[u8]| img[at..at + v.len()].copy_from_slice(v);
+        let machine: u16 = if arch == ArchKind::Arm64 { 183 } else { 62 };
+        put(&mut img, 0, b"\x7fELF\x02\x01\x01");
+        put(&mut img, 16, &3u16.to_le_bytes()); // ET_DYN
+        put(&mut img, 18, &machine.to_le_bytes());
+        put(&mut img, 20, &1u32.to_le_bytes());
+        put(&mut img, 24, &0x200u64.to_le_bytes());
+        put(&mut img, 32, &64u64.to_le_bytes());
+        for (at, v) in [(52, 64u16), (54, 56), (56, 1)] {
+            put(&mut img, at, &v.to_le_bytes());
+        }
+        let ph = 64;
+        put(&mut img, ph, &1u32.to_le_bytes()); // PT_LOAD
+        put(&mut img, ph + 4, &5u32.to_le_bytes()); // PF_R | PF_X
+        for (at, v) in [
+            (8, 0u64),
+            (16, 0),
+            (24, 0),
+            (32, PAGE),
+            (40, PAGE),
+            (48, PAGE),
+        ] {
+            put(&mut img, ph + at, &v.to_le_bytes());
+        }
+        img
+    }
+
+    fn make_dynamic_exe(arch: ArchKind, interp: &[u8]) -> Vec<u8> {
+        let mut img = vec![0u8; PAGE as usize];
+        let put = |img: &mut Vec<u8>, at: usize, v: &[u8]| img[at..at + v.len()].copy_from_slice(v);
+        let machine: u16 = if arch == ArchKind::Arm64 { 183 } else { 62 };
+        put(&mut img, 0, b"\x7fELF\x02\x01\x01");
+        put(&mut img, 16, &2u16.to_le_bytes()); // ET_EXEC
+        put(&mut img, 18, &machine.to_le_bytes());
+        put(&mut img, 20, &1u32.to_le_bytes());
+        put(&mut img, 24, &(DYN_VADDR + 0x200).to_le_bytes());
+        put(&mut img, 32, &64u64.to_le_bytes());
+        for (at, v) in [(52, 64u16), (54, 56), (56, 2)] {
+            put(&mut img, at, &v.to_le_bytes());
+        }
+        let interp_len = interp.len() as u64 + 1;
+        for (i, (p_type, flags, off, size, align)) in [
+            (3u32, 4u32, 0x100u64, interp_len, 1u64),
+            (1, 5, 0, PAGE, PAGE),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ph = 64 + 56 * i;
+            put(&mut img, ph, &p_type.to_le_bytes());
+            put(&mut img, ph + 4, &flags.to_le_bytes());
+            for (at, v) in [(8, off), (16, DYN_VADDR + off), (24, DYN_VADDR + off)] {
+                put(&mut img, ph + at, &v.to_le_bytes());
+            }
+            for (at, v) in [(32, size), (40, size), (48, align)] {
+                put(&mut img, ph + at, &v.to_le_bytes());
+            }
+        }
+        put(&mut img, 0x100, interp);
+        img
+    }
+
+    for arch in ARCHES {
+        let mut env = Env::new(arch);
+        env.vfs
+            .mkdir(&env.thread, env.fs_ctx, b"/lib", 0o755)
+            .unwrap();
+        let ld_fd = env
+            .vfs
+            .open(
+                &env.thread,
+                env.fs_ctx,
+                &env.fds,
+                b"/lib/ld-test.so",
+                OpenFlags::CREAT | OpenFlags::WRONLY | OpenFlags::TRUNC,
+                0o755,
+            )
+            .unwrap();
+        env.vfs
+            .write(&env.thread, &env.fds, ld_fd, &make_et_dyn_interp(arch))
+            .unwrap();
+        env.vfs.close(&env.thread, &env.fds, ld_fd).unwrap();
+
+        let exe_fd = env
+            .vfs
+            .open(
+                &env.thread,
+                env.fs_ctx,
+                &env.fds,
+                b"/tmp/dyn-app",
+                OpenFlags::CREAT | OpenFlags::WRONLY | OpenFlags::TRUNC,
+                0o755,
+            )
+            .unwrap();
+        env.vfs
+            .write(
+                &env.thread,
+                &env.fds,
+                exe_fd,
+                &make_dynamic_exe(arch, b"/lib/ld-test.so"),
+            )
+            .unwrap();
+        env.vfs.close(&env.thread, &env.fds, exe_fd).unwrap();
+
+        let new_as = env.mm.create_address_space(&env.thread).unwrap();
+        let mut argv = vec![b"/tmp/dyn-app".to_vec()];
+        let exe = rvisor_kernel_sys::Executable::open(
+            &env.vfs,
+            &env.thread,
+            env.fs_ctx,
+            b"/tmp/dyn-app",
+            &mut argv,
+        )
+        .unwrap();
+        let argv_slices: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+        let spec = rvisor_kernel_sys::ElfLoadSpec {
+            argv: &argv_slices,
+            envp: &[],
+            execfn: Some(b"/tmp/dyn-app"),
+            ..rvisor_kernel_sys::ElfLoadSpec::default()
+        };
+        exe.load(env.mm.as_ref(), new_as, &spec).unwrap();
+
+        let child = env
+            .tasks
+            .fork_process(
+                env.owner.as_ref().unwrap(),
+                ForkOptions {
+                    handles: TaskHandleSet {
+                        address_space: new_as,
+                        ..TaskHandleSet::default()
+                    },
+                    ..ForkOptions::default()
+                },
+                &env.thread,
+            )
+            .unwrap();
+        let maps = env.contents(&format!("/proc/{}/maps", child.tgid));
+        assert!(
+            maps.lines().any(|l| l.ends_with(" /tmp/dyn-app")),
+            "{arch:?}: dynamic exe missing from /proc/<pid>/maps:\n{maps}"
+        );
+        assert!(
+            maps.lines().any(|l| l.ends_with(" /lib/ld-test.so")),
+            "{arch:?}: dynamic interpreter missing from /proc/<pid>/maps:\n{maps}"
+        );
+        assert!(
+            maps.lines().any(|l| l.ends_with(" [stack]")),
+            "{arch:?}: [stack] missing after dynamic load:\n{maps}"
+        );
+        env.tasks.exit_task(child.owner, 0, &env.thread);
+        let _ = env.mm.put_address_space(&env.thread, new_as);
     }
 }

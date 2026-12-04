@@ -85,6 +85,8 @@ fn default_probe(cpu_millis: u32, mem_mib: u32) -> HostProbe {
 fn make_create(request_id: [u8; 16], cpu_millis: u32, memory_mib: u32) -> JobCreateRequest {
     let now = now_unix_ms();
     JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,

@@ -151,6 +151,8 @@ fn make_create(seed: u8) -> JobCreateRequest {
         spec_digest: [0x22; 32],
         cpu_millis: 1000,
         memory_mib: 512,
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         deadline_unix_ms: 1_900_000_000_000,
         flags: CreateFlags::new(
             CreateMode::Create,

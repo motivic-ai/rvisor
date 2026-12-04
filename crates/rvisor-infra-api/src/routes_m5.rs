@@ -14,7 +14,8 @@ use crate::directory::{
     BalancingPolicy, CertificateMetadata, CustomDomainRecord, DirectoryError, DomainKind,
     DomainOwnership, ExposureMode, IngressLookupOutcome, IngressLookupRecord, IngressRouteRecord,
     IngressTarget, IngressTlsMode, PLATFORM_WILDCARD_TENANT_ID, PatchUpsertOutcome,
-    PrivateKeyBytes, ReplicaEndpoint, ReplicaPoolPatch, ReplicaState, private_network_id,
+    PrivateKeyBytes, ReplicaAddress, ReplicaEndpoint, ReplicaPoolPatch, ReplicaState,
+    private_network_id,
 };
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue, parse_json};
@@ -2254,10 +2255,41 @@ fn parse_ingress_target_json(
                                 .and_then(JsonValue::as_str)
                                 .ok_or_else(|| "replica `job_id` is required".to_owned())?;
                         let job_id = parse_job_id(job_id_str)?;
-                        let endpoint = get_non_null(robj, "endpoint")
-                            .and_then(JsonValue::as_str)
-                            .ok_or_else(|| "replica `endpoint` is required".to_owned())?
-                            .to_owned();
+                        let address =
+                            match (get_non_null(robj, "endpoint"), get_non_null(robj, "port")) {
+                                (Some(_), Some(_)) => {
+                                    return Err(
+                                        "replica must specify either `endpoint` or `port`, not both"
+                                            .to_owned(),
+                                    );
+                                }
+                                (None, None) => {
+                                    return Err("replica must specify either `endpoint` or `port`"
+                                        .to_owned());
+                                }
+                                (Some(v), None) => {
+                                    let ep = v.as_str().ok_or_else(|| {
+                                        "replica `endpoint` must be a string".to_owned()
+                                    })?;
+                                    if ep.trim().is_empty() {
+                                        return Err(
+                                            "replica `endpoint` must not be empty".to_owned()
+                                        );
+                                    }
+                                    ReplicaAddress::Endpoint(ep.to_owned())
+                                }
+                                (None, Some(v)) => {
+                                    let port_u64 = v.as_u64().ok_or_else(|| {
+                                        "replica `port` must be an integer in 1..=65535".to_owned()
+                                    })?;
+                                    if !(1..=65535).contains(&port_u64) {
+                                        return Err(
+                                            "replica `port` must be in 1..=65535".to_owned()
+                                        );
+                                    }
+                                    ReplicaAddress::Port(port_u64 as u16)
+                                }
+                            };
                         let state =
                             match get_non_null(robj, "state") {
                                 Some(v) => ReplicaState::parse(v.as_str().ok_or_else(|| {
@@ -2271,7 +2303,7 @@ fn parse_ingress_target_json(
                         };
                         parsed.push(ReplicaEndpoint {
                             job_id,
-                            endpoint,
+                            address,
                             state,
                             reported_load_score,
                         });
@@ -2542,7 +2574,14 @@ fn ingress_target_to_json(target: &IngressTarget) -> JsonValue {
                 .map(|r| {
                     let mut ro = JsonObject::new();
                     ro.insert("job_id".into(), JsonValue::from(r.job_id.to_string()));
-                    ro.insert("endpoint".into(), JsonValue::from(r.endpoint.as_str()));
+                    match &r.address {
+                        ReplicaAddress::Endpoint(ep) => {
+                            ro.insert("endpoint".into(), JsonValue::from(ep.as_str()));
+                        }
+                        ReplicaAddress::Port(port) => {
+                            ro.insert("port".into(), JsonValue::from(u64::from(*port)));
+                        }
+                    }
                     ro.insert("state".into(), JsonValue::from(r.state.as_str()));
                     ro.insert(
                         "reported_load_score".into(),
@@ -2710,6 +2749,13 @@ fn map_directory_error(err: &DirectoryError) -> HttpResponse {
         DirectoryError::DomainAlreadyClaimed(_) => {
             HttpResponse::error(true, 409, "Conflict", "domain_claimed", &err.to_string())
         }
+        DirectoryError::RouteOwnedBySandbox(_) => HttpResponse::error(
+            true,
+            409,
+            "Conflict",
+            "route_owned_by_sandbox",
+            &err.to_string(),
+        ),
         DirectoryError::RngFailed(_) => HttpResponse::error(
             true,
             500,
@@ -2769,6 +2815,8 @@ mod tests {
 
     fn seed_job(log: &SharedShardLog, tenant_id: TenantId, req_byte: u8) -> JobId {
         let req = JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
@@ -2831,7 +2879,7 @@ mod tests {
         };
         replicas.push(ReplicaEndpoint {
             job_id: foreign,
-            endpoint: "[fd00::2]:80".into(),
+            address: ReplicaAddress::Endpoint("[fd00::2]:80".into()),
             state: ReplicaState::Ready,
             reported_load_score: 0,
         });
@@ -2953,7 +3001,7 @@ mod tests {
                 max_held: None,
                 replicas: vec![ReplicaEndpoint {
                     job_id: job1,
-                    endpoint: "127.0.0.1:19801".to_owned(),
+                    address: ReplicaAddress::Endpoint("127.0.0.1:19801".to_owned()),
                     state: ReplicaState::Ready,
                     reported_load_score: 0,
                 }],
@@ -2987,13 +3035,17 @@ mod tests {
                                 replicas: vec![
                                     ReplicaEndpoint {
                                         job_id: job1,
-                                        endpoint: "127.0.0.1:19801".to_owned(),
+                                        address: ReplicaAddress::Endpoint(
+                                            "127.0.0.1:19801".to_owned(),
+                                        ),
                                         state: ReplicaState::Ready,
                                         reported_load_score: 0,
                                     },
                                     ReplicaEndpoint {
                                         job_id: job2,
-                                        endpoint: "127.0.0.1:19802".to_owned(),
+                                        address: ReplicaAddress::Endpoint(
+                                            "127.0.0.1:19802".to_owned(),
+                                        ),
                                         state: ReplicaState::Ready,
                                         reported_load_score: 0,
                                     },

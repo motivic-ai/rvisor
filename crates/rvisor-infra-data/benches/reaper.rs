@@ -433,7 +433,7 @@ fn bench_active_catalog(total: usize, active: usize) {
     //    AsyncRingWaiters over multiplexed RVRP streams.
     let mut rvrp_srv = RvrpServer::start(
         RvrpServerConfig::default(),
-        Arc::new(DataRpcHandler::new(Arc::clone(&svc))),
+        Arc::new(DataRpcHandler::new(Arc::clone(&svc)).expect("start serving for rvrp")),
     )
     .expect("start rvrp server");
     let rvrp_addr = rvrp_srv.addr();
@@ -652,7 +652,7 @@ fn bench_hot_paths(queue_ops: usize, lock_ops: usize, ring_ops: usize) {
         let svc = Arc::new(DataService::in_memory());
         let mut srv = DataRpcServer::start(
             ListenEndpoint::Tcp("127.0.0.1:0".into()),
-            DataRpcHandler::new(Arc::clone(&svc)),
+            DataRpcHandler::new(Arc::clone(&svc)).expect("start serving for rvrp"),
             64,
         )
         .expect("bind rvrp hot srv");

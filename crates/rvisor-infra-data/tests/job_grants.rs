@@ -3,18 +3,23 @@
 //! A worker acting for a job is held to the job's signed grant (#1606): `GrantPresent`, the grant
 //! handle on each request, and the check of every operation against the grant's entries.
 
+#[path = "support/pause_on_wal_cmd.rs"]
+mod pause_on_wal_cmd;
+use pause_on_wal_cmd::PauseOnWalCmdLog;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ServerConfig};
 use rvisor_blob::MemoryStore;
 use rvisor_infra_data::{
     BinWriter, BoundAddress, Consistency, CreateOrOpenReq, DEFAULT_DATA_CLIENT_ROLES,
-    DEFAULT_DATA_SVID_SHARD, DataClient, DataError, DataServer, DataServerHandle, DataService,
-    DataServiceConfig, DurabilityMode, FLAG_DURABLE, FLAG_GRANT, GrantRefusals, JobFence, JobId,
-    LocalWalDataLog, ObjectKind, Opcode, SystemClock,
+    DEFAULT_DATA_SVID_SHARD, DataClient, DataError, DataLog, DataServer, DataServerHandle,
+    DataService, DataServiceConfig, DurabilityMode, FLAG_DURABLE, FLAG_GRANT, GrantRefusals,
+    JobFence, JobId, LocalWalDataLog, LockMode, ObjectKind, Opcode, SystemClock,
 };
 use rvisor_infra_svid::{
     DEFAULT_INTERMEDIATE_TTL_SECS, DEFAULT_LEAF_TTL_SECS, DEFAULT_ROOT_TTL_SECS, DataGrantIssuer,
@@ -85,7 +90,17 @@ impl Node {
     }
 
     fn start_on(log: LocalWalDataLog) -> Self {
-        Self::start_in(
+        Self::start_in_arc(
+            DataServiceConfig {
+                region_name: REGION.into(),
+                ..DataServiceConfig::default()
+            },
+            Arc::new(log),
+        )
+    }
+
+    fn start_arc(log: Arc<dyn DataLog>) -> Self {
+        Self::start_in_arc(
             DataServiceConfig {
                 region_name: REGION.into(),
                 ..DataServiceConfig::default()
@@ -95,6 +110,10 @@ impl Node {
     }
 
     fn start_in(config: DataServiceConfig, log: LocalWalDataLog) -> Self {
+        Self::start_in_arc(config, Arc::new(log))
+    }
+
+    fn start_in_arc(config: DataServiceConfig, log: Arc<dyn DataLog>) -> Self {
         let authority = TwoLoopAuthority::new(
             TRUST_DOMAIN,
             now_unix_secs(),
@@ -107,7 +126,7 @@ impl Node {
         let svc = Arc::new(
             DataService::open(
                 config,
-                Arc::new(log),
+                log,
                 Arc::new(MemoryStore::new()),
                 Arc::clone(&clock) as _,
             )
@@ -185,6 +204,17 @@ impl Node {
 
     fn stop(self) {
         self._handle.shutdown();
+    }
+
+    /// Returns once the request sent as `stream` has been admitted and has registered to wait,
+    /// and has had time to reach its wait.
+    fn wait_until_waiting(&self, stream: u64) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.svc.inflight_streams_with_id(stream) == 0 {
+            assert!(Instant::now() < until, "stream {stream} never waited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 
     /// A worker connection that sends everything under `grant`.
@@ -965,6 +995,404 @@ fn open_by_name_is_refused_under_a_grant_for_another_namespace() {
     wrong_ns.namespace = "tenant-b".into();
     let mut job = node.job(&wrong_ns);
     assert!(is_not_found(&job.open_object(NS, "d", None).unwrap_err()));
+}
+
+/// How a waiting request's grant ends while it waits.
+#[derive(Clone, Copy, Debug)]
+enum Ended {
+    Expired,
+    Superseded,
+}
+
+impl Ended {
+    /// Ends `grant` on `node` and says how many requests it expects refused for which reason.
+    fn end(self, node: &Node, grant: &DataGrant) -> GrantRefusals {
+        match self {
+            Self::Expired => {
+                node.clock.advance_ms(120_000);
+                GrantRefusals {
+                    expired: 1,
+                    fenced: 0,
+                }
+            }
+            Self::Superseded => {
+                let mut next = grant.clone();
+                next.epoch = PlacementEpoch(grant.epoch.0 + 1);
+                node.job(&next);
+                GrantRefusals {
+                    expired: 0,
+                    fenced: 1,
+                }
+            }
+        }
+    }
+
+    fn refuses(self, err: &DataError) -> bool {
+        match self {
+            Self::Expired => is_unauthorized(err),
+            Self::Superseded => is_fenced(err),
+        }
+    }
+}
+
+/// A grant good for a minute, so the node's clock can pass it without passing a lock's TTL.
+fn short_grant(node: &Node, entries: &[(u64, ObjectKind, u8)]) -> DataGrant {
+    let mut grant = node.grant(entries);
+    grant.not_after_unix_ms = unix_ms() + 60_000;
+    grant
+}
+
+fn wait_under_grant(
+    node: &Node,
+    grant: &DataGrant,
+    op: Opcode,
+    durable: bool,
+    mut frame: BinWriter,
+) -> DataClient {
+    let mut worker = node.worker();
+    let handle = worker
+        .present_grant(&node.issuer.issue(grant).unwrap())
+        .unwrap();
+    frame.write_u32(handle);
+    let flags = FLAG_GRANT | if durable { FLAG_DURABLE } else { 0 };
+    let stream = worker.send_pipelined(op, flags, frame.as_slice()).unwrap();
+    worker.flush().unwrap();
+    node.wait_until_waiting(stream);
+    worker
+}
+
+fn queue_wait(queue: u64, auto_ack: bool, wait_ms: u32) -> BinWriter {
+    let mut frame = BinWriter::with_capacity(64);
+    frame.write_u64(queue);
+    frame.write_str("job");
+    frame.write_u32(1);
+    frame.write_u32(wait_ms);
+    frame.write_u64(HOUR_MS);
+    frame.write_u8(u8::from(auto_ack));
+    frame
+}
+
+fn lock_wait(lock: u64, wait_ms: u32) -> BinWriter {
+    let mut frame = BinWriter::with_capacity(64);
+    frame.write_u64(lock);
+    frame.write_str("job");
+    frame.write_u8(LockMode::Exclusive as u8);
+    frame.write_u64(600_000);
+    frame.write_u32(wait_ms);
+    frame
+}
+
+fn assert_refused(node: &Node, worker: &mut DataClient, ended: Ended, refused: GrantRefusals) {
+    let err = worker.recv_raw().unwrap_err();
+    assert!(ended.refuses(&err), "{ended:?}: {err:?}");
+    assert_eq!(node.svc.grant_refusals(), refused, "{ended:?}");
+}
+
+fn take_original(api: &mut DataClient, queue: u64) {
+    let left = api
+        .queue_get_with_durability(queue, "other", 1, 0, 0, true, true)
+        .unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].payload, b"m");
+    assert_eq!(left[0].attempts, 1);
+}
+
+/// A request that waited is held to its grant again before it is served: a lock is not granted
+/// to a waiter whose grant expired, or whose placement was superseded, while it waited.
+#[test]
+fn a_lock_is_not_granted_to_a_waiter_whose_grant_ended_while_it_waited() {
+    for ended in [Ended::Expired, Ended::Superseded] {
+        let node = Node::start();
+        let mut api = node.api();
+        let lock = named(&mut api, ObjectKind::Lock, NS, "l");
+        let held = api
+            .lock_acquire(lock, "other", LockMode::Exclusive, 600_000, 0)
+            .unwrap();
+        let grant = short_grant(&node, &[(lock, ObjectKind::Lock, DATA_GRANT_OP_BIT1)]);
+        let mut worker = wait_under_grant(
+            &node,
+            &grant,
+            Opcode::LockAcquire,
+            true,
+            lock_wait(lock, 30_000),
+        );
+
+        let refused = ended.end(&node, &grant);
+        // The request was admitted and is waiting, not turned away when it arrived.
+        assert_eq!(
+            node.svc.grant_refusals(),
+            GrantRefusals::default(),
+            "{ended:?}"
+        );
+
+        api.lock_release(lock, "other", held.fencing_token).unwrap();
+        assert_refused(&node, &mut worker, ended, refused);
+        // Nobody holds the lock for the waiter.
+        api.lock_acquire(lock, "other", LockMode::Exclusive, 1_000, 0)
+            .unwrap();
+    }
+}
+
+/// The same for a durable `QueueGet` that removes what it returns: the message that arrives
+/// after the grant ended stays in the queue.
+#[test]
+fn a_message_is_not_removed_for_a_waiter_whose_grant_ended_while_it_waited() {
+    for ended in [Ended::Expired, Ended::Superseded] {
+        let node = Node::start();
+        let mut api = node.api();
+        let queue = named(&mut api, ObjectKind::Queue, NS, "q");
+        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+        let mut worker = wait_under_grant(
+            &node,
+            &grant,
+            Opcode::QueueGet,
+            true,
+            queue_wait(queue, true, 30_000),
+        );
+
+        let refused = ended.end(&node, &grant);
+        assert_eq!(
+            node.svc.grant_refusals(),
+            GrantRefusals::default(),
+            "{ended:?}"
+        );
+
+        api.queue_put_batch(queue, &[b"m"], true).unwrap();
+        assert_refused(&node, &mut worker, ended, refused);
+        take_original(&mut api, queue);
+    }
+}
+
+#[test]
+fn a_queue_get_blocked_by_a_wal_writer_leaves_the_message_when_its_grant_ends() {
+    const WAL_CMD_QUEUE_PUT_V2: u8 = 25;
+    for ended in [Ended::Expired, Ended::Superseded] {
+        let log = Arc::new(PauseOnWalCmdLog::new());
+        let node = Node::start_arc(log.clone());
+        let mut api = node.api();
+        let queue = named(&mut api, ObjectKind::Queue, NS, "q");
+        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+        // Settle the placement's first-touch handoff barrier before pausing the writer so the
+        // QueueGet reaches handle_queue_get and registers its wait before blocking on durable_gate.
+        node.job(&grant).queue_stats(queue).unwrap();
+        let mut writer = node.api();
+        log.arm(WAL_CMD_QUEUE_PUT_V2);
+        let put = std::thread::spawn(move || writer.queue_put_batch(queue, &[b"m"], true));
+        log.wait_until_paused(Duration::from_secs(8));
+        let mut worker = wait_under_grant(
+            &node,
+            &grant,
+            Opcode::QueueGet,
+            true,
+            queue_wait(queue, true, 30_000),
+        );
+        let refused = ended.end(&node, &grant);
+        log.release();
+        put.join().unwrap().unwrap();
+        assert_refused(&node, &mut worker, ended, refused);
+        take_original(&mut api, queue);
+    }
+}
+
+#[test]
+fn a_lock_acquire_blocked_by_a_wal_writer_leaves_the_lock_free_when_its_grant_ends() {
+    const WAL_CMD_LOCK_RELEASE: u8 = 16;
+    for ended in [Ended::Expired, Ended::Superseded] {
+        let log = Arc::new(PauseOnWalCmdLog::new());
+        let node = Node::start_arc(log.clone());
+        let mut api = node.api();
+        let lock = named(&mut api, ObjectKind::Lock, NS, "l");
+        let held = api
+            .lock_acquire(lock, "owner", LockMode::Exclusive, 600_000, 0)
+            .unwrap();
+        let grant = short_grant(&node, &[(lock, ObjectKind::Lock, DATA_GRANT_OP_BIT1)]);
+        // Settle the placement's first-touch handoff barrier before pausing the writer so the
+        // LockAcquire reaches handle_lock_acquire and registers its wait before blocking on
+        // durable_gate.
+        assert!(
+            node.job(&grant)
+                .lock_acquire(lock, "job", LockMode::Exclusive, 1_000, 0)
+                .is_err()
+        );
+        let mut writer = node.api();
+        log.arm(WAL_CMD_LOCK_RELEASE);
+        let release =
+            std::thread::spawn(move || writer.lock_release(lock, "owner", held.fencing_token));
+        log.wait_until_paused(Duration::from_secs(8));
+        let mut worker = wait_under_grant(
+            &node,
+            &grant,
+            Opcode::LockAcquire,
+            true,
+            lock_wait(lock, 30_000),
+        );
+        let refused = ended.end(&node, &grant);
+        log.release();
+        release.join().unwrap().unwrap();
+        assert_refused(&node, &mut worker, ended, refused);
+        api.lock_acquire(lock, "other", LockMode::Exclusive, 1_000, 0)
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_first_touch_blocked_in_settle_before_is_refused_when_its_grant_ends() {
+    const WAL_CMD_QUEUE_PUT_V2: u8 = 25;
+    for ended in [Ended::Expired, Ended::Superseded] {
+        let log = Arc::new(PauseOnWalCmdLog::new());
+        let node = Node::start_arc(log.clone());
+        let mut api = node.api();
+        let queue = named(&mut api, ObjectKind::Queue, NS, "q");
+        let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+        let mut writer = node.api();
+        log.arm(WAL_CMD_QUEUE_PUT_V2);
+        let put = std::thread::spawn(move || writer.queue_put_batch(queue, &[b"m"], true));
+        log.wait_until_paused(Duration::from_secs(8));
+        // Present the grant while the writer holds durable_gate, then send a first-touch read
+        // (QueueStats) that blocks inside lookup_object::settle_before.
+        let mut worker = node.worker();
+        let handle = worker
+            .present_grant(&node.issuer.issue(&grant).unwrap())
+            .unwrap();
+        let mut frame = BinWriter::with_capacity(16);
+        frame.write_u64(queue);
+        frame.write_u32(handle);
+        worker
+            .send_pipelined(Opcode::QueueStats, FLAG_GRANT, frame.as_slice())
+            .unwrap();
+        worker.flush().unwrap();
+        // Give the server thread time to enter settle_before on durable_gate.
+        std::thread::sleep(Duration::from_millis(100));
+        let refused = ended.end(&node, &grant);
+        log.release();
+        put.join().unwrap().unwrap();
+        assert_refused(&node, &mut worker, ended, refused);
+        take_original(&mut api, queue);
+    }
+}
+
+#[test]
+fn a_sleeping_get_whose_grant_ended_neither_removes_nor_claims_the_next_message() {
+    for ended in [Ended::Expired, Ended::Superseded] {
+        for (durable, auto_ack) in [(false, true), (true, false)] {
+            let node = Node::start();
+            let mut api = node.api();
+            let queue = named(&mut api, ObjectKind::Queue, NS, "q");
+            let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+            let mut worker = wait_under_grant(
+                &node,
+                &grant,
+                Opcode::QueueGet,
+                durable,
+                queue_wait(queue, auto_ack, 30_000),
+            );
+            let refused = ended.end(&node, &grant);
+            api.queue_put_batch(queue, &[b"m"], true).unwrap();
+            assert_refused(&node, &mut worker, ended, refused);
+            take_original(&mut api, queue);
+        }
+    }
+}
+
+#[test]
+fn a_sleeping_get_whose_grant_ended_leaves_a_redelivery_for_another_consumer() {
+    let node = Node::start();
+    let mut api = node.api();
+    let queue = named(&mut api, ObjectKind::Queue, NS, "q");
+    api.queue_put_batch(queue, &[b"m"], true).unwrap();
+    let initial = api.queue_get(queue, "first", 1, 0, 30_000, false).unwrap();
+    assert_eq!(initial[0].payload, b"m");
+    let grant = short_grant(&node, &[(queue, ObjectKind::Queue, DATA_GRANT_OP_BIT0)]);
+    let mut worker = wait_under_grant(
+        &node,
+        &grant,
+        Opcode::QueueGet,
+        true,
+        queue_wait(queue, false, 30_000),
+    );
+    let refused = Ended::Superseded.end(&node, &grant);
+    node.clock.advance_ms(30_001);
+    // The higher placement is still the only reason for refusal when visibility expires.
+    assert_refused(&node, &mut worker, Ended::Superseded, refused);
+    let redelivered = api.queue_get(queue, "other", 1, 0, 0, true).unwrap();
+    assert_eq!(redelivered[0].payload, b"m");
+    assert_eq!(redelivered[0].attempts, 2);
+}
+
+#[test]
+fn a_timed_out_queue_or_lock_waiter_is_refused_if_its_grant_expired() {
+    for kind in [ObjectKind::Queue, ObjectKind::Lock] {
+        let node = Node::start();
+        let mut api = node.api();
+        let id = named(&mut api, kind, NS, "waiting");
+        let (op, bit, frame) = if kind == ObjectKind::Lock {
+            api.lock_acquire(id, "other", LockMode::Exclusive, 600_000, 0)
+                .unwrap();
+            (
+                Opcode::LockAcquire,
+                DATA_GRANT_OP_BIT1,
+                lock_wait(id, 1_000),
+            )
+        } else {
+            (
+                Opcode::QueueGet,
+                DATA_GRANT_OP_BIT0,
+                queue_wait(id, true, 1_000),
+            )
+        };
+        let grant = short_grant(&node, &[(id, kind, bit)]);
+        let mut worker = wait_under_grant(&node, &grant, op, true, frame);
+        let refused = Ended::Expired.end(&node, &grant);
+        assert_refused(&node, &mut worker, Ended::Expired, refused);
+    }
+}
+
+#[test]
+fn a_sleeping_ring_fetch_whose_grant_ended_leaves_the_reader_cursor_in_place() {
+    let node = Node::start();
+    let mut api = node.api();
+    let ring = named(&mut api, ObjectKind::Ring, NS, "r");
+    let grant = short_grant(&node, &[(ring, ObjectKind::Ring, DATA_GRANT_OP_BIT0)]);
+    let mut frame = BinWriter::new();
+    frame.write_u64(ring);
+    frame.write_str("reader");
+    frame.write_u64(u64::MAX);
+    frame.write_u32(1);
+    frame.write_u32(0);
+    frame.write_u32(30_000);
+    let mut worker = wait_under_grant(&node, &grant, Opcode::RingFetch, false, frame);
+    let refused = Ended::Superseded.end(&node, &grant);
+    api.ring_append_batch(ring, &[b"m"], false).unwrap();
+    assert_refused(&node, &mut worker, Ended::Superseded, refused);
+    let read = api.ring_fetch(ring, "reader", u64::MAX, 1, 0, 0).unwrap();
+    assert_eq!(read.items[0].payload, b"m");
+}
+
+#[test]
+fn a_future_waiter_whose_grant_ended_is_refused_the_resolution() {
+    for op in [Opcode::FutureAwait, Opcode::FutureSubscribe] {
+        let node = Node::start();
+        let mut api = node.api();
+        let fut = api
+            .create_or_open(&CreateOrOpenReq::named(ObjectKind::Future, NS, "f"))
+            .unwrap();
+        let grant = short_grant(
+            &node,
+            &[(fut.object_id, ObjectKind::Future, DATA_GRANT_OP_BIT0)],
+        );
+        let mut frame = BinWriter::new();
+        frame.write_u64(fut.object_id);
+        frame.write_u128(fut.read_token);
+        if op == Opcode::FutureSubscribe {
+            frame.write_str("subscriber");
+        }
+        frame.write_u32(30_000);
+        let mut worker = wait_under_grant(&node, &grant, op, false, frame);
+        let refused = Ended::Expired.end(&node, &grant);
+        api.future_resolve(fut.object_id, fut.write_token, false, 0, b"result")
+            .unwrap();
+        assert_refused(&node, &mut worker, Ended::Expired, refused);
+    }
 }
 
 #[test]

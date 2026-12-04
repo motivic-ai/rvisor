@@ -577,6 +577,7 @@ fn handoff_service(log: impl DataLog + 'static) -> (DataService, DataGrantIssuer
         Arc::new(SystemClock::new()),
     )
     .unwrap();
+    svc.start_serving().unwrap();
     svc.require_grants(
         DataGrantVerifier::new([issuer.active_public_key()]),
         AUDIENCE,

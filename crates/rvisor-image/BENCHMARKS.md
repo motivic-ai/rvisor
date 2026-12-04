@@ -22278,3 +22278,1560 @@ end elapsed_s=615.696 load1=14.59
 ```
 
 </details>
+
+---
+
+## Image Ingest Memory Attribution and Phase-Drop / Compact-Packer Reduction (`ingest_memory`, #2334)
+
+Issue #2334 asked for:
+
+1. A committed structural attribution of the ~2,315 MiB (`1,198 B/inode`, or `1,066 B/inode` above the 256 MiB small-file budget) peak memory of `ingest_rootfs_tar` on `files-2000000` (`2,025,337` inodes).
+2. The cheapest reduction justified by the attribution, with zero image-format change.
+3. An explanation of why ~1.0–1.5 GiB stays resident after `ingest_rootfs_tar` returns.
+
+### Command
+
+```sh
+cargo bench -p rvisor-image --bench ingest_memory -- --corpora files-50000,files-2000000 --second-ingest
+```
+
+### Environment
+
+- **Commits:** before `73b6bba9f` (adds `ingest_rootfs_tar_profiled` and `benches/ingest_memory.rs` on unmodified ingest behavior); after `bfe8bcf81` (flat `CompactBlobSlice`/`PackedRuns` in `ExtentPacker`, `FileContent::Packed`, flat `small_run_by_ino: Vec<u32>` replacing `file_extents_by_ino: Vec<Vec<ResolvedExtent>>`, and explicit drops of dead Phase 1/2/3 scratch structures before `to_envelope()` and `put_index()`). Both binaries were compiled with `--profile bench` and executed back-to-back in alternating pairs (`before 1`, `after 1`, `before 2`, `after 2`) on one host in one sitting.
+- **Toolchain & profile:** `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `bench` profile (optimized)
+- **Machine:** `x86_64`, AMD Ryzen 9 9950X3D (32 logical CPUs), 78 GiB RAM, WSL2 Linux `6.18.58.1` x86_64
+- **Storage:** isolated temporary directories on ext4 (`LocalDirStore` and anonymous spool)
+- **Image determinism:** Every run produced the exact same `image_id` and stats:
+  - `files-50000`: `50,674` inodes, `50,000` files, `149,760,319` unique blob bytes, `18` data blobs, `image_id=81e5f62f0f285e684e351c65e01e8669bb4ffc1200e8dab804a3848cf3c51aae0d`.
+  - `files-2000000`: `2,025,337` inodes, `2,000,000` files, `6,038,194,938` unique blob bytes, `721` data blobs, `image_id=812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4`.
+
+### Baseline Structural Attribution (`files-2000000`, `73b6bba9f`, `after_encode`)
+
+At `after_encode` on `73b6bba9f`, `VmRSS = 2,086.27 MiB` (`1,080.1 B/inode`), of which **`1,956.70 MiB` (`1,013.0 B/inode`, 93.8% of RSS)** is directly accounted live structures (`129.58 MiB` / `67.1 B/inode` unattributed allocator/page overhead). Inside the subsequent `store.put_index(&envelope)`, serializing the `215.74 MiB` envelope to a second buffer lifts `VmHWM` to **`2,301.01 / 2,300.72 MiB`** (`1,191 B/inode`).
+
+| Field | Structure | Accounted | Per inode |
+|---|---|---:|---:|
+| `packed_runs_inner_bytes` | `ExtentPacker` per-run `Vec<BlobSlice>` inner buffers (1.98M `Vec`s at cap 4) | 333.18 MiB | 172.5 B |
+| `in_memory_payload_bytes` | `FileContent::InMemory` retained file bytes (256 MiB budget) | 256.00 MiB | 132.5 B |
+| `nodes_vec_bytes` | `TreeState::nodes` (`Vec<Node>`, `size_of::<Node>() == 112`) | 224.00 MiB | 116.0 B |
+| `envelope_bytes` | Encoded `IndexEnvelope` (`refs` + `payload`) | 215.74 MiB | 111.7 B |
+| `small_dedupe_bytes` | Phase 2 `small_dedupe: HashMap<[u8; 32], usize>` | 164.00 MiB | 84.9 B |
+| `dir_btree_est_bytes` | Directory `BTreeMap<Vec<u8>, DirSlot>` node estimate (12,788 dirs, 2,029,243 dirents) | 131.69 MiB | 68.2 B |
+| `index_inodes_bytes` | `ImageIndex::inodes` (`2,025,337 × 64 B`) | 123.62 MiB | 64.0 B |
+| `file_extents_inner_bytes` | Phase 2 `file_extents_by_ino` inner `Vec<ResolvedExtent>` buffers (2M `Vec`s) | 106.81 MiB | 55.3 B |
+| `index_string_intern_bytes` | Phase 3 `string_intern: HashMap<&[u8], u32>` | 100.00 MiB | 51.8 B |
+| `dfs_node_to_ino_bytes` | Phase 1 `node_to_ino: HashMap<usize, ImageInodeId>` | 68.00 MiB | 35.2 B |
+| `packed_runs_outer_bytes` | `ExtentPacker` outer `Vec<Vec<BlobSlice>>` | 48.00 MiB | 24.9 B |
+| `index_extents_bytes` | `ImageIndex::extents` | 48.00 MiB | 24.9 B |
+| `file_extents_outer_bytes` | Phase 2 `file_extents_by_ino` outer `Vec` | 46.36 MiB | 24.0 B |
+| `index_dirents_bytes` | `ImageIndex::dirents` | 32.00 MiB | 16.6 B |
+| `dfs_ordered_nodes_bytes` | Phase 1 `ordered_nodes: Vec<usize>` | 16.00 MiB | 8.3 B |
+| `index_string_pool_bytes` | `ImageIndex::string_pool` | 16.00 MiB | 8.3 B |
+| `dir_name_heap_bytes` | Directory entry `Vec<u8>` name heap buffers | 15.37 MiB | 8.0 B |
+| `dfs_nlinks_bytes` | Phase 1 `nlinks: Vec<u32>` | 8.00 MiB | 4.1 B |
+| `in_memory_arc_overhead_bytes` | `Arc<Vec<u8>>` control blocks (89,246 in-memory files) | 3.40 MiB | 1.8 B |
+
+*(Remaining `< 0.3 MiB` fields: `index_xattrs_bytes` 0.22 MiB, `xattr_bytes` 0.13 MiB, `symlink_bytes` 0.10 MiB, `index_ref_map_bytes` 0.04 MiB, `index_refs_bytes` 0.03 MiB.)*
+
+Two structural findings dominate the baseline:
+
+1. **`ExtentPacker` + `file_extents_by_ino` alone accounted for `534.35 MiB` (`276.6 B/inode`) and ~4 million small heap allocations:** `ExtentPacker` stored `Vec<Vec<BlobSlice>>` where each of `1,985,019` single-slice small-file runs pushed into an empty `Vec::new()`, growing to capacity 4 (`4 × 44 B = 176 B` per file = `333.18 MiB` inner + `48.00 MiB` outer = `381.18 MiB`). `finalize` then copied every run into `file_extents_by_ino: Vec<Vec<ResolvedExtent>>` (`153.17 MiB`, another 2 million `Vec` allocations).
+2. **Dead Phase 1, Phase 2, and Phase 3 structures stayed alive through `index.to_envelope()` and `store.put_index()`:** `FileContent::InMemory` (`259.40 MiB`), `small_dedupe` (`164.00 MiB`), `packed_runs` (`381.18 MiB`), `file_extents_by_ino` (`153.17 MiB`), `TreeState::nodes` + directory `BTreeMap`s (`371.06 MiB`), `dfs_*` (`92.00 MiB`), and `string_intern` (`100.00 MiB`) were all simultaneously resident while encoding and writing `IndexEnvelope` (`215.74 MiB` × 2).
+
+### Paired Before/After Summary (`before 1`, `after 1`, `before 2`, `after 2`)
+
+**`files-2000000` (`2,025,337` inodes)**
+
+| Metric (MiB unless noted) | before 1 (`73b6bba9f`) | after 1 (`bfe8bcf81`) | before 2 (`73b6bba9f`) | after 2 (`bfe8bcf81`) |
+|---|---:|---:|---:|---:|
+| after_walk accounted | 630.94 | 630.94 | 630.94 | 630.94 |
+| after_walk VmRSS | 705.65 | 705.66 | 705.65 | 705.66 |
+| after_dfs accounted | 722.94 | 722.94 | 722.94 | 722.94 |
+| after_pack accounted | 1421.04 | 511.05 | 1421.04 | 511.05 |
+| after_pack VmRSS | 1537.25 | 883.71 | 1537.26 | 883.71 |
+| after_pack VmHWM | 1566.64 | 1102.41 | 1566.38 | 1102.57 |
+| after_index_tables accounted | 1740.95 | 830.96 | 1740.95 | 830.96 |
+| after_index_tables VmRSS | 1870.55 | 1198.40 | 1870.55 | 1198.40 |
+| after_encode accounted | 1956.70 | 435.62 | 1956.70 | 435.62 |
+| after_encode VmRSS | 2086.27 | 1007.07 | 2086.28 | 1007.06 |
+| **after_return VmHWM (peak)** | 2301.01 | 1231.21 | 2300.72 | 1231.00 |
+| **after_return VmRSS** | 997.98 | 489.45 | 997.98 | 489.45 |
+| after_drop_store VmRSS | 997.98 | 489.45 | 997.98 | 489.45 |
+| 2nd ingest after_encode VmRSS | 2130.53 | 1053.71 | 2130.53 | 1053.71 |
+| 2nd ingest after_return VmRSS | 1338.29 | 490.80 | 1338.30 | 490.80 |
+| **2nd ingest VmHWM (peak)** | 2345.30 | 1256.56 | 2344.73 | 1257.29 |
+| ingest elapsed to after_encode (ms) | 29301.2 | 34180.8 | 25727.0 | 24412.0 |
+
+**`files-50000` (`50,674` inodes)**
+
+| Metric (MiB unless noted) | before 1 (`73b6bba9f`) | after 1 (`bfe8bcf81`) | before 2 (`73b6bba9f`) | after 2 (`bfe8bcf81`) |
+|---|---:|---:|---:|---:|
+| after_pack accounted | 173.48 | 13.96 | 173.48 | 13.96 |
+| after_encode accounted | 186.54 | 11.50 | 186.54 | 11.50 |
+| after_encode VmRSS | 192.65 | 165.54 | 192.66 | 165.54 |
+| **after_return VmHWM (peak)** | 197.81 | 173.98 | 197.81 | 173.98 |
+| after_return VmRSS | 162.81 | 165.54 | 162.82 | 165.54 |
+| **2nd ingest VmHWM (peak)** | 199.77 | 176.77 | 199.78 | 176.77 |
+
+### Reading & Answer to Item 3 (Post-Return Resident Memory)
+
+- **Peak `VmHWM` on `files-2000000` drops 46.5% (`2,301.01 / 2,300.72 MiB` -> `1,231.21 / 1,231.00 MiB`, or `1,191 -> 637 B/inode`, saving `1,070 MiB`),** with zero spread across both paired runs. Peak accounted live heap drops **57.5%** (`1,956.70 MiB` at `after_encode` -> `830.96 MiB` at `after_index_tables`, and `435.62 MiB` at `after_encode`).
+- **`packed_runs` + `file_extents_by_ino` drops 11.2× (`534.35 MiB` -> `47.76 MiB`: `40.03 MiB` flat `PackedRuns` + `7.73 MiB` flat `small_run_by_ino`),** eliminating ~4 million small per-file `Vec` heap allocations.
+- **Why memory stays resident after `ingest_rootfs_tar` returns (#2334 item 3):** Dropping `LocalDirStore` changes `VmRSS` by `0 KiB` (`after_return == after_drop_store`), and running a second full `files-2000000` ingest in the same process reuses those pages with essentially flat `VmHWM` (`2,301 -> 2,345 MiB` before; `1,231 -> 1,257 MiB` after) and `VmRSS` returning to the same plateau (`489.45 -> 490.80 MiB` after). Nothing in `rvisor-image` leaks or stays referenced; the retained `VmRSS == VmData` is glibc `ptmalloc2` `brk`-arena free-list retention from small allocations (`< MMAP_THRESHOLD`). Eliminating the ~4 million small `Vec` allocations cuts that post-return retained RSS in half (`997.98 MiB` / `1,338.30 MiB` after 2nd ingest -> `489.45 MiB` / `490.80 MiB`).
+- **Elapsed time** on `files-2000000` overlaps (`29.30 s / 25.73 s` before vs `34.18 s / 24.41 s` after; spread across runs is wider than the difference, so no wall-time speedup is claimed).
+
+### What Was Decided
+
+Take the flat `ExtentPacker` (`CompactBlobSlice` / `PackedRuns`) and early phase drops (`bfe8bcf81`): ~46.5% peak `VmHWM` reduction (`-1,070 MiB`) and ~51–63% lower post-return allocator retention on `files-2000000`, with identical `image_id`s and zero image-format changes. Further cuts (e.g., shrinking `Node` or directory `BTreeMap`s or `string_intern`) are deferred until a larger corpus warrants them.
+
+<details>
+<summary>Raw output: paired ingest_memory runs (before-1, after-1, before-2, after-2)</summary>
+
+```text
+=== before-1 (73b6bba9f) ===
+env arch=x86_64 os=linux budget_mib=256 seed=1971 corpora=files-50000,files-2000000 second_ingest=true size_of_node=112 size_of_dir_slot=16 size_of_file_content=48 size_of_blob_slice=44 size_of_resolved_extent=56 size_of_image_inode=64 size_of_image_dirent=16 size_of_image_extent=24
+corpus name=files-50000 seed=1971 files=50000 directories=358 symlinks=315 hard_link_names=98 file_bytes=149762908 tar_bytes=188578304 tar_seconds=0.311
+snapshot corpus=files-50000 point=before_ingest vm_rss_kib=3168 vm_hwm_kib=4132 vm_data_kib=644 rss_anon_kib=572 vm_size_kib=4424 smaps_rss_kib=3168 smaps_anon_kib=572 smaps_private_dirty_kib=1384 vm_rss_mib=3.09 vm_hwm_mib=4.04
+ingest_result corpus=files-50000 inodes=50674 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18 image_id=81e5f62f0f285e684e351c65e01e8669bb4ffc1200e8dab804a3848cf3c51aae0d
+phase corpus=files-50000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=3232 vm_hwm_kib=4132 vm_data_kib=644 rss_anon_kib=572 vm_size_kib=4424 smaps_rss_kib=3232 smaps_anon_kib=572 smaps_private_dirty_kib=1448 rss_mib=3.16 rss_b_per_inode=65.3 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=3.16 rss_minus_accounted_b_per_inode=65.3
+  counts corpus=files-50000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-50000 phase=after_walk elapsed_ms=111.6 vm_rss_kib=164340 vm_hwm_kib=164340 vm_data_kib=163304 rss_anon_kib=161680 vm_size_kib=167084 smaps_rss_kib=164340 smaps_anon_kib=161680 smaps_private_dirty_kib=162556 rss_mib=160.49 rss_b_per_inode=3320.9 accounted_bytes=162982056 accounted_mib=155.43 accounted_b_per_inode=3216.3 rss_minus_accounted_mib=5.06 rss_minus_accounted_b_per_inode=104.6
+  counts corpus=files-50000 phase=after_walk nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_walk field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_walk field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_walk field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_walk field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_walk field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_walk field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_dfs elapsed_ms=119.7 vm_rss_kib=165976 vm_hwm_kib=165976 vm_data_kib=165032 rss_anon_kib=163316 vm_size_kib=168812 smaps_rss_kib=165976 smaps_anon_kib=163316 smaps_private_dirty_kib=164192 rss_mib=162.09 rss_b_per_inode=3354.0 accounted_bytes=164882616 accounted_mib=157.24 accounted_b_per_inode=3253.8 rss_minus_accounted_mib=4.84 rss_minus_accounted_b_per_inode=100.2
+  counts corpus=files-50000 phase=after_dfs nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_dfs field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_dfs field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_dfs field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_dfs field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_dfs field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_dfs field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_dfs field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+phase corpus=files-50000 phase=after_pack elapsed_ms=318.6 vm_rss_kib=183536 vm_hwm_kib=188424 vm_data_kib=183000 rss_anon_kib=180748 vm_size_kib=186780 smaps_rss_kib=183536 smaps_anon_kib=180748 smaps_private_dirty_kib=181752 rss_mib=179.23 rss_b_per_inode=3708.8 accounted_bytes=181909016 accounted_mib=173.48 accounted_b_per_inode=3589.8 rss_minus_accounted_mib=5.75 rss_minus_accounted_b_per_inode=119.0
+  counts corpus=files-50000 phase=after_pack nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=49718 packed_runs_count=49718 file_extents_count=50000
+  mem corpus=files-50000 phase=after_pack field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_pack field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_pack field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_pack field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_pack field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_pack field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_pack field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_pack field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_pack field=small_dedupe_bytes             bytes=     2686992 mib=    2.56 b_per_inode=   53.0
+  mem corpus=files-50000 phase=after_pack field=packed_runs_outer_bytes        bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_pack field=packed_runs_inner_bytes        bytes=     8750368 mib=    8.35 b_per_inode=  172.7
+  mem corpus=files-50000 phase=after_pack field=file_extents_outer_bytes       bytes=     1216176 mib=    1.16 b_per_inode=   24.0
+  mem corpus=files-50000 phase=after_pack field=file_extents_inner_bytes       bytes=     2800000 mib=    2.67 b_per_inode=   55.3
+phase corpus=files-50000 phase=after_index_tables elapsed_ms=349.3 vm_rss_kib=191752 vm_hwm_kib=191752 vm_data_kib=191472 rss_anon_kib=188964 vm_size_kib=195252 smaps_rss_kib=191752 smaps_anon_kib=188964 smaps_private_dirty_kib=189968 rss_mib=187.26 rss_b_per_inode=3874.8 accounted_bytes=189944834 accounted_mib=181.15 accounted_b_per_inode=3748.4 rss_minus_accounted_mib=6.11 rss_minus_accounted_b_per_inode=126.5
+  counts corpus=files-50000 phase=after_index_tables nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=49718 packed_runs_count=49718 file_extents_count=50000
+  mem corpus=files-50000 phase=after_index_tables field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_index_tables field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_index_tables field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_index_tables field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_index_tables field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_index_tables field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_index_tables field=small_dedupe_bytes             bytes=     2686992 mib=    2.56 b_per_inode=   53.0
+  mem corpus=files-50000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_index_tables field=packed_runs_inner_bytes        bytes=     8750368 mib=    8.35 b_per_inode=  172.7
+  mem corpus=files-50000 phase=after_index_tables field=file_extents_outer_bytes       bytes=     1216176 mib=    1.16 b_per_inode=   24.0
+  mem corpus=files-50000 phase=after_index_tables field=file_extents_inner_bytes       bytes=     2800000 mib=    2.67 b_per_inode=   55.3
+  mem corpus=files-50000 phase=after_index_tables field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_index_tables field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_index_tables field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_index_tables field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=index_string_intern_bytes      bytes=     1638416 mib=    1.56 b_per_inode=   32.3
+  mem corpus=files-50000 phase=after_index_tables field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_ref_map_bytes            bytes=        1328 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_encode elapsed_ms=358.6 vm_rss_kib=197276 vm_hwm_kib=197276 vm_data_kib=196996 rss_anon_kib=194488 vm_size_kib=200776 smaps_rss_kib=197276 smaps_anon_kib=194488 smaps_private_dirty_kib=195492 rss_mib=192.65 rss_b_per_inode=3986.5 accounted_bytes=195604214 accounted_mib=186.54 accounted_b_per_inode=3860.1 rss_minus_accounted_mib=6.11 rss_minus_accounted_b_per_inode=126.4
+  counts corpus=files-50000 phase=after_encode nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=49718 packed_runs_count=49718 file_extents_count=50000
+  mem corpus=files-50000 phase=after_encode field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_encode field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_encode field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_encode field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_encode field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_encode field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_encode field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_encode field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_encode field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_encode field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_encode field=small_dedupe_bytes             bytes=     2686992 mib=    2.56 b_per_inode=   53.0
+  mem corpus=files-50000 phase=after_encode field=packed_runs_outer_bytes        bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_encode field=packed_runs_inner_bytes        bytes=     8750368 mib=    8.35 b_per_inode=  172.7
+  mem corpus=files-50000 phase=after_encode field=file_extents_outer_bytes       bytes=     1216176 mib=    1.16 b_per_inode=   24.0
+  mem corpus=files-50000 phase=after_encode field=file_extents_inner_bytes       bytes=     2800000 mib=    2.67 b_per_inode=   55.3
+  mem corpus=files-50000 phase=after_encode field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_encode field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_encode field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_encode field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_encode field=index_string_intern_bytes      bytes=     1638416 mib=    1.56 b_per_inode=   32.3
+  mem corpus=files-50000 phase=after_encode field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_encode field=index_ref_map_bytes            bytes=        1328 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_encode field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_encode field=envelope_bytes                 bytes=     5659380 mib=    5.40 b_per_inode=  111.7
+snapshot corpus=files-50000 point=after_return vm_rss_kib=166720 vm_hwm_kib=202556 vm_data_kib=163892 rss_anon_kib=163932 vm_size_kib=167672 smaps_rss_kib=166720 smaps_anon_kib=163932 smaps_private_dirty_kib=164936 vm_rss_mib=162.81 vm_hwm_mib=197.81
+snapshot corpus=files-50000 point=after_drop_store vm_rss_kib=166720 vm_hwm_kib=202556 vm_data_kib=163892 rss_anon_kib=163932 vm_size_kib=167672 smaps_rss_kib=166720 smaps_anon_kib=163932 smaps_private_dirty_kib=164936 vm_rss_mib=162.81 vm_hwm_mib=197.81
+snapshot corpus=files-50000 point=second_ingest_after_encode vm_rss_kib=199044 vm_hwm_kib=202556 vm_data_kib=197028 rss_anon_kib=196256 vm_size_kib=200808 smaps_rss_kib=199044 smaps_anon_kib=196256 smaps_private_dirty_kib=197260 vm_rss_mib=194.38 vm_hwm_mib=197.81 accounted_mib=186.54 rss_minus_accounted_mib=7.84 rss_b_per_inode=4022.2
+snapshot corpus=files-50000 point=second_ingest_after_return vm_rss_kib=204568 vm_hwm_kib=204568 vm_data_kib=202552 rss_anon_kib=201780 vm_size_kib=206332 smaps_rss_kib=204568 smaps_anon_kib=201780 smaps_private_dirty_kib=202784 vm_rss_mib=199.77 vm_hwm_mib=199.77
+corpus name=files-2000000 seed=1971 files=2000000 directories=12787 symlinks=12549 hard_link_names=3907 file_bytes=6038363176 tar_bytes=7589968896 tar_seconds=12.739
+snapshot corpus=files-2000000 point=before_ingest vm_rss_kib=204568 vm_hwm_kib=204568 vm_data_kib=202552 rss_anon_kib=201780 vm_size_kib=206332 smaps_rss_kib=204568 smaps_anon_kib=201780 smaps_private_dirty_kib=201780 vm_rss_mib=199.77 vm_hwm_mib=199.77
+ingest_result corpus=files-2000000 inodes=2025337 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721 image_id=812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4
+phase corpus=files-2000000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=204568 vm_hwm_kib=204568 vm_data_kib=202552 rss_anon_kib=201780 vm_size_kib=206332 smaps_rss_kib=204568 smaps_anon_kib=201780 smaps_private_dirty_kib=201780 rss_mib=199.77 rss_b_per_inode=103.4 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=199.77 rss_minus_accounted_b_per_inode=103.4
+  counts corpus=files-2000000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-2000000 phase=after_walk elapsed_ms=6825.3 vm_rss_kib=722584 vm_hwm_kib=722584 vm_data_kib=727692 rss_anon_kib=719796 vm_size_kib=731472 smaps_rss_kib=722584 smaps_anon_kib=719796 smaps_private_dirty_kib=719796 rss_mib=705.65 rss_b_per_inode=365.3 accounted_bytes=661593210 accounted_mib=630.94 accounted_b_per_inode=326.7 rss_minus_accounted_mib=74.70 rss_minus_accounted_b_per_inode=38.7
+  counts corpus=files-2000000 phase=after_walk nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_walk field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_walk field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_walk field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_walk field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_walk field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_walk field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_walk field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_dfs elapsed_ms=7253.4 vm_rss_kib=823408 vm_hwm_kib=856508 vm_data_kib=829096 rss_anon_kib=820620 vm_size_kib=832876 smaps_rss_kib=823408 smaps_anon_kib=820620 smaps_private_dirty_kib=820620 rss_mib=804.11 rss_b_per_inode=416.3 accounted_bytes=758062218 accounted_mib=722.94 accounted_b_per_inode=374.3 rss_minus_accounted_mib=81.16 rss_minus_accounted_b_per_inode=42.0
+  counts corpus=files-2000000 phase=after_dfs nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_dfs field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_dfs field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_dfs field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_dfs field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+phase corpus=files-2000000 phase=after_pack elapsed_ms=26666.0 vm_rss_kib=1574148 vm_hwm_kib=1604236 vm_data_kib=1582412 rss_anon_kib=1571360 vm_size_kib=1586192 smaps_rss_kib=1574152 smaps_anon_kib=1571364 smaps_private_dirty_kib=1571364 rss_mib=1537.25 rss_b_per_inode=795.9 accounted_bytes=1490069634 accounted_mib=1421.04 accounted_b_per_inode=735.7 rss_minus_accounted_mib=116.21 rss_minus_accounted_b_per_inode=60.2
+  counts corpus=files-2000000 phase=after_pack nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=1985019 packed_runs_count=1985019 file_extents_count=2000000
+  mem corpus=files-2000000 phase=after_pack field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_pack field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_pack field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_pack field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_pack field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_pack field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_pack field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_pack field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_pack field=small_dedupe_bytes             bytes=   171966480 mib=  164.00 b_per_inode=   84.9
+  mem corpus=files-2000000 phase=after_pack field=packed_runs_outer_bytes        bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_pack field=packed_runs_inner_bytes        bytes=   349363344 mib=  333.18 b_per_inode=  172.5
+  mem corpus=files-2000000 phase=after_pack field=file_extents_outer_bytes       bytes=    48608088 mib=   46.36 b_per_inode=   24.0
+  mem corpus=files-2000000 phase=after_pack field=file_extents_inner_bytes       bytes=   112000000 mib=  106.81 b_per_inode=   55.3
+phase corpus=files-2000000 phase=after_index_tables elapsed_ms=29091.8 vm_rss_kib=1915444 vm_hwm_kib=1949488 vm_data_kib=1926768 rss_anon_kib=1912656 vm_size_kib=1930548 smaps_rss_kib=1915444 smaps_anon_kib=1912656 smaps_private_dirty_kib=1912656 rss_mib=1870.55 rss_b_per_inode=968.4 accounted_bytes=1825521860 accounted_mib=1740.95 accounted_b_per_inode=901.3 rss_minus_accounted_mib=129.60 rss_minus_accounted_b_per_inode=67.1
+  counts corpus=files-2000000 phase=after_index_tables nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=1985019 packed_runs_count=1985019 file_extents_count=2000000
+  mem corpus=files-2000000 phase=after_index_tables field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_index_tables field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_index_tables field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_index_tables field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_index_tables field=small_dedupe_bytes             bytes=   171966480 mib=  164.00 b_per_inode=   84.9
+  mem corpus=files-2000000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_index_tables field=packed_runs_inner_bytes        bytes=   349363344 mib=  333.18 b_per_inode=  172.5
+  mem corpus=files-2000000 phase=after_index_tables field=file_extents_outer_bytes       bytes=    48608088 mib=   46.36 b_per_inode=   24.0
+  mem corpus=files-2000000 phase=after_index_tables field=file_extents_inner_bytes       bytes=   112000000 mib=  106.81 b_per_inode=   55.3
+  mem corpus=files-2000000 phase=after_index_tables field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_index_tables field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_intern_bytes      bytes=   104857616 mib=  100.00 b_per_inode=   51.8
+  mem corpus=files-2000000 phase=after_index_tables field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_ref_map_bytes            bytes=       42000 mib=    0.04 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_encode elapsed_ms=29301.2 vm_rss_kib=2136344 vm_hwm_kib=2136344 vm_data_kib=2147668 rss_anon_kib=2133556 vm_size_kib=2151448 smaps_rss_kib=2136344 smaps_anon_kib=2133556 smaps_private_dirty_kib=2133556 rss_mib=2086.27 rss_b_per_inode=1080.1 accounted_bytes=2051746211 accounted_mib=1956.70 accounted_b_per_inode=1013.0 rss_minus_accounted_mib=129.58 rss_minus_accounted_b_per_inode=67.1
+  counts corpus=files-2000000 phase=after_encode nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=1985019 packed_runs_count=1985019 file_extents_count=2000000
+  mem corpus=files-2000000 phase=after_encode field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_encode field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_encode field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_encode field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_encode field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_encode field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_encode field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_encode field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_encode field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_encode field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_encode field=small_dedupe_bytes             bytes=   171966480 mib=  164.00 b_per_inode=   84.9
+  mem corpus=files-2000000 phase=after_encode field=packed_runs_outer_bytes        bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_encode field=packed_runs_inner_bytes        bytes=   349363344 mib=  333.18 b_per_inode=  172.5
+  mem corpus=files-2000000 phase=after_encode field=file_extents_outer_bytes       bytes=    48608088 mib=   46.36 b_per_inode=   24.0
+  mem corpus=files-2000000 phase=after_encode field=file_extents_inner_bytes       bytes=   112000000 mib=  106.81 b_per_inode=   55.3
+  mem corpus=files-2000000 phase=after_encode field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_encode field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_encode field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_encode field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_encode field=index_string_intern_bytes      bytes=   104857616 mib=  100.00 b_per_inode=   51.8
+  mem corpus=files-2000000 phase=after_encode field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_encode field=index_ref_map_bytes            bytes=       42000 mib=    0.04 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_encode field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_encode field=envelope_bytes                 bytes=   226224351 mib=  215.74 b_per_inode=  111.7
+snapshot corpus=files-2000000 point=after_return vm_rss_kib=1021928 vm_hwm_kib=2356236 vm_data_kib=1019632 rss_anon_kib=1019140 vm_size_kib=1023412 smaps_rss_kib=1021928 smaps_anon_kib=1019140 smaps_private_dirty_kib=1019140 vm_rss_mib=997.98 vm_hwm_mib=2301.01
+snapshot corpus=files-2000000 point=after_drop_store vm_rss_kib=1021928 vm_hwm_kib=2356236 vm_data_kib=1019632 rss_anon_kib=1019140 vm_size_kib=1023412 smaps_rss_kib=1021928 smaps_anon_kib=1019140 smaps_private_dirty_kib=1019140 vm_rss_mib=997.98 vm_hwm_mib=2301.01
+snapshot corpus=files-2000000 point=second_ingest_after_encode vm_rss_kib=2181660 vm_hwm_kib=2356236 vm_data_kib=2183848 rss_anon_kib=2178872 vm_size_kib=2187628 smaps_rss_kib=2181660 smaps_anon_kib=2178872 smaps_private_dirty_kib=2178872 vm_rss_mib=2130.53 vm_hwm_mib=2301.01 accounted_mib=1956.70 rss_minus_accounted_mib=173.83 rss_b_per_inode=1103.0
+snapshot corpus=files-2000000 point=second_ingest_after_return vm_rss_kib=1370412 vm_hwm_kib=2401592 vm_data_kib=1367560 rss_anon_kib=1367624 vm_size_kib=1371340 smaps_rss_kib=1370412 smaps_anon_kib=1367624 smaps_private_dirty_kib=1367624 vm_rss_mib=1338.29 vm_hwm_mib=2345.30
+
+=== after-1 (bfe8bcf81) ===
+env arch=x86_64 os=linux budget_mib=256 seed=1971 corpora=files-50000,files-2000000 second_ingest=true size_of_node=112 size_of_dir_slot=16 size_of_file_content=48 size_of_blob_slice=44 size_of_resolved_extent=56 size_of_image_inode=64 size_of_image_dirent=16 size_of_image_extent=24
+corpus name=files-50000 seed=1971 files=50000 directories=358 symlinks=315 hard_link_names=98 file_bytes=149762908 tar_bytes=188578304 tar_seconds=0.294
+snapshot corpus=files-50000 point=before_ingest vm_rss_kib=3176 vm_hwm_kib=4008 vm_data_kib=648 rss_anon_kib=576 vm_size_kib=4428 smaps_rss_kib=3176 smaps_anon_kib=576 smaps_private_dirty_kib=576 vm_rss_mib=3.10 vm_hwm_mib=3.91
+ingest_result corpus=files-50000 inodes=50674 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18 image_id=81e5f62f0f285e684e351c65e01e8669bb4ffc1200e8dab804a3848cf3c51aae0d
+phase corpus=files-50000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=3240 vm_hwm_kib=4008 vm_data_kib=648 rss_anon_kib=576 vm_size_kib=4428 smaps_rss_kib=3240 smaps_anon_kib=576 smaps_private_dirty_kib=576 rss_mib=3.16 rss_b_per_inode=65.5 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=3.16 rss_minus_accounted_b_per_inode=65.5
+  counts corpus=files-50000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-50000 phase=after_walk elapsed_ms=159.0 vm_rss_kib=164348 vm_hwm_kib=164348 vm_data_kib=163308 rss_anon_kib=161684 vm_size_kib=167088 smaps_rss_kib=164348 smaps_anon_kib=161684 smaps_private_dirty_kib=161684 rss_mib=160.50 rss_b_per_inode=3321.1 accounted_bytes=162982056 accounted_mib=155.43 accounted_b_per_inode=3216.3 rss_minus_accounted_mib=5.06 rss_minus_accounted_b_per_inode=104.8
+  counts corpus=files-50000 phase=after_walk nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_walk field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_walk field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_walk field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_walk field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_walk field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_walk field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_dfs elapsed_ms=175.8 vm_rss_kib=165984 vm_hwm_kib=165984 vm_data_kib=165036 rss_anon_kib=163320 vm_size_kib=168816 smaps_rss_kib=165984 smaps_anon_kib=163320 smaps_private_dirty_kib=163320 rss_mib=162.09 rss_b_per_inode=3354.1 accounted_bytes=164882616 accounted_mib=157.24 accounted_b_per_inode=3253.8 rss_minus_accounted_mib=4.85 rss_minus_accounted_b_per_inode=100.3
+  counts corpus=files-50000 phase=after_dfs nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_dfs field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_dfs field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_dfs field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_dfs field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_dfs field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_dfs field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_dfs field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+phase corpus=files-50000 phase=after_pack elapsed_ms=360.4 vm_rss_kib=167856 vm_hwm_kib=178156 vm_data_kib=166780 rss_anon_kib=165064 vm_size_kib=170560 smaps_rss_kib=167856 smaps_anon_kib=165064 smaps_private_dirty_kib=165064 rss_mib=163.92 rss_b_per_inode=3392.0 accounted_bytes=14634180 accounted_mib=13.96 accounted_b_per_inode=288.8 rss_minus_accounted_mib=149.97 rss_minus_accounted_b_per_inode=3103.2
+  counts corpus=files-50000 phase=after_pack nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=49718 file_extents_count=0
+  mem corpus=files-50000 phase=after_pack field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_pack field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_pack field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_pack field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_pack field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_pack field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_pack field=small_file_runs_bytes          bytes=      202696 mib=    0.19 b_per_inode=    4.0
+  mem corpus=files-50000 phase=after_pack field=packed_runs_outer_bytes        bytes=     1311776 mib=    1.25 b_per_inode=   25.9
+phase corpus=files-50000 phase=after_index_tables elapsed_ms=397.8 vm_rss_kib=176152 vm_hwm_kib=178156 vm_data_kib=175436 rss_anon_kib=173360 vm_size_kib=179216 smaps_rss_kib=176152 smaps_anon_kib=173360 smaps_private_dirty_kib=173360 rss_mib=172.02 rss_b_per_inode=3559.6 accounted_bytes=22669998 accounted_mib=21.62 accounted_b_per_inode=447.4 rss_minus_accounted_mib=150.40 rss_minus_accounted_b_per_inode=3112.2
+  counts corpus=files-50000 phase=after_index_tables nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=49718 file_extents_count=0
+  mem corpus=files-50000 phase=after_index_tables field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_index_tables field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_index_tables field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_index_tables field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_index_tables field=small_file_runs_bytes          bytes=      202696 mib=    0.19 b_per_inode=    4.0
+  mem corpus=files-50000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=     1311776 mib=    1.25 b_per_inode=   25.9
+  mem corpus=files-50000 phase=after_index_tables field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_index_tables field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_index_tables field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_index_tables field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=index_string_intern_bytes      bytes=     1638416 mib=    1.56 b_per_inode=   32.3
+  mem corpus=files-50000 phase=after_index_tables field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_ref_map_bytes            bytes=        1328 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_encode elapsed_ms=417.7 vm_rss_kib=169516 vm_hwm_kib=178156 vm_data_kib=167172 rss_anon_kib=166724 vm_size_kib=170952 smaps_rss_kib=169516 smaps_anon_kib=166724 smaps_private_dirty_kib=166724 rss_mib=165.54 rss_b_per_inode=3425.5 accounted_bytes=12055454 accounted_mib=11.50 accounted_b_per_inode=237.9 rss_minus_accounted_mib=154.05 rss_minus_accounted_b_per_inode=3187.6
+  counts corpus=files-50000 phase=after_encode nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_encode field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_encode field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_encode field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_encode field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_encode field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_encode field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_encode field=envelope_bytes                 bytes=     5659380 mib=    5.40 b_per_inode=  111.7
+snapshot corpus=files-50000 point=after_return vm_rss_kib=169516 vm_hwm_kib=178156 vm_data_kib=167172 rss_anon_kib=166724 vm_size_kib=170952 smaps_rss_kib=169516 smaps_anon_kib=166724 smaps_private_dirty_kib=166724 vm_rss_mib=165.54 vm_hwm_mib=173.98
+snapshot corpus=files-50000 point=after_drop_store vm_rss_kib=169516 vm_hwm_kib=178156 vm_data_kib=167172 rss_anon_kib=166724 vm_size_kib=170952 smaps_rss_kib=169516 smaps_anon_kib=166724 smaps_private_dirty_kib=166724 vm_rss_mib=165.54 vm_hwm_mib=173.98
+snapshot corpus=files-50000 point=second_ingest_after_encode vm_rss_kib=181016 vm_hwm_kib=181016 vm_data_kib=179876 rss_anon_kib=178224 vm_size_kib=183656 smaps_rss_kib=181016 smaps_anon_kib=178224 smaps_private_dirty_kib=178224 vm_rss_mib=176.77 vm_hwm_mib=176.77 accounted_mib=11.50 rss_minus_accounted_mib=165.28 rss_b_per_inode=3657.9
+snapshot corpus=files-50000 point=second_ingest_after_return vm_rss_kib=181016 vm_hwm_kib=181016 vm_data_kib=179876 rss_anon_kib=178224 vm_size_kib=183656 smaps_rss_kib=181016 smaps_anon_kib=178224 smaps_private_dirty_kib=178224 vm_rss_mib=176.77 vm_hwm_mib=176.77
+corpus name=files-2000000 seed=1971 files=2000000 directories=12787 symlinks=12549 hard_link_names=3907 file_bytes=6038363176 tar_bytes=7589968896 tar_seconds=11.879
+snapshot corpus=files-2000000 point=before_ingest vm_rss_kib=181016 vm_hwm_kib=181016 vm_data_kib=179876 rss_anon_kib=178224 vm_size_kib=183656 smaps_rss_kib=181016 smaps_anon_kib=178224 smaps_private_dirty_kib=178224 vm_rss_mib=176.77 vm_hwm_mib=176.77
+ingest_result corpus=files-2000000 inodes=2025337 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721 image_id=812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4
+phase corpus=files-2000000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=181016 vm_hwm_kib=181016 vm_data_kib=179876 rss_anon_kib=178224 vm_size_kib=183656 smaps_rss_kib=181016 smaps_anon_kib=178224 smaps_private_dirty_kib=178224 rss_mib=176.77 rss_b_per_inode=91.5 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=176.77 rss_minus_accounted_b_per_inode=91.5
+  counts corpus=files-2000000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-2000000 phase=after_walk elapsed_ms=9126.1 vm_rss_kib=722596 vm_hwm_kib=722596 vm_data_kib=727692 rss_anon_kib=719804 vm_size_kib=731472 smaps_rss_kib=722596 smaps_anon_kib=719804 smaps_private_dirty_kib=719804 rss_mib=705.66 rss_b_per_inode=365.3 accounted_bytes=661593210 accounted_mib=630.94 accounted_b_per_inode=326.7 rss_minus_accounted_mib=74.72 rss_minus_accounted_b_per_inode=38.7
+  counts corpus=files-2000000 phase=after_walk nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_walk field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_walk field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_walk field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_walk field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_walk field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_walk field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_walk field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_dfs elapsed_ms=9501.3 vm_rss_kib=823416 vm_hwm_kib=856408 vm_data_kib=829100 rss_anon_kib=820624 vm_size_kib=832880 smaps_rss_kib=823416 smaps_anon_kib=820624 smaps_private_dirty_kib=820624 rss_mib=804.12 rss_b_per_inode=416.3 accounted_bytes=758062218 accounted_mib=722.94 accounted_b_per_inode=374.3 rss_minus_accounted_mib=81.17 rss_minus_accounted_b_per_inode=42.0
+  counts corpus=files-2000000 phase=after_dfs nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_dfs field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_dfs field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_dfs field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_dfs field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+phase corpus=files-2000000 phase=after_pack elapsed_ms=32179.2 vm_rss_kib=904924 vm_hwm_kib=1128872 vm_data_kib=915176 rss_anon_kib=902132 vm_size_kib=918956 smaps_rss_kib=904924 smaps_anon_kib=902132 smaps_private_dirty_kib=902132 rss_mib=883.71 rss_b_per_inode=457.5 accounted_bytes=535872958 accounted_mib=511.05 accounted_b_per_inode=264.6 rss_minus_accounted_mib=372.67 rss_minus_accounted_b_per_inode=192.9
+  counts corpus=files-2000000 phase=after_pack nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=1985019 file_extents_count=0
+  mem corpus=files-2000000 phase=after_pack field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_pack field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_pack field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_pack field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_pack field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_pack field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_pack field=small_file_runs_bytes          bytes=     8101348 mib=    7.73 b_per_inode=    4.0
+  mem corpus=files-2000000 phase=after_pack field=packed_runs_outer_bytes        bytes=    41976832 mib=   40.03 b_per_inode=   20.7
+phase corpus=files-2000000 phase=after_index_tables elapsed_ms=33820.0 vm_rss_kib=1227164 vm_hwm_kib=1260760 vm_data_kib=1238380 rss_anon_kib=1224372 vm_size_kib=1242160 smaps_rss_kib=1227164 smaps_anon_kib=1224372 smaps_private_dirty_kib=1224372 rss_mib=1198.40 rss_b_per_inode=620.4 accounted_bytes=871325184 accounted_mib=830.96 accounted_b_per_inode=430.2 rss_minus_accounted_mib=367.44 rss_minus_accounted_b_per_inode=190.2
+  counts corpus=files-2000000 phase=after_index_tables nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=1985019 file_extents_count=0
+  mem corpus=files-2000000 phase=after_index_tables field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_index_tables field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_index_tables field=small_file_runs_bytes          bytes=     8101348 mib=    7.73 b_per_inode=    4.0
+  mem corpus=files-2000000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=    41976832 mib=   40.03 b_per_inode=   20.7
+  mem corpus=files-2000000 phase=after_index_tables field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_index_tables field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_intern_bytes      bytes=   104857616 mib=  100.00 b_per_inode=   51.8
+  mem corpus=files-2000000 phase=after_index_tables field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_ref_map_bytes            bytes=       42000 mib=    0.04 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_encode elapsed_ms=34180.8 vm_rss_kib=1031236 vm_hwm_kib=1260760 vm_data_kib=1033280 rss_anon_kib=1028444 vm_size_kib=1037060 smaps_rss_kib=1031236 smaps_anon_kib=1028444 smaps_private_dirty_kib=1028444 rss_mib=1007.07 rss_b_per_inode=521.4 accounted_bytes=456776961 accounted_mib=435.62 accounted_b_per_inode=225.5 rss_minus_accounted_mib=571.45 rss_minus_accounted_b_per_inode=295.9
+  counts corpus=files-2000000 phase=after_encode nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_encode field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_encode field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_encode field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_encode field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_encode field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_encode field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_encode field=envelope_bytes                 bytes=   226224351 mib=  215.74 b_per_inode=  111.7
+snapshot corpus=files-2000000 point=after_return vm_rss_kib=501196 vm_hwm_kib=1260760 vm_data_kib=498340 rss_anon_kib=498404 vm_size_kib=502120 smaps_rss_kib=501196 smaps_anon_kib=498404 smaps_private_dirty_kib=498404 vm_rss_mib=489.45 vm_hwm_mib=1231.21
+snapshot corpus=files-2000000 point=after_drop_store vm_rss_kib=501196 vm_hwm_kib=1260760 vm_data_kib=498340 rss_anon_kib=498404 vm_size_kib=502120 smaps_rss_kib=501196 smaps_anon_kib=498404 smaps_private_dirty_kib=498404 vm_rss_mib=489.45 vm_hwm_mib=1231.21
+snapshot corpus=files-2000000 point=second_ingest_after_encode vm_rss_kib=1079004 vm_hwm_kib=1286716 vm_data_kib=1080740 rss_anon_kib=1076212 vm_size_kib=1084520 smaps_rss_kib=1079004 smaps_anon_kib=1076212 smaps_private_dirty_kib=1076212 vm_rss_mib=1053.71 vm_hwm_mib=1256.56 accounted_mib=435.62 rss_minus_accounted_mib=618.10 rss_b_per_inode=545.5
+snapshot corpus=files-2000000 point=second_ingest_after_return vm_rss_kib=502580 vm_hwm_kib=1286716 vm_data_kib=499724 rss_anon_kib=499788 vm_size_kib=503504 smaps_rss_kib=502580 smaps_anon_kib=499788 smaps_private_dirty_kib=499788 vm_rss_mib=490.80 vm_hwm_mib=1256.56
+
+=== before-2 (73b6bba9f) ===
+env arch=x86_64 os=linux budget_mib=256 seed=1971 corpora=files-50000,files-2000000 second_ingest=true size_of_node=112 size_of_dir_slot=16 size_of_file_content=48 size_of_blob_slice=44 size_of_resolved_extent=56 size_of_image_inode=64 size_of_image_dirent=16 size_of_image_extent=24
+corpus name=files-50000 seed=1971 files=50000 directories=358 symlinks=315 hard_link_names=98 file_bytes=149762908 tar_bytes=188578304 tar_seconds=0.273
+snapshot corpus=files-50000 point=before_ingest vm_rss_kib=3172 vm_hwm_kib=4140 vm_data_kib=644 rss_anon_kib=568 vm_size_kib=4424 smaps_rss_kib=3172 smaps_anon_kib=568 smaps_private_dirty_kib=568 vm_rss_mib=3.10 vm_hwm_mib=4.04
+ingest_result corpus=files-50000 inodes=50674 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18 image_id=81e5f62f0f285e684e351c65e01e8669bb4ffc1200e8dab804a3848cf3c51aae0d
+phase corpus=files-50000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=3228 vm_hwm_kib=4140 vm_data_kib=644 rss_anon_kib=568 vm_size_kib=4424 smaps_rss_kib=3228 smaps_anon_kib=568 smaps_private_dirty_kib=568 rss_mib=3.15 rss_b_per_inode=65.2 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=3.15 rss_minus_accounted_b_per_inode=65.2
+  counts corpus=files-50000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-50000 phase=after_walk elapsed_ms=124.6 vm_rss_kib=164336 vm_hwm_kib=164336 vm_data_kib=163304 rss_anon_kib=161676 vm_size_kib=167084 smaps_rss_kib=164336 smaps_anon_kib=161676 smaps_private_dirty_kib=161676 rss_mib=160.48 rss_b_per_inode=3320.8 accounted_bytes=162982056 accounted_mib=155.43 accounted_b_per_inode=3216.3 rss_minus_accounted_mib=5.05 rss_minus_accounted_b_per_inode=104.6
+  counts corpus=files-50000 phase=after_walk nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_walk field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_walk field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_walk field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_walk field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_walk field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_walk field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_dfs elapsed_ms=138.2 vm_rss_kib=165972 vm_hwm_kib=165972 vm_data_kib=165032 rss_anon_kib=163312 vm_size_kib=168812 smaps_rss_kib=165972 smaps_anon_kib=163312 smaps_private_dirty_kib=163312 rss_mib=162.08 rss_b_per_inode=3353.9 accounted_bytes=164882616 accounted_mib=157.24 accounted_b_per_inode=3253.8 rss_minus_accounted_mib=4.84 rss_minus_accounted_b_per_inode=100.1
+  counts corpus=files-50000 phase=after_dfs nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_dfs field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_dfs field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_dfs field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_dfs field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_dfs field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_dfs field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_dfs field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+phase corpus=files-50000 phase=after_pack elapsed_ms=325.2 vm_rss_kib=183540 vm_hwm_kib=188428 vm_data_kib=183000 rss_anon_kib=180744 vm_size_kib=186780 smaps_rss_kib=183540 smaps_anon_kib=180744 smaps_private_dirty_kib=180744 rss_mib=179.24 rss_b_per_inode=3708.9 accounted_bytes=181909016 accounted_mib=173.48 accounted_b_per_inode=3589.8 rss_minus_accounted_mib=5.76 rss_minus_accounted_b_per_inode=119.1
+  counts corpus=files-50000 phase=after_pack nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=49718 packed_runs_count=49718 file_extents_count=50000
+  mem corpus=files-50000 phase=after_pack field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_pack field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_pack field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_pack field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_pack field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_pack field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_pack field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_pack field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_pack field=small_dedupe_bytes             bytes=     2686992 mib=    2.56 b_per_inode=   53.0
+  mem corpus=files-50000 phase=after_pack field=packed_runs_outer_bytes        bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_pack field=packed_runs_inner_bytes        bytes=     8750368 mib=    8.35 b_per_inode=  172.7
+  mem corpus=files-50000 phase=after_pack field=file_extents_outer_bytes       bytes=     1216176 mib=    1.16 b_per_inode=   24.0
+  mem corpus=files-50000 phase=after_pack field=file_extents_inner_bytes       bytes=     2800000 mib=    2.67 b_per_inode=   55.3
+phase corpus=files-50000 phase=after_index_tables elapsed_ms=360.6 vm_rss_kib=191756 vm_hwm_kib=191756 vm_data_kib=191472 rss_anon_kib=188960 vm_size_kib=195252 smaps_rss_kib=191756 smaps_anon_kib=188960 smaps_private_dirty_kib=188960 rss_mib=187.26 rss_b_per_inode=3874.9 accounted_bytes=189944834 accounted_mib=181.15 accounted_b_per_inode=3748.4 rss_minus_accounted_mib=6.12 rss_minus_accounted_b_per_inode=126.6
+  counts corpus=files-50000 phase=after_index_tables nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=49718 packed_runs_count=49718 file_extents_count=50000
+  mem corpus=files-50000 phase=after_index_tables field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_index_tables field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_index_tables field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_index_tables field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_index_tables field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_index_tables field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_index_tables field=small_dedupe_bytes             bytes=     2686992 mib=    2.56 b_per_inode=   53.0
+  mem corpus=files-50000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_index_tables field=packed_runs_inner_bytes        bytes=     8750368 mib=    8.35 b_per_inode=  172.7
+  mem corpus=files-50000 phase=after_index_tables field=file_extents_outer_bytes       bytes=     1216176 mib=    1.16 b_per_inode=   24.0
+  mem corpus=files-50000 phase=after_index_tables field=file_extents_inner_bytes       bytes=     2800000 mib=    2.67 b_per_inode=   55.3
+  mem corpus=files-50000 phase=after_index_tables field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_index_tables field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_index_tables field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_index_tables field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=index_string_intern_bytes      bytes=     1638416 mib=    1.56 b_per_inode=   32.3
+  mem corpus=files-50000 phase=after_index_tables field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_ref_map_bytes            bytes=        1328 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_encode elapsed_ms=371.9 vm_rss_kib=197280 vm_hwm_kib=197280 vm_data_kib=196996 rss_anon_kib=194484 vm_size_kib=200776 smaps_rss_kib=197280 smaps_anon_kib=194484 smaps_private_dirty_kib=194484 rss_mib=192.66 rss_b_per_inode=3986.6 accounted_bytes=195604214 accounted_mib=186.54 accounted_b_per_inode=3860.1 rss_minus_accounted_mib=6.11 rss_minus_accounted_b_per_inode=126.5
+  counts corpus=files-50000 phase=after_encode nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=49718 packed_runs_count=49718 file_extents_count=50000
+  mem corpus=files-50000 phase=after_encode field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_encode field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_encode field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_encode field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_encode field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_encode field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_encode field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_encode field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_encode field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_encode field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_encode field=small_dedupe_bytes             bytes=     2686992 mib=    2.56 b_per_inode=   53.0
+  mem corpus=files-50000 phase=after_encode field=packed_runs_outer_bytes        bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_encode field=packed_runs_inner_bytes        bytes=     8750368 mib=    8.35 b_per_inode=  172.7
+  mem corpus=files-50000 phase=after_encode field=file_extents_outer_bytes       bytes=     1216176 mib=    1.16 b_per_inode=   24.0
+  mem corpus=files-50000 phase=after_encode field=file_extents_inner_bytes       bytes=     2800000 mib=    2.67 b_per_inode=   55.3
+  mem corpus=files-50000 phase=after_encode field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_encode field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_encode field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_encode field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_encode field=index_string_intern_bytes      bytes=     1638416 mib=    1.56 b_per_inode=   32.3
+  mem corpus=files-50000 phase=after_encode field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_encode field=index_ref_map_bytes            bytes=        1328 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_encode field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_encode field=envelope_bytes                 bytes=     5659380 mib=    5.40 b_per_inode=  111.7
+snapshot corpus=files-50000 point=after_return vm_rss_kib=166724 vm_hwm_kib=202560 vm_data_kib=163892 rss_anon_kib=163928 vm_size_kib=167672 smaps_rss_kib=166724 smaps_anon_kib=163928 smaps_private_dirty_kib=163928 vm_rss_mib=162.82 vm_hwm_mib=197.81
+snapshot corpus=files-50000 point=after_drop_store vm_rss_kib=166724 vm_hwm_kib=202560 vm_data_kib=163892 rss_anon_kib=163928 vm_size_kib=167672 smaps_rss_kib=166724 smaps_anon_kib=163928 smaps_private_dirty_kib=163928 vm_rss_mib=162.82 vm_hwm_mib=197.81
+snapshot corpus=files-50000 point=second_ingest_after_encode vm_rss_kib=199048 vm_hwm_kib=202560 vm_data_kib=197028 rss_anon_kib=196252 vm_size_kib=200808 smaps_rss_kib=199048 smaps_anon_kib=196252 smaps_private_dirty_kib=196252 vm_rss_mib=194.38 vm_hwm_mib=197.81 accounted_mib=186.54 rss_minus_accounted_mib=7.84 rss_b_per_inode=4022.3
+snapshot corpus=files-50000 point=second_ingest_after_return vm_rss_kib=204572 vm_hwm_kib=204572 vm_data_kib=202552 rss_anon_kib=201776 vm_size_kib=206332 smaps_rss_kib=204572 smaps_anon_kib=201776 smaps_private_dirty_kib=201776 vm_rss_mib=199.78 vm_hwm_mib=199.78
+corpus name=files-2000000 seed=1971 files=2000000 directories=12787 symlinks=12549 hard_link_names=3907 file_bytes=6038363176 tar_bytes=7589968896 tar_seconds=11.952
+snapshot corpus=files-2000000 point=before_ingest vm_rss_kib=204572 vm_hwm_kib=204572 vm_data_kib=202552 rss_anon_kib=201776 vm_size_kib=206332 smaps_rss_kib=204572 smaps_anon_kib=201776 smaps_private_dirty_kib=201776 vm_rss_mib=199.78 vm_hwm_mib=199.78
+ingest_result corpus=files-2000000 inodes=2025337 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721 image_id=812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4
+phase corpus=files-2000000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=204572 vm_hwm_kib=204572 vm_data_kib=202552 rss_anon_kib=201776 vm_size_kib=206332 smaps_rss_kib=204572 smaps_anon_kib=201776 smaps_private_dirty_kib=201776 rss_mib=199.78 rss_b_per_inode=103.4 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=199.78 rss_minus_accounted_b_per_inode=103.4
+  counts corpus=files-2000000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-2000000 phase=after_walk elapsed_ms=7385.0 vm_rss_kib=722588 vm_hwm_kib=722588 vm_data_kib=727692 rss_anon_kib=719792 vm_size_kib=731472 smaps_rss_kib=722588 smaps_anon_kib=719792 smaps_private_dirty_kib=719792 rss_mib=705.65 rss_b_per_inode=365.3 accounted_bytes=661593210 accounted_mib=630.94 accounted_b_per_inode=326.7 rss_minus_accounted_mib=74.71 rss_minus_accounted_b_per_inode=38.7
+  counts corpus=files-2000000 phase=after_walk nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_walk field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_walk field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_walk field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_walk field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_walk field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_walk field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_walk field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_dfs elapsed_ms=7763.8 vm_rss_kib=823412 vm_hwm_kib=856212 vm_data_kib=829096 rss_anon_kib=820616 vm_size_kib=832876 smaps_rss_kib=823412 smaps_anon_kib=820616 smaps_private_dirty_kib=820616 rss_mib=804.11 rss_b_per_inode=416.3 accounted_bytes=758062218 accounted_mib=722.94 accounted_b_per_inode=374.3 rss_minus_accounted_mib=81.17 rss_minus_accounted_b_per_inode=42.0
+  counts corpus=files-2000000 phase=after_dfs nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_dfs field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_dfs field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_dfs field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_dfs field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+phase corpus=files-2000000 phase=after_pack elapsed_ms=22288.4 vm_rss_kib=1574152 vm_hwm_kib=1603976 vm_data_kib=1582412 rss_anon_kib=1571356 vm_size_kib=1586192 smaps_rss_kib=1574156 smaps_anon_kib=1571360 smaps_private_dirty_kib=1571360 rss_mib=1537.26 rss_b_per_inode=795.9 accounted_bytes=1490069634 accounted_mib=1421.04 accounted_b_per_inode=735.7 rss_minus_accounted_mib=116.22 rss_minus_accounted_b_per_inode=60.2
+  counts corpus=files-2000000 phase=after_pack nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=1985019 packed_runs_count=1985019 file_extents_count=2000000
+  mem corpus=files-2000000 phase=after_pack field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_pack field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_pack field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_pack field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_pack field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_pack field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_pack field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_pack field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_pack field=small_dedupe_bytes             bytes=   171966480 mib=  164.00 b_per_inode=   84.9
+  mem corpus=files-2000000 phase=after_pack field=packed_runs_outer_bytes        bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_pack field=packed_runs_inner_bytes        bytes=   349363344 mib=  333.18 b_per_inode=  172.5
+  mem corpus=files-2000000 phase=after_pack field=file_extents_outer_bytes       bytes=    48608088 mib=   46.36 b_per_inode=   24.0
+  mem corpus=files-2000000 phase=after_pack field=file_extents_inner_bytes       bytes=   112000000 mib=  106.81 b_per_inode=   55.3
+phase corpus=files-2000000 phase=after_index_tables elapsed_ms=25347.7 vm_rss_kib=1915448 vm_hwm_kib=1949192 vm_data_kib=1926768 rss_anon_kib=1912652 vm_size_kib=1930548 smaps_rss_kib=1915448 smaps_anon_kib=1912652 smaps_private_dirty_kib=1912652 rss_mib=1870.55 rss_b_per_inode=968.4 accounted_bytes=1825521860 accounted_mib=1740.95 accounted_b_per_inode=901.3 rss_minus_accounted_mib=129.60 rss_minus_accounted_b_per_inode=67.1
+  counts corpus=files-2000000 phase=after_index_tables nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=1985019 packed_runs_count=1985019 file_extents_count=2000000
+  mem corpus=files-2000000 phase=after_index_tables field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_index_tables field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_index_tables field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_index_tables field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_index_tables field=small_dedupe_bytes             bytes=   171966480 mib=  164.00 b_per_inode=   84.9
+  mem corpus=files-2000000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_index_tables field=packed_runs_inner_bytes        bytes=   349363344 mib=  333.18 b_per_inode=  172.5
+  mem corpus=files-2000000 phase=after_index_tables field=file_extents_outer_bytes       bytes=    48608088 mib=   46.36 b_per_inode=   24.0
+  mem corpus=files-2000000 phase=after_index_tables field=file_extents_inner_bytes       bytes=   112000000 mib=  106.81 b_per_inode=   55.3
+  mem corpus=files-2000000 phase=after_index_tables field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_index_tables field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_intern_bytes      bytes=   104857616 mib=  100.00 b_per_inode=   51.8
+  mem corpus=files-2000000 phase=after_index_tables field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_ref_map_bytes            bytes=       42000 mib=    0.04 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_encode elapsed_ms=25727.0 vm_rss_kib=2136348 vm_hwm_kib=2136348 vm_data_kib=2147668 rss_anon_kib=2133552 vm_size_kib=2151448 smaps_rss_kib=2136348 smaps_anon_kib=2133552 smaps_private_dirty_kib=2133552 rss_mib=2086.28 rss_b_per_inode=1080.1 accounted_bytes=2051746211 accounted_mib=1956.70 accounted_b_per_inode=1013.0 rss_minus_accounted_mib=129.58 rss_minus_accounted_b_per_inode=67.1
+  counts corpus=files-2000000 phase=after_encode nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=1985019 packed_runs_count=1985019 file_extents_count=2000000
+  mem corpus=files-2000000 phase=after_encode field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_encode field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_encode field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_encode field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_encode field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_encode field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_encode field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_encode field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_encode field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_encode field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_encode field=small_dedupe_bytes             bytes=   171966480 mib=  164.00 b_per_inode=   84.9
+  mem corpus=files-2000000 phase=after_encode field=packed_runs_outer_bytes        bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_encode field=packed_runs_inner_bytes        bytes=   349363344 mib=  333.18 b_per_inode=  172.5
+  mem corpus=files-2000000 phase=after_encode field=file_extents_outer_bytes       bytes=    48608088 mib=   46.36 b_per_inode=   24.0
+  mem corpus=files-2000000 phase=after_encode field=file_extents_inner_bytes       bytes=   112000000 mib=  106.81 b_per_inode=   55.3
+  mem corpus=files-2000000 phase=after_encode field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_encode field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_encode field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_encode field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_encode field=index_string_intern_bytes      bytes=   104857616 mib=  100.00 b_per_inode=   51.8
+  mem corpus=files-2000000 phase=after_encode field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_encode field=index_ref_map_bytes            bytes=       42000 mib=    0.04 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_encode field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_encode field=envelope_bytes                 bytes=   226224351 mib=  215.74 b_per_inode=  111.7
+snapshot corpus=files-2000000 point=after_return vm_rss_kib=1021932 vm_hwm_kib=2355940 vm_data_kib=1019632 rss_anon_kib=1019136 vm_size_kib=1023412 smaps_rss_kib=1021932 smaps_anon_kib=1019136 smaps_private_dirty_kib=1019136 vm_rss_mib=997.98 vm_hwm_mib=2300.72
+snapshot corpus=files-2000000 point=after_drop_store vm_rss_kib=1021932 vm_hwm_kib=2355940 vm_data_kib=1019632 rss_anon_kib=1019136 vm_size_kib=1023412 smaps_rss_kib=1021932 smaps_anon_kib=1019136 smaps_private_dirty_kib=1019136 vm_rss_mib=997.98 vm_hwm_mib=2300.72
+snapshot corpus=files-2000000 point=second_ingest_after_encode vm_rss_kib=2181664 vm_hwm_kib=2355940 vm_data_kib=2183848 rss_anon_kib=2178868 vm_size_kib=2187628 smaps_rss_kib=2181664 smaps_anon_kib=2178868 smaps_private_dirty_kib=2178868 vm_rss_mib=2130.53 vm_hwm_mib=2300.72 accounted_mib=1956.70 rss_minus_accounted_mib=173.83 rss_b_per_inode=1103.0
+snapshot corpus=files-2000000 point=second_ingest_after_return vm_rss_kib=1370416 vm_hwm_kib=2401000 vm_data_kib=1367560 rss_anon_kib=1367620 vm_size_kib=1371340 smaps_rss_kib=1370416 smaps_anon_kib=1367620 smaps_private_dirty_kib=1367620 vm_rss_mib=1338.30 vm_hwm_mib=2344.73
+
+=== after-2 (bfe8bcf81) ===
+env arch=x86_64 os=linux budget_mib=256 seed=1971 corpora=files-50000,files-2000000 second_ingest=true size_of_node=112 size_of_dir_slot=16 size_of_file_content=48 size_of_blob_slice=44 size_of_resolved_extent=56 size_of_image_inode=64 size_of_image_dirent=16 size_of_image_extent=24
+corpus name=files-50000 seed=1971 files=50000 directories=358 symlinks=315 hard_link_names=98 file_bytes=149762908 tar_bytes=188578304 tar_seconds=0.310
+snapshot corpus=files-50000 point=before_ingest vm_rss_kib=3172 vm_hwm_kib=4004 vm_data_kib=648 rss_anon_kib=576 vm_size_kib=4428 smaps_rss_kib=3172 smaps_anon_kib=576 smaps_private_dirty_kib=576 vm_rss_mib=3.10 vm_hwm_mib=3.91
+ingest_result corpus=files-50000 inodes=50674 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18 image_id=81e5f62f0f285e684e351c65e01e8669bb4ffc1200e8dab804a3848cf3c51aae0d
+phase corpus=files-50000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=3236 vm_hwm_kib=4004 vm_data_kib=648 rss_anon_kib=576 vm_size_kib=4428 smaps_rss_kib=3236 smaps_anon_kib=576 smaps_private_dirty_kib=576 rss_mib=3.16 rss_b_per_inode=65.4 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=3.16 rss_minus_accounted_b_per_inode=65.4
+  counts corpus=files-50000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-50000 phase=after_walk elapsed_ms=121.5 vm_rss_kib=164344 vm_hwm_kib=164344 vm_data_kib=163308 rss_anon_kib=161684 vm_size_kib=167088 smaps_rss_kib=164344 smaps_anon_kib=161684 smaps_private_dirty_kib=161684 rss_mib=160.49 rss_b_per_inode=3321.0 accounted_bytes=162982056 accounted_mib=155.43 accounted_b_per_inode=3216.3 rss_minus_accounted_mib=5.06 rss_minus_accounted_b_per_inode=104.7
+  counts corpus=files-50000 phase=after_walk nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_walk field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_walk field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_walk field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_walk field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_walk field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_walk field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_dfs elapsed_ms=136.0 vm_rss_kib=165980 vm_hwm_kib=165980 vm_data_kib=165036 rss_anon_kib=163320 vm_size_kib=168816 smaps_rss_kib=165980 smaps_anon_kib=163320 smaps_private_dirty_kib=163320 rss_mib=162.09 rss_b_per_inode=3354.1 accounted_bytes=164882616 accounted_mib=157.24 accounted_b_per_inode=3253.8 rss_minus_accounted_mib=4.85 rss_minus_accounted_b_per_inode=100.3
+  counts corpus=files-50000 phase=after_dfs nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_dfs field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_dfs field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_dfs field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_dfs field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_dfs field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_dfs field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_dfs field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+phase corpus=files-50000 phase=after_pack elapsed_ms=290.5 vm_rss_kib=167852 vm_hwm_kib=178152 vm_data_kib=166780 rss_anon_kib=165064 vm_size_kib=170560 smaps_rss_kib=167852 smaps_anon_kib=165064 smaps_private_dirty_kib=165064 rss_mib=163.92 rss_b_per_inode=3391.9 accounted_bytes=14634180 accounted_mib=13.96 accounted_b_per_inode=288.8 rss_minus_accounted_mib=149.96 rss_minus_accounted_b_per_inode=3103.1
+  counts corpus=files-50000 phase=after_pack nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=49718 file_extents_count=0
+  mem corpus=files-50000 phase=after_pack field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_pack field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_pack field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_pack field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_pack field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_pack field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_pack field=small_file_runs_bytes          bytes=      202696 mib=    0.19 b_per_inode=    4.0
+  mem corpus=files-50000 phase=after_pack field=packed_runs_outer_bytes        bytes=     1311776 mib=    1.25 b_per_inode=   25.9
+phase corpus=files-50000 phase=after_index_tables elapsed_ms=311.2 vm_rss_kib=176148 vm_hwm_kib=178152 vm_data_kib=175436 rss_anon_kib=173360 vm_size_kib=179216 smaps_rss_kib=176148 smaps_anon_kib=173360 smaps_private_dirty_kib=173360 rss_mib=172.02 rss_b_per_inode=3559.5 accounted_bytes=22669998 accounted_mib=21.62 accounted_b_per_inode=447.4 rss_minus_accounted_mib=150.40 rss_minus_accounted_b_per_inode=3112.2
+  counts corpus=files-50000 phase=after_index_tables nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=49718 file_extents_count=0
+  mem corpus=files-50000 phase=after_index_tables field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_index_tables field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_index_tables field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_index_tables field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_index_tables field=small_file_runs_bytes          bytes=      202696 mib=    0.19 b_per_inode=    4.0
+  mem corpus=files-50000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=     1311776 mib=    1.25 b_per_inode=   25.9
+  mem corpus=files-50000 phase=after_index_tables field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_index_tables field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_index_tables field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_index_tables field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=index_string_intern_bytes      bytes=     1638416 mib=    1.56 b_per_inode=   32.3
+  mem corpus=files-50000 phase=after_index_tables field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_ref_map_bytes            bytes=        1328 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_encode elapsed_ms=317.9 vm_rss_kib=169512 vm_hwm_kib=178152 vm_data_kib=167172 rss_anon_kib=166724 vm_size_kib=170952 smaps_rss_kib=169512 smaps_anon_kib=166724 smaps_private_dirty_kib=166724 rss_mib=165.54 rss_b_per_inode=3425.4 accounted_bytes=12055454 accounted_mib=11.50 accounted_b_per_inode=237.9 rss_minus_accounted_mib=154.04 rss_minus_accounted_b_per_inode=3187.5
+  counts corpus=files-50000 phase=after_encode nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_encode field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_encode field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_encode field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_encode field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_encode field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_encode field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_encode field=envelope_bytes                 bytes=     5659380 mib=    5.40 b_per_inode=  111.7
+snapshot corpus=files-50000 point=after_return vm_rss_kib=169512 vm_hwm_kib=178152 vm_data_kib=167172 rss_anon_kib=166724 vm_size_kib=170952 smaps_rss_kib=169512 smaps_anon_kib=166724 smaps_private_dirty_kib=166724 vm_rss_mib=165.54 vm_hwm_mib=173.98
+snapshot corpus=files-50000 point=after_drop_store vm_rss_kib=169512 vm_hwm_kib=178152 vm_data_kib=167172 rss_anon_kib=166724 vm_size_kib=170952 smaps_rss_kib=169512 smaps_anon_kib=166724 smaps_private_dirty_kib=166724 vm_rss_mib=165.54 vm_hwm_mib=173.98
+snapshot corpus=files-50000 point=second_ingest_after_encode vm_rss_kib=181012 vm_hwm_kib=181012 vm_data_kib=179876 rss_anon_kib=178224 vm_size_kib=183656 smaps_rss_kib=181012 smaps_anon_kib=178224 smaps_private_dirty_kib=178224 vm_rss_mib=176.77 vm_hwm_mib=176.77 accounted_mib=11.50 rss_minus_accounted_mib=165.27 rss_b_per_inode=3657.8
+snapshot corpus=files-50000 point=second_ingest_after_return vm_rss_kib=181012 vm_hwm_kib=181012 vm_data_kib=179876 rss_anon_kib=178224 vm_size_kib=183656 smaps_rss_kib=181012 smaps_anon_kib=178224 smaps_private_dirty_kib=178224 vm_rss_mib=176.77 vm_hwm_mib=176.77
+corpus name=files-2000000 seed=1971 files=2000000 directories=12787 symlinks=12549 hard_link_names=3907 file_bytes=6038363176 tar_bytes=7589968896 tar_seconds=14.338
+snapshot corpus=files-2000000 point=before_ingest vm_rss_kib=181012 vm_hwm_kib=181012 vm_data_kib=179876 rss_anon_kib=178224 vm_size_kib=183656 smaps_rss_kib=181012 smaps_anon_kib=178224 smaps_private_dirty_kib=178224 vm_rss_mib=176.77 vm_hwm_mib=176.77
+ingest_result corpus=files-2000000 inodes=2025337 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721 image_id=812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4
+phase corpus=files-2000000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=181012 vm_hwm_kib=181012 vm_data_kib=179876 rss_anon_kib=178224 vm_size_kib=183656 smaps_rss_kib=181012 smaps_anon_kib=178224 smaps_private_dirty_kib=178224 rss_mib=176.77 rss_b_per_inode=91.5 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=176.77 rss_minus_accounted_b_per_inode=91.5
+  counts corpus=files-2000000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-2000000 phase=after_walk elapsed_ms=8469.1 vm_rss_kib=722592 vm_hwm_kib=722592 vm_data_kib=727692 rss_anon_kib=719804 vm_size_kib=731472 smaps_rss_kib=722592 smaps_anon_kib=719804 smaps_private_dirty_kib=719804 rss_mib=705.66 rss_b_per_inode=365.3 accounted_bytes=661593210 accounted_mib=630.94 accounted_b_per_inode=326.7 rss_minus_accounted_mib=74.71 rss_minus_accounted_b_per_inode=38.7
+  counts corpus=files-2000000 phase=after_walk nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_walk field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_walk field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_walk field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_walk field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_walk field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_walk field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_walk field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_dfs elapsed_ms=8876.0 vm_rss_kib=823412 vm_hwm_kib=856640 vm_data_kib=829100 rss_anon_kib=820624 vm_size_kib=832880 smaps_rss_kib=823412 smaps_anon_kib=820624 smaps_private_dirty_kib=820624 rss_mib=804.11 rss_b_per_inode=416.3 accounted_bytes=758062218 accounted_mib=722.94 accounted_b_per_inode=374.3 rss_minus_accounted_mib=81.17 rss_minus_accounted_b_per_inode=42.0
+  counts corpus=files-2000000 phase=after_dfs nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_dfs field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_dfs field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_dfs field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_dfs field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+phase corpus=files-2000000 phase=after_pack elapsed_ms=22549.6 vm_rss_kib=904920 vm_hwm_kib=1129032 vm_data_kib=915176 rss_anon_kib=902132 vm_size_kib=918956 smaps_rss_kib=904920 smaps_anon_kib=902132 smaps_private_dirty_kib=902132 rss_mib=883.71 rss_b_per_inode=457.5 accounted_bytes=535872958 accounted_mib=511.05 accounted_b_per_inode=264.6 rss_minus_accounted_mib=372.66 rss_minus_accounted_b_per_inode=192.9
+  counts corpus=files-2000000 phase=after_pack nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=1985019 file_extents_count=0
+  mem corpus=files-2000000 phase=after_pack field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_pack field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_pack field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_pack field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_pack field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_pack field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_pack field=small_file_runs_bytes          bytes=     8101348 mib=    7.73 b_per_inode=    4.0
+  mem corpus=files-2000000 phase=after_pack field=packed_runs_outer_bytes        bytes=    41976832 mib=   40.03 b_per_inode=   20.7
+phase corpus=files-2000000 phase=after_index_tables elapsed_ms=24044.3 vm_rss_kib=1227160 vm_hwm_kib=1260544 vm_data_kib=1238380 rss_anon_kib=1224372 vm_size_kib=1242160 smaps_rss_kib=1227160 smaps_anon_kib=1224372 smaps_private_dirty_kib=1224372 rss_mib=1198.40 rss_b_per_inode=620.4 accounted_bytes=871325184 accounted_mib=830.96 accounted_b_per_inode=430.2 rss_minus_accounted_mib=367.44 rss_minus_accounted_b_per_inode=190.2
+  counts corpus=files-2000000 phase=after_index_tables nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=1985019 file_extents_count=0
+  mem corpus=files-2000000 phase=after_index_tables field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_index_tables field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_index_tables field=small_file_runs_bytes          bytes=     8101348 mib=    7.73 b_per_inode=    4.0
+  mem corpus=files-2000000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=    41976832 mib=   40.03 b_per_inode=   20.7
+  mem corpus=files-2000000 phase=after_index_tables field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_index_tables field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_intern_bytes      bytes=   104857616 mib=  100.00 b_per_inode=   51.8
+  mem corpus=files-2000000 phase=after_index_tables field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_ref_map_bytes            bytes=       42000 mib=    0.04 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_encode elapsed_ms=24412.0 vm_rss_kib=1031232 vm_hwm_kib=1260544 vm_data_kib=1033280 rss_anon_kib=1028444 vm_size_kib=1037060 smaps_rss_kib=1031232 smaps_anon_kib=1028444 smaps_private_dirty_kib=1028444 rss_mib=1007.06 rss_b_per_inode=521.4 accounted_bytes=456776961 accounted_mib=435.62 accounted_b_per_inode=225.5 rss_minus_accounted_mib=571.45 rss_minus_accounted_b_per_inode=295.9
+  counts corpus=files-2000000 phase=after_encode nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_encode field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_encode field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_encode field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_encode field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_encode field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_encode field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_encode field=envelope_bytes                 bytes=   226224351 mib=  215.74 b_per_inode=  111.7
+snapshot corpus=files-2000000 point=after_return vm_rss_kib=501192 vm_hwm_kib=1260544 vm_data_kib=498340 rss_anon_kib=498404 vm_size_kib=502120 smaps_rss_kib=501192 smaps_anon_kib=498404 smaps_private_dirty_kib=498404 vm_rss_mib=489.45 vm_hwm_mib=1231.00
+snapshot corpus=files-2000000 point=after_drop_store vm_rss_kib=501192 vm_hwm_kib=1260544 vm_data_kib=498340 rss_anon_kib=498404 vm_size_kib=502120 smaps_rss_kib=501192 smaps_anon_kib=498404 smaps_private_dirty_kib=498404 vm_rss_mib=489.45 vm_hwm_mib=1231.00
+snapshot corpus=files-2000000 point=second_ingest_after_encode vm_rss_kib=1079000 vm_hwm_kib=1287460 vm_data_kib=1080740 rss_anon_kib=1076212 vm_size_kib=1084520 smaps_rss_kib=1079000 smaps_anon_kib=1076212 smaps_private_dirty_kib=1076212 vm_rss_mib=1053.71 vm_hwm_mib=1257.29 accounted_mib=435.62 rss_minus_accounted_mib=618.09 rss_b_per_inode=545.5
+snapshot corpus=files-2000000 point=second_ingest_after_return vm_rss_kib=502576 vm_hwm_kib=1287460 vm_data_kib=499724 rss_anon_kib=499788 vm_size_kib=503504 smaps_rss_kib=502576 smaps_anon_kib=499788 smaps_private_dirty_kib=499788 vm_rss_mib=490.80 vm_hwm_mib=1257.29
+```
+
+</details>
+
+---
+
+## Image Ingest Small-File Deduplication Key Comparison (`ingest_dedup`, #2335)
+
+Measured what SHA-256 costs on the small-file packing path (`0 < len <= 65,536 B`) relative to whole-tar ingest, compared four dedup-key strategies in one sitting (`sha2-single`, `rotary-batch`, `fxhash-verify-mem`, `fxhash-verify-spool`), and verified the chosen strategy (`fxhash64` + length + exact byte verification with bounded collision chains) in paired before/after end-to-end `ingest_memory` runs.
+
+### Commands
+
+```bash
+# Strategy comparison on real corpora (natural duplicate rate: 0.56% on files-50000, 0.75% on files-2000000)
+cargo bench -p rvisor-image --bench ingest_dedup -- --corpora files-50000,files-2000000 --reps 3
+
+# High-duplicate stress sitting (25% synthetic duplicates appended on top of files-50000)
+cargo bench -p rvisor-image --bench ingest_dedup -- --corpora files-50000 --reps 3 --dup-pct 25
+
+# Paired end-to-end before (SHA-256, commit bb2c836b5) vs after (fxhash64 + verify, commit 450767291), 2 alternating pairs
+cargo bench -p rvisor-image --bench ingest_memory -- --corpora files-50000,files-2000000 --no-second-ingest
+```
+
+### Environment & Metadata
+
+- **Commits:** strategy benchmark at `450767291` (after); paired end-to-end `ingest_memory` alternating `bb2c836b5` (before, SHA-256) and `450767291` (after, `fxhash64` + byte verification).
+- **Toolchain & profile:** `rustc 1.100.0`, Cargo `--release` (`bench` profile), `compile_sha_ext=false`, `runtime_sha_ext=true` (x86-64 SHA-NI enabled dynamically by `sha2`), `rotary_backend=avx512-16` (`16` lanes, `batch_size=32`).
+- **Hardware / OS:** Linux x86_64 (AMD Ryzen 9 9950X3D, 32 logical CPUs, 78 GiB RAM, WSL2 Linux `6.18.58.1`, ext4 filesystem).
+- **Corpora:** deterministic `files-50000` (`50,000` regular files, `149,762,908 B`, `49,718` unique / `282` natural duplicates, all in 256 MiB memory budget) and `files-2000000` (`2,000,000` regular files, `6,038,363,176 B`, `1,985,019` unique / `14,981` natural duplicates, `268,435,197 B` in-memory prefix + spool file).
+- **Not measured on this host:** arm64 Linux (SHA2 crypto extension behavior on arm64), `--dup-pct 25` on `files-2000000`, and hosts without x86-64 SHA-NI / AVX-512 (where `sha2-single` and `rotary-batch` would be slower relative to `fxhash64`).
+
+### Strategy Benchmark Results (`ingest_dedup`, 3 rotated reps per corpus)
+
+#### `files-50000` — natural duplicates (`50,000` files, `49,718` unique, `282` duplicates; whole ingest = `287.03 ms` wall / `287.03 ms` CPU at `450767291`)
+
+| Strategy | Wall ms `med [min..max]` | CPU ms `med` | Speedup vs `sha2-single` | Share of `ingest` (wall / CPU) | Throughput (MiB/s) | Verify checks | Spool reads (bytes) | Verify mode |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `sha2-single` | 61.20 [61.06..61.56] | 61.21 | 1.00x | 21.32% / 21.32% | 2333.7 | 0 | 0 (0 B) | `n/a` |
+| `rotary-batch` | 52.10 [52.00..52.40] | 52.10 | 1.17x | 18.15% / 18.15% | 2741.3 | 0 | 0 (0 B) | `n/a` |
+| `fxhash-verify-mem` | 19.74 [19.70..19.75] | 19.74 | 3.10x | 6.88% / 6.88% | 7236.0 | 282 | 0 (0 B) | `mem` |
+| `fxhash-verify-spool` | 20.02 [19.93..20.03] | 20.02 | 3.06x | 6.98% / 6.98% | 7133.8 | 282 | 282 (2,589 B) | `spool_pread` |
+
+#### `files-2000000` — natural duplicates (`2,000,000` files, `1,985,019` unique, `14,981` duplicates; whole ingest = `16,620.36 ms` wall / `14,707.64 ms` CPU at `450767291`)
+
+| Strategy | Wall ms `med [min..max]` | CPU ms `med` | Speedup vs `sha2-single` | Share of `ingest` (wall / CPU) | Throughput (MiB/s) | Verify checks | Spool reads (bytes) | Verify mode |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `sha2-single` | 3043.27 [2929.73..3092.69] | 3043.23 | 1.00x | 18.31% / 20.69% | 1892.3 | 0 | 0 (0 B) | `n/a` |
+| `rotary-batch` | 2168.24 [2129.96..2238.81] | 2168.06 | 1.40x | 13.05% / 14.74% | 2655.9 | 0 | 0 (0 B) | `n/a` |
+| `fxhash-verify-mem` | 1130.77 [1125.95..1131.27] | 1130.40 | 2.69x | 6.80% / 7.69% | 5092.7 | 14,981 | 809 (17,426 B) | `hybrid_256m` |
+| `fxhash-verify-spool` | 1144.78 [1143.91..1178.18] | 1144.32 | 2.66x | 6.89% / 7.78% | 5030.4 | 14,981 | 14,981 (168,238 B) | `spool_pread` |
+
+#### `files-50000` — `--dup-pct 25` stress (`66,666` packable files, `49,718` unique, `16,948` duplicates, `198,976,744 B`)
+
+| Strategy | Wall ms `med [min..max]` | CPU ms `med` | Speedup vs `sha2-single` | Share of `ingest` (wall / CPU) | Throughput (MiB/s) | Verify checks | Spool reads (bytes) | Verify mode |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `sha2-single` | 81.20 [80.97..82.28] | 81.20 | 1.00x | n/a | 2336.9 | 0 | 0 (0 B) | `n/a` |
+| `rotary-batch` | 70.52 [70.30..75.10] | 70.53 | 1.15x | n/a | 2690.8 | 0 | 0 (0 B) | `n/a` |
+| `fxhash-verify-mem` | 34.79 [33.14..36.21] | 34.80 | 2.33x | n/a | 5453.9 | 16,948 | 0 (0 B) | `mem` |
+| `fxhash-verify-spool` | 40.20 [39.31..40.74] | 40.21 | 2.02x | n/a | 4719.9 | 16,948 | 16,948 (49,216,425 B) | `spool_pread` |
+
+### Paired End-to-End Verification (`ingest_memory`, `before=bb2c836b5` vs `after=450767291`)
+
+Two alternating pairs (`before-1`, `after-1`, `before-2`, `after-2`) on the same host with identical `seed=1971`, `--no-second-ingest`:
+
+#### `files-50000` (`image_id = 81e5f62f0f285e684e351c65e01e8669bb4ffc1200e8dab804a3848cf3c51aae0d` — identical across all 4 runs)
+
+| Run | `after_walk` (ms) | Phase 2 pack delta `after_dfs -> after_pack` (ms) | Total `after_encode` (ms) | `after_pack` `VmHWM` (MiB) | Peak `VmHWM` (MiB) | `after_return` `VmRSS` (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| before-1 (`bb2c836b5`) | 116.3 | 150.4 | 309.5 | 174.05 | 174.05 | 165.55 |
+| after-1 (`450767291`) | 110.8 | 108.3 | 258.6 | 174.30 | 174.30 | 166.14 |
+| before-2 (`bb2c836b5`) | 111.5 | 146.6 | 297.1 | 174.05 | 174.05 | 165.55 |
+| after-2 (`450767291`) | 113.2 | 110.7 | 266.1 | 174.48 | 174.48 | 166.20 |
+
+#### `files-2000000` (`image_id = 812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4` — identical across all 4 runs)
+
+| Run | `after_walk` (ms) | Phase 2 pack delta `after_dfs -> after_pack` (ms) | Total `after_encode` (ms) | `after_pack` `VmHWM` (MiB) | Peak `VmHWM` (MiB) | `after_return` `VmRSS` (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| before-1 (`bb2c836b5`) | 8107.0 | 12640.5 | 22642.5 | 1099.65 | 1228.32 | 489.45 |
+| after-1 (`450767291`) | 5521.7 | 6750.2 | 14123.7 | 1078.24 | 1231.26 | 489.39 |
+| before-2 (`bb2c836b5`) | 5766.6 | 9304.3 | 16958.3 | 1099.83 | 1228.52 | 489.45 |
+| after-2 (`450767291`) | 4882.4 | 8636.4 | 15422.7 | 1078.64 | 1231.42 | 489.45 |
+
+### What Was Decided
+
+1. **SHA-256 was a material share of small-file ingest CPU even with hardware SHA-NI (`runtime_sha_ext=true`):** `sha2-single` takes `61.20 ms` wall / `61.21 ms` CPU on `files-50000` (`21.32%` of the `450767291` ingest CPU) and `3,043.27 ms` wall / `3,043.23 ms` CPU on `files-2000000` (`20.69%` of the `450767291` ingest CPU, `18.31%` of wall time).
+2. **`fxhash64` + length + exact byte verification beats both `sha2-single` and AVX-512 `rotary-batch` across every workload tested:**
+   - `files-50000` (natural dups): **`3.10x`** faster than `sha2-single` (`19.74 ms` vs `61.20 ms`, `7,236.0 MiB/s`), and `2.64x` faster than AVX-512 16-lane `rotary-batch` (`52.10 ms`, `1.17x` over `sha2-single`).
+   - `files-2000000` (natural dups): **`2.69x`** faster than `sha2-single` in hybrid 256 MiB mem + spool mode (`1,130.77 ms` vs `3,043.27 ms`, `5,092.7 MiB/s`) and **`2.66x`** faster even when verifying every candidate via spool `pread` (`1,144.78 ms`, `5,030.4 MiB/s`), versus `1.40x` for `rotary-batch` (`2,168.24 ms`).
+   - `files-50000` at `--dup-pct 25` (`16,948` duplicate verifications, `49.22 MB` / `49,216,425 B` re-read under spool mode): `fxhash-verify-mem` is still **`2.33x`** faster (`34.79 ms` vs `81.20 ms`) and `fxhash-verify-spool` is still **`2.02x`** faster (`40.20 ms` vs `81.20 ms`).
+   - End-to-end paired `ingest_memory` confirms the win directly on the production path: Phase 2 pack time (`after_dfs -> after_pack`) drops from `150.4 / 146.6 ms` to `108.3 / 110.7 ms` on `files-50000` (`-28.0%` / `-24.5%`) and from `12,640.5 / 9,304.3 ms` to `6,750.2 / 8,636.4 ms` on `files-2000000` (with WSL2 spool I/O variance contributing to the spread between pairs), while Phase 2 peak `VmHWM` drops `-21.4 MiB` (`1,099.65–1,099.83 MiB` -> `1,078.24–1,078.64 MiB`) because `(u64, u32)` keys replace `[u8; 32]` digests. Total `image_id` is bit-for-bit identical across all 4 paired runs on both corpora.
+3. **Why `fxhash64` + exact byte verify + bounded bucket chain (`SMALL_DEDUPE_MAX_BUCKET_CHAIN = 4`) is chosen over `rotary-batch` and over unverified hashes:**
+   - **Zero new runtime dependencies and simpler code:** no SIMD batching queues, no `unsafe`, no architecture-specific tuning, and `rotary-sha256` stays a `[dev-dependencies]` comparator for `ingest_dedup` only.
+   - **Zero silent corruption on collision:** every hash hit is verified byte-for-byte against the canonical copy (from the in-memory `Vec<u8>` when retained, or via `pread` from the spool file / packed-blob cache / store) before aliasing extents.
+   - **Deterministic `image_id` and bounded adversarial collision cost:** `fxhash64` uses a fixed seed (`0`) so dedup decisions are reproducible across runs. Because a fixed-seed non-cryptographic hash can be targeted by crafted colliding inputs, each `(hash64, len)` bucket is capped at `SMALL_DEDUPE_MAX_BUCKET_CHAIN = 4` distinct verified entries; a 5th distinct colliding payload is packed as a fresh unique file without growing the chain. Worst-case comparison work per file is strictly bounded at `<= 4 * len` bytes (`O(total input bytes)` overall), eliminating quadratic hash-flooding DoS while never failing or mis-aliasing a file.
+
+<details>
+<summary>Raw output: ingest_dedup (0% dup and 25% dup at 450767291) and paired ingest_memory (before=bb2c836b5 vs after=450767291)</summary>
+
+#### `ingest_dedup` — `files-50000,files-2000000` (`--reps 3 --dup-pct 0`, commit `450767291`)
+
+```text
+env arch=x86_64 os=linux profile=release compile_sha_ext=false runtime_sha_ext=true rotary_backend=avx512-16 rotary_lanes=16 pack_limit=65536 batch_size=32 reps=3 seed=1971 dup_pct=0
+corpus_tar corpus=files-50000 regular_files=50000 total_file_bytes=149762908 tar_bytes=188578304 wall_ms=271.78 cpu_ms=271.79
+corpus_ingest corpus=files-50000 wall_ms=287.03 cpu_ms=287.03 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18
+corpus_packable corpus=files-50000 files=50000 unique=49718 duplicates=282 packable_bytes=149762908 all_in_mem=true in_mem_prefix_bytes=149762908
+rep corpus=files-50000 rep=1 strategy=sha2-single wall_ms=61.56 cpu_ms=61.55 ingest_wall_pct=21.45 ingest_cpu_pct=21.44 files=50000 unique=49718 duplicates=282 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=1 strategy=rotary-batch wall_ms=52.10 cpu_ms=52.10 ingest_wall_pct=18.15 ingest_cpu_pct=18.15 files=50000 unique=49718 duplicates=282 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=1 strategy=fxhash-verify-mem wall_ms=19.74 cpu_ms=19.74 ingest_wall_pct=6.88 ingest_cpu_pct=6.88 files=50000 unique=49718 duplicates=282 verify_checks=282 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=1 strategy=fxhash-verify-spool wall_ms=20.03 cpu_ms=20.02 ingest_wall_pct=6.98 ingest_cpu_pct=6.98 files=50000 unique=49718 duplicates=282 verify_checks=282 spool_reads=282 spool_read_bytes=2589
+rep corpus=files-50000 rep=2 strategy=rotary-batch wall_ms=52.40 cpu_ms=52.40 ingest_wall_pct=18.26 ingest_cpu_pct=18.26 files=50000 unique=49718 duplicates=282 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=2 strategy=fxhash-verify-mem wall_ms=19.75 cpu_ms=19.75 ingest_wall_pct=6.88 ingest_cpu_pct=6.88 files=50000 unique=49718 duplicates=282 verify_checks=282 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=2 strategy=fxhash-verify-spool wall_ms=20.02 cpu_ms=20.02 ingest_wall_pct=6.98 ingest_cpu_pct=6.98 files=50000 unique=49718 duplicates=282 verify_checks=282 spool_reads=282 spool_read_bytes=2589
+rep corpus=files-50000 rep=2 strategy=sha2-single wall_ms=61.06 cpu_ms=61.07 ingest_wall_pct=21.27 ingest_cpu_pct=21.28 files=50000 unique=49718 duplicates=282 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=3 strategy=fxhash-verify-mem wall_ms=19.70 cpu_ms=19.71 ingest_wall_pct=6.86 ingest_cpu_pct=6.87 files=50000 unique=49718 duplicates=282 verify_checks=282 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=3 strategy=fxhash-verify-spool wall_ms=19.93 cpu_ms=19.93 ingest_wall_pct=6.94 ingest_cpu_pct=6.94 files=50000 unique=49718 duplicates=282 verify_checks=282 spool_reads=282 spool_read_bytes=2589
+rep corpus=files-50000 rep=3 strategy=sha2-single wall_ms=61.20 cpu_ms=61.21 ingest_wall_pct=21.32 ingest_cpu_pct=21.32 files=50000 unique=49718 duplicates=282 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=3 strategy=rotary-batch wall_ms=52.00 cpu_ms=52.01 ingest_wall_pct=18.12 ingest_cpu_pct=18.12 files=50000 unique=49718 duplicates=282 verify_checks=0 spool_reads=0 spool_read_bytes=0
+summary corpus=files-50000 strategy=sha2-single reps=3 wall_ms_min=61.06 wall_ms_med=61.20 wall_ms_max=61.56 cpu_ms_min=61.07 cpu_ms_med=61.21 cpu_ms_max=61.55 ingest_wall_pct_med=21.32 ingest_cpu_pct_med=21.32 throughput_mib_s_med=2333.7 unique=49718 duplicates=282 verify_checks=0 spool_reads=0 spool_read_bytes=0 verify_mode=n/a
+summary corpus=files-50000 strategy=rotary-batch reps=3 wall_ms_min=52.00 wall_ms_med=52.10 wall_ms_max=52.40 cpu_ms_min=52.01 cpu_ms_med=52.10 cpu_ms_max=52.40 ingest_wall_pct_med=18.15 ingest_cpu_pct_med=18.15 throughput_mib_s_med=2741.3 unique=49718 duplicates=282 verify_checks=0 spool_reads=0 spool_read_bytes=0 verify_mode=n/a
+summary corpus=files-50000 strategy=fxhash-verify-mem reps=3 wall_ms_min=19.70 wall_ms_med=19.74 wall_ms_max=19.75 cpu_ms_min=19.71 cpu_ms_med=19.74 cpu_ms_max=19.75 ingest_wall_pct_med=6.88 ingest_cpu_pct_med=6.88 throughput_mib_s_med=7236.0 unique=49718 duplicates=282 verify_checks=282 spool_reads=0 spool_read_bytes=0 verify_mode=mem
+summary corpus=files-50000 strategy=fxhash-verify-spool reps=3 wall_ms_min=19.93 wall_ms_med=20.02 wall_ms_max=20.03 cpu_ms_min=19.93 cpu_ms_med=20.02 cpu_ms_max=20.02 ingest_wall_pct_med=6.98 ingest_cpu_pct_med=6.98 throughput_mib_s_med=7133.8 unique=49718 duplicates=282 verify_checks=282 spool_reads=282 spool_read_bytes=2589 verify_mode=spool_pread
+corpus_tar corpus=files-2000000 regular_files=2000000 total_file_bytes=6038363176 tar_bytes=7589968896 wall_ms=11516.90 cpu_ms=11424.68
+corpus_ingest corpus=files-2000000 wall_ms=16620.36 cpu_ms=14707.64 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721
+corpus_packable corpus=files-2000000 files=2000000 unique=1985019 duplicates=14981 packable_bytes=6038363176 all_in_mem=false in_mem_prefix_bytes=268435197
+rep corpus=files-2000000 rep=1 strategy=sha2-single wall_ms=3043.27 cpu_ms=3043.23 ingest_wall_pct=18.31 ingest_cpu_pct=20.69 files=2000000 unique=1985019 duplicates=14981 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-2000000 rep=1 strategy=rotary-batch wall_ms=2238.81 cpu_ms=2238.74 ingest_wall_pct=13.47 ingest_cpu_pct=15.22 files=2000000 unique=1985019 duplicates=14981 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-2000000 rep=1 strategy=fxhash-verify-mem wall_ms=1131.27 cpu_ms=1131.24 ingest_wall_pct=6.81 ingest_cpu_pct=7.69 files=2000000 unique=1985019 duplicates=14981 verify_checks=14981 spool_reads=809 spool_read_bytes=17426
+rep corpus=files-2000000 rep=1 strategy=fxhash-verify-spool wall_ms=1144.78 cpu_ms=1144.32 ingest_wall_pct=6.89 ingest_cpu_pct=7.78 files=2000000 unique=1985019 duplicates=14981 verify_checks=14981 spool_reads=14981 spool_read_bytes=168238
+rep corpus=files-2000000 rep=2 strategy=rotary-batch wall_ms=2168.24 cpu_ms=2168.06 ingest_wall_pct=13.05 ingest_cpu_pct=14.74 files=2000000 unique=1985019 duplicates=14981 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-2000000 rep=2 strategy=fxhash-verify-mem wall_ms=1130.77 cpu_ms=1130.40 ingest_wall_pct=6.80 ingest_cpu_pct=7.69 files=2000000 unique=1985019 duplicates=14981 verify_checks=14981 spool_reads=809 spool_read_bytes=17426
+rep corpus=files-2000000 rep=2 strategy=fxhash-verify-spool wall_ms=1178.18 cpu_ms=1177.92 ingest_wall_pct=7.09 ingest_cpu_pct=8.01 files=2000000 unique=1985019 duplicates=14981 verify_checks=14981 spool_reads=14981 spool_read_bytes=168238
+rep corpus=files-2000000 rep=2 strategy=sha2-single wall_ms=3092.69 cpu_ms=3091.99 ingest_wall_pct=18.61 ingest_cpu_pct=21.02 files=2000000 unique=1985019 duplicates=14981 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-2000000 rep=3 strategy=fxhash-verify-mem wall_ms=1125.95 cpu_ms=1125.83 ingest_wall_pct=6.77 ingest_cpu_pct=7.65 files=2000000 unique=1985019 duplicates=14981 verify_checks=14981 spool_reads=809 spool_read_bytes=17426
+rep corpus=files-2000000 rep=3 strategy=fxhash-verify-spool wall_ms=1143.91 cpu_ms=1143.36 ingest_wall_pct=6.88 ingest_cpu_pct=7.77 files=2000000 unique=1985019 duplicates=14981 verify_checks=14981 spool_reads=14981 spool_read_bytes=168238
+rep corpus=files-2000000 rep=3 strategy=sha2-single wall_ms=2929.73 cpu_ms=2929.27 ingest_wall_pct=17.63 ingest_cpu_pct=19.92 files=2000000 unique=1985019 duplicates=14981 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-2000000 rep=3 strategy=rotary-batch wall_ms=2129.96 cpu_ms=2129.50 ingest_wall_pct=12.82 ingest_cpu_pct=14.48 files=2000000 unique=1985019 duplicates=14981 verify_checks=0 spool_reads=0 spool_read_bytes=0
+summary corpus=files-2000000 strategy=sha2-single reps=3 wall_ms_min=2929.73 wall_ms_med=3043.27 wall_ms_max=3092.69 cpu_ms_min=2929.27 cpu_ms_med=3043.23 cpu_ms_max=3091.99 ingest_wall_pct_med=18.31 ingest_cpu_pct_med=20.69 throughput_mib_s_med=1892.3 unique=1985019 duplicates=14981 verify_checks=0 spool_reads=0 spool_read_bytes=0 verify_mode=n/a
+summary corpus=files-2000000 strategy=rotary-batch reps=3 wall_ms_min=2129.96 wall_ms_med=2168.24 wall_ms_max=2238.81 cpu_ms_min=2129.50 cpu_ms_med=2168.06 cpu_ms_max=2238.74 ingest_wall_pct_med=13.05 ingest_cpu_pct_med=14.74 throughput_mib_s_med=2655.9 unique=1985019 duplicates=14981 verify_checks=0 spool_reads=0 spool_read_bytes=0 verify_mode=n/a
+summary corpus=files-2000000 strategy=fxhash-verify-mem reps=3 wall_ms_min=1125.95 wall_ms_med=1130.77 wall_ms_max=1131.27 cpu_ms_min=1125.83 cpu_ms_med=1130.40 cpu_ms_max=1131.24 ingest_wall_pct_med=6.80 ingest_cpu_pct_med=7.69 throughput_mib_s_med=5092.7 unique=1985019 duplicates=14981 verify_checks=14981 spool_reads=809 spool_read_bytes=17426 verify_mode=hybrid_256m
+summary corpus=files-2000000 strategy=fxhash-verify-spool reps=3 wall_ms_min=1143.91 wall_ms_med=1144.78 wall_ms_max=1178.18 cpu_ms_min=1143.36 cpu_ms_med=1144.32 cpu_ms_max=1177.92 ingest_wall_pct_med=6.89 ingest_cpu_pct_med=7.78 throughput_mib_s_med=5030.4 unique=1985019 duplicates=14981 verify_checks=14981 spool_reads=14981 spool_read_bytes=168238 verify_mode=spool_pread
+```
+
+#### `ingest_dedup` — `files-50000` (`--reps 3 --dup-pct 25`, commit `450767291`)
+
+```text
+env arch=x86_64 os=linux profile=release compile_sha_ext=false runtime_sha_ext=true rotary_backend=avx512-16 rotary_lanes=16 pack_limit=65536 batch_size=32 reps=3 seed=1971 dup_pct=25
+corpus_tar corpus=files-50000 regular_files=50000 total_file_bytes=149762908 tar_bytes=188578304 wall_ms=227.74 cpu_ms=227.74
+corpus_ingest corpus=files-50000 wall_ms=234.74 cpu_ms=234.75 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18
+corpus_packable corpus=files-50000 files=66666 unique=49718 duplicates=16948 packable_bytes=198976744 all_in_mem=true in_mem_prefix_bytes=198976744
+rep corpus=files-50000 rep=1 strategy=sha2-single wall_ms=82.28 cpu_ms=82.28 ingest_wall_pct=n/a ingest_cpu_pct=n/a files=66666 unique=49718 duplicates=16948 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=1 strategy=rotary-batch wall_ms=75.10 cpu_ms=75.11 ingest_wall_pct=n/a ingest_cpu_pct=n/a files=66666 unique=49718 duplicates=16948 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=1 strategy=fxhash-verify-mem wall_ms=36.21 cpu_ms=36.21 ingest_wall_pct=n/a ingest_cpu_pct=n/a files=66666 unique=49718 duplicates=16948 verify_checks=16948 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=1 strategy=fxhash-verify-spool wall_ms=40.74 cpu_ms=40.74 ingest_wall_pct=n/a ingest_cpu_pct=n/a files=66666 unique=49718 duplicates=16948 verify_checks=16948 spool_reads=16948 spool_read_bytes=49216425
+rep corpus=files-50000 rep=2 strategy=rotary-batch wall_ms=70.30 cpu_ms=70.31 ingest_wall_pct=n/a ingest_cpu_pct=n/a files=66666 unique=49718 duplicates=16948 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=2 strategy=fxhash-verify-mem wall_ms=34.79 cpu_ms=34.80 ingest_wall_pct=n/a ingest_cpu_pct=n/a files=66666 unique=49718 duplicates=16948 verify_checks=16948 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=2 strategy=fxhash-verify-spool wall_ms=39.31 cpu_ms=39.31 ingest_wall_pct=n/a ingest_cpu_pct=n/a files=66666 unique=49718 duplicates=16948 verify_checks=16948 spool_reads=16948 spool_read_bytes=49216425
+rep corpus=files-50000 rep=2 strategy=sha2-single wall_ms=80.97 cpu_ms=80.98 ingest_wall_pct=n/a ingest_cpu_pct=n/a files=66666 unique=49718 duplicates=16948 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=3 strategy=fxhash-verify-mem wall_ms=33.14 cpu_ms=33.15 ingest_wall_pct=n/a ingest_cpu_pct=n/a files=66666 unique=49718 duplicates=16948 verify_checks=16948 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=3 strategy=fxhash-verify-spool wall_ms=40.20 cpu_ms=40.21 ingest_wall_pct=n/a ingest_cpu_pct=n/a files=66666 unique=49718 duplicates=16948 verify_checks=16948 spool_reads=16948 spool_read_bytes=49216425
+rep corpus=files-50000 rep=3 strategy=sha2-single wall_ms=81.20 cpu_ms=81.20 ingest_wall_pct=n/a ingest_cpu_pct=n/a files=66666 unique=49718 duplicates=16948 verify_checks=0 spool_reads=0 spool_read_bytes=0
+rep corpus=files-50000 rep=3 strategy=rotary-batch wall_ms=70.52 cpu_ms=70.53 ingest_wall_pct=n/a ingest_cpu_pct=n/a files=66666 unique=49718 duplicates=16948 verify_checks=0 spool_reads=0 spool_read_bytes=0
+summary corpus=files-50000 strategy=sha2-single reps=3 wall_ms_min=80.97 wall_ms_med=81.20 wall_ms_max=82.28 cpu_ms_min=80.98 cpu_ms_med=81.20 cpu_ms_max=82.28 ingest_wall_pct_med=n/a ingest_cpu_pct_med=n/a throughput_mib_s_med=2336.9 unique=49718 duplicates=16948 verify_checks=0 spool_reads=0 spool_read_bytes=0 verify_mode=n/a
+summary corpus=files-50000 strategy=rotary-batch reps=3 wall_ms_min=70.30 wall_ms_med=70.52 wall_ms_max=75.10 cpu_ms_min=70.31 cpu_ms_med=70.53 cpu_ms_max=75.11 ingest_wall_pct_med=n/a ingest_cpu_pct_med=n/a throughput_mib_s_med=2690.8 unique=49718 duplicates=16948 verify_checks=0 spool_reads=0 spool_read_bytes=0 verify_mode=n/a
+summary corpus=files-50000 strategy=fxhash-verify-mem reps=3 wall_ms_min=33.14 wall_ms_med=34.79 wall_ms_max=36.21 cpu_ms_min=33.15 cpu_ms_med=34.80 cpu_ms_max=36.21 ingest_wall_pct_med=n/a ingest_cpu_pct_med=n/a throughput_mib_s_med=5453.9 unique=49718 duplicates=16948 verify_checks=16948 spool_reads=0 spool_read_bytes=0 verify_mode=mem
+summary corpus=files-50000 strategy=fxhash-verify-spool reps=3 wall_ms_min=39.31 wall_ms_med=40.20 wall_ms_max=40.74 cpu_ms_min=39.31 cpu_ms_med=40.21 cpu_ms_max=40.74 ingest_wall_pct_med=n/a ingest_cpu_pct_med=n/a throughput_mib_s_med=4719.9 unique=49718 duplicates=16948 verify_checks=16948 spool_reads=16948 spool_read_bytes=49216425 verify_mode=spool_pread
+```
+
+#### Paired `ingest_memory` — `before-1` (commit `bb2c836b5`, SHA-256)
+
+```text
+env arch=x86_64 os=linux budget_mib=256 seed=1971 corpora=files-50000,files-2000000 second_ingest=false size_of_node=112 size_of_dir_slot=16 size_of_file_content=48 size_of_blob_slice=44 size_of_resolved_extent=56 size_of_image_inode=64 size_of_image_dirent=16 size_of_image_extent=24
+corpus name=files-50000 seed=1971 files=50000 directories=358 symlinks=315 hard_link_names=98 file_bytes=149762908 tar_bytes=188578304 tar_seconds=0.221
+snapshot corpus=files-50000 point=before_ingest vm_rss_kib=3244 vm_hwm_kib=4012 vm_data_kib=648 rss_anon_kib=576 vm_size_kib=4428 smaps_rss_kib=3244 smaps_anon_kib=576 smaps_private_dirty_kib=576 vm_rss_mib=3.17 vm_hwm_mib=3.92
+ingest_result corpus=files-50000 inodes=50674 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18 image_id=81e5f62f0f285e684e351c65e01e8669bb4ffc1200e8dab804a3848cf3c51aae0d
+phase corpus=files-50000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=3244 vm_hwm_kib=4012 vm_data_kib=648 rss_anon_kib=576 vm_size_kib=4428 smaps_rss_kib=3244 smaps_anon_kib=576 smaps_private_dirty_kib=576 rss_mib=3.17 rss_b_per_inode=65.6 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=3.17 rss_minus_accounted_b_per_inode=65.6
+  counts corpus=files-50000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-50000 phase=after_walk elapsed_ms=116.3 vm_rss_kib=164352 vm_hwm_kib=164352 vm_data_kib=163308 rss_anon_kib=161684 vm_size_kib=167088 smaps_rss_kib=164352 smaps_anon_kib=161684 smaps_private_dirty_kib=161684 rss_mib=160.50 rss_b_per_inode=3321.2 accounted_bytes=162982056 accounted_mib=155.43 accounted_b_per_inode=3216.3 rss_minus_accounted_mib=5.07 rss_minus_accounted_b_per_inode=104.9
+  counts corpus=files-50000 phase=after_walk nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_walk field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_walk field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_walk field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_walk field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_walk field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_walk field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_dfs elapsed_ms=126.4 vm_rss_kib=165988 vm_hwm_kib=165988 vm_data_kib=165036 rss_anon_kib=163320 vm_size_kib=168816 smaps_rss_kib=165988 smaps_anon_kib=163320 smaps_private_dirty_kib=163320 rss_mib=162.10 rss_b_per_inode=3354.2 accounted_bytes=164882616 accounted_mib=157.24 accounted_b_per_inode=3253.8 rss_minus_accounted_mib=4.85 rss_minus_accounted_b_per_inode=100.4
+  counts corpus=files-50000 phase=after_dfs nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_dfs field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_dfs field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_dfs field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_dfs field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_dfs field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_dfs field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_dfs field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+phase corpus=files-50000 phase=after_pack elapsed_ms=276.8 vm_rss_kib=167860 vm_hwm_kib=178224 vm_data_kib=166780 rss_anon_kib=165064 vm_size_kib=170560 smaps_rss_kib=167860 smaps_anon_kib=165064 smaps_private_dirty_kib=165064 rss_mib=163.93 rss_b_per_inode=3392.0 accounted_bytes=14634180 accounted_mib=13.96 accounted_b_per_inode=288.8 rss_minus_accounted_mib=149.97 rss_minus_accounted_b_per_inode=3103.3
+  counts corpus=files-50000 phase=after_pack nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=49718 file_extents_count=0
+  mem corpus=files-50000 phase=after_pack field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_pack field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_pack field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_pack field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_pack field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_pack field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_pack field=small_file_runs_bytes          bytes=      202696 mib=    0.19 b_per_inode=    4.0
+  mem corpus=files-50000 phase=after_pack field=packed_runs_outer_bytes        bytes=     1311776 mib=    1.25 b_per_inode=   25.9
+phase corpus=files-50000 phase=after_index_tables elapsed_ms=299.6 vm_rss_kib=176156 vm_hwm_kib=178224 vm_data_kib=175436 rss_anon_kib=173360 vm_size_kib=179216 smaps_rss_kib=176156 smaps_anon_kib=173360 smaps_private_dirty_kib=173360 rss_mib=172.03 rss_b_per_inode=3559.7 accounted_bytes=22669998 accounted_mib=21.62 accounted_b_per_inode=447.4 rss_minus_accounted_mib=150.41 rss_minus_accounted_b_per_inode=3112.3
+  counts corpus=files-50000 phase=after_index_tables nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=49718 file_extents_count=0
+  mem corpus=files-50000 phase=after_index_tables field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_index_tables field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_index_tables field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_index_tables field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_index_tables field=small_file_runs_bytes          bytes=      202696 mib=    0.19 b_per_inode=    4.0
+  mem corpus=files-50000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=     1311776 mib=    1.25 b_per_inode=   25.9
+  mem corpus=files-50000 phase=after_index_tables field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_index_tables field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_index_tables field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_index_tables field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=index_string_intern_bytes      bytes=     1638416 mib=    1.56 b_per_inode=   32.3
+  mem corpus=files-50000 phase=after_index_tables field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_ref_map_bytes            bytes=        1328 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_encode elapsed_ms=309.5 vm_rss_kib=169520 vm_hwm_kib=178224 vm_data_kib=167172 rss_anon_kib=166724 vm_size_kib=170952 smaps_rss_kib=169520 smaps_anon_kib=166724 smaps_private_dirty_kib=166724 rss_mib=165.55 rss_b_per_inode=3425.6 accounted_bytes=12055454 accounted_mib=11.50 accounted_b_per_inode=237.9 rss_minus_accounted_mib=154.05 rss_minus_accounted_b_per_inode=3187.7
+  counts corpus=files-50000 phase=after_encode nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_encode field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_encode field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_encode field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_encode field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_encode field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_encode field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_encode field=envelope_bytes                 bytes=     5659380 mib=    5.40 b_per_inode=  111.7
+snapshot corpus=files-50000 point=after_return vm_rss_kib=169520 vm_hwm_kib=178224 vm_data_kib=167172 rss_anon_kib=166724 vm_size_kib=170952 smaps_rss_kib=169520 smaps_anon_kib=166724 smaps_private_dirty_kib=166724 vm_rss_mib=165.55 vm_hwm_mib=174.05
+snapshot corpus=files-50000 point=after_drop_store vm_rss_kib=169520 vm_hwm_kib=178224 vm_data_kib=167172 rss_anon_kib=166724 vm_size_kib=170952 smaps_rss_kib=169520 smaps_anon_kib=166724 smaps_private_dirty_kib=166724 vm_rss_mib=165.55 vm_hwm_mib=174.05
+corpus name=files-2000000 seed=1971 files=2000000 directories=12787 symlinks=12549 hard_link_names=3907 file_bytes=6038363176 tar_bytes=7589968896 tar_seconds=11.718
+snapshot corpus=files-2000000 point=before_ingest vm_rss_kib=169544 vm_hwm_kib=178224 vm_data_kib=167172 rss_anon_kib=166748 vm_size_kib=170952 smaps_rss_kib=169544 smaps_anon_kib=166748 smaps_private_dirty_kib=166748 vm_rss_mib=165.57 vm_hwm_mib=174.05
+ingest_result corpus=files-2000000 inodes=2025337 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721 image_id=812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4
+phase corpus=files-2000000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=169544 vm_hwm_kib=178224 vm_data_kib=167172 rss_anon_kib=166748 vm_size_kib=170952 smaps_rss_kib=169544 smaps_anon_kib=166748 smaps_private_dirty_kib=166748 rss_mib=165.57 rss_b_per_inode=85.7 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=165.57 rss_minus_accounted_b_per_inode=85.7
+  counts corpus=files-2000000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-2000000 phase=after_walk elapsed_ms=8107.0 vm_rss_kib=722600 vm_hwm_kib=722600 vm_data_kib=727692 rss_anon_kib=719804 vm_size_kib=731472 smaps_rss_kib=722600 smaps_anon_kib=719804 smaps_private_dirty_kib=719804 rss_mib=705.66 rss_b_per_inode=365.3 accounted_bytes=661593210 accounted_mib=630.94 accounted_b_per_inode=326.7 rss_minus_accounted_mib=74.72 rss_minus_accounted_b_per_inode=38.7
+  counts corpus=files-2000000 phase=after_walk nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_walk field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_walk field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_walk field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_walk field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_walk field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_walk field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_walk field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_dfs elapsed_ms=8495.4 vm_rss_kib=823420 vm_hwm_kib=856688 vm_data_kib=829100 rss_anon_kib=820624 vm_size_kib=832880 smaps_rss_kib=823420 smaps_anon_kib=820624 smaps_private_dirty_kib=820624 rss_mib=804.12 rss_b_per_inode=416.3 accounted_bytes=758062218 accounted_mib=722.94 accounted_b_per_inode=374.3 rss_minus_accounted_mib=81.18 rss_minus_accounted_b_per_inode=42.0
+  counts corpus=files-2000000 phase=after_dfs nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_dfs field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_dfs field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_dfs field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_dfs field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+phase corpus=files-2000000 phase=after_pack elapsed_ms=21135.9 vm_rss_kib=901856 vm_hwm_kib=1126040 vm_data_kib=912104 rss_anon_kib=899060 vm_size_kib=915884 smaps_rss_kib=901856 smaps_anon_kib=899060 smaps_private_dirty_kib=899060 rss_mib=880.72 rss_b_per_inode=456.0 accounted_bytes=535872958 accounted_mib=511.05 accounted_b_per_inode=264.6 rss_minus_accounted_mib=369.67 rss_minus_accounted_b_per_inode=191.4
+  counts corpus=files-2000000 phase=after_pack nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=1985019 file_extents_count=0
+  mem corpus=files-2000000 phase=after_pack field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_pack field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_pack field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_pack field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_pack field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_pack field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_pack field=small_file_runs_bytes          bytes=     8101348 mib=    7.73 b_per_inode=    4.0
+  mem corpus=files-2000000 phase=after_pack field=packed_runs_outer_bytes        bytes=    41976832 mib=   40.03 b_per_inode=   20.7
+phase corpus=files-2000000 phase=after_index_tables elapsed_ms=22317.0 vm_rss_kib=1224096 vm_hwm_kib=1257804 vm_data_kib=1235308 rss_anon_kib=1221300 vm_size_kib=1239088 smaps_rss_kib=1224096 smaps_anon_kib=1221300 smaps_private_dirty_kib=1221300 rss_mib=1195.41 rss_b_per_inode=618.9 accounted_bytes=871325184 accounted_mib=830.96 accounted_b_per_inode=430.2 rss_minus_accounted_mib=364.45 rss_minus_accounted_b_per_inode=188.7
+  counts corpus=files-2000000 phase=after_index_tables nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=1985019 file_extents_count=0
+  mem corpus=files-2000000 phase=after_index_tables field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_index_tables field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_index_tables field=small_file_runs_bytes          bytes=     8101348 mib=    7.73 b_per_inode=    4.0
+  mem corpus=files-2000000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=    41976832 mib=   40.03 b_per_inode=   20.7
+  mem corpus=files-2000000 phase=after_index_tables field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_index_tables field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_intern_bytes      bytes=   104857616 mib=  100.00 b_per_inode=   51.8
+  mem corpus=files-2000000 phase=after_index_tables field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_ref_map_bytes            bytes=       42000 mib=    0.04 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_encode elapsed_ms=22642.5 vm_rss_kib=1028168 vm_hwm_kib=1257804 vm_data_kib=1030208 rss_anon_kib=1025372 vm_size_kib=1033988 smaps_rss_kib=1028168 smaps_anon_kib=1025372 smaps_private_dirty_kib=1025372 rss_mib=1004.07 rss_b_per_inode=519.8 accounted_bytes=456776961 accounted_mib=435.62 accounted_b_per_inode=225.5 rss_minus_accounted_mib=568.45 rss_minus_accounted_b_per_inode=294.3
+  counts corpus=files-2000000 phase=after_encode nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_encode field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_encode field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_encode field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_encode field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_encode field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_encode field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_encode field=envelope_bytes                 bytes=   226224351 mib=  215.74 b_per_inode=  111.7
+snapshot corpus=files-2000000 point=after_return vm_rss_kib=501200 vm_hwm_kib=1257804 vm_data_kib=498340 rss_anon_kib=498404 vm_size_kib=502120 smaps_rss_kib=501200 smaps_anon_kib=498404 smaps_private_dirty_kib=498404 vm_rss_mib=489.45 vm_hwm_mib=1228.32
+snapshot corpus=files-2000000 point=after_drop_store vm_rss_kib=501200 vm_hwm_kib=1257804 vm_data_kib=498340 rss_anon_kib=498404 vm_size_kib=502120 smaps_rss_kib=501200 smaps_anon_kib=498404 smaps_private_dirty_kib=498404 vm_rss_mib=489.45 vm_hwm_mib=1228.32
+```
+
+#### Paired `ingest_memory` — `after-1` (commit `450767291`, `fxhash64` + byte verify)
+
+```text
+env arch=x86_64 os=linux budget_mib=256 seed=1971 corpora=files-50000,files-2000000 second_ingest=false size_of_node=112 size_of_dir_slot=16 size_of_file_content=48 size_of_blob_slice=44 size_of_resolved_extent=56 size_of_image_inode=64 size_of_image_dirent=16 size_of_image_extent=24
+corpus name=files-50000 seed=1971 files=50000 directories=358 symlinks=315 hard_link_names=98 file_bytes=149762908 tar_bytes=188578304 tar_seconds=0.224
+snapshot corpus=files-50000 point=before_ingest vm_rss_kib=3116 vm_hwm_kib=4080 vm_data_kib=648 rss_anon_kib=572 vm_size_kib=4432 smaps_rss_kib=3116 smaps_anon_kib=572 smaps_private_dirty_kib=572 vm_rss_mib=3.04 vm_hwm_mib=3.98
+ingest_result corpus=files-50000 inodes=50674 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18 image_id=81e5f62f0f285e684e351c65e01e8669bb4ffc1200e8dab804a3848cf3c51aae0d
+phase corpus=files-50000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=3180 vm_hwm_kib=4080 vm_data_kib=648 rss_anon_kib=572 vm_size_kib=4432 smaps_rss_kib=3180 smaps_anon_kib=572 smaps_private_dirty_kib=572 rss_mib=3.11 rss_b_per_inode=64.3 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=3.11 rss_minus_accounted_b_per_inode=64.3
+  counts corpus=files-50000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-50000 phase=after_walk elapsed_ms=110.8 vm_rss_kib=164288 vm_hwm_kib=164288 vm_data_kib=163308 rss_anon_kib=161680 vm_size_kib=167092 smaps_rss_kib=164288 smaps_anon_kib=161680 smaps_private_dirty_kib=161680 rss_mib=160.44 rss_b_per_inode=3319.9 accounted_bytes=162982056 accounted_mib=155.43 accounted_b_per_inode=3216.3 rss_minus_accounted_mib=5.01 rss_minus_accounted_b_per_inode=103.6
+  counts corpus=files-50000 phase=after_walk nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_walk field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_walk field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_walk field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_walk field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_walk field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_walk field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_dfs elapsed_ms=119.9 vm_rss_kib=165924 vm_hwm_kib=165924 vm_data_kib=165036 rss_anon_kib=163316 vm_size_kib=168820 smaps_rss_kib=165924 smaps_anon_kib=163316 smaps_private_dirty_kib=163316 rss_mib=162.04 rss_b_per_inode=3352.9 accounted_bytes=164882616 accounted_mib=157.24 accounted_b_per_inode=3253.8 rss_minus_accounted_mib=4.79 rss_minus_accounted_b_per_inode=99.1
+  counts corpus=files-50000 phase=after_dfs nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_dfs field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_dfs field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_dfs field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_dfs field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_dfs field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_dfs field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_dfs field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+phase corpus=files-50000 phase=after_pack elapsed_ms=228.2 vm_rss_kib=168460 vm_hwm_kib=178480 vm_data_kib=168004 rss_anon_kib=165724 vm_size_kib=171788 smaps_rss_kib=168460 smaps_anon_kib=165724 smaps_private_dirty_kib=165724 rss_mib=164.51 rss_b_per_inode=3404.2 accounted_bytes=14634180 accounted_mib=13.96 accounted_b_per_inode=288.8 rss_minus_accounted_mib=150.56 rss_minus_accounted_b_per_inode=3115.4
+  counts corpus=files-50000 phase=after_pack nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=49718 file_extents_count=0
+  mem corpus=files-50000 phase=after_pack field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_pack field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_pack field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_pack field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_pack field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_pack field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_pack field=small_file_runs_bytes          bytes=      202696 mib=    0.19 b_per_inode=    4.0
+  mem corpus=files-50000 phase=after_pack field=packed_runs_outer_bytes        bytes=     1311776 mib=    1.25 b_per_inode=   25.9
+phase corpus=files-50000 phase=after_index_tables elapsed_ms=250.8 vm_rss_kib=176768 vm_hwm_kib=178480 vm_data_kib=176516 rss_anon_kib=174032 vm_size_kib=180300 smaps_rss_kib=176768 smaps_anon_kib=174032 smaps_private_dirty_kib=174032 rss_mib=172.62 rss_b_per_inode=3572.1 accounted_bytes=22669998 accounted_mib=21.62 accounted_b_per_inode=447.4 rss_minus_accounted_mib=151.01 rss_minus_accounted_b_per_inode=3124.7
+  counts corpus=files-50000 phase=after_index_tables nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=49718 file_extents_count=0
+  mem corpus=files-50000 phase=after_index_tables field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_index_tables field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_index_tables field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_index_tables field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_index_tables field=small_file_runs_bytes          bytes=      202696 mib=    0.19 b_per_inode=    4.0
+  mem corpus=files-50000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=     1311776 mib=    1.25 b_per_inode=   25.9
+  mem corpus=files-50000 phase=after_index_tables field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_index_tables field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_index_tables field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_index_tables field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=index_string_intern_bytes      bytes=     1638416 mib=    1.56 b_per_inode=   32.3
+  mem corpus=files-50000 phase=after_index_tables field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_ref_map_bytes            bytes=        1328 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_encode elapsed_ms=258.6 vm_rss_kib=170132 vm_hwm_kib=178480 vm_data_kib=168252 rss_anon_kib=167396 vm_size_kib=172036 smaps_rss_kib=170132 smaps_anon_kib=167396 smaps_private_dirty_kib=167396 rss_mib=166.14 rss_b_per_inode=3438.0 accounted_bytes=12055454 accounted_mib=11.50 accounted_b_per_inode=237.9 rss_minus_accounted_mib=154.65 rss_minus_accounted_b_per_inode=3200.1
+  counts corpus=files-50000 phase=after_encode nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_encode field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_encode field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_encode field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_encode field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_encode field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_encode field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_encode field=envelope_bytes                 bytes=     5659380 mib=    5.40 b_per_inode=  111.7
+snapshot corpus=files-50000 point=after_return vm_rss_kib=170132 vm_hwm_kib=178480 vm_data_kib=168252 rss_anon_kib=167396 vm_size_kib=172036 smaps_rss_kib=170132 smaps_anon_kib=167396 smaps_private_dirty_kib=167396 vm_rss_mib=166.14 vm_hwm_mib=174.30
+snapshot corpus=files-50000 point=after_drop_store vm_rss_kib=170132 vm_hwm_kib=178480 vm_data_kib=168252 rss_anon_kib=167396 vm_size_kib=172036 smaps_rss_kib=170132 smaps_anon_kib=167396 smaps_private_dirty_kib=167396 vm_rss_mib=166.14 vm_hwm_mib=174.30
+corpus name=files-2000000 seed=1971 files=2000000 directories=12787 symlinks=12549 hard_link_names=3907 file_bytes=6038363176 tar_bytes=7589968896 tar_seconds=9.886
+snapshot corpus=files-2000000 point=before_ingest vm_rss_kib=170156 vm_hwm_kib=178480 vm_data_kib=168252 rss_anon_kib=167420 vm_size_kib=172036 smaps_rss_kib=170156 smaps_anon_kib=167420 smaps_private_dirty_kib=167420 vm_rss_mib=166.17 vm_hwm_mib=174.30
+ingest_result corpus=files-2000000 inodes=2025337 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721 image_id=812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4
+phase corpus=files-2000000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=170156 vm_hwm_kib=178480 vm_data_kib=168252 rss_anon_kib=167420 vm_size_kib=172036 smaps_rss_kib=170156 smaps_anon_kib=167420 smaps_private_dirty_kib=167420 rss_mib=166.17 rss_b_per_inode=86.0 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=166.17 rss_minus_accounted_b_per_inode=86.0
+  counts corpus=files-2000000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-2000000 phase=after_walk elapsed_ms=5521.7 vm_rss_kib=722536 vm_hwm_kib=722536 vm_data_kib=727596 rss_anon_kib=719800 vm_size_kib=731380 smaps_rss_kib=722536 smaps_anon_kib=719800 smaps_private_dirty_kib=719800 rss_mib=705.60 rss_b_per_inode=365.3 accounted_bytes=661593210 accounted_mib=630.94 accounted_b_per_inode=326.7 rss_minus_accounted_mib=74.66 rss_minus_accounted_b_per_inode=38.7
+  counts corpus=files-2000000 phase=after_walk nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_walk field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_walk field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_walk field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_walk field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_walk field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_walk field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_walk field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_dfs elapsed_ms=5856.2 vm_rss_kib=823356 vm_hwm_kib=856208 vm_data_kib=829100 rss_anon_kib=820620 vm_size_kib=832884 smaps_rss_kib=823356 smaps_anon_kib=820620 smaps_private_dirty_kib=820620 rss_mib=804.06 rss_b_per_inode=416.3 accounted_bytes=758062218 accounted_mib=722.94 accounted_b_per_inode=374.3 rss_minus_accounted_mib=81.11 rss_minus_accounted_b_per_inode=42.0
+  counts corpus=files-2000000 phase=after_dfs nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_dfs field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_dfs field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_dfs field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_dfs field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+phase corpus=files-2000000 phase=after_pack elapsed_ms=12606.4 vm_rss_kib=904864 vm_hwm_kib=1104116 vm_data_kib=915176 rss_anon_kib=902128 vm_size_kib=918960 smaps_rss_kib=904864 smaps_anon_kib=902128 smaps_private_dirty_kib=902128 rss_mib=883.66 rss_b_per_inode=457.5 accounted_bytes=535872958 accounted_mib=511.05 accounted_b_per_inode=264.6 rss_minus_accounted_mib=372.61 rss_minus_accounted_b_per_inode=192.9
+  counts corpus=files-2000000 phase=after_pack nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=1985019 file_extents_count=0
+  mem corpus=files-2000000 phase=after_pack field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_pack field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_pack field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_pack field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_pack field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_pack field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_pack field=small_file_runs_bytes          bytes=     8101348 mib=    7.73 b_per_inode=    4.0
+  mem corpus=files-2000000 phase=after_pack field=packed_runs_outer_bytes        bytes=    41976832 mib=   40.03 b_per_inode=   20.7
+phase corpus=files-2000000 phase=after_index_tables elapsed_ms=13791.9 vm_rss_kib=1227104 vm_hwm_kib=1260808 vm_data_kib=1238380 rss_anon_kib=1224368 vm_size_kib=1242164 smaps_rss_kib=1227104 smaps_anon_kib=1224368 smaps_private_dirty_kib=1224368 rss_mib=1198.34 rss_b_per_inode=620.4 accounted_bytes=871325184 accounted_mib=830.96 accounted_b_per_inode=430.2 rss_minus_accounted_mib=367.38 rss_minus_accounted_b_per_inode=190.2
+  counts corpus=files-2000000 phase=after_index_tables nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=1985019 file_extents_count=0
+  mem corpus=files-2000000 phase=after_index_tables field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_index_tables field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_index_tables field=small_file_runs_bytes          bytes=     8101348 mib=    7.73 b_per_inode=    4.0
+  mem corpus=files-2000000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=    41976832 mib=   40.03 b_per_inode=   20.7
+  mem corpus=files-2000000 phase=after_index_tables field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_index_tables field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_intern_bytes      bytes=   104857616 mib=  100.00 b_per_inode=   51.8
+  mem corpus=files-2000000 phase=after_index_tables field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_ref_map_bytes            bytes=       42000 mib=    0.04 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_encode elapsed_ms=14123.7 vm_rss_kib=1031176 vm_hwm_kib=1260808 vm_data_kib=1033280 rss_anon_kib=1028440 vm_size_kib=1037064 smaps_rss_kib=1031176 smaps_anon_kib=1028440 smaps_private_dirty_kib=1028440 rss_mib=1007.01 rss_b_per_inode=521.4 accounted_bytes=456776961 accounted_mib=435.62 accounted_b_per_inode=225.5 rss_minus_accounted_mib=571.39 rss_minus_accounted_b_per_inode=295.8
+  counts corpus=files-2000000 phase=after_encode nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_encode field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_encode field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_encode field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_encode field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_encode field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_encode field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_encode field=envelope_bytes                 bytes=   226224351 mib=  215.74 b_per_inode=  111.7
+snapshot corpus=files-2000000 point=after_return vm_rss_kib=501136 vm_hwm_kib=1260808 vm_data_kib=498340 rss_anon_kib=498400 vm_size_kib=502124 smaps_rss_kib=501136 smaps_anon_kib=498400 smaps_private_dirty_kib=498400 vm_rss_mib=489.39 vm_hwm_mib=1231.26
+snapshot corpus=files-2000000 point=after_drop_store vm_rss_kib=501136 vm_hwm_kib=1260808 vm_data_kib=498340 rss_anon_kib=498400 vm_size_kib=502124 smaps_rss_kib=501136 smaps_anon_kib=498400 smaps_private_dirty_kib=498400 vm_rss_mib=489.39 vm_hwm_mib=1231.26
+```
+
+#### Paired `ingest_memory` — `before-2` (commit `bb2c836b5`, SHA-256)
+
+```text
+env arch=x86_64 os=linux budget_mib=256 seed=1971 corpora=files-50000,files-2000000 second_ingest=false size_of_node=112 size_of_dir_slot=16 size_of_file_content=48 size_of_blob_slice=44 size_of_resolved_extent=56 size_of_image_inode=64 size_of_image_dirent=16 size_of_image_extent=24
+corpus name=files-50000 seed=1971 files=50000 directories=358 symlinks=315 hard_link_names=98 file_bytes=149762908 tar_bytes=188578304 tar_seconds=0.216
+snapshot corpus=files-50000 point=before_ingest vm_rss_kib=3184 vm_hwm_kib=4012 vm_data_kib=648 rss_anon_kib=580 vm_size_kib=4428 smaps_rss_kib=3184 smaps_anon_kib=580 smaps_private_dirty_kib=580 vm_rss_mib=3.11 vm_hwm_mib=3.92
+ingest_result corpus=files-50000 inodes=50674 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18 image_id=81e5f62f0f285e684e351c65e01e8669bb4ffc1200e8dab804a3848cf3c51aae0d
+phase corpus=files-50000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=3248 vm_hwm_kib=4012 vm_data_kib=648 rss_anon_kib=580 vm_size_kib=4428 smaps_rss_kib=3248 smaps_anon_kib=580 smaps_private_dirty_kib=580 rss_mib=3.17 rss_b_per_inode=65.6 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=3.17 rss_minus_accounted_b_per_inode=65.6
+  counts corpus=files-50000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-50000 phase=after_walk elapsed_ms=111.5 vm_rss_kib=164352 vm_hwm_kib=164352 vm_data_kib=163308 rss_anon_kib=161684 vm_size_kib=167088 smaps_rss_kib=164352 smaps_anon_kib=161684 smaps_private_dirty_kib=161684 rss_mib=160.50 rss_b_per_inode=3321.2 accounted_bytes=162982056 accounted_mib=155.43 accounted_b_per_inode=3216.3 rss_minus_accounted_mib=5.07 rss_minus_accounted_b_per_inode=104.9
+  counts corpus=files-50000 phase=after_walk nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_walk field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_walk field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_walk field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_walk field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_walk field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_walk field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_dfs elapsed_ms=120.9 vm_rss_kib=165988 vm_hwm_kib=165988 vm_data_kib=165036 rss_anon_kib=163320 vm_size_kib=168816 smaps_rss_kib=165988 smaps_anon_kib=163320 smaps_private_dirty_kib=163320 rss_mib=162.10 rss_b_per_inode=3354.2 accounted_bytes=164882616 accounted_mib=157.24 accounted_b_per_inode=3253.8 rss_minus_accounted_mib=4.85 rss_minus_accounted_b_per_inode=100.4
+  counts corpus=files-50000 phase=after_dfs nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_dfs field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_dfs field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_dfs field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_dfs field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_dfs field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_dfs field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_dfs field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+phase corpus=files-50000 phase=after_pack elapsed_ms=267.5 vm_rss_kib=167860 vm_hwm_kib=178224 vm_data_kib=166780 rss_anon_kib=165064 vm_size_kib=170560 smaps_rss_kib=167860 smaps_anon_kib=165064 smaps_private_dirty_kib=165064 rss_mib=163.93 rss_b_per_inode=3392.0 accounted_bytes=14634180 accounted_mib=13.96 accounted_b_per_inode=288.8 rss_minus_accounted_mib=149.97 rss_minus_accounted_b_per_inode=3103.3
+  counts corpus=files-50000 phase=after_pack nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=49718 file_extents_count=0
+  mem corpus=files-50000 phase=after_pack field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_pack field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_pack field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_pack field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_pack field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_pack field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_pack field=small_file_runs_bytes          bytes=      202696 mib=    0.19 b_per_inode=    4.0
+  mem corpus=files-50000 phase=after_pack field=packed_runs_outer_bytes        bytes=     1311776 mib=    1.25 b_per_inode=   25.9
+phase corpus=files-50000 phase=after_index_tables elapsed_ms=288.7 vm_rss_kib=176156 vm_hwm_kib=178224 vm_data_kib=175436 rss_anon_kib=173360 vm_size_kib=179216 smaps_rss_kib=176156 smaps_anon_kib=173360 smaps_private_dirty_kib=173360 rss_mib=172.03 rss_b_per_inode=3559.7 accounted_bytes=22669998 accounted_mib=21.62 accounted_b_per_inode=447.4 rss_minus_accounted_mib=150.41 rss_minus_accounted_b_per_inode=3112.3
+  counts corpus=files-50000 phase=after_index_tables nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=49718 file_extents_count=0
+  mem corpus=files-50000 phase=after_index_tables field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_index_tables field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_index_tables field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_index_tables field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_index_tables field=small_file_runs_bytes          bytes=      202696 mib=    0.19 b_per_inode=    4.0
+  mem corpus=files-50000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=     1311776 mib=    1.25 b_per_inode=   25.9
+  mem corpus=files-50000 phase=after_index_tables field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_index_tables field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_index_tables field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_index_tables field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=index_string_intern_bytes      bytes=     1638416 mib=    1.56 b_per_inode=   32.3
+  mem corpus=files-50000 phase=after_index_tables field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_ref_map_bytes            bytes=        1328 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_encode elapsed_ms=297.1 vm_rss_kib=169520 vm_hwm_kib=178224 vm_data_kib=167172 rss_anon_kib=166724 vm_size_kib=170952 smaps_rss_kib=169520 smaps_anon_kib=166724 smaps_private_dirty_kib=166724 rss_mib=165.55 rss_b_per_inode=3425.6 accounted_bytes=12055454 accounted_mib=11.50 accounted_b_per_inode=237.9 rss_minus_accounted_mib=154.05 rss_minus_accounted_b_per_inode=3187.7
+  counts corpus=files-50000 phase=after_encode nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_encode field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_encode field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_encode field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_encode field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_encode field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_encode field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_encode field=envelope_bytes                 bytes=     5659380 mib=    5.40 b_per_inode=  111.7
+snapshot corpus=files-50000 point=after_return vm_rss_kib=169520 vm_hwm_kib=178224 vm_data_kib=167172 rss_anon_kib=166724 vm_size_kib=170952 smaps_rss_kib=169520 smaps_anon_kib=166724 smaps_private_dirty_kib=166724 vm_rss_mib=165.55 vm_hwm_mib=174.05
+snapshot corpus=files-50000 point=after_drop_store vm_rss_kib=169520 vm_hwm_kib=178224 vm_data_kib=167172 rss_anon_kib=166724 vm_size_kib=170952 smaps_rss_kib=169520 smaps_anon_kib=166724 smaps_private_dirty_kib=166724 vm_rss_mib=165.55 vm_hwm_mib=174.05
+corpus name=files-2000000 seed=1971 files=2000000 directories=12787 symlinks=12549 hard_link_names=3907 file_bytes=6038363176 tar_bytes=7589968896 tar_seconds=9.784
+snapshot corpus=files-2000000 point=before_ingest vm_rss_kib=169544 vm_hwm_kib=178224 vm_data_kib=167172 rss_anon_kib=166748 vm_size_kib=170952 smaps_rss_kib=169544 smaps_anon_kib=166748 smaps_private_dirty_kib=166748 vm_rss_mib=165.57 vm_hwm_mib=174.05
+ingest_result corpus=files-2000000 inodes=2025337 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721 image_id=812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4
+phase corpus=files-2000000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=169544 vm_hwm_kib=178224 vm_data_kib=167172 rss_anon_kib=166748 vm_size_kib=170952 smaps_rss_kib=169544 smaps_anon_kib=166748 smaps_private_dirty_kib=166748 rss_mib=165.57 rss_b_per_inode=85.7 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=165.57 rss_minus_accounted_b_per_inode=85.7
+  counts corpus=files-2000000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-2000000 phase=after_walk elapsed_ms=5766.6 vm_rss_kib=722600 vm_hwm_kib=722600 vm_data_kib=727692 rss_anon_kib=719804 vm_size_kib=731472 smaps_rss_kib=722600 smaps_anon_kib=719804 smaps_private_dirty_kib=719804 rss_mib=705.66 rss_b_per_inode=365.3 accounted_bytes=661593210 accounted_mib=630.94 accounted_b_per_inode=326.7 rss_minus_accounted_mib=74.72 rss_minus_accounted_b_per_inode=38.7
+  counts corpus=files-2000000 phase=after_walk nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_walk field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_walk field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_walk field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_walk field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_walk field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_walk field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_walk field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_dfs elapsed_ms=6129.7 vm_rss_kib=823420 vm_hwm_kib=856712 vm_data_kib=829100 rss_anon_kib=820624 vm_size_kib=832880 smaps_rss_kib=823420 smaps_anon_kib=820624 smaps_private_dirty_kib=820624 rss_mib=804.12 rss_b_per_inode=416.3 accounted_bytes=758062218 accounted_mib=722.94 accounted_b_per_inode=374.3 rss_minus_accounted_mib=81.18 rss_minus_accounted_b_per_inode=42.0
+  counts corpus=files-2000000 phase=after_dfs nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_dfs field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_dfs field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_dfs field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_dfs field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+phase corpus=files-2000000 phase=after_pack elapsed_ms=15434.0 vm_rss_kib=901856 vm_hwm_kib=1126228 vm_data_kib=912104 rss_anon_kib=899060 vm_size_kib=915884 smaps_rss_kib=901856 smaps_anon_kib=899060 smaps_private_dirty_kib=899060 rss_mib=880.72 rss_b_per_inode=456.0 accounted_bytes=535872958 accounted_mib=511.05 accounted_b_per_inode=264.6 rss_minus_accounted_mib=369.67 rss_minus_accounted_b_per_inode=191.4
+  counts corpus=files-2000000 phase=after_pack nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=1985019 file_extents_count=0
+  mem corpus=files-2000000 phase=after_pack field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_pack field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_pack field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_pack field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_pack field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_pack field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_pack field=small_file_runs_bytes          bytes=     8101348 mib=    7.73 b_per_inode=    4.0
+  mem corpus=files-2000000 phase=after_pack field=packed_runs_outer_bytes        bytes=    41976832 mib=   40.03 b_per_inode=   20.7
+phase corpus=files-2000000 phase=after_index_tables elapsed_ms=16646.6 vm_rss_kib=1224096 vm_hwm_kib=1258000 vm_data_kib=1235308 rss_anon_kib=1221300 vm_size_kib=1239088 smaps_rss_kib=1224096 smaps_anon_kib=1221300 smaps_private_dirty_kib=1221300 rss_mib=1195.41 rss_b_per_inode=618.9 accounted_bytes=871325184 accounted_mib=830.96 accounted_b_per_inode=430.2 rss_minus_accounted_mib=364.45 rss_minus_accounted_b_per_inode=188.7
+  counts corpus=files-2000000 phase=after_index_tables nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=1985019 file_extents_count=0
+  mem corpus=files-2000000 phase=after_index_tables field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_index_tables field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_index_tables field=small_file_runs_bytes          bytes=     8101348 mib=    7.73 b_per_inode=    4.0
+  mem corpus=files-2000000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=    41976832 mib=   40.03 b_per_inode=   20.7
+  mem corpus=files-2000000 phase=after_index_tables field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_index_tables field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_intern_bytes      bytes=   104857616 mib=  100.00 b_per_inode=   51.8
+  mem corpus=files-2000000 phase=after_index_tables field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_ref_map_bytes            bytes=       42000 mib=    0.04 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_encode elapsed_ms=16958.3 vm_rss_kib=1028168 vm_hwm_kib=1258000 vm_data_kib=1030208 rss_anon_kib=1025372 vm_size_kib=1033988 smaps_rss_kib=1028168 smaps_anon_kib=1025372 smaps_private_dirty_kib=1025372 rss_mib=1004.07 rss_b_per_inode=519.8 accounted_bytes=456776961 accounted_mib=435.62 accounted_b_per_inode=225.5 rss_minus_accounted_mib=568.45 rss_minus_accounted_b_per_inode=294.3
+  counts corpus=files-2000000 phase=after_encode nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_encode field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_encode field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_encode field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_encode field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_encode field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_encode field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_encode field=envelope_bytes                 bytes=   226224351 mib=  215.74 b_per_inode=  111.7
+snapshot corpus=files-2000000 point=after_return vm_rss_kib=501200 vm_hwm_kib=1258000 vm_data_kib=498340 rss_anon_kib=498404 vm_size_kib=502120 smaps_rss_kib=501200 smaps_anon_kib=498404 smaps_private_dirty_kib=498404 vm_rss_mib=489.45 vm_hwm_mib=1228.52
+snapshot corpus=files-2000000 point=after_drop_store vm_rss_kib=501200 vm_hwm_kib=1258000 vm_data_kib=498340 rss_anon_kib=498404 vm_size_kib=502120 smaps_rss_kib=501200 smaps_anon_kib=498404 smaps_private_dirty_kib=498404 vm_rss_mib=489.45 vm_hwm_mib=1228.52
+```
+
+#### Paired `ingest_memory` — `after-2` (commit `450767291`, `fxhash64` + byte verify)
+
+```text
+env arch=x86_64 os=linux budget_mib=256 seed=1971 corpora=files-50000,files-2000000 second_ingest=false size_of_node=112 size_of_dir_slot=16 size_of_file_content=48 size_of_blob_slice=44 size_of_resolved_extent=56 size_of_image_inode=64 size_of_image_dirent=16 size_of_image_extent=24
+corpus name=files-50000 seed=1971 files=50000 directories=358 symlinks=315 hard_link_names=98 file_bytes=149762908 tar_bytes=188578304 tar_seconds=0.223
+snapshot corpus=files-50000 point=before_ingest vm_rss_kib=3176 vm_hwm_kib=4012 vm_data_kib=648 rss_anon_kib=572 vm_size_kib=4432 smaps_rss_kib=3176 smaps_anon_kib=572 smaps_private_dirty_kib=572 vm_rss_mib=3.10 vm_hwm_mib=3.92
+ingest_result corpus=files-50000 inodes=50674 files=50000 logical_bytes=149762908 unique_blob_bytes=149760319 data_blobs=18 image_id=81e5f62f0f285e684e351c65e01e8669bb4ffc1200e8dab804a3848cf3c51aae0d
+phase corpus=files-50000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=3304 vm_hwm_kib=4012 vm_data_kib=648 rss_anon_kib=572 vm_size_kib=4432 smaps_rss_kib=3304 smaps_anon_kib=572 smaps_private_dirty_kib=572 rss_mib=3.23 rss_b_per_inode=66.8 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=3.23 rss_minus_accounted_b_per_inode=66.8
+  counts corpus=files-50000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-50000 phase=after_walk elapsed_ms=113.2 vm_rss_kib=164412 vm_hwm_kib=164412 vm_data_kib=163308 rss_anon_kib=161680 vm_size_kib=167092 smaps_rss_kib=164412 smaps_anon_kib=161680 smaps_private_dirty_kib=161680 rss_mib=160.56 rss_b_per_inode=3322.4 accounted_bytes=162982056 accounted_mib=155.43 accounted_b_per_inode=3216.3 rss_minus_accounted_mib=5.13 rss_minus_accounted_b_per_inode=106.1
+  counts corpus=files-50000 phase=after_walk nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_walk field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_walk field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_walk field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_walk field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_walk field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_walk field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_dfs elapsed_ms=122.7 vm_rss_kib=166048 vm_hwm_kib=166048 vm_data_kib=165036 rss_anon_kib=163316 vm_size_kib=168820 smaps_rss_kib=166048 smaps_anon_kib=163316 smaps_private_dirty_kib=163316 rss_mib=162.16 rss_b_per_inode=3355.4 accounted_bytes=164882616 accounted_mib=157.24 accounted_b_per_inode=3253.8 rss_minus_accounted_mib=4.91 rss_minus_accounted_b_per_inode=101.6
+  counts corpus=files-50000 phase=after_dfs nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=50000 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_dfs field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_dfs field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_dfs field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_dfs field=in_memory_payload_bytes        bytes=   149762908 mib=  142.83 b_per_inode= 2955.4
+  mem corpus=files-50000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     2000000 mib=    1.91 b_per_inode=   39.5
+  mem corpus=files-50000 phase=after_dfs field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_dfs field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_dfs field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+phase corpus=files-50000 phase=after_pack elapsed_ms=233.4 vm_rss_kib=168520 vm_hwm_kib=178668 vm_data_kib=168004 rss_anon_kib=165724 vm_size_kib=171788 smaps_rss_kib=168520 smaps_anon_kib=165724 smaps_private_dirty_kib=165724 rss_mib=164.57 rss_b_per_inode=3405.4 accounted_bytes=14634180 accounted_mib=13.96 accounted_b_per_inode=288.8 rss_minus_accounted_mib=150.61 rss_minus_accounted_b_per_inode=3116.6
+  counts corpus=files-50000 phase=after_pack nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=49718 file_extents_count=0
+  mem corpus=files-50000 phase=after_pack field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_pack field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_pack field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_pack field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_pack field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_pack field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_pack field=small_file_runs_bytes          bytes=      202696 mib=    0.19 b_per_inode=    4.0
+  mem corpus=files-50000 phase=after_pack field=packed_runs_outer_bytes        bytes=     1311776 mib=    1.25 b_per_inode=   25.9
+phase corpus=files-50000 phase=after_index_tables elapsed_ms=257.8 vm_rss_kib=176828 vm_hwm_kib=178668 vm_data_kib=176516 rss_anon_kib=174032 vm_size_kib=180300 smaps_rss_kib=176828 smaps_anon_kib=174032 smaps_private_dirty_kib=174032 rss_mib=172.68 rss_b_per_inode=3573.3 accounted_bytes=22669998 accounted_mib=21.62 accounted_b_per_inode=447.4 rss_minus_accounted_mib=151.06 rss_minus_accounted_b_per_inode=3125.9
+  counts corpus=files-50000 phase=after_index_tables nodes_len=50674 nodes_cap=65536 dir_count=359 dirent_count=50771 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=49718 file_extents_count=0
+  mem corpus=files-50000 phase=after_index_tables field=nodes_vec_bytes                bytes=     7340032 mib=    7.00 b_per_inode=  144.8
+  mem corpus=files-50000 phase=after_index_tables field=dir_name_heap_bytes            bytes=      403378 mib=    0.38 b_per_inode=    8.0
+  mem corpus=files-50000 phase=after_index_tables field=dir_btree_est_bytes            bytes=     3469752 mib=    3.31 b_per_inode=   68.5
+  mem corpus=files-50000 phase=after_index_tables field=symlink_bytes                  bytes=        2520 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=xattr_bytes                    bytes=        3466 mib=    0.00 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=     1114128 mib=    1.06 b_per_inode=   22.0
+  mem corpus=files-50000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=      262144 mib=    0.25 b_per_inode=    5.2
+  mem corpus=files-50000 phase=after_index_tables field=small_file_runs_bytes          bytes=      202696 mib=    0.19 b_per_inode=    4.0
+  mem corpus=files-50000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=     1311776 mib=    1.25 b_per_inode=   25.9
+  mem corpus=files-50000 phase=after_index_tables field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_index_tables field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_index_tables field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_index_tables field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_index_tables field=index_string_intern_bytes      bytes=     1638416 mib=    1.56 b_per_inode=   32.3
+  mem corpus=files-50000 phase=after_index_tables field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_ref_map_bytes            bytes=        1328 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_index_tables field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+phase corpus=files-50000 phase=after_encode elapsed_ms=266.1 vm_rss_kib=170192 vm_hwm_kib=178668 vm_data_kib=168252 rss_anon_kib=167396 vm_size_kib=172036 smaps_rss_kib=170192 smaps_anon_kib=167396 smaps_private_dirty_kib=167396 rss_mib=166.20 rss_b_per_inode=3439.2 accounted_bytes=12055454 accounted_mib=11.50 accounted_b_per_inode=237.9 rss_minus_accounted_mib=154.71 rss_minus_accounted_b_per_inode=3201.3
+  counts corpus=files-50000 phase=after_encode nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-50000 phase=after_encode field=index_inodes_bytes             bytes=     3243136 mib=    3.09 b_per_inode=   64.0
+  mem corpus=files-50000 phase=after_encode field=index_dirents_bytes            bytes=     1048576 mib=    1.00 b_per_inode=   20.7
+  mem corpus=files-50000 phase=after_encode field=index_extents_bytes            bytes=     1572864 mib=    1.50 b_per_inode=   31.0
+  mem corpus=files-50000 phase=after_encode field=index_string_pool_bytes        bytes=      524288 mib=    0.50 b_per_inode=   10.3
+  mem corpus=files-50000 phase=after_encode field=index_refs_bytes               bytes=        1056 mib=    0.00 b_per_inode=    0.0
+  mem corpus=files-50000 phase=after_encode field=index_xattrs_bytes             bytes=        6154 mib=    0.01 b_per_inode=    0.1
+  mem corpus=files-50000 phase=after_encode field=envelope_bytes                 bytes=     5659380 mib=    5.40 b_per_inode=  111.7
+snapshot corpus=files-50000 point=after_return vm_rss_kib=170192 vm_hwm_kib=178668 vm_data_kib=168252 rss_anon_kib=167396 vm_size_kib=172036 smaps_rss_kib=170192 smaps_anon_kib=167396 smaps_private_dirty_kib=167396 vm_rss_mib=166.20 vm_hwm_mib=174.48
+snapshot corpus=files-50000 point=after_drop_store vm_rss_kib=170192 vm_hwm_kib=178668 vm_data_kib=168252 rss_anon_kib=167396 vm_size_kib=172036 smaps_rss_kib=170192 smaps_anon_kib=167396 smaps_private_dirty_kib=167396 vm_rss_mib=166.20 vm_hwm_mib=174.48
+corpus name=files-2000000 seed=1971 files=2000000 directories=12787 symlinks=12549 hard_link_names=3907 file_bytes=6038363176 tar_bytes=7589968896 tar_seconds=9.849
+snapshot corpus=files-2000000 point=before_ingest vm_rss_kib=170216 vm_hwm_kib=178668 vm_data_kib=168252 rss_anon_kib=167420 vm_size_kib=172036 smaps_rss_kib=170216 smaps_anon_kib=167420 smaps_private_dirty_kib=167420 vm_rss_mib=166.23 vm_hwm_mib=174.48
+ingest_result corpus=files-2000000 inodes=2025337 files=2000000 logical_bytes=6038363176 unique_blob_bytes=6038194938 data_blobs=721 image_id=812890bba1c5aa3a97ed839f417f54dbd4b2daabe528b28f8d33558d951274ddb4
+phase corpus=files-2000000 phase=before_walk elapsed_ms=0.0 vm_rss_kib=170216 vm_hwm_kib=178668 vm_data_kib=168252 rss_anon_kib=167420 vm_size_kib=172036 smaps_rss_kib=170216 smaps_anon_kib=167420 smaps_private_dirty_kib=167420 rss_mib=166.23 rss_b_per_inode=86.1 accounted_bytes=0 accounted_mib=0.00 accounted_b_per_inode=0.0 rss_minus_accounted_mib=166.23 rss_minus_accounted_b_per_inode=86.1
+  counts corpus=files-2000000 phase=before_walk nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+phase corpus=files-2000000 phase=after_walk elapsed_ms=4882.4 vm_rss_kib=722596 vm_hwm_kib=722596 vm_data_kib=727596 rss_anon_kib=719800 vm_size_kib=731380 smaps_rss_kib=722596 smaps_anon_kib=719800 smaps_private_dirty_kib=719800 rss_mib=705.66 rss_b_per_inode=365.3 accounted_bytes=661593210 accounted_mib=630.94 accounted_b_per_inode=326.7 rss_minus_accounted_mib=74.72 rss_minus_accounted_b_per_inode=38.7
+  counts corpus=files-2000000 phase=after_walk nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_walk field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_walk field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_walk field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_walk field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_walk field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_walk field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_walk field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_walk field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_dfs elapsed_ms=5222.6 vm_rss_kib=823416 vm_hwm_kib=856620 vm_data_kib=829100 rss_anon_kib=820620 vm_size_kib=832884 smaps_rss_kib=823416 smaps_anon_kib=820620 smaps_private_dirty_kib=820620 rss_mib=804.12 rss_b_per_inode=416.3 accounted_bytes=758062218 accounted_mib=722.94 accounted_b_per_inode=374.3 rss_minus_accounted_mib=81.17 rss_minus_accounted_b_per_inode=42.0
+  counts corpus=files-2000000 phase=after_dfs nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=89246 spooled_files=1910754 spooled_logical_mib=5502.63 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_dfs field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_dfs field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_payload_bytes        bytes=   268435456 mib=  256.00 b_per_inode=  132.5
+  mem corpus=files-2000000 phase=after_dfs field=in_memory_arc_overhead_bytes   bytes=     3569840 mib=    3.40 b_per_inode=    1.8
+  mem corpus=files-2000000 phase=after_dfs field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_dfs field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=spool_buf_bytes                bytes=      262144 mib=    0.25 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_dfs field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_dfs field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_dfs field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+phase corpus=files-2000000 phase=after_pack elapsed_ms=13859.0 vm_rss_kib=904924 vm_hwm_kib=1104528 vm_data_kib=915176 rss_anon_kib=902128 vm_size_kib=918960 smaps_rss_kib=904924 smaps_anon_kib=902128 smaps_private_dirty_kib=902128 rss_mib=883.71 rss_b_per_inode=457.5 accounted_bytes=535872958 accounted_mib=511.05 accounted_b_per_inode=264.6 rss_minus_accounted_mib=372.67 rss_minus_accounted_b_per_inode=192.9
+  counts corpus=files-2000000 phase=after_pack nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=1985019 file_extents_count=0
+  mem corpus=files-2000000 phase=after_pack field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_pack field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_pack field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_pack field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_pack field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_pack field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_pack field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_pack field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_pack field=small_file_runs_bytes          bytes=     8101348 mib=    7.73 b_per_inode=    4.0
+  mem corpus=files-2000000 phase=after_pack field=packed_runs_outer_bytes        bytes=    41976832 mib=   40.03 b_per_inode=   20.7
+phase corpus=files-2000000 phase=after_index_tables elapsed_ms=15103.2 vm_rss_kib=1227164 vm_hwm_kib=1260972 vm_data_kib=1238380 rss_anon_kib=1224368 vm_size_kib=1242164 smaps_rss_kib=1227164 smaps_anon_kib=1224368 smaps_private_dirty_kib=1224368 rss_mib=1198.40 rss_b_per_inode=620.4 accounted_bytes=871325184 accounted_mib=830.96 accounted_b_per_inode=430.2 rss_minus_accounted_mib=367.44 rss_minus_accounted_b_per_inode=190.2
+  counts corpus=files-2000000 phase=after_index_tables nodes_len=2025337 nodes_cap=2097152 dir_count=12788 dirent_count=2029243 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=1985019 file_extents_count=0
+  mem corpus=files-2000000 phase=after_index_tables field=nodes_vec_bytes                bytes=   234881024 mib=  224.00 b_per_inode=  116.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_name_heap_bytes            bytes=    16120120 mib=   15.37 b_per_inode=    8.0
+  mem corpus=files-2000000 phase=after_index_tables field=dir_btree_est_bytes            bytes=   138082680 mib=  131.69 b_per_inode=   68.2
+  mem corpus=files-2000000 phase=after_index_tables field=symlink_bytes                  bytes=      100392 mib=    0.10 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=xattr_bytes                    bytes=      141554 mib=    0.13 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_node_to_ino_bytes          bytes=    71303184 mib=   68.00 b_per_inode=   35.2
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_ordered_nodes_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=dfs_nlinks_bytes               bytes=     8388608 mib=    8.00 b_per_inode=    4.1
+  mem corpus=files-2000000 phase=after_index_tables field=small_file_runs_bytes          bytes=     8101348 mib=    7.73 b_per_inode=    4.0
+  mem corpus=files-2000000 phase=after_index_tables field=packed_runs_outer_bytes        bytes=    41976832 mib=   40.03 b_per_inode=   20.7
+  mem corpus=files-2000000 phase=after_index_tables field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_index_tables field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_index_tables field=index_string_intern_bytes      bytes=   104857616 mib=  100.00 b_per_inode=   51.8
+  mem corpus=files-2000000 phase=after_index_tables field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_ref_map_bytes            bytes=       42000 mib=    0.04 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_index_tables field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+phase corpus=files-2000000 phase=after_encode elapsed_ms=15422.7 vm_rss_kib=1031236 vm_hwm_kib=1260972 vm_data_kib=1033280 rss_anon_kib=1028440 vm_size_kib=1037064 smaps_rss_kib=1031236 smaps_anon_kib=1028440 smaps_private_dirty_kib=1028440 rss_mib=1007.07 rss_b_per_inode=521.4 accounted_bytes=456776961 accounted_mib=435.62 accounted_b_per_inode=225.5 rss_minus_accounted_mib=571.45 rss_minus_accounted_b_per_inode=295.9
+  counts corpus=files-2000000 phase=after_encode nodes_len=0 nodes_cap=0 dir_count=0 dirent_count=0 in_memory_files=0 spooled_files=0 spooled_logical_mib=0.00 stored_files=0 small_dedupe_entries=0 packed_runs_count=0 file_extents_count=0
+  mem corpus=files-2000000 phase=after_encode field=index_inodes_bytes             bytes=   129621568 mib=  123.62 b_per_inode=   64.0
+  mem corpus=files-2000000 phase=after_encode field=index_dirents_bytes            bytes=    33554432 mib=   32.00 b_per_inode=   16.6
+  mem corpus=files-2000000 phase=after_encode field=index_extents_bytes            bytes=    50331648 mib=   48.00 b_per_inode=   24.9
+  mem corpus=files-2000000 phase=after_encode field=index_string_pool_bytes        bytes=    16777216 mib=   16.00 b_per_inode=    8.3
+  mem corpus=files-2000000 phase=after_encode field=index_refs_bytes               bytes=       33792 mib=    0.03 b_per_inode=    0.0
+  mem corpus=files-2000000 phase=after_encode field=index_xattrs_bytes             bytes=      233954 mib=    0.22 b_per_inode=    0.1
+  mem corpus=files-2000000 phase=after_encode field=envelope_bytes                 bytes=   226224351 mib=  215.74 b_per_inode=  111.7
+snapshot corpus=files-2000000 point=after_return vm_rss_kib=501196 vm_hwm_kib=1260972 vm_data_kib=498340 rss_anon_kib=498400 vm_size_kib=502124 smaps_rss_kib=501196 smaps_anon_kib=498400 smaps_private_dirty_kib=498400 vm_rss_mib=489.45 vm_hwm_mib=1231.42
+snapshot corpus=files-2000000 point=after_drop_store vm_rss_kib=501196 vm_hwm_kib=1260972 vm_data_kib=498340 rss_anon_kib=498400 vm_size_kib=502124 smaps_rss_kib=501196 smaps_anon_kib=498400 smaps_private_dirty_kib=498400 vm_rss_mib=489.45 vm_hwm_mib=1231.42
+```
+
+</details>

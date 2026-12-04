@@ -255,13 +255,14 @@ fn make_worker_config(
         data_namespace_prefix: None,
         gpu_scrub_command: None,
         gpu_scrub_timeout_ms: 60_000,
-        gpu_every_job: false,
         gpu_broker_cgroup_parent: None,
         gpu_broker_uid: None,
         gpu_broker_gid: None,
         nvidia_driver_layer: None,
         net: None,
         vivid: None,
+        tls: None,
+        upgrade_handover_sock: None,
         spec_validator: None,
         snapshot_committed_hook: None,
         job_lifecycle_hooks: Vec::new(),
@@ -309,6 +310,8 @@ fn make_spawn_item(job_id: JobId, tenant_id: u64, epoch: u64) -> SpawnItem {
     request_id[..8].copy_from_slice(&job_id.sequence.to_le_bytes());
     request_id[8..].copy_from_slice(&epoch.to_le_bytes());
     SpawnItem {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         request_id,
         job_id,
         attempt: Attempt(1),

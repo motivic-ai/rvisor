@@ -205,6 +205,8 @@ fn tunnel_addr() -> SocketAddr {
 
 fn create(log: &SharedShardLog, tenant_id: u64, request: u8) -> JobId {
     let create = JobCreateRequest {
+        gpu_count: 0,
+        gpu_kind: rvisor_protocol::GpuKind::ANY,
         record_version: RECORD_VERSION,
         blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
         kind: JobKind::Sandbox,

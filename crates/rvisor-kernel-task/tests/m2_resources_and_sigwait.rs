@@ -1039,7 +1039,6 @@ fn group_exec_cancels_sibling_stop_and_resumes_stops_after_exec() {
 
     // Sibling leaves during de-threading, then exec finishes.
     assert!(!tasks.exit_task(sibling.owner, 0, &thread));
-    tasks.exit_group_stop(tg, &thread);
     assert!(tasks.end_group_exec(tg));
     assert_eq!(tasks.group_exec_task(tg), None);
 
@@ -1102,9 +1101,7 @@ fn group_exec_cancels_sibling_stop_and_resumes_stops_after_exec() {
     );
     assert!(tasks.begin_group_exec(tg2, child2.task));
     assert!(!tasks.exit_task(sibling2.owner, 0, &thread));
-    tasks.exit_group_stop(tg2, &thread);
     assert!(!tasks.exit_task(sibling3.owner, 0, &thread));
-    tasks.exit_group_stop(tg2, &thread);
     assert!(
         !tasks
             .pending_signals(&init.owner, &thread)
@@ -1129,12 +1126,11 @@ fn group_exec_cancels_sibling_stop_and_resumes_stops_after_exec() {
     );
 }
 
-/// If group exit begins between `finish_task`'s unlocked check and
-/// `exit_group_stop`'s signal-lock acquisition (with 1 stop participant
-/// remaining), `exit_group_stop` must not complete the stop or report
-/// `CLD_STOPPED` to the parent.
+/// If group exit begins before a remaining stop participant exits via
+/// `exit_task_with_status`, unlinking that participant must not complete the
+/// stop or report `CLD_STOPPED` to the parent.
 #[test]
-fn exit_group_stop_does_not_report_after_group_exit_begins() {
+fn exit_task_does_not_report_stop_after_group_exit_begins() {
     let _host = common::test_host();
     let domain = QuiescenceDomain::new();
     let mut thread = domain.register();
@@ -1177,17 +1173,15 @@ fn exit_group_stop_does_not_report_after_group_exit_begins() {
         "stop must not report while 1 participant remains"
     );
 
-    // `sibling` exits, then `initiate_group_exit` runs before `exit_group_stop`
-    // acquires `tg_signal_lock`.
-    assert!(!tasks.exit_task(sibling.owner, 0, &thread));
+    // Group exit begins before `sibling` exits and unlinks.
     tasks.initiate_group_exit(tg, 0);
-    tasks.exit_group_stop(tg, &thread);
+    assert!(!tasks.exit_task(sibling.owner, 0, &thread));
 
     assert!(
         !tasks
             .pending_signals(&init.owner, &thread)
             .contains(SIGCHLD),
-        "exit_group_stop must not report CLD_STOPPED once group exit has begun"
+        "exiting a task must not report CLD_STOPPED once group exit has begun"
     );
     let mut deferred = DeferredList::new();
     let waited = tasks
@@ -1435,6 +1429,381 @@ fn kill_orphaned_pgrp_on_setpgid() {
     tasks.exit_task(mid.owner, 0, &thread);
     tasks.exit_task(leader.owner, 0, &thread);
     tasks.exit_task(init.owner, 0, &thread);
+}
+
+/// Issue #2467 item 1: stop participation is tracked per task under `tg_signal_lock`
+/// and decided atomically at unlink inside `exit_task_with_status`.
+#[test]
+fn group_stop_exit_participation_decided_at_unlink() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let mut thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let init = tasks.spawn_init_process(&thread, handles()).unwrap();
+    let handler = KernelSigAction {
+        handler: 0x4000,
+        flags: 0,
+        restorer: 0,
+        mask: SigSet::EMPTY,
+    };
+    tasks
+        .sigaction(init.thread_group, SIGCHLD, Some(handler), &thread)
+        .unwrap();
+
+    // Case 1: 3-thread group (A, B, C). A unlinks BEFORE B starts a group stop
+    // (counting only C, left = 1). Re-entry by B or exit of an unmarked thread D
+    // must never decrement `left` or report CLD_STOPPED while C is still running;
+    // only C joining reports CLD_STOPPED.
+    let thr_a = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let thr_b = tasks
+        .clone_thread_with_options(&thr_a.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let thr_c = tasks
+        .clone_thread_with_options(&thr_a.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let tg1 = thr_a.thread_group;
+
+    // A unlinks before the stop starts.
+    let res_a = tasks.exit_task_with_status(thr_a.owner, ExitStatus::Normal(0), &thread);
+    assert!(!res_a.was_last_in_group);
+
+    // B starts a group stop; only C is marked pending (left = 1).
+    tasks
+        .queue_group_signal(tg1, SIGSTOP, SigInfo::default(), &thread)
+        .unwrap();
+    let sig = tasks
+        .dequeue_deliverable_signal(&thr_b.owner, &thread)
+        .unwrap();
+    assert_eq!(sig.signo, SIGSTOP);
+    assert_eq!(
+        tasks.enter_task_group_stop(tg1, thr_b.task, SIGSTOP, true, &thread),
+        GroupStop::Started
+    );
+    assert!(
+        !tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD),
+        "parent must not receive CLD_STOPPED while C is still running"
+    );
+    assert!(wait_status(&tasks, &init, &thr_b, WUNTRACED, &mut thread).is_none());
+
+    // B (already stopped, unmarked) re-entering must NOT decrement `left`.
+    assert_eq!(
+        tasks.enter_task_group_stop(tg1, thr_b.task, SIGSTOP, false, &thread),
+        GroupStop::Joined
+    );
+    assert!(
+        !tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD),
+        "re-entry by an already-stopped thread must not complete the stop"
+    );
+
+    // A newly-cloned (unmarked) thread D joining or exiting must NOT decrement `left`.
+    let thr_d = tasks
+        .clone_thread_with_options(&thr_c.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    assert_eq!(
+        tasks.enter_task_group_stop(tg1, thr_d.task, SIGSTOP, false, &thread),
+        GroupStop::Joined
+    );
+    let res_d = tasks.exit_task_with_status(thr_d.owner, ExitStatus::Normal(0), &thread);
+    assert!(!res_d.was_last_in_group);
+    assert!(
+        !tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD),
+        "unmarked thread joining or exiting must not report CLD_STOPPED while C runs"
+    );
+    assert!(wait_status(&tasks, &init, &thr_b, WUNTRACED, &mut thread).is_none());
+
+    // Now C joins the stop -> parent receives CLD_STOPPED.
+    let synth_c = tasks
+        .dequeue_deliverable_signal(&thr_c.owner, &thread)
+        .unwrap();
+    assert_eq!(synth_c.signo, SIGSTOP);
+    assert_eq!(
+        tasks.enter_task_group_stop(tg1, thr_c.task, SIGSTOP, true, &thread),
+        GroupStop::Joined
+    );
+    assert!(
+        tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD),
+        "parent must receive CLD_STOPPED once C joins"
+    );
+    assert!(wait_status(&tasks, &init, &thr_b, WUNTRACED, &mut thread).is_some_and(wifstopped));
+
+    // Drain SIGCHLD before Case 2.
+    while tasks
+        .dequeue_deliverable_signal(&init.owner, &thread)
+        .is_some()
+    {}
+
+    // Case 2 (positive case): 3-thread group (A2, B2, C2). B2 starts a group stop
+    // (marking A2 and C2, left = 2), C2 joins (left = 1), then A2 exits via
+    // `exit_task_with_status` -> parent immediately receives CLD_STOPPED at unlink!
+    let thr_a2 = tasks
+        .fork_process(&init.owner, ForkOptions::default(), &thread)
+        .unwrap();
+    let thr_b2 = tasks
+        .clone_thread_with_options(&thr_a2.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let thr_c2 = tasks
+        .clone_thread_with_options(&thr_a2.owner, ThreadCloneOptions::default(), &thread)
+        .unwrap();
+    let tg2 = thr_a2.thread_group;
+
+    tasks
+        .queue_group_signal(tg2, SIGSTOP, SigInfo::default(), &thread)
+        .unwrap();
+    let sig = tasks
+        .dequeue_deliverable_signal(&thr_b2.owner, &thread)
+        .unwrap();
+    assert_eq!(sig.signo, SIGSTOP);
+    assert_eq!(
+        tasks.enter_task_group_stop(tg2, thr_b2.task, SIGSTOP, true, &thread),
+        GroupStop::Started
+    );
+    assert!(
+        !tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD)
+    );
+
+    // C2 joins (left: 2 -> 1).
+    let synth_c2 = tasks
+        .dequeue_deliverable_signal(&thr_c2.owner, &thread)
+        .unwrap();
+    assert_eq!(synth_c2.signo, SIGSTOP);
+    assert_eq!(
+        tasks.enter_task_group_stop(tg2, thr_c2.task, SIGSTOP, true, &thread),
+        GroupStop::Joined
+    );
+    assert!(
+        !tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD),
+        "parent must not receive CLD_STOPPED while A2 is still unstopped"
+    );
+
+    // A2 exits via `exit_task_with_status` (left: 1 -> 0) -> parent immediately notified!
+    let res_a2 = tasks.exit_task_with_status(thr_a2.owner, ExitStatus::Normal(0), &thread);
+    assert!(!res_a2.was_last_in_group);
+    assert!(
+        tasks
+            .pending_signals(&init.owner, &thread)
+            .contains(SIGCHLD),
+        "parent must immediately receive CLD_STOPPED when the last unstopped thread unlinks"
+    );
+    assert!(wait_status(&tasks, &init, &thr_b2, WUNTRACED, &mut thread).is_some_and(wifstopped));
+}
+
+/// Issue #2467 item 2: `PTRACE_CONT` and `PTRACE_DETACH` discard stale synthetic
+/// sibling `SIGSTOP`s queued at stop start, while preserving any signal explicitly
+/// supplied by the tracer (`SIGSTOP`, `SIGTSTP`) as well as real `tgkill(SIGSTOP)`s.
+#[test]
+fn ptrace_resume_discards_synthetic_sibling_sigstop_and_preserves_tracer_signal() {
+    let _host = common::test_host();
+    let domain = QuiescenceDomain::new();
+    let thread = domain.register();
+    let tasks = TaskTables::new(Arc::clone(&domain)).unwrap();
+    let tracer = tasks.spawn_init_process(&thread, handles()).unwrap();
+
+    // Subcase 1: PTRACE_CONT(0) and PTRACE_DETACH(0) discard sibling synthetic SIGSTOP.
+    for detach in [false, true] {
+        let leader = tasks
+            .fork_process(&tracer.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        let sibling = tasks
+            .clone_thread_with_options(&leader.owner, ThreadCloneOptions::default(), &thread)
+            .unwrap();
+        let tg = leader.thread_group;
+        tasks.ptrace_traceme(tg).unwrap();
+        let trap = tasks.ptrace_prepare_exec_stop(tg).unwrap();
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, leader.task, trap, false, &thread),
+            GroupStop::Started
+        );
+        assert!(
+            tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP),
+            "entering a ptrace stop queues synthetic SIGSTOP on siblings"
+        );
+
+        tasks
+            .ptrace_cont(tracer.thread_group, tg, 0, detach, &thread)
+            .unwrap();
+        assert!(!tasks.is_group_stopped(tg));
+        assert!(
+            !tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP),
+            "ptrace resume (detach={detach}) must discard stale synthetic sibling SIGSTOP"
+        );
+        assert!(
+            tasks
+                .dequeue_deliverable_signal(&sibling.owner, &thread)
+                .is_none(),
+            "sibling must have no deliverable signal after ptrace resume (detach={detach})"
+        );
+    }
+
+    // Subcase 2a: PTRACE_CONT(SIGTSTP) discards sibling synthetic SIGSTOP while
+    // preserving the tracer's supplied SIGTSTP.
+    {
+        let leader = tasks
+            .fork_process(&tracer.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        let sibling = tasks
+            .clone_thread_with_options(&leader.owner, ThreadCloneOptions::default(), &thread)
+            .unwrap();
+        let tg = leader.thread_group;
+        tasks.ptrace_traceme(tg).unwrap();
+        let trap = tasks.ptrace_prepare_exec_stop(tg).unwrap();
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, leader.task, trap, false, &thread),
+            GroupStop::Started
+        );
+        assert!(
+            tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP)
+        );
+
+        tasks
+            .ptrace_cont(tracer.thread_group, tg, SIGTSTP, false, &thread)
+            .unwrap();
+        assert!(!tasks.is_group_stopped(tg));
+        assert!(
+            !tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP),
+            "PTRACE_CONT(SIGTSTP) must discard stale synthetic sibling SIGSTOP"
+        );
+        let delivered = tasks
+            .dequeue_deliverable_signal(&leader.owner, &thread)
+            .expect("tracer-supplied SIGTSTP must be preserved");
+        assert_eq!(delivered.signo, SIGTSTP);
+    }
+
+    // Subcase 2b: PTRACE_CONT(SIGSTOP) discards sibling synthetic SIGSTOP while
+    // preserving the tracer's supplied group-directed SIGSTOP.
+    {
+        let leader = tasks
+            .fork_process(&tracer.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        let sibling = tasks
+            .clone_thread_with_options(&leader.owner, ThreadCloneOptions::default(), &thread)
+            .unwrap();
+        let tg = leader.thread_group;
+        tasks.ptrace_traceme(tg).unwrap();
+        let trap = tasks.ptrace_prepare_exec_stop(tg).unwrap();
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, leader.task, trap, false, &thread),
+            GroupStop::Started
+        );
+
+        tasks
+            .ptrace_cont(tracer.thread_group, tg, SIGSTOP, false, &thread)
+            .unwrap();
+        assert!(!tasks.is_group_stopped(tg));
+        let delivered = tasks
+            .dequeue_deliverable_signal(&leader.owner, &thread)
+            .expect("tracer-supplied SIGSTOP must be preserved");
+        assert_eq!(delivered.signo, SIGSTOP);
+        assert!(delivered.from_group_queue);
+        assert!(
+            !tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP),
+            "after consuming the tracer's group SIGSTOP, no stale synthetic sibling SIGSTOP may remain"
+        );
+    }
+
+    // Subcase 3: A real task-directed SIGSTOP (`tgkill`) sent to the sibling during
+    // the ptrace stop is promoted and preserved across PTRACE_CONT(0).
+    {
+        let leader = tasks
+            .fork_process(&tracer.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        let sibling = tasks
+            .clone_thread_with_options(&leader.owner, ThreadCloneOptions::default(), &thread)
+            .unwrap();
+        let tg = leader.thread_group;
+        tasks.ptrace_traceme(tg).unwrap();
+        let trap = tasks.ptrace_prepare_exec_stop(tg).unwrap();
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, leader.task, trap, false, &thread),
+            GroupStop::Started
+        );
+        // Real task-directed SIGSTOP to sibling while stopped.
+        let _ = tasks
+            .queue_task_signal(sibling.task, SIGSTOP, SigInfo::default(), &thread)
+            .unwrap();
+
+        tasks
+            .ptrace_cont(tracer.thread_group, tg, 0, false, &thread)
+            .unwrap();
+        assert!(
+            tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP),
+            "real task-directed SIGSTOP sent during stop must not be discarded on ptrace resume"
+        );
+    }
+
+    // Subcase 4: Sibling joins an active ptrace group stop without first dequeuing
+    // its synthetic SIGSTOP (possible after #2731 removed the SIGSTOP drain in
+    // wait_while_stopped). `group_stop_step` must clear only TASK_STOP_PENDING and
+    // preserve TASK_STOP_SYNTH_SIGSTOP so PTRACE_CONT(0) / PTRACE_DETACH(0) still
+    // discards the stale synthetic SIGSTOP.
+    for detach in [false, true] {
+        let leader = tasks
+            .fork_process(&tracer.owner, ForkOptions::default(), &thread)
+            .unwrap();
+        let sibling = tasks
+            .clone_thread_with_options(&leader.owner, ThreadCloneOptions::default(), &thread)
+            .unwrap();
+        let tg = leader.thread_group;
+        tasks.ptrace_traceme(tg).unwrap();
+        let trap = tasks.ptrace_prepare_exec_stop(tg).unwrap();
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, leader.task, trap, false, &thread),
+            GroupStop::Started
+        );
+        assert!(
+            tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP),
+            "leader starting ptrace stop must queue synthetic SIGSTOP on sibling"
+        );
+        // Sibling joins the stop directly without dequeuing the synthetic SIGSTOP.
+        assert_eq!(
+            tasks.enter_task_group_stop(tg, sibling.task, SIGSTOP, false, &thread),
+            GroupStop::Joined
+        );
+        assert!(
+            tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP),
+            "synthetic SIGSTOP remains pending while sibling is stopped"
+        );
+
+        tasks
+            .ptrace_cont(tracer.thread_group, tg, 0, detach, &thread)
+            .unwrap();
+        assert!(!tasks.is_group_stopped(tg));
+        assert!(
+            !tasks
+                .pending_signals(&sibling.owner, &thread)
+                .contains(SIGSTOP),
+            "ptrace resume (detach={detach}) must discard synthetic SIGSTOP even after sibling joined without dequeuing it"
+        );
+    }
 }
 
 #[test]

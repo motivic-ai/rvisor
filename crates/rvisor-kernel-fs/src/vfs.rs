@@ -2754,19 +2754,19 @@ impl Vfs {
                     .then(|| fs.stat_inode(ctx.inode).ok())?
             });
             let (dev, ino) = st.map_or((0, 0), |s| (s.dev, s.ino));
+            let has_dentry = ctx.mount.is_valid() && ctx.dentry.is_valid();
+            let resolved_path = override_path.map(str::to_string).or_else(|| {
+                has_dentry
+                    .then(|| {
+                        self.mounts
+                            .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
+                    })
+                    .flatten()
+            });
 
             if ctx.kind == FileKind::MEMFD {
-                let path = override_path
-                    .map(str::to_string)
-                    .or_else(|| {
-                        (ctx.mount.is_valid() && ctx.dentry.is_valid())
-                            .then(|| {
-                                self.mounts
-                                    .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
-                            })
-                            .flatten()
-                    })
-                    .unwrap_or_else(|| format!("/memfd:anon-{}", ctx.backend_id));
+                let path =
+                    resolved_path.unwrap_or_else(|| format!("/memfd:anon-{}", ctx.backend_id));
                 return Ok(Some(VmaOrigin::new(
                     path,
                     dev,
@@ -2777,51 +2777,32 @@ impl Vfs {
                 )));
             }
 
-            if ctx.kind == FileKind::CHAR_DEV && ctx.backend_id == CHAR_DEV_ZERO {
-                let path = override_path
-                    .map(str::to_string)
-                    .or_else(|| {
-                        (ctx.mount.is_valid() && ctx.dentry.is_valid())
-                            .then(|| {
-                                self.mounts
-                                    .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
-                            })
-                            .flatten()
-                    })
-                    .unwrap_or_else(|| "/dev/zero".to_string());
-                if shared {
-                    return Ok(Some(VmaOrigin::new(
-                        path,
-                        dev,
-                        ino,
-                        Handle::INVALID,
-                        Handle::INVALID,
-                        true,
-                    )));
-                }
-                let deleted = ctx.fs.is_some_and(|fs| {
-                    let pin = thread.pin();
-                    fs.dentry_pin_word(&pin, ctx.dentry)
-                        .is_none_or(|w| (w & (DENTRY_FLAG_UNLINKED | DENTRY_FLAG_DEAD)) != 0)
-                });
+            let is_dev_zero = ctx.kind == FileKind::CHAR_DEV && ctx.backend_id == CHAR_DEV_ZERO;
+            if is_dev_zero && shared {
+                let path = resolved_path.unwrap_or_else(|| "/dev/zero".to_string());
                 return Ok(Some(VmaOrigin::new(
-                    path, dev, ino, ctx.mount, ctx.dentry, deleted,
+                    path,
+                    dev,
+                    ino,
+                    Handle::INVALID,
+                    Handle::INVALID,
+                    true,
                 )));
             }
 
-            let path = override_path.map(str::to_string).or_else(|| {
-                (ctx.mount.is_valid() && ctx.dentry.is_valid())
-                    .then(|| {
-                        self.mounts
-                            .resolve_dentry_path(thread, ctx.mount, ctx.dentry)
-                    })
-                    .flatten()
-            });
-            let Some(path) = path else {
-                return Ok(None);
+            let path = if is_dev_zero {
+                resolved_path.unwrap_or_else(|| "/dev/zero".to_string())
+            } else {
+                let Some(path) = resolved_path else {
+                    return Ok(None);
+                };
+                path
             };
-            let has_dentry = ctx.mount.is_valid() && ctx.dentry.is_valid();
-            let deleted = has_dentry
+
+            // Only track live `(mount, dentry)` when `override_path` was not used, so
+            // live path reconstruction on rename never clobbers an explicit `DeviceMapping::path`.
+            let track_dentry = has_dentry && override_path.is_none();
+            let deleted = track_dentry
                 && ctx.fs.is_some_and(|fs| {
                     let pin = thread.pin();
                     fs.dentry_pin_word(&pin, ctx.dentry)
@@ -2831,12 +2812,12 @@ impl Vfs {
                 path,
                 dev,
                 ino,
-                if has_dentry {
+                if track_dentry {
                     ctx.mount
                 } else {
                     Handle::INVALID
                 },
-                if has_dentry {
+                if track_dentry {
                     ctx.dentry
                 } else {
                     Handle::INVALID

@@ -431,7 +431,8 @@ pub fn validate_mesh_ids(mesh_ids: &[u64; MAX_MESH_MEMBERSHIPS]) -> Result<(), W
 /// - `120..136`: `affinity_hint: [u8; 16]` ([`AffinityHint`])
 /// - `136..146`: `job_id: [u8; 10]` (zero for Create; existing target ID for Resume)
 /// - `146..147`: `runtime: u8` ([`JobRuntime`])
-/// - `147..152`: `reserved: [u8; 5]` (must be zero)
+/// - `147..149`: `gpu_count: u16`
+/// - `149..152`: `reserved: [u8; 3]` (must be zero)
 /// - `152..160`: `batch_start_deadline_unix_ms: u64` (non-zero iff the tier is [`JobTier::Batch`])
 /// - `160..168`: `expected_incarnation: u64` (resume precondition: `0` = unconstrained legacy
 ///   resume; non-zero requires [`CreateMode::Resume`] and must match the job's current incarnation)
@@ -442,13 +443,15 @@ pub fn validate_mesh_ids(mesh_ids: &[u64; MAX_MESH_MEMBERSHIPS]) -> Result<(), W
 /// - `208..224`: `attribution_id: [u8; 16]` (usage attribution record; all zero is "none")
 /// - `224..240`: `origin_request_id: [u8; 16]` (zero for Create; on the record a job holds after a
 ///   Resume, the `request_id` of the Create that made the job)
-/// - `240..256`: `reserved: [u8; 16]` (must be zero)
+/// - `240..256`: zero-padded lowercase GPU kind (all zero accepts any kind)
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct JobCreateRequest {
     pub record_version: u16,
     pub blob_tag: BlobTag,
     pub kind: JobKind,
     pub runtime: JobRuntime,
+    pub gpu_count: u16,
+    pub gpu_kind: crate::GpuKind,
     pub shape_class: ShapeClassId,
     pub tenant_id: TenantId,
     pub request_id: RequestId,
@@ -504,6 +507,7 @@ impl JobCreateRequest {
             return Err(WireError::UnsupportedVersion(self.record_version));
         }
         validate_create_blob_tag(self.blob_tag, &self.manifest_digest, &self.spec_digest)?;
+        self.gpu_kind.validate(self.gpu_count)?;
         self.flags.validate()?;
         validate_batch_start_deadline(self.flags, self.batch_start_deadline_unix_ms)?;
         match self.flags.mode() {
@@ -567,7 +571,7 @@ impl JobCreateRequest {
         buf[120..136].copy_from_slice(&self.affinity_hint.to_le_bytes());
         buf[136..146].copy_from_slice(&self.job_id.to_le_bytes());
         buf[146] = self.runtime as u8;
-        // buf[147..152] reserved zero
+        buf[147..149].copy_from_slice(&self.gpu_count.to_le_bytes());
         buf[152..160].copy_from_slice(&self.batch_start_deadline_unix_ms.to_le_bytes());
         buf[160..168].copy_from_slice(&self.expected_incarnation.to_le_bytes());
         buf[168..172].copy_from_slice(&self.environment_id.to_le_bytes());
@@ -578,7 +582,7 @@ impl JobCreateRequest {
         }
         buf[208..224].copy_from_slice(&self.attribution_id);
         buf[224..240].copy_from_slice(&self.origin_request_id);
-        // buf[240..256] reserved zero
+        buf[240..256].copy_from_slice(&self.gpu_kind.0);
         Ok(buf)
     }
 
@@ -600,10 +604,9 @@ impl JobCreateRequest {
         let blob_tag = BlobTag(bytes[2]);
         let kind = JobKind::from_u8(bytes[3])?;
         let runtime = JobRuntime::from_u8(bytes[146])?;
-        if bytes[147..152]
+        if bytes[149..152]
             .iter()
             .chain(&bytes[172..176])
-            .chain(&bytes[240..256])
             .any(|&b| b != 0)
         {
             return Err(WireError::NonZeroReserved("create_record.reserved"));
@@ -628,6 +631,8 @@ impl JobCreateRequest {
             blob_tag,
             kind,
             runtime,
+            gpu_count: u16::from_le_bytes(bytes[147..149].try_into().unwrap()),
+            gpu_kind: crate::GpuKind(bytes[240..256].try_into().unwrap()),
             shape_class: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
             tenant_id: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
             request_id: bytes[16..32].try_into().unwrap(),

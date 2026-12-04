@@ -538,6 +538,8 @@ fn run_mock_join_cp(listener: TcpListener, stop: &AtomicBool) -> Result<LiveJoin
         leader_term: LeaderTerm(1),
         lease_term: LeaseTerm(1),
         items: vec![SpawnItem {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             request_id: [0x77; 16],
             job_id: JobId::new(0, 1),
             attempt: Attempt(1),

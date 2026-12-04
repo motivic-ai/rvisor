@@ -18,8 +18,9 @@ use std::collections::{HashMap, HashSet};
 use rvisor_blob::{BlobId, BlobMeta, BlobSlice, BlobStore, IndexEnvelope, IndexKind, split_fixed};
 use rvisor_kernel_table::Handle;
 use rvisor_kernel_task::{
-    PlainSigAction, ProcessSnapshotState, QueuedSigInfo, RLIM_NLIMITS, RLimit, RestartRecord,
-    SnapshotClocks, TASK_COMM_LEN, TaskFpState, TaskGeneralRegs, TaskPrivateState,
+    FpExtState, MAX_FP_EXT_TAIL_BYTES, MIN_FP_EXT_TAIL_BYTES, PlainSigAction, ProcessSnapshotState,
+    QueuedSigInfo, RLIM_NLIMITS, RLimit, RestartRecord, SnapshotClocks, TASK_COMM_LEN, TaskFpState,
+    TaskGeneralRegs, TaskPrivateState,
 };
 use rvisor_protocol::{HostArch, JobId};
 
@@ -59,10 +60,14 @@ const MANIFEST_FLAG_HAS_GUEST_CPU: u16 = 1 << 2;
 /// blob (`GuestFsSnapshotState`) for carrying open `/run/rvisor/*` FDs, signal
 /// registrations, holds, and pending transactions across restore/clone (Issue #659).
 const MANIFEST_FLAG_HAS_GUESTFS_STATE: u16 = 1 << 3;
+/// Manifest header flag: every [`CapturedTaskState`] record in `live_tasks` carries
+/// an optional extended FP/XSAVE state tail (`FpExtState`, Issue #1382).
+const MANIFEST_FLAG_HAS_FP_EXT: u16 = 1 << 4;
 const MANIFEST_KNOWN_FLAGS: u16 = MANIFEST_FLAG_INLINE_PARENT
     | MANIFEST_FLAG_HAS_LIVE_TASKS
     | MANIFEST_FLAG_HAS_GUEST_CPU
-    | MANIFEST_FLAG_HAS_GUESTFS_STATE;
+    | MANIFEST_FLAG_HAS_GUESTFS_STATE
+    | MANIFEST_FLAG_HAS_FP_EXT;
 
 /// Binary magic header for a [`TableImageIndex`] payload (`"RVTI"`).
 pub const TABLE_IMAGE_INDEX_MAGIC: [u8; 4] = *b"RVTI";
@@ -306,6 +311,9 @@ pub struct CapturedTaskState {
     pub address_space_object_id: u64,
     pub general_regs: TaskGeneralRegs,
     pub fp_state: TaskFpState,
+    /// Optional extended FP/XSAVE state beyond the 528-byte `TaskFpState`
+    /// (`None` on arm64, FXSAVE-only hosts, or tasks with no extended state).
+    pub fp_ext: Option<FpExtState>,
     pub restart_record: RestartRecord,
     pub private_state: TaskPrivateState,
     /// Signal dispositions, pending signals, limits and identity of the task's process.
@@ -385,6 +393,28 @@ impl SnapshotManifest {
         }
         if self.format_version < FIRST_VERSION_WITH_PROCESS_STATE && !self.live_tasks.is_empty() {
             return Err(v1_live_tasks_refused());
+        }
+        for task in &self.live_tasks {
+            if let Some(ref ext) = task.fp_ext {
+                if ext.feature_mask == 0 {
+                    return Err(SnapshotError::InvalidManifest(
+                        "CapturedTaskState fp_ext feature_mask must be non-zero when present"
+                            .into(),
+                    ));
+                }
+                if ext.tail.len() < MIN_FP_EXT_TAIL_BYTES {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "CapturedTaskState fp_ext tail length {} is smaller than the {MIN_FP_EXT_TAIL_BYTES}-byte XSAVE header",
+                        ext.tail.len()
+                    )));
+                }
+                if ext.tail.len() > MAX_FP_EXT_TAIL_BYTES {
+                    return Err(SnapshotError::InvalidManifest(format!(
+                        "CapturedTaskState fp_ext tail length {} exceeds max {MAX_FP_EXT_TAIL_BYTES}",
+                        ext.tail.len()
+                    )));
+                }
+            }
         }
         self.parts.validate()?;
 
@@ -490,8 +520,12 @@ impl SnapshotManifest {
         let mut refs = RefTable::new();
         let mut p = Vec::new();
         let mut flags = MANIFEST_FLAG_INLINE_PARENT;
+        let has_fp_ext = self.live_tasks.iter().any(|t| t.fp_ext.is_some());
         if !self.live_tasks.is_empty() {
             flags |= MANIFEST_FLAG_HAS_LIVE_TASKS;
+        }
+        if has_fp_ext {
+            flags |= MANIFEST_FLAG_HAS_FP_EXT;
         }
         if self.guest_cpu.is_some() {
             flags |= MANIFEST_FLAG_HAS_GUEST_CPU;
@@ -619,7 +653,7 @@ impl SnapshotManifest {
         if !self.live_tasks.is_empty() {
             write_len_u32(&mut p, self.live_tasks.len(), "live_tasks")?;
             for task in &self.live_tasks {
-                encode_captured_task_state(&mut p, task);
+                encode_captured_task_state(&mut p, task, has_fp_ext);
             }
         }
 
@@ -842,6 +876,13 @@ impl SnapshotManifest {
             None
         };
 
+        let has_fp_ext = (flags & MANIFEST_FLAG_HAS_FP_EXT) != 0;
+        if has_fp_ext && (flags & MANIFEST_FLAG_HAS_LIVE_TASKS) == 0 {
+            return Err(SnapshotError::InvalidManifest(
+                "MANIFEST_FLAG_HAS_FP_EXT set without MANIFEST_FLAG_HAS_LIVE_TASKS".into(),
+            ));
+        }
+
         let live_tasks = if (flags & MANIFEST_FLAG_HAS_LIVE_TASKS) != 0 {
             if format_version < FIRST_VERSION_WITH_PROCESS_STATE {
                 return Err(v1_live_tasks_refused());
@@ -849,7 +890,7 @@ impl SnapshotManifest {
             let count = r.read_u32()? as usize;
             let mut tasks = Vec::with_capacity(count.min(1024));
             for _ in 0..count {
-                tasks.push(decode_captured_task_state(&mut r)?);
+                tasks.push(decode_captured_task_state(&mut r, has_fp_ext)?);
             }
             tasks
         } else {
@@ -1482,7 +1523,7 @@ fn read_bool(r: &mut PayloadReader<'_>, field: &'static str) -> Result<bool, Sna
     }
 }
 
-fn encode_captured_task_state(out: &mut Vec<u8>, task: &CapturedTaskState) {
+fn encode_captured_task_state(out: &mut Vec<u8>, task: &CapturedTaskState, include_fp_ext: bool) {
     out.extend_from_slice(&task.tid.to_le_bytes());
     out.extend_from_slice(&task.tgid.to_le_bytes());
     out.extend_from_slice(&task.address_space_object_id.to_le_bytes());
@@ -1564,6 +1605,18 @@ fn encode_captured_task_state(out: &mut Vec<u8>, task: &CapturedTaskState) {
     out.extend_from_slice(&ps.pdeathsig.to_le_bytes());
     out.push(u8::from(ps.child_subreaper));
     out.extend_from_slice(&ps.next_tid.to_le_bytes());
+
+    if include_fp_ext {
+        match &task.fp_ext {
+            None => out.push(0u8),
+            Some(ext) => {
+                out.push(1u8);
+                out.extend_from_slice(&ext.feature_mask.to_le_bytes());
+                out.extend_from_slice(&(ext.tail.len() as u32).to_le_bytes());
+                out.extend_from_slice(&ext.tail);
+            }
+        }
+    }
 }
 
 fn v1_live_tasks_refused() -> SnapshotError {
@@ -1633,6 +1686,7 @@ fn decode_process_state(r: &mut PayloadReader<'_>) -> Result<ProcessSnapshotStat
 
 fn decode_captured_task_state(
     r: &mut PayloadReader<'_>,
+    include_fp_ext: bool,
 ) -> Result<CapturedTaskState, SnapshotError> {
     let tid = r.read_u32()?;
     let tgid = r.read_u32()?;
@@ -1703,15 +1757,45 @@ fn decode_captured_task_state(
     private_state.sigaltstack_flags = r.read_u32()?;
     private_state.has_saved_sigmask = r.read_u32()?;
 
+    let process = decode_process_state(r)?;
+    let fp_ext = if include_fp_ext {
+        if read_bool(r, "captured_task.has_fp_ext")? {
+            let feature_mask = r.read_u64()?;
+            if feature_mask == 0 {
+                return Err(SnapshotError::InvalidManifest(
+                    "CapturedTaskState fp_ext feature_mask must be non-zero when present".into(),
+                ));
+            }
+            let tail_len = r.read_u32()? as usize;
+            if tail_len < MIN_FP_EXT_TAIL_BYTES {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "CapturedTaskState fp_ext tail length {tail_len} is smaller than the {MIN_FP_EXT_TAIL_BYTES}-byte XSAVE header"
+                )));
+            }
+            if tail_len > MAX_FP_EXT_TAIL_BYTES {
+                return Err(SnapshotError::InvalidManifest(format!(
+                    "CapturedTaskState fp_ext tail length {tail_len} exceeds max {MAX_FP_EXT_TAIL_BYTES}"
+                )));
+            }
+            let tail = r.read_bytes(tail_len)?.to_vec();
+            Some(FpExtState { feature_mask, tail })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(CapturedTaskState {
         tid,
         tgid,
         address_space_object_id,
         general_regs,
         fp_state,
+        fp_ext,
         restart_record,
         private_state,
-        process: decode_process_state(r)?,
+        process,
     })
 }
 

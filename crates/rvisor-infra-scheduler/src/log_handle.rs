@@ -303,9 +303,12 @@ impl LogHandle {
     }
 
     pub(crate) fn with_diagnostics(mut self, diagnostics: Diagnostics) -> Self {
-        self.slow = self
-            .slow
-            .with_sink(Arc::new(move |line| diagnostics.send(line.to_owned())));
+        let sink: rvisor_infra_log::SlowWriteSink =
+            Arc::new(move |line| diagnostics.send(line.to_owned()));
+        self.slow = self.slow.with_sink(Arc::clone(&sink));
+        if let Some(embedded) = self.embedded() {
+            embedded.set_diagnostic_sink(Some(sink));
+        }
         self
     }
 
@@ -828,5 +831,17 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn with_diagnostics_installs_sink_on_embedded_shard_log() {
+        use rvisor_infra_log::ShardLog;
+
+        let shared = SharedShardLog::new(ShardLog::in_memory(0, LeaderTerm(1)));
+        assert!(!shared.has_diagnostic_sink());
+        let (diagnostics, _rx) = Diagnostics::channel();
+        let handle = LogHandle::embedded_log(shared.clone()).with_diagnostics(diagnostics);
+        assert!(shared.has_diagnostic_sink());
+        assert!(handle.embedded().unwrap().has_diagnostic_sink());
     }
 }

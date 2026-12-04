@@ -150,6 +150,7 @@ pub(crate) struct WalStorage<F: WalSink = File> {
     /// deduplicate by request id and placements and exits are fenced by epoch.
     poisoned: bool,
     sync_count: Arc<AtomicU64>,
+    diagnostic_sink: Option<Arc<std::sync::Mutex<Option<crate::util::SlowWriteSink>>>>,
     #[cfg(test)]
     sync_hook: Option<SyncHook>,
     #[cfg(test)]
@@ -212,6 +213,7 @@ impl WalStorage<File> {
                 committed_file_len,
                 poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
+                diagnostic_sink: None,
                 #[cfg(test)]
                 sync_hook: None,
                 #[cfg(test)]
@@ -303,13 +305,28 @@ impl<F: WalSink> WalStorage<F> {
         Ok(())
     }
 
+    pub(crate) fn set_diagnostic_sink(
+        &mut self,
+        sink: Arc<std::sync::Mutex<Option<crate::util::SlowWriteSink>>>,
+    ) {
+        self.diagnostic_sink = Some(sink);
+    }
+
     pub(crate) fn poison(&mut self, reason: &str) {
         if !self.poisoned {
             self.poisoned = true;
-            eprintln!(
+            let line = format!(
                 "rvisor-infra-log: shard {} WAL poisoned ({reason}); writes refused until reopen/restart",
                 self.shard_id
             );
+            let sink = self
+                .diagnostic_sink
+                .as_ref()
+                .and_then(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).clone());
+            match sink {
+                Some(sink) => sink(&line),
+                None => eprintln!("{line}"),
+            }
         }
     }
 
@@ -920,6 +937,7 @@ mod tests {
             committed_file_len: WAL_HEADER_LEN as u64,
             poisoned: false,
             sync_count: Arc::new(AtomicU64::new(0)),
+            diagnostic_sink: None,
             sync_hook: None,
             post_wal_rename_hook: None,
         };
@@ -977,6 +995,7 @@ mod tests {
             committed_file_len: WAL_HEADER_LEN as u64,
             poisoned: false,
             sync_count: Arc::new(AtomicU64::new(0)),
+            diagnostic_sink: None,
             sync_hook: None,
             post_wal_rename_hook: None,
         };
@@ -1045,6 +1064,7 @@ mod tests {
             committed_file_len: WAL_HEADER_LEN as u64,
             poisoned: false,
             sync_count: Arc::new(AtomicU64::new(0)),
+            diagnostic_sink: None,
             sync_hook: None,
             post_wal_rename_hook: None,
         };
@@ -1101,6 +1121,7 @@ mod tests {
                 committed_file_len: WAL_HEADER_LEN as u64,
                 poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
+                diagnostic_sink: None,
                 sync_hook: None,
                 post_wal_rename_hook: None,
             };
@@ -1179,6 +1200,7 @@ mod tests {
                 committed_file_len: WAL_HEADER_LEN as u64,
                 poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
+                diagnostic_sink: None,
                 sync_hook: None,
                 post_wal_rename_hook: None,
             };
@@ -1251,6 +1273,7 @@ mod tests {
                 committed_file_len: WAL_HEADER_LEN as u64,
                 poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
+                diagnostic_sink: None,
                 sync_hook: None,
                 post_wal_rename_hook: None,
             };
@@ -1303,6 +1326,7 @@ mod tests {
                 committed_file_len: WAL_HEADER_LEN as u64,
                 poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
+                diagnostic_sink: None,
                 sync_hook: None,
                 post_wal_rename_hook: None,
             };
@@ -1351,6 +1375,7 @@ mod tests {
                 committed_file_len: WAL_HEADER_LEN as u64,
                 poisoned: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
+                diagnostic_sink: None,
                 sync_hook: None,
                 post_wal_rename_hook: None,
             };
@@ -1519,6 +1544,8 @@ mod tests {
         };
 
         let request = JobCreateRequest {
+            gpu_count: 0,
+            gpu_kind: rvisor_protocol::GpuKind::ANY,
             record_version: RECORD_VERSION,
             blob_tag: BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
             kind: JobKind::Sandbox,
@@ -1597,6 +1624,7 @@ mod tests {
             committed_file_len: WAL_HEADER_LEN as u64,
             poisoned: false,
             sync_count: Arc::new(AtomicU64::new(0)),
+            diagnostic_sink: None,
             sync_hook: None,
             post_wal_rename_hook: None,
         };

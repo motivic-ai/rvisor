@@ -3793,9 +3793,14 @@ fn pipelined_durable_burst_wal_failure_no_mutation_b3_b4() {
             }
             self.inner.append_enqueue(payload)
         }
-        fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+        fn append_batch_enqueue(
+            &self,
+            payloads: &[Vec<u8>],
+        ) -> Result<(Vec<u64>, u64), rvisor_infra_data::BatchEnqueueError> {
             if self.fail.load(Ordering::SeqCst) {
-                return Err(DataError::Io("injected burst WAL batch failure".into()));
+                return Err(rvisor_infra_data::BatchEnqueueError::all(DataError::Io(
+                    "injected burst WAL batch failure".into(),
+                )));
             }
             self.inner.append_batch_enqueue(payloads)
         }

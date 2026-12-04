@@ -67,7 +67,7 @@ pub use snapshot::{
     FamilyPurgeStats, SNAPSHOT_MANIFEST_MAGIC, SNAPSHOT_MANIFEST_VERSION, SnapshotKind,
     SnapshotManifest, SnapshotMode, SnapshotParts,
 };
-pub use split::{BlobSlice, ExtentPacker, split_fixed};
+pub use split::{BlobSlice, CompactBlobSlice, ExtentPacker, PackedRuns, split_fixed};
 pub use store::{BlobMeta, BlobStore, LocalDirStore};
 pub use tiered::{MemoryStore, Tier, TieredStore};
 pub use tls::{RustlsHttpTransport, decode_pem_certificates};

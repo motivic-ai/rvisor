@@ -293,20 +293,52 @@ impl BlobSpiller {
 
     /// Decode a [`StoredValue`] written by [`Self::encode_wal_value`].
     pub fn decode_wal_value(&self, r: &mut BinReader<'_>) -> Result<StoredValue, DataError> {
+        let parsed = ParsedWalValue::decode(r)?;
+        self.materialize_wal_value(parsed)
+    }
+
+    /// Materialize a previously validated [`ParsedWalValue`] into a [`StoredValue`], spilling
+    /// inline payloads above `self.threshold` to the blob store.
+    #[inline]
+    pub fn materialize_wal_value(&self, val: ParsedWalValue<'_>) -> Result<StoredValue, DataError> {
+        match val {
+            ParsedWalValue::Inline(bytes) => self.store_slice(bytes),
+            ParsedWalValue::Spilled { blob_id, len } => Ok(StoredValue::Spilled { blob_id, len }),
+        }
+    }
+}
+
+/// Borrowed, syntax-validated representation of a WAL-encoded [`StoredValue`].
+///
+/// Decoded via [`ParsedWalValue::decode`] without touching the blob store so WAL decoders can
+/// validate the entire enclosing record (every field, tag, count, and trailing-bytes check)
+/// before spilling any inline value via [`BlobSpiller::materialize_wal_value`].
+#[derive(Clone, Copy, Debug)]
+pub enum ParsedWalValue<'a> {
+    Inline(&'a [u8]),
+    Spilled { blob_id: BlobId, len: u32 },
+}
+
+impl<'a> ParsedWalValue<'a> {
+    /// Parse and validate a WAL-encoded [`StoredValue`] without writing to any blob store.
+    #[inline]
+    pub fn decode(r: &mut BinReader<'a>) -> Result<Self, DataError> {
         match r.read_u8()? {
-            0 => {
-                let bytes = r.read_bytes_slice()?;
-                self.store_slice(bytes)
-            }
+            0 => Ok(Self::Inline(r.read_bytes_slice()?)),
             1 => {
                 let tag = BlobTag(r.read_u8()?);
-                tag.algorithm()?;
+                tag.algorithm().map_err(|err| {
+                    DataError::InvalidFrame(format!(
+                        "invalid WAL StoredValue blob tag {}: {err}",
+                        tag.0
+                    ))
+                })?;
                 let mut digest = [0u8; 32];
                 for b in &mut digest {
                     *b = r.read_u8()?;
                 }
                 let len = r.read_u32()?;
-                Ok(StoredValue::Spilled {
+                Ok(Self::Spilled {
                     blob_id: BlobId::new(tag, digest),
                     len,
                 })
@@ -379,6 +411,9 @@ pub struct SessionEntry {
 #[derive(Debug)]
 pub struct SessionTable {
     next_session_id: u64,
+    /// Exclusive upper bound of session IDs durably covered by a committed
+    /// `WAL_CMD_SESSION_ID_FLOOR` record in this boot (local WAL only; `0` until reserved).
+    local_id_ceiling: u64,
     sessions: HashMap<u64, SessionEntry, FastBuildHasher>,
     highest_fence: HashMap<JobId, (JobFence, u64), FastBuildHasher>,
     /// Local serving floor raised by a timed-out fence proposal whose commit outcome is unknown.
@@ -400,6 +435,7 @@ impl SessionTable {
     pub fn new() -> Self {
         Self {
             next_session_id: 1,
+            local_id_ceiling: 0,
             sessions: HashMap::with_hasher(FastBuildHasher::new()),
             highest_fence: HashMap::with_hasher(FastBuildHasher::new()),
             unconfirmed_fence: HashMap::with_hasher(FastBuildHasher::new()),
@@ -688,6 +724,14 @@ impl SessionTable {
 
     pub fn raise_next_session_id(&mut self, next: u64) {
         self.next_session_id = self.next_session_id.max(next);
+    }
+
+    pub fn local_id_ceiling(&self) -> u64 {
+        self.local_id_ceiling
+    }
+
+    pub fn raise_local_id_ceiling(&mut self, ceiling: u64) {
+        self.local_id_ceiling = self.local_id_ceiling.max(ceiling);
     }
 
     /// All sessions in ascending ID order.

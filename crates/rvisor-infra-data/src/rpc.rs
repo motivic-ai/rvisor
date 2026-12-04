@@ -573,15 +573,16 @@ pub struct DataRpcHandler {
 }
 
 impl DataRpcHandler {
-    /// When serving without `DataServer` or `DataRpcServer`, call [`DataService::start_serving`] first.
-    pub fn new(service: Arc<DataService>) -> Self {
-        Self {
+    /// Finish local recovery on `service` and wrap it in an `RVRP` v2 handler.
+    pub fn new(service: Arc<DataService>) -> Result<Self, DataError> {
+        service.start_serving()?;
+        Ok(Self {
             service,
             durable_on_worker: false,
             inline_ring_fetch: false,
             worker_ring_fetch: false,
             workers: Arc::default(),
-        }
+        })
     }
 
     // Bench-only knobs for `benches/rvrp.rs`; not for a served handler.
