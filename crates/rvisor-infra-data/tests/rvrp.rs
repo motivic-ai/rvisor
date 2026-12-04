@@ -387,7 +387,10 @@ impl DataLog for FailSyncLog {
         self.check()?;
         self.inner.append_enqueue_prefixed(prefix, payload)
     }
-    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+    fn append_batch_enqueue(
+        &self,
+        payloads: &[Vec<u8>],
+    ) -> Result<(Vec<u64>, u64), rvisor_infra_data::BatchEnqueueError> {
         self.check()?;
         self.inner.append_batch_enqueue(payloads)
     }
@@ -1116,7 +1119,10 @@ impl DataLog for UnknownOutcomeLog {
     ) -> Result<(u64, u64), DataError> {
         self.inner.append_enqueue_prefixed(prefix, payload)
     }
-    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+    fn append_batch_enqueue(
+        &self,
+        payloads: &[Vec<u8>],
+    ) -> Result<(Vec<u64>, u64), rvisor_infra_data::BatchEnqueueError> {
         self.inner.append_batch_enqueue(payloads)
     }
     fn wait_synced(&self, tok: u64) -> Result<(), DataError> {

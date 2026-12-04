@@ -5084,6 +5084,7 @@ impl DataService {
         } else {
             run.len()
         });
+        let mut slot_record_indices: Vec<(usize, usize)> = Vec::with_capacity(run.len());
         let mut apply_tasks = Vec::with_capacity(run.len());
         let mut pending_counter_delta: Option<i64> = None;
         let flush_counter_delta = |pending: &mut Option<i64>, out: &mut Vec<Vec<u8>>| {
@@ -5113,6 +5114,7 @@ impl DataService {
                             }
                         }
                     }
+                    slot_record_indices.push((item.slot_idx, wal_payloads.len()));
                     continue;
                 }
                 other => {
@@ -5233,8 +5235,10 @@ impl DataService {
                     };
                     match encode_res {
                         Ok((wal_rec, task)) => {
+                            let rec_idx = wal_payloads.len();
                             wal_payloads.push(wal_rec);
                             apply_tasks.push(task);
+                            slot_record_indices.push((item.slot_idx, rec_idx));
                         }
                         Err(err) => {
                             drop(maybe_gate);
@@ -5367,7 +5371,9 @@ impl DataService {
         };
 
         let enqueue_res = if wal_payloads.len() == 1 {
-            self.log.append_enqueue(&wal_payloads[0])
+            self.log
+                .append_enqueue(&wal_payloads[0])
+                .map_err(crate::log::BatchEnqueueError::all)
         } else {
             self.log
                 .append_batch_enqueue(&wal_payloads)
@@ -5429,8 +5435,8 @@ impl DataService {
             Err(err) => {
                 drop(_gate);
                 let mut outs = shared_outputs.lock().unwrap_or_else(|e| e.into_inner());
-                for slot_idx in slot_indices {
-                    outs[slot_idx] = Some(Err(err.clone()));
+                for (slot_idx, rec_idx) in slot_record_indices {
+                    outs[slot_idx] = Some(Err(err.error_for_record(rec_idx)));
                 }
             }
         }
@@ -10972,8 +10978,16 @@ mod tests {
     }
 
     fn start_with(dir: &Path, cfg: DataServiceConfig, clock: Arc<dyn Clock>) -> Node {
-        let log =
-            Arc::new(LocalWalDataLog::open(dir, DurabilityMode::WalFdatasyncGroupCommit).unwrap());
+        start_with_mode(dir, DurabilityMode::WalFdatasyncGroupCommit, cfg, clock)
+    }
+
+    fn start_with_mode(
+        dir: &Path,
+        mode: DurabilityMode,
+        cfg: DataServiceConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Node {
+        let log = Arc::new(LocalWalDataLog::open(dir, mode).unwrap());
         let svc = DataService::open(
             cfg,
             Arc::clone(&log) as Arc<dyn DataLog>,

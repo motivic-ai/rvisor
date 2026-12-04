@@ -734,7 +734,10 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         Ok((0, tok))
     }
 
-    fn append_batch_enqueue(&self, payloads: &[Vec<u8>]) -> Result<(Vec<u64>, u64), DataError> {
+    fn append_batch_enqueue(
+        &self,
+        payloads: &[Vec<u8>],
+    ) -> Result<(Vec<u64>, u64), crate::log::BatchEnqueueError> {
         self.append_batch_enqueue_for_term(payloads, None, None)
     }
 
@@ -743,7 +746,7 @@ impl<L: ReplicatedLog + ?Sized> DataLog for RaftDataLog<L> {
         payloads: &[Vec<u8>],
         expected_term: Option<LeaderTerm>,
         unless_refused_since: Option<u64>,
-    ) -> Result<(Vec<u64>, u64), DataError> {
+    ) -> Result<(Vec<u64>, u64), crate::log::BatchEnqueueError> {
         if payloads.is_empty() {
             return Ok((Vec::new(), 0));
         }
@@ -974,7 +977,8 @@ mod tests {
             log.append_enqueue(&big).unwrap_err(),
             log.append_enqueue_prefixed(b"p", &big[1..]).unwrap_err(),
             log.append_batch_enqueue(std::slice::from_ref(&big))
-                .unwrap_err(),
+                .unwrap_err()
+                .into_data_error(),
         ] {
             assert!(
                 matches!(err, DataError::InvalidArgument(_)),

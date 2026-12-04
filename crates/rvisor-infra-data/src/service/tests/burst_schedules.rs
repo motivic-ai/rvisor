@@ -1565,6 +1565,52 @@ fn logged_timeout_can_still_lack_headroom_on_reopen() {
 }
 
 #[test]
+fn buffered_mid_batch_failure_truncates_prefix_and_answers_internal_error() {
+    let dir = fresh_dir("buffered-batch-truncate");
+    let mut node = start_with_mode(
+        &dir.0,
+        DurabilityMode::WalBuffered,
+        DataServiceConfig::default(),
+        Arc::new(SystemClock::new()),
+    );
+    node.log.fail_buffered_write_after(1, false);
+    let replies = node.pipelined_adds(&[5, -1]);
+    let live = node.counter();
+    let reopened = node.counter_after_restart(&dir.0);
+    assert_eq!(
+        (replies, live, reopened),
+        (vec![StatusCode::InternalError; 2], 0, 0)
+    );
+}
+
+#[test]
+fn buffered_mid_batch_failure_when_truncate_fails_answers_prefix_timeout() {
+    let dir = fresh_dir("buffered-batch-truncate-fail");
+    let mut node = start_with_mode(
+        &dir.0,
+        DurabilityMode::WalBuffered,
+        DataServiceConfig::default(),
+        Arc::new(SystemClock::new()),
+    );
+    node.log.fail_buffered_write_after(1, true);
+    let replies = node.pipelined_adds(&[3, 2, -1]);
+    let live = node.counter();
+    let reopened = node.counter_after_restart(&dir.0);
+    assert_eq!(
+        (replies, live, reopened),
+        (
+            vec![
+                StatusCode::Timeout,
+                StatusCode::Timeout,
+                StatusCode::InternalError,
+            ],
+            0,
+            5,
+        )
+    );
+}
+
+#[test]
 fn kind_mismatch_behind_fast_counter_add_becomes_not_found_after_delete() {
     let dir = fresh_dir("burst-kind-mismatch-delete");
     let mut node = start(&dir.0);
