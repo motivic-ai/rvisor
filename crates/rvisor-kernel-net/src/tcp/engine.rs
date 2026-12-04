@@ -145,6 +145,8 @@ pub struct ControlSocketState {
     pub sandbox_epoch: u64,
     /// Once `connect()` succeeds in placing the socket into its flow-hash shard, redirects here.
     pub promoted: Option<ConnHandle>,
+    /// VFS socket inode (`FileDescription` handle) exposed in `/proc/net/tcp{,6}` (`0` = unset).
+    pub inode: u64,
 }
 
 impl ControlSocketState {
@@ -692,9 +694,32 @@ impl TcpEngine {
                 force_syn_cookies: false,
                 sandbox_epoch: self.sandbox_epoch.load(Ordering::Acquire),
                 promoted: None,
+                inode: 0,
             },
         );
         Ok(TcpSocketId::Control(id))
+    }
+
+    /// Record the VFS socket inode (`FileDescription` handle) for `/proc/net/tcp{,6}`.
+    pub fn set_inode(&self, sock: TcpSocketId, inode: u64) {
+        match sock {
+            TcpSocketId::Control(id) => {
+                let promoted = {
+                    let mut ctrl = self.control.write().unwrap();
+                    let Some(s) = ctrl.sockets.get_mut(&id) else {
+                        return;
+                    };
+                    s.inode = inode;
+                    s.promoted
+                };
+                if let Some(h) = promoted {
+                    self.lock_shard(h.shard as usize).set_inode(h, inode);
+                }
+            }
+            TcpSocketId::Conn(h) => {
+                self.lock_shard(h.shard as usize).set_inode(h, inode);
+            }
+        }
     }
 
     pub fn bind(&self, sock: TcpSocketId, addr: SocketAddr) -> Result<SocketAddr, Errno> {
@@ -920,7 +945,18 @@ impl TcpEngine {
         };
 
         // Step 1: Validate dual-stack addressing & allocate ephemeral port under control lock.
-        let (local_ip, local_port, wire_remote_ip, domain, opts_row, rcvbuf, sndbuf, cc_algo, ttl) = {
+        let (
+            local_ip,
+            local_port,
+            wire_remote_ip,
+            domain,
+            opts_row,
+            rcvbuf,
+            sndbuf,
+            cc_algo,
+            ttl,
+            inode,
+        ) = {
             let mut ctrl = self.control.write().unwrap();
             let (domain, bound_ip, bound_port, v6only, listening, promoted) = {
                 let s = ctrl.sockets.get(&id).ok_or(Errno::EBADF)?;
@@ -1046,6 +1082,7 @@ impl TcpEngine {
                 s.sockopts.sndbuf,
                 s.cc_algo,
                 ttl,
+                s.inode,
             )
         };
 
@@ -1059,6 +1096,9 @@ impl TcpEngine {
             // load) can never observe `shard_active == false` after `arm_timer` runs.
             self.shard_active[shard_idx].store(true, Ordering::SeqCst);
             let h = shard.alloc_slot(rcvbuf, sndbuf);
+            if inode != 0 {
+                shard.set_inode(h, inode);
+            }
             let _ = shard.set_opts_row(h, opts_row, now_us, sink);
             let _ = shard.set_congestion_algo(h, cc_algo);
             let _ = shard.set_ttl(h, ttl);
@@ -2360,6 +2400,7 @@ impl TcpEngine {
                     });
                     out.push(TcpProcEntry {
                         handle: ConnHandle::new(0, s.id, 1),
+                        inode: s.inode,
                         ip_version: ip.version,
                         local_ip: ip,
                         local_port: s.bound_port,

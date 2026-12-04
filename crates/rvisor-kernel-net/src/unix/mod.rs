@@ -2068,7 +2068,14 @@ impl UnixTable {
                 UnixConnState::Connected { .. } => (0u32, 3u8),
                 UnixConnState::Unconnected => (0u32, 1u8),
             };
-            let inode = ((guard.generation as u64) << 32) | ((idx as u64) + 5000);
+            let inode = match ep.file_desc {
+                Some((f_idx, f_gen)) => rvisor_kernel_table::Handle::<
+                    rvisor_kernel_core::kind::FileDescription,
+                >::from_raw_parts(f_idx, f_gen)
+                .to_u64()
+                .max(1),
+                None => ((guard.generation as u64) << 32) | ((idx as u64) + 5000),
+            };
             out.push(UnixProcEntry {
                 id,
                 ref_count: ep.refs.total().max(1) + 1,
