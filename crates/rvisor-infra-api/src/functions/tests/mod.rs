@@ -567,6 +567,7 @@ pub(super) fn make_test_api_state_with_backend(
         router_tokens: crate::router_tokens::RouterTokenStore::new(),
         functions: Arc::new(FunctionPoolStore::with_backing(backing, None)),
         workflows: crate::workflows::WorkflowStore::new(),
+        secrets: crate::secrets::SecretStoreHandle::in_memory(),
         image_builds: crate::image_builds::ImageBuildStore::new(),
         context_upload_limits: crate::image_build_contexts::ContextUploadLimits::default(),
         context_upload_slots: crate::image_build_contexts::ContextUploadSlots::new(1),

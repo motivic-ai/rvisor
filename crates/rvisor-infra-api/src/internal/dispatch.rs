@@ -93,6 +93,10 @@ pub(crate) fn dispatch_internal_admin(
         return crate::workflows::dispatch_internal_workflows(req, state);
     }
 
+    if req.path == "/v1/internal/secrets/resolve" {
+        return crate::secrets::dispatch_internal_secrets_resolve(req, state);
+    }
+
     HttpResponse::error(
         true,
         404,
