@@ -16,6 +16,8 @@ pub mod client;
 pub mod console;
 pub mod cron;
 pub mod error;
+pub mod exec_handle;
+pub mod fs;
 pub mod functions;
 pub mod generated;
 mod http;
@@ -42,6 +44,16 @@ pub use cron::{
     validate_cron_trigger_id, validate_cron_trigger_name,
 };
 pub use error::{Error, Result};
+pub use exec_handle::{
+    ExecEventStream, ExecHandle, ExecKillResponse, ExecOutputRequest, ExecOutputResponse,
+    ExecStartRequest, ExecStartedResponse, ExecStateKind, ExecStatusResponse, ExecStreamEvent,
+    ExecStreamKind, MAX_EXEC_BUFFER_BYTES, validate_exec_signal,
+};
+pub use fs::{
+    FsDirEntry, FsFileKind, FsLsOptions, FsLsResponse, FsMkdirRequest, FsMvRequest, FsOpResponse,
+    FsReadOptions, FsRmOptions, FsStat, FsStatOptions, FsWatchEvent, FsWatchEventKind,
+    FsWatchOptions, FsWatchStream, FsWriteOptions, MAX_FS_PATH_BYTES, SandboxFs, validate_fs_path,
+};
 pub use functions::{
     CreateFunctionPoolRequest, DeleteFunctionPoolResponse, FunctionAdmissionResponse, FunctionPool,
     FunctionPoolList, FunctionQueueSample, FunctionRevision, FunctionRevisionStatus,

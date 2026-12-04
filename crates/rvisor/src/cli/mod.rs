@@ -3,7 +3,9 @@ mod args;
 mod console;
 mod cron;
 mod duration;
+mod exec_handle;
 mod fleet;
+mod fs;
 mod function;
 mod help;
 mod local_cmd;
@@ -104,6 +106,7 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
 
         // Resource nouns (`rvisor <noun> <verb>`)
         "sandbox" => sandbox::cmd_sandbox(&mut global, rest),
+        "fs" => fs::cmd_fs(&mut global, rest),
         "snapshot" => snapshot::cmd_snapshot_noun(&mut global, rest),
         "tunnel" => tunnels::cmd_tunnel_noun(&mut global, rest),
         "function" => function::cmd_function(&mut global, rest),
@@ -131,7 +134,13 @@ fn dispatch(args: &[String]) -> Result<i32, CliExit> {
         "serve" => system::cmd_unimplemented("serve", rest, "local app serve is pending"),
         "ps" => sandbox::cmd_ls(&mut global, rest),
         "shell" => console::cmd_shell(&mut global, rest),
-        "exec" => sandbox::cmd_exec(&mut global, rest),
+        "exec" => {
+            if exec_handle::is_exec_handle_subcommand(rest) {
+                exec_handle::cmd_exec_handle(&mut global, rest)
+            } else {
+                sandbox::cmd_exec(&mut global, rest)
+            }
+        }
         "logs" => sandbox::cmd_logs(&mut global, rest),
         "forward" => tunnels::cmd_forward(&mut global, rest),
         "login" => system::cmd_unimplemented(

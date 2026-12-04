@@ -16,6 +16,7 @@ pub(crate) fn print_root_help() {
          \n\
          RESOURCES (<noun> <verb>):\n\
          \x20 sandbox    Manage sandboxes (create|ls|get|wait|rm|clone|resume|fork|exec|shell|attach|logs|snapshot)\n\
+         \x20 fs         Direct sandbox filesystem (stat|ls|mkdir|rm|mv|read|write|watch)\n\
          \x20 snapshot   Manage snapshots (create|rm)\n\
          \x20 tunnel     Manage port tunnels (create|ls|rm|rotate)\n\
          \x20 function   Manage serverless function pools (create|ls|get|update|status|rollback|retire|rm)\n\
@@ -119,9 +120,26 @@ pub(crate) fn print_subcommand_help(cmd: &str) {
             "USAGE:\n\
              \x20 rvisor sandbox rm <job_id> [--grace <DUR>] [--json]"
         ),
+        "fs" => println!(
+            "USAGE:\n\
+             \x20 rvisor fs stat <job_id> <path> [--follow-symlinks] [--as-root] [--json]\n\
+             \x20 rvisor fs ls <job_id> [path] [--as-root] [--json]\n\
+             \x20 rvisor fs mkdir <job_id> <path> [--parents] [--mode <MODE>] [--as-root] [--json]\n\
+             \x20 rvisor fs rm <job_id> <path> [--recursive] [--force] [--as-root] [--json]\n\
+             \x20 rvisor fs mv <job_id> <src> <dst> [--replace] [--as-root] [--json]\n\
+             \x20 rvisor fs read <job_id> <path> [--offset <N>] [--max-bytes <N>] [--output <PATH>] [--as-root]\n\
+             \x20 rvisor fs write <job_id> <path> [--input <PATH>] [--atomic|--no-atomic] [--mode <MODE>] [--create-parents] [--as-root] [--json]\n\
+             \x20 rvisor fs watch <job_id> <path> [--recursive] [--as-root] [--json]"
+        ),
         "exec" | "sandbox-exec" => println!(
             "USAGE:\n\
-             \x20 rvisor exec <job_id> [--cwd <DIR>] [--env <K=V>] [--timeout <DUR>] [--snapshot] -- <CMD> [ARGS...]"
+             \x20 rvisor exec <job_id> [--cwd <DIR>] [--env <K=V>] [--timeout <DUR>] [--snapshot] -- <CMD> [ARGS...]\n\
+             \x20 rvisor exec start <job_id> [--detach] [--stream] [--workdir <DIR>] [--env <K=V>] [--timeout-ms <MS>] [--max-output-buffer-bytes <N>] [--json] -- <CMD> [ARGS...]\n\
+             \x20 rvisor exec poll <job_id> <exec_id> [--json]\n\
+             \x20 rvisor exec wait <job_id> <exec_id> [--poll-interval-ms <MS>] [--timeout-ms <MS>] [--json]\n\
+             \x20 rvisor exec output <job_id> <exec_id> [--stdout-offset <N>] [--stderr-offset <N>] [--max-bytes <N>] [--json]\n\
+             \x20 rvisor exec kill <job_id> <exec_id> [--signal <1..64>] [--json]\n\
+             \x20 rvisor exec stream <job_id> <exec_id> [--json]"
         ),
         "logs" | "sandbox-logs" => println!(
             "USAGE:\n\

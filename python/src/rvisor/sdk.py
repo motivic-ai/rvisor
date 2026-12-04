@@ -10,11 +10,13 @@ import math
 import shlex
 import threading
 import time
-from typing import Any, Callable, Concatenate, Generic, Iterator, Mapping, ParamSpec, Protocol, Sequence, TypeVar, overload
+from typing import Any, Callable, Concatenate, Generic, Iterator, Literal, Mapping, ParamSpec, Protocol, Sequence, TypeVar, overload
 
 from .client import Client, generate_request_id, resolve_api_key, resolve_api_url
 from .console import ConsoleSession, SandboxOutput
 from .console import interact as console_interact
+from .exec_handle import ExecHandle
+from .fs import SandboxFs
 from .rpc import is_rpc_url, resolve_rpc_url
 from .compute import (
     AuthMode,
@@ -1051,6 +1053,11 @@ class Sandbox:
         """Latest stop-snapshot 64-hex manifest digest recorded for this sandbox, if any."""
         return self._info.last_snapshot
 
+    @property
+    def fs(self) -> SandboxFs:
+        """Direct sandbox filesystem handle (`sb.fs.*`)."""
+        return self._client.fs(self._info.job_id)
+
     def status(self) -> SandboxInfo:
         """Refresh and return the latest `SandboxInfo` from the server."""
         self._info = self._client.get_sandbox(self._info.job_id)
@@ -1102,22 +1109,41 @@ class Sandbox:
         except NotFoundError:
             return False
 
-    def exec(
+    def exec_start(
         self,
         *cmd: str | Sequence[str],
         env: Mapping[str, str] | None = None,
         workdir: str | None = None,
         timeout: float | None = None,
         timeout_ms: int | None = None,
-        snapshot: bool = False,
-    ) -> ExecResult:
-        """Execute a command inside this sandbox (M2+, never retried).
+        stdin: str | None = None,
+        detached: bool = False,
+        stream: bool = False,
+        max_output_buffer_bytes: int | None = None,
+    ) -> ExecHandle:
+        """Start a managed background or streaming exec (`POST /v1/sandboxes/{id}/exec/start`)."""
+        argv, resolved_timeout_ms = self._parse_exec_cmd_and_timeout(
+            cmd, timeout=timeout, timeout_ms=timeout_ms
+        )
+        return self._client.exec_start(
+            self._info.job_id,
+            argv,
+            env=env,
+            workdir=workdir,
+            timeout_ms=resolved_timeout_ms,
+            stdin=stdin,
+            detached=detached,
+            stream=stream,
+            max_output_buffer_bytes=max_output_buffer_bytes,
+        )
 
-        Accepts either `sb.exec("echo", "hello")` or `sb.exec(["echo", "hello"])`.
-        Pass `timeout` (seconds as a finite `int` or `float`, `0 < timeout <= 3600`; fractional
-        milliseconds are rounded to the nearest millisecond with ties to even and clamped below at
-        1 ms) or `timeout_ms` (`int` in `1..=3_600_000`; server default 60 s).
-        """
+    @staticmethod
+    def _parse_exec_cmd_and_timeout(
+        cmd: tuple[str | Sequence[str], ...],
+        *,
+        timeout: float | None,
+        timeout_ms: int | None,
+    ) -> tuple[list[str], int | None]:
         if len(cmd) == 1 and isinstance(cmd[0], (list, tuple)):
             argv: list[str] = []
             for part in cmd[0]:
@@ -1155,6 +1181,75 @@ class Sandbox:
                         f"exec timeout must be finite, > 0, and <= {max_timeout_s:g} s, got {timeout!r}"
                     )
                 resolved_timeout_ms = max(1, round(timeout * 1000.0))
+
+        return argv, resolved_timeout_ms
+
+    @overload
+    def exec(
+        self,
+        *cmd: str | Sequence[str],
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        timeout: float | None = None,
+        timeout_ms: int | None = None,
+        snapshot: bool = False,
+        background: Literal[False] = False,
+        stream: Literal[False] = False,
+        stdin: str | None = None,
+        max_output_buffer_bytes: int | None = None,
+    ) -> ExecResult: ...
+
+    @overload
+    def exec(
+        self,
+        *cmd: str | Sequence[str],
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        timeout: float | None = None,
+        timeout_ms: int | None = None,
+        snapshot: bool = False,
+        background: bool = False,
+        stream: bool = False,
+        stdin: str | None = None,
+        max_output_buffer_bytes: int | None = None,
+    ) -> ExecResult | ExecHandle: ...
+
+    def exec(
+        self,
+        *cmd: str | Sequence[str],
+        env: Mapping[str, str] | None = None,
+        workdir: str | None = None,
+        timeout: float | None = None,
+        timeout_ms: int | None = None,
+        snapshot: bool = False,
+        background: bool = False,
+        stream: bool = False,
+        stdin: str | None = None,
+        max_output_buffer_bytes: int | None = None,
+    ) -> ExecResult | ExecHandle:
+        """Execute a command inside this sandbox (M2+, never retried).
+
+        Accepts either `sb.exec("echo", "hello")` or `sb.exec(["echo", "hello"])`.
+        When `background=True` or `stream=True`, starts a managed exec session and returns
+        an `ExecHandle`; otherwise runs synchronously and returns `ExecResult`.
+        """
+        argv, resolved_timeout_ms = self._parse_exec_cmd_and_timeout(
+            cmd, timeout=timeout, timeout_ms=timeout_ms
+        )
+        if background or stream:
+            if snapshot:
+                raise ValueError("snapshot=True cannot be combined with background=True or stream=True")
+            return self._client.exec_start(
+                self._info.job_id,
+                argv,
+                env=env,
+                workdir=workdir,
+                timeout_ms=resolved_timeout_ms,
+                stdin=stdin,
+                detached=background,
+                stream=stream,
+                max_output_buffer_bytes=max_output_buffer_bytes,
+            )
 
         return self._client.exec_sandbox(
             self._info.job_id,
