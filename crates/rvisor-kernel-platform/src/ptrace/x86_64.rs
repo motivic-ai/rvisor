@@ -41,6 +41,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+use rvisor_kernel_abi::mm;
 use rvisor_kernel_abi::signal::{
     SEGV_ACCERR, SEGV_MAPERR, SIG_SETMASK, SIGCHLD, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGUSR1,
     SigInfo,
@@ -55,32 +56,19 @@ use rvisor_kernel_core::{
 };
 
 use crate::host::BackingRegistry;
-use crate::sys;
+use crate::sys::{
+    self, __WALL as WALL, AF_UNIX, ECHILD, EEXIST, EINTR, EINVAL, EIO, ENOMEM, ESRCH,
+    FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE, MSG_NOSIGNAL, PTRACE_CONT, PTRACE_GETREGS,
+    PTRACE_GETREGSET, PTRACE_GETSIGINFO, PTRACE_O_EXITKILL, PTRACE_O_TRACESYSGOOD, PTRACE_SEIZE,
+    PTRACE_SETREGS, PTRACE_SETREGSET, PTRACE_SYSEMU, PTRACE_SYSEMU_SINGLESTEP, SCM_RIGHTS,
+    SOCK_CLOEXEC, SOCK_SEQPACKET, SOL_SOCKET, SYS_CLONE, SYS_FUTEX, SYS_GETPID, SYS_GETTID,
+    SYS_KILL, SYS_MMAP, SYS_MPROTECT, SYS_MUNMAP, SYS_PTRACE, SYS_RECVMSG, SYS_SCHED_GETAFFINITY,
+    SYS_SCHED_SETAFFINITY, SYS_SENDMSG, SYS_SENDTO, SYS_SOCKETPAIR, SYS_TGKILL, SYS_WAIT4, WNOHANG,
+    errno_to_platform_error,
+};
 use crate::xsave::HostXsave;
 
 use super::{prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range};
-
-// ---- Linux x86-64 syscall numbers ----
-const SYS_MMAP: usize = 9;
-const SYS_MPROTECT: usize = 10;
-const SYS_MUNMAP: usize = 11;
-const SYS_GETPID: usize = 39;
-const SYS_SENDTO: usize = 44;
-const SYS_SENDMSG: usize = 46;
-const SYS_RECVMSG: usize = 47;
-const SYS_SOCKETPAIR: usize = 53;
-const SYS_CLONE: usize = 56;
-const SYS_WAIT4: usize = 61;
-const SYS_KILL: usize = 62;
-const SYS_PTRACE: usize = 101;
-const SYS_GETTID: usize = 186;
-const SYS_FUTEX: usize = 202;
-const SYS_SCHED_SETAFFINITY: usize = 203;
-const SYS_SCHED_GETAFFINITY: usize = 204;
-const SYS_TGKILL: usize = 234;
-
-const FUTEX_WAIT_PRIVATE: usize = 128;
-const FUTEX_WAKE_PRIVATE: usize = 129;
 
 const CLONE_SPAWNER_FLAGS: usize = sys::CLONE_VM
     | sys::CLONE_FS
@@ -90,48 +78,16 @@ const CLONE_SPAWNER_FLAGS: usize = sys::CLONE_VM
     | sys::CLONE_SETTLS;
 const SPAWNER_STACK_SIZE: usize = 16 * 1024;
 
-// ---- Linux errno constants ----
-const ESRCH: i32 = 3;
-const EINTR: i32 = 4;
-const EIO: i32 = 5;
-const ECHILD: i32 = 10;
-const ENOMEM: i32 = 12;
-const EEXIST: i32 = 17;
-const EINVAL: i32 = 22;
+const PROT_NONE: usize = mm::PROT_NONE as usize;
+const PROT_READ: usize = mm::PROT_READ as usize;
+const PROT_WRITE: usize = mm::PROT_WRITE as usize;
+const PROT_EXEC: usize = mm::PROT_EXEC as usize;
 
-// ---- Linux socket / mmap / wait / ptrace constants ----
-const AF_UNIX: usize = 1;
-const SOCK_SEQPACKET: usize = 5;
-const SOCK_CLOEXEC: usize = 0x8_0000;
-const SOL_SOCKET: c_int = 1;
-const SCM_RIGHTS: c_int = 1;
-const MSG_NOSIGNAL: usize = 0x4000;
+const MAP_PRIVATE: usize = mm::MAP_PRIVATE as usize;
+const MAP_ANONYMOUS: usize = mm::MAP_ANONYMOUS as usize;
+const MAP_FIXED_NOREPLACE: usize = mm::MAP_FIXED_NOREPLACE as usize;
 
-const PROT_NONE: usize = 0x0;
-const PROT_READ: usize = 0x1;
-const PROT_WRITE: usize = 0x2;
-const PROT_EXEC: usize = 0x4;
-
-const MAP_PRIVATE: usize = 0x02;
-const MAP_ANONYMOUS: usize = 0x20;
-const MAP_FIXED_NOREPLACE: usize = 0x10_0000;
-
-const PTRACE_CONT: usize = 7;
-const PTRACE_GETREGS: usize = 12;
-const PTRACE_SETREGS: usize = 13;
-const PTRACE_SYSEMU: usize = 31;
-const PTRACE_SYSEMU_SINGLESTEP: usize = 32;
-const PTRACE_GETSIGINFO: usize = 0x4202;
-const PTRACE_GETREGSET: usize = 0x4204;
-const PTRACE_SETREGSET: usize = 0x4205;
-const PTRACE_SEIZE: usize = 0x4206;
-
-const PTRACE_O_TRACESYSGOOD: usize = 0x1;
-const PTRACE_O_EXITKILL: usize = 0x10_0000;
 const PTRACE_SYSCALL_STOP: i32 = SIGTRAP | 0x80;
-
-const WNOHANG: usize = 0x0000_0001;
-const WALL: usize = 0x4000_0000;
 
 /// 47-bit x86-64 Linux `TASK_SIZE_MAX` (`(1 << 47) - PAGE_SIZE`).
 const TASK_SIZE_MAX: u64 = CANONICAL_USER_MAX - PAGE_SIZE;
@@ -769,15 +725,6 @@ fn check_syscall(ret: isize) -> Result<usize, i32> {
         Err((-ret) as i32)
     } else {
         Ok(ret as usize)
-    }
-}
-
-#[inline]
-fn errno_to_platform_error(errno: i32) -> PlatformError {
-    match errno {
-        ENOMEM => PlatformError::OutOfMemory,
-        EINVAL => PlatformError::InvalidArgument,
-        other => PlatformError::Backend(other),
     }
 }
 
@@ -1615,15 +1562,17 @@ fn spawn_raw_stub(template: StubTemplate) -> Result<PooledStub, PlatformError> {
 const REFILL_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
 const REFILL_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
+/// Parse `RVISOR_PTRACE_STUB_POOL` once per process (non-negative integer capped at
+/// [`PtracePlatform::MAX_STUB_POOL_SIZE`]; unset or invalid values fall back to
+/// [`PtracePlatform::DEFAULT_STUB_POOL_SIZE`]). Note: arm64 `PtracePlatform` does not
+/// currently maintain a stub pool.
 fn env_stub_pool_size() -> Option<usize> {
     static ENV: OnceLock<Option<usize>> = OnceLock::new();
     *ENV.get_or_init(|| {
-        std::env::var("RVISOR_PTRACE_STUB_POOL")
-            .ok()?
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .map(|n| n.min(PtracePlatform::MAX_STUB_POOL_SIZE))
+        crate::env::env_capped_usize(
+            "RVISOR_PTRACE_STUB_POOL",
+            PtracePlatform::MAX_STUB_POOL_SIZE,
+        )
     })
 }
 

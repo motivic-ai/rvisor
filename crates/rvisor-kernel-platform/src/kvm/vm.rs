@@ -23,8 +23,8 @@ use super::sys::{
     errno_to_platform_error, kvm_ioctl, last_errno, mmap, reset_dirty_rings, unmap_ram,
 };
 
-const O_RDWR: c_int = 2;
-const O_CLOEXEC: c_int = 0x80000;
+const O_RDWR: c_int = crate::sys::O_RDWR as c_int;
+const O_CLOEXEC: c_int = crate::sys::O_CLOEXEC as c_int;
 
 unsafe extern "C" {
     fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;

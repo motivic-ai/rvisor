@@ -132,7 +132,8 @@ use std::time::Duration;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{
-    MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE,
+    PROT_READ, PROT_WRITE,
 };
 use rvisor_kernel_abi::signal::{
     SEGV_ACCERR, SEGV_MAPERR, SIG_SETMASK, SIGBUS, SIGCHLD, SIGFPE, SIGILL, SIGKILL, SIGSEGV,
@@ -153,7 +154,17 @@ use crate::host::{BackingRegistry, OwnedFd};
 use crate::ptrace::{
     prot_to_linux, resolve_device_range, resolve_map_source, validate_guest_range,
 };
-use crate::sys;
+use crate::sys::{
+    self, AF_UNIX, BPF_JMP_JEQ_K, BPF_JMP_JGE_K, BPF_LD_W_ABS, BPF_RET_K, EFD_CLOEXEC,
+    EFD_NONBLOCK, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLLERR, EPOLLHUP, EPOLLIN,
+    F_ADD_SEALS, F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE, FUTEX_WAIT, FUTEX_WAKE,
+    MFD_ALLOW_SEALING, MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, POLLIN,
+    RLIMIT_NOFILE, SCM_RIGHTS, SECCOMP_DATA_ARCH, SECCOMP_DATA_IP_HI, SECCOMP_DATA_IP_LO,
+    SECCOMP_DATA_NR, SECCOMP_FILTER_FLAG_NEW_LISTENER, SECCOMP_RET_ALLOW, SECCOMP_RET_KILL_PROCESS,
+    SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF, SECCOMP_SET_MODE_FILTER,
+    SI_SYS_SECCOMP as SYS_SECCOMP, SOCK_CLOEXEC, SOCK_SEQPACKET, SOL_SOCKET, SYS_PPOLL,
+    errno_to_platform_error,
+};
 
 // ---------------------------------------------------------------------------
 // Stub virtual address layout inside ARM64_LAYOUT.stub_reserved
@@ -332,14 +343,6 @@ const EXIT_NOTIF_SYSCALL: u32 = 5;
 // Linux arm64 ABI / syscall / BPF / sealing / seccomp_notif / epoll constants
 // ---------------------------------------------------------------------------
 
-const MFD_ALLOW_SEALING: usize = 0x0002;
-const F_ADD_SEALS: usize = 1033;
-const F_SEAL_SEAL: usize = 0x0001;
-const F_SEAL_SHRINK: usize = 0x0002;
-const F_SEAL_GROW: usize = 0x0004;
-const F_SEAL_WRITE: usize = 0x0008;
-
-const MAP_FIXED_NOREPLACE: u32 = 0x10_0000;
 const MAP_RESERVE_FLAGS: u32 = (MAP_PRIVATE | MAP_ANONYMOUS) | MAP_FIXED_NOREPLACE;
 const MAP_SHARED_FIXED: u32 = MAP_SHARED | MAP_FIXED;
 const MAP_ANON_FIXED: u32 = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
@@ -347,19 +350,7 @@ const PROT_R: u32 = PROT_READ;
 const PROT_RX: u32 = PROT_READ | PROT_EXEC;
 const PROT_RW: u32 = PROT_READ | PROT_WRITE;
 
-const AF_UNIX: usize = 1;
-const SOCK_SEQPACKET: usize = 5;
-const SOCK_CLOEXEC: usize = 0x8_0000;
-const SOL_SOCKET: c_int = 1;
-const SCM_RIGHTS: c_int = 1;
-const MSG_PEEK: usize = 0x02;
-const MSG_DONTWAIT: usize = 0x40;
 const MSG_PEEK_DONTWAIT: u32 = (MSG_PEEK | MSG_DONTWAIT) as u32;
-const MSG_NOSIGNAL: usize = 0x4000;
-const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
-
-const FUTEX_WAIT: usize = 0;
-const FUTEX_WAKE: usize = 1;
 
 /// Per-iteration futex timeout (50 ms) so warden periodically checks stub liveness
 /// and re-issues `FUTEX_WAKE` if a hostile guest cleared `mm_sleeping`/`stub_sleeping`.
@@ -376,11 +367,7 @@ const SPIN_MAX_LEVEL: u32 = 10;
 /// A running vCPU that has not stopped this long after a kick is killed with its space.
 const KICK_DEADLINE_NS: u64 = 2_000_000_000;
 
-const RLIMIT_NOFILE: usize = 7;
 const FALLBACK_MAX_FD_CAP: u64 = 65_536;
-
-/// Linux `si_code` for seccomp-generated `SIGSYS`.
-const SYS_SECCOMP: i32 = 1;
 
 /// Magic number for `struct esr_context` inside arm64 `sigcontext.__reserved`.
 const ESR_MAGIC: u32 = 0x4553_5201;
@@ -436,26 +423,9 @@ const UC_SIGMASK: usize = 40;
 const UC_REGS: usize = 184; // uc_mcontext (176) + regs[0] (8)
 const UC_RESERVED: usize = 464; // uc_mcontext (176) + __reserved (288)
 
-// Classic BPF & seccomp constants (`uapi/linux/filter.h`, `uapi/linux/seccomp.h`).
-const BPF_LD_W_ABS: u16 = 0x20;
-const BPF_JMP_JEQ_K: u16 = 0x15;
-const BPF_JMP_JGE_K: u16 = 0x35;
-const BPF_RET_K: u16 = 0x06;
-
-const SECCOMP_SET_MODE_FILTER: usize = 1;
-const SECCOMP_FILTER_FLAG_NEW_LISTENER: usize = 1 << 3;
-
-const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
-const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
-const SECCOMP_RET_USER_NOTIF: u32 = 0x7FC0_0000;
-const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
 const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
 
-// `struct seccomp_data` offsets on little-endian aarch64.
-const SECCOMP_DATA_NR: u32 = 0;
-const SECCOMP_DATA_ARCH: u32 = 4;
-const SECCOMP_DATA_IP_LO: u32 = 8;
-const SECCOMP_DATA_IP_HI: u32 = 12;
+// `struct seccomp_data` arg offsets on little-endian aarch64.
 const SECCOMP_DATA_ARGS0_LO: u32 = 16;
 const SECCOMP_DATA_ARGS0_HI: u32 = 20;
 const SECCOMP_DATA_ARGS1_LO: u32 = 24;
@@ -479,15 +449,6 @@ const TRAP_DATA_ZERO_516: u32 = 4;
 const SECCOMP_IOCTL_NOTIF_RECV: usize = 0xC050_2100;
 const SECCOMP_IOCTL_NOTIF_ID_VALID: usize = 0x4008_2102;
 
-// Linux arm64 `epoll` / `eventfd` constants.
-const EPOLL_CLOEXEC: usize = 0x8_0000;
-const EPOLL_CTL_ADD: usize = 1;
-const EPOLL_CTL_DEL: usize = 2;
-const EPOLLIN: u32 = 0x001;
-const EPOLLERR: u32 = 0x008;
-const EPOLLHUP: u32 = 0x010;
-const EFD_CLOEXEC: usize = 0x8_0000;
-const EFD_NONBLOCK: usize = 0x800;
 const NOTIF_TOKEN_NONE: u64 = 0;
 const NOTIF_SHUTDOWN_TOKEN: u64 = u64::MAX;
 
@@ -2525,17 +2486,8 @@ global_asm!(
 );
 
 // ---------------------------------------------------------------------------
-// Helpers: error decoding, raw atomic projection, timer, ESR, sealed code memfd
+// Helpers: raw atomic projection, timer, ESR, sealed code memfd
 // ---------------------------------------------------------------------------
-
-#[inline]
-fn errno_to_platform_error(errno: i32) -> PlatformError {
-    match errno {
-        e if e == Errno::ENOMEM.raw() => PlatformError::OutOfMemory,
-        e if e == Errno::EINVAL.raw() => PlatformError::InvalidArgument,
-        other => PlatformError::Backend(other),
-    }
-}
 
 /// Reinterpret a raw `*const AtomicU32` field pointer (obtained via `&raw const (*base).field`)
 /// as `&AtomicU32` without ever constructing an intermediate `&Parent` reference.
@@ -3453,8 +3405,6 @@ fn pidfd_exited(pidfd: &OwnedFd) -> bool {
 
 /// Wait up to `timeout_ns` for `fd` to become readable, retrying on `EINTR`.
 fn poll_in(fd: i32, timeout_ns: u64) -> bool {
-    const SYS_PPOLL: usize = 73;
-    const POLLIN: i16 = 1;
     #[repr(C)]
     struct PollFd {
         fd: i32,
@@ -8611,11 +8561,7 @@ mod tests {
 
     #[test]
     fn stub_code_memfd_is_readonly_and_sealed_for_pre_6_13_map_shared() {
-        const F_GETFD: usize = 1;
-        const FD_CLOEXEC: usize = 1;
-        const F_GETFL: usize = 3;
-        const F_GET_SEALS: usize = 1034;
-        const O_ACCMODE: usize = 3;
+        use sys::{F_GET_SEALS, F_GETFD, F_GETFL, FD_CLOEXEC, O_ACCMODE};
 
         let fd = stub_code_memfd().expect("stub_code_memfd").as_raw_fd();
         // SAFETY: `fd` is the live cached stub-code memfd.
@@ -9293,7 +9239,7 @@ mod tests {
     #[test]
     fn stub_pool_no_leak_on_drop_right_after_creation_and_during_refill() {
         const HELPER_ENV: &str = "RVISOR_SYSTRAP_ARM64_POOL_LEAK_HELPER";
-        const PR_SET_CHILD_SUBREAPER: c_int = 36;
+        const PR_SET_CHILD_SUBREAPER: c_int = sys::PR_SET_CHILD_SUBREAPER;
         unsafe extern "C" {
             fn prctl(option: c_int, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> c_int;
             fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
@@ -10363,7 +10309,7 @@ mod tests {
         timeout: Duration,
         body: impl FnOnce(),
     ) {
-        const PR_SET_CHILD_SUBREAPER: c_int = 36;
+        const PR_SET_CHILD_SUBREAPER: c_int = sys::PR_SET_CHILD_SUBREAPER;
         unsafe extern "C" {
             fn prctl(option: c_int, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> c_int;
         }

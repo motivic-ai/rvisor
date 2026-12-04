@@ -251,6 +251,9 @@ impl HostXsave {
     /// Carry the components outside `guest_mask` (bits and bytes) from `host`, an image
     /// just read from the thread, over to `image`, which is about to be loaded into it.
     pub fn keep_host_components(&self, host: &[u8], image: &mut [u8]) {
+        if !self.has_header() {
+            return;
+        }
         let keep = read_u64(host, XSAVE_XSTATE_BV_OFFSET) & self.user_mask & !self.guest_mask;
         for c in &self.components {
             if keep & c.bit != 0 {

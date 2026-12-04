@@ -8,6 +8,7 @@ pub mod ptrace;
 pub mod systrap;
 pub mod vdso;
 
+pub(crate) mod env;
 #[cfg(target_os = "linux")]
 pub(crate) mod sys;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

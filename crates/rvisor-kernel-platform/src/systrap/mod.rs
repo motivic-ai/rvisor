@@ -70,12 +70,10 @@ pub struct SeccompTrapConfig {
 fn env_stub_pool_size() -> Option<usize> {
     static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *ENV.get_or_init(|| {
-        std::env::var("RVISOR_SYSTRAP_STUB_POOL")
-            .ok()?
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .map(|n| n.min(SeccompTrapConfig::MAX_STUB_POOL_SIZE))
+        crate::env::env_capped_usize(
+            "RVISOR_SYSTRAP_STUB_POOL",
+            SeccompTrapConfig::MAX_STUB_POOL_SIZE,
+        )
     })
 }
 
@@ -162,11 +160,17 @@ impl SeccompTrapConfig {
 
 impl Default for SeccompTrapConfig {
     /// Adaptive spin window [`Self::DEFAULT_SPIN_NS`] and patching after
-    /// [`Self::DEFAULT_PATCH_THRESHOLD`] traps; `RVISOR_SYSTRAP_PATCH=0` turns patching
-    /// off and `RVISOR_SYSTRAP_STUB_POOL=N` overrides the stub pool target
-    /// (capped at [`Self::MAX_STUB_POOL_SIZE`]).
+    /// [`Self::DEFAULT_PATCH_THRESHOLD`] traps.
+    ///
+    /// Environment overrides (invalid or unrecognized values fall back to defaults):
+    /// - `RVISOR_SYSTRAP_PATCH`: boolean flag (`0`/`false`/`no`/`off` disables
+    ///   x86-64 syscall-site patching; `1`/`true`/`yes`/`on` or unset keeps
+    ///   [`Self::DEFAULT_PATCH_THRESHOLD`]; ignored on arm64).
+    /// - `RVISOR_SYSTRAP_STUB_POOL`: non-negative integer overriding
+    ///   [`Self::DEFAULT_STUB_POOL_SIZE`] (`1` on x86-64, `0` on arm64 per
+    ///   `BENCHMARKS.md`), capped at [`Self::MAX_STUB_POOL_SIZE`] (`8`).
     fn default() -> Self {
-        let off = std::env::var_os("RVISOR_SYSTRAP_PATCH").is_some_and(|v| v == "0");
+        let off = crate::env::env_bool_flag("RVISOR_SYSTRAP_PATCH") == Some(false);
         let stub_pool_size = env_stub_pool_size().unwrap_or(Self::DEFAULT_STUB_POOL_SIZE);
         Self::adaptive_spin_ns(Self::DEFAULT_SPIN_NS)
             .with_patch_threshold(if off {

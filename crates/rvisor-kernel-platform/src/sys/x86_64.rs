@@ -20,6 +20,10 @@ pub const SYS_PREAD64: usize = 17;
 pub const SYS_MREMAP: usize = 25;
 pub const SYS_MADVISE: usize = 28;
 pub const SYS_GETPID: usize = 39;
+pub const SYS_SENDTO: usize = 44;
+pub const SYS_SENDMSG: usize = 46;
+pub const SYS_RECVMSG: usize = 47;
+pub const SYS_SOCKETPAIR: usize = 53;
 pub const SYS_CLONE: usize = 56;
 pub const SYS_EXIT: usize = 60;
 pub const SYS_WAIT4: usize = 61;
@@ -34,16 +38,25 @@ pub const SYS_PRCTL: usize = 157;
 pub const SYS_GETTID: usize = 186;
 pub const SYS_TKILL: usize = 200;
 pub const SYS_FUTEX: usize = 202;
+pub const SYS_SCHED_SETAFFINITY: usize = 203;
+pub const SYS_SCHED_GETAFFINITY: usize = 204;
 pub const SYS_CLOCK_GETTIME: usize = 228;
 pub const SYS_EXIT_GROUP: usize = 231;
 pub const SYS_TGKILL: usize = 234;
 pub const SYS_OPENAT: usize = 257;
 pub const SYS_PPOLL: usize = 271;
 pub const SYS_FALLOCATE: usize = 285;
+pub const SYS_PRLIMIT64: usize = 302;
 pub const SYS_GETRANDOM: usize = 318;
 pub const SYS_MEMFD_CREATE: usize = 319;
 pub const SYS_USERFAULTFD: usize = 323;
+pub const SYS_PIDFD_SEND_SIGNAL: usize = 424;
+pub const SYS_PIDFD_OPEN: usize = 434;
 pub const SYS_CACHESTAT: usize = 451;
+
+// x86-64-only `ptrace(2)` requests (`arch/x86/include/uapi/asm/ptrace-abi.h`).
+pub const PTRACE_GETREGS: usize = 12;
+pub const PTRACE_SETREGS: usize = 13;
 
 /// Raw 0-argument Linux syscall on `x86_64`.
 ///

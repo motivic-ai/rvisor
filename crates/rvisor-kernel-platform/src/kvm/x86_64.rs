@@ -105,10 +105,10 @@ use uapi::{
 // Linux x86-64 syscall & errno constants
 // ---------------------------------------------------------------------------
 
-const SYS_RT_SIGACTION: c_long = 13;
-const SYS_IOCTL: c_long = 16;
-const SYS_GETPID: c_long = 39;
-const SYS_TGKILL: c_long = 234;
+const SYS_RT_SIGACTION: c_long = crate::sys::SYS_RT_SIGACTION as c_long;
+const SYS_IOCTL: c_long = crate::sys::SYS_IOCTL as c_long;
+const SYS_GETPID: c_long = crate::sys::SYS_GETPID as c_long;
+const SYS_TGKILL: c_long = crate::sys::SYS_TGKILL as c_long;
 
 // Signal `si_code` values (`uapi/asm-generic/siginfo.h`).
 const ILL_ILLOPC: i32 = 1;

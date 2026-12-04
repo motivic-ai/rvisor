@@ -8,7 +8,7 @@ use rvisor_kernel_core::PlatformError;
 use super::sys::{EIO, errno_to_platform_error, last_errno};
 
 // `EFD_CLOEXEC` equals `O_CLOEXEC` (`0o2000000`) on Linux x86-64 and aarch64.
-const EFD_CLOEXEC: c_int = 0x80000;
+const EFD_CLOEXEC: c_int = crate::sys::EFD_CLOEXEC as c_int;
 
 unsafe extern "C" {
     fn eventfd(initval: c_uint, flags: c_int) -> c_int;

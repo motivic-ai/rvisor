@@ -12,6 +12,10 @@ use std::sync::Once;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::time::Timespec;
+use rvisor_kernel_core::PlatformError;
+
+mod uapi;
+pub use uapi::*;
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
@@ -22,63 +26,6 @@ pub use aarch64::*;
 mod x86_64;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::*;
-
-// Common Linux constants (`uapi/linux/*.h`, identical on aarch64 and x86_64).
-pub const AT_FDCWD: isize = -100;
-pub const O_RDONLY: usize = 0;
-pub const O_RDWR: usize = 2;
-pub const O_NONBLOCK: usize = 0o4000;
-pub const O_CLOEXEC: usize = 0o200_0000;
-pub const O_ACCMODE: usize = 3;
-pub const F_GETFL: usize = 3;
-pub const F_DUPFD_CLOEXEC: usize = 1030;
-pub const MFD_CLOEXEC: usize = 0x0001;
-pub const MFD_HUGETLB: usize = 0x0004;
-pub const HUGETLBFS_MAGIC: i64 = 0x9584_58f6;
-pub const POLLIN: i16 = 0x0001;
-pub const MADV_DONTNEED: usize = 4;
-pub const MADV_NOHUGEPAGE: usize = 15;
-pub const MADV_PAGEOUT: usize = 21;
-pub const MADV_COLLAPSE: usize = 25;
-pub const SEEK_DATA: usize = 3;
-pub const SEEK_HOLE: usize = 4;
-pub const FALLOC_FL_KEEP_SIZE: usize = 0x01;
-pub const FALLOC_FL_PUNCH_HOLE: usize = 0x02;
-
-pub const WNOHANG: usize = 0x0000_0001;
-pub const WUNTRACED: usize = 0x0000_0002;
-pub const __WALL: usize = 0x4000_0000;
-
-pub const CLONE_VM: usize = 0x0000_0100;
-pub const CLONE_FS: usize = 0x0000_0200;
-pub const CLONE_FILES: usize = 0x0000_0400;
-pub const CLONE_SIGHAND: usize = 0x0000_0800;
-pub const CLONE_PTRACE: usize = 0x0000_2000;
-pub const CLONE_THREAD: usize = 0x0001_0000;
-pub const CLONE_SETTLS: usize = 0x0008_0000;
-pub const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
-pub const CLONE_CHILD_SETTID: usize = 0x0100_0000;
-
-pub const FUTEX_WAIT: usize = 0;
-pub const FUTEX_PRIVATE_FLAG: usize = 128;
-pub const FUTEX_WAIT_PRIVATE: usize = FUTEX_WAIT | FUTEX_PRIVATE_FLAG;
-pub const FUTEX_WAKE_PRIVATE: usize = 1 | FUTEX_PRIVATE_FLAG;
-
-pub const PR_SET_PDEATHSIG: usize = 1;
-
-pub const PTRACE_CONT: usize = 7;
-pub const PTRACE_ATTACH: usize = 16;
-pub const PTRACE_DETACH: usize = 17;
-pub const PTRACE_SYSEMU: usize = 31;
-pub const PTRACE_SYSEMU_SINGLESTEP: usize = 32;
-pub const PTRACE_SETOPTIONS: usize = 0x4200;
-pub const PTRACE_GETSIGINFO: usize = 0x4202;
-pub const PTRACE_GETREGSET: usize = 0x4204;
-pub const PTRACE_SETREGSET: usize = 0x4205;
-
-pub const PTRACE_O_TRACESYSGOOD: usize = 1;
-pub const PTRACE_O_TRACEEXIT: usize = 1 << 6;
-pub const PTRACE_O_EXITKILL: usize = 1 << 20;
 
 /// Linux `struct iovec` for `PTRACE_GETREGSET` / `PTRACE_SETREGSET`.
 #[repr(C)]
@@ -129,6 +76,22 @@ pub fn decode_ret(ret: isize) -> Result<usize, i32> {
         Err((-ret) as i32)
     } else {
         Ok(ret as usize)
+    }
+}
+
+/// Map a positive Linux errno to the canonical [`PlatformError`] variant shared by
+/// all platform backends (`ptrace`, `systrap`, `kvm`).
+///
+/// `ENOMEM`, `EINVAL`, and `ENOSYS` map to their typed [`PlatformError`] variants;
+/// all other errnos (including `EPERM`, `EACCES`, `ESRCH`, `EIO`, `EFAULT`, `EBUSY`,
+/// `EOPNOTSUPP`) are preserved verbatim in [`PlatformError::Backend`].
+#[inline]
+pub(crate) fn errno_to_platform_error(errno: i32) -> PlatformError {
+    match errno {
+        ENOMEM => PlatformError::OutOfMemory,
+        EINVAL => PlatformError::InvalidArgument,
+        ENOSYS => PlatformError::Unsupported,
+        other => PlatformError::Backend(other),
     }
 }
 
@@ -188,8 +151,10 @@ pub fn close(fd: i32) -> Result<(), i32> {
 
 /// Create an anonymous memory-backed file descriptor via `memfd_create(2)`.
 pub fn memfd_create(name_nul: &[u8], flags: usize) -> Result<i32, i32> {
-    debug_assert!(name_nul.ends_with(&[0]));
-    // SAFETY: `name_nul` is NUL-terminated and valid for the duration of the syscall.
+    if !name_nul.ends_with(&[0]) {
+        return Err(EINVAL);
+    }
+    // SAFETY: `name_nul` is checked to be NUL-terminated and valid for the duration of the syscall.
     decode_ret(unsafe { syscall2(SYS_MEMFD_CREATE, name_nul.as_ptr() as usize, flags) })
         .map(|fd| fd as i32)
 }
@@ -255,8 +220,6 @@ pub unsafe fn munmap(addr: usize, len: usize) -> Result<(), i32> {
 /// atomic references matching the target's single-access guarantees, such as
 /// `GuestRam`'s accessors, are permitted in the destination).
 pub unsafe fn mremap_fixed(old_addr: usize, len: usize, new_addr: usize) -> Result<usize, i32> {
-    const MREMAP_MAYMOVE: usize = 1;
-    const MREMAP_FIXED: usize = 2;
     decode_ret(unsafe {
         syscall6(
             SYS_MREMAP,
@@ -369,8 +332,10 @@ pub fn getrandom(mut buf: &mut [u8], flags: usize) -> Result<(), i32> {
 
 /// Open a NUL-terminated path via `openat(2)`.
 pub fn openat(dirfd: isize, path_nul: &[u8], flags: usize, mode: usize) -> Result<i32, i32> {
-    debug_assert!(path_nul.ends_with(&[0]));
-    // SAFETY: `path_nul` is NUL-terminated and valid for the duration of the syscall.
+    if !path_nul.ends_with(&[0]) {
+        return Err(EINVAL);
+    }
+    // SAFETY: `path_nul` is checked to be NUL-terminated and valid for the duration of the syscall.
     decode_ret(unsafe {
         syscall4(
             SYS_OPENAT,
@@ -672,8 +637,6 @@ pub fn host_page_size() -> usize {
     use std::sync::OnceLock;
     static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
     *PAGE_SIZE.get_or_init(|| {
-        const AT_NULL: usize = 0;
-        const AT_PAGESZ: usize = 6;
         let Ok(fd) = openat(AT_FDCWD, b"/proc/self/auxv\0", O_RDONLY | O_CLOEXEC, 0) else {
             return 4096;
         };
@@ -792,5 +755,32 @@ mod tests {
         assert_eq!(child_cached, child_raw);
         assert_ne!(child_cached, main_raw);
         assert_eq!(gettid(), main_raw);
+    }
+
+    #[test]
+    fn errno_to_platform_error_maps_canonical_variants() {
+        assert_eq!(errno_to_platform_error(ENOMEM), PlatformError::OutOfMemory);
+        assert_eq!(
+            errno_to_platform_error(EINVAL),
+            PlatformError::InvalidArgument
+        );
+        assert_eq!(errno_to_platform_error(ENOSYS), PlatformError::Unsupported);
+
+        // Unmapped errnos are preserved verbatim in `PlatformError::Backend`.
+        for raw in [
+            EPERM,
+            ENOENT,
+            ESRCH,
+            EINTR,
+            EIO,
+            EAGAIN,
+            EACCES,
+            EFAULT,
+            EEXIST,
+            Errno::EBUSY.raw(),
+            Errno::EOPNOTSUPP.raw(),
+        ] {
+            assert_eq!(errno_to_platform_error(raw), PlatformError::Backend(raw));
+        }
     }
 }

@@ -9,36 +9,26 @@
 use core::ffi::{c_int, c_long, c_void};
 use std::os::fd::RawFd;
 
+use rvisor_kernel_abi::mm;
 use rvisor_kernel_abi::signal::SIG_SETMASK;
 use rvisor_kernel_core::PlatformError;
 
 // ---------------------------------------------------------------------------
-// Linux errno & mmap constants
+// Linux errno & mmap constants (re-exported from `crate::sys` & `rvisor_kernel_abi`)
 // ---------------------------------------------------------------------------
 
-pub(super) const EPERM: i32 = 1;
-pub(super) const ENOENT: i32 = 2;
-pub(super) const EINTR: i32 = 4;
-pub(super) const EIO: i32 = 5;
-pub(super) const ENXIO: i32 = 6;
-pub(super) const E2BIG: i32 = 7;
-pub(super) const EAGAIN: i32 = 11;
-pub(super) const ENOMEM: i32 = 12;
-pub(super) const EACCES: i32 = 13;
-pub(super) const EFAULT: i32 = 14;
-pub(super) const EEXIST: i32 = 17;
-pub(super) const ENODEV: i32 = 19;
-pub(super) const EINVAL: i32 = 22;
-pub(super) const ENOSYS: i32 = 38;
+pub(super) use crate::sys::{
+    E2BIG, EACCES, EAGAIN, EEXIST, EFAULT, EINTR, EINVAL, EIO, ENODEV, ENOENT, ENOSYS, ENXIO,
+    EPERM, MADV_POPULATE_READ, errno_to_platform_error,
+};
 
-pub(super) const PROT_NONE: usize = 0x0;
-pub(super) const PROT_READ: c_int = 0x1;
-pub(super) const PROT_WRITE: c_int = 0x2;
-pub(super) const MAP_SHARED: c_int = 0x01;
-pub(super) const MAP_PRIVATE: c_int = 0x02;
-pub(super) const MAP_ANONYMOUS: c_int = 0x20;
+pub(super) const PROT_NONE: usize = mm::PROT_NONE as usize;
+pub(super) const PROT_READ: c_int = mm::PROT_READ as c_int;
+pub(super) const PROT_WRITE: c_int = mm::PROT_WRITE as c_int;
+pub(super) const MAP_SHARED: c_int = mm::MAP_SHARED as c_int;
+pub(super) const MAP_PRIVATE: c_int = mm::MAP_PRIVATE as c_int;
+pub(super) const MAP_ANONYMOUS: c_int = mm::MAP_ANONYMOUS as c_int;
 pub(super) const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
-pub(super) const MADV_POPULATE_READ: usize = 22;
 
 // ---------------------------------------------------------------------------
 // KVM UAPI constants (verified against `/usr/include/linux/kvm.h` & `asm/kvm.h`)
@@ -224,16 +214,6 @@ unsafe extern "C" {
 #[inline]
 pub(super) fn last_errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
-#[inline]
-pub(super) fn errno_to_platform_error(errno: i32) -> PlatformError {
-    match errno {
-        ENOMEM => PlatformError::OutOfMemory,
-        EINVAL => PlatformError::InvalidArgument,
-        ENOSYS => PlatformError::Unsupported,
-        other => PlatformError::Backend(other),
-    }
 }
 
 #[inline]

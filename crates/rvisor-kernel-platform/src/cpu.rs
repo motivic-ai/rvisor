@@ -17,12 +17,12 @@ mod imp {
 
     use crate::sys;
 
-    const AT_HWCAP: u64 = 16;
-    const AT_HWCAP2: u64 = 26;
+    const AT_HWCAP: u64 = sys::AT_HWCAP as u64;
+    const AT_HWCAP2: u64 = sys::AT_HWCAP2 as u64;
     const HWCAP_CPUID: u64 = 1 << 11;
     const HWCAP_PACA: u64 = 1 << 30;
     const PR_PAC_GET_ENABLED_KEYS: usize = 61;
-    const AT_PAGESZ: u64 = 6;
+    const AT_PAGESZ: u64 = sys::AT_PAGESZ as u64;
     const FALLBACK_PAGE_SIZE: u32 = 4096;
 
     unsafe extern "C" {
@@ -113,7 +113,7 @@ mod imp {
     /// Intel AMX `XTILE_DATA` (`XCR0` bit 18), which Linux omits from default
     /// task state until `arch_prctl(ARCH_REQ_XCOMP_PERM)` is requested.
     const XFEATURE_MASK_XTILE_DATA: u64 = 1 << 18;
-    const AT_PAGESZ: u64 = 6;
+    const AT_PAGESZ: u64 = crate::sys::AT_PAGESZ as u64;
     const FALLBACK_PAGE_SIZE: u32 = 4096;
     const EXT_LEAF7_EDX_INVARIANT_TSC: u32 = 1 << 8;
     const EXT_LEAF1_EDX_RDTSCP: u32 = 1 << 27;

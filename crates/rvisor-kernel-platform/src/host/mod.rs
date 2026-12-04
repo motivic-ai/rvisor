@@ -436,8 +436,7 @@ mod tests {
 
     use rvisor_kernel_core::Host;
 
-    const F_GETFD: usize = 1;
-    const FD_CLOEXEC: usize = 1;
+    use crate::sys::{F_GETFD, FD_CLOEXEC};
 
     static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

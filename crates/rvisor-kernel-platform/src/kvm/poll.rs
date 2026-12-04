@@ -8,15 +8,15 @@ use rvisor_kernel_core::PlatformError;
 use super::sys::{EINTR, errno_to_platform_error, last_errno};
 
 /// Descriptor is ready to read (`POLLIN`).
-pub const POLLIN: i16 = 0x0001;
+pub const POLLIN: i16 = crate::sys::POLLIN;
 /// Descriptor is ready to write without blocking (`POLLOUT`).
-pub const POLLOUT: i16 = 0x0004;
+pub const POLLOUT: i16 = crate::sys::POLLOUT;
 /// Error condition on the descriptor (`POLLERR`, returned in `revents`).
-pub const POLLERR: i16 = 0x0008;
+pub const POLLERR: i16 = crate::sys::POLLERR;
 /// Hang up on the descriptor (`POLLHUP`, returned in `revents`).
-pub const POLLHUP: i16 = 0x0010;
+pub const POLLHUP: i16 = crate::sys::POLLHUP;
 /// Invalid descriptor (`POLLNVAL`, returned in `revents`).
-pub const POLLNVAL: i16 = 0x0020;
+pub const POLLNVAL: i16 = crate::sys::POLLNVAL;
 
 #[repr(C)]
 struct RawPollFd {
