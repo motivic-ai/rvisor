@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_abi::mm::{MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
-use rvisor_kernel_abi::signal::{KernelSigAction, SIGKILL, SIGSET_SIZE, SIGUSR1, SigSet};
+use rvisor_kernel_abi::signal::{KernelSigAction, SIGKILL, SIGSET_SIZE, SIGUSR2, SigSet};
 use rvisor_kernel_core::{
     Access, Exit, GuestRange, MapSource, Platform, PlatformError, Prot, VcpuConfig, VcpuId,
 };
@@ -1185,23 +1185,23 @@ fn poll_in_positive_timeout_expires_and_retries_past_eintr() {
     use core::sync::atomic::AtomicU32;
     use std::time::Duration;
 
-    static SIGUSR1_HITS: AtomicU32 = AtomicU32::new(0);
+    static SIGUSR2_HITS: AtomicU32 = AtomicU32::new(0);
 
-    extern "C" fn sigusr1_noop(_sig: c_int) {
-        SIGUSR1_HITS.fetch_add(1, Ordering::Relaxed);
+    extern "C" fn sigusr2_noop(_sig: c_int) {
+        SIGUSR2_HITS.fetch_add(1, Ordering::Relaxed);
     }
 
-    struct SigUsr1Guard {
+    struct SigUsr2Guard {
         old: KernelSigAction,
     }
 
-    impl Drop for SigUsr1Guard {
+    impl Drop for SigUsr2Guard {
         fn drop(&mut self) {
             // SAFETY: Restores the exact `KernelSigAction` saved when installing our handler.
             let _ = unsafe {
                 sys::syscall4(
                     sys::SYS_RT_SIGACTION,
-                    SIGUSR1 as usize,
+                    SIGUSR2 as usize,
                     (&raw const self.old) as usize,
                     0,
                     SIGSET_SIZE,
@@ -1214,10 +1214,11 @@ fn poll_in_positive_timeout_expires_and_retries_past_eintr() {
     // 1. Positive timeout on an unreadable eventfd expires and returns false.
     assert!(!poll_in(efd.as_raw_fd(), 5_000_000));
 
-    // 2. Install a temporary no-op SIGUSR1 handler without SA_RESTART so `ppoll`
+    // 2. Install a temporary no-op SIGUSR2 handler without SA_RESTART so `ppoll`
     //    returns EINTR, and verify `poll_in` retries and observes the subsequent write.
+    //    (SIGUSR1 is owned by `kvm::arm64::machine::ensure_kick_signal_handler`.)
     let new_act = KernelSigAction {
-        handler: sigusr1_noop as *const () as usize as u64,
+        handler: sigusr2_noop as *const () as usize as u64,
         flags: 0,
         restorer: 0,
         mask: SigSet::EMPTY,
@@ -1229,20 +1230,20 @@ fn poll_in_positive_timeout_expires_and_retries_past_eintr() {
         mask: SigSet::EMPTY,
     };
     // SAFETY: `new_act` and `old_act` match the Linux arm64 `struct sigaction` ABI
-    // (`SIGSET_SIZE == 8`) and `sigusr1_noop` performs only an async-signal-safe atomic add.
+    // (`SIGSET_SIZE == 8`) and `sigusr2_noop` performs only an async-signal-safe atomic add.
     sys::decode_ret(unsafe {
         sys::syscall4(
             sys::SYS_RT_SIGACTION,
-            SIGUSR1 as usize,
+            SIGUSR2 as usize,
             (&raw const new_act) as usize,
             (&raw mut old_act) as usize,
             SIGSET_SIZE,
         )
     })
-    .expect("install temporary SIGUSR1 handler");
-    let _sig_guard = SigUsr1Guard { old: old_act };
+    .expect("install temporary SIGUSR2 handler");
+    let _sig_guard = SigUsr2Guard { old: old_act };
 
-    let before_hits = SIGUSR1_HITS.load(Ordering::Relaxed);
+    let before_hits = SIGUSR2_HITS.load(Ordering::Relaxed);
     let tgid = sys::getpid();
     let tid = sys::gettid();
     let efd_raw = efd.as_raw_fd();
@@ -1250,7 +1251,7 @@ fn poll_in_positive_timeout_expires_and_retries_past_eintr() {
     let readable = std::thread::scope(|s| {
         s.spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            sys::tgkill(tgid, tid, SIGUSR1).expect("tgkill SIGUSR1");
+            sys::tgkill(tgid, tid, SIGUSR2).expect("tgkill SIGUSR2");
             std::thread::sleep(Duration::from_millis(10));
             let one: u64 = 1;
             sys::write_all(efd_raw, &one.to_ne_bytes()).expect("write eventfd");
@@ -1260,7 +1261,7 @@ fn poll_in_positive_timeout_expires_and_retries_past_eintr() {
 
     assert!(readable, "poll_in must retry past EINTR and observe POLLIN");
     assert!(
-        SIGUSR1_HITS.load(Ordering::Relaxed) > before_hits,
-        "SIGUSR1 handler must have fired during poll_in"
+        SIGUSR2_HITS.load(Ordering::Relaxed) > before_hits,
+        "SIGUSR2 handler must have fired during poll_in"
     );
 }
