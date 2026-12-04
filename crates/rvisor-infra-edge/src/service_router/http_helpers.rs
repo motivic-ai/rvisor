@@ -513,6 +513,7 @@ pub(super) fn build_upstream_request(
         if let Ok(uri) = path_and_query.parse::<Uri>() {
             parts.uri = uri;
         }
+        strip_h1_hop_by_hop_request_headers(&mut parts.headers, is_ws_upgrade);
         if !parts.headers.contains_key(header::HOST) {
             let host_str = effective_host
                 .clone()
@@ -521,7 +522,6 @@ pub(super) fn build_upstream_request(
                 parts.headers.insert(header::HOST, hv);
             }
         }
-        strip_h1_hop_by_hop_request_headers(&mut parts.headers, is_ws_upgrade);
     }
 
     // Reuse `proxy_tier::inject_client_ip_headers` for anti-spoofing XFF + RFC 7239 Forwarded!

@@ -74,7 +74,7 @@ impl UpstreamPool {
     /// (for example after `reconcile_replica_pool` removes scaled-down or replaced replicas).
     pub(super) fn sync_with_pool(&self, pool: &ServicePool) {
         let topo_gen = pool.topology_generation();
-        if self.last_reconciled_gen.load(Ordering::Acquire) == topo_gen {
+        if self.last_reconciled_gen.load(Ordering::Acquire) >= topo_gen {
             return;
         }
         let live: HashSet<ReplicaKey> = pool
@@ -86,7 +86,8 @@ impl UpstreamPool {
             let mut map = self.slots.write().unwrap();
             map.retain(|k, _| live.contains(k));
         }
-        self.last_reconciled_gen.store(topo_gen, Ordering::Release);
+        self.last_reconciled_gen
+            .fetch_max(topo_gen, Ordering::Release);
     }
 
     #[cfg(test)]
