@@ -31,8 +31,8 @@ use crate::proto::MAX_VOLUME_RELAY_PAYLOAD;
 const VOLUME_FRAME_MAGIC: [u8; 4] = *b"RVVM";
 
 /// Supported `RVVM` wire protocol version range.
-const MIN_VOLUME_PROTO_VERSION: u16 = 4;
-const MAX_VOLUME_PROTO_VERSION: u16 = 4;
+const MIN_VOLUME_PROTO_VERSION: u16 = 5;
+const MAX_VOLUME_PROTO_VERSION: u16 = 5;
 
 /// Fixed 20-byte `VolumeFrameHeader` size (`magic(4) + version(2) + msg_type(2) + len(4) + corr(8)`).
 const VOLUME_FRAME_HEADER_LEN: usize = 20;

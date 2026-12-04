@@ -45,7 +45,6 @@ use crate::runtime::{
     abandon_gpu_broker, ensure_host_initialized, monotonic_nanos, now_unix_ms,
 };
 use crate::services::NicSource;
-use crate::snapshot::connect_pager_blob_store;
 use crate::tty::TtySize;
 use crate::volume::connect_volume_pager;
 
@@ -857,21 +856,41 @@ fn start_sandbox_from_blob_dir<F>(
 where
     F: FnMut(ResolvedColdBoot, SandboxFsConfig) -> Result<RunningSandbox, WardenError>,
 {
-    let volume_pager = match &args.pager_socket {
-        Some(socket) if !args.volumes.is_empty() => Some(connect_volume_pager(req.job_id, socket)?),
-        _ => None,
-    };
-    let base_store: Arc<dyn BlobStore> = match (&volume_pager, &args.pager_socket) {
-        (Some(pager), _) => pager.clone(),
-        (None, Some(socket)) => connect_pager_blob_store(req.job_id, socket)?,
-        (None, None) => Arc::new(LocalDirStore::open(&args.blob_dir)?),
+    let pager = args
+        .pager_socket
+        .as_deref()
+        .map(|socket| connect_volume_pager(req.job_id, socket))
+        .transpose()?;
+    let base_store: Arc<dyn BlobStore> = match &pager {
+        Some(pager) => pager.clone(),
+        None => Arc::new(LocalDirStore::open(&args.blob_dir)?),
     };
     let store = crate::rootfs::layer_export_store(base_store, args.export_blob_dir.as_deref())?;
     let (boot, options) = resolve_cold_boot_from_store(&store, &req.spec_blob)?;
+    if !args.volumes.is_empty() && !options.volume_mounts.is_empty() {
+        return Err(WardenError::Cli(
+            "the cold-boot spec sets `volume_mounts`, which cannot be combined with `--volume`"
+                .into(),
+        ));
+    }
     if options.export_root && !args.volumes.is_empty() {
         return Err(WardenError::Cli(
             "the cold-boot spec asks for a root export, which cannot be combined with `--volume`"
                 .into(),
+        ));
+    }
+    if options.export_root && !options.volume_mounts.is_empty() {
+        return Err(WardenError::Cli(
+            "the cold-boot spec asks for a root export, which cannot be combined with `volume_mounts`"
+                .into(),
+        ));
+    }
+    if !options.volume_mounts.is_empty()
+        && args.export_root.is_some()
+        && !args.export_root_from_job_dir
+    {
+        return Err(WardenError::Cli(
+            "`--export-root` cannot be combined with cold-boot spec `volume_mounts`".into(),
         ));
     }
     if options.export_root && args.export_root.is_none() {
@@ -880,6 +899,20 @@ where
                 .into(),
         ));
     }
+    let volume_mounts = if !options.volume_mounts.is_empty() {
+        options.volume_mounts
+    } else {
+        args.volumes.clone()
+    };
+    let volume_pager = if volume_mounts.is_empty() {
+        None
+    } else {
+        Some(pager.ok_or_else(|| {
+            WardenError::Volume(
+                "cold-boot spec `volume_mounts` requires `--pager-socket <path>`".into(),
+            )
+        })?)
+    };
     let fs = SandboxFsConfig {
         nic: nic.clone(),
         data_socket: args.data_socket.clone(),
@@ -888,7 +921,7 @@ where
         guest_cgroup_dir: HostCgroupBridge::discover_guest_dir(args.guest_cgroup.as_deref()),
         export_root_at_exit: options.export_root,
         cwd: options.cwd,
-        volume_mounts: args.volumes.clone(),
+        volume_mounts,
         volume_pager,
         volume_placement_epoch: req.epoch,
         ..SandboxFsConfig::for_job(req.job_id).with_tty(boot.tty)

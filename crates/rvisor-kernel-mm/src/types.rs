@@ -349,6 +349,10 @@ pub struct VmaOrigin {
     pub mount: Handle<Mount>,
     pub dentry: Handle<Dentry>,
     pub deleted: bool,
+    /// Additive offset bias applied when formatting `/proc/<pid>/maps` so a restored
+    /// private non-image file mapping (whose lazy snapshot backing starts at offset 0)
+    /// still reports its original file offset and advances accurately on split.
+    pub offset_bias: u64,
 }
 
 impl VmaOrigin {
@@ -367,6 +371,7 @@ impl VmaOrigin {
             mount,
             dentry,
             deleted,
+            offset_bias: 0,
         }
     }
 

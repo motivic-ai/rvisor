@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 use rvisor_infra_svid::{MtlsClientStream, MtlsServerStream, MtlsTransportError};
 use rvisor_protocol::{
-    Attempt, BlobId, Digest, ExitRecord, JobCreateRequest, JobId, LeaderTerm, PlacementEpoch,
-    PlacementKind, PlacementRecord, ShardId, TenantId, WireError, WorkerId,
+    Attempt, BlobId, Digest, ExitRecord, JobCreateRequest, JobId, JobTier, LeaderTerm,
+    PlacementEpoch, PlacementKind, PlacementRecord, PreemptionOutcome, ShardId, TenantId,
+    WireError, WorkerId,
 };
 
 use crate::error::LogError;
@@ -823,54 +824,83 @@ impl SharedShardLog {
 
         // Phase 1: Stage and validate all queued writes under a short `state` lock without
         // mutating committed in-memory state.
-        let (mut staged_results, records) = {
+        enum StagedDeps {
+            Single(bool),
+            Batch(Vec<bool>),
+        }
+        let (mut staged_results, staged_deps, records) = {
             let state = self.lock_state();
             let mut staged = StagedBatch::new(&state.log);
             let mut results = Vec::with_capacity(batch.len());
+            let mut deps = Vec::with_capacity(batch.len());
 
             for (id, op) in batch {
-                let out = match op {
+                let (out, dep) = match op {
                     WriteOp::Create {
                         leader_term,
                         request,
                         now_unix_ms,
-                    } => WriteOutput::Create(
-                        staged
-                            .stage_create(leader_term, request, now_unix_ms)
-                            .map(|(outcome, _)| outcome),
-                    ),
+                    } => {
+                        let saw_staged = staged.has_records();
+                        (
+                            WriteOutput::Create(
+                                staged
+                                    .stage_create(leader_term, request, now_unix_ms)
+                                    .map(|(outcome, _)| outcome),
+                            ),
+                            StagedDeps::Single(saw_staged),
+                        )
+                    }
                     WriteOp::Placement {
                         leader_term,
                         record,
-                    } => WriteOutput::Placement(
-                        staged
-                            .stage_placement(leader_term, record)
-                            .map(|(outcome, _)| outcome),
-                    ),
+                    } => {
+                        let saw_staged = staged.has_records();
+                        (
+                            WriteOutput::Placement(
+                                staged
+                                    .stage_placement(leader_term, record)
+                                    .map(|(outcome, _)| outcome),
+                            ),
+                            StagedDeps::Single(saw_staged),
+                        )
+                    }
                     WriteOp::PlacementBatch { items } => {
                         let mut outs = Vec::with_capacity(items.len());
+                        let mut item_deps = Vec::with_capacity(items.len());
                         for (leader_term, record) in items {
+                            item_deps.push(staged.has_records());
                             outs.push(
                                 staged
                                     .stage_placement(leader_term, record)
                                     .map(|(outcome, _)| outcome),
                             );
                         }
-                        WriteOutput::PlacementBatch(outs)
+                        (
+                            WriteOutput::PlacementBatch(outs),
+                            StagedDeps::Batch(item_deps),
+                        )
                     }
                     WriteOp::Exit {
                         leader_term,
                         record,
                         result,
-                    } => WriteOutput::Exit(
-                        staged
-                            .stage_exit_with_result(leader_term, record, result)
-                            .map(|(outcome, _)| outcome),
-                    ),
+                    } => {
+                        let saw_staged = staged.has_records();
+                        (
+                            WriteOutput::Exit(
+                                staged
+                                    .stage_exit_with_result(leader_term, record, result)
+                                    .map(|(outcome, _)| outcome),
+                            ),
+                            StagedDeps::Single(saw_staged),
+                        )
+                    }
                 };
                 results.push((id, out));
+                deps.push(dep);
             }
-            (results, staged.into_records())
+            (results, deps, staged.into_records())
         };
 
         // Phase 2: Persist all staged WAL records in one write + single `fdatasync`
@@ -894,20 +924,30 @@ impl SharedShardLog {
             }
             if let Err(io_err) = wal_res {
                 leader_guard.set_wal_touched(false);
-                for (_, out) in &mut staged_results {
-                    match out {
-                        WriteOutput::Create(res @ Ok(_)) => *res = Err(clone_wal_io_error(&io_err)),
-                        WriteOutput::Placement(res @ Ok(_)) => {
-                            *res = Err(clone_wal_io_error(&io_err))
+                for ((_, out), dep) in staged_results.iter_mut().zip(staged_deps) {
+                    match (out, dep) {
+                        (WriteOutput::Create(res), StagedDeps::Single(saw_staged))
+                            if res.is_ok() || saw_staged =>
+                        {
+                            *res = Err(clone_wal_io_error(&io_err));
                         }
-                        WriteOutput::PlacementBatch(items) => {
-                            for item in items {
-                                if item.is_ok() {
+                        (WriteOutput::Placement(res), StagedDeps::Single(saw_staged))
+                            if res.is_ok() || saw_staged =>
+                        {
+                            *res = Err(clone_wal_io_error(&io_err));
+                        }
+                        (WriteOutput::PlacementBatch(items), StagedDeps::Batch(item_deps)) => {
+                            for (item, saw_staged) in items.iter_mut().zip(item_deps) {
+                                if item.is_ok() || saw_staged {
                                     *item = Err(clone_wal_io_error(&io_err));
                                 }
                             }
                         }
-                        WriteOutput::Exit(res @ Ok(_)) => *res = Err(clone_wal_io_error(&io_err)),
+                        (WriteOutput::Exit(res), StagedDeps::Single(saw_staged))
+                            if res.is_ok() || saw_staged =>
+                        {
+                            *res = Err(clone_wal_io_error(&io_err));
+                        }
                         _ => {}
                     }
                 }
@@ -1340,6 +1380,18 @@ impl SharedShardLog {
                 job_id: entry.job_id,
                 tenant_id: entry.create_request.tenant_id,
                 runtime: entry.create_request.runtime,
+                tier: entry
+                    .create_request
+                    .flags
+                    .tier()
+                    .unwrap_or(JobTier::OnDemand),
+                preemption_outcome: entry
+                    .create_request
+                    .flags
+                    .preemption_outcome()
+                    .unwrap_or(PreemptionOutcome::Move),
+                cpu_millis: entry.create_request.cpu_millis,
+                memory_mib: entry.create_request.memory_mib,
                 state,
                 worker_id,
                 attempt,
@@ -2295,6 +2347,18 @@ impl ReplicatedLogService {
                             job_id: entry.job_id,
                             tenant_id: entry.create_request.tenant_id,
                             runtime: entry.create_request.runtime,
+                            tier: entry
+                                .create_request
+                                .flags
+                                .tier()
+                                .unwrap_or(rvisor_protocol::JobTier::OnDemand),
+                            preemption_outcome: entry
+                                .create_request
+                                .flags
+                                .preemption_outcome()
+                                .unwrap_or(rvisor_protocol::PreemptionOutcome::Move),
+                            cpu_millis: entry.create_request.cpu_millis,
+                            memory_mib: entry.create_request.memory_mib,
                             state,
                             worker_id,
                             attempt,
@@ -3719,6 +3783,178 @@ mod group_commit_tests {
         drop(shared);
         let reopened = SharedShardLog::new(open_durable_shard_log(&dir));
         assert_eq!(reopened.list_jobs().len(), 2);
+    }
+
+    #[test]
+    fn failed_group_write_converts_errors_derived_from_rolled_back_staged_state_to_io_error() {
+        let dir = TempWalDir::new("failed-staged-err");
+        let shared = SharedShardLog::new(open_durable_shard_log(&dir));
+        let _ = shared
+            .advance_leader_term(LeaderTerm(2))
+            .expect("advance to term 2");
+
+        let job_id = shared
+            .append_create(Some(LeaderTerm(2)), make_create(1), 100)
+            .expect("seed job")
+            .job_id;
+        shared
+            .append_placement(
+                LeaderTerm(2),
+                PlacementRecord {
+                    record_version: RECORD_VERSION,
+                    kind: PlacementKind::Assigned,
+                    job_id,
+                    attempt: Attempt(1),
+                    epoch: PlacementEpoch(1),
+                    worker_id: 1,
+                    placed_at_unix_ms: 101,
+                    network_id: 0,
+                    egress_block: 0,
+                },
+            )
+            .expect("seed epoch-1 placement");
+
+        let enter = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let enter_hook = Arc::clone(&enter);
+        let release_hook = Arc::clone(&release);
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+
+        shared.set_wal_sync_hook(Some(Arc::new(move || {
+            match sync_calls_hook.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    enter_hook.wait();
+                    release_hook.wait();
+                    Ok(())
+                }
+                1 => Err(std::io::Error::other("injected sync failure")),
+                _ => Ok(()),
+            }
+        })));
+
+        // Sync 0 holds the group-commit leader while we enqueue the failing group in strict order.
+        let leader_log = shared.clone();
+        let leader = std::thread::spawn(move || {
+            leader_log
+                .append_create(Some(LeaderTerm(2)), make_create(2), 102)
+                .expect("leader create succeeds")
+        });
+        enter.wait();
+
+        // 1. Pre-staged validation error (no WAL record staged yet): must stay StaleLeaderTerm.
+        let stale_term_log = shared.clone();
+        let stale_term_op = std::thread::spawn(move || {
+            stale_term_log.append_exit(
+                LeaderTerm(1),
+                ExitRecord {
+                    record_version: RECORD_VERSION,
+                    job_id,
+                    reason: ExitReason::Exited,
+                    worker_id: 1,
+                    epoch: PlacementEpoch(1),
+                    attempt: Attempt(1),
+                    exit_code: 0,
+                    exited_at_unix_ms: 103,
+                    cpu_usec_total: 0,
+                    mem_byte_ms_total: 0,
+                },
+            )
+        });
+        shared.wait_for_queued_writes(1);
+
+        // 2. Epoch-2 placement (stages a WAL record, later rolled back on sync failure).
+        let placement_log = shared.clone();
+        let placement_op = std::thread::spawn(move || {
+            placement_log.append_placement(
+                LeaderTerm(2),
+                PlacementRecord {
+                    record_version: RECORD_VERSION,
+                    kind: PlacementKind::Assigned,
+                    job_id,
+                    attempt: Attempt(2),
+                    epoch: PlacementEpoch(2),
+                    worker_id: 2,
+                    placed_at_unix_ms: 104,
+                    network_id: 0,
+                    egress_block: 0,
+                },
+            )
+        });
+        shared.wait_for_queued_writes(2);
+
+        // 3. Valid epoch-1 exit staged AFTER the epoch-2 placement: Phase 1 saw StaleExit
+        // against staged epoch 2, so on rollback it MUST become Io, not StaleExit.
+        let exit_record = ExitRecord {
+            record_version: RECORD_VERSION,
+            job_id,
+            reason: ExitReason::Exited,
+            worker_id: 1,
+            epoch: PlacementEpoch(1),
+            attempt: Attempt(1),
+            exit_code: 0,
+            exited_at_unix_ms: 105,
+            cpu_usec_total: 0,
+            mem_byte_ms_total: 0,
+        };
+        let exit_log = shared.clone();
+        let exit_op = std::thread::spawn(move || exit_log.append_exit(LeaderTerm(2), exit_record));
+        shared.wait_for_queued_writes(3);
+
+        // 4. PlacementBatch whose item fails against earlier staged state also becomes Io.
+        let batch_log = shared.clone();
+        let batch_op = std::thread::spawn(move || {
+            batch_log.append_placements(vec![(
+                LeaderTerm(2),
+                PlacementRecord {
+                    record_version: RECORD_VERSION,
+                    kind: PlacementKind::Assigned,
+                    job_id,
+                    attempt: Attempt(2),
+                    epoch: PlacementEpoch(1),
+                    worker_id: 1,
+                    placed_at_unix_ms: 106,
+                    network_id: 0,
+                    egress_block: 0,
+                },
+            )])
+        });
+        shared.wait_for_queued_writes(4);
+
+        release.wait();
+        let _ = leader.join().expect("leader join");
+
+        let stale_term_res = stale_term_op.join().expect("stale_term join");
+        assert!(
+            matches!(stale_term_res, Err(LogError::StaleLeaderTerm { .. })),
+            "pre-staged validation error must remain StaleLeaderTerm, got {stale_term_res:?}"
+        );
+        let placement_res = placement_op.join().expect("placement join");
+        assert!(
+            matches!(placement_res, Err(LogError::Io(_))),
+            "staged placement must return Io on sync failure, got {placement_res:?}"
+        );
+        let exit_res = exit_op.join().expect("exit join");
+        assert!(
+            matches!(exit_res, Err(LogError::Io(_))),
+            "exit evaluated against rolled-back epoch-2 placement must return Io (not StaleExit), got {exit_res:?}"
+        );
+        let batch_res = batch_op.join().expect("batch join");
+        assert_eq!(batch_res.len(), 1);
+        assert!(
+            matches!(batch_res[0], Err(LogError::Io(_))),
+            "batch item evaluated against rolled-back staged state must return Io, got {:?}",
+            batch_res[0]
+        );
+
+        // Committed placement is still epoch 1, so retrying the epoch-1 exit succeeds cleanly.
+        assert_eq!(
+            shared.placement(job_id).map(|p| p.epoch),
+            Some(PlacementEpoch(1))
+        );
+        shared
+            .append_exit(LeaderTerm(2), exit_record)
+            .expect("retry of valid epoch-1 exit must succeed after rollback");
     }
 
     #[test]

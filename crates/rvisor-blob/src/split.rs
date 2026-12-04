@@ -32,6 +32,79 @@ pub struct BlobSlice {
     pub len: u32,
 }
 
+/// Compact contiguous byte slice referencing a blob by index into [`PackedRuns::blobs`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct CompactBlobSlice {
+    pub blob_index: u32,
+    pub offset: u32,
+    pub len: u32,
+}
+
+/// Compact, flat representation of packed runs produced by [`ExtentPacker::finish_packed`].
+///
+/// Stores all data [`BlobId`]s in `blobs`, all slices contiguously in a single flat `slices`
+/// vector, and `(start, len)` ranges per run in `run_ranges`, avoiding one heap allocation per
+/// pushed run.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PackedRuns {
+    blobs: Vec<BlobId>,
+    slices: Vec<CompactBlobSlice>,
+    run_ranges: Vec<(u32, u32)>,
+}
+
+impl PackedRuns {
+    /// Return the number of pushed runs (including empty runs).
+    pub fn len(&self) -> usize {
+        self.run_ranges.len()
+    }
+
+    /// Return `true` if no runs were pushed.
+    pub fn is_empty(&self) -> bool {
+        self.run_ranges.is_empty()
+    }
+
+    /// Return the ordered list of data [`BlobId`]s written by the packer.
+    pub fn blobs(&self) -> &[BlobId] {
+        &self.blobs
+    }
+
+    /// Return the contiguous [`CompactBlobSlice`]s covering `run_index`.
+    ///
+    /// Panics if `run_index >= self.len()`.
+    pub fn run_slices(&self, run_index: usize) -> &[CompactBlobSlice] {
+        let (start, len) = self.run_ranges[run_index];
+        let start = start as usize;
+        let end = start + len as usize;
+        &self.slices[start..end]
+    }
+
+    /// Return the exact heap bytes owned by this structure's backing `Vec` allocations.
+    pub fn heap_bytes(&self) -> usize {
+        self.blobs.capacity() * std::mem::size_of::<BlobId>()
+            + self.slices.capacity() * std::mem::size_of::<CompactBlobSlice>()
+            + self.run_ranges.capacity() * std::mem::size_of::<(u32, u32)>()
+    }
+
+    /// Expand into the `Vec<Vec<BlobSlice>>` representation returned by [`ExtentPacker::finish`].
+    pub fn into_vec_of_vecs(self) -> Vec<Vec<BlobSlice>> {
+        let mut out = Vec::with_capacity(self.run_ranges.len());
+        for (start, len) in self.run_ranges {
+            let start = start as usize;
+            let end = start + len as usize;
+            let mut run = Vec::with_capacity(len as usize);
+            for s in &self.slices[start..end] {
+                run.push(BlobSlice {
+                    blob_id: self.blobs[s.blob_index as usize],
+                    offset: s.offset,
+                    len: s.len,
+                });
+            }
+            out.push(run);
+        }
+        out
+    }
+}
+
 fn validate_cap(cap: usize) -> Result<(), BlobError> {
     if cap == 0 || cap > u32::MAX as usize {
         return Err(BlobError::InvalidBlobCap(cap));
@@ -72,6 +145,35 @@ struct PendingEntry {
     len: u32,
 }
 
+fn push_run_slice(
+    slices: &mut Vec<CompactBlobSlice>,
+    run_ranges: &mut [(u32, u32)],
+    run_index: usize,
+    blob_index: u32,
+    offset: u32,
+    len: u32,
+) -> Result<(), BlobError> {
+    let slice_idx = u32::try_from(slices.len())
+        .map_err(|_| BlobError::InvalidFormat("packed slice count exceeds u32".into()))?;
+    let range = &mut run_ranges[run_index];
+    if range.1 == 0 {
+        range.0 = slice_idx;
+    } else {
+        debug_assert_eq!(range.0 + range.1, slice_idx);
+    }
+    let new_len = range
+        .1
+        .checked_add(1)
+        .ok_or_else(|| BlobError::InvalidFormat("packed run slice count exceeds u32".into()))?;
+    slices.push(CompactBlobSlice {
+        blob_index,
+        offset,
+        len,
+    });
+    range.1 = new_len;
+    Ok(())
+}
+
 /// Packs dirty byte runs into [`BlobClass::Data`](rvisor_protocol::BlobClass::Data) blobs of at
 /// most `cap` bytes, returning the [`BlobSlice`] mapping for every pushed run in order.
 ///
@@ -84,8 +186,9 @@ pub struct ExtentPacker<'a, S: BlobStore + ?Sized> {
     cap: usize,
     buf: Vec<u8>,
     pending: Vec<PendingEntry>,
-    runs: Vec<Vec<BlobSlice>>,
-    blobs_written: usize,
+    blobs: Vec<BlobId>,
+    slices: Vec<CompactBlobSlice>,
+    run_ranges: Vec<(u32, u32)>,
 }
 
 impl<'a, S: BlobStore + ?Sized> ExtentPacker<'a, S> {
@@ -97,8 +200,9 @@ impl<'a, S: BlobStore + ?Sized> ExtentPacker<'a, S> {
             cap,
             buf: Vec::new(),
             pending: Vec::new(),
-            runs: Vec::new(),
-            blobs_written: 0,
+            blobs: Vec::new(),
+            slices: Vec::new(),
+            run_ranges: Vec::new(),
         })
     }
 
@@ -114,16 +218,23 @@ impl<'a, S: BlobStore + ?Sized> ExtentPacker<'a, S> {
 
     /// Return the number of data blobs written so far.
     pub fn blobs_written(&self) -> usize {
-        self.blobs_written
+        self.blobs.len()
+    }
+
+    fn push_blob(&mut self, blob_id: BlobId) -> Result<u32, BlobError> {
+        let idx = u32::try_from(self.blobs.len())
+            .map_err(|_| BlobError::InvalidFormat("packed blob count exceeds u32".into()))?;
+        self.blobs.push(blob_id);
+        Ok(idx)
     }
 
     /// Append a dirty byte run to the packer, flushing full batches as needed.
     ///
-    /// Returns the zero-based run index corresponding to the entry in the vector returned by
-    /// [`ExtentPacker::finish`].
+    /// Returns the zero-based run index corresponding to the entry in the result returned by
+    /// [`ExtentPacker::finish`] or [`ExtentPacker::finish_packed`].
     pub fn push(&mut self, data: &[u8]) -> Result<usize, BlobError> {
-        let run_index = self.runs.len();
-        self.runs.push(Vec::new());
+        let run_index = self.run_ranges.len();
+        self.run_ranges.push((0, 0));
 
         if data.is_empty() {
             return Ok(run_index);
@@ -155,12 +266,15 @@ impl<'a, S: BlobStore + ?Sized> ExtentPacker<'a, S> {
         for chunk in data.chunks(self.cap) {
             if chunk.len() == self.cap {
                 let (blob_id, _meta) = self.store.put_data(chunk)?;
-                self.blobs_written += 1;
-                self.runs[run_index].push(BlobSlice {
-                    blob_id,
-                    offset: 0,
-                    len: chunk.len() as u32,
-                });
+                let blob_index = self.push_blob(blob_id)?;
+                push_run_slice(
+                    &mut self.slices,
+                    &mut self.run_ranges,
+                    run_index,
+                    blob_index,
+                    0,
+                    chunk.len() as u32,
+                )?;
             } else {
                 let offset = self.buf.len() as u32;
                 self.buf.extend_from_slice(chunk);
@@ -182,24 +296,37 @@ impl<'a, S: BlobStore + ?Sized> ExtentPacker<'a, S> {
         }
 
         let (blob_id, _meta) = self.store.put_data(&self.buf)?;
-        self.blobs_written += 1;
+        let blob_index = self.push_blob(blob_id)?;
 
         for entry in self.pending.drain(..) {
-            self.runs[entry.run_index].push(BlobSlice {
-                blob_id,
-                offset: entry.offset,
-                len: entry.len,
-            });
+            push_run_slice(
+                &mut self.slices,
+                &mut self.run_ranges,
+                entry.run_index,
+                blob_index,
+                entry.offset,
+                entry.len,
+            )?;
         }
         self.buf.clear();
         Ok(())
     }
 
+    /// Flush any remaining buffered bytes and return a compact [`PackedRuns`] mapping for every
+    /// run pushed into this packer, in push order.
+    pub fn finish_packed(mut self) -> Result<PackedRuns, BlobError> {
+        self.flush()?;
+        Ok(PackedRuns {
+            blobs: self.blobs,
+            slices: self.slices,
+            run_ranges: self.run_ranges,
+        })
+    }
+
     /// Flush any remaining buffered bytes and return the [`BlobSlice`] mapping for every run
     /// pushed into this packer, in push order.
-    pub fn finish(mut self) -> Result<Vec<Vec<BlobSlice>>, BlobError> {
-        self.flush()?;
-        Ok(self.runs)
+    pub fn finish(self) -> Result<Vec<Vec<BlobSlice>>, BlobError> {
+        Ok(self.finish_packed()?.into_vec_of_vecs())
     }
 }
 
@@ -889,4 +1016,90 @@ pub fn fetch_and_verify_warden_build<S: BlobStore + ?Sized>(
     }
 
     Ok((manifest, binary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiered::MemoryStore;
+
+    #[test]
+    fn finish_packed_empty_packer() {
+        let store = MemoryStore::new();
+        let packer = ExtentPacker::new(&store, 16).expect("valid cap");
+        let packed = packer.finish_packed().expect("finish_packed");
+        assert!(packed.is_empty());
+        assert_eq!(packed.len(), 0);
+        assert!(packed.blobs().is_empty());
+        assert_eq!(packed.heap_bytes(), 0);
+        assert!(packed.into_vec_of_vecs().is_empty());
+    }
+
+    #[test]
+    fn finish_packed_matches_finish_across_run_patterns() {
+        let cap = 16usize;
+        let exact_cap = vec![0xAAu8; cap];
+        let multi_exact = (0u8..(cap * 2) as u8).collect::<Vec<_>>();
+        let multi_rem_a = (0u8..(cap * 2 + 5) as u8).collect::<Vec<_>>();
+        let multi_rem_b = (0u8..(cap + 3) as u8).collect::<Vec<_>>();
+
+        let inputs: Vec<&[u8]> = vec![
+            b"",
+            b"hello",
+            b"world",
+            b"1234567890",
+            &exact_cap,
+            b"",
+            &multi_exact,
+            &multi_rem_a,
+            b"tail",
+            b"",
+            &multi_rem_b,
+        ];
+
+        let store_packed = MemoryStore::new();
+        let mut packer_packed = ExtentPacker::new(&store_packed, cap).expect("valid cap");
+        for (expected_idx, input) in inputs.iter().enumerate() {
+            let idx = packer_packed.push(input).expect("push packed");
+            assert_eq!(idx, expected_idx);
+        }
+        let packed = packer_packed.finish_packed().expect("finish_packed");
+
+        let store_legacy = MemoryStore::new();
+        let mut packer_legacy = ExtentPacker::new(&store_legacy, cap).expect("valid cap");
+        for input in &inputs {
+            packer_legacy.push(input).expect("push legacy");
+        }
+        let legacy = packer_legacy.finish().expect("finish");
+
+        assert!(!packed.is_empty());
+        assert_eq!(packed.len(), inputs.len());
+        assert_eq!(packed.len(), legacy.len());
+        assert!(packed.heap_bytes() > 0);
+
+        for (i, input) in inputs.iter().enumerate() {
+            let compact_slices = packed.run_slices(i);
+            let expanded: Vec<BlobSlice> = compact_slices
+                .iter()
+                .map(|s| BlobSlice {
+                    blob_id: packed.blobs()[s.blob_index as usize],
+                    offset: s.offset,
+                    len: s.len,
+                })
+                .collect();
+            assert_eq!(expanded, legacy[i], "run {i} slices mismatch");
+
+            let mut reconstructed = Vec::new();
+            for s in compact_slices {
+                let blob_id = packed.blobs()[s.blob_index as usize];
+                let raw = store_packed.get(&blob_id).expect("stored blob");
+                let start = s.offset as usize;
+                let end = start + s.len as usize;
+                reconstructed.extend_from_slice(&raw[start..end]);
+            }
+            assert_eq!(reconstructed.as_slice(), *input, "run {i} payload mismatch");
+        }
+
+        assert_eq!(packed.into_vec_of_vecs(), legacy);
+    }
 }

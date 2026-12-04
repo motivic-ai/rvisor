@@ -2215,7 +2215,9 @@ fn spawn_one_replica_slot(
     ) {
         Ok(res) => res,
         Err(RoutedCreateError::RequestExpired(_)) => return Ok(PendingSlotOutcome::SkipSlot),
-        Err(RoutedCreateError::Response(resp)) => return Err(resp),
+        Err(RoutedCreateError::ResumeMissingManifest(resp) | RoutedCreateError::Response(resp)) => {
+            return Err(resp);
+        }
     };
     if res
         .verified_dedup_status
@@ -5170,6 +5172,7 @@ mod tests {
             membership: None,
             spec_store: None,
             worker_rpc_timeout: Duration::from_secs(1),
+            worker_mtls: None,
             terminate_wait_timeout: Duration::from_secs(2),
             default_wait_timeout_ms: 1000,
             enable_batch_tier: false,

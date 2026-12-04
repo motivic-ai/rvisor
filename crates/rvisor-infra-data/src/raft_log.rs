@@ -111,6 +111,36 @@ impl DataRaftStateMachine {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_blob_store_for_test(
+        blob_store: Arc<dyn rvisor_blob::BlobStore>,
+        blob_spill_threshold: usize,
+    ) -> Self {
+        let cfg = DataServiceConfig {
+            region_name: "local".into(),
+            region_id: 1,
+            blob_spill_threshold,
+            ..DataServiceConfig::default()
+        };
+        let mut state = DataService::open(
+            cfg,
+            Arc::new(LocalWalDataLog::in_memory()),
+            blob_store,
+            Arc::new(ManualClock::new(0)),
+        )
+        .expect("in-memory state machine DataService init cannot fail");
+        let stopped = Arc::default();
+        state.actor_stop = Some(Arc::clone(&stopped));
+        Self {
+            state,
+            last_applied_index: 0,
+            last_applied_term: LeaderTerm(0),
+            applied_bytes: Arc::new(AtomicU64::new(0)),
+            stopped,
+            truncate_record: None,
+        }
+    }
+
     /// Highest Raft log index applied to this state machine (`0` if empty).
     pub fn last_applied_index(&self) -> u64 {
         self.last_applied_index
@@ -160,7 +190,11 @@ impl StateMachine for DataRaftStateMachine {
             payload
         };
         let new_term = (term > self.last_applied_term).then_some(term);
-        let response = match self.state.apply_wal_command(payload, new_term, None) {
+        let response = match self.state.apply_wal_command(
+            payload,
+            new_term,
+            crate::service::SessionReplayMode::Strict,
+        ) {
             Ok(()) => Vec::new(),
             Err(WalApplyError::Decode(err)) => {
                 let stop = self.stopped.get_or_init(|| {
@@ -531,9 +565,11 @@ impl RaftDataLog<RaftNode<DataRaftStateMachine>> {
                 && let Some(entry) = entries.into_iter().find(|e| e.index == idx)
             {
                 let scratch = DataService::in_memory();
-                if let Err(WalApplyError::Decode(err)) =
-                    scratch.apply_wal_command(&entry.payload, None, None)
-                {
+                if let Err(WalApplyError::Decode(err)) = scratch.apply_wal_command(
+                    &entry.payload,
+                    None,
+                    crate::service::SessionReplayMode::Strict,
+                ) {
                     return DataError::Draining(wal_decode_message(idx, &err));
                 }
             }

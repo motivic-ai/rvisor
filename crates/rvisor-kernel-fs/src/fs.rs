@@ -98,6 +98,12 @@ impl FsId {
     pub const fn raw(self) -> u64 {
         self.0
     }
+
+    /// Advance the global `FsId` generator past `id` so future fresh mounts cannot collide
+    /// with a device number restored from a snapshot.
+    pub fn reserve_at_least(id: Self) {
+        NEXT_FS_ID.fetch_max(id.0.saturating_add(1), Ordering::Relaxed);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,7 +1192,7 @@ impl<'a> PendingRenameGuard<'a> {
 /// A single mounted filesystem instance owning its own [`TableSet`]
 /// (`Table<Dentry>`, `Table<Inode>`, `Table<FrozenStr>`, and per-FS `ChainedHashTable`).
 pub struct Filesystem {
-    id: FsId,
+    id: AtomicU64,
     fs_type: &'static str,
     table_set: TableSet,
     next_ino: AtomicU64,
@@ -1357,7 +1363,7 @@ impl Filesystem {
         let has_backing_mutations = backing.as_ref().is_some_and(|b| b.has_backing_mutations());
 
         Ok(Arc::new(Self {
-            id: FsId::next(),
+            id: AtomicU64::new(FsId::next().raw()),
             fs_type: config.fs_type,
             table_set,
             next_ino: AtomicU64::new(2),
@@ -1399,7 +1405,22 @@ impl Filesystem {
 
     #[inline]
     pub fn id(&self) -> FsId {
-        self.id
+        FsId(self.id.load(Ordering::Relaxed))
+    }
+
+    /// Restore a persisted [`FsId`] (device number) onto this filesystem instance.
+    #[inline]
+    pub fn set_id(&self, id: FsId) {
+        self.id.store(id.raw(), Ordering::Relaxed);
+        FsId::reserve_at_least(id);
+    }
+
+    /// Advance the per-filesystem inode allocator past `max_ino` (used after snapshot
+    /// restore preserves explicit inode numbers).
+    #[inline]
+    pub fn advance_next_ino_past(&self, max_ino: u64) {
+        self.next_ino
+            .fetch_max(max_ino.saturating_add(1), Ordering::Relaxed);
     }
 
     #[inline]
@@ -2182,7 +2203,7 @@ impl Filesystem {
             .ok_or(Errno::ENOENT)?;
         let m = guard.read(&self.inode_meta);
         Ok(Stat {
-            dev: self.id.raw(),
+            dev: self.id().raw(),
             ino: m.ino,
             mode: m.mode,
             nlink: m.nlink,
