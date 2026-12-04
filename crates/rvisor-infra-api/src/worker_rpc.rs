@@ -334,39 +334,50 @@ pub(crate) fn open_exec_stream_on_worker(
     }
 }
 
+/// Result of polling one frame from an open exec stream connection.
+pub(crate) enum ExecStreamRead {
+    Event(WardenExecStreamEvent),
+    Timeout,
+    Eof,
+}
+
 /// Read the next [`WardenExecStreamEvent`] from an open exec stream connection.
-/// Returns `Ok(None)` on clean EOF or server shutdown.
+/// Returns [`ExecStreamRead::Timeout`] after one poll interval with no bytes so
+/// callers can check for downstream client disconnect, and [`ExecStreamRead::Eof`]
+/// on clean EOF or server shutdown.
 pub(crate) fn read_exec_stream_event(
     stream: &mut WorkerStream,
     stop: &AtomicBool,
-) -> Result<Option<WardenExecStreamEvent>, WorkerRpcError> {
+) -> Result<ExecStreamRead, WorkerRpcError> {
     stream
         .tcp_ref()
         .set_read_timeout(Some(SHUTDOWN_POLL_INTERVAL))?;
     let mut first = [0u8; 1];
     loop {
         if stop.load(Ordering::Acquire) {
-            return Ok(None);
+            return Ok(ExecStreamRead::Eof);
         }
         match stream.read(&mut first) {
-            Ok(0) => return Ok(None),
+            Ok(0) => return Ok(ExecStreamRead::Eof),
             Ok(_) => break,
             Err(e)
                 if e.kind() == ErrorKind::UnexpectedEof
                     && matches!(stream, WorkerStream::Mtls(_)) =>
             {
-                return Ok(None);
+                return Ok(ExecStreamRead::Eof);
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
-            Err(e) if is_reset(&e) => return Ok(None),
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Ok(ExecStreamRead::Timeout);
+            }
+            Err(e) if is_reset(&e) => return Ok(ExecStreamRead::Eof),
             Err(e) => return Err(WorkerRpcError::Io(e)),
         }
     }
     let deadline = Instant::now() + Duration::from_secs(30);
     let (_, msg) = read_worker_frame(stream, first[0], deadline, Some(stop))?;
     match msg {
-        WorkerMessage::ExecStreamEvent(ev) => Ok(Some(ev)),
+        WorkerMessage::ExecStreamEvent(ev) => Ok(ExecStreamRead::Event(ev)),
         other => Err(WorkerRpcError::Protocol(format!(
             "unexpected exec stream frame: {other:?}"
         ))),

@@ -173,6 +173,25 @@ fn run_mock_warden(sock_path: PathBuf, stop: Arc<AtomicBool>) -> thread::JoinHan
                         req_hdr.correlation_id,
                     );
                 }
+                WMsg::ExecSubscribe { exec_id: 999, .. } => {
+                    // Quiet stream: stay open without sending events until worker drops the UnixStream.
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let mut buf = [0u8; 1];
+                    while !stop.load(Ordering::Acquire) {
+                        match std::io::Read::read(&mut stream, &mut buf) {
+                            Ok(0) => break,
+                            Ok(_) => continue,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::TimedOut
+                                        | std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::Interrupted
+                                ) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
                 WMsg::ExecSubscribe { exec_id, .. } => {
                     let events = [
                         WardenExecStreamEvent::Chunk {
@@ -468,4 +487,68 @@ fn exec_handle_bridge_rejects_unauthorized_bare_and_stale_epoch() {
         run_req(bare_job, PlacementEpoch(2), true),
         WorkerExecHandleResult::Error { code: -95, .. }
     ));
+}
+
+#[test]
+fn exec_handle_subscribe_exits_promptly_when_peer_disconnects_on_quiet_stream() {
+    let dir = TempDir::new().expect("tempdir");
+    let sock_path = dir.path().join("warden-quiet.sock");
+    let stop = Arc::new(AtomicBool::new(false));
+    let warden = run_mock_warden(sock_path.clone(), Arc::clone(&stop));
+
+    let tmp = TestTempDir::new("rvisor-worker-exec-handle-quiet");
+    let shared = make_test_shared(
+        &tmp,
+        test_worker_state(30_000, 5_000),
+        Arc::new(LocalSnapshotBackend),
+        None,
+    );
+    let job_id = JobId::new(1, 99);
+    let epoch = PlacementEpoch(4);
+    register_sandbox(&shared, job_id, epoch, JobRuntime::Rvisor, sock_path);
+
+    let (mut client, server) = tcp_pair();
+    let writer = FrameWriter::with_protocol_version(server, PROTOCOL_VERSION);
+    let shared_bg = Arc::clone(&shared);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let bg = thread::spawn(move || {
+        let res = handle(
+            &shared_bg,
+            &writer,
+            10,
+            WorkerExecHandleRequest {
+                job_id,
+                epoch,
+                op: WorkerExecHandleOp::Subscribe {
+                    exec_id: 999,
+                    stdout_offset: 0,
+                    stderr_offset: 0,
+                },
+                auth: [0; 32],
+            },
+            true,
+        );
+        let _ = done_tx.send(res);
+    });
+
+    let (_, first) = read_worker_frame(&mut client).unwrap().unwrap();
+    assert_eq!(
+        first,
+        WorkerMessage::ExecHandleResponse(rvisor_protocol::WorkerExecHandleResponse {
+            job_id,
+            result: WorkerExecHandleResult::Subscribed,
+        })
+    );
+
+    // Close the client while the mock warden emits no events; run_subscribe must
+    // detect the peer disconnect on FrameRead::Timeout and return promptly.
+    drop(client);
+    let res = done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("run_subscribe should exit promptly when peer disconnects on quiet stream");
+    res.expect("handle subscribe clean exit");
+    bg.join().unwrap();
+
+    stop.store(true, Ordering::Release);
+    warden.join().unwrap();
 }

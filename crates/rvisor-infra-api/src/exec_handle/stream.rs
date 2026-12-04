@@ -3,6 +3,7 @@
 use std::io::{self, ErrorKind, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use rvisor_protocol::{
     WardenExecState, WardenExecStreamEvent, WardenExecStreamKind, WorkerExecHandleOp,
@@ -14,7 +15,11 @@ use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
 use crate::routes::ApiState;
 use crate::tenancy::AuthIdentity;
-use crate::worker_rpc::{WorkerStream, open_exec_stream_on_worker, read_exec_stream_event};
+use crate::worker_rpc::{
+    ExecStreamRead, WorkerStream, open_exec_stream_on_worker, read_exec_stream_event,
+};
+
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 use super::parse::parse_stream_query;
 use super::{map_rpc_error, map_warden_error, parse_ids, unexpected_result_response};
@@ -77,13 +82,21 @@ pub(super) fn handle_stream(
 /// Relay every [`WardenExecStreamEvent`] from the worker as an HTTP/1.1 chunked
 /// NDJSON line until `Done`, worker EOF, client disconnect, or server shutdown.
 pub(crate) fn relay_stream(mut relay: ExecStreamRelay, mut client: TcpStream, stop: &AtomicBool) {
+    let _ = client.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
         let ev = match read_exec_stream_event(&mut relay.worker, stop) {
-            Ok(Some(ev)) => ev,
-            Ok(None) | Err(_) => break,
+            Ok(ExecStreamRead::Event(ev)) => ev,
+            Ok(ExecStreamRead::Timeout) => {
+                if client_disconnected(&client) {
+                    return;
+                }
+                continue;
+            }
+            Ok(ExecStreamRead::Eof) => break,
+            Err(_) => return,
         };
         let is_done = matches!(ev, WardenExecStreamEvent::Done { .. });
         let mut line = format_stream_event_json(&ev);
@@ -97,6 +110,28 @@ pub(crate) fn relay_stream(mut relay: ExecStreamRelay, mut client: TcpStream, st
     }
     let _ = write_all_retry(&mut client, b"0\r\n\r\n");
     let _ = client.flush();
+}
+
+fn client_disconnected(client: &TcpStream) -> bool {
+    if client.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut probe = [0u8; 1];
+    let disconnected = match client.peek(&mut probe) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    };
+    let _ = client.set_nonblocking(false);
+    disconnected
 }
 
 pub(super) fn format_stream_event_json(ev: &WardenExecStreamEvent) -> String {

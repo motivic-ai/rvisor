@@ -32,6 +32,7 @@ const WAIT: Duration = Duration::from_secs(10);
 struct MockWorker {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    quiet_disconnected: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -42,6 +43,8 @@ impl MockWorker {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_c = Arc::clone(&stop);
+        let quiet_disconnected = Arc::new(AtomicBool::new(false));
+        let quiet_c = Arc::clone(&quiet_disconnected);
 
         let handle = thread::spawn(move || {
             let mut peers = Vec::new();
@@ -50,7 +53,10 @@ impl MockWorker {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let stop_peer = Arc::clone(&stop_c);
-                        peers.push(thread::spawn(move || serve_peer(stream, &stop_peer)));
+                        let quiet_peer = Arc::clone(&quiet_c);
+                        peers.push(thread::spawn(move || {
+                            serve_peer(stream, &stop_peer, &quiet_peer)
+                        }));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -66,6 +72,7 @@ impl MockWorker {
         Self {
             addr,
             stop,
+            quiet_disconnected,
             handle: Some(handle),
         }
     }
@@ -98,7 +105,7 @@ fn write_worker_frame(stream: &mut TcpStream, corr: u64, msg: &WorkerMessage) ->
     stream.write_all(&frame).is_ok() && stream.flush().is_ok()
 }
 
-fn serve_peer(mut stream: TcpStream, stop: &AtomicBool) {
+fn serve_peer(mut stream: TcpStream, stop: &AtomicBool, quiet_disconnected: &AtomicBool) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let deadline = Instant::now() + WAIT;
     let frame = loop {
@@ -206,6 +213,37 @@ fn serve_peer(mut stream: TcpStream, stop: &AtomicBool) {
                     });
                     let _ = write_worker_frame(&mut stream, corr, &reply);
                 }
+                WorkerExecHandleOp::Subscribe { exec_id: 202, .. } => {
+                    let ack = WorkerMessage::ExecHandleResponse(WorkerExecHandleResponse {
+                        job_id: req.job_id,
+                        result: WorkerExecHandleResult::Subscribed,
+                    });
+                    if !write_worker_frame(&mut stream, corr, &ack) {
+                        return;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let mut buf = [0u8; 1];
+                    while !stop.load(Ordering::Acquire) {
+                        match stream.read(&mut buf) {
+                            Ok(0) => {
+                                quiet_disconnected.store(true, Ordering::Release);
+                                return;
+                            }
+                            Ok(_) => continue,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::TimedOut
+                                        | ErrorKind::WouldBlock
+                                        | ErrorKind::Interrupted
+                                ) => {}
+                            Err(_) => {
+                                quiet_disconnected.store(true, Ordering::Release);
+                                return;
+                            }
+                        }
+                    }
+                }
                 WorkerExecHandleOp::Subscribe { exec_id, .. } => {
                     let ack = WorkerMessage::ExecHandleResponse(WorkerExecHandleResponse {
                         job_id: req.job_id,
@@ -254,7 +292,7 @@ struct Stack {
     _dir: TempDir,
     api: ApiServer,
     log: SharedShardLog,
-    _worker: MockWorker,
+    worker: MockWorker,
 }
 
 impl Stack {
@@ -289,7 +327,7 @@ impl Stack {
             _dir: dir,
             api,
             log,
-            _worker: worker,
+            worker,
         }
     }
 
@@ -654,4 +692,50 @@ fn exec_handle_enforces_cross_tenant_isolation_and_validates_signals() {
         assert_eq!(resp.status, 400, "{}", resp.body_text());
         assert!(resp.body_text().contains(r#""error":"invalid_signal""#));
     }
+}
+
+#[test]
+fn exec_handle_stream_disconnect_closes_worker_stream_on_quiet_exec() {
+    let stack = Stack::start(None);
+    let job_id = stack.create_ready_sandbox(None);
+
+    let mut client = TcpStream::connect(stack.addr()).expect("connect api");
+    client.set_read_timeout(Some(WAIT)).unwrap();
+    client.set_write_timeout(Some(WAIT)).unwrap();
+    let req = format!(
+        "GET /v1/sandboxes/{job_id}/exec/202/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+    client.write_all(req.as_bytes()).unwrap();
+    client.flush().unwrap();
+
+    // Read response headers (`200 OK`, `application/x-ndjson`) and then close
+    // the client socket while the mock worker emits zero events.
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = client.read(&mut byte).expect("read stream head");
+        assert!(n > 0, "unexpected EOF before headers");
+        head.push(byte[0]);
+    }
+    let head_str = String::from_utf8(head).unwrap();
+    assert!(head_str.starts_with("HTTP/1.1 200 OK"), "{head_str}");
+    assert!(
+        head_str
+            .to_ascii_lowercase()
+            .contains("application/x-ndjson"),
+        "{head_str}"
+    );
+
+    drop(client);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if stack.worker.quiet_disconnected.load(Ordering::Acquire) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "API relay_stream did not close worker stream promptly after quiet HTTP client disconnect"
+    );
 }

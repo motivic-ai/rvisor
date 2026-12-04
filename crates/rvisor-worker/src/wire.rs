@@ -88,6 +88,42 @@ impl<S: MtlsSocketRef> SharedMtlsStream<S> {
         let _ = self.raw_tcp.shutdown(Shutdown::Both);
     }
 
+    /// Non-blocking check whether the peer has closed or reset the connection.
+    /// Acquires the TLS mutex before temporarily switching the socket to
+    /// non-blocking mode so concurrent writers never observe `O_NONBLOCK`.
+    pub fn peer_disconnected(&self) -> bool {
+        let mut guard = self.tls.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(_nb) = NonBlockingGuard::enter(&self.raw_tcp) else {
+            return false;
+        };
+        let mut buf = [0u8; 1];
+        match self.raw_tcp.peek(&mut buf) {
+            Ok(0) => true,
+            Ok(_) => match guard.read(&mut buf) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    false
+                }
+                Err(_) => true,
+            },
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                false
+            }
+            Err(_) => true,
+        }
+    }
+
     /// Write `bytes` completely and flush the TLS stream under the TLS mutex.
     pub fn write_all_flushed(&self, bytes: &[u8]) -> io::Result<()> {
         let mut guard = self.tls.lock().unwrap_or_else(|e| e.into_inner());
@@ -242,6 +278,35 @@ impl FrameWriter {
             }
             FrameWriterTransport::MtlsClient(s) => s.shutdown(),
             FrameWriterTransport::MtlsServer(s) => s.shutdown(),
+        }
+    }
+
+    /// Non-blocking check whether the peer has closed or reset the underlying
+    /// connection without blocking on idle peers.
+    pub fn peer_disconnected(&self) -> bool {
+        match &self.transport {
+            FrameWriterTransport::Plain { stream, write_lock } => {
+                let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(_nb) = NonBlockingGuard::enter(stream) else {
+                    return false;
+                };
+                let mut buf = [0u8; 1];
+                match stream.peek(&mut buf) {
+                    Ok(0) => true,
+                    Ok(_) => false,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        false
+                    }
+                    Err(_) => true,
+                }
+            }
+            FrameWriterTransport::MtlsClient(s) => s.peer_disconnected(),
+            FrameWriterTransport::MtlsServer(s) => s.peer_disconnected(),
         }
     }
 

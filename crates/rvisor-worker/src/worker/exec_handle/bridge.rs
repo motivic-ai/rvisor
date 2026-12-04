@@ -273,11 +273,14 @@ pub(super) fn run_subscribe(
     )?;
 
     loop {
-        if shared.shutdown.load(Ordering::Acquire) {
+        if shared.shutdown.load(Ordering::Acquire) || writer.peer_disconnected() {
             return Ok(());
         }
         match reader.read_next(&mut stream) {
             Ok(FrameRead::Timeout) => {
+                if writer.peer_disconnected() {
+                    return Ok(());
+                }
                 if let Err(WorkerExecHandleResult::Error { code, message }) = check_placement() {
                     let done = WardenExecStreamEvent::Done {
                         exec_id,
