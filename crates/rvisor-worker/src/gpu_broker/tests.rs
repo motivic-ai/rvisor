@@ -24,6 +24,12 @@ fn sample_gpu(minor: u32, uuid: GpuUuid) -> NvidiaGpu {
         pci_subsystem_device_id: None,
         vram_bytes: Some(80 * 1024 * 1024 * 1024),
         rm_gpu_id: Some(0x100),
+        numa_node: None,
+        local_cpulist: None,
+        pci_root_complex: None,
+        pci_switch_path: Vec::new(),
+        nvlink_active_links: 0,
+        fabric_probe: None,
         excluded: false,
         device: DeviceNode {
             path: PathBuf::from(format!("/dev/nvidia{minor}")),

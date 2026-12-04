@@ -72,6 +72,8 @@ mod linux {
             uuid_ascii: Some(uuid.to_string()),
             uuid_binary: Some(uuid.0),
             mig_mode: None,
+            nvlink_active_links: 0,
+            fabric_probe: None,
         };
         let device = DeviceNode {
             path: "dev/nvidia3".into(),
@@ -89,6 +91,12 @@ mod linux {
             pci_subsystem_device_id: None,
             vram_bytes: None,
             rm_gpu_id: None,
+            numa_node: None,
+            local_cpulist: None,
+            pci_root_complex: None,
+            pci_switch_path: Vec::new(),
+            nvlink_active_links: 0,
+            fabric_probe: None,
             excluded: false,
             device,
             caps: Vec::new(),
@@ -108,6 +116,7 @@ mod linux {
             uvm: None,
             uvm_tools: None,
             caps: Vec::new(),
+            p2p_pairs: Vec::new(),
         };
         (host, query)
     }

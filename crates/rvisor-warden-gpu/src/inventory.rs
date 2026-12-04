@@ -14,10 +14,11 @@ use std::path::{Path, PathBuf};
 use rvisor_protocol::{GpuClass, GpuSlotClass, MAX_GPU_CLASS_STRING_LEN, MAX_GPU_SLOT_CLASSES};
 
 #[cfg(target_os = "linux")]
-use rvisor_warden_gpuio::nv_query::{MigMode, QueriedNvidiaGpu};
+use rvisor_warden_gpuio::nv_query::{MigMode, QueriedNvidiaGpu, QueriedNvidiaTopology};
 
 use crate::nvidia::GpuUuid;
 use crate::scrub::GpuSlotKey;
+use crate::topology::{GpuFabricProbe, GpuP2pLink, HostGpuTopology};
 
 /// NVIDIA's fixed character major (`NV_MAJOR_DEVICE_NUMBER`).
 pub const NVIDIA_MAJOR: u32 = 195;
@@ -65,6 +66,18 @@ pub struct NvidiaGpu {
     pub vram_bytes: Option<u64>,
     /// NVIDIA RM `gpu_id`; populated by [`NvidiaHost::populate_driver_details`].
     pub rm_gpu_id: Option<u32>,
+    /// NUMA node index from `<root>/sys/bus/pci/devices/<bus>/numa_node` (`-1` or absent -> `None`).
+    pub numa_node: Option<u16>,
+    /// Trimmed non-empty CPU list from `<root>/sys/bus/pci/devices/<bus>/local_cpulist`.
+    pub local_cpulist: Option<String>,
+    /// PCIe root complex name (e.g. `pci0000:00`) resolved safely under `<root>/sys/devices`.
+    pub pci_root_complex: Option<String>,
+    /// Upstream PCIe bridge/switch addresses between root complex and this GPU (excluding the GPU itself).
+    pub pci_switch_path: Vec<String>,
+    /// Active NVLink count; populated by [`NvidiaHost::populate_driver_details`].
+    pub nvlink_active_links: u16,
+    /// Multi-node NVLink fabric probe identity; populated by [`NvidiaHost::populate_driver_details`].
+    pub fabric_probe: Option<GpuFabricProbe>,
     pub excluded: bool,
     /// `/dev/nvidia<minor>`.
     pub device: DeviceNode,
@@ -104,6 +117,9 @@ pub struct NvidiaHost {
     pub uvm_tools: Option<DeviceNode>,
     /// Capabilities not tied to one GPU (`mig/config`, `mig/monitor`, `fabric-imex-mgmt`, ...).
     pub caps: Vec<NvidiaCap>,
+    /// Pairwise P2P capabilities mapped from RM `gpu_id` to host minor number;
+    /// populated by [`NvidiaHost::populate_driver_details`].
+    pub p2p_pairs: Vec<GpuP2pLink>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -306,6 +322,7 @@ fn nvidia_host(root: &Path, majors: &BTreeMap<String, u32>) -> io::Result<Option
         uvm: uvm_major.map(|m| node(root, "dev/nvidia-uvm", m, 0)),
         uvm_tools: uvm_major.map(|m| node(root, "dev/nvidia-uvm-tools", m, 1)),
         caps,
+        p2p_pairs: Vec::new(),
     }))
 }
 
@@ -406,7 +423,13 @@ impl NvidiaHost {
         slots
     }
 
-    /// Enriches discovered GPUs with the RM id, VRAM, UUID check and MIG mode by querying
+    /// Builds the host GPU topology view from the current inventory and driver details.
+    pub fn topology(&self) -> HostGpuTopology {
+        HostGpuTopology::from_nvidia_host(self)
+    }
+
+    /// Enriches discovered GPUs with the RM id, VRAM, UUID check, MIG mode, active NVLink
+    /// count, fabric probe identity, and pairwise P2P capabilities by querying
     /// `/dev/nvidiactl` and `/dev/nvidia<minor>` on Linux.
     ///
     /// Returns the number of GPUs matched from `NV_ESC_CARD_INFO`. If `/dev/nvidiactl`
@@ -422,7 +445,7 @@ impl NvidiaHost {
     /// Call once at startup or on topology change, not in a tight polling loop.
     #[cfg(target_os = "linux")]
     pub fn populate_driver_details(&mut self) -> io::Result<usize> {
-        self.populate_driver_details_with(rvisor_warden_gpuio::nv_query::query_nvidia_gpus)
+        self.populate_driver_topology_with(rvisor_warden_gpuio::nv_query::query_nvidia_topology)
     }
 
     /// [`Self::populate_driver_details`] with the driver query supplied by the caller: `query`
@@ -434,6 +457,21 @@ impl NvidiaHost {
         &mut self,
         query: impl FnOnce(&Path) -> io::Result<Vec<QueriedNvidiaGpu>>,
     ) -> io::Result<usize> {
+        self.populate_driver_topology_with(|dev_dir| {
+            query(dev_dir).map(|gpus| QueriedNvidiaTopology {
+                gpus,
+                p2p_pairs: Vec::new(),
+            })
+        })
+    }
+
+    /// [`Self::populate_driver_details`] with a caller-supplied full topology query
+    /// (per-GPU details plus pairwise P2P capability matrix).
+    #[cfg(target_os = "linux")]
+    pub fn populate_driver_topology_with(
+        &mut self,
+        query: impl FnOnce(&Path) -> io::Result<QueriedNvidiaTopology>,
+    ) -> io::Result<usize> {
         let dev_dir = self
             .control
             .path
@@ -441,7 +479,7 @@ impl NvidiaHost {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("/dev"));
         let queried = match query(dev_dir) {
-            Ok(gpus) => gpus,
+            Ok(topo) => topo,
             Err(err)
                 if matches!(
                     err.kind(),
@@ -453,18 +491,29 @@ impl NvidiaHost {
             Err(err) => return Err(err),
         };
 
-        Ok(self.record_driver_details(queried))
+        Ok(self.record_driver_topology(queried))
     }
 
     #[cfg(target_os = "linux")]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn record_driver_details(&mut self, queried: Vec<QueriedNvidiaGpu>) -> usize {
+        self.record_driver_topology(QueriedNvidiaTopology {
+            gpus: queried,
+            p2p_pairs: Vec::new(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn record_driver_topology(&mut self, queried: QueriedNvidiaTopology) -> usize {
         self.driver_details.clear();
+        self.p2p_pairs.clear();
         let mismatch = DriverCardDetails {
             mig_mode: None,
             mismatch: true,
         };
+        let mut gpu_id_to_minor = BTreeMap::new();
         let mut enriched = 0usize;
-        for entry in queried {
+        for entry in queried.gpus {
             let Some(gpu) = self
                 .gpus
                 .iter_mut()
@@ -496,7 +545,30 @@ impl NvidiaHost {
             );
             gpu.rm_gpu_id = Some(entry.gpu_id);
             gpu.vram_bytes = entry.vram_bytes;
+            gpu.nvlink_active_links = entry.nvlink_active_links;
+            gpu.fabric_probe = entry.fabric_probe.map(|fp| GpuFabricProbe {
+                cluster_uuid: fp.cluster_uuid,
+                partition_id: fp.fabric_partition_id,
+                clique_id: fp.fabric_clique_id,
+                caps: fp.fabric_caps,
+            });
+            if !uuid_mismatch {
+                gpu_id_to_minor.insert(entry.gpu_id, entry.minor_number);
+            }
             enriched += 1;
+        }
+        for pair in queried.p2p_pairs {
+            if let (Some(&minor_a), Some(&minor_b)) = (
+                gpu_id_to_minor.get(&pair.gpu_id_a),
+                gpu_id_to_minor.get(&pair.gpu_id_b),
+            ) && minor_a != minor_b
+            {
+                self.p2p_pairs.push(GpuP2pLink {
+                    minor_a,
+                    minor_b,
+                    caps_mask: pair.caps_mask,
+                });
+            }
         }
         enriched
     }
@@ -505,6 +577,27 @@ impl NvidiaHost {
     #[cfg(not(target_os = "linux"))]
     pub fn populate_driver_details(&mut self) -> io::Result<usize> {
         Ok(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_test(gpus: Vec<NvidiaGpu>, p2p_pairs: Vec<GpuP2pLink>) -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            driver_details: BTreeMap::new(),
+            driver_version: "580.95.05".into(),
+            gpus,
+            gpu_errors: Vec::new(),
+            control: DeviceNode {
+                path: PathBuf::from("/dev/nvidiactl"),
+                major: NVIDIA_MAJOR,
+                minor: NVIDIA_CTL_MINOR,
+                present: true,
+            },
+            uvm: None,
+            uvm_tools: None,
+            caps: Vec::new(),
+            p2p_pairs,
+        }
     }
 }
 
@@ -522,7 +615,75 @@ fn read_gpu(root: &Path, dir: &Path) -> io::Result<NvidiaGpu> {
     gpu.pci_device_id = read_pci_id(&pci.join("device"))?;
     gpu.pci_subsystem_vendor_id = read_pci_id(&pci.join("subsystem_vendor"))?;
     gpu.pci_subsystem_device_id = read_pci_id(&pci.join("subsystem_device"))?;
+    gpu.numa_node = read_numa_node(&pci.join("numa_node"))?;
+    gpu.local_cpulist = read_trimmed_nonempty(&pci.join("local_cpulist"))?;
+    let (pci_root_complex, pci_switch_path) = read_pci_topology_path(root, &pci);
+    gpu.pci_root_complex = pci_root_complex;
+    gpu.pci_switch_path = pci_switch_path;
     Ok(gpu)
+}
+
+fn read_numa_node(path: &Path) -> io::Result<Option<u16>> {
+    let Some(text) = read_optional(path)? else {
+        return Ok(None);
+    };
+    let Ok(raw) = text.trim().parse::<i32>() else {
+        return Ok(None);
+    };
+    Ok(u16::try_from(raw).ok())
+}
+
+fn read_trimmed_nonempty(path: &Path) -> io::Result<Option<String>> {
+    Ok(read_optional(path)?.and_then(|text| {
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }))
+}
+
+fn is_pci_root_complex_segment(seg: &str) -> bool {
+    seg.strip_prefix("pci")
+        .is_some_and(|rest| rest.contains(':'))
+}
+
+/// Resolves `<root>/sys/bus/pci/devices/<bus>` safely without escaping `root` and extracts
+/// `(pci_root_complex, pci_switch_path)` (excluding the leaf GPU bus address itself).
+fn read_pci_topology_path(root: &Path, pci_device_path: &Path) -> (Option<String>, Vec<String>) {
+    let Ok(meta) = fs::symlink_metadata(pci_device_path) else {
+        return (None, Vec::new());
+    };
+    if !meta.file_type().is_symlink() {
+        return (None, Vec::new());
+    }
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return (None, Vec::new());
+    };
+    let Ok(canon_pci) = fs::canonicalize(pci_device_path) else {
+        return (None, Vec::new());
+    };
+    let Ok(rel) = canon_pci.strip_prefix(&canon_root) else {
+        return (None, Vec::new());
+    };
+    let Ok(under_devices) = rel.strip_prefix("sys/devices") else {
+        return (None, Vec::new());
+    };
+    let segments: Vec<&str> = under_devices
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    let Some(rc_idx) = segments.iter().position(|s| is_pci_root_complex_segment(s)) else {
+        return (None, Vec::new());
+    };
+    let root_complex = segments[rc_idx].to_owned();
+    let tail = &segments[rc_idx + 1..];
+    let switch_path = if tail.len() > 1 {
+        tail[..tail.len() - 1]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (Some(root_complex), switch_path)
 }
 
 fn parse_strict_u32(text: &str) -> Option<u32> {
@@ -713,6 +874,12 @@ fn parse_gpu_information(root: &Path, text: &str) -> io::Result<NvidiaGpu> {
         pci_subsystem_device_id: None,
         vram_bytes: None,
         rm_gpu_id: None,
+        numa_node: None,
+        local_cpulist: None,
+        pci_root_complex: None,
+        pci_switch_path: Vec::new(),
+        nvlink_active_links: 0,
+        fabric_probe: None,
         excluded: field(text, "GPU Excluded") == Some("Yes"),
         device: node(root, &format!("dev/nvidia{minor}"), NVIDIA_MAJOR, minor),
         caps: Vec::new(),
