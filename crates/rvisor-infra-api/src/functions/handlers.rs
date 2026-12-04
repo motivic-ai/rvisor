@@ -176,6 +176,9 @@ fn handle_create_function(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
     if obj.contains_key("memory_mib") {
         return bad_request("`memory_mib` is not supported; use `ram_mib`");
     }
+    if obj.contains_key("argv") {
+        return bad_request("use `command` instead of `argv`");
+    }
 
     let runtime = match get_non_null(&obj, "runtime") {
         None => JobRuntime::Rvisor,
@@ -379,7 +382,7 @@ fn handle_list_functions(req: &HttpRequest, auth: AuthIdentity, state: &ApiState
     let entries = if matches!(auth, AuthIdentity::Admin) && req.query_param("tenant_id").is_none() {
         state.functions.list_all_entries_cached().0
     } else {
-        let tenant_id = match resolve_tenant_context(auth, req, None) {
+        let tenant_id = match resolve_function_tenant(auth, req, None) {
             Ok(tid) => tid,
             Err(resp) => return resp,
         };
@@ -392,7 +395,7 @@ fn handle_list_functions(req: &HttpRequest, auth: AuthIdentity, state: &ApiState
     HttpResponse::json(200, "OK", &JsonValue::Object(obj))
 }
 
-fn resolve_function_tenant(
+pub(super) fn resolve_function_tenant(
     auth: AuthIdentity,
     req: &HttpRequest,
     body_tenant_id: Option<u64>,
@@ -413,31 +416,54 @@ fn resolve_function_tenant(
     resolve_tenant_context(auth, req, body_tenant_id)
 }
 
+/// Resolve the owning tenant for an existing function `name`.
+///
+/// Permits `tenant_id=0` (`OPERATOR_TENANT_ID`) for `Admin` callers, and when an `Admin`
+/// omits `?tenant_id=` and no pool exists under the default tenant (`1`), falls back to
+/// `OPERATOR_TENANT_ID` (`0`) so `bare` functions can be inspected, patched, admitted,
+/// rolled back, retired, and deleted seamlessly.
+pub(super) fn resolve_existing_function_tenant(
+    auth: AuthIdentity,
+    req: &HttpRequest,
+    state: &ApiState,
+    name: &str,
+) -> Result<u64, HttpResponse> {
+    let explicit_query = req.query_param("tenant_id").is_some();
+    let tenant_id = resolve_function_tenant(auth, req, None)?;
+    if matches!(auth, AuthIdentity::Admin)
+        && !explicit_query
+        && matches!(
+            state.functions.get_entry_cached(tenant_id, name).0,
+            CachedEntryLookup::Missing
+        )
+        && !matches!(
+            state
+                .functions
+                .get_entry_cached(crate::routes::OPERATOR_TENANT_ID, name)
+                .0,
+            CachedEntryLookup::Missing
+        )
+    {
+        return Ok(crate::routes::OPERATOR_TENANT_ID);
+    }
+    Ok(tenant_id)
+}
+
 fn handle_get_function(
     req: &HttpRequest,
     auth: AuthIdentity,
     state: &ApiState,
     name: &str,
 ) -> HttpResponse {
-    let explicit_query = req.query_param("tenant_id").is_some();
-    let tenant_id = match resolve_function_tenant(auth, req, None) {
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
-    let (mut lookup, _cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
-    if matches!(lookup, CachedEntryLookup::Missing)
-        && matches!(auth, AuthIdentity::Admin)
-        && !explicit_query
-    {
-        lookup = state
-            .functions
-            .get_entry_cached(crate::routes::OPERATOR_TENANT_ID, name)
-            .0;
-    }
+    let (lookup, _cache_age_ms) = state.functions.get_entry_cached(tenant_id, name);
     match lookup {
         CachedEntryLookup::Found(entry) => HttpResponse::json(200, "OK", &entry_to_json(&entry)),
         CachedEntryLookup::Missing => not_found("function pool not found"),
-        CachedEntryLookup::Undecodable(cause) => internal_error_response(&cause),
+        CachedEntryLookup::Undecodable => internal_error_response("internal server error"),
     }
 }
 
@@ -447,7 +473,7 @@ fn handle_get_function_status(
     state: &ApiState,
     name: &str,
 ) -> HttpResponse {
-    let tenant_id = match resolve_tenant_context(auth, req, None) {
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -457,7 +483,9 @@ fn handle_get_function_status(
         CachedEntryLookup::Missing => {
             return not_found("function pool not found");
         }
-        CachedEntryLookup::Undecodable(cause) => return internal_error_response(&cause),
+        CachedEntryLookup::Undecodable => {
+            return internal_error_response("internal server error");
+        }
     };
 
     if cache_age_ms.is_none() && entry.has_unresolved_intents() {
@@ -548,7 +576,7 @@ fn handle_patch_function(
     state: &ApiState,
     name: &str,
 ) -> HttpResponse {
-    let tenant_id = match resolve_tenant_context(auth, req, None) {
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -578,6 +606,9 @@ fn handle_patch_function(
     }
     if obj.contains_key("memory_mib") {
         return bad_request("`memory_mib` is not supported; use `ram_mib`");
+    }
+    if obj.contains_key("argv") {
+        return bad_request("use `command` instead of `argv`");
     }
 
     let mut patch = FunctionPoolUpdate::default();
@@ -697,38 +728,75 @@ fn handle_patch_function(
     let lock = state.functions.lock_function(tenant_id, name);
     let _op_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let existing = match resolve_intents(state, tenant_id, name) {
-        Ok(Some(entry)) => entry,
-        Ok(None) => return not_found("function pool not found"),
-        Err(resp) => return resp,
-    };
-
-    let next_revision = existing.entry.highest_revision.saturating_add(1);
-    let patch_queue_name = function_queue_name(name, next_revision);
-    let inline_spec = match compose_inline_spec(&obj, auth, tenant_id, &patch_queue_name, state) {
-        Ok(Some((spec, digest))) => {
-            patch.spec_digest = Some(Some(digest));
-            Some(spec)
+    let has_inline_fields = obj.contains_key("command") || obj.contains_key("env");
+    if !has_inline_fields {
+        if let Err(resp) = resolve_intents(state, tenant_id, name) {
+            return resp;
         }
-        Ok(None) => None,
-        Err(resp) => return resp,
-    };
-
-    if let Some(spec) = &inline_spec {
-        if let Err(err) = apply_update_to_entry(&existing.entry, &patch, None) {
-            return map_store_error(err);
-        }
-        if let Some(specs) = &state.spec_store
-            && let Err(err) = specs.put(spec)
-        {
-            return spec_store_unavailable(&err, true);
-        }
+        return match state.functions.update_entry(tenant_id, name, patch) {
+            Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
+            Err(err) => map_store_error(err),
+        };
     }
 
-    match state.functions.update_entry(tenant_id, name, patch) {
-        Ok(updated) => HttpResponse::json(200, "OK", &entry_to_json(&updated)),
-        Err(err) => map_store_error(err),
-    }
+    // Inline spec composition embeds `RVISOR_FUNCTION_QUEUE=fn/<name>/rev/<next_rev>`.
+    // Compose and put inside the CAS loop so a concurrent revision bump on another API
+    // replica recomposes against the exact winning revision instead of baking a stale queue name.
+    run_handler_cas_loop(
+        state,
+        tenant_id,
+        name,
+        "exhausted compare-and-set retries updating function pool",
+        |loaded| {
+            let next_revision = loaded.entry.highest_revision.saturating_add(1);
+            let patch_queue_name = function_queue_name(name, next_revision);
+            let mut attempt_patch = patch.clone();
+            let inline_spec =
+                match compose_inline_spec(&obj, auth, tenant_id, &patch_queue_name, state)? {
+                    Some((spec, digest)) => {
+                        attempt_patch.spec_digest = Some(Some(digest));
+                        Some(spec)
+                    }
+                    None => None,
+                };
+            let mut candidate = apply_update_to_entry(&loaded.entry, &attempt_patch, None)
+                .map_err(map_store_error)?;
+            if let Some(spec) = &inline_spec
+                && let Some(specs) = &state.spec_store
+                && let Err(err) = specs.put(spec)
+            {
+                return Err(spec_store_unavailable(&err, true));
+            }
+            if candidate.current.revision != loaded.entry.current.revision {
+                match state.functions.provision_revision_queue(
+                    tenant_id,
+                    name,
+                    candidate.current.revision,
+                ) {
+                    Ok(Some(qid)) => {
+                        candidate.current.queue_object_id = qid;
+                        if let Some(rev) = candidate.revisions.get_mut(&candidate.current.revision)
+                        {
+                            rev.meta.queue_object_id = qid;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => return Err(map_store_error(err)),
+                }
+            }
+            if matches!(
+                try_cas_step(state, tenant_id, name, &loaded.raw, Some(&candidate))?,
+                StepCas::Mismatch(_)
+            ) {
+                return Ok(HandlerStep::RetryCas);
+            }
+            Ok(HandlerStep::Done(HttpResponse::json(
+                200,
+                "OK",
+                &entry_to_json(&candidate),
+            )))
+        },
+    )
 }
 
 fn handle_rollback_function(
@@ -740,7 +808,7 @@ fn handle_rollback_function(
     if let Err(resp) = parse_idempotency_key_header(req) {
         return resp;
     }
-    let tenant_id = match resolve_tenant_context(auth, req, None) {
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -857,7 +925,7 @@ fn handle_retire_revision(
     name: &str,
     rev_str: &str,
 ) -> HttpResponse {
-    let tenant_id = match resolve_tenant_context(auth, req, None) {
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };
@@ -994,9 +1062,11 @@ pub(super) fn map_store_error(err: FunctionPoolError) -> HttpResponse {
         err @ FunctionPoolError::RevisionConflict { .. } => {
             HttpResponse::error(true, 409, "Conflict", "revision_conflict", &err.to_string())
         }
-        FunctionPoolError::Unavailable(msg) => store_unavailable_response(&msg),
-        FunctionPoolError::Conflict(msg) => store_conflict_response(&msg),
-        FunctionPoolError::Internal(msg) => internal_error_response(&msg),
+        FunctionPoolError::Unavailable(_) => {
+            store_unavailable_response("function store temporarily unavailable")
+        }
+        FunctionPoolError::Conflict(_) => store_conflict_response("concurrent modification; retry"),
+        FunctionPoolError::Internal(_) => internal_error_response("internal server error"),
     }
 }
 
@@ -1006,7 +1076,7 @@ fn handle_delete_function(
     state: &ApiState,
     name: &str,
 ) -> HttpResponse {
-    let tenant_id = match resolve_tenant_context(auth, req, None) {
+    let tenant_id = match resolve_existing_function_tenant(auth, req, state, name) {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };

@@ -275,6 +275,11 @@ impl FunctionPoolStore {
         normalize_optional_string(&mut record.spec_digest);
         let slot_seed = generate_request_id();
         record.revision = 1;
+        // Validate all caller-supplied fields (name, image, replicas, etc.) before
+        // provisioning any durable queue in `rvisor-infra-data` so invalid requests
+        // never create orphaned or malformed queues.
+        record.queue_object_id = 1;
+        record.validate()?;
         record.queue_object_id =
             match self
                 .backing
@@ -291,7 +296,6 @@ impl FunctionPoolStore {
                     ));
                 }
             };
-        record.validate()?;
 
         let now = now_unix_ms();
         if record.created_at_unix_ms == 0 {
@@ -345,7 +349,7 @@ impl FunctionPoolStore {
     pub fn get(&self, tenant_id: TenantId, name: &str) -> Option<FunctionPoolRecord> {
         match self.get_entry_cached(tenant_id, name).0 {
             CachedEntryLookup::Found(e) => Some(e.current),
-            CachedEntryLookup::Missing | CachedEntryLookup::Undecodable(_) => None,
+            CachedEntryLookup::Missing | CachedEntryLookup::Undecodable => None,
         }
     }
 
@@ -361,8 +365,8 @@ impl FunctionPoolStore {
         let key = (tenant_id, name.to_owned());
         let lookup = if let Some(entry) = guard.entries.get(&key) {
             CachedEntryLookup::Found(Box::new(entry.clone()))
-        } else if let Some(cause) = guard.undecodable.get(&key) {
-            CachedEntryLookup::Undecodable(cause.clone())
+        } else if guard.undecodable.contains_key(&key) {
+            CachedEntryLookup::Undecodable
         } else {
             CachedEntryLookup::Missing
         };
@@ -421,6 +425,24 @@ impl FunctionPoolStore {
             .then(|| guard.last_sync_ok.elapsed().as_millis() as u64);
         let entries = guard.entries.values().cloned().collect();
         (entries, age)
+    }
+
+    /// Provision (or look up) the durable queue for `(tenant_id, name, revision)` on the
+    /// backing store, returning `Ok(None)` when running against the in-memory backing.
+    pub(super) fn provision_revision_queue(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        revision: u64,
+    ) -> Result<Option<u64>, FunctionPoolError> {
+        match self.backing.provision_queue(tenant_id, name, revision) {
+            Ok(Some(qid)) if qid != 0 => Ok(Some(qid)),
+            Ok(_) => Ok(None),
+            Err(FunctionBackingError::Unavailable(msg)) => Err(FunctionPoolError::Unavailable(msg)),
+            Err(FunctionBackingError::CasMismatch { .. }) => Err(FunctionPoolError::Internal(
+                "unexpected compare-and-set error provisioning function queue".to_owned(),
+            )),
+        }
     }
 
     /// Atomically apply `patch` to `(tenant_id, name)`, re-validate all invariants, and bump

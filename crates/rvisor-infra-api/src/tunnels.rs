@@ -418,12 +418,12 @@ fn map_service_auth_error(err: &ServiceAuthError, wants_json: bool) -> HttpRespo
             "too_many_tokens",
             &err.to_string(),
         ),
-        ServiceAuthError::RngFailed(msg) => HttpResponse::error(
+        ServiceAuthError::RngFailed(_) => HttpResponse::error(
             wants_json,
             500,
             "Internal Server Error",
             "internal_error",
-            msg,
+            "failed to generate random identifier",
         ),
     }
 }
@@ -528,12 +528,12 @@ fn handle_put_tunnel(
             "too_many_tunnels",
             &format!("server-wide tunnel limit of {limit} reached"),
         ),
-        Err(JobTunnelError::RngFailed(msg)) => HttpResponse::error(
+        Err(JobTunnelError::RngFailed(_)) => HttpResponse::error(
             wants_json,
             500,
             "Internal Server Error",
             "internal_error",
-            &msg,
+            "failed to generate random identifier",
         ),
         Err(JobTunnelError::ServiceAuth(err)) => map_service_auth_error(&err, wants_json),
     }

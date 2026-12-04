@@ -162,9 +162,13 @@ pub(crate) fn terminate_error_response(
             "stale_term",
             "worker rejected terminate due to stale leader_term, lease_term, or placement epoch",
         ),
-        TerminateOpError::WorkerUnreachable(msg) => {
-            HttpResponse::error(wants_json, 502, "Bad Gateway", "worker_unreachable", &msg)
-        }
+        TerminateOpError::WorkerUnreachable(_) => HttpResponse::error(
+            wants_json,
+            502,
+            "Bad Gateway",
+            "worker_unreachable",
+            "hosting worker is unreachable",
+        ),
         TerminateOpError::BackendUnavailable(err) => backend_unavailable_response(&err, wants_json),
     }
 }

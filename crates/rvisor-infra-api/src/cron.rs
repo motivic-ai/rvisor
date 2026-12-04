@@ -841,16 +841,6 @@ impl CronTriggerStore {
             .map(|s| s.record.clone())
     }
 
-    /// Look up the name of a trigger belonging to `tenant_id` by its numeric `schedule_id`.
-    fn name_for_schedule_id(&self, tenant_id: TenantId, schedule_id: u64) -> Option<String> {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .triggers
-            .values()
-            .find(|s| s.record.tenant_id == tenant_id && s.record.schedule_id == schedule_id)
-            .map(|s| s.record.name.clone())
-    }
-
     /// List triggers deterministically sorted by `(tenant_id, name)`.
     /// When `tenant_filter` is `Some(tid)`, returns only triggers owned by `tid`.
     pub fn list(&self, tenant_filter: Option<TenantId>) -> Vec<CronTriggerRecord> {
@@ -984,21 +974,101 @@ impl CronTriggerStore {
         schedule_id: u64,
         patch: CronTriggerPatch,
     ) -> Result<CronTriggerRecord, CronError> {
-        let Some(name) = self.name_for_schedule_id(tenant_id, schedule_id) else {
+        let now_ms = now_unix_ms();
+        let new_expr = match patch.expr {
+            Some(raw) => {
+                let (trimmed, parsed) = parse_trigger_expr(&raw)?;
+                require_fires(&parsed, now_ms / 1000)?;
+                Some((trimmed, parsed))
+            }
+            None => None,
+        };
+        let new_target_function = match patch.target_function {
+            Some(opt) => Some(normalize_optional_target(opt, "target_function")?),
+            None => None,
+        };
+        let new_target_image = match patch.target_image {
+            Some(opt) => Some(normalize_optional_target(opt, "target_image")?),
+            None => None,
+        };
+        let new_spec_digest = match patch.spec_digest {
+            Some(opt) => Some(normalize_optional_target(opt, "spec_digest")?),
+            None => None,
+        };
+
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard
+            .triggers
+            .values_mut()
+            .find(|e| e.record.tenant_id == tenant_id && e.record.schedule_id == schedule_id)
+        else {
             return Err(CronError::NotFound {
                 tenant_id,
                 name: schedule_id.to_string(),
             });
         };
-        self.update(tenant_id, &name, patch)
+
+        let eff_fn = new_target_function
+            .as_ref()
+            .unwrap_or(&entry.record.target_function);
+        let eff_img = new_target_image
+            .as_ref()
+            .unwrap_or(&entry.record.target_image);
+        let eff_spec = new_spec_digest
+            .as_ref()
+            .unwrap_or(&entry.record.spec_digest);
+        validate_has_target(eff_fn, eff_img, eff_spec)?;
+
+        let now_sec = now_ms / 1000;
+        let was_enabled = entry.record.enabled;
+        let mut schedule_changed = false;
+
+        if let Some((expr_str, parsed)) = new_expr {
+            entry.record.expr = expr_str;
+            entry.parsed = parsed;
+            schedule_changed = true;
+        }
+        if let Some(v) = new_target_function {
+            entry.record.target_function = v;
+        }
+        if let Some(v) = new_target_image {
+            entry.record.target_image = v;
+        }
+        if let Some(v) = new_spec_digest {
+            entry.record.spec_digest = v;
+        }
+        if let Some(v) = patch.at_least_once {
+            entry.record.at_least_once = v;
+        }
+        if let Some(v) = patch.cancel_existing_run {
+            entry.record.cancel_existing_run = v;
+        }
+        if let Some(v) = patch.enabled {
+            entry.record.enabled = v;
+        }
+        if schedule_changed || (!was_enabled && entry.record.enabled) {
+            entry.last_evaluated_unix_sec = entry.last_evaluated_unix_sec.max(now_sec);
+        }
+        entry.record.next_firing_unix_sec = if entry.record.enabled {
+            entry
+                .parsed
+                .next_firing_after(entry.last_evaluated_unix_sec.max(now_sec))
+        } else {
+            None
+        };
+        entry.record.updated_at_unix_ms = now_ms;
+        Ok(entry.record.clone())
     }
 
     /// Delete a trigger belonging to `tenant_id` by its numeric `schedule_id`.
     pub fn delete_by_id(&self, tenant_id: TenantId, schedule_id: u64) -> bool {
-        let Some(name) = self.name_for_schedule_id(tenant_id, schedule_id) else {
-            return false;
-        };
-        self.delete(tenant_id, &name)
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let key = guard
+            .triggers
+            .iter()
+            .find(|(_, e)| e.record.tenant_id == tenant_id && e.record.schedule_id == schedule_id)
+            .map(|(k, _)| k.clone());
+        key.is_some_and(|k| guard.triggers.remove(&k).is_some())
     }
 
     /// Evaluate all enabled triggers up to `now_unix_sec`, returning every due
@@ -1211,7 +1281,7 @@ pub(crate) fn dispatch_internal_cron_triggers(req: &HttpRequest, state: &ApiStat
         .cron_triggers
         .list(filter)
         .iter()
-        .map(record_to_json)
+        .map(|rec| record_to_json(rec, true))
         .collect();
     let mut obj = JsonObject::new();
     obj.insert("triggers".into(), JsonValue::Array(items));
@@ -1284,7 +1354,7 @@ fn handle_create_cron(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -
     };
 
     match state.cron_triggers.create(tenant_id, spec) {
-        Ok(rec) => HttpResponse::json(201, "Created", &record_to_json(&rec)),
+        Ok(rec) => HttpResponse::json(201, "Created", &record_to_json(&rec, false)),
         Err(CronError::InvalidInput(msg)) => bad_request(&msg),
         Err(err @ CronError::AlreadyExists { .. }) => {
             HttpResponse::error(true, 409, "Conflict", "already_exists", &err.to_string())
@@ -1310,7 +1380,7 @@ fn handle_list_cron(req: &HttpRequest, auth: AuthIdentity, state: &ApiState) -> 
         .cron_triggers
         .list(filter)
         .iter()
-        .map(record_to_json)
+        .map(|rec| record_to_json(rec, false))
         .collect();
     let mut obj = JsonObject::new();
     obj.insert("triggers".into(), JsonValue::Array(items));
@@ -1334,7 +1404,7 @@ fn handle_get_cron(
         };
 
     match state.cron_triggers.get_by_id(tenant_id, schedule_id) {
-        Some(rec) => HttpResponse::json(200, "OK", &record_to_json(&rec)),
+        Some(rec) => HttpResponse::json(200, "OK", &record_to_json(&rec, false)),
         None => not_found("cron trigger not found"),
     }
 }
@@ -1414,7 +1484,7 @@ fn handle_patch_cron(
         .cron_triggers
         .update_by_id(tenant_id, schedule_id, patch)
     {
-        Ok(rec) => HttpResponse::json(200, "OK", &record_to_json(&rec)),
+        Ok(rec) => HttpResponse::json(200, "OK", &record_to_json(&rec, false)),
         Err(CronError::InvalidInput(msg)) => bad_request(&msg),
         Err(CronError::NotFound { .. }) => not_found("cron trigger not found"),
         Err(err @ CronError::AlreadyExists { .. }) => {
@@ -1518,7 +1588,7 @@ fn parse_patch_bool(obj: &JsonObject, key: &str) -> Result<Option<bool>, HttpRes
     }
 }
 
-fn record_to_json(rec: &CronTriggerRecord) -> JsonValue {
+fn record_to_json(rec: &CronTriggerRecord, internal: bool) -> JsonValue {
     let mut obj = JsonObject::new();
     let cron_id =
         rvisor_common::id::format_opaque_id_u64(rvisor_common::id::ID_PREFIX_CRON, rec.schedule_id);
@@ -1541,13 +1611,15 @@ fn record_to_json(rec: &CronTriggerRecord) -> JsonValue {
             None => JsonValue::Null,
         },
     );
-    obj.insert(
-        "spec_digest".into(),
-        match &rec.spec_digest {
-            Some(s) => JsonValue::from(s.as_str()),
-            None => JsonValue::Null,
-        },
-    );
+    if internal {
+        obj.insert(
+            "spec_digest".into(),
+            match &rec.spec_digest {
+                Some(s) => JsonValue::from(s.as_str()),
+                None => JsonValue::Null,
+            },
+        );
+    }
     obj.insert("at_least_once".into(), JsonValue::from(rec.at_least_once));
     obj.insert(
         "cancel_existing_run".into(),

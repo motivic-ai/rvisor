@@ -426,6 +426,36 @@ fn auth_checks_bare_runtime_and_internal_discovery() {
     assert!(body.contains(r#""tenant_id":0"#), "body={body}");
     assert!(body.contains(r#""runtime":"bare""#), "body={body}");
 
+    // Admin can manage the bare function (tenant_id=0) across GET, status, list, and PATCH.
+    let (st, body) = send(addr, "GET", "/v1/functions/bare-fn", Some(ADMIN_KEY), None);
+    assert_eq!(st, 200, "get bare-fn: {body}");
+    let (st, body) = send(
+        addr,
+        "GET",
+        "/v1/functions/bare-fn/status",
+        Some(ADMIN_KEY),
+        None,
+    );
+    assert_eq!(st, 200, "status bare-fn: {body}");
+    let (st, body) = send(
+        addr,
+        "GET",
+        "/v1/functions?tenant_id=0",
+        Some(ADMIN_KEY),
+        None,
+    );
+    assert_eq!(st, 200, "list tenant 0: {body}");
+    assert!(body.contains(r#""name":"bare-fn""#), "body={body}");
+    let (st, body) = send(
+        addr,
+        "PATCH",
+        "/v1/functions/bare-fn",
+        Some(ADMIN_KEY),
+        Some(r#"{"max_replicas":3}"#),
+    );
+    assert_eq!(st, 200, "patch bare-fn: {body}");
+    assert!(body.contains(r#""max_replicas":3"#), "body={body}");
+
     // Create pools for tenant A and tenant B.
     let (st, _) = send(
         addr,

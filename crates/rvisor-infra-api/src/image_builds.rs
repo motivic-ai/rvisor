@@ -160,6 +160,7 @@ struct ImageBuildState {
     job_names: HashMap<JobId, (u64, Option<String>)>,
     tenant_job_order: HashMap<u64, VecDeque<JobId>>,
     built_images: HashMap<u64, HashSet<BlobId>>,
+    image_ids: HashMap<(u64, String), BlobId>,
     tenant_image_order: HashMap<u64, VecDeque<BlobId>>,
 }
 
@@ -471,6 +472,10 @@ impl ImageBuildStore {
             .entry(owner_tenant_id)
             .or_default()
             .insert(receipt.image);
+        state.image_ids.insert(
+            (owner_tenant_id, format_image_id(&receipt.image)),
+            receipt.image,
+        );
         if newly_owned {
             let order = state.tenant_image_order.entry(owner_tenant_id).or_default();
             order.push_back(receipt.image);
@@ -479,6 +484,9 @@ impl ImageBuildStore {
                     && let Some(set) = state.built_images.get_mut(&owner_tenant_id)
                 {
                     set.remove(&evicted);
+                    state
+                        .image_ids
+                        .remove(&(owner_tenant_id, format_image_id(&evicted)));
                 }
             }
         }
@@ -520,6 +528,22 @@ impl ImageBuildStore {
             .built_images
             .get(&tenant_id)
             .is_some_and(|set| set.contains(&image))
+    }
+
+    pub(crate) fn resolve_built_image(&self, tenant_id: u64, opaque_id: &str) -> Option<BlobId> {
+        let guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .image_ids
+            .get(&(tenant_id, opaque_id.to_owned()))
+            .copied()
+    }
+
+    pub(crate) fn resolve_built_image_any(&self, opaque_id: &str) -> Option<BlobId> {
+        let guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .image_ids
+            .iter()
+            .find_map(|((_, id), blob)| (id == opaque_id).then_some(*blob))
     }
 }
 
@@ -1503,13 +1527,13 @@ fn put_blob_idempotent(
     }
 }
 
-pub(crate) fn blob_store_unavailable(err: &BlobError) -> HttpResponse {
+pub(crate) fn blob_store_unavailable(_err: &BlobError) -> HttpResponse {
     HttpResponse::error(
         true,
         503,
         "Service Unavailable",
         "blob_store_unavailable",
-        &err.to_string(),
+        "blob store temporarily unavailable",
     )
 }
 

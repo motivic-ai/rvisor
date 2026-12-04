@@ -685,7 +685,38 @@ fn poll_lifecycle_receipts_failures_and_sandbox_from_built_image() {
     assert_eq!(p_done.u64_field("cache_misses"), Some(2));
     assert_eq!(p_done.u64_field("step_snapshots_written"), Some(1));
 
-    // Owning tenant can create a sandbox directly from the built image id.
+    // Owning tenant can create a sandbox directly from the opaque `image-*` id returned by GET.
+    let sb_own_opaque = send_request(
+        stack.addr(),
+        "POST",
+        "/v1/sandboxes",
+        Some(&t10_key),
+        &[("Content-Type", "application/json")],
+        format!(r#"{{"image":"{expected_image_id}","command":["/bin/true"]}}"#).as_bytes(),
+    );
+    assert_eq!(
+        sb_own_opaque.status, 201,
+        "owner sandbox create via opaque image-* id: {}",
+        sb_own_opaque.body
+    );
+
+    // Another tenant cannot use tenant 10's opaque `image-*` id.
+    let sb_other_opaque = send_request(
+        stack.addr(),
+        "POST",
+        "/v1/sandboxes",
+        Some(&t20_key),
+        &[("Content-Type", "application/json")],
+        format!(r#"{{"image":"{expected_image_id}","command":["/bin/true"]}}"#).as_bytes(),
+    );
+    assert_eq!(
+        sb_other_opaque.status, 400,
+        "foreign sandbox create via opaque image-* id: {}",
+        sb_other_opaque.body
+    );
+    assert_eq!(sb_other_opaque.error(), Some("unknown_image"));
+
+    // Owning tenant can also create a sandbox directly from the 66-hex built image id.
     let built_image_hex = format_blob_id_hex(&receipt1.image);
     let sb_own = send_request(
         stack.addr(),

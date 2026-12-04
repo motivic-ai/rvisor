@@ -215,13 +215,15 @@ pub(crate) struct ComposedSpec {
 }
 
 impl SpecStore {
-    /// `raw_id_allowed` is false for a tenant key: a tenant names an image by alias, or by
+    /// `raw_id_allowed` is false for a tenant key: a tenant names an image by alias, by the
+    /// opaque `image-*` id returned by its own successful build (`resolve_opaque_id`), or by
     /// the 66-hex id of an image its own successful build produced (`allow_owned_id`).
     pub(crate) fn compose(
         &self,
         inline: InlineSpec,
         raw_id_allowed: bool,
         allow_owned_id: impl Fn(BlobId) -> bool,
+        resolve_opaque_id: impl Fn(&str) -> Option<BlobId>,
     ) -> Result<ComposedSpec, ComposeError> {
         let total: usize = inline.argv.iter().chain(&inline.env).map(String::len).sum();
         if total > MAX_INLINE_SPEC_BYTES {
@@ -232,11 +234,13 @@ impl SpecStore {
         let name = inline.image.ok_or_else(|| {
             ComposeError::Invalid("`image` is required with `argv`, `env` or `tty`".into())
         })?;
-        let image = if looks_like_id(&name) {
+        let image = if let Some(id) = resolve_opaque_id(&name) {
+            id
+        } else if looks_like_id(&name) {
             if raw_id_allowed {
                 parse_blob_id_hex(&name).ok_or_else(|| {
                     ComposeError::Invalid(
-                        "`image` must be a 66-hex blob id (tag byte + digest, the `image_id` rvisor-image prints) or an image alias"
+                        "`image` must be an image id (`image-...`), a 66-hex blob id, or an image alias"
                             .into(),
                     )
                 })?
@@ -244,7 +248,7 @@ impl SpecStore {
                 id
             } else {
                 return Err(ComposeError::Invalid(
-                    "a tenant key names `image` by alias; a raw blob id needs the admin key".into(),
+                    "a tenant key names `image` by alias or owned `image-*` id; a raw blob id needs the admin key".into(),
                 ));
             }
         } else {

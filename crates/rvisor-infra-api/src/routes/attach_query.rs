@@ -613,15 +613,15 @@ pub(crate) fn resolve_worker(
 
     let Some(worker) = worker else {
         return Err(WorkerLookupError::NotFound(format!(
-            "hosting worker {} for sandbox {} is not registered",
-            placement.worker_id, job_id
+            "hosting worker for sandbox {} is not registered",
+            job_id
         )));
     };
 
     if worker.listen_addr.trim().is_empty() {
         return Err(WorkerLookupError::NotFound(format!(
-            "worker {} has no listen_addr registered",
-            worker.worker_id
+            "hosting worker for sandbox {} is unavailable",
+            job_id
         )));
     }
     Ok(worker)

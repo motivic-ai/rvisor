@@ -41,4 +41,16 @@ fn context_and_image_opaque_ids_are_deterministic_and_store_resolves_context() {
         store.resolve_context_id(2, &ctx_id),
         Err(ContextCheckError::NotFound)
     );
+
+    let receipt = ImageBuildReceipt {
+        image: blob,
+        build_index: hash_index(b"example-build-index"),
+        cache_hits: 0,
+        cache_misses: 1,
+        step_snapshots_written: 1,
+    };
+    store.record_build_success(JobId::new(0, 1), 1, &receipt);
+    assert_eq!(store.resolve_built_image(1, &img_id), Some(blob));
+    assert_eq!(store.resolve_built_image(2, &img_id), None);
+    assert_eq!(store.resolve_built_image_any(&img_id), Some(blob));
 }

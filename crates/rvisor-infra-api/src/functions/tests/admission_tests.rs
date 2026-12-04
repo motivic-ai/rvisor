@@ -711,12 +711,12 @@ fn later_sync_skips_undecodable_v1_entry_logs_once_loads_others_and_answers_non_
             "{label} must not report function_store_unavailable: {body}"
         );
         assert!(
-            body.contains("1/bad-v1-fn"),
-            "{label} must name undecodable key `1/bad-v1-fn`: {body}"
+            body.contains("internal_error"),
+            "{label} must report sanitized internal_error: {body}"
         );
         assert!(
-            body.contains("version 1"),
-            "{label} must name version found (1): {body}"
+            !body.contains("1/bad-v1-fn") && !body.contains("version 1"),
+            "{label} must not leak raw internal store keys or format versions: {body}"
         );
     }
     assert!(state.functions.poll_now());

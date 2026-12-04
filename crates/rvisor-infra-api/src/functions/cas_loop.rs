@@ -819,10 +819,23 @@ pub(super) fn compose_inline_spec(
         tty: false,
         net_policy: None,
     };
+    let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
     let spec = specs
-        .compose(inline, !matches!(auth, AuthIdentity::Tenant(_)), |id| {
-            state.image_builds.tenant_owns_built_image(tenant_id, id)
-        })
+        .compose(
+            inline,
+            raw_id_allowed,
+            |id| state.image_builds.tenant_owns_built_image(tenant_id, id),
+            |opaque| {
+                state
+                    .image_builds
+                    .resolve_built_image(tenant_id, opaque)
+                    .or_else(|| {
+                        raw_id_allowed
+                            .then(|| state.image_builds.resolve_built_image_any(opaque))
+                            .flatten()
+                    })
+            },
+        )
         .map_err(|err| compose_error_response(err, true))?;
     let digest = encode_hex(&spec.id.digest);
     Ok(Some((spec, digest)))

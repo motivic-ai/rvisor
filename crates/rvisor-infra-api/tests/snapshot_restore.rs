@@ -1742,7 +1742,7 @@ fn stop_the_log_does_not_record_is_an_error_that_names_the_manifest() {
     );
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("stop_not_recorded"), "{body}");
-    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(body.contains(&snap_id_of(&MANIFEST)), "{body}");
     assert_ne!(stack.log.query_job(job).state, JobState::Exited);
 }
 
@@ -2480,7 +2480,7 @@ fn stop_snapshot_backend_error_on_append_exit_is_503_retriable_and_later_stop_co
     );
     assert!(body.contains(r#""error":"stop_unconfirmed""#), "{body}");
     assert!(body.contains(&id), "{body}");
-    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(body.contains(&snap_id_of(&MANIFEST)), "{body}");
     assert_eq!(stack.log.query_job(job).state, JobState::Running);
 
     // A repeat before the worker's exit report lands sees AlreadyExited for this placement while
@@ -2500,7 +2500,7 @@ fn stop_snapshot_backend_error_on_append_exit_is_503_retriable_and_later_stop_co
     );
     assert!(body.contains(r#""error":"stop_unconfirmed""#), "{body}");
     assert!(body.contains(&id), "{body}");
-    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(body.contains(&snap_id_of(&MANIFEST)), "{body}");
     assert_eq!(stack.log.query_job(job).state, JobState::Running);
 
     let conn = ClientConn::connect(
@@ -2592,7 +2592,7 @@ fn stop_snapshot_readback_failure_after_append_exit_error_returns_stop_unconfirm
     );
     assert!(body.contains(r#""error":"stop_unconfirmed""#), "{body}");
     assert!(body.contains(&id), "{body}");
-    assert!(body.contains(&manifest_hex()), "{body}");
+    assert!(body.contains(&snap_id_of(&MANIFEST)), "{body}");
 
     saw_append_exit.store(false, Ordering::Release);
     let conn = ClientConn::connect(
@@ -2612,7 +2612,10 @@ fn stop_snapshot_readback_failure_after_append_exit_error_returns_stop_unconfirm
         .unwrap_err();
     assert_eq!(rpc_err.code, StatusCode::Unavailable, "{rpc_err:?}");
     assert!(rpc_err.message.contains(&id), "{rpc_err:?}");
-    assert!(rpc_err.message.contains(&manifest_hex()), "{rpc_err:?}");
+    assert!(
+        rpc_err.message.contains(&snap_id_of(&MANIFEST)),
+        "{rpc_err:?}"
+    );
 }
 
 #[test]
@@ -3651,6 +3654,14 @@ fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
         assert_eq!(status, 400, "{path}: {body}");
         checkpoint(&body);
     }
+    let dummy_snap = snap_id_of(&[0xab; 32]);
+    let (status, body) = stack.post_as(
+        KEY_A,
+        &format!("/v1/snapshots/{dummy_snap}/clone"),
+        r#"{"runtime":"vivid"}"#,
+    );
+    assert_eq!(status, 400, "vivid clone: {body}");
+    checkpoint(&body);
     let conn = ClientConn::connect(
         stack.api.rpc_addr().unwrap(),
         ClientConnectConfig::default(),

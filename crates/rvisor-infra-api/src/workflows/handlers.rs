@@ -194,6 +194,12 @@ fn handle_create_workflow(req: &HttpRequest, auth: AuthIdentity, state: &ApiStat
         Ok(o) => o,
         Err(msg) => return bad_request(&msg),
     };
+    if obj.contains_key("cpu_millis") {
+        return bad_request("`cpu_millis` is not supported; use `vcpus`");
+    }
+    if obj.contains_key("memory_mib") {
+        return bad_request("`memory_mib` is not supported; use `ram_mib`");
+    }
 
     let body_tid = match parse_body_tenant_id(&obj) {
         Ok(t) => t,
@@ -384,6 +390,12 @@ fn handle_patch_workflow(
 
     if obj.contains_key("name") {
         return bad_request("workflow `name` is immutable");
+    }
+    if obj.contains_key("cpu_millis") {
+        return bad_request("`cpu_millis` is not supported; use `vcpus`");
+    }
+    if obj.contains_key("memory_mib") {
+        return bad_request("`memory_mib` is not supported; use `ram_mib`");
     }
 
     let mut patch = PatchWorkflowInput::default();

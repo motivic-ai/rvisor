@@ -179,7 +179,12 @@ fn set_wait_option<T: PartialEq>(
 
 pub(super) fn validate_runtime_create(parsed: &mut ParsedCreate) -> Result<(), String> {
     match parsed.runtime {
-        JobRuntime::Rvisor | JobRuntime::Vivid => {}
+        JobRuntime::Rvisor => {}
+        JobRuntime::Vivid => {
+            if parsed.mode == CreateMode::Resume || parsed.manifest_digest != [0u8; 32] {
+                return Err(super::VIVID_NO_CHECKPOINT.to_owned());
+            }
+        }
         JobRuntime::Bare => {
             if parsed.mode == CreateMode::Resume || parsed.manifest_digest != [0u8; 32] {
                 return Err(

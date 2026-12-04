@@ -213,13 +213,13 @@ pub(crate) fn handle(
                 "server shutting down",
             );
         }
-        Err(e) => {
+        Err(_) => {
             return HttpResponse::error(
                 json,
                 502,
                 "Bad Gateway",
                 "worker_unreachable",
-                &e.to_string(),
+                "hosting worker is unreachable",
             );
         }
     };

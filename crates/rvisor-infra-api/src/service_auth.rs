@@ -700,7 +700,7 @@ fn resolve_token_target<'a>(
         let owner = details.map(|(tid, _, _, _)| tid);
         let is_job_owned = details.is_some_and(|(_, _, _, job_owned)| job_owned);
         let tenant_id = match auth {
-            AuthIdentity::Tenant(caller) => caller,
+            AuthIdentity::Tenant(_) => resolve_tenant_context(auth, req, None)?,
             AuthIdentity::Admin | AuthIdentity::Unauthenticated => match owner {
                 Some(tid) => tid,
                 None => resolve_tenant_context(auth, req, None)?,
@@ -767,9 +767,13 @@ fn handle_issue(
         Err(err @ ServiceAuthError::TooManyTokens(_)) => {
             HttpResponse::error(true, 409, "Conflict", "too_many_tokens", &err.to_string())
         }
-        Err(ServiceAuthError::RngFailed(msg)) => {
-            HttpResponse::error(true, 500, "Internal Server Error", "rng_failed", &msg)
-        }
+        Err(ServiceAuthError::RngFailed(_)) => HttpResponse::error(
+            true,
+            500,
+            "Internal Server Error",
+            "rng_failed",
+            "failed to generate random token",
+        ),
     }
 }
 

@@ -451,7 +451,7 @@ impl FunctionCache {
 pub(super) enum CachedEntryLookup {
     Found(Box<FunctionPoolEntry>),
     Missing,
-    Undecodable(String),
+    Undecodable,
 }
 
 pub(super) enum WarmAdmissionOutcome {

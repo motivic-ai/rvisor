@@ -200,6 +200,8 @@ impl CertificateKeySource {
         let meta = material.metadata();
 
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        self.next_cert_id
+            .fetch_max(cert_id.saturating_add(1), Ordering::Relaxed);
         // Clean up any previous hostname index entry owned by this `(tenant_id, cert_id)` (B6).
         let prev_host = guard
             .by_key

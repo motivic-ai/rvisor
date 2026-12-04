@@ -2,9 +2,7 @@ use rvisor_protocol::JobId;
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::json::{JsonObject, JsonValue};
-use crate::routes::{
-    ApiState, parse_idempotency_key_header, parse_json_body_object, resolve_tenant_context,
-};
+use crate::routes::{ApiState, parse_idempotency_key_header, parse_json_body_object};
 use crate::tenancy::AuthIdentity;
 
 use super::cas_loop::{
@@ -58,7 +56,8 @@ pub(super) fn handle_admit_function(
     if let Err(resp) = parse_idempotency_key_header(req) {
         return resp;
     }
-    let tenant_id = match resolve_tenant_context(auth, req, None) {
+    let tenant_id = match super::handlers::resolve_existing_function_tenant(auth, req, state, name)
+    {
         Ok(tid) => tid,
         Err(resp) => return resp,
     };

@@ -371,6 +371,24 @@ pub(super) fn handle_clone_snapshot(
         Ok(p) => p,
         Err(err) => return map_create_parse_error(err),
     };
+    if parsed.runtime == JobRuntime::Vivid {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            VIVID_NO_CHECKPOINT,
+        );
+    }
+    if parsed.runtime == JobRuntime::Bare {
+        return HttpResponse::error(
+            true,
+            400,
+            "Bad Request",
+            "invalid_request",
+            "a `bare` job has no snapshot: it cannot be cloned from a snapshot",
+        );
+    }
     if parsed.inline_given {
         return HttpResponse::error(
             true,
@@ -821,11 +839,25 @@ fn execute_create_sandbox(
             if let Some(specs) = specs {
                 let raw_id_allowed = !matches!(auth, AuthIdentity::Tenant(_));
                 let spec = specs
-                    .compose(std::mem::take(&mut parsed.inline), raw_id_allowed, |id| {
-                        state
-                            .image_builds
-                            .tenant_owns_built_image(effective_tenant_id, id)
-                    })
+                    .compose(
+                        std::mem::take(&mut parsed.inline),
+                        raw_id_allowed,
+                        |id| {
+                            state
+                                .image_builds
+                                .tenant_owns_built_image(effective_tenant_id, id)
+                        },
+                        |opaque| {
+                            state
+                                .image_builds
+                                .resolve_built_image(effective_tenant_id, opaque)
+                                .or_else(|| {
+                                    raw_id_allowed
+                                        .then(|| state.image_builds.resolve_built_image_any(opaque))
+                                        .flatten()
+                                })
+                        },
+                    )
                     .map_err(|err| compose_error_response(err, wants_json))?;
                 parsed.spec_digest = spec.id.digest;
                 job_req.spec_digest = spec.id.digest;

@@ -578,8 +578,16 @@ fn record_json_uses_opaque_cron_id_and_unix_ms_timestamps() {
     let rec = store
         .create_at(1, spec("nightly", "*/5 * * * *", true), base_sec * 1000)
         .unwrap();
-    let json = record_to_json(&rec);
+    let json = record_to_json(&rec, false);
     let obj = json.as_object().unwrap();
+    assert!(!obj.contains_key("spec_digest"));
+    let internal_json = record_to_json(&rec, true);
+    assert!(
+        internal_json
+            .as_object()
+            .unwrap()
+            .contains_key("spec_digest")
+    );
     let id = obj.get("id").and_then(JsonValue::as_str).unwrap();
     let sid = obj.get("schedule_id").and_then(JsonValue::as_str).unwrap();
     assert_eq!(id, sid);

@@ -151,6 +151,11 @@ fn cron_http_crud_lifecycle_and_validation() {
         r#"{"name":"nightly-backup","expr":"0 2 * * *","target_function":"backup-fn"}"#,
     );
     assert_eq!(r.status, 201, "body: {}", r.body);
+    assert!(
+        !r.body.contains(r#""spec_digest""#),
+        "public cron response must omit internal spec_digest: {}",
+        r.body
+    );
     let cron_id = json_str(&r.body, "id").expect("id");
     assert!(cron_id.starts_with(ID_PREFIX_CRON), "id: {cron_id}");
     assert_eq!(

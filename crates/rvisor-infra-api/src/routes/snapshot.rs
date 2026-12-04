@@ -335,6 +335,7 @@ fn stopped_manifest(
             .manifest_owned(tenant_id, digest)
             .map_err(SnapshotOpError::BackendUnavailable)?;
         if manifest_ok {
+            state.snapshots.register(tenant_id, digest);
             return Ok(SnapshotOk {
                 manifest: BlobId::new(
                     BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index),
@@ -455,7 +456,7 @@ pub(super) fn snapshot_job(
         state.peer_key.as_ref(),
         state.worker_mtls.as_deref(),
     )
-    .map_err(|e| SnapshotOpError::WorkerUnreachable(e.to_string()))?;
+    .map_err(|_| SnapshotOpError::WorkerUnreachable("hosting worker is unreachable".to_owned()))?;
     if resp.status != SnapshotStatus::Committed {
         if mode == SnapshotMode::Stop
             && resp.status == SnapshotStatus::AlreadyExited
@@ -479,11 +480,14 @@ pub(super) fn snapshot_job(
                 && let Some(digest) = after.last_snapshot
                 && after.last_snapshot_incarnation == after.incarnation
             {
+                let tenant_id = after
+                    .create_request
+                    .map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
+                let snap_id = state.snapshots.register(tenant_id, digest);
                 // A plain snapshot of this incarnation followed by the sandbox's own exit also matches; the next call after the exit is recorded answers 409 not_running.
                 return Err(SnapshotOpError::StopUnconfirmed(format!(
-                    "sandbox {} stopped at manifest {} but the log has not confirmed the stop",
-                    job_id,
-                    hex_string(&digest)
+                    "sandbox {} stopped at snapshot {} but the stop has not been confirmed yet",
+                    job_id, snap_id
                 )));
             }
         }
@@ -492,22 +496,20 @@ pub(super) fn snapshot_job(
     if resp.manifest.tag != BlobTag::new(HashAlgorithm::Sha256Leaf, BlobClass::Index) {
         return Err(SnapshotOpError::Refused(
             SnapshotStatus::Failed,
-            format!(
-                "manifest {:?} is not a sha256 index blob",
-                resp.manifest.tag
-            ),
+            "hosting worker returned an invalid snapshot manifest".to_owned(),
         ));
     }
+    let owner_tid = q.create_request.map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
     if record_owner {
         state
             .backend
             .record_manifest_owner(job_id, resp.manifest.digest, q.incarnation)
             .and_then(|recorded| recorded.map_err(BackendError::new))
             .map_err(SnapshotOpError::BackendUnavailable)?;
-        let owner_tid = q.create_request.map_or(DEFAULT_TENANT_ID, |r| r.tenant_id);
         state.snapshots.register(owner_tid, resp.manifest.digest);
     }
     if mode == SnapshotMode::Stop {
+        let snap_id = state.snapshots.register(owner_tid, resp.manifest.digest);
         // Confirm the stop in the log before answering; on an unconfirmed outcome read the
         // job back in case the append or the worker's exit report already landed.
         let stop = state.backend.append_exit_with_result(
@@ -530,20 +532,16 @@ pub(super) fn snapshot_job(
             Ok(Ok(ExitOutcome::Deduplicated { record, .. })) => {
                 if !is_stop_exit_for_placement(record, placement) {
                     return Err(SnapshotOpError::StopNotRecorded(format!(
-                        "sandbox {} exited ({:?}) before its stop at manifest {} was recorded",
-                        job_id,
-                        record.reason,
-                        hex_string(&resp.manifest.digest)
+                        "sandbox {} exited ({:?}) before its stop at snapshot {} was recorded",
+                        job_id, record.reason, snap_id
                     )));
                 }
                 true
             }
             Ok(Ok(ExitOutcome::NonTerminalMoved { .. })) => {
                 return Err(SnapshotOpError::StopNotRecorded(format!(
-                    "sandbox {} stopped at manifest {} but the log did not record the stop \
-                     (a move is open, or the log predates stops)",
-                    job_id,
-                    hex_string(&resp.manifest.digest)
+                    "sandbox {} stopped at snapshot {} but the stop was not recorded",
+                    job_id, snap_id
                 )));
             }
             Ok(Err(_)) | Err(_) => false,
@@ -560,9 +558,8 @@ pub(super) fn snapshot_job(
             });
             if !confirmed_on_read {
                 return Err(SnapshotOpError::StopUnconfirmed(format!(
-                    "sandbox {} stopped at manifest {} but the log has not confirmed the stop",
-                    job_id,
-                    hex_string(&resp.manifest.digest)
+                    "sandbox {} stopped at snapshot {} but the stop has not been confirmed yet",
+                    job_id, snap_id
                 )));
             }
         }
