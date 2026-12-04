@@ -22,7 +22,6 @@ signal-hook = { workspace = true }
 rvisor-kernel-core = { workspace = true }
 rvisor-kernel-fs = { workspace = true }
 rvisor-kernel-table = { workspace = true }
-rvisor-lease = { workspace = true }
 rvisor-ring = { workspace = true }
 rvisor-warden-volume = { workspace = true }
 rvisor-worker-pager = { workspace = true }
@@ -36,4 +35,20 @@ harness = false
 
 [[bench]]
 name = "volume_saturation"
+harness = false
+
+[[bench]]
+name = "volume_workload_bench"
+harness = false
+
+[[bench]]
+name = "nvme_durability_bench"
+harness = false
+
+[[bench]]
+name = "raft_failover_bench"
+harness = false
+
+[[bench]]
+name = "live_move_bench"
 harness = false

@@ -8,7 +8,7 @@ Reproducible head-to-head evaluation comparing `rvisor-infra-volume`'s native in
 cargo test --release -p rvisor-infra-volume --test lease_eval_bench -- --ignored --nocapture --test-threads=1
 ```
 
-Benchmark source: [`tests/lease_eval_bench.rs`](tests/lease_eval_bench.rs) (`rvisor-lease` kept in `[dev-dependencies]` so anyone can re-run the exact same-binary comparison from a clean checkout).
+Benchmark source (archived): `tests/lease_eval_bench.rs` at commit `e1a10b3` (removed in Wave 2A along with the `rvisor-lease` dev-dependency after Issue #110 was settled and `VolumeLeaseAdapter` was retired under #2910/#2914).
 
 ---
 
