@@ -38,18 +38,9 @@ if "/app" not in sys.path:
 # Prove S_ISCHR auto-detection with RVISOR_DATA_URL unset.
 os.environ.pop("RVISOR_DATA_URL", None)
 
-from rvisor import (
-    ABSENT,
-    Counter,
-    DataClient,
-    DataSession,
-    Dict,
-    Lock,
-    ObjectKind,
-    Queue,
-    Ring,
-    resolve_data_url,
-)
+from rvisor import Counter, DataClient, Dict, Lock, Queue, Ring
+from rvisor.data import ABSENT
+from rvisor.data_client import DataSession, ObjectKind, resolve_data_url
 
 url = resolve_data_url()
 assert url == "file:///run/rvisor/data", f"expected file:///run/rvisor/data, got {url!r}"
@@ -147,7 +138,8 @@ if "/app" not in sys.path:
 
 os.environ.pop("RVISOR_DATA_URL", None)
 
-from rvisor import DataError, Dict, StatusCode, resolve_data_url
+from rvisor import DataError, Dict
+from rvisor.data_client import StatusCode, resolve_data_url
 
 my_ns = sys.argv[1]
 other_ns = sys.argv[2]
@@ -181,7 +173,8 @@ if "/app" not in sys.path:
 
 os.environ.pop("RVISOR_DATA_URL", None)
 
-from rvisor import DataError, Queue, Ring, StatusCode, resolve_data_url
+from rvisor import DataError, Queue, Ring
+from rvisor.data_client import StatusCode, resolve_data_url
 
 my_ns = sys.argv[1]
 other_ns = sys.argv[2]
@@ -598,17 +591,9 @@ if "/app" not in sys.path:
 
 os.environ.pop("RVISOR_DATA_URL", None)
 
-from rvisor import (
-    ABSENT,
-    Counter,
-    DataError,
-    Dict,
-    Lock,
-    Queue,
-    Ring,
-    StatusCode,
-    resolve_data_url,
-)
+from rvisor import Counter, DataError, Dict, Lock, Queue, Ring
+from rvisor.data import ABSENT
+from rvisor.data_client import StatusCode, resolve_data_url
 
 my_ns = sys.argv[1]
 other_ns = sys.argv[2]
