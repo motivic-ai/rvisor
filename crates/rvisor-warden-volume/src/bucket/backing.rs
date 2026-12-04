@@ -395,17 +395,14 @@ impl BucketFsState {
         guard.readdir_cache.remove(&parent_dir);
     }
 
-    /// Clear `staged_files` entry when the last writer for `key` closes (after flush).
-    pub(super) fn clear_staged_if_committed(&self, ino: u64, key: &str) {
+    /// Clear `staged_files` entry when the last writer for `key` closes (whether flushed
+    /// cleanly or abandoned after a failed final flush on a dropped handle).
+    pub(super) fn clear_staged_if_last_writer(&self, ino: u64, key: &str) {
         if !self.active_staged_handles(ino).is_empty() {
             return;
         }
         let mut guard = self.table.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(staged) = guard.staged_files.get(key)
-            && !staged.unflushed_new
-        {
-            guard.staged_files.remove(key);
-        }
+        guard.staged_files.remove(key);
     }
 
     fn remote_dir_exists(&self, dir_key: &str) -> Result<bool, Errno> {
@@ -976,10 +973,10 @@ impl FsBacking for BucketFsBacking {
 
         let file_key = child_file_key(&parent.key, name_str);
         let was_unflushed_new = {
-            let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+            let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .staged_files
-                .remove(&file_key)
+                .get(&file_key)
                 .is_some_and(|s| s.unflushed_new)
         };
         match self
@@ -994,6 +991,7 @@ impl FsBacking for BucketFsBacking {
             Err(e) => return Err(e.to_errno()),
         }
         let mut guard = self.state.table.write().unwrap_or_else(|e| e.into_inner());
+        guard.staged_files.remove(&file_key);
         guard.metadata_cache.remove(&file_key);
         guard.readdir_cache.remove(&parent.key);
         Ok(())
@@ -1042,7 +1040,35 @@ impl FsBacking for BucketFsBacking {
         }
 
         if new_len == 0 {
-            self.state.update_staged_size(&node.key, 0);
+            if self
+                .registry
+                .has_existing_unstaged_open(self.state.mount_id, ino)
+            {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            let is_unflushed_new = {
+                let guard = self.state.table.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .staged_files
+                    .get(&node.key)
+                    .is_some_and(|s| s.unflushed_new)
+            };
+            if is_unflushed_new {
+                self.state.update_staged_size(&node.key, 0);
+                return Ok(());
+            }
+            let empty_file = match self.state.config.staging_dir.as_deref() {
+                Some(dir) => tempfile::tempfile_in(dir),
+                None => tempfile::tempfile(),
+            }
+            .map_err(|_| Errno::EIO)?;
+            let pin = self
+                .state
+                .backend
+                .put_object_fd(self.state.config.grant_id, &node.key, &empty_file, 0, 0)
+                .map_err(|e| e.to_errno())?;
+            self.state.on_object_committed(&node.key, 0, pin);
+            self.state.clear_staged_if_last_writer(ino, &node.key);
             return Ok(());
         }
 

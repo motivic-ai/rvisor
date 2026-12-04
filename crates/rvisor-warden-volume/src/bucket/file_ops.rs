@@ -102,6 +102,18 @@ impl BucketFsRegistry {
             .remove(&mount_id);
     }
 
+    pub(super) fn has_existing_unstaged_open(&self, mount_id: u32, ino: u64) -> bool {
+        self.opens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|open| {
+                open.state.mount_id == mount_id
+                    && open.ino == ino
+                    && matches!(open.mode, OpenBucketMode::ExistingUnstaged { .. })
+            })
+    }
+
     fn get_mount(&self, mount_id: u32) -> Result<Arc<BucketFsState>, Errno> {
         self.mounts
             .read()
@@ -144,7 +156,9 @@ fn read_pinned_range(
         if resolved.present_len == 0 {
             break;
         }
-        let delta = cur_off.saturating_sub(resolved.present_offset);
+        let delta = cur_off
+            .checked_sub(resolved.present_offset)
+            .ok_or(Errno::EIO)?;
         if delta >= resolved.present_len {
             break;
         }
@@ -169,11 +183,18 @@ fn read_entire_pinned(
     pin: &BucketPin,
     total_size: u64,
 ) -> Result<Vec<u8>, Errno> {
+    if let Some(limit) = state.config.max_staging_bytes
+        && total_size > limit
+    {
+        return Err(Errno::ENOSPC);
+    }
     let total_usize = usize::try_from(total_size).map_err(|_| Errno::EFBIG)?;
     let mut out = vec![0u8; total_usize];
     if total_usize > 0 {
         let n = read_pinned_range(state, key, pin, total_size, 0, &mut out)?;
-        out.truncate(n);
+        if n != total_usize {
+            return Err(Errno::EIO);
+        }
     }
     Ok(out)
 }
@@ -516,7 +537,7 @@ impl FileOps for BucketFsRegistry {
             let state = Arc::clone(&open.state);
             drop(open);
             state.prune_active_staged(ino);
-            state.clear_staged_if_committed(ino, &key);
+            state.clear_staged_if_last_writer(ino, &key);
         }
     }
 

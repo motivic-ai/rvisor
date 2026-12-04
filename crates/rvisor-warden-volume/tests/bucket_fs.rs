@@ -785,3 +785,170 @@ fn multi_mount_isolation_ro_and_rw_in_same_vfs() {
         Err(Errno::EROFS)
     );
 }
+
+#[test]
+fn v2_rw_standalone_truncate_zero_publishes_empty_object_and_rejects_unstaged_ftruncate() {
+    let sb = TestSandbox::new();
+    let backend = Arc::new(MemoryBucketBackend::new(true));
+    backend.put_bytes("existing.bin", b"non-empty-payload".to_vec());
+
+    let _mnt = sb.mount_bucket(
+        b"/data",
+        Arc::clone(&backend) as Arc<dyn BucketBackend>,
+        BucketFsConfig::read_write(1, ""),
+    );
+
+    // ftruncate(fd, 0) on an existing file opened O_RDWR without O_TRUNC must return EOPNOTSUPP.
+    let fd_unstaged = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/data/existing.bin",
+            OpenFlags::RDWR,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        sb.vfs.ftruncate(&sb.thread, &sb.fds, fd_unstaged, 0),
+        Err(Errno::EOPNOTSUPP)
+    );
+    sb.vfs.close(&sb.thread, &sb.fds, fd_unstaged).unwrap();
+
+    // Standalone truncate(path, 0) with no unstaged handle publishes a 0-byte object cleanly.
+    sb.vfs
+        .truncate(&sb.thread, sb.ctx, b"/data/existing.bin", 0)
+        .unwrap();
+    assert_eq!(backend.get_bytes("existing.bin").as_deref(), Some(&[][..]));
+
+    let fd_ro = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/data/existing.bin",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    assert!(sb.read_all(fd_ro).is_empty());
+    sb.vfs.close(&sb.thread, &sb.fds, fd_ro).unwrap();
+}
+
+#[test]
+fn v2_rw_append_enforces_max_staging_bytes_before_download() {
+    let sb = TestSandbox::new();
+    let backend = Arc::new(MemoryBucketBackend::new(true));
+    backend.put_bytes("big.bin", vec![b'A'; 4096]);
+
+    let mut cfg = BucketFsConfig::read_write(1, "");
+    cfg.max_staging_bytes = Some(1024);
+    let _mnt = sb.mount_bucket(
+        b"/data",
+        Arc::clone(&backend) as Arc<dyn BucketBackend>,
+        cfg,
+    );
+
+    assert_eq!(
+        sb.vfs.open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/data/big.bin",
+            OpenFlags::WRONLY | OpenFlags::APPEND,
+            0,
+        ),
+        Err(Errno::ENOSPC)
+    );
+}
+
+#[test]
+fn v1_ro_misaligned_present_offset_returns_eio() {
+    use rvisor_warden_volume::bucket::{
+        BucketError, BucketListPage, BucketObjectMeta, BucketPin, ResolvedBucketRange,
+    };
+    use std::io::Write;
+
+    struct MisalignedBackend;
+    impl BucketBackend for MisalignedBackend {
+        fn head_object(&self, _grant_id: u32, key: &str) -> Result<BucketObjectMeta, BucketError> {
+            if key == "obj.bin" {
+                Ok(BucketObjectMeta {
+                    key: key.to_owned(),
+                    size: 16,
+                    pin: BucketPin::Etag("e1".into()),
+                    last_modified_unix_ms: None,
+                })
+            } else {
+                Err(BucketError::NotFound(key.to_owned()))
+            }
+        }
+        fn list_objects(
+            &self,
+            _grant_id: u32,
+            _prefix: &str,
+            _delimiter: Option<&str>,
+            _continuation_token: Option<&str>,
+            _max_keys: Option<u32>,
+        ) -> Result<BucketListPage, BucketError> {
+            Ok(BucketListPage::default())
+        }
+        fn resolve_range(
+            &self,
+            _grant_id: u32,
+            _key: &str,
+            _pin: &BucketPin,
+            offset: u64,
+            _len: u64,
+        ) -> Result<ResolvedBucketRange, BucketError> {
+            let mut f = tempfile::tempfile().unwrap();
+            f.write_all(b"0123456789abcdef").unwrap();
+            // Intentionally return present_offset > requested offset.
+            Ok(ResolvedBucketRange {
+                file: f,
+                present_offset: offset + 4,
+                present_len: 12,
+                total_len: 16,
+            })
+        }
+        fn put_object_fd(
+            &self,
+            _grant_id: u32,
+            _key: &str,
+            _file: &std::fs::File,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<BucketPin, BucketError> {
+            Err(BucketError::ReadOnly)
+        }
+        fn delete_object(&self, _grant_id: u32, _key: &str) -> Result<(), BucketError> {
+            Err(BucketError::ReadOnly)
+        }
+    }
+
+    let sb = TestSandbox::new();
+    let _mnt = sb.mount_bucket(
+        b"/data",
+        Arc::new(MisalignedBackend),
+        BucketFsConfig::read_only(1, ""),
+    );
+    let fd = sb
+        .vfs
+        .open(
+            &sb.thread,
+            sb.ctx,
+            &sb.fds,
+            b"/data/obj.bin",
+            OpenFlags::RDONLY,
+            0,
+        )
+        .unwrap();
+    let mut buf = [0u8; 8];
+    assert_eq!(
+        sb.vfs.read(&sb.thread, &sb.fds, fd, &mut buf),
+        Err(Errno::EIO)
+    );
+    sb.vfs.close(&sb.thread, &sb.fds, fd).unwrap();
+}
