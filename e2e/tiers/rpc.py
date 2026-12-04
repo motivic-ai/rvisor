@@ -163,13 +163,13 @@ def run_rpc_tier(*, strict: bool, require_rpc: bool = False) -> list[CaseResult]
         c = rpc_only()
         sb = c.create_sandbox()
         try:
-            chunks = c._require_rpc().stream_exec(sb.id, stdin=b"e2e-rvrp", chunk_count=4, chunk_bytes=1024)
+            chunks = c._require_rpc().stream_exec(sb.id, stdin=b"e2e-rvrp")
         finally:
             c.terminate_sandbox(sb.id)
         data = [ch.data for ch in chunks]
-        if data != [b"x" * 1024] * 4 + [b"e2e-rvrp"] or [ch.seq for ch in chunks] != list(range(5)):
+        if data != [b"e2e-rvrp"] or [ch.seq for ch in chunks] != [0]:
             raise AssertionError(f"unexpected StreamExec chunks: {[len(d) for d in data]}")
-        return "StreamExec 4x1 KiB + stdin echo in order"
+        return "StreamExec stdin echo in order"
 
     def case_auth_boundary() -> str:
         if not api_key:

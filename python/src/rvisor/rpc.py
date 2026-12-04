@@ -12,7 +12,7 @@ import threading
 from typing import Callable, Mapping, TypeVar
 
 from . import rvisor_edge_rvrpc as edge
-from .ids import format_job_id, format_worker_id, parse_job_id
+from .ids import format_worker_id
 from .errors import (
     ApiError,
     ConfigurationError,
@@ -52,7 +52,11 @@ _HTTP_STATUS = {
     StatusCode.UNAVAILABLE: 503,
     StatusCode.DRAINING: 503,
 }
-_TIER = {JobTier.ON_DEMAND: edge.JobTier.ON_DEMAND, JobTier.SPOT: edge.JobTier.SPOT}
+_TIER = {
+    JobTier.ON_DEMAND: edge.JobTier.ON_DEMAND,
+    JobTier.SPOT: edge.JobTier.SPOT,
+    JobTier.BATCH: edge.JobTier.BATCH,
+}
 _TIER_BACK = {v: k for k, v in _TIER.items()}
 _PREEMPTION = {
     PreemptionOutcome.MOVE: edge.PreemptionOutcome.MOVE,
@@ -218,7 +222,7 @@ class RpcTransport:
         raw = self._call(edge.METHOD_CREATE_SANDBOX, req.encode(), "CreateSandbox")
         resp = edge.CreateSandboxResponse.decode(raw)
         return SandboxInfo(
-            job_id=format_job_id(resp.job_shard, resp.job_seq),
+            job_id=resp.job_id,
             state=_STATE[resp.state],
             tier=tier,
             preemption_outcome=preemption_outcome,
@@ -243,17 +247,16 @@ class RpcTransport:
     ) -> SandboxInfo:
         if mode == CreateMode.CLONE:
             rpc_mode = edge.RestoreMode.CLONE
-            shard, seq = 0, 0
+            wire_job_id = ""
         else:
             rpc_mode = edge.RestoreMode.RESUME
             assert job_id is not None
-            shard, seq = parse_job_id(job_id)
+            wire_job_id = job_id
         req = edge.RestoreSandboxRequest(
             request_id=bytes.fromhex(request_id),
             manifest_digest=bytes.fromhex(manifest_digest) if manifest_digest is not None else bytes(32),
             mode=rpc_mode,
-            job_shard=shard,
-            job_seq=seq,
+            job_id=wire_job_id,
             tier=_TIER[tier],
             preemption=_PREEMPTION[preemption_outcome],
             wait_ready=(wait_ready is not False),
@@ -266,10 +269,8 @@ class RpcTransport:
         return _info_from_record(resp.sandbox)
 
     def snapshot_sandbox(self, job_id: str, *, mode: SnapshotMode) -> Snapshot:
-        shard, seq = parse_job_id(job_id)
         req = edge.SnapshotSandboxRequest(
-            job_shard=shard,
-            job_seq=seq,
+            job_id=job_id,
             mode=_SNAPSHOT_MODE[mode],
         )
         raw = self._call(edge.METHOD_SNAPSHOT_SANDBOX, req.encode(), "SnapshotSandbox")
@@ -278,14 +279,13 @@ class RpcTransport:
         return Snapshot(
             snapshot_id=digest,
             manifest_digest=digest,
-            source_job_id=format_job_id(resp.job_shard, resp.job_seq),
+            source_job_id=resp.job_id,
             mode=mode,
             captured_parts=resp.captured_parts,
         )
 
     def get_sandbox(self, job_id: str) -> SandboxInfo:
-        shard, seq = parse_job_id(job_id)
-        req = edge.GetSandboxRequest(job_shard=shard, job_seq=seq)
+        req = edge.GetSandboxRequest(job_id=job_id)
         raw = self._call(edge.METHOD_GET_SANDBOX, req.encode(), "GetSandbox")
         return _info_from_record(edge.SandboxRecord.decode(raw))
 
@@ -296,9 +296,8 @@ class RpcTransport:
         return [_info_from_record(r) for r in edge.ListSandboxesResponse.decode(raw).sandboxes]
 
     def terminate_sandbox(self, job_id: str, grace_ms: int) -> TerminateResponse:
-        shard, seq = parse_job_id(job_id)
         req = edge.TerminateSandboxRequest(
-            job_shard=shard, job_seq=seq, grace_ms=min(int(grace_ms), 0xFFFF_FFFF)
+            job_id=job_id, grace_ms=min(int(grace_ms), 0xFFFF_FFFF)
         )
         raw = self._call(edge.METHOD_TERMINATE_SANDBOX, req.encode(), "TerminateSandbox")
         status = edge.TerminateSandboxResponse.decode(raw).status
@@ -310,18 +309,10 @@ class RpcTransport:
         job_id: str,
         *,
         stdin: bytes = b"",
-        chunk_count: int = 0,
-        chunk_bytes: int = 0,
-        delay_ms: int = 0,
     ) -> list[edge.ExecStreamChunk]:
         """Send one `StreamExec` request, half-close, and collect every output chunk."""
-        shard, seq = parse_job_id(job_id)
         req = edge.ExecStreamRequest(
-            job_shard=shard,
-            job_seq=seq,
-            chunk_count=chunk_count,
-            chunk_bytes=chunk_bytes,
-            delay_ms=delay_ms,
+            job_id=job_id,
             stdin_chunk=bytes(stdin),
         )
         chunks: list[edge.ExecStreamChunk] = []
@@ -363,7 +354,7 @@ def _info_from_record(r: edge.SandboxRecord) -> SandboxInfo:
     stopped = r.state == edge.SandboxState.STOPPED
     exited = stopped or r.state == edge.SandboxState.EXITED or r.exit_reason != edge.SandboxExitReason.NONE
     data: dict[str, object] = {
-        "job_id": format_job_id(r.job_shard, r.job_seq),
+        "job_id": r.job_id,
         "state": _STATE[r.state],
         "tier": _TIER_BACK[r.tier].value,
         "preemption_outcome": _PREEMPTION_BACK[r.preemption].value,

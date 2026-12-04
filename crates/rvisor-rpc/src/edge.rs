@@ -4,13 +4,14 @@
 use crate::wire::{CallOptions, ClientConn, ClientStream, RpcError, WireCursor};
 
 pub const SCHEMA_PROTOCOL_VERSION: u16 = 2;
-pub const SCHEMA_MIN_PROTOCOL_VERSION: u16 = 1;
+pub const SCHEMA_MIN_PROTOCOL_VERSION: u16 = 2;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum JobTier {
     OnDemand = 0,
     Spot = 1,
+    Batch = 2,
 }
 
 impl JobTier {
@@ -18,6 +19,7 @@ impl JobTier {
         match v {
             0 => Ok(Self::OnDemand),
             1 => Ok(Self::Spot),
+            2 => Ok(Self::Batch),
             other => Err(RpcError::protocol(format!(
                 "invalid JobTier discriminant {other}"
             ))),
@@ -208,8 +210,7 @@ impl CreateSandboxRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateSandboxResponse {
-    pub job_shard: u16,
-    pub job_seq: u64,
+    pub job_id: String,
     pub state: SandboxState,
     pub deduplicated: bool,
     pub worker_id: u64,
@@ -222,8 +223,9 @@ impl CreateSandboxResponse {
         let len_pos = out.len();
         out.extend_from_slice(&0u32.to_le_bytes());
         let body_start = out.len();
-        out.extend_from_slice(&self.job_shard.to_le_bytes());
-        out.extend_from_slice(&self.job_seq.to_le_bytes());
+        let b = self.job_id.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
         out.push(self.state as u8);
         out.push(u8::from(self.deduplicated));
         out.extend_from_slice(&self.worker_id.to_le_bytes());
@@ -243,8 +245,7 @@ impl CreateSandboxResponse {
         let body_len = cur.read_u32()? as usize;
         let body = cur.read_slice(body_len)?;
         let mut sub = WireCursor::new(body);
-        let job_shard = sub.read_u16()?;
-        let job_seq = sub.read_u64()?;
+        let job_id = sub.read_string()?;
         let state = SandboxState::from_u8(sub.read_u8()?)?;
         let deduplicated = sub.read_bool()?;
         let worker_id = sub.read_u64()?;
@@ -252,8 +253,7 @@ impl CreateSandboxResponse {
         let epoch = sub.read_u64()?;
         // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
         Ok(Self {
-            job_shard,
-            job_seq,
+            job_id,
             state,
             deduplicated,
             worker_id,
@@ -270,8 +270,7 @@ impl CreateSandboxResponse {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GetSandboxRequest {
-    pub job_shard: u16,
-    pub job_seq: u64,
+    pub job_id: String,
 }
 
 impl GetSandboxRequest {
@@ -279,8 +278,9 @@ impl GetSandboxRequest {
         let len_pos = out.len();
         out.extend_from_slice(&0u32.to_le_bytes());
         let body_start = out.len();
-        out.extend_from_slice(&self.job_shard.to_le_bytes());
-        out.extend_from_slice(&self.job_seq.to_le_bytes());
+        let b = self.job_id.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
         let body_len = (out.len() - body_start) as u32;
         out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
     }
@@ -295,10 +295,9 @@ impl GetSandboxRequest {
         let body_len = cur.read_u32()? as usize;
         let body = cur.read_slice(body_len)?;
         let mut sub = WireCursor::new(body);
-        let job_shard = sub.read_u16()?;
-        let job_seq = sub.read_u64()?;
+        let job_id = sub.read_string()?;
         // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
-        Ok(Self { job_shard, job_seq })
+        Ok(Self { job_id })
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, RpcError> {
@@ -309,8 +308,7 @@ impl GetSandboxRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxRecord {
-    pub job_shard: u16,
-    pub job_seq: u64,
+    pub job_id: String,
     pub state: SandboxState,
     pub tier: JobTier,
     pub preemption: PreemptionOutcome,
@@ -331,8 +329,9 @@ impl SandboxRecord {
         let len_pos = out.len();
         out.extend_from_slice(&0u32.to_le_bytes());
         let body_start = out.len();
-        out.extend_from_slice(&self.job_shard.to_le_bytes());
-        out.extend_from_slice(&self.job_seq.to_le_bytes());
+        let b = self.job_id.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
         out.push(self.state as u8);
         out.push(self.tier as u8);
         out.push(self.preemption as u8);
@@ -362,8 +361,7 @@ impl SandboxRecord {
         let body_len = cur.read_u32()? as usize;
         let body = cur.read_slice(body_len)?;
         let mut sub = WireCursor::new(body);
-        let job_shard = sub.read_u16()?;
-        let job_seq = sub.read_u64()?;
+        let job_id = sub.read_string()?;
         let state = SandboxState::from_u8(sub.read_u8()?)?;
         let tier = JobTier::from_u8(sub.read_u8()?)?;
         let preemption = PreemptionOutcome::from_u8(sub.read_u8()?)?;
@@ -379,8 +377,7 @@ impl SandboxRecord {
         let exit_reason = SandboxExitReason::from_u8(sub.read_u8()?)?;
         // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
         Ok(Self {
-            job_shard,
-            job_seq,
+            job_id,
             state,
             tier,
             preemption,
@@ -484,8 +481,7 @@ impl ListSandboxesResponse {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminateSandboxRequest {
-    pub job_shard: u16,
-    pub job_seq: u64,
+    pub job_id: String,
     pub grace_ms: u32,
 }
 
@@ -494,8 +490,9 @@ impl TerminateSandboxRequest {
         let len_pos = out.len();
         out.extend_from_slice(&0u32.to_le_bytes());
         let body_start = out.len();
-        out.extend_from_slice(&self.job_shard.to_le_bytes());
-        out.extend_from_slice(&self.job_seq.to_le_bytes());
+        let b = self.job_id.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
         out.extend_from_slice(&self.grace_ms.to_le_bytes());
         let body_len = (out.len() - body_start) as u32;
         out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
@@ -511,15 +508,10 @@ impl TerminateSandboxRequest {
         let body_len = cur.read_u32()? as usize;
         let body = cur.read_slice(body_len)?;
         let mut sub = WireCursor::new(body);
-        let job_shard = sub.read_u16()?;
-        let job_seq = sub.read_u64()?;
+        let job_id = sub.read_string()?;
         let grace_ms = sub.read_u32()?;
         // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
-        Ok(Self {
-            job_shard,
-            job_seq,
-            grace_ms,
-        })
+        Ok(Self { job_id, grace_ms })
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, RpcError> {
@@ -530,8 +522,7 @@ impl TerminateSandboxRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminateSandboxResponse {
-    pub job_shard: u16,
-    pub job_seq: u64,
+    pub job_id: String,
     pub status: u8,
     pub exit_code: i32,
 }
@@ -541,8 +532,9 @@ impl TerminateSandboxResponse {
         let len_pos = out.len();
         out.extend_from_slice(&0u32.to_le_bytes());
         let body_start = out.len();
-        out.extend_from_slice(&self.job_shard.to_le_bytes());
-        out.extend_from_slice(&self.job_seq.to_le_bytes());
+        let b = self.job_id.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
         out.push(self.status);
         out.extend_from_slice(&self.exit_code.to_le_bytes());
         let body_len = (out.len() - body_start) as u32;
@@ -559,14 +551,12 @@ impl TerminateSandboxResponse {
         let body_len = cur.read_u32()? as usize;
         let body = cur.read_slice(body_len)?;
         let mut sub = WireCursor::new(body);
-        let job_shard = sub.read_u16()?;
-        let job_seq = sub.read_u64()?;
+        let job_id = sub.read_string()?;
         let status = sub.read_u8()?;
         let exit_code = sub.read_i32()?;
         // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
         Ok(Self {
-            job_shard,
-            job_seq,
+            job_id,
             status,
             exit_code,
         })
@@ -584,8 +574,7 @@ pub struct RestoreSandboxRequest {
     /// A zero digest resumes from the job's last snapshot. A clone requires a nonzero digest.
     pub manifest_digest: [u8; 32],
     pub mode: RestoreMode,
-    pub job_shard: u16,
-    pub job_seq: u64,
+    pub job_id: String,
     pub tier: JobTier,
     pub preemption: PreemptionOutcome,
     pub wait_ready: bool,
@@ -602,8 +591,9 @@ impl RestoreSandboxRequest {
         out.extend_from_slice(&self.request_id);
         out.extend_from_slice(&self.manifest_digest);
         out.push(self.mode as u8);
-        out.extend_from_slice(&self.job_shard.to_le_bytes());
-        out.extend_from_slice(&self.job_seq.to_le_bytes());
+        let b = self.job_id.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
         out.push(self.tier as u8);
         out.push(self.preemption as u8);
         out.push(u8::from(self.wait_ready));
@@ -629,8 +619,7 @@ impl RestoreSandboxRequest {
         let request_id = sub.read_array::<16>()?;
         let manifest_digest = sub.read_array::<32>()?;
         let mode = RestoreMode::from_u8(sub.read_u8()?)?;
-        let job_shard = sub.read_u16()?;
-        let job_seq = sub.read_u64()?;
+        let job_id = sub.read_string()?;
         let tier = JobTier::from_u8(sub.read_u8()?)?;
         let preemption = PreemptionOutcome::from_u8(sub.read_u8()?)?;
         let wait_ready = sub.read_bool()?;
@@ -642,8 +631,7 @@ impl RestoreSandboxRequest {
             request_id,
             manifest_digest,
             mode,
-            job_shard,
-            job_seq,
+            job_id,
             tier,
             preemption,
             wait_ready,
@@ -704,8 +692,7 @@ impl RestoreSandboxResponse {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotSandboxRequest {
-    pub job_shard: u16,
-    pub job_seq: u64,
+    pub job_id: String,
     pub mode: SnapshotMode,
 }
 
@@ -714,8 +701,9 @@ impl SnapshotSandboxRequest {
         let len_pos = out.len();
         out.extend_from_slice(&0u32.to_le_bytes());
         let body_start = out.len();
-        out.extend_from_slice(&self.job_shard.to_le_bytes());
-        out.extend_from_slice(&self.job_seq.to_le_bytes());
+        let b = self.job_id.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
         out.push(self.mode as u8);
         let body_len = (out.len() - body_start) as u32;
         out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
@@ -731,15 +719,10 @@ impl SnapshotSandboxRequest {
         let body_len = cur.read_u32()? as usize;
         let body = cur.read_slice(body_len)?;
         let mut sub = WireCursor::new(body);
-        let job_shard = sub.read_u16()?;
-        let job_seq = sub.read_u64()?;
+        let job_id = sub.read_string()?;
         let mode = SnapshotMode::from_u8(sub.read_u8()?)?;
         // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
-        Ok(Self {
-            job_shard,
-            job_seq,
-            mode,
-        })
+        Ok(Self { job_id, mode })
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, RpcError> {
@@ -750,8 +733,7 @@ impl SnapshotSandboxRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotSandboxResponse {
-    pub job_shard: u16,
-    pub job_seq: u64,
+    pub job_id: String,
     pub manifest_digest: [u8; 32],
     pub captured_parts: u8,
 }
@@ -761,8 +743,9 @@ impl SnapshotSandboxResponse {
         let len_pos = out.len();
         out.extend_from_slice(&0u32.to_le_bytes());
         let body_start = out.len();
-        out.extend_from_slice(&self.job_shard.to_le_bytes());
-        out.extend_from_slice(&self.job_seq.to_le_bytes());
+        let b = self.job_id.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
         out.extend_from_slice(&self.manifest_digest);
         out.push(self.captured_parts);
         let body_len = (out.len() - body_start) as u32;
@@ -779,14 +762,12 @@ impl SnapshotSandboxResponse {
         let body_len = cur.read_u32()? as usize;
         let body = cur.read_slice(body_len)?;
         let mut sub = WireCursor::new(body);
-        let job_shard = sub.read_u16()?;
-        let job_seq = sub.read_u64()?;
+        let job_id = sub.read_string()?;
         let manifest_digest = sub.read_array::<32>()?;
         let captured_parts = sub.read_u8()?;
         // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
         Ok(Self {
-            job_shard,
-            job_seq,
+            job_id,
             manifest_digest,
             captured_parts,
         })
@@ -800,11 +781,7 @@ impl SnapshotSandboxResponse {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecStreamRequest {
-    pub job_shard: u16,
-    pub job_seq: u64,
-    pub chunk_count: u32,
-    pub chunk_bytes: u32,
-    pub delay_ms: u32,
+    pub job_id: String,
     pub stdin_chunk: Vec<u8>,
 }
 
@@ -813,11 +790,9 @@ impl ExecStreamRequest {
         let len_pos = out.len();
         out.extend_from_slice(&0u32.to_le_bytes());
         let body_start = out.len();
-        out.extend_from_slice(&self.job_shard.to_le_bytes());
-        out.extend_from_slice(&self.job_seq.to_le_bytes());
-        out.extend_from_slice(&self.chunk_count.to_le_bytes());
-        out.extend_from_slice(&self.chunk_bytes.to_le_bytes());
-        out.extend_from_slice(&self.delay_ms.to_le_bytes());
+        let b = self.job_id.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
         out.extend_from_slice(&(self.stdin_chunk.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.stdin_chunk);
         let body_len = (out.len() - body_start) as u32;
@@ -834,19 +809,11 @@ impl ExecStreamRequest {
         let body_len = cur.read_u32()? as usize;
         let body = cur.read_slice(body_len)?;
         let mut sub = WireCursor::new(body);
-        let job_shard = sub.read_u16()?;
-        let job_seq = sub.read_u64()?;
-        let chunk_count = sub.read_u32()?;
-        let chunk_bytes = sub.read_u32()?;
-        let delay_ms = sub.read_u32()?;
+        let job_id = sub.read_string()?;
         let stdin_chunk = sub.read_bytes()?;
         // Forward-compatibility: unknown trailing bytes inside body_len are ignored.
         Ok(Self {
-            job_shard,
-            job_seq,
-            chunk_count,
-            chunk_bytes,
-            delay_ms,
+            job_id,
             stdin_chunk,
         })
     }

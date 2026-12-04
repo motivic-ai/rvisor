@@ -60,7 +60,7 @@ class VendoredRuntimeTest(unittest.TestCase):
 def restore_reply(*, worker_id: int, killed: bool = False) -> bytes:
     edge = rpc.edge
     record = edge.SandboxRecord(
-        job_shard=0, job_seq=7, state=edge.SandboxState.EXITED if killed else edge.SandboxState.RUNNING,
+        job_id="job-0000000000000007", state=edge.SandboxState.EXITED if killed else edge.SandboxState.RUNNING,
         tier=edge.JobTier.SPOT, preemption=edge.PreemptionOutcome.STOP,
         worker_id=worker_id, attempt=2, epoch=5, cpu_millis=1000, memory_mib=512,
         exit_code=137 if killed else 0, exit_count=int(killed), name="", last_snapshot=bytes(32),
@@ -138,7 +138,7 @@ class ConfigTest(unittest.TestCase):
 
         def info(state: int, **over: object) -> SandboxInfo:
             fields: dict[str, object] = dict(
-                job_shard=0, job_seq=7, state=state, tier=edge.JobTier.ON_DEMAND,
+                job_id="job-0000000000000007", state=state, tier=edge.JobTier.ON_DEMAND,
                 preemption=edge.PreemptionOutcome.MOVE, worker_id=0, attempt=0, epoch=0,
                 cpu_millis=0, memory_mib=0, exit_code=0, exit_count=0, name="",
                 last_snapshot=bytes(32), exit_reason=edge.SandboxExitReason.NONE,
@@ -167,6 +167,9 @@ class ConfigTest(unittest.TestCase):
         placed = info(edge.SandboxState.RUNNING, worker_id=0x1A2B, attempt=2, epoch=5)
         self.assertEqual((placed.worker_id, placed.attempt, placed.epoch), (format_worker_id(0x1A2B), 2, 5))
 
+        batch = info(edge.SandboxState.PENDING, tier=edge.JobTier.BATCH)
+        self.assertEqual(batch.tier, JobTier.BATCH)
+
     def test_resume_without_digest_sends_zero_over_rvrp(self) -> None:
         edge = rpc.edge
         with Client("rvrp://test:1") as client, mock.patch.object(
@@ -181,7 +184,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(method, edge.METHOD_RESTORE_SANDBOX)
         req = edge.RestoreSandboxRequest.decode(body)
         self.assertEqual((req.tier, req.preemption), (edge.JobTier.ON_DEMAND, edge.PreemptionOutcome.MOVE))
-        self.assertEqual((req.mode, req.job_seq, req.manifest_digest), (edge.RestoreMode.RESUME, 7, bytes(32)))
+        self.assertEqual((req.mode, req.job_id, req.manifest_digest), (edge.RestoreMode.RESUME, job_id, bytes(32)))
 
     def test_a_create_and_a_restore_name_the_worker_in_its_text_form(self) -> None:
         edge = rpc.edge
@@ -193,7 +196,7 @@ class ConfigTest(unittest.TestCase):
 
         def answer(worker_id: int) -> bytes:
             return edge.CreateSandboxResponse(
-                job_shard=0, job_seq=7, state=edge.SandboxState.RUNNING, deduplicated=False,
+                job_id="job-0000000000000007", state=edge.SandboxState.RUNNING, deduplicated=False,
                 worker_id=worker_id, attempt=2, epoch=5,
             ).encode()
 
@@ -247,7 +250,7 @@ class ConfigTest(unittest.TestCase):
         edge = rpc.edge
         transport = object.__new__(rpc.RpcTransport)
         reply = edge.CreateSandboxResponse(
-            job_shard=0, job_seq=7, state=edge.SandboxState.RUNNING, deduplicated=False,
+            job_id="job-0000000000000007", state=edge.SandboxState.RUNNING, deduplicated=False,
             worker_id=0, attempt=1, epoch=1,
         ).encode()
 
@@ -364,9 +367,9 @@ class LiveApiTest(unittest.TestCase):
             c.terminate_sandbox(created.id, grace_ms=0)
         self.assertEqual(unplaced.exception.status, 409)
 
-        chunks = c._require_rpc().stream_exec(created.id, stdin=b"hi", chunk_count=2, chunk_bytes=8)
-        self.assertEqual([ch.data for ch in chunks], [b"x" * 8, b"x" * 8, b"hi"])
-        self.assertEqual([ch.seq for ch in chunks], [0, 1, 2])
+        chunks = c._require_rpc().stream_exec(created.id, stdin=b"hi")
+        self.assertEqual([ch.data for ch in chunks], [b"hi"])
+        self.assertEqual([ch.seq for ch in chunks], [0])
 
         with self.assertRaises(NotFoundError) as resume:
             c.create_sandbox(mode="resume", job_id="job-0000000000xsnjfy", wait_ready=False)
@@ -449,7 +452,7 @@ class LiveApiTest(unittest.TestCase):
         for c in (streamer, pinger):
             self.addCleanup(c.close)
         sb = streamer.create_sandbox(wait_ready=False)
-        self.assertEqual(len(streamer._require_rpc().stream_exec(sb.id, chunk_count=1, chunk_bytes=4)), 1)
+        self.assertEqual(len(streamer._require_rpc().stream_exec(sb.id, stdin=b"ping")), 1)
         self.assertGreater(pinger.ping(), 0.0)
 
         _stop(proc)
@@ -458,7 +461,7 @@ class LiveApiTest(unittest.TestCase):
         fresh = Client(url, api_key=_ADMIN)
         self.addCleanup(fresh.close)
         sb = fresh.create_sandbox(wait_ready=False)
-        self.assertEqual(len(streamer._require_rpc().stream_exec(sb.id, chunk_count=1, chunk_bytes=4)), 1)
+        self.assertEqual(len(streamer._require_rpc().stream_exec(sb.id, stdin=b"ping")), 1)
         self.assertGreater(pinger.ping(), 0.0)
         self.assertEqual(pinger.get_sandbox(sb.id).id, sb.id)
 

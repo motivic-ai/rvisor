@@ -25,7 +25,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_infra_log::{JobQueryStatus, JobState};
@@ -50,7 +49,8 @@ use crate::routes::{
     DEFAULT_TENANT_ID, RESUME_MISSING_SNAPSHOT_MSG, SnapshotOpError, TerminateOpError,
     VIVID_NO_CHECKPOINT, execute_snapshot, execute_terminate, extract_placement_ids,
     generate_request_id, is_resume_missing_manifest_error, job_tier_str, manifest_allowed,
-    manifest_not_found, now_unix_ms, resume_target, served_job_policy, validate_sandbox_create,
+    manifest_not_found, now_unix_ms, parse_job_id, resume_target, served_job_policy,
+    validate_sandbox_create,
 };
 use crate::tenancy::{AuthIdentity, QuotaDenial, scope_request_id_for_tenant};
 
@@ -76,12 +76,9 @@ const MAX_LIST_SANDBOXES: usize = 10_000;
 const LIST_ENRICH_QUERY_CAP: usize = 256;
 const MAX_THREADED_UNARY_REQ_BYTES: usize = 4096;
 
-const MAX_EXEC_CHUNK_COUNT: u32 = 4096;
-const MAX_EXEC_CHUNK_BYTES: u32 = 256 * 1024;
 const MAX_EXEC_STDIN_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_EXEC_TOTAL_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EXEC_TOTAL_CHUNKS: u32 = 16_384;
-const EXEC_DELAY_SLICE: Duration = Duration::from_millis(10);
 
 /// `RVRP` [`RpcHandler`] wired directly into [`crate::ApiServer`]'s shared [`ApiState`].
 pub(crate) struct ApiRpcHandler {
@@ -141,15 +138,24 @@ impl ApiRpcHandler {
             ));
         }
         let (mode, job_id) = match req.mode {
-            RestoreMode::Resume => (CreateMode::Resume, JobId::new(req.job_shard, req.job_seq)),
+            RestoreMode::Resume => {
+                if req.job_id.is_empty() {
+                    return Err(RpcError::new(
+                        StatusCode::InvalidArgument,
+                        "resume needs the job id to resume",
+                    ));
+                }
+                let parsed = parse_rpc_job_id(&req.job_id)?;
+                if parsed.is_zero() {
+                    return Err(RpcError::new(
+                        StatusCode::InvalidArgument,
+                        "resume needs the job id to resume",
+                    ));
+                }
+                (CreateMode::Resume, parsed)
+            }
             RestoreMode::Clone => (CreateMode::Create, JobId::ZERO),
         };
-        if mode == CreateMode::Resume && job_id.is_zero() {
-            return Err(RpcError::new(
-                StatusCode::InvalidArgument,
-                "resume needs the job id to resume",
-            ));
-        }
         self.create(
             ctx,
             auth,
@@ -192,6 +198,15 @@ impl ApiRpcHandler {
         };
 
         let tier = from_rpc_tier(req.tier);
+        if req.mode != CreateMode::Resume
+            && tier == rvisor_protocol::JobTier::Batch
+            && !self.state.enable_batch_tier
+        {
+            return Err(RpcError::new(
+                StatusCode::InvalidArgument,
+                "JobTier::Batch is disabled on this API front (--enable-batch-tier)",
+            ));
+        }
         let preemption = from_rpc_preemption(req.preemption);
         let cpu_millis = if req.cpu_millis == 0 {
             DEFAULT_CPU_MILLIS
@@ -453,8 +468,7 @@ impl ApiRpcHandler {
                         });
                     let (worker_id, attempt, epoch) = extract_placement_ids(placement, exit);
                     SandboxRecord {
-                        job_shard: outcome.job_id.shard,
-                        job_seq: outcome.job_id.sequence,
+                        job_id: outcome.job_id.to_string(),
                         state: to_rpc_state(state, exit.map(|e| e.reason)),
                         tier: to_rpc_tier(tier),
                         preemption: to_rpc_preemption(preemption),
@@ -487,8 +501,7 @@ impl ApiRpcHandler {
             let (worker_id, attempt, epoch) =
                 extract_placement_ids(ready_status.placement, ready_status.exit);
             return Ok(CreateSandboxResponse {
-                job_shard: outcome.job_id.shard,
-                job_seq: outcome.job_id.sequence,
+                job_id: outcome.job_id.to_string(),
                 state: to_rpc_state(ready_status.state, ready_status.exit.map(|e| e.reason)),
                 deduplicated: outcome.deduplicated,
                 worker_id: worker_id.unwrap_or(0),
@@ -501,8 +514,7 @@ impl ApiRpcHandler {
         if let Some(q) = verified_dedup_status {
             let (worker_id, attempt, epoch) = extract_placement_ids(q.placement, q.exit);
             return Ok(CreateSandboxResponse {
-                job_shard: outcome.job_id.shard,
-                job_seq: outcome.job_id.sequence,
+                job_id: outcome.job_id.to_string(),
                 state: to_rpc_state(q.state, q.exit.map(|e| e.reason)),
                 deduplicated: true,
                 worker_id: worker_id.unwrap_or(0),
@@ -513,8 +525,7 @@ impl ApiRpcHandler {
         }
 
         Ok(CreateSandboxResponse {
-            job_shard: outcome.job_id.shard,
-            job_seq: outcome.job_id.sequence,
+            job_id: outcome.job_id.to_string(),
             state: SandboxState::Pending,
             deduplicated: outcome.deduplicated,
             worker_id: 0,
@@ -532,7 +543,7 @@ impl ApiRpcHandler {
     ) -> Result<Vec<u8>, RpcError> {
         check_deadline(ctx.deadline_at)?;
         let req = GetSandboxRequest::decode(req_body)?;
-        let job_id = JobId::new(req.job_shard, req.job_seq);
+        let job_id = parse_rpc_job_id(&req.job_id)?;
 
         Ok(self.get_record(auth, job_id, None)?.encode())
     }
@@ -636,8 +647,7 @@ impl ApiRpcHandler {
                 continue;
             }
             sandboxes.push(SandboxRecord {
-                job_shard: job.job_id.shard,
-                job_seq: job.job_id.sequence,
+                job_id: job.job_id.to_string(),
                 state: to_rpc_state(job.state, job.exit_reason),
                 tier: to_rpc_tier(job.tier),
                 preemption: to_rpc_preemption(job.preemption_outcome),
@@ -665,7 +675,7 @@ impl ApiRpcHandler {
     ) -> Result<Vec<u8>, RpcError> {
         check_deadline(ctx.deadline_at)?;
         let req = TerminateSandboxRequest::decode(req_body)?;
-        let job_id = JobId::new(req.job_shard, req.job_seq);
+        let job_id = parse_rpc_job_id(&req.job_id)?;
 
         match execute_terminate(
             job_id,
@@ -675,8 +685,7 @@ impl ApiRpcHandler {
             Some(ctx.deadline_at),
         ) {
             Ok(success) => Ok(TerminateSandboxResponse {
-                job_shard: job_id.shard,
-                job_seq: job_id.sequence,
+                job_id: job_id.to_string(),
                 status: success.status as u8,
                 exit_code: success.exit_code,
             }
@@ -721,7 +730,7 @@ impl ApiRpcHandler {
     ) -> Result<Vec<u8>, RpcError> {
         check_deadline(ctx.deadline_at)?;
         let req = SnapshotSandboxRequest::decode(req_body)?;
-        let job_id = JobId::new(req.job_shard, req.job_seq);
+        let job_id = parse_rpc_job_id(&req.job_id)?;
         let mode = match req.mode {
             edge::SnapshotMode::Fork => SnapshotMode::Fork,
             edge::SnapshotMode::Stop => SnapshotMode::Stop,
@@ -761,8 +770,7 @@ impl ApiRpcHandler {
             }
         })?;
         Ok(SnapshotSandboxResponse {
-            job_shard: job_id.shard,
-            job_seq: job_id.sequence,
+            job_id: job_id.to_string(),
             manifest_digest: ok.manifest.digest,
             captured_parts: ok.captured_parts.0,
         }
@@ -809,7 +817,7 @@ impl ApiRpcHandler {
             ));
         };
         let first_req = ExecStreamRequest::decode(&first_raw)?;
-        let target_job = JobId::new(first_req.job_shard, first_req.job_seq);
+        let target_job = parse_rpc_job_id(&first_req.job_id)?;
 
         // Verify target sandbox exists and belongs to the authenticated tenant (fail-closed).
         let status = self
@@ -866,12 +874,14 @@ impl ApiRpcHandler {
                 ));
             }
             let req = ExecStreamRequest::decode(&raw)?;
-            let req_job = JobId::new(req.job_shard, req.job_seq);
-            if !req_job.is_zero() && req_job != target_job {
-                return Err(RpcError::new(
-                    StatusCode::InvalidArgument,
-                    "cannot switch target sandbox mid-stream",
-                ));
+            if !req.job_id.is_empty() {
+                let req_job = parse_rpc_job_id(&req.job_id)?;
+                if req_job != target_job {
+                    return Err(RpcError::new(
+                        StatusCode::InvalidArgument,
+                        "cannot switch target sandbox mid-stream",
+                    ));
+                }
             }
             process_exec_request(
                 req,
@@ -943,24 +953,6 @@ fn process_exec_request(
     seq_out: &mut u32,
     total_output_bytes: &mut usize,
 ) -> Result<(), RpcError> {
-    if req.chunk_count > MAX_EXEC_CHUNK_COUNT {
-        return Err(RpcError::new(
-            StatusCode::InvalidArgument,
-            format!(
-                "chunk_count {} exceeds max {MAX_EXEC_CHUNK_COUNT}",
-                req.chunk_count
-            ),
-        ));
-    }
-    if req.chunk_bytes > MAX_EXEC_CHUNK_BYTES {
-        return Err(RpcError::new(
-            StatusCode::InvalidArgument,
-            format!(
-                "chunk_bytes {} exceeds max {MAX_EXEC_CHUNK_BYTES}",
-                req.chunk_bytes
-            ),
-        ));
-    }
     if req.stdin_chunk.len() > MAX_EXEC_STDIN_CHUNK_BYTES {
         return Err(RpcError::new(
             StatusCode::InvalidArgument,
@@ -971,9 +963,7 @@ fn process_exec_request(
         ));
     }
 
-    let projected_chunks = seq_out
-        .saturating_add(req.chunk_count)
-        .saturating_add(u32::from(!req.stdin_chunk.is_empty()));
+    let projected_chunks = seq_out.saturating_add(u32::from(!req.stdin_chunk.is_empty()));
     if projected_chunks > MAX_EXEC_TOTAL_CHUNKS {
         return Err(RpcError::new(
             StatusCode::ResourceExhausted,
@@ -981,11 +971,7 @@ fn process_exec_request(
         ));
     }
 
-    let bulk_bytes = usize::try_from(u64::from(req.chunk_count) * u64::from(req.chunk_bytes))
-        .unwrap_or(usize::MAX);
-    let projected = total_output_bytes
-        .saturating_add(bulk_bytes)
-        .saturating_add(req.stdin_chunk.len());
+    let projected = total_output_bytes.saturating_add(req.stdin_chunk.len());
     if projected > MAX_EXEC_TOTAL_OUTPUT_BYTES {
         return Err(RpcError::new(
             StatusCode::ResourceExhausted,
@@ -993,31 +979,9 @@ fn process_exec_request(
         ));
     }
 
-    if req.chunk_count > 0 {
-        let payload = vec![b'x'; req.chunk_bytes as usize];
-        for _ in 0..req.chunk_count {
-            if req.delay_ms > 0 {
-                sleep_interruptible(stream, req.delay_ms, state)?;
-            } else {
-                check_stream_active(stream, state)?;
-            }
-            let encoded = ExecStreamChunk {
-                seq: *seq_out,
-                data: payload.clone(),
-            }
-            .encode();
-            stream.send_data(&encoded)?;
-            *seq_out = seq_out.wrapping_add(1);
-            *total_output_bytes = total_output_bytes.saturating_add(payload.len());
-        }
-    }
+    check_stream_active(stream, state)?;
 
     if !req.stdin_chunk.is_empty() {
-        if req.chunk_count == 0 && req.delay_ms > 0 {
-            sleep_interruptible(stream, req.delay_ms, state)?;
-        } else {
-            check_stream_active(stream, state)?;
-        }
         let len = req.stdin_chunk.len();
         let encoded = ExecStreamChunk {
             seq: *seq_out,
@@ -1027,8 +991,6 @@ fn process_exec_request(
         stream.send_data(&encoded)?;
         *seq_out = seq_out.wrapping_add(1);
         *total_output_bytes = total_output_bytes.saturating_add(len);
-    } else if req.chunk_count == 0 && req.delay_ms > 0 {
-        sleep_interruptible(stream, req.delay_ms, state)?;
     }
 
     Ok(())
@@ -1053,27 +1015,8 @@ fn check_stream_active(stream: &ServerStream, state: &ApiState) -> Result<(), Rp
     Ok(())
 }
 
-fn sleep_interruptible(
-    stream: &ServerStream,
-    delay_ms: u32,
-    state: &ApiState,
-) -> Result<(), RpcError> {
-    let target = Instant::now() + Duration::from_millis(u64::from(delay_ms));
-    loop {
-        check_stream_active(stream, state)?;
-        let now = Instant::now();
-        if now >= target {
-            return Ok(());
-        }
-        let rem_delay = target.saturating_duration_since(now);
-        let rem_deadline = stream.deadline_at().saturating_duration_since(now);
-        let slice = rem_delay.min(rem_deadline).min(EXEC_DELAY_SLICE);
-        if slice.is_zero() {
-            check_stream_active(stream, state)?;
-            return Ok(());
-        }
-        thread::sleep(slice);
-    }
+fn parse_rpc_job_id(raw: &str) -> Result<JobId, RpcError> {
+    parse_job_id(raw).map_err(|msg| RpcError::new(StatusCode::InvalidArgument, msg))
 }
 
 fn check_deadline(deadline_at: Instant) -> Result<(), RpcError> {
@@ -1295,8 +1238,7 @@ fn sandbox_record_from_query(status: &JobQueryStatus, name: String) -> SandboxRe
     let memory_mib = status.create_request.map_or(0, |r| r.memory_mib);
 
     SandboxRecord {
-        job_shard: status.job_id.shard,
-        job_seq: status.job_id.sequence,
+        job_id: status.job_id.to_string(),
         state: to_rpc_state(status.state, status.exit.map(|e| e.reason)),
         tier,
         preemption,
@@ -1395,14 +1337,15 @@ const fn from_rpc_tier(t: edge::JobTier) -> rvisor_protocol::JobTier {
     match t {
         edge::JobTier::OnDemand => rvisor_protocol::JobTier::OnDemand,
         edge::JobTier::Spot => rvisor_protocol::JobTier::Spot,
+        edge::JobTier::Batch => rvisor_protocol::JobTier::Batch,
     }
 }
 
 const fn to_rpc_tier(t: rvisor_protocol::JobTier) -> edge::JobTier {
     match t {
         rvisor_protocol::JobTier::OnDemand => edge::JobTier::OnDemand,
-        // `edge::JobTier` has no batch yet; a started batch job is reclaimable exactly like spot.
-        rvisor_protocol::JobTier::Spot | rvisor_protocol::JobTier::Batch => edge::JobTier::Spot,
+        rvisor_protocol::JobTier::Spot => edge::JobTier::Spot,
+        rvisor_protocol::JobTier::Batch => edge::JobTier::Batch,
     }
 }
 

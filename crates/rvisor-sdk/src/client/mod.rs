@@ -150,8 +150,7 @@ impl Client {
         id: JobId,
         mut req: ExecStreamRequest,
     ) -> Result<Vec<ExecStreamChunk>> {
-        req.job_shard = id.shard;
-        req.job_seq = id.sequence;
+        req.job_id = id.to_string();
         self.rpc()?.stream_exec(&req)
     }
 

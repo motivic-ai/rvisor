@@ -123,9 +123,8 @@ impl Client {
     pub fn create_sandbox(&self, req: &CreateSandboxRequest) -> Result<SandboxInfo> {
         req.validate()?;
         let request_id = req.request_id.unwrap_or_else(generate_request_id);
-        if let Some(rpc) = self.rpc_opt()
-            && let Some(tier) = to_rpc_tier(req.tier)
-        {
+        if let Some(rpc) = self.rpc_opt() {
+            let tier = to_rpc_tier(req.tier);
             if rpc_can_create(req) {
                 let preemption_outcome = req.preemption_outcome.unwrap_or_default();
                 let body = edge::CreateSandboxRequest {
@@ -142,23 +141,23 @@ impl Client {
                 .encode();
                 let raw = rpc.call(METHOD_CREATE_SANDBOX, &body, "CreateSandbox")?;
                 let resp = edge::CreateSandboxResponse::decode(&raw).map_err(proto_error)?;
-                return Ok(info_from_create(&resp, req.tier, preemption_outcome));
+                return info_from_create(&resp, req.tier, preemption_outcome);
             }
             if rpc_can_restore(req) {
                 let preemption_outcome = req.preemption_outcome.unwrap_or_default();
                 let (mode, job_id) = match req.mode {
-                    CreateMode::Clone => (edge::RestoreMode::Clone, JobId::ZERO),
-                    CreateMode::Resume => {
-                        (edge::RestoreMode::Resume, req.job_id.unwrap_or(JobId::ZERO))
-                    }
+                    CreateMode::Clone => (edge::RestoreMode::Clone, String::new()),
+                    CreateMode::Resume => (
+                        edge::RestoreMode::Resume,
+                        req.job_id.map_or_else(String::new, |id| id.to_string()),
+                    ),
                     CreateMode::Create => unreachable!(),
                 };
                 let body = edge::RestoreSandboxRequest {
                     request_id,
                     manifest_digest: req.manifest_digest.unwrap_or_default(),
                     mode,
-                    job_shard: job_id.shard,
-                    job_seq: job_id.sequence,
+                    job_id,
                     tier,
                     preemption: to_rpc_preemption(preemption_outcome),
                     wait_ready: req.wait_ready.unwrap_or(true),
@@ -169,7 +168,7 @@ impl Client {
                 .encode();
                 let raw = rpc.call(METHOD_RESTORE_SANDBOX, &body, "RestoreSandbox")?;
                 let resp = edge::RestoreSandboxResponse::decode(&raw).map_err(proto_error)?;
-                return Ok(info_from_record(&resp.sandbox));
+                return info_from_record(&resp.sandbox);
             }
         }
         let idempotency_key = encode_hex(&request_id);
@@ -224,13 +223,12 @@ impl Client {
     pub fn get_sandbox(&self, id: JobId) -> Result<SandboxInfo> {
         if let Some(rpc) = self.rpc_opt() {
             let body = GetSandboxRequest {
-                job_shard: id.shard,
-                job_seq: id.sequence,
+                job_id: id.to_string(),
             }
             .encode();
             let raw = rpc.call(METHOD_GET_SANDBOX, &body, "GetSandbox")?;
             let rec = SandboxRecord::decode(&raw).map_err(proto_error)?;
-            return Ok(info_from_record(&rec));
+            return info_from_record(&rec);
         }
         let path = format!("/v1/sandboxes/{}", id);
         let resp = self.http()?.request("GET", &path, &[], None)?;
@@ -246,7 +244,7 @@ impl Client {
             let body = ListSandboxesRequest { limit: 0 }.encode();
             let raw = rpc.call(METHOD_LIST_SANDBOXES, &body, "ListSandboxes")?;
             let resp = edge::ListSandboxesResponse::decode(&raw).map_err(proto_error)?;
-            return Ok(resp.sandboxes.iter().map(info_from_record).collect());
+            return resp.sandboxes.iter().map(info_from_record).collect();
         }
         let path = "/v1/sandboxes";
         let resp = self.http()?.request("GET", path, &[], None)?;
@@ -277,8 +275,7 @@ impl Client {
     pub fn terminate_sandbox(&self, id: JobId, grace_ms: Option<u64>) -> Result<TerminateResponse> {
         if let Some(rpc) = self.rpc_opt() {
             let body = TerminateSandboxRequest {
-                job_shard: id.shard,
-                job_seq: id.sequence,
+                job_id: id.to_string(),
                 grace_ms: grace_ms.map_or(DEFAULT_TERMINATE_GRACE_MS, |ms| {
                     u32::try_from(ms).unwrap_or(u32::MAX)
                 }),
@@ -469,8 +466,7 @@ impl Client {
         if let Some(rpc) = self.rpc_opt() {
             if let Some(rpc_mode) = to_rpc_snapshot_mode(req.mode) {
                 let body = edge::SnapshotSandboxRequest {
-                    job_shard: id.shard,
-                    job_seq: id.sequence,
+                    job_id: id.to_string(),
                     mode: rpc_mode,
                 }
                 .encode();
@@ -478,7 +474,7 @@ impl Client {
                 let resp = edge::SnapshotSandboxResponse::decode(&raw).map_err(proto_error)?;
                 let digest = encode_hex(&resp.manifest_digest);
                 return Ok(Snapshot {
-                    job_id: Some(JobId::new(resp.job_shard, resp.job_seq)),
+                    job_id: Some(crate::types::parse_job_id(&resp.job_id)?),
                     mode: Some(req.mode),
                     snapshot_id: digest.clone(),
                     manifest_digest: digest,

@@ -21,7 +21,9 @@ use rvisor_rpc::{
 };
 
 use crate::error::{Error, Result};
-use crate::types::{SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome, encode_hex};
+use crate::types::{
+    SandboxExit, SandboxInfo, SnapshotMode, TerminateOutcome, encode_hex, parse_job_id,
+};
 
 const MAX_POOL_SIZE: usize = 16;
 
@@ -306,11 +308,11 @@ pub(crate) fn proto_error(e: RpcError) -> Error {
     Error::Protocol(format!("RVRP decode: {e}"))
 }
 
-pub(crate) const fn to_rpc_tier(t: JobTier) -> Option<edge::JobTier> {
+pub(crate) const fn to_rpc_tier(t: JobTier) -> edge::JobTier {
     match t {
-        JobTier::OnDemand => Some(edge::JobTier::OnDemand),
-        JobTier::Spot => Some(edge::JobTier::Spot),
-        JobTier::Batch => None,
+        JobTier::OnDemand => edge::JobTier::OnDemand,
+        JobTier::Spot => edge::JobTier::Spot,
+        JobTier::Batch => edge::JobTier::Batch,
     }
 }
 
@@ -334,6 +336,7 @@ const fn from_rpc_tier(t: edge::JobTier) -> JobTier {
     match t {
         edge::JobTier::OnDemand => JobTier::OnDemand,
         edge::JobTier::Spot => JobTier::Spot,
+        edge::JobTier::Batch => JobTier::Batch,
     }
 }
 
@@ -390,18 +393,18 @@ pub(crate) fn info_from_create(
     r: &CreateSandboxResponse,
     tier: JobTier,
     preemption: PreemptionOutcome,
-) -> SandboxInfo {
-    SandboxInfo {
-        job_id: JobId::new(r.job_shard, r.job_seq),
+) -> Result<SandboxInfo> {
+    Ok(SandboxInfo {
+        job_id: parse_job_id(&r.job_id)?,
         state: state_str(r.state).to_owned(),
         tier: Some(tier),
         preemption_outcome: Some(preemption),
         ..placement(r.worker_id, r.attempt, r.epoch)
-    }
+    })
 }
 
 /// `RVRP` records carry no exit timestamp.
-pub(crate) fn info_from_record(r: &SandboxRecord) -> SandboxInfo {
+pub(crate) fn info_from_record(r: &SandboxRecord) -> Result<SandboxInfo> {
     let stopped = r.state == SandboxState::Stopped;
     let exited = stopped
         || r.state == SandboxState::Exited
@@ -419,15 +422,15 @@ pub(crate) fn info_from_record(r: &SandboxRecord) -> SandboxInfo {
         exited_at_unix_ms: 0,
         exit_count: r.exit_count.max(1),
     });
-    SandboxInfo {
-        job_id: JobId::new(r.job_shard, r.job_seq),
+    Ok(SandboxInfo {
+        job_id: parse_job_id(&r.job_id)?,
         state: state_str(r.state).to_owned(),
         tier: Some(from_rpc_tier(r.tier)),
         preemption_outcome: Some(from_rpc_preemption(r.preemption)),
         exit,
         last_snapshot: (r.last_snapshot != [0; 32]).then(|| encode_hex(&r.last_snapshot)),
         ..placement(r.worker_id, r.attempt, r.epoch)
-    }
+    })
 }
 
 #[cfg(test)]
@@ -474,19 +477,21 @@ mod tests {
     }
 
     #[test]
-    fn batch_tier_has_no_rvrp_form() {
-        assert!(matches!(
-            to_rpc_tier(JobTier::Spot),
-            Some(edge::JobTier::Spot)
-        ));
-        assert!(to_rpc_tier(JobTier::Batch).is_none());
+    fn maps_all_job_tiers_to_and_from_rvrp() {
+        for (proto, rpc) in [
+            (JobTier::OnDemand, edge::JobTier::OnDemand),
+            (JobTier::Spot, edge::JobTier::Spot),
+            (JobTier::Batch, edge::JobTier::Batch),
+        ] {
+            assert_eq!(to_rpc_tier(proto), rpc);
+            assert_eq!(from_rpc_tier(rpc), proto);
+        }
     }
 
     #[test]
     fn record_conversion_fills_exit_and_placement() {
         let mut r = SandboxRecord {
-            job_shard: 1,
-            job_seq: 7,
+            job_id: JobId::new(1, 7).to_string(),
             state: SandboxState::Pending,
             tier: edge::JobTier::Spot,
             preemption: edge::PreemptionOutcome::Stop,
@@ -501,7 +506,7 @@ mod tests {
             last_snapshot: [0; 32],
             exit_reason: edge::SandboxExitReason::None,
         };
-        let info = info_from_record(&r);
+        let info = info_from_record(&r).unwrap();
         assert_eq!(info.job_id, JobId::new(1, 7));
         assert_eq!((info.state.as_str(), info.worker_id), ("pending", None));
         assert_eq!(info.tier, Some(JobTier::Spot));
@@ -512,7 +517,7 @@ mod tests {
         r.attempt = 1;
         r.exit_code = 3;
         r.exit_count = 1;
-        let info = info_from_record(&r);
+        let info = info_from_record(&r).unwrap();
         assert_eq!(info.worker_id, Some(9));
         assert_eq!(info.attempt, Some(Attempt(1)));
         assert!(info.last_snapshot.is_none() && !info.is_stopped());
@@ -528,14 +533,14 @@ mod tests {
             (edge::SandboxExitReason::Exited, ExitReason::Exited),
         ] {
             r.exit_reason = reason;
-            assert_eq!(info_from_record(&r).exit.unwrap().reason, expected);
+            assert_eq!(info_from_record(&r).unwrap().exit.unwrap().reason, expected);
         }
         r.exit_reason = edge::SandboxExitReason::None;
         r.state = SandboxState::Running;
-        assert!(info_from_record(&r).exit.is_none());
+        assert!(info_from_record(&r).unwrap().exit.is_none());
         r.state = SandboxState::Stopped;
         r.last_snapshot = [0xab; 32];
-        let info = info_from_record(&r);
+        let info = info_from_record(&r).unwrap();
         assert!(info.is_stopped());
         assert_eq!(info.exit.unwrap().reason, ExitReason::Moved);
         assert_eq!(info.last_snapshot, Some("ab".repeat(32)));

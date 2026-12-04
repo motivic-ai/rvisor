@@ -120,7 +120,7 @@ fn resume_without_digest_sends_zero_over_rvrp() {
             assert_eq!(ctx.method_id, edge::METHOD_RESTORE_SANDBOX);
             let req = edge::RestoreSandboxRequest::decode(body)?;
             assert_eq!(req.mode, edge::RestoreMode::Resume);
-            assert_eq!((req.job_shard, req.job_seq), (1, 7));
+            assert_eq!(req.job_id, JobId::new(1, 7).to_string());
             assert_eq!(req.manifest_digest, [0; 32]);
             assert_eq!(
                 (req.tier, req.preemption),
@@ -129,8 +129,7 @@ fn resume_without_digest_sends_zero_over_rvrp() {
             Ok(edge::RestoreSandboxResponse {
                 deduplicated: true,
                 sandbox: edge::SandboxRecord {
-                    job_shard: req.job_shard,
-                    job_seq: req.job_seq,
+                    job_id: req.job_id,
                     state: edge::SandboxState::Exited,
                     tier: edge::JobTier::Spot,
                     preemption: edge::PreemptionOutcome::Stop,
@@ -215,19 +214,14 @@ fn lifecycle_over_rvrp_with_http_fallback_and_error_mapping() {
         .stream_exec(
             created.job_id,
             ExecStreamRequest {
-                job_shard: 0,
-                job_seq: 0,
-                chunk_count: 2,
-                chunk_bytes: 16,
-                delay_ms: 0,
+                job_id: String::new(),
                 stdin_chunk: b"hello".to_vec(),
             },
         )
         .unwrap();
-    assert_eq!(chunks.len(), 3);
-    assert_eq!(chunks[0].data, vec![b'x'; 16]);
-    assert_eq!(chunks[2].data, b"hello");
-    assert_eq!(chunks.iter().map(|c| c.seq).collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].seq, 0);
+    assert_eq!(chunks[0].data, b"hello");
 
     let resume = CreateSandboxRequest::resume(JobId::new(0, 999_999_998))
         .with_mode(CreateMode::Resume)
@@ -350,12 +344,8 @@ fn reconnects_after_the_api_restarts_on_the_same_port() {
             .unwrap();
     let exec = |id| {
         let req = ExecStreamRequest {
-            job_shard: 0,
-            job_seq: 0,
-            chunk_count: 1,
-            chunk_bytes: 4,
-            delay_ms: 0,
-            stdin_chunk: Vec::new(),
+            job_id: String::new(),
+            stdin_chunk: b"ping".to_vec(),
         };
         client.stream_exec(id, req).map(|c| c.len())
     };

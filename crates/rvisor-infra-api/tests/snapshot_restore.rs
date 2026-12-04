@@ -931,8 +931,7 @@ fn rvrp_snapshot_resume_and_clone() {
     let snap = client
         .snapshot_sandbox(
             &SnapshotSandboxRequest {
-                job_shard: job.shard,
-                job_seq: job.sequence,
+                job_id: job.to_string(),
                 mode: RpcSnapshotMode::Stop,
             },
             &opts,
@@ -941,12 +940,11 @@ fn rvrp_snapshot_resume_and_clone() {
     assert_eq!(snap.manifest_digest, MANIFEST);
     assert_eq!(snap.captured_parts, SnapshotParts::FS_AND_MEMORY.0);
 
-    let restore = |mode, request_id: u8, shard, seq| RestoreSandboxRequest {
+    let restore = |mode, request_id: u8, job_id: String| RestoreSandboxRequest {
         request_id: [request_id; 16],
         manifest_digest: MANIFEST,
         mode,
-        job_shard: shard,
-        job_seq: seq,
+        job_id,
         tier: RpcTier::OnDemand,
         preemption: RpcPreemption::Move,
         wait_ready: false,
@@ -955,38 +953,28 @@ fn rvrp_snapshot_resume_and_clone() {
         name: String::new(),
     };
     let resumed = client
-        .restore_sandbox(
-            &restore(RestoreMode::Resume, 0xe1, job.shard, job.sequence),
-            &opts,
-        )
+        .restore_sandbox(&restore(RestoreMode::Resume, 0xe1, job.to_string()), &opts)
         .expect("resume");
-    assert_eq!(
-        (resumed.sandbox.job_shard, resumed.sandbox.job_seq),
-        (job.shard, job.sequence)
-    );
+    assert_eq!(resumed.sandbox.job_id, job.to_string());
     let again = client
-        .restore_sandbox(
-            &restore(RestoreMode::Resume, 0xe2, job.shard, job.sequence),
-            &opts,
-        )
+        .restore_sandbox(&restore(RestoreMode::Resume, 0xe2, job.to_string()), &opts)
         .unwrap_err();
     assert_eq!(again.code, StatusCode::AlreadyExists, "{again:?}");
 
     let cloned = client
-        .restore_sandbox(&restore(RestoreMode::Clone, 0xe3, 0, 0), &opts)
+        .restore_sandbox(&restore(RestoreMode::Clone, 0xe3, String::new()), &opts)
         .expect("clone");
-    assert_ne!(cloned.sandbox.job_seq, job.sequence);
+    assert_ne!(cloned.sandbox.job_id, job.to_string());
     let retry = client
-        .restore_sandbox(&restore(RestoreMode::Clone, 0xe3, 0, 0), &opts)
+        .restore_sandbox(&restore(RestoreMode::Clone, 0xe3, String::new()), &opts)
         .expect("clone retry");
     assert!(retry.deduplicated);
-    assert_eq!(retry.sandbox.job_seq, cloned.sandbox.job_seq);
+    assert_eq!(retry.sandbox.job_id, cloned.sandbox.job_id);
 
     let missing = client
         .snapshot_sandbox(
             &SnapshotSandboxRequest {
-                job_shard: 0,
-                job_seq: 999,
+                job_id: JobId::new(0, 999).to_string(),
                 mode: RpcSnapshotMode::Fork,
             },
             &opts,
@@ -1016,8 +1004,7 @@ fn rvrp_get_and_list_tell_a_stopped_job_from_an_exited_one() {
     let snap = pauser
         .snapshot_sandbox(
             &SnapshotSandboxRequest {
-                job_shard: paused.shard,
-                job_seq: paused.sequence,
+                job_id: paused.to_string(),
                 mode: RpcSnapshotMode::Stop,
             },
             &opts,
@@ -1045,11 +1032,11 @@ fn rvrp_get_and_list_tell_a_stopped_job_from_an_exited_one() {
 
     let client = connect();
     let both = |job: JobId| {
+        let jid = job.to_string();
         let got = client
             .get_sandbox(
                 &GetSandboxRequest {
-                    job_shard: job.shard,
-                    job_seq: job.sequence,
+                    job_id: jid.clone(),
                 },
                 &opts,
             )
@@ -1059,7 +1046,7 @@ fn rvrp_get_and_list_tell_a_stopped_job_from_an_exited_one() {
             .expect("list")
             .sandboxes
             .into_iter()
-            .find(|r| (r.job_shard, r.job_seq) == (job.shard, job.sequence))
+            .find(|r| r.job_id == jid)
             .expect("listed");
         assert_eq!(got, listed);
         got
@@ -1086,8 +1073,7 @@ fn rvrp_get_and_list_tell_a_stopped_job_from_an_exited_one() {
                 request_id: [0xe4; 16],
                 manifest_digest: MANIFEST,
                 mode: RestoreMode::Resume,
-                job_shard: paused.shard,
-                job_seq: paused.sequence,
+                job_id: paused.to_string(),
                 tier: RpcTier::OnDemand,
                 preemption: RpcPreemption::Move,
                 wait_ready: false,
@@ -1468,8 +1454,7 @@ fn rvrp_restore_from_another_tenants_manifest_is_not_found_like_an_unknown_one()
         let snap = client
             .snapshot_sandbox(
                 &SnapshotSandboxRequest {
-                    job_shard: job.shard,
-                    job_seq: job.sequence,
+                    job_id: job.to_string(),
                     mode,
                 },
                 &opts(key),
@@ -1485,8 +1470,7 @@ fn rvrp_restore_from_another_tenants_manifest_is_not_found_like_an_unknown_one()
     let foreign_snapshot = client
         .snapshot_sandbox(
             &SnapshotSandboxRequest {
-                job_shard: job_a.shard,
-                job_seq: job_a.sequence,
+                job_id: job_a.to_string(),
                 mode: RpcSnapshotMode::Fork,
             },
             &opts(KEY_B),
@@ -1498,8 +1482,11 @@ fn rvrp_restore_from_another_tenants_manifest_is_not_found_like_an_unknown_one()
         request_id: [request_id; 16],
         manifest_digest: manifest,
         mode,
-        job_shard: job.shard,
-        job_seq: job.sequence,
+        job_id: if job.is_zero() {
+            String::new()
+        } else {
+            job.to_string()
+        },
         tier: RpcTier::OnDemand,
         preemption: RpcPreemption::Move,
         wait_ready: false,
@@ -1542,7 +1529,7 @@ fn rvrp_restore_from_another_tenants_manifest_is_not_found_like_an_unknown_one()
         .expect("owner clones");
     let cloned = stack
         .log
-        .query_job(JobId::new(cloned.sandbox.job_shard, cloned.sandbox.job_seq))
+        .query_job(cloned.sandbox.job_id.parse().unwrap())
         .create_request
         .unwrap();
     assert_eq!((cloned.tenant_id, cloned.manifest_digest), (TENANT_A, m_a));
@@ -1552,10 +1539,7 @@ fn rvrp_restore_from_another_tenants_manifest_is_not_found_like_an_unknown_one()
             &opts(KEY_B),
         )
         .expect("owner resumes");
-    assert_eq!(
-        (resumed.sandbox.job_shard, resumed.sandbox.job_seq),
-        (job_b.shard, job_b.sequence)
-    );
+    assert_eq!(resumed.sandbox.job_id, job_b.to_string());
 }
 
 #[test]
@@ -1670,8 +1654,7 @@ fn a_bare_job_cannot_be_resumed_on_either_protocol() {
                 request_id: [0x51; 16],
                 manifest_digest: MANIFEST,
                 mode: RestoreMode::Resume,
-                job_shard: job.shard,
-                job_seq: job.sequence,
+                job_id: job.to_string(),
                 tier: RpcTier::OnDemand,
                 preemption: RpcPreemption::Move,
                 wait_ready: false,
@@ -1755,8 +1738,7 @@ fn a_terminal_job_is_not_resumed_on_either_protocol() {
                     request_id: [0x90 + n; 16],
                     manifest_digest: MANIFEST,
                     mode: RestoreMode::Resume,
-                    job_shard: job.shard,
-                    job_seq: job.sequence,
+                    job_id: job.to_string(),
                     tier: RpcTier::OnDemand,
                     preemption: RpcPreemption::Move,
                     wait_ready: false,
@@ -1981,8 +1963,7 @@ fn clone_request() -> RestoreSandboxRequest {
         request_id: [0x31; 16],
         manifest_digest: MANIFEST,
         mode: RestoreMode::Clone,
-        job_shard: 0,
-        job_seq: 0,
+        job_id: String::new(),
         tier: RpcTier::Spot,
         preemption: RpcPreemption::Terminate,
         wait_ready: false,
@@ -2013,13 +1994,12 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
             &opts,
         )
         .unwrap();
-    let source = JobId::new(created.job_shard, created.job_seq);
+    let source: JobId = created.job_id.parse().unwrap();
     stack.run(source, 1);
     client
         .snapshot_sandbox(
             &SnapshotSandboxRequest {
-                job_shard: source.shard,
-                job_seq: source.sequence,
+                job_id: source.to_string(),
                 mode: RpcSnapshotMode::Stop,
             },
             &opts,
@@ -2038,8 +2018,7 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
     };
     let resume = RestoreSandboxRequest {
         mode: RestoreMode::Resume,
-        job_shard: source.shard,
-        job_seq: source.sequence,
+        job_id: source.to_string(),
         manifest_digest: [0; 32],
         tier: RpcTier::OnDemand,
         preemption: RpcPreemption::Move,
@@ -2050,7 +2029,7 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
         let reply = restore(req).unwrap();
         assert!(!reply.deduplicated);
         let record = reply.sandbox;
-        let job = JobId::new(record.job_shard, record.job_seq);
+        let job: JobId = record.job_id.parse().unwrap();
         let incarnation = stack.log.query_job(job).incarnation;
         assert_eq!(stack.log.list_jobs().len(), 2);
         if req.mode == RestoreMode::Clone {
@@ -2069,8 +2048,7 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
         assert_eq!(record.tier, RpcTier::Spot);
         assert_eq!(record.state, SandboxState::Pending);
         let get = GetSandboxRequest {
-            job_shard: job.shard,
-            job_seq: job.sequence,
+            job_id: job.to_string(),
         };
         assert_eq!(record, client.get_sandbox(&get, &opts).unwrap());
     }
@@ -2134,8 +2112,7 @@ fn rvrp_accepted_restore_survives_a_dropped_status_read() {
         (WORKER, 1, 9)
     );
     let get = GetSandboxRequest {
-        job_shard: killed.job_shard,
-        job_seq: killed.job_seq,
+        job_id: killed.job_id.clone(),
     };
     assert_eq!(killed, client.get_sandbox(&get, &opts).unwrap());
 }
@@ -2220,8 +2197,7 @@ fn rvrp_digest_free_resume_racing_a_stop_is_refused_then_uses_the_stop_manifest(
     let resume = RestoreSandboxRequest {
         request_id: [0x34; 16],
         mode: RestoreMode::Resume,
-        job_shard: source.shard,
-        job_seq: source.sequence,
+        job_id: source.to_string(),
         manifest_digest: [0; 32],
         name: String::new(),
         ..clone_request()
@@ -2239,10 +2215,7 @@ fn rvrp_digest_free_resume_racing_a_stop_is_refused_then_uses_the_stop_manifest(
     let reply = client.restore_sandbox(&resume, &opts).unwrap();
     assert!(!reply.deduplicated);
     assert_eq!(appends.load(Ordering::Acquire), 2);
-    assert_eq!(
-        JobId::new(reply.sandbox.job_shard, reply.sandbox.job_seq),
-        source
-    );
+    assert_eq!(reply.sandbox.job_id, source.to_string());
     let job = stack.log.query_job(source);
     assert_eq!(job.incarnation, 2);
     let record = job.create_request.unwrap();
@@ -2375,8 +2348,7 @@ fn stop_snapshot_backend_error_on_append_exit_is_503_retriable_and_later_stop_co
     let rpc_err = client
         .snapshot_sandbox(
             &SnapshotSandboxRequest {
-                job_shard: job.shard,
-                job_seq: job.sequence,
+                job_id: job.to_string(),
                 mode: RpcSnapshotMode::Stop,
             },
             &CallOptions::default().with_deadline(Duration::from_secs(5)),
@@ -2468,8 +2440,7 @@ fn stop_snapshot_readback_failure_after_append_exit_error_returns_stop_unconfirm
     let rpc_err = client
         .snapshot_sandbox(
             &SnapshotSandboxRequest {
-                job_shard: job.shard,
-                job_seq: job.sequence,
+                job_id: job.to_string(),
                 mode: RpcSnapshotMode::Stop,
             },
             &CallOptions::default().with_deadline(Duration::from_secs(5)),
@@ -3517,8 +3488,7 @@ fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
         let err = client
             .snapshot_sandbox(
                 &SnapshotSandboxRequest {
-                    job_shard: id.shard,
-                    job_seq: id.sequence,
+                    job_id: id.to_string(),
                     mode,
                 },
                 &opts,
@@ -3533,8 +3503,7 @@ fn vivid_checkpoint_requests_stop_at_the_api_on_both_protocols() {
                 request_id: [7; 16],
                 manifest_digest: MANIFEST,
                 mode: RestoreMode::Resume,
-                job_shard: id.shard,
-                job_seq: id.sequence,
+                job_id: id.to_string(),
                 tier: RpcTier::Spot,
                 preemption: RpcPreemption::Terminate,
                 wait_ready: false,

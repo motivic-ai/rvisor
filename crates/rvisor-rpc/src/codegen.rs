@@ -53,7 +53,7 @@ pub struct MethodDef {
 pub fn parse_schema(raw: &str) -> Result<Schema, String> {
     let mut service_name = String::from("Service");
     let mut protocol_version = 2u16;
-    let mut min_protocol_version = 1u16;
+    let mut min_protocol_version = 2u16;
     let mut enums = Vec::new();
     let mut messages = Vec::new();
     let mut methods = Vec::new();

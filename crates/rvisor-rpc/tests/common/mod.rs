@@ -250,7 +250,7 @@ fn pem_encode(label: &str, der: &[u8]) -> Vec<u8> {
 pub struct ConformanceHandler {
     pub require_auth: bool,
     pub next_seq: AtomicU64,
-    pub sandboxes: Mutex<HashMap<(u16, u64), SandboxRecord>>,
+    pub sandboxes: Mutex<HashMap<String, SandboxRecord>>,
     pub exec_cancelled_observed: AtomicBool,
     pub slow_stream_blocked_ms: AtomicU64,
     pub last_meta_seen: Mutex<Vec<(String, String)>>,
@@ -362,11 +362,10 @@ impl RpcHandler for ConformanceHandler {
                         "server handler deadline exceeded",
                     ));
                 }
-                let job_seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-                let job_shard = 1u16;
+                let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                let job_id = format!("job-0001{seq:016x}");
                 let rec = SandboxRecord {
-                    job_shard,
-                    job_seq,
+                    job_id: job_id.clone(),
                     state: SandboxState::Running,
                     tier: req.tier,
                     preemption: req.preemption,
@@ -381,13 +380,9 @@ impl RpcHandler for ConformanceHandler {
                     last_snapshot: [0; 32],
                     exit_reason: rvisor_rpc::edge::SandboxExitReason::None,
                 };
-                self.sandboxes
-                    .lock()
-                    .unwrap()
-                    .insert((job_shard, job_seq), rec);
+                self.sandboxes.lock().unwrap().insert(job_id.clone(), rec);
                 Ok(CreateSandboxResponse {
-                    job_shard,
-                    job_seq,
+                    job_id,
                     state: SandboxState::Running,
                     deduplicated: false,
                     worker_id: 7,
@@ -399,7 +394,7 @@ impl RpcHandler for ConformanceHandler {
             METHOD_GET_SANDBOX => {
                 let req = GetSandboxRequest::decode(req_body)?;
                 let map = self.sandboxes.lock().unwrap();
-                let Some(rec) = map.get(&(req.job_shard, req.job_seq)) else {
+                let Some(rec) = map.get(&req.job_id) else {
                     return Err(RpcError::new(StatusCode::NotFound, "sandbox not found"));
                 };
                 Ok(rec.encode())
@@ -408,7 +403,7 @@ impl RpcHandler for ConformanceHandler {
                 let req = ListSandboxesRequest::decode(req_body)?;
                 let map = self.sandboxes.lock().unwrap();
                 let mut items: Vec<SandboxRecord> = map.values().cloned().collect();
-                items.sort_by_key(|s| (s.job_shard, s.job_seq));
+                items.sort_by(|a, b| a.job_id.cmp(&b.job_id));
                 if req.limit > 0 && items.len() > req.limit as usize {
                     items.truncate(req.limit as usize);
                 }
@@ -416,18 +411,12 @@ impl RpcHandler for ConformanceHandler {
             }
             METHOD_TERMINATE_SANDBOX => {
                 let req = TerminateSandboxRequest::decode(req_body)?;
-                let existed = self
-                    .sandboxes
-                    .lock()
-                    .unwrap()
-                    .remove(&(req.job_shard, req.job_seq))
-                    .is_some();
+                let existed = self.sandboxes.lock().unwrap().remove(&req.job_id).is_some();
                 if !existed {
                     return Err(RpcError::new(StatusCode::NotFound, "sandbox not found"));
                 }
                 Ok(TerminateSandboxResponse {
-                    job_shard: req.job_shard,
-                    job_seq: req.job_seq,
+                    job_id: req.job_id,
                     status: 1,
                     exit_code: 0,
                 }
@@ -457,7 +446,7 @@ impl RpcHandler for ConformanceHandler {
         // - `stdin_chunk == b"wait-cancel"`: spin until client cancels or deadline hits
         // - `stdin_chunk == b"drop-mid-stream"`: emit 1 chunk, then abruptly drop TCP
         // - `stdin_chunk == b"slow-drain"`: sleep 150ms for GOAWAY test, then emit final chunk
-        // - `chunk_count > 0 && chunk_bytes > 0`: bulk stream `chunk_count` x `chunk_bytes` for flow-control test
+        // - `stdin_chunk == b"bulk:<n>:<size>"`: stream `<n>` x `<size>` chunks for flow-control test
         // - otherwise: bidirectional echo of every `stdin_chunk`, followed by `total=<bytes>` on HALF_CLOSE
         let mut total_stdin = 0usize;
         let mut seq_out = 0u32;
@@ -502,10 +491,16 @@ impl RpcHandler for ConformanceHandler {
                 )?;
                 return Ok(());
             }
-            if req.chunk_count > 0 && req.chunk_bytes > 0 {
-                let payload = vec![b'L'; req.chunk_bytes as usize];
+            if let Some(rest) = req.stdin_chunk.strip_prefix(b"bulk:")
+                && let Ok(spec) = std::str::from_utf8(rest)
+                && let Some((n_str, sz_str)) = spec.split_once(':')
+                && let (Ok(count), Ok(size)) = (n_str.parse::<u32>(), sz_str.parse::<usize>())
+                && count > 0
+                && size > 0
+            {
+                let payload = vec![b'L'; size];
                 let t0 = Instant::now();
-                for i in 0..req.chunk_count {
+                for i in 0..count {
                     stream.send_data(
                         &ExecStreamChunk {
                             seq: i,

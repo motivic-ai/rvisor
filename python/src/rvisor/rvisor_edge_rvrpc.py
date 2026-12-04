@@ -9,11 +9,12 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 SCHEMA_PROTOCOL_VERSION = 2
-SCHEMA_MIN_PROTOCOL_VERSION = 1
+SCHEMA_MIN_PROTOCOL_VERSION = 2
 
 class JobTier(enum.IntEnum):
     ON_DEMAND = 0
     SPOT = 1
+    BATCH = 2
 
 class PreemptionOutcome(enum.IntEnum):
     MOVE = 0
@@ -126,8 +127,7 @@ class CreateSandboxRequest:
 
 @dataclass
 class CreateSandboxResponse:
-    job_shard: int
-    job_seq: int
+    job_id: str
     state: SandboxState
     deduplicated: bool
     worker_id: int
@@ -136,8 +136,8 @@ class CreateSandboxResponse:
 
     def encode(self) -> bytes:
         parts: List[bytes] = []
-        parts.append(struct.pack('<H', self.job_shard))
-        parts.append(struct.pack('<Q', self.job_seq))
+        _b = self.job_id.encode('utf-8')
+        parts.append(struct.pack('<I', len(_b)) + _b)
         parts.append(struct.pack('<B', int(self.state)))
         parts.append(struct.pack('<B', 1 if self.deduplicated else 0))
         parts.append(struct.pack('<Q', self.worker_id))
@@ -158,10 +158,10 @@ class CreateSandboxResponse:
         sub = buf[offset:end]
         sub_len = len(sub)
         cur = 0
-        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
-        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
-        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
-        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated string len for job_id')
+        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _slen > sub_len: raise ValueError('truncated string body for job_id')
+        job_id = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
         if cur + 1 > sub_len: raise ValueError('truncated enum field state')
         state = SandboxState(sub[cur]); cur += 1
         if cur + 1 > sub_len: raise ValueError('truncated bool field deduplicated')
@@ -176,8 +176,7 @@ class CreateSandboxResponse:
         (epoch,) = struct.unpack_from('<Q', sub, cur); cur += 8
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
-            job_shard=job_shard,
-            job_seq=job_seq,
+            job_id=job_id,
             state=state,
             deduplicated=deduplicated,
             worker_id=worker_id,
@@ -192,13 +191,12 @@ class CreateSandboxResponse:
 
 @dataclass
 class GetSandboxRequest:
-    job_shard: int
-    job_seq: int
+    job_id: str
 
     def encode(self) -> bytes:
         parts: List[bytes] = []
-        parts.append(struct.pack('<H', self.job_shard))
-        parts.append(struct.pack('<Q', self.job_seq))
+        _b = self.job_id.encode('utf-8')
+        parts.append(struct.pack('<I', len(_b)) + _b)
         body = b''.join(parts)
         return struct.pack('<I', len(body)) + body
 
@@ -214,14 +212,13 @@ class GetSandboxRequest:
         sub = buf[offset:end]
         sub_len = len(sub)
         cur = 0
-        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
-        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
-        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
-        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated string len for job_id')
+        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _slen > sub_len: raise ValueError('truncated string body for job_id')
+        job_id = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
-            job_shard=job_shard,
-            job_seq=job_seq,
+            job_id=job_id,
         ), end
 
     @classmethod
@@ -231,8 +228,7 @@ class GetSandboxRequest:
 
 @dataclass
 class SandboxRecord:
-    job_shard: int
-    job_seq: int
+    job_id: str
     state: SandboxState
     tier: JobTier
     preemption: PreemptionOutcome
@@ -249,8 +245,8 @@ class SandboxRecord:
 
     def encode(self) -> bytes:
         parts: List[bytes] = []
-        parts.append(struct.pack('<H', self.job_shard))
-        parts.append(struct.pack('<Q', self.job_seq))
+        _b = self.job_id.encode('utf-8')
+        parts.append(struct.pack('<I', len(_b)) + _b)
         parts.append(struct.pack('<B', int(self.state)))
         parts.append(struct.pack('<B', int(self.tier)))
         parts.append(struct.pack('<B', int(self.preemption)))
@@ -281,10 +277,10 @@ class SandboxRecord:
         sub = buf[offset:end]
         sub_len = len(sub)
         cur = 0
-        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
-        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
-        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
-        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated string len for job_id')
+        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _slen > sub_len: raise ValueError('truncated string body for job_id')
+        job_id = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
         if cur + 1 > sub_len: raise ValueError('truncated enum field state')
         state = SandboxState(sub[cur]); cur += 1
         if cur + 1 > sub_len: raise ValueError('truncated enum field tier')
@@ -315,8 +311,7 @@ class SandboxRecord:
         exit_reason = SandboxExitReason(sub[cur]); cur += 1
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
-            job_shard=job_shard,
-            job_seq=job_seq,
+            job_id=job_id,
             state=state,
             tier=tier,
             preemption=preemption,
@@ -413,14 +408,13 @@ class ListSandboxesResponse:
 
 @dataclass
 class TerminateSandboxRequest:
-    job_shard: int
-    job_seq: int
+    job_id: str
     grace_ms: int
 
     def encode(self) -> bytes:
         parts: List[bytes] = []
-        parts.append(struct.pack('<H', self.job_shard))
-        parts.append(struct.pack('<Q', self.job_seq))
+        _b = self.job_id.encode('utf-8')
+        parts.append(struct.pack('<I', len(_b)) + _b)
         parts.append(struct.pack('<I', self.grace_ms))
         body = b''.join(parts)
         return struct.pack('<I', len(body)) + body
@@ -437,16 +431,15 @@ class TerminateSandboxRequest:
         sub = buf[offset:end]
         sub_len = len(sub)
         cur = 0
-        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
-        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
-        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
-        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated string len for job_id')
+        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _slen > sub_len: raise ValueError('truncated string body for job_id')
+        job_id = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
         if cur + 4 > sub_len: raise ValueError('truncated u32 field grace_ms')
         (grace_ms,) = struct.unpack_from('<I', sub, cur); cur += 4
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
-            job_shard=job_shard,
-            job_seq=job_seq,
+            job_id=job_id,
             grace_ms=grace_ms,
         ), end
 
@@ -457,15 +450,14 @@ class TerminateSandboxRequest:
 
 @dataclass
 class TerminateSandboxResponse:
-    job_shard: int
-    job_seq: int
+    job_id: str
     status: int
     exit_code: int
 
     def encode(self) -> bytes:
         parts: List[bytes] = []
-        parts.append(struct.pack('<H', self.job_shard))
-        parts.append(struct.pack('<Q', self.job_seq))
+        _b = self.job_id.encode('utf-8')
+        parts.append(struct.pack('<I', len(_b)) + _b)
         parts.append(struct.pack('<B', self.status))
         parts.append(struct.pack('<i', self.exit_code))
         body = b''.join(parts)
@@ -483,18 +475,17 @@ class TerminateSandboxResponse:
         sub = buf[offset:end]
         sub_len = len(sub)
         cur = 0
-        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
-        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
-        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
-        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated string len for job_id')
+        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _slen > sub_len: raise ValueError('truncated string body for job_id')
+        job_id = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
         if cur + 1 > sub_len: raise ValueError('truncated u8 field status')
         status = sub[cur]; cur += 1
         if cur + 4 > sub_len: raise ValueError('truncated i32 field exit_code')
         (exit_code,) = struct.unpack_from('<i', sub, cur); cur += 4
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
-            job_shard=job_shard,
-            job_seq=job_seq,
+            job_id=job_id,
             status=status,
             exit_code=exit_code,
         ), end
@@ -509,8 +500,7 @@ class RestoreSandboxRequest:
     request_id: bytes
     manifest_digest: bytes
     mode: RestoreMode
-    job_shard: int
-    job_seq: int
+    job_id: str
     tier: JobTier
     preemption: PreemptionOutcome
     wait_ready: bool
@@ -525,8 +515,8 @@ class RestoreSandboxRequest:
         if len(self.manifest_digest) != 32: raise ValueError('manifest_digest must be 32 bytes')
         parts.append(self.manifest_digest)
         parts.append(struct.pack('<B', int(self.mode)))
-        parts.append(struct.pack('<H', self.job_shard))
-        parts.append(struct.pack('<Q', self.job_seq))
+        _b = self.job_id.encode('utf-8')
+        parts.append(struct.pack('<I', len(_b)) + _b)
         parts.append(struct.pack('<B', int(self.tier)))
         parts.append(struct.pack('<B', int(self.preemption)))
         parts.append(struct.pack('<B', 1 if self.wait_ready else 0))
@@ -555,10 +545,10 @@ class RestoreSandboxRequest:
         manifest_digest = bytes(sub[cur:cur + 32]); cur += 32
         if cur + 1 > sub_len: raise ValueError('truncated enum field mode')
         mode = RestoreMode(sub[cur]); cur += 1
-        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
-        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
-        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
-        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated string len for job_id')
+        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _slen > sub_len: raise ValueError('truncated string body for job_id')
+        job_id = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
         if cur + 1 > sub_len: raise ValueError('truncated enum field tier')
         tier = JobTier(sub[cur]); cur += 1
         if cur + 1 > sub_len: raise ValueError('truncated enum field preemption')
@@ -580,8 +570,7 @@ class RestoreSandboxRequest:
             request_id=request_id,
             manifest_digest=manifest_digest,
             mode=mode,
-            job_shard=job_shard,
-            job_seq=job_seq,
+            job_id=job_id,
             tier=tier,
             preemption=preemption,
             wait_ready=wait_ready,
@@ -637,14 +626,13 @@ class RestoreSandboxResponse:
 
 @dataclass
 class SnapshotSandboxRequest:
-    job_shard: int
-    job_seq: int
+    job_id: str
     mode: SnapshotMode
 
     def encode(self) -> bytes:
         parts: List[bytes] = []
-        parts.append(struct.pack('<H', self.job_shard))
-        parts.append(struct.pack('<Q', self.job_seq))
+        _b = self.job_id.encode('utf-8')
+        parts.append(struct.pack('<I', len(_b)) + _b)
         parts.append(struct.pack('<B', int(self.mode)))
         body = b''.join(parts)
         return struct.pack('<I', len(body)) + body
@@ -661,16 +649,15 @@ class SnapshotSandboxRequest:
         sub = buf[offset:end]
         sub_len = len(sub)
         cur = 0
-        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
-        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
-        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
-        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated string len for job_id')
+        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _slen > sub_len: raise ValueError('truncated string body for job_id')
+        job_id = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
         if cur + 1 > sub_len: raise ValueError('truncated enum field mode')
         mode = SnapshotMode(sub[cur]); cur += 1
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
-            job_shard=job_shard,
-            job_seq=job_seq,
+            job_id=job_id,
             mode=mode,
         ), end
 
@@ -681,15 +668,14 @@ class SnapshotSandboxRequest:
 
 @dataclass
 class SnapshotSandboxResponse:
-    job_shard: int
-    job_seq: int
+    job_id: str
     manifest_digest: bytes
     captured_parts: int
 
     def encode(self) -> bytes:
         parts: List[bytes] = []
-        parts.append(struct.pack('<H', self.job_shard))
-        parts.append(struct.pack('<Q', self.job_seq))
+        _b = self.job_id.encode('utf-8')
+        parts.append(struct.pack('<I', len(_b)) + _b)
         if len(self.manifest_digest) != 32: raise ValueError('manifest_digest must be 32 bytes')
         parts.append(self.manifest_digest)
         parts.append(struct.pack('<B', self.captured_parts))
@@ -708,18 +694,17 @@ class SnapshotSandboxResponse:
         sub = buf[offset:end]
         sub_len = len(sub)
         cur = 0
-        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
-        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
-        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
-        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
+        if cur + 4 > sub_len: raise ValueError('truncated string len for job_id')
+        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _slen > sub_len: raise ValueError('truncated string body for job_id')
+        job_id = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
         if cur + 32 > sub_len: raise ValueError('truncated bytes32 field manifest_digest')
         manifest_digest = bytes(sub[cur:cur + 32]); cur += 32
         if cur + 1 > sub_len: raise ValueError('truncated u8 field captured_parts')
         captured_parts = sub[cur]; cur += 1
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
-            job_shard=job_shard,
-            job_seq=job_seq,
+            job_id=job_id,
             manifest_digest=manifest_digest,
             captured_parts=captured_parts,
         ), end
@@ -731,20 +716,13 @@ class SnapshotSandboxResponse:
 
 @dataclass
 class ExecStreamRequest:
-    job_shard: int
-    job_seq: int
-    chunk_count: int
-    chunk_bytes: int
-    delay_ms: int
+    job_id: str
     stdin_chunk: bytes
 
     def encode(self) -> bytes:
         parts: List[bytes] = []
-        parts.append(struct.pack('<H', self.job_shard))
-        parts.append(struct.pack('<Q', self.job_seq))
-        parts.append(struct.pack('<I', self.chunk_count))
-        parts.append(struct.pack('<I', self.chunk_bytes))
-        parts.append(struct.pack('<I', self.delay_ms))
+        _b = self.job_id.encode('utf-8')
+        parts.append(struct.pack('<I', len(_b)) + _b)
         parts.append(struct.pack('<I', len(self.stdin_chunk)) + self.stdin_chunk)
         body = b''.join(parts)
         return struct.pack('<I', len(body)) + body
@@ -761,27 +739,17 @@ class ExecStreamRequest:
         sub = buf[offset:end]
         sub_len = len(sub)
         cur = 0
-        if cur + 2 > sub_len: raise ValueError('truncated u16 field job_shard')
-        (job_shard,) = struct.unpack_from('<H', sub, cur); cur += 2
-        if cur + 8 > sub_len: raise ValueError('truncated u64 field job_seq')
-        (job_seq,) = struct.unpack_from('<Q', sub, cur); cur += 8
-        if cur + 4 > sub_len: raise ValueError('truncated u32 field chunk_count')
-        (chunk_count,) = struct.unpack_from('<I', sub, cur); cur += 4
-        if cur + 4 > sub_len: raise ValueError('truncated u32 field chunk_bytes')
-        (chunk_bytes,) = struct.unpack_from('<I', sub, cur); cur += 4
-        if cur + 4 > sub_len: raise ValueError('truncated u32 field delay_ms')
-        (delay_ms,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + 4 > sub_len: raise ValueError('truncated string len for job_id')
+        (_slen,) = struct.unpack_from('<I', sub, cur); cur += 4
+        if cur + _slen > sub_len: raise ValueError('truncated string body for job_id')
+        job_id = bytes(sub[cur:cur + _slen]).decode('utf-8'); cur += _slen
         if cur + 4 > sub_len: raise ValueError('truncated bytes len for stdin_chunk')
         (_blen,) = struct.unpack_from('<I', sub, cur); cur += 4
         if cur + _blen > sub_len: raise ValueError('truncated bytes body for stdin_chunk')
         stdin_chunk = bytes(sub[cur:cur + _blen]); cur += _blen
         # Forward-compatibility: skip any unknown trailing bytes inside body_len.
         return cls(
-            job_shard=job_shard,
-            job_seq=job_seq,
-            chunk_count=chunk_count,
-            chunk_bytes=chunk_bytes,
-            delay_ms=delay_ms,
+            job_id=job_id,
             stdin_chunk=stdin_chunk,
         ), end
 

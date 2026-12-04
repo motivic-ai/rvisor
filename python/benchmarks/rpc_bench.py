@@ -33,7 +33,6 @@ from typing import Callable, Optional, Sequence, Tuple
 from rvisor import rvisor_edge_rvrpc as edge
 from rvisor.client import Client, generate_request_id
 from rvisor.errors import NotFoundError, TransportError
-from rvisor.ids import format_job_id, parse_job_id
 from rvisor.rpc import (
     _PREEMPTION,
     _STATE,
@@ -414,7 +413,7 @@ class _SyncRvrpPool:
         raw = self._call(edge.METHOD_CREATE_SANDBOX, req.encode(), "CreateSandbox")
         resp = edge.CreateSandboxResponse.decode(raw)
         return SandboxInfo(
-            job_id=format_job_id(resp.job_shard, resp.job_seq),
+            job_id=resp.job_id,
             state=_STATE[resp.state],
             tier=tier_enum,
             preemption_outcome=po_enum,
@@ -425,8 +424,7 @@ class _SyncRvrpPool:
 
     def get_sandbox(self, job_id: str) -> SandboxInfo:
         jid = validate_job_id(job_id)
-        shard, seq = parse_job_id(jid)
-        req = edge.GetSandboxRequest(job_shard=shard, job_seq=seq)
+        req = edge.GetSandboxRequest(job_id=jid)
         raw = self._call(edge.METHOD_GET_SANDBOX, req.encode(), "GetSandbox")
         return _info_from_record(edge.SandboxRecord.decode(raw))
 
