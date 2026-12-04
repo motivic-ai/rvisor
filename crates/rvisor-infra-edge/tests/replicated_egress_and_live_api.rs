@@ -19,6 +19,9 @@
 //! Shared-machine isolation: binds `127.0.0.1:0` only, uses unique PID+counter temporary
 //! directories cleaned on drop, and manages spawned processes with RAII `ChildGuard`.
 
+#[path = "support/temp_dir.rs"]
+mod temp_dir;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -29,6 +32,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use temp_dir::TempDir;
 
 use ring::rand::SystemRandom;
 use ring::signature::{
@@ -75,29 +80,6 @@ use rvisor_worker_switch::{
 // ===========================================================================
 // Shared-Machine Isolation Helpers (TempDirGuard, ChildGuard, Loopback IO)
 // ===========================================================================
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("rvisor-edge-m6-{label}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create unique temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct ChildGuard {
     child: Option<Child>,
@@ -193,12 +175,12 @@ fn poll_until(switches: &[&Switch], timeout: Duration, mut pred: impl FnMut() ->
 struct PortBlockCluster {
     durability: WalDurability,
     nodes: HashMap<NodeId, Arc<ReplicatedPortBlockGroup>>,
-    temp_dir: TempDirGuard,
+    temp_dir: TempDir,
 }
 
 impl PortBlockCluster {
-    fn start_3node(label: &str, pool_cfg: PoolConfig, durability: WalDurability) -> Self {
-        let temp_dir = TempDirGuard::new(label);
+    fn start_3node(_label: &str, pool_cfg: PoolConfig, durability: WalDurability) -> Self {
+        let temp_dir = TempDir::new();
         let ids: [NodeId; 3] = [1, 2, 3];
         let mut bounds: Vec<BoundRaftNode<PortBlockStateMachine>> = Vec::with_capacity(3);
         let mut addrs: Vec<(NodeId, SocketAddr)> = Vec::with_capacity(3);
@@ -213,7 +195,7 @@ impl PortBlockCluster {
             let state_dir = if durability == WalDurability::InMemory {
                 None
             } else {
-                Some(temp_dir.path().join(format!("node-{id}")))
+                Some(temp_dir.0.join(format!("node-{id}")))
             };
             let raft_cfg = RaftConfig::new(id, cluster_cfg.clone(), durability, state_dir);
             let group = ReplicatedPortBlockGroup::spawn(pool_cfg, raft_cfg, Some(b))
@@ -287,7 +269,7 @@ impl PortBlockCluster {
         let state_dir = if self.durability == WalDurability::InMemory {
             None
         } else {
-            Some(self.temp_dir.path().join(format!("node-{new_id}")))
+            Some(self.temp_dir.0.join(format!("node-{new_id}")))
         };
         let raft_cfg = RaftConfig::new(new_id, cfg, self.durability, state_dir);
         // Deliberately initialize learner with default PoolConfig to prove InstallSnapshot
@@ -1556,9 +1538,9 @@ fn live_rvisor_infra_api_to_edge_client_all_five_endpoints_and_tls13_sign() {
     const SIGNER_TOKEN: &str = "edge-e2e-signer-secret-02";
 
     let api_bin = locate_or_build_rvisor_infra_api();
-    let tmp = TempDirGuard::new("live-api-e2e");
-    let state_dir = tmp.path().join("state");
-    let addr_file = tmp.path().join("api.addr");
+    let tmp = TempDir::new();
+    let state_dir = tmp.0.join("state");
+    let addr_file = tmp.0.join("api.addr");
 
     let mut cmd = Command::new(&api_bin);
     cmd.args([

@@ -380,3 +380,7 @@ fn run_pass(
 
     PassOutcome::Continue
 }
+
+#[cfg(test)]
+#[path = "load_report_test.rs"]
+mod tests;

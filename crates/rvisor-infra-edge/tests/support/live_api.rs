@@ -1,37 +1,20 @@
+#[allow(clippy::duplicate_mod)]
+#[path = "temp_dir.rs"]
+mod temp_dir;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rvisor_protocol::JobId;
+use temp_dir::TempDir;
 
 pub const ADMIN: &str = "test-location-admin";
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-edge-location-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).expect("create fresh API directory");
-        Self(path)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 struct ChildGuard(Child);
 
@@ -123,12 +106,12 @@ fn json_string_decodes_what_cargo_escapes_in_a_path() {
 pub struct LiveApi {
     pub addr: SocketAddr,
     _child: ChildGuard,
-    _dir: TempDirGuard,
+    _dir: TempDir,
 }
 
 impl LiveApi {
     pub fn start(log: SocketAddr, signer: Option<&str>) -> Self {
-        let dir = TempDirGuard::new();
+        let dir = TempDir::new();
         let addr_file = dir.0.join("api.addr");
         let mut command = Command::new(build_rvisor_infra_api());
         command.args([

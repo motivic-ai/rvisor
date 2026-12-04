@@ -8,13 +8,16 @@
 //! - Temp directories are unique per PID + atomic counter and cleaned up via RAII Drop guard.
 //! - Every spawned subprocess is tracked and terminated/reaped via RAII Drop guard.
 
+#[path = "support/temp_dir.rs"]
+mod temp_dir;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use temp_dir::TempDir;
 
 use rvisor_infra_edge::attach_proxy::{
     AttachHandshakeMode, AttachProxy, AttachProxyConfig, DirectAttachClient, DirectAttachError,
@@ -30,30 +33,6 @@ use rvisor_infra_svid::{
     AttachTicketKind, AttachTicketVerifier, MAX_ATTACH_TICKET_LEN,
 };
 use rvisor_protocol::{JobId, PlacementEpoch};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("rvisor-{prefix}-{pid}-{seq}"));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &PathBuf {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 struct ChildGuard(Child);
 
@@ -667,8 +646,8 @@ fn cli_attach_proxy_subprocess_smoke_test() {
     let pubkey_hex = encode_hex(&key.public_key().public_key);
     let issuer = AttachTicketIssuer::new(key);
 
-    let tmp = TempDirGuard::new("attach-proxy-cli");
-    let key_file = tmp.path().join("ticket_kid7.hex");
+    let tmp = TempDir::new();
+    let key_file = tmp.0.join("ticket_kid7.hex");
     std::fs::write(&key_file, &pubkey_hex).expect("write pubkey file");
 
     let warden = WardenControlEndpoint::start(

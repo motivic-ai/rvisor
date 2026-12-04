@@ -9,13 +9,17 @@
 //! - Wrong SPIFFE role / untrusted CA fail-closed rejection (both directions)
 //! - Zero-downtime two-loop leaf SVID + intermediate CA rotation
 
+#[path = "support/temp_dir.rs"]
+mod temp_dir;
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use temp_dir::TempDir;
 
 use rvisor_infra_edge::api_client::{
     ApiClientConfig, ApiIngressDirectory, ApiIngressDirectoryConfig, AsyncRemoteSignerConfig,
@@ -39,34 +43,6 @@ use rvisor_protocol::{JobId, RequestId};
 
 const TRUST_DOMAIN: &str = "rvisor.internal";
 const REGION: &str = "us-west";
-
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-edge-svid-{prefix}-{}-{seq}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &PathBuf {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
 
 struct RaftClusterGuard {
     nodes: Vec<ReplicatedPortBlockGroup>,
@@ -295,7 +271,7 @@ fn req_id(n: u64) -> RequestId {
 fn spawn_3node_mtls_raft_cluster(
     auth: &TwoLoopAuthority,
     now: i64,
-    dir: &TempDirGuard,
+    dir: &TempDir,
 ) -> (RaftClusterGuard, Vec<Arc<RotatingSvidStore>>, Vec<SvidId>) {
     let bundle_store = auth.trust_bundle_store();
     let mut bounds = Vec::with_capacity(3);
@@ -324,7 +300,7 @@ fn spawn_3node_mtls_raft_cluster(
     let mut nodes = Vec::with_capacity(3);
     for (idx, bound) in bounds.into_iter().enumerate() {
         let node_id = (idx + 1) as NodeId;
-        let node_dir = dir.path().join(format!("node-{node_id}"));
+        let node_dir = dir.0.join(format!("node-{node_id}"));
         std::fs::create_dir_all(&node_dir).unwrap();
         let mut rcfg = RaftConfig::new(
             node_id,
@@ -572,7 +548,7 @@ fn replicated_port_block_3node_raft_mtls_and_rogue_peer_rejection() {
     )
     .unwrap();
     let bundle = auth.trust_bundle_store();
-    let temp = TempDirGuard::new("raft3");
+    let temp = TempDir::new();
 
     let (cluster, _resolvers, _ids) = spawn_3node_mtls_raft_cluster(&auth, now, &temp);
     let leader = cluster.wait_for_leader(Duration::from_secs(5));
@@ -679,7 +655,7 @@ fn zero_downtime_two_loop_rotation_across_api_raft_and_rvtn_key_channel() {
     )
     .unwrap();
     let bundle = auth.trust_bundle_store();
-    let temp = TempDirGuard::new("rot2loop");
+    let temp = TempDir::new();
 
     // --- 1. Set up API + Remote Signer over mTLS 1.3 (Generation 1) ---
     let api_id = SvidId::from_role(TRUST_DOMAIN, &SvidRole::api(REGION, "api-rot")).unwrap();
