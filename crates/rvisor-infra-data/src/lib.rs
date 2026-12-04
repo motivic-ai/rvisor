@@ -22,6 +22,8 @@ pub mod ring;
 pub mod rpc;
 pub mod server;
 pub mod service;
+#[cfg(test)]
+mod test_support;
 pub mod tls;
 pub mod util;
 
