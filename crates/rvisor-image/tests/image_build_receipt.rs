@@ -2,10 +2,6 @@
 
 //! Tests for [`ImageBuildReceipt`] (`RVBR` inside `IndexKind::BuildIndex`).
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use rvisor_blob::split::{WARDEN_BUILD_MAGIC, WardenBuildManifest};
 use rvisor_blob::{BlobError, BlobId, BlobStore, IndexEnvelope, IndexKind, LocalDirStore};
 use rvisor_image::{
@@ -14,29 +10,11 @@ use rvisor_image::{
     ingest_single_binary, is_image_build_receipt,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-image-build-receipt-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-image-build-receipt-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn sample_image_and_index(store: &LocalDirStore) -> (BlobId, BlobId) {
@@ -56,7 +34,7 @@ fn sample_image_and_index(store: &LocalDirStore) -> (BlobId, BlobId) {
 
 #[test]
 fn round_trip_and_refs_order() {
-    let tmp = TempDir::new("round-trip");
+    let tmp = temp_dir("round-trip");
     let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open store");
     let (image_id, build_index_id) = sample_image_and_index(&store);
 
@@ -90,7 +68,7 @@ fn round_trip_and_refs_order() {
 
 #[test]
 fn mutual_rejection_between_build_index_and_receipt() {
-    let tmp = TempDir::new("mutual-reject");
+    let tmp = temp_dir("mutual-reject");
     let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open store");
     let (image_id, build_index_id) = sample_image_and_index(&store);
 
@@ -141,7 +119,7 @@ fn mutual_rejection_between_build_index_and_receipt() {
 
 #[test]
 fn reject_malformed_magic_version_refs_lengths_and_data_class() {
-    let tmp = TempDir::new("malformed");
+    let tmp = temp_dir("malformed");
     let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open store");
     let (image_id, build_index_id) = sample_image_and_index(&store);
     let (data_id, _) = store.put_data(b"not-an-index").expect("put data");
@@ -299,7 +277,7 @@ fn reject_malformed_magic_version_refs_lengths_and_data_class() {
 
 #[test]
 fn no_panic_on_every_strict_prefix() {
-    let tmp = TempDir::new("prefixes");
+    let tmp = temp_dir("prefixes");
     let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open store");
     let (image_id, build_index_id) = sample_image_and_index(&store);
 

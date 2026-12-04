@@ -6,10 +6,9 @@
 //! `cargo bench -p rvisor-image --bench ingest_memory -- [--corpora files-50000,files-2000000] [--seed 1971] [--work <dir>] [--spool <dir>] [--budget-mib 256] [--second-ingest]`
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write as _};
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rvisor_blob::LocalDirStore;
@@ -23,32 +22,13 @@ const KIB: f64 = 1024.0;
 const MIB_U64: u64 = 1 << 20;
 const MIB_F64: f64 = (1u64 << 20) as f64;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(parent: &Path, label: &str) -> Result<Self, String> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create work parent {}: {e}", parent.display()))?;
-        let pid = std::process::id();
-        loop {
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!("rvisor-ingest-mem-{label}-{pid}-{seq}"));
-            match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("create temp dir {}: {e}", path.display())),
-            }
-        }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir_in(parent: &Path, label: &str) -> Result<tempfile::TempDir, String> {
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("create work parent {}: {e}", parent.display()))?;
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-ingest-mem-{label}-"))
+        .tempdir_in(parent)
+        .map_err(|e| format!("create temp dir in {}: {e}", parent.display()))
 }
 
 struct CliArgs {
@@ -265,8 +245,8 @@ fn print_breakdown(corpus: &str, phase: &str, b: &IngestMemoryBreakdown, denom: 
 fn run_corpus(cli: &CliArgs, corpus_name: &str) -> Result<(), String> {
     let spec = CorpusSpec::parse(corpus_name, cli.seed)
         .ok_or_else(|| format!("invalid corpus name: {corpus_name:?}"))?;
-    let run_dir = TempDir::new(&cli.work, corpus_name)?;
-    let tar_path = run_dir.path.join("corpus.tar");
+    let run_dir = temp_dir_in(&cli.work, corpus_name)?;
+    let tar_path = run_dir.path().join("corpus.tar");
 
     let tar_started = Instant::now();
     let manifest = {
@@ -301,7 +281,7 @@ fn run_corpus(cli: &CliArgs, corpus_name: &str) -> Result<(), String> {
             dir.clone()
         }
         None => {
-            let dir = run_dir.path.join("spool");
+            let dir = run_dir.path().join("spool");
             fs::create_dir_all(&dir)
                 .map_err(|e| format!("create spool dir {}: {e}", dir.display()))?;
             dir
@@ -331,7 +311,7 @@ fn run_corpus(cli: &CliArgs, corpus_name: &str) -> Result<(), String> {
 
     print_proc_snapshot(corpus_name, "before_ingest", ProcMemSnapshot::capture());
 
-    let store_dir = run_dir.path.join("store-1");
+    let store_dir = run_dir.path().join("store-1");
     let store = LocalDirStore::open(&store_dir).map_err(|e| format!("open store-1: {e}"))?;
 
     let (image_id, stats) = {
@@ -359,7 +339,7 @@ fn run_corpus(cli: &CliArgs, corpus_name: &str) -> Result<(), String> {
     print_proc_snapshot(corpus_name, "after_drop_store", ProcMemSnapshot::capture());
 
     if cli.second_ingest {
-        let store_dir_2 = run_dir.path.join("store-2");
+        let store_dir_2 = run_dir.path().join("store-2");
         let store2 = LocalDirStore::open(&store_dir_2).map_err(|e| format!("open store-2: {e}"))?;
         {
             let (result2, profile2) =

@@ -1,8 +1,7 @@
 //! Unit tests for snapshot extent trees, manifests, and family arenas.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
 use rvisor_protocol::BlobClass;
 
@@ -11,37 +10,16 @@ use crate::store::{BlobMeta, LocalDirStore};
 use super::family_arena::count_dir_files;
 use super::*;
 
-static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TestTempDir {
-    path: PathBuf,
-}
-
-impl TestTempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-blob-snapshot-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create test temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TestTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn test_temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-blob-snapshot-{label}-"))
+        .tempdir()
+        .expect("create test temp dir")
 }
 
 #[test]
 fn family_arena_exists_checks_fail_closed_on_enotdir() {
-    let tmp = TestTempDir::new("arena-enotdir");
+    let tmp = test_temp_dir("arena-enotdir");
     let arena = FamilyArenaStore::open(tmp.path().join("arena")).unwrap();
     let fid = FamilyId(7);
 
@@ -95,7 +73,7 @@ fn family_arena_exists_checks_fail_closed_on_eacces() {
         }
     }
 
-    let tmp = TestTempDir::new("arena-eacces");
+    let tmp = test_temp_dir("arena-eacces");
     let arena = FamilyArenaStore::open(tmp.path().join("arena")).unwrap();
     let fid = FamilyId(9);
     let families_dir = arena.family_dir(fid).parent().unwrap().to_path_buf();
@@ -122,7 +100,7 @@ fn family_arena_exists_checks_fail_closed_on_eacces() {
 
 #[test]
 fn extent_tree_writer_is_window_size_invariant_and_handles_sparse_and_empty() {
-    let tmp = TestTempDir::new("stream-writer");
+    let tmp = test_temp_dir("stream-writer");
     let store_a = LocalDirStore::open(tmp.path().join("a")).unwrap();
     let store_b = LocalDirStore::open(tmp.path().join("b")).unwrap();
     let store_c = LocalDirStore::open(tmp.path().join("c")).unwrap();
@@ -247,7 +225,7 @@ fn extent_tree_writer_is_window_size_invariant_and_handles_sparse_and_empty() {
 
 #[test]
 fn extent_delta_writer_shares_untouched_subtrees_and_handles_zeroing() {
-    let tmp = TestTempDir::new("delta-writer");
+    let tmp = test_temp_dir("delta-writer");
     let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
     let total = 2 * EXTENT_LEAF_SPAN as usize; // 1 MiB (2 leaf buckets)
     let mut base_img = vec![0u8; total];
@@ -368,7 +346,7 @@ impl<S: BlobStore> BlobStore for FailOncePutDataStore<S> {
 
 #[test]
 fn streaming_writers_poison_after_mid_stream_put_data_error() {
-    let tmp = TestTempDir::new("stream-poison");
+    let tmp = test_temp_dir("stream-poison");
     let blob_cap = 16 * 1024; // 4 pages per data blob
     let total = 64 * 1024u64;
     let chunk_a = vec![0x11u8; blob_cap];
@@ -466,7 +444,7 @@ fn streaming_writers_poison_after_mid_stream_put_data_error() {
 
 #[test]
 fn extent_tree_writer_matches_write_full_bytes_for_dense_sparse_and_all_zero() {
-    let tmp = TestTempDir::new("stream-vs-full");
+    let tmp = test_temp_dir("stream-vs-full");
     let total = 2 * EXTENT_LEAF_SPAN as usize; // 1 MiB
     let blob_cap = 64 * 1024;
 
@@ -552,7 +530,7 @@ fn extent_tree_writer_matches_write_full_bytes_for_dense_sparse_and_all_zero() {
 
 #[test]
 fn extent_delta_writer_matches_write_delta_bytes() {
-    let tmp = TestTempDir::new("stream-vs-delta");
+    let tmp = test_temp_dir("stream-vs-delta");
     let total = 2 * EXTENT_LEAF_SPAN as usize; // 1 MiB
     let blob_cap = 32 * 1024;
 
@@ -611,7 +589,7 @@ fn extent_delta_writer_matches_write_delta_bytes() {
 
 #[test]
 fn extent_delta_writer_reuses_untouched_leaf_and_internal_nodes_across_boundaries() {
-    let tmp = TestTempDir::new("delta-boundaries");
+    let tmp = test_temp_dir("delta-boundaries");
     let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
     let fanout = EXTENT_INTERNAL_FANOUT as u64;
     let internal_span = fanout * EXTENT_LEAF_SPAN; // 32 MiB per level-1 internal node
@@ -721,7 +699,7 @@ fn extent_delta_writer_reuses_untouched_leaf_and_internal_nodes_across_boundarie
 
 #[test]
 fn extent_delta_writer_rejects_overlapping_descending_unaligned_and_oob_ranges() {
-    let tmp = TestTempDir::new("delta-reject");
+    let tmp = test_temp_dir("delta-reject");
     let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
     let total = 32 * 1024u64;
     let blob_cap = 16 * 1024;

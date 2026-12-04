@@ -7,13 +7,11 @@
 //! line from stdout (no sleeps).
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -23,30 +21,11 @@ use rvisor_image::format::{
 };
 use rvisor_image::json::{JsonValue, push_json_string};
 
-static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rvisor-image-ctx-http-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-image-ctx-http-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn prebuilt_example_bin(exe_name: &str) -> Option<PathBuf> {
@@ -474,7 +453,7 @@ impl SampleFixture {
 
 #[test]
 fn digest_and_tar_flows_match_with_headers_and_restart() {
-    let dir = TempDir::new("full-flow");
+    let dir = temp_dir("full-flow");
     let store_dir = dir.path().join("store");
     let server = ServerGuard::spawn(&store_dir);
     let fixture = SampleFixture::new();
@@ -652,7 +631,7 @@ fn digest_and_tar_flows_match_with_headers_and_restart() {
     assert_eq!(r_list2.body, listing_json);
 
     // 12. Fresh store with plain tar upload produces positive store-put-bytes and same context id.
-    let tar_dir = TempDir::new("fresh-tar");
+    let tar_dir = temp_dir("fresh-tar");
     let tar_server = ServerGuard::spawn(tar_dir.path());
     let mut tar_conn = tar_server.connect();
     let r_fresh_tar = tar_conn.request("PUT", "/v1/contexts/tar", &[], &tar_bytes);
@@ -663,7 +642,7 @@ fn digest_and_tar_flows_match_with_headers_and_restart() {
 
 #[test]
 fn http_keep_alive_chunked_expect_100_and_connection_close() {
-    let dir = TempDir::new("http-features");
+    let dir = temp_dir("http-features");
     let server = ServerGuard::spawn(dir.path());
     let fixture = SampleFixture::new();
     let tar_bytes = fixture.build_tar();
@@ -741,7 +720,7 @@ fn http_keep_alive_chunked_expect_100_and_connection_close() {
 
 #[test]
 fn mid_stream_cutoff_leaves_server_healthy_and_commits_nothing_partial() {
-    let dir = TempDir::new("cutoff");
+    let dir = temp_dir("cutoff");
     let server = ServerGuard::spawn(dir.path());
     let fixture = SampleFixture::new();
     let tar_bytes = fixture.build_tar();
@@ -806,7 +785,7 @@ fn mid_stream_cutoff_leaves_server_healthy_and_commits_nothing_partial() {
 
 #[test]
 fn tar_upload_returns_a_server_error_for_a_missing_spool() {
-    let dir = TempDir::new("missing-spool");
+    let dir = temp_dir("missing-spool");
     let spool = dir.path().join("private-spool");
     let server = ServerGuard::spawn_with_env(dir.path(), &[("TMPDIR", spool.to_str().unwrap())]);
 
@@ -836,7 +815,7 @@ fn tar_upload_returns_a_server_error_for_a_missing_spool() {
 
 #[test]
 fn protocol_errors_and_limits_return_expected_statuses_and_headers() {
-    let dir = TempDir::new("errors");
+    let dir = temp_dir("errors");
     let server = ServerGuard::spawn(dir.path());
 
     // 1. Both Content-Length and Transfer-Encoding -> 400 + close + headers.
@@ -915,7 +894,7 @@ fn protocol_errors_and_limits_return_expected_statuses_and_headers() {
 
 #[test]
 fn repro_decision4_http_strictness_failures() {
-    let dir = TempDir::new("http-strict-repro");
+    let dir = temp_dir("http-strict-repro");
     let server = ServerGuard::spawn(dir.path());
     let zeros = "00".repeat(32);
 
@@ -1149,7 +1128,7 @@ fn connection_cap_refuses_excess_and_recovers_and_idle_timeout_closes() {
     // 1. Lower connection cap to 3 via test-only env knob: 3 active keep-alive connections fill
     // the cap; the 4th is refused (closed immediately); after the 3 close, a new connection works.
     {
-        let dir = TempDir::new("conn-cap");
+        let dir = temp_dir("conn-cap");
         let server = ServerGuard::spawn_with_env(
             dir.path(),
             &[("RVISOR_SERVE_CONTEXTS_MAX_CONNECTIONS", "3")],
@@ -1202,7 +1181,7 @@ fn connection_cap_refuses_excess_and_recovers_and_idle_timeout_closes() {
 
     // 2. Short read timeout via test-only env knob: idle connection is closed by the server.
     {
-        let dir = TempDir::new("read-timeout");
+        let dir = temp_dir("read-timeout");
         let server = ServerGuard::spawn_with_env(
             dir.path(),
             &[("RVISOR_SERVE_CONTEXTS_READ_TIMEOUT_MS", "200")],
@@ -1219,7 +1198,7 @@ fn connection_cap_refuses_excess_and_recovers_and_idle_timeout_closes() {
 
 #[test]
 fn listing_http_refuses_non_context_404_and_huge_sparse_or_json_413() {
-    let dir = TempDir::new("listing-http-limits");
+    let dir = temp_dir("listing-http-limits");
     let store = LocalDirStore::open(dir.path()).unwrap();
 
     // Non-context blob (`IndexKind::Manifest`) -> 404.
@@ -1321,7 +1300,7 @@ fn listing_http_refuses_non_context_404_and_huge_sparse_or_json_413() {
 
 #[test]
 fn concurrent_requests_isolate_store_put_bytes() {
-    let dir = TempDir::new("concurrent-put-bytes");
+    let dir = temp_dir("concurrent-put-bytes");
     let server = ServerGuard::spawn(dir.path());
     let addr = server.addr;
 

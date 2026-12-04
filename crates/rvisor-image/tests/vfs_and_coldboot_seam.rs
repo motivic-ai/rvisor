@@ -5,11 +5,8 @@
 //! - Seam 1b (`rvisor-worker-pager::PagerClient::resolve_blob` faulting image file extents)
 //! - Seam 1c (`rvisor-blob::ColdBootSpec` loading both raw ELF `Data` and `RVIM` `ImageIndex`)
 
-use std::fs;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{BlobClass, BlobStore, ColdBootSpec, LocalDirStore};
 use rvisor_image::{
@@ -19,34 +16,16 @@ use rvisor_image::{
 use rvisor_protocol::{JobId, PlacementEpoch};
 use rvisor_worker_pager::{PagerClient, PagerConfig, PagerDaemon, SandboxRegistration};
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-image-seam-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-image-seam-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 #[test]
 fn dyn_blob_store_cold_boot_image_reader_and_pager_extent_faulting() {
-    let tmp = TempDir::new("dyn-pager");
+    let tmp = temp_dir("dyn-pager");
     let local_store = Arc::new(LocalDirStore::open(tmp.path().join("blobs")).unwrap());
     let dyn_store: Arc<dyn BlobStore> = local_store.clone();
     let dyn_ref: &dyn BlobStore = dyn_store.as_ref();

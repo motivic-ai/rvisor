@@ -5,8 +5,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{BlobId, BlobStore, ColdBootSpec, IndexEnvelope, IndexKind, LocalDirStore};
 use rvisor_image::{
@@ -15,34 +13,16 @@ use rvisor_image::{
     ingest_single_binary,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-image-build-spec-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-image-build-spec-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 #[test]
 fn round_trip_full_image_build_spec_pins_every_blob_in_envelope_refs() {
-    let tmp = TempDir::new("rt-full");
+    let tmp = temp_dir("rt-full");
     let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open store");
     let ctx_dir = tmp.path().join("ctx");
     fs::create_dir_all(&ctx_dir).expect("mkdir ctx");
@@ -125,7 +105,7 @@ fn round_trip_full_image_build_spec_pins_every_blob_in_envelope_refs() {
 
 #[test]
 fn oci_ref_base_and_cold_boot_spec_disambiguation() {
-    let tmp = TempDir::new("oci-vs-cold");
+    let tmp = temp_dir("oci-vs-cold");
     let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open store");
     let ctx = ingest_single_binary(
         &store,
@@ -164,7 +144,7 @@ fn oci_ref_base_and_cold_boot_spec_disambiguation() {
 
 #[test]
 fn rejects_corrupt_reserved_unsorted_traversal_and_trailing_bytes() {
-    let tmp = TempDir::new("validation");
+    let tmp = temp_dir("validation");
     let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open store");
     let ctx = ingest_single_binary(
         &store,

@@ -79,7 +79,10 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(raw) if raw.len() == 1 && matches!(raw[0].as_str(), "-V" | "--version" | "version") => {
-            println!("rvisor-image {BINARY_VERSION_TAG}");
+            println!(
+                "{}",
+                rvisor_common::cli::format_version("rvisor-image", BINARY_VERSION_TAG)
+            );
             return ExitCode::SUCCESS;
         }
         Ok(raw) => parse_args(raw.into_iter()),
@@ -151,8 +154,19 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut env = Vec::new();
     let mut argv = Vec::new();
     while let Some(arg) = it.next() {
-        let mut value = |flag: &str| it.next().ok_or(format!("`{flag}` requires a value"));
-        match arg.as_str() {
+        let (flag_name, inline_val) = if arg.starts_with("--") && arg != "--" {
+            match arg.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (arg.as_str(), None),
+            }
+        } else {
+            (arg.as_str(), None)
+        };
+        let mut value = |flag: &str| match inline_val {
+            Some(v) => Ok(v.to_owned()),
+            None => it.next().ok_or(format!("`{flag}` requires a value")),
+        };
+        match flag_name {
             flag if flag.starts_with("--") && flag != "--blob-dir" && !allowed.contains(&flag) => {
                 return Err(format!("`{command}` does not take `{flag}`"));
             }
@@ -195,8 +209,18 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 )?);
             }
             "--env" => env.push(value("--env")?),
-            "--insecure-http" => insecure_http = true,
-            "--hash" => hash = true,
+            "--insecure-http" => {
+                if inline_val.is_some() {
+                    return Err("`--insecure-http` does not take a value".to_owned());
+                }
+                insecure_http = true;
+            }
+            "--hash" => {
+                if inline_val.is_some() {
+                    return Err("`--hash` does not take a value".to_owned());
+                }
+                hash = true;
+            }
             _ if target.is_none() => target = Some(arg),
             _ => return Err(format!("unexpected argument `{arg}`")),
         }
@@ -215,8 +239,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let target = target.ok_or("missing image argument")?;
     let image_id = match command.as_str() {
         "spec" | "inspect" | "ls" => Some(
-            parse_blob_id_hex(&target)
-                .ok_or("<image-id> must be a 66-hex-digit blob id (tag byte + digest)")?,
+            rvisor_blob::parse_blob_id_hex(&target)
+                .map_err(|_| "<image-id> must be a 66-hex-digit blob id (tag byte + digest)")?,
         ),
         _ => None,
     };
@@ -525,17 +549,10 @@ fn print_stats(stats: &IngestStats, started: Instant) {
     );
 }
 
-fn parse_blob_id_hex(s: &str) -> Option<BlobId> {
-    if s.len() != BlobId::WIRE_LEN * 2 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut out = [0u8; BlobId::WIRE_LEN];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(BlobId::from_bytes(out))
-}
-
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+
+#[cfg(test)]
+#[path = "main_test.rs"]
+mod tests;

@@ -10,6 +10,9 @@ readme.workspace = true
 [dependencies]
 libc = { workspace = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [[bench]]
 name = "ring_bench"
 harness = false

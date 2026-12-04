@@ -4,8 +4,7 @@
 
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -19,22 +18,11 @@ use rvisor_blob::{
 };
 use sha2::{Digest as _, Sha256};
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// Deterministic pseudo-random byte generator (incompressible data for LZ4 tests).
@@ -454,10 +442,10 @@ fn framed_blob_adaptive_lz4_roundtrip_and_tamper_detection() {
 
 #[test]
 fn split_fixed_determinism_and_extent_packer() {
-    let tmp1 = TempDir::new("rvisor-blob-split-1");
-    let tmp2 = TempDir::new("rvisor-blob-split-2");
-    let store1 = LocalDirStore::open(&tmp1.0).unwrap();
-    let store2 = LocalDirStore::open(&tmp2.0).unwrap();
+    let tmp1 = temp_dir("rvisor-blob-split-1");
+    let tmp2 = temp_dir("rvisor-blob-split-2");
+    let store1 = LocalDirStore::open(tmp1.path()).unwrap();
+    let store2 = LocalDirStore::open(tmp2.path()).unwrap();
 
     // Invalid cap rejected.
     assert!(matches!(
@@ -547,8 +535,8 @@ fn split_fixed_determinism_and_extent_packer() {
 
 #[test]
 fn local_dir_store_concurrency_versioning_delete_range_and_sidecar() {
-    let tmp = TempDir::new("rvisor-blob-store-p1a");
-    let store = Arc::new(LocalDirStore::open(&tmp.0).unwrap());
+    let tmp = temp_dir("rvisor-blob-store-p1a");
+    let store = Arc::new(LocalDirStore::open(tmp.path()).unwrap());
 
     // 1. Concurrent multi-threaded atomic puts + readers observe zero torn reads & no .tmp files.
     let shared_payload = Arc::new(pseudo_random_bytes(128 * 1024 + 321, 2026));
@@ -601,7 +589,7 @@ fn local_dir_store_concurrency_versioning_delete_range_and_sidecar() {
 
     // Confirm zero leftover `.tmp-*` files in d/ and i/.
     for sub in ["d", "i"] {
-        for entry in fs::read_dir(tmp.0.join(sub)).unwrap() {
+        for entry in fs::read_dir(tmp.path().join(sub)).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
             assert!(!name.starts_with(".tmp-"), "leaked temp file: {name}");
         }
@@ -723,7 +711,7 @@ fn local_dir_store_concurrency_versioning_delete_range_and_sidecar() {
         .unwrap();
     store.put_leaf_manifest(&custom_id, &custom_lm).unwrap();
     assert_eq!(store.get_leaf_manifest(&custom_id).unwrap(), custom_lm);
-    assert!(tmp.0.join("lm").is_dir());
+    assert!(tmp.path().join("lm").is_dir());
 
     // Mismatched manifest refused by `put_leaf_manifest`.
     assert!(matches!(
@@ -736,7 +724,7 @@ fn local_dir_store_concurrency_versioning_delete_range_and_sidecar() {
         encode_framed(BlobClass::Data, &lm_data, MIN_LEAF_SIZE, Codec::Lz4).unwrap();
     store.put(&framed_id, &framed_bytes).unwrap();
     // Remove sidecar if any (from custom_id which has the same id since raw bytes & leaf_size match!).
-    let _ = fs::remove_dir_all(tmp.0.join("lm"));
+    let _ = fs::remove_dir_all(tmp.path().join("lm"));
     let from_framed = store.get_leaf_manifest(&framed_id).unwrap();
     assert_eq!(from_framed, framed_manifest);
 }
@@ -847,8 +835,8 @@ fn cold_boot_spec_malformed_inputs_rejected_cleanly() {
 
 #[test]
 fn store_detects_on_disk_corruption_wrong_class_and_sidecar_tampering() {
-    let tmp = TempDir::new("rvisor-blob-tamper");
-    let store = LocalDirStore::open(&tmp.0).unwrap();
+    let tmp = temp_dir("rvisor-blob-tamper");
+    let store = LocalDirStore::open(tmp.path()).unwrap();
 
     // `get_index` rejects Data-class BlobIds.
     let (data_id, _) = store.put_data(b"not-an-index").unwrap();
@@ -877,7 +865,7 @@ fn store_detects_on_disk_corruption_wrong_class_and_sidecar_tampering() {
     store.put_leaf_manifest(&lm_id, &lm).unwrap();
 
     let lm_path = tmp
-        .0
+        .path()
         .join("lm")
         .join(format!("d-{}.lm", hex_encode(&lm_id.digest)));
     let mut lm_bytes = fs::read(&lm_path).unwrap();
@@ -892,8 +880,8 @@ fn store_detects_on_disk_corruption_wrong_class_and_sidecar_tampering() {
 
 #[test]
 fn gc_conditional_delete_vs_rewrite_serialization() {
-    let tmp = TempDir::new("rvisor-blob-gc-race");
-    let store = Arc::new(LocalDirStore::open(&tmp.0).unwrap());
+    let tmp = temp_dir("rvisor-blob-gc-race");
+    let store = Arc::new(LocalDirStore::open(tmp.path()).unwrap());
 
     let payload = b"repeating-snapshot-content".to_vec();
     let (id, _) = store.put_data(&payload).unwrap();

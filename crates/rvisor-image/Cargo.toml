@@ -13,6 +13,7 @@ flate2 = { workspace = true }
 rustls = { workspace = true }
 rustix = { workspace = true }
 rvisor-blob = { workspace = true }
+rvisor-common = { workspace = true }
 rvisor-protocol = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }
@@ -22,6 +23,7 @@ webpki-roots = { workspace = true }
 rotary-sha256 = { workspace = true }
 rustix = { workspace = true, features = ["time"] }
 rvisor-worker-pager = { workspace = true }
+tempfile = { workspace = true }
 zstd = { workspace = true }
 
 [lints]

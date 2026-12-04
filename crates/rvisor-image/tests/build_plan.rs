@@ -12,8 +12,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use rvisor_blob::{BlobStore, IndexEnvelope, IndexKind, LocalDirStore, hash_data, hash_index};
 use rvisor_image::{
@@ -25,29 +24,11 @@ use rvisor_image::{
     compute_step_cache_key, ingest_build_context, ingest_single_binary,
 };
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-build-test-{label}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-build-test-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn write_file(path: &Path, content: &[u8]) {
@@ -59,8 +40,8 @@ fn write_file(path: &Path, content: &[u8]) {
 
 #[test]
 fn ingest_build_context_applies_dockerignore_and_dyn_blob_store() {
-    let store_dir = TempDir::new("ctx-store");
-    let ctx_dir = TempDir::new("ctx-src");
+    let store_dir = temp_dir("ctx-store");
+    let ctx_dir = temp_dir("ctx-src");
     let store = LocalDirStore::open(store_dir.path()).expect("open store");
     let dyn_store: &dyn BlobStore = &store;
 
@@ -255,8 +236,8 @@ RUN echo "$DERIVED"
 
 #[test]
 fn step_cache_key_determinism_and_copy_file_isolation() {
-    let store_dir = TempDir::new("ck-store");
-    let ctx_dir = TempDir::new("ck-ctx");
+    let store_dir = temp_dir("ck-store");
+    let ctx_dir = temp_dir("ck-ctx");
     let store = LocalDirStore::open(store_dir.path()).expect("open store");
 
     // Populate context with TWO small files (will be packed together by ExtentPacker!).
@@ -480,7 +461,7 @@ RUN echo "hello"
 
 #[test]
 fn copy_from_stage_reader_and_globs_affect_step_cache_key() {
-    let store_dir = TempDir::new("stage-copy");
+    let store_dir = temp_dir("stage-copy");
     let store = LocalDirStore::open(store_dir.path()).expect("open store");
 
     let stage0_a = ingest_single_binary(
@@ -539,7 +520,7 @@ COPY --from=builder /out/a* /usr/local/bin/
 
 #[test]
 fn build_index_round_trip_gc_envelope_refs_and_corruption_rejection() {
-    let store_dir = TempDir::new("bi-store");
+    let store_dir = temp_dir("bi-store");
     let store = LocalDirStore::open(store_dir.path()).expect("open store");
     let dyn_store: &dyn BlobStore = &store;
 
@@ -685,8 +666,8 @@ fn regression_rejects_invalid_self_forward_and_empty_copy_from() {
 #[test]
 fn regression_multimatch_glob_empty_dest_owner_norm_dockerignore_symlink_and_escape() {
     // Blocking #8 + Minors #1, #7, #8, #12:
-    let store_dir = TempDir::new("reg-b8-store");
-    let ctx_dir = TempDir::new("reg-b8-ctx");
+    let store_dir = temp_dir("reg-b8-store");
+    let ctx_dir = temp_dir("reg-b8-ctx");
     let store = LocalDirStore::open(store_dir.path()).expect("open store");
 
     write_file(&ctx_dir.path().join("a.txt"), b"alpha");
@@ -864,7 +845,7 @@ fn regression_multimatch_glob_empty_dest_owner_norm_dockerignore_symlink_and_esc
     // Minor #7: `.dockerignore` symlink rejected!
     #[cfg(unix)]
     {
-        let sym_ctx = TempDir::new("dockerignore-symlink");
+        let sym_ctx = temp_dir("dockerignore-symlink");
         write_file(&sym_ctx.path().join("real.ignore"), b"*.log\n");
         std::os::unix::fs::symlink(
             sym_ctx.path().join("real.ignore"),
@@ -1133,8 +1114,8 @@ fn inherited_env_counts_toward_stage_env_bytes_and_vars_caps() {
     );
 
     // 3. Inherited from an OCI / RVIM base image (`FROM base:1`) during `ImageBuildExecutor`.
-    let store_dir = TempDir::new("inherited-base-env-store");
-    let ctx_dir = TempDir::new("inherited-base-env-ctx");
+    let store_dir = temp_dir("inherited-base-env-store");
+    let ctx_dir = temp_dir("inherited-base-env-ctx");
     let store = LocalDirStore::open(store_dir.path()).unwrap();
 
     let base_bytes_img = ingest_single_binary(
@@ -1574,9 +1555,9 @@ fn executor_base_env_workdir_and_stage_arg_edge_cases() {
     // 2. Executor rejects base image already over MAX_STAGE_ENV_BYTES with 0 ENV steps,
     // allows overwriting an existing base key at exact cap, and rejects base + relative WORKDIR
     // exceeding MAX_STAGE_WORKDIR_BYTES.
-    let tmp = TempDir::new("exec-edge");
+    let tmp = temp_dir("exec-edge");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
-    let ctx_dir = TempDir::new("exec-edge-ctx");
+    let ctx_dir = temp_dir("exec-edge-ctx");
 
     let over_base = ingest_single_binary(
         &store,

@@ -14,8 +14,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -30,29 +28,11 @@ use rvisor_image::{
 };
 use tar::{Builder, EntryType, Header};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-image-test-{label}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-image-test-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn append_dir<W: Write>(
@@ -228,7 +208,7 @@ fn assert_envelope_gc_invariant<S: BlobStore>(store: &S, image_id: &BlobId) {
 
 #[test]
 fn docker_save_multilayer_full_semantics_and_large_file() {
-    let tmp = TempDir::new("docker-save");
+    let tmp = temp_dir("docker-save");
     let store = LocalDirStore::open(tmp.path()).expect("open store");
 
     let big_file_data = deterministic_bytes(200 * 1024, 7); // 200 KiB > 64 KiB cap => 4 blobs
@@ -605,7 +585,7 @@ fn docker_save_multilayer_full_semantics_and_large_file() {
 
 #[test]
 fn oci_layout_tar_and_dir_produce_identical_image_id() {
-    let tmp = TempDir::new("oci-layout");
+    let tmp = temp_dir("oci-layout");
     let store_tar = LocalDirStore::open(tmp.path().join("store-tar")).expect("open store_tar");
     let store_dir = LocalDirStore::open(tmp.path().join("store-dir")).expect("open store_dir");
     let oci_dir = tmp.path().join("oci-unpacked");
@@ -800,7 +780,7 @@ fn oci_layout_tar_and_dir_produce_identical_image_id() {
 
 #[test]
 fn multi_image_coexistence_independent_inodes_and_shared_blob_dedupe() {
-    let tmp = TempDir::new("coexist");
+    let tmp = temp_dir("coexist");
     let store = LocalDirStore::open(tmp.path()).expect("open store");
 
     // Shared >64 KiB runtime library deduplicates across distinct images even with
@@ -889,7 +869,7 @@ fn multi_image_coexistence_independent_inodes_and_shared_blob_dedupe() {
 
 #[test]
 fn small_file_packing_vs_unpacked_deduplication_and_blob_counts() {
-    let tmp = TempDir::new("pack-vs-unpack");
+    let tmp = temp_dir("pack-vs-unpack");
     let store_packed = LocalDirStore::open(tmp.path().join("packed")).expect("open packed");
     let store_unpacked = LocalDirStore::open(tmp.path().join("unpacked")).expect("open unpacked");
 
@@ -987,7 +967,7 @@ fn small_file_packing_vs_unpacked_deduplication_and_blob_counts() {
 
 #[test]
 fn ingest_dir_and_ingest_single_binary() {
-    let tmp = TempDir::new("dir-and-bin");
+    let tmp = temp_dir("dir-and-bin");
     let store = LocalDirStore::open(tmp.path().join("store")).expect("open store");
 
     // 1. `ingest_dir` with files, subdirs, symlink, hardlink (Unix), and permissions.
@@ -1101,7 +1081,7 @@ fn ingest_dir_and_ingest_single_binary() {
 
 #[test]
 fn corrupt_and_truncated_image_index_payloads_rejected_without_panic() {
-    let tmp = TempDir::new("corrupt");
+    let tmp = temp_dir("corrupt");
     let store = LocalDirStore::open(tmp.path()).expect("open store");
 
     let res = ingest_single_binary(
@@ -1363,7 +1343,7 @@ fn corrupt_and_truncated_image_index_payloads_rejected_without_panic() {
 
 #[test]
 fn edge_cases_cross_layer_hardlink_dir_whiteout_multi_manifest_and_traversal() {
-    let tmp = TempDir::new("edge-cases");
+    let tmp = temp_dir("edge-cases");
     let store = LocalDirStore::open(tmp.path()).expect("open store");
 
     let layer1 = build_tar(|b| {
@@ -1446,7 +1426,7 @@ fn edge_cases_cross_layer_hardlink_dir_whiteout_multi_manifest_and_traversal() {
 fn ten_thousand_small_files_packing_measurement() {
     use std::time::Instant;
 
-    let tmp = TempDir::new("10k-small");
+    let tmp = temp_dir("10k-small");
     let store_packed = LocalDirStore::open(tmp.path().join("packed")).expect("open packed");
     let store_unpacked = LocalDirStore::open(tmp.path().join("unpacked")).expect("open unpacked");
 

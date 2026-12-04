@@ -3,8 +3,6 @@
 //! Acceptance tests for Package B0 (`rvisor-blob` v0).
 
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_blob::{
     BlobClass, BlobError, BlobId, BlobStore, BlobTag, ColdBootSpec, ENVELOPE_MAGIC,
@@ -12,22 +10,11 @@ use rvisor_blob::{
     hash_data, hash_index, parse_key,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 #[test]
@@ -78,8 +65,8 @@ fn b0_blob_id_keys_and_class_demarcation() {
 
 #[test]
 fn b0_local_directory_store_atomic_put_and_get() {
-    let tmp = TempDir::new("rvisor-blob-b0-store");
-    let store = LocalDirStore::open(&tmp.0).expect("open local dir store");
+    let tmp = temp_dir("rvisor-blob-b0-store");
+    let store = LocalDirStore::open(tmp.path()).expect("open local dir store");
 
     let data_bytes = b"hello local blob store data payload".to_vec();
     let (data_id, meta1) = store.put_data(&data_bytes).expect("put data blob");
@@ -119,7 +106,7 @@ fn b0_local_directory_store_atomic_put_and_get() {
 
     // No temp files remain anywhere in `<root>/d` or `<root>/i`.
     for sub in ["d", "i"] {
-        let dir = tmp.0.join(sub);
+        let dir = tmp.path().join(sub);
         let entries: Vec<String> = fs::read_dir(&dir)
             .expect("read subdir")
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -187,8 +174,8 @@ fn b0_index_envelope_roundtrip_and_reference_extraction() {
 
 #[test]
 fn b0_cold_boot_spec_is_index_blob_listing_image_ref() {
-    let tmp = TempDir::new("rvisor-blob-b0-spec");
-    let store = LocalDirStore::open(&tmp.0).expect("open store");
+    let tmp = temp_dir("rvisor-blob-b0-spec");
+    let store = LocalDirStore::open(tmp.path()).expect("open store");
 
     let fake_elf = b"\x7fELF\x02\x01\x01\x00spinloop-image-bytes".to_vec();
     let (image_id, _) = store.put_data(&fake_elf).expect("put image data blob");

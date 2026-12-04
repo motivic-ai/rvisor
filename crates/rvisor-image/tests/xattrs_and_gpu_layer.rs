@@ -3,8 +3,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rvisor_blob::{BlobStore, LocalDirStore};
@@ -18,25 +16,11 @@ use rvisor_image::{
 };
 use sha2::{Digest as _, Sha256};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rvisor-image-xattr-gpu-{label}-{pid}-{seq}"));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-image-xattr-gpu-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// Build a single PAX extended-header record: `"<len> <key>=<value>\n"` supporting arbitrary
@@ -249,8 +233,8 @@ fn v2_only_zero_xattr_encoding_and_v1_rejected() {
     assert_eq!(decoded, index);
     assert!(!decoded.has_xattrs());
 
-    let tmp = TempDir::new("v2-empty-xattrs");
-    let store = LocalDirStore::open(&tmp.path).expect("open store");
+    let tmp = temp_dir("v2-empty-xattrs");
+    let store = LocalDirStore::open(tmp.path()).expect("open store");
     let env = decoded.to_envelope().expect("to_envelope");
     let (image_id, _) = store.put_index(&env).expect("put_index");
     let reader = ImageReader::load(&store, &image_id).expect("load");
@@ -272,8 +256,8 @@ fn v2_only_zero_xattr_encoding_and_v1_rejected() {
 ///    `LIBARCHIVE.xattr.user.test` round-trip through PAX tar ingest and RVIM v2.
 #[test]
 fn security_capability_and_binary_xattrs_round_trip() {
-    let tmp = TempDir::new("pax-xattrs");
-    let store = LocalDirStore::open(&tmp.path).expect("open store");
+    let tmp = temp_dir("pax-xattrs");
+    let store = LocalDirStore::open(tmp.path()).expect("open store");
 
     // 20-byte Linux v2 `vfs_cap_data` with CAP_NET_RAW (bit 13) + non-UTF-8 high bytes.
     let mut cap_v2 = Vec::with_capacity(20);
@@ -350,8 +334,8 @@ fn security_capability_and_binary_xattrs_round_trip() {
 /// 3. Multi-layer OCI xattr override & whiteout semantics.
 #[test]
 fn multi_layer_oci_xattr_override_and_whiteout() {
-    let tmp = TempDir::new("oci-xattrs");
-    let store = LocalDirStore::open(&tmp.path).expect("open store");
+    let tmp = temp_dir("oci-xattrs");
+    let store = LocalDirStore::open(tmp.path()).expect("open store");
 
     let cap_bytes = vec![0x01, 0x00, 0x00, 0x02, 0x00, 0x20, 0x00, 0x00];
 
@@ -558,8 +542,8 @@ fn corrupt_and_out_of_bounds_xattrs_rejected() {
     assert!(ImageIndex::decode_payload(Vec::new(), &v2_zero_trailing).is_err());
 
     // 4k. PAX tar ingest rejects empty xattr name and oversized xattr value.
-    let tmp = TempDir::new("pax-reject");
-    let store = LocalDirStore::open(&tmp.path).expect("open store");
+    let tmp = temp_dir("pax-reject");
+    let store = LocalDirStore::open(tmp.path()).expect("open store");
     let mut bad_tar = Vec::new();
     {
         let mut b = tar::Builder::new(&mut bad_tar);
@@ -581,8 +565,8 @@ fn corrupt_and_out_of_bounds_xattrs_rejected() {
 ///    staged host directories with different mtimes, and device nodes.
 #[test]
 fn ingest_gpu_userspace_layer_determinism_and_content_addressing() {
-    let tmp = TempDir::new("gpu-layer-det");
-    let store = LocalDirStore::open(tmp.path.join("blobs")).expect("open store");
+    let tmp = temp_dir("gpu-layer-det");
+    let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open store");
 
     let libcuda_bytes = b"\x7fELF-mock-libcuda-550.54.14".to_vec();
     let libnvml_bytes = b"\x7fELF-mock-libnvidia-ml-550.54.14".to_vec();
@@ -626,8 +610,8 @@ fn ingest_gpu_userspace_layer_determinism_and_content_addressing() {
     );
 
     // Stage two separate host directories with different file mtimes and ingest via `_from_dir`.
-    let stage1 = tmp.path.join("stage1");
-    let stage2 = tmp.path.join("stage2");
+    let stage1 = tmp.path().join("stage1");
+    let stage2 = tmp.path().join("stage2");
     for (stage, mtime_offset_secs) in [(&stage1, 1_600_000_000u64), (&stage2, 1_750_000_000u64)] {
         let lib_dir = stage.join("usr/lib/x86_64-linux-gnu");
         let bin_dir = stage.join("usr/bin");
@@ -724,8 +708,8 @@ fn ingest_gpu_userspace_layer_determinism_and_content_addressing() {
 /// 6. Security & validation in `ingest_gpu_userspace_layer`.
 #[test]
 fn ingest_gpu_userspace_layer_rejects_invalid_inputs_and_budget_overflow() {
-    let tmp = TempDir::new("gpu-layer-sec");
-    let store = LocalDirStore::open(tmp.path.join("blobs")).expect("open store");
+    let tmp = temp_dir("gpu-layer-sec");
+    let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open store");
     let cfg = GpuUserspaceLayerConfig::new("550.54.14");
 
     // Empty driver version rejected.
@@ -799,7 +783,7 @@ fn ingest_gpu_userspace_layer_rejects_invalid_inputs_and_budget_overflow() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        let bad_stage = tmp.path.join("bad-stage");
+        let bad_stage = tmp.path().join("bad-stage");
         fs::create_dir_all(bad_stage.join("usr/lib")).unwrap();
         symlink(
             "../../../../etc/passwd",
@@ -817,9 +801,9 @@ fn ingest_gpu_userspace_layer_rejects_invalid_inputs_and_budget_overflow() {
 ///    (directories, regular files, and symlinks) during the host walk.
 #[test]
 fn ingest_gpu_userspace_layer_from_dir_enforces_max_layer_entries_on_files_and_symlinks() {
-    let tmp = TempDir::new("gpu-layer-entry-cap");
-    let store = LocalDirStore::open(tmp.path.join("blobs")).expect("open store");
-    let stage = tmp.path.join("stage");
+    let tmp = temp_dir("gpu-layer-entry-cap");
+    let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open store");
+    let stage = tmp.path().join("stage");
     fs::create_dir_all(&stage).unwrap();
 
     // Create 3 regular files + 1 symlink directly in the staged root (0 subdirectories).
@@ -863,12 +847,12 @@ fn ingest_gpu_userspace_layer_from_dir_rejects_non_utf8_filenames() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let tmp = TempDir::new("gpu-layer-non-utf8");
-    let store = LocalDirStore::open(tmp.path.join("blobs")).expect("open store");
+    let tmp = temp_dir("gpu-layer-non-utf8");
+    let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open store");
     let cfg = GpuUserspaceLayerConfig::new("550.54.14");
 
     // Non-UTF-8 regular file name.
-    let stage_file = tmp.path.join("stage-file");
+    let stage_file = tmp.path().join("stage-file");
     fs::create_dir_all(&stage_file).unwrap();
     let bad_name = OsStr::from_bytes(b"libcuda-\xff\xfe.so");
     fs::write(stage_file.join(bad_name), b"bytes").unwrap();
@@ -879,7 +863,7 @@ fn ingest_gpu_userspace_layer_from_dir_rejects_non_utf8_filenames() {
     );
 
     // Non-UTF-8 directory name.
-    let stage_dir = tmp.path.join("stage-dir");
+    let stage_dir = tmp.path().join("stage-dir");
     fs::create_dir_all(stage_dir.join(OsStr::from_bytes(b"dir-\x80"))).unwrap();
     let err = ingest_gpu_userspace_layer_from_dir(&store, &stage_dir, &cfg).unwrap_err();
     assert!(

@@ -5,8 +5,6 @@
 use std::fs::{self, File, FileTimes};
 use std::io::Cursor;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rvisor_blob::{
@@ -26,29 +24,11 @@ use rvisor_image::{
     compute_step_cache_key, ingest_build_context, ingest_rootfs_tar,
 };
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-image-ctx-upload-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-image-ctx-upload-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn frame_files(files: &[&[u8]]) -> Vec<u8> {
@@ -238,7 +218,7 @@ fn digest_vectors_match_rvisor_blob_hash_data_and_listing() {
     let multi_chunk = deterministic_bytes(1_500_000, 7);
     let multi_hex = hex_encode(&hash_data(&multi_chunk).digest);
 
-    let tmp = TempDir::new("vectors");
+    let tmp = temp_dir("vectors");
     let store = LocalDirStore::open(tmp.path()).unwrap();
     let opts = ContextUploadOptions::default();
 
@@ -489,7 +469,7 @@ fn generated_tree_matches_across_tar_digest_and_listing() {
     ]);
 
     // Store 1: digest upload (`put_files` + `commit`).
-    let tmp_digest = TempDir::new("tree-digest");
+    let tmp_digest = temp_dir("tree-digest");
     let store_digest = LocalDirStore::open(tmp_digest.path()).unwrap();
     let stream = frame_files(&[b"", &small_a, &small_b, &medium, &large, non_ascii_data]);
     let put_res = put_files(&store_digest, Cursor::new(stream), &opts).unwrap();
@@ -503,7 +483,7 @@ fn generated_tree_matches_across_tar_digest_and_listing() {
     };
 
     // Store 2: tar upload (`ingest_tar`).
-    let tmp_tar = TempDir::new("tree-tar");
+    let tmp_tar = temp_dir("tree-tar");
     let store_tar = LocalDirStore::open(tmp_tar.path()).unwrap();
     let tar_res = ingest_tar(&store_tar, Cursor::new(&tar_bytes), &opts).unwrap();
 
@@ -622,7 +602,7 @@ fn ingest_build_context_equality_and_root_mtime_difference() {
         ..ContextUploadOptions::default()
     };
 
-    let tmp = TempDir::new("build-ctx-eq");
+    let tmp = temp_dir("build-ctx-eq");
     let tree_dir = tmp.path().join("tree");
     fs::create_dir_all(tree_dir.join("sub")).unwrap();
 
@@ -728,7 +708,7 @@ fn ingest_build_context_equality_and_root_mtime_difference() {
 
 #[test]
 fn tar_omitted_dirs_reordered_entries_pax_fractional_mtimes_and_hardlinks() {
-    let tmp = TempDir::new("tar-canon");
+    let tmp = temp_dir("tar-canon");
     let store = LocalDirStore::open(tmp.path()).unwrap();
     let opts = ContextUploadOptions::default();
 
@@ -851,7 +831,7 @@ fn tar_omitted_dirs_reordered_entries_pax_fractional_mtimes_and_hardlinks() {
 
 #[test]
 fn missing_commit_writes_nothing_and_repeat_uploads_write_zero_bytes() {
-    let tmp = TempDir::new("missing-repeat");
+    let tmp = temp_dir("missing-repeat");
     let store = LocalDirStore::open(tmp.path()).unwrap();
     let opts = ContextUploadOptions::default();
 
@@ -946,7 +926,7 @@ fn missing_commit_writes_nothing_and_repeat_uploads_write_zero_bytes() {
 
 #[test]
 fn one_changed_file_writes_only_changed_file_and_index() {
-    let tmp = TempDir::new("one-changed");
+    let tmp = temp_dir("one-changed");
     let store = LocalDirStore::open(tmp.path()).unwrap();
     let opts = ContextUploadOptions::default();
 
@@ -1010,7 +990,7 @@ fn one_changed_file_writes_only_changed_file_and_index() {
     assert_eq!(total_digest_new, file_size as u64 + index_bytes);
 
     // Same check via `ingest_tar` into a fresh store with v1 already ingested:
-    let tmp_tar = TempDir::new("one-changed-tar");
+    let tmp_tar = temp_dir("one-changed-tar");
     let store_tar = LocalDirStore::open(tmp_tar.path()).unwrap();
     let tar1 = build_tar(
         &files
@@ -1050,7 +1030,7 @@ fn one_changed_file_writes_only_changed_file_and_index() {
 
 #[test]
 fn refusals_for_invalid_paths_duplicates_size_mismatch_hex_devices_and_truncation() {
-    let tmp = TempDir::new("refusals");
+    let tmp = temp_dir("refusals");
     let store = LocalDirStore::open(tmp.path()).unwrap();
     let opts = ContextUploadOptions::default();
 
@@ -1212,7 +1192,7 @@ fn refusals_for_invalid_paths_duplicates_size_mismatch_hex_devices_and_truncatio
     assert!(matches!(err, ContextUploadError::InvalidInput(_)));
 
     // (b) 1 complete file + 1 truncated file payload -> first stored, second not stored.
-    let tmp_trunc = TempDir::new("trunc-put");
+    let tmp_trunc = temp_dir("trunc-put");
     let store_trunc = LocalDirStore::open(tmp_trunc.path()).unwrap();
     let f1 = b"complete-file";
     let f2_full = b"truncated-file-data";
@@ -1243,7 +1223,7 @@ fn refusals_for_invalid_paths_duplicates_size_mismatch_hex_devices_and_truncatio
 
 #[test]
 fn limits_accepted_at_exact_boundary_and_refused_at_limit_plus_one() {
-    let tmp = TempDir::new("limits");
+    let tmp = temp_dir("limits");
     let store = LocalDirStore::open(tmp.path()).unwrap();
 
     // 1. max_missing_digests
@@ -1614,7 +1594,7 @@ fn limits_accepted_at_exact_boundary_and_refused_at_limit_plus_one() {
 
 #[test]
 fn repro_decision1_deep_distinct_parents_refused_at_inode_budget_early() {
-    let tmp = TempDir::new("deep-parents");
+    let tmp = temp_dir("deep-parents");
     let store = LocalDirStore::open(tmp.path()).unwrap();
     let d_empty = hash_data(b"").digest;
     put_files(
@@ -1707,7 +1687,7 @@ fn repro_decision1_deep_distinct_parents_refused_at_inode_budget_early() {
 
 #[test]
 fn repro_decision2_tar_hardlinks_match_commit_byte_budget_and_id() {
-    let tmp = TempDir::new("hardlink-budget");
+    let tmp = temp_dir("hardlink-budget");
     let store = LocalDirStore::open(tmp.path()).unwrap();
 
     // One 4 KiB file + 5 hardlinks = 6 * 4096 = 24,576 logical bytes, while the raw tar is only
@@ -1790,7 +1770,7 @@ fn repro_decision2_tar_hardlinks_match_commit_byte_budget_and_id() {
 
 #[test]
 fn repro_decision3_listing_limits_non_context_and_huge_sparse_file() {
-    let tmp = TempDir::new("listing-repro");
+    let tmp = temp_dir("listing-repro");
     let store = LocalDirStore::open(tmp.path()).unwrap();
     let default_opts = ContextUploadOptions::default();
 
@@ -1997,7 +1977,7 @@ fn repro_decision3_listing_limits_non_context_and_huge_sparse_file() {
 
 #[test]
 fn repro_decision5_empty_symlink_mtimes_and_corrupt_tar_meta() {
-    let tmp = TempDir::new("edge-values");
+    let tmp = temp_dir("edge-values");
     let store = LocalDirStore::open(tmp.path()).unwrap();
     let opts = ContextUploadOptions::default();
 
@@ -2130,7 +2110,7 @@ fn repro_decision5_empty_symlink_mtimes_and_corrupt_tar_meta() {
 
 #[test]
 fn repro_decision8_commit_size_mismatch_omits_stored_blob_length() {
-    let tmp = TempDir::new("size-mismatch-redact");
+    let tmp = temp_dir("size-mismatch-redact");
     let store = LocalDirStore::open(tmp.path()).unwrap();
     let opts = ContextUploadOptions::default();
 
@@ -2155,7 +2135,7 @@ fn repro_decision8_commit_size_mismatch_omits_stored_blob_length() {
 
 #[test]
 fn pin_ingest_rootfs_tar_pax_mtime_regression() {
-    let tmp = TempDir::new("rootfs-pax-pin");
+    let tmp = temp_dir("rootfs-pax-pin");
     let store = LocalDirStore::open(tmp.path()).unwrap();
 
     let tar_bytes = build_tar(&[
@@ -2204,7 +2184,7 @@ fn pin_ingest_rootfs_tar_pax_mtime_regression() {
 
 #[test]
 fn size_boundaries_duplicate_contents_sorting_and_u32_max_put_files() {
-    let tmp = TempDir::new("coverage");
+    let tmp = temp_dir("coverage");
     let store = LocalDirStore::open(tmp.path()).unwrap();
 
     // Exact boundaries around small_file_threshold (4 KiB) and blob_cap (16 KiB), plus duplicate

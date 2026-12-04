@@ -442,59 +442,12 @@ pub fn decode_pem_certificates(pem: &[u8]) -> Result<Vec<Vec<u8>>, BlobError> {
 }
 
 fn decode_base64_ignoring_ws(input: &str) -> Result<Vec<u8>, BlobError> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    let clean: String = input
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
         .collect();
-    if !clean.len().is_multiple_of(4) {
-        return Err(BlobError::InvalidConfig(format!(
-            "invalid PEM base64 length {}",
-            clean.len()
-        )));
-    }
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for (idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = (idx + 1) * 4 == clean.len();
-        let a = b64_val(chunk[0])?;
-        let b = b64_val(chunk[1])?;
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
-                return Err(BlobError::InvalidConfig(
-                    "invalid PEM base64 padding".into(),
-                ));
-            }
-            out.push((a << 2) | (b >> 4));
-        } else if chunk[3] == b'=' {
-            if !is_last {
-                return Err(BlobError::InvalidConfig(
-                    "invalid PEM base64 padding".into(),
-                ));
-            }
-            let c = b64_val(chunk[2])?;
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-        } else {
-            let c = b64_val(chunk[2])?;
-            let d = b64_val(chunk[3])?;
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-            out.push((c << 6) | d);
-        }
-    }
-    Ok(out)
-}
-
-fn b64_val(b: u8) -> Result<u8, BlobError> {
-    match b {
-        b'A'..=b'Z' => Ok(b - b'A'),
-        b'a'..=b'z' => Ok(b - b'a' + 26),
-        b'0'..=b'9' => Ok(b - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(BlobError::InvalidConfig(format!(
-            "invalid PEM base64 byte {b:#04x}"
-        ))),
-    }
+    rvisor_common::base64::decode_std(&clean)
+        .map_err(|e| BlobError::InvalidConfig(format!("invalid PEM base64: {e}")))
 }
 
 #[cfg(test)]

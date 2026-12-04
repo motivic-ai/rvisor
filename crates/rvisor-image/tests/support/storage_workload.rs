@@ -40,7 +40,6 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{LocalDirStore, hex_encode};
@@ -607,30 +606,20 @@ int main(int argc, char **argv) {
 }
 "#;
 
-static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
-
-pub struct TempDir(PathBuf);
+pub struct TempDir(tempfile::TempDir);
 
 impl TempDir {
     pub fn new(label: &str) -> Self {
-        let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!(
-            "rvisor-storage-runsc-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create fresh temp dir");
-        Self(dir)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("rvisor-storage-runsc-{label}-"))
+                .tempdir()
+                .expect("create fresh temp dir"),
+        )
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 

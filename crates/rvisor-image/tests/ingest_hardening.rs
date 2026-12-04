@@ -5,9 +5,8 @@
 //! from a multi-platform OCI layout.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rvisor_blob::{BlobStore, IndexEnvelope, IndexKind, LocalDirStore, hash_data, hex_encode};
@@ -23,29 +22,11 @@ use tar::{Builder, EntryType, Header};
 mod whiteout_cases;
 use whiteout_cases::{WhiteoutCase, whiteout_cases};
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rvisor-image-hardening-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).expect("create temp dir");
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(label: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("rvisor-image-hardening-{label}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 /// Far below a test thread's default, so a recursion over the depth of a tree overflows here.
@@ -87,7 +68,7 @@ fn chain(name: &str, depth: usize) -> String {
     vec![name; depth].join("/")
 }
 
-fn rootfs(tmp: &TempDir, tar: &[u8]) -> Result<(LocalDirStore, ImageReader), ImageError> {
+fn rootfs(tmp: &tempfile::TempDir, tar: &[u8]) -> Result<(LocalDirStore, ImageReader), ImageError> {
     let store = LocalDirStore::open(tmp.path().join("blobs")).expect("open store");
     let res = ingest_rootfs_tar(
         &store,
@@ -105,7 +86,7 @@ fn a_tree_as_deep_as_path_max_allows_is_ingested_on_a_small_stack() {
     assert_eq!(deepest.len() + 1, MAX_PATH_LEN - 1);
     let tar = tar_of(&[(&deepest, EntryType::Regular, b"x")]);
     let inodes = on_small_stack(move || {
-        let tmp = TempDir::new("deep-ok");
+        let tmp = temp_dir("deep-ok");
         let (_store, reader) = rootfs(&tmp, &tar).expect("ingest");
         let ino = reader
             .resolve_path(&format!("/{deepest}"))
@@ -119,7 +100,7 @@ fn a_tree_as_deep_as_path_max_allows_is_ingested_on_a_small_stack() {
 
 #[test]
 fn a_tree_deeper_than_path_max_is_refused() {
-    let tmp = TempDir::new("deep-refused");
+    let tmp = temp_dir("deep-refused");
     let deep = format!("{}/f", chain("d", 6000));
     let tar = tar_of(&[(&deep, EntryType::Regular, b"x")]);
     let err = rootfs(&tmp, &tar).map(|_| ()).unwrap_err();
@@ -176,7 +157,7 @@ fn whiteouts_are_measured_by_their_target_on_import() {
                 .collect();
             tar_of(&entries)
         };
-        let tmp = TempDir::new("whiteout");
+        let tmp = temp_dir("whiteout");
         let layout = tmp.path().join("layout");
         write_layout(
             &layout,
@@ -215,7 +196,7 @@ fn whiteouts_are_measured_by_their_target_on_import() {
 
 #[test]
 fn a_symlinked_parent_builds_a_tree_deeper_than_path_max_that_loads_and_lists() {
-    let tmp = TempDir::new("deep-symlink");
+    let tmp = temp_dir("deep-symlink");
     let name = "n".repeat(MAX_NAME_LEN);
     let base = chain(&name, 12);
     let below = chain(&name, 8);
@@ -260,7 +241,7 @@ fn a_symlinked_parent_builds_a_tree_deeper_than_path_max_that_loads_and_lists() 
 
 #[test]
 fn ingest_dir_walks_a_deep_host_tree_on_a_small_stack() {
-    let tmp = TempDir::new("deep-host");
+    let tmp = temp_dir("deep-host");
     let root = tmp.path().join("root");
     let depth = (4000 - root.as_os_str().len()) / 2;
     let leaf = root.join(chain("d", depth));
@@ -388,7 +369,7 @@ fn an_opaque_whiteout_over_a_deep_tree_runs_on_a_small_stack() {
         (&format!("{deep}/g"), EntryType::Regular, b"g"),
         (".wh..wh..opq", EntryType::Regular, b""),
     ]);
-    let tmp = TempDir::new("deep-opq");
+    let tmp = temp_dir("deep-opq");
     let layout = tmp.path().join("layout");
     write_layout(
         &layout,
@@ -460,7 +441,7 @@ fn arch_of(store: &LocalDirStore, res: &rvisor_image::IngestResult) -> String {
 #[test]
 fn an_oci_layout_import_takes_the_host_platform_or_the_one_asked_for() {
     for nested in [false, true] {
-        let tmp = TempDir::new("platform");
+        let tmp = temp_dir("platform");
         let layout = tmp.path().join("layout");
         let (host, other) = two_platform_layout(&layout, nested);
         let store = LocalDirStore::open(tmp.path().join("blobs")).unwrap();
@@ -502,7 +483,7 @@ fn an_oci_layout_import_takes_the_host_platform_or_the_one_asked_for() {
 
 #[test]
 fn import_platform_flag_picks_the_image_of_a_layout() {
-    let tmp = TempDir::new("cli-platform");
+    let tmp = temp_dir("cli-platform");
     let layout = tmp.path().join("layout");
     let (host, other) = two_platform_layout(&layout, false);
     let blobs = tmp.path().join("blobs");
@@ -611,7 +592,7 @@ fn validate_requires_the_directories_to_be_a_tree() {
 
 #[test]
 fn a_crafted_index_with_a_cycle_is_refused_by_the_reader_and_ls() {
-    let tmp = TempDir::new("cycle");
+    let tmp = temp_dir("cycle");
     let store = LocalDirStore::open(tmp.path().join("blobs")).unwrap();
     let valid = index_with_loop_entry(5);
     let mut payload = valid.encode_payload().unwrap();
@@ -662,7 +643,7 @@ impl Drop for ChildGuard {
 
 #[test]
 fn ls_prints_no_arrow_for_an_empty_symlink_target() {
-    let tmp = TempDir::new("empty-target");
+    let tmp = temp_dir("empty-target");
     let store = LocalDirStore::open(tmp.path().join("blobs")).unwrap();
     let mut index = index_with_loop_entry(5);
     index.inodes[4] = ImageInode {
@@ -688,7 +669,7 @@ fn ls_prints_no_arrow_for_an_empty_symlink_target() {
 
 #[test]
 fn packing_follows_the_surviving_tree_across_memory_budgets() {
-    let tmp = TempDir::new("packing");
+    let tmp = temp_dir("packing");
     let layout = tmp.path().join("layout");
     let spool = tmp.path().join("spool");
     fs::create_dir(&spool).unwrap();
@@ -782,7 +763,7 @@ fn packing_follows_the_surviving_tree_across_memory_budgets() {
 
 #[test]
 fn small_file_spool_is_lazy_and_anonymous_on_error() {
-    let tmp = TempDir::new("spool-error");
+    let tmp = temp_dir("spool-error");
     let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
     let spool = tmp.path().join("spool");
     let opts = IngestOptions::default()
@@ -832,7 +813,7 @@ fn small_file_spool_is_lazy_and_anonymous_on_error() {
 fn tar_context_hardlinks_share_content_across_spool_and_memory() {
     use rvisor_image::{ContextUploadOptions, ingest_context_tar};
 
-    let tmp = TempDir::new("context-spool");
+    let tmp = temp_dir("context-spool");
     let spool = tmp.path().join("spool");
     fs::create_dir(&spool).unwrap();
     // 'a' sorts before the two copies of 'z', and the hard link expands to a context file.
@@ -867,7 +848,7 @@ fn tar_context_hardlinks_share_content_across_spool_and_memory() {
 
 #[test]
 fn pack_limit_is_inclusive_and_only_survivors_enter_the_packed_blob() {
-    let tmp = TempDir::new("pack-limit");
+    let tmp = temp_dir("pack-limit");
     let layout = tmp.path().join("layout");
     let file = EntryType::Regular;
     let lower = tar_of(&[("z", file, b"Z"), ("dead", file, b"X"), ("a", file, b"Y")]);
@@ -910,7 +891,7 @@ fn directory_ingests_reject_a_spool_in_the_source_only_when_spilling() {
     };
     use std::time::SystemTime;
 
-    let tmp = TempDir::new("nested-spool");
+    let tmp = temp_dir("nested-spool");
     let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
     let root = tmp.path().join("src");
     let spool = root.join("z");
@@ -956,7 +937,7 @@ fn directory_ingests_reject_a_spool_in_the_source_only_when_spilling() {
 fn directory_ingest_resolves_the_spool_path_only_when_spilling() {
     use std::io::ErrorKind;
 
-    let tmp = TempDir::new("unresolved-spool");
+    let tmp = temp_dir("unresolved-spool");
     let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
     let root = tmp.path().join("src");
     fs::create_dir(&root).unwrap();
@@ -1045,7 +1026,7 @@ fn set_mtime_100(dir: &Path) {
 
 #[test]
 fn directory_ingest_rejects_a_spool_that_appears_before_the_first_spill() {
-    let tmp = TempDir::new("late-spool");
+    let tmp = temp_dir("late-spool");
     let root = tmp.path().join("src");
     fs::create_dir_all(root.join("z")).unwrap();
     fs::write(root.join("a"), vec![0u8; 65_537]).unwrap();
@@ -1076,7 +1057,7 @@ fn host_and_byte_sources_use_the_configured_packing_budget() {
         GpuLayerEntry, GpuUserspaceLayerConfig, ingest_gpu_userspace_layer, ingest_single_binary,
     };
 
-    let tmp = TempDir::new("host-spool");
+    let tmp = temp_dir("host-spool");
     let store = LocalDirStore::open(tmp.path().join("store")).unwrap();
     let root = tmp.path().join("root");
     fs::create_dir(&root).unwrap();

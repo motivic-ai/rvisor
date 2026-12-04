@@ -11,7 +11,6 @@ use rvisor_image::{
     CORPUS_MANIFEST_FORMAT, CORPUS_XATTR_NAME, CorpusDigest, CorpusManifest, CorpusSpec,
     ImageConfig, ImageInodeId, ImageReader, IngestOptions, InodeKind, ingest_rootfs_tar,
 };
-use sha2::{Digest as _, Sha256};
 
 fn tar_of(name: &str, seed: u64) -> (Vec<u8>, CorpusManifest) {
     let mut tar = Vec::new();
@@ -22,10 +21,6 @@ fn tar_of(name: &str, seed: u64) -> (Vec<u8>, CorpusManifest) {
     (tar, manifest)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[test]
 fn tar_is_a_function_of_name_and_seed() {
     let (tar, manifest) = tar_of("files-1000", 11);
@@ -33,7 +28,7 @@ fn tar_is_a_function_of_name_and_seed() {
     assert!(tar == again);
     assert_eq!(manifest, manifest_again);
     assert_eq!(manifest.tar_bytes, tar.len() as u64);
-    assert_eq!(manifest.tar_sha256, hex(&Sha256::digest(&tar)));
+    assert_eq!(manifest.tar_sha256, rvisor_blob::sha256_hex(&tar));
 
     let (other_seed, other_manifest) = tar_of("files-1000", 12);
     assert!(tar != other_seed);
@@ -121,7 +116,7 @@ fn ingested_image_holds_what_the_manifest_says() {
         );
         let content = reader.read_file(&store, ino).unwrap();
         assert_eq!(
-            hex(&Sha256::digest(&content)),
+            rvisor_blob::sha256_hex(&content),
             digest.sha256,
             "{}",
             file.path

@@ -19,7 +19,6 @@ mod linux {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use rvisor_blob::LocalDirStore;
@@ -30,25 +29,11 @@ mod linux {
 
     use super::vivid_images::build_synthetic_image;
 
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let pid = std::process::id();
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("rvisor-vdisk-{label}-{pid}-{seq}"));
-            fs::create_dir_all(&path).expect("create temp dir");
-            Self { path }
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
+    fn temp_dir(label: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("rvisor-vdisk-{label}-"))
+            .tempdir()
+            .expect("create temp dir")
     }
 
     fn find_e2fsck() -> PathBuf {
@@ -77,7 +62,7 @@ mod linux {
     }
 
     pub fn measure_synthetic_large_images() {
-        let tmp = TempDir::new("measure");
+        let tmp = temp_dir("measure");
         let real_tools = root_disk_tools().expect("root_disk_tools");
 
         let cases = [
@@ -86,7 +71,7 @@ mod linux {
         ];
 
         for (label, dirs, files_per_dir, file_size) in cases {
-            let case_dir = tmp.path.join(label);
+            let case_dir = tmp.path().join(label);
             fs::create_dir_all(&case_dir).unwrap();
             let store = LocalDirStore::open(case_dir.join("store")).expect("open store");
 

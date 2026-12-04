@@ -62,7 +62,8 @@ pub use s3::{
     build_versioned_gc_lifecycle_xml,
 };
 pub use sigv4::{
-    ParsedAuthorization, S3Credentials, SigV4Request, SignedHeaders, hmac_sha256, sign_request,
+    ParsedAuthorization, S3Credentials, SigV4Request, SignedHeaders, hmac_sha256, sha256_hex,
+    sign_request,
 };
 pub use snapshot::{
     CopyOutStats, EXTENT_INTERNAL_FANOUT, EXTENT_LEAF_SPAN, EXTENT_PAGE_SIZE, EXTENT_TREE_MAGIC,
