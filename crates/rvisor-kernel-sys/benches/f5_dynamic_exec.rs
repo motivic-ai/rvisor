@@ -18,7 +18,7 @@ fn main() {
     use std::time::Duration;
 
     use live_x86_64::{
-        CLOCK_C, HELLO_C, Opts, TempDir, compile_c, host_state, ns_per_call, run_guest, run_native,
+        CLOCK_C, HELLO_C, Opts, compile_c, host_state, ns_per_call, run_guest, run_native, temp_dir,
     };
     use rvisor_kernel_sys::TaskExit;
 
@@ -39,7 +39,7 @@ fn main() {
         println!("skipped: SeccompTrapPlatform unsupported on this host");
         return;
     };
-    let dir = TempDir::new("rvisor-bench-f5");
+    let dir = temp_dir("rvisor-bench-f5");
     let (Some(clock), Some(hello)) = (
         compile_c(&dir, "musl-gcc", "clock", CLOCK_C),
         compile_c(&dir, "musl-gcc", "hello", HELLO_C),
@@ -56,7 +56,7 @@ fn main() {
     let mut rows: Vec<(&str, Vec<f64>, u64)> = Vec::new();
     let mut native = Vec::new();
     for _ in 0..RUNS {
-        let out = run_native(&dir.0.join("clock"), &[FAST_CALLS]).expect("native run");
+        let out = run_native(&dir.path().join("clock"), &[FAST_CALLS]).expect("native run");
         native.push(ns_per_call(&out).expect("native ns_per_call"));
     }
     rows.push(("native", native, 0));

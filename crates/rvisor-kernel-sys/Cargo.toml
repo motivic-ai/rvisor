@@ -19,6 +19,7 @@ rvisor-kernel-net = { workspace = true }
 
 [dev-dependencies]
 rvisor-kernel-frames = { workspace = true }
+tempfile = { workspace = true }
 
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dev-dependencies]
 rvisor-kernel-platform = { workspace = true }

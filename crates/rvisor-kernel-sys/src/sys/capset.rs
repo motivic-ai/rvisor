@@ -1,14 +1,16 @@
 //! `capset(2)` — change the caller's effective, permitted and inheritable sets
 //! under Linux's `cap_capset` rules (no raising permitted, effective within permitted).
 use rvisor_kernel_abi::errno::Errno;
+use rvisor_kernel_arch::arm64::syscall::SYS_CAPSET;
+use rvisor_kernel_arch::x86_64::syscall::SYS_CAPSET as SYS_CAPSET_X86_64;
 
 use crate::sys::_caps::{CAP_DATA_SIZE, validate_version};
-use crate::sys::_task::{ARM64_SYS_CAPSET, X86_64_SYS_CAPSET, self_tid};
+use crate::sys::_task::self_tid;
 use crate::{SyscallArgs, SyscallCtx, SyscallOutcome};
 
 pub const SYSCALL_NAME: &str = "capset";
-pub const SYSCALL_NR_ARM64: Option<usize> = Some(ARM64_SYS_CAPSET);
-pub const SYSCALL_NR_X86_64: Option<usize> = Some(X86_64_SYS_CAPSET);
+pub const SYSCALL_NR_ARM64: Option<usize> = Some(SYS_CAPSET as usize);
+pub const SYSCALL_NR_X86_64: Option<usize> = Some(SYS_CAPSET_X86_64 as usize);
 
 pub fn handle(ctx: &mut SyscallCtx<'_>, args: &SyscallArgs) -> SyscallOutcome {
     let [header, data, ..] = args.args;

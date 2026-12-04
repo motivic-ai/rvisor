@@ -30,20 +30,6 @@ pub(crate) const fn online_cpu_mask(nr_cpus: u32) -> u64 {
 /// Guest memory reported by `sysinfo`; matches the `ProcFsConfig` default.
 pub(crate) const SANDBOX_TOTAL_RAM: u64 = 512 * 1024 * 1024;
 
-// Syscall numbers missing from `rvisor-kernel-arch`.
-pub(crate) const ARM64_SYS_CAPGET: usize = 90;
-pub(crate) const ARM64_SYS_CAPSET: usize = 91;
-pub(crate) const ARM64_SYS_GETITIMER: usize = 102;
-pub(crate) const ARM64_SYS_SETITIMER: usize = 103;
-pub(crate) const ARM64_SYS_SCHED_GETSCHEDULER: usize = 120;
-pub(crate) const ARM64_SYS_SCHED_GETPARAM: usize = 121;
-pub(crate) const X86_64_SYS_GETITIMER: usize = 36;
-pub(crate) const X86_64_SYS_SETITIMER: usize = 38;
-pub(crate) const X86_64_SYS_CAPGET: usize = 125;
-pub(crate) const X86_64_SYS_CAPSET: usize = 126;
-pub(crate) const X86_64_SYS_SCHED_GETPARAM: usize = 143;
-pub(crate) const X86_64_SYS_SCHED_GETSCHEDULER: usize = 145;
-
 /// `USER_HZ`, the unit of `clock_t` in `times(2)`.
 pub(crate) const USER_HZ: u64 = 100;
 

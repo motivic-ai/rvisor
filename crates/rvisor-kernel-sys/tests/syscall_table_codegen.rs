@@ -7,7 +7,6 @@ mod common;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rvisor_kernel_abi::errno::Errno;
 use rvisor_kernel_sys::{
@@ -15,23 +14,13 @@ use rvisor_kernel_sys::{
     dispatch_syscall_arm64, dispatch_syscall_x86_64, lookup_syscall, lookup_syscall_arm64,
     lookup_syscall_x86_64, sys,
 };
+use tempfile::TempDir;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn make_temp_dir(prefix: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("{prefix}-"))
+        .tempdir()
+        .expect("create temp dir")
 }
 
 fn rustc_bin() -> std::ffi::OsString {
@@ -45,8 +34,8 @@ fn compile_generated_crate(
     sys_files: &[(&str, &str)],
     main_body: Option<&str>,
 ) -> (TempDir, PathBuf, Output) {
-    let tmp = TempDir::new(prefix);
-    let sys_dir = tmp.0.join("sys");
+    let tmp = make_temp_dir(prefix);
+    let sys_dir = tmp.path().join("sys");
     fs::create_dir_all(&sys_dir).expect("create sys dir");
 
     for (name, contents) in sys_files {
@@ -55,7 +44,7 @@ fn compile_generated_crate(
 
     let modules = codegen::collect_item_modules(&sys_dir);
     let generated = codegen::generate_dispatch_code(&sys_dir, &modules);
-    fs::write(tmp.0.join("sys_generated.rs"), generated).expect("write sys_generated.rs");
+    fs::write(tmp.path().join("sys_generated.rs"), generated).expect("write sys_generated.rs");
 
     let mut root_src = String::from(
         r#"#![forbid(unsafe_code)]
@@ -102,13 +91,13 @@ pub mod sys {
         root_src.push_str("\n}\n");
     }
 
-    let root_path = tmp.0.join("root.rs");
+    let root_path = tmp.path().join("root.rs");
     fs::write(&root_path, root_src).expect("write root.rs");
 
     let out_path = if main_body.is_some() {
-        tmp.0.join("harness_bin")
+        tmp.path().join("harness_bin")
     } else {
-        tmp.0.join("libharness.rlib")
+        tmp.path().join("libharness.rlib")
     };
 
     let mut cmd = Command::new(rustc_bin());
@@ -283,13 +272,13 @@ fn syscall_outcome_conversions_and_variants() {
 
 #[test]
 fn collect_item_modules_filters_and_sorts_deterministically() {
-    let tmp = TempDir::new("rvisor-collect-modules");
-    fs::write(tmp.0.join("zeta.rs"), "").expect("write zeta.rs");
-    fs::write(tmp.0.join("alpha.rs"), "").expect("write alpha.rs");
-    fs::write(tmp.0.join("mod.rs"), "").expect("write mod.rs");
-    fs::write(tmp.0.join("_helper.rs"), "").expect("write _helper.rs");
-    fs::write(tmp.0.join("README.txt"), "").expect("write README.txt");
-    fs::create_dir(tmp.0.join("subdir")).expect("create subdir");
+    let tmp = make_temp_dir("rvisor-collect-modules");
+    fs::write(tmp.path().join("zeta.rs"), "").expect("write zeta.rs");
+    fs::write(tmp.path().join("alpha.rs"), "").expect("write alpha.rs");
+    fs::write(tmp.path().join("mod.rs"), "").expect("write mod.rs");
+    fs::write(tmp.path().join("_helper.rs"), "").expect("write _helper.rs");
+    fs::write(tmp.path().join("README.txt"), "").expect("write README.txt");
+    fs::create_dir(tmp.path().join("subdir")).expect("create subdir");
 
     assert!(codegen::is_valid_ident("getpid"));
     assert!(codegen::is_valid_ident("rt_sigaction2"));
@@ -298,7 +287,7 @@ fn collect_item_modules_filters_and_sorts_deterministically() {
     assert!(!codegen::is_valid_ident("1bad"));
     assert!(!codegen::is_valid_ident("bad-name"));
 
-    let modules = codegen::collect_item_modules(&tmp.0);
+    let modules = codegen::collect_item_modules(tmp.path());
     assert_eq!(modules, vec!["alpha".to_owned(), "zeta".to_owned()]);
 }
 
