@@ -1,6 +1,7 @@
 //! Replicated region health / blackout status queries and transitions.
 
 use crate::codec::put_region_status_record;
+use crate::region_summary::{RegionCapacitySnapshot, summarize_region_capacity};
 use crate::types::{
     MembershipEvent, RegionState, RegionStatusEvent, RegionStatusRecord, validate_region_id,
     validate_region_reason,
@@ -20,6 +21,47 @@ impl MembershipStateMachine {
     /// Return all replicated region status records in deterministic `region_id` order.
     pub fn list_region_statuses(&self) -> Vec<RegionStatusRecord> {
         self.regions.values().cloned().collect()
+    }
+
+    /// Build a point-in-time [`RegionCapacitySnapshot`] for a registered region by
+    /// aggregating its live membership workers.
+    pub fn region_capacity_snapshot(
+        &self,
+        region_id: &str,
+        now_unix_ms: u64,
+    ) -> Option<RegionCapacitySnapshot> {
+        let status = self.regions.get(region_id)?;
+        let workers: Vec<_> = self
+            .workers
+            .values()
+            .filter(|w| w.locality.region_id == region_id)
+            .cloned()
+            .collect();
+        Some(summarize_region_capacity(
+            region_id,
+            status.state,
+            status.epoch,
+            &workers,
+            now_unix_ms,
+        ))
+    }
+
+    /// Build [`RegionCapacitySnapshot`]s for all registered regions in deterministic
+    /// `region_id` order.
+    pub fn list_region_capacities(&self, now_unix_ms: u64) -> Vec<RegionCapacitySnapshot> {
+        let workers: Vec<_> = self.workers.values().cloned().collect();
+        self.regions
+            .values()
+            .map(|status| {
+                summarize_region_capacity(
+                    &status.region_id,
+                    status.state,
+                    status.epoch,
+                    &workers,
+                    now_unix_ms,
+                )
+            })
+            .collect()
     }
 
     /// Return `true` when no non-departed worker and no consensus group replica

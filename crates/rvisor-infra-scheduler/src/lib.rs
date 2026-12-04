@@ -30,6 +30,7 @@ mod log_handle;
 pub mod membership_bridge;
 pub mod mtls;
 pub mod plugin;
+pub mod region_fallback;
 pub mod reservations;
 mod scheduler;
 pub mod stages;
@@ -105,6 +106,11 @@ pub use plugin::{
     TraceDecodeError, build_hostile_bypass_wasm, build_infinite_loop_wasm, build_oom_plugin_wasm,
     build_pack_plugin_wasm, build_spread_plugin_wasm, builtin_pack_plugin, builtin_spread_plugin,
     compare_replay, place_batch_native, replay_batch_with_plugin, shared_wasmtime_engine,
+};
+pub use region_fallback::{
+    FallbackAttempt, FallbackDecision, MAX_ORDERED_REGIONS, MultiRegionFallbackPlanner,
+    RegionFallbackStats, RegionPlacementDemand, RegionPreference, RegionPreferenceError,
+    RegionSkipReason, pack_region_shard_id,
 };
 pub use reservations::{
     ReservationTracker, ShardReservation, ShardWatermark, TelemetryReconcileOutcome,

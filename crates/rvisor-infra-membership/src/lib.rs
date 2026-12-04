@@ -12,6 +12,7 @@ pub mod error;
 pub mod events;
 pub mod mtls;
 pub mod node;
+pub mod region_summary;
 pub mod server;
 pub mod state_machine;
 pub mod types;
@@ -26,6 +27,10 @@ pub use mtls::{
     VerifiedMembershipPeer,
 };
 pub use node::MembershipNode;
+pub use region_summary::{
+    RegionCapacitySnapshot, RegionGpuCapacity, RegionSkipReason, RegionStatusDirectory,
+    summarize_region_capacity,
+};
 pub use server::{
     DEFAULT_FRAME_READ_TIMEOUT, DEFAULT_IDLE_READ_TIMEOUT, DEFAULT_MAX_CONNECTIONS,
     DEFAULT_SUBSCRIBER_PROBE_INTERVAL, MembershipServer, MembershipServerConfig,

@@ -301,6 +301,31 @@ impl RegionBlackoutCoordinator {
         self.id_to_name.get(&region_id).map(String::as_str)
     }
 
+    /// Look up the configured [`RegionPeerConfig`] for a numeric `region_id`.
+    pub fn peer_config(&self, region_id: u16) -> Option<&RegionPeerConfig> {
+        let &group_idx = self.region_to_group.get(&region_id)?;
+        self.groups[group_idx]
+            .members
+            .iter()
+            .find(|peer| peer.region_id == region_id)
+    }
+
+    /// Return all peer regions in the same [`ReplicationGroup`] as `region_id`
+    /// regardless of current health state, sorted deterministically by ascending `region_id`.
+    pub fn replication_group_peers(&self, region_id: u16) -> Vec<&RegionPeerConfig> {
+        let Some(&group_idx) = self.region_to_group.get(&region_id) else {
+            return Vec::new();
+        };
+
+        let mut peers: Vec<&RegionPeerConfig> = self.groups[group_idx]
+            .members
+            .iter()
+            .filter(|peer| peer.region_id != region_id)
+            .collect();
+        peers.sort_by_key(|peer| peer.region_id);
+        peers
+    }
+
     /// Returns `true` ONLY when `region_id` is configured and in [`RegionState::Healthy`].
     ///
     /// Regions in [`RegionState::Degraded`], [`RegionState::Blackout`], or
