@@ -93,7 +93,7 @@ ELF_EM_AARCH64 = 183
 
 # rvisor-protocol warden control socket constants (crates/rvisor-protocol)
 WARDEN_FRAME_MAGIC = b"RVSP"
-WARDEN_PROTOCOL_VERSION = 6
+WARDEN_PROTOCOL_VERSION = 7
 WARDEN_FRAME_HEADER_FMT = "<4sHHIQ"
 WARDEN_FRAME_HEADER_LEN = struct.calcsize(WARDEN_FRAME_HEADER_FMT)
 assert WARDEN_FRAME_HEADER_LEN == 20
