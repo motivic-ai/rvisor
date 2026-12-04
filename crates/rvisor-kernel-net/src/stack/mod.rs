@@ -768,6 +768,11 @@ impl NetStack {
             if v4.is_multicast() && self.udp.lock().unwrap().has_multicast_send_if(id) {
                 return Ok(());
             }
+        } else if let IpAddr::V6(v6) = ip
+            && v6.is_multicast()
+            && self.udp.lock().unwrap().has_multicast_send_if_v6(id)
+        {
+            return Ok(());
         }
         self.require_route(dst)
     }
@@ -1028,7 +1033,11 @@ impl NetStack {
     /// (returning `Some(lo_shard_idx)`); external frames pass through egress port-block NAT
     /// (when configured) onto `tx_queue` (returning `None`).
     fn route_frame(&self, mut frame: CapturedFrame, now_us: u64) -> Option<usize> {
-        if self.is_frame_dst_local(&frame.bytes) {
+        let suppress_v6_mcast_loop = frame.meta.has_flag(NIC_FLAG_EGRESS)
+            && frame.bytes.len() >= 40
+            && (frame.bytes[0] >> 4) == 6
+            && frame.bytes[24] == 0xff;
+        if !suppress_v6_mcast_loop && self.is_frame_dst_local(&frame.bytes) {
             let lo_shard = self.loopback_shard_for_frame(&frame.bytes);
             {
                 let mut st = self.stats_lo.lock().unwrap();
@@ -1125,6 +1134,11 @@ impl NetStack {
         }
         if let IpAddr::V4(v4) = dst_ip
             && (v4.is_multicast() || v4 == Ipv4Addr::BROADCAST)
+        {
+            return true;
+        }
+        if let IpAddr::V6(v6) = dst_ip
+            && v6.is_multicast()
         {
             return true;
         }
