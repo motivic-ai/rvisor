@@ -402,6 +402,8 @@ impl SchedulerState {
             .map_or(rvisor_protocol::HostArch::X86_64, |w| w.probe.arch);
         let cpu_req = cand.request.cpu_millis.max(MIN_VCPUS_MILLIS);
         let mem_req = u64::from(cand.request.memory_mib).max(MIN_RAM_MIB);
+        let req_gpu_kind = (!cand.request.gpu_kind.as_str().is_empty())
+            .then(|| cand.request.gpu_kind.as_str().to_owned());
         let constraints = JobPlacementConstraints {
             tier: cand.request.flags.tier().unwrap_or(JobTier::OnDemand),
             runtime: cand.request.runtime,
@@ -413,7 +415,7 @@ impl SchedulerState {
             arch: default_arch,
             cpu_caps: 0,
             min_cpu_perf_score: 0.0,
-            gpu_kind: None,
+            gpu_kind: req_gpu_kind.clone(),
             gpu_count: cand.request.gpu_count,
             gpu_exact_class: None,
             region: region_name.clone(),
@@ -437,6 +439,13 @@ impl SchedulerState {
                     self.worker_table.free_memory_mib[i]
                 })
                 .saturating_sub(reserved.memory_mib);
+            let free_gpus = idx.map_or(0, |i| {
+                self.worker_table.free_gpus(i, cand.request.gpu_kind, &[])
+            });
+            let worker_gpu_kind = match (&req_gpu_kind, free_gpus > 0) {
+                (Some(kind), true) => Some(kind.clone()),
+                _ => entry.probe.gpu_classes.first().map(|c| c.model.clone()),
+            };
             let row_draining = idx.is_some_and(|i| {
                 (self.worker_table.region_flags[i] & crate::table::REGION_FLAG_DRAINING) != 0
             });
@@ -453,8 +462,8 @@ impl SchedulerState {
                 arch: entry.probe.arch,
                 cpu_caps: 0,
                 cpu_perf_score: 1.0,
-                gpu_kind: None,
-                gpu_total: entry.probe.gpu_count,
+                gpu_kind: worker_gpu_kind,
+                gpu_total: free_gpus,
                 region: worker_region,
                 reclaimable: entry.probe.reclaimable,
                 draining: entry.draining || row_draining,
@@ -726,7 +735,7 @@ impl SchedulerState {
         }
         let mut out = Vec::new();
         for (at, job_id) in self.batch_backlog.window(MAX_SPAWN_BATCH_ITEMS) {
-            if self.exits_in_flight.contains(&job_id) {
+            if self.exits_in_flight.contains(&job_id) || self.is_job_region_cordoned(job_id) {
                 continue;
             }
             let Some(job) = self.jobs.get(&job_id) else {
